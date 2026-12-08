@@ -18,6 +18,13 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import process from "node:process";
+import {
+  createElement,
+  Fragment,
+  type ReactElement,
+  type ReactNode,
+} from "react";
+import { render, type RenderOptions, useInput } from "ink";
 
 function isWouldBlock(err: unknown): boolean {
   if (err == null || typeof err !== "object") return false;
@@ -58,4 +65,67 @@ export function suppressInkTtyErrors(): () => void {
       globalThis.removeEventListener("error", onError);
     }, 100);
   };
+}
+
+export interface InkPromptIo {
+  stdin?: RenderOptions["stdin"];
+  stdout?: RenderOptions["stdout"];
+  onInterrupt?: () => void;
+}
+
+// Deno.exitCode sticks for the rest of the process: a caller that re-prompts
+// after a cancel would still exit 130.
+function exitAsInterrupted(): void {
+  Deno.exitCode = 130;
+}
+
+function CtrlCWatch(
+  props: { onCtrlC: () => void; children: ReactNode },
+): ReactElement {
+  useInput((input, key) => {
+    if (key.ctrl && input === "c") props.onCtrlC();
+  });
+  return createElement(Fragment, null, props.children);
+}
+
+/**
+ * Mounts an Ink prompt that ends with the value passed to settle, or with
+ * undefined when Ink exits first. Ctrl-C goes to the prompt's own input
+ * handler; a prompt it cancels marks the process interrupted (exit 130).
+ */
+export async function runInkPrompt<T>(
+  mount: (settle: (value: T | undefined) => void) => ReactElement,
+  io: InkPromptIo = {},
+): Promise<T | undefined> {
+  let ctrlC = false;
+  // Ink spreads these over its defaults, so an undefined stream would
+  // replace process.stdin rather than fall back to it.
+  const options: RenderOptions = { exitOnCtrlC: false };
+  if (io.stdin) options.stdin = io.stdin;
+  if (io.stdout) options.stdout = io.stdout;
+
+  const result = await new Promise<T | undefined>((resolve) => {
+    const cleanupTty = suppressInkTtyErrors();
+    const { waitUntilExit } = render(
+      createElement(CtrlCWatch, {
+        onCtrlC: () => {
+          ctrlC = true;
+        },
+        children: mount(resolve),
+      }),
+      options,
+    );
+    waitUntilExit().then(() => {
+      cleanupTty();
+      resolve(undefined);
+    }, () => {
+      cleanupTty();
+      resolve(undefined);
+    });
+  });
+
+  // Read only after settling: the prompt's handler can settle before this
+  // wrapper's handler has seen the same keypress.
+  if (result === undefined && ctrlC) (io.onInterrupt ?? exitAsInterrupted)();
+  return result;
 }

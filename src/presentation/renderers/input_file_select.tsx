@@ -19,10 +19,10 @@
 
 // deno-lint-ignore verbatim-module-syntax
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Box, render, Text, useApp, useInput } from "ink";
+import { Box, Text, useApp, useInput } from "ink";
 import type { OutputMode } from "../output/output.ts";
 import { Fzf, type FzfResultItem } from "fzf";
-import { suppressInkTtyErrors } from "../output/ink_lifecycle.ts";
+import { runInkPrompt } from "../output/ink_lifecycle.ts";
 import { useScrollableList } from "../output/hooks/mod.ts";
 import { join, relative } from "@std/path";
 
@@ -57,29 +57,20 @@ export async function renderInputFileSelect(
 function renderInteractiveInputFileSelect(
   data: InputFileSelectData,
 ): Promise<InputFileSelection | undefined> {
-  return new Promise<InputFileSelection | undefined>((resolve) => {
-    const cleanupTty = suppressInkTtyErrors();
-    const { waitUntilExit } = render(
-      <InputFileSelectUI
-        workflowName={data.workflowName}
-        requiredInputs={data.requiredInputs}
-        hasDefaults={data.hasDefaults}
-        searchDir={data.searchDir}
-        onSelect={(selection) => {
-          resolve(selection);
-        }}
-        onCancel={() => {
-          resolve(undefined);
-        }}
-      />,
-    );
-    waitUntilExit().then(() => {
-      cleanupTty();
-    }).catch(() => {
-      cleanupTty();
-      resolve(undefined);
-    });
-  });
+  return runInkPrompt<InputFileSelection>((settle) => (
+    <InputFileSelectUI
+      workflowName={data.workflowName}
+      requiredInputs={data.requiredInputs}
+      hasDefaults={data.hasDefaults}
+      searchDir={data.searchDir}
+      onSelect={(selection) => {
+        settle(selection);
+      }}
+      onCancel={() => {
+        settle(undefined);
+      }}
+    />
+  ));
 }
 
 interface InputFileSelectUIProps {
