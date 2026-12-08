@@ -351,7 +351,11 @@ Deno.test("read model: a page's catalog actions land in one catalog transaction 
     store.ensureDirtyTracking(0);
     store.ensureTouchedTracking(0);
     const transactions = countTransactions(store);
-    const readModel = env.openReadModel({ catalog: new V3Catalog(store) });
+    const readModel = env.openReadModel({
+      catalog: new V3Catalog(store),
+      // one slice, so a slow host cannot split the page's catalog commit
+      recoverySliceMs: 60_000,
+    });
     try {
       await readModel.catchUp(signal());
     } finally {

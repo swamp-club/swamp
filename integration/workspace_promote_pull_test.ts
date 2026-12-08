@@ -30,7 +30,7 @@ import {
   registryHandler,
 } from "./extension_registry_fixture.ts";
 import { createServeCtx, sendRequest } from "./serve_request_harness.ts";
-import { linkSharedSwampDenoCache } from "./test_helpers.ts";
+import { linkSharedSwampDenoCache, warmSharedEsbuild } from "./test_helpers.ts";
 import { type Promote, withPromote } from "./workspace_promote_fixture.ts";
 
 await initializeLogging({});
@@ -39,6 +39,8 @@ const REGISTRY = "https://registry.test";
 const ARCHIVE_HOST = "https://archives.test";
 const V1 = "2026.01.01.1";
 const V2 = "2026.02.01.1";
+// past the pull's own bundle and probe-host startup timeouts, so a failing pull reports its own error
+const PULL_TIMEOUT_MS = 240_000;
 
 async function write(path: string, content: string): Promise<void> {
   await Deno.mkdir(dirname(path), { recursive: true });
@@ -130,6 +132,7 @@ Deno.test({
     const scope = `@t${crypto.randomUUID().slice(0, 8)}`;
     const fresh = `${scope}/fresh`;
     const upgraded = `${scope}/upgraded`;
+    await warmSharedEsbuild();
     await withPromote(async (p) => {
       const home = join(dirname(p.config), "home");
       await Deno.mkdir(home, { recursive: true });
@@ -141,11 +144,16 @@ Deno.test({
             await registry([fresh, upgraded]),
             async () => {
               const ctx = createServeCtx(p.repo);
-              const pulled = await sendRequest(ctx, {
-                type: "extension.pull",
-                id: crypto.randomUUID(),
-                payload: { extensionName: `${upgraded}@${V1}` },
-              });
+              const pulled = await sendRequest(
+                ctx,
+                {
+                  type: "extension.pull",
+                  id: crypto.randomUUID(),
+                  payload: { extensionName: `${upgraded}@${V1}` },
+                },
+                undefined,
+                { timeoutMs: PULL_TIMEOUT_MS },
+              );
               assertEquals(
                 pulled.find(({ type }) => type === "error")?.error,
                 undefined,
