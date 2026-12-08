@@ -28,7 +28,7 @@ import {
 
 export interface SourceControlKeys {
   readonly carried: readonly string[];
-  /** keys the shared definition leaves out, by name */
+  /** a dead serve's active-run records, by name: the only serve state left out */
   readonly leftBehind: readonly string[];
 }
 
