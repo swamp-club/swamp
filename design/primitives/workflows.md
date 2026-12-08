@@ -4450,7 +4450,9 @@ It does not keep:
   two seconds of the time it was read, or in the future. Deno reports ctime
   in whole seconds, and a rewrite in place that sets the mtime back moves only
   the ctime (swamp-club#3467);
-- one built from the records because there was no usable index;
+- one built from the records because there was no usable index. A workflow
+  with no run records has nothing to index: its empty snapshot is kept, and
+  dropped once the records directory or the index file appears or changes;
 - one whose index could not be brought in step with its records: the
   repaired or rebuilt index could not be written, or a record still has no
   entry (an empty one, say). Each read repairs it again, as before the cache;

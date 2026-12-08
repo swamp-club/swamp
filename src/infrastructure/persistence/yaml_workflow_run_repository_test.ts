@@ -1394,6 +1394,63 @@ Deno.test("runIndexSnapshot: reuses the snapshot while the index and records are
   });
 });
 
+Deno.test("runIndexSnapshot: keeps the empty snapshot of a workflow that has never run, and reloads once its first run is saved", async () => {
+  await withTempDir(async (dir) => {
+    let offset = 0;
+    const repo = new YamlWorkflowRunRepository(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      () => Date.now() + offset,
+    );
+    const workflow = createTestWorkflow();
+
+    const empty = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(empty.size, 0);
+    assertStrictEquals(await repo.runIndexSnapshot(workflow.id), empty);
+
+    const run = WorkflowRun.create(workflow);
+    run.start();
+    await repo.save(workflow.id, run);
+    offset = 60_000;
+    const settled = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(settled.runs.map((r) => r.summary.id), [run.id]);
+    assertStrictEquals(await repo.runIndexSnapshot(workflow.id), settled);
+  });
+});
+
+Deno.test("runIndexSnapshot: keeps the empty snapshot of a records directory with no records once its mtime is settled, and sees a record saved into it", async () => {
+  await withTempDir(async (dir) => {
+    let offset = 0;
+    const repo = new YamlWorkflowRunRepository(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      () => Date.now() + offset,
+    );
+    const workflow = createTestWorkflow();
+    await Deno.mkdir(runsDirOf(dir, workflow.id), { recursive: true });
+
+    // Just created: too recent to trust, so each read builds a new one.
+    const fresh = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(fresh.size, 0);
+    assertNotStrictEquals(await repo.runIndexSnapshot(workflow.id), fresh);
+
+    offset = 60_000;
+    const empty = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(empty.size, 0);
+    assertStrictEquals(await repo.runIndexSnapshot(workflow.id), empty);
+
+    const run = WorkflowRun.create(workflow);
+    run.start();
+    await repo.save(workflow.id, run);
+    const saved = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(saved.runs.map((r) => r.summary.id), [run.id]);
+  });
+});
+
 Deno.test("runIndexSnapshot: looks up unreadable records when it builds a snapshot, not when it reuses one (swamp-club#3617)", async () => {
   await withTempDir(async (dir) => {
     let offset = 0;

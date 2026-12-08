@@ -43,9 +43,9 @@ export interface RunIndexStamp {
 export interface LoadedRunIndex {
   snapshot: RunIndexSnapshot;
   /**
-   * only a snapshot built from an index listing exactly the run records is
-   * cached; any other would leave nothing on disk to move when its records
-   * change
+   * only a snapshot listing exactly the run records (an index in step with
+   * them, or none for a directory with no records) is cached; any other would
+   * leave nothing on disk to move when its records change
    */
   fromIndex: boolean;
 }
