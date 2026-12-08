@@ -447,7 +447,6 @@ function storedSummary(summary: BehaviorSummary): string {
 }
 
 function storedWorkflowSummary(summary: WorkflowSummary): string {
-  // the registry owns the workspace name, which changes without the files
   const { workspace: _workspace, ...data } = workflowSummaryToData(summary);
   return JSON.stringify(data);
 }
@@ -823,13 +822,13 @@ export class BehaviorIndex implements Disposable {
       params.push(expression);
     }
     for (const lookup of workflowUsesLookups(query)) {
-      // a range rather than LIKE, so no character in the type is a wildcard
       if (lookup.type === undefined) {
         conditions.push(
           "id IN (SELECT row_id FROM workflow_references WHERE kind = 'name' AND value = ?)",
         );
         params.push(lookup.name);
       } else {
+        // a range rather than LIKE, so no character in the type is a wildcard
         conditions.push(`id IN (SELECT row_id FROM workflow_references WHERE
           (kind = 'name' AND value = ?) OR
           (kind = 'type' AND (value = ? OR (value >= ? AND value < ?))))`);

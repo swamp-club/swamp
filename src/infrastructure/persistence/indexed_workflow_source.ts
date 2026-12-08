@@ -48,10 +48,7 @@ export interface IndexedWorkflowSourceOptions {
   readonly readWorkflow?: typeof readListedWorkflow;
 }
 
-/**
- * reads another workspace's workflow YAML through the index, and nothing else:
- * a row answers for a listed file only while a stat of the file still matches it
- */
+/** a row answers for a listed file only while a stat of the file still matches it */
 export class IndexedWorkflowSource
   implements WorkspaceWorkflowSource, Disposable {
   readonly #limits: DefinitionScanLimits;

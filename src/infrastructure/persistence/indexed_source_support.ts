@@ -76,7 +76,7 @@ export async function checkIndexedFile<S>(
   }
 }
 
-/** one search's handle on the index, shared by the sources that read through it */
+/** one source's handle on the index, for one search */
 export class IndexHandle implements Disposable {
   readonly #indexPath: string;
   readonly #options: BehaviorIndexOptions;

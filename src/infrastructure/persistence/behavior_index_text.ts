@@ -29,6 +29,7 @@ import type { WorkflowSummary } from "../../domain/workflows/workflow_summary.ts
 export const MAX_FTS_TERMS = 8;
 export const MAX_FTS_FRAGMENT_LENGTH = 16;
 export const MAX_FTS_CHARACTERS = 48;
+
 export const MAX_INDEXED_USES = 8;
 
 // trigram cannot match fewer than three characters

@@ -31,8 +31,9 @@ import {
 import { BehaviorIndex, behaviorIndexPath } from "./behavior_index.ts";
 import { MAX_INDEXED_USES } from "./behavior_index_text.ts";
 
-// characters whose case folding differs between SQLite and toLowerCase, or
-// that SQLite text handles specially
+// characters whose case folding differs between SQLite and toLowerCase, that
+// SQLite text or LIKE treats specially, or that sit at a type separator or
+// at the bound of the type range
 const RISKY = [
   "İ",
   "K",
