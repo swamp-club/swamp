@@ -140,7 +140,6 @@ export class BucketFreeze implements AsyncDisposable {
     this.#watch = setInterval(() => this.#watchOnce(), Math.max(1, ttlMs / 6));
   }
 
-  /** aborts once any check finds the hold lost or a v2 serve running */
   /** each global lock this freeze holds, by namespace and nonce, to record before release */
   get heldLocks(): readonly {
     readonly namespace?: string;
@@ -152,6 +151,7 @@ export class BucketFreeze implements AsyncDisposable {
     }));
   }
 
+  /** aborts once any check finds the hold lost or a v2 serve running */
   get signal(): AbortSignal {
     return this.#lost.signal;
   }

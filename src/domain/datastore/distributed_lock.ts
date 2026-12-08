@@ -113,10 +113,8 @@ export interface DistributedLock {
   forceRelease(expectedNonce: string): Promise<boolean>;
 
   /**
-   * hands the hold to its nonce: the lock is rewritten under it with `ttlMs`,
-   * at most MAX_RETAIN_TTL_MS, never over another holder's, and the heartbeat
-   * stops. It then outlives this process until forceRelease(nonce) or the
-   * TTL, and release() leaves it. On a throw the hold is given up.
+   * rewritten under its nonce with `ttlMs` (at most MAX_RETAIN_TTL_MS), never
+   * over another holder's; it outlives the process until forceRelease(nonce)
    */
   retain?(ttlMs: number): Promise<void>;
 }

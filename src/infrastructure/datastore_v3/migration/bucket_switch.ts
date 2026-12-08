@@ -174,6 +174,8 @@ export interface BucketSwitchDeps {
   readonly inspectV3: (cursor: number) => Promise<PublishedV3>;
   /** what the operator must read; loud, not logged at debug */
   readonly say: (line: string) => void;
+  /** refuses while any other swamp process runs on this machine */
+  readonly refuseOtherProcesses: () => Promise<void>;
   readonly now?: () => Date;
 }
 
@@ -311,12 +313,7 @@ export type FinishOutcome =
     readonly restoreMs: number;
   };
 
-/**
- * a late write since the freeze refuses. When v3 provably holds no commits of
- * its own, nothing is lost by going back, so the run reverts itself: the seed
- * goes back first so no new open can write, then the published lineage is read
- * again. The kept locks are left to lapse at their TTL: v2 stays moved.
- */
+/** a late write refuses, and reverts itself only when v3 provably holds nothing of its own */
 export async function finishBucketRun(
   deps: BucketSwitchDeps,
 ): Promise<FinishOutcome> {
@@ -338,15 +335,23 @@ export async function finishBucketRun(
     });
     return { kind: "finished", cursor };
   }
+  await deps.run.save({ bucket: { lateWrites: changes } });
+  // a local swamp that opened v3 before the seed returns could still commit
+  await deps.refuseOtherProcesses();
   await deps.run.save({
-    bucket: {
-      lateWrites: changes,
-      finishReverting: { at: clock(deps).toISOString() },
-    },
+    bucket: { finishReverting: { at: clock(deps).toISOString() } },
   });
   const seedId = run.bucket.seed!.seedId;
   await restoreV3SeedMarker(deps.v3.provider, deps.v3.datastoreType, seedId);
-  const published = await deps.inspectV3(cursor);
+  let published: PublishedV3;
+  try {
+    published = await deps.inspectV3(cursor);
+  } catch (error) {
+    // a restore that fails rules nothing out: v3 reopens as it was
+    await clearV3SeedMarker(deps.v3.provider, deps.v3.datastoreType, seedId);
+    await deps.run.save({ bucket: { finishReverting: undefined } });
+    throw error;
+  }
   deps.say(
     `Read the published v3 lineage again, to count its own commits, in ${published.restoreMs}ms.`,
   );
@@ -601,6 +606,8 @@ export interface BucketRunContext {
   readonly service: Parameters<typeof readFreezePointOnly>[0];
   readonly say: (line: string) => void;
   readonly signal: AbortSignal;
+  /** refuses while any other swamp process runs on this machine */
+  readonly refuseOtherProcesses: () => Promise<void>;
 }
 
 function switchDepsOf(
@@ -641,6 +648,7 @@ function switchDepsOf(
         context.signal,
       ),
     say: context.say,
+    refuseOtherProcesses: context.refuseOtherProcesses,
   };
 }
 
@@ -676,17 +684,15 @@ export interface BucketCutOverReport {
   readonly warnings: readonly string[];
 }
 
-/**
- * the whole bucket cut-over: the build under the freeze, the scope checked
- * again, the seed, then the switch. Before the switch is recorded a failure
- * reopens v2 and returns the run to rehearsed; after it, the run is reverted
- * at once, before the freeze lets go.
- */
+/** fails before the switch with v2 reopened, and after it with the switch rolled back */
 export async function bucketCutOver(
   setup: MigrationSetup,
   deps: BucketCutOverDeps,
   input: {
-    readonly context: Omit<BucketRunContext, "signal" | "say">;
+    readonly context: Omit<
+      BucketRunContext,
+      "signal" | "say" | "refuseOtherProcesses"
+    >;
     readonly to: BucketSwitchTarget;
     readonly v3Provider: DatastoreProvider;
     /** the scope checks rehearse made, made again under the freeze */
@@ -703,6 +709,8 @@ export async function bucketCutOver(
     ...input.context,
     say: (line) => warnings.push(line),
     signal: options.signal,
+    // the cut-over scanned before its freeze, and only finish reverts by itself
+    refuseOtherProcesses: () => Promise.resolve(),
   };
   const built = await bucketCutOverToBuilt(setup, deps, options);
   const access = runAccessOf(setup.repoDir, setup.runId);
@@ -772,13 +780,17 @@ export async function bucketCutOver(
     }
     try {
       await revertSwitchedBucketRun(switchDeps);
-      await built.freeze.release();
     } catch (rollback) {
       throw new AggregateError(
         [error, rollback],
         `The switch stopped part-way and rolling it back failed too; run migrate-v3 revert --run ${setup.runId}.`,
       );
     }
+    // the revert freed the locks and put the marker back; a release the switch
+    // already tried may settle as its own failure, which changes nothing now
+    await built.freeze.release().catch((released) => {
+      logger.debug`The freeze's release after the rollback failed: ${released}`;
+    });
     throw error;
   }
   return {
@@ -853,6 +865,8 @@ export async function revertSwitchedBucketRunFor(
     service: slice.service,
     say: () => {},
     signal: AbortSignal.timeout(10 * 60 * 1000),
+    // revertBucketRun scanned before it handed over
+    refuseOtherProcesses: () => Promise.resolve(),
   };
   await revertSwitchedBucketRun(
     switchDepsOf(

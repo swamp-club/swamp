@@ -286,6 +286,10 @@ async function withWorld(
       return seen;
     },
     say: (line) => events.push(`say ${line}`),
+    refuseOtherProcesses: () =>
+      world.othersRunning
+        ? Promise.reject(new Error("another swamp is running"))
+        : Promise.resolve(),
   };
   try {
     await fn(world);
@@ -295,6 +299,7 @@ async function withWorld(
 }
 
 interface World {
+  othersRunning?: boolean;
   hooks?: {
     save?: (update: { bucket?: Partial<BucketSwitchRecord> }) => Promise<void>;
     v3Put?: () => Promise<void>;
@@ -726,4 +731,40 @@ Deno.test("bucketTargetConfig: v3 keeps v2's type and config with the prefix rep
     bucketTargetConfig(bare, { bucket: "new", prefix: "v3" }).config,
     { bucket: "new", prefix: "v3" },
   );
+});
+
+Deno.test("finishBucketRun: with another swamp process running, a late write refuses before the seed goes back, and a restore that throws reopens v3 (swamp-club#5512)", async () => {
+  await withWorld(async (world) => {
+    const freeze = await world.freeze();
+    await switchBucketRun(freeze, world.deps);
+    lateWrite(world);
+    world.othersRunning = true;
+    const puts = world.events.length;
+    await assertRejects(
+      () => finishBucketRun(world.deps),
+      Error,
+      "another swamp is running",
+    );
+    assertEquals(
+      world.events.slice(puts).filter((e) => e.startsWith("v3 put")),
+      [],
+    );
+    assertEquals((await v3Marker(world)).seed, undefined);
+    assertEquals(world.record.state, "bucket_switched");
+
+    world.othersRunning = false;
+    world.deps = {
+      ...world.deps,
+      inspectV3: () => Promise.reject(new Error("restore failed")),
+    };
+    await assertRejects(
+      () => finishBucketRun(world.deps),
+      Error,
+      "restore failed",
+    );
+    assertEquals((await v3Marker(world)).seed, undefined);
+    assertEquals(world.record.bucket.finishReverting, undefined);
+    assertEquals(world.record.state, "bucket_switched");
+    assertEquals(world.config.datastore, "v3");
+  });
 });

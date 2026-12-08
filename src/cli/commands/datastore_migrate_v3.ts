@@ -65,6 +65,10 @@ import {
 } from "../../infrastructure/datastore_v3/migration/bucket_switch.ts";
 import { loadedDatastoreExtension } from "../../infrastructure/persistence/datastore_extension_version.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
+import {
+  describeProcesses,
+  scanForOtherSwampProcesses,
+} from "../../infrastructure/datastore_v3/migration/v2_freeze.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -402,6 +406,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
           );
       const setup = prepared?.setup;
       let verdict: { ok: boolean; refusal: string[] } | undefined;
+      let finishReverted = false;
       const deps: MigrateV3Deps = {
         rehearse: async (signal) => {
           const bucket = prepared?.bucket;
@@ -548,9 +553,23 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
               service: current.service,
               say: () => {},
               signal,
+              refuseOtherProcesses: async () => {
+                const others =
+                  await (seams.scan ?? scanForOtherSwampProcesses)();
+                if (others.length > 0) {
+                  throw new MigrationRefusedError(
+                    `v2 changed after the freeze, and other swamp processes are running, which could still write v3; stop them, then run finish again. Nothing was reverted: ${
+                      describeProcesses(others)
+                    }`,
+                  );
+                }
+              },
             },
             await resolveCustomProvider(bucketTargetConfig(source, to)),
           );
+          if (outcome.kind === "reverted") {
+            finishReverted = true;
+          }
           return outcome.kind === "finished"
             ? {
               runId,
@@ -662,6 +681,11 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
         );
       } finally {
         shutdown.dispose();
+      }
+      if (finishReverted) {
+        throw new MigrationRefusedError(
+          `Migration run ${runId} was not finished: v2 changed after the freeze, so it was switched back and v2 is live again. Do not delete v2. Migrate again later.`,
+        );
       }
       if (verdict !== undefined && !verdict.ok) {
         throw new MigrationRefusedError(

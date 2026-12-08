@@ -63,6 +63,8 @@ interface World extends AsyncDisposable {
   lockRoot: string;
   /** fails the next v3 control-plane write, as a lost connection would */
   failNextV3Put: boolean;
+  /** fails the next v2 control-plane write */
+  failNextV2Put: boolean;
   seed: typeof seedV3BucketDatastore;
   v2Marker(): Promise<unknown>;
   v3Marker(): Promise<{ seed?: string } | undefined>;
@@ -99,7 +101,22 @@ async function world(): Promise<World> {
     join(repoDir, ".swamp.yaml"),
     `swampVersion: test\ninitializedAt: "2026-12-08T00:00:00Z"\ndatastore:\n  type: "${V2_CONFIG.type}"\n  config:\n    bucket: bucket-x\n    prefix: v2\n    region: eu-west-1\n`,
   );
-  const markerStore = remote.datastoreControlPlaneStore!();
+  const plane = remote.datastoreControlPlaneStore!();
+  const w = {} as World;
+  const markerStore = {
+    ...plane,
+    get: plane.get.bind(plane),
+    list: plane.list.bind(plane),
+    delete: plane.delete.bind(plane),
+    putIfAbsent: plane.putIfAbsent.bind(plane),
+    put: (key: string, data: Uint8Array) => {
+      if (w.failNextV2Put) {
+        w.failNextV2Put = false;
+        return Promise.reject(new Error("the moved marker was not written"));
+      }
+      return plane.put(key, data);
+    },
+  };
   const provider = {
     createLock: (_path: string, lockOptions?: Record<string, unknown>) =>
       new FileLock(lockRoot, { ...lockOptions, sameHostPidCheck: false }),
@@ -122,7 +139,6 @@ async function world(): Promise<World> {
     replicaPaths: true,
   });
   const v3Plane = v3Remote.datastoreControlPlaneStore!();
-  const w = {} as World;
   const v3Provider = {
     createLock: () => {
       throw new Error("unused");
@@ -190,6 +206,7 @@ async function world(): Promise<World> {
     v3Provider,
     lockRoot,
     failNextV3Put: false,
+    failNextV2Put: false,
     seed: (async (input) => {
       await initializeV3BucketDatastore(v3Provider, V2_CONFIG.type, "test", {
         seed: input.seedId,
@@ -346,6 +363,26 @@ Deno.test("revertMigration: a switched bucket run goes back through the switch's
       },
     },
   });
+  const run = await readMigrationRun(w.setup.repoDir, w.setup.runId);
+  assertEquals(run?.state, "reverted");
+  assertEquals(await w.v2Marker(), undefined);
+  assertEquals((await w.v3Marker())?.seed, "run-1");
+  assertEquals((await w.repoConfig()).config?.prefix, "v2");
+  assert(await w.lockFree());
+});
+
+Deno.test("bucketCutOver: a moved marker that fails to write is rolled back, and the rollback is reported as done, not as a second failure (swamp-club#5512)", async () => {
+  await using w = await world();
+  await rehearse(w);
+  const failing = { ...w };
+  const seed = w.seed;
+  failing.seed = (async (input) => {
+    const result = await seed(input);
+    w.failNextV2Put = true;
+    return result;
+  }) as typeof seedV3BucketDatastore;
+  const error = await assertRejects(() => cutOver(failing));
+  assert(!(error instanceof AggregateError), String(error));
   const run = await readMigrationRun(w.setup.repoDir, w.setup.runId);
   assertEquals(run?.state, "reverted");
   assertEquals(await w.v2Marker(), undefined);
