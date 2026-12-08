@@ -525,8 +525,7 @@ class InkCrossWorkspaceWorkflowSearchRenderer
       workspace_scanned: () => {},
       workspace_skipped: () => {},
       completed: async (e) => {
-        // picker mode sends an empty query, so the workspace: filter drops
-        // nothing and only an empty registry gets here
+        // picker mode sends an empty query, so no workspace: filter applies here
         if (writeUnsearchedWorkspaces(e.data, "workflow", false)) return;
         const workspaceWidth = e.data.results.reduce(
           (width, r) => Math.max(width, esc(r.workspace.name).length),

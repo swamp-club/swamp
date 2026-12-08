@@ -25,7 +25,11 @@ import {
   type DatastoreTypeSearchDeps,
 } from "../../libswamp/datastores/type_search.ts";
 import { createDatastoreTypeSearchRenderer } from "../../presentation/renderers/datastore_type_search.tsx";
-import { createContext, type GlobalOptions, searchOutput } from "../context.ts";
+import {
+  createContext,
+  type GlobalOptions,
+  searchOutputMode,
+} from "../context.ts";
 import { listDatastoreTypes } from "../../domain/datastore/datastore_types.ts";
 import { datastoreTypeRegistry } from "../../domain/datastore/datastore_type_registry.ts";
 
@@ -40,7 +44,7 @@ export async function datastoreTypeSearchAction(
     "datastore",
     "type-search",
   ]);
-  const { mode: effectiveMode, picker } = searchOutput(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching datastore types with query: ${query ?? "(none)"}`;
 

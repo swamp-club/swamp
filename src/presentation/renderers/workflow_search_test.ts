@@ -531,7 +531,7 @@ Deno.test("createCrossWorkspaceWorkflowSearchRenderer: non-interactive log with 
   );
   assertEquals(lines, [
     "No registered workspace matches the workspace: filter",
-    "Run 'swamp workspace list' to see them.",
+    "Run 'swamp workspace list' to see them, or 'swamp workspace import <path>' to register one.",
   ]);
 });
 

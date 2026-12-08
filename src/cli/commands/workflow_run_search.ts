@@ -38,7 +38,7 @@ import {
   createContext,
   type GlobalOptions,
   resolveRepoDir,
-  searchOutput,
+  searchOutputMode,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -83,7 +83,7 @@ export async function workflowRunSearchAction(
     options as GlobalOptions,
     ["workflow", "run", "search"],
   );
-  const { mode: effectiveMode, picker } = searchOutput(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
 
   const server = resolveServeUrl(options.server as string | undefined);
   if (server) {

@@ -27,7 +27,11 @@ import {
   type VaultTypeSearchDeps,
 } from "../../libswamp/vaults/type_search.ts";
 import { createVaultTypeSearchRenderer } from "../../presentation/renderers/vault_type_search.tsx";
-import { createContext, type GlobalOptions, searchOutput } from "../context.ts";
+import {
+  createContext,
+  type GlobalOptions,
+  searchOutputMode,
+} from "../context.ts";
 import { listVaultTypes } from "../../domain/vaults/vault_types.ts";
 import { vaultTypeRegistry } from "../../domain/vaults/vault_type_registry.ts";
 import {
@@ -49,7 +53,7 @@ export async function vaultTypeSearchAction(
     "vault",
     "type-search",
   ]);
-  const { mode: effectiveMode, picker } = searchOutput(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching vault types with query: ${query ?? "(none)"}`;
 

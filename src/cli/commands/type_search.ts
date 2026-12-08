@@ -38,7 +38,11 @@ import {
 } from "../../libswamp/types/search.ts";
 import { createTypeSearchRenderer } from "../../presentation/renderers/type_search.tsx";
 import { createTypeDescribeRenderer } from "../../presentation/renderers/type_describe.ts";
-import { createContext, type GlobalOptions, searchOutput } from "../context.ts";
+import {
+  createContext,
+  type GlobalOptions,
+  searchOutputMode,
+} from "../context.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import {
@@ -83,7 +87,7 @@ export async function typeSearchAction(
   query?: string,
 ): Promise<void> {
   const ctx = createContext(options as GlobalOptions, ["type", "search"]);
-  const { mode: effectiveMode, picker } = searchOutput(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching types with query: ${query ?? "(none)"}`;
 

@@ -103,30 +103,29 @@ export function createContext(
   };
 }
 
-export interface SearchOutput {
+export interface SearchOutputMode {
   mode: OutputMode;
-  /** false prints a plain list instead of opening the picker */
+  /** in log mode, false prints a plain list */
   picker: boolean;
 }
 
 /**
- * Ink needs raw mode on stdin, so without a terminal there a search prints
- * JSON; the picker also needs stdout to be one, or it draws where nobody sees
- * it and waits for keys.
+ * Ink needs a TTY on stdin; the picker also needs one on stdout, or it waits
+ * unseen
  */
-export function resolveSearchOutput(
+export function resolveSearchOutputMode(
   outputMode: OutputMode,
   stdinIsTty: boolean,
   stdoutIsTty: boolean,
-): SearchOutput {
+): SearchOutputMode {
   if (outputMode === "json" || !stdinIsTty) {
     return { mode: "json", picker: false };
   }
   return { mode: "log", picker: stdoutIsTty };
 }
 
-export function searchOutput(ctx: CommandContext): SearchOutput {
-  return resolveSearchOutput(ctx.outputMode, isStdinTty(), isStdoutTty());
+export function searchOutputMode(ctx: CommandContext): SearchOutputMode {
+  return resolveSearchOutputMode(ctx.outputMode, isStdinTty(), isStdoutTty());
 }
 
 export function getOutputModeFromArgs(

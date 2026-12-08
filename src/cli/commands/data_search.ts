@@ -35,7 +35,7 @@ import {
   createContext,
   type GlobalOptions,
   resolveRepoDir,
-  searchOutput,
+  searchOutputMode,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -169,7 +169,7 @@ export const dataSearchCommand = withRemoteOptions(
     .option("--limit <n:number>", "Max results", { default: 50 }),
 ).action(async function (options: AnyOptions, query?: string) {
   const ctx = createContext(options as GlobalOptions, ["data", "search"]);
-  const { mode: effectiveMode, picker } = searchOutput(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   // the behavior spellings in the stored model form, so the local search and a
   // serve filter on the same value.
   const model = options.behavior as string | undefined;

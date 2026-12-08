@@ -66,7 +66,7 @@ import {
   createContext,
   type GlobalOptions,
   resolveRepoDir,
-  searchOutput,
+  searchOutputMode,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -135,7 +135,7 @@ async function crossWorkspaceSearchAction(
     );
   }
   const ctx = createContext(options as GlobalOptions, ["model", "search"]);
-  const { mode, picker } = searchOutput(ctx);
+  const { mode, picker } = searchOutputMode(ctx);
   const workspaces: "all" | string[] = options.allWorkspaces === true
     ? "all"
     : options.workspace as string[];
@@ -194,7 +194,7 @@ export async function modelSearchAction(
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createModelSearchRenderer(
-      searchOutput(ctx).mode,
+      searchOutputMode(ctx).mode,
       {},
       surface,
       { interactive: false },
@@ -206,7 +206,7 @@ export async function modelSearchAction(
     return;
   }
 
-  const { mode: effectiveMode, picker } = searchOutput(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching models with query: ${query ?? "(none)"}`;
 
@@ -267,7 +267,8 @@ export function createModelSearchCommand(syntax: CommandSyntax) {
         `Search for ${syntax.surface} definitions in this repo or in registered workspaces\n\n` +
           "In a terminal this opens a picker. Piped or redirected, it prints a " +
           "plain list and exits; across workspaces that is one line per " +
-          "result: workspace, name, type and tags. Without a terminal on " +
+          "result: workspace, an untrusted marker where it applies, name, " +
+          "type and tags. Without a terminal on " +
           "stdin the output is JSON.",
       )
       .example(`Browse all ${syntax.surface}s`, syntax.invocation)

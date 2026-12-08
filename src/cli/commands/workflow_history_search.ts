@@ -37,7 +37,7 @@ import {
   createContext,
   type GlobalOptions,
   resolveRepoDir,
-  searchOutput,
+  searchOutputMode,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import { checkUnmigratedNamespaceData } from "../resolve_datastore.ts";
@@ -85,7 +85,7 @@ export async function workflowHistorySearchAction(
     options as GlobalOptions,
     ["workflow", "history", "search"],
   );
-  const { mode: effectiveMode, picker } = searchOutput(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
 
   const server = resolveServeUrl(options.server as string | undefined);
   if (server) {

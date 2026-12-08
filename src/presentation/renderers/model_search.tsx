@@ -652,7 +652,11 @@ export function writeUnsearchedWorkspaces(
       writeOutput(
         yellow(`No registered workspace matches the workspace: filter`),
       );
-      writeOutput(dim("Run 'swamp workspace list' to see them."));
+      writeOutput(
+        dim(
+          "Run 'swamp workspace list' to see them, or 'swamp workspace import <path>' to register one.",
+        ),
+      );
       return true;
     }
     writeOutput(yellow(`No workspace is registered`));
@@ -807,8 +811,7 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
       workspace_skipped: () => {},
       completed: async (e) => {
         const labels = modelSearchPickerLabels(this.surface);
-        // picker mode sends an empty query, so the workspace: filter drops
-        // nothing and only an empty registry gets here
+        // picker mode sends an empty query, so no workspace: filter applies here
         if (writeUnsearchedWorkspaces(e.data, "definition", false)) return;
         const workspaceWidth = e.data.results.reduce(
           (width, r) => Math.max(width, esc(r.workspace.name).length),

@@ -38,7 +38,7 @@ import {
   createContext,
   type GlobalOptions,
   resolveRepoDir,
-  searchOutput,
+  searchOutputMode,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -79,7 +79,7 @@ export async function vaultSearchAction(
   query?: string,
 ): Promise<void> {
   const ctx = createContext(options as GlobalOptions, ["vault", "search"]);
-  const { mode: effectiveMode, picker } = searchOutput(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching vaults with query: ${query ?? "(none)"}`;
 

@@ -40,7 +40,7 @@ import {
   createContext,
   type GlobalOptions,
   resolveRepoDir,
-  searchOutput,
+  searchOutputMode,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -94,7 +94,7 @@ async function crossWorkspaceSearchAction(
     );
   }
   const ctx = createContext(options as GlobalOptions, ["workflow", "search"]);
-  const { mode, picker } = searchOutput(ctx);
+  const { mode, picker } = searchOutputMode(ctx);
   const workspaces: "all" | string[] = options.allWorkspaces === true
     ? "all"
     : options.workspace as string[];
@@ -150,7 +150,7 @@ export async function workflowSearchAction(
     );
     // a remote search prints a plain list and never starts the picker
     const renderer = createWorkflowSearchRenderer(
-      searchOutput(ctx).mode,
+      searchOutputMode(ctx).mode,
       undefined,
       { interactive: false },
     );
@@ -160,7 +160,7 @@ export async function workflowSearchAction(
     });
     return;
   }
-  const { mode: effectiveMode, picker } = searchOutput(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching workflows with query: ${query ?? "(none)"}`;
 
@@ -220,7 +220,8 @@ export const workflowSearchCommand = withRemoteOptions(
       "Search for workflows in this repo or in registered workspaces\n\n" +
         "In a terminal this opens a picker. Piped or redirected, it prints a " +
         "plain list and exits; across workspaces that is one line per " +
-        "workflow: workspace, name, job and step counts, and tags. Without a " +
+        "workflow: workspace, an untrusted marker where it applies, name, " +
+        "job and step counts, and tags. Without a " +
         "terminal on stdin the output is JSON.",
     )
     .example("Browse all workflows", "swamp workflow search")
