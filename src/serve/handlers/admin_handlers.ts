@@ -271,7 +271,10 @@ import {
   type AccessResource,
   kindResource,
 } from "../../domain/access/access_decision_service.ts";
-import { WORKER_INVENTORY_RESOURCE } from "../../domain/access/access_resources.ts";
+import {
+  WORKER_INVENTORY_RESOURCE,
+  workerTokenRotateResource,
+} from "../../domain/access/access_resources.ts";
 import {
   performServeReload,
   resolveLockfilePath,
@@ -2984,12 +2987,16 @@ export async function handleWorkerTokenRotate(
   _controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
+  // an access:* grant matches this resource too, so access:* admins keep it
   if (
-    !authorizeOrReject(socket, requestId, principal, "admin", {
-      kind: "access",
-      name: "*",
-      fields: {},
-    }, ctx).allowed
+    !authorizeOrReject(
+      socket,
+      requestId,
+      principal,
+      "admin",
+      workerTokenRotateResource(payload.name),
+      ctx,
+    ).allowed
   ) return;
 
   await runInRootUnitOfWork(
