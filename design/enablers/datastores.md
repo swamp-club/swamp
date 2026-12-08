@@ -13437,6 +13437,12 @@ When a pod boots and logs "N pulled extension(s) have missing source files":
    reload step fails and the pod must be restarted. This covers only the pod
    behind that URL; other replicas still need their own restore (step 1).
 
+When a pod logs "N pulled extension(s) on disk do not match the lockfile
+version", the extension tree on disk is a different version from the pin, often
+because the lockfile moved on and the pod did not reinstall. The same
+`swamp extension install` restores the pinned version, followed by a serve
+reload or restart as above.
+
 ### Extension auto-reload via config poller
 
 With `managedConfig`, serve builds the config poller whether or not it has a

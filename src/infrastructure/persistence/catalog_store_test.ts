@@ -21,6 +21,7 @@ import {
   assert,
   assertEquals,
   assertLess,
+  assertRejects,
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
@@ -481,6 +482,121 @@ Deno.test("CatalogStore: isPopulated and markPopulated lifecycle", () => {
   store.markPopulated();
   assertEquals(store.isPopulated(), true);
   store.close();
+});
+
+Deno.test("CatalogStore.wasPopulated: set by a population, kept by an invalidation", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    assertEquals(store.wasPopulated(), false);
+
+    const generation = store.generation();
+    store.invalidate();
+    store.markPopulated(generation);
+    assertEquals(
+      store.wasPopulated(),
+      false,
+      "a population an invalidation overtook does not count",
+    );
+
+    store.markPopulated(store.generation());
+    assertEquals(store.wasPopulated(), true);
+    store.invalidate();
+    assertEquals(store.isPopulated(), false);
+    assertEquals(store.wasPopulated(), true);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.wasPopulated: an invalidation by a binary that predates it breaks it for good", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.markPopulated(store.generation());
+    store.clearRows(() => false);
+    store.invalidate();
+    assertEquals(store.wasPopulated(), true, "this store's changes carry it");
+
+    // what an older binary's invalidation writes: a new generation, no carry
+    const older = new DatabaseSync(tempDb.path);
+    try {
+      older.prepare(
+        "INSERT OR REPLACE INTO catalog_meta (key, value) VALUES ('generation', ?)",
+      ).run(String(store.generation() + 1));
+      older.prepare("DELETE FROM catalog_meta WHERE key = 'populated'").run();
+    } finally {
+      older.close();
+    }
+    assertEquals(store.wasPopulated(), false);
+    store.invalidate();
+    assertEquals(
+      store.wasPopulated(),
+      false,
+      "a later invalidation cannot mend it",
+    );
+
+    store.markPopulated(store.generation());
+    store.invalidate();
+    assertEquals(store.wasPopulated(), true, "the next population restores it");
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.enforceUniqueLatestInChunks: an aborted signal stops the pass between chunks", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (const name of ["a", "b", "c"]) {
+      store.upsert(makeRow({ data_name: name, id: `${name}-1`, version: 1 }));
+      store.upsert(makeRow({ data_name: name, id: `${name}-2`, version: 2 }));
+    }
+    const controller = new AbortController();
+    controller.abort();
+    await assertRejects(
+      () =>
+        store.enforceUniqueLatestInChunks(
+          computeLatestFlags,
+          1,
+          controller.signal,
+        ),
+      DOMException,
+    );
+    const latest = [...store.iterate()].filter((r) => r.is_latest === 1)
+      .map((r) => `${r.data_name}@${r.version}`).sort();
+    assertEquals(
+      latest,
+      ["a@2", "b@1", "b@2", "c@1", "c@2"],
+      "only the first chunk committed",
+    );
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.invalidate: rowsMoved also forgets the catalog was complete", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.markPopulated(store.generation());
+    store.invalidate({ rowsMoved: true });
+    assertEquals(store.isPopulated(), false);
+    assertEquals(store.wasPopulated(), false);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.wasPopulated: an unconditional markPopulated sets it", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.markPopulated();
+    assertEquals(store.wasPopulated(), true);
+  } finally {
+    store.close();
+  }
 });
 
 Deno.test("CatalogStore: reopen preserves data", () => {
@@ -1406,6 +1522,24 @@ Deno.test("CatalogStore: rebuilds a populated catalog whose table is missing und
   assertEquals(store.isPopulated(), false, "populated cleared for backfill");
   assertEquals(store.generation(), 3, "rebuild advances the generation");
   store.close();
+});
+
+Deno.test("CatalogStore.wasPopulated: a rebuild of a dropped table clears it", () => {
+  using tempDb = makeTempDb();
+  const dbPath = tempDb.path;
+  const first = new CatalogStore(dbPath);
+  first.markPopulated();
+  first.close();
+  const db = new DatabaseSync(dbPath);
+  db.exec("DROP TABLE catalog;");
+  db.close();
+
+  const store = new CatalogStore(dbPath);
+  try {
+    assertEquals(store.wasPopulated(), false);
+  } finally {
+    store.close();
+  }
 });
 
 Deno.test("CatalogStore: reopening a current catalog keeps its rows, populated flag and generation", () => {

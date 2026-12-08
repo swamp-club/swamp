@@ -20,7 +20,6 @@
 // deno-lint-ignore verbatim-module-syntax
 import React from "react";
 import { Box, Text } from "ink";
-import { Fzf, type FzfResultItem } from "fzf";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import {
   filterWorkflowSearchItems as filterWorkflows,
@@ -42,6 +41,10 @@ import { renderInteractivePicker } from "./components/search_picker.tsx";
 import { renderMarkdownToTerminal } from "../markdown_renderer.ts";
 import { createSearchListRenderer } from "./search_result_list.ts";
 import {
+  type PickerMatch,
+  splitPickerMatches,
+} from "./components/picker_match.ts";
+import {
   parseWorkflowQuery,
   printWorkflowQuery,
 } from "../../domain/workflows/workflow_query.ts";
@@ -49,16 +52,24 @@ import { matchWorkflow } from "../../domain/workflows/workflow_match.ts";
 import type { WorkflowReferences } from "../../domain/workflows/workflow_summary.ts";
 import type {
   CrossWorkspaceWorkflowResult,
+  CrossWorkspaceWorkflowScanned,
   CrossWorkspaceWorkflowSearchData,
   CrossWorkspaceWorkflowSearchEvent,
 } from "../../libswamp/workspace/cross_workspace_workflow_search.ts";
+import type { UnsearchedWorkflowFolder } from "../../domain/workflows/workspace_workflow_source.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
+import { yellow } from "@std/fmt/colors";
 import {
   crossWorkspaceSearchFooter,
-  UNTRUSTED_MARKER,
   writeCrossWorkspacePlainList,
   writeUnsearchedWorkspaces,
 } from "./model_search.tsx";
+import {
+  CrossWorkspaceRow,
+  type CrossWorkspaceRowOptions,
+  crossWorkspaceRowOptions,
+  UNTRUSTED_LEGEND,
+} from "./cross_workspace_row.tsx";
 
 export interface WorkflowPreviewDetail {
   yaml: string;
@@ -79,36 +90,33 @@ export interface WorkflowSearchRenderer
   selectedAction(): string | undefined;
 }
 
-const FzfOf = Fzf as unknown as new <T>(
-  items: readonly T[],
-  options: { selector: (item: T) => string },
-) => { find(query: string): FzfResultItem<T>[] };
-
 const INDENT_2 = "  ";
 const DYNAMIC_REFERENCES_NOTE = "uses references decided at run time";
 
+// a description matches almost any query as a subsequence, and ids are UUIDs
 function workflowPickerLabel(item: WorkflowSearchItem): string {
-  return `${item.name} ${item.id} ${item.description ?? ""}`;
+  return item.name;
 }
 
-// fuzzy matches follow word matches so a dropped letter still finds its workflow
+// fuzzy matches are similar, so a dropped letter still finds its workflow
 export function matchWorkflowPickerItems(
   items: readonly WorkflowSearchItem[],
   queryText: string,
-): WorkflowSearchItem[] {
+): PickerMatch<WorkflowSearchItem> {
   const query = parseWorkflowQuery(queryText);
   const candidates = filterWorkflows(
     items,
     printWorkflowQuery({ ...query, terms: [] }),
   );
-  if (query.terms.length === 0) return candidates;
-  const words = filterWorkflows(candidates, queryText);
-  const matched = new Set(words);
-  const fuzzy = new FzfOf(
-    candidates.filter((item) => !matched.has(item)),
-    { selector: workflowPickerLabel },
-  ).find(query.terms.join(" ")).map((r) => r.item);
-  return [...words, ...fuzzy];
+  const words = query.terms.length === 0
+    ? candidates
+    : filterWorkflows(candidates, queryText);
+  return splitPickerMatches(
+    candidates,
+    words,
+    workflowPickerLabel,
+    query.terms,
+  );
 }
 
 function formatUses(item: { references?: WorkflowReferences }): string {
@@ -338,31 +346,31 @@ function crossWorkspaceResultKey(item: CrossWorkspaceWorkflowResult): string {
   return `${item.workspace.name}\u0000${item.id}`;
 }
 
+// a workspace name would match every row it holds; see workflowPickerLabel
 function crossWorkspacePickerLabel(item: CrossWorkspaceWorkflowResult): string {
-  return `${item.workspace.name} ${item.name} ${item.id} ${
-    item.description ?? ""
-  }`;
+  return item.name;
 }
 
 /**
- * Word matches keep the results' workspace grouping; fuzzy matches follow,
- * and filters hold for both.
+ * Word matches keep the results' workspace grouping; fuzzy matches are
+ * similar, and filters hold for both.
  */
 export function matchCrossWorkspaceWorkflowPickerItems(
   items: readonly CrossWorkspaceWorkflowResult[],
   queryText: string,
-): CrossWorkspaceWorkflowResult[] {
+): PickerMatch<CrossWorkspaceWorkflowResult> {
   const query = parseWorkflowQuery(queryText);
   const filtersOnly = { ...query, terms: [] };
   const candidates = items.filter((item) => matchWorkflow(filtersOnly, item));
-  if (query.terms.length === 0) return candidates;
-  const words = candidates.filter((item) => matchWorkflow(query, item));
-  const matched = new Set(words);
-  const fuzzy = new FzfOf(
-    candidates.filter((item) => !matched.has(item)),
-    { selector: crossWorkspacePickerLabel },
-  ).find(query.terms.join(" ")).map((r) => r.item);
-  return [...words, ...fuzzy];
+  const words = query.terms.length === 0
+    ? candidates
+    : candidates.filter((item) => matchWorkflow(query, item));
+  return splitPickerMatches(
+    candidates,
+    words,
+    crossWorkspacePickerLabel,
+    query.terms,
+  );
 }
 
 export function crossWorkspaceWorkflowSearchJson(
@@ -391,6 +399,9 @@ export function crossWorkspaceWorkflowSearchJson(
       workspace: s.workspace,
       brokenFiles: s.brokenFiles,
       matched: s.matched,
+      ...(s.unsearched !== undefined
+        ? { unsearched: s.unsearched.map(unsearchedJson) }
+        : {}),
     })),
     skipped: data.skipped.map((s) => ({
       workspace: s.workspace,
@@ -402,6 +413,52 @@ export function crossWorkspaceWorkflowSearchJson(
   };
 }
 
+function unsearchedJson(folder: UnsearchedWorkflowFolder) {
+  if (folder.kind !== "workflows_dir") return { kind: folder.kind };
+  return {
+    kind: folder.kind,
+    folder: folder.folder,
+    reason: folder.reason,
+    ...(folder.reason === "too_large"
+      ? { limit: { name: folder.limit.name, value: folder.limit.value } }
+      : {}),
+  };
+}
+
+function unsearchedText(folder: UnsearchedWorkflowFolder): string {
+  switch (folder.kind) {
+    case "extension_sources":
+      return "workflows from extension sources";
+    case "pulled_extensions":
+      return "workflows from pulled extensions";
+    case "workflows_dir":
+      switch (folder.reason) {
+        case "outside_workspace":
+          return `${esc(folder.folder)} (outside the workspace)`;
+        case "unreadable":
+          return `${esc(folder.folder)} (could not be read)`;
+        case "too_large":
+          return `${
+            esc(folder.folder)
+          } (over the ${folder.limit.name} scan limit of ${folder.limit.value})`;
+      }
+  }
+}
+
+/** workspaces searched only in part, which the shared footer cannot name */
+export function crossWorkspaceUnsearchedFooter(
+  scanned: readonly CrossWorkspaceWorkflowScanned[],
+): string[] {
+  const partial = scanned.filter((s) => s.unsearched !== undefined);
+  if (partial.length === 0) return [];
+  const lines = [yellow("Not searched:")];
+  for (const s of partial) {
+    const what = (s.unsearched ?? []).map(unsearchedText).join(", ");
+    lines.push(`${INDENT_2}${esc(s.workspace)}: ${what}`);
+  }
+  return lines;
+}
+
 function countsText(item: CrossWorkspaceWorkflowResult): string {
   const plural = (n: number, word: string) =>
     `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -410,22 +467,16 @@ function countsText(item: CrossWorkspaceWorkflowResult): string {
 
 export function renderCrossWorkspaceWorkflowResultLine(
   item: CrossWorkspaceWorkflowResult,
-  workspaceWidth: number,
-  trustColumn = false,
+  options: CrossWorkspaceRowOptions = {},
 ): React.ReactElement {
-  // the picker truncates rows at the end, so the marker sits before the name
-  const markerCell = !item.trusted
-    ? <Text color="yellow">{`${UNTRUSTED_MARKER} `}</Text>
-    : trustColumn
-    ? " ".repeat(UNTRUSTED_MARKER.length + 1)
-    : null;
   return (
-    <Text>
-      <Text dimColor>{esc(item.workspace.name).padEnd(workspaceWidth)}</Text>
-      {" "}
-      {markerCell}
-      {esc(item.name)} <Text dimColor>({countsText(item)})</Text>
-    </Text>
+    <CrossWorkspaceRow
+      name={item.name}
+      detail={countsText(item)}
+      workspace={item.workspace.name}
+      trusted={item.trusted}
+      {...options}
+    />
   );
 }
 
@@ -526,12 +577,17 @@ class InkCrossWorkspaceWorkflowSearchRenderer
       workspace_skipped: () => {},
       completed: async (e) => {
         // picker mode sends an empty query, so no workspace: filter applies here
-        if (writeUnsearchedWorkspaces(e.data, "workflow", false)) return;
-        const workspaceWidth = e.data.results.reduce(
-          (width, r) => Math.max(width, esc(r.workspace.name).length),
-          0,
-        );
-        const trustColumn = e.data.results.some((r) => !r.trusted);
+        if (
+          writeUnsearchedWorkspaces(
+            e.data,
+            "workflow",
+            false,
+            crossWorkspaceUnsearchedFooter(e.data.scanned),
+          )
+        ) {
+          return;
+        }
+        const rowOptions = crossWorkspaceRowOptions(e.data.results);
         const result = await renderInteractivePicker<
           CrossWorkspaceWorkflowResult,
           undefined
@@ -539,12 +595,7 @@ class InkCrossWorkspaceWorkflowSearchRenderer
           [...e.data.results],
           this.pickerQuery ?? e.data.query,
           crossWorkspacePickerLabel,
-          (item) =>
-            renderCrossWorkspaceWorkflowResultLine(
-              item,
-              workspaceWidth,
-              trustColumn,
-            ),
+          (item) => renderCrossWorkspaceWorkflowResultLine(item, rowOptions),
           (item, _detail, width) =>
             renderCrossWorkspaceWorkflowPreview(item, width),
           (item) => renderCrossWorkspaceWorkflowScrollback(item),
@@ -553,10 +604,14 @@ class InkCrossWorkspaceWorkflowSearchRenderer
             previewKeyFn: crossWorkspaceResultKey,
             commandName: "workflow search",
             match: matchCrossWorkspaceWorkflowPickerItems,
+            legend: rowOptions.trustColumn ? UNTRUSTED_LEGEND : undefined,
           },
         );
         if (result) this._selected = result.item;
         for (const line of crossWorkspaceSearchFooter(e.data, "workflow")) {
+          writeOutput(line);
+        }
+        for (const line of crossWorkspaceUnsearchedFooter(e.data.scanned)) {
           writeOutput(line);
         }
       },
@@ -584,6 +639,7 @@ class PlainCrossWorkspaceWorkflowSearchRenderer
           fileKind: "workflow",
           workspaceFiltered:
             parseWorkflowQuery(e.data.query).workspaces.length > 0,
+          extraFooter: crossWorkspaceUnsearchedFooter(e.data.scanned),
         });
       },
       error: (e) => {

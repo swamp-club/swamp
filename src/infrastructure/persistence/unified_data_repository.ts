@@ -745,6 +745,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       results,
       undefined,
       options?.renames,
+      options?.signal,
     );
 
     return results;
@@ -815,11 +816,13 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     results: Array<{ data: Data; modelType: ModelType; modelId: string }>,
     cutoff?: Date,
     renames?: RenameForward[],
+    signal?: AbortSignal,
   ): Promise<void> {
     try {
       const entries = await listSubdirectories(currentDir);
 
       for (const name of entries) {
+        signal?.throwIfAborted();
         const childPath = join(currentDir, name);
         const childSegments = [...pathSegments, name];
 
@@ -852,6 +855,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
             results,
             cutoff,
             renames,
+            signal,
           );
         }
       }

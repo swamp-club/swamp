@@ -445,3 +445,57 @@ Deno.test("RunIndexCache.get: a follower records sharing even if the initiating 
     );
   });
 });
+
+Deno.test("RunIndexCache: keeps an empty snapshot while there is no index file or records directory, and reloads when either appears", async () => {
+  await withCapturedSpans(async (spans) => {
+    const h = harness();
+    const workflowId = crypto.randomUUID();
+    const empty = RunIndexSnapshot.of([]);
+    h.stamps.set(workflowId, { index: null, dirMtimeMs: null });
+    assertStrictEquals(await h.cache.get(workflowId, h.load(empty)), empty);
+    assertStrictEquals(
+      await h.cache.get(workflowId, h.load(snapshotOf(1))),
+      empty,
+    );
+    assertEquals(h.loads, 1);
+    assertEquals(h.cache.runs, 0);
+    assertEquals(spans.filter((s) => s.name === INDEX_LOAD_SPAN).length, 1);
+
+    h.stamps.set(workflowId, { index: null, dirMtimeMs: OLD });
+    const emptyDir = RunIndexSnapshot.of([]);
+    assertStrictEquals(
+      await h.cache.get(workflowId, h.load(emptyDir)),
+      emptyDir,
+    );
+    assertStrictEquals(
+      await h.cache.get(workflowId, h.load(snapshotOf(1))),
+      emptyDir,
+    );
+    assertEquals(h.loads, 2);
+
+    h.stamps.set(workflowId, stampAt(OLD, OLD));
+    const indexed = snapshotOf(2);
+    assertStrictEquals(await h.cache.get(workflowId, h.load(indexed)), indexed);
+    assertEquals(h.loads, 3);
+    assertEquals(h.cache.runs, 2);
+  });
+});
+
+Deno.test("RunIndexCache: overlapping reads with no index file share one load of the empty snapshot", async () => {
+  const h = harness();
+  h.stamps.set("wf", { index: null, dirMtimeMs: OLD });
+  const d = deferredLoads();
+  const empty = RunIndexSnapshot.of([]);
+  const reads = Array.from(
+    { length: 4 },
+    () => h.cache.get("wf", d.load(empty)),
+  );
+  await waitFor(
+    () => Promise.resolve(d.releases.length >= 1),
+    "the first read to start loading",
+  );
+  assertEquals(d.releases.length, 1);
+  d.releases[0]({ snapshot: empty, fromIndex: true });
+  for (const read of await Promise.all(reads)) assertStrictEquals(read, empty);
+  assertEquals(d.releases.length, 1);
+});

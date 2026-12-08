@@ -50,7 +50,7 @@ const SERVE_HEARTBEAT_STALE_MS = 90_000;
 /** how far another host's clock may lag: a record is stale only past this too */
 export const CLOCK_SKEW_MARGIN_MS = 5 * 60 * 1000;
 
-const GLOBAL_LOCK_KEY = ".datastore.lock";
+export const GLOBAL_LOCK_KEY = ".datastore.lock";
 
 /** a waiter for a lock another holder has gives up here, holding nothing */
 const ACQUIRE_WAIT_MS = 5_000;
@@ -603,7 +603,7 @@ function migratingNonceOf(bytes: Uint8Array | null): string | undefined {
 }
 
 /** puts back exactly what the freeze replaced, only while the marker is still this freeze's */
-async function restoreMarker(
+export async function restoreMarker(
   store: FreezeControlPlane,
   nonce: string,
   prior: Uint8Array | null,

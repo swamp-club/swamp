@@ -18,16 +18,17 @@ piece in the output.
 
 Reach for a doctor command when the symptom maps to a known integration:
 
-| Symptom                                                     | Run                       |
-| ----------------------------------------------------------- | ------------------------- |
-| Audit log empty after init/upgrade or after AI-tool change  | `swamp doctor audit`      |
-| Hooks aren't firing for the configured AI tool              | `swamp doctor audit`      |
-| Extension behavior/vault/datastore/report missing from CLI  | `swamp doctor extensions` |
-| `swamp-warning:` line on stderr mentioning a load failure   | `swamp doctor extensions` |
-| Pulled extension has missing source files (startup warning) | `swamp doctor extensions` |
-| Workflow YAML fails to parse or construct                   | `swamp doctor workflows`  |
-| `swamp workflow get` errors on a file that search finds     | `swamp doctor workflows`  |
-| CI preflight needs to gate on integration health            | any, with `--json`        |
+| Symptom                                                                        | Run                       |
+| ------------------------------------------------------------------------------ | ------------------------- |
+| Audit log empty after init/upgrade or after AI-tool change                     | `swamp doctor audit`      |
+| Hooks aren't firing for the configured AI tool                                 | `swamp doctor audit`      |
+| Extension behavior/vault/datastore/report missing from CLI                     | `swamp doctor extensions` |
+| `swamp-warning:` line on stderr mentioning a load failure                      | `swamp doctor extensions` |
+| Pulled extension has missing source files (startup warning)                    | `swamp doctor extensions` |
+| Pulled extension on disk does not match the lockfile version (startup warning) | `swamp extension install` |
+| Workflow YAML fails to parse or construct                                      | `swamp doctor workflows`  |
+| `swamp workflow get` errors on a file that search finds                        | `swamp doctor workflows`  |
+| CI preflight needs to gate on integration health                               | any, with `--json`        |
 
 If the symptom is generic ("command errored", "method failed"), skip Tier 1 and
 go to Tier 2 (error inspection).

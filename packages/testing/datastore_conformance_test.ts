@@ -271,6 +271,8 @@ function inMemoryRemoteFactory(
         remote.connect(secondCache, { instance: "second" }),
       putControlPlaneObject: (namespace, key, bytes) =>
         remote.seedControlPlane(key, bytes, { namespace }),
+      putFormatMarker: (bytes) =>
+        remote.seedControlPlane("datastore-format", bytes),
       cleanup: () => removeTempDir(dir),
     };
     return breakFixture ? breakFixture(fixture) : fixture;
@@ -302,6 +304,13 @@ const CONTROL_PLANE_CASE_NAMES = [
   "control-plane-versions-move",
   "control-plane-candidates-not-merged",
   "index-versions-move",
+];
+
+/** One migration-nonce case per read method. */
+const MIGRATION_NONCE_CASE_NAMES = [
+  "migration-nonce-remote-index",
+  "migration-nonce-control-plane",
+  "migration-nonce-fetch",
 ];
 
 /** The remote-index cases run again on a monolith index. */
@@ -344,6 +353,7 @@ const ALL_ROUND_TRIP_CASES = [
   ...MIGRATION_READ_CASE_NAMES(true),
   "remote-index-object-keys-namespaced",
   ...CONTROL_PLANE_CASE_NAMES,
+  ...MIGRATION_NONCE_CASE_NAMES,
   ...MONOLITH,
 ];
 
@@ -1140,6 +1150,7 @@ const BROKEN_IMPLEMENTATIONS: BrokenImplementation[] = [
       ),
   },
   ...controlPlaneBreaks(),
+  ...migrationNonceBreaks(),
   {
     caseName: "remote-index-matches-push-monolith",
     bug: "on a monolith index the offered md5 is not the bytes' MD5",
@@ -1248,6 +1259,60 @@ function withControlPlane(
     readControlPlane: (options?: ControlPlaneSnapshotOptions) =>
       change(read, options),
   });
+}
+
+/** a break applied to the second service and every one reconnected on its cache */
+function withEverySecond(
+  fixture: InMemoryRoundTripFixture,
+  wrap: (service: DatastoreSyncService) => DatastoreSyncService,
+): SyncServiceRoundTripFixture {
+  const reconnect = fixture.reconnectSecond;
+  return {
+    ...withSecond(fixture, wrap(fixture.second.service)),
+    ...(reconnect ? { reconnectSecond: () => wrap(reconnect()) } : {}),
+  };
+}
+
+/** Each read method dropping the migration nonce it was given. */
+function migrationNonceBreaks(): BrokenImplementation[] {
+  return [
+    {
+      caseName: "migration-nonce-remote-index",
+      bug: "readRemoteIndex drops the migration nonce",
+      breakFixture: (fixture) =>
+        withEverySecond(fixture, (service) => ({
+          ...service,
+          readRemoteIndex: (options?: RemoteIndexOptions) =>
+            service.readRemoteIndex!({ ...options, migrationNonce: undefined }),
+        })),
+    },
+    {
+      caseName: "migration-nonce-control-plane",
+      bug: "readControlPlane drops the migration nonce",
+      breakFixture: (fixture) =>
+        withEverySecond(fixture, (service) => ({
+          ...service,
+          readControlPlane: (options?: ControlPlaneSnapshotOptions) =>
+            service.readControlPlane!({
+              ...options,
+              migrationNonce: undefined,
+            }),
+        })),
+    },
+    {
+      caseName: "migration-nonce-fetch",
+      bug: "fetchContent drops the migration nonce",
+      breakFixture: (fixture) =>
+        withEverySecond(fixture, (service) => ({
+          ...service,
+          fetchContent: (relPath: string, options?: DatastoreSyncOptions) =>
+            service.fetchContent!(relPath, {
+              ...options,
+              migrationNonce: undefined,
+            }),
+        })),
+    },
+  ];
 }
 
 /** The breaks for the control-plane read and index-version cases, in order. */

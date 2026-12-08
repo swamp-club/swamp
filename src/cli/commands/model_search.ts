@@ -267,8 +267,8 @@ export function createModelSearchCommand(syntax: CommandSyntax) {
         `Search for ${syntax.surface} definitions in this repo or in registered workspaces\n\n` +
           "In a terminal this opens a picker. Piped or redirected, it prints a " +
           "plain list and exits; across workspaces that is one line per " +
-          "result: workspace, an untrusted marker where it applies, name, " +
-          "type and tags. Without a terminal on " +
+          "result: name, type, workspace (marked untrusted where it " +
+          "applies) and tags. Without a terminal on " +
           "stdin the output is JSON.",
       )
       .example(`Browse all ${syntax.surface}s`, syntax.invocation)

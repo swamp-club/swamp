@@ -106,6 +106,7 @@ export interface WorkflowRunRepository {
   findGlobalByStatus(
     status: string | string[],
     since?: Date,
+    signal?: AbortSignal,
   ): Promise<{ run: WorkflowRun; workflowId: WorkflowId }[]>;
 
   /** the run's start journal, which recovery reads with its record */

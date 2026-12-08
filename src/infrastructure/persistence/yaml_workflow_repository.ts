@@ -38,10 +38,10 @@ import {
   parseWorkflowText,
 } from "./workflow_file_parse.ts";
 import { getLogger } from "@logtape/logtape";
+import { cachedWorkflow, keepWorkflow } from "./workflow_definition_cache.ts";
 import { atomicWriteTextFile } from "./atomic_write.ts";
 import { isIoError } from "./io_errors.ts";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
-import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 import type {
   OwnedWorkflowScan,
   WorkflowRepository,
@@ -54,8 +54,7 @@ import {
 } from "../../domain/workflows/workflow_id.ts";
 import {
   isFilenameSafeName,
-  Workflow,
-  type WorkflowData,
+  type Workflow,
 } from "../../domain/workflows/workflow.ts";
 import { WorkflowSchemaError } from "../../domain/workflows/workflow_schema_error.ts";
 import {
@@ -79,38 +78,6 @@ import {
 
 const logger = getLogger(["workflow-repo"]);
 
-// the same text parses to the same data; a caller gets its own copy, since a
-// Workflow shares values the schema passes through unchanged
-const PARSED_WORKFLOWS_KEPT = 256;
-const parsedWorkflows = processRuntimeSlot(() => ({
-  entries: new Map<string, { readonly text: string; readonly data: unknown }>(),
-  parses: 0,
-}));
-
-export function workflowYamlParsesForTesting(): number {
-  return parsedWorkflows().parses;
-}
-
-export function parseWorkflowYamlCached(
-  path: string,
-  text: string,
-): WorkflowData | null {
-  const cache = parsedWorkflows();
-  const parsed = cache.entries;
-  let entry = parsed.get(path);
-  if (entry === undefined || entry.text !== text) {
-    cache.parses++;
-    entry = { text, data: parseYaml(text) };
-    if (parsed.size >= PARSED_WORKFLOWS_KEPT) {
-      parsed.delete(parsed.keys().next().value!);
-    }
-  } else {
-    parsed.delete(path);
-  }
-  parsed.set(path, entry);
-  return structuredClone(entry.data) as WorkflowData | null;
-}
-
 interface CachedListing {
   fingerprint: RecordFingerprint;
   listing: WorkflowListing;
@@ -118,10 +85,14 @@ interface CachedListing {
 
 export { isPrimaryWorkflowFileName };
 
-function workflowOfText(text: string): Workflow | null {
+function workflowOfFile(path: string, text: string): Workflow | null {
+  const cached = cachedWorkflow(path, text);
+  if (cached) return cached;
   const parsed = parseWorkflowText(text);
   if (parsed.kind === "broken") throw parsed.error;
-  return parsed.kind === "workflow" ? parsed.workflow : null;
+  if (parsed.kind === "empty") return null;
+  keepWorkflow(path, text, parsed.workflow);
+  return parsed.workflow;
 }
 
 /**
@@ -169,9 +140,8 @@ export class YamlWorkflowRepository implements WorkflowRepository {
     const legacyPath = this.getLegacyPath(id);
     try {
       const content = await Deno.readTextFile(legacyPath);
-      const data = parseWorkflowYamlCached(legacyPath, content);
-      if (data) {
-        const workflow = Workflow.fromData(data);
+      const workflow = workflowOfFile(legacyPath, content);
+      if (workflow) {
         if (workflow.id === id) {
           this.idToActualPath.set(id, legacyPath);
           return workflow;
@@ -187,9 +157,8 @@ export class YamlWorkflowRepository implements WorkflowRepository {
     if (cachedPath && cachedPath !== legacyPath) {
       try {
         const content = await Deno.readTextFile(cachedPath);
-        const data = parseWorkflowYamlCached(cachedPath, content);
-        if (data) {
-          const workflow = Workflow.fromData(data);
+        const workflow = workflowOfFile(cachedPath, content);
+        if (workflow) {
           if (workflow.id === id) return workflow;
         }
       } catch (error) {
@@ -215,9 +184,8 @@ export class YamlWorkflowRepository implements WorkflowRepository {
       const namePath = this.getNamePath(name);
       try {
         const content = await Deno.readTextFile(namePath);
-        const data = parseWorkflowYamlCached(namePath, content);
-        if (data) {
-          const workflow = Workflow.fromData(data);
+        const workflow = workflowOfFile(namePath, content);
+        if (workflow) {
           if (workflow.name !== name) {
             // File content doesn't match filename — fall through to slow path
           } else {
@@ -280,7 +248,7 @@ export class YamlWorkflowRepository implements WorkflowRepository {
   ): Promise<Workflow | null> {
     try {
       if (!(await Deno.lstat(path)).isFile) return null;
-      const workflow = workflowOfText(await Deno.readTextFile(path));
+      const workflow = workflowOfFile(path, await Deno.readTextFile(path));
       if (!workflow || !wanted(workflow)) return null;
       this.idToActualPath.set(workflow.id as WorkflowId, path);
       return workflow;
@@ -359,7 +327,7 @@ export class YamlWorkflowRepository implements WorkflowRepository {
 
       let workflow: Workflow | null;
       try {
-        workflow = workflowOfText(await Deno.readTextFile(path));
+        workflow = workflowOfFile(path, await Deno.readTextFile(path));
       } catch (error) {
         this.skipUnreadable(path, error);
         continue;
@@ -408,7 +376,7 @@ export class YamlWorkflowRepository implements WorkflowRepository {
           try {
             content = await Deno.readTextFile(path);
             if (mayMatch && !mayMatch(content)) continue;
-            const workflow = workflowOfText(content);
+            const workflow = workflowOfFile(path, content);
             if (!workflow) continue;
             this.idToActualPath.set(workflow.id as WorkflowId, path);
             workflows.push(workflow);

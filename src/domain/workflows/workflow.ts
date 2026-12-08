@@ -179,6 +179,13 @@ export type WorkflowData = z.infer<typeof WorkflowObjectSchema>;
 
 export type WorkflowInput = z.input<typeof WorkflowObjectSchema>;
 
+declare const workflowSnapshot: unique symbol;
+
+/** produced only by Workflow.snapshot */
+export type WorkflowSnapshot = WorkflowData & {
+  readonly [workflowSnapshot]: true;
+};
+
 export interface WorkflowTrigger {
   schedule?: string;
   inputs?: Record<string, unknown>;
@@ -316,8 +323,30 @@ export class Workflow {
 
   private static reconstitute(data: WorkflowInput): Workflow {
     const validated = WorkflowSchema.parse(data);
-    const jobs = validated.jobs.map((j) => Job.fromData(j));
+    return Workflow.assemble(
+      validated,
+      validated.jobs.map((j) => Job.fromData(j)),
+    );
+  }
 
+  /** a copy of this workflow's data that fromSnapshot rebuilds unvalidated */
+  snapshot(): WorkflowSnapshot {
+    return structuredClone(this.toData()) as WorkflowSnapshot;
+  }
+
+  /**
+   * skips the schemas, as a snapshot only comes from a workflow that passed
+   * them; each call builds from its own copy, so no two workflows share data
+   */
+  static fromSnapshot(snapshot: WorkflowSnapshot): Workflow {
+    const data: WorkflowData = structuredClone(snapshot);
+    return Workflow.assemble(
+      data,
+      data.jobs.map((j) => Job.fromValidData(j)),
+    );
+  }
+
+  private static assemble(validated: WorkflowData, jobs: Job[]): Workflow {
     return new Workflow(
       createWorkflowId(validated.id),
       validated.name,

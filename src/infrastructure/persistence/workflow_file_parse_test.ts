@@ -67,3 +67,19 @@ Deno.test("isPrimaryWorkflowFileName: only workflow-*.yaml names", () => {
   assert(!isPrimaryWorkflowFileName("workflow-deploy.yml"));
   assert(!isPrimaryWorkflowFileName("workflow-deploy.yaml.bak"));
 });
+
+Deno.test("parseWorkflowText: requireJobs reads a document without a top-level jobs key as empty, and a workflow as before", () => {
+  assertEquals(
+    parseWorkflowText("name: x\nrows: [1]\n", { requireJobs: true }).kind,
+    "empty",
+  );
+  assertEquals(
+    parseWorkflowText("- jobs\n", { requireJobs: true }).kind,
+    "empty",
+  );
+  assertEquals(
+    parseWorkflowText(WORKFLOW_YAML, { requireJobs: true }).kind,
+    "workflow",
+  );
+  assertEquals(parseWorkflowText("name: x\nrows: [1]\n").kind, "broken");
+});

@@ -20,7 +20,6 @@
 // deno-lint-ignore verbatim-module-syntax
 import React from "react";
 import { Box, Text } from "ink";
-import { Fzf, type FzfResultItem } from "fzf";
 import { dim, yellow } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { ModelGetData } from "../../libswamp/models/get.ts";
@@ -42,9 +41,19 @@ import type {
   SearchRendererOptions,
 } from "./search_renderer.ts";
 import { createSearchListRenderer } from "./search_result_list.ts";
+import {
+  type PickerMatch,
+  splitPickerMatches,
+} from "./components/picker_match.ts";
 import type { OutputMode } from "../output/output.ts";
 import { UserError } from "../../domain/errors.ts";
 import { escapeControlCharacters as esc } from "../../domain/control_characters.ts";
+import {
+  CrossWorkspaceRow,
+  type CrossWorkspaceRowOptions,
+  crossWorkspaceRowOptions,
+  UNTRUSTED_LEGEND,
+} from "./cross_workspace_row.tsx";
 import { carryModelWording } from "../../domain/behavior_wording.ts";
 import {
   parseBehaviorQuery,
@@ -96,36 +105,29 @@ export interface ModelSearchRendererOptions extends SearchRendererOptions {
   pickerQuery?: string;
 }
 
-const FzfOf = Fzf as unknown as new <T>(
-  items: readonly T[],
-  options: { selector: (item: T) => string },
-) => { find(query: string): FzfResultItem<T>[] };
-
+// ids are UUIDs, which most hex-letter queries match as a subsequence
 function modelPickerLabel(item: ModelSearchItem): string {
-  return `${item.name} ${item.type} ${item.id}`;
+  return `${item.name} ${item.type}`;
 }
 
 /**
- * The picker's match: filters always hold, word matches come first, then fuzzy
- * matches over name, type and id, so a typo still finds its behavior.
+ * The picker's match: filters always hold, word matches are the matches, and
+ * fuzzy matches over name and type are similar, so a typo still finds its
+ * behavior.
  */
 export function matchModelPickerItems(
   items: readonly ModelSearchItem[],
   queryText: string,
-): ModelSearchItem[] {
+): PickerMatch<ModelSearchItem> {
   const query = parseBehaviorQuery(queryText);
   const candidates = filterModelSearchItems(
     items,
     printBehaviorQuery({ ...query, terms: [] }),
   );
-  if (query.terms.length === 0) return candidates;
-  const words = filterModelSearchItems(candidates, queryText);
-  const matched = new Set(words);
-  const fuzzy = new FzfOf(
-    candidates.filter((item) => !matched.has(item)),
-    { selector: modelPickerLabel },
-  ).find(query.terms.join(" ")).map((r) => r.item);
-  return [...words, ...fuzzy];
+  const words = query.terms.length === 0
+    ? candidates
+    : filterModelSearchItems(candidates, queryText);
+  return splitPickerMatches(candidates, words, modelPickerLabel, query.terms);
 }
 
 class JsonModelSearchRenderer implements ModelSearchRenderer {
@@ -427,29 +429,31 @@ export function crossWorkspaceResultKey(
   return `${item.workspace.name}\u0000${item.id}`;
 }
 
+// a workspace name would match every row it holds, and ids are UUIDs
 function crossWorkspacePickerLabel(item: CrossWorkspaceBehaviorResult): string {
-  return `${item.workspace.name} ${item.name} ${item.type} ${item.id}`;
+  return `${item.name} ${item.type}`;
 }
 
 /**
- * Word matches keep the results' workspace grouping; fuzzy matches follow,
- * and filters hold for both.
+ * Word matches keep the results' workspace grouping; fuzzy matches are
+ * similar, and filters hold for both.
  */
 export function matchCrossWorkspacePickerItems(
   items: readonly CrossWorkspaceBehaviorResult[],
   queryText: string,
-): CrossWorkspaceBehaviorResult[] {
+): PickerMatch<CrossWorkspaceBehaviorResult> {
   const query = parseBehaviorQuery(queryText);
   const filtersOnly = { ...query, terms: [] };
   const candidates = items.filter((item) => matchBehavior(filtersOnly, item));
-  if (query.terms.length === 0) return candidates;
-  const words = candidates.filter((item) => matchBehavior(query, item));
-  const matched = new Set(words);
-  const fuzzy = new FzfOf(
-    candidates.filter((item) => !matched.has(item)),
-    { selector: crossWorkspacePickerLabel },
-  ).find(query.terms.join(" ")).map((r) => r.item);
-  return [...words, ...fuzzy];
+  const words = query.terms.length === 0
+    ? candidates
+    : candidates.filter((item) => matchBehavior(query, item));
+  return splitPickerMatches(
+    candidates,
+    words,
+    crossWorkspacePickerLabel,
+    query.terms,
+  );
 }
 
 export function crossWorkspaceSearchJson(
@@ -539,26 +543,18 @@ function formatTags(tags: Readonly<Record<string, string>>): string {
   );
 }
 
-export const UNTRUSTED_MARKER = "untrusted";
-
 export function renderCrossWorkspaceResultLine(
   item: CrossWorkspaceBehaviorResult,
-  workspaceWidth: number,
-  trustColumn = false,
+  options: CrossWorkspaceRowOptions = {},
 ): React.ReactElement {
-  // the picker truncates rows at the end, so the marker sits before the name
-  const markerCell = !item.trusted
-    ? <Text color="yellow">{`${UNTRUSTED_MARKER} `}</Text>
-    : trustColumn
-    ? " ".repeat(UNTRUSTED_MARKER.length + 1)
-    : null;
   return (
-    <Text>
-      <Text dimColor>{esc(item.workspace.name).padEnd(workspaceWidth)}</Text>
-      {" "}
-      {markerCell}
-      {esc(item.name)} <Text dimColor>({esc(item.type)})</Text>
-    </Text>
+    <CrossWorkspaceRow
+      name={item.name}
+      detail={item.type}
+      workspace={item.workspace.name}
+      trusted={item.trusted}
+      {...options}
+    />
   );
 }
 
@@ -645,6 +641,7 @@ export function writeUnsearchedWorkspaces(
   data: Pick<CrossWorkspaceSearchData, "scanned" | "skipped">,
   fileKind: "definition" | "workflow",
   workspaceFiltered: boolean,
+  extraFooter: readonly string[] = [],
 ): boolean {
   if (data.scanned.length === 0 && data.skipped.length === 0) {
     // a workspace: filter drops the workspaces it does not name before any scan
@@ -672,6 +669,7 @@ export function writeUnsearchedWorkspaces(
     for (const line of crossWorkspaceSearchFooter(data, fileKind)) {
       writeOutput(line);
     }
+    for (const line of extraFooter) writeOutput(line);
     return true;
   }
   return false;
@@ -689,6 +687,8 @@ export interface CrossWorkspacePlainListOptions<T> {
   itemLabel: string;
   fileKind: "definition" | "workflow";
   workspaceFiltered: boolean;
+  /** lines a search adds after the shared skip footer */
+  extraFooter?: readonly string[];
 }
 
 /** one line per result so the list survives grep; rows arrive sorted by workspace */
@@ -698,34 +698,42 @@ export function writeCrossWorkspacePlainList<T extends CrossWorkspacePlainRow>(
   },
   options: CrossWorkspacePlainListOptions<T>,
 ): void {
+  const extraFooter = options.extraFooter ?? [];
   if (
-    writeUnsearchedWorkspaces(data, options.fileKind, options.workspaceFiltered)
+    writeUnsearchedWorkspaces(
+      data,
+      options.fileKind,
+      options.workspaceFiltered,
+      extraFooter,
+    )
   ) {
     return;
   }
   if (data.results.length === 0) {
     writeOutput(yellow(`No matching ${options.itemLabel} found`));
   } else {
-    const workspaceWidth = data.results.reduce(
-      (width, r) => Math.max(width, esc(r.workspace.name).length),
-      0,
-    );
-    const trustColumn = data.results.some((r) => !r.trusted);
-    const marker = (item: T) =>
-      !item.trusted
-        ? yellow(`${UNTRUSTED_MARKER} `)
-        : trustColumn
-        ? " ".repeat(UNTRUSTED_MARKER.length + 1)
-        : "";
+    const rows = data.results.map((item) => ({
+      name: esc(item.name),
+      detail: `(${options.detail(item)})`,
+      workspace: esc(item.workspace.name),
+      untrusted: item.trusted ? "" : " (untrusted)",
+      tags: formatTags(item.tags),
+    }));
+    const width = (cell: (row: typeof rows[number]) => string) =>
+      rows.reduce((w, row) => Math.max(w, cell(row).length), 0);
+    const nameWidth = width((r) => r.name);
+    const detailWidth = width((r) => r.detail);
+    const workspaceWidth = width((r) => r.workspace + r.untrusted);
+    const pad = (text: string, w: number) => " ".repeat(w - text.length);
+    // the workspace is never cut here, unlike the picker, so grep can match it
     writeOutput(
-      data.results.map((item) => {
-        const tags = formatTags(item.tags);
-        return `${dim(esc(item.workspace.name).padEnd(workspaceWidth))} ${
-          marker(item)
-        }${esc(item.name)} ${dim(`(${options.detail(item)})`)}${
-          tags ? `  ${dim(tags)}` : ""
-        }`;
-      }).join("\n"),
+      rows.map((r) =>
+        `${r.name}${pad(r.name, nameWidth)}  ${dim(r.detail)}${
+          pad(r.detail, detailWidth)
+        }  ${dim(r.workspace)}${r.untrusted ? yellow(r.untrusted) : ""}${
+          pad(r.workspace + r.untrusted, workspaceWidth)
+        }  ${r.tags ? dim(r.tags) : ""}`.trimEnd()
+      ).join("\n"),
     );
     writeOutput("");
     writeOutput(dim(`${options.itemLabel}: ${data.results.length}`));
@@ -733,6 +741,7 @@ export function writeCrossWorkspacePlainList<T extends CrossWorkspacePlainRow>(
   for (const line of crossWorkspaceSearchFooter(data, options.fileKind)) {
     writeOutput(line);
   }
+  for (const line of extraFooter) writeOutput(line);
 }
 
 class PlainCrossWorkspaceSearchRenderer
@@ -813,11 +822,7 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
         const labels = modelSearchPickerLabels(this.surface);
         // picker mode sends an empty query, so no workspace: filter applies here
         if (writeUnsearchedWorkspaces(e.data, "definition", false)) return;
-        const workspaceWidth = e.data.results.reduce(
-          (width, r) => Math.max(width, esc(r.workspace.name).length),
-          0,
-        );
-        const trustColumn = e.data.results.some((r) => !r.trusted);
+        const rowOptions = crossWorkspaceRowOptions(e.data.results);
         const result = await renderInteractivePicker<
           CrossWorkspaceBehaviorResult,
           undefined
@@ -825,8 +830,7 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
           [...e.data.results],
           this.pickerQuery ?? e.data.query,
           crossWorkspacePickerLabel,
-          (item) =>
-            renderCrossWorkspaceResultLine(item, workspaceWidth, trustColumn),
+          (item) => renderCrossWorkspaceResultLine(item, rowOptions),
           (item, _detail, width) =>
             renderCrossWorkspacePreview(item, this.builtInTypeDetail, width),
           (item) =>
@@ -836,6 +840,7 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
             previewKeyFn: crossWorkspaceResultKey,
             commandName: labels.commandName,
             match: matchCrossWorkspacePickerItems,
+            legend: rowOptions.trustColumn ? UNTRUSTED_LEGEND : undefined,
           },
         );
         if (result) this._selected = result.item;

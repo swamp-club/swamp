@@ -108,6 +108,12 @@ export interface DatastoreSyncOptions {
    * `DatastoreSyncService.markDirty` JSDoc for the full contract.
    */
   relPath?: string;
+  /**
+   * For `fetchContent`: the migration run's own format marker passes only
+   * with this nonce, as its `migrating.nonce` or, once moved, its top-level
+   * `nonce`. Every other marker, nonce and caller still refuses as before.
+   */
+  migrationNonce?: string;
   /** Domain-level sync context, passed when the extension advertises scopedSync. */
   context?: SyncContext;
   /**
@@ -294,6 +300,12 @@ export interface ControlPlaneCandidate {
 
 /** Options for {@link DatastoreSyncService.readRemoteIndex}. */
 export interface RemoteIndexOptions {
+  /**
+   * The migration run's own format marker passes the strict format read
+   * only with this nonce, as its `migrating.nonce` or, once moved, its
+   * top-level `nonce`; every other marker, nonce and caller still refuses.
+   */
+  readonly migrationNonce?: string;
   readonly namespace?: string;
   readonly signal?: AbortSignal;
 }
@@ -348,9 +360,9 @@ export interface LocalSyncState {
   readonly peerDeleted: readonly string[];
   readonly dataKeyMigrated?: boolean;
   /**
-   * Whether this cache moved the asked namespace's root control plane under
-   * that namespace. Absent when the provider does not record it, read as
-   * unknown.
+   * The root-to-namespace control-plane move will not run again from this
+   * cache for the asked namespace; it does not say anything was moved. Absent
+   * when the provider does not record it, read as unknown.
    */
   readonly controlPlaneKeysMigrated?: boolean;
   /** The remote fingerprint at the last sync, when the cache recorded one. */

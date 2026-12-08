@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { DEFAULT_WORKFLOWS_DIR } from "../infrastructure/persistence/paths.ts";
 import type { RepoMarkerData } from "../infrastructure/persistence/repo_marker_repository.ts";
 
 export function resolveWorkflowsDir(marker: RepoMarkerData | null): string {
@@ -29,5 +30,5 @@ export function resolveWorkflowsDir(marker: RepoMarkerData | null): string {
     return marker.workflowsDir;
   }
 
-  return "extensions/workflows";
+  return DEFAULT_WORKFLOWS_DIR;
 }

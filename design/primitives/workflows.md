@@ -706,6 +706,14 @@ shows the run id, suspended-at time, inputs digest, and ready-to-run
 `SWAMP_SERVE_URL` / `SWAMP_SERVER_URL` through the read-only
 `workflow.approvals` wire-protocol endpoint (`read` authorization verb).
 
+The listing finds suspended runs before it reads any definition: one
+`findGlobalByStatus("suspended")` pass over the workflows that have runs,
+bounded by the search scan permits and cancelled with the request, then
+`findById` for each workflow one of those runs belongs to. With nothing
+suspended it reads no definition, which matters because the dashboard sidebar
+asks for it on every page. Rows are ordered by workflow name, then oldest run
+first. A suspended run whose definition is gone is not listed.
+
 **Programmatic gate control (not wired):** `MethodContext` declares
 `context.approveWorkflowGate()` / `context.rejectWorkflowGate()`, but nothing in
 production builds the `WorkflowGateService` behind them.
@@ -4450,7 +4458,9 @@ It does not keep:
   two seconds of the time it was read, or in the future. Deno reports ctime
   in whole seconds, and a rewrite in place that sets the mtime back moves only
   the ctime (swamp-club#3467);
-- one built from the records because there was no usable index;
+- one built from the records because there was no usable index. A workflow
+  with no run records has nothing to index: its empty snapshot is kept, and
+  dropped once the records directory or the index file appears or changes;
 - one whose index could not be brought in step with its records: the
   repaired or rebuilt index could not be written, or a record still has no
   entry (an empty one, say). Each read repairs it again, as before the cache;
@@ -4546,8 +4556,20 @@ its stat changed, so a listing costs a directory read and a stat per file. A
 broken file is never kept and is skipped with its warning each time.
 `findByName` and `findById` use the listings when their fast paths miss: they
 read only the file that declares the name or id. A name no file declares,
-such as a renamed or deleted workflow's, reads none. The aggregate itself is
-never cached, because a `Workflow` is mutable.
+such as a renamed or deleted workflow's, reads none.
+
+A `Workflow` is mutable, so no aggregate is ever shared between callers.
+Built definitions are kept instead, process-wide, by
+`workflow_definition_cache.ts`: each entry holds a file's full text and the
+workflow's snapshot (`Workflow.snapshot()`, a copy of data that already passed
+the schemas). A read that finds the same text at the same path rebuilds the
+workflow with `Workflow.fromSnapshot`, which skips the schemas and builds from
+its own copy; any other text is parsed and validated again. Matching on text
+rather than stat means an outside edit is seen on the next read, even one that
+keeps the size and mtime. Both the repository's own workflows and extension
+workflows read through it. Broken and empty files are never kept. Entries are
+dropped least recently used first past 16 MiB of kept text, and a file over 1
+MiB is never kept.
 
 ### Run Statuses
 
