@@ -23,7 +23,9 @@ import { assert, assertEquals, assertThrows } from "@std/assert";
 import type { AuditEvent } from "../../domain/serve_audit/audit_event.ts";
 import { dirname, isAbsolute, join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
+import { ProcessRuntime } from "../../infrastructure/runtime/process_runtime.ts";
 import { YamlWorkflowRepository } from "../../infrastructure/persistence/yaml_workflow_repository.ts";
+import { workflowDefinitionCacheStatsForTesting } from "../../infrastructure/persistence/workflow_definition_cache.ts";
 import { ExtensionWorkflowRepository } from "../../infrastructure/persistence/extension_workflow_repository.ts";
 import { CompositeWorkflowRepository } from "../../infrastructure/persistence/composite_workflow_repository.ts";
 import { createConditionEvaluator } from "../../domain/access/policy_snapshot_loader.ts";
@@ -366,6 +368,48 @@ Deno.test("handleWorkflowSearch: pages after authorization so hidden workflows d
 
   assertEquals(names(frames[0], "name"), ["wf-0", "wf-2"]);
   assertEquals(frames[0].payload?.total, 3);
+});
+
+Deno.test("handleWorkflowSearch: a second search with grants on builds no workflow from unchanged files, and replies the same", async () => {
+  await new ProcessRuntime(crypto.randomUUID()).run(async () => {
+    const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
+    try {
+      const ctx = makeSearchCtx([
+        readGrant("g0", "wf-0"),
+        readGrant("g2", "wf-2"),
+      ]) as unknown as { repoContext: Record<string, unknown> };
+      const shown = await (ctx.repoContext.workflowRepo as {
+        findAll(): Promise<Workflow[]>;
+      }).findAll();
+      const repo = new YamlWorkflowRepository(dir);
+      for (const workflow of shown) await repo.save(workflow);
+      ctx.repoContext.workflowRepo = repo;
+
+      const search = async () => {
+        const { socket, frames } = makeSearchSocket();
+        await handleWorkflowSearch(
+          socket,
+          ctx as unknown as ConnectionContext,
+          "req-cache",
+          new AbortController(),
+          searchPrincipal,
+        );
+        return frames[0];
+      };
+      const first = await search();
+      const keptAfterFirst = workflowDefinitionCacheStatsForTesting().kept;
+      const second = await search();
+
+      assertEquals(names(second, "name"), ["wf-0", "wf-2"]);
+      assertEquals(second.payload, first.payload);
+      assertEquals(
+        workflowDefinitionCacheStatsForTesting().kept,
+        keptAfterFirst,
+      );
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
 });
 
 const QUERY_DECOR: Record<number, Record<string, unknown>> = {

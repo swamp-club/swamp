@@ -35,6 +35,8 @@ import {
   PhaseTally,
   withDiagnosticTally,
 } from "../../domain/diagnostics/diagnostic_phase.ts";
+import { workflowDefinitionCacheStatsForTesting } from "./workflow_definition_cache.ts";
+import { ProcessRuntime } from "../runtime/process_runtime.ts";
 
 async function withTempDir(
   fn: (dir: string) => Promise<void>,
@@ -1324,4 +1326,36 @@ Deno.test("ExtensionWorkflowRepository: a file rewritten in place at the same si
 
     assertEquals((await repo.findAllListings()).map((l) => l.name), ["wf-b"]);
   });
+});
+
+Deno.test("ExtensionWorkflowRepository: unchanged files are built once across findAll and lookups, and an edit is seen at once", async () => {
+  await new ProcessRuntime(crypto.randomUUID()).run(() =>
+    withTempDir(async (dir) => {
+      const path = join(dir, "kept.yaml");
+      const data = createWorkflowYaml("kept-workflow");
+      await Deno.writeTextFile(path, stringifyYaml(data));
+      await Deno.writeTextFile(
+        join(dir, "manifest-like.yaml"),
+        stringifyYaml({ name: "not-a-workflow" }),
+      );
+      const repo = new ExtensionWorkflowRepository(dir);
+
+      assertEquals((await repo.findAll()).map((w) => w.name), [
+        "kept-workflow",
+      ]);
+      assertEquals((await repo.findAll()).length, 1);
+      assertEquals(
+        (await repo.findById(data.id as WorkflowId))?.name,
+        "kept-workflow",
+      );
+      assertEquals(workflowDefinitionCacheStatsForTesting().kept, 1);
+
+      await Deno.writeTextFile(
+        path,
+        stringifyYaml({ ...data, description: "edited" }),
+      );
+      assertEquals((await repo.findAll())[0].description, "edited");
+      assertEquals(workflowDefinitionCacheStatsForTesting().kept, 2);
+    })
+  );
 });
