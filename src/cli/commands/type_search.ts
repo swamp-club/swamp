@@ -41,7 +41,7 @@ import { createTypeDescribeRenderer } from "../../presentation/renderers/type_de
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
+  searchOutputMode,
 } from "../context.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
@@ -87,7 +87,7 @@ export async function typeSearchAction(
   query?: string,
 ): Promise<void> {
   const ctx = createContext(options as GlobalOptions, ["type", "search"]);
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching types with query: ${query ?? "(none)"}`;
 
@@ -117,11 +117,11 @@ export async function typeSearchAction(
     getRegisteredTypes: () => modelRegistry.publicTypes(),
   };
 
-  const fetchPreview = effectiveMode === "log"
-    ? createTypeFetchPreview()
-    : undefined;
+  const fetchPreview = picker ? createTypeFetchPreview() : undefined;
 
-  const renderer = createTypeSearchRenderer(effectiveMode, fetchPreview);
+  const renderer = createTypeSearchRenderer(effectiveMode, fetchPreview, {
+    interactive: picker,
+  });
   await consumeStream(
     typeSearch(libCtx, deps, { query }),
     renderer.handlers(),

@@ -26,12 +26,15 @@ swamp workflow search deploy --all-workspaces
 swamp workflow search uses:@swamp/aws/s3 --workspace misty-heron
 ```
 
-The picker, JSON and footer work as `behavior search --all-workspaces` does:
-results grouped by workspace, picker rows that lead with the name and mark an
-untrusted workspace with `!`, an `(untrusted)` marker in the preview and log
-output, skipped workspaces with their reasons, and the count of files a scan
-could not read. Without either flag, `workflow search` searches the current repo
-as today, through the new matcher.
+The picker, plain list, JSON and footer work as
+`behavior search --all-workspaces` does: results grouped by workspace, picker
+rows that lead with the name and mark an untrusted workspace with `!`, an
+`(untrusted)` marker in the preview, plain list and log output, skipped
+workspaces with their reasons, and the count of files a scan could not read. A
+plain-list row shows job and step counts where a behavior row shows its type,
+and the plain list ends with the same "Not searched" lines as the picker.
+Without either flag, `workflow search` searches the current repo as today,
+through the new matcher.
 
 In the picker, current repo and across workspaces, the rows `matchWorkflow`
 accepts are the matches and the header counts them alone. The similar rows

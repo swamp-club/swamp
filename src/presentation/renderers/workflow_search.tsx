@@ -58,8 +58,12 @@ import type {
 } from "../../libswamp/workspace/cross_workspace_workflow_search.ts";
 import type { UnsearchedWorkflowFolder } from "../../domain/workflows/workspace_workflow_source.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
-import { dim, yellow } from "@std/fmt/colors";
-import { crossWorkspaceSearchFooter } from "./model_search.tsx";
+import { yellow } from "@std/fmt/colors";
+import {
+  crossWorkspaceSearchFooter,
+  writeCrossWorkspacePlainList,
+  writeUnsearchedWorkspaces,
+} from "./model_search.tsx";
 import {
   CrossWorkspaceRow,
   type CrossWorkspaceRowOptions,
@@ -572,25 +576,15 @@ class InkCrossWorkspaceWorkflowSearchRenderer
       workspace_scanned: () => {},
       workspace_skipped: () => {},
       completed: async (e) => {
-        // picker mode sends an empty query, so the workspace: filter drops
-        // nothing and only an empty registry gets here
-        if (e.data.scanned.length === 0 && e.data.skipped.length === 0) {
-          writeOutput(yellow(`No workspace is registered`));
-          writeOutput(
-            dim(
-              "Register an existing repo with 'swamp workspace import <path>', or make one with 'swamp workspace create <name>'.",
-            ),
-          );
-          return;
-        }
-        if (e.data.scanned.length === 0) {
-          writeOutput(yellow(`No workspace could be searched`));
-          for (const line of crossWorkspaceSearchFooter(e.data, "workflow")) {
-            writeOutput(line);
-          }
-          for (const line of crossWorkspaceUnsearchedFooter(e.data.scanned)) {
-            writeOutput(line);
-          }
+        // picker mode sends an empty query, so no workspace: filter applies here
+        if (
+          writeUnsearchedWorkspaces(
+            e.data,
+            "workflow",
+            false,
+            crossWorkspaceUnsearchedFooter(e.data.scanned),
+          )
+        ) {
           return;
         }
         const rowOptions = crossWorkspaceRowOptions(e.data.results);
@@ -628,14 +622,44 @@ class InkCrossWorkspaceWorkflowSearchRenderer
   }
 }
 
+class PlainCrossWorkspaceWorkflowSearchRenderer
+  implements CrossWorkspaceWorkflowSearchRenderer {
+  selectedItem(): CrossWorkspaceWorkflowResult | undefined {
+    return undefined;
+  }
+
+  handlers(): EventHandlers<CrossWorkspaceWorkflowSearchEvent> {
+    return {
+      workspace_scanned: () => {},
+      workspace_skipped: () => {},
+      completed: (e) => {
+        writeCrossWorkspacePlainList(e.data, {
+          detail: countsText,
+          itemLabel: "workflows",
+          fileKind: "workflow",
+          workspaceFiltered:
+            parseWorkflowQuery(e.data.query).workspaces.length > 0,
+          extraFooter: crossWorkspaceUnsearchedFooter(e.data.scanned),
+        });
+      },
+      error: (e) => {
+        throw new UserError(e.error.message);
+      },
+    };
+  }
+}
+
 export function createCrossWorkspaceWorkflowSearchRenderer(
   mode: OutputMode,
-  options: { pickerQuery?: string } = {},
+  options: { pickerQuery?: string } & SearchRendererOptions = {},
 ): CrossWorkspaceWorkflowSearchRenderer {
   switch (mode) {
     case "json":
       return new JsonCrossWorkspaceWorkflowSearchRenderer();
     case "log":
+      if (options.interactive === false) {
+        return new PlainCrossWorkspaceWorkflowSearchRenderer();
+      }
       return new InkCrossWorkspaceWorkflowSearchRenderer(options.pickerQuery);
   }
 }

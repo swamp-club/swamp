@@ -636,6 +636,142 @@ export function renderCrossWorkspaceScrollback(
   return lines.join("\n");
 }
 
+/** prints why no workspace was searched; false when at least one was */
+export function writeUnsearchedWorkspaces(
+  data: Pick<CrossWorkspaceSearchData, "scanned" | "skipped">,
+  fileKind: "definition" | "workflow",
+  workspaceFiltered: boolean,
+  extraFooter: readonly string[] = [],
+): boolean {
+  if (data.scanned.length === 0 && data.skipped.length === 0) {
+    // a workspace: filter drops the workspaces it does not name before any scan
+    if (workspaceFiltered) {
+      writeOutput(
+        yellow(`No registered workspace matches the workspace: filter`),
+      );
+      writeOutput(
+        dim(
+          "Run 'swamp workspace list' to see them, or 'swamp workspace import <path>' to register one.",
+        ),
+      );
+      return true;
+    }
+    writeOutput(yellow(`No workspace is registered`));
+    writeOutput(
+      dim(
+        "Register an existing repo with 'swamp workspace import <path>', or make one with 'swamp workspace create <name>'.",
+      ),
+    );
+    return true;
+  }
+  if (data.scanned.length === 0) {
+    writeOutput(yellow(`No workspace could be searched`));
+    for (const line of crossWorkspaceSearchFooter(data, fileKind)) {
+      writeOutput(line);
+    }
+    for (const line of extraFooter) writeOutput(line);
+    return true;
+  }
+  return false;
+}
+
+export interface CrossWorkspacePlainRow {
+  readonly workspace: { readonly name: string };
+  readonly trusted: boolean;
+  readonly name: string;
+  readonly tags: Readonly<Record<string, string>>;
+}
+
+export interface CrossWorkspacePlainListOptions<T> {
+  detail: (item: T) => string;
+  itemLabel: string;
+  fileKind: "definition" | "workflow";
+  workspaceFiltered: boolean;
+  /** lines a search adds after the shared skip footer */
+  extraFooter?: readonly string[];
+}
+
+/** one line per result so the list survives grep; rows arrive sorted by workspace */
+export function writeCrossWorkspacePlainList<T extends CrossWorkspacePlainRow>(
+  data: Pick<CrossWorkspaceSearchData, "scanned" | "skipped"> & {
+    readonly results: readonly T[];
+  },
+  options: CrossWorkspacePlainListOptions<T>,
+): void {
+  const extraFooter = options.extraFooter ?? [];
+  if (
+    writeUnsearchedWorkspaces(
+      data,
+      options.fileKind,
+      options.workspaceFiltered,
+      extraFooter,
+    )
+  ) {
+    return;
+  }
+  if (data.results.length === 0) {
+    writeOutput(yellow(`No matching ${options.itemLabel} found`));
+  } else {
+    const rows = data.results.map((item) => ({
+      name: esc(item.name),
+      detail: `(${options.detail(item)})`,
+      workspace: esc(item.workspace.name),
+      untrusted: item.trusted ? "" : " (untrusted)",
+      tags: formatTags(item.tags),
+    }));
+    const width = (cell: (row: typeof rows[number]) => string) =>
+      rows.reduce((w, row) => Math.max(w, cell(row).length), 0);
+    const nameWidth = width((r) => r.name);
+    const detailWidth = width((r) => r.detail);
+    const workspaceWidth = width((r) => r.workspace + r.untrusted);
+    const pad = (text: string, w: number) => " ".repeat(w - text.length);
+    // the workspace is never cut here, unlike the picker, so grep can match it
+    writeOutput(
+      rows.map((r) =>
+        `${r.name}${pad(r.name, nameWidth)}  ${dim(r.detail)}${
+          pad(r.detail, detailWidth)
+        }  ${dim(r.workspace)}${r.untrusted ? yellow(r.untrusted) : ""}${
+          pad(r.workspace + r.untrusted, workspaceWidth)
+        }  ${r.tags ? dim(r.tags) : ""}`.trimEnd()
+      ).join("\n"),
+    );
+    writeOutput("");
+    writeOutput(dim(`${options.itemLabel}: ${data.results.length}`));
+  }
+  for (const line of crossWorkspaceSearchFooter(data, options.fileKind)) {
+    writeOutput(line);
+  }
+  for (const line of extraFooter) writeOutput(line);
+}
+
+class PlainCrossWorkspaceSearchRenderer
+  implements CrossWorkspaceSearchRenderer {
+  constructor(private readonly surface: CommandSurface) {}
+
+  selectedItem(): CrossWorkspaceBehaviorResult | undefined {
+    return undefined;
+  }
+
+  handlers(): EventHandlers<CrossWorkspaceSearchEvent> {
+    return {
+      workspace_scanned: () => {},
+      workspace_skipped: () => {},
+      completed: (e) => {
+        writeCrossWorkspacePlainList(e.data, {
+          detail: (item) => esc(item.type),
+          itemLabel: modelSearchPickerLabels(this.surface).itemLabel,
+          fileKind: "definition",
+          workspaceFiltered:
+            parseBehaviorQuery(e.data.query).workspaces.length > 0,
+        });
+      },
+      error: (e) => {
+        throw carryModelWording(e.error, new UserError(e.error.message));
+      },
+    };
+  }
+}
+
 class JsonCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
   constructor(
     private readonly builtInTypeDetail: BuiltInTypeDetailFetcher | undefined,
@@ -684,24 +820,8 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
       workspace_skipped: () => {},
       completed: async (e) => {
         const labels = modelSearchPickerLabels(this.surface);
-        // picker mode sends an empty query, so the workspace: filter drops
-        // nothing and only an empty registry gets here
-        if (e.data.scanned.length === 0 && e.data.skipped.length === 0) {
-          writeOutput(yellow(`No workspace is registered`));
-          writeOutput(
-            dim(
-              "Register an existing repo with 'swamp workspace import <path>', or make one with 'swamp workspace create <name>'.",
-            ),
-          );
-          return;
-        }
-        if (e.data.scanned.length === 0) {
-          writeOutput(yellow(`No workspace could be searched`));
-          for (const line of crossWorkspaceSearchFooter(e.data)) {
-            writeOutput(line);
-          }
-          return;
-        }
+        // picker mode sends an empty query, so no workspace: filter applies here
+        if (writeUnsearchedWorkspaces(e.data, "definition", false)) return;
         const rowOptions = crossWorkspaceRowOptions(e.data.results);
         const result = await renderInteractivePicker<
           CrossWorkspaceBehaviorResult,
@@ -739,12 +859,15 @@ export function createCrossWorkspaceSearchRenderer(
   mode: OutputMode,
   fetchers: CrossWorkspaceSearchFetchers = {},
   surface: CommandSurface = DEFAULT_COMMAND_SURFACE,
-  options: { pickerQuery?: string } = {},
+  options: ModelSearchRendererOptions = {},
 ): CrossWorkspaceSearchRenderer {
   switch (mode) {
     case "json":
       return new JsonCrossWorkspaceSearchRenderer(fetchers.builtInTypeDetail);
     case "log":
+      if (options.interactive === false) {
+        return new PlainCrossWorkspaceSearchRenderer(surface);
+      }
       return new InkCrossWorkspaceSearchRenderer(
         fetchers.builtInTypeDetail,
         surface,

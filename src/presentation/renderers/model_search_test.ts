@@ -792,3 +792,115 @@ Deno.test("matchCrossWorkspacePickerItems: the matches are the rows matchBehavio
     );
   }
 });
+
+function plainBehaviorRenderer() {
+  return createCrossWorkspaceSearchRenderer("log", {}, "behavior", {
+    interactive: false,
+  });
+}
+
+Deno.test("createCrossWorkspaceSearchRenderer: non-interactive log prints one line per result, the count and the skips, and never opens the picker", async () => {
+  const renderer = plainBehaviorRenderer();
+  const lines = await captureLog(() =>
+    renderer.handlers().completed({
+      kind: "completed",
+      data: crossData(
+        [
+          crossResult("apps", "web", {
+            trusted: false,
+            tags: { team: "web", tier: "front" },
+          }),
+          crossResult("infrastructure", "db", { type: "@swamp/aws/rds" }),
+        ],
+        { skipped: [{ workspace: "old", reason: "missing" }] },
+      ),
+    })
+  );
+  assertEquals(lines, [
+    [
+      "web  (command/shell)   apps (untrusted)  team=web, tier=front",
+      "db   (@swamp/aws/rds)  infrastructure",
+    ].join("\n"),
+    "",
+    "behaviors: 2",
+    "Skipped workspaces:",
+    "  old: folder not found",
+  ]);
+  assertEquals(renderer.selectedItem(), undefined);
+});
+
+Deno.test("createCrossWorkspaceSearchRenderer: non-interactive log names the workspace in full and marks nothing when every workspace is trusted", async () => {
+  const lines = await captureLog(() =>
+    plainBehaviorRenderer().handlers().completed({
+      kind: "completed",
+      data: crossData([
+        crossResult("platform-infrastructure-staging-east", "web"),
+      ]),
+    })
+  );
+  assertEquals(lines, [
+    "web  (command/shell)  platform-infrastructure-staging-east",
+    "",
+    "behaviors: 1",
+  ]);
+});
+
+Deno.test("createCrossWorkspaceSearchRenderer: non-interactive log says nothing matched and still counts unreadable files", async () => {
+  const lines = await captureLog(() =>
+    plainBehaviorRenderer().handlers().completed({
+      kind: "completed",
+      data: crossData([], {
+        query: "nomatch",
+        scanned: [{ workspace: "infra", brokenFiles: 2, matched: 0 }],
+      }),
+    })
+  );
+  assertEquals(lines, [
+    "No matching behaviors found",
+    "Unreadable definition files:",
+    "  infra: 2",
+  ]);
+});
+
+Deno.test("createCrossWorkspaceSearchRenderer: non-interactive log with a workspace: filter that names no registered workspace says so, not that none is registered", async () => {
+  const lines = await captureLog(() =>
+    plainBehaviorRenderer().handlers().completed({
+      kind: "completed",
+      data: crossData([], { query: "aws workspace:nope" }),
+    })
+  );
+  assertEquals(lines, [
+    "No registered workspace matches the workspace: filter",
+    "Run 'swamp workspace list' to see them, or 'swamp workspace import <path>' to register one.",
+  ]);
+});
+
+Deno.test("createCrossWorkspaceSearchRenderer: non-interactive log with no workspace registered names workspace import and create", async () => {
+  const lines = await captureLog(() =>
+    plainBehaviorRenderer().handlers().completed({
+      kind: "completed",
+      data: crossData([], { query: "aws" }),
+    })
+  );
+  assertEquals(lines, [
+    "No workspace is registered",
+    "Register an existing repo with 'swamp workspace import <path>', or make one with 'swamp workspace create <name>'.",
+  ]);
+});
+
+Deno.test("createCrossWorkspaceSearchRenderer: non-interactive log escapes control characters from an untrusted workspace", async () => {
+  const lines = await captureLog(() =>
+    plainBehaviorRenderer().handlers().completed({
+      kind: "completed",
+      data: crossData([
+        crossResult("apps\x07", "web\x07", {
+          trusted: false,
+          type: "evil\x07type",
+          tags: { "k\x07": "v\x07" },
+        }),
+      ]),
+    })
+  );
+  assertEquals(lines[0].includes("\x07"), false);
+  assertStringIncludes(lines[0], "web");
+});

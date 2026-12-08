@@ -630,3 +630,98 @@ Deno.test("crossWorkspaceUnsearchedFooter: names each partly searched workspace 
     assertEquals(lines[1].includes(char), false, JSON.stringify(lines[1]));
   }
 });
+
+Deno.test("createCrossWorkspaceWorkflowSearchRenderer: non-interactive log prints one line per workflow, the count and the skips, and never opens the picker", async () => {
+  const renderer = createCrossWorkspaceWorkflowSearchRenderer("log", {
+    interactive: false,
+  });
+  const lines = await captureLog(() =>
+    renderer.handlers().completed({
+      kind: "completed",
+      data: crossData(
+        [
+          crossResult("apps", "deploy", {
+            trusted: false,
+            tags: { team: "web" },
+          }),
+          crossResult("infrastructure", "rotate", {
+            jobCount: 1,
+            stepCount: 1,
+          }),
+        ],
+        {
+          skipped: [{ workspace: "old", reason: "missing" }],
+          scanned: [
+            { workspace: "apps", brokenFiles: 1, matched: 1 },
+            { workspace: "infrastructure", brokenFiles: 0, matched: 1 },
+          ],
+        },
+      ),
+    })
+  );
+  assertEquals(lines, [
+    [
+      "deploy  (3 jobs, 7 steps)  apps (untrusted)  team=web",
+      "rotate  (1 job, 1 step)    infrastructure",
+    ].join("\n"),
+    "",
+    "workflows: 2",
+    "Skipped workspaces:",
+    "  old: folder not found",
+    "Unreadable workflow files:",
+    "  apps: 1",
+  ]);
+  assertEquals(renderer.selectedItem(), undefined);
+});
+
+Deno.test("createCrossWorkspaceWorkflowSearchRenderer: non-interactive log with a workspace: filter that names no registered workspace says so", async () => {
+  const lines = await captureLog(() =>
+    createCrossWorkspaceWorkflowSearchRenderer("log", { interactive: false })
+      .handlers().completed({
+        kind: "completed",
+        data: crossData([], { query: "deploy workspace:nope" }),
+      })
+  );
+  assertEquals(lines, [
+    "No registered workspace matches the workspace: filter",
+    "Run 'swamp workspace list' to see them, or 'swamp workspace import <path>' to register one.",
+  ]);
+});
+
+Deno.test("createCrossWorkspaceWorkflowSearchRenderer: non-interactive log says no workflow matched", async () => {
+  const lines = await captureLog(() =>
+    createCrossWorkspaceWorkflowSearchRenderer("log", { interactive: false })
+      .handlers().completed({
+        kind: "completed",
+        data: crossData([], {
+          query: "nomatch",
+          scanned: [{ workspace: "infra", brokenFiles: 0, matched: 0 }],
+        }),
+      })
+  );
+  assertEquals(lines, ["No matching workflows found"]);
+});
+
+Deno.test("createCrossWorkspaceWorkflowSearchRenderer: non-interactive log ends with the workspaces it searched only in part", async () => {
+  const lines = await captureLog(() =>
+    createCrossWorkspaceWorkflowSearchRenderer("log", { interactive: false })
+      .handlers().completed({
+        kind: "completed",
+        data: crossData([crossResult("infra", "deploy")], {
+          scanned: [{
+            workspace: "infra",
+            brokenFiles: 0,
+            matched: 1,
+            unsearched: [{ kind: "pulled_extensions" }],
+          }],
+        }),
+      })
+  );
+  assertEquals(lines, [
+    "deploy  (3 jobs, 7 steps)  infra",
+    "",
+    "workflows: 1",
+    "Not searched:",
+    "  infra: workflows from pulled extensions",
+  ]);
+});

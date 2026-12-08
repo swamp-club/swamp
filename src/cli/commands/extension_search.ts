@@ -23,7 +23,7 @@ import { relative } from "@std/path";
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
+  searchOutputMode,
 } from "../context.ts";
 import {
   requireRepoMarker,
@@ -217,7 +217,7 @@ export const extensionSearchCommand = withRemoteOptions(
       },
       ExtensionSearchReplySchema,
     );
-    const effectiveMode = interactiveOutputMode(ctx);
+    const effectiveMode = searchOutputMode(ctx).mode;
     // a remote search prints a plain list and never starts the picker.
     const renderer = createExtensionSearchRenderer(effectiveMode, {
       interactive: false,
@@ -237,7 +237,7 @@ export const extensionSearchCommand = withRemoteOptions(
   const identity = await loadIdentity();
   const serverUrl = resolveServerUrl();
   const client = new ExtensionApiClient(serverUrl, identity);
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
 
   ctx.logger.debug`Searching extensions with query: ${query ?? "(none)"}`;
@@ -258,7 +258,9 @@ export const extensionSearchCommand = withRemoteOptions(
       ),
   };
 
-  const renderer = createExtensionSearchRenderer(effectiveMode);
+  const renderer = createExtensionSearchRenderer(effectiveMode, {
+    interactive: picker,
+  });
   await consumeStream(
     extensionSearch(
       libCtx,
