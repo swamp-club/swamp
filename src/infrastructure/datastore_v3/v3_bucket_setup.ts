@@ -223,10 +223,8 @@ export async function initializeV3BucketDatastore(
 }
 
 /**
- * the switch's step that opens a seeded datastore to ordinary use; only the
- * run whose seed id the marker names may clear it. The store has no
- * compare-and-swap, so it is read, checked and rewritten under the migration's
- * freeze, which no other writer of the marker holds
+ * only the run whose seed id the marker names may clear it; read, checked and
+ * rewritten without compare-and-swap, so it is safe only under that run's freeze
  */
 export async function clearV3SeedMarker(
   provider: DatastoreProvider,
