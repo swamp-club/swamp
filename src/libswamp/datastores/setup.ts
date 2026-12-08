@@ -1286,15 +1286,13 @@ export async function* datastoreSetupExtension(
           filesCopied = result.filesCopied;
           migrationResult = result;
 
-          // a source holding only _control still pushes, which binds the
-          // namespace its plane is reached through
-          // serve keeps its plane in the repo's .swamp, whatever the datastore
-          // path or namespace
+          // serve keeps its plane in the repo's .swamp, whatever the datastore path
           const controlDir = swampPath(input.repoDir);
           const controlKeys = (await sourceControlKeys(controlDir)).carried;
           let pushFailed = false;
           // always pass namespace so the extension scopes the push to
           // {namespace}/ on the remote
+          // a source holding only _control still pushes, which binds the plane's namespace
           if (
             result.filesCopied > 0 || skippedConfigFiles > 0 ||
             controlKeys.length > 0
