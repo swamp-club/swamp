@@ -31,6 +31,7 @@ import {
   createContext,
   type GlobalOptions,
   searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { listVaultTypes } from "../../domain/vaults/vault_types.ts";
 import { vaultTypeRegistry } from "../../domain/vaults/vault_type_registry.ts";
@@ -117,3 +118,5 @@ export const vaultTypeSearchCommand = withRemoteOptions(
     .example("Search by keyword", "swamp vault type-search aws")
     .arguments("[query:string]"),
 ).action(vaultTypeSearchAction);
+
+withStdinJsonFallback(vaultTypeSearchCommand);

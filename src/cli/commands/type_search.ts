@@ -42,6 +42,7 @@ import {
   createContext,
   type GlobalOptions,
   searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
@@ -175,7 +176,7 @@ export function createTypeSearchCommand(syntax: CommandSyntax) {
       .arguments("[query:string]"),
     syntax,
   )).action(typeSearchAction);
-  return recordDefiningModule(command, import.meta.url);
+  return withStdinJsonFallback(recordDefiningModule(command, import.meta.url));
 }
 
 export const typeSearchCommand = createTypeSearchCommand(

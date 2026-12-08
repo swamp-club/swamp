@@ -39,6 +39,7 @@ import {
   type GlobalOptions,
   resolveRepoDir,
   searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -164,3 +165,5 @@ export const vaultSearchCommand = withRemoteOptions(
       "Repository directory (env: SWAMP_REPO_DIR)",
     ),
 ).action(vaultSearchAction);
+
+withStdinJsonFallback(vaultSearchCommand);

@@ -80,3 +80,48 @@ Deno.test("bufferStartupWarnings: replays startup warnings once logging starts, 
     console.error = original.error;
   }
 });
+
+Deno.test("initializeLogging: replayStartupWarnings false drops buffered warnings, replays errors", async () => {
+  const lines: string[] = [];
+  const original = { warn: console.warn, error: console.error };
+  const capture = (...args: unknown[]) => {
+    lines.push(
+      args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(
+        " ",
+      ),
+    );
+  };
+  console.warn = capture;
+  console.error = capture;
+  try {
+    await bufferStartupWarnings({ _reset: true });
+    const logger = getLogger(["swamp", "startup-buffer-test"]);
+    logger.warn("startup warning to drop");
+    logger.error("startup error to keep");
+
+    await initializeLogging({
+      logLevel: "info",
+      replayStartupWarnings: false,
+      _logsConfig: { exporterKind: "none" },
+    });
+
+    assertEquals(
+      lines.filter((l) => l.includes("startup warning to drop")).length,
+      0,
+    );
+    assertEquals(
+      lines.filter((l) => l.includes("startup error to keep")).length,
+      1,
+    );
+
+    logger.warn("warning after init still prints");
+    assertEquals(
+      lines.filter((l) => l.includes("warning after init still prints"))
+        .length,
+      1,
+    );
+  } finally {
+    console.warn = original.warn;
+    console.error = original.error;
+  }
+});

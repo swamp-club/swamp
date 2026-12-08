@@ -39,6 +39,7 @@ import {
   type GlobalOptions,
   resolveRepoDir,
   searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -243,3 +244,5 @@ export const workflowRunSearchCommand = withRemoteOptions(
     )
     .option("--limit <n:number>", "Max results", { default: 50 }),
 ).action(workflowRunSearchAction);
+
+withStdinJsonFallback(workflowRunSearchCommand);

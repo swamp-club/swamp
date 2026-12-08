@@ -41,6 +41,7 @@ import {
   type GlobalOptions,
   resolveRepoDir,
   searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -263,3 +264,5 @@ export const workflowSearchCommand = withRemoteOptions(
       { collect: true },
     ),
 ).action(workflowSearchAction);
+
+withStdinJsonFallback(workflowSearchCommand);

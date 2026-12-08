@@ -33,6 +33,7 @@ import { CLUB_API_KEY_FILE_FLAG } from "../infrastructure/persistence/api_key_so
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import type { OutputMode } from "../presentation/output/output.ts";
 import { consumesNextArg } from "./boolean_flags.ts";
+import type { AnyCommand } from "./cli_schema.ts";
 
 export type Verbosity = "quiet" | "normal" | "verbose";
 
@@ -126,6 +127,57 @@ export function resolveSearchOutputMode(
 
 export function searchOutputMode(ctx: CommandContext): SearchOutputMode {
   return resolveSearchOutputMode(ctx.outputMode, isStdinTty(), isStdoutTty());
+}
+
+// marked at definition time and keyed by command identity, so it counts as a
+// constant, not per-process state
+const stdinJsonFallbackCommands = new WeakSet<AnyCommand>();
+
+/** a command that calls searchOutputMode declares it here, so startup can hide notices before it runs */
+export function withStdinJsonFallback<T extends AnyCommand>(command: T): T {
+  stdinJsonFallbackCommands.add(command);
+  return command;
+}
+
+export function invokedCommandOf(
+  root: AnyCommand,
+  commandPath: readonly string[] | undefined,
+): AnyCommand | undefined {
+  if (commandPath === undefined || commandPath.length === 0) return undefined;
+  let current: AnyCommand = root;
+  for (const name of commandPath) {
+    const child = current.getCommand(name, true);
+    if (child === undefined) return undefined;
+    current = child;
+  }
+  return current;
+}
+
+/**
+ * the output mode for the notices startup and teardown print on stderr: a
+ * command that falls back to JSON off a terminal hides them as --json does
+ */
+export function noticeOutputMode(
+  explicitMode: OutputMode,
+  invoked: AnyCommand | undefined,
+  stdinIsTty: () => boolean = isStdinTty,
+): OutputMode {
+  if (explicitMode === "json") return "json";
+  if (invoked !== undefined && stdinJsonFallbackCommands.has(invoked)) {
+    return stdinIsTty() ? "log" : "json";
+  }
+  return "log";
+}
+
+/**
+ * explicit JSON leaves startup warnings to the logger, whose JSON-mode sinks
+ * (log lines, OTel) still take them; only a fallback drops them outright
+ */
+export function fallbackHidesStartupWarnings(
+  explicitMode: OutputMode,
+  noticeMode: OutputMode,
+): boolean {
+  return explicitMode === "log" && noticeMode === "json";
 }
 
 export function getOutputModeFromArgs(

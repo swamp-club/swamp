@@ -36,6 +36,7 @@ import {
   type GlobalOptions,
   resolveRepoDir,
   searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -279,3 +280,5 @@ export const dataSearchCommand = withRemoteOptions(
 
   ctx.logger.debug("Data search command completed");
 });
+
+withStdinJsonFallback(dataSearchCommand);

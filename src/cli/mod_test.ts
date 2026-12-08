@@ -24,6 +24,7 @@ import {
   commandNeedsLoaderSetup,
   type DeferredWarning,
   defersExtensionCatalog,
+  emitDeferredWarnings,
   isDispatchRunnerCommand,
   isHookCommand,
   isLocalhostUrl,
@@ -60,6 +61,7 @@ import {
   withMockedEnv,
 } from "../infrastructure/persistence/path_test_helpers.ts";
 import { UserError } from "../domain/errors.ts";
+import type { Logger } from "@logtape/logtape";
 
 Deno.test("resolveModelsDir returns default 'extensions/models' when no config", () => {
   withMockedEnv(
@@ -1507,4 +1509,35 @@ Deno.test("isThinClientCommand: workspace promote is never one, whatever names a
     ),
     true,
   );
+});
+
+function recordingLogger(lines: string[]): Logger {
+  const warn = (strings: TemplateStringsArray, ...values: unknown[]) => {
+    lines.push(String.raw({ raw: strings }, ...values));
+  };
+  return { warn } as unknown as Logger;
+}
+
+const DEFERRED: DeferredWarning[] = [
+  {
+    kind: "extensions",
+    file: "",
+    error: "1 pulled extension(s) have missing source files",
+  },
+  { kind: "model", file: "models/a.ts", error: "boom" },
+];
+
+Deno.test("emitDeferredWarnings: emits every warning unless hidden", () => {
+  const lines: string[] = [];
+  emitDeferredWarnings(DEFERRED, false, recordingLogger(lines));
+  assertEquals(lines, [
+    "1 pulled extension(s) have missing source files",
+    "Failed to load user behavior models/a.ts: boom",
+  ]);
+});
+
+Deno.test("emitDeferredWarnings: hidden emits nothing", () => {
+  const lines: string[] = [];
+  emitDeferredWarnings(DEFERRED, true, recordingLogger(lines));
+  assertEquals(lines, []);
 });

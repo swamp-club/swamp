@@ -30,6 +30,7 @@ import {
   createContext,
   type GlobalOptions,
   searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { getReportTypes } from "../../domain/reports/report_types.ts";
 import { reportRegistry } from "../../domain/reports/report_registry.ts";
@@ -122,3 +123,5 @@ export const reportTypeSearchCommand = withRemoteOptions(
     .example("Search by keyword", "swamp report type search cost")
     .arguments("[query:string]"),
 ).action(reportTypeSearchAction);
+
+withStdinJsonFallback(reportTypeSearchCommand);

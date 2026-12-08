@@ -23,6 +23,7 @@ import { join } from "@std/path";
 import {
   applyColorPolicy,
   createContext,
+  fallbackHidesStartupWarnings,
   findAncestorRepoDir,
   getClubApiKeyFileFromArgs,
   getExtensionsDirFromArgs,
@@ -30,8 +31,10 @@ import {
   getRepoDirFromArgs,
   type GlobalOptions,
   hasExplicitRepoDir,
+  invokedCommandOf,
   isQuietFromArgs,
   logicalCwdFrom,
+  noticeOutputMode,
   postCommandNoticesAllowed,
   rebaseOntoRepoDir,
   repoDirAsGivenFrom,
@@ -41,7 +44,9 @@ import {
   resolveSearchOutputMode,
   resolveTraceparent,
   resolveTracestate,
+  withStdinJsonFallback,
 } from "./context.ts";
+import { Command } from "@cliffy/command";
 import { extractCommandInfo } from "./telemetry_integration.ts";
 import { initializeLogging } from "../infrastructure/logging/logger.ts";
 import {
@@ -1249,4 +1254,57 @@ Deno.test("repoDirAsGivenFrom: a spelling that is not the repo gives the repo di
     }),
     repoDir,
   );
+});
+
+function fallbackTree() {
+  const search = withStdinJsonFallback(new Command().alias("list"));
+  const get = new Command();
+  const history = new Command().command("search", search);
+  const group = new Command()
+    .command("history", history)
+    .command("get", get);
+  const root = new Command().command("workflow", group);
+  return { root, search, get };
+}
+
+Deno.test("invokedCommandOf: walks canonical names to the leaf", () => {
+  const { root, search, get } = fallbackTree();
+  assertEquals(
+    invokedCommandOf(root, ["workflow", "history", "search"]),
+    search,
+  );
+  assertEquals(invokedCommandOf(root, ["workflow", "get"]), get);
+});
+
+Deno.test("invokedCommandOf: an empty, missing or unresolved path is undefined", () => {
+  const { root } = fallbackTree();
+  assertEquals(invokedCommandOf(root, []), undefined);
+  assertEquals(invokedCommandOf(root, undefined), undefined);
+  assertEquals(invokedCommandOf(root, ["workflow", "nope"]), undefined);
+});
+
+Deno.test("noticeOutputMode: a marked command off a terminal hides notices as --json does", () => {
+  const { search } = fallbackTree();
+  assertEquals(noticeOutputMode("log", search, () => false), "json");
+  assertEquals(noticeOutputMode("log", search, () => true), "log");
+});
+
+Deno.test("noticeOutputMode: explicit json wins and unmarked commands never probe stdin", () => {
+  const { search, get } = fallbackTree();
+  let probes = 0;
+  const probe = () => {
+    probes++;
+    return false;
+  };
+  assertEquals(noticeOutputMode("json", search, probe), "json");
+  assertEquals(noticeOutputMode("json", get, probe), "json");
+  assertEquals(noticeOutputMode("log", get, probe), "log");
+  assertEquals(noticeOutputMode("log", undefined, probe), "log");
+  assertEquals(probes, 0);
+});
+
+Deno.test("fallbackHidesStartupWarnings: only a fallback hides them; explicit json leaves them to the logger sinks", () => {
+  assertEquals(fallbackHidesStartupWarnings("log", "json"), true);
+  assertEquals(fallbackHidesStartupWarnings("json", "json"), false);
+  assertEquals(fallbackHidesStartupWarnings("log", "log"), false);
 });

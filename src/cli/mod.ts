@@ -61,6 +61,7 @@ import {
 import {
   getLogger,
   getLogLevels,
+  type Logger,
   type LogLevel,
   parseLogLevel,
 } from "@logtape/logtape";
@@ -268,10 +269,14 @@ import {
 import { detectInstalledLinuxMode } from "../infrastructure/update/scheduler_factory.ts";
 import { cronLogPath } from "../infrastructure/update/cron_scheduler.ts";
 import {
+  fallbackHidesStartupWarnings,
   getOutputModeFromArgs,
+  invokedCommandOf,
   isQuietFromArgs,
+  noticeOutputMode,
   postCommandNoticesAllowed,
 } from "./context.ts";
+import type { OutputMode } from "../presentation/output/output.ts";
 import {
   isJsonLogLineCommand,
   isValueOnlyStdoutCommand,
@@ -1205,6 +1210,25 @@ export interface DeferredWarning {
     | "skill-migration";
   file: string;
   error: string;
+}
+
+export function emitDeferredWarnings(
+  warnings: readonly DeferredWarning[],
+  hidden: boolean,
+  log: Logger,
+): void {
+  if (hidden) return;
+  for (const warning of warnings) {
+    if (
+      warning.kind === "extensions" || warning.kind === "skills" ||
+      warning.kind === "skill-migration"
+    ) {
+      log.warn`${warning.error}`;
+    } else {
+      const kind = warning.kind === "model" ? "behavior" : warning.kind;
+      log.warn`Failed to load user ${kind} ${warning.file}: ${warning.error}`;
+    }
+  }
 }
 
 const MISSING_PULLED_EXTENSIONS_MARKER =
@@ -2846,10 +2870,15 @@ async function runInvocation(
   // startup code that fires before parsing has only the isQuietFromArgs
   // pre-parse
   let quietRequested = false;
+  let noticeMode: OutputMode = getOutputModeFromArgs(args);
 
   const cli = createRootCommand(colorEnabled)
     .globalAction(async function (options: GlobalOptions) {
       const outputMode = getOutputModeFromArgs(args);
+      const startupWarningsHidden = fallbackHidesStartupWarnings(
+        outputMode,
+        noticeMode,
+      );
       setConsoleGuardJsonMode(outputMode === "json");
       quietRequested = options.quiet ?? false;
       setLockProgressQuiet(quietRequested);
@@ -2887,20 +2916,10 @@ async function runInvocation(
         // entirely, or -v corrupts whatever the caller pipes
         stderrOnly: isValueOnlyStdoutCommand(commandInfo),
         jsonLogLines: isJsonLogLineCommand(commandInfo),
+        replayStartupWarnings: !startupWarningsHidden,
       });
 
-      for (const warning of deferredWarnings) {
-        if (
-          warning.kind === "extensions" || warning.kind === "skills" ||
-          warning.kind === "skill-migration"
-        ) {
-          logger.warn`${warning.error}`;
-        } else {
-          const kind = warning.kind === "model" ? "behavior" : warning.kind;
-          logger
-            .warn`Failed to load user ${kind} ${warning.file}: ${warning.error}`;
-        }
-      }
+      emitDeferredWarnings(deferredWarnings, startupWarningsHidden, logger);
 
       if (gateOutcome?.kind === "pass" && gateOutcome.warning) {
         renderAuthGateWarning(outputMode, gateOutcome.warning);
@@ -2915,8 +2934,12 @@ async function runInvocation(
   // needs it whether the parse succeeds or throws. raw redacted values stay in
   // memory only, to scrub them from an error message; they are never recorded
   const redactedValues: string[] = [];
-  const telemetryInvocation = toRecordedInvocation(
-    resolveTelemetryInvocation(cli, args, redactedValues),
+  const invocation = resolveTelemetryInvocation(cli, args, redactedValues);
+  const telemetryInvocation = toRecordedInvocation(invocation);
+  // read by globalAction, which runs inside cli.parse below
+  noticeMode = noticeOutputMode(
+    getOutputModeFromArgs(args),
+    invokedCommandOf(cli, invocation.commandPath),
   );
 
   bootstrapSpan.end();
@@ -3019,7 +3042,7 @@ async function runInvocation(
         schedulerRefreshed = refresh.outcome === "refreshed";
         if (
           refresh.outcome === "failed" &&
-          postCommandNoticesAllowed(getOutputModeFromArgs(args), quietRequested)
+          postCommandNoticesAllowed(noticeMode, quietRequested)
         ) {
           console.error(
             `\n⚠ Could not re-register the autoupdate scheduler: ${refresh.error}` +
@@ -3034,7 +3057,7 @@ async function runInvocation(
         finishInboxNotice({
           poll: inboxPoll,
           notice: inbox.notice,
-          outputMode: getOutputModeFromArgs(args),
+          outputMode: noticeMode,
           quiet: quietRequested,
           // `workflow run` and `behavior run` report a failed run through the
           // exit code and return normally, so a clean return alone is not a
@@ -3046,7 +3069,7 @@ async function runInvocation(
 
       await withSpan("swamp.cli.teardown.update_check", {}, async () => {
         if (!isUpdateCheckDisabledByEnv() && !isDevBuild(VERSION)) {
-          const outputMode = getOutputModeFromArgs(args);
+          const outputMode = noticeMode;
           const commandName = commandInfo.command;
 
           if (
@@ -3178,7 +3201,7 @@ async function runInvocation(
           finishAccountNotice({
             poll: accountNoticePoll,
             eligible: accountNotice.eligible,
-            outputMode: getOutputModeFromArgs(args),
+            outputMode: noticeMode,
             quiet: quietRequested,
             succeeded: commandSucceeded(Deno.exitCode),
             show: () =>
@@ -3212,7 +3235,7 @@ async function runInvocation(
     await finishInboxNotice({
       poll: inboxPoll,
       notice: false,
-      outputMode: getOutputModeFromArgs(args),
+      outputMode: noticeMode,
       quiet: quietRequested,
       succeeded: false,
       show: () => Promise.resolve(null),
@@ -3220,7 +3243,7 @@ async function runInvocation(
     await finishAccountNotice({
       poll: accountNoticePoll,
       eligible: false,
-      outputMode: getOutputModeFromArgs(args),
+      outputMode: noticeMode,
       quiet: quietRequested,
       succeeded: false,
       show: () => Promise.resolve(null),

@@ -24,6 +24,7 @@ import {
   createContext,
   type GlobalOptions,
   searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import {
   requireRepoMarker,
@@ -355,3 +356,5 @@ export const extensionSearchCommand = withRemoteOptions(
     }
   }
 });
+
+withStdinJsonFallback(extensionSearchCommand);

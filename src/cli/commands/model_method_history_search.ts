@@ -49,6 +49,7 @@ import {
   type GlobalOptions,
   resolveRepoDir,
   searchOutputMode,
+  withStdinJsonFallback,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -188,7 +189,7 @@ export function createModelMethodHistorySearchCommand(syntax: CommandSyntax) {
   )).action((options: AnyOptions, query?: string) =>
     modelMethodHistorySearchAction(options, query, syntax.surface)
   );
-  return recordDefiningModule(command, import.meta.url);
+  return withStdinJsonFallback(recordDefiningModule(command, import.meta.url));
 }
 
 export const modelMethodHistorySearchCommand =
