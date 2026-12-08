@@ -2688,7 +2688,9 @@ and push read it: its bundle and module graph read run `--frozen` against the
 lock the project has and `--no-lock` when it has none. A stale lock does not
 stop the extension loading: the loader warns with the same `deno install
 --entrypoint` command and bundles with `--no-lock`, leaving the lock unchanged.
-`serve` reload and self-contained bundles pass no project config, so they run
+Only the run that bundles warns, so the warning is one-shot: it still prints
+when a search command falls back to JSON off a terminal and drops its other
+startup warnings (swamp-club#5575). `serve` reload and self-contained bundles pass no project config, so they run
 `--no-lock`.
 
 The audit summary carries the source text (`specifier`; for a mapped import,

@@ -38,6 +38,7 @@ import {
 import type { LocalManifestIdentity } from "../../infrastructure/persistence/local_manifest_reader.ts";
 import { readManifestIdentityAt } from "../../infrastructure/persistence/local_manifest_reader.ts";
 import { canonicalizePath } from "../../infrastructure/persistence/canonicalize_path.ts";
+import { ONE_SHOT_WARNING_PROPERTY } from "../../infrastructure/logging/one_shot_warning.ts";
 import { makeSourceLocation } from "../../domain/extensions/source_location.ts";
 import { makeBundleLocation } from "../../domain/extensions/bundle_location.ts";
 import {
@@ -752,7 +753,8 @@ export class ReconcileFromDiskService {
         // recorded below as deterministic, so this is the one time the user is
         // told why the source is missing.
         if (error instanceof ProbeFailedError) {
-          logger.warn`${error.message}`;
+          logger.with({ [ONE_SHOT_WARNING_PROPERTY]: true })
+            .warn`${error.message}`;
         }
         let failFp: string;
         try {

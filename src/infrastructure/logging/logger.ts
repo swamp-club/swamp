@@ -35,6 +35,7 @@ import {
 import { RUN_ID_PROPERTY, runFileSink } from "./run_file_sink.ts";
 import { initLogs, type InitLogsConfig } from "../tracing/mod.ts";
 import { createOtelLogRecordSink } from "./otel_log_sink.ts";
+import { ONE_SHOT_WARNING_PROPERTY } from "./one_shot_warning.ts";
 import { writeUnguardedLine } from "./unguarded_line.ts";
 
 export { RUN_ID_PROPERTY, runFileSink } from "./run_file_sink.ts";
@@ -63,7 +64,7 @@ export interface LoggingOptions {
   jsonLogLines?: boolean;
   /**
    * false drops the warnings logged before initialization, as JSON mode's
-   * fatal-only root does; buffered errors still replay
+   * fatal-only root does; buffered errors and one-shot warnings still replay
    */
   replayStartupWarnings?: boolean;
   _reset?: boolean;
@@ -342,7 +343,10 @@ export async function initializeLogging(
 
   const replayWarnings = options.replayStartupWarnings ?? true;
   for (const record of buffered ?? []) {
-    if (!replayWarnings && record.level === "warning") continue;
+    if (
+      !replayWarnings && record.level === "warning" &&
+      record.properties[ONE_SHOT_WARNING_PROPERTY] !== true
+    ) continue;
     getLogger(record.category).emit(record);
   }
 }

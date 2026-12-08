@@ -70,6 +70,7 @@ import {
 } from "../../infrastructure/persistence/paths.ts";
 import { assertSafePath } from "../../infrastructure/persistence/safe_path.ts";
 import { emitTypeExtractionFailure } from "../../infrastructure/logging/extension_load_warnings.ts";
+import { ONE_SHOT_WARNING_PROPERTY } from "../../infrastructure/logging/one_shot_warning.ts";
 import {
   canonicalizePath,
   realCanonicalPath,
@@ -1791,7 +1792,7 @@ export class ExtensionLoader {
       });
     } catch (error) {
       if (!(error instanceof StaleLockfileError)) throw error;
-      this.logger
+      this.logger.with({ [ONE_SHOT_WARNING_PROPERTY]: true })
         .warn`${error.lockPath} is out of date with ${error.projectFile}, so ${absolutePath} is loaded without it and the lock is left unchanged. Run \`deno install --entrypoint ${absolutePath}\` in ${error.projectDir} to update it`;
       return await bundleExtension(absolutePath, denoPath, {
         denoConfigPath,
