@@ -26,6 +26,7 @@ import {
   DefinitionScanSource,
   listDefinitionFiles,
   liveFileReader,
+  liveWorkflowReader,
   readListedDefinition,
   scanWorkspace,
 } from "./definition_scan_source.ts";
@@ -957,5 +958,152 @@ Deno.test("scanWorkspace: a signal that never aborts changes nothing", async () 
     );
     assertEquals(reads.length, 3);
     assertEquals(names(scan.result), ["a", "b", "c"]);
+  });
+});
+
+function workflowYaml(name: string): string {
+  return `id: ${crypto.randomUUID()}
+name: ${name}
+version: 1
+jobs:
+  - name: main
+    steps:
+      - name: s
+        task:
+          type: model_method
+          modelIdOrName: db
+          methodName: get
+`;
+}
+
+async function repoWithBothKinds(dir: string): Promise<void> {
+  await makeRepo(dir);
+  for (const name of ["a", "b"]) {
+    await write(join(dir, "models", "t", `${name}.yaml`), definitionYaml(name));
+    await write(
+      join(dir, "workflows", `workflow-w${name}.yaml`),
+      workflowYaml(`w${name}`),
+    );
+  }
+}
+
+function countingWorkflowReader(
+  reads: string[],
+  onRead: () => void = () => {},
+) {
+  return (scanned: { name: string; folder: string }) => {
+    const read = liveWorkflowReader(
+      scanned,
+      DEFAULT_DEFINITION_SCAN_LIMITS.maxFileBytes,
+    );
+    return (file: Parameters<ReturnType<typeof liveWorkflowReader>>[0]) => {
+      reads.push(file.path);
+      onRead();
+      return read(file);
+    };
+  };
+}
+
+Deno.test("scanWorkspace: one walk returns behaviors and workflows when both are asked for", async () => {
+  await withTempDir(async (dir) => {
+    await repoWithBothKinds(dir);
+    const scan = await scanWorkspace(
+      { name: "infra", folder: dir },
+      DEFAULT_DEFINITION_SCAN_LIMITS,
+      (scanned) =>
+        liveFileReader(scanned, DEFAULT_DEFINITION_SCAN_LIMITS.maxFileBytes),
+      undefined,
+      { workflowReaderFor: countingWorkflowReader([]) },
+    );
+    assertEquals(names(scan.result), ["a", "b"]);
+    assert(scan.workflows?.kind === "scanned");
+    assertEquals(scan.workflows.summaries.map((s) => s.name), ["wa", "wb"]);
+    assertEquals(scan.workflows.workspace, { name: "infra", folder: dir });
+  });
+});
+
+Deno.test("scanWorkspace: without a workflow reader, workflows/ is never listed and no workflows are returned", async () => {
+  await withTempDir(async (dir) => {
+    await repoWithBothKinds(dir);
+    for (let i = 0; i < 5; i++) {
+      await write(join(dir, "workflows", `note-${i}.txt`), "");
+    }
+    // models/ holds 3 entries (t/ and two files); workflows/ would cross the limit
+    const scan = await scanWorkspace(
+      { name: "infra", folder: dir },
+      limits({ maxEntries: 3 }),
+      (scanned) =>
+        liveFileReader(scanned, DEFAULT_DEFINITION_SCAN_LIMITS.maxFileBytes),
+    );
+    assertEquals(names(scan.result), ["a", "b"]);
+    assertEquals(scan.workflows, undefined);
+  });
+});
+
+Deno.test("scanWorkspace: the file limit counts both kinds, and a crossed limit skips both", async () => {
+  await withTempDir(async (dir) => {
+    await repoWithBothKinds(dir);
+    const scan = await scanWorkspace(
+      { name: "infra", folder: dir },
+      limits({ maxFiles: 3 }),
+      (scanned) =>
+        liveFileReader(scanned, DEFAULT_DEFINITION_SCAN_LIMITS.maxFileBytes),
+      undefined,
+      { workflowReaderFor: countingWorkflowReader([]) },
+    );
+    const skipped = {
+      kind: "skipped",
+      workspace: { name: "infra", folder: dir },
+      reason: "too_large",
+      limit: { name: "files", value: 3 },
+    } as const;
+    assertEquals(scan.result, skipped);
+    assertEquals(scan.workflows, skipped);
+  });
+});
+
+Deno.test("scanWorkspace: a signal aborted while reading workflows stops both kinds", async () => {
+  await withTempDir(async (dir) => {
+    await repoWithBothKinds(dir);
+    const controller = new AbortController();
+    const reads: string[] = [];
+    const scan = await scanWorkspace(
+      { name: "infra", folder: dir },
+      DEFAULT_DEFINITION_SCAN_LIMITS,
+      (scanned) =>
+        liveFileReader(scanned, DEFAULT_DEFINITION_SCAN_LIMITS.maxFileBytes),
+      controller.signal,
+      {
+        workflowReaderFor: countingWorkflowReader(
+          reads,
+          () => controller.abort(),
+        ),
+      },
+    );
+    assertEquals(reads.length, 1);
+    const stopped = {
+      kind: "stopped",
+      workspace: { name: "infra", folder: dir },
+    } as const;
+    assertEquals(scan.result, stopped);
+    assertEquals(scan.workflows, stopped);
+  });
+});
+
+Deno.test("scanWorkspace: with behaviors off, models/ is never read", async () => {
+  await withTempDir(async (dir) => {
+    await repoWithBothKinds(dir);
+    const reads: string[] = [];
+    const scan = await scanWorkspace(
+      { name: "infra", folder: dir },
+      DEFAULT_DEFINITION_SCAN_LIMITS,
+      countingReader(reads),
+      undefined,
+      { behaviors: false, workflowReaderFor: countingWorkflowReader([]) },
+    );
+    assertEquals(reads, []);
+    assertEquals(names(scan.result), []);
+    assert(scan.workflows?.kind === "scanned");
+    assertEquals(scan.workflows.summaries.length, 2);
   });
 });

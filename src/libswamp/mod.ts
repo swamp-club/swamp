@@ -2383,6 +2383,15 @@ export {
   DEFAULT_CROSS_WORKSPACE_SCAN_TIMEOUT_MS,
 } from "./workspace/cross_workspace_search.ts";
 export {
+  createCrossWorkspaceWorkflowSearchDeps,
+  type CrossWorkspaceWorkflowResult,
+  crossWorkspaceWorkflowSearch,
+  type CrossWorkspaceWorkflowSearchData,
+  type CrossWorkspaceWorkflowSearchDeps,
+  type CrossWorkspaceWorkflowSearchEvent,
+  type CrossWorkspaceWorkflowSearchInput,
+} from "./workspace/cross_workspace_workflow_search.ts";
+export {
   workspaceGet,
   type WorkspaceGetData,
   type WorkspaceGetEvent,

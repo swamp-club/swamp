@@ -1,24 +1,23 @@
 ---
 audience: maintainer
 enables: [workflows, behaviors, serve]
-last-verified: 2026-12-07 @ 4af52b3c1
+last-verified: 2026-12-07 @ 803c3ec9a
 ---
 
 # Cross-workspace workflow search
 
-**Status:** The query language and the current-repo matcher have shipped
-(swamp-club#5492); the cross-workspace search has not started. It follows
+**Status:** Phase 1 has shipped: the query language and the current-repo
+matcher (swamp-club#5492), and `workflow search --all-workspaces` over a live
+scan (swamp-club#5482). The index and the start page have not started. It follows
 [cross-workspace behavior search](./cross-workspace-behavior-search.md), which
 left workflows out and named its port per primitive so this could follow.
 Phases 1 to 3 are swamp-club#5482, swamp-club#5483 and swamp-club#5484.
 
-`swamp workflow search` sees only the repo it runs in. It already takes the
-query language below (`matchWorkflow` behind `filterWorkflowSearchItems` in
-`src/libswamp/workflows/search.ts`), so a user can ask which workflows in this
-repo run a given behavior, but a user with many registered workspaces cannot
-ask which of them already has a workflow for a job. This doc adds that, on the
-CLI and on the start page, with the trust, limits and index the behavior search
-already has.
+`swamp workflow search` takes the query language below (`matchWorkflow` behind
+`filterWorkflowSearchItems` in `src/libswamp/workflows/search.ts`), in the repo
+it runs in or, with `--all-workspaces` or `--workspace`, across registered
+workspaces. This doc covers both, on the CLI and on the start page, with the
+trust, limits and index the behavior search already has.
 
 ## What the user sees
 
@@ -106,18 +105,46 @@ or `stopped`. Its contract is `WorkspaceBehaviorSource`'s, with the same skip
 reasons, including `managed_config` until a managed workspace's config folder
 is searched.
 
-`scanWorkspace` grows to walk `workflows/` beside `models/` in one pass, with
-the same file rules (`.yaml` files and file symlinks, sorted, nothing followed
-out of the repo) and returns both kinds. Both ports read that one walk, and a
-search that asks for both kinds walks each workspace once. The limits apply to
-the combined walk; phase 1 re-measures them with workflows included.
+`scanWorkspace` walks `workflows/` beside `models/` in one pass when asked to:
+its options take `workflowReaderFor` to add workflows and `behaviors: false` to
+leave `models/` unread, and it returns a result for each kind asked for. A
+behavior-only scan, the behavior index's included, walks and counts exactly as
+before. `workflows/` is listed the way `YamlWorkflowRepository` lists it:
+top-level regular files named `workflow-*.yaml`, sorted; links and folders are
+passed over, so a search never reports a workflow swamp itself would not load.
+Each listed file is read with the definition scan's rules: opened without
+following a link and size-checked from the open descriptor. Aliases are
+bounded rather than refused, because workflows reuse blocks such as
+`globalArgs` with them: Zod walks an aliased node once per alias, so a file
+whose aliases add more than `MAX_WORKFLOW_ALIAS_NODES` (10,000) nodes, or that
+holds a cyclic or dangling alias, is counted broken. Definition files still
+refuse every alias. Both ports read that one walk, and a search that asks for
+both kinds walks each workspace once. The file, entry and byte limits count
+both kinds together, and a crossed limit, a skip or a stop answers for both.
+
+The limits were re-measured with workflows on the setup the behavior search's
+Limits section describes, and the defaults stand:
+
+| Workspace                                         | Time   | Peak RSS |
+| ------------------------------------------------- | ------ | -------- |
+| 200 realistic workflows, 0.8 MiB                  | 0.3 s  | 150 MiB  |
+| 10,000 small workflows                            | 2.2 s  | 216 MiB  |
+| One 1 MiB workflow in the costliest shape         | 1.1 s  | 118 MiB  |
+| 8 MiB of workflows in the costliest shape         | 8.6 s  | 1.2 GiB  |
+
+The costliest shape is a flow-style step list with nested inputs on every
+step. It parses at about 1.1 s per MiB, as the costliest definitions do, so the
+shared byte limit bounds a combined walk as it bounds a behavior scan.
 
 Each workflow file is parsed by a new `parseWorkflowText`, in its own module for
 the reason `parseDefinitionText` is: the import closure of
 `yaml_workflow_repository.ts` reaches the extension loader, which a scan must
 never load. It builds a domain `Workflow` from `WorkflowSchema`
-(`src/domain/workflows/workflow.ts`, which imports only domain modules), so
-`workflowStepTargets` applies to it unchanged. `YamlWorkflowRepository` calls the same parser, so a file reads the
+(`src/domain/workflows/workflow.ts`), so `workflowStepTargets` applies to it
+unchanged. The architecture rule holds the static import closure of the parse
+and scan modules, type imports included, clear of the extension loader, the
+datastore resolver and the workflow repository; a barrel import in that closure
+is the usual way it breaks. `YamlWorkflowRepository` calls the same parser, so a file reads the
 same in both places. Extension-provided workflows are not searched, since a
 scan never loads extensions.
 
@@ -135,8 +162,10 @@ its own.
 ## Application service
 
 `crossWorkspaceWorkflowSearch`, in its own file beside
-`src/libswamp/workspace/cross_workspace_search.ts` and sharing its registry
-and timeout helpers, mirrors `crossWorkspaceBehaviorSearch`: the same
+`src/libswamp/workspace/cross_workspace_search.ts`, mirrors
+`crossWorkspaceBehaviorSearch`. The kind-independent parts, choosing
+workspaces, the per-workspace timeout and the concurrency loop, live in
+`cross_workspace_scan.ts`, which both services call: the same
 registry read, per-workspace timeout, cancellation and `scanned`/`skipped`
 reply. A search for both kinds runs one walk per workspace and splits its
 result, so the start page's combined search costs one scan, not two.
@@ -223,8 +252,8 @@ text reaches a task, brief or launch prompt.
 | Layer          | Path                                                                                   |
 | -------------- | -------------------------------------------------------------------------------------- |
 | Domain         | `src/domain/workflows/workflow_query.ts`, `workflow_summary.ts`, `workflow_match.ts`, `workspace_workflow_source.ts`; the tokenizer moves out of `src/domain/models/behavior_query.ts` into `src/domain/models/query_tokens.ts` |
-| Infrastructure | `definition_scan_source.ts` (combined walk), `workflow_file_parse.ts`, `behavior_index.ts` (workflows table) |
-| Application    | `src/libswamp/workspace/cross_workspace_workflow_search.ts`, beside `cross_workspace_search.ts` |
+| Infrastructure | `definition_scan_source.ts` (combined walk), `workflow_file_parse.ts`, `workflow_scan_source.ts`, `behavior_index.ts` (workflows table) |
+| Application    | `src/libswamp/workspace/cross_workspace_workflow_search.ts`, beside `cross_workspace_search.ts`; shared helpers in `cross_workspace_scan.ts` |
 | CLI            | `src/cli/commands/workflow_search.ts`, `src/presentation/renderers/workflow_search.tsx` |
 | Serve          | `src/serve/handlers/workflow_handlers.ts` (current-repo search moves onto `matchWorkflow`) |
 | Server         | `src/serve/start/start_server.ts`, `start_behavior_search.ts` becomes `start_search.ts` |

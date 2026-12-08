@@ -20,7 +20,13 @@
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import fc from "fast-check";
-import { DefinitionScanSource } from "./definition_scan_source.ts";
+import {
+  DEFAULT_DEFINITION_SCAN_LIMITS,
+  DefinitionScanSource,
+  liveFileReader,
+  liveWorkflowReader,
+  scanWorkspace,
+} from "./definition_scan_source.ts";
 
 type Content = "valid" | "broken" | "empty" | "other";
 
@@ -137,5 +143,119 @@ Deno.test("DefinitionScanSource: a workspace under every limit returns each vali
       },
     ),
     { numRuns: 150 },
+  );
+});
+
+interface WorkflowFile {
+  readonly name: string;
+  readonly primary: boolean;
+  readonly content: Exclude<Content, "other">;
+}
+
+const workflowFilesArb = fc.uniqueArray(
+  fc.record({
+    name: fc.constantFrom("w0", "w1", "w2", "w3"),
+    primary: fc.boolean(),
+    content: fc.constantFrom<WorkflowFile["content"]>(
+      "valid",
+      "broken",
+      "empty",
+    ),
+  }),
+  { maxLength: 6, selector: (f) => `${f.primary}/${f.name}` },
+);
+
+function workflowText(content: WorkflowFile["content"]): string {
+  switch (content) {
+    case "valid":
+      return `id: ${crypto.randomUUID()}\nname: n\nversion: 1\njobs:\n  - name: j\n    steps:\n      - name: s\n        task:\n          type: workflow\n          workflowIdOrName: child\n`;
+    case "broken":
+      return "a: b: [";
+    case "empty":
+      return "";
+  }
+}
+
+Deno.test("scanWorkspace: asking for workflows too never changes the behaviors found, and the limits count both kinds", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      treeArb,
+      workflowFilesArb,
+      fc.integer({ min: 1, max: 14 }),
+      fc.integer({ min: 1, max: 40 }),
+      async (tree, workflowFiles, maxFiles, maxEntries) => {
+        const dir = await Deno.makeTempDir();
+        try {
+          await Deno.writeTextFile(join(dir, ".swamp.yaml"), "a: 1\n");
+          await Deno.mkdir(join(dir, "models"));
+          await Deno.mkdir(join(dir, "workflows"));
+          for (const file of tree) {
+            const folder = join(dir, "models", ...file.segments);
+            await Deno.mkdir(folder, { recursive: true });
+            await Deno.writeTextFile(
+              join(folder, fileName(file)),
+              fileText(file),
+            );
+          }
+          for (const file of workflowFiles) {
+            const name = file.primary
+              ? `workflow-${file.name}.yaml`
+              : `${file.name}.yaml`;
+            await Deno.writeTextFile(
+              join(dir, "workflows", name),
+              workflowText(file.content),
+            );
+          }
+          const limits = {
+            ...DEFAULT_DEFINITION_SCAN_LIMITS,
+            maxFiles,
+            maxEntries,
+          };
+          const workspace = { name: "w", folder: dir };
+          const behaviorsOnly = await new DefinitionScanSource(limits)
+            .summaries(workspace);
+          const both = await scanWorkspace(
+            workspace,
+            limits,
+            (scanned) => liveFileReader(scanned, limits.maxFileBytes),
+            undefined,
+            {
+              workflowReaderFor: (scanned) =>
+                liveWorkflowReader(scanned, limits.maxFileBytes),
+            },
+          );
+
+          const primary = workflowFiles.filter((f) => f.primary);
+          const files = tree.filter((f) => f.content !== "other").length +
+            primary.length;
+          const entries = entryCount(tree) + workflowFiles.length;
+          if (
+            behaviorsOnly.kind === "skipped" || files > maxFiles ||
+            entries > maxEntries
+          ) {
+            assert(both.result.kind === "skipped");
+            assertEquals(both.workflows, both.result);
+            return;
+          }
+          assertEquals(both.result, behaviorsOnly);
+          assert(both.workflows?.kind === "scanned");
+          assertEquals(
+            both.workflows.summaries.length,
+            primary.filter((f) => f.content === "valid").length,
+          );
+          assertEquals(
+            both.workflows.brokenFiles,
+            primary.filter((f) => f.content === "broken").length,
+          );
+        } finally {
+          if (Deno.build.os === "windows") {
+            await Deno.remove(dir, { recursive: true }).catch(() => {});
+          } else {
+            await Deno.remove(dir, { recursive: true });
+          }
+        }
+      },
+    ),
+    { numRuns: 100 },
   );
 });

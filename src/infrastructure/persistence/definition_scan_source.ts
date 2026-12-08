@@ -24,7 +24,15 @@ import {
 } from "node:fs";
 import { join, resolve } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
-import { parseDocument, visit } from "yaml";
+import {
+  isAlias,
+  isMap,
+  isPair,
+  isSeq,
+  type Node,
+  parseDocument,
+  visit,
+} from "yaml";
 import {
   type BehaviorSummary,
   type BehaviorWorkspace,
@@ -41,6 +49,16 @@ import {
   parseDefinitionText,
 } from "./definition_file_parse.ts";
 import { hasIoErrorCode, hasProcessWideIoErrorCode } from "./io_errors.ts";
+import {
+  type WorkflowSummary,
+  workflowSummaryOf,
+} from "../../domain/workflows/workflow_summary.ts";
+import type { WorkspaceWorkflows } from "../../domain/workflows/workspace_workflow_source.ts";
+import {
+  isPrimaryWorkflowFileName,
+  parseWorkflowText,
+  type WorkflowFileParse,
+} from "./workflow_file_parse.ts";
 import { swampMarkerPath } from "./paths.ts";
 import { assertSafePath, PathTraversalError } from "./safe_path.ts";
 import { sortDirEntriesByName } from "./sorted_dir_entries.ts";
@@ -76,6 +94,8 @@ export type DefinitionListing =
   | {
     readonly kind: "listed";
     readonly files: readonly DefinitionFileListing[];
+    /** directory entries read, so a later walk can share the entries limit */
+    readonly entries: number;
   }
   | { readonly kind: "too_large"; readonly limit: WorkspaceScanLimit };
 
@@ -130,7 +150,46 @@ export async function listDefinitionFiles(
   return crossed ? { kind: "too_large", limit: crossed } : {
     kind: "listed",
     files,
+    entries: entriesSeen,
   };
+}
+
+// lists as YamlWorkflowRepository does, under limits shared with an earlier walk
+export async function listWorkflowFiles(
+  workflowsDir: string,
+  limits: DefinitionScanLimits,
+  listedBefore: { readonly files: number; readonly entries: number } = {
+    files: 0,
+    entries: 0,
+  },
+): Promise<DefinitionListing> {
+  let entriesSeen = listedBefore.entries;
+  const entries: Deno.DirEntry[] = [];
+  try {
+    for await (const entry of Deno.readDir(workflowsDir)) {
+      if (++entriesSeen > limits.maxEntries) {
+        return {
+          kind: "too_large",
+          limit: { name: "entries", value: limits.maxEntries },
+        };
+      }
+      entries.push(entry);
+    }
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  const files: DefinitionFileListing[] = [];
+  for (const entry of sortDirEntriesByName(entries)) {
+    if (!entry.isFile || !isPrimaryWorkflowFileName(entry.name)) continue;
+    if (listedBefore.files + files.length >= limits.maxFiles) {
+      return {
+        kind: "too_large",
+        limit: { name: "files", value: limits.maxFiles },
+      };
+    }
+    files.push({ path: join(workflowsDir, entry.name), pathSegments: [] });
+  }
+  return { kind: "listed", files, entries: entriesSeen };
 }
 
 // a FIFO opens at once and is refused by the fstat; a link as the last
@@ -265,34 +324,76 @@ export async function readListedDefinition(
   boundary: string,
   maxBytes: number,
 ): Promise<ListedDefinitionRead> {
+  const read = await readListedText(file, boundary, maxBytes);
+  if (read.kind === "broken") {
+    return { parse: { kind: "broken", error: read.error }, bytes: read.bytes };
+  }
+  if (holdsYamlAlias(read.text)) {
+    const error = new Error(
+      "holds a YAML alias, or YAML the alias check cannot read",
+    );
+    return { parse: { kind: "broken", error }, bytes: read.bytes };
+  }
+  return {
+    parse: parseDefinitionText(read.text, file.pathSegments),
+    bytes: read.bytes,
+    ...(read.fingerprint !== undefined
+      ? { fingerprint: read.fingerprint }
+      : {}),
+  };
+}
+
+export interface ListedWorkflowRead {
+  readonly parse: WorkflowFileParse;
+  readonly bytes: number;
+}
+
+// workflows reuse blocks with aliases, so they are bounded where definitions are refused
+export const MAX_WORKFLOW_ALIAS_NODES = 10_000;
+
+export async function readListedWorkflow(
+  file: DefinitionFileListing,
+  boundary: string,
+  maxBytes: number,
+): Promise<ListedWorkflowRead> {
+  const read = await readListedText(file, boundary, maxBytes);
+  if (read.kind === "broken") {
+    return { parse: { kind: "broken", error: read.error }, bytes: read.bytes };
+  }
+  if (aliasesExpandPast(read.text, MAX_WORKFLOW_ALIAS_NODES)) {
+    const error = new Error(
+      `its YAML aliases add more than ${MAX_WORKFLOW_ALIAS_NODES} nodes, or it holds YAML the alias check cannot read`,
+    );
+    return { parse: { kind: "broken", error }, bytes: read.bytes };
+  }
+  return { parse: parseWorkflowText(read.text), bytes: read.bytes };
+}
+
+type ListedText =
+  | {
+    readonly kind: "text";
+    readonly text: string;
+    readonly bytes: number;
+    readonly fingerprint: RecordFingerprint | undefined;
+  }
+  | { readonly kind: "broken"; readonly error: Error; readonly bytes: number };
+
+async function readListedText(
+  file: DefinitionFileListing,
+  boundary: string,
+  maxBytes: number,
+): Promise<ListedText> {
   const read = await readBoundedText(file.path, boundary, maxBytes);
   if (read === undefined) {
     return {
-      parse: {
-        kind: "broken",
-        error: new Error("not a regular file within the size limit"),
-      },
+      kind: "broken",
+      error: new Error("not a regular file within the size limit"),
       bytes: 0,
     };
   }
   const { bytes, fingerprint } = read;
   const text = new TextDecoder().decode(bytes);
-  if (holdsYamlAlias(text)) {
-    return {
-      parse: {
-        kind: "broken",
-        error: new Error(
-          "holds a YAML alias, or YAML the alias check cannot read",
-        ),
-      },
-      bytes: bytes.length,
-    };
-  }
-  return {
-    parse: parseDefinitionText(text, file.pathSegments),
-    bytes: bytes.length,
-    ...(fingerprint !== undefined ? { fingerprint } : {}),
-  };
+  return { kind: "text", text, bytes: bytes.length, fingerprint };
 }
 
 /**
@@ -314,6 +415,58 @@ function holdsYamlAlias(text: string): boolean {
       },
     });
     return found;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * zod walks an aliased node once per alias, so the nodes aliases add bound
+ * its work; a cyclic or dangling alias, or YAML this cannot read, fails closed
+ */
+function aliasesExpandPast(text: string, limit: number): boolean {
+  try {
+    const document = parseDocument(text, { uniqueKeys: false });
+    if (document.errors.length > 0) return true;
+    // resolved in one pre-order pass, as Alias.resolve does: the last anchor before it
+    const targets = new Map<Node, Node | undefined>();
+    const latest = new Map<string, Node>();
+    visit(document, {
+      Node(_key, node) {
+        if (isAlias(node)) targets.set(node, latest.get(node.source));
+        else if (node.anchor) latest.set(node.anchor, node);
+      },
+    });
+    const sizes = new Map<Node, number>();
+    const sizeOf = (node: unknown): number => {
+      if (node === null || typeof node !== "object") return 0;
+      const known = sizes.get(node as Node);
+      if (known !== undefined) {
+        if (Number.isNaN(known)) throw new Error("cyclic alias");
+        return known;
+      }
+      sizes.set(node as Node, NaN);
+      let size = 1;
+      if (isAlias(node)) {
+        const target = targets.get(node);
+        if (target === undefined) throw new Error("dangling alias");
+        size = sizeOf(target);
+      } else if (isMap(node) || isSeq(node)) {
+        for (const item of node.items) {
+          size += isPair(item)
+            ? sizeOf(item.key) + sizeOf(item.value)
+            : sizeOf(item);
+        }
+      }
+      sizes.set(node as Node, size);
+      return size;
+    };
+    let added = 0;
+    for (const alias of targets.keys()) {
+      added += sizeOf(alias);
+      if (added > limit) return true;
+    }
+    return false;
   } catch {
     return true;
   }
@@ -401,8 +554,58 @@ export function liveFileReader(
     );
 }
 
+export type ListedWorkflowOutcome =
+  | {
+    readonly kind: "summary";
+    readonly summary: WorkflowSummary;
+    readonly bytes: number;
+  }
+  | { readonly kind: "broken"; readonly bytes: number }
+  | { readonly kind: "empty"; readonly bytes: number };
+
+/** an I/O error is raised, as for ListedFileReader */
+export type ListedWorkflowReader = (
+  file: DefinitionFileListing,
+) => Promise<ListedWorkflowOutcome>;
+
+export function listedWorkflowOutcome(
+  read: ListedWorkflowRead,
+  scanned: BehaviorWorkspace,
+): ListedWorkflowOutcome {
+  const { parse: parsed, bytes } = read;
+  if (parsed.kind === "broken") return { kind: "broken", bytes };
+  if (parsed.kind === "empty") return { kind: "empty", bytes };
+  return {
+    kind: "summary",
+    bytes,
+    summary: workflowSummaryOf(parsed.workflow, scanned),
+  };
+}
+
+export function liveWorkflowReader(
+  scanned: BehaviorWorkspace,
+  maxFileBytes: number,
+): ListedWorkflowReader {
+  return async (file) =>
+    listedWorkflowOutcome(
+      await readListedWorkflow(file, scanned.folder, maxFileBytes),
+      scanned,
+    );
+}
+
+export interface WorkspaceScanOptions {
+  /** false leaves models/ unread, and result then holds no summaries */
+  readonly behaviors?: boolean;
+  /** set to walk workflows/ too, in the same pass and under the same limits */
+  readonly workflowReaderFor?: (
+    scanned: BehaviorWorkspace,
+  ) => ListedWorkflowReader;
+}
+
 export interface WorkspaceScan {
   readonly result: WorkspaceBehaviors;
+  /** set only when workflowReaderFor was given */
+  readonly workflows?: WorkspaceWorkflows;
   /** set once the folder resolved and stat'ed, whether or not the workspace was then skipped */
   readonly realFolder?: string;
 }
@@ -413,99 +616,192 @@ export async function scanWorkspace(
   limits: DefinitionScanLimits,
   readerFor: (scanned: BehaviorWorkspace) => ListedFileReader,
   signal?: AbortSignal,
+  options: WorkspaceScanOptions = {},
 ): Promise<WorkspaceScan> {
+  const wantsBehaviors = options.behaviors ?? true;
+  const workflowReaderFor = options.workflowReaderFor;
+  const ended = (
+    end:
+      | {
+        kind: "skipped";
+        reason: WorkspaceSkipReason;
+        limit?: WorkspaceScanLimit;
+      }
+      | { kind: "stopped" },
+    realFolder?: string,
+  ): WorkspaceScan => {
+    const result: WorkspaceBehaviors & WorkspaceWorkflows = end.kind ===
+        "stopped"
+      ? { kind: "stopped", workspace }
+      : {
+        kind: "skipped",
+        workspace,
+        reason: end.reason,
+        ...(end.limit !== undefined ? { limit: end.limit } : {}),
+      };
+    return {
+      result,
+      ...(workflowReaderFor !== undefined ? { workflows: result } : {}),
+      ...(realFolder !== undefined ? { realFolder } : {}),
+    };
+  };
   const skip = (
     reason: WorkspaceSkipReason,
+    realFolder?: string,
     limit?: WorkspaceScanLimit,
-  ): WorkspaceBehaviors => ({
-    kind: "skipped",
-    workspace,
-    reason,
-    ...(limit !== undefined ? { limit } : {}),
-  });
+  ) =>
+    ended(
+      { kind: "skipped", reason, ...(limit !== undefined ? { limit } : {}) },
+      realFolder,
+    );
 
   let realFolder: string;
   try {
     realFolder = await Deno.realPath(resolve(workspace.folder));
     if (!(await Deno.stat(realFolder)).isDirectory) {
-      return { result: skip("not_a_repo"), realFolder };
+      return skip("not_a_repo", realFolder);
     }
   } catch (error) {
     // a file where a parent folder should be also means the folder is gone
-    return {
-      result: skip(
-        error instanceof Deno.errors.NotFound ||
-          error instanceof Deno.errors.NotADirectory
-          ? "missing"
-          : "unreadable",
-      ),
-    };
+    return skip(
+      error instanceof Deno.errors.NotFound ||
+        error instanceof Deno.errors.NotADirectory
+        ? "missing"
+        : "unreadable",
+    );
   }
 
-  const skipped = (
-    reason: WorkspaceSkipReason,
-    limit?: WorkspaceScanLimit,
-  ): WorkspaceScan => ({ result: skip(reason, limit), realFolder });
-  const stopped = (): WorkspaceScan => ({
-    result: { kind: "stopped", workspace },
-    realFolder,
-  });
+  const skipped = (reason: WorkspaceSkipReason, limit?: WorkspaceScanLimit) =>
+    skip(reason, realFolder, limit);
+  const stopped = () => ended({ kind: "stopped" }, realFolder);
 
   try {
     if (signal?.aborted) return stopped();
     const marker = await readMarker(realFolder, limits.maxFileBytes);
     if (marker !== "repo") return skipped(marker);
 
-    const modelsDir = join(realFolder, "models");
-    try {
-      await assertSafePath(modelsDir, realFolder);
-    } catch (error) {
-      if (error instanceof PathTraversalError) return skipped("unreadable");
-      throw error;
+    const safeFolder = async (name: string): Promise<string | undefined> => {
+      const dir = join(realFolder, name);
+      try {
+        await assertSafePath(dir, realFolder);
+      } catch (error) {
+        if (error instanceof PathTraversalError) return undefined;
+        throw error;
+      }
+      return dir;
+    };
+
+    let definitionFiles: readonly DefinitionFileListing[] = [];
+    let listedBefore = { files: 0, entries: 0 };
+    if (wantsBehaviors) {
+      const modelsDir = await safeFolder("models");
+      if (modelsDir === undefined) return skipped("unreadable");
+      const listing = await listDefinitionFiles(modelsDir, limits);
+      if (listing.kind === "too_large") {
+        return skipped("too_large", listing.limit);
+      }
+      definitionFiles = listing.files;
+      listedBefore = { files: listing.files.length, entries: listing.entries };
     }
-    const listing = await listDefinitionFiles(modelsDir, limits);
-    if (listing.kind === "too_large") {
-      return skipped("too_large", listing.limit);
+    let workflowFiles: readonly DefinitionFileListing[] = [];
+    if (workflowReaderFor !== undefined) {
+      const workflowsDir = await safeFolder("workflows");
+      if (workflowsDir === undefined) return skipped("unreadable");
+      const listing = await listWorkflowFiles(
+        workflowsDir,
+        limits,
+        listedBefore,
+      );
+      if (listing.kind === "too_large") {
+        return skipped("too_large", listing.limit);
+      }
+      workflowFiles = listing.files;
     }
 
     const scanned: BehaviorWorkspace = {
       name: workspace.name,
       folder: realFolder,
     };
-    const read = readerFor(scanned);
-    const summaries: BehaviorSummary[] = [];
-    let brokenFiles = 0;
+    // shared by both kinds, so maxTotalBytes bounds the combined walk
     let bytesRead = 0;
-    for (const file of listing.files) {
-      if (signal?.aborted) return stopped();
-      let outcome: ListedFileOutcome;
-      try {
-        outcome = await read(file);
-      } catch (error) {
-        // one file's I/O error hides only that file; running out of
-        // descriptors would read every later file as broken, so it skips
-        if (!hasIoErrorCode(error) || hasProcessWideIoErrorCode(error)) {
-          throw error;
+    const readEach = async <T extends { kind: string; bytes: number }>(
+      files: readonly DefinitionFileListing[],
+      read: (file: DefinitionFileListing) => Promise<T>,
+      take: (outcome: T) => void,
+    ): Promise<{ brokenFiles: number } | "stopped" | "over"> => {
+      let brokenFiles = 0;
+      for (const file of files) {
+        if (signal?.aborted) return "stopped";
+        let outcome: T;
+        try {
+          outcome = await read(file);
+        } catch (error) {
+          // one file's I/O error hides only that file; running out of
+          // descriptors would read every later file as broken, so it skips
+          if (!hasIoErrorCode(error) || hasProcessWideIoErrorCode(error)) {
+            throw error;
+          }
+          brokenFiles++;
+          continue;
         }
-        brokenFiles++;
-        continue;
+        bytesRead += outcome.bytes;
+        if (bytesRead > limits.maxTotalBytes) return "over";
+        if (outcome.kind === "broken") {
+          brokenFiles++;
+          continue;
+        }
+        if (outcome.kind === "empty") continue;
+        take(outcome);
       }
-      bytesRead += outcome.bytes;
-      if (bytesRead > limits.maxTotalBytes) {
-        return skipped("too_large", {
-          name: "bytes",
-          value: limits.maxTotalBytes,
-        });
-      }
-      if (outcome.kind === "broken") {
-        brokenFiles++;
-        continue;
-      }
-      if (outcome.kind === "empty") continue;
-      summaries.push(outcome.summary);
+      return { brokenFiles };
+    };
+    const tooManyBytes = () =>
+      skipped("too_large", { name: "bytes", value: limits.maxTotalBytes });
+
+    const summaries: BehaviorSummary[] = [];
+    let behaviorBrokenFiles = 0;
+    if (wantsBehaviors) {
+      const read = await readEach(
+        definitionFiles,
+        readerFor(scanned),
+        (outcome) => {
+          if (outcome.kind === "summary") summaries.push(outcome.summary);
+        },
+      );
+      if (read === "stopped") return stopped();
+      if (read === "over") return tooManyBytes();
+      behaviorBrokenFiles = read.brokenFiles;
+    }
+
+    let workflows: WorkspaceWorkflows | undefined;
+    if (workflowReaderFor !== undefined) {
+      const workflowSummaries: WorkflowSummary[] = [];
+      const read = await readEach(
+        workflowFiles,
+        workflowReaderFor(scanned),
+        (outcome) => {
+          if (outcome.kind === "summary") {
+            workflowSummaries.push(outcome.summary);
+          }
+        },
+      );
+      if (read === "stopped") return stopped();
+      if (read === "over") return tooManyBytes();
+      workflows = {
+        kind: "scanned",
+        workspace: scanned,
+        summaries: workflowSummaries,
+        brokenFiles: read.brokenFiles,
+      };
     }
     return {
-      result: { kind: "scanned", workspace: scanned, summaries, brokenFiles },
+      result: {
+        kind: "scanned",
+        workspace: scanned,
+        summaries,
+        brokenFiles: behaviorBrokenFiles,
+      },
+      ...(workflows !== undefined ? { workflows } : {}),
       realFolder,
     };
   } catch {

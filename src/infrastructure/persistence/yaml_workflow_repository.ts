@@ -33,6 +33,10 @@ import {
   stagingTierOf,
 } from "./config_staging.ts";
 import { resolveEffectiveWorkflowsDir } from "./paths.ts";
+import {
+  isPrimaryWorkflowFileName,
+  parseWorkflowText,
+} from "./workflow_file_parse.ts";
 import { getLogger } from "@logtape/logtape";
 import { atomicWriteTextFile } from "./atomic_write.ts";
 import { isIoError } from "./io_errors.ts";
@@ -112,8 +116,12 @@ interface CachedListing {
   listing: WorkflowListing;
 }
 
-export function isPrimaryWorkflowFileName(name: string): boolean {
-  return name.startsWith("workflow-") && name.endsWith(".yaml");
+export { isPrimaryWorkflowFileName };
+
+function workflowOfText(text: string): Workflow | null {
+  const parsed = parseWorkflowText(text);
+  if (parsed.kind === "broken") throw parsed.error;
+  return parsed.kind === "workflow" ? parsed.workflow : null;
 }
 
 /**
@@ -272,11 +280,8 @@ export class YamlWorkflowRepository implements WorkflowRepository {
   ): Promise<Workflow | null> {
     try {
       if (!(await Deno.lstat(path)).isFile) return null;
-      const content = await Deno.readTextFile(path);
-      const data = parseYaml(content) as WorkflowData | null;
-      if (!data) return null;
-      const workflow = Workflow.fromData(data);
-      if (!wanted(workflow)) return null;
+      const workflow = workflowOfText(await Deno.readTextFile(path));
+      if (!workflow || !wanted(workflow)) return null;
       this.idToActualPath.set(workflow.id as WorkflowId, path);
       return workflow;
     } catch {
@@ -354,9 +359,7 @@ export class YamlWorkflowRepository implements WorkflowRepository {
 
       let workflow: Workflow | null;
       try {
-        const content = await Deno.readTextFile(path);
-        const data = parseYaml(content) as WorkflowData | null;
-        workflow = data ? Workflow.fromData(data) : null;
+        workflow = workflowOfText(await Deno.readTextFile(path));
       } catch (error) {
         this.skipUnreadable(path, error);
         continue;
@@ -405,9 +408,8 @@ export class YamlWorkflowRepository implements WorkflowRepository {
           try {
             content = await Deno.readTextFile(path);
             if (mayMatch && !mayMatch(content)) continue;
-            const data = parseYaml(content) as WorkflowData | null;
-            if (!data) continue;
-            const workflow = Workflow.fromData(data);
+            const workflow = workflowOfText(content);
+            if (!workflow) continue;
             this.idToActualPath.set(workflow.id as WorkflowId, path);
             workflows.push(workflow);
           } catch (error) {

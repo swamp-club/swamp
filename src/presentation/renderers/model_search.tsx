@@ -513,7 +513,8 @@ function skipReasonText(skip: CrossWorkspaceSkipped): string {
 
 /** what the picker cannot show: workspaces left out and files it could not read */
 export function crossWorkspaceSearchFooter(
-  data: CrossWorkspaceSearchData,
+  data: Pick<CrossWorkspaceSearchData, "scanned" | "skipped">,
+  fileKind: "definition" | "workflow" = "definition",
 ): string[] {
   const lines: string[] = [];
   if (data.skipped.length > 0) {
@@ -524,7 +525,7 @@ export function crossWorkspaceSearchFooter(
   }
   const broken = data.scanned.filter((s) => s.brokenFiles > 0);
   if (broken.length > 0) {
-    lines.push(yellow("Unreadable definition files:"));
+    lines.push(yellow(`Unreadable ${fileKind} files:`));
     for (const s of broken) {
       lines.push(`${INDENT_2}${esc(s.workspace)}: ${s.brokenFiles}`);
     }
@@ -538,7 +539,7 @@ function formatTags(tags: Readonly<Record<string, string>>): string {
   );
 }
 
-const UNTRUSTED_MARKER = "untrusted";
+export const UNTRUSTED_MARKER = "untrusted";
 
 export function renderCrossWorkspaceResultLine(
   item: CrossWorkspaceBehaviorResult,
