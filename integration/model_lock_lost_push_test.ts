@@ -2011,4 +2011,54 @@ for (const twoPhaseSync of [true, false]) {
       });
     });
   });
+
+  Deno.test(`unpublishedOnCheckout: a crashed run's lock left holding its nonce reads live only while its heartbeat would keep it inside the TTL (twoPhaseSync=${twoPhaseSync})`, async () => {
+    await withClones(twoPhaseSync, async (c) => {
+      const cache = join(c.repoA, ".test-cache");
+      const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}', {
+        dataIds: true,
+      });
+      const key = [...c.locks.entries.keys()].find((k) =>
+        k.includes(c.modelId)
+      );
+      assert(key !== undefined, "the run holds the behavior lock");
+      const held = c.locks.entries.get(key)!;
+      const [marker] = await markersOf(cache, c.modelId);
+      await recordPendingPublish(cache, a.written, {
+        pid: marker.pid,
+        host: "elsewhere",
+        nonce: marker.nonce,
+      });
+      // a crash releases nothing: the lock file stays with the run's nonce
+      await a.close();
+      try {
+        c.locks.entries.set(key, held);
+        const remote = {
+          ...marker,
+          host: "elsewhere",
+        };
+        await writeRunMarker(cache, {
+          modelType: remote.modelType,
+          modelId: remote.modelId,
+          pid: remote.pid,
+          host: remote.host,
+          nonce: remote.nonce,
+        });
+        assertEquals(await unpublishedOnCheckout(c.repoA), {
+          recordedVersions: 0,
+          abandonedRuns: 0,
+        });
+        c.locks.entries.set(key, {
+          ...held,
+          acquiredAt: new Date(Date.now() - held.ttlMs - 1_000).toISOString(),
+        });
+        assertEquals(await unpublishedOnCheckout(c.repoA), {
+          recordedVersions: 1,
+          abandonedRuns: 1,
+        });
+      } finally {
+        c.locks.entries.delete(key);
+      }
+    });
+  });
 }

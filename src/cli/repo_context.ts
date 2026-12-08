@@ -4100,28 +4100,32 @@ const NO_RECORDED_VERSIONS: RecordedVersionsOutcome = {
 const RUN_LIVENESS_READ_MS = 10_000;
 
 /**
- * a run is live while its behavior's lock holds the nonce it wrote; without a
- * nonce, while its process on this host runs, and always from another host. A
- * lock that cannot be read in time counts as held
+ * a run is live while its behavior's lock holds the nonce it wrote and its
+ * heartbeat keeps the lock inside its TTL; a run on this host whose process is
+ * gone is dead whatever its lock says. A lock that cannot be read in time
+ * counts as held
  */
 async function isLiveRun(
   config: DatastoreConfig,
   model: { modelType: string; modelId: string },
   holder: RunHolder,
 ): Promise<boolean> {
-  if (holder.nonce === undefined) {
-    return holder.host !== processHostIdentity() || !isProcessGone(holder.pid);
-  }
+  const sameHost = holder.host === processHostIdentity();
+  if (sameHost && isProcessGone(holder.pid)) return false;
+  if (holder.nonce === undefined) return true;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const lock = await createModelLock(config, model.modelType, model.modelId);
+    // inspect takes no signal, so a read past the bound is left to finish
     const info = await Promise.race([
       lock.inspect(),
       new Promise<"unread">((resolve) => {
         timer = setTimeout(() => resolve("unread"), RUN_LIVENESS_READ_MS);
       }),
     ]);
-    return info === "unread" || info?.nonce === holder.nonce;
+    if (info === "unread") return true;
+    if (info === null || info.nonce !== holder.nonce) return false;
+    return Date.now() - new Date(info.acquiredAt).getTime() <= info.ttlMs;
   } catch (error) {
     getSwampLogger(["datastore", "lock"])
       .debug`Reading the lock of ${model.modelType}/${model.modelId} failed: ${error}`;
@@ -4131,36 +4135,38 @@ async function isLiveRun(
   }
 }
 
-async function deadRunMarkers(
-  config: DatastoreConfig,
-  cachePath: string,
-): Promise<RunMarker[]> {
-  const dead: RunMarker[] = [];
-  for (const marker of await readRunMarkers(cachePath)) {
-    if (marker.abandoned || !(await isLiveRun(config, marker, marker))) {
-      dead.push(marker);
-    }
-  }
-  return dead;
+/** what a sync may settle: dead runs, and records no live run is publishing */
+interface Settleable {
+  readonly records: PendingPublish[];
+  /** files of records a live run is still publishing */
+  readonly liveRecordFiles: ReadonlySet<string>;
+  readonly deadMarkers: RunMarker[];
 }
 
-/** records a live run is still publishing are its own to settle */
-async function settleableRecords(
+async function settleableOnCheckout(
   config: DatastoreConfig,
   cachePath: string,
-): Promise<PendingPublish[]> {
-  const settleable: PendingPublish[] = [];
+): Promise<Settleable> {
+  const records: PendingPublish[] = [];
+  const liveRecordFiles = new Set<string>();
   for (const record of await readPendingPublishes(cachePath)) {
     const first = record.versions[0];
     if (
       record.holder !== undefined && first !== undefined &&
       await isLiveRun(config, first, record.holder)
     ) {
-      continue;
+      liveRecordFiles.add(record.file);
+    } else {
+      records.push(record);
     }
-    settleable.push(record);
   }
-  return settleable;
+  const deadMarkers: RunMarker[] = [];
+  for (const marker of await readRunMarkers(cachePath)) {
+    if (marker.abandoned || !(await isLiveRun(config, marker, marker))) {
+      deadMarkers.push(marker);
+    }
+  }
+  return { records, liveRecordFiles, deadMarkers };
 }
 
 /**
@@ -4179,15 +4185,18 @@ export async function unpublishedOnCheckout(
   ) {
     return none;
   }
-  const cachePath = datastoreConfig.cachePath;
-  const abandoned = new Set(
-    (await deadRunMarkers(datastoreConfig, cachePath))
-      .map((m) => JSON.stringify([m.modelType, m.modelId])),
+  const settleable = await settleableOnCheckout(
+    datastoreConfig,
+    datastoreConfig.cachePath,
   );
   return {
-    recordedVersions: (await settleableRecords(datastoreConfig, cachePath))
+    recordedVersions: settleable.records
       .reduce((n, r) => n + r.versions.length, 0),
-    abandonedRuns: abandoned.size,
+    abandonedRuns: new Set(
+      settleable.deadMarkers.map((m) =>
+        JSON.stringify([m.modelType, m.modelId])
+      ),
+    ).size,
   };
 }
 
@@ -4213,8 +4222,9 @@ export async function publishRecordedVersions(input: {
   }
   const cachePath = config.cachePath;
   const logger = getSwampLogger(["datastore", "lock"]);
-  const records = await settleableRecords(config, cachePath);
-  const dead = await deadRunMarkers(config, cachePath);
+  const settleable = await settleableOnCheckout(config, cachePath);
+  const records = settleable.records;
+  const dead = settleable.deadMarkers;
   const models = new Map<string, LockedModel>();
   const add = (modelType: string, modelId: string) =>
     models.set(JSON.stringify([modelType, modelId]), { modelType, modelId });
@@ -4270,7 +4280,8 @@ export async function publishRecordedVersions(input: {
       .warn`Publishing what earlier runs on this checkout left unpublished failed: ${error}`;
   }
 
-  const remaining = await settleableRecords(config, cachePath);
+  const remaining = (await readPendingPublishes(cachePath))
+    .filter((r) => !settleable.liveRecordFiles.has(r.file));
   const left = remaining.reduce((n, r) => n + r.versions.length, 0);
   const runsLeft = settledRuns ? 0 : runs.size;
   const leftBehaviors = [
@@ -4292,6 +4303,21 @@ export async function publishRecordedVersions(input: {
   };
 }
 
+/** reads no lock: whether any record or run marker exists at all */
+async function anythingRecordedOnCheckout(repoDir: string): Promise<boolean> {
+  if (await peekRepoDatastoreEngine(repoDir) === "v3") return false;
+  const { datastoreConfig } = await resolveDatastoreForRepo(repoDir);
+  if (
+    !isCustomDatastoreConfig(datastoreConfig) ||
+    !isV2CustomDatastore(datastoreConfig) || !datastoreConfig.cachePath
+  ) {
+    return false;
+  }
+  const cachePath = datastoreConfig.cachePath;
+  return (await readPendingPublishes(cachePath)).length > 0 ||
+    (await readRunMarkers(cachePath)).length > 0;
+}
+
 /**
  * opens the checkout without a lock and publishes its recorded versions and
  * dead runs; a v3 datastore keeps neither, so it takes no writer lease here
@@ -4299,8 +4325,7 @@ export async function publishRecordedVersions(input: {
 export async function publishRecordedVersionsBeforeSync(
   options: RequireRepoOptions & { syncTimeoutMsOverride?: number },
 ): Promise<RecordedVersionsOutcome> {
-  const pending = await unpublishedOnCheckout(options.repoDir);
-  if (pending.recordedVersions === 0 && pending.abandonedRuns === 0) {
+  if (!(await anythingRecordedOnCheckout(options.repoDir))) {
     return NO_RECORDED_VERSIONS;
   }
   const { syncTimeoutMsOverride, ...repoOptions } = options;
@@ -4940,6 +4965,7 @@ export async function acquireModelLocks(
       const check: LockCheck = { started: false, reading: 0, state: "reading" };
       const uploads = detachedUploads(syncTimeoutMs, unique);
       let flushRun: Promise<void> | undefined;
+      pushLate = false;
 
       try {
         await wrapSync(
