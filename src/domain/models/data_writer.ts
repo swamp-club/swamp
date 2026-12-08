@@ -95,6 +95,7 @@ import {
 import { resourceLoadGuardOf } from "../data/resource_load_guard.ts";
 import { logicalSizeOf } from "../data/log_content_ref.ts";
 import { StreamingJson } from "./streaming_json.ts";
+import { Utf8StreamDecoder } from "../utf8_stream_decoder.ts";
 import {
   isLongTextSource,
   markStreamsLongText,
@@ -382,7 +383,7 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
       const file = await Deno.open(tempPath, { write: true, createNew: true });
       try {
         const reader = stream.getReader();
-        const decoder = new TextDecoder();
+        const decoder = new Utf8StreamDecoder();
         let buffer = "";
 
         while (true) {
@@ -397,7 +398,7 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
           }
 
           if (onLine || this.callbacks.onLine) {
-            buffer += decoder.decode(value, { stream: true });
+            buffer += decoder.decode(value);
             const lines = buffer.split("\n");
 
             for (let i = 0; i < lines.length - 1; i++) {

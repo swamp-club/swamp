@@ -1027,8 +1027,6 @@ export async function handleWorkflowApprovals(
     const deps = createWorkflowApprovalsDeps(
       ctx.repoContext.workflowRepo,
       runRepo,
-      (workflowId, signal) =>
-        runRepo.findByStatus(workflowId, "suspended", signal),
       (workflowId) => evaluatedRepo.findById(workflowId),
     );
 

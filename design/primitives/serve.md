@@ -402,6 +402,12 @@ app broker drops the key from an app's query, and the published client library
 does not carry it. A serve that predates it drops the unknown key and replies
 whole, which the CLI reads as before.
 
+`data.query` never waits on a catalog rebuild once the catalog has been
+complete: after a runtime-data poll pulls another checkout's writes and
+invalidates the catalog, it answers from the rows already stored while one walk
+rebuilds it in the background, and other reads, access lookups among them,
+still wait (see "Population Strategy" in `design/enablers/data-query.md`).
+
 `data.get` with `inParts: true` does the same for one record's content, which
 otherwise crosses the wire as one JSON string escaped a second time: serve
 sends the content string in `data.get.part` frames (`{content}`, slices of

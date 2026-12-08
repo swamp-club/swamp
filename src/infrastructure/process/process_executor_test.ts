@@ -174,6 +174,22 @@ Deno.test("streamLines: keeps every CR by default", async () => {
   assertEquals(lines, ["one\r", "two\r"]);
 });
 
+Deno.test("streamLines: a BOM starting a later read reaches onLine as it reaches the returned text", async () => {
+  const reads = [[0x00], [0xef, 0xbb, 0xbf], [0x0a, 0x62]];
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const read of reads) controller.enqueue(Uint8Array.from(read));
+      controller.close();
+    },
+  });
+  const lines: string[] = [];
+  const result = await streamLines(stream, (line) => lines.push(line));
+
+  assertEquals(result, "\u0000\ufeff\nb");
+  assertEquals(lines, ["\u0000\ufeff", "b"]);
+  assertEquals(lines.join("\n"), result);
+});
+
 const CAPTURE_PATHS = [
   { name: "buffered", logger: false, timeoutMs: undefined },
   { name: "streaming", logger: true, timeoutMs: undefined },

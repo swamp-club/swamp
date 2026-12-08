@@ -54,6 +54,11 @@ import { Data } from "./data.ts";
 import { createQuerySort, type QueryCursorPosition } from "./query_sort.ts";
 import { waitFor } from "@swamp-club/swamp-testing";
 import {
+  findSpan,
+  isChildOf,
+  withCapturedSpans,
+} from "../../infrastructure/tracing/span_test_helpers.ts";
+import {
   ResourceLoadGuard,
   ResourceTooLargeToLoadError,
 } from "./resource_load_guard.ts";
@@ -7101,6 +7106,342 @@ Deno.test("DataQueryService: services sharing one catalog and data repository wa
   assertEquals(walks, 2, "a later invalidation starts a fresh walk");
 });
 
+/** walks after setup block until release() or their signal aborts */
+async function invalidatedAfterPull(prefix: string) {
+  const dir = Deno.makeTempDirSync({ prefix });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  const cleanup = cleanupOnDispose(catalog, dir);
+  const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  const service = new DataQueryService(catalog, dataRepo);
+  try {
+    writeTypeData(dir, "test-model", 2, 1);
+    await service.query('modelName == "ingest"');
+    writeTypeData(dir, "late-model", 3, 1, "late");
+    catalog.invalidate();
+  } catch (error) {
+    cleanup[Symbol.dispose]();
+    throw error;
+  }
+
+  const walk = dataRepo.findAllGlobal.bind(dataRepo);
+  let gate = Promise.withResolvers<void>();
+  let failWalks = 0;
+  const state = { walks: 0, entered: Promise.withResolvers<void>() };
+  dataRepo.findAllGlobal = async (options) => {
+    state.walks++;
+    state.entered.resolve();
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    const aborted = Promise.withResolvers<never>();
+    const onAbort = () => aborted.reject(signal?.reason);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      await Promise.race([gate.promise, aborted.promise]);
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+    if (failWalks > 0) {
+      failWalks--;
+      throw new Error("walk failed");
+    }
+    return await walk(options);
+  };
+  return {
+    catalog,
+    dataRepo,
+    service,
+    state,
+    release() {
+      gate.resolve();
+    },
+    hold() {
+      gate = Promise.withResolvers<void>();
+      state.entered = Promise.withResolvers<void>();
+    },
+    failWalks(count: number) {
+      failWalks = count;
+    },
+    cleanup,
+  };
+}
+
+Deno.test("DataQueryService.query: allowStaleCatalog answers from the last complete catalog while the rebuild walks", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-read-");
+  using _cleanup = fx.cleanup;
+
+  const before = await fx.service.query('modelName == "late"', {
+    allowStaleCatalog: true,
+  });
+  assertEquals(before.length, 0, "the walk is held, so the pull is not in");
+  assertEquals(
+    (await fx.service.query('modelName == "ingest"', {
+      allowStaleCatalog: true,
+    })).length,
+    2,
+  );
+  assertEquals(fx.state.walks, 1, "stale reads share one walk");
+  assertEquals(fx.catalog.isPopulated(), false);
+
+  fx.release();
+  await waitFor(
+    () => fx.catalog.isPopulated(),
+    "the rebuild populates the catalog",
+  );
+  assertEquals(
+    (await fx.service.query('modelName == "late"', {
+      allowStaleCatalog: true,
+    })).length,
+    3,
+  );
+});
+
+Deno.test("DataQueryService.query: without allowStaleCatalog an invalidated catalog waits for the walk", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-blocking-");
+  using _cleanup = fx.cleanup;
+
+  let answered = false;
+  const pending = fx.service.query('modelName == "late"').then((results) => {
+    answered = true;
+    return results;
+  });
+  // a stale read returns once a walk is in flight, which the held walk is
+  await fx.service.query("true", { allowStaleCatalog: true });
+  assertEquals(answered, false, "the read waits while the walk is held");
+  assertEquals(fx.state.walks, 1);
+
+  fx.release();
+  assertEquals((await pending).length, 3);
+});
+
+Deno.test("DataQueryService.query: allowStaleCatalog still waits on a catalog never populated", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-stale-first-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  writeTypeData(dir, "test-model", 2, 1);
+  const service = new DataQueryService(
+    catalog,
+    new FileSystemUnifiedDataRepository(dir, undefined, catalog),
+  );
+
+  const results = await service.query('modelName == "ingest"', {
+    allowStaleCatalog: true,
+  });
+  assertEquals(results.length, 2);
+  assertEquals(catalog.isPopulated(), true);
+});
+
+Deno.test("DataQueryService.query: a stale read starts no walk beside an overtaken one, a waiting read does", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-overtaken-");
+  using _cleanup = fx.cleanup;
+
+  await fx.service.query("true", { allowStaleCatalog: true });
+  assertEquals(fx.state.walks, 1);
+  fx.catalog.invalidate();
+  await fx.service.query("true", { allowStaleCatalog: true });
+  assertEquals(fx.state.walks, 1, "the walk in flight will refresh the rows");
+
+  const waiting = fx.service.query('modelName == "late"');
+  await waitFor(() => fx.state.walks === 2, "the waiting read starts its walk");
+  fx.release();
+  assertEquals((await waiting).length, 3);
+  await fx.service.stopBackfills();
+});
+
+Deno.test("DataQueryService.query: after a failed background walk the next stale read waits, so a lasting failure reaches it", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-failed-");
+  using _cleanup = fx.cleanup;
+
+  fx.failWalks(2);
+  await fx.service.query("true", { allowStaleCatalog: true });
+  fx.release();
+  await fx.service.backfillsSettled();
+  assertEquals(fx.catalog.isPopulated(), false);
+
+  await assertRejects(
+    () => fx.service.query("true", { allowStaleCatalog: true }),
+    Error,
+    "walk failed",
+  );
+  assertEquals(
+    (await fx.service.query('modelName == "late"', {
+      allowStaleCatalog: true,
+    })).length,
+    3,
+    "the read waited for a walk that succeeded",
+  );
+  assertEquals(fx.state.walks, 3, "each failed walk left no entry to join");
+
+  fx.catalog.invalidate();
+  fx.hold();
+  await fx.service.query("true", { allowStaleCatalog: true });
+  assertEquals(
+    fx.catalog.isPopulated(),
+    false,
+    "a success restores stale reads",
+  );
+  const stopped = fx.service.stopBackfills();
+  fx.release();
+  await stopped;
+});
+
+Deno.test("DataQueryService.stopBackfills: aborts a walk still on disk, and stale reads after it start none", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-stop-");
+  using _cleanup = fx.cleanup;
+
+  await fx.service.query("true", { allowStaleCatalog: true });
+  await fx.state.entered.promise;
+  // never released: the walk's own signal must end it
+  await fx.service.stopBackfills();
+  assertEquals(fx.catalog.isPopulated(), false);
+  assertEquals(
+    (await fx.service.query('modelName == "late"', {
+      allowStaleCatalog: true,
+    })).length,
+    0,
+    "the aborted walk committed nothing",
+  );
+  assertEquals(fx.state.walks, 1, "a stale read after the stop starts no walk");
+  await assertRejects(
+    () => fx.service.query('modelName == "late"'),
+    DOMException,
+    undefined,
+    "a read that waits after the stop fails instead of walking",
+  );
+  assertEquals(fx.catalog.isPopulated(), false);
+  await fx.service.backfillsSettled();
+});
+
+Deno.test("DataQueryService.stopBackfills: waitMs bounds a walk that has not reached its next abort check", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-stop-cap-");
+  using _cleanup = fx.cleanup;
+  fx.release();
+  const busy = Promise.withResolvers<void>();
+  const walk = fx.dataRepo.findAllGlobal;
+  fx.dataRepo.findAllGlobal = async (options) => {
+    await busy.promise;
+    return await walk({ ...options, signal: undefined });
+  };
+
+  await fx.service.query("true", { allowStaleCatalog: true });
+  await fx.service.stopBackfills({ waitMs: 0 });
+  busy.resolve();
+  await fx.service.backfillsSettled();
+  assertEquals(fx.catalog.isPopulated(), false, "the walk wrote nothing");
+});
+
+Deno.test("DataQueryService.query: a stale read beside a rebuild leaves the event loop a turn before it reads", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-paced-");
+  using _cleanup = fx.cleanup;
+  await fx.service.query("true", { allowStaleCatalog: true });
+
+  const events: string[] = [];
+  // nothing before the pacer yields a macrotask, so only the pacer lets it run
+  setTimeout(() => events.push("timer"), 0);
+  await fx.service.query("true", {
+    allowStaleCatalog: true,
+    include: () => {
+      if (!events.includes("reads")) events.push("reads");
+      return Promise.resolve(true);
+    },
+  });
+  assertEquals(events, ["timer", "reads"]);
+
+  const stopped = fx.service.stopBackfills();
+  fx.release();
+  await stopped;
+});
+
+Deno.test("DataQueryService.query: a stale walk another service on the catalog started and lost makes this service's next read wait", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-failed-shared-");
+  using _cleanup = fx.cleanup;
+  const other = new DataQueryService(fx.catalog, fx.dataRepo);
+
+  fx.failWalks(1);
+  await other.query("true", { allowStaleCatalog: true });
+  fx.release();
+  await fx.service.backfillsSettled();
+  assertEquals(
+    (await fx.service.query('modelName == "late"', {
+      allowStaleCatalog: true,
+    })).length,
+    3,
+    "the read waited for a walk that succeeded",
+  );
+});
+
+Deno.test("DataQueryService.stopBackfills: reaches every service's walk on the catalog and refuses new ones", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-stop-all-");
+  using _cleanup = fx.cleanup;
+  const other = new DataQueryService(fx.catalog, fx.dataRepo);
+
+  const waiting = other.query('modelName == "late"');
+  await fx.state.entered.promise;
+  await fx.service.stopBackfills();
+  await assertRejects(() => waiting, DOMException);
+  await assertRejects(() => other.query('modelName == "late"'), DOMException);
+  assertEquals(fx.state.walks, 1, "the stopped catalog starts no walk");
+  assertEquals(fx.catalog.isPopulated(), false);
+});
+
+Deno.test("DataQueryService.query: an invalidation whose rows moved is never read stale", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-moved-");
+  using _cleanup = fx.cleanup;
+
+  fx.catalog.invalidate({ rowsMoved: true });
+  assertEquals(fx.catalog.wasPopulated(), false);
+  let answered = false;
+  const pending = fx.service.query('modelName == "late"', {
+    allowStaleCatalog: true,
+  }).then((results) => {
+    answered = true;
+    return results;
+  });
+  await fx.state.entered.promise;
+  assertEquals(answered, false, "the read waits for the walk");
+  fx.release();
+  assertEquals((await pending).length, 3);
+});
+
+Deno.test("DataQueryService.ensurePopulated: traces the population a read waits on", async () => {
+  await withCapturedSpans(async (spans) => {
+    const fx = await invalidatedAfterPull("swamp-query-populate-span-");
+    using _cleanup = fx.cleanup;
+    fx.release();
+    const setup = spans.length;
+    const since = () => spans.slice(setup);
+
+    await fx.service.query("true");
+    const populate = findSpan(since(), "swamp.data.catalog.populate");
+    assertEquals(
+      populate.attributes["swamp.data.catalog.populate.role"],
+      "ran",
+    );
+    const backfill = findSpan(since(), "swamp.data.catalog.backfill");
+    assert(isChildOf(backfill, populate));
+    assertEquals(
+      backfill.attributes["swamp.data.catalog.backfill.outcome"],
+      "populated",
+    );
+    assertEquals(backfill.attributes["swamp.data.catalog.backfill.rows"], 5);
+
+    fx.catalog.invalidate();
+    fx.hold();
+    await fx.service.query("true", { allowStaleCatalog: true });
+    const roles = since().filter((span) =>
+      span.name === "swamp.data.catalog.populate"
+    ).map((span) => span.attributes["swamp.data.catalog.populate.role"]);
+    assertEquals(roles, ["ran", "stale"]);
+
+    const stopped = fx.service.stopBackfills();
+    fx.release();
+    await stopped;
+    const outcomes = since().filter((span) =>
+      span.name === "swamp.data.catalog.backfill"
+    ).map((span) => span.attributes["swamp.data.catalog.backfill.outcome"]);
+    assertEquals(outcomes, ["populated", "aborted"]);
+  });
+});
+
 Deno.test("DataQueryService.refreshTypes: re-reads only the given types and keeps the catalog populated", async () => {
   const dir = Deno.makeTempDirSync({ prefix: "swamp-query-refresh-types-" });
   const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
@@ -8146,4 +8487,196 @@ Deno.test("DataQueryService.refreshTypes: removes a refreshed type's rows a pull
     1,
   );
   assertEquals(catalog.isPopulated(), true);
+});
+
+/** the WHERE clauses each catalog read is given; a whole-catalog read throws */
+function spyCatalogReads(catalog: CatalogStore): string[] {
+  const clauses: string[] = [];
+  const iterateFiltered = catalog.iterateFiltered.bind(catalog);
+  catalog.iterate = () => {
+    throw new Error("read the whole catalog");
+  };
+  catalog.iterateFiltered = (whereClause, params) => {
+    clauses.push(whereClause);
+    return iterateFiltered(whereClause, params);
+  };
+  return clauses;
+}
+
+function seedRunRows(catalog: CatalogStore): void {
+  let n = 0;
+  for (const run of ["run-a", "run-b"]) {
+    for (const job of ["build", "test"]) {
+      for (const step of ["compile", "lint"]) {
+        for (let version = 1; version <= 3; version++) {
+          n++;
+          catalog.upsert(makeRow({
+            id: `00000000-0000-1000-8000-${String(n).padStart(12, "0")}`,
+            data_name: "log",
+            version: n,
+            is_latest: 0,
+            workflow_run_id: run,
+            job_name: job,
+            step_name: step,
+            model_id: `model-${job}-${step}`,
+          }));
+          catalog.upsert(makeRow({
+            id: `00000000-0000-1000-9000-${String(n).padStart(12, "0")}`,
+            data_name: `item-${version}`,
+            version,
+            is_latest: 1,
+            workflow_run_id: run,
+            job_name: job,
+            step_name: step,
+            model_id: `model-${run}-${job}-${step}`,
+          }));
+        }
+      }
+    }
+  }
+  catalog.upsert(makeRow({ id: "uuid-no-run", data_name: "log" }));
+}
+
+const runKeys = (records: unknown) =>
+  (records as DataRecord[])
+    .map((r) =>
+      `${r.workflowRunId}/${r.jobName}/${r.stepName}/${r.name}@${r.version}`
+    )
+    .sort();
+
+Deno.test("DataQueryService pushdown: run, job, step, history name and version equalities return the same rows as CEL evaluation (swamp-club#5547)", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  seedRunRows(catalog);
+
+  // `|| false` keeps each equality out of the top-level conjuncts, so the
+  // second predicate of each pair is evaluated per row with no pushdown.
+  const pairs: [string, string][] = [
+    ['workflowRunId == "run-a"', '(workflowRunId == "run-a" || false)'],
+    ['jobName == "test"', '(jobName == "test" || false)'],
+    ['stepName == "lint"', '(stepName == "lint" || false)'],
+    ['workflowRunId == ""', '(workflowRunId == "" || false)'],
+    [
+      'name == "log" && version >= 0',
+      '(name == "log" || false) && version >= 0',
+    ],
+    ["version == 2", "(version == 2 || false)"],
+    [
+      'workflowRunId == "run-b" && jobName == "test" && stepName == "compile" && name == "log" && version == 21',
+      '(workflowRunId == "run-b" || false) && (jobName == "test" || false) && (stepName == "compile" || false) && (name == "log" || false) && (version == 21 || false)',
+    ],
+    [
+      'workflowRunId == "run-a" && isLatest == false',
+      '(workflowRunId == "run-a" || false) && isLatest == false',
+    ],
+  ];
+  for (const [pushed, unpushed] of pairs) {
+    const expected = runKeys(service.querySync(unpushed));
+    assertEquals(runKeys(service.querySync(pushed)), expected, pushed);
+  }
+  assertEquals(
+    runKeys(
+      service.querySync(
+        'workflowRunId == "run-b" && jobName == "test" && stepName == "compile" && name == "log" && version == 21',
+      ),
+    ),
+    ["run-b/test/compile/log@21"],
+  );
+  catalog.close();
+});
+
+Deno.test("DataQueryService pushdown: the dashboard step-log predicate filters every field in SQL, never reading the whole catalog (swamp-club#5547)", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  seedRunRows(catalog);
+  const clauses = spyCatalogReads(catalog);
+
+  const rows = service.querySync(
+    'workflowRunId == "run-a" && jobName == "build" && stepName == "lint" && name == "log" && version == 5',
+    { select: '{"content": content}', limit: 1 },
+  );
+  assertEquals(rows.length, 1);
+  assertEquals(clauses, [
+    "workflow_run_id = ? AND job_name = ? AND step_name = ? AND data_name = ? AND version = ?",
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService pushdown: a latest read pushes run columns but leaves name in CEL (swamp-club#5547)", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  seedRunRows(catalog);
+  const clauses = spyCatalogReads(catalog);
+
+  assertEquals(
+    runKeys(
+      service.querySync(
+        'workflowRunId == "run-a" && jobName == "test" && stepName == "lint" && name == "item-2"',
+      ),
+    ),
+    ["run-a/test/lint/item-2@2"],
+  );
+  assertEquals(clauses, [
+    "is_latest = ? AND workflow_run_id = ? AND job_name = ? AND step_name = ?",
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService pushdown: a literal run id and latestRun() are both applied (swamp-club#5547)", async () => {
+  using t = setupLatestRunTest();
+  const { catalog, service } = t;
+  const resolver = resolverOf({ deploy: "run-new" });
+  const clauses = spyCatalogReads(catalog);
+  assertEquals(
+    runIds(
+      await service.query(
+        'workflowRunId == latestRun("deploy") && workflowRunId == "run-new"',
+        { latestRunResolver: resolver.resolve },
+      ),
+    ),
+    ["run-new"],
+  );
+  assertEquals(
+    await service.query(
+      'workflowRunId == latestRun("deploy") && workflowRunId == "run-old"',
+      { latestRunResolver: resolver.resolve },
+    ),
+    [],
+  );
+  assertEquals(clauses, [
+    "is_latest = ? AND workflow_run_id = ? AND workflow_run_id = ?",
+    "is_latest = ? AND workflow_run_id = ? AND workflow_run_id = ?",
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService rename forwards: a latest read by the old name scoped to a run still follows the forward (swamp-club#5547)", async () => {
+  using t = setupRenameTest();
+  const { catalog, service, dataRepo, type, rename } = t;
+  const modelId = crypto.randomUUID();
+  const runId = crypto.randomUUID();
+  const data = Data.create({
+    name: "old",
+    contentType: "text/plain",
+    lifetime: "infinite",
+    garbageCollection: 10,
+    tags: { type: "resource", modelName: "ingest" },
+    ownerDefinition: {
+      ownerType: "model-method",
+      ownerRef: "test",
+      workflowRunId: runId,
+    },
+  });
+  await dataRepo.save(type, modelId, data, new TextEncoder().encode("old"));
+  await rename(modelId, "old", "new");
+  const clauses = spyCatalogReads(catalog);
+
+  assertEquals(
+    names(
+      service.querySync(`workflowRunId == "${runId}" && name == "old"`),
+    ),
+    ["new"],
+  );
+  assertEquals(clauses.some((c) => c.includes("data_name")), false);
+  catalog.close();
 });

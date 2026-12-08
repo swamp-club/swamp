@@ -182,6 +182,7 @@ export type {
 export {
   assertDatastoreExportConformance,
   assertLockConformance,
+  assertLockRetainConformance,
   assertLockTimeoutConformance,
   assertSyncServiceConformance,
   assertSyncServiceRoundTripConformance,

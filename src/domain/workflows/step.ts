@@ -221,10 +221,30 @@ export class Step {
 
   static fromData(data: StepInput): Step {
     const validated = StepSchema.parse(data);
-    const task = StepTask.fromData(validated.task);
+    return Step.assemble(
+      validated,
+      StepTask.fromData(validated.task),
+      TriggerCondition.fromData,
+    );
+  }
+
+  /** Workflow.fromSnapshot only: the data already passed StepSchema */
+  static fromValidData(data: StepData): Step {
+    return Step.assemble(
+      data,
+      StepTask.fromValidData(data.task),
+      TriggerCondition.fromValidData,
+    );
+  }
+
+  private static assemble(
+    validated: StepData,
+    task: StepTask,
+    condition: (data: TriggerConditionData) => TriggerCondition,
+  ): Step {
     const dependsOn = validated.dependsOn.map((d) => ({
       step: d.step,
-      condition: TriggerCondition.fromData(d.condition),
+      condition: condition(d.condition),
     }));
 
     const dataOutputOverrides: DataOutputOverride[] =

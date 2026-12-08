@@ -57,6 +57,7 @@ import {
   flushTwoPhasePush,
   localCacheComplete,
   type LockProgressWriter,
+  managedConfigResolutionFailure,
   ManagedConfigUnresolvedError,
   MODEL_LOCK_HEAD_MAX_BACKOFF_MS,
   MODEL_LOCK_MAX_BACKOFF_MS,
@@ -5086,6 +5087,39 @@ Deno.test("assertManagedConfigWritable: throws a typed error for an unresolved e
       "automatically",
   );
   assertEquals(caught.message.includes("Available types"), false);
+});
+
+Deno.test("managedConfigResolutionFailure: names the last failure until the base resolves", async () => {
+  const repo = resolve(`/repo-reason-${crypto.randomUUID()}`);
+  const marker = managedMarker(`@t${crypto.randomUUID().slice(0, 8)}/ds`);
+  assertEquals(managedConfigResolutionFailure(repo), undefined);
+  // a type that did not load gives no reason: the caller reports the tree
+  await ensureManagedConfigBase(repo, marker, undefined, {
+    autoResolve: false,
+  });
+  assertEquals(managedConfigResolutionFailure(repo), undefined);
+  const failing = {
+    resolvePath: (): string => {
+      throw new Error("config rejected.");
+    },
+    localPath: () => "",
+    datastorePath: () => "",
+    isDatastoreSubdir: () => false,
+    isExcluded: () => false,
+    config: () => ({ type: "filesystem", path: "/cache" }) as DatastoreConfig,
+  };
+  assertEquals(await ensureManagedConfigBase(repo, marker, failing), false);
+  assertEquals(managedConfigResolutionFailure(repo), "config rejected");
+  const resolver = {
+    resolvePath: (subdir: string) => join("/cache/ns", subdir),
+    localPath: () => "",
+    datastorePath: () => "",
+    isDatastoreSubdir: () => false,
+    isExcluded: () => false,
+    config: () => ({ type: "filesystem", path: "/cache" }) as DatastoreConfig,
+  };
+  assertEquals(await ensureManagedConfigBase(repo, marker, resolver), true);
+  assertEquals(managedConfigResolutionFailure(repo), undefined);
 });
 
 Deno.test("assertManagedConfigWritable: drops the legacy s3 pull hint from the reason", async () => {

@@ -421,7 +421,7 @@ function buildMigrateDeps(
     invalidateCatalog: () => {
       catalogStore = createCatalogStore(repoDir);
       try {
-        catalogStore.invalidate();
+        catalogStore.invalidate({ rowsMoved: true });
       } finally {
         catalogStore.close();
       }

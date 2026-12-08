@@ -25,6 +25,9 @@ export const SWAMP_MARKER_FILE = ".swamp.yaml";
 
 export const SWAMP_SOURCES_FILE = ".swamp-sources.yaml";
 
+/** the extension-workflows folder when neither the env nor .swamp.yaml names one */
+export const DEFAULT_WORKFLOWS_DIR = "extensions/workflows";
+
 export const SWAMP_CUSTOM_TOOLS_FILE = ".swamp-custom-tools.yaml";
 
 export const SWAMP_SUBDIRS = {

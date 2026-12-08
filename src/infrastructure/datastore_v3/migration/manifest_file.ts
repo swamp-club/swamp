@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { Utf8DecoderStream } from "../../../domain/utf8_stream_decoder.ts";
 import { TextLineStream } from "@std/streams";
 import { markErrorPaths } from "../../../domain/errors.ts";
 import {
@@ -67,7 +68,7 @@ export async function writeManifestFile(
 export async function readManifestFile(path: string): Promise<V2Manifest> {
   const file = await Deno.open(path, { read: true });
   const lines = file.readable
-    .pipeThrough(new TextDecoderStream())
+    .pipeThrough(new Utf8DecoderStream())
     .pipeThrough(new TextLineStream());
   let expected: number | undefined;
   const entries: V2ManifestEntry[] = [];

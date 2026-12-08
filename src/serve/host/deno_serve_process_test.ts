@@ -263,3 +263,9 @@ Deno.test("serveChildArgs: an OAuth client adds its id and the path of its secre
     false,
   );
 });
+
+Deno.test("linesOf: keeps a U+FEFF that starts a later chunk", async () => {
+  const lines = linesOf(bytes("a\n", "﻿b\n"));
+  assertEquals((await lines.read()).value, "a");
+  assertEquals((await lines.read()).value, "﻿b");
+});

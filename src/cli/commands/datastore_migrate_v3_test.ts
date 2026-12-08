@@ -17,10 +17,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { Command } from "@cliffy/command";
-import { exists } from "@std/fs";
-import { join } from "@std/path";
+import { exists, walk } from "@std/fs";
+import { dirname, join, relative } from "@std/path";
+import {
+  createInMemoryRemote,
+  type InMemoryRemote,
+} from "../../../packages/testing/in_memory_remote.ts";
+import { datastoreTypeRegistry } from "../../domain/datastore/datastore_type_registry.ts";
+import { FileLock } from "../../infrastructure/persistence/file_lock.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import "../../domain/models/models.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
@@ -86,4 +92,343 @@ Deno.test("datastore migrate-v3: rehearse, cutover and revert run through the co
   assertEquals(scans, 1);
   assertEquals(await datastoreFormat(store.repoDir), undefined);
   assertEquals(await exists(join(store.datastoreRoot, "data")), true);
+});
+
+/**
+ * a bucket datastore type over the in-memory reference, registered under a
+ * per-run name; its bucket holds a real v2 store's data
+ */
+async function withBucketRepo(
+  fn: (repoDir: string, remote: InMemoryRemote) => Promise<void>,
+  provider: {
+    namespaces?: string[];
+    dropRead?: boolean;
+    namespace?: string;
+    rootData?: boolean;
+    noBucket?: boolean;
+  } = {},
+): Promise<void> {
+  const typeName = `test-bucket-${crypto.randomUUID()}`;
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 100, keep: 10 },
+  ]);
+  const remote = createInMemoryRemote({ controlPlane: true });
+  const writerCache = await Deno.makeTempDir({ prefix: "swamp-mv3-writer-" });
+  const lockRoot = await Deno.makeTempDir({ prefix: "swamp-mv3-locks-" });
+  const ns = provider.namespace;
+  const nsOptions = ns === undefined ? undefined : { namespace: ns };
+  try {
+    const nsDir = ns === undefined ? writerCache : join(writerCache, ns);
+    for await (const entry of walk(join(store.datastoreRoot, "data"))) {
+      if (!entry.isFile || entry.name.startsWith("_catalog")) continue;
+      const rel = relative(store.datastoreRoot, entry.path);
+      await Deno.mkdir(dirname(join(nsDir, rel)), { recursive: true });
+      await Deno.copyFile(entry.path, join(nsDir, rel));
+    }
+    const writer = remote.connect(writerCache);
+    await writer.markDirty(nsOptions);
+    await writer.pushChanged(nsOptions);
+    if (provider.rootData) {
+      const rootCache = join(lockRoot, "root-writer");
+      const rel = join("data", "root-model", "root-data", "1", "raw");
+      await Deno.mkdir(dirname(join(rootCache, rel)), { recursive: true });
+      await Deno.writeTextFile(join(rootCache, rel), "the root's own");
+      const rootWriter = remote.connect(rootCache);
+      await rootWriter.markDirty();
+      await rootWriter.pushChanged();
+    }
+    datastoreTypeRegistry.register({
+      type: typeName,
+      name: "Test bucket",
+      description: "An in-memory bucket for migrate-v3",
+      isBuiltIn: false,
+      createProvider: () =>
+        ({
+          createLock: (_path: string, options?: Record<string, unknown>) =>
+            new FileLock(lockRoot, { ...options, sameHostPidCheck: false }),
+          createVerifier: () => ({
+            verify: () =>
+              Promise.resolve({
+                healthy: true,
+                message: "ok",
+                latencyMs: 1,
+                datastoreType: typeName,
+              }),
+          }),
+          resolveDatastorePath: () => lockRoot,
+          resolveCachePath: (repoDir: string) => join(repoDir, ".bucket-cache"),
+          createSyncService: (_repoDir: string, cachePath: string) => {
+            const service = remote.connect(cachePath);
+            return provider.dropRead
+              ? { ...service, readRemoteIndex: undefined }
+              : service;
+          },
+          datastoreControlPlaneStore: () =>
+            remote.datastoreControlPlaneStore!(),
+          listNamespaces: () => Promise.resolve(provider.namespaces ?? []),
+        }) as never,
+    });
+    const markerPath = join(store.repoDir, ".swamp.yaml");
+    await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+      swampVersion: "test",
+      initializedAt: new Date(0).toISOString(),
+    });
+    await Deno.writeTextFile(
+      markerPath,
+      (await Deno.readTextFile(markerPath)).trimEnd() + "\n" + [
+        "datastore:",
+        `  type: '${typeName}'`,
+        ...(ns === undefined ? [] : [`  namespace: ${ns}`]),
+        "  config:",
+        provider.noBucket ? "    region: eu-west-1" : "    bucket: test-bucket",
+      ].join("\n") + "\n",
+    );
+    // pulled through the path the command resolves, so its sync state is found
+    const cacheDir = join(await Deno.realPath(store.repoDir), ".bucket-cache");
+    await Deno.mkdir(cacheDir, { recursive: true });
+    await remote.connect(cacheDir).pullChanged(nsOptions);
+    await fn(store.repoDir, remote);
+  } finally {
+    datastoreTypeRegistry.invalidateType(typeName);
+    await Deno.remove(writerCache, { recursive: true }).catch(() => {});
+    await Deno.remove(lockRoot, { recursive: true }).catch(() => {});
+  }
+}
+
+Deno.test("datastore migrate-v3: rehearse reads a bucket datastore through its provider, and cutover refuses it without --to-prefix", async () => {
+  await withBucketRepo(async (repoDir) => {
+    const common = ["--repo-dir", repoDir, "--run", "bucket-run"];
+    await migrateV3(["rehearse", "--target", join(repoDir, "v3"), ...common]);
+    const run = JSON.parse(
+      await Deno.readTextFile(
+        join(repoDir, ".swamp", "migrate-v3", "bucket-run", "run.json"),
+      ),
+    );
+    assertEquals(run.source.kind, "bucket");
+    assertEquals(run.state, "rehearsed");
+    await assertRejects(
+      () => migrateV3(["cutover", "--target", join(repoDir, "v3"), ...common]),
+      Error,
+      "needs --to-prefix",
+    );
+  });
+});
+
+Deno.test("datastore migrate-v3: a bucket that holds another namespace refuses", async () => {
+  await withBucketRepo(async (repoDir) => {
+    await assertRejects(
+      () =>
+        migrateV3([
+          "rehearse",
+          "--target",
+          join(repoDir, "v3"),
+          "--repo-dir",
+          repoDir,
+        ]),
+      Error,
+      "also holds other-team",
+    );
+  }, { namespaces: ["other-team"] });
+});
+
+Deno.test("datastore migrate-v3: a bucket provider without the migration read members refuses, naming them", async () => {
+  await withBucketRepo(async (repoDir) => {
+    await assertRejects(
+      () =>
+        migrateV3([
+          "rehearse",
+          "--target",
+          join(repoDir, "v3"),
+          "--repo-dir",
+          repoDir,
+        ]),
+      Error,
+      "readRemoteIndex",
+    );
+  }, { dropRead: true });
+});
+
+/** a run left frozen and built, as a killed cut-over leaves one */
+async function leaveFrozen(repoDir: string, remote: InMemoryRemote) {
+  const runFile = join(
+    repoDir,
+    ".swamp",
+    "migrate-v3",
+    "bucket-run",
+    "run.json",
+  );
+  const run = JSON.parse(await Deno.readTextFile(runFile));
+  run.state = "built";
+  run.bucket = {
+    nonce: "frozen-nonce",
+    priorMarkerBase64: null,
+    freezePointFile: "freeze-point.json",
+  };
+  await Deno.writeTextFile(runFile, JSON.stringify(run));
+  remote.seedControlPlane(
+    "datastore-format",
+    new TextEncoder().encode(JSON.stringify({
+      format: 2,
+      minReaderFormat: 1000,
+      migrating: { nonce: "frozen-nonce", startedAt: "", host: "" },
+    })),
+  );
+}
+
+async function pointAt(repoDir: string, bucket: string) {
+  const markerPath = join(repoDir, ".swamp.yaml");
+  const text = await Deno.readTextFile(markerPath);
+  await Deno.writeTextFile(
+    markerPath,
+    text.replace(/bucket: [\w-]+/, `bucket: ${bucket}`),
+  );
+}
+
+Deno.test("datastore migrate-v3: revert of a frozen bucket run refuses once the config names another bucket, and reverts on the one it froze", async () => {
+  await withBucketRepo(async (repoDir, remote) => {
+    const common = ["--repo-dir", repoDir, "--run", "bucket-run"];
+    await migrateV3(["rehearse", "--target", join(repoDir, "v3"), ...common]);
+    await leaveFrozen(repoDir, remote);
+    await pointAt(repoDir, "another-bucket");
+    await assertRejects(
+      () => migrateV3(["revert", ...common]),
+      Error,
+      "point it back at the frozen datastore",
+    );
+    assertEquals(
+      remote.controlPlaneRecords().has("_control/datastore-format"),
+      true,
+    );
+    await pointAt(repoDir, "test-bucket");
+    await migrateV3(["revert", ...common]);
+    assertEquals(
+      remote.controlPlaneRecords().has("_control/datastore-format"),
+      false,
+    );
+  });
+});
+
+Deno.test("datastore migrate-v3: a bucket config that names no bucket refuses", async () => {
+  await withBucketRepo(async (repoDir) => {
+    await assertRejects(
+      () =>
+        migrateV3([
+          "rehearse",
+          "--target",
+          join(repoDir, "v3"),
+          "--repo-dir",
+          repoDir,
+        ]),
+      Error,
+      "config has no bucket set",
+    );
+  }, { noBucket: true });
+});
+
+Deno.test("datastore migrate-v3: a namespace's migration refuses while the bucket root holds v2 data of its own", async () => {
+  await withBucketRepo(async (repoDir) => {
+    await assertRejects(
+      () =>
+        migrateV3([
+          "rehearse",
+          "--target",
+          join(repoDir, "v3"),
+          "--repo-dir",
+          repoDir,
+        ]),
+      Error,
+      "root also holds 1 v2 objects",
+    );
+  }, { namespace: "team", namespaces: ["team"], rootData: true });
+});
+
+Deno.test("datastore migrate-v3: a namespace alone in its bucket rehearses", async () => {
+  await withBucketRepo(async (repoDir) => {
+    await migrateV3([
+      "rehearse",
+      "--target",
+      join(repoDir, "v3"),
+      "--repo-dir",
+      repoDir,
+    ]);
+  }, { namespace: "team", namespaces: ["team"] });
+});
+
+Deno.test("datastore migrate-v3: a bucket config already at format 3 refuses before reading the bucket", async () => {
+  await withBucketRepo(async (repoDir) => {
+    const markerPath = join(repoDir, ".swamp.yaml");
+    await Deno.writeTextFile(
+      markerPath,
+      (await Deno.readTextFile(markerPath)).replace(
+        "  config:",
+        "  format: 3\n  config:",
+      ),
+    );
+    await assertRejects(
+      () =>
+        migrateV3([
+          "rehearse",
+          "--target",
+          join(repoDir, "v3"),
+          "--repo-dir",
+          repoDir,
+        ]),
+      Error,
+      "already v3",
+    );
+  });
+});
+
+Deno.test("datastore migrate-v3: --full-read on a filesystem datastore refuses", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 100, keep: 10 },
+  ]);
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date(0).toISOString(),
+  });
+  await assertRejects(
+    () =>
+      migrateV3([
+        "rehearse",
+        "--target",
+        join(store.repoDir, "v3"),
+        "--full-read",
+        "--repo-dir",
+        store.repoDir,
+      ]),
+    Error,
+    "--full-read reads a bucket datastore",
+  );
+});
+
+Deno.test("datastore migrate-v3: finish refuses a run that switched no bucket datastore, and --to-prefix refuses a filesystem one (swamp-club#5512)", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+  ]);
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date().toISOString(),
+  });
+  const target = join(store.repoDir, "v3");
+  const common = ["--repo-dir", store.repoDir, "--run", "r1"];
+  await assertRejects(
+    () => migrateV3(["finish", ...common]),
+    Error,
+    "nothing to finish",
+  );
+  await migrateV3(["rehearse", "--target", target, ...common]);
+  await assertRejects(
+    () =>
+      migrateV3([
+        "cutover",
+        "--target",
+        target,
+        "--to-prefix",
+        "v3",
+        ...common,
+      ]),
+    Error,
+    "for a bucket datastore",
+  );
 });

@@ -140,6 +140,10 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             logger
               .info`Verifying migration ${e.runId}: the live v3 datastore against v2 as it was frozen`;
             break;
+          case "finish":
+            logger
+              .info`Finishing migration ${e.runId}: checking v2 for writes since the freeze`;
+            break;
         }
       },
       completed: (e) => {
@@ -154,6 +158,24 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             }s, verify ${seconds(data.verifyMs)}s)`;
             logger
               .info`Read ${data.filesRead} files, ${data.bytesRead} bytes`;
+            if (data.bucketRead !== undefined) {
+              const read = data.bucketRead;
+              if (read.mode === "rehearsal") {
+                logger
+                  .info`From the bucket, without its lock (advisory): ${read.trustedByVersion} cached files trusted by version, ${read.trustedByMd5} by MD5, ${read.fetched} fetched; ${read.controlPlaneFiles} control-plane files`;
+              } else {
+                logger
+                  .info`From the bucket, under the freeze: ${read.trustedByVersion} cached files trusted by version, ${read.trustedByMd5} by MD5, ${read.fetched} fetched; ${read.controlPlaneFiles} control-plane files`;
+              }
+              if (read.droppedNoObject > 0 || read.droppedFromCache > 0) {
+                logger
+                  .info`Left out: ${read.droppedNoObject} index entries with no object, ${read.droppedFromCache} cache files no longer in the index`;
+              }
+              if (read.indexDisagreements > 0) {
+                logger
+                  .warn`${read.indexDisagreements} objects differ from their index sha256; the objects' bytes were used`;
+              }
+            }
             logLeftBehind(logger, data.excluded);
             for (const refusal of data.refusals.slice(0, 20)) {
               logger.warn`Cannot move: ${refusal}`;
@@ -186,6 +208,20 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             break;
           }
           case "cutover":
+            if (data.bucket !== undefined) {
+              const bucket = data.bucket;
+              logger
+                .info`Switched to v3 at ${bucket.movedTo}: ${bucket.commits} commits seeded, through commit ${bucket.cursor}`;
+              logger.info`Writes were frozen for ${seconds(data.freezeMs)}s`;
+              for (const warning of bucket.warnings) logger.warn`${warning}`;
+              if (bucket.locksKept) {
+                logger
+                  .info`v2 stays locked against older swamp binaries for 7 days; finish the migration well before then`;
+              }
+              logger
+                .info`Next: swamp datastore migrate-v3 finish --run ${data.runId}, or migrate-v3 revert --run ${data.runId} to switch back`;
+              break;
+            }
             logger
               .info`Switched to v3 at ${data.targetPath}: ${data.versions} data versions and ${data.records} other records, ${data.changedSinceRehearsal} changed since the rehearsal`;
             logger.info`Writes were frozen for ${seconds(data.freezeMs)}s`;
@@ -194,8 +230,12 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               .info`To switch back: swamp datastore migrate-v3 revert --run ${data.runId}`;
             break;
           case "revert":
-            logger
-              .info`Switched back to v2: ${data.restored} paths restored`;
+            if (data.bucket) {
+              logger.info`Switched back to v2`;
+            } else {
+              logger
+                .info`Switched back to v2: ${data.restored} paths restored`;
+            }
             if (data.v3SetAside !== undefined) {
               logger
                 .info`Records written in the checkout after the switch were set aside in ${data.v3SetAside}`;
@@ -207,9 +247,31 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               logger
                 .warn`${data.commitsAfterSwitch} commits were written on v3 after the switch; they stay in the v3 datastore and are not on v2`;
             }
+            if (data.commitsUncounted) {
+              logger
+                .warn`The published v3 datastore could not be read back, so its commits since the switch were not counted; any there stay in v3 and are not on v2`;
+            }
             if (data.finishedCutover) {
               logger
                 .info`The cut-over that stopped part-way is undone; run cutover again when ready`;
+            }
+            break;
+          case "finish":
+            if (data.restoreMs !== undefined) {
+              logger
+                .info`Read the published v3 lineage again, to count its own commits, in ${
+                seconds(data.restoreMs)
+              }s`;
+            }
+            if (data.outcome === "finished") {
+              logger
+                .info`Migration ${data.runId} is finished: v2 stays moved, and its objects stay until you delete them`;
+            } else {
+              for (const key of data.lateWrites.slice(0, 20)) {
+                logger.warn`Changed on v2 after the freeze: ${key}`;
+              }
+              logger
+                .warn`v2 changed after the freeze and v3 had no commits of its own, so the migration was reverted: v2 is live again. Migrate again later`;
             }
             break;
           case "verify": {

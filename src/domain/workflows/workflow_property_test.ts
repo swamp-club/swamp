@@ -405,6 +405,25 @@ Deno.test("property: serialization round-trips every workflow field", () => {
   );
 });
 
+// compares whole aggregates, so a field fromSnapshot drops fails here even
+// when toData never shows it
+Deno.test("property: a workflow rebuilt from its snapshot equals one rebuilt through the schemas", () => {
+  fc.assert(
+    fc.property(
+      arbWorkflowName,
+      arbWorkflowShape,
+      fc.array(arbTriggerCondition, { minLength: 1, maxLength: 4 }),
+      (name, shape, conditions) => {
+        const original = buildWorkflow(name, shape, conditions);
+        const rebuilt = Workflow.fromSnapshot(original.snapshot());
+        assertEquals(rebuilt, Workflow.fromData(original.toData()));
+        assertEquals(rebuilt.toData(), original.toData());
+      },
+    ),
+    { numRuns: 200 },
+  );
+});
+
 Deno.test("property: round-tripped workflow exposes the same accessors", () => {
   fc.assert(
     fc.property(

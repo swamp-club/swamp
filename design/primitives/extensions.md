@@ -600,7 +600,16 @@ Two more optional fields appear whether or not enrichment ran
 - `onDiskVersion` is present when the version in the extension's on-disk
   manifest differs from the version the lockfile pins, so the loaded code is not
   what the lockfile pins. Log mode shows `(on disk vX)` on the row, then a
-  remedy line.
+  remedy line. `findStalePulledExtensions`
+  (`src/infrastructure/persistence/installed_entries.ts`) applies the same rule
+  for the startup warning, which names each such extension with both versions
+  and `swamp extension install`, or the reinstall paths for an auto-resolved
+  one. Like the missing-files warning it runs once per process at startup, so a
+  teammate's pin bump warns on every command until this checkout runs install.
+  Both need a resolved managed config base; while an extension-backed datastore
+  cannot resolve, only its own extension is checked, from the in-repo lockfile,
+  and the remedy is `swamp extension pull <name>@<pin> --force`, since install
+  refuses until the base resolves.
 - `autoResolved: true` marks an entry that comes only from the transitional
   in-repo auto-resolve lockfile, not the team's. Log mode shows
   `(auto-resolved)` on the row. `update`, `rm` and `install` act on the team's

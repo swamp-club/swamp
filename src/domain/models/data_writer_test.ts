@@ -7472,3 +7472,37 @@ Deno.test("carryContentRefStamp: a wrapper stamps the writer it wraps; a writer 
   });
   assertEquals(stampsContentRef(carryContentRefStamp(plain(), plain())), false);
 });
+
+async function streamedLines(
+  ...chunks: string[]
+): Promise<{ lines: string[]; callbackLines: string[] }> {
+  const lines: string[] = [];
+  const callbackLines: string[] = [];
+  await withDurableAllocation(undefined, async (repo) => {
+    const { createFileWriter } = createFileWriterFactory(
+      repo,
+      modelType,
+      modelId,
+      testFiles,
+      undefined,
+      undefined,
+      { onLine: (_name, line) => callbackLines.push(line) },
+    );
+    await createFileWriter("log", "test-log").writeStream(streamOf(...chunks), {
+      onLine: (line) => lines.push(line),
+    });
+  });
+  return { lines, callbackLines };
+}
+
+Deno.test("DataWriter.writeStream: a U+FEFF starting a later chunk reaches onLine and callbacks.onLine", async () => {
+  const { lines, callbackLines } = await streamedLines("a\n", "﻿b\n");
+  assertEquals(lines, ["a", "﻿b"]);
+  assertEquals(callbackLines, ["a", "﻿b"]);
+});
+
+Deno.test("DataWriter.writeStream: a BOM leading the stream is not handed to onLine", async () => {
+  const { lines, callbackLines } = await streamedLines("﻿a\n", "b\n");
+  assertEquals(lines, ["a", "b"]);
+  assertEquals(callbackLines, ["a", "b"]);
+});

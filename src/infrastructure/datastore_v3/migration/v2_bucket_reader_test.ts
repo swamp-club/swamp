@@ -456,7 +456,11 @@ Deno.test("readV2BucketTree: copies the control plane without heartbeats, writer
       "datastore-format",
     ]
   ) {
-    w.remote.seedControlPlane(key, encode(key));
+    // The format marker has to be one a v2 sync can read.
+    w.remote.seedControlPlane(
+      key,
+      encode(key === "datastore-format" ? '{"format":2}' : key),
+    );
   }
   const { report, freezePoint } = await w.read();
   assertEquals(report.controlPlaneFiles, 1);

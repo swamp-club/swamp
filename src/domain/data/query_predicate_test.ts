@@ -27,6 +27,7 @@ import {
   collectLatestRunWorkflows,
   collectModelReferences,
   collectRootIdentifiers,
+  extractIntegerEquality,
   extractModelCall,
   extractModelNameEquality,
   extractStringEquality,
@@ -135,6 +136,33 @@ Deno.test("extractStringEquality: finds the named field among AND conjuncts", ()
 
 Deno.test("extractStringEquality: ignores a non-string literal", () => {
   assertEquals(extractStringEquality(ast("specName == 3"), "specName"), null);
+});
+
+Deno.test("extractIntegerEquality: finds an int literal among AND conjuncts in either operand order", () => {
+  assertEquals(
+    extractIntegerEquality(ast('name == "log" && version == 279'), "version"),
+    279,
+  );
+  assertEquals(
+    extractIntegerEquality(ast('7 == version && name == "log"'), "version"),
+    7,
+  );
+});
+
+Deno.test("extractIntegerEquality: leaves a double, a string, an unsafe int, an OR or a negation in CEL", () => {
+  for (
+    const expr of [
+      "version == 3.0",
+      'version == "3"',
+      "version == 9007199254740993",
+      'version == 3 || name == "log"',
+      "!(version == 3)",
+      "version >= 3",
+      "specName == 3",
+    ]
+  ) {
+    assertEquals(extractIntegerEquality(ast(expr), "version"), null, expr);
+  }
 });
 
 Deno.test('extractTypeTagEquality: reads tags.type, tags["type"] and dataType equalities (swamp-club#4177)', () => {

@@ -39,8 +39,8 @@ import { UserError } from "../../domain/errors.ts";
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
   resolveRepoDir,
+  searchOutputMode,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -94,7 +94,7 @@ async function crossWorkspaceSearchAction(
     );
   }
   const ctx = createContext(options as GlobalOptions, ["workflow", "search"]);
-  const mode = interactiveOutputMode(ctx);
+  const { mode, picker } = searchOutputMode(ctx);
   const workspaces: "all" | string[] = options.allWorkspaces === true
     ? "all"
     : options.workspace as string[];
@@ -104,10 +104,9 @@ async function crossWorkspaceSearchAction(
 
   // as in a current-repo search, the picker gets everything and filters as
   // the user types
-  const picker = mode === "log";
   const renderer = createCrossWorkspaceWorkflowSearchRenderer(
     mode,
-    picker ? { pickerQuery: query ?? "" } : {},
+    picker ? { pickerQuery: query ?? "" } : { interactive: false },
   );
   await consumeStream(
     crossWorkspaceWorkflowSearch(
@@ -151,7 +150,7 @@ export async function workflowSearchAction(
     );
     // a remote search prints a plain list and never starts the picker
     const renderer = createWorkflowSearchRenderer(
-      interactiveOutputMode(ctx),
+      searchOutputMode(ctx).mode,
       undefined,
       { interactive: false },
     );
@@ -161,7 +160,7 @@ export async function workflowSearchAction(
     });
     return;
   }
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching workflows with query: ${query ?? "(none)"}`;
 
@@ -177,11 +176,11 @@ export async function workflowSearchAction(
     currentWorkspace: createCurrentWorkspaceLookup(repoDir),
   };
 
-  const fetchPreview = effectiveMode === "log"
-    ? createWorkflowFetchPreview(repo)
-    : undefined;
+  const fetchPreview = picker ? createWorkflowFetchPreview(repo) : undefined;
 
-  const renderer = createWorkflowSearchRenderer(effectiveMode, fetchPreview);
+  const renderer = createWorkflowSearchRenderer(effectiveMode, fetchPreview, {
+    interactive: picker,
+  });
   await consumeStream(
     workflowSearch(libCtx, deps, { query }),
     renderer.handlers(),
@@ -218,7 +217,12 @@ export const workflowSearchCommand = withRemoteOptions(
     .name("search")
     .alias("list")
     .description(
-      "Search for workflows in this repo or in registered workspaces",
+      "Search for workflows in this repo or in registered workspaces\n\n" +
+        "In a terminal this opens a picker. Piped or redirected, it prints a " +
+        "plain list and exits; across workspaces that is one line per " +
+        "workflow: name, job and step counts, workspace (marked untrusted " +
+        "where it applies) and tags. Without a " +
+        "terminal on stdin the output is JSON.",
     )
     .example("Browse all workflows", "swamp workflow search")
     .example("Search by keyword", "swamp workflow search deploy")
@@ -234,6 +238,10 @@ export const workflowSearchCommand = withRemoteOptions(
     .example(
       "Search every registered workspace",
       "swamp workflow search deploy --all-workspaces",
+    )
+    .example(
+      "Filter every registered workspace's results with grep",
+      "swamp workflow search --all-workspaces | grep deploy",
     )
     .example(
       "Search named workspaces",

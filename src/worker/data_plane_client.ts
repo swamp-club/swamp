@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { Utf8DecoderStream } from "../domain/utf8_stream_decoder.ts";
 import { createTlsHttpClient } from "../cli/remote_run.ts";
 import {
   observationOutcome,
@@ -606,7 +607,7 @@ async function readStreamedList(
   let pending: string[] = [];
   if (response.body) {
     for await (
-      const chunk of response.body.pipeThrough(new TextDecoderStream())
+      const chunk of response.body.pipeThrough(new Utf8DecoderStream())
     ) {
       let start = 0;
       let newline = chunk.indexOf("\n");

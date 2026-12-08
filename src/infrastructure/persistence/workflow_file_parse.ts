@@ -22,6 +22,7 @@ import {
   Workflow,
   type WorkflowData,
 } from "../../domain/workflows/workflow.ts";
+import { isWorkflowDocument } from "../../domain/workflows/workflow_document.ts";
 
 export type WorkflowFileParse =
   | { kind: "workflow"; workflow: Workflow }
@@ -33,10 +34,20 @@ export function isPrimaryWorkflowFileName(name: string): boolean {
   return name.startsWith("workflow-") && name.endsWith(".yaml");
 }
 
-export function parseWorkflowText(text: string): WorkflowFileParse {
+/**
+ * requireJobs reads a document without a top-level jobs key as empty, as the
+ * extension workflow repository skips manifests and data files it ships
+ */
+export function parseWorkflowText(
+  text: string,
+  options: { readonly requireJobs?: boolean } = {},
+): WorkflowFileParse {
   try {
     const data = parseYaml(text) as WorkflowData | null;
     if (!data) return { kind: "empty" };
+    if (options.requireJobs && !isWorkflowDocument(data)) {
+      return { kind: "empty" };
+    }
     return { kind: "workflow", workflow: Workflow.fromData(data) };
   } catch (error) {
     return { kind: "broken", error };

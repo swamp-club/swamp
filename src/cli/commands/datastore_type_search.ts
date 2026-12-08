@@ -28,7 +28,7 @@ import { createDatastoreTypeSearchRenderer } from "../../presentation/renderers/
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
+  searchOutputMode,
 } from "../context.ts";
 import { listDatastoreTypes } from "../../domain/datastore/datastore_types.ts";
 import { datastoreTypeRegistry } from "../../domain/datastore/datastore_type_registry.ts";
@@ -44,7 +44,7 @@ export async function datastoreTypeSearchAction(
     "datastore",
     "type-search",
   ]);
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching datastore types with query: ${query ?? "(none)"}`;
 
@@ -55,7 +55,9 @@ export async function datastoreTypeSearchAction(
     getDatastoreTypes: () => datastoreTypes,
   };
 
-  const renderer = createDatastoreTypeSearchRenderer(effectiveMode);
+  const renderer = createDatastoreTypeSearchRenderer(effectiveMode, {
+    interactive: picker,
+  });
   await consumeStream(
     datastoreTypeSearch(libCtx, deps, { query }),
     renderer.handlers(),

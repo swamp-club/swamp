@@ -1394,6 +1394,63 @@ Deno.test("runIndexSnapshot: reuses the snapshot while the index and records are
   });
 });
 
+Deno.test("runIndexSnapshot: keeps the empty snapshot of a workflow that has never run, and reloads once its first run is saved", async () => {
+  await withTempDir(async (dir) => {
+    let offset = 0;
+    const repo = new YamlWorkflowRunRepository(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      () => Date.now() + offset,
+    );
+    const workflow = createTestWorkflow();
+
+    const empty = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(empty.size, 0);
+    assertStrictEquals(await repo.runIndexSnapshot(workflow.id), empty);
+
+    const run = WorkflowRun.create(workflow);
+    run.start();
+    await repo.save(workflow.id, run);
+    offset = 60_000;
+    const settled = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(settled.runs.map((r) => r.summary.id), [run.id]);
+    assertStrictEquals(await repo.runIndexSnapshot(workflow.id), settled);
+  });
+});
+
+Deno.test("runIndexSnapshot: keeps the empty snapshot of a records directory with no records once its mtime is settled, and sees a record saved into it", async () => {
+  await withTempDir(async (dir) => {
+    let offset = 0;
+    const repo = new YamlWorkflowRunRepository(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      () => Date.now() + offset,
+    );
+    const workflow = createTestWorkflow();
+    await Deno.mkdir(runsDirOf(dir, workflow.id), { recursive: true });
+
+    // Just created: too recent to trust, so each read builds a new one.
+    const fresh = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(fresh.size, 0);
+    assertNotStrictEquals(await repo.runIndexSnapshot(workflow.id), fresh);
+
+    offset = 60_000;
+    const empty = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(empty.size, 0);
+    assertStrictEquals(await repo.runIndexSnapshot(workflow.id), empty);
+
+    const run = WorkflowRun.create(workflow);
+    run.start();
+    await repo.save(workflow.id, run);
+    const saved = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(saved.runs.map((r) => r.summary.id), [run.id]);
+  });
+});
+
 Deno.test("runIndexSnapshot: looks up unreadable records when it builds a snapshot, not when it reuses one (swamp-club#3617)", async () => {
   await withTempDir(async (dir) => {
     let offset = 0;
@@ -1918,6 +1975,42 @@ Deno.test("findGlobalByStatus: returns only runs matching the target status", as
     assertEquals(found.length, 1);
     assertEquals(found[0].run.id, running.id);
     assertEquals(found[0].run.status, "running");
+  });
+});
+
+Deno.test("findGlobalByStatus: finds the same runs with a live signal as without one", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const running = WorkflowRun.create(workflow);
+    running.start();
+    await repo.save(workflow.id, running);
+
+    const found = await repo.findGlobalByStatus(
+      "running",
+      undefined,
+      new AbortController().signal,
+    );
+
+    assertEquals(found.map((f) => f.run.id), [running.id]);
+  });
+});
+
+Deno.test("findGlobalByStatus: an aborted signal rejects with its reason", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const running = WorkflowRun.create(workflow);
+    running.start();
+    await repo.save(workflow.id, running);
+    const controller = new AbortController();
+    controller.abort(new DOMException("client went away", "AbortError"));
+
+    await assertRejects(
+      () => repo.findGlobalByStatus("running", undefined, controller.signal),
+      DOMException,
+      "client went away",
+    );
   });
 });
 

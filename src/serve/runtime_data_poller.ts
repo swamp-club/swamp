@@ -18,7 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { getLogger } from "@logtape/logtape";
-import { withPollCycleSpan } from "../infrastructure/tracing/mod.ts";
+import {
+  setActiveSpanAttributes,
+  withPollCycleSpan,
+} from "../infrastructure/tracing/mod.ts";
 import type { DatastoreSyncService } from "../domain/datastore/datastore_sync_service.ts";
 import {
   gatedPull,
@@ -152,6 +155,9 @@ export class RuntimeDataPoller {
         logger
           .info`Runtime data poller: ${count} file(s) updated, invalidating catalog`;
         this.#catalogInvalidate();
+        setActiveSpanAttributes({
+          "swamp.serve.poll.catalog_invalidated": true,
+        });
       }
       if (pulled) await this.#followUp(count);
       this.#logHeapStats();

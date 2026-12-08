@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { Utf8DecoderStream } from "../../domain/utf8_stream_decoder.ts";
 import { serveIdKey } from "../../domain/serve/managed_serve.ts";
 import {
   getSwampLogger,
@@ -50,7 +51,7 @@ export function linesOf(
   maxChars: number = MAX_LINE_CHARS,
 ): ReadableStreamDefaultReader<string> {
   return bytes
-    .pipeThrough(new TextDecoderStream())
+    .pipeThrough(new Utf8DecoderStream())
     .pipeThrough(boundedLines(maxChars))
     .getReader();
 }

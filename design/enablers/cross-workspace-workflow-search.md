@@ -26,11 +26,21 @@ swamp workflow search deploy --all-workspaces
 swamp workflow search uses:@swamp/aws/s3 --workspace misty-heron
 ```
 
-The picker, JSON and footer work as `behavior search --all-workspaces` does:
-results grouped by workspace, an `(untrusted)` marker, skipped workspaces with
-their reasons, and the count of files a scan could not read. Without either
-flag, `workflow search` searches the current repo as today, through the new
-matcher.
+The picker, plain list, JSON and footer work as
+`behavior search --all-workspaces` does: results grouped by workspace, picker
+rows that lead with the name and mark an untrusted workspace with `!`, an
+`(untrusted)` marker in the preview, plain list and log output, skipped
+workspaces with their reasons, and the count of files a scan could not read. A
+plain-list row shows job and step counts where a behavior row shows its type,
+and the plain list ends with the same "Not searched" lines as the picker.
+Without either flag, `workflow search` searches the current repo as today,
+through the new matcher.
+
+In the picker, current repo and across workspaces, the rows `matchWorkflow`
+accepts are the matches and the header counts them alone. The similar rows
+below the divider are fuzzy matches over the name only. A description, the
+workspace name or the UUID id would let almost any short query match as a
+subsequence; the word pass already matches a description or id by substring.
 
 On the start page, the **Search behaviors** tab becomes **Search**, with an
 All / Behaviors / Workflows choice beside the workspace picker. Results stay
@@ -145,8 +155,60 @@ unchanged. The architecture rule holds the static import closure of the parse
 and scan modules, type imports included, clear of the extension loader, the
 datastore resolver and the workflow repository; a barrel import in that closure
 is the usual way it breaks. `YamlWorkflowRepository` calls the same parser, so a file reads the
-same in both places. Extension-provided workflows are not searched, since a
-scan never loads extensions.
+same in both places.
+
+### The extension-workflows folder
+
+After `workflows/`, the workflow walk lists the folder the marker's
+`workflowsDir` names, or `extensions/workflows` when it names none: the folder
+`ExtensionWorkflowRepository` reads locally, and where a repo such as swamp's
+own (`workflowsDir: verification`) keeps hand-written workflows. Its files are
+plain YAML, so reading them loads no extension. `SWAMP_WORKFLOWS_DIR` is not
+applied: it configures the searching process, not another workspace.
+
+- **Containment.** The marker is input from another repo. The folder is
+  resolved to its real path, which must lie within the workspace's real
+  folder, and the walk lists that checked path, never the unresolved name.
+  Each file is then read with the boundary check above, so a link inside it
+  is read only when it stays in the workspace. A folder outside, through `..`,
+  an absolute path or a link, is never walked.
+- **Listing.** As `ExtensionWorkflowRepository` does: nested folders in name
+  order, `.yaml` and `.yml`, manifest file names skipped, and a document
+  without a top-level `jobs` key read as empty, not broken.
+- **Precedence.** As `CompositeWorkflowRepository` does: a workflow in
+  `workflows/` wins a name over one in this folder, and within it the first in
+  walk order wins. Precedence is applied in the scan, before the query, so a
+  shadowed copy never matches. When the folder is `workflows/` or lies above
+  it (such as `.`), the walk reads `workflows/` like the local repository
+  does, nested and non-`workflow-*` files included, and skips only the files
+  the `workflows/` listing already read.
+- **Limits.** The folder shares the file, entry, depth and byte limits with
+  `workflows/`, but a limit it crosses drops only its own summaries: the
+  workspace stays `scanned` with the `workflows/` results, and the folder is
+  reported `too_large`; a folder that cannot be listed is reported
+  `unreadable` the same way. A workspace that searched cleanly before keeps its
+  results however large or unreadable its extension folder is.
+
+### What a scan leaves unsearched
+
+A `scanned` workspace carries `unsearched` when a folder that may hold its
+workflows was not read, so a partial search never reads as a clean count:
+
+- `workflows_dir` with `outside_workspace`, `unreadable` (including a
+  `workflowsDir` that is not a string, shown as `(not a string)` and never
+  converted) or `too_large` and its limit;
+- `extension_sources`, when `.swamp-sources.yaml` exists, since its folders
+  are resolved only by loading the sources;
+- `pulled_extensions`, when a pulled extension holds a `workflows` folder with
+  an entry in it. Pull scaffolds an empty `workflows` folder for every
+  extension, so an empty one does not count. Names nest (`@scope/name/sub`), so
+  the whole `.swamp/pulled-extensions` tree is walked within the entry and depth
+  limits.
+
+The last two check names only: the sources file and the lockfile are never
+read, and a link, an error or a crossed limit counts as present. JSON output carries `unsearched` on the `scanned`
+entry, absent when empty; log mode lists each partly searched workspace under
+"Not searched:".
 
 ## The index
 
@@ -244,7 +306,12 @@ text reaches a task, brief or launch prompt.
 - `uses:` compares the recorded reference as written. `modelIdOrName` may hold
   a definition's id, and resolving an id to a name would need another file's
   row, so `uses:<name>` misses a step that names its definition by id.
-- Workflows from extensions are not searched.
+- Workflows from extension sources and pulled extensions are not searched; a
+  workspace holding them is reported with `unsearched`.
+- An extension-workflows folder outside the workspace is not searched, though
+  the local repo reads it; it is reported `outside_workspace`.
+- A link to a workflow file outside the workspace is counted broken, where
+  `ExtensionWorkflowRepository` follows it.
 - A managed-config workspace is skipped, as for behaviors.
 
 ## Where the code will live

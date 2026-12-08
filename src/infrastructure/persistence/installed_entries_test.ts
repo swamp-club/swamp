@@ -21,6 +21,7 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
   findMissingPulledExtensions,
+  findStalePulledExtensions,
   isAbsentFromDisk,
   MISSING_FILES_SAMPLE_SIZE,
   otherLockfileNames,
@@ -690,4 +691,95 @@ Deno.test("otherLockfileNames: a torn other lockfile is retried once, then repor
       );
     },
   );
+});
+
+async function writeManifest(
+  repo: string,
+  name: string,
+  version: string | null,
+): Promise<void> {
+  const path = join(repo, pulled(name, "manifest.yaml"));
+  await Deno.mkdir(join(path, ".."), { recursive: true });
+  const versionLine = version === null ? "" : `version: ${version}\n`;
+  await Deno.writeTextFile(path, `name: '${name}'\n${versionLine}`);
+}
+
+Deno.test("findStalePulledExtensions: reports an on-disk version older or newer than the pin, in lockfile order", async () => {
+  const repo = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    await writeManifest(repo, "@a/older", "2026.05.26.1");
+    await writeManifest(repo, "@a/matching", "2026.10.23.1");
+    await writeManifest(repo, "@a/newer", "2026.12.01.1");
+    const entries = {
+      "@a/older": entry("2026.10.23.1"),
+      "@a/matching": entry("2026.10.23.1"),
+      "@a/newer": entry("2026.10.23.1"),
+    };
+
+    const found = findStalePulledExtensions(repo, {
+      entries,
+      localOnly: new Set(["@a/newer"]),
+    });
+
+    assertEquals(found, [
+      {
+        name: "@a/older",
+        onDiskVersion: "2026.05.26.1",
+        pinnedVersion: "2026.10.23.1",
+        autoResolved: false,
+      },
+      {
+        name: "@a/newer",
+        onDiskVersion: "2026.12.01.1",
+        pinnedVersion: "2026.10.23.1",
+        autoResolved: true,
+      },
+    ]);
+  } finally {
+    await removeTempDir(repo);
+  }
+});
+
+Deno.test("findStalePulledExtensions: skips constraint and empty pins, missing manifests and manifests without a version", async () => {
+  const repo = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    await writeManifest(repo, "@a/constraint", "2026.05.26.1");
+    await writeManifest(repo, "@a/empty", "2026.05.26.1");
+    await writeManifest(repo, "@a/unversioned", null);
+    const entries = {
+      "@a/constraint": entry("^2026.10.23.1"),
+      "@a/empty": entry(""),
+      "@a/no-manifest": entry("2026.10.23.1"),
+      "@a/unversioned": entry("2026.10.23.1"),
+    };
+
+    assertEquals(
+      findStalePulledExtensions(repo, { entries, localOnly: new Set() }),
+      [],
+    );
+  } finally {
+    await removeTempDir(repo);
+  }
+});
+
+Deno.test("findStalePulledExtensions: a name outside the pulled root is never read", async () => {
+  const repo = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    const outside = join(repo, "outside");
+    await Deno.mkdir(outside, { recursive: true });
+    await Deno.writeTextFile(
+      join(outside, "manifest.yaml"),
+      "name: '@a/escape'\nversion: 2026.01.01.1\n",
+    );
+    const escaping = "../../outside";
+    assertEquals(
+      findStalePulledExtensions(repo, {
+        entries: { [escaping]: entry("2026.10.23.1") },
+        localOnly: new Set(),
+      }),
+      [],
+    );
+  } finally {
+    await removeTempDir(repo);
+  }
 });

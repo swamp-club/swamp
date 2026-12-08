@@ -151,7 +151,10 @@ function isV3File(rel: string): boolean {
 const PINNED_V3_IMPORTERS: readonly string[] = [
   // migrate-v3 builds a v3 datastore from a v2 one; it runs only when invoked
   "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/migration_post_verify.ts",
+  "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/bucket_switch.ts",
   "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/migration_runner.ts",
+  "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/v2_freeze.ts",
+  "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts",
   // swamp-club#3250, the shared typed staging route: type-only imports of
   // `TypedChange`, which a repository's builder returns and the commit-log
   // adapter's registered stager takes. Nothing runs v3 code through them
@@ -1141,6 +1144,8 @@ Deno.test("datastore v3: only the replica target resolver calls replicaPaths()",
  * gives a bucket datastore its replica (swamp-club#3534).
  */
 const PINNED_REPLICA_TARGET_RESOLVER_USERS: readonly string[] = [
+  // names where a migrated v2 datastore moved, for its marker; never a replica
+  "src/infrastructure/datastore_v3/migration/bucket_switch.ts",
   "src/infrastructure/datastore_v3/v3_datastore_binding.ts",
 ];
 

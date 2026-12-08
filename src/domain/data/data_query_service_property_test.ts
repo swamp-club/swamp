@@ -542,3 +542,81 @@ Deno.test("property: keyset pages of a sorted query concatenate to the whole sor
     { numRuns: 60 },
   );
 });
+
+Deno.test("property: run, job, step, history name and version pushdown returns the rows CEL evaluation does (swamp-club#5547)", () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-run-prop-" });
+  using _cleanup = {
+    [Symbol.dispose]() {
+      try {
+        Deno.removeSync(dir, { recursive: true });
+      } catch (error) {
+        // Windows refuses while V8 still holds the SQLite handle.
+        if (Deno.build.os !== "windows") throw error;
+      }
+    },
+  };
+  const arbRunValue = fc.constantFrom("", "r1", "r2");
+  const arbConjunct = fc.oneof(
+    arbRunValue.map((v) => `workflowRunId == ${JSON.stringify(v)}`),
+    fc.constantFrom("", "j1", "j2").map((v) =>
+      `jobName == ${JSON.stringify(v)}`
+    ),
+    fc.constantFrom("", "s1", "s2").map((v) =>
+      `stepName == ${JSON.stringify(v)}`
+    ),
+    fc.constantFrom("log", "out", "none").map((v) =>
+      `name == ${JSON.stringify(v)}`
+    ),
+    fc.integer({ min: 0, max: 4 }).map((v) => `version == ${v}`),
+    fc.constant("isLatest == false"),
+  );
+  fc.assert(
+    fc.property(
+      fc.array(
+        fc.record({
+          run: arbRunValue,
+          job: fc.constantFrom("", "j1", "j2"),
+          step: fc.constantFrom("", "s1", "s2"),
+          name: fc.constantFrom("log", "out"),
+          version: fc.integer({ min: 1, max: 4 }),
+          latest: fc.boolean(),
+        }),
+        { maxLength: 20 },
+      ),
+      fc.array(arbConjunct, { minLength: 1, maxLength: 4 }),
+      (rows, conjuncts) => {
+        const catalog = new CatalogStore(
+          join(dir, `${crypto.randomUUID()}.db`),
+        );
+        try {
+          catalog.markPopulated();
+          rows.forEach((row, i) => {
+            catalog.upsert({
+              ...makeRow(row.version, row.step),
+              is_latest: row.latest ? 1 : 0,
+              is_step_latest: row.latest ? 1 : 0,
+              model_id: `m${i}`,
+              data_name: row.name,
+              id: crypto.randomUUID(),
+              workflow_run_id: row.run,
+              job_name: row.job,
+            });
+          });
+          const service = new DataQueryService(
+            catalog,
+            new FileSystemUnifiedDataRepository(dir, undefined, catalog),
+          );
+          const keys = (predicate: string) =>
+            (service.querySync(predicate, { select: "modelId" }) as string[])
+              .sort();
+          const pushed = conjuncts.join(" && ");
+          // `|| false` keeps each conjunct out of the pushdown
+          const unpushed = conjuncts.map((c) => `(${c} || false)`).join(" && ");
+          assertEquals(keys(pushed), keys(unpushed), pushed);
+        } finally {
+          catalog.close();
+        }
+      },
+    ),
+  );
+});

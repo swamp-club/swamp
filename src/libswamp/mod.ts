@@ -2211,6 +2211,7 @@ export {
 export {
   datastoreMigrateV3,
   type MigrateV3Action,
+  type MigrateV3BucketRead,
   type MigrateV3Counts,
   type MigrateV3CutoverData,
   type MigrateV3Data,
@@ -2385,6 +2386,7 @@ export {
 export {
   createCrossWorkspaceWorkflowSearchDeps,
   type CrossWorkspaceWorkflowResult,
+  type CrossWorkspaceWorkflowScanned,
   crossWorkspaceWorkflowSearch,
   type CrossWorkspaceWorkflowSearchData,
   type CrossWorkspaceWorkflowSearchDeps,

@@ -23,6 +23,7 @@
  * fake one, so this is not a sandbox
  */
 
+import { Utf8DecoderStream } from "../../domain/utf8_stream_decoder.ts";
 import { TextLineStream } from "@std/streams";
 import type {
   BundleProbeRequest,
@@ -93,7 +94,7 @@ export async function runBundleProbeHost(version?: string): Promise<number> {
   await send({ type: "ready" });
 
   const lines = Deno.stdin.readable
-    .pipeThrough(new TextDecoderStream())
+    .pipeThrough(new Utf8DecoderStream())
     .pipeThrough(new TextLineStream());
   for await (const line of lines) {
     if (line.trim() === "") continue;
