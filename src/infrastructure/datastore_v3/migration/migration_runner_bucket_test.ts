@@ -552,3 +552,39 @@ Deno.test("cutOverMigration: a bucket source is refused, since its cut-over goes
     "bucketCutOver",
   );
 });
+
+Deno.test("rehearseBucketMigration and bucketCutOverToBuilt: report v2's orphans in damage.json and their reports, writing nothing remote (swamp-club#5566)", async () => {
+  await using w = await world();
+  w.remote.storeObject("outputs/stray.yaml", new Uint8Array(7));
+  const writes = w.remote.writeCount();
+  const rehearsal = await rehearseBucketMigration(w.setup, w.deps, {
+    signal: signal(),
+    verify: okVerify,
+  });
+  const expected = {
+    checked: true,
+    groups: [{ prefix: "outputs", count: 1, bytes: 7 }],
+  };
+  assertEquals(rehearsal.damage.orphans, expected);
+  assertEquals(rehearsal.damage.indexDisagreements, []);
+  assertEquals(w.remote.writeCount(), writes);
+  const damageFile = join(runDirOf(w.setup.repoDir, "run-1"), "damage.json");
+  assertEquals(
+    JSON.parse(await Deno.readTextFile(damageFile)).orphans,
+    expected,
+  );
+  await Deno.remove(damageFile);
+  const built = await bucketCutOverToBuilt(w.setup, w.deps, {
+    signal: signal(),
+  });
+  try {
+    assertEquals(built.damage.orphans, expected);
+    assertEquals(
+      JSON.parse(await Deno.readTextFile(damageFile)).orphans,
+      expected,
+    );
+    assert(w.remote.files().has("outputs/stray.yaml") === false);
+  } finally {
+    await built.freeze.release();
+  }
+});

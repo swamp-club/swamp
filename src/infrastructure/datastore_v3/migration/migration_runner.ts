@@ -62,6 +62,11 @@ import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
 import { FileSystemStorage } from "../../persistence/fs_datastore_storage.ts";
 import { buildV3Target } from "./v3_target_builder.ts";
 import {
+  V2_DAMAGE_FILE,
+  type V2DamageReport,
+  v2DamageReport,
+} from "./v2_damage_report.ts";
+import {
   readV2BucketTree,
   type V2BucketFreezePoint,
   type V2BucketReadReport,
@@ -282,6 +287,7 @@ export interface RehearsalReport {
   readonly walkMs: number;
   readonly buildMs: number;
   readonly verifyMs: number;
+  readonly damage: V2DamageReport;
 }
 
 export interface CutoverReport {
@@ -295,6 +301,7 @@ export interface CutoverReport {
   readonly controlPlaneFiles: number;
   readonly freezeMs: number;
   readonly targetPath: string;
+  readonly damage: V2DamageReport;
 }
 
 export interface RevertReport {
@@ -847,6 +854,8 @@ export async function rehearseMigration(
     true,
     options.signal,
   );
+  const damage = v2DamageReport(built.backwardsLatest);
+  await writeJsonInRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE, damage);
   return {
     runId: setup.runId,
     counts: walk.manifest.counts(),
@@ -864,6 +873,7 @@ export async function rehearseMigration(
     walkMs,
     buildMs,
     verifyMs,
+    damage,
   };
 }
 
@@ -1154,6 +1164,8 @@ export async function cutOverMigration(
       false,
       options.signal,
     );
+    const damage = v2DamageReport(builtTarget.backwardsLatest);
+    await writeJsonInRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE, damage);
     options.signal.throwIfAborted();
     const built = SqliteCommitStore.open(builtTarget.commitsDbPath);
     let cursor: number;
@@ -1300,6 +1312,7 @@ export async function cutOverMigration(
       controlPlaneFiles: control.files,
       freezeMs,
       targetPath: setup.targetPath,
+      damage,
     };
   } catch (error) {
     if (done) throw error;
@@ -1750,7 +1763,9 @@ export async function rehearseBucketMigration(
       REHEARSAL_FREEZE_POINT_FILE,
       tree.freezePoint,
     );
-    return { ...report, bucketRead: tree.report };
+    const damage = v2DamageReport(report.damage.backwardsLatest, tree.report);
+    await writeJsonInRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE, damage);
+    return { ...report, damage, bucketRead: tree.report };
   } finally {
     // the tree can hold control-plane secrets
     await removeTree(scratchDir);
@@ -1776,6 +1791,7 @@ export interface BucketBuilt {
   readonly stagingDir: string;
   readonly freezePoint: V2BucketFreezePoint;
   readonly readReport: V2BucketReadReport;
+  readonly damage: V2DamageReport;
 }
 
 function modelLockKeyOf(
@@ -1938,7 +1954,7 @@ export async function bucketCutOverToBuilt(
       deps.acceptDroppedFloors === true,
     );
     const stagingDir = stagingDirOf(setup.targetPath);
-    await buildAndVerify(
+    const { built } = await buildAndVerify(
       treeSetup,
       walk.manifest,
       stagingDir,
@@ -1953,6 +1969,8 @@ export async function bucketCutOverToBuilt(
       BUCKET_FREEZE_POINT_FILE,
       tree.freezePoint,
     );
+    const damage = v2DamageReport(built.backwardsLatest, tree.report);
+    await writeJsonInRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE, damage);
     run.state = "built";
     run.bucket = { ...run.bucket!, readReport: tree.report };
     await writeRun(setup.repoDir, run);
@@ -1961,6 +1979,7 @@ export async function bucketCutOverToBuilt(
       stagingDir,
       freezePoint: tree.freezePoint,
       readReport: tree.report,
+      damage,
     };
   } catch (error) {
     // nothing was switched: reopen v2 and return the run to rehearsed; a

@@ -60,6 +60,31 @@ export interface MigrateV3RehearseData {
   readonly verifyMs: number;
   /** for a bucket datastore: how the cache was judged against the bucket */
   readonly bucketRead?: MigrateV3BucketRead;
+  /** damage v2 already held; reported, never refused on or repaired */
+  readonly damage?: MigrateV3Damage;
+}
+
+export interface MigrateV3Damage {
+  /** names v2 reads at a lower version than their greatest */
+  readonly backwardsLatest: readonly {
+    readonly type: string;
+    readonly modelId: string;
+    readonly name: string;
+    readonly latest: number;
+    readonly greatest: number;
+  }[];
+  /** a bucket source only: objects the index does not name, left in v2 */
+  readonly orphans?: {
+    /** false when the extension could not list them */
+    readonly checked: boolean;
+    readonly groups: readonly {
+      readonly prefix: string;
+      readonly count: number;
+      readonly bytes: number;
+    }[];
+  };
+  /** a bucket source only: objects whose bytes differ from their index sha256 */
+  readonly indexDisagreements?: readonly string[];
 }
 
 export interface MigrateV3BucketRead {
@@ -87,6 +112,8 @@ export interface MigrateV3CutoverData {
   readonly freezeMs: number;
   /** for a bucket datastore: the seed and the switch to its v3 prefix */
   readonly bucket?: MigrateV3BucketSwitch;
+  /** damage v2 already held; reported, never refused on or repaired */
+  readonly damage?: MigrateV3Damage;
 }
 
 export interface MigrateV3BucketSwitch {
