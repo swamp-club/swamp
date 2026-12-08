@@ -703,7 +703,6 @@ export function renderCrossWorkspaceScrollback(
   return lines.join("\n");
 }
 
-/** the parts of a cross-workspace result a log renderer reads beside its rows */
 export type CrossWorkspaceOutline =
   & Pick<CrossWorkspaceSearchData, "scanned" | "skipped">
   & { readonly warnings?: unknown };
@@ -716,7 +715,6 @@ function explainsEmptyScope(warnings: unknown): boolean {
   );
 }
 
-/** writes the scope warnings a log renderer shows before anything else */
 export function writeCrossWorkspaceWarnings(
   data: Pick<CrossWorkspaceOutline, "warnings">,
 ): void {
