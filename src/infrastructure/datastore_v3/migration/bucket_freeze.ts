@@ -191,11 +191,6 @@ export class BucketFreeze implements AsyncDisposable {
       });
   }
 
-  /** the datastore-wide v2 lock this freeze holds, for a later bounded retain */
-  get globalLock(): DistributedLock {
-    return this.#locks[0].lock;
-  }
-
   /**
    * puts back the marker the freeze replaced, or with `moved` the moved marker,
    * so v2 goes from migrating to moved without opening; then the locks go;
