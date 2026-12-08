@@ -386,13 +386,20 @@ async function selectRuns(
   filter: WorkflowRunFilter,
   span: Span,
 ): Promise<WorkflowRunSelection> {
-  const loaded = await collectBounded(
-    workflows,
-    RUN_FANOUT_CONCURRENCY,
-    async (workflow) => [{
-      workflowId: workflow.id,
-      snapshot: await deps.runIndexOf(workflow.id),
-    }],
+  // one span for the fan-out, not one per workflow: it covers each index stat
+  // and cache hit, and holds the index.load span of each miss
+  const loaded = await withSpan(
+    "swamp.workflow.run_index.read",
+    { "workflow_runs.workflows": workflows.length },
+    () =>
+      collectBounded(
+        workflows,
+        RUN_FANOUT_CONCURRENCY,
+        async (workflow) => [{
+          workflowId: workflow.id,
+          snapshot: await deps.runIndexOf(workflow.id),
+        }],
+      ),
   );
   const snapshots = new Map(loaded.map((l) => [l.workflowId, l.snapshot]));
 

@@ -351,5 +351,8 @@ Deno.test("workflowRunSummary: records the workflows and runs summarized on the 
     assertEquals(selection.attributes["workflow_runs.workflows_denied"], 1);
     assertEquals(selection.attributes["workflow_runs.scanned"], 3);
     assertEquals(selection.attributes["workflow_runs.matched"], 2);
+    const aggregate = findSpan(spans, "swamp.workflow.run_summary.aggregate");
+    assertEquals(isChildOf(aggregate, summary), true);
+    assertEquals(aggregate.attributes["workflow_runs.summarized"], 2);
   });
 });

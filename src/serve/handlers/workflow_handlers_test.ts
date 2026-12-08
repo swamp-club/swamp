@@ -2644,6 +2644,104 @@ Deno.test("handleWorkflowRunSearch: traces the search, its run selection, redact
   });
 });
 
+Deno.test("handleWorkflowSearch: traces the search, its definitions load, authorization and send under the request span", async () => {
+  const ctx = makeSearchCtx([
+    readGrant("g0", "wf-0"),
+    readGrant("g2", "wf-2"),
+    readGrant("g3", "wf-3"),
+  ]);
+  await withCapturedSpans(async (spans) => {
+    const { socket, frames } = makeSearchSocket();
+    await tracedRequest(
+      "workflow.search",
+      socket,
+      searchPrincipal,
+      () =>
+        handleWorkflowSearch(
+          socket,
+          ctx,
+          "req-search-traced",
+          new AbortController(),
+          searchPrincipal,
+          { offset: 0, limit: 2 },
+        ),
+    );
+    assertEquals(frames.map((f) => f.type), ["workflow.search"]);
+
+    const request = assertChildren(spans, "swamp.serve.request", [
+      "swamp.workflow.search",
+      "swamp.serve.authorize",
+      "swamp.serve.response.send",
+    ]);
+    const search = assertChildren(spans, "swamp.workflow.search", [
+      "swamp.workflow.definitions.load",
+    ]);
+    assertEquals(search.attributes["search.results"], 5);
+    const load = findSpan(spans, "swamp.workflow.definitions.load");
+    assertEquals(load.attributes["workflows.count"], 5);
+
+    const authorize = findSpan(spans, "swamp.serve.authorize");
+    assertEquals(authorize.attributes["workflow_search.considered"], 5);
+    assertEquals(authorize.attributes["workflow_search.readable"], 3);
+    assertEquals(request.attributes["workflow_search.total"], 3);
+    assertEquals(request.attributes["workflow_search.results"], 2);
+    const sendSpan = findSpan(spans, "swamp.serve.response.send");
+    assertEquals(
+      typeof sendSpan.attributes["swamp.serve.response.bytes"],
+      "number",
+    );
+
+    const traceId = request.spanContext().traceId;
+    assertEquals(
+      spans.every((s) => s.spanContext().traceId === traceId),
+      true,
+    );
+    assertEquals(request.parentSpanId, undefined);
+    assertEquals(
+      request.attributes["swamp.serve.request.type"],
+      "workflow.search",
+    );
+  });
+});
+
+Deno.test("handleWorkflowSearch: records the error code of a failed search on the request span", async () => {
+  const ctx = makeSearchCtx();
+  ctx.repoContext = {
+    ...ctx.repoContext,
+    workflowRepo: {
+      ...ctx.repoContext.workflowRepo,
+      findAll: () => Promise.reject(new Error("unreadable workflows")),
+    },
+  } as ConnectionContext["repoContext"];
+  await withCapturedSpans(async (spans) => {
+    const { socket, frames } = makeSearchSocket();
+    await tracedRequest(
+      "workflow.search",
+      socket,
+      null,
+      () =>
+        handleWorkflowSearch(
+          socket,
+          ctx,
+          "req-search-traced-failed",
+          new AbortController(),
+          null,
+        ),
+    );
+    assertEquals(frames[0].error?.code, "workflow_search_failed");
+
+    const request = findSpan(spans, "swamp.serve.request");
+    assertEquals(
+      request.attributes["swamp.serve.response.error_code"],
+      "workflow_search_failed",
+    );
+    assertEquals(
+      spans.some((s) => s.name === "swamp.serve.response.send"),
+      false,
+    );
+  });
+});
+
 Deno.test("handleWorkflowRunSummary: traces the summary, its run selection and send under the request span", async () => {
   await withCapturedSpans(async (spans) => {
     const { socket, frames } = makeSearchSocket();
@@ -2669,6 +2767,10 @@ Deno.test("handleWorkflowRunSummary: traces the summary, its run selection and s
     ]);
     assertChildren(spans, "swamp.workflow.run_summary", [
       "swamp.workflow.run_selection",
+      "swamp.workflow.run_summary.aggregate",
+    ]);
+    assertChildren(spans, "swamp.workflow.run_selection", [
+      "swamp.workflow.run_index.read",
     ]);
   });
 });

@@ -2830,16 +2830,18 @@ export function handleMessage(
       );
       break;
     case "workflow.search":
-      task = audited(
-        handleWorkflowSearch(
-          socket,
-          ctx,
-          request.id,
-          controller,
-          principal,
-          request.payload,
-        ),
-        auditOpts("data", "workflow", request.payload?.query ?? "*"),
+      task = traced(() =>
+        audited(
+          handleWorkflowSearch(
+            socket,
+            ctx,
+            request.id,
+            controller,
+            principal,
+            request.payload,
+          ),
+          auditOpts("data", "workflow", request.payload?.query ?? "*"),
+        )
       );
       break;
     case "workflow.approvals":

@@ -5701,6 +5701,7 @@ function tracedCtx(lagMs?: number): ConnectionContext & Disposable {
 
 for (
   const type of [
+    "workflow.search",
     "workflow.approvals",
     "workflow.run.summary",
     "model.output.search",

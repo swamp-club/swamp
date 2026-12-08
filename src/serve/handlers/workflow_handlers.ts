@@ -214,6 +214,7 @@ import { createEphemeralStore } from "../../infrastructure/persistence/ephemeral
 import {
   extractTraceContext,
   runWithParentTrace,
+  setActiveSpanAttributes,
   withSpan,
 } from "../../infrastructure/tracing/mod.ts";
 import { YamlEvaluatedWorkflowRepository } from "../../infrastructure/persistence/yaml_evaluated_workflow_repository.ts";
@@ -948,25 +949,38 @@ export async function handleWorkflowSearch(
 
     const data = (result ?? {}) as { results?: WorkflowSearchItem[] };
     const canonical = canonicalResources(ctx);
-    // filtered before paging, so total counts matches and a page holds only them
-    const { page, total } = paginate(
-      await filterByResources(
-        filterWorkflowSearchItems(data.results ?? [], payload?.query)
-          .filter((item) =>
-            payload?.hasGuidance !== true || item.guidance !== undefined
-          ),
-        (item) => canonical.workflowOwners(item.id, item.name),
-        socket,
-        principal,
-        "read",
-        ctx,
-      ),
-      payload?.offset,
-      payload?.limit,
+    const matched = filterWorkflowSearchItems(
+      data.results ?? [],
+      payload?.query,
+    )
+      .filter((item) =>
+        payload?.hasGuidance !== true || item.guidance !== undefined
+      );
+    const readable = await withSpan(
+      "swamp.serve.authorize",
+      { "workflow_search.considered": matched.length },
+      async (span) => {
+        const kept = await filterByResources(
+          matched,
+          (item) => canonical.workflowOwners(item.id, item.name),
+          socket,
+          principal,
+          "read",
+          ctx,
+        );
+        span.setAttribute("workflow_search.readable", kept.length);
+        return kept;
+      },
     );
+    // filtered before paging, so total counts matches and a page holds only them
+    const { page, total } = paginate(readable, payload?.offset, payload?.limit);
     data.results = page;
+    setActiveSpanAttributes({
+      "workflow_search.total": total,
+      "workflow_search.results": page.length,
+    });
 
-    send(socket, {
+    await sendTraced(socket, {
       type: "workflow.search",
       id: requestId,
       payload: { data, total },

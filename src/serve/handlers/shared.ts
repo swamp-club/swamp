@@ -2546,13 +2546,25 @@ export function sendTraced(
   socket: WebSocket,
   message: ServerMessage,
 ): Promise<void> {
-  return withSpan("swamp.serve.response.send", {}, () => {
-    send(socket, message);
+  return withSpan("swamp.serve.response.send", {}, (span) => {
+    const json = deliver(socket, message);
+    // a refused oversize frame still records its size; a held reply has none yet
+    if (json !== undefined) {
+      span.setAttribute("swamp.serve.response.bytes", utf8ByteLength(json));
+    }
     return Promise.resolve();
   });
 }
 
 export function send(socket: WebSocket, message: ServerMessage): void {
+  deliver(socket, message);
+}
+
+/** the frame's JSON when it was serialized now; undefined when held or dropped */
+function deliver(
+  socket: WebSocket,
+  message: ServerMessage,
+): string | undefined {
   const held = heldReplies.get(socket)?.get(message.id);
   if (message.type === "event") {
     // a run's outcome, and what follows it, waits for the commit with the
@@ -2563,18 +2575,18 @@ export function send(socket: WebSocket, message: ServerMessage): void {
     ) {
       held.outcome = true;
       held.replies.push(message);
-      return;
+      return undefined;
     }
   } else {
     if (held !== undefined) {
       held.replies.push(message);
-      return;
+      return undefined;
     }
     // a request already answered by an error: its handler's own reply would
     // contradict it
-    if (answeredByError.get(socket)?.has(message.id)) return;
+    if (answeredByError.get(socket)?.has(message.id)) return undefined;
   }
-  sendNow(socket, message);
+  return sendNow(socket, message);
 }
 
 const OUTCOME_EVENT_KINDS: ReadonlySet<string> = new Set([
@@ -2584,7 +2596,7 @@ const OUTCOME_EVENT_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 // outside a diagnostic phase the tally is silent
-function sendNow(socket: WebSocket, message: ServerMessage): void {
+function sendNow(socket: WebSocket, message: ServerMessage): string {
   const tally = currentDiagnosticTally();
   const json = tally.measureSync("serialize", () => JSON.stringify(message));
   if (tally.recording) tally.add("reply_bytes", utf8ByteLength(json));
@@ -2594,6 +2606,7 @@ function sendNow(socket: WebSocket, message: ServerMessage): void {
       id: message.id,
       ...(message.type === "event" && { eventKind: message.event.kind }),
     }));
+  return json;
 }
 
 /** what a refused oversize frame is reported as; never its payload */
