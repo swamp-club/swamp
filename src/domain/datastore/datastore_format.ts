@@ -71,6 +71,10 @@ export interface DatastoreFormatMarker {
   readonly format: number;
   readonly minReaderFormat?: number;
   readonly writtenBy?: string;
+  /** where a v2 datastore migrated to v3 now lives */
+  readonly movedTo?: string;
+  /** a migration to v3 holds this v2 datastore frozen */
+  readonly migrating?: { readonly startedAt?: string; readonly host?: string };
 }
 
 export type DatastoreFormatMarkerRead =
@@ -109,16 +113,19 @@ export class UnsupportedDatastoreFormatError extends UserError {
     const required = marker.minReaderFormat ?? marker.format;
     const writtenBy = displayWrittenBy(marker.writtenBy);
     super(
-      `This datastore uses format ${marker.format}` +
-        (writtenBy ? ` (written by swamp ${writtenBy})` : "") +
-        "." +
-        (required !== marker.format
-          ? ` Reading it needs format ${required} support.`
-          : "") +
-        ` This version of swamp supports format${
-          supported.length === 1 ? "" : "s"
-        } ${supported.join(", ")} only. Upgrade swamp to use it. Nothing was ` +
-        "changed.",
+      describeMovedOrMigrating(marker) ??
+        `This datastore uses format ${marker.format}` +
+          (writtenBy ? ` (written by swamp ${writtenBy})` : "") +
+          "." +
+          (required !== marker.format
+            ? ` Reading it needs format ${required} support.`
+            : "") +
+          ` This version of swamp supports format${
+            supported.length === 1 ? "" : "s"
+          } ${
+            supported.join(", ")
+          } only. Upgrade swamp to use it. Nothing was ` +
+          "changed.",
       DATASTORE_FORMAT_UNSUPPORTED_CODE,
     );
     this.name = "UnsupportedDatastoreFormatError";
@@ -335,11 +342,62 @@ export function parseDatastoreFormatMarker(
       "writtenBy must be a string",
     );
   }
+  // mistyped, these only lose their message: the marker's decision stands
+  const movedTo = typeof record.movedTo === "string"
+    ? record.movedTo
+    : undefined;
+  const migrating = typeof record.migrating === "object" &&
+      record.migrating !== null && !Array.isArray(record.migrating)
+    ? record.migrating as Record<string, unknown>
+    : undefined;
   return {
     format,
     ...(minReaderFormat !== undefined ? { minReaderFormat } : {}),
     ...(writtenBy !== undefined ? { writtenBy } : {}),
+    ...(movedTo !== undefined ? { movedTo } : {}),
+    ...(migrating !== undefined
+      ? {
+        migrating: {
+          ...(typeof migrating.startedAt === "string"
+            ? { startedAt: migrating.startedAt }
+            : {}),
+          ...(typeof migrating.host === "string"
+            ? { host: migrating.host }
+            : {}),
+        },
+      }
+      : {}),
   };
+}
+
+/** what a reader must do about a moved or migrating v2 datastore, or undefined */
+export function describeMovedOrMigrating(
+  marker: Pick<DatastoreFormatMarker, "movedTo" | "migrating">,
+): string | undefined {
+  if (marker.movedTo !== undefined) {
+    const movedTo = movedToLocation(marker.movedTo);
+    if (movedTo === undefined) {
+      return "This datastore was migrated to v3 and moved (location " +
+        "unreadable). Point this repository at it: pull the commit that " +
+        `switched .swamp.yaml. Nothing was changed.`;
+    }
+    return `This datastore was migrated to v3 and moved to ${movedTo}. ` +
+      "Point this repository at it: pull the commit that switched " +
+      `.swamp.yaml, or set the datastore to ${movedTo}. Nothing was changed.`;
+  }
+  if (marker.migrating !== undefined) {
+    const startedAt = displayWrittenBy(marker.migrating.startedAt);
+    const host = displayWrittenBy(marker.migrating.host);
+    const since = [
+      startedAt === undefined ? "" : `started ${startedAt}`,
+      host === undefined ? "" : `on ${host}`,
+    ].filter((part) => part !== "").join(" ");
+    return `This datastore is being migrated to v3${
+      since === "" ? "" : ` (${since})`
+    }. Try again once the migration finishes or is reverted. Nothing was ` +
+      "changed.";
+  }
+  return undefined;
 }
 
 /**
@@ -385,16 +443,36 @@ function isFormatNumber(value: unknown): value is number {
  * reaches a terminal and cap its length.
  */
 function displayWrittenBy(writtenBy: string | undefined): string | undefined {
-  if (writtenBy === undefined) return undefined;
-  // deno-lint-ignore no-control-regex
-  const printable = writtenBy.replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
-    .trim();
-  if (printable.length === 0) return undefined;
-  return printable.length > MAX_WRITTEN_BY_DISPLAY
-    ? `${printable.slice(0, MAX_WRITTEN_BY_DISPLAY)}…`
-    : printable;
+  return printable(writtenBy, MAX_WRITTEN_BY_DISPLAY);
+}
+
+function printable(
+  value: string | undefined,
+  max: number,
+): string | undefined {
+  if (value === undefined) return undefined;
+  // bidi overrides and zero-width characters could make it read as other text
+  const shown = value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim();
+  if (shown.length === 0) return undefined;
+  return shown.length > max ? `${shown.slice(0, max)}…` : shown;
 }
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** the longest location shown: one the switch writes is far shorter */
+const MAX_MOVED_TO_LENGTH = 512;
+
+/**
+ * `movedTo` when it is an S3 or GCS location as written, or undefined. Shown
+ * for the reader to act on, so it is checked rather than cleaned: an altered
+ * location would point somewhere else.
+ */
+function movedToLocation(value: string): string | undefined {
+  if (value.length > MAX_MOVED_TO_LENGTH) return undefined;
+  return /^(s3|gs):\/\/[a-z0-9][a-z0-9._-]{1,221}[a-z0-9](\/[A-Za-z0-9._~=+@,:/-]*)?$/
+      .test(value)
+    ? value
+    : undefined;
 }

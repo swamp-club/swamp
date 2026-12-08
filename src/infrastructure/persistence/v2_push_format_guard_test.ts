@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
+import {
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+  assertStringIncludes,
+} from "@std/assert";
 import type { DatastoreProvider } from "../../domain/datastore/datastore_provider.ts";
 import {
   DatastoreMovedOrMigratingError,
@@ -264,5 +269,31 @@ Deno.test("guardV2Pushes: a push from a dirty cache reads the marker and refuses
     );
     assertEquals(dirty.reads(), 1, JSON.stringify(state));
     assertEquals(dirty.pushes(), 0);
+  }
+});
+
+Deno.test("guardV2Pushes: a refused push says where the datastore moved, or that it is being migrated, as the format guard does (swamp-club#5512)", async () => {
+  for (
+    const [marker, text] of [
+      [
+        { format: 2, minReaderFormat: 1000, movedTo: "s3://new/prefix" },
+        "moved to s3://new/prefix",
+      ],
+      [
+        {
+          format: 2,
+          minReaderFormat: 1000,
+          migrating: { startedAt: "2026-12-08T01:00:00Z", host: "ci" },
+        },
+        "being migrated to v3 (started 2026-12-08T01:00:00Z on ci)",
+      ],
+    ] as const
+  ) {
+    const { provider } = providerWith(() => Promise.resolve(bytes(marker)));
+    const error = await assertRejects(
+      () => provider.createSyncService!("/repo", "/cache").pushChanged(),
+      DatastoreMovedOrMigratingError,
+    );
+    assertStringIncludes(error.message, text);
   }
 });

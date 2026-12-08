@@ -31,7 +31,9 @@ import type {
   LocalSyncState,
   RemoteIndexEntry,
 } from "../../../domain/datastore/datastore_sync_service.ts";
+import { compareFreezePoint } from "./freeze_point_compare.ts";
 import {
+  readFreezePointOnly,
   readV2BucketTree,
   type ReadV2BucketTreeOptions,
   V2BucketReadRefusedError,
@@ -796,4 +798,100 @@ Deno.test("readV2BucketTree: a coded refusal from readControlPlane refuses with 
     V2BucketReadRefusedError,
   );
   assertEquals(err.code, "versions_unavailable");
+});
+
+Deno.test("readFreezePointOnly: with nothing written since, equals the freeze point the authoritative read recorded, and fetches no data (swamp-club#5512)", async () => {
+  for (const namespace of [undefined, NS]) {
+    await using w = await world({ remote: { monolithIndex: true } });
+    await w.push(DATA, namespace);
+    await w.reader.pullChanged(namespace ? { namespace } : undefined);
+    w.remote.seedControlPlane("schedules/a", encode("a"), { namespace });
+    const { freezePoint } = await w.read({ namespace });
+    let fetched = 0;
+    const now = await readFreezePointOnly(
+      w.service({
+        fetchContent: () => {
+          fetched++;
+          return Promise.resolve(null);
+        },
+      }),
+      { namespace },
+    );
+    assertEquals(now, freezePoint);
+    assertEquals(fetched, 0);
+    assertEquals(compareFreezePoint(freezePoint, now), []);
+  }
+});
+
+Deno.test("readFreezePointOnly then compareFreezePoint: each late write v2 would serve is reported, naming its key (swamp-club#5512)", async () => {
+  const cases: Array<{
+    name: string;
+    write: (w: World, objectKey: string) => Promise<void>;
+    expect: Array<[string, string]>;
+  }> = [
+    {
+      name: "an index commit",
+      write: (w) => w.push({ "data/m/3/raw": "three" }),
+      expect: [["entry", "data/m/3/raw"], ["fingerprint", ""]],
+    },
+    {
+      name: "an upload over an indexed key whose commit never ran",
+      write: (w, objectKey) => {
+        w.remote.storeObject(objectKey, encode("late"));
+        return Promise.resolve();
+      },
+      expect: [["entry", "data/m/1/raw"]],
+    },
+    {
+      name: "an object deleted without the index",
+      write: (w, objectKey) => {
+        w.remote.removeObject(objectKey);
+        return Promise.resolve();
+      },
+      expect: [["entry", "data/m/1/raw"]],
+    },
+    {
+      name: "a control-plane key",
+      write: (w) => {
+        w.remote.seedControlPlane("schedules/late", encode("late"));
+        return Promise.resolve();
+      },
+      expect: [["control_plane", "schedules/late"]],
+    },
+  ];
+  for (const c of cases) {
+    await using w = await world({ remote: { monolithIndex: true } });
+    await w.push(DATA);
+    await w.reader.pullChanged();
+    const { freezePoint } = await w.read();
+    const objectKey = freezePoint.entries.find((e) =>
+      e.relPath === "data/m/1/raw"
+    )!.objectKey;
+    await c.write(w, objectKey);
+    const changes = compareFreezePoint(
+      freezePoint,
+      await readFreezePointOnly(w.service()),
+    );
+    for (const [kind, key] of c.expect) {
+      assert(
+        changes.some((change) => change.kind === kind && change.key === key),
+        `${c.name}: ${kind} ${key} not in ${JSON.stringify(changes)}`,
+      );
+    }
+  }
+});
+
+Deno.test("readFreezePointOnly: a root control-plane key written after the namespace's move refuses, as the frozen read would (swamp-club#5512)", async () => {
+  await using w = await world({ remote: { monolithIndex: true } });
+  await w.push(DATA, NS);
+  await w.reader.pullChanged({ namespace: NS });
+  const moved = withState(w, () => ({ controlPlaneKeysMigrated: true }));
+  await w.read({ namespace: NS, service: moved });
+  w.remote.seedControlPlane("schedules/late", encode("late"));
+  const err = await assertRejects(
+    () => readFreezePointOnly(moved, { namespace: NS }),
+    V2BucketReadRefusedError,
+  );
+  assertEquals(err.code, "control_plane_root_after_move");
+  assertEquals(err.paths, ["_control/schedules/late"]);
 });

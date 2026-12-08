@@ -20,6 +20,7 @@
 import {
   DATASTORE_FORMAT_MARKER_KEY,
   DATASTORE_FORMAT_UNSUPPORTED_CODE,
+  describeMovedOrMigrating,
   SUPPORTED_CUSTOM_DATASTORE_FORMATS,
 } from "../../domain/datastore/datastore_format.ts";
 import type { DatastoreProvider } from "../../domain/datastore/datastore_provider.ts";
@@ -192,18 +193,26 @@ export function refuseMovedOrMigrating(
         "not valid JSON, so nothing was pushed.",
     );
   }
-  if (typeof record?.movedTo === "string") {
-    throw new DatastoreMovedOrMigratingError(
-      `This datastore has moved to ${record.movedTo}. Nothing was pushed: ` +
-        "point the repository at the new location.",
-    );
-  }
-  if (record?.migrating !== undefined) {
-    throw new DatastoreMovedOrMigratingError(
-      "This datastore is being migrated to v3. Nothing was pushed: run the " +
-        "command again once the migration has finished or been reverted.",
-    );
-  }
+  const moved = typeof record === "object" && record !== null
+    ? describeMovedOrMigrating({
+      ...(typeof record.movedTo === "string"
+        ? { movedTo: record.movedTo }
+        : {}),
+      ...(record.migrating !== undefined
+        ? {
+          migrating: {
+            ...(typeof record.migrating?.startedAt === "string"
+              ? { startedAt: record.migrating.startedAt }
+              : {}),
+            ...(typeof record.migrating?.host === "string"
+              ? { host: record.migrating.host }
+              : {}),
+          },
+        }
+        : {}),
+    })
+    : undefined;
+  if (moved !== undefined) throw new DatastoreMovedOrMigratingError(moved);
   const required = record?.minReaderFormat ?? record?.format;
   if (
     typeof required === "number" &&
