@@ -437,3 +437,70 @@ Deno.test("UnreachableDatastoreFormatMarkerError: says it will not open the data
     assertEquals(error.code, DATASTORE_FORMAT_MARKER_UNREADABLE_CODE);
   }
 });
+
+Deno.test("assertSupportedDatastoreFormat: a moved v2 datastore's refusal names where it moved and how to follow it, not an upgrade (swamp-club#5512)", () => {
+  const error = assertThrows(
+    () =>
+      assertSupportedDatastoreFormat(present({
+        format: 2,
+        minReaderFormat: 1000,
+        movedTo: "s3://bucket/prefix-v3",
+        writtenBy: "swamp-migrate",
+      })),
+    UnsupportedDatastoreFormatError,
+  );
+  assertStringIncludes(error.message, "moved to s3://bucket/prefix-v3");
+  assertStringIncludes(error.message, "pull the commit that switched");
+  assertEquals(error.message.includes("Upgrade swamp"), false);
+  assertEquals(error.code, DATASTORE_FORMAT_UNSUPPORTED_CODE);
+});
+
+Deno.test("assertSupportedDatastoreFormat: a datastore under migration says so, with when and where it started (swamp-club#5512)", () => {
+  const error = assertThrows(
+    () =>
+      assertSupportedDatastoreFormat(present({
+        format: 2,
+        minReaderFormat: 1000,
+        migrating: {
+          startedAt: "2026-12-08T01:00:00Z",
+          host: "laptop\u001b[31m",
+          nonce: "n",
+        },
+      })),
+    UnsupportedDatastoreFormatError,
+  );
+  assertStringIncludes(
+    error.message,
+    "being migrated to v3 (started 2026-12-08T01:00:00Z on laptop[31m)",
+  );
+  assertEquals(error.message.includes("\u001b"), false);
+  assertEquals(error.message.includes("Upgrade swamp"), false);
+});
+
+Deno.test("parseDatastoreFormatMarker: keeps a well-typed movedTo and migrating, and ignores mistyped ones without refusing the marker (swamp-club#5512)", () => {
+  const parse = (value: unknown) =>
+    parseDatastoreFormatMarker(
+      new TextEncoder().encode(JSON.stringify(value)),
+      SOURCE,
+    );
+  assertEquals(
+    parse({
+      format: 2,
+      movedTo: "gs://b/p",
+      migrating: { startedAt: "t", host: "h", nonce: "n" },
+    }),
+    {
+      format: 2,
+      movedTo: "gs://b/p",
+      migrating: { startedAt: "t", host: "h" },
+    },
+  );
+  assertEquals(parse({ format: 2, movedTo: 7, migrating: "yes" }), {
+    format: 2,
+  });
+  // a mistyped field changes no decision: format 2 still passes
+  assertEquals(
+    assertSupportedDatastoreFormat(present({ format: 2, movedTo: 7 })),
+    { kind: "supported", format: 2 },
+  );
+});

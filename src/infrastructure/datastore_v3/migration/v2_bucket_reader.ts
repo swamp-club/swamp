@@ -235,29 +235,82 @@ export async function readV2BucketTree(
       replacedUnproven: counts.replaced.sort(),
       controlPlaneFiles: Object.keys(controlPlane).length,
     },
-    freezePoint: {
+    freezePoint: freezePointOf(
       mode,
-      fingerprint: snapshot.fingerprint,
-      entries: [...entries.values()].map((e) => ({
-        relPath: e.relPath,
-        objectKey: e.objectKey,
-        size: e.size,
-        ...(e.sha256 ? { sha256: e.sha256 } : {}),
-        ...(e.object ? { version: e.object.version } : {}),
-      })).sort((a, b) => a.relPath < b.relPath ? -1 : 1),
+      snapshot,
+      entries,
       controlPlane,
-      ...(plane.ignored.length === 0 ? {} : {
-        rootControlPlane: Object.fromEntries(
-          plane.ignored.map((c) => [c.objectKey, {
-            sha256: createHash("sha256").update(c.bytes).digest("hex"),
-            version: c.version,
-          }]),
-        ),
-      }),
-      ...(snapshot.indexVersions === undefined
-        ? {}
-        : { indexVersions: snapshot.indexVersions }),
-    },
+      plane.ignored,
+    ),
+  };
+}
+
+/**
+ * The freeze point as `readV2BucketTree` would record it, read again with no
+ * data fetched and nothing written, to compare against the one recorded.
+ */
+export async function readFreezePointOnly(
+  service: DatastoreSyncService,
+  options: { readonly namespace?: string; readonly signal?: AbortSignal } = {},
+): Promise<V2BucketFreezePoint> {
+  const namespace = options.namespace || undefined;
+  const { signal } = options;
+  const missing = missingMigrationReadMembers(service);
+  if (missing.length > 0) {
+    throw new V2BucketReadRefusedError(
+      "missing_members",
+      `The datastore provider cannot be read for migration; it lacks ${
+        missing.join(", ")
+      }`,
+    );
+  }
+  // root keys are judged against the cache's own record, as the frozen read did
+  const state = await service.localSyncState!({ namespace, signal });
+  const snapshot = await readSnapshot(service, namespace, signal);
+  const entries = new Map<string, RemoteIndexEntry>();
+  for (const entry of snapshot.entries) entries.set(entry.relPath, entry);
+  const plane = await readPlane(service, namespace, state, signal);
+  return freezePointOf(
+    "authoritative",
+    snapshot,
+    entries,
+    hashPlane(plane.entries),
+    plane.ignored,
+  );
+}
+
+function freezePointOf(
+  mode: "authoritative" | "rehearsal",
+  snapshot: {
+    fingerprint: string;
+    indexVersions?: Readonly<Record<string, string>>;
+  },
+  entries: ReadonlyMap<string, RemoteIndexEntry>,
+  controlPlane: Record<string, { sha256: string; version?: string }>,
+  ignored: readonly ControlPlaneCandidate[],
+): V2BucketFreezePoint {
+  return {
+    mode,
+    fingerprint: snapshot.fingerprint,
+    entries: [...entries.values()].map((e) => ({
+      relPath: e.relPath,
+      objectKey: e.objectKey,
+      size: e.size,
+      ...(e.sha256 ? { sha256: e.sha256 } : {}),
+      ...(e.object ? { version: e.object.version } : {}),
+    })).sort((a, b) => a.relPath < b.relPath ? -1 : 1),
+    controlPlane,
+    ...(ignored.length === 0 ? {} : {
+      rootControlPlane: Object.fromEntries(
+        ignored.map((c) => [c.objectKey, {
+          sha256: createHash("sha256").update(c.bytes).digest("hex"),
+          version: c.version,
+        }]),
+      ),
+    }),
+    ...(snapshot.indexVersions === undefined
+      ? {}
+      : { indexVersions: snapshot.indexVersions }),
   };
 }
 
@@ -980,13 +1033,21 @@ async function writePlane(
   Record<string, { sha256: string; version?: string }>
 > {
   const target = new FileSystemControlPlaneStore(scratch);
-  const copied: Record<string, { sha256: string; version?: string }> = {};
   for (const entry of [...entries].sort((a, b) => a.key < b.key ? -1 : 1)) {
     await target.put(entry.key, entry.bytes);
-    copied[entry.key] = {
+  }
+  return hashPlane(entries);
+}
+
+function hashPlane(
+  entries: readonly PlaneEntry[],
+): Record<string, { sha256: string; version?: string }> {
+  const hashed: Record<string, { sha256: string; version?: string }> = {};
+  for (const entry of [...entries].sort((a, b) => a.key < b.key ? -1 : 1)) {
+    hashed[entry.key] = {
       sha256: createHash("sha256").update(entry.bytes).digest("hex"),
       ...(entry.version === undefined ? {} : { version: entry.version }),
     };
   }
-  return copied;
+  return hashed;
 }
