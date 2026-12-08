@@ -117,13 +117,32 @@ Deno.test("publishesRecordedVersions: a sync or a confirmed push, never a previe
 });
 
 Deno.test("recordedVersionsPendingRefusal: a push without --yes refuses while versions are recorded", () => {
-  assertEquals(recordedVersionsPendingRefusal(0), undefined);
-  const refusal = recordedVersionsPendingRefusal(3);
+  assertEquals(
+    recordedVersionsPendingRefusal({ recordedVersions: 0, abandonedRuns: 0 }),
+    undefined,
+  );
+  const refusal = recordedVersionsPendingRefusal({
+    recordedVersions: 3,
+    abandonedRuns: 1,
+  });
   assertEquals(refusal?.code, "datastore_recorded_versions_pending");
   assertEquals(
     refusal?.message.includes("swamp datastore sync --push --yes"),
     true,
   );
+  assertEquals(refusal?.message.includes("1 interrupted run(s)"), true);
+});
+
+Deno.test("recordedVersionsRefusal: an interrupted run left unpublished refuses too", () => {
+  const refusal = recordedVersionsRefusal({
+    published: 0,
+    dropped: 0,
+    left: 0,
+    runsLeft: 1,
+    leftBehaviors: ["t/m"],
+  });
+  assertEquals(refusal?.code, "datastore_recorded_versions_unpublished");
+  assertEquals(refusal?.message.includes("1 interrupted run(s)"), true);
 });
 
 Deno.test("recordedVersionsRefusal: refuses while recorded versions are left, naming the count, behaviors, what was settled and the code", () => {

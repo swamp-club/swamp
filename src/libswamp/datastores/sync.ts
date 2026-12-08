@@ -49,6 +49,8 @@ export interface DatastoreSyncData {
   recordedVersionsPublished?: number;
   /** recorded data versions dropped: another run wrote the same number */
   recordedVersionsDropped?: number;
+  /** behaviors an interrupted run left, published under their locks */
+  interruptedRunsPublished?: number;
   errors?: string[];
 }
 
@@ -70,22 +72,32 @@ export interface DatastoreSyncInput {
    * what publishing the versions earlier runs recorded did, before this sync
    * took the global lock those behavior locks wait on
    */
-  recordedVersions?: { published: number; dropped: number };
+  recordedVersions?: {
+    published: number;
+    dropped: number;
+    runsSettled?: number;
+  };
 }
 
 function recordedVersionFields(
   input: DatastoreSyncInput,
 ): Pick<
   DatastoreSyncData,
-  "recordedVersionsPublished" | "recordedVersionsDropped"
+  | "recordedVersionsPublished"
+  | "recordedVersionsDropped"
+  | "interruptedRunsPublished"
 > {
   const recorded = input.recordedVersions;
-  if (recorded === undefined || recorded.published + recorded.dropped === 0) {
-    return {};
-  }
+  if (recorded === undefined) return {};
+  const runs = recorded.runsSettled ?? 0;
   return {
-    recordedVersionsPublished: recorded.published,
-    recordedVersionsDropped: recorded.dropped,
+    ...(recorded.published + recorded.dropped > 0
+      ? {
+        recordedVersionsPublished: recorded.published,
+        recordedVersionsDropped: recorded.dropped,
+      }
+      : {}),
+    ...(runs > 0 ? { interruptedRunsPublished: runs } : {}),
   };
 }
 

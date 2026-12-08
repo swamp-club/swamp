@@ -212,6 +212,13 @@ import {
   recordPendingPublish,
   removePendingPublishes,
 } from "../infrastructure/persistence/pending_publish_store.ts";
+import {
+  abandonRunMarker,
+  readRunMarkers,
+  removeRunMarkers,
+  type RunMarker,
+  writeRunMarker,
+} from "../infrastructure/persistence/run_marker_store.ts";
 import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
 import { pushModelLockScope } from "../infrastructure/persistence/push_paths.ts";
 import {
@@ -3224,6 +3231,8 @@ export interface AcquireModelLocksOptions {
   lockHolderMarker?: Pick<LockHolderMarker, "awaitedLockIds" | "lockRelation">;
   /** a command's --timeout, which wins over the datastore's own deadline */
   syncTimeoutMsOverride?: number;
+  /** settling an abandoned run, which neither settles others nor marks itself */
+  settling?: boolean;
 }
 
 /**
@@ -4065,6 +4074,10 @@ export interface RecordedVersionsOutcome extends DeferredPublishOutcome {
   /** versions still recorded, which a push without their lock must not send */
   readonly left: number;
   readonly leftBehaviors?: readonly string[];
+  /** behaviors an interrupted run left, published under their locks */
+  readonly runsSettled?: number;
+  /** behaviors an interrupted run left that could not be published */
+  readonly runsLeft?: number;
 }
 
 const NO_RECORDED_VERSIONS: RecordedVersionsOutcome = {
@@ -4073,18 +4086,35 @@ const NO_RECORDED_VERSIONS: RecordedVersionsOutcome = {
   left: 0,
 };
 
-/** versions earlier runs on this v2 checkout recorded and left unconfirmed */
-export async function recordedVersionCount(repoDir: string): Promise<number> {
-  if (await peekRepoDatastoreEngine(repoDir) === "v3") return 0;
+/**
+ * what earlier runs on this v2 checkout left unconfirmed: versions they
+ * recorded, and behaviors a run left without confirming its push
+ */
+export async function unpublishedOnCheckout(
+  repoDir: string,
+): Promise<{ recordedVersions: number; abandonedRuns: number }> {
+  const none = { recordedVersions: 0, abandonedRuns: 0 };
+  if (await peekRepoDatastoreEngine(repoDir) === "v3") return none;
   const { datastoreConfig } = await resolveDatastoreForRepo(repoDir);
   if (
     !isCustomDatastoreConfig(datastoreConfig) ||
     !isV2CustomDatastore(datastoreConfig) || !datastoreConfig.cachePath
   ) {
-    return 0;
+    return none;
   }
-  return (await readPendingPublishes(datastoreConfig.cachePath))
-    .reduce((n, r) => n + r.versions.length, 0);
+  const host = hostname();
+  const abandoned = new Set(
+    (await readRunMarkers(datastoreConfig.cachePath))
+      .filter((m) =>
+        m.abandoned || (m.hostname === host && isProcessGone(m.pid))
+      )
+      .map((m) => JSON.stringify([m.modelType, m.modelId])),
+  );
+  return {
+    recordedVersions: (await readPendingPublishes(datastoreConfig.cachePath))
+      .reduce((n, r) => n + r.versions.length, 0),
+    abandonedRuns: abandoned.size,
+  };
 }
 
 /**
@@ -4146,6 +4176,7 @@ export async function publishRecordedVersions(input: {
         {
           repoContext,
           ignoresStop: true,
+          settling: true,
           ...(input.syncTimeoutMsOverride === undefined
             ? {}
             : { syncTimeoutMsOverride: input.syncTimeoutMsOverride }),
@@ -4186,6 +4217,122 @@ export async function publishRecordedVersions(input: {
   };
 }
 
+export interface AbandonedRunsOutcome extends DeferredPublishOutcome {
+  readonly settled: number;
+  readonly left: number;
+  readonly leftBehaviors: readonly string[];
+}
+
+/**
+ * a run that died, or ended without confirming its push, may have left
+ * versions only its marks would send; each such behavior is pulled under its
+ * lock, which replaces any number another clone wrote first, and pushed
+ */
+export async function settleAbandonedRuns(input: {
+  readonly repoDir: string;
+  readonly datastoreConfig: DatastoreConfig;
+  readonly syncService: DatastoreSyncService;
+  readonly repoContext: Pick<
+    RepositoryContext,
+    "markDirty" | "commitLog" | "unifiedDataRepo"
+  >;
+  readonly catalogStore: CatalogStore;
+  readonly failIfBusy?: boolean;
+  readonly syncTimeoutMsOverride?: number;
+}): Promise<AbandonedRunsOutcome> {
+  const config = input.datastoreConfig;
+  const none = {
+    settled: 0,
+    left: 0,
+    leftBehaviors: [],
+    published: 0,
+    dropped: 0,
+  };
+  if (
+    !isCustomDatastoreConfig(config) || !isV2CustomDatastore(config) ||
+    !config.cachePath || input.repoContext.commitLog !== undefined
+  ) {
+    return none;
+  }
+  const cachePath = config.cachePath;
+  const logger = getSwampLogger(["datastore", "lock"]);
+  const host = hostname();
+  const byModel = new Map<string, { model: LockedModel; files: string[] }>();
+  for (const marker of await readRunMarkers(cachePath)) {
+    const dead = marker.abandoned ||
+      (marker.hostname === host && isProcessGone(marker.pid));
+    if (!dead) continue;
+    const key = JSON.stringify([marker.modelType, marker.modelId]);
+    const entry = byModel.get(key);
+    if (entry) entry.files.push(marker.file);
+    else {
+      byModel.set(key, {
+        model: { modelType: marker.modelType, modelId: marker.modelId },
+        files: [marker.file],
+      });
+    }
+  }
+  if (byModel.size === 0) return none;
+
+  let settled = 0;
+  let published = 0;
+  let dropped = 0;
+  const leftBehaviors: string[] = [];
+  for (const { model, files } of byModel.values()) {
+    const name = `${model.modelType}/${model.modelId}`;
+    try {
+      const locks = await acquireModelLocks(
+        config,
+        [model],
+        input.repoDir,
+        input.syncService,
+        input.catalogStore,
+        undefined,
+        {
+          repoContext: input.repoContext,
+          ignoresStop: true,
+          settling: true,
+          ...(input.failIfBusy ? { failIfBusy: true } : {}),
+          ...(input.syncTimeoutMsOverride === undefined
+            ? {}
+            : { syncTimeoutMsOverride: input.syncTimeoutMsOverride }),
+        },
+      );
+      try {
+        if (locks.synced) input.catalogStore.invalidate();
+        // also settles the versions the run recorded for this behavior
+        const outcome = await locks.publishDeferred();
+        published += outcome.published;
+        dropped += outcome.dropped;
+        await removeRunMarkers(cachePath, files);
+        settled++;
+      } finally {
+        try {
+          await locks.release();
+        } catch (error) {
+          logger.warn`Failed to release locks: ${error}`;
+        }
+      }
+    } catch (error) {
+      leftBehaviors.push(name);
+      if (error instanceof ModelLocksBusyError) {
+        logger
+          .debug`Behavior ${name}, which an earlier run left unpublished, is locked by another run; it is settled later`;
+      } else {
+        logger
+          .warn`Publishing what an earlier run left unpublished on behavior ${name} failed: ${error}`;
+      }
+    }
+  }
+  return {
+    settled,
+    left: leftBehaviors.length,
+    leftBehaviors,
+    published,
+    dropped,
+  };
+}
+
 /**
  * opens the checkout without a lock and publishes its recorded versions; a v3
  * datastore keeps no such records, so it takes no writer lease here
@@ -4194,17 +4341,57 @@ export async function publishRecordedVersionsBeforeSync(
   options: RequireRepoOptions & { syncTimeoutMsOverride?: number },
 ): Promise<RecordedVersionsOutcome> {
   const none = NO_RECORDED_VERSIONS;
-  if ((await recordedVersionCount(options.repoDir)) === 0) return none;
+  const pending = await unpublishedOnCheckout(options.repoDir);
+  if (pending.recordedVersions === 0 && pending.abandonedRuns === 0) {
+    return none;
+  }
   const { syncTimeoutMsOverride, ...repoOptions } = options;
   const unlocked = await requireInitializedRepoUnlocked(repoOptions);
+  const override = syncTimeoutMsOverride === undefined
+    ? {}
+    : { syncTimeoutMsOverride };
   try {
-    return await publishRecordedVersions({
+    // records first, so what they publish is counted as theirs
+    const recorded = await publishRecordedVersions({
       repoDir: unlocked.repoDir,
       datastoreConfig: unlocked.datastoreConfig,
       syncService: unlocked.syncService,
       repoContext: unlocked.repoContext,
-      ...(syncTimeoutMsOverride === undefined ? {} : { syncTimeoutMsOverride }),
+      ...override,
     });
+    const runs = unlocked.syncService === undefined
+      ? undefined
+      : await settleAbandonedRuns({
+        repoDir: unlocked.repoDir,
+        datastoreConfig: unlocked.datastoreConfig,
+        syncService: unlocked.syncService,
+        repoContext: unlocked.repoContext,
+        catalogStore: unlocked.repoContext.catalogStore,
+        ...override,
+      });
+    if (runs === undefined || runs.settled + runs.left === 0) return recorded;
+    // a run's settle may have published records the first pass left
+    const config = unlocked.datastoreConfig;
+    const remaining = isCustomDatastoreConfig(config) && config.cachePath
+      ? await readPendingPublishes(config.cachePath)
+      : [];
+    const left = remaining.reduce((n, r) => n + r.versions.length, 0);
+    const leftBehaviors = [
+      ...new Set([
+        ...remaining.flatMap((r) =>
+          r.versions.map((v) => `${v.modelType}/${v.modelId}`)
+        ),
+        ...runs.leftBehaviors,
+      ]),
+    ].sort();
+    return {
+      published: recorded.published + runs.published,
+      dropped: recorded.dropped + runs.dropped,
+      left,
+      runsSettled: runs.settled,
+      runsLeft: runs.left,
+      ...(leftBehaviors.length > 0 ? { leftBehaviors } : {}),
+    };
   } finally {
     unlocked.repoContext.catalogStore.close();
   }
@@ -4448,7 +4635,32 @@ export async function acquireModelLocks(
     isCustomDatastoreConfig(config) &&
     options?.repoContext?.commitLog === undefined;
 
+  // a run's markers name the behaviors it locked until its push is confirmed;
+  // one it leaves, or a process that dies, leaves them for settleAbandonedRuns
+  const markerCache = isCustomDatastoreConfig(config) &&
+      isV2CustomDatastore(config) && config.cachePath !== undefined &&
+      options?.repoContext !== undefined &&
+      options.repoContext.commitLog === undefined &&
+      options.settling !== true
+    ? config.cachePath
+    : undefined;
+  const markers: RunMarker[] = [];
+  let pushConfirmed = false;
+  const settleMarkers = async () => {
+    if (markerCache === undefined || markers.length === 0) return;
+    const ours = markers.splice(0);
+    try {
+      if (pushConfirmed) {
+        await removeRunMarkers(markerCache, ours.map((m) => m.file));
+      } else {
+        for (const marker of ours) await abandonRunMarker(markerCache, marker);
+      }
+    } catch (error) {
+      logger.warn`Updating this run's markers failed: ${error}`;
+    }
+  };
   const release = async () => {
+    await settleMarkers();
     for (const key of lockKeys) {
       await flushDatastoreSyncNamed(key);
     }
@@ -4460,6 +4672,27 @@ export async function acquireModelLocks(
       caps = customSyncService.capabilities?.();
     } catch {
       // Buggy extension — degrade to full sync
+    }
+  }
+
+  // an unscoped push sends every behavior's marked files, so an abandoned run's
+  // versions go only after their own locked pull; busy ones wait for a later run
+  if (
+    markerCache !== undefined && customSyncService !== undefined &&
+    caps?.scopedSync !== true && options?.repoContext !== undefined &&
+    catalogStore !== undefined
+  ) {
+    try {
+      await settleAbandonedRuns({
+        repoDir: repoDir ?? ".",
+        datastoreConfig: config,
+        syncService: customSyncService,
+        repoContext: options.repoContext,
+        catalogStore,
+        failIfBusy: true,
+      });
+    } catch (error) {
+      logger.warn`Settling the runs this checkout abandoned failed: ${error}`;
     }
   }
 
@@ -4642,6 +4875,24 @@ export async function acquireModelLocks(
   // older nested swamps read only the holder; set once and never cleared, so
   // concurrent lock holders in this process cannot clear it under each other
   processLockHolderMarker.markHoldingLocks();
+
+  if (markerCache !== undefined) {
+    for (const { modelType, modelId } of unique) {
+      const marker = {
+        modelType,
+        modelId,
+        pid: Deno.pid,
+        hostname: hostname(),
+      };
+      try {
+        const file = await writeRunMarker(markerCache, marker);
+        markers.push({ file, ...marker, abandoned: false });
+      } catch (error) {
+        logger
+          .warn`Writing the run marker for ${modelType}/${modelId} failed: ${error}`;
+      }
+    }
+  }
 
   const refusalRestore = (
     custom: CustomDatastoreConfig,
@@ -5119,9 +5370,27 @@ export async function acquireModelLocks(
           releasableLease(),
         );
       }
-      await push(written);
+      await confirmed(() => push(written));
     } finally {
       await release();
+    }
+  };
+
+  // a refusal that only names versions another clone wrote first still
+  // published the rest
+  const confirmed = async <T>(fn: () => Promise<T>): Promise<T> => {
+    try {
+      const result = await fn();
+      pushConfirmed = true;
+      return result;
+    } catch (error) {
+      if (
+        error instanceof DataVersionConflictError &&
+        error.publishFailure === undefined
+      ) {
+        pushConfirmed = true;
+      }
+      throw error;
     }
   };
 
@@ -5158,11 +5427,11 @@ export async function acquireModelLocks(
   return {
     flush,
     push: async () => {
-      await push();
+      await confirmed(() => push());
     },
-    publishDeferred: () => push(),
+    publishDeferred: () => confirmed(() => push()),
     pushWritten: async (written) => {
-      await push(written);
+      await confirmed(() => push(written));
     },
     release,
     releasableLease,

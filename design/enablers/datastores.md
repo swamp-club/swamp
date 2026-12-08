@@ -476,10 +476,18 @@ pushing. If any record is left, the sync refuses to run
 versions unchecked. A refusal of the credentials keeps no record, as a later
 lock would be refused the same way.
 
-Not covered: a run killed during its method, before its push starts, records
-nothing; and a push other than `datastore sync` that takes no behavior lock
-does not publish records first, so after a kill, or on an extension without
-`clearDirty`, it can still send a recorded version unchecked.
+A run that dies before it records anything is covered by its run marker. When a
+run takes its behavior locks it writes one per behavior beside the cache
+(`<cache>.runs/`, naming the behavior, its pid and its host), removes it once
+its push is confirmed, and marks it abandoned when it releases without one. A
+marker that is abandoned, or names a process on this host that is gone, makes
+the behavior an interrupted run: `swamp datastore sync` (before its records) and
+every unscoped lock push (busy behaviors excepted) take that behavior's lock,
+pull it, which replaces any version number another clone wrote first, and push
+it with its records. A sync refuses while one is left, and a push preview counts
+it among what must be published first. The remaining window is a request an
+extension sent before its process died and that lands after the lock is
+released, which core cannot fence.
 
 A push that cannot read a model lock it must confirm is the exception to
 keeping the data: the lock may have been taken over, so the run's data is

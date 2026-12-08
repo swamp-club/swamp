@@ -278,3 +278,21 @@ Deno.test("JsonDatastoreSyncRenderer: carries the recorded version counts", () =
   assertEquals(parsed.recordedVersionsPublished, 3);
   assertEquals(parsed.recordedVersionsDropped, 0);
 });
+
+Deno.test("LogDatastoreSyncRenderer: names the interrupted runs it published", () => {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  try {
+    createDatastoreSyncRenderer("log").handlers().completed({
+      kind: "completed",
+      data: { mode: "push", filesPushed: 0, interruptedRunsPublished: 1 },
+    });
+  } finally {
+    console.log = originalLog;
+  }
+  assertEquals(
+    logs.join("\n").includes("Published what 1 interrupted run(s) left"),
+    true,
+  );
+});

@@ -34,10 +34,10 @@ import {
 import {
   peekRepoDatastoreEngine,
   publishRecordedVersionsBeforeSync,
-  recordedVersionCount,
   type RecordedVersionsOutcome,
   requireInitializedRepo,
   requireInitializedRepoReadOnly,
+  unpublishedOnCheckout,
 } from "../repo_context.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
@@ -99,14 +99,18 @@ export function publishesRecordedVersions(
  * would send the recorded versions without their check
  */
 export function recordedVersionsPendingRefusal(
-  count: number,
+  pending: { recordedVersions: number; abandonedRuns: number },
 ): UserError | undefined {
-  if (count === 0) return undefined;
+  if (pending.recordedVersions === 0 && pending.abandonedRuns === 0) {
+    return undefined;
+  }
   return new UserError(
-    `${count} data version(s) earlier runs on this checkout left unpublished ` +
-      "must be published under their behavior locks before this checkout " +
-      "pushes. A preview changes nothing, so run " +
-      "'swamp datastore sync --push --yes' to publish them and push.",
+    `Earlier runs on this checkout left data unpublished ` +
+      `(${pending.recordedVersions} recorded version(s), ` +
+      `${pending.abandonedRuns} interrupted run(s)), which must be published ` +
+      "under their behavior locks before this checkout pushes. A preview " +
+      "changes nothing, so run 'swamp datastore sync --push --yes' to " +
+      "publish them and push.",
     "datastore_recorded_versions_pending",
   );
 }
@@ -118,18 +122,22 @@ export function recordedVersionsPendingRefusal(
 export function recordedVersionsRefusal(
   outcome: Pick<
     RecordedVersionsOutcome,
-    "published" | "dropped" | "left" | "leftBehaviors"
+    "published" | "dropped" | "left" | "leftBehaviors" | "runsLeft"
   >,
 ): UserError | undefined {
-  if (outcome.left === 0) return undefined;
+  const runsLeft = outcome.runsLeft ?? 0;
+  if (outcome.left === 0 && runsLeft === 0) return undefined;
   const behaviors = outcome.leftBehaviors?.length
     ? ` (${outcome.leftBehaviors.join(", ")})`
     : "";
   const settled = outcome.published + outcome.dropped > 0
     ? ` ${outcome.published} were published and ${outcome.dropped} dropped first.`
     : "";
+  const what = runsLeft > 0
+    ? `${outcome.left} data version(s) and ${runsLeft} interrupted run(s)`
+    : `${outcome.left} data version(s)`;
   return new UserError(
-    `${outcome.left} data version(s) earlier runs on this checkout left ` +
+    `${what} earlier runs on this checkout left ` +
       `unpublished could not be published under their behavior locks` +
       `${behaviors}, so this sync did not push: it would send them without ` +
       `checking that another run wrote the same version first.${settled} ` +
@@ -205,7 +213,7 @@ export const datastoreSyncCommand = new Command()
 
     if (mode === "push" && !confirm) {
       const pending = recordedVersionsPendingRefusal(
-        await recordedVersionCount(repoDirOption),
+        await unpublishedOnCheckout(repoDirOption),
       );
       if (pending) throw pending;
     }

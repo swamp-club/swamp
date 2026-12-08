@@ -467,3 +467,30 @@ Deno.test("datastoreSync: no recorded versions leaves the fields out", async () 
   assertEquals("recordedVersionsPublished" in completed.data, false);
   assertEquals("recordedVersionsDropped" in completed.data, false);
 });
+
+Deno.test("datastoreSync: interrupted runs settled first are reported only when there were any", async () => {
+  const withRuns = await collect<DatastoreSyncEvent>(
+    datastoreSync(createLibSwampContext(), makeDeps(), {
+      mode: "sync",
+      recordedVersions: { published: 0, dropped: 0, runsSettled: 2 },
+    }),
+  );
+  const completed = withRuns.at(-1) as Extract<
+    DatastoreSyncEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.data.interruptedRunsPublished, 2);
+  assertEquals("recordedVersionsPublished" in completed.data, false);
+
+  const without = await collect<DatastoreSyncEvent>(
+    datastoreSync(createLibSwampContext(), makeDeps(), {
+      mode: "sync",
+      recordedVersions: { published: 0, dropped: 0, runsSettled: 0 },
+    }),
+  );
+  const done = without.at(-1) as Extract<
+    DatastoreSyncEvent,
+    { kind: "completed" }
+  >;
+  assertEquals("interruptedRunsPublished" in done.data, false);
+});

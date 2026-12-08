@@ -98,6 +98,12 @@ class LogDatastoreSyncRenderer implements DatastoreSyncRenderer {
               "left over from earlier runs",
           );
         }
+        if (data.interruptedRunsPublished) {
+          writeOutput(
+            `Published what ${data.interruptedRunsPublished} interrupted ` +
+              "run(s) left on this checkout, under their behavior locks",
+          );
+        }
         if (data.recordedVersionsDropped) {
           writeOutput(
             yellow(
