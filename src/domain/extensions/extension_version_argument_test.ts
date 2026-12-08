@@ -18,7 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { UserError } from "../errors.ts";
-import { parseExtensionVersionArgument } from "./extension_version_argument.ts";
+import {
+  isVersionConstraint,
+  parseExtensionVersionArgument,
+} from "./extension_version_argument.ts";
 
 const NAME = "@svendowideit/systemd-service";
 const VERSION = "2026.10.26.1";
@@ -119,4 +122,13 @@ Deno.test("parseExtensionVersionArgument: an empty version after @ is refused", 
     UserError,
   );
   assertStringIncludes(error.message, "Version cannot be empty");
+});
+
+Deno.test("isVersionConstraint: a range prefix is a constraint, an exact version is not", () => {
+  for (const version of [">=2026.1.1.1", "^2026.10.26.1", "~2026.10.26.1"]) {
+    assertEquals(isVersionConstraint(version), true);
+  }
+  for (const version of [VERSION, "", "v2026.10.26.1"]) {
+    assertEquals(isVersionConstraint(version), false);
+  }
 });
