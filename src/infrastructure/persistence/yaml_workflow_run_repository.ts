@@ -135,7 +135,7 @@ import {
 } from "../../domain/events/types.ts";
 import { getLogger } from "@logtape/logtape";
 import { z } from "zod";
-import { type Span, withSpan } from "../tracing/mod.ts";
+import { type Span, withSpan, withSpanSince } from "../tracing/mod.ts";
 import {
   NestedRunRefSchema,
   ParentRunRefSchema,
@@ -214,8 +214,9 @@ function withRecordReadSpan<T>(
   name: string,
   attributes: Record<string, string>,
   fn: (tally: RecordReadTally, span: Span) => Promise<T>,
+  startTime?: number,
 ): Promise<T> {
-  return withSpan(name, attributes, async (span) => {
+  const traced = async (span: Span) => {
     const tally: RecordReadTally = { records: 0, bytesRead: 0 };
     try {
       return await fn(tally, span);
@@ -225,7 +226,10 @@ function withRecordReadSpan<T>(
         "workflow_runs.bytes_read": tally.bytesRead,
       });
     }
-  });
+  };
+  return startTime === undefined
+    ? withSpan(name, attributes, traced)
+    : withSpanSince(name, attributes, startTime, traced);
 }
 
 function withTimedIndexQueue<T>(
@@ -458,53 +462,61 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     return summaries;
   }
 
-  private readSummariesByWorkflowId(
+  private async readSummariesByWorkflowId(
     workflowId: WorkflowId,
     open: OpenFile = openDirectly,
   ): Promise<WorkflowRunSummary[]> {
-    return withRecordReadSpan(
-      "swamp.workflow_runs.read_summaries",
-      { "workflow.id": workflowId },
-      (tally) => this.readSummariesUntraced(workflowId, tally, open),
+    // wall clock, as the SDK ends a span given a start time with Date.now();
+    // taken here so the span covers the listing and any permit wait
+    const startTime = Date.now();
+    const dir = this.getRunsDir(workflowId);
+    const traced = (
+      fn: (tally: RecordReadTally) => Promise<WorkflowRunSummary[]>,
+    ) =>
+      withRecordReadSpan(
+        "swamp.workflow_runs.read_summaries",
+        { "workflow.id": workflowId },
+        fn,
+        startTime,
+      );
+    let records: Deno.DirEntry[];
+    try {
+      records = (await open(() => readDirSorted(dir))).filter(isYamlRunFile);
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return [];
+      // a failed listing still gets a span, carrying the error and workflow.id
+      return await traced(() => Promise.reject(error));
+    }
+    // a directory can exist with no run records; a zero-record span says nothing
+    if (records.length === 0) return [];
+    return await traced((tally) =>
+      this.readSummariesUntraced(dir, records, tally, open)
     );
   }
 
   private async readSummariesUntraced(
-    workflowId: WorkflowId,
+    dir: string,
+    records: readonly Deno.DirEntry[],
     tally: RecordReadTally,
     open: OpenFile,
   ): Promise<WorkflowRunSummary[]> {
-    const dir = this.getRunsDir(workflowId);
     const summaries: WorkflowRunSummary[] = [];
 
-    try {
-      for (const entry of await open(() => readDirSorted(dir))) {
-        if (
-          !entry.isFile || !entry.name.startsWith("workflow-run-") ||
-          !entry.name.endsWith(".yaml")
-        ) {
-          continue;
-        }
-        const path = join(dir, entry.name);
+    for (const entry of records) {
+      const path = join(dir, entry.name);
 
-        try {
-          const content = await open(() => Deno.readTextFile(path));
-          tallyRead(tally, content);
-          // parseWorkflowRunSummary keeps only the displayed fields; the heavy
-          // jobs/output subtree in `parseYaml`'s result is dropped and GC'd.
-          const summary = summaryFromRecord(path, content);
-          if (!summary) continue;
-          summaries.push(boundSummaryInputs(summary));
-        } catch (error) {
-          if (error instanceof Deno.errors.NotFound) continue;
-          throw error;
-        }
+      try {
+        const content = await open(() => Deno.readTextFile(path));
+        tallyRead(tally, content);
+        // parseWorkflowRunSummary keeps only the displayed fields; the heavy
+        // jobs/output subtree in `parseYaml`'s result is dropped and GC'd.
+        const summary = summaryFromRecord(path, content);
+        if (!summary) continue;
+        summaries.push(boundSummaryInputs(summary));
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) continue;
+        throw error;
       }
-    } catch (error) {
-      if (error instanceof Deno.errors.NotFound) {
-        return [];
-      }
-      throw error;
     }
 
     // Sort by startedAt descending (most recent first) — identical ordering to

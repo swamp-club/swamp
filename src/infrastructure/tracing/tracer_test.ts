@@ -32,6 +32,7 @@ import {
   withRootSpan,
   withServerSpan,
   withSpan,
+  withSpanSince,
   withSyncSpan,
 } from "./tracer.ts";
 import {
@@ -67,6 +68,24 @@ Deno.test("withSpan: propagates errors from the wrapped function", async () => {
     Error,
     "test error",
   );
+});
+
+Deno.test("withSpanSince: starts the span at the given time and is the active parent", async () => {
+  await withCapturedSpans(async (spans) => {
+    const startTime = Date.UTC(2026, 0, 2, 3, 4, 5);
+    const result = await withSpanSince(
+      "test.since",
+      { "test.key": "value" },
+      startTime,
+      () => withSpan("test.since.child", {}, () => Promise.resolve(7)),
+    );
+    assertEquals(result, 7);
+    const since = findSpan(spans, "test.since");
+    assertEquals(since.startTime, [startTime / 1000, 0]);
+    assertEquals(since.attributes["test.key"], "value");
+    assertEquals(since.status.code, SpanStatusCode.OK);
+    assert(isChildOf(findSpan(spans, "test.since.child"), since));
+  });
 });
 
 Deno.test("withSpan: handles non-Error throws", async () => {

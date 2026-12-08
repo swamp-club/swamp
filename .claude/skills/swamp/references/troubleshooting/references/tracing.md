@@ -197,6 +197,11 @@ work is the root of its own trace:
   spans (for example S3 `getObject`) nest under it. Filter on
   `swamp.serve.poller` to find slow pulls.
 - **Scheduled fire**: `swamp.scheduled.fire`, with the workflow run under it.
+- **Continuation sweep pass**: `swamp.serve.continuation_sweep`, with
+  `swamp.serve.continuation_sweep.boot`, `.workflows` (workflows listed),
+  `.examined` (suspended runs looked at) and `.launched`. The listing of each
+  workflow's suspended runs nests under it; continuing a run, and the run
+  itself, start their own trace.
 - **WebSocket or queued webhook run without `traceparent`**: the run's own top
   span. With `traceparent`, the run joins the caller's trace.
 - **Other loops** (heartbeats, GC, audit flushes, token revalidation): no span
@@ -303,7 +308,8 @@ Under it:
   size)
 
 Run-record reads appear only on their slow paths:
-`swamp.workflow_runs.scan_all`, `.read_summaries`, `.index.repair`,
+`swamp.workflow_runs.scan_all`, `.read_summaries` (only when the workflow has
+run records to read; a never-run workflow has no span), `.index.repair`,
 `.index.rebuild` and `.index.load` (a run index cache miss,
 `run_index.joined_inflight=true` when it waited on another load). They record
 `workflow_runs.records_read` and `workflow_runs.bytes_read` (characters of the

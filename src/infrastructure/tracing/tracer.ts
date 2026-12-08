@@ -179,6 +179,16 @@ export function withSpan<T>(
   return runInSpan(name, { attributes }, fn);
 }
 
+/** startTime is wall-clock epoch milliseconds (Date.now()), for a span opened only after a cheap check found work */
+export function withSpanSince<T>(
+  name: string,
+  attributes: Attributes,
+  startTime: number,
+  fn: (span: Span) => Promise<T>,
+): Promise<T> {
+  return runInSpan(name, { attributes, startTime }, fn);
+}
+
 /** for synchronous work, such as opening a SQLite file, that no promise wraps */
 export function withSyncSpan<T>(
   name: string,
