@@ -5235,6 +5235,9 @@ export const serveCommand = new Command()
     // of every definition
     repoContext.definitionRepo.useNameIndex(definitionIndex);
     repoContext.definitionRepo.useIdIndex(definitionIndex);
+    repoContext.definitionRepo.observeSaves((path) =>
+      definitionIndex.noteWritten(path)
+    );
     // a follower's route to its team's leader: writes it takes pass on through
     // it with the caller's own credentials
     const leaderLink = v3Location === undefined ? undefined : new LeaderLink({

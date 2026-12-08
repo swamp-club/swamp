@@ -244,6 +244,9 @@ export class DefinitionIdIndex
   #verifying:
     | { ticket: number; read: SharedIndexRead<VerifyCounts> }
     | undefined;
+  // saves noted while their directory was being listed, by the ticket they
+  // were noted at
+  readonly #notes = new Map<string, Map<string, number>>();
   readonly #lifetime = new AbortController();
   // at most one sweep runs; one that comes due meanwhile runs after it
   #sweeping: Promise<void> | undefined;
@@ -264,6 +267,57 @@ export class DefinitionIdIndex
     this.#now = options.now ?? Date.now;
     this.#stat = options.stat ?? statRecord;
     this.#lstat = options.lstat ?? lstatDefinitionFile;
+  }
+
+  /**
+   * a definition file this process just saved: added to its directory's
+   * listing, or marked to be read again, so a lookup finds it without a relist
+   */
+  async noteWritten(path: string): Promise<void> {
+    const dirPath = dirname(path);
+    const fileName = basename(path);
+    if (!fileName.endsWith(".yaml")) return;
+    // a directory not listed yet is read whole by its first listing
+    if (!this.#dirs.has(dirPath)) return;
+    if (this.#listing.has(dirPath)) {
+      const notes = this.#notes.get(dirPath) ?? new Map<string, number>();
+      notes.set(fileName, ++this.#ticket);
+      this.#notes.set(dirPath, notes);
+      return;
+    }
+    try {
+      await this.#note(dirPath, fileName);
+    } catch (error) {
+      // the save stands; the directory's next listing reads the file
+      const msg = error instanceof Error ? error.message : String(error);
+      logger.debug`Could not note saved definition ${path}: ${msg}`;
+    }
+  }
+
+  async #note(dirPath: string, fileName: string): Promise<void> {
+    const known = this.#dirs.get(dirPath)?.files.get(fileName);
+    if (known) {
+      // stat'ed and read again at the next check
+      known.fingerprint = undefined;
+      return;
+    }
+    await this.#insert(dirPath, fileName);
+  }
+
+  // a note taken after this listing began may name a file its readdir missed
+  async #applyNotes(dirPath: string, listedTicket: number): Promise<void> {
+    const notes = this.#notes.get(dirPath);
+    if (!notes) return;
+    this.#notes.delete(dirPath);
+    for (const [fileName, notedAt] of notes) {
+      if (notedAt <= listedTicket) continue;
+      try {
+        await this.#note(dirPath, fileName);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        logger.debug`Could not note saved definition ${fileName}: ${msg}`;
+      }
+    }
   }
 
   async settled(): Promise<void> {
@@ -632,6 +686,7 @@ export class DefinitionIdIndex
       { root, segments, stamp, ticket, listedAt, files, dirs },
       carried,
     );
+    await this.#applyNotes(path, ticket);
     return parsed;
   }
 

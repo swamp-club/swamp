@@ -149,6 +149,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   >();
   private nameIndex: DefinitionNameIndex | undefined;
   private idIndex: DefinitionIdLookup | undefined;
+  private saveObserver: ((path: string) => Promise<void>) | undefined;
 
   constructor(
     private readonly repoDir: string,
@@ -1252,7 +1253,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     await ensureDir(dir);
 
     const targetPath = this.resolveWritePath(type, definition, writeBaseDir);
-    return await withChangeSignalled(
+    await withChangeSignalled(
       this.markDirtyHook,
       { kind: "write", path: targetPath },
       { typed: true },
@@ -1392,6 +1393,23 @@ export class YamlDefinitionRepository implements DefinitionRepository {
         }
       },
     );
+    await this.noteSaved(targetPath);
+  }
+
+  /**
+   * serve attaches one, so the definitions a request saves reach its index
+   * without a relist of their directory
+   */
+  observeSaves(observer: (path: string) => Promise<void>): void {
+    if (this.saveObserver) {
+      throw new Error("This definition repository already has a save observer");
+    }
+    this.saveObserver = observer;
+  }
+
+  // for a save another repository instance made under the same roots
+  async noteSaved(path: string): Promise<void> {
+    await this.saveObserver?.(path);
   }
 
   private async stageSave(

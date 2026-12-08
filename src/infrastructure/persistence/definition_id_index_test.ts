@@ -2531,3 +2531,105 @@ Deno.test("DefinitionIdIndex: a subdirectory created under a deferred directory 
     assertEquals((await index.findByName("inner"))?.definition.name, "inner");
   });
 });
+
+Deno.test("DefinitionIdIndex.noteWritten: a definition this process saved is found by id without a relist of its deferred directory", async () => {
+  await withTempDir(async (dir) => {
+    const { typeDir, index, readsSince } = await deferredFixture(dir);
+    const id = crypto.randomUUID();
+    const saved = join(typeDir, "saved.yaml");
+    await writeDefinition(saved, id, "saved");
+    await writeDefinition(
+      join(typeDir, "other.yaml"),
+      crypto.randomUUID(),
+      "other",
+    );
+    await index.noteWritten(saved);
+    const reads = readsSince();
+    assertEquals(
+      (await index.findAllById(id)).map((f) => f.definition.name),
+      ["saved"],
+    );
+    assertEquals(reads(), [saved]);
+  });
+});
+
+Deno.test("DefinitionIdIndex.noteWritten: a file saved over a known one is read again at the next check, so its new id is found without a relist", async () => {
+  await withTempDir(async (dir) => {
+    const { typeDir, index, readsSince } = await deferredFixture(dir);
+    const id = crypto.randomUUID();
+    const path = join(typeDir, "d0.yaml");
+    await replaceDefinition(path, id, "d0");
+    await writeDefinition(
+      join(typeDir, "other.yaml"),
+      crypto.randomUUID(),
+      "other",
+    );
+    await index.noteWritten(path);
+    const reads = readsSince();
+    assertEquals(
+      (await index.findAllById(id)).map((f) => f.definition.name),
+      ["d0"],
+    );
+    assert(!reads().includes(join(typeDir, "other.yaml")));
+  });
+});
+
+Deno.test("DefinitionIdIndex.noteWritten: a save noted while its directory is being listed is added once the listing commits, if the listing began before it", async () => {
+  await withTempDir(async (dir) => {
+    const { typeDir, index, counter, readsSince } = await deferredFixture(dir);
+    const first = join(typeDir, "first.yaml");
+    await writeDefinition(first, crypto.randomUUID(), "first");
+    const gate = Promise.withResolvers<void>();
+    counter.hold = gate.promise;
+    const listing = index.begin();
+    await waitFor(
+      () => counter.paths.includes(first),
+      "the listing to read first.yaml",
+    );
+
+    const id = crypto.randomUUID();
+    const late = join(typeDir, "late.yaml");
+    await writeDefinition(late, id, "late");
+    await writeDefinition(
+      join(typeDir, "other.yaml"),
+      crypto.randomUUID(),
+      "other",
+    );
+    await index.noteWritten(late);
+    counter.hold = undefined;
+    gate.resolve();
+    await listing;
+
+    const reads = readsSince();
+    assertEquals(
+      (await index.findAllById(id)).map((f) => f.definition.name),
+      ["late"],
+    );
+    assert(!reads().includes(join(typeDir, "other.yaml")));
+  });
+});
+
+Deno.test("DefinitionIdIndex.noteWritten: does nothing before its directory is listed, and a failure to read the file does not reach the save", async () => {
+  await withTempDir(async (dir) => {
+    let failing: string | undefined;
+    const stats = countingStats();
+    const { auto, counter, index } = fixture(dir, {
+      ...stats.options,
+      lstat: (path) =>
+        path === failing
+          ? Promise.reject(new Deno.errors.PermissionDenied("denied"))
+          : stats.options.lstat!(path),
+    });
+    const typeDir = join(auto, "test", "a");
+    const early = join(typeDir, "early.yaml");
+    await writeDefinition(early, crypto.randomUUID(), "early");
+    await index.noteWritten(early);
+    assertEquals(counter.reads, 0);
+
+    await index.begin();
+    const denied = join(typeDir, "denied.yaml");
+    await writeDefinition(denied, crypto.randomUUID(), "denied");
+    failing = denied;
+    await index.noteWritten(denied);
+  });
+});

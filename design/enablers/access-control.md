@@ -2193,7 +2193,11 @@ up to 30 s such a lookup may not see, in such a directory, a definition saved
 in a file not named after its name, a new subdirectory, or a new copy of a name
 or id it already finds elsewhere. An owner lookup is never deferred: an item
 with several owners is kept only when all are allowed, so it relists every
-directory that moved before it answers. A file that failed to
+directory that moved before it answers. A definition serve itself saves through
+its definition repository, or through the auto-definition repository a
+workflow step or a method run creates a direct-type definition with, is added
+to the index as it is saved (or, if that directory is being listed, once the
+listing commits), so the lookup after the save finds it without a relist. A file that failed to
 parse, a file a lookup found rewritten, and a
 symlinked definition (whose target may sit in another directory) are stat'ed on
 every request, so changes to them made in place are seen too. Two changes wait.

@@ -209,6 +209,9 @@ export async function createWorkflowRunDeps(
           false,
           repoContext.markDirty,
         );
+        autoDefRepo.observeSaves((path) =>
+          repoContext.definitionRepo.noteSaved(path)
+        );
         const result = await resolveOrCreateDefinition(
           {
             // from serve's definition index, so a new name does not walk every
@@ -440,6 +443,9 @@ export async function createModelMethodRunDeps(
           repoContext.autoDefinitionsDir,
           false,
           repoContext.markDirty,
+        );
+        autoDefRepo.observeSaves((path) =>
+          repoContext.definitionRepo.noteSaved(path)
         );
         await autoDefRepo.save(type, definition);
       }
