@@ -29,7 +29,7 @@ import { createReportTypeSearchRenderer } from "../../presentation/renderers/rep
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
+  searchOutputMode,
 } from "../context.ts";
 import { getReportTypes } from "../../domain/reports/report_types.ts";
 import { reportRegistry } from "../../domain/reports/report_registry.ts";
@@ -70,7 +70,7 @@ export async function reportTypeSearchAction(
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createReportTypeSearchRenderer(
-      interactiveOutputMode(ctx),
+      searchOutputMode(ctx).mode,
       { interactive: false },
     );
     await renderer.handlers().completed({
@@ -80,7 +80,7 @@ export async function reportTypeSearchAction(
     return;
   }
 
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
   const libCtx = createLibSwampContext();
   ctx.logger.debug`Searching report types with query: ${query ?? "(none)"}`;
 
@@ -94,7 +94,9 @@ export async function reportTypeSearchAction(
     getReportTypes: () => getReportTypes(),
   };
 
-  const renderer = createReportTypeSearchRenderer(effectiveMode);
+  const renderer = createReportTypeSearchRenderer(effectiveMode, {
+    interactive: picker,
+  });
   await consumeStream(
     reportTypeSearch(libCtx, deps, { query }),
     renderer.handlers(),

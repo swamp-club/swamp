@@ -32,6 +32,8 @@ import {
   resolvePulledExtensionsRoot,
 } from "./paths.ts";
 import { LOCKFILE_NAME } from "./extension_lockfile_paths.ts";
+import { readManifestIdentityAt } from "./local_manifest_reader.ts";
+import { isVersionConstraint } from "../../domain/extensions/extension_version_argument.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { assertContainedPath } from "./safe_path.ts";
 import {
@@ -257,6 +259,43 @@ export async function findMissingPulledExtensions(
       // pulled; one this checkout never installed awaits the auto-resolver
       installsOnNextUse: absent &&
         (autoResolved || localLockfilePath !== undefined),
+    });
+  }
+  return found;
+}
+
+export interface StalePulledExtension {
+  name: string;
+  onDiskVersion: string;
+  pinnedVersion: string;
+  autoResolved: boolean;
+}
+
+/**
+ * entries whose on-disk manifest version differs from the exact version the
+ * lockfile pins, in lockfile order; the rule extension list applies to
+ * onDiskVersion
+ */
+export function findStalePulledExtensions(
+  repoDir: string,
+  installed: InstalledEntries,
+): StalePulledExtension[] {
+  const pulledRoot = resolvePulledExtensionsRoot(repoDir);
+  const found: StalePulledExtension[] = [];
+  for (const [name, entry] of Object.entries(installed.entries)) {
+    const pinned: unknown = entry?.version;
+    if (typeof pinned !== "string" || pinned === "") continue;
+    if (isVersionConstraint(pinned)) continue;
+    if (!isContained(name, pulledRoot)) continue;
+    const onDisk = readManifestIdentityAt(
+      join(pulledRoot, name, "manifest.yaml"),
+    )?.version;
+    if (onDisk === undefined || onDisk === pinned) continue;
+    found.push({
+      name,
+      onDiskVersion: onDisk,
+      pinnedVersion: pinned,
+      autoResolved: installed.localOnly.has(name),
     });
   }
   return found;

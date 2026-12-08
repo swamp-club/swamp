@@ -619,10 +619,14 @@ Deno.test("openV3Datastore: a compaction stopped between batches keeps what it f
         check();
       };
       await assertRejects(() => handle.compactIfDue(signal));
-      assertEquals(await handle.describe(), {
-        storedCommits: 3250,
-        compactedThrough: 250,
-      });
+      // a batch is cut by time, so only its bounds are certain
+      const stopped = await handle.describe();
+      assert(
+        stopped.compactedThrough > 0 &&
+          stopped.compactedThrough <= COMPACTION_BATCH,
+        `${stopped.compactedThrough}`,
+      );
+      assertEquals(stopped.storedCommits + stopped.compactedThrough, 3500);
       const report = await handle.compactIfDue(new AbortController().signal);
       assertEquals(report?.point, 1000);
       assertEquals(await handle.describe(), {

@@ -26,6 +26,9 @@ import { RECORD_KIND_TAG } from "../../domain/data/data.ts";
 
 const logger = getLogger(["swamp", "persistence", "catalog"]);
 
+// a populated catalog lacking this key gains it at its next population
+const POPULATED_ONCE_KEY = "populated_once";
+
 /**
  * is_latest marks the highest promoted version per group; is_step_latest marks
  * each step's latest and is always set on the is_latest row; is_pending is a
@@ -743,8 +746,8 @@ export class CatalogStore {
         this.createSchema();
         this.writeMeta("schema_version", CATALOG_SCHEMA_VERSION);
         this.db.prepare(
-          "DELETE FROM catalog_meta WHERE key = 'populated'",
-        ).run();
+          "DELETE FROM catalog_meta WHERE key IN ('populated', ?)",
+        ).run(POPULATED_ONCE_KEY);
         this.writeMeta("generation", String(this.generation() + 1));
       }
       this.db.exec("COMMIT");
@@ -1906,6 +1909,11 @@ export class CatalogStore {
     return this.readMeta("populated") === "true";
   }
 
+  /** invalidate and clearRows carry the key forward; a bump that skips the carry makes this false */
+  wasPopulated(): boolean {
+    return this.readMeta(POPULATED_ONCE_KEY) === String(this.generation());
+  }
+
   /**
    * with ifGeneration, does nothing when the catalog was invalidated since: a
    * backfill that walked the disk before the invalidation must not mark it
@@ -1914,28 +1922,49 @@ export class CatalogStore {
   markPopulated(ifGeneration?: number): void {
     if (ifGeneration === undefined) {
       this.writeMeta("populated", "true");
+      this.writeMeta(POPULATED_ONCE_KEY, String(this.generation()));
       return;
     }
-    // One statement, so an invalidation or rebuild committed by another
-    // connection cannot land between the generation check and the write.
+    // One statement for both keys, so an invalidation or rebuild committed by
+    // another connection cannot land between the generation check and a write.
     this.db.prepare(
       `INSERT OR REPLACE INTO catalog_meta (key, value)
-       SELECT 'populated', 'true'
+       SELECT key, value FROM (
+         SELECT 'populated' AS key, 'true' AS value UNION ALL SELECT ?, ?
+       )
        WHERE CAST(COALESCE(
          (SELECT value FROM catalog_meta WHERE key = 'generation'), '0'
        ) AS INTEGER) = ?`,
-    ).run(ifGeneration);
+    ).run(POPULATED_ONCE_KEY, String(ifGeneration), ifGeneration);
   }
 
-  invalidate(): void {
-    // Advance the generation first: a markPopulated holding the old
-    // generation that lands after it is rejected, and one that lands before
-    // it is undone by the delete below.
-    this.writeMeta("generation", String(this.generation() + 1));
-    const stmt = this.db.prepare(
-      "DELETE FROM catalog_meta WHERE key = 'populated'",
-    );
-    stmt.run();
+  // a no-op unless the key names the generation just left, so a bump that
+  // skipped the carry (an older binary's) leaves it behind until a population
+  private carryPopulatedOnce(previous: number): void {
+    this.db.prepare(
+      "UPDATE catalog_meta SET value = ? WHERE key = ? AND value = ?",
+    ).run(String(previous + 1), POPULATED_ONCE_KEY, String(previous));
+  }
+
+  /**
+   * rowsMoved, when rows name paths that no longer hold them (a namespace
+   * migration, a new datastore), also forgets the catalog was ever complete
+   */
+  invalidate(options?: { rowsMoved?: boolean }): void {
+    // advanced first, in one statement so no bump is lost: a markPopulated of
+    // the old generation is then rejected, and one landing before is undone
+    // by the delete below
+    const { value } = this.db.prepare(
+      `INSERT INTO catalog_meta (key, value) VALUES ('generation', '1')
+       ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1
+       RETURNING value`,
+    ).get() as { value: string | number };
+    if (options?.rowsMoved !== true) {
+      this.carryPopulatedOnce(Number(value) - 1);
+    }
+    this.db.prepare(
+      "DELETE FROM catalog_meta WHERE key IN ('populated', ?)",
+    ).run(options?.rowsMoved === true ? POPULATED_ONCE_KEY : "populated");
   }
 
   /**
@@ -2052,6 +2081,7 @@ export class CatalogStore {
     }
     const generation = this.generation() + 1;
     this.writeMeta("generation", String(generation));
+    this.carryPopulatedOnce(generation - 1);
     return generation;
   }
 
@@ -2929,6 +2959,7 @@ export class CatalogStore {
   async enforceUniqueLatestInChunks(
     computeFlags: (rows: CatalogRow[]) => void,
     chunkRows: number = ITERATE_PAGE_SIZE,
+    signal?: AbortSignal,
   ): Promise<number> {
     const flagged = "(is_latest = 1 OR is_step_latest = 1)";
     const order =
@@ -2987,6 +3018,7 @@ export class CatalogStore {
       }
       if (done) return changed;
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      signal?.throwIfAborted();
     }
   }
 

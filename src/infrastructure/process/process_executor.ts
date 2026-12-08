@@ -34,6 +34,7 @@ import {
   type StdoutSpoolOptions,
   StdoutSpoolWriter,
 } from "./spooled_stdout.ts";
+import { Utf8StreamDecoder } from "../../domain/utf8_stream_decoder.ts";
 
 const spoolLogger = getLogger(["process", "stdout-spool"]);
 
@@ -124,7 +125,7 @@ export async function streamOutput(
 ): Promise<StreamedOutput> {
   const reader = stream.getReader();
   let sliceStart = performance.now();
-  const decoder = new TextDecoder();
+  const decoder = new Utf8StreamDecoder();
   // the output is kept as the bytes read and decoded once at the end, so no
   // per-read strings outlive their lines
   const output = new OutputBytes(
@@ -164,7 +165,7 @@ export async function streamOutput(
       const spooling = output.append(value);
       if (spooling !== undefined) await spooling;
       if (onLine) {
-        const text = decoder.decode(value, { stream: true });
+        const text = decoder.decode(value);
         let start = 0;
         for (
           let end = text.indexOf("\n");

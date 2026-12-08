@@ -646,3 +646,77 @@ Deno.test("holdBucketFreeze: a per-model lock whose TTL is missing or not a numb
     });
   }
 });
+
+Deno.test("BucketFreeze.release: a moved release with retainMs keeps the global lock for its nonce past this process, so a v2 waiter times out until forceRelease (swamp-club#5512)", async () => {
+  await withBucket(async (deps) => {
+    const freeze = await holdBucketFreeze(deps);
+    const outcome = await freeze.release({
+      marker: "moved",
+      movedTo: "s3://new/prefix",
+      retainMs: 60_000,
+    });
+    assertEquals(outcome.locks, [{ nonce: freeze.nonce, retained: true }]);
+    const kept = JSON.parse(await Deno.readTextFile(lockFile(deps.root)));
+    assertEquals(kept.nonce, freeze.nonce);
+    assertEquals(kept.ttlMs, 60_000);
+    assertEquals(
+      json(deps.markerStore.records.get(MARKER)).movedTo,
+      "s3://new/prefix",
+    );
+    const waiter = new FileLock(deps.root, {
+      lockKey: ".datastore.lock",
+      maxWaitMs: 300,
+      retryIntervalMs: 20,
+    });
+    await assertRejects(() => waiter.acquire(), LockTimeoutError);
+    assertEquals(await waiter.forceRelease(freeze.nonce), true);
+    await waiter.acquire();
+    await waiter.release();
+  });
+});
+
+Deno.test("BucketFreeze.release: a lock that cannot be retained, or whose retain throws, is released and reported, never silently kept or dropped (swamp-club#5512)", async () => {
+  for (const kind of ["unsupported", "throws"] as const) {
+    await withBucket(async (deps) => {
+      const base = deps.provider;
+      const provider = new Proxy(base, {
+        get: (target, property) =>
+          property === "createLock"
+            ? (path: string, options?: Record<string, unknown>) => {
+              const lock = target.createLock(path, options);
+              return new Proxy(lock, {
+                get: (inner, name) => {
+                  if (name === "retain") {
+                    return kind === "unsupported"
+                      ? undefined
+                      : () => Promise.reject(new Error("the endpoint refused"));
+                  }
+                  const value = Reflect.get(inner, name, inner);
+                  return typeof value === "function"
+                    ? value.bind(inner)
+                    : value;
+                },
+              });
+            }
+            : Reflect.get(target, property, target),
+      });
+      const freeze = await holdBucketFreeze({ ...deps, provider });
+      const outcome = await freeze.release({
+        marker: "moved",
+        movedTo: "s3://new/prefix",
+        retainMs: 60_000,
+      });
+      assertEquals(outcome.locks.length, 1);
+      assertEquals(outcome.locks[0].retained, false);
+      assert(
+        outcome.locks[0].notRetained?.includes(
+          kind === "unsupported"
+            ? "cannot be retained"
+            : "the endpoint refused",
+        ),
+        kind,
+      );
+      assertEquals(await exists(lockFile(deps.root)), false, kind);
+    });
+  }
+});

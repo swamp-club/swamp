@@ -41,13 +41,37 @@ import { swampPath } from "../../infrastructure/persistence/paths.ts";
 import { resolveDatastoreConfig } from "../resolve_datastore.ts";
 import { registerShutdownHandler } from "../../infrastructure/process/shutdown_handlers.ts";
 import {
+  bucketLocatorOf,
+  type BucketReadDeps,
+  type BucketRevertDeps,
+  type BucketSourceIdentity,
   cutOverMigration,
   MigrationRefusedError,
   type MigrationSetup,
+  readMigrationRun,
+  rehearseBucketMigration,
   rehearseMigration,
   revertMigration,
+  runDirOf,
 } from "../../infrastructure/datastore_v3/migration/migration_runner.ts";
+import type { CustomDatastoreConfig } from "../../domain/datastore/datastore_config.ts";
+import { missingMigrationReadMembers } from "../../domain/datastore/datastore_sync_service.ts";
+import { resolveCustomProvider } from "../../infrastructure/persistence/datastore_global_lock.ts";
+import { ensureDir } from "@std/fs";
 import { verifySwitchedMigration } from "../../infrastructure/datastore_v3/migration/migration_post_verify.ts";
+import {
+  bucketCutOver,
+  type BucketSwitchDeps,
+  bucketTargetConfig,
+  finishMigration,
+} from "../../infrastructure/datastore_v3/migration/bucket_switch.ts";
+import type { seedV3BucketDatastore } from "../../infrastructure/datastore_v3/migration/v3_bucket_seed.ts";
+import { loadedDatastoreExtension } from "../../infrastructure/persistence/datastore_extension_version.ts";
+import { VERSION } from "../../infrastructure/runtime/build_info.ts";
+import {
+  describeProcesses,
+  scanForOtherSwampProcesses,
+} from "../../infrastructure/datastore_v3/migration/v2_freeze.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -60,7 +84,8 @@ async function migrationSetup(
   repoDir: string,
   runId: string,
   target: string | undefined,
-): Promise<MigrationSetup> {
+  fullRead = false,
+): Promise<{ setup: MigrationSetup; bucket?: BucketContext }> {
   if (Deno.env.get("SWAMP_DATASTORE")) {
     throw new UserError(
       "SWAMP_DATASTORE is set, and it overrides .swamp.yaml, so the switch would not take effect. Unset it and run the command again.",
@@ -76,13 +101,41 @@ async function migrationSetup(
     );
   }
   const config = await resolveDatastoreConfig(marker, undefined, repoDir);
-  if (isCustomDatastoreConfig(config)) {
-    throw new UserError(
-      `migrate-v3 moves a filesystem v2 datastore; this repository's datastore is ${config.type}.`,
-    );
-  }
   if (config.format === 3) {
     throw new UserError("This repository's datastore is already v3.");
+  }
+  if (isCustomDatastoreConfig(config)) {
+    if (config.directories || config.exclude) {
+      throw new UserError(
+        "migrate-v3 does not move a datastore with directories or exclude set. Nothing was changed.",
+      );
+    }
+    const bucket = await bucketContext(repoDir, config);
+    await refuseOtherNamespaces(bucket, config);
+    return {
+      bucket,
+      setup: {
+        repoDir,
+        v2Root: config.datastorePath,
+        layout: "bucket",
+        // a bucket's build is staged in the run unless the operator names a place
+        targetPath: target === undefined
+          ? join(runDirOf(repoDir, runId), "target")
+          : resolve(repoDir, target),
+        runId,
+        source: {
+          kind: "bucket",
+          identity: bucket.identity,
+          read: fullRead ? "full-read" : "cache",
+          cacheRoot: bucket.cacheRoot,
+        },
+      },
+    };
+  }
+  if (fullRead) {
+    throw new UserError(
+      "--full-read reads a bucket datastore in full; this repository's datastore is a filesystem one. Nothing was changed.",
+    );
   }
   if (config.namespace || config.directories || config.exclude) {
     throw new UserError(
@@ -104,17 +157,195 @@ async function migrationSetup(
     if (error instanceof UserError) throw error;
   }
   return {
-    repoDir,
-    v2Root,
-    layout: v2Root === resolve(swampPath(repoDir)) ? "checkout" : "external",
-    targetPath: target === undefined ? "" : resolve(repoDir, target),
-    runId,
+    setup: {
+      repoDir,
+      v2Root,
+      layout: v2Root === resolve(swampPath(repoDir)) ? "checkout" : "external",
+      targetPath: resolve(repoDir, requiredTarget(target)),
+      runId,
+    },
   };
+}
+
+interface BucketContext {
+  readonly service: BucketReadDeps["service"];
+  readonly markerStore: BucketRevertDeps["markerStore"];
+  readonly identity: BucketSourceIdentity;
+  readonly cacheRoot: string;
+  readonly listNamespaces: (path: string) => Promise<string[]>;
+  readonly provider: BucketRevertDeps["provider"];
+  readonly repoDir: string;
+  readonly datastorePath: string;
+}
+
+/** the provider pieces a bucket migration reads through, or why it can't */
+async function bucketContext(
+  repoDir: string,
+  config: CustomDatastoreConfig,
+): Promise<BucketContext> {
+  const provider = await resolveCustomProvider(config);
+  const store = provider.datastoreControlPlaneStore?.() as
+    | Partial<BucketRevertDeps["markerStore"]>
+    | undefined;
+  const lacks = [
+    ...(typeof provider.createSyncService !== "function"
+      ? ["createSyncService"]
+      : []),
+    ...(typeof provider.listNamespaces !== "function"
+      ? ["listNamespaces"]
+      : []),
+    ...(store === undefined || typeof store.put !== "function" ||
+        typeof store.delete !== "function" || typeof store.list !== "function"
+      ? ["a writable datastoreControlPlaneStore"]
+      : []),
+  ];
+  const cacheRoot = config.cachePath ??
+    join(swampPath(repoDir), "datastore-cache");
+  let service: BucketReadDeps["service"] | undefined;
+  if (typeof provider.createSyncService === "function") {
+    await ensureDir(cacheRoot);
+    service = provider.createSyncService(repoDir, cacheRoot);
+    for (const member of missingMigrationReadMembers(service)) {
+      lacks.push(member);
+    }
+  }
+  if (lacks.length > 0) {
+    throw new UserError(
+      `migrate-v3 can't read the ${config.type} datastore: its extension lacks ${
+        lacks.join(", ")
+      }. Update the extension and run the command again.`,
+    );
+  }
+  const locator = bucketLocatorOf(config.config);
+  if (locator === undefined) {
+    throw new UserError(
+      `The ${config.type} datastore config has no bucket set, and migrate-v3 needs it to know which bucket a run froze. Set it and run the command again. Nothing was changed.`,
+    );
+  }
+  const markerStore = store as BucketRevertDeps["markerStore"];
+  return {
+    service: service!,
+    markerStore,
+    identity: {
+      datastoreType: config.type,
+      ...(config.namespace ? { namespace: config.namespace } : {}),
+      datastorePath: config.datastorePath,
+      locator,
+    },
+    cacheRoot,
+    listNamespaces: (path) => provider.listNamespaces!(path),
+    provider,
+    repoDir,
+    datastorePath: config.datastorePath,
+  };
+}
+
+/** the freeze and the moved marker cover the whole datastore, so one namespace at most */
+async function refuseOtherNamespaces(
+  bucket: BucketContext,
+  config: CustomDatastoreConfig,
+): Promise<void> {
+  const others = (await bucket.listNamespaces(config.datastorePath))
+    .filter((ns) => ns !== config.namespace).sort();
+  if (others.length > 0) {
+    throw markErrorPaths(
+      new UserError(
+        `migrate-v3 moves a datastore holding one namespace at most, and ${config.datastorePath} also holds ${
+          others.join(", ")
+        }. Nothing was changed.`,
+      ),
+      [config.datastorePath],
+    );
+  }
+  if (config.namespace) await refuseRootData(bucket, config.namespace);
+}
+
+/** the root's own v2 data would be left behind by a namespace's migration */
+async function refuseRootData(
+  bucket: BucketContext,
+  namespace: string,
+): Promise<void> {
+  // a service of its own each: a read may bind a service to the namespace it names
+  const scratch = await Deno.makeTempDir({ prefix: "swamp-migrate-root-" });
+  try {
+    const serviceAt = () =>
+      bucket.provider.createSyncService!(bucket.repoDir, scratch);
+    const rootKeys = new Set<string>();
+    const root = await serviceAt().readRemoteIndex!({});
+    for await (const entry of root.entries) rootKeys.add(entry.objectKey);
+    if (rootKeys.size === 0) return;
+    // a namespace whose data has not moved keeps root keys of its own
+    const own = await serviceAt().readRemoteIndex!({ namespace });
+    for await (const entry of own.entries) rootKeys.delete(entry.objectKey);
+    if (rootKeys.size > 0) {
+      throw new UserError(
+        `migrate-v3 moves namespace ${namespace}, but the bucket's root also holds ${rootKeys.size} v2 objects of its own, which it would leave behind. Nothing was changed.`,
+      );
+    }
+  } finally {
+    await Deno.remove(scratch, { recursive: true }).catch(() => {});
+  }
+}
+
+async function customConfigOf(repoDir: string): Promise<CustomDatastoreConfig> {
+  const marker = await new RepoMarkerRepository().read(
+    RepoPath.create(repoDir),
+  );
+  const config = marker === null
+    ? undefined
+    : await resolveDatastoreConfig(marker, undefined, repoDir);
+  if (config === undefined || !isCustomDatastoreConfig(config)) {
+    throw new UserError(
+      "This migration run froze a bucket datastore, but the repository's datastore is no longer one; point it back at that datastore and run the command again.",
+    );
+  }
+  return config;
+}
+
+function requiredTarget(target: string | undefined): string {
+  if (target === undefined) {
+    throw new UserError(
+      "A filesystem datastore's migration needs --target: a new, empty directory for v3.",
+    );
+  }
+  return target;
+}
+
+/** the v2 bucket config a switch replaced, resolved as the repository resolved it then */
+async function previousBucketConfigOf(
+  repoDir: string,
+  previous: unknown,
+): Promise<CustomDatastoreConfig> {
+  const marker = await new RepoMarkerRepository().read(
+    RepoPath.create(repoDir),
+  );
+  if (marker === null || previous === null || previous === undefined) {
+    throw new UserError(
+      "This migration run's v2 datastore config is not recorded, so v2 can't be reached. Nothing was changed.",
+    );
+  }
+  const config = await resolveDatastoreConfig(
+    { ...marker, datastore: previous as typeof marker.datastore },
+    undefined,
+    repoDir,
+  );
+  if (!isCustomDatastoreConfig(config)) {
+    throw new UserError(
+      "This migration run's recorded v2 datastore is not a bucket one. Nothing was changed.",
+    );
+  }
+  return config;
 }
 
 export interface MigrateV3Seams {
   /** stands in for the other-swamp process scan of cutover and revert */
   readonly scan?: NonNullable<Parameters<typeof cutOverMigration>[1]["scan"]>;
+  /** stand in for the Litestream-backed seed and restore, and the pulled extension */
+  readonly seedForTesting?: typeof seedV3BucketDatastore;
+  readonly inspectV3ForTesting?: (
+    cursor: number,
+  ) => ReturnType<BucketSwitchDeps["inspectV3"]>;
+  readonly extensionForTesting?: { name: string; version: string };
 }
 
 function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
@@ -127,6 +358,8 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
       "Switch the repository back to the v2 datastore it was cut over from",
     verify:
       "Check the live v3 datastore against v2 as it was frozen at the cut-over",
+    finish:
+      "For a bucket datastore: check v2 for writes since the freeze and complete the migration, or switch back when v3 holds nothing of its own",
   }[action];
   let command = new Command()
     .name(action)
@@ -140,11 +373,22 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
       "--repo-dir <dir:string>",
       "Repository directory (env: SWAMP_REPO_DIR)",
     );
-  if (action !== "revert" && action !== "verify") {
+  if (action !== "revert" && action !== "verify" && action !== "finish") {
     command = command.option(
       "--target <dir:string>",
-      "New, empty directory for the v3 datastore, on the same filesystem as its staging copy",
-      { required: true },
+      "For a filesystem datastore: a new, empty directory for v3, on the same filesystem as its staging copy (required). For a bucket datastore: where the build is staged (default: inside the run)",
+    );
+  }
+  if (action === "revert") {
+    command = command.option(
+      "--discard-v3-commits",
+      "For a switched bucket datastore: go back to v2 even though v3 holds commits of its own, which stay in v3",
+    );
+  }
+  if (action === "rehearse") {
+    command = command.option(
+      "--full-read",
+      "For a bucket datastore: read every object from the bucket instead of reusing the checkout's cache",
     );
   }
   if (action === "cutover") {
@@ -154,12 +398,18 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
     ).option(
       "--set-aside-empty",
       "Under the freeze, move v2 records whose every file is 0 bytes (writes that never finished) into the run's torn-aside folder; revert puts them back",
+    ).option(
+      "--to-prefix <prefix:string>",
+      "For a bucket datastore: the prefix the v3 datastore is published to, beside v2's own (required, unless --to-bucket publishes to a new bucket's root)",
+    ).option(
+      "--to-bucket <name:string>",
+      "For a bucket datastore: publish v3 to this bucket instead of v2's own (required when v2 has no prefix)",
     );
   }
   return command
     .example(
       `${action[0].toUpperCase()}${action.slice(1)} the migration`,
-      action === "revert" || action === "verify"
+      action === "revert" || action === "verify" || action === "finish"
         ? `swamp datastore migrate-v3 ${action} --run main`
         : `swamp datastore migrate-v3 ${action} --target ../datastore-v3`,
     )
@@ -171,22 +421,207 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
       ]);
       const repoDir = resolve(resolveRepoDir(options.repoDir) ?? Deno.cwd());
       const runId = String(options.run);
-      const setup = action === "revert" || action === "verify"
-        ? undefined
-        : await migrationSetup(repoDir, runId, options.target);
+      const prepared =
+        action === "revert" || action === "verify" || action === "finish"
+          ? undefined
+          : await migrationSetup(
+            repoDir,
+            runId,
+            options.target,
+            options.fullRead === true,
+          );
+      const setup = prepared?.setup;
       let verdict: { ok: boolean; refusal: string[] } | undefined;
+      let finishReverted = false;
       const deps: MigrateV3Deps = {
         rehearse: async (signal) => {
+          const bucket = prepared?.bucket;
+          if (setup!.source !== undefined && bucket !== undefined) {
+            const { bucketRead, ...report } = await rehearseBucketMigration(
+              setup!,
+              { service: bucket.service, source: setup!.source },
+              { signal },
+            );
+            return {
+              ...report,
+              targetPath: setup!.targetPath,
+              bucketRead: {
+                trustedByVersion: bucketRead.trustedByVersion,
+                trustedByMd5: bucketRead.trustedByMd5,
+                fetched: bucketRead.fetched,
+                droppedNoObject: bucketRead.droppedNoObject.length,
+                droppedFromCache: bucketRead.droppedFromCache.length,
+                indexDisagreements: bucketRead.indexDisagreements.length,
+                controlPlaneFiles: bucketRead.controlPlaneFiles,
+                mode: bucketRead.mode,
+              },
+            };
+          }
           const report = await rehearseMigration(setup!, { signal });
           return { ...report, targetPath: setup!.targetPath };
         },
-        cutover: (signal) =>
-          cutOverMigration(setup!, {
+        cutover: async (signal) => {
+          const bucket = prepared?.bucket;
+          if (setup!.source !== undefined && bucket !== undefined) {
+            if (
+              options.toPrefix === undefined && options.toBucket === undefined
+            ) {
+              throw new UserError(
+                "A bucket datastore's cut-over needs --to-prefix: the prefix v3 is published to. Nothing was changed.",
+              );
+            }
+            const config = await customConfigOf(repoDir);
+            const to = {
+              // with --to-bucket alone, v3 takes the new bucket's root
+              prefix: options.toPrefix === undefined
+                ? ""
+                : String(options.toPrefix),
+              ...(options.toBucket !== undefined
+                ? { bucket: String(options.toBucket) }
+                : {}),
+            };
+            const v3Provider = await resolveCustomProvider(
+              bucketTargetConfig(config, to),
+            );
+            const extension = seams.extensionForTesting ??
+              loadedDatastoreExtension(repoDir, config.type);
+            const report = await bucketCutOver(
+              setup!,
+              {
+                service: bucket.service,
+                source: setup!.source,
+                provider: bucket.provider,
+                datastorePath: bucket.datastorePath,
+                markerStore: bucket.markerStore,
+                extension: {
+                  ...(extension?.name !== undefined
+                    ? { name: extension.name }
+                    : {}),
+                  ...(extension?.version !== undefined
+                    ? { version: extension.version }
+                    : {}),
+                },
+                writtenBy: `swamp ${VERSION}`,
+                acceptDroppedFloors: options.acceptDroppedFloors === true,
+                ...(seams.scan !== undefined
+                  ? { scanProcesses: seams.scan }
+                  : {}),
+              },
+              {
+                context: {
+                  repoDir,
+                  runId,
+                  source: config,
+                  v2: {
+                    provider: bucket.provider,
+                    datastorePath: bucket.datastorePath,
+                    markerStore: bucket.markerStore,
+                  },
+                  service: bucket.service,
+                },
+                to,
+                v3Provider,
+                recheckScope: () => refuseOtherNamespaces(bucket, config),
+                ...(seams.seedForTesting !== undefined
+                  ? { seedForTesting: seams.seedForTesting }
+                  : {}),
+              },
+              { signal },
+            );
+            return {
+              runId,
+              targetPath: report.movedTo,
+              counts: { moved: {}, excluded: {} },
+              excluded: [],
+              versions: report.commits,
+              records: 0,
+              changedSinceRehearsal: 0,
+              freezeMs: report.freezeMs,
+              bucket: {
+                seedId: report.seedId,
+                movedTo: report.movedTo,
+                commits: report.commits,
+                cursor: report.cursor,
+                locksKept: report.locksKept,
+                warnings: report.warnings,
+              },
+            };
+          }
+          if (
+            options.toPrefix !== undefined || options.toBucket !== undefined
+          ) {
+            throw new UserError(
+              "--to-prefix and --to-bucket are for a bucket datastore; this repository's datastore is a filesystem one. Nothing was changed.",
+            );
+          }
+          return await cutOverMigration(setup!, {
             signal,
             ...(seams.scan !== undefined ? { scan: seams.scan } : {}),
             acceptDroppedFloors: options.acceptDroppedFloors === true,
             setAsideEmpty: options.setAsideEmpty === true,
-          }),
+          });
+        },
+        finish: async (signal) => {
+          const run = await readMigrationRun(repoDir, runId);
+          const switched = run?.bucket?.seedAndSwitch?.switch;
+          const to = run?.bucket?.seedAndSwitch?.to;
+          if (switched === undefined || to === undefined) {
+            throw new MigrationRefusedError(
+              `Migration run ${runId} has not switched a bucket datastore, so there is nothing to finish.`,
+            );
+          }
+          const source = await previousBucketConfigOf(
+            repoDir,
+            switched.previousDatastore,
+          );
+          const current = await bucketContext(repoDir, source);
+          const outcome = await finishMigration(
+            {
+              repoDir,
+              runId,
+              source,
+              v2: {
+                provider: current.provider,
+                datastorePath: current.datastorePath,
+                markerStore: current.markerStore,
+              },
+              service: current.service,
+              say: () => {},
+              signal,
+              ...(seams.inspectV3ForTesting !== undefined
+                ? { inspectV3ForTesting: seams.inspectV3ForTesting }
+                : {}),
+              refuseOtherProcesses: async () => {
+                const others =
+                  await (seams.scan ?? scanForOtherSwampProcesses)();
+                if (others.length > 0) {
+                  throw new MigrationRefusedError(
+                    `v2 changed after the freeze, and other swamp processes are running, which could still write v3; stop them, then run finish again. Nothing was reverted: ${
+                      describeProcesses(others)
+                    }`,
+                  );
+                }
+              },
+            },
+            await resolveCustomProvider(bucketTargetConfig(source, to)),
+          );
+          if (outcome.kind === "reverted") {
+            finishReverted = true;
+          }
+          return outcome.kind === "finished"
+            ? {
+              runId,
+              outcome: "finished" as const,
+              cursor: outcome.cursor,
+              lateWrites: [],
+            }
+            : {
+              runId,
+              outcome: "reverted" as const,
+              lateWrites: outcome.changes.map((c) => `${c.kind} ${c.key}`),
+              restoreMs: outcome.restoreMs,
+            };
+        },
         verify: async (signal) => {
           const result = await verifySwitchedMigration(repoDir, runId, signal);
           verdict = {
@@ -213,11 +648,44 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
           };
         },
         revert: async () => {
-          const report = await revertMigration(
-            repoDir,
-            runId,
-            seams.scan !== undefined ? { scan: seams.scan } : {},
-          );
+          const run = await readMigrationRun(repoDir, runId);
+          let bucket: BucketRevertDeps | undefined;
+          if (run?.source?.kind === "bucket") {
+            const slice = run.bucket?.seedAndSwitch;
+            // after a switch the repository names v3: v2 is the recorded config
+            const config = slice?.switch !== undefined
+              ? await previousBucketConfigOf(
+                repoDir,
+                slice.switch.previousDatastore,
+              )
+              : await customConfigOf(repoDir);
+            const current = await bucketContext(repoDir, config);
+            bucket = {
+              markerStore: current.markerStore,
+              identity: current.identity,
+              provider: current.provider,
+              datastorePath: current.datastorePath,
+              ...(slice?.to !== undefined
+                ? {
+                  switchContext: {
+                    source: config,
+                    service: current.service,
+                    discardV3Commits: options.discardV3Commits === true,
+                    ...(seams.inspectV3ForTesting !== undefined
+                      ? { inspectV3ForTesting: seams.inspectV3ForTesting }
+                      : {}),
+                    v3Provider: await resolveCustomProvider(
+                      bucketTargetConfig(config, slice.to),
+                    ),
+                  },
+                }
+                : {}),
+            };
+          }
+          const report = await revertMigration(repoDir, runId, {
+            ...(seams.scan !== undefined ? { scan: seams.scan } : {}),
+            ...(bucket !== undefined ? { bucket } : {}),
+          });
           return {
             runId: report.runId,
             restored: report.restored.length,
@@ -228,6 +696,8 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
               ? { commitsAfterSwitch: report.commitsAfterSwitch }
               : {}),
             ...(report.finishedCutover ? { finishedCutover: true } : {}),
+            ...(report.commitsUncounted ? { commitsUncounted: true } : {}),
+            ...(bucket !== undefined ? { bucket: true } : {}),
           };
         },
       };
@@ -256,6 +726,11 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
       } finally {
         shutdown.dispose();
       }
+      if (finishReverted) {
+        throw new MigrationRefusedError(
+          `Migration run ${runId} was not finished: v2 changed after the freeze, so it was switched back and v2 is live again. Do not delete v2. Migrate again later.`,
+        );
+      }
       if (verdict !== undefined && !verdict.ok) {
         throw new MigrationRefusedError(
           `The live v3 datastore does not hold what v2 held at the freeze (${verdict.refusal.length} mismatches).`,
@@ -269,7 +744,7 @@ export function createDatastoreMigrateV3Command(seams: MigrateV3Seams = {}) {
   return new Command()
     .name("migrate-v3")
     .description(
-      "Move a filesystem v2 datastore to v3 with its full history: rehearse, then cut over in a short write freeze, and revert if needed",
+      "Move a v2 datastore, on the filesystem or in a bucket, to v3 with its full history: rehearse, then cut over in a short write freeze, and revert if needed",
     )
     .action(function () {
       this.showHelp();
@@ -277,7 +752,8 @@ export function createDatastoreMigrateV3Command(seams: MigrateV3Seams = {}) {
     .command("rehearse", migrateCommand("rehearse", seams))
     .command("cutover", migrateCommand("cutover", seams))
     .command("revert", migrateCommand("revert", seams))
-    .command("verify", migrateCommand("verify", seams));
+    .command("verify", migrateCommand("verify", seams))
+    .command("finish", migrateCommand("finish", seams));
 }
 
 export const datastoreMigrateV3Command = createDatastoreMigrateV3Command();

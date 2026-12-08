@@ -17,7 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
+import { fromFileUrl, join } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import {
   isFilenameSafeName,
@@ -1808,4 +1814,35 @@ Deno.test("Workflow garbageCollection: refuses a count, zero, a bad unit and an 
     );
     assertStringIncludes(error.message, message);
   }
+});
+
+Deno.test("Workflow.fromSnapshot: every workflow file in the repo rebuilds equal to its schema-built self", async () => {
+  const root = fromFileUrl(new URL("../../../", import.meta.url));
+  const files: string[] = [];
+  for (
+    const dir of [
+      "verification",
+      "tools/swamp-eval/internal/efficiency/fixture/workflows",
+    ]
+  ) {
+    for await (const entry of Deno.readDir(join(root, dir))) {
+      if (entry.isFile && /^workflow-.*\.yaml$/.test(entry.name)) {
+        files.push(join(root, dir, entry.name));
+      }
+    }
+  }
+  assert(files.length > 0);
+  let checked = 0;
+  for (const path of files) {
+    const data = parseYaml(await Deno.readTextFile(path));
+    let workflow: Workflow;
+    try {
+      workflow = Workflow.fromData(data as WorkflowInput);
+    } catch {
+      continue;
+    }
+    assertEquals(Workflow.fromSnapshot(workflow.snapshot()), workflow, path);
+    checked++;
+  }
+  assert(checked > 0);
 });

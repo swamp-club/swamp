@@ -37,8 +37,8 @@ import type { YamlWorkflowRunRepository } from "../../infrastructure/persistence
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
   resolveRepoDir,
+  searchOutputMode,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
@@ -83,7 +83,7 @@ export async function workflowRunSearchAction(
     options as GlobalOptions,
     ["workflow", "run", "search"],
   );
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
 
   const server = resolveServeUrl(options.server as string | undefined);
   if (server) {
@@ -163,13 +163,12 @@ export async function workflowRunSearchAction(
     retentionWatermarks: repoContext.retentionWatermarks,
   };
 
-  const fetchPreview = effectiveMode === "log"
-    ? createRunFetchPreview(runRepo)
-    : undefined;
+  const fetchPreview = picker ? createRunFetchPreview(runRepo) : undefined;
 
   const renderer = createWorkflowRunSearchRenderer(
     effectiveMode,
     fetchPreview,
+    { interactive: picker },
   );
   await consumeStream(
     workflowRunSearch(libCtx, deps, {

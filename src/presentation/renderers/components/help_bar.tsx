@@ -35,17 +35,18 @@ export interface HelpBarProps {
    * and cancel hints, for a component whose keys are not a picker's.
    */
   keys?: string[];
+  legend?: string;
 }
 
 export function HelpBar(props: HelpBarProps): React.ReactElement {
-  const { hasPreview, actions, keys } = props;
+  const { hasPreview, actions, keys, legend } = props;
   if (keys !== undefined) {
     return <Text dimColor wrap="truncate-end">{keys.join("  ")}</Text>;
   }
 
-  const parts: string[] = [
-    "\u2191/\u2193 navigate",
-  ];
+  // first, so a narrow terminal cuts key hints before the meaning of a mark
+  const parts: string[] = legend ? [legend] : [];
+  parts.push("\u2191/\u2193 navigate");
 
   if (hasPreview) {
     parts.push("Ctrl-u/d scroll preview");
@@ -60,5 +61,6 @@ export function HelpBar(props: HelpBarProps): React.ReactElement {
   parts.push("Enter select");
   parts.push("Esc cancel");
 
-  return <Text dimColor>{parts.join("  ")}</Text>;
+  // truncated, not wrapped: layouts budget one line for the hints
+  return <Text dimColor wrap="truncate-end">{parts.join("  ")}</Text>;
 }

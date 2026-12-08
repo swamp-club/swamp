@@ -21,8 +21,8 @@ import { Command } from "@cliffy/command";
 import {
   createContext,
   type GlobalOptions,
-  interactiveOutputMode,
   resolveRepoDir,
+  searchOutputMode,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
@@ -189,7 +189,7 @@ export async function reportSearchAction(
     );
     // a remote search prints a plain list and never starts the picker.
     const renderer = createReportSearchRenderer(
-      interactiveOutputMode(ctx),
+      searchOutputMode(ctx).mode,
       query ?? "",
       undefined,
       { interactive: false },
@@ -201,7 +201,7 @@ export async function reportSearchAction(
     return;
   }
 
-  const effectiveMode = interactiveOutputMode(ctx);
+  const { mode: effectiveMode, picker } = searchOutputMode(ctx);
 
   const { repoContext } = await requireInitializedRepoReadOnly({
     repoDir: resolveRepoDir(options.repoDir),
@@ -210,7 +210,7 @@ export async function reportSearchAction(
 
   const libCtx = createLibSwampContext({ logger: ctx.logger });
 
-  const fetchPreview = effectiveMode === "log"
+  const fetchPreview = picker
     ? createReportFetchPreview(repoContext)
     : undefined;
 
@@ -218,6 +218,7 @@ export async function reportSearchAction(
     effectiveMode,
     query ?? "",
     fetchPreview,
+    { interactive: picker },
   );
   await consumeStream(
     reportSearch(libCtx, await buildSearchDeps(repoContext), {

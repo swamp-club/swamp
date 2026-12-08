@@ -40,12 +40,24 @@ catalog for it. An explicit `--repo-dir` is refused with these flags.
 export it. `--server` is refused with these flags until phase 4. `--all` keeps
 its meaning: include internal types.
 
-Log output groups results by workspace. The interactive picker gains a workspace
-column and marks rows from untrusted workspaces. After it closes the command
-lists skipped workspaces, each with a plain-English reason, and broken-file
-counts. When no workspace could be searched, it prints those skips instead of
-opening the picker. JSON output keeps each skip's reason code and has this
-shape:
+Log output groups results by workspace. Each picker row leads with the
+definition name, then its type, then the workspace cut to 16 characters in the
+middle; the workspace is left out when every result comes from one workspace. A
+row from an untrusted workspace starts with `!`, explained in the help bar.
+After the picker closes the command lists skipped workspaces, each with a
+plain-English reason, and broken-file counts. When no workspace could be
+searched, it prints those skips instead of opening the picker.
+
+The picker opens only when stdin and stdout are both terminals. Piped or
+redirected from a terminal, the command prints a plain list and exits: one line
+per result, in workspace order, in the picker's column order (name, type,
+workspace) but with the workspace never cut and `(untrusted)` after an untrusted
+one, then the tags; then a count and the same skip and broken-file lines. A
+`workspace:` filter that names no registered workspace says so rather than
+reporting an empty registry. Without a terminal on stdin the output is JSON, as
+for every search.
+
+JSON output keeps each skip's reason code and has this shape:
 
 ```json
 {
@@ -397,10 +409,16 @@ above.
 
 The interactive picker gets every definition and opens with the query in its
 input, so backspacing widens the list. It matches what is typed in two passes:
-`type:`, `tag:` and `workspace:` filters always hold, terms that `matchBehavior`
-accepts come first, then fuzzy matches over name, type and id, so a typo such as
-`webprd` still finds `web-prod`. Only the picker matches fuzzily; JSON, the
-plain list and serve keep `matchBehavior` alone.
+`type:`, `tag:` and `workspace:` filters always hold, and the rows
+`matchBehavior` accepts are the matches, the same rows `--json` returns. Below a
+dim divider follow at most 20 similar rows, fuzzy matches over name and type,
+so a typo such as `webprd` still finds `web-prod`. The header counts matches
+only, with the similar rows as a separate `(+N similar)`. The fuzzy pass never
+reads the workspace name, which would match every row of that workspace, nor
+the id: ids are UUIDs, which most hex-letter queries such as `db` match as a
+subsequence, and the word pass already matches an id by substring. Only the
+picker matches fuzzily; JSON, the plain list and serve keep `matchBehavior`
+alone.
 
 The picker previews a result from another workspace from the summary it already
 holds. It shows type detail only for built-in types. It never resolves the type

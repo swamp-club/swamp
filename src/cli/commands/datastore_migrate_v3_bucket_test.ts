@@ -1,0 +1,317 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals, assertRejects } from "@std/assert";
+import { Command } from "@cliffy/command";
+import { walk } from "@std/fs";
+import { dirname, join, relative } from "@std/path";
+import { parse } from "@std/yaml";
+import {
+  createInMemoryRemote,
+  type InMemoryRemote,
+} from "../../../packages/testing/in_memory_remote.ts";
+import { datastoreTypeRegistry } from "../../domain/datastore/datastore_type_registry.ts";
+import { V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION } from "../../domain/datastore/v3_hosting.ts";
+import { FileLock } from "../../infrastructure/persistence/file_lock.ts";
+import { initializeLogging } from "../../infrastructure/logging/logger.ts";
+import "../../domain/models/models.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
+import { v2StoreFixture } from "../../infrastructure/datastore_v3/migration/v2_store_fixture.ts";
+import { initializeV3BucketDatastore } from "../../infrastructure/datastore_v3/v3_bucket_setup.ts";
+import type { PublishedV3 } from "../../infrastructure/datastore_v3/migration/bucket_switch.ts";
+import type { seedV3BucketDatastore } from "../../infrastructure/datastore_v3/migration/v3_bucket_seed.ts";
+import {
+  createDatastoreMigrateV3Command,
+  type MigrateV3Seams,
+} from "./datastore_migrate_v3.ts";
+import { resolveCustomProvider } from "../../infrastructure/persistence/datastore_global_lock.ts";
+
+await initializeLogging({});
+
+interface World {
+  repoDir: string;
+  typeName: string;
+  /** the remote at each bucket and prefix */
+  remotes: Map<string, InMemoryRemote>;
+  v2: InMemoryRemote;
+  /** what the stand-in restore of the published v3 shows */
+  published: PublishedV3;
+  seams: MigrateV3Seams;
+  repoDatastore(): Promise<Record<string, unknown>>;
+}
+
+async function withWorld(
+  fn: (w: World) => Promise<void>,
+  options: { prefix?: string } = {},
+): Promise<void> {
+  const typeName = `test-bucket-${crypto.randomUUID()}`;
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 100, keep: 10 },
+  ]);
+  const lockRoot = await Deno.makeTempDir({ prefix: "swamp-mv3b-locks-" });
+  const writerCache = await Deno.makeTempDir({ prefix: "swamp-mv3b-writer-" });
+  const remotes = new Map<string, InMemoryRemote>();
+  const remoteAt = (config: Record<string, unknown>) => {
+    const key = `${config.bucket}/${config.prefix ?? ""}`;
+    let remote = remotes.get(key);
+    if (remote === undefined) {
+      remote = createInMemoryRemote({
+        controlPlane: true,
+        storage: true,
+        replicaTarget: {
+          type: "s3",
+          bucket: String(config.bucket),
+          prefix: String(config.prefix ?? ""),
+        },
+        replicaPaths: true,
+      });
+      remotes.set(key, remote);
+    }
+    return remote;
+  };
+  const v2Config = {
+    bucket: "test-bucket",
+    ...(options.prefix !== undefined ? { prefix: options.prefix } : {}),
+  };
+  const v2 = remoteAt(v2Config);
+  try {
+    for await (const entry of walk(join(store.datastoreRoot, "data"))) {
+      if (!entry.isFile || entry.name.startsWith("_catalog")) continue;
+      const rel = relative(store.datastoreRoot, entry.path);
+      await Deno.mkdir(dirname(join(writerCache, rel)), { recursive: true });
+      await Deno.copyFile(entry.path, join(writerCache, rel));
+    }
+    const writer = v2.connect(writerCache);
+    await writer.markDirty();
+    await writer.pushChanged();
+    datastoreTypeRegistry.register({
+      type: typeName,
+      name: "Test bucket",
+      description: "In-memory buckets, one remote per bucket and prefix",
+      isBuiltIn: false,
+      createProvider: (config) => {
+        const remote = remoteAt(config);
+        return {
+          createLock: (_path: string, lockOptions?: Record<string, unknown>) =>
+            new FileLock(join(lockRoot, String(config.prefix ?? "root")), {
+              ...lockOptions,
+              sameHostPidCheck: false,
+            }),
+          createVerifier: () => ({
+            verify: () =>
+              Promise.resolve({
+                healthy: true,
+                message: "ok",
+                latencyMs: 1,
+                datastoreType: typeName,
+              }),
+          }),
+          resolveDatastorePath: () => lockRoot,
+          resolveCachePath: (repoDir: string) => join(repoDir, ".bucket-cache"),
+          createSyncService: (_repoDir: string, cachePath: string) =>
+            remote.connect(cachePath),
+          datastoreControlPlaneStore: () =>
+            remote.datastoreControlPlaneStore!(),
+          datastoreWideLease: true,
+          storage: () => remote.storage!(),
+          replicaTarget: () => remote.replicaTarget!(),
+          replicaPaths: () => remote.replicaPaths!(),
+          listNamespaces: () => Promise.resolve([]),
+        } as never;
+      },
+    });
+    const repoDir = store.repoDir;
+    await Deno.writeTextFile(
+      join(repoDir, ".swamp.yaml"),
+      [
+        "swampVersion: test",
+        'initializedAt: "1970-01-01T00:00:00.000Z"',
+        "datastore:",
+        `  type: '${typeName}'`,
+        "  config:",
+        "    bucket: test-bucket",
+        ...(options.prefix !== undefined
+          ? [`    prefix: ${options.prefix}`]
+          : []),
+      ].join("\n") + "\n",
+    );
+    const cacheDir = join(await Deno.realPath(repoDir), ".bucket-cache");
+    await Deno.mkdir(cacheDir, { recursive: true });
+    await v2.connect(cacheDir).pullChanged();
+    const w = {} as World;
+    Object.assign(w, {
+      repoDir,
+      typeName,
+      remotes,
+      v2,
+      published: {
+        restored: true,
+        commitsPast: 0,
+        liveServes: [],
+        restoreMs: 5,
+      },
+      repoDatastore: async () =>
+        (parse(await Deno.readTextFile(join(repoDir, ".swamp.yaml"))) as {
+          datastore: Record<string, unknown>;
+        }).datastore,
+      seams: {
+        scan: () => Promise.resolve([]),
+        extensionForTesting: {
+          name: typeName,
+          version: V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION,
+        },
+        seedForTesting: (async (input) => {
+          await initializeV3BucketDatastore(
+            await resolveCustomProvider(input.target),
+            input.target.type,
+            "test",
+            { seed: input.seedId },
+          );
+          await input.assertHeld("the seed");
+          return {
+            logId: "log-1",
+            cursor: 3,
+            commits: 3,
+            chunks: { uploaded: 0, present: 0 },
+            timingsMs: { chunks: 0, publish: 0, verify: 0 },
+          };
+        }) as typeof seedV3BucketDatastore,
+        inspectV3ForTesting: () => Promise.resolve(w.published),
+      },
+    });
+    await fn(w);
+  } finally {
+    datastoreTypeRegistry.invalidateType(typeName);
+    await Deno.remove(writerCache, { recursive: true }).catch(() => {});
+    await Deno.remove(lockRoot, { recursive: true }).catch(() => {});
+  }
+}
+
+/** runs a migrate-v3 subcommand in JSON mode and returns what it printed */
+async function migrateV3(w: World, args: string[]): Promise<unknown> {
+  const root = new Command()
+    .throwErrors()
+    .globalOption("--json", "JSON output")
+    .command("migrate-v3", createDatastoreMigrateV3Command(w.seams));
+  const printed: string[] = [];
+  const originalLog = console.log;
+  console.log = (line: string) => printed.push(line);
+  try {
+    await root.parse([
+      "migrate-v3",
+      ...args,
+      "--repo-dir",
+      w.repoDir,
+      "--run",
+      "r1",
+      "--json",
+    ]);
+  } finally {
+    console.log = originalLog;
+  }
+  return printed.length === 0 ? undefined : JSON.parse(printed.join("\n"));
+}
+
+/** an upload over an indexed v2 key, after the freeze, whose commit never ran */
+function lateWrite(w: World) {
+  const [key] = [...w.v2.files().keys()].filter((k) => k.startsWith("data/"));
+  w.v2.storeObject(key, new TextEncoder().encode("late"));
+}
+
+Deno.test("datastore migrate-v3: a bucket datastore cuts over to a sibling prefix and finishes through the command (swamp-club#5512)", async () => {
+  await withWorld(async (w) => {
+    await migrateV3(w, ["rehearse"]);
+    const cutover = await migrateV3(w, ["cutover", "--to-prefix", "v3"]) as {
+      bucket: { movedTo: string; locksKept: boolean };
+    };
+    assertEquals(cutover.bucket.movedTo, "s3://test-bucket/v3");
+    const switched = await w.repoDatastore();
+    assertEquals((switched.config as { prefix?: string }).prefix, "v3");
+    assertEquals(switched.format, 3);
+    const finished = await migrateV3(w, ["finish"]) as {
+      outcome: string;
+      cursor: number;
+    };
+    assertEquals(finished.outcome, "finished");
+    assertEquals(finished.cursor, 3);
+  }, { prefix: "v2" });
+});
+
+Deno.test("datastore migrate-v3: finish after a late v2 write switches back and exits non-zero when v3 holds nothing of its own, and refuses when it does (swamp-club#5512)", async () => {
+  await withWorld(async (w) => {
+    await migrateV3(w, ["rehearse"]);
+    await migrateV3(w, ["cutover", "--to-prefix", "v3"]);
+    lateWrite(w);
+    w.published = { ...w.published, commitsPast: 2 };
+    await assertRejects(
+      () => migrateV3(w, ["finish"]),
+      Error,
+      "2 commit(s) of its own",
+    );
+    assertEquals(
+      ((await w.repoDatastore()).config as { prefix?: string }).prefix,
+      "v3",
+    );
+    w.published = { ...w.published, commitsPast: 0 };
+    await assertRejects(
+      () => migrateV3(w, ["finish"]),
+      Error,
+      "was not finished",
+    );
+    const back = await w.repoDatastore();
+    assertEquals((back.config as { prefix?: string }).prefix, "v2");
+    assertEquals(back.format, undefined);
+  }, { prefix: "v2" });
+});
+
+Deno.test("datastore migrate-v3: a v2 datastore with no prefix moves only to another bucket, named with --to-bucket (swamp-club#5512)", async () => {
+  await withWorld(async (w) => {
+    await migrateV3(w, ["rehearse"]);
+    await assertRejects(
+      () => migrateV3(w, ["cutover", "--to-prefix", "v3"]),
+      Error,
+      "--to-bucket",
+    );
+    const cutover = await migrateV3(w, [
+      "cutover",
+      "--to-bucket",
+      "new-bucket",
+    ]) as { bucket: { movedTo: string } };
+    assertEquals(cutover.bucket.movedTo, "s3://new-bucket");
+    const config = (await w.repoDatastore()).config as Record<string, unknown>;
+    assertEquals(config.bucket, "new-bucket");
+  });
+});
+
+Deno.test("datastore migrate-v3: a SWAMP_DATASTORE override refuses a bucket cut-over before anything is frozen (swamp-club#5512)", async () => {
+  await withWorld(async (w) => {
+    await migrateV3(w, ["rehearse"]);
+    await withMockedEnv({ SWAMP_DATASTORE: "s3://elsewhere" }, async () => {
+      await assertRejects(
+        () => migrateV3(w, ["cutover", "--to-prefix", "v3"]),
+        Error,
+        "SWAMP_DATASTORE",
+      );
+    });
+    assertEquals(
+      ((await w.repoDatastore()).config as { prefix?: string }).prefix,
+      "v2",
+    );
+  }, { prefix: "v2" });
+});

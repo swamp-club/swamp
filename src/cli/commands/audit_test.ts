@@ -22,7 +22,7 @@ import { Command } from "@cliffy/command";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 
 import "../../domain/models/models.ts";
-import { auditCommand } from "./audit.ts";
+import { auditCommand, readHookStream } from "./audit.ts";
 
 await initializeLogging({});
 
@@ -50,5 +50,23 @@ Deno.test("auditCommand: hides none of its subcommands", () => {
       "uninstall",
       "verify",
     ],
+  );
+});
+
+function bytesOf(...chunks: number[][]): ReadableStream<Uint8Array> {
+  return ReadableStream.from(chunks.map((chunk) => Uint8Array.from(chunk)));
+}
+
+Deno.test("readHookStream: keeps a U+FEFF that starts a later chunk", async () => {
+  assertEquals(
+    await readHookStream(bytesOf([0x61], [0xef, 0xbb, 0xbf, 0x62])),
+    "a﻿b",
+  );
+});
+
+Deno.test("readHookStream: strips a BOM leading the input", async () => {
+  assertEquals(
+    await readHookStream(bytesOf([0xef, 0xbb, 0xbf, 0x7b], [0x7d])),
+    "{}",
   );
 });

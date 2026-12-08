@@ -55,10 +55,7 @@ export function writeSearchResultList<T>(
   writeOutput(dim(`${itemLabel}: ${items.length}`));
 }
 
-/**
- * a plain-list search renderer for `--server`, since a remote search never
- * starts the picker
- */
+/** a plain-list search renderer: `--server`, or stdout not a terminal */
 export function createSearchListRenderer<E extends SearchListEvent, T>(
   config: SearchListConfig<E, T>,
 ): SearchRenderer<E, T> {

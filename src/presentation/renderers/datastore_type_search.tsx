@@ -26,7 +26,11 @@ import type {
   DatastoreTypeSearchItem,
 } from "../../libswamp/datastores/type_search.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
-import type { SearchRenderer } from "./search_renderer.ts";
+import type {
+  SearchRenderer,
+  SearchRendererOptions,
+} from "./search_renderer.ts";
+import { createSearchListRenderer } from "./search_result_list.ts";
 import type { OutputMode } from "../output/output.ts";
 import { UserError } from "../../domain/errors.ts";
 import { renderInteractivePicker } from "./components/search_picker.tsx";
@@ -115,11 +119,23 @@ class InkDatastoreTypeSearchRenderer implements DatastoreTypeSearchRenderer {
 
 export function createDatastoreTypeSearchRenderer(
   mode: OutputMode,
+  options: SearchRendererOptions = {},
 ): DatastoreTypeSearchRenderer {
   switch (mode) {
     case "json":
       return new JsonDatastoreTypeSearchRenderer();
     case "log":
+      if (options.interactive === false) {
+        return createSearchListRenderer<
+          DatastoreTypeSearchEvent,
+          DatastoreTypeSearchItem
+        >({
+          itemLabel: "datastore types",
+          items: (e) => filterDatastoreTypes(e.data.results, e.data.query),
+          renderEntry: (item) => renderDatastoreTypeScrollback(item, undefined),
+          toError: (error) => new UserError(error.message),
+        });
+      }
       return new InkDatastoreTypeSearchRenderer();
   }
 }

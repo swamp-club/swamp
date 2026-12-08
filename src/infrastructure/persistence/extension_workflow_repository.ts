@@ -22,6 +22,7 @@ import { getLogger } from "@logtape/logtape";
 import { parse as parseYaml } from "@std/yaml";
 import { isIoError } from "./io_errors.ts";
 import { readDirSorted } from "./sorted_dir_entries.ts";
+import { cachedWorkflow, keepWorkflow } from "./workflow_definition_cache.ts";
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
 import {
   createWorkflowId,
@@ -75,6 +76,20 @@ function isWithin(rootDir: string, dir: string): boolean {
   const rel = relative(rootDir, dir);
   return rel === "" ||
     (rel !== ".." && !rel.startsWith(`..${SEPARATOR}`) && !isAbsolute(rel));
+}
+
+function workflowOfFile(
+  path: string,
+  text: string,
+): Workflow | "empty" | "not-a-workflow" {
+  const cached = cachedWorkflow(path, text);
+  if (cached) return cached;
+  const data = parseYaml(text) as WorkflowData | null;
+  if (!data) return "empty";
+  if (!isWorkflowDocument(data)) return "not-a-workflow";
+  const workflow = Workflow.fromData(data);
+  keepWorkflow(path, text, workflow);
+  return workflow;
 }
 
 /**
@@ -160,11 +175,8 @@ export class ExtensionWorkflowRepository implements WorkflowRepository {
     wanted: (workflow: Workflow) => boolean,
   ): Promise<Workflow | null> {
     try {
-      const data = parseYaml(await this.readWorkflowFile(path)) as
-        | WorkflowData
-        | null;
-      if (!isWorkflowDocument(data)) return null;
-      const workflow = Workflow.fromData(data);
+      const workflow = workflowOfFile(path, await this.readWorkflowFile(path));
+      if (typeof workflow === "string") return null;
       return wanted(workflow) ? workflow : null;
     } catch {
       return null;
@@ -235,15 +247,13 @@ export class ExtensionWorkflowRepository implements WorkflowRepository {
 
   private async readListing(path: string): Promise<WorkflowListing | "skip"> {
     try {
-      const data = parseYaml(await this.readWorkflowFile(path)) as
-        | WorkflowData
-        | null;
-      if (!data) return "skip";
-      if (!isWorkflowDocument(data)) {
+      const workflow = workflowOfFile(path, await this.readWorkflowFile(path));
+      if (workflow === "empty") return "skip";
+      if (workflow === "not-a-workflow") {
         logger.debug`Skipping ${path}: not a workflow (no top-level jobs key)`;
         return "skip";
       }
-      return workflowListingOf(Workflow.fromData(data));
+      return workflowListingOf(workflow);
     } catch (error) {
       if (isIoError(error)) throw extensionReadError(path, error);
       this.warnBrokenOnce(path, error);
@@ -284,15 +294,16 @@ export class ExtensionWorkflowRepository implements WorkflowRepository {
       try {
         for await (const path of extensionWorkflowFiles(dir)) {
           try {
-            const content = await this.readWorkflowFile(path);
-            const data = parseYaml(content) as WorkflowData | null;
-            if (!data) continue;
-            if (!isWorkflowDocument(data)) {
+            const workflow = workflowOfFile(
+              path,
+              await this.readWorkflowFile(path),
+            );
+            if (workflow === "empty") continue;
+            if (workflow === "not-a-workflow") {
               logger
                 .debug`Skipping ${path}: not a workflow (no top-level jobs key)`;
               continue;
             }
-            const workflow = Workflow.fromData(data);
             // Deduplicate: first directory wins (user dir before pulled dir)
             if (!seenNames.has(workflow.name)) {
               seenNames.add(workflow.name);

@@ -179,10 +179,30 @@ export class Job {
 
   static fromData(data: JobInput): Job {
     const validated = JobSchema.parse(data);
-    const steps = validated.steps.map((s) => Step.fromData(s));
+    return Job.assemble(
+      validated,
+      validated.steps.map((s) => Step.fromData(s)),
+      TriggerCondition.fromData,
+    );
+  }
+
+  /** Workflow.fromSnapshot only: the data already passed JobSchema */
+  static fromValidData(data: JobData): Job {
+    return Job.assemble(
+      data,
+      data.steps.map((s) => Step.fromValidData(s)),
+      TriggerCondition.fromValidData,
+    );
+  }
+
+  private static assemble(
+    validated: JobData,
+    steps: Step[],
+    condition: (data: TriggerConditionData) => TriggerCondition,
+  ): Job {
     const dependsOn = validated.dependsOn.map((d) => ({
       job: d.job,
-      condition: TriggerCondition.fromData(d.condition),
+      condition: condition(d.condition),
     }));
 
     return new Job(

@@ -34,7 +34,9 @@ import { ProcessRuntime } from "../src/infrastructure/runtime/process_runtime.ts
 import { V3DatastoreBeingSeededError } from "../src/infrastructure/datastore_v3/v3_datastore_binding.ts";
 import { UserError } from "../src/domain/errors.ts";
 import {
+  inspectPublishedV3,
   readV3SeedProgress,
+  seedProgressPath,
   V3SeedRefusedError,
   type V3SeedStep,
   V3SeedStoppedForTesting,
@@ -48,6 +50,7 @@ import {
   member,
   recordShas,
   restoredCopy,
+  SEED_ID,
   withWorld,
 } from "./datastore_v3_bucket_seed_helpers.ts";
 
@@ -411,15 +414,7 @@ Deno.test({
   ignore: SIDECAR_TESTS_IGNORED,
   async fn() {
     // another seed marks the prefix after this one judged it empty
-    let hidden = true;
     await withWorld(async (world) => {
-      const plane = world.remote.datastoreControlPlaneStore!();
-      await plane.put(
-        "datastore-format",
-        new TextEncoder().encode(
-          JSON.stringify({ format: 3, minReaderFormat: 3, seed: "run-other" }),
-        ),
-      );
       const refused = await assertRejects(
         () => world.seed(),
         UserError,
@@ -432,13 +427,21 @@ Deno.test({
     }, {
       wrapControlPlane: (store) => ({
         ...store,
-        get: (key, options) =>
-          hidden && key === "datastore-format"
-            ? Promise.resolve(null)
-            : store.get(key, options),
-        putIfAbsent: (key, data) => {
-          if (key === "datastore-format") hidden = false;
-          return store.putIfAbsent(key, data);
+        get: (key, options) => store.get(key, options),
+        putIfAbsent: async (key, data) => {
+          if (key === "datastore-format") {
+            await store.putIfAbsent(
+              key,
+              new TextEncoder().encode(
+                JSON.stringify({
+                  format: 3,
+                  minReaderFormat: 3,
+                  seed: "run-other",
+                }),
+              ),
+            );
+          }
+          return await store.putIfAbsent(key, data);
         },
         put: (key, data) => store.put(key, data),
         delete: (key) => store.delete(key),
@@ -509,3 +512,132 @@ for (const step of ["seed:published", "seed:verified"]) {
     },
   });
 }
+
+Deno.test({
+  name:
+    "inspectPublishedV3: counts the published lineage's commits past a cursor from a fresh restore, sees no live serve, and times it (swamp-club#5512)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      const result = await world.seed();
+      await world.clearSeed();
+      const signal = AbortSignal.timeout(60_000);
+      const scratch = join(world.root, "count");
+      const past = await inspectPublishedV3(
+        world.target(),
+        result.cursor,
+        scratch,
+        { signal },
+      );
+      assertEquals(past.restored, true);
+      assertEquals(past.commitsPast, 0);
+      assertEquals(past.liveServes, []);
+      assert(past.restoreMs >= 0);
+      assertEquals(
+        (await inspectPublishedV3(world.target(), 0, scratch, { signal }))
+          .commitsPast,
+        result.commits,
+      );
+      assertEquals(
+        (await inspectPublishedV3(
+          world.target(),
+          result.cursor - 1,
+          scratch,
+          { signal },
+        )).commitsPast,
+        1,
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "inspectPublishedV3: a prefix with nothing published restores no database, which the caller must treat as unknown (swamp-club#5512)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await world.seed();
+      await world.clearSeed();
+      const past = await inspectPublishedV3(
+        world.target(),
+        0,
+        join(world.root, "count"),
+        { signal: AbortSignal.timeout(60_000) },
+      );
+      assertEquals(past.restored, false);
+    }, { empty: true });
+  },
+});
+
+Deno.test({
+  name:
+    "inspectPublishedV3: with the run's own seed back on the prefix, as finish and revert leave it, the run reads it and nobody else does (swamp-club#5512)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      const result = await world.seed();
+      const scratch = join(world.root, "count");
+      const signal = AbortSignal.timeout(60_000);
+      const past = await inspectPublishedV3(world.target(), 0, scratch, {
+        signal,
+        seedId: SEED_ID,
+      });
+      assertEquals(past.restored, true);
+      assertEquals(past.commitsPast, result.commits);
+      await assertRejects(
+        () => inspectPublishedV3(world.target(), 0, scratch, { signal }),
+        V3DatastoreBeingSeededError,
+      );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "inspectPublishedV3: with holdWriter it claims a new writer fence, fencing out any member's lease, and keeps it until release (swamp-club#5512)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await world.seed();
+      const fences = () =>
+        [...world.remote.controlPlaneRecords().keys()].filter((key) =>
+          key.includes("writer/fence-")
+        ).length;
+      const before = fences();
+      const held = await inspectPublishedV3(
+        world.target(),
+        0,
+        join(world.root, "count"),
+        {
+          signal: AbortSignal.timeout(60_000),
+          seedId: SEED_ID,
+          holdWriter: true,
+        },
+      );
+      assert(held.release !== undefined);
+      assert(fences() > before, `fences ${before} -> ${fences()}`);
+      await held.release!();
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a verified seed is not handed back for a build of another log, as a retry after a rebuild would ask (swamp-club#5512)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await world.seed();
+      const path = seedProgressPath(join(world.root, "seed"));
+      const progress = JSON.parse(await Deno.readTextFile(path));
+      progress.result.logId = "another-log";
+      await Deno.writeTextFile(path, JSON.stringify(progress));
+      await assertRejects(
+        () => world.seed(),
+        V3SeedRefusedError,
+        "another-log",
+      );
+    });
+  },
+});

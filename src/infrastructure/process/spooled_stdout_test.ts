@@ -173,3 +173,39 @@ Deno.test("SpooledStdout: an LF before a cut-off sequence is dropped from the de
     await spool[Symbol.asyncDispose]();
   });
 });
+
+Deno.test("StdoutSpoolWriter: a BOM starting a later write is counted and read back, as one decode of the output keeps it", async () => {
+  await withSpoolDir(async (dir) => {
+    const writer = await StdoutSpoolWriter.create({ dir });
+    const writes = [[0x61], [0xef, 0xbb, 0xbf, 0x62, 0x63]];
+    for (const bytes of writes) await writer.write(Uint8Array.from(bytes));
+    const spool = await writer.finish();
+    try {
+      const expected = new TextDecoder().decode(Uint8Array.from(writes.flat()));
+      assertEquals(expected, "a\ufeffbc");
+      assertEquals(spool.units, expected.length);
+      assertEquals(readLongText(spool), expected);
+      assertEquals([...spool.textSlices(2)].join(""), expected);
+    } finally {
+      await spool[Symbol.asyncDispose]();
+    }
+  });
+});
+
+Deno.test("SpooledStdout: a BOM on a read boundary of the spool file is kept", async () => {
+  await withSpoolDir(async (dir) => {
+    const writer = await StdoutSpoolWriter.create({ dir });
+    const bytes = new Uint8Array(64 * 1024 + 4).fill(0x61);
+    bytes.set([0xef, 0xbb, 0xbf], 64 * 1024);
+    await writer.write(bytes);
+    const spool = await writer.finish();
+    try {
+      const expected = new TextDecoder().decode(bytes);
+      assertEquals(expected.charCodeAt(64 * 1024), 0xfeff);
+      assertEquals(spool.units, expected.length);
+      assertEquals([...spool.textSlices(1000)].join(""), expected);
+    } finally {
+      await spool[Symbol.asyncDispose]();
+    }
+  });
+});

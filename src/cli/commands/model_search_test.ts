@@ -37,8 +37,12 @@ Deno.test("modelSearchCommand module loads", async () => {
 Deno.test("modelSearchCommand has correct description", async () => {
   const { modelSearchCommand } = await import("./model_search.ts");
   assertEquals(
-    modelSearchCommand.getDescription(),
+    modelSearchCommand.getShortDescription(),
     "Search for model definitions in this repo or in registered workspaces",
+  );
+  assertStringIncludes(
+    modelSearchCommand.getDescription(),
+    "Piped or redirected, it prints a plain list and exits",
   );
 });
 

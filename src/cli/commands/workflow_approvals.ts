@@ -377,8 +377,6 @@ export const workflowApprovalsCommand = withRemoteOptions(
   const deps = createWorkflowApprovalsDeps(
     repoContext.workflowRepo,
     runRepo,
-    (workflowId, signal) =>
-      runRepo.findByStatus(workflowId, "suspended", signal),
     (workflowId) => evaluatedRepo.findById(workflowId),
   );
 

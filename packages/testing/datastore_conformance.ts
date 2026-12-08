@@ -207,6 +207,84 @@ export function assertDatastoreExportConformance(
 // any accumulated state leaks for the entire process. See
 // design/enablers/datastores.md "Memory contract" for the full rules.
 
+/** the bound every `retain` refuses past: 7 days */
+const MAX_RETAIN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Asserts `retain(ttlMs)`, for a lock that offers it: a retained lock keeps a
+ * waiter out past its old TTL with no heartbeat, `release()` leaves it, and
+ * only `forceRelease` by its nonce frees it; a TTL past the bound and an
+ * unheld lock refuse. A lock without `retain` passes untested.
+ *
+ * `makeLock` returns a new lock on the same key each call, as a second holder
+ * would; `ttlMs` should be short (a few hundred milliseconds).
+ *
+ * ```typescript
+ * await assertLockRetainConformance((options) =>
+ *   provider.createLock("/test/path", options)
+ * );
+ * ```
+ */
+export async function assertLockRetainConformance(
+  makeLock: (options: { ttlMs: number; maxWaitMs: number }) => DistributedLock,
+  ttlMs = 300,
+): Promise<void> {
+  const holder = makeLock({ ttlMs, maxWaitMs: ttlMs * 4 });
+  if (typeof holder.retain !== "function") return;
+  await assertRejects(
+    () => holder.retain!(60_000),
+    Error,
+    undefined,
+    "retain() of a lock this instance does not hold must refuse",
+  );
+  await holder.acquire();
+  let nonce: string | undefined;
+  try {
+    await assertRejects(
+      () => holder.retain!(MAX_RETAIN_TTL_MS + 1),
+      Error,
+      undefined,
+      "retain() past the 7-day bound must refuse",
+    );
+    nonce = (await holder.inspect())?.nonce;
+    assertExists(nonce, "a held lock must carry a nonce to retain it under");
+    await holder.retain!(60_000);
+    const retained = await holder.inspect();
+    assertEquals(retained?.nonce, nonce, "retain() must keep the nonce");
+    assertEquals(retained?.ttlMs, 60_000, "retain() must write its TTL");
+    // three of the old TTLs, with no heartbeat running
+    await new Promise((resolve) => setTimeout(resolve, ttlMs * 3));
+    await holder.release();
+    assertEquals(
+      (await holder.inspect())?.nonce,
+      nonce,
+      "release() after retain() must leave the lock",
+    );
+    const waiter = makeLock({ ttlMs, maxWaitMs: ttlMs * 2 });
+    await assertRejects(
+      () => waiter.acquire(),
+      Error,
+      undefined,
+      "a retained lock must keep a waiter out past its old TTL",
+    );
+    assertEquals(
+      await waiter.forceRelease(`${nonce}-other`),
+      false,
+      "forceRelease() with another nonce must leave a retained lock",
+    );
+    assertEquals(
+      await waiter.forceRelease(nonce!),
+      true,
+      "forceRelease() with the retained nonce must free it",
+    );
+    await waiter.acquire();
+    await waiter.release();
+  } finally {
+    if (nonce !== undefined) await holder.forceRelease(nonce);
+    await holder.release();
+  }
+}
+
 /**
  * Asserts that a DistributedLock implementation satisfies the behavioral
  * contract.
@@ -659,6 +737,11 @@ export interface SyncServiceRoundTripFixture {
     key: string,
     bytes: Uint8Array,
   ) => void | Promise<void>;
+  /**
+   * Writes the datastore format marker (`_control/datastore-format`) out of
+   * band. Without it the migration-nonce cases are skipped.
+   */
+  putFormatMarker?: (bytes: Uint8Array) => void | Promise<void>;
   /** Releases the backend and the cache directories. */
   cleanup: () => Promise<void>;
 }
@@ -1776,6 +1859,7 @@ const ROUND_TRIP_CASES: readonly RoundTripCase[] = [
   ...migrationReadCases(false),
   ...migrationReadCases(true),
   ...controlPlaneReadCases(),
+  ...migrationNonceCases(),
 ];
 
 const NO_MIGRATION_READ =
@@ -1907,6 +1991,119 @@ async function controlPlaneOf(
     own,
     candidates: new Map(snapshot.rootCandidates.map((c) => [c.key, c])),
   };
+}
+
+/**
+ * The migration-nonce cases, one per read method so each can be broken alone:
+ * under a "migration in progress" marker the read passes only with that
+ * marker's own nonce, and a marker without `migrating` refuses even with one.
+ */
+function migrationNonceCases(): RoundTripCase[] {
+  const NONCE = "conformance-migration-nonce";
+  const encode = (value: unknown) =>
+    new TextEncoder().encode(JSON.stringify(value));
+  const migrating = encode({
+    format: 2,
+    minReaderFormat: 1000,
+    migrating: { startedAt: "2026-01-01T00:00:00.000Z", nonce: NONCE },
+  });
+  const moved = encode({ format: 2, minReaderFormat: 1000 });
+  const movedByRun = encode({
+    format: 2,
+    minReaderFormat: 1000,
+    movedTo: "elsewhere",
+    nonce: NONCE,
+  });
+  const reads: {
+    name: string;
+    has: (service: DatastoreSyncService) => boolean;
+    read: (
+      service: DatastoreSyncService,
+      objectKey: string,
+      migrationNonce: string | undefined,
+    ) => Promise<unknown>;
+  }[] = [
+    {
+      name: "migration-nonce-remote-index",
+      has: (service) => typeof service.readRemoteIndex === "function",
+      read: async (service, _key, migrationNonce) => {
+        const snapshot = await service.readRemoteIndex!({
+          migrationNonce,
+        });
+        for await (const _ of snapshot.entries) { /* drain */ }
+      },
+    },
+    {
+      name: "migration-nonce-control-plane",
+      has: (service) => typeof service.readControlPlane === "function",
+      read: async (service, _key, migrationNonce) => {
+        const snapshot = await service.readControlPlane!({
+          migrationNonce,
+        });
+        for await (const _ of snapshot.own) { /* drain */ }
+      },
+    },
+    {
+      name: "migration-nonce-fetch",
+      has: (service) => typeof service.fetchContent === "function",
+      read: (service, objectKey, migrationNonce) =>
+        service.fetchContent!(objectKey, { migrationNonce }),
+    },
+  ];
+  return reads.map(({ name, has, read }) => ({
+    name,
+    skip: (fixture) =>
+      !has(fixture.second.service)
+        ? `second.service has no ${name.replace("migration-nonce-", "")} read`
+        : fixture.putFormatMarker
+        ? undefined
+        : "the fixture cannot write the format marker",
+    run: async (fixture) => {
+      const rel = `${ROOT}/nonce/raw`;
+      await fixture.first.service.markDirty({ relPath: rel });
+      await writeLocal(fixture.first.cacheDir, rel, sampleBytes("nonce"));
+      await fixture.first.service.pushChanged();
+      // an ordinary sync checks the marker once per service, so each read is
+      // asked of one that has not checked yet, as a new process would be
+      const fresh = () => fixture.reconnectSecond?.() ?? fixture.second.service;
+      await fixture.putFormatMarker!(migrating);
+      await read(fresh(), rel, NONCE);
+      for (const wrong of [undefined, "another-nonce"]) {
+        await assertFormatRefusal(
+          () => read(fresh(), rel, wrong),
+          `${name} must refuse the migration marker with nonce ${wrong}`,
+        );
+      }
+      await fixture.putFormatMarker!(movedByRun);
+      await read(fresh(), rel, NONCE);
+      for (const wrong of [undefined, "another-nonce"]) {
+        await assertFormatRefusal(
+          () => read(fresh(), rel, wrong),
+          `${name} must refuse the run's moved marker with nonce ${wrong}`,
+        );
+      }
+      await fixture.putFormatMarker!(moved);
+      await assertFormatRefusal(
+        () => read(fresh(), rel, NONCE),
+        `${name} must refuse a marker without migrating, whatever the nonce`,
+      );
+    },
+  }));
+}
+
+/** core tells a format refusal from a transport failure only by this code */
+async function assertFormatRefusal(
+  read: () => Promise<unknown>,
+  message: string,
+): Promise<void> {
+  const error = await assertRejects(read, Error, undefined, message);
+  assertEquals(
+    (error as { code?: unknown }).code,
+    "datastore_format_unsupported",
+    `${message}, with the code datastore_format_unsupported, not ${
+      (error as Error).message
+    }`,
+  );
 }
 
 function controlPlaneReadCases(): RoundTripCase[] {

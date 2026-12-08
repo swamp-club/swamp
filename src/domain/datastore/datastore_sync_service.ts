@@ -90,6 +90,11 @@ export interface DatastoreSyncOptions {
   relPath?: string;
   context?: SyncContext;
   /**
+   * for fetchContent: the run's own marker passes only with this nonce, as its
+   * migrating.nonce or a moved marker's top-level nonce; all else refuses
+   */
+  migrationNonce?: string;
+  /**
    * orthogonal to context: namespace scopes which subtree to sync, context
    * scopes which models within it; undefined or empty syncs everything (solo
    * mode)
@@ -271,6 +276,11 @@ export interface ControlPlaneCandidate {
 export interface RemoteIndexOptions {
   readonly namespace?: string;
   readonly signal?: AbortSignal;
+  /**
+   * the run's own marker passes the strict read with its nonce: a migrating
+   * marker's migrating.nonce, or a moved marker's top-level nonce
+   */
+  readonly migrationNonce?: string;
 }
 
 /** the remote index and, joined to it, the object listing, as one read saw them */
@@ -310,7 +320,7 @@ export interface LocalSyncState {
   readonly lazy: boolean;
   readonly peerDeleted: readonly string[];
   readonly dataKeyMigrated?: boolean;
-  /** this cache moved the asked namespace's root control plane; absent is unknown */
+  /** the root-to-namespace move will not run again from this cache; absent is unknown */
   readonly controlPlaneKeysMigrated?: boolean;
   /** the remote fingerprint at the last sync, when the cache recorded one */
   readonly fingerprint?: string;

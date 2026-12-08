@@ -403,22 +403,7 @@ for (
             createWorkflowRunId(runId),
           ),
       };
-      const approvalDeps = createWorkflowApprovalsDeps(
-        workflowRepo,
-        runRepo,
-        async (id) => {
-          const suspended = await runRepo.findSummariesByStatus(
-            id,
-            "suspended",
-          );
-          const found = await Promise.all(
-            suspended.map((s) =>
-              runRepo.findById(id, createWorkflowRunId(s.id))
-            ),
-          );
-          return found.filter((r): r is WorkflowRun => r !== null);
-        },
-      );
+      const approvalDeps = createWorkflowApprovalsDeps(workflowRepo, runRepo);
       const ctx = createLibSwampContext();
       const release = Promise.withResolvers<void>();
       const entered = Promise.withResolvers<void>();

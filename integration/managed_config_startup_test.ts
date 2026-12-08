@@ -21,6 +21,7 @@ import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { ensureDir, exists } from "@std/fs";
 import { dirname, join } from "@std/path";
 import {
+  checkDatastoreExtensionOnDisk,
   configureStartupExtensions,
   type DeferredWarning,
 } from "../src/cli/mod.ts";
@@ -53,7 +54,10 @@ import {
   type AutoResolveOutputPort,
   ExtensionAutoResolver,
 } from "../src/domain/extensions/extension_auto_resolver.ts";
-import { assertPathEquals } from "../src/infrastructure/persistence/path_test_helpers.ts";
+import {
+  assertPathEquals,
+  withMockedEnv,
+} from "../src/infrastructure/persistence/path_test_helpers.ts";
 
 const unsetDatastoreEnv = () => undefined;
 
@@ -780,5 +784,343 @@ Deno.test("configureStartupExtensions: a team extension entirely absent from dis
       await Deno.readFile(join(base, "upstream_extensions.json")),
       lockfileBefore,
     );
+  });
+});
+
+const PINNED = "2026.01.01.1";
+const DATASTORE_UNRESOLVED = "and the datastore cannot be resolved";
+
+// the datastore's config fails this schema, so resolution fails after a load
+const SCHEMA_REJECTING_DATASTORE_CODE = (typeId: string, cacheDir: string) =>
+  `import { z } from "npm:zod@4";\n` +
+  DATASTORE_CODE(typeId, cacheDir).replace(
+    `description: "An extension-backed test datastore",`,
+    `description: "An extension-backed test datastore",\n` +
+      `  configSchema: z.object({ bucket: z.string() }),`,
+  );
+
+/**
+ * rewrites the fixture's datastore extension and pins it in the in-repo
+ * lockfile, the only lockfile readable while the base is unresolved
+ */
+async function brokenDatastore(
+  fixture: Fixture,
+  opts: {
+    onDisk?: string;
+    pinned?: string;
+    code?: string;
+    extraPinnedFiles?: string[];
+    pinInRepo?: boolean;
+  } = {},
+): Promise<string> {
+  const { repoDir, datastoreType } = fixture;
+  const rel = `.swamp/config/pulled-extensions/${datastoreType}`;
+  const extRoot = join(repoDir, ...rel.split("/"));
+  await ensureDir(join(extRoot, "datastores"));
+  await Deno.writeTextFile(
+    join(extRoot, "manifest.yaml"),
+    `manifestVersion: 1\nname: "${datastoreType}"\nversion: "${
+      opts.onDisk ?? PINNED
+    }"\n`,
+  );
+  // truncated by default: store.ts imports a pinned helper.ts that is gone
+  await Deno.writeTextFile(
+    join(extRoot, "datastores", "store.ts"),
+    opts.code ??
+      `import { datastore as d } from "./helper.ts";\nexport const datastore = d;\n`,
+  );
+  if (opts.pinInRepo !== false) {
+    const files = [
+      `${rel}/datastores/store.ts`,
+      ...(opts.extraPinnedFiles ?? [`${rel}/datastores/helper.ts`]),
+    ];
+    await Deno.writeTextFile(
+      join(repoDir, ".swamp", "config", "upstream_extensions.json"),
+      JSON.stringify({
+        [datastoreType]: {
+          version: opts.pinned ?? PINNED,
+          pulledAt: "2026-01-01T00:00:00Z",
+          files,
+        },
+      }),
+    );
+  }
+  return rel;
+}
+
+const datastoreWarnings = (warnings: DeferredWarning[]) =>
+  warnings.filter((w) => w.error.includes(DATASTORE_UNRESOLVED));
+
+Deno.test("configureStartupExtensions: an unresolved base still reports a truncated datastore extension from the in-repo lockfile, with a pinned pull", async () => {
+  await withManagedRepo(async (fixture) => {
+    const rel = await brokenDatastore(fixture);
+    const { warnings, dispose } = await startup(fixture);
+    try {
+      assertEquals(isManagedConfigBaseResolved(fixture.repoDir), false);
+      const found = datastoreWarnings(warnings);
+      assertEquals(found.length, 1);
+      assertStringIncludes(found[0].error, fixture.datastoreType);
+      assertStringIncludes(found[0].error, `${rel}/datastores/helper.ts`);
+      assertStringIncludes(
+        found[0].error,
+        `'swamp extension pull ${fixture.datastoreType}@${PINNED} --force'`,
+      );
+      assertEquals(found[0].error.includes("not installed"), false);
+      // the resolved-base check is still skipped, so nothing else repeats it
+      assertEquals(
+        warnings.some((w) => w.error.includes("missing source files:")),
+        false,
+      );
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("configureStartupExtensions: an unresolved base reports a drifted datastore extension with the first line of the schema refusal", async () => {
+  await withManagedRepo(async (fixture) => {
+    await brokenDatastore(fixture, {
+      onDisk: "2025.12.01.1",
+      code: SCHEMA_REJECTING_DATASTORE_CODE(
+        fixture.datastoreType,
+        fixture.cacheDir,
+      ),
+      extraPinnedFiles: [],
+    });
+    const { warnings, dispose } = await startup(fixture);
+    try {
+      assertEquals(isManagedConfigBaseResolved(fixture.repoDir), false);
+      const found = datastoreWarnings(warnings);
+      assertEquals(found.length, 1);
+      assertStringIncludes(
+        found[0].error,
+        `is 2025.12.01.1 on disk but the lockfile pins ${PINNED}`,
+      );
+      assertStringIncludes(
+        found[0].error,
+        `(Invalid config for datastore type "${fixture.datastoreType}")`,
+      );
+      assertEquals(found[0].error.includes("\n"), false);
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("configureStartupExtensions: an unresolved base says nothing when the datastore extension on disk is newer than a leftover in-repo pin", async () => {
+  await withManagedRepo(async (fixture) => {
+    // truncated too: the leftover's file list is not the newer tree's
+    await brokenDatastore(fixture, { onDisk: "2026.02.01.1" });
+    const { warnings, dispose } = await startup(fixture);
+    try {
+      assertEquals(isManagedConfigBaseResolved(fixture.repoDir), false);
+      assertEquals(datastoreWarnings(warnings), []);
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("configureStartupExtensions: an unresolved base says nothing for a datastore extension gone from disk, which is installed on use", async () => {
+  await withManagedRepo(async (fixture) => {
+    const rel = `.swamp/config/pulled-extensions/${fixture.datastoreType}`;
+    await Deno.writeTextFile(
+      join(fixture.repoDir, ".swamp", "config", "upstream_extensions.json"),
+      JSON.stringify({
+        [fixture.datastoreType]: {
+          version: PINNED,
+          pulledAt: "2026-01-01T00:00:00Z",
+          files: [`${rel}/datastores/store.ts`],
+        },
+      }),
+    );
+    const { warnings, dispose } = await startup(fixture);
+    try {
+      assertEquals(isManagedConfigBaseResolved(fixture.repoDir), false);
+      assertEquals(datastoreWarnings(warnings), []);
+    } finally {
+      dispose();
+    }
+  }, { datastoreRoot: "none" });
+});
+
+Deno.test("configureStartupExtensions: an unresolved base says nothing for a datastore extension pinned only in the datastore's own lockfile", async () => {
+  await withManagedRepo(async (fixture) => {
+    await brokenDatastore(fixture, { pinInRepo: false });
+    const { warnings, dispose } = await startup(fixture);
+    try {
+      assertEquals(isManagedConfigBaseResolved(fixture.repoDir), false);
+      assertEquals(datastoreWarnings(warnings), []);
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("configureStartupExtensions: a datastore extension pin that is not CalVer stays out of the suggested pull", async () => {
+  await withManagedRepo(async (fixture) => {
+    const malformed = `${PINNED};touch pwned`;
+    await brokenDatastore(fixture, { pinned: malformed });
+    const { warnings, dispose } = await startup(fixture);
+    try {
+      const found = datastoreWarnings(warnings);
+      assertEquals(found.length, 1);
+      assertStringIncludes(
+        found[0].error,
+        `'swamp extension pull ${fixture.datastoreType} --force'`,
+      );
+      assertEquals(found[0].error.includes(`pull ${malformed}`), false);
+      assertEquals(
+        found[0].error.includes(`${fixture.datastoreType}@${malformed}`),
+        false,
+      );
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("configureStartupExtensions: a datastore extension name that is not a well-formed extension name stays out of the suggested pull", async () => {
+  // datastoreRoot none: the fixture's own intact extension would resolve the base
+  await withManagedRepo(async (fixture) => {
+    const datastoreType = `${fixture.scope}/Store`;
+    const odd: Fixture = {
+      ...fixture,
+      datastoreType,
+      marker: {
+        ...fixture.marker,
+        datastore: { type: datastoreType, managedConfig: true },
+      },
+    };
+    await brokenDatastore(odd);
+    const { warnings, dispose } = await startup(odd);
+    try {
+      const found = datastoreWarnings(warnings);
+      assertEquals(found.length, 1);
+      assertStringIncludes(
+        found[0].error,
+        "'swamp extension pull <datastore extension> --force'",
+      );
+      assertEquals(found[0].error.includes(`pull ${datastoreType}`), false);
+    } finally {
+      dispose();
+      datastoreTypeRegistry.invalidateType(datastoreType);
+    }
+  }, { datastoreRoot: "none" });
+});
+
+Deno.test("configureStartupExtensions: a thin client reports the datastore extension on the first load, through suppressWarning", async () => {
+  await withManagedRepo(async (fixture) => {
+    await brokenDatastore(fixture);
+    const offered: DeferredWarning[] = [];
+    const { warnings, dispose } = await startup(fixture, {
+      thinClient: true,
+      suppressWarning: (warning) => {
+        offered.push(warning);
+        return true;
+      },
+    });
+    try {
+      assertEquals(warnings, []);
+      await modelRegistry.ensureLoaded();
+      await vaultTypeRegistry.ensureLoaded();
+      // once per process, though two loaders found the base unresolved
+      assertEquals(datastoreWarnings(offered).length, 1);
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("configureStartupExtensions: with deferCatalog the datastore extension check waits for the first load and opens no catalog", async () => {
+  await withManagedRepo(async (fixture) => {
+    await brokenDatastore(fixture);
+    const catalogPath = join(
+      fixture.repoDir,
+      ".swamp",
+      "_extension_catalog.db",
+    );
+    const reported: DeferredWarning[] = [];
+    await checkDatastoreExtensionOnDisk(
+      fixture.repoDir,
+      fixture.datastoreType,
+      undefined,
+      (w) => reported.push(w),
+    );
+    assertEquals(reported.length, 1);
+    assertEquals(await exists(catalogPath), false);
+
+    const offered: DeferredWarning[] = [];
+    const { warnings, dispose } = await startup(fixture, {
+      deferCatalog: true,
+      suppressWarning: (warning) => {
+        offered.push(warning);
+        return true;
+      },
+    });
+    try {
+      assertEquals(warnings, []);
+      assertEquals(await exists(catalogPath), false);
+      await vaultTypeRegistry.ensureLoaded();
+      assertEquals(datastoreWarnings(offered).length, 1);
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("configureStartupExtensions: the datastore extension check is skipped when routing to a remote serve", async () => {
+  await withManagedRepo(async (fixture) => {
+    await brokenDatastore(fixture);
+    await withMockedEnv(
+      { SWAMP_SERVE_URL: "http://serve.test:9090" },
+      async () => {
+        const { warnings, dispose } = await startup(fixture);
+        try {
+          assertEquals(datastoreWarnings(warnings), []);
+        } finally {
+          dispose();
+        }
+      },
+    );
+  });
+});
+
+Deno.test("configureStartupExtensions: the suggested pull may record the datastore extension while the base is unresolved, and an intact tree resolves the next startup", async () => {
+  await withManagedRepo(async (fixture) => {
+    await brokenDatastore(fixture, { extraPinnedFiles: [] });
+    // helper.ts is unpinned, so nothing reads as missing, yet store.ts fails to load
+    const first = await startup(fixture);
+    first.dispose();
+    assertEquals(isManagedConfigBaseResolved(fixture.repoDir), false);
+    const write = await resolveManagedLockfileForWrite(
+      fixture.repoDir,
+      fixture.marker,
+      {
+        exemptTargets: [fixture.datastoreType],
+        readDatastoreEnv: unsetDatastoreEnv,
+      },
+    );
+    assertEquals(write.publish, false);
+    assertPathEquals(
+      write.lockfilePath,
+      join(fixture.repoDir, ".swamp", "config", "upstream_extensions.json"),
+    );
+
+    // what the pull writes: the pinned version's intact tree
+    await brokenDatastore(fixture, {
+      code: DATASTORE_CODE(fixture.datastoreType, fixture.cacheDir),
+      extraPinnedFiles: [],
+    });
+    datastoreTypeRegistry.clearLoadersForTesting();
+    datastoreTypeRegistry.invalidateType(fixture.datastoreType);
+    resetManagedConfigRegistry();
+    const { warnings, dispose } = await startup(fixture);
+    try {
+      assertEquals(isManagedConfigBaseResolved(fixture.repoDir), true);
+      assertEquals(datastoreWarnings(warnings), []);
+    } finally {
+      dispose();
+    }
   });
 });

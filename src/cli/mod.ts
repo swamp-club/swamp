@@ -30,17 +30,23 @@ import {
 } from "../infrastructure/persistence/paths.ts";
 import {
   findMissingPulledExtensions,
+  findStalePulledExtensions,
   type InstalledEntries,
   type MissingPulledExtension,
   pathsToRemoveForReinstall,
   readInstalledEntries,
+  type StalePulledExtension,
   transitionalInstalledNames,
   transitionalLocalLockfilePath,
 } from "../infrastructure/persistence/installed_entries.ts";
 import {
   type DatastoreEnvReader,
+  effectiveDatastoreType,
   isExtensionBackedDatastore,
 } from "../infrastructure/persistence/managed_config_lockfile.ts";
+import { datastoreExtensionCandidates } from "../domain/datastore/datastore_extension_candidates.ts";
+import { CalVer } from "../domain/models/calver.ts";
+import { isExtensionName } from "../domain/extensions/install_journal.ts";
 import { migrateHomeRepoTelemetry } from "../infrastructure/persistence/telemetry_spool_migration.ts";
 import { errorPaths, markErrorPaths, UserError } from "../domain/errors.ts";
 import {
@@ -314,6 +320,7 @@ import { modelsDirEnvConflict } from "../infrastructure/persistence/resolve_mode
 import {
   enableV3RecoveryProgress,
   ensureManagedConfigBase,
+  managedConfigResolutionFailure,
   markerSaysV3,
   resolveManagedConfigPaths,
   serveUpstreamConfigOptions,
@@ -773,7 +780,7 @@ export async function configureStartupExtensions(
     const checkLocalFiles = !Deno.env.get("SWAMP_SERVE_URL");
     const checkMissing = (report: (warning: DeferredWarning) => void) => {
       const lockfilePath = lockfilePathNow();
-      return checkForMissingPulledExtensions(
+      return checkPulledExtensionsOnDisk(
         repoDir,
         lockfilePath,
         localLockfileFor(lockfilePath),
@@ -802,6 +809,24 @@ export async function configureStartupExtensions(
       if (checkLocalFiles && repaired) {
         await checkMissing((w) => deferredWarnings.push(w));
       }
+    }
+    let datastoreChecked = false;
+    const checkDatastoreFallback = async (
+      report: (warning: DeferredWarning) => void,
+    ): Promise<void> => {
+      if (datastoreChecked || !extensionBacked || !checkLocalFiles) return;
+      if (isManagedConfigBaseResolved(repoDir)) return;
+      datastoreChecked = true;
+      await checkDatastoreExtensionOnDisk(
+        repoDir,
+        effectiveDatastoreType(marker, readDatastoreEnv),
+        managedConfigResolutionFailure(repoDir),
+        report,
+      );
+    };
+    // resolution failed, so the checks above were skipped
+    if (resolutionFailed) {
+      await checkDatastoreFallback((w) => deferredWarnings.push(w));
     }
     let deferredReconcile: Promise<void> | undefined;
     const runDeferredReconcileOnce = (): Promise<void> => {
@@ -837,6 +862,11 @@ export async function configureStartupExtensions(
       ) => Promise<void>,
     ): Promise<void> => {
       await ensureResolvedForLoaders();
+      if (resolutionFailed) {
+        await checkDatastoreFallback((w) => {
+          if (!options.suppressWarning?.(w)) logger.warn`${w.error}`;
+        });
+      }
       await runDeferredReconcileOnce();
       const lockfilePath = lockfilePathNow();
       let repository: ExtensionRepository;
@@ -1179,15 +1209,32 @@ export interface DeferredWarning {
 
 const MISSING_PULLED_EXTENSIONS_MARKER =
   "pulled extension(s) have missing source files";
+const STALE_PULLED_EXTENSIONS_MARKER =
+  "pulled extension(s) on disk do not match the lockfile version";
+const DATASTORE_EXTENSION_UNRESOLVED_MARKER =
+  "and the datastore cannot be resolved";
 
 export function shouldSuppressMissingExtensionsWarning(
   commandInfo: CommandInvocationData,
   warning: DeferredWarning,
 ): boolean {
+  // args are redacted, so any pull or named update is taken as the datastore
+  // extension's repair; a pull of another extension refuses and names its own
+  // remedy
+  if (
+    commandInfo.command === "extension" &&
+    warning.kind === "extensions" &&
+    warning.error.includes(DATASTORE_EXTENSION_UNRESOLVED_MARKER) &&
+    (commandInfo.subcommand === "pull" ||
+      (commandInfo.subcommand === "update" && commandInfo.args.length > 0))
+  ) {
+    return true;
+  }
   return commandInfo.command === "extension" &&
     commandInfo.subcommand === "install" &&
     warning.kind === "extensions" &&
-    warning.error.includes(MISSING_PULLED_EXTENSIONS_MARKER);
+    (warning.error.includes(MISSING_PULLED_EXTENSIONS_MARKER) ||
+      warning.error.includes(STALE_PULLED_EXTENSIONS_MARKER));
 }
 
 /**
@@ -1737,10 +1784,9 @@ async function loadUserWebhooks(
 
 /**
  * entries found only in the in-repo lockfile are reported separately, since
- * extension install restores only the resolved one; an entry already gone
- * entirely awaits the auto-resolver and is not reported
+ * extension install restores only the resolved one
  */
-export async function checkForMissingPulledExtensions(
+export async function checkPulledExtensionsOnDisk(
   repoDir: string,
   lockfilePath: string,
   localLockfilePath: string | undefined,
@@ -1749,6 +1795,7 @@ export async function checkForMissingPulledExtensions(
   // advisory: anything that goes wrong warns rather than failing startup
   let installed: InstalledEntries;
   let found: MissingPulledExtension[];
+  let stale: StalePulledExtension[];
   try {
     installed = await readInstalledEntries(lockfilePath, localLockfilePath);
     found = await findMissingPulledExtensions(
@@ -1756,12 +1803,31 @@ export async function checkForMissingPulledExtensions(
       installed,
       localLockfilePath,
     );
+    stale = findStalePulledExtensions(repoDir, installed);
   } catch (error) {
     logger.warn`Cannot check pulled extensions: ${
       error instanceof Error ? error.message : String(error)
     }`;
     return;
   }
+  // pulling would record an auto-resolved extension in the team's lockfile,
+  // so its remedy is an auto-resolver reinstall. all of its paths, skill dirs
+  // included, must go or the auto-resolver treats it as installed
+  const reinstallRemedy = (names: string[]) => {
+    const toRemove = names.map((name) => {
+      const paths = pathsToRemoveForReinstall(
+        repoDir,
+        name,
+        installed.entries,
+      );
+      return paths.length > 0 ? `${name}: ${paths.join(", ")}` : name;
+    });
+    return `To reinstall them, delete what each installed ` +
+      `(${toRemove.join("; ")}) and the auto-resolver reinstalls it on ` +
+      `next use. Don't use 'swamp extension pull': it would pin the ` +
+      `extension in the team's lockfile.`;
+  };
+
   // gone entirely and awaiting the auto-resolver: nothing to repair
   const missing = found
     .filter((m) => !m.installsOnNextUse)
@@ -1782,33 +1848,139 @@ export async function checkForMissingPulledExtensions(
     report({
       kind: "extensions",
       file: lockfilePath,
-      error: `${shared.length} pulled extension(s) have missing source files: ${
+      error: `${shared.length} ${MISSING_PULLED_EXTENSIONS_MARKER}: ${
         describe(shared)
       }. Run 'swamp extension install' to restore them.`,
     });
   }
   if (local.length > 0) {
-    // pulling would record the extension in the team's lockfile, so the remedy
-    // is an auto-resolver reinstall. all of an extension's paths, skill dirs
-    // included, must go or the auto-resolver treats it as installed
-    const toRemove = local.map(({ name }) => {
-      const paths = pathsToRemoveForReinstall(
-        repoDir,
-        name,
-        installed.entries,
-      );
-      return paths.length > 0 ? `${name}: ${paths.join(", ")}` : name;
-    });
     report({
       kind: "extensions",
       file: localLockfilePath ?? lockfilePath,
       error:
         `${local.length} auto-resolved extension(s) have missing source files: ${
           describe(local)
-        }. To reinstall them, delete what each installed ` +
-        `(${toRemove.join("; ")}) and the auto-resolver reinstalls it on ` +
-        `next use. Don't use 'swamp extension pull': it would pin the ` +
-        `extension in the team's lockfile.`,
+        }. ${reinstallRemedy(local.map((m) => m.name))}`,
+    });
+  }
+
+  const describeStale = (items: StalePulledExtension[]) =>
+    items.map((s) =>
+      `${s.name} (on disk ${s.onDiskVersion}, lockfile pins ${s.pinnedVersion})`
+    ).join(", ");
+  const staleShared = stale.filter((s) => !s.autoResolved);
+  const staleLocal = stale.filter((s) => s.autoResolved);
+  if (staleShared.length > 0) {
+    report({
+      kind: "extensions",
+      file: lockfilePath,
+      error: `${staleShared.length} ${STALE_PULLED_EXTENSIONS_MARKER}: ${
+        describeStale(staleShared)
+      }. Run 'swamp extension install' to install the pinned versions.`,
+    });
+  }
+  if (staleLocal.length > 0) {
+    report({
+      kind: "extensions",
+      file: localLockfilePath ?? lockfilePath,
+      error:
+        `${staleLocal.length} auto-resolved extension(s) on disk do not match the lockfile version: ${
+          describeStale(staleLocal)
+        }. ${reinstallRemedy(staleLocal.map((s) => s.name))}`,
+    });
+  }
+}
+
+/**
+ * reads only the in-repo lockfile, the one readable without a base: an
+ * extension pinned only in the datastore's own lockfile cannot be checked here
+ */
+export async function checkDatastoreExtensionOnDisk(
+  repoDir: string,
+  datastoreType: string,
+  reason: string | undefined,
+  report: (warning: DeferredWarning) => void,
+): Promise<void> {
+  const lockfilePath = managedConfigLockfilePath(repoDir);
+  let installed: InstalledEntries;
+  let found: MissingPulledExtension[];
+  let stale: StalePulledExtension[];
+  try {
+    // no registry lookup at startup: a name that is not a prefix of the type
+    // is not recognised
+    const candidates = await datastoreExtensionCandidates(datastoreType);
+    const all = await readInstalledEntries(lockfilePath);
+    installed = {
+      entries: Object.fromEntries(
+        Object.entries(all.entries).filter(([name]) =>
+          candidates.includes(name)
+        ),
+      ),
+      localOnly: new Set(),
+    };
+    found = await findMissingPulledExtensions(repoDir, installed, undefined);
+    stale = findStalePulledExtensions(repoDir, installed);
+  } catch (error) {
+    logger.warn`Cannot check the datastore extension: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+    return;
+  }
+
+  // a pin older than the tree on disk is an auto-resolve leftover the team's
+  // lockfile has moved past; its pull would be a downgrade
+  const leftovers = new Set(
+    stale.filter((s) =>
+      CalVer.isValid(s.onDiskVersion) && CalVer.isValid(s.pinnedVersion) &&
+      CalVer.compare(
+          CalVer.create(s.onDiskVersion),
+          CalVer.create(s.pinnedVersion),
+        ) > 0
+    ).map((s) => s.name),
+  );
+  const problems = new Map<string, string[]>();
+  const add = (name: string, problem: string) => {
+    if (leftovers.has(name)) return;
+    problems.set(name, [...(problems.get(name) ?? []), problem]);
+  };
+  // gone entirely, it is auto-installed by the command after this warning
+  // would print, so warning would be a false alarm on a fresh checkout
+  for (const m of found) {
+    if (m.state === "absent") continue;
+    add(
+      m.name,
+      `has missing source files (e.g. ${m.missingFiles.join(", ")})`,
+    );
+  }
+  for (const s of stale) {
+    add(
+      s.name,
+      `is ${s.onDiskVersion} on disk but the lockfile pins ${s.pinnedVersion}`,
+    );
+  }
+
+  // a schema rejection carries a multi-line Zod message; its first line names it
+  const detail = reason
+    ? ` (${reason.split("\n")[0].trim().replace(/[\s:.[{]+$/, "")})`
+    : "";
+  for (const [name, list] of problems) {
+    // the lockfile and the marker are repo-controlled and this command is
+    // meant to be pasted into a shell, so only a well-formed name and version
+    // are interpolated
+    const pinned: unknown = installed.entries[name]?.version;
+    const ref = !isExtensionName(name)
+      ? "<datastore extension>"
+      : typeof pinned === "string" && CalVer.isValid(pinned)
+      ? `${name}@${pinned}`
+      : name;
+    report({
+      kind: "extensions",
+      file: lockfilePath,
+      error: `The pulled extension for the ${datastoreType} datastore, ` +
+        `${name}, ${list.join(" and ")}, ` +
+        `${DATASTORE_EXTENSION_UNRESOLVED_MARKER}${detail}. Run ` +
+        `'swamp extension pull ${ref} --force' to reinstall it; ` +
+        `'swamp extension install' cannot run until the datastore resolves.`,
     });
   }
 }

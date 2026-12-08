@@ -130,6 +130,8 @@ export interface RenameForward {
 
 export interface FindAllGlobalOptions {
   renames?: RenameForward[];
+  /** checked between model directories, so a walk stops within one model */
+  signal?: AbortSignal;
 }
 
 export interface UnreadableModelRecord {
