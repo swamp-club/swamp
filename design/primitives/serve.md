@@ -2735,7 +2735,7 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   `design/enablers/access-control.md`),
   checked once per request in a `swamp.serve.definition_index.validate` span.
   Its `definition_index.*` attributes count the definitions indexed, the
-  directories checked and listed again, and the files read. A `cancel` stops
+  directories checked, listed again and deferred, and the files read. A `cancel` stops
   the read before its next resource, definition directory or owner file, and
   stops waiting on a listing another request shares at once; it gets its
   `cancelled` reply as soon as the one read already in progress ends

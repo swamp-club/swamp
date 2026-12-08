@@ -71,6 +71,7 @@ import { AutoDefinitionNameIndex } from "./auto_definition_name_index.ts";
 import type {
   DefinitionIdLookup,
   DefinitionNameIndex,
+  NamedDefinitionMatch,
 } from "./definition_id_index.ts";
 import {
   currentDiagnosticTally,
@@ -148,6 +149,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   >();
   private nameIndex: DefinitionNameIndex | undefined;
   private idIndex: DefinitionIdLookup | undefined;
+  private saveObserver: ((path: string) => Promise<void>) | undefined;
 
   constructor(
     private readonly repoDir: string,
@@ -234,9 +236,17 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       return await this.locateByIdInDir(secondaryBaseDir, type, id);
     }
     const typeDir = join(secondaryBaseDir, type.toDirectoryPath());
-    const match = (await this.idIndex.findAllById(id)).find((found) =>
-      !found.primary && dirname(found.path) === typeDir
-    );
+    const inTypeDir = (all: NamedDefinitionMatch[]) =>
+      all.find((found) => !found.primary && dirname(found.path) === typeDir);
+    const all = await this.idIndex.findAllById(id);
+    // a copy elsewhere answers the index without the new file in this type's
+    // directory, which a lookup may not have relisted; an empty answer is fresh
+    const match = inTypeDir(all) ??
+      (all.length > 0
+        ? inTypeDir(
+          await this.idIndex.findAllById(id, undefined, { fresh: true }),
+        )
+        : undefined);
     return match ? { definition: match.definition, path: match.path } : null;
   }
 
@@ -1246,7 +1256,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     await ensureDir(dir);
 
     const targetPath = this.resolveWritePath(type, definition, writeBaseDir);
-    return await withChangeSignalled(
+    await withChangeSignalled(
       this.markDirtyHook,
       { kind: "write", path: targetPath },
       { typed: true },
@@ -1386,6 +1396,23 @@ export class YamlDefinitionRepository implements DefinitionRepository {
         }
       },
     );
+    await this.noteSaved(targetPath);
+  }
+
+  /**
+   * serve attaches one, so the definitions a request saves reach its index
+   * without a relist of their directory
+   */
+  observeSaves(observer: (path: string) => Promise<void>): void {
+    if (this.saveObserver) {
+      throw new Error("This definition repository already has a save observer");
+    }
+    this.saveObserver = observer;
+  }
+
+  // public so another repository's saves under the same roots can be forwarded
+  async noteSaved(path: string): Promise<void> {
+    await this.saveObserver?.(path);
   }
 
   private async stageSave(

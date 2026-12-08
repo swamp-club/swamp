@@ -218,6 +218,7 @@ async function assertMatchesScan(
       fc.array(opArb, { minLength: 1, maxLength: 12 }),
       async (ops) => {
         const dir = await Deno.makeTempDir();
+        let opened: DefinitionIdIndex | undefined;
         try {
           const roots = [
             join(dir, "models"),
@@ -234,6 +235,7 @@ async function assertMatchesScan(
             now: () => Date.now() + clockAhead + skew,
             reverifyIntervalMs: REVERIFY_INTERVAL_MS,
           });
+          opened = index;
           const declared = new Map<string, string | undefined>();
           for (const op of ops) {
             if (sweep === "unswept" && isDocumentedGap(roots, op, declared)) {
@@ -244,6 +246,8 @@ async function assertMatchesScan(
             if (sweep === "swept") skew += REVERIFY_INTERVAL_MS;
             const all = await repo.findAllIncludingAutoGlobal();
             const view = await index.begin();
+            // a sweep the check started runs beside it
+            await index.settled();
             for (const id of IDS) {
               const expected = describe(
                 all.filter((f) => f.definition.id === id),
@@ -282,6 +286,93 @@ async function assertMatchesScan(
             }
           }
         } finally {
+          await opened?.close();
+          if (Deno.build.os === "windows") {
+            // Best-effort: EBUSY can fire when V8 hasn't GC'd native
+            // sqlite handles yet. Temp dir is ephemeral, OS reclaims.
+            await Deno.remove(dir, { recursive: true }).catch(() => {});
+          } else {
+            await Deno.remove(dir, { recursive: true });
+          }
+        }
+      },
+    ),
+    { numRuns },
+  );
+}
+
+/**
+ * every eligible directory defers: a lookup by name or id may miss what changed since a
+ * listing, but never answers with what a scan does not find, and an owner
+ * lookup still answers as the unswept index does
+ */
+async function assertDeferredSound(numRuns: number) {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(opArb, { minLength: 1, maxLength: 12 }),
+      async (ops) => {
+        const dir = await Deno.makeTempDir();
+        let opened: DefinitionIdIndex | undefined;
+        try {
+          const roots = [
+            join(dir, "models"),
+            join(dir, ".swamp", "auto-definitions"),
+          ];
+          const repo = new YamlDefinitionRepository(
+            dir,
+            undefined,
+            roots[0],
+            roots[1],
+          );
+          const index = new DefinitionIdIndex(repo, {
+            now: () => Date.now() + 60_000,
+            deferMinFiles: 1,
+          });
+          opened = index;
+          await index.begin();
+          const declared = new Map<string, string | undefined>();
+          for (const op of ops) {
+            if (isDocumentedGap(roots, op, declared)) continue;
+            await apply(roots, op);
+            track(roots, op, declared);
+            const all = await repo.findAllIncludingAutoGlobal();
+            const known = (f: Parameters<typeof describe>[0]) =>
+              describe(f).map((e) => JSON.stringify(e));
+            for (const id of IDS) {
+              const expected = known(all.filter((f) => f.definition.id === id));
+              for (const found of known(await index.findAllById(id))) {
+                assert(expected.includes(found), `${id}: ${found}`);
+              }
+            }
+            for (const name of [...NAMES, "missing"]) {
+              const found = await index.findByName(name);
+              if (!found) continue;
+              const expected = known(
+                all.filter((f) => f.definition.name === name),
+              );
+              assert(expected.includes(known([found])[0]), name);
+            }
+            const view = await index.begin();
+            for (const id of IDS) {
+              const expected = describe(
+                all.filter((f) => f.definition.id === id),
+              );
+              const owners = describe(
+                await view.findAllById(id as DefinitionId),
+              );
+              if (expected.length > 1) {
+                const real = expected.map((e) => JSON.stringify(e));
+                for (const owner of owners) {
+                  assert(real.includes(JSON.stringify(owner)));
+                }
+                assert(owners.length > 0);
+                continue;
+              }
+              assertEquals(owners, expected);
+            }
+          }
+        } finally {
+          await opened?.close();
           if (Deno.build.os === "windows") {
             // Best-effort: EBUSY can fire when V8 hasn't GC'd native
             // sqlite handles yet. Temp dir is ephemeral, OS reclaims.
@@ -356,4 +447,8 @@ Deno.test("DefinitionIdIndex: a regular file overwritten in place to declare ano
       await Deno.remove(dir, { recursive: true });
     }
   }
+});
+
+Deno.test("DefinitionIdIndex: with every eligible directory deferred, lookups by name and id answer only what a scan finds, and owner lookups answer as without deferral", async () => {
+  await assertDeferredSound(50);
 });

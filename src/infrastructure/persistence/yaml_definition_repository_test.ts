@@ -3855,9 +3855,9 @@ function idIndexedRepository(
   const index = new DefinitionIdIndex(repo);
   const calls = { lookups: 0 };
   repo.useIdIndex({
-    findAllById: (id) => {
+    findAllById: (id, signal, options) => {
       calls.lookups++;
-      return index.findAllById(id);
+      return index.findAllById(id, signal, options);
     },
   });
   return { repo, calls, autoDir, primaryDir: join(dir, "models") };
@@ -4767,5 +4767,38 @@ Deno.test("YamlDefinitionRepository.primeNameHints: skips a file with an invalid
       );
     });
     assertEquals(counts.primaryWalks, undefined);
+  });
+});
+
+Deno.test("YamlDefinitionRepository.observeSaves: the observer gets the path each save wrote, noteSaved forwards another repository's saves, and a second observer is refused", async () => {
+  await withTempDir(async (dir) => {
+    const autoDir = join(dir, ".swamp", "auto-definitions");
+    const main = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      undefined,
+      autoDir,
+    );
+    const noted: string[] = [];
+    main.observeSaves((path) => {
+      noted.push(path);
+      return Promise.resolve();
+    });
+    assertThrows(() => main.observeSaves(() => Promise.resolve()));
+
+    const autoRepo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      autoDir,
+      false,
+    );
+    autoRepo.observeSaves((path) => main.noteSaved(path));
+    const definition = Definition.create({ name: "saved-one" });
+    await autoRepo.save(testType, definition);
+    assertEquals(noted.length, 1);
+    assertPathEquals(
+      noted[0],
+      join(autoDir, testType.toDirectoryPath(), "saved-one.yaml"),
+    );
   });
 });

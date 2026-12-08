@@ -2178,8 +2178,26 @@ process wrote it. swamp's saves and a v3 datastore's pulls replace a file by
 renaming a new one over it, and a datastore extension's pull creates one. A kept
 file replaced under its own name is seen by a lookup of the id or name it
 declared before, which reads it, and by the next lookup by id that finds nothing,
-which first stats every kept file; otherwise within 30 s, since a request at
-least 30 s after the last such pass stats every kept file. A file that failed to
+which first stats every kept file; otherwise shortly after 30 s, since a
+request at least 30 s after the last such pass starts a sweep that stats every
+kept file. The sweep runs apart from requests, one at a time, and a request
+does not wait for it. A lookup by name or id outside an owner lookup (a
+workflow step's definition, `findById`, `model.get`) does not relist an
+auto-definition directory of at least 1,000 files and no subdirectories that
+was listed less than 30 s before (swamp-club#5551): it reads the files it finds
+at lookup, as always, and a miss decides without a relist where it can. A name
+that is filename-safe is looked for only as `<name>.yaml` in each such
+directory, the file a save writes it to; any other name, and a lookup by id
+that finds nothing, relists every directory that moved and looks again. So for
+up to 30 s such a lookup may not see, in such a directory, a definition saved
+in a file not named after its name, a new subdirectory, or a new copy of a name
+or id it already finds elsewhere. An owner lookup is never deferred: an item
+with several owners is kept only when all are allowed, so it relists every
+directory that moved before it answers. A definition serve itself saves through
+its definition repository, or through the auto-definition repository a
+workflow step or a method run creates a direct-type definition with, is added
+to the index as it is saved (or, if that directory is being listed, once the
+listing commits), so the lookup after the save finds it without a relist. A file that failed to
 parse, a file a lookup found rewritten, and a
 symlinked definition (whose target may sit in another directory) are stat'ed on
 every request, so changes to them made in place are seen too. Two changes wait.

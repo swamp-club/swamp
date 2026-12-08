@@ -165,7 +165,7 @@ file's size on disk when it holds invalid byte sequences.
   definitions directory changed, the check stats each directory and reads no
   file. It carries the same attributes as `owner_index` below (`cache`,
   `definitions`, `dirs_checked`, `dirs_relisted`, `dirs_joined`,
-  `files_parsed`, `files_joined`, `files_verified`), and the
+  `files_parsed`, `files_joined`), and the
   `swamp.serve.definition_index.validate` span nests under it.
 
 The lookup under the creation lock is the `definition_lookup` with
@@ -246,19 +246,38 @@ in `owner_index`'s tally (`files_read`, `bytes_read`, `broken_files`,
 parallel reads.
 
 A relist keeps a regular file named after the name it declares without a stat
-(lab #4307). `files_verified` counts the kept files the check's sweep stat'ed:
-at most once every 30 s, a check stats every file kept since the last pass, and
-a kept file whose stat moved is re-read and counted in `files_parsed` too, which
-makes the check `refreshed`. A pass, from a sweep or from a lookup by id that
-found nothing, exports a `swamp.serve.definition_index.verify` span with
+(lab #4307). At most once every 30 s, a check starts a sweep that stats every
+file kept since the last pass and re-reads a kept file whose stat moved. The
+sweep runs apart from the request that started it, which neither waits for it
+nor counts its reads, and only one runs at a time: a sweep that comes due
+meanwhile runs after it. A pass, from a sweep or from a lookup by id that found
+nothing, exports a `swamp.serve.definition_index.verify` span with
 `definition_index.verify_trigger` (`sweep` or `miss`),
-`definition_index.files_verified` and `definition_index.files_reread`; a sweep's
-nests under the validate span, which also gains
-`definition_index.files_verified`. A miss pass runs after the check, so its
-counts are only on its span. Its first miss after a relist stats every file kept
-since the last pass, so frequent writes alongside lookups of ids no longer
-defined (an owner lookup for a deleted definition) show up as `miss` spans with
-a large `files_verified`.
+`definition_index.files_verified` and `definition_index.files_reread`. A
+sweep's span roots a trace of its own and links to the validate span of the
+check that started it. A miss pass runs after the check, so its counts are only
+on its span.
+
+The validate span and its phase carry `check_mode`: `fresh` for an owner lookup,
+which relists every directory that moved, and `deferrable` for a lookup by name
+or id, which may skip relisting a large, recently listed auto-definition
+directory (lab #5551); `dirs_deferred` counts the directories it skipped. A
+lookup by name or id then exports a `swamp.serve.definition_index.lookup` span
+beside the validate span, so the validate span keeps its parent. It carries
+`definition_index.lookup` (`name` or `id`), `definition_index.outcome` (`hit`,
+`probed` when a `<name>.yaml` probe of a skipped directory found it, `forced`
+when a fresh recheck found it, or `miss`), `definition_index.dirs_probed`,
+`definition_index.rechecked` (a fresh recheck ran; its validate span, with
+`check_mode=fresh`, nests under the lookup span), and
+`definition_index.files_noted`, the saves serve added to the index since the
+previous lookup to finish; concurrent lookups split that count between them.
+Owner lookups export no lookup span.
+
+A miss pass's first run after a relist stats every file kept since the last
+pass, so frequent writes alongside lookups of ids no longer defined (an owner
+lookup for a deleted definition) show up as `miss` spans with a large
+`files_verified`. A miss pass never joins a running sweep, which stats fewer
+files at a time and exports its own root span.
 
 Supported branches: serve with its definition index (every `swamp serve`), the
 full scan a `CanonicalResources` without an index falls back to (no

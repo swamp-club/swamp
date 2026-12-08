@@ -5235,6 +5235,9 @@ export const serveCommand = new Command()
     // of every definition
     repoContext.definitionRepo.useNameIndex(definitionIndex);
     repoContext.definitionRepo.useIdIndex(definitionIndex);
+    repoContext.definitionRepo.observeSaves((path) =>
+      definitionIndex.noteWritten(path)
+    );
     // a follower's route to its team's leader: writes it takes pass on through
     // it with the caller's own credentials
     const leaderLink = v3Location === undefined ? undefined : new LeaderLink({
@@ -9357,6 +9360,7 @@ export const serveCommand = new Command()
         }
       });
       await stages.run("run index warm-up", () => runIndexWarmup.finished());
+      await stages.run("definition index sweep", () => definitionIndex.close());
       // The locks callers of the datastore API hold, once no request can
       // take another: released, and acquires still waiting given up.
       await stages.run(

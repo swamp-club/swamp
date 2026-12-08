@@ -35,8 +35,15 @@ import type { ObservationAttributes } from "../../domain/remote/observability.ts
 import {
   type DiagnosticPhase,
   observeDiagnosticPhase,
+  outsideDiagnosticArea,
 } from "../../domain/diagnostics/diagnostic_phase.ts";
-import { activeSpanLink, type Link, withSpan } from "../tracing/mod.ts";
+import {
+  activeSpanLink,
+  type Link,
+  runDetached,
+  withRootSpan,
+  withSpan,
+} from "../tracing/mod.ts";
 import { RUN_INDEX_RACY_WINDOW_MS } from "./run_index_cache.ts";
 import { SharedIndexRead } from "./shared_index_read.ts";
 import { Semaphore } from "../stream/semaphore.ts";
@@ -59,11 +66,25 @@ const logger = getLogger(["definition-repo"]);
  */
 const MAX_OPEN_FILES = 32;
 
+// a sweep runs beside requests, so it takes fewer descriptors than a request's
+// own pass and leaves the event loop to them
+const SWEEP_OPEN_FILES = 8;
+
 // bounds how long a change to a file kept across relists without a stat goes
 // unseen when no lookup by id misses
 const REVERIFY_INTERVAL_MS = 30_000;
 
+// a lookup by name or id may skip relisting a directory this large for this
+// long after its last listing; owner lookups never skip
+const RELIST_DEFERRAL_MS = 30_000;
+const DEFER_MIN_FILES = 1_000;
+
 const BROKEN = Symbol("broken");
+
+const SCAN_ATTRIBUTES: ObservationAttributes = {
+  "swamp.diagnostic.scan_root": "all",
+  "swamp.diagnostic.scan_strategy": "global_index",
+};
 
 type FoundDefinition = { definition: Definition; type: ModelType };
 
@@ -79,8 +100,17 @@ export interface DefinitionNameIndex {
   findByName(name: string): Promise<NamedDefinitionMatch | null>;
 }
 
+export interface FindAllByIdOptions {
+  // relists every directory that moved, for a caller that filters the answer
+  fresh?: boolean;
+}
+
 export interface DefinitionIdLookup {
-  findAllById(id: string): Promise<NamedDefinitionMatch[]>;
+  findAllById(
+    id: string,
+    signal?: AbortSignal,
+    options?: FindAllByIdOptions,
+  ): Promise<NamedDefinitionMatch[]>;
 }
 
 export interface DefinitionFileSource {
@@ -103,6 +133,8 @@ export interface LiveDefinitionFile {
 export interface DefinitionIdIndexOptions {
   racyWindowMs?: number;
   reverifyIntervalMs?: number;
+  relistDeferralMs?: number;
+  deferMinFiles?: number;
   now?: () => number;
   stat?: (path: string) => Promise<RecordFingerprint | undefined | null>;
   // null when the file is gone or a directory on its path no longer is one
@@ -145,17 +177,31 @@ interface IndexedDir {
   readonly stamp: RecordFingerprint | undefined;
   /** The listing's ticket: a listing never replaces a later one. */
   readonly ticket: number;
+  // clock when the listing's readdir began
+  readonly listedAt: number;
   readonly files: Map<string, IndexedFile>;
   readonly dirs: readonly string[];
 }
 
+type CheckMode = "fresh" | "deferrable";
+
+type LookupOutcome = "hit" | "probed" | "forced" | "miss";
+
+interface LookupTrace {
+  outcome: LookupOutcome;
+  probed: number;
+  rechecked: boolean;
+}
+
 interface ValidationCounts {
+  readonly mode: CheckMode;
+  // directories whose stat moved or is too recent to trust, left unrelisted
+  readonly deferred: string[];
   dirsChecked: number;
   dirsRelisted: number;
   dirsJoined: number;
   filesParsed: number;
   filesJoined: number;
-  filesVerified: number;
   readonly joinedFrom: Map<string, Link>;
 }
 
@@ -178,6 +224,8 @@ export class DefinitionIdIndex
   readonly #source: DefinitionFileSource;
   readonly #racyWindowMs: number;
   readonly #reverifyIntervalMs: number;
+  readonly #relistDeferralMs: number;
+  readonly #deferMinFiles: number;
   readonly #now: () => number;
   readonly #stat: (
     path: string,
@@ -202,7 +250,21 @@ export class DefinitionIdIndex
   #lastCarry = 0;
   #verifiedThrough = 0;
   #verifying:
-    | { ticket: number; read: SharedIndexRead<VerifyCounts> }
+    | {
+      ticket: number;
+      trigger: VerifyTrigger;
+      read: SharedIndexRead<VerifyCounts>;
+    }
+    | undefined;
+  // saves noted while their directory was being listed, by the ticket they
+  // were noted at
+  readonly #notes = new Map<string, Map<string, number>>();
+  #noted = 0;
+  readonly #lifetime = new AbortController();
+  // at most one sweep runs; one that comes due meanwhile runs after it
+  #sweeping: Promise<void> | undefined;
+  #sweepDue:
+    | { sweptAt: number; startedAt: number; origin: Link | undefined }
     | undefined;
 
   constructor(
@@ -213,16 +275,88 @@ export class DefinitionIdIndex
     this.#racyWindowMs = options.racyWindowMs ?? RUN_INDEX_RACY_WINDOW_MS;
     this.#reverifyIntervalMs = options.reverifyIntervalMs ??
       REVERIFY_INTERVAL_MS;
+    this.#relistDeferralMs = options.relistDeferralMs ?? RELIST_DEFERRAL_MS;
+    this.#deferMinFiles = options.deferMinFiles ?? DEFER_MIN_FILES;
     this.#now = options.now ?? Date.now;
     this.#stat = options.stat ?? statRecord;
     this.#lstat = options.lstat ?? lstatDefinitionFile;
+  }
+
+  // a file this process just saved, so a lookup finds it without a relist
+  async noteWritten(path: string): Promise<void> {
+    const dirPath = dirname(path);
+    const fileName = basename(path);
+    if (!fileName.endsWith(".yaml")) return;
+    if (this.#listing.has(dirPath)) {
+      const notes = this.#notes.get(dirPath) ?? new Map<string, number>();
+      notes.set(fileName, ++this.#ticket);
+      this.#notes.set(dirPath, notes);
+      return;
+    }
+    // neither listed nor being listed: its first listing reads it
+    if (!this.#dirs.has(dirPath)) return;
+    try {
+      await this.#note(dirPath, fileName);
+    } catch (error) {
+      // the save stands; the directory's next listing reads the file
+      const msg = error instanceof Error ? error.message : String(error);
+      logger.debug`Could not note saved definition ${path}: ${msg}`;
+    }
+  }
+
+  async #note(dirPath: string, fileName: string): Promise<void> {
+    const known = this.#dirs.get(dirPath)?.files.get(fileName);
+    if (known) {
+      // stat'ed and read again at the next check
+      known.fingerprint = undefined;
+      this.#noted++;
+      return;
+    }
+    if (await this.#insert(dirPath, fileName)) this.#noted++;
+  }
+
+  // a known noted file is read again; the next listing reads the others
+  #forgetNotes(dirPath: string): void {
+    const notes = this.#notes.get(dirPath);
+    if (!notes) return;
+    this.#notes.delete(dirPath);
+    const files = this.#dirs.get(dirPath)?.files;
+    for (const fileName of notes.keys()) {
+      const known = files?.get(fileName);
+      if (known) known.fingerprint = undefined;
+    }
+  }
+
+  // a note taken after this listing began may name a file its readdir missed
+  async #applyNotes(dirPath: string, listedTicket: number): Promise<void> {
+    const notes = this.#notes.get(dirPath);
+    if (!notes) return;
+    this.#notes.delete(dirPath);
+    for (const [fileName, notedAt] of notes) {
+      if (notedAt <= listedTicket) continue;
+      try {
+        await this.#note(dirPath, fileName);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        logger.debug`Could not note saved definition ${fileName}: ${msg}`;
+      }
+    }
+  }
+
+  async settled(): Promise<void> {
+    while (this.#sweeping) await this.#sweeping;
+  }
+
+  async close(): Promise<void> {
+    this.#lifetime.abort();
+    await this.settled();
   }
 
   async begin(signal?: AbortSignal): Promise<DefinitionOwnerView> {
     signal?.throwIfAborted();
     // the check is the owner_index phase so definition files it reads are
     // counted apart from the request's other work
-    await this.#check("owner_index", {}, signal);
+    await this.#check("owner_index", {}, "fresh", signal);
     return { findAllById: (id) => this.#findAllById(id, signal) };
   }
 
@@ -235,12 +369,34 @@ export class DefinitionIdIndex
     signal?: AbortSignal,
   ): Promise<NamedDefinitionMatch | null> {
     signal?.throwIfAborted();
-    await this.#check("definition_scan", {
-      "swamp.diagnostic.scan_root": "all",
-      "swamp.diagnostic.scan_strategy": "global_index",
-    }, signal);
-    const [found] = await this.#readDeclaring({ name }, true, signal);
-    return found ?? null;
+    const deferred = await this.#check(
+      "definition_scan",
+      SCAN_ATTRIBUTES,
+      "deferrable",
+      signal,
+    );
+    return await this.#traceLookup("name", async (trace) => {
+      const [found] = await this.#readDeclaring({ name }, true, signal);
+      if (found) {
+        trace.outcome = "hit";
+        return found;
+      }
+      if (deferred.length === 0) return null;
+      // saves write a safe name only as <name>.yaml; files written otherwise
+      // wait for a relist
+      if (isFilenameSafeDefinitionName(name)) {
+        trace.probed = deferred.length;
+        if (await this.#probe(deferred, name, signal) === 0) return null;
+        const [probed] = await this.#readDeclaring({ name }, true, signal);
+        if (probed) trace.outcome = "probed";
+        return probed ?? null;
+      }
+      trace.rechecked = true;
+      await this.#check("definition_scan", SCAN_ATTRIBUTES, "fresh", signal);
+      const [fresh] = await this.#readDeclaring({ name }, true, signal);
+      if (fresh) trace.outcome = "forced";
+      return fresh ?? null;
+    });
   }
 
   // every file is read, unlike an owner lookup, since callers need the whole
@@ -248,29 +404,78 @@ export class DefinitionIdIndex
   async findAllById(
     id: string,
     signal?: AbortSignal,
+    options: FindAllByIdOptions = {},
   ): Promise<NamedDefinitionMatch[]> {
     signal?.throwIfAborted();
-    await this.#check("definition_scan", {
-      "swamp.diagnostic.scan_root": "all",
-      "swamp.diagnostic.scan_strategy": "global_index",
-    }, signal);
-    return await this.#readDeclaring({ id }, false, signal);
+    const deferred = await this.#check(
+      "definition_scan",
+      SCAN_ATTRIBUTES,
+      options.fresh ? "fresh" : "deferrable",
+      signal,
+    );
+    return await this.#traceLookup("id", async (trace) => {
+      if (deferred.length > 0) {
+        const found = await this.#matching({ id }, false, signal);
+        if (found.length > 0) {
+          trace.outcome = "hit";
+          return found;
+        }
+        trace.rechecked = true;
+        await this.#check("definition_scan", SCAN_ATTRIBUTES, "fresh", signal);
+      }
+      const found = await this.#readDeclaring({ id }, false, signal);
+      if (found.length > 0) trace.outcome = trace.rechecked ? "forced" : "hit";
+      return found;
+    });
+  }
+
+  // after the check, so the validate span keeps its parent
+  async #traceLookup<T>(
+    lookup: "name" | "id",
+    fn: (trace: LookupTrace) => Promise<T>,
+  ): Promise<T> {
+    return await withSpan(
+      "swamp.serve.definition_index.lookup",
+      { "definition_index.lookup": lookup },
+      async (span) => {
+        const trace: LookupTrace = {
+          outcome: "miss",
+          probed: 0,
+          rechecked: false,
+        };
+        try {
+          return await fn(trace);
+        } finally {
+          const noted = this.#noted;
+          this.#noted = 0;
+          span.setAttributes({
+            "definition_index.outcome": trace.outcome,
+            "definition_index.dirs_probed": trace.probed,
+            "definition_index.rechecked": trace.rechecked,
+            "definition_index.files_noted": noted,
+          });
+        }
+      },
+    );
   }
 
   async #check(
     phaseName: DiagnosticPhase,
     attributes: ObservationAttributes,
+    mode: CheckMode,
     signal: AbortSignal | undefined,
-  ): Promise<void> {
+  ): Promise<string[]> {
+    const deferred: string[] = [];
     await observeDiagnosticPhase(phaseName, attributes, async (phase) => {
       const cold = this.#dirs.size === 0;
       const counts: ValidationCounts = {
+        mode,
+        deferred,
         dirsChecked: 0,
         dirsRelisted: 0,
         dirsJoined: 0,
         filesParsed: 0,
         filesJoined: 0,
-        filesVerified: 0,
         joinedFrom: new Map(),
       };
       try {
@@ -292,7 +497,7 @@ export class DefinitionIdIndex
                   );
                 }
               }
-              await this.#sweep(counts, signal);
+              this.#sweep();
               span.setAttributes({
                 "definition_index.definitions": this.#definitions,
                 "definition_index.dirs_checked": counts.dirsChecked,
@@ -300,7 +505,8 @@ export class DefinitionIdIndex
                 "definition_index.dirs_joined": counts.dirsJoined,
                 "definition_index.files_parsed": counts.filesParsed,
                 "definition_index.files_joined": counts.filesJoined,
-                "definition_index.files_verified": counts.filesVerified,
+                "definition_index.check_mode": mode,
+                "definition_index.dirs_deferred": deferred.length,
               });
             } finally {
               // a joined listing ran under the request that started it; the
@@ -324,10 +530,12 @@ export class DefinitionIdIndex
           "swamp.diagnostic.dirs_joined": counts.dirsJoined,
           "swamp.diagnostic.files_parsed": counts.filesParsed,
           "swamp.diagnostic.files_joined": counts.filesJoined,
-          "swamp.diagnostic.files_verified": counts.filesVerified,
+          "swamp.diagnostic.check_mode": mode,
+          "swamp.diagnostic.dirs_deferred": deferred.length,
         });
       }
     });
+    return deferred;
   }
 
   async #validateDir(
@@ -350,7 +558,13 @@ export class DefinitionIdIndex
       return;
     }
     let dir = this.#dirs.get(path);
-    if (!dir || !this.#trusted(dir.stamp, stamp)) {
+    if (
+      dir && !this.#trusted(dir.stamp, stamp) &&
+      counts.mode === "deferrable" && this.#deferrable(dir)
+    ) {
+      counts.deferred.push(path);
+      counts.filesParsed += await this.#rereadUnsettled(path, dir, signal);
+    } else if (!dir || !this.#trusted(dir.stamp, stamp)) {
       counts.filesParsed += await this.#relist(
         path,
         root,
@@ -375,6 +589,70 @@ export class DefinitionIdIndex
         signal,
       );
     }
+  }
+
+  /**
+   * a large directory of type files, listed recently: relisting it costs a
+   * readdir of every entry, so a lookup that can tell a miss without one waits
+   */
+  #deferrable(dir: IndexedDir): boolean {
+    if (dir.root === 0 || dir.dirs.length > 0) return false;
+    if (dir.files.size < this.#deferMinFiles) return false;
+    const elapsed = this.#now() - dir.listedAt;
+    return elapsed >= 0 && elapsed < this.#relistDeferralMs;
+  }
+
+  // name is filename-safe, so the path stays in the directory
+  async #probe(
+    deferred: readonly string[],
+    name: string,
+    signal: AbortSignal | undefined,
+  ): Promise<number> {
+    let inserted = 0;
+    for (const path of deferred) {
+      signal?.throwIfAborted();
+      if (await this.#insert(path, `${name}.yaml`)) inserted++;
+    }
+    return inserted;
+  }
+
+  async #insert(dirPath: string, fileName: string): Promise<boolean> {
+    const dir = this.#dirs.get(dirPath);
+    if (!dir || dir.files.has(fileName)) return false;
+    const filePath = join(dirPath, fileName);
+    const statAt = this.#now();
+    let live: LiveDefinitionFile | null;
+    try {
+      live = await this.#lstat(filePath);
+    } catch (error) {
+      if (isIoError(error)) throw error;
+      return false;
+    }
+    if (live === null) return false;
+    const found = await this.#source.readDefinitionFile(
+      filePath,
+      [...dir.segments],
+      live.isSymlink,
+    );
+    // a listing that replaced this one since already says whether the file is there
+    if (this.#dirs.get(dirPath) !== dir || dir.files.has(fileName)) {
+      return false;
+    }
+    const file: IndexedFile = {
+      id: found?.definition.id,
+      name: found?.definition.name,
+      owner: found && !live.isSymlink ? ownerOf(found) : undefined,
+      fingerprint: live.isSymlink
+        ? undefined
+        : this.#settled(live.fingerprint, statAt) ?? undefined,
+      isSymlink: live.isSymlink,
+      carriedAt: 0,
+      verifiedAt: 0,
+      generation: 0,
+    };
+    dir.files.set(fileName, file);
+    this.#index(file, filePath);
+    return true;
   }
 
   /**
@@ -407,8 +685,21 @@ export class DefinitionIdIndex
     }
     const ticket = ++this.#ticket;
     const read = new SharedIndexRead(
-      (sharedSignal) =>
-        this.#list(path, root, segments, stamp, ticket, sharedSignal),
+      async (sharedSignal) => {
+        try {
+          return await this.#list(
+            path,
+            root,
+            segments,
+            stamp,
+            ticket,
+            sharedSignal,
+          );
+        } catch (error) {
+          this.#forgetNotes(path);
+          throw error;
+        }
+      },
       () => {
         if (this.#listing.get(path)?.read === read) this.#listing.delete(path);
       },
@@ -425,6 +716,7 @@ export class DefinitionIdIndex
     ticket: number,
     signal: AbortSignal,
   ): Promise<number> {
+    const listedAt = this.#now();
     let entries: Deno.DirEntry[];
     try {
       entries = await readDirSorted(path);
@@ -471,7 +763,12 @@ export class DefinitionIdIndex
       }
     });
     signal.throwIfAborted();
-    this.#commit(path, { root, segments, stamp, ticket, files, dirs }, carried);
+    this.#commit(
+      path,
+      { root, segments, stamp, ticket, listedAt, files, dirs },
+      carried,
+    );
+    await this.#applyNotes(path, ticket);
     return parsed;
   }
 
@@ -635,10 +932,7 @@ export class DefinitionIdIndex
 
   // the check's sweep clock starts at the first check, so a cold start does not
   // sweep at once
-  async #sweep(
-    counts: ValidationCounts,
-    signal: AbortSignal | undefined,
-  ): Promise<void> {
+  #sweep(): void {
     const now = this.#now();
     if (this.#sweptAt === undefined) {
       this.#sweptAt = now;
@@ -647,45 +941,79 @@ export class DefinitionIdIndex
     // a clock stepped back sweeps at once rather than waiting out the step
     const elapsed = now - this.#sweptAt;
     if (elapsed >= 0 && elapsed < this.#reverifyIntervalMs) return;
+    if (this.#lifetime.signal.aborted) return;
     // set before the pass so concurrent checks do not each start one, and put
     // back if it fails so the next check sweeps again
     const sweptAt = this.#sweptAt;
     this.#sweptAt = now;
     if (!this.#hasUnverified()) return;
-    try {
-      const verified = await this.#verify("sweep", signal);
-      counts.filesVerified += verified.verified;
-      counts.filesParsed += verified.reread;
-    } catch (error) {
-      if (this.#sweptAt === now) this.#sweptAt = sweptAt;
-      throw error;
+    if (this.#sweeping) {
+      this.#sweepDue = { sweptAt, startedAt: now, origin: activeSpanLink() };
+      return;
     }
+    this.#startSweep(sweptAt, now, activeSpanLink());
+  }
+
+  /**
+   * detached from the request that came due, so its reads count toward no
+   * request's phase and its span roots a trace of its own
+   */
+  #startSweep(
+    sweptAt: number,
+    startedAt: number,
+    origin: Link | undefined,
+  ): void {
+    const signal = this.#lifetime.signal;
+    const pass = runDetached(() =>
+      outsideDiagnosticArea(async () => {
+        try {
+          await this.#verify("sweep", signal, origin);
+        } catch (error) {
+          if (this.#sweptAt === startedAt) this.#sweptAt = sweptAt;
+          if (!signal.aborted) {
+            const msg = error instanceof Error ? error.message : String(error);
+            logger.warn`Definition index sweep failed: ${msg}`;
+          }
+        }
+      })
+    );
+    this.#sweeping = pass.finally(() => {
+      this.#sweeping = undefined;
+      const due = this.#sweepDue;
+      this.#sweepDue = undefined;
+      if (due && !signal.aborted && this.#hasUnverified()) {
+        this.#startSweep(due.sweptAt, due.startedAt, due.origin);
+      }
+    });
   }
 
   #hasUnverified(): boolean {
     return this.#lastCarry > this.#verifiedThrough;
   }
 
-  // joins a running pass only if no relist kept a file since it began
+  // joins a running pass only if no relist kept a file since it began, and a
+  // request never joins a sweep, which runs at its lower width
   async #verify(
     trigger: VerifyTrigger,
     signal: AbortSignal | undefined,
+    origin?: Link,
   ): Promise<VerifyCounts> {
     const running = this.#verifying;
     if (
       running && !running.read.signal.aborted &&
-      running.ticket > this.#lastCarry
+      running.ticket > this.#lastCarry &&
+      (running.trigger === "miss" || trigger === "sweep")
     ) {
       return await running.read.get(signal);
     }
     const ticket = ++this.#ticket;
     const read = new SharedIndexRead(
-      (sharedSignal) => this.#verifyKept(ticket, trigger, sharedSignal),
+      (sharedSignal) => this.#verifyKept(ticket, trigger, sharedSignal, origin),
       () => {
         if (this.#verifying?.read === read) this.#verifying = undefined;
       },
     );
-    this.#verifying = { ticket, read };
+    this.#verifying = { ticket, trigger, read };
     return await read.get(signal);
   }
 
@@ -697,11 +1025,14 @@ export class DefinitionIdIndex
     ticket: number,
     trigger: VerifyTrigger,
     signal: AbortSignal,
+    origin: Link | undefined,
   ): Promise<VerifyCounts> {
-    return await withSpan(
+    const sweep = trigger === "sweep";
+    return await (sweep ? withRootSpan : withSpan)(
       "swamp.serve.definition_index.verify",
       { "definition_index.verify_trigger": trigger },
       async (span) => {
+        if (origin) span.addLinks([origin]);
         const kept: { path: string; dir: IndexedDir; file: IndexedFile }[] = [];
         for (const [dirPath, dir] of this.#dirs) {
           for (const [name, file] of dir.files) {
@@ -712,6 +1043,7 @@ export class DefinitionIdIndex
         }
         const counts: VerifyCounts = { verified: 0, reread: 0 };
         try {
+          const batch = sweep ? SWEEP_OPEN_FILES : MAX_OPEN_FILES;
           await inBatches(kept, signal, async ({ path, dir, file }) => {
             await this.#openFiles.acquire(signal);
             try {
@@ -735,7 +1067,7 @@ export class DefinitionIdIndex
             } finally {
               this.#openFiles.release();
             }
-          });
+          }, batch);
           signal.throwIfAborted();
           this.#verifiedThrough = Math.max(this.#verifiedThrough, ticket);
         } finally {
@@ -1085,10 +1417,11 @@ async function inBatches<T>(
   items: readonly T[],
   signal: AbortSignal,
   each: (item: T) => Promise<void>,
+  size = MAX_OPEN_FILES,
 ): Promise<void> {
-  for (let i = 0; i < items.length; i += MAX_OPEN_FILES) {
+  for (let i = 0; i < items.length; i += size) {
     signal.throwIfAborted();
-    await Promise.all(items.slice(i, i + MAX_OPEN_FILES).map(each));
+    await Promise.all(items.slice(i, i + size).map(each));
   }
 }
 

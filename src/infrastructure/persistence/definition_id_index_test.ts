@@ -28,6 +28,7 @@ import {
   type DefinitionIdIndexOptions,
 } from "./definition_id_index.ts";
 import { YamlDefinitionRepository } from "./yaml_definition_repository.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
 import {
   fingerprintOf,
   type RecordFingerprint,
@@ -64,6 +65,7 @@ function fixture(dir: string, options: DefinitionIdIndexOptions = {}) {
   const repo = new YamlDefinitionRepository(dir, undefined, primary, auto);
   const counter = {
     reads: 0,
+    paths: [] as string[],
     failOn: undefined as string | undefined,
     hold: undefined as Promise<void> | undefined,
   };
@@ -71,6 +73,7 @@ function fixture(dir: string, options: DefinitionIdIndexOptions = {}) {
     definitionRoots: () => repo.definitionRoots(),
     readDefinitionFile: (path, segments, isSymlink) => {
       counter.reads++;
+      counter.paths.push(path);
       if (path === counter.failOn) {
         return Promise.reject(new Error(`failed to read ${path}`));
       }
@@ -1539,7 +1542,7 @@ Deno.test("DefinitionIdIndex: concurrent misses share one pass over the kept fil
   });
 });
 
-Deno.test("DefinitionIdIndex: a kept file replaced to declare an id another file declares is found by the first check after the reverify interval", async () => {
+Deno.test("DefinitionIdIndex: a kept file replaced to declare an id another file declares is found once the sweep the first check after the reverify interval starts has run", async () => {
   await withTempDir(async (dir) => {
     let skew = 0;
     const { auto, index } = fixture(dir, {
@@ -1555,6 +1558,8 @@ Deno.test("DefinitionIdIndex: a kept file replaced to declare an id another file
     assertEquals((await owners(index, shared)).map((o) => o.name), ["a"]);
 
     skew += 30_000;
+    await index.begin();
+    await index.settled();
     assertEquals((await owners(index, shared)).map((o) => o.name), ["a", "b"]);
   });
 });
@@ -1589,6 +1594,7 @@ Deno.test("DefinitionIdIndex: no sweep runs before the reverify interval, and a 
 
       skew += 1_000;
       await check();
+      await index.settled();
       const verifies = verifySpans(spans);
       assertEquals(verifies.length, 1);
       const verify = verifies[0];
@@ -1600,21 +1606,21 @@ Deno.test("DefinitionIdIndex: no sweep runs before the reverify interval, and a 
       const validates = spans.filter((s) =>
         s.name === "swamp.serve.definition_index.validate"
       );
-      assert(isChildOf(verify, validates[2]));
+      assertEquals(verify.parentSpanId, undefined);
       assertEquals(
-        validates[2].attributes["definition_index.files_verified"],
-        3,
+        verify.links.map((l) => l.context.spanId),
+        [validates[2].spanContext().spanId],
       );
 
       skew += 30_000;
       await check();
+      await index.settled();
       assertEquals(verifySpans(spans).length, 1);
       assertEquals(
-        diagnosticPhases(spans, "owner_index").map((p) => [
-          p.attributes["swamp.diagnostic.cache"],
-          p.attributes["swamp.diagnostic.files_verified"],
-        ]),
-        [["cold", 0], ["refreshed", 0], ["warm", 3], ["warm", 0]],
+        diagnosticPhases(spans, "owner_index").map((p) =>
+          p.attributes["swamp.diagnostic.cache"]
+        ),
+        ["cold", "refreshed", "warm", "warm"],
       );
     });
     for (let i = 0; i < 3; i++) {
@@ -1763,6 +1769,7 @@ Deno.test("DefinitionIdIndex: a clock stepped back runs the sweep at once rather
     skew -= 10_000;
     await withCapturedSpans(async (spans) => {
       await index.begin();
+      await index.settled();
       assertEquals(
         verifySpans(spans).map((s) =>
           s.attributes["definition_index.verify_trigger"]
@@ -1942,7 +1949,7 @@ Deno.test("DefinitionIdIndex: a kept file a pass finds swapped for a symlink is 
   });
 });
 
-Deno.test("DefinitionIdIndex: a sweep that fails is run again by the next check", async () => {
+Deno.test("DefinitionIdIndex: a sweep that fails does not fail the check that started it, and is run again by the next check", async () => {
   await withTempDir(async (dir) => {
     let skew = 0;
     let failing: string | undefined;
@@ -1962,16 +1969,170 @@ Deno.test("DefinitionIdIndex: a sweep that fails is run again by the next check"
 
     skew += 30_000;
     failing = join(typeDir, "a.yaml");
-    await assertRejects(() => index.begin(), Deno.errors.PermissionDenied);
+    await index.begin();
+    await index.settled();
     failing = undefined;
     await withCapturedSpans(async (spans) => {
       await index.begin();
+      await index.settled();
       assertEquals(
         verifySpans(spans).map((s) =>
           s.attributes["definition_index.verify_trigger"]
         ),
         ["sweep"],
       );
+    });
+  });
+});
+
+Deno.test("DefinitionIdIndex: the check that starts a sweep returns before the sweep ends, and settled waits for it", async () => {
+  await withTempDir(async (dir) => {
+    let skew = 0;
+    const stats = countingStats();
+    const { auto, index } = fixture(dir, {
+      ...stats.options,
+      now: () => Date.now() + 60_000 + skew,
+    });
+    const typeDir = join(auto, "test", "a");
+    const a = join(typeDir, "a.yaml");
+    await writeDefinition(a, crypto.randomUUID(), "a");
+    await index.begin();
+    await writeDefinition(join(typeDir, "b.yaml"), crypto.randomUUID(), "b");
+    await index.begin();
+
+    const gate = Promise.withResolvers<void>();
+    stats.hold(a, gate.promise);
+    const before = stats.of(a);
+    skew += 30_000;
+    await index.begin();
+    let settled = false;
+    const waiting = index.settled().then(() => {
+      settled = true;
+    });
+    await waitFor(() => stats.of(a) === before + 1, "the sweep to stat a.yaml");
+    assertEquals(settled, false);
+    gate.resolve();
+    await waiting;
+    assertEquals(settled, true);
+  });
+});
+
+Deno.test("DefinitionIdIndex: a miss while a sweep runs stats the kept files in a pass of its own rather than waiting on the sweep", async () => {
+  await withTempDir(async (dir) => {
+    let skew = 0;
+    const stats = countingStats();
+    const { auto, index } = fixture(dir, {
+      ...stats.options,
+      now: () => Date.now() + 60_000 + skew,
+    });
+    const typeDir = join(auto, "test", "a");
+    const a = join(typeDir, "a.yaml");
+    await writeDefinition(a, crypto.randomUUID(), "a");
+    await index.begin();
+    await writeDefinition(join(typeDir, "b.yaml"), crypto.randomUUID(), "b");
+    await index.begin();
+
+    const gate = Promise.withResolvers<void>();
+    try {
+      stats.hold(a, gate.promise);
+      const before = stats.of(a);
+      skew += 30_000;
+      const view = await index.begin();
+      await waitFor(
+        () => stats.of(a) === before + 1,
+        "the sweep to stat a.yaml",
+      );
+      stats.hold(join(typeDir, "none.yaml"), gate.promise);
+
+      const miss = view.findAllById(crypto.randomUUID() as DefinitionId);
+      await waitFor(
+        () => stats.of(a) === before + 2,
+        "the miss pass to stat a.yaml itself",
+      );
+      assertEquals(await miss, []);
+    } finally {
+      gate.resolve();
+      await index.close();
+    }
+  });
+});
+
+Deno.test("DefinitionIdIndex: a sweep that comes due while one runs waits for it, so two never run at once", async () => {
+  await withTempDir(async (dir) => {
+    let skew = 0;
+    const stats = countingStats();
+    const { auto, index } = fixture(dir, {
+      ...stats.options,
+      now: () => Date.now() + 60_000 + skew,
+    });
+    const typeDir = join(auto, "test", "a");
+    const a = join(typeDir, "a.yaml");
+    await writeDefinition(a, crypto.randomUUID(), "a");
+    await index.begin();
+    await writeDefinition(join(typeDir, "b.yaml"), crypto.randomUUID(), "b");
+    await index.begin();
+
+    await withCapturedSpans(async (spans) => {
+      const gate = Promise.withResolvers<void>();
+      stats.hold(a, gate.promise);
+      const before = stats.of(a);
+      skew += 30_000;
+      await index.begin();
+      await waitFor(
+        () => stats.of(a) === before + 1,
+        "the sweep to stat a.yaml",
+      );
+
+      // a relist keeps a.yaml again, so another pass is owed
+      await writeDefinition(join(typeDir, "c.yaml"), crypto.randomUUID(), "c");
+      skew += 30_000;
+      await index.begin();
+      assertEquals(stats.of(a), before + 1);
+
+      gate.resolve();
+      await index.settled();
+      assertEquals(
+        verifySpans(spans).map((s) =>
+          s.attributes["definition_index.verify_trigger"]
+        ),
+        ["sweep", "sweep"],
+      );
+      assertEquals(stats.of(a), before + 2);
+    });
+  });
+});
+
+Deno.test("DefinitionIdIndex: close stops a running sweep and no check starts another", async () => {
+  await withTempDir(async (dir) => {
+    let skew = 0;
+    const stats = countingStats();
+    const { auto, index } = fixture(dir, {
+      ...stats.options,
+      now: () => Date.now() + 60_000 + skew,
+    });
+    const typeDir = join(auto, "test", "a");
+    const a = join(typeDir, "a.yaml");
+    await writeDefinition(a, crypto.randomUUID(), "a");
+    await index.begin();
+    await writeDefinition(join(typeDir, "b.yaml"), crypto.randomUUID(), "b");
+    await index.begin();
+
+    const gate = Promise.withResolvers<void>();
+    stats.hold(a, gate.promise);
+    const before = stats.of(a);
+    skew += 30_000;
+    await index.begin();
+    await waitFor(() => stats.of(a) === before + 1, "the sweep to stat a.yaml");
+    const closing = index.close();
+    gate.resolve();
+    await closing;
+
+    await writeDefinition(join(typeDir, "c.yaml"), crypto.randomUUID(), "c");
+    skew += 30_000;
+    await withCapturedSpans(async (spans) => {
+      await index.begin();
+      await index.settled();
+      assertEquals(verifySpans(spans).length, 0);
     });
   });
 });
@@ -2120,5 +2281,582 @@ Deno.test("DefinitionIdIndex: overlapping passes that read the same keys leave t
     await index.begin();
     assertEquals(reads.length, settled);
     assertEquals((await owners(index, id)).map((o) => o.name), ["x"]);
+  });
+});
+
+// a type directory large enough to defer, already listed once
+async function deferredFixture(
+  dir: string,
+  options: DefinitionIdIndexOptions = {},
+) {
+  let skew = 0;
+  const fx = fixture(dir, {
+    deferMinFiles: 3,
+    now: () => Date.now() + 60_000 + skew,
+    ...options,
+  });
+  const typeDir = join(fx.auto, "test", "big");
+  const ids: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    ids.push(crypto.randomUUID());
+    await writeDefinition(join(typeDir, `d${i}.yaml`), ids[i], `d${i}`);
+  }
+  await fx.index.findByName("warm-up");
+  const readsSince = () => {
+    const start = fx.counter.paths.length;
+    return () => fx.counter.paths.slice(start);
+  };
+  return {
+    ...fx,
+    typeDir,
+    ids,
+    readsSince,
+    advance: (ms: number) => {
+      skew += ms;
+    },
+    // a lookup past the window can start a sweep, which must end first
+    [Symbol.asyncDispose]: () => fx.index.close(),
+  };
+}
+
+Deno.test("DefinitionIdIndex.findByName: a hit after a write to a large, recently listed auto-definition directory relists nothing and reads only the hit", async () => {
+  await withTempDir(async (dir) => {
+    await using fx1 = await deferredFixture(dir);
+    const { typeDir, index, readsSince } = fx1;
+    await writeDefinition(
+      join(typeDir, "added.yaml"),
+      crypto.randomUUID(),
+      "added",
+    );
+    const reads = readsSince();
+    assertEquals((await index.findByName("d0"))?.definition.name, "d0");
+    assertEquals(reads(), [join(typeDir, "d0.yaml")]);
+  });
+});
+
+Deno.test("DefinitionIdIndex.findByName: a miss in a deferred directory reads only <name>.yaml there, and finds a new definition saved under its name", async () => {
+  await withTempDir(async (dir) => {
+    await using fx2 = await deferredFixture(dir);
+    const { typeDir, index, readsSince } = fx2;
+    const added = join(typeDir, "added.yaml");
+    await writeDefinition(added, crypto.randomUUID(), "added");
+    await writeDefinition(
+      join(typeDir, "other.yaml"),
+      crypto.randomUUID(),
+      "other",
+    );
+    const reads = readsSince();
+    assertEquals((await index.findByName("added"))?.definition.name, "added");
+    assertEquals(reads(), [added, added]);
+
+    const missed = readsSince();
+    assertEquals(await index.findByName("absent"), null);
+    assertEquals(missed(), []);
+  });
+});
+
+Deno.test("DefinitionIdIndex.findByName: a symlinked <name>.yaml in a deferred directory is read as a symlink, so a target outside the repository is refused", async () => {
+  await withTempDir(async (dir) => {
+    await using fx3 = await deferredFixture(dir);
+    const { typeDir, index } = fx3;
+    const outside = await Deno.makeTempDir();
+    try {
+      const target = join(outside, "escaped.yaml");
+      await Deno.writeTextFile(target, yamlOf(crypto.randomUUID(), "escaped"));
+      await Deno.symlink(target, join(typeDir, "escaped.yaml"), {
+        type: "file",
+      });
+      await bump(typeDir);
+      assertEquals(await index.findByName("escaped"), null);
+    } finally {
+      await Deno.remove(outside, { recursive: true });
+    }
+  });
+});
+
+Deno.test("DefinitionIdIndex.findByName: a name that is not filename-safe is never probed, and its miss relists the deferred directory", async () => {
+  await withTempDir(async (dir) => {
+    await using fx4 = await deferredFixture(dir);
+    const { typeDir, index, readsSince } = fx4;
+    const id = crypto.randomUUID();
+    const path = join(typeDir, `${id}.yaml`);
+    await Deno.writeTextFile(
+      path,
+      `id: ${id}\nname: "@acme/scoped"\nversion: 1\n`,
+    );
+    await bump(path);
+    await bump(typeDir);
+    const reads = readsSince();
+    assertEquals(
+      (await index.findByName("@acme/scoped"))?.definition.id as string,
+      id,
+    );
+    assertEquals(reads(), [path, path]);
+  });
+});
+
+Deno.test("DefinitionIdIndex.findByName: a filename-safe name added in a file not named after it is not found until the deferral window passes", async () => {
+  await withTempDir(async (dir) => {
+    await using fx5 = await deferredFixture(dir);
+    const { typeDir, index, advance } = fx5;
+    const id = crypto.randomUUID();
+    await writeDefinition(join(typeDir, `${id}.yaml`), id, "hidden");
+    assertEquals(await index.findByName("hidden"), null);
+    advance(30_000);
+    assertEquals(
+      (await index.findByName("hidden"))?.definition.id as string,
+      id,
+    );
+  });
+});
+
+Deno.test("DefinitionIdIndex.findAllById: a miss after a write to a deferred directory relists it and finds the new definition", async () => {
+  await withTempDir(async (dir) => {
+    await using fx6 = await deferredFixture(dir);
+    const { typeDir, index, readsSince } = fx6;
+    const id = crypto.randomUUID();
+    await writeDefinition(join(typeDir, "added.yaml"), id, "added");
+    assertEquals(
+      (await index.findAllById(id)).map((f) => f.definition.name),
+      ["added"],
+    );
+    const reads = readsSince();
+    const known = await index.findAllById(crypto.randomUUID());
+    assertEquals(known, []);
+    assertEquals(reads(), []);
+  });
+});
+
+Deno.test("DefinitionIdIndex: an owner lookup always relists a moved directory, however large", async () => {
+  await withTempDir(async (dir) => {
+    await using fx7 = await deferredFixture(dir);
+    const { typeDir, index } = fx7;
+    const id = crypto.randomUUID();
+    await writeDefinition(join(typeDir, "added.yaml"), id, "added");
+    await writeDefinition(
+      join(typeDir, "copy.yaml"),
+      crypto.randomUUID(),
+      "copy",
+    );
+    const view = await index.begin();
+    assertEquals(
+      (await view.findAllById(id as DefinitionId)).map((o) =>
+        o.definition.name
+      ),
+      ["added"],
+    );
+  });
+});
+
+Deno.test("DefinitionIdIndex: a lookup relists a moved directory that is small, holds subdirectories, sits under the primary root, or was listed longer ago than the window", async () => {
+  const cases: {
+    label: string;
+    options?: DefinitionIdIndexOptions;
+    prepare?: (
+      fx: Awaited<ReturnType<typeof deferredFixture>>,
+    ) => Promise<string>;
+  }[] = [
+    { label: "small", options: { deferMinFiles: 100 } },
+    {
+      label: "subdirectory",
+      prepare: async ({ typeDir, index }) => {
+        await writeDefinition(
+          join(typeDir, "nested", "n.yaml"),
+          crypto.randomUUID(),
+          "n",
+        );
+        await index.begin();
+        return typeDir;
+      },
+    },
+    {
+      label: "primary",
+      prepare: async ({ primary, index }) => {
+        const primaryDir = join(primary, "test", "big");
+        for (let i = 0; i < 3; i++) {
+          await writeDefinition(
+            join(primaryDir, `p${i}.yaml`),
+            crypto.randomUUID(),
+            `p${i}`,
+          );
+        }
+        await index.begin();
+        return primaryDir;
+      },
+    },
+    {
+      label: "expired",
+      prepare: ({ typeDir, advance }) => {
+        advance(30_000);
+        return Promise.resolve(typeDir);
+      },
+    },
+  ];
+  for (const { label, options, prepare } of cases) {
+    await withTempDir(async (dir) => {
+      await using fx = await deferredFixture(dir, options);
+      const target = prepare ? await prepare(fx) : fx.typeDir;
+      const added = join(target, "unnamed.yaml");
+      await writeDefinition(added, crypto.randomUUID(), "named-otherwise");
+      const reads = fx.readsSince();
+      await fx.index.findByName("d0");
+      assert(reads().includes(added), label);
+    });
+  }
+});
+
+Deno.test("DefinitionIdIndex: a symlinked definition in a deferred directory is still stat'ed on every check, so a target change is seen at once", async () => {
+  await withTempDir(async (dir) => {
+    await using fx8 = await deferredFixture(dir);
+    const { typeDir, index } = fx8;
+    const targetDir = join(dir, "extra");
+    const target = join(targetDir, "target.yaml");
+    const first = crypto.randomUUID();
+    const second = crypto.randomUUID();
+    await writeDefinition(target, first, "linked");
+    await Deno.symlink(target, join(typeDir, "linked.yaml"), { type: "file" });
+    await bump(typeDir);
+    await index.begin();
+    assertEquals(
+      (await index.findAllById(first)).map((f) => f.definition.name),
+      ["linked"],
+    );
+
+    await writeDefinition(
+      join(typeDir, "added.yaml"),
+      crypto.randomUUID(),
+      "added",
+    );
+    await Deno.writeTextFile(`${target}.tmp`, yamlOf(second, "linked"));
+    await Deno.rename(`${target}.tmp`, target);
+    await bump(target);
+    await bump(targetDir);
+    assertEquals(
+      (await index.findAllById(second)).map((f) => f.definition.name),
+      ["linked"],
+    );
+    assertEquals(await index.findAllById(first), []);
+  });
+});
+
+Deno.test("YamlDefinitionRepository.findById: an auto-definition new in a deferred type directory is found although a copy of its id elsewhere answers the index", async () => {
+  await withTempDir(async (dir) => {
+    await using fx9 = await deferredFixture(dir);
+    const { auto, repo, typeDir, index } = fx9;
+    repo.useIdIndex(index);
+    const id = crypto.randomUUID();
+    await writeDefinition(join(auto, "test", "other", "copy.yaml"), id, "copy");
+    await index.begin();
+    await writeDefinition(join(typeDir, "added.yaml"), id, "added");
+    const found = await repo.findById(
+      ModelType.create("test/big"),
+      id as DefinitionId,
+    );
+    assertEquals(found?.name, "added");
+  });
+});
+
+Deno.test("DefinitionIdIndex: a subdirectory created under a deferred directory is found by an owner lookup at once, and by other lookups once the window passes", async () => {
+  await withTempDir(async (dir) => {
+    await using fx10 = await deferredFixture(dir);
+    const { typeDir, index } = fx10;
+    const id = crypto.randomUUID();
+    await writeDefinition(join(typeDir, "nested", "inner.yaml"), id, "inner");
+    const view = await index.begin();
+    assertEquals(
+      (await view.findAllById(id as DefinitionId)).map((o) =>
+        o.definition.name
+      ),
+      ["inner"],
+    );
+  });
+  await withTempDir(async (dir) => {
+    await using fx11 = await deferredFixture(dir);
+    const { typeDir, index, advance } = fx11;
+    await writeDefinition(
+      join(typeDir, "nested", "inner.yaml"),
+      crypto.randomUUID(),
+      "inner",
+    );
+    assertEquals(await index.findByName("inner"), null);
+    advance(30_000);
+    assertEquals((await index.findByName("inner"))?.definition.name, "inner");
+  });
+});
+
+Deno.test("DefinitionIdIndex.noteWritten: a definition this process saved is found by id without a relist of its deferred directory", async () => {
+  await withTempDir(async (dir) => {
+    await using fx12 = await deferredFixture(dir);
+    const { typeDir, index, readsSince } = fx12;
+    const id = crypto.randomUUID();
+    const saved = join(typeDir, "saved.yaml");
+    await writeDefinition(saved, id, "saved");
+    await writeDefinition(
+      join(typeDir, "other.yaml"),
+      crypto.randomUUID(),
+      "other",
+    );
+    await index.noteWritten(saved);
+    const reads = readsSince();
+    assertEquals(
+      (await index.findAllById(id)).map((f) => f.definition.name),
+      ["saved"],
+    );
+    assertEquals(reads(), [saved]);
+  });
+});
+
+Deno.test("DefinitionIdIndex.noteWritten: a file saved over a known one is read again at the next check, so its new id is found without a relist", async () => {
+  await withTempDir(async (dir) => {
+    await using fx13 = await deferredFixture(dir);
+    const { typeDir, index, readsSince } = fx13;
+    const id = crypto.randomUUID();
+    const path = join(typeDir, "d0.yaml");
+    await replaceDefinition(path, id, "d0");
+    await writeDefinition(
+      join(typeDir, "other.yaml"),
+      crypto.randomUUID(),
+      "other",
+    );
+    await index.noteWritten(path);
+    const reads = readsSince();
+    assertEquals(
+      (await index.findAllById(id)).map((f) => f.definition.name),
+      ["d0"],
+    );
+    assert(!reads().includes(join(typeDir, "other.yaml")));
+  });
+});
+
+Deno.test("DefinitionIdIndex.noteWritten: a save noted while its directory is being listed is added once the listing commits, if the listing began before it", async () => {
+  await withTempDir(async (dir) => {
+    await using fx14 = await deferredFixture(dir);
+    const { typeDir, index, counter, readsSince } = fx14;
+    const first = join(typeDir, "first.yaml");
+    await writeDefinition(first, crypto.randomUUID(), "first");
+    const gate = Promise.withResolvers<void>();
+    counter.hold = gate.promise;
+    const listing = index.begin();
+    await waitFor(
+      () => counter.paths.includes(first),
+      "the listing to read first.yaml",
+    );
+
+    const id = crypto.randomUUID();
+    const late = join(typeDir, "late.yaml");
+    await writeDefinition(late, id, "late");
+    await writeDefinition(
+      join(typeDir, "other.yaml"),
+      crypto.randomUUID(),
+      "other",
+    );
+    await index.noteWritten(late);
+    counter.hold = undefined;
+    gate.resolve();
+    await listing;
+
+    const reads = readsSince();
+    assertEquals(
+      (await index.findAllById(id)).map((f) => f.definition.name),
+      ["late"],
+    );
+    assert(!reads().includes(join(typeDir, "other.yaml")));
+  });
+});
+
+Deno.test("DefinitionIdIndex.noteWritten: a save noted during its directory's first listing is added once that listing commits", async () => {
+  await withTempDir(async (dir) => {
+    await using fx = await deferredFixture(dir);
+    const { auto, index, counter, readsSince } = fx;
+    const freshDir = join(auto, "test", "fresh");
+    for (let i = 0; i < 3; i++) {
+      await writeDefinition(
+        join(freshDir, `f${i}.yaml`),
+        crypto.randomUUID(),
+        `f${i}`,
+      );
+    }
+    const gate = Promise.withResolvers<void>();
+    counter.hold = gate.promise;
+    const listing = index.begin();
+    await waitFor(
+      () => counter.paths.some((p) => dirname(p) === freshDir),
+      "the first listing of the new directory to read a file",
+    );
+
+    const id = crypto.randomUUID();
+    const late = join(freshDir, "late.yaml");
+    await writeDefinition(late, id, "late");
+    await writeDefinition(
+      join(freshDir, "other.yaml"),
+      crypto.randomUUID(),
+      "other",
+    );
+    await index.noteWritten(late);
+    counter.hold = undefined;
+    gate.resolve();
+    await listing;
+
+    const reads = readsSince();
+    assertEquals(
+      (await index.findAllById(id)).map((f) => f.definition.name),
+      ["late"],
+    );
+    assert(!reads().includes(join(freshDir, "other.yaml")));
+  });
+});
+
+Deno.test("DefinitionIdIndex.noteWritten: a known file noted during a listing that fails is read again by the next lookup", async () => {
+  await withTempDir(async (dir) => {
+    const stats = countingStats();
+    await using fx = await deferredFixture(dir, stats.options);
+    const { typeDir, index, counter } = fx;
+    const added = join(typeDir, "added.yaml");
+    await writeDefinition(added, crypto.randomUUID(), "added");
+    const gate = Promise.withResolvers<void>();
+    counter.hold = gate.promise;
+    const controller = new AbortController();
+    const listing = index.begin(controller.signal);
+    await waitFor(
+      () => counter.paths.includes(added),
+      "the listing to read added.yaml",
+    );
+
+    const id = crypto.randomUUID();
+    const d0 = join(typeDir, "d0.yaml");
+    await replaceDefinition(d0, id, "d0");
+    await index.noteWritten(d0);
+    controller.abort();
+    counter.hold = undefined;
+    gate.resolve();
+    await assertRejects(() => listing);
+
+    const d1Stats = stats.of(join(typeDir, "d1.yaml"));
+    assertEquals(
+      (await index.findAllById(id)).map((f) => f.definition.name),
+      ["d0"],
+    );
+    assertEquals(stats.of(join(typeDir, "d1.yaml")), d1Stats);
+  });
+});
+
+Deno.test("DefinitionIdIndex.noteWritten: does nothing before its directory is listed, and a failure to read the file does not reach the save", async () => {
+  await withTempDir(async (dir) => {
+    const failing = { path: undefined as string | undefined };
+    const stats = countingStats();
+    const { auto, counter, index } = fixture(dir, {
+      ...stats.options,
+      lstat: (path) =>
+        path === failing.path
+          ? Promise.reject(new Deno.errors.PermissionDenied("denied"))
+          : stats.options.lstat!(path),
+    });
+    const typeDir = join(auto, "test", "a");
+    const early = join(typeDir, "early.yaml");
+    await writeDefinition(early, crypto.randomUUID(), "early");
+    await index.noteWritten(early);
+    assertEquals(counter.reads, 0);
+
+    await index.begin();
+    const denied = join(typeDir, "denied.yaml");
+    await writeDefinition(denied, crypto.randomUUID(), "denied");
+    failing.path = denied;
+    await index.noteWritten(denied);
+  });
+});
+
+Deno.test("DefinitionIdIndex: traces each lookup by name or id with its outcome beside the check, while owner lookups trace no lookup", async () => {
+  await withTempDir(async (dir) => {
+    await using fx15 = await deferredFixture(dir);
+    const { typeDir, index } = fx15;
+    const id = crypto.randomUUID();
+    await writeDefinition(join(typeDir, "added.yaml"), id, "added");
+    await withCapturedSpans(async (spans) => {
+      await index.findByName("d0");
+      await index.findByName("added");
+      await index.findAllById(id);
+      await index.findAllById(crypto.randomUUID());
+      await index.begin();
+
+      const lookups = spans.filter((s) =>
+        s.name === "swamp.serve.definition_index.lookup"
+      );
+      assertEquals(
+        lookups.map((s) => [
+          s.attributes["definition_index.lookup"],
+          s.attributes["definition_index.outcome"],
+          s.attributes["definition_index.dirs_probed"],
+          s.attributes["definition_index.rechecked"],
+        ]),
+        [
+          ["name", "hit", 0, false],
+          ["name", "probed", 1, false],
+          ["id", "hit", 0, false],
+          ["id", "miss", 0, true],
+        ],
+      );
+      const validates = spans.filter((s) =>
+        s.name === "swamp.serve.definition_index.validate"
+      );
+      assertEquals(
+        validates.map((s) => [
+          s.attributes["definition_index.check_mode"],
+          s.attributes["definition_index.dirs_deferred"],
+        ]),
+        [
+          ["deferrable", 1],
+          ["deferrable", 1],
+          ["deferrable", 1],
+          ["deferrable", 1],
+          ["fresh", 0],
+          ["fresh", 0],
+        ],
+      );
+      for (const validate of validates.slice(0, 4)) {
+        assert(!lookups.some((l) => isChildOf(validate, l)));
+      }
+      assert(isChildOf(validates[4], lookups[3]));
+    });
+  });
+});
+
+Deno.test("DefinitionIdIndex: a lookup by id that rechecks traces outcome forced, with the fresh check's validate nested under it", async () => {
+  await withTempDir(async (dir) => {
+    await using fx16 = await deferredFixture(dir);
+    const { typeDir, index } = fx16;
+    const id = crypto.randomUUID();
+    await writeDefinition(join(typeDir, "added.yaml"), id, "added");
+    await withCapturedSpans(async (spans) => {
+      await index.findAllById(id);
+      const lookup = findSpan(spans, "swamp.serve.definition_index.lookup");
+      assertEquals(lookup.attributes["definition_index.outcome"], "forced");
+      assertEquals(lookup.attributes["definition_index.rechecked"], true);
+      const fresh = spans.filter((s) =>
+        s.name === "swamp.serve.definition_index.validate" &&
+        s.attributes["definition_index.check_mode"] === "fresh"
+      );
+      assertEquals(fresh.length, 1);
+      assert(isChildOf(fresh[0], lookup));
+    });
+  });
+});
+
+Deno.test("DefinitionIdIndex: a lookup traces how many saves were noted since the previous lookup", async () => {
+  await withTempDir(async (dir) => {
+    await using fx17 = await deferredFixture(dir);
+    const { typeDir, index } = fx17;
+    const id = crypto.randomUUID();
+    const saved = join(typeDir, "saved.yaml");
+    await writeDefinition(saved, id, "saved");
+    await index.noteWritten(saved);
+    await withCapturedSpans(async (spans) => {
+      await index.findAllById(id);
+      await index.findAllById(id);
+      assertEquals(
+        spans.filter((s) => s.name === "swamp.serve.definition_index.lookup")
+          .map((s) => s.attributes["definition_index.files_noted"]),
+        [1, 0],
+      );
+    });
   });
 });
