@@ -2385,6 +2385,7 @@ export {
 export {
   createCrossWorkspaceWorkflowSearchDeps,
   type CrossWorkspaceWorkflowResult,
+  type CrossWorkspaceWorkflowScanned,
   crossWorkspaceWorkflowSearch,
   type CrossWorkspaceWorkflowSearchData,
   type CrossWorkspaceWorkflowSearchDeps,

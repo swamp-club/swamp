@@ -24,7 +24,10 @@ import {
   type WorkflowQuery,
 } from "../../domain/workflows/workflow_query.ts";
 import type { WorkflowSummary } from "../../domain/workflows/workflow_summary.ts";
-import type { WorkspaceWorkflowSource } from "../../domain/workflows/workspace_workflow_source.ts";
+import type {
+  UnsearchedWorkflowFolder,
+  WorkspaceWorkflowSource,
+} from "../../domain/workflows/workspace_workflow_source.ts";
 import type {
   WorkspaceEntry,
   WorkspaceRegistry,
@@ -64,15 +67,20 @@ export interface CrossWorkspaceWorkflowResult extends WorkflowSummary {
   readonly trusted: boolean;
 }
 
+export interface CrossWorkspaceWorkflowScanned extends CrossWorkspaceScanned {
+  /** absent when every folder that may hold workflows was searched */
+  readonly unsearched?: readonly UnsearchedWorkflowFolder[];
+}
+
 export interface CrossWorkspaceWorkflowSearchData {
   readonly query: string;
   readonly results: readonly CrossWorkspaceWorkflowResult[];
-  readonly scanned: readonly CrossWorkspaceScanned[];
+  readonly scanned: readonly CrossWorkspaceWorkflowScanned[];
   readonly skipped: readonly CrossWorkspaceSkipped[];
 }
 
 export type CrossWorkspaceWorkflowSearchEvent =
-  | { kind: "workspace_scanned"; data: CrossWorkspaceScanned }
+  | { kind: "workspace_scanned"; data: CrossWorkspaceWorkflowScanned }
   | { kind: "workspace_skipped"; data: CrossWorkspaceSkipped }
   | { kind: "completed"; data: CrossWorkspaceWorkflowSearchData }
   | { kind: "error"; error: SwampError };
@@ -148,7 +156,7 @@ export async function* crossWorkspaceWorkflowSearch(
       ctx.logger.debug`Searching ${chosen.length} workspaces for workflows`;
 
       const results: CrossWorkspaceWorkflowResult[] = [];
-      const scanned: CrossWorkspaceScanned[] = [];
+      const scanned: CrossWorkspaceWorkflowScanned[] = [];
       const skipped: CrossWorkspaceSkipped[] = [];
 
       for await (
@@ -172,10 +180,13 @@ export async function* crossWorkspaceWorkflowSearch(
             results.push(result);
             matched++;
           }
-          const data = {
+          const data: CrossWorkspaceWorkflowScanned = {
             workspace: entry.name,
             brokenFiles: outcome.brokenFiles,
             matched,
+            ...(outcome.unsearched !== undefined
+              ? { unsearched: outcome.unsearched }
+              : {}),
           };
           scanned.push(data);
           yield { kind: "workspace_scanned" as const, data };

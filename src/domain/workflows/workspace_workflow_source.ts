@@ -24,6 +24,25 @@ import type {
 } from "../models/workspace_behavior_source.ts";
 import type { WorkflowSummary } from "./workflow_summary.ts";
 
+/** a folder that may hold the workspace's workflows and was not searched */
+export type UnsearchedWorkflowFolder =
+  | {
+    /** the extension-workflows folder, as the marker names it or the default */
+    readonly kind: "workflows_dir";
+    readonly folder: string;
+    readonly reason: "outside_workspace" | "unreadable";
+  }
+  | {
+    readonly kind: "workflows_dir";
+    readonly folder: string;
+    readonly reason: "too_large";
+    readonly limit: WorkspaceScanLimit;
+  }
+  /** source extensions are resolved only by loading them */
+  | { readonly kind: "extension_sources" }
+  /** a pulled extension holds a workflows folder */
+  | { readonly kind: "pulled_extensions" };
+
 export type WorkspaceWorkflows =
   | {
     readonly kind: "scanned";
@@ -32,6 +51,8 @@ export type WorkspaceWorkflows =
     readonly summaries: readonly WorkflowSummary[];
     /** files the scan could not read as a workflow, never logged one by one */
     readonly brokenFiles: number;
+    /** absent when every folder that may hold workflows was searched */
+    readonly unsearched?: readonly UnsearchedWorkflowFolder[];
   }
   | {
     readonly kind: "skipped";
