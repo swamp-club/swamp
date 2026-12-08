@@ -34,6 +34,8 @@ import {
 } from "../packages/testing/in_memory_remote.ts";
 import { registerTestDatastoreType } from "../src/infrastructure/testing/test_datastore_type.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
+import { datastoreTypeRegistry } from "../src/domain/datastore/datastore_type_registry.ts";
+import { clearV3SeedMarker } from "../src/infrastructure/datastore_v3/v3_bucket_setup.ts";
 import { resetV3BucketBindingsForTesting } from "../src/infrastructure/datastore_v3/v3_datastore_binding.ts";
 import {
   closeV3Datastores,
@@ -73,6 +75,8 @@ export interface World {
   }[];
   source(): CustomDatastoreConfig;
   target(prefix?: string): CustomDatastoreConfig;
+  /** what the migration's switch does: opens the prefix to ordinary use */
+  clearSeed(seedId?: string): ReturnType<typeof clearV3SeedMarker>;
   seed(overrides?: Partial<V3SeedInput>): ReturnType<
     typeof seedV3BucketDatastore
   >;
@@ -172,6 +176,12 @@ export async function withWorld(
       records,
       source: () => config("v2"),
       target: (prefix = "v3") => config(prefix, 3),
+      clearSeed: (seedId = SEED_ID) =>
+        clearV3SeedMarker(
+          datastoreTypeRegistry.get(type.typeName)!.createProvider!({}),
+          type.typeName,
+          seedId,
+        ),
       seed: (overrides = {}) =>
         seedV3BucketDatastore({
           seedDir: join(root, "seed"),
@@ -182,6 +192,7 @@ export async function withWorld(
           writtenBy: "test",
           signal: AbortSignal.timeout(120_000),
           ...overrides,
+          assertHeld: overrides.assertHeld ?? (() => Promise.resolve()),
         }),
     };
     await withMockedEnv(

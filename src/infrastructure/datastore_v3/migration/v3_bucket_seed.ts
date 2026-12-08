@@ -30,7 +30,10 @@ import {
   initializeV3BucketDatastore,
   inspectV3SeedTarget,
 } from "../v3_bucket_setup.ts";
-import { v3BucketBindingAt } from "../v3_datastore_binding.ts";
+import {
+  allowV3SeededDatastore,
+  v3BucketBindingAt,
+} from "../v3_datastore_binding.ts";
 import { v3CommitsDbPath } from "../v3_datastore.ts";
 import {
   closeV3Datastores,
@@ -103,7 +106,7 @@ export interface V3SeedInput {
   readonly writtenBy: string;
   readonly signal: AbortSignal;
   /** the freeze's check; refuses once the v2 lock was lost */
-  readonly assertHeld?: (step: string) => Promise<void>;
+  readonly assertHeld: (step: string) => Promise<void>;
   readonly chunkConcurrency?: number;
   readonly stopAfterForTesting?: V3SeedStep;
   /** runs once the hold has published, given the seed checkout's copy */
@@ -242,7 +245,9 @@ export async function seedV3BucketDatastore(
       throw new V3SeedStoppedForTesting(step);
     }
   };
+  using _seeding = allowV3SeededDatastore(seedId);
   if (prior?.step === "verified" && prior.result !== undefined) {
+    await input.assertHeld("seed:verified");
     return prior.result;
   }
 
@@ -250,7 +255,7 @@ export async function seedV3BucketDatastore(
   await Deno.mkdir(checkout, { recursive: true, mode: 0o700 });
   const provider = await resolveCustomProvider(target);
 
-  await input.assertHeld?.("seed:marker");
+  await input.assertHeld("seed:marker");
   const state = await inspectV3SeedTarget(
     provider,
     target.type,
@@ -315,7 +320,7 @@ export async function seedV3BucketDatastore(
   let writerFence: number | undefined;
   try {
     if (built.commits > 0) {
-      await input.assertHeld?.("seed:publish");
+      await input.assertHeld("seed:publish");
       await ensureV3CopyCurrent(checkout, location, "write", { signal });
       await holdV3Writer(location, checkout);
       v3DatastoreFor(checkout, location);
@@ -332,6 +337,8 @@ export async function seedV3BucketDatastore(
     await closeV3Datastores({ skipCompaction: true });
   }
   const publishMs = performance.now() - publishStarted;
+  // a freeze lost while the hold published must not end in a verified seed
+  await input.assertHeld("seed:published");
   await progress("published");
 
   const verifyStarted = performance.now();
@@ -347,6 +354,7 @@ export async function seedV3BucketDatastore(
     chunks,
     timingsMs: { chunks: chunksMs, publish: publishMs, verify: verifyMs },
   };
+  await input.assertHeld("seed:verified");
   await progress("verified", result);
   return result;
 }

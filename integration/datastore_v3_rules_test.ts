@@ -722,7 +722,7 @@ const STORAGE_CALL = /\.storage\??\.?\(/;
 const PINNED_STORAGE_CALLS: readonly string[] = [
   // swamp-club#3534: setup checks a bucket holds no chunk, and the binding
   // gives a bucket v3 datastore its chunk storage.
-  "src/infrastructure/datastore_v3/v3_bucket_setup.ts:105",
+  "src/infrastructure/datastore_v3/v3_bucket_setup.ts:110",
   "src/infrastructure/datastore_v3/v3_datastore_binding.ts:311",
 ];
 

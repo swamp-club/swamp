@@ -31,6 +31,8 @@ import { replicationPathsFor } from "../src/infrastructure/datastore_v3/litestre
 import { FileSystemStorage } from "../src/infrastructure/persistence/fs_datastore_storage.ts";
 import { DatabaseSync } from "node:sqlite";
 import { ProcessRuntime } from "../src/infrastructure/runtime/process_runtime.ts";
+import { V3DatastoreBeingSeededError } from "../src/infrastructure/datastore_v3/v3_datastore_binding.ts";
+import { UserError } from "../src/domain/errors.ts";
 import {
   readV3SeedProgress,
   V3SeedRefusedError,
@@ -85,6 +87,7 @@ Deno.test({
       assertEquals(result.commits, commitCount(world.built.commitsDbPath));
       assert(result.lineageFence !== undefined);
       assert(result.chunks.uploaded > 0);
+      await world.clearSeed();
       const copy = await restoredCopy(await member(world, "member"));
       assertEquals(commitCount(copy), result.commits);
       const expected = Object.fromEntries(
@@ -121,6 +124,7 @@ for (const stop of STOPS) {
         await closeV3Datastores().catch(() => {});
         const result = await world.seed();
         assertEquals(result.commits, commitCount(world.built.commitsDbPath));
+        await world.clearSeed();
         const copy = await restoredCopy(await member(world, "member"));
         assertEquals(commitCount(copy), result.commits);
       });
@@ -186,6 +190,7 @@ Deno.test({
         ),
         "the resumed seed confirmed no lineage",
       );
+      await world.clearSeed();
       const copy = await restoredCopy(await member(world, "member"));
       assertEquals(commitCount(copy), result.commits);
     });
@@ -417,7 +422,7 @@ Deno.test({
       );
       const refused = await assertRejects(
         () => world.seed(),
-        V3SeedRefusedError,
+        UserError,
       );
       assertStringIncludes(refused.message, "run-other");
       assertEquals(await bucketState(world), {
@@ -442,3 +447,65 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: an ordinary checkout cannot open the prefix while it is being seeded, or once seeded, until the switch clears the seed (swamp-club#5507)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await assertRejects(
+        () => world.seed({ stopAfterForTesting: "installed" }),
+        V3SeedStoppedForTesting,
+      );
+      const early = await member(world, "early");
+      await assertRejects(
+        () => restoredCopy(early),
+        V3DatastoreBeingSeededError,
+        "run-0001",
+      );
+      await world.seed();
+      const afterSeed = await member(world, "after-seed");
+      await assertRejects(
+        () => restoredCopy(afterSeed),
+        V3DatastoreBeingSeededError,
+      );
+      await assertRejects(
+        () => world.clearSeed("run-other"),
+        UserError,
+        "not run-other",
+      );
+      assertEquals(await world.clearSeed(), "cleared");
+      assertEquals(await world.clearSeed(), "already_clear");
+      const copy = await restoredCopy(await member(world, "after-switch"));
+      assertEquals(commitCount(copy) > 0, true);
+    });
+  },
+});
+
+for (const step of ["seed:published", "seed:verified"]) {
+  Deno.test({
+    name:
+      `seedV3BucketDatastore: a freeze lost at ${step} never ends in a verified seed (swamp-club#5507)`,
+    ignore: SIDECAR_TESTS_IGNORED,
+    async fn() {
+      await withWorld(async (world) => {
+        await assertRejects(
+          () =>
+            world.seed({
+              assertHeld: (at) =>
+                at === step
+                  ? Promise.reject(new Error("the v2 lock was lost"))
+                  : Promise.resolve(),
+            }),
+          Error,
+          "the v2 lock was lost",
+        );
+        assert(
+          (await readV3SeedProgress(join(world.root, "seed")))?.step !==
+            "verified",
+        );
+      });
+    },
+  });
+}

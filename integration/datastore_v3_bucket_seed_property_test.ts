@@ -74,6 +74,7 @@ Deno.test({
               (await readV3SeedProgress(join(world.root, "seed")))?.step,
               "verified",
             );
+            await world.clearSeed();
             const copy = await restoredCopy(await member(world, "member"));
             assertEquals(
               await recordShas(copy, world),
