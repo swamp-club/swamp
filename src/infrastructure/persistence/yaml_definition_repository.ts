@@ -71,6 +71,7 @@ import { AutoDefinitionNameIndex } from "./auto_definition_name_index.ts";
 import type {
   DefinitionIdLookup,
   DefinitionNameIndex,
+  NamedDefinitionMatch,
 } from "./definition_id_index.ts";
 import {
   currentDiagnosticTally,
@@ -234,9 +235,14 @@ export class YamlDefinitionRepository implements DefinitionRepository {
       return await this.locateByIdInDir(secondaryBaseDir, type, id);
     }
     const typeDir = join(secondaryBaseDir, type.toDirectoryPath());
-    const match = (await this.idIndex.findAllById(id)).find((found) =>
-      !found.primary && dirname(found.path) === typeDir
-    );
+    const inTypeDir = (all: NamedDefinitionMatch[]) =>
+      all.find((found) => !found.primary && dirname(found.path) === typeDir);
+    // a copy elsewhere answers the index without the new file in this type's
+    // directory, which a lookup may not have relisted
+    const match = inTypeDir(await this.idIndex.findAllById(id)) ??
+      inTypeDir(
+        await this.idIndex.findAllById(id, undefined, { fresh: true }),
+      );
     return match ? { definition: match.definition, path: match.path } : null;
   }
 

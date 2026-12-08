@@ -74,7 +74,17 @@ const SWEEP_OPEN_FILES = 8;
 // unseen when no lookup by id misses
 const REVERIFY_INTERVAL_MS = 30_000;
 
+// a lookup by name or id may skip relisting a directory this large for this
+// long after its last listing; owner lookups never skip
+const RELIST_DEFERRAL_MS = 30_000;
+const DEFER_MIN_FILES = 1_000;
+
 const BROKEN = Symbol("broken");
+
+const SCAN_ATTRIBUTES: ObservationAttributes = {
+  "swamp.diagnostic.scan_root": "all",
+  "swamp.diagnostic.scan_strategy": "global_index",
+};
 
 type FoundDefinition = { definition: Definition; type: ModelType };
 
@@ -90,8 +100,17 @@ export interface DefinitionNameIndex {
   findByName(name: string): Promise<NamedDefinitionMatch | null>;
 }
 
+export interface FindAllByIdOptions {
+  // relists every directory that moved, for a caller that filters the answer
+  fresh?: boolean;
+}
+
 export interface DefinitionIdLookup {
-  findAllById(id: string): Promise<NamedDefinitionMatch[]>;
+  findAllById(
+    id: string,
+    signal?: AbortSignal,
+    options?: FindAllByIdOptions,
+  ): Promise<NamedDefinitionMatch[]>;
 }
 
 export interface DefinitionFileSource {
@@ -114,6 +133,8 @@ export interface LiveDefinitionFile {
 export interface DefinitionIdIndexOptions {
   racyWindowMs?: number;
   reverifyIntervalMs?: number;
+  relistDeferralMs?: number;
+  deferMinFiles?: number;
   now?: () => number;
   stat?: (path: string) => Promise<RecordFingerprint | undefined | null>;
   // null when the file is gone or a directory on its path no longer is one
@@ -156,11 +177,18 @@ interface IndexedDir {
   readonly stamp: RecordFingerprint | undefined;
   /** The listing's ticket: a listing never replaces a later one. */
   readonly ticket: number;
+  // clock when the listing's readdir began
+  readonly listedAt: number;
   readonly files: Map<string, IndexedFile>;
   readonly dirs: readonly string[];
 }
 
+type CheckMode = "fresh" | "deferrable";
+
 interface ValidationCounts {
+  readonly mode: CheckMode;
+  // directories whose stat moved that this check did not relist
+  readonly deferred: string[];
   dirsChecked: number;
   dirsRelisted: number;
   dirsJoined: number;
@@ -188,6 +216,8 @@ export class DefinitionIdIndex
   readonly #source: DefinitionFileSource;
   readonly #racyWindowMs: number;
   readonly #reverifyIntervalMs: number;
+  readonly #relistDeferralMs: number;
+  readonly #deferMinFiles: number;
   readonly #now: () => number;
   readonly #stat: (
     path: string,
@@ -229,6 +259,8 @@ export class DefinitionIdIndex
     this.#racyWindowMs = options.racyWindowMs ?? RUN_INDEX_RACY_WINDOW_MS;
     this.#reverifyIntervalMs = options.reverifyIntervalMs ??
       REVERIFY_INTERVAL_MS;
+    this.#relistDeferralMs = options.relistDeferralMs ?? RELIST_DEFERRAL_MS;
+    this.#deferMinFiles = options.deferMinFiles ?? DEFER_MIN_FILES;
     this.#now = options.now ?? Date.now;
     this.#stat = options.stat ?? statRecord;
     this.#lstat = options.lstat ?? lstatDefinitionFile;
@@ -247,7 +279,7 @@ export class DefinitionIdIndex
     signal?.throwIfAborted();
     // the check is the owner_index phase so definition files it reads are
     // counted apart from the request's other work
-    await this.#check("owner_index", {}, signal);
+    await this.#check("owner_index", {}, "fresh", signal);
     return { findAllById: (id) => this.#findAllById(id, signal) };
   }
 
@@ -260,12 +292,24 @@ export class DefinitionIdIndex
     signal?: AbortSignal,
   ): Promise<NamedDefinitionMatch | null> {
     signal?.throwIfAborted();
-    await this.#check("definition_scan", {
-      "swamp.diagnostic.scan_root": "all",
-      "swamp.diagnostic.scan_strategy": "global_index",
-    }, signal);
+    const deferred = await this.#check(
+      "definition_scan",
+      SCAN_ATTRIBUTES,
+      "deferrable",
+      signal,
+    );
     const [found] = await this.#readDeclaring({ name }, true, signal);
-    return found ?? null;
+    if (found || deferred.length === 0) return found ?? null;
+    // swamp saves a filename-safe name as <name>.yaml, so a deferred directory
+    // holds that name only in that file, unless something else wrote it
+    if (isFilenameSafeDefinitionName(name)) {
+      if (await this.#probe(deferred, name, signal) === 0) return null;
+      const [probed] = await this.#readDeclaring({ name }, true, signal);
+      return probed ?? null;
+    }
+    await this.#check("definition_scan", SCAN_ATTRIBUTES, "fresh", signal);
+    const [fresh] = await this.#readDeclaring({ name }, true, signal);
+    return fresh ?? null;
   }
 
   // every file is read, unlike an owner lookup, since callers need the whole
@@ -273,23 +317,36 @@ export class DefinitionIdIndex
   async findAllById(
     id: string,
     signal?: AbortSignal,
+    options: FindAllByIdOptions = {},
   ): Promise<NamedDefinitionMatch[]> {
     signal?.throwIfAborted();
-    await this.#check("definition_scan", {
-      "swamp.diagnostic.scan_root": "all",
-      "swamp.diagnostic.scan_strategy": "global_index",
-    }, signal);
+    const deferred = await this.#check(
+      "definition_scan",
+      SCAN_ATTRIBUTES,
+      options.fresh ? "fresh" : "deferrable",
+      signal,
+    );
+    if (deferred.length > 0) {
+      const found = await this.#matching({ id }, false, signal);
+      if (found.length > 0) return found;
+      await this.#check("definition_scan", SCAN_ATTRIBUTES, "fresh", signal);
+    }
     return await this.#readDeclaring({ id }, false, signal);
   }
 
+  // returns the directories it did not relist although their stat moved
   async #check(
     phaseName: DiagnosticPhase,
     attributes: ObservationAttributes,
+    mode: CheckMode,
     signal: AbortSignal | undefined,
-  ): Promise<void> {
+  ): Promise<string[]> {
+    const deferred: string[] = [];
     await observeDiagnosticPhase(phaseName, attributes, async (phase) => {
       const cold = this.#dirs.size === 0;
       const counts: ValidationCounts = {
+        mode,
+        deferred,
         dirsChecked: 0,
         dirsRelisted: 0,
         dirsJoined: 0,
@@ -350,6 +407,7 @@ export class DefinitionIdIndex
         });
       }
     });
+    return deferred;
   }
 
   async #validateDir(
@@ -372,7 +430,13 @@ export class DefinitionIdIndex
       return;
     }
     let dir = this.#dirs.get(path);
-    if (!dir || !this.#trusted(dir.stamp, stamp)) {
+    if (
+      dir && !this.#trusted(dir.stamp, stamp) &&
+      counts.mode === "deferrable" && this.#deferrable(dir)
+    ) {
+      counts.deferred.push(path);
+      counts.filesParsed += await this.#rereadUnsettled(path, dir, signal);
+    } else if (!dir || !this.#trusted(dir.stamp, stamp)) {
       counts.filesParsed += await this.#relist(
         path,
         root,
@@ -397,6 +461,75 @@ export class DefinitionIdIndex
         signal,
       );
     }
+  }
+
+  /**
+   * a large directory of type files, listed recently: relisting it costs a
+   * readdir of every entry, so a lookup that can tell a miss without one waits
+   */
+  #deferrable(dir: IndexedDir): boolean {
+    if (dir.root === 0 || dir.dirs.length > 0) return false;
+    if (dir.files.size < this.#deferMinFiles) return false;
+    const elapsed = this.#now() - dir.listedAt;
+    return elapsed >= 0 && elapsed < this.#relistDeferralMs;
+  }
+
+  // name is filename-safe, so the path stays in the directory
+  async #probe(
+    deferred: readonly string[],
+    name: string,
+    signal: AbortSignal | undefined,
+  ): Promise<number> {
+    let inserted = 0;
+    for (const path of deferred) {
+      signal?.throwIfAborted();
+      if (await this.#insert(path, `${name}.yaml`)) inserted++;
+    }
+    return inserted;
+  }
+
+  /**
+   * adds a file to the listing it is missing from, until the next relist
+   * reconciles it; a listing that replaced this one since already says
+   * whether the file is there
+   */
+  async #insert(dirPath: string, fileName: string): Promise<boolean> {
+    const dir = this.#dirs.get(dirPath);
+    if (!dir || dir.files.has(fileName)) return false;
+    const filePath = join(dirPath, fileName);
+    const statAt = this.#now();
+    let live: LiveDefinitionFile | null;
+    try {
+      live = await this.#lstat(filePath);
+    } catch (error) {
+      if (isIoError(error)) throw error;
+      return false;
+    }
+    if (live === null) return false;
+    const found = await this.#source.readDefinitionFile(
+      filePath,
+      [...dir.segments],
+      live.isSymlink,
+    );
+    if (this.#dirs.get(dirPath) !== dir || dir.files.has(fileName)) {
+      return false;
+    }
+    const file: IndexedFile = {
+      id: found?.definition.id,
+      name: found?.definition.name,
+      owner: found && !live.isSymlink ? ownerOf(found) : undefined,
+      // taken before the read, so a write during it moves the stat
+      fingerprint: live.isSymlink
+        ? undefined
+        : this.#settled(live.fingerprint, statAt) ?? undefined,
+      isSymlink: live.isSymlink,
+      carriedAt: 0,
+      verifiedAt: 0,
+      generation: 0,
+    };
+    dir.files.set(fileName, file);
+    this.#index(file, filePath);
+    return true;
   }
 
   /**
@@ -447,6 +580,7 @@ export class DefinitionIdIndex
     ticket: number,
     signal: AbortSignal,
   ): Promise<number> {
+    const listedAt = this.#now();
     let entries: Deno.DirEntry[];
     try {
       entries = await readDirSorted(path);
@@ -493,7 +627,11 @@ export class DefinitionIdIndex
       }
     });
     signal.throwIfAborted();
-    this.#commit(path, { root, segments, stamp, ticket, files, dirs }, carried);
+    this.#commit(
+      path,
+      { root, segments, stamp, ticket, listedAt, files, dirs },
+      carried,
+    );
     return parsed;
   }
 
