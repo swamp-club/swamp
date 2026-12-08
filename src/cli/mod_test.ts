@@ -750,6 +750,33 @@ Deno.test("shouldSuppressMissingExtensionsWarning: suppresses the stale-version 
   );
 });
 
+Deno.test("shouldSuppressMissingExtensionsWarning: hides the unresolved datastore extension warning during pull and a named update only", () => {
+  const datastore: DeferredWarning = {
+    kind: "extensions",
+    file: "/repo/.swamp/config/upstream_extensions.json",
+    error:
+      "The pulled extension for the @a/store datastore, @a/store, is 2025.12.01.1 on disk but the lockfile pins 2026.01.01.1, and the datastore cannot be resolved. Run 'swamp extension pull @a/store@2026.01.01.1 --force' to reinstall it; 'swamp extension install' cannot run until the datastore resolves.",
+  };
+  const hidden = (args: string[]) =>
+    shouldSuppressMissingExtensionsWarning(extractCommandInfo(args), datastore);
+  assertEquals(hidden(["extension", "pull", "@a/store@2026.01.01.1"]), true);
+  assertEquals(hidden(["extension", "update", "@a/store"]), true);
+  // a bare update refuses while the base is unresolved, and install cannot run
+  assertEquals(hidden(["extension", "update"]), false);
+  assertEquals(hidden(["extension", "install"]), false);
+  assertEquals(hidden(["model", "method", "run"]), false);
+});
+
+Deno.test("shouldSuppressMissingExtensionsWarning: a named update leaves the missing-files warning visible", () => {
+  assertEquals(
+    shouldSuppressMissingExtensionsWarning(
+      extractCommandInfo(["extension", "update", "@a/b"]),
+      missingPulledWarning,
+    ),
+    false,
+  );
+});
+
 Deno.test("shouldSuppressMissingExtensionsWarning: does not suppress for model run", () => {
   assertEquals(
     shouldSuppressMissingExtensionsWarning(
