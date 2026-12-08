@@ -7106,7 +7106,7 @@ Deno.test("DataQueryService: services sharing one catalog and data repository wa
   assertEquals(walks, 2, "a later invalidation starts a fresh walk");
 });
 
-/** walks after setup block until release() */
+/** walks after setup block until release() or their signal aborts */
 async function invalidatedAfterPull(prefix: string) {
   const dir = Deno.makeTempDirSync({ prefix });
   const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
@@ -7124,7 +7124,15 @@ async function invalidatedAfterPull(prefix: string) {
   dataRepo.findAllGlobal = async (options) => {
     state.walks++;
     state.entered.resolve();
-    await gate.promise;
+    const signal = options?.signal;
+    await Promise.race([
+      gate.promise,
+      new Promise<never>((_, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      }),
+    ]);
     if (failWalks > 0) {
       failWalks--;
       throw new Error("walk failed");
@@ -7269,15 +7277,14 @@ Deno.test("DataQueryService.query: after a failed background walk the next stale
   await stopped;
 });
 
-Deno.test("DataQueryService.stopBackfills: aborts a walk before it commits, and stale reads after it start none", async () => {
+Deno.test("DataQueryService.stopBackfills: aborts a walk still on disk, and stale reads after it start none", async () => {
   const fx = await invalidatedAfterPull("swamp-query-stale-stop-");
   using _cleanup = fx.cleanup;
 
   await fx.service.query("true", { allowStaleCatalog: true });
   await fx.state.entered.promise;
-  const stopped = fx.service.stopBackfills();
-  fx.release();
-  await stopped;
+  // never released: the walk's own signal must end it
+  await fx.service.stopBackfills();
   assertEquals(fx.catalog.isPopulated(), false);
   assertEquals(
     (await fx.service.query('modelName == "late"', {
@@ -7288,6 +7295,24 @@ Deno.test("DataQueryService.stopBackfills: aborts a walk before it commits, and 
   );
   assertEquals(fx.state.walks, 1, "a stale read after the stop starts no walk");
   await fx.service.backfillsSettled();
+});
+
+Deno.test("DataQueryService.stopBackfills: waitMs bounds a walk that has not reached its next abort check", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-stop-cap-");
+  using _cleanup = fx.cleanup;
+  fx.release();
+  const busy = Promise.withResolvers<void>();
+  const walk = fx.dataRepo.findAllGlobal;
+  fx.dataRepo.findAllGlobal = async (options) => {
+    await busy.promise;
+    return await walk({ ...options, signal: undefined });
+  };
+
+  await fx.service.query("true", { allowStaleCatalog: true });
+  await fx.service.stopBackfills({ waitMs: 0 });
+  busy.resolve();
+  await fx.service.backfillsSettled();
+  assertEquals(fx.catalog.isPopulated(), false, "the walk wrote nothing");
 });
 
 Deno.test("DataQueryService.query: an invalidation whose rows moved is never read stale", async () => {

@@ -969,13 +969,23 @@ export class DataQueryService {
   }
 
   /**
-   * aborts this service's walks between phases, and stale reads after it start
-   * none; resolves once each settled
+   * aborts this service's walks, and stale reads after it start none; resolves
+   * once each settled or waitMs passed, as an aborted walk writes nothing more
    */
-  async stopBackfills(): Promise<void> {
+  async stopBackfills(options?: { waitMs?: number }): Promise<void> {
     this.stopped = true;
     for (const walk of this.walks) walk.controller.abort();
-    await this.backfillsSettled();
+    const settled = this.backfillsSettled();
+    if (options?.waitMs === undefined) return await settled;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waited = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, options.waitMs);
+    });
+    try {
+      await Promise.race([settled, waited]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // shared by every service on this catalog that reads the same data, so the
@@ -2207,7 +2217,10 @@ export class DataQueryService {
           // the walk is in name order at every level so rows get the same
           // rowids on every filesystem
           const renames: RenameForward[] = [];
-          const allData = await this.dataRepo.findAllGlobal({ renames });
+          const allData = await this.dataRepo.findAllGlobal({
+            renames,
+            signal,
+          });
           const walked = performance.now();
           signal.throwIfAborted();
 

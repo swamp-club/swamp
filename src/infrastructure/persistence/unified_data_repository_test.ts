@@ -2350,6 +2350,19 @@ Deno.test("findAllGlobal: walks types, model ids and data names in name order", 
   });
 });
 
+Deno.test("findAllGlobal: an aborted signal stops the walk before it reads a model", async () => {
+  await withTempRepo(async (repo) => {
+    await saveNamed(repo, testType, "model-a", ["m"]);
+    const controller = new AbortController();
+    controller.abort();
+    const error = await assertRejects(() =>
+      repo.findAllGlobal({ signal: controller.signal })
+    );
+    assertEquals((error as DOMException).name, "AbortError");
+    assertEquals((await repo.findAllGlobal()).length, 1);
+  });
+});
+
 function stepData(stepName: string, garbageCollection = 100): Data {
   return Data.create({
     name: "out",

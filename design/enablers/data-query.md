@@ -791,9 +791,12 @@ The catalog fills incrementally:
    instead of leaving it on old rows. A stale reader sees data another
    checkout pushed once the walk commits it; serve's own writes are visible at
    once through write-through. `DataQueryService.stopBackfills()` aborts the
-   service's walks between phases (after the disk walk, between model types and
-   between chunk commits), and stale reads after it start no walk; serve calls
-   it in a bounded shutdown stage before it closes the catalog. A walk a stale
+   service's walks (between model directories on disk, between model types and
+   between chunk commits), and stale reads after it start no walk. Serve calls
+   it before it closes the catalog and waits at most 2 s, so one large model
+   still walking cannot take the time of the stages after it, such as the
+   closing v3 replication sync; an aborted walk writes nothing at its next
+   check. A walk a stale
    reader starts roots its own trace, since the reader replies before it ends.
    One gap is accepted: when a pull both adds a record's new version and
    removes its old version's file, a stale read drops the old row as absent
