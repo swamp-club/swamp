@@ -483,6 +483,42 @@ Deno.test("CatalogStore: isPopulated and markPopulated lifecycle", () => {
   store.close();
 });
 
+Deno.test("CatalogStore.wasPopulated: set by a population, kept by an invalidation", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    assertEquals(store.wasPopulated(), false);
+
+    const generation = store.generation();
+    store.invalidate();
+    store.markPopulated(generation);
+    assertEquals(
+      store.wasPopulated(),
+      false,
+      "a population an invalidation overtook does not count",
+    );
+
+    store.markPopulated(store.generation());
+    assertEquals(store.wasPopulated(), true);
+    store.invalidate();
+    assertEquals(store.isPopulated(), false);
+    assertEquals(store.wasPopulated(), true);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.wasPopulated: an unconditional markPopulated sets it", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.markPopulated();
+    assertEquals(store.wasPopulated(), true);
+  } finally {
+    store.close();
+  }
+});
+
 Deno.test("CatalogStore: reopen preserves data", () => {
   using tempDb = makeTempDb();
   const dbPath = tempDb.path;
@@ -1406,6 +1442,24 @@ Deno.test("CatalogStore: rebuilds a populated catalog whose table is missing und
   assertEquals(store.isPopulated(), false, "populated cleared for backfill");
   assertEquals(store.generation(), 3, "rebuild advances the generation");
   store.close();
+});
+
+Deno.test("CatalogStore.wasPopulated: a rebuild of a dropped table clears it", () => {
+  using tempDb = makeTempDb();
+  const dbPath = tempDb.path;
+  const first = new CatalogStore(dbPath);
+  first.markPopulated();
+  first.close();
+  const db = new DatabaseSync(dbPath);
+  db.exec("DROP TABLE catalog;");
+  db.close();
+
+  const store = new CatalogStore(dbPath);
+  try {
+    assertEquals(store.wasPopulated(), false);
+  } finally {
+    store.close();
+  }
 });
 
 Deno.test("CatalogStore: reopening a current catalog keeps its rows, populated flag and generation", () => {

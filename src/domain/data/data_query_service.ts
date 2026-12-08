@@ -32,6 +32,7 @@ import {
   querySortTagKey,
 } from "./query_sort.ts";
 import { isUnreadableContentError } from "../datastore/unreadable_content.ts";
+import { withSpan } from "../../infrastructure/tracing/mod.ts";
 import { isSafePathSegment } from "./foreign_catalog_export.ts";
 import {
   type ContentAvailability,
@@ -205,6 +206,23 @@ const backfillsByCatalog = new WeakMap<
 
 const BACKFILL_CHUNK_ROWS = 1000;
 
+const POPULATE_ROLE = "swamp.data.catalog.populate.role";
+
+interface BackfillWalk {
+  controller: AbortController;
+  /** never rejects: the walk's failure is logged here */
+  settled: Promise<void>;
+}
+
+export interface EnsurePopulatedOptions {
+  /**
+   * a catalog that was complete before is read as it stands while a walk
+   * rebuilds it; only reads that back no authorization, deletion or
+   * completeness decision may pass it
+   */
+  allowStale?: boolean;
+}
+
 function storedVersionOf(record: DataRecord): StoredVersion {
   return {
     type: ModelType.create(record.modelType),
@@ -310,6 +328,8 @@ export interface DataQueryOptions {
   view?: QueryView;
   sort?: QuerySort;
   after?: QueryCursorPosition;
+  /** see EnsurePopulatedOptions.allowStale */
+  allowStaleCatalog?: boolean;
 }
 
 export interface DataQueryPage {
@@ -408,6 +428,7 @@ export class DataQueryService {
   private readonly foreignContentCache = new Map<string, Uint8Array>();
   private readonly filterStaleRows: boolean;
   private readonly backfill: boolean;
+  private readonly walks = new Set<BackfillWalk>();
 
   constructor(
     private readonly catalogStore: CatalogStore,
@@ -469,7 +490,7 @@ export class DataQueryService {
         options?.excludeModelTypes,
       );
 
-    const inFlight = populated ? undefined : this.backfillInFlight();
+    const inFlight = populated ? undefined : this.backfillInFlight(false);
     if (inFlight) {
       await inFlight;
       return await this.buildRecordFromRow(latestRow(), includePath);
@@ -914,36 +935,79 @@ export class DataQueryService {
     }
   }
 
-  async ensurePopulated(): Promise<void> {
-    if (this.catalogStore.isPopulated()) return;
-    const inFlight = this.backfillInFlight();
-    if (inFlight) {
-      await inFlight;
-      return;
-    }
-    const generation = this.catalogStore.generation();
-    const promise = this.backfillAsync();
-    const entry = { dataRepo: this.dataRepo, generation, promise };
-    backfillsByCatalog.set(this.catalogStore, entry);
-    try {
-      await promise;
-    } finally {
-      if (backfillsByCatalog.get(this.catalogStore) === entry) {
-        backfillsByCatalog.delete(this.catalogStore);
-      }
-    }
+  async ensurePopulated(options?: EnsurePopulatedOptions): Promise<void> {
+    if (this.catalogStore.isPopulated() || !this.backfill) return;
+    const stale = options?.allowStale === true &&
+      this.catalogStore.wasPopulated();
+    await withSpan(
+      "swamp.data.catalog.populate",
+      { "swamp.data.catalog.generation": this.catalogStore.generation() },
+      async (span) => {
+        if (stale) {
+          span.setAttribute(POPULATE_ROLE, "stale");
+          // any walk in flight, even an overtaken one, will refresh the rows
+          // a stale reader sees, so it never starts a second
+          if (!this.backfillInFlight(true)) this.startBackfill();
+          return;
+        }
+        const inFlight = this.backfillInFlight(false);
+        span.setAttribute(POPULATE_ROLE, inFlight ? "joined" : "ran");
+        await (inFlight ?? this.startBackfill());
+      },
+    );
+  }
+
+  /** aborts this service's walks between phases; resolves once each settled */
+  async stopBackfills(): Promise<void> {
+    const walks = [...this.walks];
+    for (const walk of walks) walk.controller.abort();
+    await Promise.all(walks.map((walk) => walk.settled));
   }
 
   // shared by every service on this catalog that reads the same data, so the
   // queries that find it unpopulated walk the disk once between them; one an
-  // invalidation overtook cannot populate, so it is not joined
-  private backfillInFlight(): Promise<void> | undefined {
+  // invalidation overtook cannot populate, so only a stale reader joins it
+  private backfillInFlight(
+    anyGeneration: boolean,
+  ): Promise<void> | undefined {
     if (!this.backfill) return undefined;
     const entry = backfillsByCatalog.get(this.catalogStore);
-    return entry?.dataRepo === this.dataRepo &&
-        entry.generation === this.catalogStore.generation()
+    if (entry?.dataRepo !== this.dataRepo) return undefined;
+    return anyGeneration || entry.generation === this.catalogStore.generation()
       ? entry.promise
       : undefined;
+  }
+
+  private startBackfill(): Promise<void> {
+    const generation = this.catalogStore.generation();
+    const controller = new AbortController();
+    const entry = {
+      dataRepo: this.dataRepo,
+      generation,
+      promise: Promise.resolve(),
+    };
+    // the entry goes before the promise settles, so no caller joins a failed walk
+    entry.promise = this.backfillAsync(generation, controller.signal).finally(
+      () => {
+        if (backfillsByCatalog.get(this.catalogStore) === entry) {
+          backfillsByCatalog.delete(this.catalogStore);
+        }
+      },
+    );
+    backfillsByCatalog.set(this.catalogStore, entry);
+    const walk: BackfillWalk = {
+      controller,
+      settled: entry.promise.then(
+        () => {},
+        (error) => {
+          if (controller.signal.aborted) return;
+          logger
+            .warn`Rebuilding the data catalog failed, the next query retries: ${error}`;
+        },
+      ).finally(() => this.walks.delete(walk)),
+    };
+    this.walks.add(walk);
+    return entry.promise;
   }
 
   specNameFallback(predicate: string): SpecNameFallback | null {
@@ -983,7 +1047,7 @@ export class DataQueryService {
     // resolve its runs fails without a backfill.
     const latestRuns = await this.resolveLatestRuns(predicate, options);
     const models = await this.resolveModels(predicate, options);
-    await this.ensurePopulated();
+    await this.ensurePopulated({ allowStale: options?.allowStaleCatalog });
     let results: DataRecord[] | unknown[];
     let last: QueryCursorPosition | undefined;
     // limit applies to returned records so hidden or stale rows never shorten a
@@ -2110,44 +2174,87 @@ export class DataQueryService {
     );
   }
 
-  private async backfillAsync(): Promise<void> {
+  private async backfillAsync(
+    generation: number,
+    signal: AbortSignal,
+  ): Promise<void> {
     if (!this.backfill) return;
-    // generation is read before walking the disk; the walk is in name order at
-    // every level so rows get the same rowids on every filesystem
-    const generation = this.catalogStore.generation();
-    const renames: RenameForward[] = [];
-    const allData = await this.dataRepo.findAllGlobal({ renames });
+    await withSpan(
+      "swamp.data.catalog.backfill",
+      { "swamp.data.catalog.generation": generation },
+      async (span) => {
+        const started = performance.now();
+        let phase = "walk";
+        try {
+          // the walk is in name order at every level so rows get the same
+          // rowids on every filesystem
+          const renames: RenameForward[] = [];
+          const allData = await this.dataRepo.findAllGlobal({ renames });
+          const walked = performance.now();
+          signal.throwIfAborted();
 
-    // Group by model type so we can yield to the event loop between types,
-    // giving V8 GC a chance to reclaim intermediate YAML/Zod allocations.
-    const byType = new Map<
-      string,
-      Array<{ data: Data; modelType: ModelType; modelId: string }>
-    >();
-    for (const item of allData) {
-      const key = item.modelType.normalized;
-      let group = byType.get(key);
-      if (!group) {
-        group = [];
-        byType.set(key, group);
-      }
-      group.push(item);
-    }
+          // Group by model type so we can yield to the event loop between
+          // types, giving V8 GC a chance to reclaim intermediate YAML/Zod
+          // allocations.
+          const byType = new Map<
+            string,
+            Array<{ data: Data; modelType: ModelType; modelId: string }>
+          >();
+          for (const item of allData) {
+            const key = item.modelType.normalized;
+            let group = byType.get(key);
+            if (!group) {
+              group = [];
+              byType.set(key, group);
+            }
+            group.push(item);
+          }
 
-    // gather all rows before committing any; interleaving slow async metadata
-    // reads with single writes leaves the database partly populated and hits
-    // 'database is locked' under contention
-    const rows: CatalogRow[] = [];
-    for (const [, items] of byType) {
-      await this.collectRows(items, rows);
-      // Yield to the event loop between model types so V8 can run a major
-      // GC cycle and reclaim intermediate objects from metadata parsing.
-      await yieldToEventLoop();
-    }
+          // gather all rows before committing any; interleaving slow async
+          // metadata reads with single writes leaves the database partly
+          // populated and hits 'database is locked' under contention
+          phase = "collect";
+          const rows: CatalogRow[] = [];
+          for (const [, items] of byType) {
+            await this.collectRows(items, rows);
+            await yieldToEventLoop();
+            signal.throwIfAborted();
+          }
+          const collected = performance.now();
 
-    await this.commitRows(rows);
-    this.recordRenameForwards(renames);
-    this.catalogStore.markPopulated(generation);
+          phase = "commit";
+          await this.commitRows(rows, signal);
+          signal.throwIfAborted();
+          this.recordRenameForwards(renames);
+          this.catalogStore.markPopulated(generation);
+          span.setAttributes({
+            "swamp.data.catalog.backfill.records": allData.length,
+            "swamp.data.catalog.backfill.rows": rows.length,
+            "swamp.data.catalog.backfill.walk_ms": Math.round(
+              walked - started,
+            ),
+            "swamp.data.catalog.backfill.collect_ms": Math.round(
+              collected - walked,
+            ),
+            "swamp.data.catalog.backfill.commit_ms": Math.round(
+              performance.now() - collected,
+            ),
+            "swamp.data.catalog.backfill.outcome":
+              this.catalogStore.generation() === generation
+                ? "populated"
+                : "overtaken",
+          });
+        } catch (error) {
+          span.setAttributes({
+            "swamp.data.catalog.backfill.outcome": signal.aborted
+              ? "aborted"
+              : "failed",
+            "swamp.data.catalog.backfill.phase": phase,
+          });
+          throw error;
+        }
+      },
+    );
   }
 
   // rename forwards are not recorded: access records are never renamed
@@ -2249,10 +2356,14 @@ export class DataQueryService {
    * chunks; each name's flags are recomputed against its stored rows as its
    * chunk commits, so a reader that does not wait never sees two latest rows
    */
-  private async commitRows(rows: readonly CatalogRow[]): Promise<void> {
+  private async commitRows(
+    rows: readonly CatalogRow[],
+    signal?: AbortSignal,
+  ): Promise<void> {
     for (const chunk of nameAlignedChunks(rows, BACKFILL_CHUNK_ROWS)) {
       this.catalogStore.upsertNamesRecomputingFlags(chunk);
       await yieldToEventLoop();
+      signal?.throwIfAborted();
     }
     await this.catalogStore.enforceUniqueLatestInChunks(computeLatestFlags);
   }

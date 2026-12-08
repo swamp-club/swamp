@@ -9516,6 +9516,11 @@ export const serveCommand = new Command()
         const poller = configPoller;
         await stages.run("config poller", () => poller.stop());
       }
+      // a catalog rebuild still walking would write to the catalog closed below
+      await stages.run(
+        "catalog backfill",
+        () => repoContext.dataQueryService.stopBackfills(),
+      );
       if (webhookRoutesPoller) {
         const poller = webhookRoutesPoller;
         await stages.run("webhook routes poller", () => poller.stop());

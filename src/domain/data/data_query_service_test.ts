@@ -54,6 +54,11 @@ import { Data } from "./data.ts";
 import { createQuerySort, type QueryCursorPosition } from "./query_sort.ts";
 import { waitFor } from "@swamp-club/swamp-testing";
 import {
+  findSpan,
+  isChildOf,
+  withCapturedSpans,
+} from "../../infrastructure/tracing/span_test_helpers.ts";
+import {
   ResourceLoadGuard,
   ResourceTooLargeToLoadError,
 } from "./resource_load_guard.ts";
@@ -7099,6 +7104,214 @@ Deno.test("DataQueryService: services sharing one catalog and data repository wa
   catalog.invalidate();
   await second.query('modelName == "ingest"');
   assertEquals(walks, 2, "a later invalidation starts a fresh walk");
+});
+
+/**
+ * a catalog populated with one "ingest" model, then invalidated after a
+ * "late" model landed on disk, as a serve runtime-data pull leaves it; walks
+ * after setup block until release() is called
+ */
+async function invalidatedAfterPull(prefix: string) {
+  const dir = Deno.makeTempDirSync({ prefix });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  writeTypeData(dir, "test-model", 2, 1);
+  const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  const service = new DataQueryService(catalog, dataRepo);
+  await service.query('modelName == "ingest"');
+  writeTypeData(dir, "late-model", 3, 1, "late");
+  catalog.invalidate();
+
+  const walk = dataRepo.findAllGlobal.bind(dataRepo);
+  let gate = Promise.withResolvers<void>();
+  let failNext = false;
+  const state = { walks: 0, entered: Promise.withResolvers<void>() };
+  dataRepo.findAllGlobal = async (options) => {
+    state.walks++;
+    state.entered.resolve();
+    await gate.promise;
+    if (failNext) {
+      failNext = false;
+      throw new Error("walk failed");
+    }
+    return await walk(options);
+  };
+  return {
+    catalog,
+    dataRepo,
+    service,
+    state,
+    release() {
+      gate.resolve();
+    },
+    hold() {
+      gate = Promise.withResolvers<void>();
+      state.entered = Promise.withResolvers<void>();
+    },
+    failNextWalk() {
+      failNext = true;
+    },
+    cleanup: cleanupOnDispose(catalog, dir),
+  };
+}
+
+Deno.test("DataQueryService.query: allowStaleCatalog answers from the last complete catalog while the rebuild walks", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-read-");
+  using _cleanup = fx.cleanup;
+
+  const before = await fx.service.query('modelName == "late"', {
+    allowStaleCatalog: true,
+  });
+  assertEquals(before.length, 0, "the walk is held, so the pull is not in");
+  assertEquals(
+    (await fx.service.query('modelName == "ingest"', {
+      allowStaleCatalog: true,
+    })).length,
+    2,
+  );
+  assertEquals(fx.state.walks, 1, "stale reads share one walk");
+  assertEquals(fx.catalog.isPopulated(), false);
+
+  fx.release();
+  await waitFor(
+    () => fx.catalog.isPopulated(),
+    "the rebuild populates the catalog",
+  );
+  assertEquals(
+    (await fx.service.query('modelName == "late"', {
+      allowStaleCatalog: true,
+    })).length,
+    3,
+  );
+});
+
+Deno.test("DataQueryService.query: without allowStaleCatalog an invalidated catalog waits for the walk", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-blocking-");
+  using _cleanup = fx.cleanup;
+
+  let answered = false;
+  const pending = fx.service.query('modelName == "late"').then((results) => {
+    answered = true;
+    return results;
+  });
+  await fx.state.entered.promise;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assertEquals(answered, false, "the read waits while the walk is held");
+
+  fx.release();
+  assertEquals((await pending).length, 3);
+});
+
+Deno.test("DataQueryService.query: allowStaleCatalog still waits on a catalog never populated", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-stale-first-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  writeTypeData(dir, "test-model", 2, 1);
+  const service = new DataQueryService(
+    catalog,
+    new FileSystemUnifiedDataRepository(dir, undefined, catalog),
+  );
+
+  const results = await service.query('modelName == "ingest"', {
+    allowStaleCatalog: true,
+  });
+  assertEquals(results.length, 2);
+  assertEquals(catalog.isPopulated(), true);
+});
+
+Deno.test("DataQueryService.query: a stale read starts no walk beside an overtaken one, a waiting read does", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-overtaken-");
+  using _cleanup = fx.cleanup;
+
+  await fx.service.query("true", { allowStaleCatalog: true });
+  assertEquals(fx.state.walks, 1);
+  fx.catalog.invalidate();
+  await fx.service.query("true", { allowStaleCatalog: true });
+  assertEquals(fx.state.walks, 1, "the walk in flight will refresh the rows");
+
+  const waiting = fx.service.query('modelName == "late"');
+  await waitFor(() => fx.state.walks === 2, "the waiting read starts its walk");
+  fx.release();
+  assertEquals((await waiting).length, 3);
+  await fx.service.stopBackfills();
+});
+
+Deno.test("DataQueryService.query: a failed background walk is retried by the next stale read", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-failed-");
+  using _cleanup = fx.cleanup;
+
+  fx.failNextWalk();
+  await fx.service.query("true", { allowStaleCatalog: true });
+  fx.release();
+  await fx.service.stopBackfills();
+  assertEquals(fx.catalog.isPopulated(), false);
+
+  await fx.service.query("true", { allowStaleCatalog: true });
+  assertEquals(fx.state.walks, 2, "the failed walk left no entry to join");
+  await waitFor(
+    () => fx.catalog.isPopulated(),
+    "the rebuild populates the catalog",
+  );
+});
+
+Deno.test("DataQueryService.stopBackfills: aborts a walk before it commits", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-stop-");
+  using _cleanup = fx.cleanup;
+
+  await fx.service.query("true", { allowStaleCatalog: true });
+  await fx.state.entered.promise;
+  const stopped = fx.service.stopBackfills();
+  fx.release();
+  await stopped;
+  assertEquals(fx.catalog.isPopulated(), false);
+  assertEquals(
+    (await fx.service.query('modelName == "late"', {
+      allowStaleCatalog: true,
+    })).length,
+    0,
+    "the aborted walk committed nothing",
+  );
+  assertEquals(fx.state.walks, 2, "an aborted walk leaves no entry to join");
+  await fx.service.stopBackfills();
+});
+
+Deno.test("DataQueryService.ensurePopulated: traces the population a read waits on", async () => {
+  await withCapturedSpans(async (spans) => {
+    const fx = await invalidatedAfterPull("swamp-query-populate-span-");
+    using _cleanup = fx.cleanup;
+    fx.release();
+    const setup = spans.length;
+    const since = () => spans.slice(setup);
+
+    await fx.service.query("true");
+    const populate = findSpan(since(), "swamp.data.catalog.populate");
+    assertEquals(
+      populate.attributes["swamp.data.catalog.populate.role"],
+      "ran",
+    );
+    const backfill = findSpan(since(), "swamp.data.catalog.backfill");
+    assert(isChildOf(backfill, populate));
+    assertEquals(
+      backfill.attributes["swamp.data.catalog.backfill.outcome"],
+      "populated",
+    );
+    assertEquals(backfill.attributes["swamp.data.catalog.backfill.rows"], 5);
+
+    fx.catalog.invalidate();
+    fx.hold();
+    await fx.service.query("true", { allowStaleCatalog: true });
+    const roles = since().filter((span) =>
+      span.name === "swamp.data.catalog.populate"
+    ).map((span) => span.attributes["swamp.data.catalog.populate.role"]);
+    assertEquals(roles, ["ran", "stale"]);
+
+    const stopped = fx.service.stopBackfills();
+    fx.release();
+    await stopped;
+    const outcomes = since().filter((span) =>
+      span.name === "swamp.data.catalog.backfill"
+    ).map((span) => span.attributes["swamp.data.catalog.backfill.outcome"]);
+    assertEquals(outcomes, ["populated", "aborted"]);
+  });
 });
 
 Deno.test("DataQueryService.refreshTypes: re-reads only the given types and keeps the catalog populated", async () => {

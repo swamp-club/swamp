@@ -414,6 +414,33 @@ Deno.test("RuntimeDataPoller: each poll cycle is the root of its own trace", asy
   });
 });
 
+Deno.test("RuntimeDataPoller: a poll cycle that invalidates the catalog says so on its span", async () => {
+  const changed = createMockSyncService({ pullResult: 2 });
+  const unchanged = createMockSyncService({ pullResult: 0 });
+  await withCapturedSpans(async (spans) => {
+    for (const sync of [changed, unchanged]) {
+      const { catalogInvalidate } = createCallbackTrackers();
+      const poller = new RuntimeDataPoller({
+        syncService: sync,
+        catalogInvalidate,
+        pollIntervalMs: 30,
+      });
+      const before = spans.length;
+      poller.start();
+      await waitFor(
+        () => spans.slice(before).some((s) => s.name === "swamp.serve.poll"),
+        "one poll cycle",
+      );
+      await poller.stop();
+    }
+    const marked = spans.filter((s) => s.name === "swamp.serve.poll").map((
+      s,
+    ) => s.attributes["swamp.serve.poll.catalog_invalidated"] === true);
+    assert(marked.includes(true), "the changed pull marks its cycle");
+    assert(marked.includes(false), "an unchanged pull does not");
+  });
+});
+
 Deno.test("RuntimeDataPoller.setPollIntervalMs: a running poller re-arms at the reloaded interval", async () => {
   const sync = createMockSyncService();
   const { catalogInvalidate } = createCallbackTrackers();

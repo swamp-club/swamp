@@ -26,6 +26,9 @@ import { RECORD_KIND_TAG } from "../../domain/data/data.ts";
 
 const logger = getLogger(["swamp", "persistence", "catalog"]);
 
+// a catalog populated before this key existed gains it at its next population
+const POPULATED_ONCE_KEY = "populated_once";
+
 /**
  * is_latest marks the highest promoted version per group; is_step_latest marks
  * each step's latest and is always set on the is_latest row; is_pending is a
@@ -733,8 +736,8 @@ export class CatalogStore {
         this.createSchema();
         this.writeMeta("schema_version", CATALOG_SCHEMA_VERSION);
         this.db.prepare(
-          "DELETE FROM catalog_meta WHERE key = 'populated'",
-        ).run();
+          "DELETE FROM catalog_meta WHERE key IN ('populated', ?)",
+        ).run(POPULATED_ONCE_KEY);
         this.writeMeta("generation", String(this.generation() + 1));
       }
       this.db.exec("COMMIT");
@@ -1772,6 +1775,14 @@ export class CatalogStore {
   }
 
   /**
+   * true once any population completed since the schema was created; an
+   * invalidation keeps it, so its rows are a whole earlier catalog
+   */
+  wasPopulated(): boolean {
+    return this.readMeta(POPULATED_ONCE_KEY) === "true";
+  }
+
+  /**
    * with ifGeneration, does nothing when the catalog was invalidated since: a
    * backfill that walked the disk before the invalidation must not mark it
    * fresh
@@ -1779,17 +1790,19 @@ export class CatalogStore {
   markPopulated(ifGeneration?: number): void {
     if (ifGeneration === undefined) {
       this.writeMeta("populated", "true");
+      this.writeMeta(POPULATED_ONCE_KEY, "true");
       return;
     }
     // One statement, so an invalidation or rebuild committed by another
     // connection cannot land between the generation check and the write.
-    this.db.prepare(
+    const { changes } = this.db.prepare(
       `INSERT OR REPLACE INTO catalog_meta (key, value)
        SELECT 'populated', 'true'
        WHERE CAST(COALESCE(
          (SELECT value FROM catalog_meta WHERE key = 'generation'), '0'
        ) AS INTEGER) = ?`,
     ).run(ifGeneration);
+    if (Number(changes) > 0) this.writeMeta(POPULATED_ONCE_KEY, "true");
   }
 
   invalidate(): void {
