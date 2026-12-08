@@ -1045,6 +1045,71 @@ Deno.test("evaluate: clock reads stay raw so a --last-evaluated replay reads the
   assertEquals(seen.filter((expr) => expr.includes("now(")), []);
 });
 
+Deno.test("evaluate: a forEach whose items read the clock is left for run-time expansion", async () => {
+  const clockIn = "${{ [now().format('%F'), 'fixed'] }}";
+  const workflow = Workflow.fromData({
+    id: "00000000-0000-4000-8000-000000000042",
+    name: "clock-foreach",
+    inputs: {},
+    jobs: [{
+      name: "main",
+      steps: [
+        {
+          name: "per-${{ self.day }}",
+          forEach: { item: "day", in: clockIn },
+          task: {
+            type: "model_method",
+            modelIdOrName: "reader",
+            methodName: "run",
+            inputs: { day: "${{ self.day }}" },
+          },
+        },
+        {
+          name: "plain-${{ self.n }}",
+          forEach: { item: "n", in: "${{ ['a', 'b'] }}" },
+          task: {
+            type: "model_method",
+            modelIdOrName: "reader",
+            methodName: "run",
+            inputs: { n: "${{ self.n }}" },
+          },
+        },
+      ],
+    }],
+  });
+  const evaluator = new CelEvaluator();
+  const deps = makeDeps({
+    findWorkflowByName: () => Promise.resolve(workflow),
+    findWorkflowById: () => Promise.resolve(workflow),
+    passEvaluatorFor: passOver(
+      (expr, ctx) => evaluator.evaluate(expr, ctx),
+      (expr, ctx) => evaluator.evaluateAsync(expr, ctx),
+    ),
+  });
+  const events = await collect<WorkflowEvaluateEvent>(
+    workflowEvaluate(createLibSwampContext(), deps, {
+      workflowIdOrName: workflow.name,
+      inputs: {},
+    }),
+  );
+  const completed = events[events.length - 1] as Extract<
+    WorkflowEvaluateEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  const steps = (completed.data as WorkflowEvaluateItemData).jobs![0].steps;
+  assertEquals(steps.map((step) => step.name), [
+    "per-${{ self.day }}",
+    "plain-a",
+    "plain-b",
+  ]);
+  assertEquals(steps[0].forEach, { item: "day", in: clockIn });
+  assertEquals(
+    (steps[0].task as { inputs: Record<string, unknown> }).inputs,
+    { day: "${{ self.day }}" },
+  );
+});
+
 Deno.test("evaluate: string boolean inputs are coerced to native booleans", async () => {
   const workflow = Workflow.fromData({
     id: "00000000-0000-4000-8000-000000000021",

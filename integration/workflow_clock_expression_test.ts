@@ -102,7 +102,6 @@ function utcDay(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-/** the execution read the clock inside [before, after], not at another time */
 function assertReadWithin(
   execution: Execution,
   before: number,
@@ -254,6 +253,56 @@ Deno.test("clock expressions: swamp workflow evaluate keeps clock reads raw, and
     assertEquals(run.status, "succeeded", JSON.stringify(run.toData()));
     assertEquals(executions.length, 1);
     assertReadWithin(executions[0], before, after);
+  });
+});
+
+Deno.test("clock expressions: forEach items that read the clock are read again on a --last-evaluated replay of workflow evaluate's cache", async () => {
+  await withRepo(async (repo, dir, type, executions) => {
+    const workflow = Workflow.create({
+      name: `clock-each-${crypto.randomUUID()}`,
+      jobs: [Job.create({
+        name: "main",
+        steps: [Step.create({
+          name: "each-${{ self.label }}",
+          forEach: { item: "label", in: "${{ ['a', now().format('%Y')] }}" },
+          task: StepTask.directExecution(
+            type.normalized,
+            "clock-consumer",
+            "run",
+            { since: SINCE, stamp: STAMP, label: "${{ self.label }}" },
+          ),
+        })],
+      })],
+    });
+    await repo.workflowRepo.save(workflow);
+    const events = await collect(workflowEvaluate(
+      createLibSwampContext(),
+      createWorkflowEvaluateDeps(dir, repo.workflowRepo),
+      { workflowIdOrName: workflow.name, inputs: {} },
+    ));
+    assertEquals(events.at(-1)?.kind, "completed");
+    const cached = await new YamlEvaluatedWorkflowRepository(dir)
+      .findByNameWithProvenance(workflow.name);
+    assertExists(cached);
+    assertEquals(cached.workflow.jobs[0].steps.length, 1);
+    assertEquals(
+      cached.workflow.jobs[0].steps[0].forEach?.in,
+      "${{ ['a', now().format('%Y')] }}",
+    );
+
+    const before = Date.now();
+    const run = await runWorkflow(repo, dir, workflow.name, true);
+    const after = Date.now();
+    assertEquals(run.status, "succeeded", JSON.stringify(run.toData()));
+    assertEquals(executions.length, 2);
+    const years = [before, after].map((ms) =>
+      String(new Date(ms).getUTCFullYear())
+    );
+    assertEquals(executions[0].label, "a");
+    assert(years.includes(executions[1].label!), executions[1].label);
+    for (const execution of executions) {
+      assertReadWithin(execution, before, after);
+    }
   });
 });
 

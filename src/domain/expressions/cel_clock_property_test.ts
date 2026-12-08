@@ -91,8 +91,6 @@ Deno.test("formatTimestamp: every directive output has its fixed width", () => {
   );
 });
 
-// cel-js re-parses its zoned wall clock in host local time, which a host
-// daylight-saving gap shifts; early-morning hours are left out for that reason
 Deno.test("formatTimestamp: %H in a zone agrees with cel-js getHours in that zone", () => {
   const env = new Environment({ unlistedVariablesAreDyn: true });
   fc.assert(
@@ -113,7 +111,10 @@ Deno.test("formatTimestamp: %H in a zone agrees with cel-js getHours in that zon
       ),
       (instant, zone) => {
         const hour = Number(formatTimestamp(instant, "%H", zone));
-        fc.pre(hour >= 5 && hour <= 22);
+        // cel-js re-parses the zoned wall clock in host local time, which a
+        // host daylight-saving gap shifts; those instants are skipped
+        const wall = instant.toLocaleString("en-US", { timeZone: zone });
+        fc.pre(new Date(wall).toLocaleString("en-US") === wall);
         const celHour = env.evaluate("t.getHours(z)", { t: instant, z: zone });
         assertEquals(BigInt(hour), celHour);
       },

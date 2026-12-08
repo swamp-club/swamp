@@ -92,7 +92,9 @@ evaluation, the definition pass and the persisted evaluated caches keep it as
 raw `${{ }}`, and it is evaluated when the step or method runs. So
 `swamp workflow evaluate` shows it unresolved, and a `--last-evaluated` replay
 reads the clock again instead of the time the cache was written. Guards and
-assert predicates already evaluate at step time.
+assert predicates already evaluate at step time. `swamp workflow evaluate`
+expands a `forEach` itself, so it leaves one whose `in` reads the clock
+unexpanded, to expand when the step runs.
 
 Each evaluation reads its own instant, so two steps of one run can straddle a
 date boundary. `run.startedAt` is the run's fixed instant:

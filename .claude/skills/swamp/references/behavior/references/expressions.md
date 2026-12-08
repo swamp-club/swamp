@@ -58,9 +58,9 @@ local: ${{ now().format('%F %H:%M %z', 'America/New_York') }}
   (strftime). Any other directive fails the run. The zone defaults to UTC and
   takes an IANA name or a fixed offset such as `'+05:30'`.
 - `now()` is read when the step or method runs, and again on every
-  `--last-evaluated` replay; `swamp workflow evaluate` shows it unresolved. For
-  one instant shared by every step of a workflow run, use
-  `timestamp(run.startedAt)` instead.
+  `--last-evaluated` replay; `swamp workflow evaluate` shows it unresolved and
+  leaves a `forEach` over it unexpanded. For one instant shared by every step of
+  a workflow run, use `timestamp(run.startedAt)` instead.
 - Not available in grant conditions, `swamp data query` predicates or workflow
   run filters, and refused in a sensitive field, as a constant would be.
 
