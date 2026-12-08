@@ -112,8 +112,6 @@ export interface BucketSourceIdentity {
   readonly datastoreType: string;
   readonly namespace?: string;
   readonly datastorePath: string;
-  /** sha256 of the root _control/lineage/ listing, when there is one */
-  readonly lineageSha256?: string;
   /** which bucket; a bucket extension's datastorePath is the checkout's, so it can't tell two apart */
   readonly locator?: BucketLocator;
 }
@@ -160,8 +158,8 @@ export type BucketRunState = "freezing" | "built";
 export interface BucketRunRecord {
   /** written before the migration marker, so a crash can be reverted */
   nonce: string;
-  /** the marker the freeze replaces, as text, or null for none; revert puts it back */
-  readonly priorMarker: string | null;
+  /** the marker the freeze replaces, base64, or null for none; revert puts it back */
+  readonly priorMarkerBase64: string | null;
   readonly freezePointFile: string;
   readReport?: V2BucketReadReport;
 }
@@ -1596,8 +1594,6 @@ export async function revertMigration(
   }
 }
 
-// ---- bucket sources (S3, GCS, any provider with the read-only members) ----
-
 /** the freeze point an authoritative bucket read recorded, beside run.json */
 export const BUCKET_FREEZE_POINT_FILE = "freeze-point.json";
 const REHEARSAL_FREEZE_POINT_FILE = "rehearsal-freeze-point.json";
@@ -1651,7 +1647,6 @@ export interface BucketReadDeps {
   readonly fetchConcurrency?: number;
 }
 
-/** a scratch tree read for this run, the setup that migrates it, and its read */
 async function readBucketTree(
   setup: MigrationSetup,
   deps: BucketReadDeps,
@@ -1867,36 +1862,42 @@ export async function bucketCutOverToBuilt(
     deps.markerStore,
     namespaceHeartbeatStore(deps.service, namespace, () => nonce),
   ];
-  const freeze = await holdBucketFreeze({
-    provider: deps.provider,
-    datastorePath: deps.datastorePath,
-    ...(namespace !== undefined ? { namespace } : {}),
-    markerStore: deps.markerStore,
-    heartbeatStores,
-    modelLockKeys: [...models].sort(),
-    datastoreType: deps.source.identity.datastoreType,
-    extension: deps.extension,
-    writtenBy: deps.writtenBy,
-    ...(deps.scanProcesses !== undefined
-      ? { scanProcesses: deps.scanProcesses }
-      : {}),
-    ...(deps.ttlMs !== undefined ? { ttlMs: deps.ttlMs } : {}),
-    signal: options.signal,
-    // runs under the datastore lock, before the freeze reads the same marker
-    // and replaces it, so the prior is on disk before any marker is written
-    onNonce: async (given) => {
-      nonce = given;
-      const prior = await deps.markerStore.get(DATASTORE_FORMAT_MARKER_KEY);
-      run.state = "freezing";
-      run.source = deps.source;
-      run.bucket = {
-        nonce: given,
-        priorMarker: prior === null ? null : new TextDecoder().decode(prior),
-        freezePointFile: BUCKET_FREEZE_POINT_FILE,
-      };
-      await writeRun(setup.repoDir, run);
-    },
-  });
+  let freeze: BucketFreeze;
+  try {
+    freeze = await holdBucketFreeze({
+      provider: deps.provider,
+      datastorePath: deps.datastorePath,
+      ...(namespace !== undefined ? { namespace } : {}),
+      markerStore: deps.markerStore,
+      heartbeatStores,
+      modelLockKeys: [...models].sort(),
+      datastoreType: deps.source.identity.datastoreType,
+      extension: deps.extension,
+      writtenBy: deps.writtenBy,
+      ...(deps.scanProcesses !== undefined
+        ? { scanProcesses: deps.scanProcesses }
+        : {}),
+      ...(deps.ttlMs !== undefined ? { ttlMs: deps.ttlMs } : {}),
+      signal: options.signal,
+      // runs under the datastore lock, before the freeze reads the same marker
+      // and replaces it, so the prior is on disk before any marker is written
+      onNonce: async (given) => {
+        nonce = given;
+        const prior = await deps.markerStore.get(DATASTORE_FORMAT_MARKER_KEY);
+        run.state = "freezing";
+        run.source = deps.source;
+        run.bucket = {
+          nonce: given,
+          priorMarkerBase64: prior === null ? null : encodeBase64(prior),
+          freezePointFile: BUCKET_FREEZE_POINT_FILE,
+        };
+        await writeRun(setup.repoDir, run);
+      },
+    });
+  } catch (error) {
+    await settleFailedFreeze(setup.repoDir, run, deps.markerStore, nonce);
+    throw error;
+  }
   const signal = AbortSignal.any([options.signal, freeze.signal]);
   let scratch: string | undefined;
   try {
@@ -1961,6 +1962,38 @@ export async function bucketCutOverToBuilt(
     if (scratch !== undefined) await removeTree(scratch);
   }
 }
+
+/**
+ * a freeze that failed to take hold has put its marker back; only a marker
+ * that still names its nonce leaves the run 'freezing' for revert
+ */
+async function settleFailedFreeze(
+  repoDir: string,
+  run: MigrationRunRecord,
+  markerStore: FreezeControlPlane,
+  nonce: string | undefined,
+): Promise<void> {
+  if (run.state !== "freezing") return;
+  const marker = await markerStore.get(DATASTORE_FORMAT_MARKER_KEY);
+  if (nonce !== undefined && marker !== null) {
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(marker));
+      if (parsed?.migrating?.nonce === nonce) return;
+    } catch { /* not this run's marker */ }
+  }
+  run.state = "rehearsed";
+  delete run.bucket;
+  await writeRun(repoDir, run);
+}
+
+// a format marker is at most 64 KiB, so a binary string is fine to encode
+const encodeBase64 = (bytes: Uint8Array) =>
+  btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join(""));
+const decodeBase64 = (text: string) =>
+  Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+
+const bytesEqual = (a: Uint8Array, b: Uint8Array) =>
+  a.length === b.length && a.every((byte, i) => byte === b[i]);
 
 function assertMigrationExtension(deps: BucketCutOverDeps): void {
   const version = deps.extension.version;
@@ -2047,14 +2080,17 @@ export async function revertBucketRun(
       `Migration run ${run.runId} is still running in another process (${held.hostname}, pid ${held.pid}): it holds the v2 lock. Stop it, or wait for its lock to expire, then revert. Nothing was changed.`,
     );
   }
-  const prior = run.bucket?.priorMarker ?? null;
+  const recordedPrior = run.bucket?.priorMarkerBase64 ?? null;
+  const prior = recordedPrior === null ? null : decodeBase64(recordedPrior);
   const bytes = await deps.markerStore.get(DATASTORE_FORMAT_MARKER_KEY);
-  const text = bytes === null ? null : new TextDecoder().decode(bytes);
-  // absent, or still the marker the freeze read: it never wrote its own
-  if (text !== null && text !== prior) {
+  // no marker is v2's own state; one equal to the prior means the freeze
+  // never wrote its own
+  if (bytes !== null && !(prior !== null && bytesEqual(bytes, prior))) {
     let marker: { movedTo?: unknown; migrating?: { nonce?: unknown } };
     try {
-      marker = JSON.parse(text);
+      marker = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      );
     } catch {
       throw new MigrationRefusedError(
         `The datastore's format marker is not valid JSON, so revert can't tell whose it is. Nothing was changed.`,
@@ -2074,11 +2110,7 @@ export async function revertBucketRun(
           : `The datastore's format marker is neither the one migration run ${run.runId} replaced nor its own; something else rewrote it. Nothing was changed.`,
       );
     }
-    const restored = await restoreMarker(
-      deps.markerStore,
-      nonce,
-      prior === null ? null : new TextEncoder().encode(prior),
-    );
+    const restored = await restoreMarker(deps.markerStore, nonce, prior);
     if (!restored) {
       throw new MigrationRefusedError(
         `The datastore's migration marker changed while revert ran; run revert again. Nothing was changed.`,
@@ -2096,7 +2128,6 @@ function sortedIdentity(identity: BucketSourceIdentity) {
     datastoreType: identity.datastoreType,
     namespace: identity.namespace ?? null,
     datastorePath: identity.datastorePath,
-    lineageSha256: identity.lineageSha256 ?? null,
     bucket: identity.locator?.bucket ?? null,
     prefix: identity.locator?.prefix ?? null,
     endpoint: identity.locator?.endpoint ?? null,
@@ -2114,7 +2145,6 @@ function describeIdentity(identity: BucketSourceIdentity): string {
   }${identity.namespace ? ` (namespace ${identity.namespace})` : ""}`;
 }
 
-/** reads the run record for a command that dispatches on its source */
 export async function readMigrationRun(
   repoDir: string,
   runId: string,

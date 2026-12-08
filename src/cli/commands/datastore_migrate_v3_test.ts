@@ -261,7 +261,7 @@ async function leaveFrozen(repoDir: string, remote: InMemoryRemote) {
   run.state = "built";
   run.bucket = {
     nonce: "frozen-nonce",
-    priorMarker: null,
+    priorMarkerBase64: null,
     freezePointFile: "freeze-point.json",
   };
   await Deno.writeTextFile(runFile, JSON.stringify(run));
@@ -320,7 +320,7 @@ Deno.test("datastore migrate-v3: a bucket config that names no bucket refuses", 
           repoDir,
         ]),
       Error,
-      "config has none",
+      "config has no bucket set",
     );
   }, { noBucket: true });
 });
@@ -352,4 +352,52 @@ Deno.test("datastore migrate-v3: a namespace alone in its bucket rehearses", asy
       repoDir,
     ]);
   }, { namespace: "team", namespaces: ["team"] });
+});
+
+Deno.test("datastore migrate-v3: a bucket config already at format 3 refuses before reading the bucket", async () => {
+  await withBucketRepo(async (repoDir) => {
+    const markerPath = join(repoDir, ".swamp.yaml");
+    await Deno.writeTextFile(
+      markerPath,
+      (await Deno.readTextFile(markerPath)).replace(
+        "  config:",
+        "  format: 3\n  config:",
+      ),
+    );
+    await assertRejects(
+      () =>
+        migrateV3([
+          "rehearse",
+          "--target",
+          join(repoDir, "v3"),
+          "--repo-dir",
+          repoDir,
+        ]),
+      Error,
+      "already v3",
+    );
+  });
+});
+
+Deno.test("datastore migrate-v3: --full-read on a filesystem datastore refuses", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 100, keep: 10 },
+  ]);
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date(0).toISOString(),
+  });
+  await assertRejects(
+    () =>
+      migrateV3([
+        "rehearse",
+        "--target",
+        join(store.repoDir, "v3"),
+        "--full-read",
+        "--repo-dir",
+        store.repoDir,
+      ]),
+    Error,
+    "--full-read reads a bucket datastore",
+  );
 });

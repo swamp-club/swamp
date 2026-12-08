@@ -508,6 +508,39 @@ Deno.test("revertMigration: a bucket run puts back the exact marker the freeze r
   assertEquals(w.remote.controlPlaneRecords().get(MARKER), prior);
 });
 
+Deno.test("bucketCutOverToBuilt: a freeze that fails to write its marker leaves the run rehearsed, to rehearse again", async () => {
+  await using w = await world();
+  await rehearseBucketMigration(w.setup, w.deps, {
+    signal: signal(),
+    verify: okVerify,
+  });
+  const store = w.deps.markerStore;
+  const failing: BucketCutOverDeps = {
+    ...w.deps,
+    markerStore: {
+      get: (key) => store.get(key),
+      list: (prefix) => store.list(prefix),
+      delete: (key) => store.delete(key),
+      put: (key, bytes) =>
+        key === DATASTORE_FORMAT_MARKER_KEY
+          ? Promise.reject(new Error("the bucket refused the write"))
+          : store.put(key, bytes),
+    },
+  };
+  await assertRejects(
+    () => bucketCutOverToBuilt(w.setup, failing, { signal: signal() }),
+    Error,
+    "refused the write",
+  );
+  const run = await readMigrationRun(w.setup.repoDir, "run-1");
+  assertEquals(run?.state, "rehearsed");
+  assertEquals(run?.bucket, undefined);
+  await rehearseBucketMigration(w.setup, w.deps, {
+    signal: signal(),
+    verify: okVerify,
+  });
+});
+
 Deno.test("cutOverMigration: a bucket source refuses until the seed and switch steps exist", async () => {
   await using w = await world();
   await assertRejects(

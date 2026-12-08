@@ -108,13 +108,13 @@ export interface DatastoreSyncOptions {
    * `DatastoreSyncService.markDirty` JSDoc for the full contract.
    */
   relPath?: string;
-  /** Domain-level sync context, passed when the extension advertises scopedSync. */
   /**
    * For `fetchContent`: a "migration in progress" format marker (its
    * `migrating.nonce` set) passes only when that nonce equals this. Every
    * other marker, nonce and caller still refuses as before.
    */
   migrationNonce?: string;
+  /** Domain-level sync context, passed when the extension advertises scopedSync. */
   context?: SyncContext;
   /**
    * When `true`, `pullChanged` should download only metadata files

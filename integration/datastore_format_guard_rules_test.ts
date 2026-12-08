@@ -167,8 +167,8 @@ const GUARDED_PINNED = [
   // reads the target's marker first and goes on only for an empty prefix,
   // which it then marks format 3, or a prefix its own seed id marked
   "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts:seedV3BucketDatastore (x2)",
-  // takes no lock and writes nothing; every read it makes runs the strict
-  // format read first, and the freeze checks the marker before it writes
+  // takes no lock and writes no datastore state; every read it makes runs the
+  // strict format read first, and the freeze checks the marker before it writes
   "src/cli/commands/datastore_migrate_v3.ts:bucketContext (x3)",
   // only inspects the lock a live freeze would hold; writes no more than the
   // marker its own run replaced or wrote

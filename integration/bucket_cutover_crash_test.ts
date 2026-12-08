@@ -31,6 +31,7 @@ import type {
   CrashRequest,
 } from "./bucket_cutover_crash_worker.ts";
 import { startLoadedWorker } from "./graph_worker.ts";
+import { v2StoreFixture } from "../src/infrastructure/datastore_v3/migration/v2_store_fixture.ts";
 
 const noScan = () => Promise.resolve([]);
 
@@ -83,6 +84,9 @@ for (const crashAt of ["before-marker", "after-marker"] as const) {
     sanitizeOps: false,
     fn: async () => {
       const root = await Deno.makeTempDir({ prefix: "swamp-bucket-crash-" });
+      await using store = await v2StoreFixture([
+        { kind: "save", model: 0, name: 0, bytes: 100, keep: 10 },
+      ]);
       const repoDir = join(root, "repo");
       const markerDir = join(root, "bucket");
       const lockRoot = join(root, "locks");
@@ -111,6 +115,7 @@ for (const crashAt of ["before-marker", "after-marker"] as const) {
             crashAt,
             ttlMs: 1_500,
             identity: identityAt(lockRoot),
+            v2DatastoreRoot: store.datastoreRoot,
           } satisfies CrashRequest,
         );
         assertEquals(await reported, { crashed: crashAt });
@@ -118,7 +123,7 @@ for (const crashAt of ["before-marker", "after-marker"] as const) {
 
         const run = await readMigrationRun(repoDir, "crash");
         assertEquals(run?.state, "freezing");
-        assertEquals(run?.bucket?.priorMarker, prior);
+        assertEquals(run?.bucket?.priorMarkerBase64, btoa(prior));
         const current = new TextDecoder().decode(
           (await markerStore.get("datastore-format"))!,
         );

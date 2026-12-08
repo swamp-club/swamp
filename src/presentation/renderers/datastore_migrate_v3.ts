@@ -156,8 +156,13 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               .info`Read ${data.filesRead} files, ${data.bytesRead} bytes`;
             if (data.bucketRead !== undefined) {
               const read = data.bucketRead;
-              logger
-                .info`From the bucket (${read.mode}, advisory): ${read.trustedByVersion} cached files trusted by version, ${read.trustedByMd5} by MD5, ${read.fetched} fetched; ${read.controlPlaneFiles} control-plane files`;
+              if (read.mode === "rehearsal") {
+                logger
+                  .info`From the bucket, without its lock (advisory): ${read.trustedByVersion} cached files trusted by version, ${read.trustedByMd5} by MD5, ${read.fetched} fetched; ${read.controlPlaneFiles} control-plane files`;
+              } else {
+                logger
+                  .info`From the bucket, under the freeze: ${read.trustedByVersion} cached files trusted by version, ${read.trustedByMd5} by MD5, ${read.fetched} fetched; ${read.controlPlaneFiles} control-plane files`;
+              }
               if (read.droppedNoObject > 0 || read.droppedFromCache > 0) {
                 logger
                   .info`Left out: ${read.droppedNoObject} index entries with no object, ${read.droppedFromCache} cache files no longer in the index`;
