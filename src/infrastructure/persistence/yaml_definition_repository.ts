@@ -1407,7 +1407,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     this.saveObserver = observer;
   }
 
-  // for a save another repository instance made under the same roots
+  // public so another repository's saves under the same roots can be forwarded
   async noteSaved(path: string): Promise<void> {
     await this.saveObserver?.(path);
   }

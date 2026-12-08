@@ -1606,7 +1606,7 @@ Deno.test("DefinitionIdIndex: no sweep runs before the reverify interval, and a 
       const validates = spans.filter((s) =>
         s.name === "swamp.serve.definition_index.validate"
       );
-      // detached from the request: a root of its own, linked to the check
+      // detached from the request
       assertEquals(verify.parentSpanId, undefined);
       assertEquals(
         verify.links.map((l) => l.context.spanId),
@@ -2245,7 +2245,7 @@ Deno.test("DefinitionIdIndex: overlapping passes that read the same keys leave t
   });
 });
 
-// a type directory large enough to defer, listed once, then written to
+// a type directory large enough to defer, already listed once
 async function deferredFixture(
   dir: string,
   options: DefinitionIdIndexOptions = {},
@@ -2611,12 +2611,12 @@ Deno.test("DefinitionIdIndex.noteWritten: a save noted while its directory is be
 
 Deno.test("DefinitionIdIndex.noteWritten: does nothing before its directory is listed, and a failure to read the file does not reach the save", async () => {
   await withTempDir(async (dir) => {
-    let failing: string | undefined;
+    const failing = { path: undefined as string | undefined };
     const stats = countingStats();
     const { auto, counter, index } = fixture(dir, {
       ...stats.options,
       lstat: (path) =>
-        path === failing
+        path === failing.path
           ? Promise.reject(new Deno.errors.PermissionDenied("denied"))
           : stats.options.lstat!(path),
     });
@@ -2629,7 +2629,7 @@ Deno.test("DefinitionIdIndex.noteWritten: does nothing before its directory is l
     await index.begin();
     const denied = join(typeDir, "denied.yaml");
     await writeDefinition(denied, crypto.randomUUID(), "denied");
-    failing = denied;
+    failing.path = denied;
     await index.noteWritten(denied);
   });
 });

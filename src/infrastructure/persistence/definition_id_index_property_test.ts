@@ -302,7 +302,7 @@ async function assertMatchesScan(
 }
 
 /**
- * every directory defers: a lookup by name or id may miss what changed since a
+ * every eligible directory defers: a lookup by name or id may miss what changed since a
  * listing, but never answers with what a scan does not find, and an owner
  * lookup still answers as the unswept index does
  */
@@ -449,6 +449,6 @@ Deno.test("DefinitionIdIndex: a regular file overwritten in place to declare ano
   }
 });
 
-Deno.test("DefinitionIdIndex: with every directory deferred, lookups by name and id answer only what a scan finds, and owner lookups answer as without deferral", async () => {
+Deno.test("DefinitionIdIndex: with every eligible directory deferred, lookups by name and id answer only what a scan finds, and owner lookups answer as without deferral", async () => {
   await assertDeferredSound(50);
 });
