@@ -3156,7 +3156,11 @@ export async function followServeCompactionAtCommandEnd(
  * and the sync and lease releases are bounded
  */
 export async function closeV3Datastores(
-  options: { readonly storageUnreachable?: boolean } = {},
+  options: {
+    readonly storageUnreachable?: boolean;
+    /** a published log must stay exactly as written until it is verified */
+    readonly skipCompaction?: boolean;
+  } = {},
 ): Promise<void> {
   // copy work a take left running must not reopen a handle after the close
   const follows = [...repoState().follows.values()];
@@ -3242,7 +3246,11 @@ export async function closeV3Datastores(
   // a writer folds history the policy does not retain before it lets go of the
   // lock: compaction is the single writer's
   await withSpan("swamp.datastore.v3.close.compact", {}, async () => {
-    for (const handle of unreachable ? [] : handles) {
+    for (
+      const handle of unreachable || options.skipCompaction === true
+        ? []
+        : handles
+    ) {
       const blocker = await v3CompactionBlocker(handle);
       if (blocker === "sidecar_gone") {
         logger

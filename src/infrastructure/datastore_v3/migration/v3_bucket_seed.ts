@@ -289,7 +289,7 @@ export async function seedV3BucketDatastore(
       }))?.lineageFence;
     }
   } finally {
-    await closeV3Datastores();
+    await closeV3Datastores({ skipCompaction: true });
   }
   const publishMs = performance.now() - publishStarted;
   await progress("published");
