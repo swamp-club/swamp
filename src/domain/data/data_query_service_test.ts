@@ -8488,3 +8488,195 @@ Deno.test("DataQueryService.refreshTypes: removes a refreshed type's rows a pull
   );
   assertEquals(catalog.isPopulated(), true);
 });
+
+/** the WHERE clauses each catalog read is given; a whole-catalog read throws */
+function spyCatalogReads(catalog: CatalogStore): string[] {
+  const clauses: string[] = [];
+  const iterateFiltered = catalog.iterateFiltered.bind(catalog);
+  catalog.iterate = () => {
+    throw new Error("read the whole catalog");
+  };
+  catalog.iterateFiltered = (whereClause, params) => {
+    clauses.push(whereClause);
+    return iterateFiltered(whereClause, params);
+  };
+  return clauses;
+}
+
+function seedRunRows(catalog: CatalogStore): void {
+  let n = 0;
+  for (const run of ["run-a", "run-b"]) {
+    for (const job of ["build", "test"]) {
+      for (const step of ["compile", "lint"]) {
+        for (let version = 1; version <= 3; version++) {
+          n++;
+          catalog.upsert(makeRow({
+            id: `00000000-0000-1000-8000-${String(n).padStart(12, "0")}`,
+            data_name: "log",
+            version: n,
+            is_latest: 0,
+            workflow_run_id: run,
+            job_name: job,
+            step_name: step,
+            model_id: `model-${job}-${step}`,
+          }));
+          catalog.upsert(makeRow({
+            id: `00000000-0000-1000-9000-${String(n).padStart(12, "0")}`,
+            data_name: `item-${version}`,
+            version,
+            is_latest: 1,
+            workflow_run_id: run,
+            job_name: job,
+            step_name: step,
+            model_id: `model-${run}-${job}-${step}`,
+          }));
+        }
+      }
+    }
+  }
+  catalog.upsert(makeRow({ id: "uuid-no-run", data_name: "log" }));
+}
+
+const runKeys = (records: unknown) =>
+  (records as DataRecord[])
+    .map((r) =>
+      `${r.workflowRunId}/${r.jobName}/${r.stepName}/${r.name}@${r.version}`
+    )
+    .sort();
+
+Deno.test("DataQueryService pushdown: run, job, step, history name and version equalities return the same rows as CEL evaluation (swamp-club#5547)", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  seedRunRows(catalog);
+
+  // `|| false` keeps each equality out of the top-level conjuncts, so the
+  // second predicate of each pair is evaluated per row with no pushdown.
+  const pairs: [string, string][] = [
+    ['workflowRunId == "run-a"', '(workflowRunId == "run-a" || false)'],
+    ['jobName == "test"', '(jobName == "test" || false)'],
+    ['stepName == "lint"', '(stepName == "lint" || false)'],
+    ['workflowRunId == ""', '(workflowRunId == "" || false)'],
+    [
+      'name == "log" && version >= 0',
+      '(name == "log" || false) && version >= 0',
+    ],
+    ["version == 2", "(version == 2 || false)"],
+    [
+      'workflowRunId == "run-b" && jobName == "test" && stepName == "compile" && name == "log" && version == 21',
+      '(workflowRunId == "run-b" || false) && (jobName == "test" || false) && (stepName == "compile" || false) && (name == "log" || false) && (version == 21 || false)',
+    ],
+    [
+      'workflowRunId == "run-a" && isLatest == false',
+      '(workflowRunId == "run-a" || false) && isLatest == false',
+    ],
+  ];
+  for (const [pushed, unpushed] of pairs) {
+    const expected = runKeys(service.querySync(unpushed));
+    assertEquals(runKeys(service.querySync(pushed)), expected, pushed);
+  }
+  assertEquals(
+    runKeys(
+      service.querySync(
+        'workflowRunId == "run-b" && jobName == "test" && stepName == "compile" && name == "log" && version == 21',
+      ),
+    ),
+    ["run-b/test/compile/log@21"],
+  );
+  catalog.close();
+});
+
+Deno.test("DataQueryService pushdown: the dashboard step-log predicate filters every field in SQL, never reading the whole catalog (swamp-club#5547)", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  seedRunRows(catalog);
+  const clauses = spyCatalogReads(catalog);
+
+  const rows = service.querySync(
+    'workflowRunId == "run-a" && jobName == "build" && stepName == "lint" && name == "log" && version == 5',
+    { select: '{"content": content}', limit: 1 },
+  );
+  assertEquals(rows.length, 1);
+  assertEquals(clauses, [
+    "workflow_run_id = ? AND job_name = ? AND step_name = ? AND data_name = ? AND version = ?",
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService pushdown: a latest read pushes run columns but leaves name in CEL (swamp-club#5547)", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  seedRunRows(catalog);
+  const clauses = spyCatalogReads(catalog);
+
+  assertEquals(
+    runKeys(
+      service.querySync(
+        'workflowRunId == "run-a" && jobName == "test" && stepName == "lint" && name == "item-2"',
+      ),
+    ),
+    ["run-a/test/lint/item-2@2"],
+  );
+  assertEquals(clauses, [
+    "is_latest = ? AND workflow_run_id = ? AND job_name = ? AND step_name = ?",
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService pushdown: a literal run id and latestRun() are both applied (swamp-club#5547)", async () => {
+  using t = setupLatestRunTest();
+  const { catalog, service } = t;
+  const resolver = resolverOf({ deploy: "run-new" });
+  const clauses = spyCatalogReads(catalog);
+  assertEquals(
+    runIds(
+      await service.query(
+        'workflowRunId == latestRun("deploy") && workflowRunId == "run-new"',
+        { latestRunResolver: resolver.resolve },
+      ),
+    ),
+    ["run-new"],
+  );
+  assertEquals(
+    await service.query(
+      'workflowRunId == latestRun("deploy") && workflowRunId == "run-old"',
+      { latestRunResolver: resolver.resolve },
+    ),
+    [],
+  );
+  assertEquals(clauses, [
+    "is_latest = ? AND workflow_run_id = ? AND workflow_run_id = ?",
+    "is_latest = ? AND workflow_run_id = ? AND workflow_run_id = ?",
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService rename forwards: a latest read by the old name scoped to a run still follows the forward (swamp-club#5547)", async () => {
+  using t = setupRenameTest();
+  const { catalog, service, dataRepo, type, rename } = t;
+  const modelId = crypto.randomUUID();
+  const runId = crypto.randomUUID();
+  const data = Data.create({
+    name: "old",
+    contentType: "text/plain",
+    lifetime: "infinite",
+    garbageCollection: 10,
+    tags: { type: "resource", modelName: "ingest" },
+    ownerDefinition: {
+      ownerType: "model-method",
+      ownerRef: "test",
+      workflowRunId: runId,
+    },
+  });
+  await dataRepo.save(type, modelId, data, new TextEncoder().encode("old"));
+  await rename(modelId, "old", "new");
+  const clauses = spyCatalogReads(catalog);
+
+  assertEquals(
+    names(
+      service.querySync(`workflowRunId == "${runId}" && name == "old"`),
+    ),
+    ["new"],
+  );
+  assertEquals(clauses.some((c) => c.includes("data_name")), false);
+  catalog.close();
+});
