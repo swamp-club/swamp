@@ -94,6 +94,7 @@ import {
   type ReadableSpan,
   withCapturedSpans,
 } from "../tracing/span_test_helpers.ts";
+import { SpanStatusCode } from "../tracing/mod.ts";
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const tempDir = await Deno.makeTempDir();
@@ -4796,6 +4797,24 @@ Deno.test("YamlWorkflowRunRepository: a runs directory with no run records emits
     await Deno.writeTextFile(join(runsDir, "notes.txt"), "not a run");
     await Deno.writeTextFile(join(runsDir, "workflow-run-x.yml"), "x: 1");
     await assertNoReadSummariesSpan(repo, workflow.id);
+  });
+});
+
+Deno.test("YamlWorkflowRunRepository: a runs directory that cannot be listed still records a failed read_summaries span", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createWorkflowWithId(crypto.randomUUID(), "unlistable");
+    const runsDir = runsDirOf(dir, workflow.id);
+    await ensureDir(dirname(runsDir));
+    await Deno.writeTextFile(runsDir, "a file where the directory belongs");
+
+    await withCapturedSpans(async (spans) => {
+      await assertRejects(() => repo.findAllSummariesByWorkflowId(workflow.id));
+      const read = findSpan(spans, "swamp.workflow_runs.read_summaries");
+      assertEquals(read.attributes["workflow.id"], workflow.id);
+      assertEquals(read.attributes["workflow_runs.records_read"], 0);
+      assertEquals(read.status.code, SpanStatusCode.ERROR);
+    });
   });
 });
 

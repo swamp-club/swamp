@@ -466,23 +466,31 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     workflowId: WorkflowId,
     open: OpenFile = openDirectly,
   ): Promise<WorkflowRunSummary[]> {
-    // the span starts here so it covers the listing and any permit wait
-    const startTime = performance.timeOrigin + performance.now();
+    // wall clock, as the SDK ends a span given a start time with Date.now();
+    // taken here so the span covers the listing and any permit wait
+    const startTime = Date.now();
     const dir = this.getRunsDir(workflowId);
+    const traced = (
+      fn: (tally: RecordReadTally) => Promise<WorkflowRunSummary[]>,
+    ) =>
+      withRecordReadSpan(
+        "swamp.workflow_runs.read_summaries",
+        { "workflow.id": workflowId },
+        fn,
+        startTime,
+      );
     let records: Deno.DirEntry[];
     try {
       records = (await open(() => readDirSorted(dir))).filter(isYamlRunFile);
     } catch (error) {
       if (error instanceof Deno.errors.NotFound) return [];
-      throw error;
+      // a failed listing still gets a span, carrying the error and workflow.id
+      return await traced(() => Promise.reject(error));
     }
-    // never-run workflows land here on every sweep; a zero-record span says nothing
+    // a directory can exist with no run records; a zero-record span says nothing
     if (records.length === 0) return [];
-    return await withRecordReadSpan(
-      "swamp.workflow_runs.read_summaries",
-      { "workflow.id": workflowId },
-      (tally) => this.readSummariesUntraced(dir, records, tally, open),
-      startTime,
+    return await traced((tally) =>
+      this.readSummariesUntraced(dir, records, tally, open)
     );
   }
 

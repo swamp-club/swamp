@@ -199,8 +199,9 @@ work is the root of its own trace:
 - **Scheduled fire**: `swamp.scheduled.fire`, with the workflow run under it.
 - **Continuation sweep pass**: `swamp.serve.continuation_sweep`, with
   `swamp.serve.continuation_sweep.boot`, `.workflows` (workflows listed),
-  `.examined` (suspended runs looked at) and `.launched`. Run-record reads the
-  pass makes nest under it; a run it continues starts its own trace.
+  `.examined` (suspended runs looked at) and `.launched`. The listing of each
+  workflow's suspended runs nests under it; continuing a run, and the run
+  itself, start their own trace.
 - **WebSocket or queued webhook run without `traceparent`**: the run's own top
   span. With `traceparent`, the run joins the caller's trace.
 - **Other loops** (heartbeats, GC, audit flushes, token revalidation): no span

@@ -179,7 +179,7 @@ export function withSpan<T>(
   return runInSpan(name, { attributes }, fn);
 }
 
-/** startTime is epoch milliseconds, for a span opened only after a cheap check found work */
+/** startTime is wall-clock epoch milliseconds (Date.now()), for a span opened only after a cheap check found work */
 export function withSpanSince<T>(
   name: string,
   attributes: Attributes,
