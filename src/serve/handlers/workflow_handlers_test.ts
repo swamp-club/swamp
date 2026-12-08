@@ -2673,7 +2673,7 @@ Deno.test("handleWorkflowRunSummary: traces the summary, its run selection and s
   });
 });
 
-Deno.test("handleWorkflowApprovals: traces the approvals read, its definitions load, authorization and send under the request span", async () => {
+Deno.test("handleWorkflowApprovals: traces the approvals read, its suspended-run find and definitions load, authorization and send under the request span", async () => {
   await withHistoryRepo(async (dir) => {
     const workflow = await seedHistoryRun(dir);
     const ctx = {
@@ -2686,7 +2686,7 @@ Deno.test("handleWorkflowApprovals: traces the approvals read, its definitions l
       ...ctx.repoContext,
       workflowRepo: {
         ...ctx.repoContext.workflowRepo,
-        findAll: () => Promise.resolve([workflow]),
+        findById: () => Promise.resolve(workflow),
       },
       workflowRunRepo: new YamlWorkflowRunRepository(dir),
     };
@@ -2712,12 +2712,14 @@ Deno.test("handleWorkflowApprovals: traces the approvals read, its definitions l
         "swamp.serve.authorize",
         "swamp.serve.response.send",
       ]);
+      const approvals = findSpan(spans, "swamp.workflow.approvals");
+      const find = findSpan(spans, "swamp.workflow.suspended_runs.find");
       const load = findSpan(spans, "swamp.workflow.definitions.load");
-      assertEquals(
-        isChildOf(load, findSpan(spans, "swamp.workflow.approvals")),
-        true,
-      );
-      assertEquals(load.attributes["workflows.count"], 1);
+      assertEquals(isChildOf(find, approvals), true);
+      assertEquals(isChildOf(load, approvals), true);
+      // the seeded run is not suspended, so no definition is read
+      assertEquals(find.attributes["runs.count"], 0);
+      assertEquals(load.attributes["workflows.count"], 0);
     });
   });
 });
@@ -2909,13 +2911,13 @@ Deno.test("handleWorkflowApprovals: with authorization off every gate can be dec
 class SignalRecordingRunRepository extends YamlWorkflowRunRepository {
   readonly signals: Array<AbortSignal | undefined> = [];
 
-  override findByStatus(
-    workflowId: WorkflowId,
-    status: string,
+  override findGlobalByStatus(
+    status: string | string[],
+    since?: Date,
     signal?: AbortSignal,
   ) {
     this.signals.push(signal);
-    return super.findByStatus(workflowId, status, signal);
+    return super.findGlobalByStatus(status, since, signal);
   }
 }
 

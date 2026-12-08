@@ -706,6 +706,14 @@ shows the run id, suspended-at time, inputs digest, and ready-to-run
 `SWAMP_SERVE_URL` / `SWAMP_SERVER_URL` through the read-only
 `workflow.approvals` wire-protocol endpoint (`read` authorization verb).
 
+The listing finds suspended runs before it reads any definition: one
+`findGlobalByStatus("suspended")` pass over the workflows that have runs,
+bounded by the search scan permits and cancelled with the request, then
+`findById` for each workflow one of those runs belongs to. With nothing
+suspended it reads no definition, which matters because the dashboard sidebar
+asks for it on every page. Rows are ordered by workflow name, then oldest run
+first. A suspended run whose definition is gone is not listed.
+
 **Programmatic gate control (not wired):** `MethodContext` declares
 `context.approveWorkflowGate()` / `context.rejectWorkflowGate()`, but nothing in
 production builds the `WorkflowGateService` behind them.

@@ -136,14 +136,6 @@ export type WorkflowApprovalsEvent =
 export interface WorkflowApprovalsDeps {
   workflowRepo: WorkflowRepository;
   runRepo: WorkflowRunRepository;
-  /**
-   * the listing passes its context's signal so a cancelled request stops
-   * reading the runs
-   */
-  findSuspendedRuns?: (
-    workflowId: WorkflowId,
-    signal?: AbortSignal,
-  ) => Promise<WorkflowRun[]>;
   findEvaluatedWorkflow?: (
     workflowId: WorkflowId,
   ) => Promise<Workflow | null>;
@@ -152,15 +144,27 @@ export interface WorkflowApprovalsDeps {
 export function createWorkflowApprovalsDeps(
   workflowRepo: WorkflowRepository,
   runRepo: WorkflowRunRepository,
-  findSuspendedRuns?: (
-    workflowId: WorkflowId,
-    signal?: AbortSignal,
-  ) => Promise<WorkflowRun[]>,
   findEvaluatedWorkflow?: (
     workflowId: WorkflowId,
   ) => Promise<Workflow | null>,
 ): WorkflowApprovalsDeps {
-  return { workflowRepo, runRepo, findSuspendedRuns, findEvaluatedWorkflow };
+  return { workflowRepo, runRepo, findEvaluatedWorkflow };
+}
+
+interface SuspendedWorkflow {
+  workflow: Workflow;
+  runs: WorkflowRun[];
+}
+
+/** rows go by workflow name, then oldest run first */
+function byStartThenId(a: WorkflowRun, b: WorkflowRun): number {
+  const at = a.startedAt?.getTime() ?? 0;
+  const bt = b.startedAt?.getTime() ?? 0;
+  return at !== bt ? at - bt : compareText(a.id, b.id);
+}
+
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 export async function* workflowApprovals(
@@ -174,13 +178,51 @@ export async function* workflowApprovals(
       yield { kind: "resolving" };
 
       const logger = getLogger(["swamp", "workflow", "approvals"]);
+      // runs first, so a definition is read only when one of its runs is
+      // suspended: with nothing suspended this costs one pass of the run indexes
+      const runsByWorkflow = await withSpan(
+        "swamp.workflow.suspended_runs.find",
+        {},
+        async (span) => {
+          const found = await deps.runRepo.findGlobalByStatus(
+            "suspended",
+            undefined,
+            ctx.signal,
+          );
+          span.setAttribute("runs.count", found.length);
+          const grouped = new Map<WorkflowId, WorkflowRun[]>();
+          for (const { run, workflowId } of found) {
+            const runs = grouped.get(workflowId);
+            if (runs) runs.push(run);
+            else grouped.set(workflowId, [run]);
+          }
+          return grouped;
+        },
+      );
       const workflows = await withSpan(
         "swamp.workflow.definitions.load",
         {},
         async (span) => {
-          const found = await deps.workflowRepo.findAll();
-          span.setAttribute("workflows.count", found.length);
-          return found;
+          const loaded: SuspendedWorkflow[] = [];
+          for (const [workflowId, runs] of runsByWorkflow) {
+            ctx.signal.throwIfAborted();
+            let workflow: Workflow | null;
+            try {
+              workflow = await deps.workflowRepo.findById(workflowId);
+            } catch (error) {
+              // findAll skipped a broken definition: one must not fail the listing
+              logger
+                .warn`Skipping suspended runs of workflow ${workflowId}: its definition cannot be read: ${error}`;
+              continue;
+            }
+            // a run whose definition is gone has no gate to list
+            if (!workflow) continue;
+            loaded.push({ workflow, runs: runs.sort(byStartThenId) });
+          }
+          span.setAttribute("workflows.count", loaded.length);
+          return loaded.sort((a, b) =>
+            compareText(a.workflow.name, b.workflow.name)
+          );
         },
       );
       let suspendedRuns = 0;
@@ -208,11 +250,7 @@ export async function* workflowApprovals(
         },
       });
 
-      for (const workflow of workflows) {
-        const runs = deps.findSuspendedRuns
-          ? await deps.findSuspendedRuns(workflow.id, ctx.signal)
-          : await deps.runRepo.findAllByWorkflowId(workflow.id);
-
+      for (const { workflow, runs } of workflows) {
         let evaluatedWorkflow: Workflow | null | undefined;
 
         for (const run of runs) {

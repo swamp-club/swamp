@@ -1921,6 +1921,42 @@ Deno.test("findGlobalByStatus: returns only runs matching the target status", as
   });
 });
 
+Deno.test("findGlobalByStatus: finds the same runs with a live signal as without one", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const running = WorkflowRun.create(workflow);
+    running.start();
+    await repo.save(workflow.id, running);
+
+    const found = await repo.findGlobalByStatus(
+      "running",
+      undefined,
+      new AbortController().signal,
+    );
+
+    assertEquals(found.map((f) => f.run.id), [running.id]);
+  });
+});
+
+Deno.test("findGlobalByStatus: an aborted signal rejects with its reason", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const running = WorkflowRun.create(workflow);
+    running.start();
+    await repo.save(workflow.id, running);
+    const controller = new AbortController();
+    controller.abort(new DOMException("client went away", "AbortError"));
+
+    await assertRejects(
+      () => repo.findGlobalByStatus("running", undefined, controller.signal),
+      DOMException,
+      "client went away",
+    );
+  });
+});
+
 Deno.test("findGlobalByStatus: accepts array of statuses", async () => {
   await withTempDir(async (dir) => {
     const repo = new YamlWorkflowRunRepository(dir);

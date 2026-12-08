@@ -724,10 +724,12 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     return found.filter((result) => result !== undefined);
   }
 
-  private async scanWorkflowIds(): Promise<WorkflowId[]> {
+  private async scanWorkflowIds(
+    open: OpenFile = openUnderSearchPermit,
+  ): Promise<WorkflowId[]> {
     let entries: Deno.DirEntry[];
     try {
-      entries = await openUnderSearchPermit(() => readDirSorted(this.baseDir));
+      entries = await open(() => readDirSorted(this.baseDir));
     } catch (error) {
       if (error instanceof Deno.errors.NotFound) return [];
       throw error;
@@ -811,12 +813,17 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
   async findGlobalByStatus(
     status: string | string[],
     since?: Date,
+    signal?: AbortSignal,
   ): Promise<{ run: WorkflowRun; workflowId: WorkflowId }[]> {
     const statuses = Array.isArray(status) ? status : [status];
     const statusSet = new Set(statuses);
     const sinceMs = since?.getTime();
+    const open: OpenFile = signal === undefined
+      ? openUnderSearchPermit
+      : (opened) => withScanPermit("search", opened, signal);
 
-    const workflowIds = await this.scanWorkflowIds();
+    signal?.throwIfAborted();
+    const workflowIds = await this.scanWorkflowIds(open);
     const matching = (await mapBounded(
       workflowIds,
       SCAN_CONCURRENCY,
@@ -826,7 +833,8 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
             workflowId,
             statusSet,
             sinceMs,
-            openUnderSearchPermit,
+            open,
+            signal,
           );
           return runIds.map((runId) => ({ workflowId, runId }));
         } catch (error) {
@@ -838,11 +846,13 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
               workflowId,
               statusSet,
               sinceMs,
+              open,
             )).map((runId) => ({ workflowId, runId }));
           }
           throw error;
         }
       },
+      signal,
     )).flat();
     const found = await mapBounded(
       matching,
@@ -853,7 +863,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
           run = await this.readById(
             workflowId,
             runId as WorkflowRunId,
-            openUnderSearchPermit,
+            open,
           );
         } catch (error) {
           if (skipUnreadable(error)) return undefined;
@@ -873,6 +883,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
         }
         return { run, workflowId };
       },
+      signal,
     );
     const results = found.filter((result) => result !== undefined);
     // An unreadable run's status is unknown: every one is named.
@@ -971,12 +982,13 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     workflowId: WorkflowId,
     statusSet: Set<string>,
     sinceMs: number | undefined,
+    open: OpenFile = openUnderSearchPermit,
   ): Promise<string[]> {
     const runsDir = this.getRunsDir(workflowId);
     const ids: string[] = [];
     let entries: Deno.DirEntry[];
     try {
-      entries = await openUnderSearchPermit(() => readDirSorted(runsDir));
+      entries = await open(() => readDirSorted(runsDir));
     } catch (error) {
       if (error instanceof Deno.errors.NotFound) return ids;
       throw error;
@@ -990,9 +1002,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       }
       const path = join(runsDir, entry.name);
       try {
-        const content = await openUnderSearchPermit(() =>
-          Deno.readTextFile(path)
-        );
+        const content = await open(() => Deno.readTextFile(path));
         const summary = summaryFromRecord(path, content);
         if (!summary || !statusSet.has(summary.status)) continue;
         const startedAtMs = summary.startedAt?.getTime();
@@ -1017,13 +1027,14 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     statusSet: Set<string>,
     sinceMs: number | undefined,
     open: OpenFile,
+    signal?: AbortSignal,
   ): Promise<string[]> {
     const runsDir = this.getRunsDir(workflowId);
     const indexDir = this.getLocalIndexDir(workflowId);
     const index = await this.getValidatedIndex(
       runsDir,
       indexDir,
-      undefined,
+      signal,
       open,
     );
 
