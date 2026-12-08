@@ -386,8 +386,7 @@ async function selectRuns(
   filter: WorkflowRunFilter,
   span: Span,
 ): Promise<WorkflowRunSelection> {
-  // one span for the fan-out, not one per workflow: it covers each index stat
-  // and cache hit, and holds the index.load span of each miss
+  // one span for the whole fan-out; only a cache miss gets its own index.load
   const loaded = await withSpan(
     "swamp.workflow.run_index.read",
     { "workflow_runs.workflows": workflows.length },

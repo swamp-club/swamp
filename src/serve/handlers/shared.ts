@@ -2548,8 +2548,8 @@ export function sendTraced(
 ): Promise<void> {
   return withSpan("swamp.serve.response.send", {}, (span) => {
     const json = deliver(socket, message);
-    // a refused oversize frame still records its size; a held reply has none yet
-    if (json !== undefined) {
+    // the serialized size, recorded even for a frame the socket then refuses
+    if (json !== undefined && span.isRecording()) {
       span.setAttribute("swamp.serve.response.bytes", utf8ByteLength(json));
     }
     return Promise.resolve();
@@ -2560,7 +2560,7 @@ export function send(socket: WebSocket, message: ServerMessage): void {
   deliver(socket, message);
 }
 
-/** the frame's JSON when it was serialized now; undefined when held or dropped */
+/** the frame's JSON; undefined when held or already answered by an error */
 function deliver(
   socket: WebSocket,
   message: ServerMessage,

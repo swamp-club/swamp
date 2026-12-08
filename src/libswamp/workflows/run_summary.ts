@@ -24,7 +24,7 @@ import { UserError } from "../../domain/errors.ts";
 import {
   setActiveSpanAttributes,
   withGeneratorSpan,
-  withSpan,
+  withSyncSpan,
 } from "../../infrastructure/tracing/mod.ts";
 import {
   parseRunTimeBound,
@@ -321,7 +321,7 @@ export async function* workflowRunSummary(
           triggerSources: input.triggerSources,
         },
       );
-      const summarized = await withSpan(
+      const summarized = withSyncSpan(
         "swamp.workflow.run_summary.aggregate",
         {},
         (span) => {
@@ -343,7 +343,7 @@ export async function* workflowRunSummary(
             }
           }
           span.setAttribute("workflow_runs.summarized", readable.length);
-          return Promise.resolve({
+          return {
             runs: readable.length,
             data: summarizeWorkflowRuns(readable, {
               since,
@@ -351,7 +351,7 @@ export async function* workflowRunSummary(
               recentLimit: input.recentLimit,
               timeline: input.timeline,
             }),
-          });
+          };
         },
       );
       setActiveSpanAttributes({
