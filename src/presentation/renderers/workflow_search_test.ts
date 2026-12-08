@@ -737,6 +737,25 @@ Deno.test("createCrossWorkspaceWorkflowSearchRenderer: non-interactive log with 
   ]);
 });
 
+Deno.test("createCrossWorkspaceWorkflowSearchRenderer: non-interactive log with contradictory workspace: filters prints the warning, not that none matches", async () => {
+  const lines = await captureLog(() =>
+    createCrossWorkspaceWorkflowSearchRenderer("log", { interactive: false })
+      .handlers().completed({
+        kind: "completed",
+        data: crossData([], {
+          query: "workspace:alpha workspace:beta",
+          warnings: [{
+            code: "contradictory_workspace_filters",
+            workspaces: ["alpha", "beta"],
+          }],
+        }),
+      })
+  );
+  assertEquals(lines.map(stripAnsiCode), [
+    "Warning: workspace:alpha and workspace:beta can't all match: a result belongs to one workspace. Keep one, or drop the workspace: filters and pass --workspace alpha --workspace beta",
+  ]);
+});
+
 Deno.test("createCrossWorkspaceWorkflowSearchRenderer: non-interactive log says no workflow matched", async () => {
   const lines = await captureLog(() =>
     createCrossWorkspaceWorkflowSearchRenderer("log", { interactive: false })

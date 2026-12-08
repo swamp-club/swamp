@@ -689,7 +689,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
     name: "behavior_search",
     title: "Search behaviors",
     description:
-      `Search the behaviors on this swamp server that your token may read, by name, type or description: each one's name, type and description. At most ${BEHAVIOR_MAX_LIMIT} (default ${BEHAVIOR_DEFAULT_LIMIT}). Describe one and its methods with behavior_get. Warnings say when the filters cannot match, such as workspace: naming another workspace.`,
+      `Search the behaviors on this swamp server that your token may read, by name, type or description: each one's name, type and description. At most ${BEHAVIOR_MAX_LIMIT} (default ${BEHAVIOR_DEFAULT_LIMIT}). Describe one and its methods with behavior_get. Filter names ignore case; warnings say when the filters cannot match, such as workspace: naming another workspace.`,
     inputSchema: z.object({
       query: z.string().max(1024).optional().describe(
         "Text to match; leave it out to list every behavior.",
@@ -1184,7 +1184,7 @@ function mcpScopeWarningText(
     case "workspace_not_searched": {
       const there = deps.hostAddress === undefined
         ? "that workspace's own address"
-        : `${deps.hostAddress}/w/${warning.workspace}/mcp`;
+        : `${deps.hostAddress}/w/${encodeURIComponent(warning.workspace)}/mcp`;
       return `workspace:${warning.workspace} only filters the workspace this endpoint answers for${
         warning.currentWorkspace !== undefined
           ? `, "${warning.currentWorkspace}"`

@@ -308,7 +308,9 @@ A scope that cannot be what the user meant still returns its empty result and
 exits 0, because a filter narrows and never refuses. The search adds a warning
 that says why. `completed` carries `warnings`; JSON prints each warning with its
 `code`, its fields and a `message`, and log output prints them after the picker
-closes, or before a plain list.
+closes, or before a plain list. When a `workspace:` filter leaves no workspace
+to search, the warning that says why takes the place of the generic "No
+registered workspace matches" line.
 
 | Code                              | When                                                                               |
 | --------------------------------- | ---------------------------------------------------------------------------------- |

@@ -1302,3 +1302,24 @@ Deno.test("behavior_search: on a host, a warning names the other workspace's /mc
     "connect to https://host.example/w/apps/mcp",
   );
 });
+
+Deno.test("behavior_search: a workspace name in the endpoint hint is URL-encoded", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: {
+      data: {
+        results: [],
+        warnings: [{
+          code: "workspace_not_searched",
+          workspace: "a b/../c",
+          scope: "current_repo",
+        }],
+      },
+    },
+  }, { workspace: "infra", hostAddress: "https://host.example" });
+  const result = await tool("behavior_search").run({}, CALLER, deps);
+  assertStringIncludes(
+    (result.structuredContent?.warnings as { message: string }[])[0].message,
+    "connect to https://host.example/w/a%20b%2F..%2Fc/mcp",
+  );
+});

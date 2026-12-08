@@ -58,7 +58,7 @@ Deno.test("searchScopeWarningText: contradictory filters name every value", () =
       code: "contradictory_workspace_filters",
       workspaces: ["a", "b"],
     }),
-    "workspace:a and workspace:b can't all match: a result belongs to one workspace. Keep one, or use --workspace a --workspace b",
+    "workspace:a and workspace:b can't all match: a result belongs to one workspace. Keep one, or drop the workspace: filters and pass --workspace a --workspace b",
   );
 });
 

@@ -67,6 +67,7 @@ import { yellow } from "@std/fmt/colors";
 import {
   crossWorkspaceSearchFooter,
   writeCrossWorkspacePlainList,
+  writeCrossWorkspaceWarnings,
   writeUnsearchedWorkspaces,
 } from "./model_search.tsx";
 import {
@@ -651,6 +652,7 @@ class InkCrossWorkspaceWorkflowSearchRenderer
           },
         );
         if (result) this._selected = result.item;
+        writeCrossWorkspaceWarnings(e.data);
         for (const line of crossWorkspaceSearchFooter(e.data, "workflow")) {
           writeOutput(line);
         }
@@ -659,7 +661,7 @@ class InkCrossWorkspaceWorkflowSearchRenderer
         }
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw new UserError(e.error.message, e.error.code);
       },
     };
   }

@@ -109,9 +109,10 @@ export function searchScopeWarnings(
       workspaces: filters,
     });
   }
-  const registered = input.registered === undefined
-    ? undefined
-    : new Set(input.registered.map((n) => n.toLowerCase()));
+  const registered = input.registered === undefined ? undefined : {
+    names: [...input.registered],
+    keys: new Set(input.registered.map((n) => n.toLowerCase())),
+  };
   const searched = input.searched.kind === "workspaces"
     ? new Set(input.searched.names.map((n) => n.toLowerCase()))
     : new Set(
@@ -122,8 +123,8 @@ export function searchScopeWarnings(
   for (const workspace of filters) {
     const key = workspace.toLowerCase();
     if (searched.has(key)) continue;
-    if (registered !== undefined && !registered.has(key)) {
-      const suggestion = findClosestMatch(key, [...input.registered!]);
+    if (registered !== undefined && !registered.keys.has(key)) {
+      const suggestion = findClosestMatch(key, registered.names);
       warnings.push({
         code: "unknown_workspace",
         workspace,

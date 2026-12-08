@@ -48,6 +48,7 @@ import {
 import type { OutputMode } from "../output/output.ts";
 import { UserError } from "../../domain/errors.ts";
 import { escapeControlCharacters as esc } from "../../domain/control_characters.ts";
+import { readSearchScopeWarnings } from "../../domain/workspace/search_scope_warnings.ts";
 import {
   CrossWorkspaceRow,
   type CrossWorkspaceRowOptions,
@@ -561,14 +562,12 @@ function skipReasonText(skip: CrossWorkspaceSkipped): string {
   }
 }
 
-/** what the picker cannot show: scope warnings, workspaces left out and files it could not read */
+/** what the picker cannot show: workspaces left out and files it could not read */
 export function crossWorkspaceSearchFooter(
-  data:
-    & Pick<CrossWorkspaceSearchData, "scanned" | "skipped">
-    & Partial<Pick<CrossWorkspaceSearchData, "warnings">>,
+  data: Pick<CrossWorkspaceSearchData, "scanned" | "skipped">,
   fileKind: "definition" | "workflow" = "definition",
 ): string[] {
-  const lines: string[] = searchScopeWarningLines(data.warnings);
+  const lines: string[] = [];
   if (data.skipped.length > 0) {
     lines.push(yellow("Skipped workspaces:"));
     for (const skip of data.skipped) {
@@ -704,16 +703,39 @@ export function renderCrossWorkspaceScrollback(
   return lines.join("\n");
 }
 
-/** prints why no workspace was searched; false when at least one was */
+/** the parts of a cross-workspace result a log renderer reads beside its rows */
+export type CrossWorkspaceOutline =
+  & Pick<CrossWorkspaceSearchData, "scanned" | "skipped">
+  & { readonly warnings?: unknown };
+
+/** a scope warning that already says why a workspace: filter left nothing to search */
+function explainsEmptyScope(warnings: unknown): boolean {
+  return readSearchScopeWarnings(warnings).some((w) =>
+    w.code === "unknown_workspace" || w.code === "workspace_not_searched" ||
+    w.code === "contradictory_workspace_filters"
+  );
+}
+
+/** writes the scope warnings a log renderer shows before anything else */
+export function writeCrossWorkspaceWarnings(
+  data: Pick<CrossWorkspaceOutline, "warnings">,
+): void {
+  for (const line of searchScopeWarningLines(data.warnings)) writeOutput(line);
+}
+
+/** prints why no workspace was searched, scope warnings first; false when at least one was */
 export function writeUnsearchedWorkspaces(
-  data: Pick<CrossWorkspaceSearchData, "scanned" | "skipped">,
+  data: CrossWorkspaceOutline,
   fileKind: "definition" | "workflow",
   workspaceFiltered: boolean,
   extraFooter: readonly string[] = [],
 ): boolean {
-  if (data.scanned.length === 0 && data.skipped.length === 0) {
+  if (data.scanned.length > 0) return false;
+  writeCrossWorkspaceWarnings(data);
+  if (data.skipped.length === 0) {
     // a workspace: filter drops the workspaces it does not name before any scan
     if (workspaceFiltered) {
+      if (explainsEmptyScope(data.warnings)) return true;
       writeOutput(
         yellow(`No registered workspace matches the workspace: filter`),
       );
@@ -732,15 +754,12 @@ export function writeUnsearchedWorkspaces(
     );
     return true;
   }
-  if (data.scanned.length === 0) {
-    writeOutput(yellow(`No workspace could be searched`));
-    for (const line of crossWorkspaceSearchFooter(data, fileKind)) {
-      writeOutput(line);
-    }
-    for (const line of extraFooter) writeOutput(line);
-    return true;
+  writeOutput(yellow(`No workspace could be searched`));
+  for (const line of crossWorkspaceSearchFooter(data, fileKind)) {
+    writeOutput(line);
   }
-  return false;
+  for (const line of extraFooter) writeOutput(line);
+  return true;
 }
 
 export interface CrossWorkspacePlainRow {
@@ -761,9 +780,7 @@ export interface CrossWorkspacePlainListOptions<T> {
 
 /** one line per result so the list survives grep; rows arrive sorted by workspace */
 export function writeCrossWorkspacePlainList<T extends CrossWorkspacePlainRow>(
-  data: Pick<CrossWorkspaceSearchData, "scanned" | "skipped"> & {
-    readonly results: readonly T[];
-  },
+  data: CrossWorkspaceOutline & { readonly results: readonly T[] },
   options: CrossWorkspacePlainListOptions<T>,
 ): void {
   const extraFooter = options.extraFooter ?? [];
@@ -777,6 +794,7 @@ export function writeCrossWorkspacePlainList<T extends CrossWorkspacePlainRow>(
   ) {
     return;
   }
+  writeCrossWorkspaceWarnings(data);
   if (data.results.length === 0) {
     writeOutput(yellow(`No matching ${options.itemLabel} found`));
   } else {
@@ -834,7 +852,10 @@ class PlainCrossWorkspaceSearchRenderer
         });
       },
       error: (e) => {
-        throw carryModelWording(e.error, new UserError(e.error.message));
+        throw carryModelWording(
+          e.error,
+          new UserError(e.error.message, e.error.code),
+        );
       },
     };
   }
@@ -921,6 +942,7 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
           },
         );
         if (result) this._selected = result.item;
+        writeCrossWorkspaceWarnings(e.data);
         for (const line of crossWorkspaceSearchFooter(e.data)) {
           writeOutput(line);
         }

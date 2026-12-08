@@ -39,7 +39,7 @@ export function searchScopeWarningText(
         warning.workspaces.map((w) => `workspace:${w}`).join(" and ")
       } can't all match: a result belongs to one workspace. Keep one${
         place === "local"
-          ? `, or use ${
+          ? `, or drop the workspace: filters and pass ${
             warning.workspaces.map((w) => `--workspace ${w}`).join(" ")
           }`
           : ""
