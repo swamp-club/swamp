@@ -42,7 +42,9 @@ import {
   holdV3Writer,
   v3DatastoreConfigOf,
   v3DatastoreFor,
+  v3ServeControlPlaneAt,
 } from "../v3_repo_context.ts";
+import { CLOCK_SKEW_MARGIN_MS, serveHeartbeatFresh } from "./bucket_freeze.ts";
 import { v3WriterFence } from "../v3_writer_lock.ts";
 import { v3ReplicaCheckOf } from "../litestream/v3_copy.ts";
 import { openGatedDatabase } from "../commits_db_gate.ts";
@@ -247,6 +249,15 @@ export async function seedV3BucketDatastore(
   };
   using _seeding = allowV3SeededDatastore(seedId);
   if (prior?.step === "verified" && prior.result !== undefined) {
+    // a rebuild after a retry is another log: what was verified is not it
+    if (prior.result.logId !== built.logId) {
+      throw markErrorPaths(
+        new V3SeedRefusedError(
+          `${input.seedDir} verified a seed of log ${prior.result.logId}, but this build is log ${built.logId}; publish it to a new prefix. Nothing was changed.`,
+        ),
+        [input.seedDir],
+      );
+    }
     await input.assertHeld("seed:verified");
     return prior.result;
   }
@@ -691,6 +702,117 @@ async function verifySeed(
   } finally {
     await Deno.remove(verify, { recursive: true }).catch(() => {});
   }
+}
+
+/** what a fresh restore of the published v3 lineage shows */
+export interface PublishedV3State {
+  /** false when the restore held no database: nothing can be ruled out */
+  readonly restored: boolean;
+  /** commits past the cursor: the ones written on v3 after the migration */
+  readonly commitsPast: number;
+  /** serve heartbeats in the restored control plane still fresh, skew allowed */
+  readonly liveServes: readonly string[];
+  readonly restoreMs: number;
+  /** with holdWriter: ends the hold; until then no other member can commit */
+  readonly release?: () => Promise<void>;
+}
+
+/**
+ * read from a fresh restore, as any member would, never from a local copy that
+ * may lag the published head; with holdWriter the lease is kept until release
+ */
+export async function inspectPublishedV3(
+  target: CustomDatastoreConfig,
+  cursor: number,
+  scratchDir: string,
+  options: {
+    readonly signal?: AbortSignal;
+    /** the run whose seed marks the prefix while it is read */
+    readonly seedId?: string;
+    /** take v3's writer lease, fencing every other writer, and keep it */
+    readonly holdWriter?: boolean;
+    readonly now?: () => number;
+  } = {},
+): Promise<PublishedV3State> {
+  const { signal } = options;
+  const now = options.now ?? Date.now;
+  // a revert or finish has put the run's own seed back before it reads
+  const allowed = options.seedId === undefined
+    ? undefined
+    : allowV3SeededDatastore(options.seedId);
+  const dir = join(scratchDir, `count-${crypto.randomUUID()}`);
+  await Deno.mkdir(dir, { recursive: true, mode: 0o700 });
+  const started = performance.now();
+  const release = async () => {
+    try {
+      await closeV3Datastores();
+    } finally {
+      allowed?.[Symbol.dispose]();
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    }
+  };
+  let kept = false;
+  try {
+    const location = await v3DatastoreConfigOf(dir, { ...target });
+    await ensureV3CopyCurrent(dir, location, "read", { recheck: true, signal });
+    const restoredPath = v3CommitsDbPath(location.path, dir);
+    if (!await exists(restoredPath)) {
+      return {
+        restored: false,
+        commitsPast: 0,
+        liveServes: [],
+        restoreMs: Math.round(performance.now() - started),
+      };
+    }
+    const liveServes = await freshServeHeartbeats(
+      v3ServeControlPlaneAt(location),
+      now(),
+    );
+    if (options.holdWriter === true && liveServes.length === 0) {
+      // from here another member's commit is fenced out, never stranded
+      await ensureV3CopyCurrent(dir, location, "write", { signal });
+      await holdV3Writer(location, dir);
+    }
+    const connection = openGatedDatabase(restoredPath);
+    let commitsPast: number;
+    try {
+      commitsPast = (connection.db.prepare(
+        "SELECT COUNT(*) AS n FROM commits WHERE cursor > ?",
+      ).get(cursor) as { n: number }).n;
+    } finally {
+      connection.close();
+    }
+    const state = {
+      restored: true,
+      commitsPast,
+      liveServes,
+      restoreMs: Math.round(performance.now() - started),
+    };
+    if (options.holdWriter !== true || liveServes.length > 0) return state;
+    kept = true;
+    return { ...state, release };
+  } finally {
+    if (!kept) await release();
+  }
+}
+
+/** an unreadable heartbeat counts as live: a running serve is never assumed away */
+async function freshServeHeartbeats(
+  store: {
+    list(prefix: string): Promise<string[]>;
+    get(key: string): Promise<Uint8Array | null>;
+  },
+  now: number,
+): Promise<string[]> {
+  const live: string[] = [];
+  for (const key of await store.list("heartbeats/")) {
+    const bytes = await store.get(key);
+    if (bytes === null) continue;
+    if (serveHeartbeatFresh(bytes, now - CLOCK_SKEW_MARGIN_MS) !== false) {
+      live.push(key);
+    }
+  }
+  return live.sort();
 }
 
 async function exists(path: string): Promise<boolean> {

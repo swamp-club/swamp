@@ -28,6 +28,7 @@ import type {
 } from "../../domain/datastore/distributed_lock.ts";
 import { markErrorPaths } from "../../domain/errors.ts";
 import {
+  assertRetainTtl,
   LockTimeoutError,
   MAX_LOCK_SKIPPING,
 } from "../../domain/datastore/distributed_lock.ts";
@@ -706,6 +707,32 @@ export class FileLock implements DistributedLock {
       ttlMs: this.ttlMs,
       holderUnknown: true,
     };
+  }
+
+  /**
+   * queued behind any heartbeat rewrite, so no tick can follow it with a
+   * short TTL. With sameHostPidCheck, a waiter on this host still takes the
+   * lock once this process exits: the retain holds only against other hosts
+   */
+  async retain(ttlMs: number): Promise<void> {
+    assertRetainTtl(ttlMs);
+    await this.rewriting(async () => {
+      if (!await this.stillOwned()) {
+        throw markErrorPaths(
+          new Error(
+            `Lock ${this.lockPath} is not held, so it cannot be retained`,
+          ),
+          [this.lockPath],
+        );
+      }
+      const nonce = this.nonce!;
+      this.stopHeartbeat();
+      this.held = false;
+      this.nonce = undefined;
+      observedOwners.delete(nonce);
+      await this.replaceLockFile(buildLockInfo(ttlMs, nonce, this.skipping));
+      this.skipping = undefined;
+    });
   }
 
   async forceRelease(expectedNonce: string): Promise<boolean> {

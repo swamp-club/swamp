@@ -77,6 +77,13 @@ import {
 import type { DatastoreSyncService } from "../../../domain/datastore/datastore_sync_service.ts";
 import type { DatastoreProvider } from "../../../domain/datastore/datastore_provider.ts";
 import { V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION } from "../../../domain/datastore/v3_hosting.ts";
+import {
+  type BucketSwitchRecord,
+  type BucketSwitchRevertContext,
+  type BucketSwitchState,
+  isBucketSwitchState,
+  revertSwitchedBucketRunFor,
+} from "./bucket_switch.ts";
 import { CalVer } from "../../../domain/models/calver.ts";
 import {
   describeProcesses,
@@ -153,7 +160,7 @@ export interface BucketSource {
   readonly cacheRoot?: string;
 }
 
-export type BucketRunState = "freezing" | "built";
+export type BucketRunState = "freezing" | "built" | BucketSwitchState;
 
 export interface BucketRunRecord {
   /** written before the migration marker, so a crash can be reverted */
@@ -162,6 +169,8 @@ export interface BucketRunRecord {
   readonly priorMarkerBase64: string | null;
   readonly freezePointFile: string;
   readReport?: V2BucketReadReport;
+  /** the seed, switch and finish, each recorded before its change */
+  seedAndSwitch?: BucketSwitchRecord;
 }
 
 export type MigrationState =
@@ -292,6 +301,8 @@ export interface RevertReport {
   readonly runId: string;
   readonly restored: readonly MovedPath[];
   readonly v3SetAside?: string;
+  /** v3 could not be read back, so its commits after the switch were not counted */
+  readonly commitsUncounted?: boolean;
   /** commits written on v3 after the switch, which do not come back to v2 */
   readonly commitsAfterSwitch?: number;
   /** a cut-over that died is undone, and the run can cut over again */
@@ -353,6 +364,14 @@ async function writeRun(repoDir: string, run: MigrationRunRecord) {
   }
   await Deno.rename(tmp, join(dir, "run.json"));
   await syncDirectoryStrict(dir);
+}
+
+/** persists the run record; the bucket switch, finish and revert write through it */
+export function writeMigrationRun(
+  repoDir: string,
+  run: MigrationRunRecord,
+): Promise<void> {
+  return writeRun(repoDir, run);
 }
 
 async function readManifest(repoDir: string, runId: string, name: string) {
@@ -1009,8 +1028,8 @@ export async function cutOverMigration(
 ): Promise<CutoverReport> {
   assertRunId(setup.runId);
   if (setup.source?.kind === "bucket") {
-    throw new MigrationRefusedError(
-      "A bucket datastore's cut-over needs the seed and switch steps, which are not in this release; rehearse works now. Nothing was changed.",
+    throw new Error(
+      "Internal error: a bucket datastore cuts over through bucketCutOver",
     );
   }
   // any run's died cut-over leaves the checkout part-moved, not only this one's
@@ -2023,6 +2042,8 @@ export interface BucketRevertDeps {
   /** for the v2 global lock a live freeze holds */
   readonly provider: DatastoreProvider;
   readonly datastorePath: string;
+  /** a seeded or switched run's revert needs these too */
+  readonly switchContext?: BucketSwitchRevertContext;
 }
 
 /**
@@ -2035,7 +2056,10 @@ export async function revertBucketRun(
   deps: BucketRevertDeps,
   scan: typeof scanForOtherSwampProcesses = scanForOtherSwampProcesses,
 ): Promise<RevertReport> {
-  if (run.state !== "freezing" && run.state !== "built") {
+  if (
+    run.state !== "freezing" && run.state !== "built" &&
+    !isBucketSwitchState(run.state)
+  ) {
     throw new MigrationRefusedError(
       `Migration run ${run.runId} is ${run.state}; this release cannot revert it.`,
     );
@@ -2067,6 +2091,10 @@ export async function revertBucketRun(
         describeProcesses(others)
       }`,
     );
+  }
+  // a seeded or switched run keeps its lock for its nonce: that lock is no live freeze
+  if (isBucketSwitchState(run.state)) {
+    return await revertSwitchedBucketRunFor(repoDir, run, deps);
   }
   const nonce = run.bucket?.nonce;
   const held = await deps.provider.createLock(deps.datastorePath, {

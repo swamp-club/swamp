@@ -26,9 +26,11 @@ import {
   DatastoreFormatMismatchError,
 } from "../../domain/datastore/datastore_format.ts";
 import {
+  clearV3SeedMarker,
   initializeV3BucketDatastore,
   inspectV3BucketTarget,
   inspectV3SeedTarget,
+  restoreV3SeedMarker,
   V2_ROOT_INDEX_KEYS,
 } from "./v3_bucket_setup.ts";
 
@@ -331,5 +333,51 @@ Deno.test("inspectV3SeedTarget: a v3 datastore a plain setup marked, or v2 data,
       "run-1",
     )).kind,
     "refused",
+  );
+});
+
+Deno.test("restoreV3SeedMarker: puts back the seed a switch cleared, keeping the rest of the marker; a re-run is a no-op and another run's seed or format refuses (swamp-club#5512)", async () => {
+  const { remote, provider: p } = provider();
+  const store = remote.datastoreControlPlaneStore!();
+  const marker = async () =>
+    JSON.parse(
+      new TextDecoder().decode(
+        (await store.get(DATASTORE_FORMAT_MARKER_KEY))!,
+      ),
+    );
+  await initializeV3BucketDatastore(p, "@test/bucket", "1.0.0", {
+    seed: "run-1",
+  });
+  const seeded = await marker();
+  assertEquals(await clearV3SeedMarker(p, "@test/bucket", "run-1"), "cleared");
+  assertEquals((await marker()).seed, undefined);
+  assertEquals(
+    await restoreV3SeedMarker(p, "@test/bucket", "run-1"),
+    "restored",
+  );
+  assertEquals(await marker(), seeded);
+  assertEquals(
+    await restoreV3SeedMarker(p, "@test/bucket", "run-1"),
+    "already_seeded",
+  );
+  const other = await assertRejects(
+    () => restoreV3SeedMarker(p, "@test/bucket", "run-2"),
+    Error,
+  );
+  assertStringIncludes(other.message, "names migration run run-1");
+  assertEquals(await marker(), seeded);
+  await store.put(
+    DATASTORE_FORMAT_MARKER_KEY,
+    new TextEncoder().encode('{"format":2}'),
+  );
+  await assertRejects(
+    () => restoreV3SeedMarker(p, "@test/bucket", "run-1"),
+    DatastoreFormatMismatchError,
+  );
+  await store.delete(DATASTORE_FORMAT_MARKER_KEY);
+  await assertRejects(
+    () => restoreV3SeedMarker(p, "@test/bucket", "run-1"),
+    Error,
+    "is missing",
   );
 });

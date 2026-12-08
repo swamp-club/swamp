@@ -207,6 +207,84 @@ export function assertDatastoreExportConformance(
 // any accumulated state leaks for the entire process. See
 // design/enablers/datastores.md "Memory contract" for the full rules.
 
+/** the bound every `retain` refuses past: 7 days */
+const MAX_RETAIN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Asserts `retain(ttlMs)`, for a lock that offers it: a retained lock keeps a
+ * waiter out past its old TTL with no heartbeat, `release()` leaves it, and
+ * only `forceRelease` by its nonce frees it; a TTL past the bound and an
+ * unheld lock refuse. A lock without `retain` passes untested.
+ *
+ * `makeLock` returns a new lock on the same key each call, as a second holder
+ * would; `ttlMs` should be short (a few hundred milliseconds).
+ *
+ * ```typescript
+ * await assertLockRetainConformance((options) =>
+ *   provider.createLock("/test/path", options)
+ * );
+ * ```
+ */
+export async function assertLockRetainConformance(
+  makeLock: (options: { ttlMs: number; maxWaitMs: number }) => DistributedLock,
+  ttlMs = 300,
+): Promise<void> {
+  const holder = makeLock({ ttlMs, maxWaitMs: ttlMs * 4 });
+  if (typeof holder.retain !== "function") return;
+  await assertRejects(
+    () => holder.retain!(60_000),
+    Error,
+    undefined,
+    "retain() of a lock this instance does not hold must refuse",
+  );
+  await holder.acquire();
+  let nonce: string | undefined;
+  try {
+    await assertRejects(
+      () => holder.retain!(MAX_RETAIN_TTL_MS + 1),
+      Error,
+      undefined,
+      "retain() past the 7-day bound must refuse",
+    );
+    nonce = (await holder.inspect())?.nonce;
+    assertExists(nonce, "a held lock must carry a nonce to retain it under");
+    await holder.retain!(60_000);
+    const retained = await holder.inspect();
+    assertEquals(retained?.nonce, nonce, "retain() must keep the nonce");
+    assertEquals(retained?.ttlMs, 60_000, "retain() must write its TTL");
+    // three of the old TTLs, with no heartbeat running
+    await new Promise((resolve) => setTimeout(resolve, ttlMs * 3));
+    await holder.release();
+    assertEquals(
+      (await holder.inspect())?.nonce,
+      nonce,
+      "release() after retain() must leave the lock",
+    );
+    const waiter = makeLock({ ttlMs, maxWaitMs: ttlMs * 2 });
+    await assertRejects(
+      () => waiter.acquire(),
+      Error,
+      undefined,
+      "a retained lock must keep a waiter out past its old TTL",
+    );
+    assertEquals(
+      await waiter.forceRelease(`${nonce}-other`),
+      false,
+      "forceRelease() with another nonce must leave a retained lock",
+    );
+    assertEquals(
+      await waiter.forceRelease(nonce!),
+      true,
+      "forceRelease() with the retained nonce must free it",
+    );
+    await waiter.acquire();
+    await waiter.release();
+  } finally {
+    if (nonce !== undefined) await holder.forceRelease(nonce);
+    await holder.release();
+  }
+}
+
 /**
  * Asserts that a DistributedLock implementation satisfies the behavioral
  * contract.

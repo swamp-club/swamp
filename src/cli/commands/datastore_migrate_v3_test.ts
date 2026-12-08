@@ -195,7 +195,7 @@ async function withBucketRepo(
   }
 }
 
-Deno.test("datastore migrate-v3: rehearse reads a bucket datastore through its provider, and cutover refuses it for now", async () => {
+Deno.test("datastore migrate-v3: rehearse reads a bucket datastore through its provider, and cutover refuses it without --to-prefix", async () => {
   await withBucketRepo(async (repoDir) => {
     const common = ["--repo-dir", repoDir, "--run", "bucket-run"];
     await migrateV3(["rehearse", "--target", join(repoDir, "v3"), ...common]);
@@ -209,7 +209,7 @@ Deno.test("datastore migrate-v3: rehearse reads a bucket datastore through its p
     await assertRejects(
       () => migrateV3(["cutover", "--target", join(repoDir, "v3"), ...common]),
       Error,
-      "seed and switch",
+      "needs --to-prefix",
     );
   });
 });
@@ -399,5 +399,36 @@ Deno.test("datastore migrate-v3: --full-read on a filesystem datastore refuses",
       ]),
     Error,
     "--full-read reads a bucket datastore",
+  );
+});
+
+Deno.test("datastore migrate-v3: finish refuses a run that switched no bucket datastore, and --to-prefix refuses a filesystem one (swamp-club#5512)", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+  ]);
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date().toISOString(),
+  });
+  const target = join(store.repoDir, "v3");
+  const common = ["--repo-dir", store.repoDir, "--run", "r1"];
+  await assertRejects(
+    () => migrateV3(["finish", ...common]),
+    Error,
+    "nothing to finish",
+  );
+  await migrateV3(["rehearse", "--target", target, ...common]);
+  await assertRejects(
+    () =>
+      migrateV3([
+        "cutover",
+        "--target",
+        target,
+        "--to-prefix",
+        "v3",
+        ...common,
+      ]),
+    Error,
+    "for a bucket datastore",
   );
 });
