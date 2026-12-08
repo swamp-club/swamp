@@ -67,7 +67,6 @@ export interface World {
   /** SIGKILLs every Litestream sidecar started so far, as a crash would */
   killSidecars(): void;
   readonly built: { stagingDir: string; commitsDbPath: string };
-  /** each moved v2 record's partition, key and sha256 */
   readonly records: readonly {
     partition: string;
     key: string;
@@ -214,7 +213,6 @@ export async function withWorld(
   }
 }
 
-/** a member's fresh checkout pointed at the seeded prefix */
 export async function member(world: World, name: string): Promise<string> {
   const repoDir = join(world.root, name);
   await Deno.mkdir(repoDir, { recursive: true });
