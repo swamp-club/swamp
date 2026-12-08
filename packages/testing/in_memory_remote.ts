@@ -1001,7 +1001,8 @@ export function createInMemoryRemote(
   /**
    * Models the S3 and GCS format gate over the marker the freeze writes: a
    * marker at format 3 or more (by minReaderFormat, else format) refuses,
-   * unless it is a migration marker below format 3 whose nonce is the one
+   * unless it is the given run's own marker below format 3: its
+   * `migrating.nonce`, or a moved marker's top-level `nonce`, is the one
    * given. An unparseable marker refuses too.
    */
   const assertFormatReadable = (migrationNonce: string | undefined): void => {
@@ -1011,6 +1012,8 @@ export function createInMemoryRemote(
       format?: unknown;
       minReaderFormat?: unknown;
       migrating?: { nonce?: unknown };
+      movedTo?: unknown;
+      nonce?: unknown;
     };
     try {
       marker = JSON.parse(new TextDecoder().decode(bytes));
@@ -1023,8 +1026,9 @@ export function createInMemoryRemote(
       : format;
     if (!(floor >= 3)) return;
     if (
-      format < 3 && migrationNonce !== undefined &&
-      marker.migrating?.nonce === migrationNonce
+      format < 3 && migrationNonce !== undefined && migrationNonce !== "" &&
+      (marker.migrating?.nonce === migrationNonce ||
+        (marker.movedTo !== undefined && marker.nonce === migrationNonce))
     ) {
       return;
     }

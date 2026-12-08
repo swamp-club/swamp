@@ -1930,11 +1930,17 @@ function migrationNonceCases(): RoundTripCase[] {
     migrating: { startedAt: "2026-01-01T00:00:00.000Z", nonce: NONCE },
   });
   const moved = encode({ format: 2, minReaderFormat: 1000 });
+  const movedByRun = encode({
+    format: 2,
+    minReaderFormat: 1000,
+    movedTo: "elsewhere",
+    nonce: NONCE,
+  });
   const reads: {
     name: string;
     has: (service: DatastoreSyncService) => boolean;
     read: (
-      fixture: SyncServiceRoundTripFixture,
+      service: DatastoreSyncService,
       objectKey: string,
       migrationNonce: string | undefined,
     ) => Promise<unknown>;
@@ -1942,8 +1948,8 @@ function migrationNonceCases(): RoundTripCase[] {
     {
       name: "migration-nonce-remote-index",
       has: (service) => typeof service.readRemoteIndex === "function",
-      read: async (fixture, _key, migrationNonce) => {
-        const snapshot = await fixture.second.service.readRemoteIndex!({
+      read: async (service, _key, migrationNonce) => {
+        const snapshot = await service.readRemoteIndex!({
           migrationNonce,
         });
         for await (const _ of snapshot.entries) { /* drain */ }
@@ -1952,8 +1958,8 @@ function migrationNonceCases(): RoundTripCase[] {
     {
       name: "migration-nonce-control-plane",
       has: (service) => typeof service.readControlPlane === "function",
-      read: async (fixture, _key, migrationNonce) => {
-        const snapshot = await fixture.second.service.readControlPlane!({
+      read: async (service, _key, migrationNonce) => {
+        const snapshot = await service.readControlPlane!({
           migrationNonce,
         });
         for await (const _ of snapshot.own) { /* drain */ }
@@ -1962,8 +1968,8 @@ function migrationNonceCases(): RoundTripCase[] {
     {
       name: "migration-nonce-fetch",
       has: (service) => typeof service.fetchContent === "function",
-      read: (fixture, objectKey, migrationNonce) =>
-        fixture.second.service.fetchContent!(objectKey, { migrationNonce }),
+      read: (service, objectKey, migrationNonce) =>
+        service.fetchContent!(objectKey, { migrationNonce }),
     },
   ];
   return reads.map(({ name, has, read }) => ({
@@ -1980,16 +1986,27 @@ function migrationNonceCases(): RoundTripCase[] {
       await writeLocal(fixture.first.cacheDir, rel, sampleBytes("nonce"));
       await fixture.first.service.pushChanged();
       await fixture.putFormatMarker!(migrating);
-      await read(fixture, rel, NONCE);
+      await read(fixture.second.service, rel, NONCE);
+      // an ordinary sync checks the marker once per service, so a refusal is
+      // asked of one that has not checked yet, as a new process would be
+      const fresh = () => fixture.reconnectSecond?.() ?? fixture.second.service;
       for (const wrong of [undefined, "another-nonce"]) {
         await assertFormatRefusal(
-          () => read(fixture, rel, wrong),
+          () => read(fresh(), rel, wrong),
           `${name} must refuse the migration marker with nonce ${wrong}`,
+        );
+      }
+      await fixture.putFormatMarker!(movedByRun);
+      await read(fixture.second.service, rel, NONCE);
+      for (const wrong of [undefined, "another-nonce"]) {
+        await assertFormatRefusal(
+          () => read(fresh(), rel, wrong),
+          `${name} must refuse the run's moved marker with nonce ${wrong}`,
         );
       }
       await fixture.putFormatMarker!(moved);
       await assertFormatRefusal(
-        () => read(fixture, rel, NONCE),
+        () => read(fresh(), rel, NONCE),
         `${name} must refuse a marker without migrating, whatever the nonce`,
       );
     },
