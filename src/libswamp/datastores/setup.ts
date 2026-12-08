@@ -103,6 +103,7 @@ import {
 import { summarizeSyncError } from "../../infrastructure/persistence/sync_error_diagnostic.ts";
 import {
   copyControlPlaneToStore,
+  leftBehindGroups,
   sourceControlKeys,
 } from "../../infrastructure/persistence/control_plane_copy.ts";
 import { YamlVaultConfigRepository } from "../../infrastructure/persistence/yaml_vault_config_repository.ts";
@@ -164,6 +165,12 @@ export type DatastoreSetupWarningData =
     code: "local_default_vault";
     message: string;
     vaultName: string;
+  }
+  | {
+    /** control-plane keys bound to the old host, named by prefix, never shown */
+    code: "control_plane_left_behind";
+    message: string;
+    groups: { prefix: string; count: number }[];
   };
 
 /** tierPath is undefined when the named datastore cannot be resolved */
@@ -870,7 +877,7 @@ async function* setupV3Extension(
         : []),
     ]
   ) {
-    const keys = await sourceControlKeys(dir);
+    const keys = (await sourceControlKeys(dir)).carried;
     if (keys.length > 0) {
       yield refuse(
         `${join(dir, "_control")} holds ${keys.length} control-plane keys (${
@@ -1281,7 +1288,7 @@ export async function* datastoreSetupExtension(
 
           // a source holding only _control still pushes, which binds the
           // namespace its plane is reached through
-          const controlKeys = await sourceControlKeys(sourceDir);
+          const controlKeys = (await sourceControlKeys(sourceDir)).carried;
           // always pass namespace so the extension scopes the push to
           // {namespace}/ on the remote
           if (
@@ -1336,7 +1343,7 @@ export async function* datastoreSetupExtension(
               failed(`${input.type} offers no control-plane store`);
             } else {
               try {
-                await copyControlPlaneToStore(sourceDir, store);
+                await copyControlPlaneToStore(sourceDir, store, controlKeys);
               } catch (error) {
                 failed(error instanceof Error ? error.message : String(error));
               }
@@ -1405,6 +1412,26 @@ export async function* datastoreSetupExtension(
         }
       }
 
+      if (errors.length === 0 && migrationResult !== undefined) {
+        const { leftBehind } = await sourceControlKeys(sourceDir);
+        if (leftBehind.length > 0) {
+          const groups = leftBehindGroups(leftBehind);
+          yield {
+            kind: "warning",
+            data: {
+              code: "control_plane_left_behind",
+              message:
+                `${leftBehind.length} control-plane keys stay in ${
+                  join(sourceDir, "_control")
+                } (${
+                  groups.map((g) => `${g.prefix} ${g.count}`).join(", ")
+                }): records of the runs the old serve was running, which a ` +
+                "new serve would never clean up.",
+              groups,
+            },
+          };
+        }
+      }
       if (errors.length === 0 && keptConfigPaths.length > 0) {
         const localConfigPath = join(sourceDir, "config");
         yield {

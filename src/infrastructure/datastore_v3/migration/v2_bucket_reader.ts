@@ -36,6 +36,7 @@ import {
 import { classifyV2RootName } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import { WRITER_LEASE_PREFIX } from "../../../domain/datastore_v3/writer_lease.ts";
 import { LINEAGE_PREFIX } from "../litestream/lineage_registry.ts";
+import { CONTROL_PLANE_NOT_CARRIED_PREFIXES } from "../../../domain/datastore/control_plane_carry.ts";
 import { FileSystemControlPlaneStore } from "../../persistence/fs_control_plane_store.ts";
 import { pendingPublishDir } from "../../persistence/pending_publish_store.ts";
 
@@ -44,6 +45,7 @@ const SKIPPED_CONTROL_PREFIXES = [
   "heartbeats/",
   WRITER_LEASE_PREFIX,
   LINEAGE_PREFIX,
+  ...CONTROL_PLANE_NOT_CARRIED_PREFIXES,
 ] as const;
 
 const MD5_CANDIDATE = /^[0-9a-f]{32}$/;

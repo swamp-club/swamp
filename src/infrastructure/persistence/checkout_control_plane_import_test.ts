@@ -58,7 +58,7 @@ function memoryStore(
   };
 }
 
-Deno.test("importCheckoutControlPlane: moves lasting records and token secrets, not a process's", async () => {
+Deno.test("importCheckoutControlPlane: moves the whole plane but a dead serve's active runs, token secrets with their key (swamp-club#5574)", async () => {
   const checkout = memoryStore({
     "pending-runs/p1": "pending",
     "fire-records/w/2026-10-28T10-00-00Z": "fired",
@@ -73,13 +73,15 @@ Deno.test("importCheckoutControlPlane: moves lasting records and token secrets, 
     "claims/reconcile-instance/x": "claim",
   });
   const shared = memoryStore();
-  assertEquals(await importCheckoutControlPlane(checkout, shared), 8);
+  assertEquals(await importCheckoutControlPlane(checkout, shared), 10);
   assertEquals(
     [...shared.data.keys()].sort(),
     [
       "_audit/default/events/2026-10-28/e1.jsonl",
+      "claims/reconcile-instance/x",
       "dashboard-sessions/s1",
       "fire-records/w/2026-10-28T10-00-00Z",
+      "heartbeats/old",
       "pending-runs/p1",
       "schedule-pauses/nightly.json",
       "schedule-states/nightly",

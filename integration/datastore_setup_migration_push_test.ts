@@ -162,7 +162,7 @@ for (const hydrated of [true, false]) {
   });
 }
 
-Deno.test("datastoreSetupExtension: the source's _control reaches the remote's control plane, never through the file push (swamp-club#5574)", async () => {
+Deno.test("datastoreSetupExtension: the source's _control reaches the remote's control plane, all but active-run records, never through the file push (swamp-club#5574)", async () => {
   await withTempDir(async (dir) => {
     const remote = createInMemoryRemote({ controlPlane: true });
     const { typeName, dispose } = registerTestDatastoreType(remote);
@@ -173,8 +173,8 @@ Deno.test("datastoreSetupExtension: the source's _control reaches the remote's c
         '{"approved":true}',
       );
       await writeFile(
-        join(repoDir, ".swamp", "_control", "heartbeats", "serve-1"),
-        "alive",
+        join(repoDir, ".swamp", "_control", "active-runs", "run-2"),
+        "owned-by-old-serve",
       );
       const completed = await runSetup(repoDir, typeName);
       assertEquals(completed.data.errors, []);
@@ -183,7 +183,7 @@ Deno.test("datastoreSetupExtension: the source's _control reaches the remote's c
         keys.some((k) => k.endsWith("approvals/run-1.json")),
         JSON.stringify(keys),
       );
-      assert(!keys.some((k) => k.includes("heartbeats/")));
+      assert(!keys.some((k) => k.includes("active-runs/")));
     } finally {
       dispose();
     }
