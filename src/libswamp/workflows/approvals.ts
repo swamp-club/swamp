@@ -218,7 +218,6 @@ export async function* workflowApprovals(
             loaded.push({ workflow, runs: runs.sort(byStartThenId) });
           }
           span.setAttribute("workflows.count", loaded.length);
-          // rows go by workflow name, then oldest run first
           return loaded.sort((a, b) =>
             compareText(a.workflow.name, b.workflow.name)
           );
