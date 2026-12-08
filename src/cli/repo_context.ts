@@ -219,6 +219,7 @@ import {
   abandonRunMarker,
   readRunMarkers,
   removeRunMarkers,
+  type RunHolder,
   type RunMarker,
   writeRunMarker,
 } from "../infrastructure/persistence/run_marker_store.ts";
@@ -3005,6 +3006,8 @@ export interface DeferredPublishOutcome {
   readonly published: number;
   /** recorded versions dropped because another clone wrote the same number */
   readonly dropped: number;
+  /** confirmed only by finishing after its deadline */
+  readonly late?: boolean;
 }
 
 export interface ModelLockResult {
@@ -3538,6 +3541,7 @@ async function discardRefusedVersions(
 async function recordUnconfirmedVersions(
   cachePath: string,
   written: readonly WrittenVersion[],
+  holderOf: (w: WrittenVersion) => RunHolder,
 ): Promise<{ files: string[]; recorded: WrittenVersion[] }> {
   const byModel = new Map<string, WrittenVersion[]>();
   for (const w of written) {
@@ -3550,7 +3554,11 @@ async function recordUnconfirmedVersions(
   const recorded: WrittenVersion[] = [];
   for (const versions of byModel.values()) {
     try {
-      const file = await recordPendingPublish(cachePath, versions);
+      const file = await recordPendingPublish(
+        cachePath,
+        versions,
+        holderOf(versions[0]),
+      );
       if (file === undefined) continue;
       files.push(file);
       for (const version of versions) recorded.push(version);
@@ -4089,40 +4097,72 @@ const NO_RECORDED_VERSIONS: RecordedVersionsOutcome = {
   left: 0,
 };
 
+/** how long a run's lock is read to tell whether it is still held */
+const RUN_LIVENESS_READ_MS = 10_000;
+
 /**
- * a marker is dead when its run tried to push and did not confirm it, or its
- * lock no longer holds the nonce it was written with; without a nonce, when its
- * process on this host is gone
+ * a run is live while its behavior's lock holds the nonce it wrote; without a
+ * nonce, while its process on this host runs. A lock that cannot be read in
+ * time counts as held
  */
+async function isLiveRun(
+  config: DatastoreConfig,
+  model: { modelType: string; modelId: string },
+  holder: RunHolder,
+): Promise<boolean> {
+  if (holder.nonce === undefined) {
+    return holder.host !== processHostIdentity() || !isProcessGone(holder.pid);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const lock = await createModelLock(config, model.modelType, model.modelId);
+    const info = await Promise.race([
+      lock.inspect(),
+      new Promise<"unread">((resolve) => {
+        timer = setTimeout(() => resolve("unread"), RUN_LIVENESS_READ_MS);
+      }),
+    ]);
+    return info === "unread" || info?.nonce === holder.nonce;
+  } catch (error) {
+    getSwampLogger(["datastore", "lock"])
+      .debug`Reading the lock of ${model.modelType}/${model.modelId} failed: ${error}`;
+    return true;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** a marker is dead when its run's push was not confirmed, or it is not live */
 async function deadRunMarkers(
   config: DatastoreConfig,
   cachePath: string,
 ): Promise<RunMarker[]> {
-  const host = processHostIdentity();
   const dead: RunMarker[] = [];
   for (const marker of await readRunMarkers(cachePath)) {
-    if (marker.abandoned) {
+    if (marker.abandoned || !(await isLiveRun(config, marker, marker))) {
       dead.push(marker);
-      continue;
-    }
-    if (marker.nonce === undefined) {
-      if (marker.host === host && isProcessGone(marker.pid)) dead.push(marker);
-      continue;
-    }
-    try {
-      const info = await (await createModelLock(
-        config,
-        marker.modelType,
-        marker.modelId,
-      )).inspect();
-      if (info?.nonce !== marker.nonce) dead.push(marker);
-    } catch (error) {
-      // a lock that cannot be read may still be held
-      getSwampLogger(["datastore", "lock"])
-        .debug`Reading the lock of run marker ${marker.file} failed: ${error}`;
     }
   }
   return dead;
+}
+
+/** records a live run is still publishing are its own to settle */
+async function settleableRecords(
+  config: DatastoreConfig,
+  cachePath: string,
+): Promise<PendingPublish[]> {
+  const settleable: PendingPublish[] = [];
+  for (const record of await readPendingPublishes(cachePath)) {
+    const first = record.versions[0];
+    if (
+      record.holder !== undefined && first !== undefined &&
+      await isLiveRun(config, first, record.holder)
+    ) {
+      continue;
+    }
+    settleable.push(record);
+  }
+  return settleable;
 }
 
 /**
@@ -4147,17 +4187,15 @@ export async function unpublishedOnCheckout(
       .map((m) => JSON.stringify([m.modelType, m.modelId])),
   );
   return {
-    recordedVersions: (await readPendingPublishes(cachePath))
+    recordedVersions: (await settleableRecords(datastoreConfig, cachePath))
       .reduce((n, r) => n + r.versions.length, 0),
     abandonedRuns: abandoned.size,
   };
 }
 
 /**
- * publishes what earlier runs on this checkout left unconfirmed, the versions
- * they recorded and the behaviors whose run died, under one lock set, so every
- * behavior is pulled before the one push; must run before the caller takes the
- * global lock, which these locks wait on
+ * one lock set, so every behavior is pulled before the one push; call before
+ * taking the global lock, which these behavior locks wait on
  */
 export async function publishRecordedVersions(input: {
   readonly repoDir: string;
@@ -4177,7 +4215,7 @@ export async function publishRecordedVersions(input: {
   }
   const cachePath = config.cachePath;
   const logger = getSwampLogger(["datastore", "lock"]);
-  const records = await readPendingPublishes(cachePath);
+  const records = await settleableRecords(config, cachePath);
   const dead = await deadRunMarkers(config, cachePath);
   const models = new Map<string, LockedModel>();
   const add = (modelType: string, modelId: string) =>
@@ -4217,8 +4255,11 @@ export async function publishRecordedVersions(input: {
       const outcome = await locks.publishDeferred();
       published = outcome.published;
       dropped = outcome.dropped;
-      await removeRunMarkers(cachePath, dead.map((m) => m.file));
-      settledRuns = true;
+      // a late push read back only the recorded versions, not a dead run's
+      if (!outcome.late) {
+        await removeRunMarkers(cachePath, dead.map((m) => m.file));
+        settledRuns = true;
+      }
     } finally {
       try {
         await locks.release();
@@ -4231,7 +4272,7 @@ export async function publishRecordedVersions(input: {
       .warn`Publishing what earlier runs on this checkout left unpublished failed: ${error}`;
   }
 
-  const remaining = await readPendingPublishes(cachePath);
+  const remaining = await settleableRecords(config, cachePath);
   const left = remaining.reduce((n, r) => n + r.versions.length, 0);
   const runsLeft = settledRuns ? 0 : runs.size;
   const leftBehaviors = [
@@ -4494,7 +4535,7 @@ export async function acquireModelLocks(
   }
 
   // a run's markers name the behaviors it locked until its push is confirmed;
-  // a run that dies, or fails its push, leaves them for a later locked push
+  // a run that dies, or fails its push, leaves them for datastore sync
   const markerCache = isCustomDatastoreConfig(config) &&
       isV2CustomDatastore(config) && config.cachePath !== undefined &&
       options?.repoContext !== undefined &&
@@ -4510,31 +4551,8 @@ export async function acquireModelLocks(
       // Buggy extension — degrade to full sync
     }
   }
-  // an unscoped push sends every behavior's marked files, so the behaviors dead
-  // runs left join this lock set and are pulled under it before that push
-  const requested = new Set(
-    models.map((m) => JSON.stringify([m.modelType, m.modelId])),
-  );
-  const adopted: RunMarker[] = [];
-  if (markerCache !== undefined && customSyncService !== undefined) {
-    try {
-      for (const marker of await deadRunMarkers(config, markerCache)) {
-        const key = JSON.stringify([marker.modelType, marker.modelId]);
-        if (caps?.scopedSync === true && !requested.has(key)) continue;
-        adopted.push(marker);
-      }
-    } catch (error) {
-      logger
-        .warn`Reading the markers of runs this checkout left failed: ${error}`;
-    }
-  }
-  const lockSet: LockedModel[] = [
-    ...models,
-    ...adopted.map((m) => ({ modelType: m.modelType, modelId: m.modelId })),
-  ];
-
   // sorted for deterministic lock ordering, to prevent deadlock
-  const sorted = [...lockSet].sort((a, b) => {
+  const sorted = [...models].sort((a, b) => {
     const keyA = `${a.modelType}/${a.modelId}`;
     const keyB = `${b.modelType}/${b.modelId}`;
     return keyA.localeCompare(keyB);
@@ -4560,20 +4578,18 @@ export async function acquireModelLocks(
   const markers: RunMarker[] = [];
   let pushAttempted = false;
   let pushConfirmed = false;
-  // a release with no push wrote nothing to publish; adopted markers go only
-  // once a push under this lock set is confirmed
+  // a push confirmed only by finishing after its deadline read back nothing
+  // but the versions it was given
+  let pushLate = false;
+  // a release with no push wrote nothing to publish
   const settleMarkers = async () => {
     if (markerCache === undefined) return;
     const ours = markers.splice(0);
-    const theirs = adopted.splice(0);
     try {
       if (pushConfirmed || !pushAttempted) {
         await removeRunMarkers(markerCache, ours.map((m) => m.file));
       } else {
         for (const marker of ours) await abandonRunMarker(markerCache, marker);
-      }
-      if (pushConfirmed) {
-        await removeRunMarkers(markerCache, theirs.map((m) => m.file));
       }
     } catch (error) {
       logger.warn`Updating this run's markers failed: ${error}`;
@@ -4961,6 +4977,7 @@ export async function acquireModelLocks(
             outcome === "published" && versions.length > 0 &&
             syncService.fetchContent
           ) {
+            pushLate = true;
             return;
           }
         }
@@ -5168,7 +5185,17 @@ export async function acquireModelLocks(
     // to check
     const ownToPublish = toPublish.filter((w) => ownKeys.has(versionKey(w)));
     const { files: ownRecords, recorded: ownRecorded } =
-      await recordUnconfirmedVersions(cachePath, ownToPublish);
+      await recordUnconfirmedVersions(cachePath, ownToPublish, (w) => {
+        const i = heldLockModels.findIndex((m) =>
+          m.modelType === w.modelType && m.modelId === w.modelId
+        );
+        const nonce = i === -1 ? undefined : heldLockTaken[i]?.nonce;
+        return {
+          pid: Deno.pid,
+          host: processHostIdentity(),
+          ...(nonce === undefined ? {} : { nonce }),
+        };
+      });
     let ownUnconfirmed: readonly WrittenVersion[] = ownToPublish;
     // the records go only once every version they name is confirmed published;
     // a failed push keeps them for the next lock. Only the run's own versions
@@ -5184,6 +5211,10 @@ export async function acquireModelLocks(
       if (deferredLeft > 0) {
         logger
           .warn`${deferredLeft} data version(s) an earlier run left are not confirmed on the datastore yet; the next run that locks the behavior on this host publishes them again.`;
+        outcome = {
+          published: toPublish.filter(isDeferred).length - deferredLeft,
+          dropped,
+        };
       } else {
         await settleDeferred();
         deferredSettled = true;
@@ -5273,6 +5304,7 @@ export async function acquireModelLocks(
   const confirmed = async <T>(fn: () => Promise<T>): Promise<T> => {
     pushAttempted = true;
     pushConfirmed = false;
+    pushLate = false;
     try {
       const result = await fn();
       pushConfirmed = true;
@@ -5323,7 +5355,10 @@ export async function acquireModelLocks(
     push: async () => {
       await confirmed(() => push());
     },
-    publishDeferred: () => confirmed(() => push()),
+    publishDeferred: async () => {
+      const outcome = await confirmed(() => push());
+      return pushLate ? { ...outcome, late: true } : outcome;
+    },
     pushWritten: async (written) => {
       await confirmed(() => push(written));
     },

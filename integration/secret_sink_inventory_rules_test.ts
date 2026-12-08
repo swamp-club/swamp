@@ -456,9 +456,9 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/infrastructure/persistence/pending_publish_store.ts: recordPendingPublish":
       "Writes behavior types and ids, data names, version numbers and data ids, never a data value or a value derived from an expression.",
     "src/infrastructure/persistence/run_marker_store.ts: writeRunMarker":
-      "Writes a behavior's type and id, a pid and a hostname, never a data value or a value derived from an expression.",
+      "Writes a behavior's type and id, a pid, a host identity and the behavior lock's nonce, never a data value or a value derived from an expression.",
     "src/infrastructure/persistence/run_marker_store.ts: abandonRunMarker":
-      "Rewrites a run marker's behavior type and id, pid and hostname with an abandoned flag, never a data value or a value derived from an expression.",
+      "Rewrites a run marker's behavior type and id, pid, host identity and lock nonce with an abandoned flag, never a data value or a value derived from an expression.",
     "src/infrastructure/datastore_v3/explicit_model_leases.ts: writeExplicitLeases":
       "Holds only lease ids, lock keys, fences, holds, expiry times and data names' version numbers: never a value derived from an expression.",
     "src/infrastructure/datastore_v3/serve_command_leases.ts: commandLeaseRecordsAt":

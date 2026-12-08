@@ -21,6 +21,14 @@ import { basename, dirname, join } from "@std/path";
 import { getSwampLogger } from "../logging/logger.ts";
 import { atomicWriteTextFile } from "./atomic_write.ts";
 
+/** the run that wrote a marker or record, and the lock nonce it held */
+export interface RunHolder {
+  readonly pid: number;
+  /** processHostIdentity, so containers sharing a hostname are told apart */
+  readonly host: string;
+  readonly nonce?: string;
+}
+
 /** a behavior a run on this checkout locked and has not confirmed publishing */
 export interface RunMarker {
   readonly file: string;

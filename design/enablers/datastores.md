@@ -480,18 +480,22 @@ A run that dies before it records anything is covered by its run marker. When a
 run takes its behavior locks it writes one per behavior beside the cache
 (`<cache>.runs/`, naming the behavior, its process, `processHostIdentity` and
 the lock's nonce). A confirmed push, or a release with no push, removes it; a
-push that is not confirmed marks it abandoned. A marker is a dead run when it is
-abandoned or its behavior's lock no longer holds its nonce, so a reused pid or a
-container sharing the hostname never keeps a dead run alive. `swamp datastore
-sync` takes the locks of every recorded and dead-run behavior in one lock set,
-so each is pulled, which replaces any version number another clone wrote first,
-before the one push; it refuses while one is left, and a push preview counts
-dead runs among what must be published first. A lock push on a datastore without
-`scopedSync`, whose push sends every behavior's marked files, adds the dead
-runs' behaviors to its own lock set, under the same sync gate and signal, and
-removes their markers once its push is confirmed. The remaining window is a
-request an extension sent before its process died and that lands after the lock
-is released, which core cannot fence.
+push that is not confirmed marks it abandoned. A lock push's own record names
+the same run. A run is live while its behavior's lock holds its nonce (read with
+a ten-second bound; without a nonce, while its process on this host runs), so a
+reused pid or a container sharing the hostname never keeps a dead run alive, and
+a live run's record is its own to settle. `swamp datastore sync` takes the locks
+of every dead run's behavior and every settleable record's in one lock set, so
+each is pulled, which replaces any version number another clone wrote first,
+before the one push. It refuses while one is left, a push preview counts them
+among what must be published first, and a recovery push confirmed only by
+finishing late keeps the dead runs' markers, since it read back nothing of
+theirs. A lock push on a datastore without `scopedSync` sends every behavior's
+marked files after its own full pull, which replaces a number another clone
+wrote first; the window between that pull and its push stays open until
+`datastore sync` settles the dead run. The other remaining window is a request
+an extension sent before its process died and that lands after the lock is
+released, which core cannot fence.
 
 A push that cannot read a model lock it must confirm is the exception to
 keeping the data: the lock may have been taken over, so the run's data is

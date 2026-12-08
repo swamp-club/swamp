@@ -58,7 +58,6 @@ import {
 } from "../src/infrastructure/persistence/pending_publish_store.ts";
 import {
   readRunMarkers,
-  removeRunMarkers,
   writeRunMarker,
 } from "../src/infrastructure/persistence/run_marker_store.ts";
 import {
@@ -1961,7 +1960,7 @@ for (const twoPhaseSync of [true, false]) {
     });
   });
 
-  Deno.test(`acquireModelLocks: an unscoped lock push takes the lock of a behavior a dead run left, and pulls it before its push (twoPhaseSync=${twoPhaseSync})`, async () => {
+  Deno.test(`acquireModelLocks: a lock push on another behavior leaves a dead run's marker for datastore sync, and its full pull keeps the other clone's version (twoPhaseSync=${twoPhaseSync})`, async () => {
     await withClones(twoPhaseSync, async (c) => {
       const cache = join(c.repoA, ".test-cache");
       await saveAndPush(c.repoA, c.modelId, '{"by":"base"}');
@@ -1978,10 +1977,38 @@ for (const twoPhaseSync of [true, false]) {
       } finally {
         await b.close();
       }
-      const other = crypto.randomUUID();
-      await saveAndPush(c.repoA, other, '{"by":"other"}');
-      assertEquals(await markersOf(cache, c.modelId), []);
+      await saveAndPush(c.repoA, crypto.randomUUID(), '{"by":"other"}');
+      assertEquals((await markersOf(cache, c.modelId)).length, 1);
       assertEquals(remoteBody(c.remote, c.modelId, b.version), '{"by":"b"}');
+    });
+  });
+
+  Deno.test(`unpublishedOnCheckout: a run still holding its lock is not counted, and once it is gone its record is (twoPhaseSync=${twoPhaseSync})`, async () => {
+    await withClones(twoPhaseSync, async (c) => {
+      const cache = join(c.repoA, ".test-cache");
+      const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}', {
+        dataIds: true,
+      });
+      try {
+        const [marker] = await markersOf(cache, c.modelId);
+        assert(marker?.nonce !== undefined, "the marker names the lock nonce");
+        await recordPendingPublish(cache, a.written, {
+          pid: marker.pid,
+          host: marker.host,
+          nonce: marker.nonce,
+        });
+        assertEquals(await unpublishedOnCheckout(c.repoA), {
+          recordedVersions: 0,
+          abandonedRuns: 0,
+        });
+        await a.abandon();
+      } finally {
+        await a.close();
+      }
+      assertEquals(await unpublishedOnCheckout(c.repoA), {
+        recordedVersions: 1,
+        abandonedRuns: 0,
+      });
     });
   });
 }

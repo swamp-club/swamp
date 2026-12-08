@@ -133,3 +133,20 @@ Deno.test("readPendingPublishes: without behaviors, reads every record under the
     );
   });
 });
+
+Deno.test("recordPendingPublish: a record names the run that wrote it, and one without a holder reads back without one", async () => {
+  await withCache(async (cachePath) => {
+    const holder = { pid: 7, host: "h", nonce: "n" };
+    const held = await recordPendingPublish(
+      cachePath,
+      [{ ...M, dataName: "main", version: 1 }],
+      holder,
+    );
+    const bare = await recordPendingPublish(cachePath, [
+      { ...N, dataName: "main", version: 1 },
+    ]);
+    const records = await readPendingPublishes(cachePath);
+    assertEquals(records.find((r) => r.file === held)?.holder, holder);
+    assertEquals(records.find((r) => r.file === bare)?.holder, undefined);
+  });
+});

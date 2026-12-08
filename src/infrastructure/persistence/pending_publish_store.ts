@@ -21,10 +21,13 @@ import { basename, dirname, join } from "@std/path";
 import type { WrittenVersion } from "../../domain/datastore/datastore_sync_service.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import { atomicWriteTextFile } from "./atomic_write.ts";
+import type { RunHolder } from "./run_marker_store.ts";
 
 export interface PendingPublish {
   readonly file: string;
   readonly versions: readonly WrittenVersion[];
+  /** absent for a run that deferred its publish, which holds no lock */
+  readonly holder?: RunHolder;
 }
 
 /**
@@ -39,6 +42,7 @@ export function pendingPublishDir(cachePath: string): string {
 export async function recordPendingPublish(
   cachePath: string,
   written: readonly WrittenVersion[],
+  holder?: RunHolder,
 ): Promise<string | undefined> {
   if (written.length === 0) return undefined;
   const dir = pendingPublishDir(cachePath);
@@ -51,7 +55,10 @@ export async function recordPendingPublish(
     ...(w.dataId === undefined ? {} : { dataId: w.dataId }),
   }));
   const file = `${crypto.randomUUID()}.json`;
-  await atomicWriteTextFile(join(dir, file), JSON.stringify({ versions }));
+  await atomicWriteTextFile(
+    join(dir, file),
+    JSON.stringify(holder === undefined ? { versions } : { versions, holder }),
+  );
   return file;
 }
 
@@ -73,10 +80,13 @@ export async function readPendingPublishes(
     for await (const entry of Deno.readDir(dir)) {
       if (!entry.isFile || !entry.name.endsWith(".json")) continue;
       let versions: WrittenVersion[];
+      let holder: RunHolder | undefined;
       try {
-        versions = parseVersions(
-          JSON.parse(await Deno.readTextFile(join(dir, entry.name))),
+        const raw = JSON.parse(
+          await Deno.readTextFile(join(dir, entry.name)),
         );
+        versions = parseVersions(raw);
+        holder = parseHolder(raw);
       } catch (error) {
         if (error instanceof Deno.errors.NotFound) continue;
         logger
@@ -87,7 +97,11 @@ export async function readPendingPublishes(
         keys === undefined ||
         versions.some((v) => keys.has(modelKey(v.modelType, v.modelId)))
       ) {
-        records.push({ file: entry.name, versions });
+        records.push({
+          file: entry.name,
+          versions,
+          ...(holder === undefined ? {} : { holder }),
+        });
       }
     }
   } catch (error) {
@@ -137,4 +151,17 @@ function parseVersions(raw: unknown): WrittenVersion[] {
       ...(entry.dataId === undefined ? {} : { dataId: entry.dataId }),
     };
   });
+}
+
+function parseHolder(raw: unknown): RunHolder | undefined {
+  if (raw === null || typeof raw !== "object") return undefined;
+  const h = (raw as Record<string, unknown>).holder;
+  if (h === null || typeof h !== "object") return undefined;
+  const r = h as Record<string, unknown>;
+  if (typeof r.pid !== "number" || typeof r.host !== "string") return undefined;
+  return {
+    pid: r.pid,
+    host: r.host,
+    ...(typeof r.nonce === "string" ? { nonce: r.nonce } : {}),
+  };
 }
