@@ -1042,8 +1042,8 @@ export class DataQueryService {
     };
     const walk = () => this.backfillAsync(generation, controller.signal);
     // a stale reader replies before the walk ends, so the walk roots its own
-    // trace; the flag is set and the entry goes before the promise settles, so
-    // no read joins a failure or misses it
+    // trace; the flag is set before the entry goes, so a read after a failure
+    // either joins it and gets its error or sees the flag and waits
     entry.promise = (stale ? runDetached(walk) : walk()).then(
       () => {
         state.staleWalkFailed = false;

@@ -1816,10 +1816,9 @@ export class CatalogStore {
    * migration, a new datastore), also forgets the catalog was ever complete
    */
   invalidate(options?: { rowsMoved?: boolean }): void {
-    // Advance the generation first: a markPopulated holding the old
-    // generation that lands after it is rejected, and one that lands before
-    // it is undone by the delete below.
-    // one statement, so a bump by another connection is never overwritten
+    // advanced first, in one statement so no bump is lost: a markPopulated of
+    // the old generation is then rejected, and one landing before is undone
+    // by the delete below
     const { value } = this.db.prepare(
       `INSERT INTO catalog_meta (key, value) VALUES ('generation', '1')
        ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1
