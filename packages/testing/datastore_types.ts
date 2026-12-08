@@ -53,6 +53,13 @@ export interface DistributedLock {
   withLock<T>(fn: () => Promise<T>): Promise<T>;
   inspect(): Promise<LockInfo | null>;
   forceRelease(expectedNonce: string): Promise<boolean>;
+  /**
+   * Hands the hold to its nonce: rewritten under it with `ttlMs` (at most
+   * 7 days), never over another holder's lock, with the heartbeat stopped.
+   * It then outlives the process until `forceRelease(nonce)` or the TTL, and
+   * `release()` leaves it.
+   */
+  retain?(ttlMs: number): Promise<void>;
 }
 
 /** Result of a datastore health check. */

@@ -261,6 +261,48 @@ export async function clearV3SeedMarker(
   return "cleared";
 }
 
+/**
+ * puts back the seed a switch cleared, so an abandoned prefix refuses ordinary
+ * opens again; only over the cleared marker, format 3 with no seed, by the
+ * same read, check and put as clearV3SeedMarker
+ */
+export async function restoreV3SeedMarker(
+  provider: DatastoreProvider,
+  datastoreType: string,
+  seedId: string,
+  options: { readonly timeoutMs?: number } = {},
+): Promise<"restored" | "already_seeded"> {
+  const store = datastoreWriterLeaseStore(provider, datastoreType);
+  const source = `_control/${DATASTORE_FORMAT_MARKER_KEY} on ${datastoreType}`;
+  const bytes = await store.get(DATASTORE_FORMAT_MARKER_KEY, {
+    signal: AbortSignal.timeout(
+      options.timeoutMs ?? V3_BUCKET_PROBE_TIMEOUT_MS,
+    ),
+  });
+  if (bytes === null) {
+    throw new UserError(
+      `${source} is missing, so seed ${seedId} cannot be put back. Nothing was changed.`,
+    );
+  }
+  const { seed, ...marker } = parseDatastoreFormatMarker(bytes, source);
+  if (marker.format !== V3_DATASTORE_FORMAT) {
+    throw new DatastoreFormatMismatchError(V3_DATASTORE_FORMAT, marker.format);
+  }
+  if (seed === seedId) return "already_seeded";
+  if (seed !== undefined) {
+    throw new UserError(
+      `${source} names migration run ${seed}, not ${seedId}; it was left as it is. Nothing was changed.`,
+    );
+  }
+  await store.put(
+    DATASTORE_FORMAT_MARKER_KEY,
+    new TextEncoder().encode(
+      datastoreFormatMarkerText({ ...marker, seed: seedId }),
+    ),
+  );
+  return "restored";
+}
+
 export type V3SeedTargetState =
   | { readonly kind: "new" }
   /** this seed's own marker: what the prefix holds is the seed's own work */

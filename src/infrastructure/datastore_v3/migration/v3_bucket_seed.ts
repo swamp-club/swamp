@@ -693,6 +693,47 @@ async function verifySeed(
   }
 }
 
+/**
+ * commits on the published lineage past `cursor`, the ones written on v3 after
+ * the migration: read from a fresh restore, as any member would, never from a
+ * local copy that may lag the published head
+ */
+export async function countV3CommitsPast(
+  target: CustomDatastoreConfig,
+  cursor: number,
+  scratchDir: string,
+  signal?: AbortSignal,
+): Promise<{ readonly count: number; readonly restoreMs: number }> {
+  const dir = join(scratchDir, `count-${crypto.randomUUID()}`);
+  await Deno.mkdir(dir, { recursive: true, mode: 0o700 });
+  const started = performance.now();
+  try {
+    const location = await v3DatastoreConfigOf(dir, { ...target });
+    try {
+      await ensureV3CopyCurrent(dir, location, "read", {
+        recheck: true,
+        signal,
+      });
+    } finally {
+      await closeV3Datastores();
+    }
+    const restoreMs = Math.round(performance.now() - started);
+    const restoredPath = v3CommitsDbPath(location.path, dir);
+    if (!await exists(restoredPath)) return { count: 0, restoreMs };
+    const connection = openGatedDatabase(restoredPath);
+    try {
+      const { n } = connection.db.prepare(
+        "SELECT COUNT(*) AS n FROM commits WHERE cursor > ?",
+      ).get(cursor) as { n: number };
+      return { count: n, restoreMs };
+    } finally {
+      connection.close();
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(() => {});
+  }
+}
+
 async function exists(path: string): Promise<boolean> {
   try {
     await Deno.stat(path);

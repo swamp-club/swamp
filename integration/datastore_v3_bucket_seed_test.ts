@@ -34,6 +34,7 @@ import { ProcessRuntime } from "../src/infrastructure/runtime/process_runtime.ts
 import { V3DatastoreBeingSeededError } from "../src/infrastructure/datastore_v3/v3_datastore_binding.ts";
 import { UserError } from "../src/domain/errors.ts";
 import {
+  countV3CommitsPast,
   readV3SeedProgress,
   V3SeedRefusedError,
   type V3SeedStep,
@@ -509,3 +510,38 @@ for (const step of ["seed:published", "seed:verified"]) {
     },
   });
 }
+
+Deno.test({
+  name:
+    "countV3CommitsPast: counts the published lineage's commits past a cursor from a fresh restore, and times it (swamp-club#5512)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      const result = await world.seed();
+      await world.clearSeed();
+      const signal = AbortSignal.timeout(60_000);
+      const scratch = join(world.root, "count");
+      const past = await countV3CommitsPast(
+        world.target(),
+        result.cursor,
+        scratch,
+        signal,
+      );
+      assertEquals(past.count, 0);
+      assert(past.restoreMs >= 0);
+      assertEquals(
+        (await countV3CommitsPast(world.target(), 0, scratch, signal)).count,
+        result.commits,
+      );
+      assertEquals(
+        (await countV3CommitsPast(
+          world.target(),
+          result.cursor - 1,
+          scratch,
+          signal,
+        )).count,
+        1,
+      );
+    });
+  },
+});

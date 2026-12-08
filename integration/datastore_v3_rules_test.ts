@@ -1141,6 +1141,8 @@ Deno.test("datastore v3: only the replica target resolver calls replicaPaths()",
  * gives a bucket datastore its replica (swamp-club#3534).
  */
 const PINNED_REPLICA_TARGET_RESOLVER_USERS: readonly string[] = [
+  // names where a migrated v2 datastore moved, for its marker; never a replica
+  "src/infrastructure/datastore_v3/migration/bucket_switch.ts",
   "src/infrastructure/datastore_v3/v3_datastore_binding.ts",
 ];
 

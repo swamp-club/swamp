@@ -7232,6 +7232,83 @@ refuses the datastore. `swamp datastore migrate-v3 revert` clears it. By hand,
 removes a migrating or moved marker only while it carries that nonce, never
 another run's.
 
+### Switching, finishing and reverting a bucket migration
+
+`migration/bucket_switch.ts` takes a seeded bucket run (the seed published
+the v3 prefix with `seed: <run id>` in its format-3 marker) from v2 to v3,
+and back if it must. Every step records itself in the run before the change
+it names, so a crash at any point either re-runs or reverts from the record.
+
+**The late-write check.** `compareFreezePoint` compares the freeze point the
+authoritative read recorded with `readFreezePointOnly`, a fresh read through
+the same members with the same cache state and no data fetched. Any
+difference refuses, naming each key:
+- the fingerprint;
+- the whole `indexVersions` map;
+- each entry's object version, the only sign of an upload whose index commit
+  never ran;
+- the namespace's and the root's control-plane keys.
+
+A read that fails proves nothing unchanged, so it counts as a late write.
+
+**The switch,** under the freeze:
+1. `assertHeld`, then the late-write check. A late write refuses with v2
+   still migrating and the seed kept: revert, then migrate again.
+2. Record `bucket_switching`, with the location v2 moves to, the
+   repository's datastore config and the v2 marker the freeze replaced.
+3. `clearV3SeedMarker`: from here an ordinary v3 open accepts the prefix.
+4. `assertHeld`, then `release({ marker: "moved", movedTo, retainMs })`: v2
+   goes straight from migrating to moved, and its global locks are kept for
+   the run's nonce for up to 7 days (`retain`).
+5. Point `.swamp.yaml` at v3, and record `bucket_switched`.
+
+`movedTo` is written as `s3://bucket/prefix` or `gs://bucket/prefix`, the
+only forms the format guards show; another datastore type's location shows
+as unreadable until its form is added.
+
+**Keeping v2 locked.** `retain(ttlMs)`, an optional `DistributedLock`
+member, rewrites the holder's own lock under its nonce with the long TTL,
+fenced on the lock's own version (S3 `If-Match`, GCS generation, FileLock's
+rewrite queue), and stops the heartbeat. An old binary that ignores the
+marker still waits on the lock, times out and writes nothing to the index;
+guard-bearing clients refuse at once. A lock that can't be retained (an
+extension without `retain`, or a retain that fails) is released, and the
+switch says loudly that v2 is no longer locked against old binaries: finish
+promptly, as the late-write check is then the only guard.
+
+**If nobody finishes.** After the 7-day retain lapses, an old binary without
+the format guard can write to v2 unseen: nothing locks it out and it ignores
+the moved marker. So finish promptly. That is the limit of the migration's
+precondition, that every client runs a binary with the push re-read and the
+seed check (older binaries ignore `seed` too).
+
+**Finish** runs the late-write check again.
+- Nothing changed: it records `finished`, then frees the kept locks with
+  `forceRelease(nonce)`. The moved marker and every v2 object stay; deleting
+  them is a separate step. A re-run after a crash between the record and the
+  release only releases, and a finished run cannot be reverted.
+- A late write, and v3 holds no commits past the switch cursor: nothing is
+  lost by going back, so the run reverts itself and says which keys changed.
+- A late write, and v3 holds commits of its own: it refuses, reverts nothing,
+  and reports both sides, the late v2 keys and the v3 commits since the
+  switch. The operator carries the v2 changes into v3 by hand, or reverts and
+  re-enters the v3 commits.
+
+"Commits past the cursor" is read from the published lineage by a fresh
+restore (`countV3CommitsPast`), never a local copy that may lag the head; the
+finish output gives the restore's time.
+
+**Revert** frees the kept locks, puts the v2 marker the freeze replaced back
+(only while the marker still carries the run's nonce), puts the seed back with
+`restoreV3SeedMarker` so the abandoned prefix refuses ordinary opens again,
+restores `.swamp.yaml`, and sets the checkout's v3 copy aside. The v3 prefix
+is left inert.
+
+**What the check cannot see** (G3): an upload to a key the index doesn't
+list. v2 never serves it, and its writer's failed commit left the change in
+that member's cache; the runbook collects these, as it does members' unpushed
+work.
+
 ### v3 on S3 and GCS (datastore rework Phase 4E)
 
 swamp-club#3534 creates v3 datastores on buckets in solo mode: one writer at

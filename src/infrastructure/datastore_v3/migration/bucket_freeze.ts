@@ -91,6 +91,19 @@ interface HeldLock {
   readonly lock: DistributedLock;
   readonly taken: LockInfo;
   readonly key: string;
+  readonly namespace: string | undefined;
+}
+
+/** each lock the freeze held, and whether it was kept past this process */
+export interface FreezeReleaseOutcome {
+  readonly locks: readonly {
+    /** absent for the root lock */
+    readonly namespace?: string;
+    readonly nonce: string;
+    readonly retained: boolean;
+    /** why a lock asked to be kept was not: unsupported, or the retain's error */
+    readonly notRetained?: string;
+  }[];
 }
 
 /**
@@ -108,7 +121,7 @@ export class BucketFreeze implements AsyncDisposable {
   readonly #lost = new AbortController();
   #watch: ReturnType<typeof setInterval> | undefined;
   #checking: Promise<void> | undefined;
-  #released: Promise<void> | undefined;
+  #released: Promise<FreezeReleaseOutcome> | undefined;
   #lockLost = false;
 
   constructor(
@@ -128,6 +141,11 @@ export class BucketFreeze implements AsyncDisposable {
   }
 
   /** aborts once any check finds the hold lost or a v2 serve running */
+  /** the marker this freeze replaced, for a revert after the moved marker */
+  get priorMarker(): Uint8Array | null {
+    return this.#prior;
+  }
+
   get signal(): AbortSignal {
     return this.#lost.signal;
   }
@@ -193,15 +211,24 @@ export class BucketFreeze implements AsyncDisposable {
 
   /**
    * puts back the marker the freeze replaced, or with `moved` the moved marker,
-   * so v2 goes from migrating to moved without opening; then the locks go;
-   * idempotent
+   * so v2 goes from migrating to moved without opening; then the locks go, or
+   * with `retainMs` are kept for their nonces where the lock can; idempotent
    */
   release(
-    options: { readonly marker?: "moved"; readonly movedTo?: string } = {},
-  ): Promise<void> {
+    options: {
+      readonly marker?: "moved";
+      readonly movedTo?: string;
+      readonly retainMs?: number;
+    } = {},
+  ): Promise<FreezeReleaseOutcome> {
     if (options.marker === "moved" && !options.movedTo) {
       return Promise.reject(
         new Error("Internal error: a moved marker needs movedTo"),
+      );
+    }
+    if (options.retainMs !== undefined && options.marker !== "moved") {
+      return Promise.reject(
+        new Error("Internal error: only a moved release keeps its locks"),
       );
     }
     this.#released ??= this.#release(
@@ -214,11 +241,15 @@ export class BucketFreeze implements AsyncDisposable {
           nonce: this.nonce,
         }))
         : undefined,
+      options.retainMs,
     );
     return this.#released;
   }
 
-  async #release(replacement: Uint8Array | undefined): Promise<void> {
+  async #release(
+    replacement: Uint8Array | undefined,
+    retainMs: number | undefined,
+  ): Promise<FreezeReleaseOutcome> {
     if (this.#watch !== undefined) clearInterval(this.#watch);
     this.#watch = undefined;
     await this.#checking;
@@ -241,13 +272,41 @@ export class BucketFreeze implements AsyncDisposable {
       // the marker stays: every guard-bearing v2 client keeps refusing
       failures.push(error);
     }
-    for (const { lock, taken } of [...this.#locks].reverse()) {
+    const outcome: FreezeReleaseOutcome["locks"][number][] = [];
+    for (const { lock, taken, namespace } of [...this.#locks].reverse()) {
+      const named = {
+        ...(namespace === undefined ? {} : { namespace }),
+        nonce: taken.nonce!,
+      };
       try {
         // a lost lock is another holder's now: releasing it would remove theirs
         if (this.#lockLost || !stillThisHold(await lock.inspect(), taken)) {
           continue;
         }
-        await lock.release();
+        if (retainMs === undefined) {
+          await lock.release();
+          outcome.push({ ...named, retained: false });
+        } else if (typeof lock.retain !== "function") {
+          await lock.release();
+          outcome.push({
+            ...named,
+            retained: false,
+            notRetained: "the datastore extension's lock cannot be retained",
+          });
+        } else {
+          try {
+            await lock.retain(retainMs);
+            outcome.push({ ...named, retained: true });
+          } catch (error) {
+            // the hold is given up and lapses at its TTL; the caller says so
+            await lock.release().catch(() => {});
+            outcome.push({
+              ...named,
+              retained: false,
+              notRetained: messageOf(error),
+            });
+          }
+        }
       } catch (error) {
         failures.push(error);
       }
@@ -255,6 +314,7 @@ export class BucketFreeze implements AsyncDisposable {
     if (failures.length > 0) {
       throw new FreezeReleaseError(failures);
     }
+    return { locks: outcome };
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -467,7 +527,7 @@ async function takeLock(
         "from a kept one. Update the datastore extension. Nothing was changed.",
     );
   }
-  return { lock, taken, key };
+  return { lock, taken, key, namespace };
 }
 
 async function refuseHeldModelLocks(

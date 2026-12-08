@@ -111,6 +111,26 @@ export interface DistributedLock {
    * new lock
    */
   forceRelease(expectedNonce: string): Promise<boolean>;
+
+  /**
+   * hands the hold to its nonce: the lock is rewritten under it with `ttlMs`,
+   * at most MAX_RETAIN_TTL_MS, never over another holder's, and the heartbeat
+   * stops. It then outlives this process until forceRelease(nonce) or the
+   * TTL, and release() leaves it. On a throw the hold is given up.
+   */
+  retain?(ttlMs: number): Promise<void>;
+}
+
+/** the longest a retained lock keeps others out; finish or revert ends it sooner */
+export const MAX_RETAIN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** a retain past the bound, or of nothing, refuses before any write */
+export function assertRetainTtl(ttlMs: number): void {
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > MAX_RETAIN_TTL_MS) {
+    throw new Error(
+      `A lock cannot be retained for ${ttlMs}ms: the limit is ${MAX_RETAIN_TTL_MS}ms`,
+    );
+  }
 }
 
 function isGlobalDatastoreLock(lockKey: string): boolean {
