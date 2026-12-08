@@ -193,6 +193,8 @@ const CATEGORIES: Record<string, Category> = {
   "serve.reload": "access",
   "server.version": "access",
   "worker.list": "access",
+  "file.read": "access",
+  "file.list": "access",
   "worker.prune": "access",
   "worker.queue.list": "access",
   "worker.lease.list": "access",

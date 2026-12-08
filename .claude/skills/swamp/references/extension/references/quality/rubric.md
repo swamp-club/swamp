@@ -1,6 +1,6 @@
 # Swamp Club scorecard rubric — complete reference
 
-Rubric v6: 12 factors, 16 points. The rubric lives in the
+Rubric v7: 12 factors, 16 points. The rubric lives in the
 `@swamp-club/extension-scoring` package, which `swamp extension quality`,
 `swamp extension push` and the Swamp Club registry all score with, so the CLI
 and the registry apply the same rules.
@@ -10,7 +10,7 @@ and the registry apply the same rules.
 - [Score and grade](#score-and-grade)
 - [Statuses](#statuses)
 - [Per-factor reference](#per-factor-reference)
-- [The `deno doc` run](#the-deno-doc-run)
+- [How documentation is measured](#how-documentation-is-measured)
 - [Worked example](#worked-example)
 
 ## Score and grade
@@ -58,13 +58,13 @@ Rows appear in this order.
 ### `has-readme` (2 pts) — "Has README or module doc"
 
 Earned when the archive has a README, or every entrypoint has a module-level
-JSDoc. The README is looked up at `<root>/` then `<root>/files/` (where
-`additionalFiles:` land) as `README.md`, `README.MD`, `readme.md` or
-`Readme.md`, matched exactly against the directory listing on every platform:
-`ReadMe.md` does not count, even on macOS or Windows. Nested entries such as
-`additionalFiles: [docs/README.md]` land at `files/docs/README.md` and earn
-nothing; use a bare basename or `paths.base: manifest`. A module JSDoc counts
-only once `deno doc` can analyse the source.
+JSDoc (one carrying an `@module` tag line). The README is looked up at `<root>/`
+then `<root>/files/` (where `additionalFiles:` land) as `README.md`,
+`README.MD`, `readme.md` or `Readme.md`, matched exactly against the directory
+listing on every platform: `ReadMe.md` does not count, even on macOS or Windows.
+Nested entries such as `additionalFiles: [docs/README.md]` land at
+`files/docs/README.md` and earn nothing; use a bare basename or
+`paths.base: manifest`. A module JSDoc counts only once every entrypoint parses.
 
 ### `readme-example` (1 pt)
 
@@ -78,13 +78,13 @@ No README scores `missing`.
 ### `symbols-docs` (1 pt) — "Most symbols documented"
 
 Earned when ≥ 80% of exported declarations across the entrypoints have a
-non-empty JSDoc (`deno doc --json`; each overload counts). Zero exports is 100%.
-When `deno doc` cannot analyse the source, nothing counts as documented and
-`docAnalysisError` names the failure; fix that first.
+non-empty JSDoc description (each overload counts). Zero exports is 100%. When
+an entrypoint cannot be read or parsed, nothing counts as documented and
+`docAnalysisError` names the file; fix that first.
 
 ### `fast-check` (1 pt, deprecated)
 
-Always earned on an analysed version.
+Always earned on an analysed version; the slow-types check is no longer run.
 
 ### `dependency-trust` (2 pts) — "Dependencies pass trust audit"
 
@@ -186,21 +186,25 @@ the attestation alone; `provisional` when the URL names an owner and a
 repository on one of those hosts; otherwise `missing`, with a remediation that
 says whether private source hosting could be checked.
 
-## The `deno doc` run
+## How documentation is measured
 
-The scorer strips `deno.json`, `deno.jsonc`, `deno.lock`, `package.json`,
-`package-lock.json`, `.npmrc` and `node_modules` from the manifest root, writes
-`{"nodeModulesDir": "auto"}`, and runs `deno doc --json` and `deno doc --lint`
-with `--allow-import` limited to deno.land, jsr.io, esm.sh, raw.esm.sh,
-cdn.jsdelivr.net, raw.githubusercontent.com, gist.githubusercontent.com and
-registry.npmjs.org. Each manifest entrypoint is analysed at `<field>/<entry>`,
+The scorer parses the archive's own TypeScript; it starts no subprocess and
+downloads no dependency. Each manifest entrypoint is read at `<field>/<entry>`,
 so `models: [models/foo.ts]` is read at `models/models/foo.ts`, where push
-archives it.
+archives it. The rules follow `deno doc`:
 
-By default `swamp extension quality` reuses swamp's Deno cache and the user's
-environment. `--isolated` runs as the registry does: an empty cache and no
-registry tokens, npm config or other inherited variables. Use it when a private
-import or a warm cache could make the local score differ from the registry's.
+- The module doc is the first JSDoc with an `@module` tag line and a
+  description. A leading JSDoc without the tag documents the next declaration,
+  not the module.
+- A declaration is documented by the last JSDoc before its statement, past blank
+  lines and line comments. A JSDoc with only tags documents nothing.
+- `export { name }` and `export default name` take the declaration's JSDoc.
+- Relative re-exports (`export * from "./x.ts"`, `export { a } from "./x.ts"`)
+  are followed inside the archive. Re-exports from `npm:`, `jsr:`, URLs or bare
+  names are never followed: `export *` from one adds nothing, a named re-export
+  counts as one undocumented symbol. A missing relative target counts the same.
+
+`--isolated` is accepted for compatibility and has no effect.
 
 ## Worked example
 

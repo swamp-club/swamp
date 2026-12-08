@@ -32,6 +32,9 @@ const SCAN_MODULES = [
   "src/infrastructure/persistence/behavior_index.ts",
   "src/infrastructure/persistence/behavior_index_text.ts",
   "src/infrastructure/persistence/indexed_behavior_source.ts",
+  "src/domain/workflows/workspace_workflow_source.ts",
+  "src/infrastructure/persistence/workflow_file_parse.ts",
+  "src/infrastructure/persistence/workflow_scan_source.ts",
 ];
 
 const FORBIDDEN = [
@@ -43,12 +46,15 @@ const FORBIDDEN = [
   "src/cli/resolve_datastore.ts",
   "src/cli/datastore_expression_resolver.ts",
   "src/cli/repo_context.ts",
+  "src/infrastructure/persistence/yaml_workflow_repository.ts",
 ];
 
 // Only what loads counts here: every libswamp generator names LibSwampContext
 // and SwampError, whose type-only imports reach these modules and load nothing.
 const SERVICE_MODULES = [
   "src/libswamp/workspace/cross_workspace_search.ts",
+  "src/libswamp/workspace/cross_workspace_scan.ts",
+  "src/libswamp/workspace/cross_workspace_workflow_search.ts",
 ];
 
 async function forbiddenReached(

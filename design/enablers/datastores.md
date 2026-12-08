@@ -936,6 +936,59 @@ namespaced-push case. The Phase 4 bucket opt-in
 binds the lease only through `datastoreWriterLeaseStore`, so it cannot be
 enabled against an extension version that does not declare it.
 
+### Auto-definition bindings on a synced v2 datastore
+
+An auto-definition is the only record binding a behavior name to the id its
+data is stored under. On a v2 datastore that syncs a cache, a checkout's cache
+can lack it (a fresh machine, a cache not pulled since a peer's run, a
+binding kept checkout-local and lost with a worktree), and a by-name lookup
+that reads only the cache would treat the name as new.
+
+- **Recovery on a miss** (`src/cli/auto_definition_recovery.ts`): the CLI's
+  repository context carries `recoverAutoDefinition` for a v2 custom datastore
+  with a cache. When a lookup misses, it fetches
+  `auto-definitions/<type>/<name>.yaml` through the extension's `hydrateFile`
+  (when the type is known, the name is filename-safe and the extension
+  implements it), otherwise pulls `auto-definitions` with `subdirs`, then
+  looks again (`findDefinitionByIdOrNameRecovering`). A name file the
+  datastore lacks falls back to the pull, since an older swamp may have stored
+  the binding under its id. A datastore that cannot be reached is a warning,
+  not a failure: the local answer stands, a timed-out fetch skips the pull,
+  and an orphan refusal that follows names no step that deletes data, since
+  the definition may be on the datastore. The fetch reads only the
+  requested type's directory, so a name the datastore holds under another
+  type is still created anew, as it was on a cache miss before. `behavior run`'s
+  pre-lookup, workflow steps that create a definition and `behavior get` (by
+  name and by id) use it. A v3 copy catches up instead, and a filesystem
+  datastore's files are shared, so neither has the hook.
+- **Orphan refusal**: `resolveOrCreateDefinition` refuses to create a
+  definition (`behavior_orphaned`) when the catalog records data for the name
+  and type under an id no definition holds (`findOrphanedOwners`); a renamed
+  behavior keeps its id and is no orphan. `behavior get` reports the same
+  error for a missed name or id. The catalog is local, so this sees only data
+  the checkout has pulled; recovery is the primary path. On v3, where
+  `reconnect` refuses, the message names only `swamp data prune`
+  (`orphansReconnectable`).
+- **A first run publishes**: a direct run whose definition did not exist takes
+  no behavior lock before it runs. On a v2 synced checkout it takes the
+  publish lock afterwards for the definition it created, so the binding and
+  the run's data are pushed rather than left in the cache. A publish that
+  fails is a warning, never advice to run again (the method may have changed
+  things); the next run of the behavior takes its lock and pushes. Two checkouts
+  creating one new name within the window between the fetch and the push can
+  still both create one; the later push wins.
+- **Repair** (`swamp behavior reconnect <name> [--id] [--yes]`, `src/libswamp/models/reconnect.ts`):
+  pulls, then binds the name to an id that holds data recorded under that name
+  and type and that no definition holds, keeping the current binding's body
+  with the id swapped (never the evaluated copy, which holds resolved values).
+  It writes under the behavior locks of the target and of the binding it
+  replaces, refusing if that binding is no longer the one previewed; the push
+  carries the binding,
+  so every checkout's next sync takes the real id. The shadow's own data is
+  left for `swamp data prune`. It refuses a v3 datastore before opening it:
+  a v3 lookup never creates a shadow, and v3's identity rule forbids a create
+  taking an id records are stored under.
+
 ### Serve Runtime Data Refresh
 
 In a multi-instance `swamp serve` deployment on a shared remote datastore, an
@@ -5732,10 +5785,14 @@ or below that seq. **There's no local fold and no local partition rebuild.**
     cost; each later batch holds what the budget left fits at that cost. A batch
     whose install fails rolls back whole, and its partitions are installed one
     at a time from the same reads, so a partition whose install is refused is
-    refused alone and the batch is not read again. One partition at a time fit
-    3–4 into the 1 s budget on r8 (a read of about 200 ms and an install of
-    about 130 ms each), leaving about 970 of a fold's partitions deferred, so
-    every command paid the whole second. Batched, r8's near member drained a
+    refused alone and the batch is not read again. A batch read serve refuses
+    hands its partitions to one at a time in the same command, and the copy
+    records the refusal, so the next command reads one at a time from the
+    start: a refusal that spent the budget would otherwise defer the backlog at
+    every command. A serve that refused once is batched again the command
+    after. One partition at a time fit 3–4 into the 1 s budget on r8 (a read of
+    about 200 ms and an install of about 130 ms each), leaving about 970 of a
+    fold's partitions deferred, so every command paid the whole second. Batched, r8's near member drained a
     218-partition backlog at 4 a command (about 125 ms a partition in the batch
     read and again in the batch install, against about 1 ms locally at 80 k
     commits, M), then followed each later fold within a command and was idle in
@@ -5762,9 +5819,13 @@ or below that seq. **There's no local fold and no local partition rebuild.**
     into the copy's staging tables, at command tails within their budget and
     resumed by the next command from a stored page marker. Once staged, it is
     swapped in by one set-based transaction, so no reader sees half of it,
-    and only when the swap's estimated cost fits the budget left (160 k rows
-    swapped in about 165 ms locally, M; the estimate pads that about three
-    times for slower disks). A staging under way, complete or not, goes first,
+    and only when the swap's estimated cost fits the budget left
+    (`SWAP_MS_PER_ROW`, measured on r8: a 7,044-row swap of a real copy took
+    about 100 ms locally once its file rows were indexed, and r8 runs about
+    five times slower). A complete staging whose swap no budget fits, under the
+    row cap below, swaps anyway as the first work of a command given a whole
+    budget (a command's first followed copy gets the whole of it): such a swap is not budget-bounded once started, and its span is
+    the one follow span allowed past about 1.5 s. A staging under way, complete or not, goes first,
     before any read, so reads cannot spend the budget it needs: r8's far member
     showed a staging left until after the reads never got a page. While other
     partitions wait, an incomplete staging's pages leave half the budget to
@@ -5792,14 +5853,47 @@ or below that seq. **There's no local fold and no local partition rebuild.**
     refusal) or asks serve nothing.** Each read's cost, used or not, raises the
     cost the command expects of the next, so no read starts that the budget left
     cannot pay.
+  - **Per-partition cost is index lookups, not scans** (swamp-club#5460). r8's
+    stores hold about 820 k file rows; every per-partition base read and install
+    looked a partition's files up by owner with no index on it, a walk of every
+    file row (43–50 ms a query locally, about 120 ms a partition on r8).
+    `base_files_by_owner (owner, namespace, record_key)` answers it in
+    microseconds. Without statistics, which a store never has, SQLite keeps the
+    primary key over the new index, so the owner queries say `+namespace`, and a
+    test asserts each plan. The index is outside the migrations, as the run-tail
+    index is, so `user_version` does not change and older binaries open and
+    maintain it. It is never built at open: a large store takes seconds (about
+    3.4 s cold locally). serve builds it once before `leadership.start`, after
+    the boot hold, and a member's follow builds it once per existing copy on the
+    first command with partitions to install, which defers its work
+    (`indexing`): a one-time cost per copy after the upgrade, outside the 1.5 s
+    follow bar. Both build in a Worker on a connection of their own while the
+    store's queue is held, so the event loop keeps renewing leases and the
+    process's own writes wait in the queue rather than on SQLite's busy timeout.
+    The Worker's connection turns auto-checkpoint off, as every connection to a
+    replicated store must, and opens under the commits.db gate, held shared from
+    the main thread for the Worker's life. A failed build leaves a marker beside
+    `commits.db`, so later commands leave the index alone for an hour rather
+    than each paying for a failing build; a store closed under the build leaves
+    none. A file that replaces a store by rename carries the index or leaves it
+    to the next build: a fresh copy's base load stages into a file created with
+    it (about 0.7 s more per 810 k file rows locally, what building it
+    afterwards costs, spread across the load's pages), and a restore takes the
+    replica's, which has it once the leader has built it; a serve whose restore
+    predates that builds it at its next start. Every query is correct without
+    the index, at today's cost. An install also moves the compaction point by
+    searching unfolded commits only above it, since none lies at or below it;
+    the unbounded search walked every history-only commit (about 400 ms cold on
+    a real copy).
   - **A staging page that fails with at least half of a full 1 s budget** (a
     small leftover budget's end says nothing about the page) halves its
     page size for the next command (down to 50 entries), remembered per
     partition until it is swapped in; a page cut short by the end of a budget
     keeps its size. **Serve refusing a page** (a 4xx, such as a token from
     before a takeover) clears the staging, which starts over.
-  - **A staged partition whose swap no single budget could fit** (above about
-    330 k rows at the padded estimate) is refused, its staging cleared, and the
+  - **A staged partition above the swap row cap** (`MAX_SWAP_ROWS`, about
+    333 k rows; a cap of rows, not of the estimate, so an accurate estimate
+    does not park smaller partitions) is refused, its staging cleared, and the
     partition marked to wait for the copy's next full base load. That load
     records it as serve-sourced, after which it follows by difference, and the
     mark goes with the rest of the copy's content. The next hot partition is
@@ -7030,6 +7124,113 @@ commit log and chunk store; a rehearsal also materialises a fresh read model
 from the built log and compares the trees. A file v2's repository hides behind
 another of the same id (a renamed definition) moves byte for byte and is a
 note.
+
+### Freezing a v2 bucket datastore for its move to v3
+
+A bucket's writers run on many machines, so the filesystem freeze's process
+scan and `FileLock` reach too little. `holdBucketFreeze`
+(`datastore_v3/migration/bucket_freeze.ts`, swamp-club#5506) is the
+cross-machine fence for the bucket migration; nothing calls it from the CLI
+yet.
+
+- **Before any lock**, it refuses:
+  - an extension older than `V3_BUCKET_MIN_EXTENSION_VERSION`, or one without
+    the v3 hooks;
+  - another swamp process on this machine (the filesystem freeze's scan);
+  - any fresh v2 serve heartbeat in the control plane, judged by serve's own
+    rule (`serveHeartbeatFresh`) plus a five-minute margin for a serve whose
+    clock runs behind. A store that can't be read refuses too: a running serve
+    is never assumed away. A per-model lock is judged the same way: held until
+    its TTL and the margin have passed.
+- **Then** it takes the v2 global lock, and the namespace's, through
+  `provider.createLock` with a 15-minute TTL in the lock's body, which waiters
+  honour. It refuses, releasing that lock, if any per-model lock the caller
+  names is held.
+- **Then** it refuses a marker it finds already there: another run's
+  `migrating` marker (revert that run first), a `movedTo`, or a format of 3 or
+  more. So two migrators run one after the other never migrate over each
+  other.
+- **Then** it hands the caller the lock's nonce (`onNonce`), so the run record
+  holds it first. Only then does it write a migration marker to
+  `_control/datastore-format`: `{format: 2, minReaderFormat: 1000, writtenBy,
+  migrating: {startedAt, host, nonce}}`, whose nonce is the global lock's.
+  - `minReaderFormat` sits above every reader's formats, so core's guard and
+    each extension's sync gate refuse the datastore for the whole window.
+  - Both parsers ignore the `migrating` field.
+- **`assertHeld(step)`**, before the seed, the switch and the release, refuses
+  unless:
+  - each lock still names this hold (holder, host, pid and nonce);
+  - the marker still carries this nonce;
+  - no v2 serve heartbeat is fresh.
+
+  A check every TTL/6 does the same. The first failure aborts `freeze.signal`,
+  which the reader takes as its signal.
+- **`release()`** puts back exactly the bytes the marker replaced (or deletes
+  it). `release({ marker: "moved", movedTo })` writes the moved marker in its
+  place, under the lock, so v2 goes from migrating to moved without opening.
+  - Either way, a lock goes only while it still names this hold, so a taken
+    lock is never removed from its new holder.
+  - `await using` releases on success, refusal, error and abort.
+
+**The margin.** The S3 and GCS locks, like core's `FileLock`, renew every
+TTL/3. A main thread blocked for about ten minutes can therefore let the lock
+lapse, and the next check turns that into a refusal. So the steps that run under
+the freeze (S3) keep every synchronous step well under ten minutes. Root
+`_control/` writes never take the v2 lock (`coversRootControl: false`), so the
+late-write check (S5) compares the control plane too.
+
+**What stops each v2 writer while the freeze holds.** No write is lost: each is
+refused, can't write, or lands before the switch, where the late-write check
+refuses the switch and leaves v2 the source of truth.
+
+| writer | stopped by |
+|---|---|
+| A guard-bearing CLI or CI job started after the marker | Core's guard (`minReaderFormat` above its formats) and the extension's sync gate (`minReaderFormat` of 3 or more) refuse it before any write. If its marker read fails open, it falls to the next row. |
+| A guard-bearing CLI or CI job already past its guard | It waits for the global lock, for up to twice the TTL. If the freeze ends while it waits, it resumes after the marker has changed, and its push re-reads the marker before writing (`guardV2Pushes`, every push path of a current core, whatever its extension), so it **refuses on resume**. A data upload made before the lock is an unindexed object the reader ignores. A delete made before the lock is caught by the late-write check, which refuses the switch. |
+| An old binary (no format guard, no push re-read) | It waits for the global lock like the row above, but nothing re-reads the marker when it resumes, so a write after the switch is **caught at finish by the late-write check (S5)**. Running a guard-bearing core on every machine is the migration's precondition. |
+| A v2 serve running when the freeze starts | Its heartbeat is fresh, so the freeze refuses. |
+| A v2 serve started during the freeze | A guard-bearing serve refuses to start. An old one is seen at the next check, which refuses. Its GC, startup push, API and control-plane writes in between are caught by the late-write check. |
+| A hand-written object or control-plane key | The late-write check refuses the switch. |
+| Any guarded write whose marker read fails (a timeout, credentials scoped to a namespace) | The re-read passes, as the format guard's own read does, so the write is **caught at finish by the late-write check (S5)**. |
+
+**Pushes re-read the marker.** The format guard runs once per process and
+caches its answer, so it can't stop a run that passed it before the freeze
+began. Core therefore wraps every provider a datastore type creates
+(`guardV2Pushes`, set at startup through `setProviderDecorator`). Each
+sync-service method that writes the remote first reads
+`_control/datastore-format` afresh, and refuses a `migrating` marker, a
+`movedTo`, or a format this swamp can't read, before the extension writes
+anything:
+- `pushChanged`, `preparePush`, `commitPush`, `exportCatalog`,
+  `repairNamespaceContamination`, `repairUnpushedFiles`,
+  `migrateMonolithToShards`;
+- and the `put`, `putIfAbsent` and `delete` of its `controlPlaneStore()`.
+
+The rest read the remote or touch only the local cache. Where the re-read sits:
+- the coordinator's flush and a per-model publish push under the lock they
+  hold, so the read is after it;
+- a two-phase push reads before `preparePush` (which runs before any lock) and
+  again at `commitPush`, under the global lock, so a run that waited out a
+  migration refuses its index commit;
+- an upload or delete `preparePush` made in the race with a freeze starting is
+  caught by the late-write check.
+
+The provider's own `datastoreControlPlaneStore()` is not wrapped: the freeze
+writes and restores its marker through it, and the freeze requires it.
+
+The cost is one control-plane GET per write call. Against a local S3 emulator
+it took 2.7 ms at the median (3.2 ms at p95), beside 42 ms (87 ms) for a
+one-file push. A `pushChanged` whose extension reports through `localSyncState`
+that nothing is dirty (no dirty flag, no dirty paths, no overflow) skips the
+read, so a clean command's teardown adds no round trip; it would write nothing
+anyway. An extension without `localSyncState` keeps the read. The other
+guarded methods always read: they run only when there is work.
+
+**After a crash.** The marker stays, failing closed: every guard-bearing client
+refuses the datastore. `swamp datastore migrate-v3 revert` clears it. By hand,
+`clearMigrationMarker(store, nonce)`, given the nonce from the run record,
+removes a migrating or moved marker only while it carries that nonce, never
+another run's.
 
 ### v3 on S3 and GCS (datastore rework Phase 4E)
 

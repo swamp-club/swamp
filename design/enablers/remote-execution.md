@@ -828,6 +828,13 @@ held a secret this rotation retired: the command says it will be disconnected,
 and counts unconnected machines in the same position apart from those that can
 still enroll on the predecessor.
 
+`worker.token.rotate` is decided as `admin` on
+`access:swamp/worker-token-rotate/<name>`, which an `access:*` grant also
+matches, so a scheduled rotation can run as a principal granted only its own
+tokens. Running the `rotate` method as a behavior still needs `admin` on
+`access:*`. See "Access resources" in
+`design/enablers/access-control.md`.
+
 A rotation made outside this gateway (a workflow step or schedule running the
 `rotate` method in serve, the CLI without `--server`, an HA peer) is delivered
 by `WorkerTokenRevalidationService` before it applies any verdict. A record this
@@ -1017,7 +1024,16 @@ independent parts, so a failure in one never skips the other:
   record whose id is not the named definition's is removed on its own: when a
   peer's definition holds the name, that definition and its token bindings are
   left alone; when no definition holds it, the record's token is checked for
-  stale bindings as a deleted worker's is. `swamp worker prune` is the CLI
+  stale bindings as a deleted worker's is. A record under a peer's definition
+  is never written again, because a serve writes a worker's record under the
+  definition that holds its name. So it is pruned once unseen (by its
+  `lastSeenAt` or `disconnectedAt`, whichever is later) for the grace period,
+  whatever its status and even while the name is live, once the named
+  definition holds a record of the name. A worker's state is written only when
+  it enrolls or changes status, so an idle live worker keeps an old
+  `lastSeenAt`, and its only record is never pruned. `swamp worker list` leaves
+  such a record out. Two serves that enroll one worker name before either
+  pulls the other's definition leave one behind. `swamp worker prune` is the CLI
   equivalent. Both export the prune's stages as `worker_delete` phases (see
   [serve phase telemetry](./serve-phase-telemetry.md#worker-deletion)).
 - **Step leases and pending dispatches.** It deletes every ended record — a

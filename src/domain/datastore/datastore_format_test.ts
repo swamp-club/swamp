@@ -211,6 +211,26 @@ Deno.test("parseDatastoreFormatMarker: tolerates unknown keys", () => {
   );
 });
 
+Deno.test("parseDatastoreFormatMarker: reads a seed id, and refuses one that is not a non-empty string (swamp-club#5507)", () => {
+  const parse = (marker: unknown) =>
+    parseDatastoreFormatMarker(
+      new TextEncoder().encode(JSON.stringify(marker)),
+      SOURCE,
+    );
+  assertEquals(parse({ format: 3, minReaderFormat: 3, seed: "run-1" }), {
+    format: 3,
+    minReaderFormat: 3,
+    seed: "run-1",
+  });
+  for (const seed of ["", 7, null]) {
+    assertThrows(
+      () => parse({ format: 3, seed }),
+      InvalidDatastoreFormatMarkerError,
+      "seed must be a non-empty string",
+    );
+  }
+});
+
 Deno.test("UnsupportedDatastoreFormatError: strips control characters from writtenBy and caps its length", () => {
   const error = new UnsupportedDatastoreFormatError(
     { format: 3, writtenBy: "\u001b[31m1.0\u0007" + "x".repeat(100) },
@@ -436,4 +456,122 @@ Deno.test("UnreachableDatastoreFormatMarkerError: says it will not open the data
     assertEquals(error.message, message, String(configured));
     assertEquals(error.code, DATASTORE_FORMAT_MARKER_UNREADABLE_CODE);
   }
+});
+
+Deno.test("assertSupportedDatastoreFormat: a moved v2 datastore's refusal names where it moved and how to follow it, not an upgrade (swamp-club#5512)", () => {
+  const error = assertThrows(
+    () =>
+      assertSupportedDatastoreFormat(present({
+        format: 2,
+        minReaderFormat: 1000,
+        movedTo: "s3://bucket/prefix-v3",
+        writtenBy: "swamp-migrate",
+      })),
+    UnsupportedDatastoreFormatError,
+  );
+  assertStringIncludes(error.message, "moved to s3://bucket/prefix-v3");
+  assertStringIncludes(error.message, "pull the commit that switched");
+  assertEquals(error.message.includes("Upgrade swamp"), false);
+  assertEquals(error.code, DATASTORE_FORMAT_UNSUPPORTED_CODE);
+});
+
+Deno.test("assertSupportedDatastoreFormat: a datastore under migration says so, with when and where it started (swamp-club#5512)", () => {
+  const error = assertThrows(
+    () =>
+      assertSupportedDatastoreFormat(present({
+        format: 2,
+        minReaderFormat: 1000,
+        migrating: {
+          startedAt: "2026-12-08T01:00:00Z",
+          host: "laptop\u001b[31m",
+          nonce: "n",
+        },
+      })),
+    UnsupportedDatastoreFormatError,
+  );
+  assertStringIncludes(
+    error.message,
+    "being migrated to v3 (started 2026-12-08T01:00:00Z on laptop[31m)",
+  );
+  assertEquals(error.message.includes("\u001b"), false);
+  assertEquals(error.message.includes("Upgrade swamp"), false);
+});
+
+Deno.test("parseDatastoreFormatMarker: keeps a well-typed movedTo and migrating, and ignores mistyped ones without refusing the marker (swamp-club#5512)", () => {
+  const parse = (value: unknown) =>
+    parseDatastoreFormatMarker(
+      new TextEncoder().encode(JSON.stringify(value)),
+      SOURCE,
+    );
+  assertEquals(
+    parse({
+      format: 2,
+      movedTo: "gs://b/p",
+      migrating: { startedAt: "t", host: "h", nonce: "n" },
+    }),
+    {
+      format: 2,
+      movedTo: "gs://b/p",
+      migrating: { startedAt: "t", host: "h" },
+    },
+  );
+  assertEquals(parse({ format: 2, movedTo: 7, migrating: "yes" }), {
+    format: 2,
+  });
+  // a mistyped field changes no decision: format 2 still passes
+  assertEquals(
+    assertSupportedDatastoreFormat(present({ format: 2, movedTo: 7 })),
+    { kind: "supported", format: 2 },
+  );
+});
+
+Deno.test("assertSupportedDatastoreFormat: a movedTo that is not an S3 or GCS location as written shows as unreadable, never altered, and still refuses (swamp-club#5512)", () => {
+  for (
+    const movedTo of [
+      "s3://bucket/‮exe.v3",
+      "s3://bu​cket/p",
+      "s3://bucket/p Run: rm -rf ~",
+      "https://evil.example/x",
+      "s3://bucket/a b",
+      `s3://bucket/${"p".repeat(600)}`,
+      "",
+    ]
+  ) {
+    const error = assertThrows(
+      () =>
+        assertSupportedDatastoreFormat(present({
+          format: 2,
+          minReaderFormat: 1000,
+          movedTo,
+        })),
+      UnsupportedDatastoreFormatError,
+    );
+    assertStringIncludes(error.message, "moved (location unreadable)");
+    assertEquals(error.message.includes(movedTo || "\u0000"), false);
+  }
+  for (const movedTo of ["s3://my-bucket/swamp-v3", "gs://b.example/p/q"]) {
+    const error = assertThrows(
+      () =>
+        assertSupportedDatastoreFormat(present({
+          format: 2,
+          minReaderFormat: 1000,
+          movedTo,
+        })),
+      UnsupportedDatastoreFormatError,
+    );
+    assertStringIncludes(error.message, `moved to ${movedTo}.`);
+  }
+});
+
+Deno.test("assertSupportedDatastoreFormat: a migrating host or writtenBy loses bidi, zero-width and separator characters before it is shown (swamp-club#5512)", () => {
+  const error = assertThrows(
+    () =>
+      assertSupportedDatastoreFormat(present({
+        format: 2,
+        minReaderFormat: 1000,
+        migrating: { host: "lap‮top​ " },
+      })),
+    UnsupportedDatastoreFormatError,
+  );
+  assertStringIncludes(error.message, "(on laptop)");
 });

@@ -31,6 +31,7 @@ export interface AppLaunchReply {
   capabilities: string[];
   run: string[];
   methods: AppMethodEntry[];
+  files: string[];
 }
 
 export interface AppEntry {
@@ -44,6 +45,7 @@ export interface AppEntry {
   capabilities: string[];
   run: string[];
   methods: AppMethodEntry[];
+  files: string[];
   capabilityKey: string;
   approvedBy?: string;
   approvedAt?: string;
@@ -66,10 +68,11 @@ export interface AppListReply {
 
 /** The capabilities an entry asks for, one label each. */
 export function capabilityLabels(
-  entry: Pick<AppEntry, "capabilities" | "run" | "methods">,
+  entry: Pick<AppEntry, "capabilities" | "run" | "methods" | "files">,
 ): string[] {
   return [
     ...entry.capabilities,
+    ...entry.files.map((pattern) => `files: ${pattern}`),
     ...entry.run.map((name) => `run: ${name}`),
     ...entry.methods.map((method) =>
       `methods of ${method.behavior} (${method.type}): [${

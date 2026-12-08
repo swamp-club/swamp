@@ -1882,6 +1882,7 @@ async function runNestedHandoff(
   childInputs: Record<string, unknown>,
   inputs: Record<string, unknown>,
   allowFailure = false,
+  parentRun?: { inputs: InputsSchema; values: Record<string, unknown> },
 ) {
   const failures: { error?: string; allowedFailure?: boolean }[] = [];
   let childRan = false;
@@ -1906,6 +1907,7 @@ async function runNestedHandoff(
     }));
     const parent = Workflow.create({
       name: "handoff-parent",
+      inputs: parentRun?.inputs,
       jobs: [
         Job.create({
           name: "job1",
@@ -1930,7 +1932,9 @@ async function runNestedHandoff(
         undefined,
         catalogStore,
       );
-      for await (const event of service.run(parent.name)) {
+      for await (
+        const event of service.run(parent.name, { inputs: parentRun?.values })
+      ) {
         if (event.kind === "step_failed" && event.stepId === "call-child") {
           failures.push({
             error: event.error,
@@ -1980,6 +1984,270 @@ Deno.test("workflow step: an undeclared input key fails the step at the handoff 
     failures[0].error!,
     "extra is not a valid input property",
   );
+  assertEquals(childRan, false);
+});
+
+const patternChildInputs = {
+  properties: {
+    branch: { type: "string", pattern: "^[a-z]+$" },
+    mode: { type: "string", enum: ["fast", "safe"] },
+  },
+};
+
+Deno.test("workflow step: a value that breaks the child's pattern fails the step at the handoff, before the child runs", async () => {
+  const { failures, childRan } = await runNestedHandoff(patternChildInputs, {
+    branch: "x;rm -rf",
+  });
+  assertEquals(failures.length, 1);
+  assertStringIncludes(
+    failures[0].error!,
+    'Inputs for workflow "handoff-child" do not match its input schema: ' +
+      "branch must match the pattern ^[a-z]+$",
+  );
+  assertEquals(failures[0].error!.includes("rm -rf"), false);
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: a value outside the child's enum fails the step at the handoff", async () => {
+  const { failures, childRan } = await runNestedHandoff(patternChildInputs, {
+    mode: "reckless",
+  });
+  assertEquals(failures.length, 1);
+  assertStringIncludes(failures[0].error!, "mode must be one of");
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: a value matching the child's pattern reaches the child", async () => {
+  const { failures, childRan } = await runNestedHandoff(patternChildInputs, {
+    branch: "main",
+    mode: "safe",
+  });
+  assertEquals(failures, []);
+  assertEquals(childRan, true);
+});
+
+const typedChildInputs = {
+  properties: {
+    count: { type: "integer", minimum: 1 },
+    flag: { type: "boolean" },
+  },
+};
+
+Deno.test("workflow step: string values are coerced to the child's types before the handoff check, as at the top level", async () => {
+  const { failures, childRan } = await runNestedHandoff(typedChildInputs, {
+    count: "3",
+    flag: "true",
+  });
+  assertEquals(failures, []);
+  assertEquals(childRan, true);
+});
+
+Deno.test("workflow step: a string parent input forwarded to an integer child input passes the handoff check", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    typedChildInputs,
+    { count: "${{ inputs.n }}" },
+    false,
+    { inputs: { properties: { n: { type: "string" } } }, values: { n: "7" } },
+  );
+  assertEquals(failures, []);
+  assertEquals(childRan, true);
+});
+
+Deno.test("workflow step: a fractional string forwarded to an integer child input fails the handoff rather than pass as a truncated number", async () => {
+  const { failures, childRan } = await runNestedHandoff(typedChildInputs, {
+    count: "3.9",
+  });
+  assertEquals(failures.length, 1);
+  assertStringIncludes(failures[0].error!, "count must be an integer");
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: NaN forwarded to a bounded number child input fails the handoff", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    { properties: { rate: { type: "number", minimum: 1, maximum: 5 } } },
+    { rate: "NaN" },
+  );
+  assertEquals(failures.length, 1);
+  assertStringIncludes(failures[0].error!, "rate must be a number");
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: a coerced value that breaks the child's bound still fails the handoff", async () => {
+  const { failures, childRan } = await runNestedHandoff(typedChildInputs, {
+    count: "0",
+  });
+  assertEquals(failures.length, 1);
+  assertStringIncludes(failures[0].error!, "count must be at least 1");
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: an expression the parent wrote is left for the child to resolve, not checked as text", async () => {
+  const { failures, childRan } = await runNestedHandoff(patternChildInputs, {
+    branch: "${{ env.HOME }}",
+  });
+  assertEquals(failures, []);
+  assertEquals(childRan, true);
+});
+
+Deno.test("workflow step: text from data shaped like an expression is checked as text against the child's pattern", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    patternChildInputs,
+    { branch: "${{ inputs.raw }}" },
+    false,
+    {
+      inputs: { properties: { raw: { type: "string" } } },
+      values: { raw: "${{ env.HOME }}" },
+    },
+  );
+  assertEquals(failures.length, 1);
+  assertStringIncludes(
+    failures[0].error!,
+    "branch must match the pattern ^[a-z]+$",
+  );
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: data carrying the text of an expression the parent authored elsewhere is still checked", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    {
+      properties: {
+        ...patternChildInputs.properties,
+        home: { type: "string" },
+      },
+    },
+    { home: "${{ env.HOME }}", branch: "${{ inputs.raw }}" },
+    false,
+    {
+      inputs: { properties: { raw: { type: "string" } } },
+      values: { raw: "x;${{ env.HOME }}" },
+    },
+  );
+  assertEquals(failures.length, 1);
+  assertStringIncludes(
+    failures[0].error!,
+    "branch must match the pattern ^[a-z]+$",
+  );
+  assertEquals(childRan, false);
+});
+
+Deno.test("workflow step: data beside a parent-authored expression in the same object is still checked", async () => {
+  const childInputs: InputsSchema = {
+    properties: {
+      target: {
+        type: "object",
+        properties: {
+          branch: { type: "string", pattern: "^[a-z]+$" },
+          home: { type: "string" },
+        },
+      },
+    },
+  };
+  const parentRun = {
+    inputs: { properties: { raw: { type: "string" as const } } },
+    values: { raw: "x;rm" },
+  };
+  const { failures, childRan } = await runNestedHandoff(
+    childInputs,
+    { target: { home: "${{ env.HOME }}", branch: "${{ inputs.raw }}" } },
+    false,
+    parentRun,
+  );
+  assertEquals(failures.length, 1);
+  assertStringIncludes(
+    failures[0].error!,
+    "target.branch must match the pattern ^[a-z]+$",
+  );
+  assertEquals(childRan, false);
+  const listed = await runNestedHandoff(
+    {
+      properties: {
+        names: {
+          type: "array",
+          items: { type: "string", pattern: "^[a-z]+$" },
+        },
+      },
+    },
+    { names: ["${{ env.HOME }}", "${{ inputs.raw }}"] },
+    false,
+    parentRun,
+  );
+  assertEquals(listed.failures.length, 1);
+  assertEquals(listed.childRan, false);
+});
+
+Deno.test("workflow step: a string joining data to a parent-authored expression fails a string constraint it cannot check", async () => {
+  const parentRun = {
+    inputs: { properties: { sub: { type: "string" as const } } },
+    values: { sub: "../etc" },
+  };
+  const step = { path: "${{ env.HOME }}/${{ inputs.sub }}" };
+  const guarded = await runNestedHandoff(
+    { properties: { path: { type: "string", pattern: "^/home/" } } },
+    step,
+    false,
+    parentRun,
+  );
+  assertEquals(guarded.failures.length, 1);
+  assertStringIncludes(
+    guarded.failures[0].error!,
+    "path cannot be checked here: it joins supplied data with text that is resolved later",
+  );
+  assertEquals(guarded.childRan, false);
+  const plain = await runNestedHandoff(
+    { properties: { path: { type: "string" } } },
+    step,
+    false,
+    parentRun,
+  );
+  assertEquals(plain.failures, []);
+  assertEquals(plain.childRan, true);
+});
+
+Deno.test("workflow step: parent-authored items pass the child's uniqueItems, which cannot see their resolved values", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    {
+      properties: {
+        homes: {
+          type: "array",
+          uniqueItems: true,
+          items: { type: "string", pattern: "^/" },
+        },
+      },
+    },
+    { homes: ["${{ env.HOME }}", "${{ env.TMPDIR }}"] },
+  );
+  assertEquals(failures, []);
+  assertEquals(childRan, true);
+});
+
+Deno.test("workflow step: a child default written as an expression is left for the child to resolve, not checked as text", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    {
+      properties: {
+        branch: {
+          type: "string",
+          pattern: "^[a-z]+$",
+          default: "${{ env.BRANCH }}",
+        },
+      },
+    },
+    {},
+  );
+  assertEquals(failures, []);
+  assertEquals(childRan, true);
+});
+
+Deno.test("workflow step: a JSON string for an array child input is not parsed for the check, since the child receives the string", async () => {
+  const { failures, childRan } = await runNestedHandoff(
+    {
+      properties: {
+        names: { type: "array", items: { type: "string" } },
+      },
+    },
+    { names: '["a"]' },
+  );
+  assertEquals(failures.length, 1);
+  assertStringIncludes(failures[0].error!, "names must be a array");
   assertEquals(childRan, false);
 });
 
@@ -4352,6 +4620,289 @@ Deno.test({
       );
       assertEquals(received, [{ value: "ok" }], String(deleteArguments.value));
     }
+  },
+});
+
+const guardedDefinition = {
+  name: "guarded",
+  inputs: {
+    properties: {
+      branch: { type: "string" as const, pattern: "^[a-z]+$" },
+      count: { type: "integer" as const, maximum: 5 },
+    },
+  },
+  methods: { execute: { arguments: { value: "${{ inputs.branch }}" } } },
+};
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: a step input that breaks the behavior's input pattern fails the step before the method runs",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(guardedDefinition, "execute", {
+        branch: "UPPER;id",
+      }, {})
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      'Inputs for behavior "guarded" do not match its input schema: ' +
+        "branch must match the pattern ^[a-z]+$",
+    );
+    assertEquals((error as Error).message.includes("UPPER;id"), false);
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: a workflow input the behavior reads as inputs.* is checked against the behavior's schema",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(guardedDefinition, "execute", undefined, {
+        branch: "a;b",
+      })
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "branch must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: step inputs are coerced before the behavior's bounds are checked",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const counted = {
+      name: "counted",
+      inputs: {
+        properties: { count: { type: "integer" as const, maximum: 5 } },
+      },
+      methods: {
+        execute: { arguments: { value: "${{ string(inputs.count) }}" } },
+      },
+    };
+    const received = await runDefinitionStep(counted, "execute", {
+      count: "3",
+    }, {});
+    assertEquals(received, [{ value: "3" }]);
+    const error = await assertRejects(() =>
+      runDefinitionStep(counted, "execute", { count: "99" }, {})
+    );
+    assertStringIncludes((error as Error).message, "count must be at most 5");
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: an input read only by the definition's tags is checked, since the evaluator resolves tags for the run",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(
+        {
+          name: "tagged",
+          tags: { branch: "${{ inputs.branch }}" },
+          inputs: {
+            properties: { branch: { type: "string", pattern: "^[a-z]+$" } },
+          },
+          methods: { execute: { arguments: { value: "fixed" } } },
+        },
+        "execute",
+        undefined,
+        { branch: "../etc" },
+      )
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "branch must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: a dynamic inputs read checks every declared input the step supplies",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(
+        {
+          name: "dynamic",
+          inputs: {
+            properties: {
+              key: { type: "string" },
+              branch: { type: "string", pattern: "^[a-z]+$" },
+            },
+          },
+          methods: {
+            execute: {
+              arguments: { value: "${{ string(inputs[inputs.key]) }}" },
+            },
+          },
+        },
+        "execute",
+        undefined,
+        { key: "branch", branch: "../etc" },
+      )
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "branch must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: data beside an authored expression in one object input is still checked",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(
+        {
+          name: "configured",
+          inputs: {
+            properties: {
+              config: {
+                type: "object",
+                properties: {
+                  home: { type: "string" },
+                  name: { type: "string", pattern: "^[a-z]+$" },
+                },
+              },
+            },
+          },
+          methods: {
+            execute: { arguments: { value: "${{ inputs.config.name }}" } },
+          },
+        },
+        "execute",
+        { config: { home: "${{ env.HOME }}", name: "${{ inputs.raw }}" } },
+        { raw: "x;rm" },
+      )
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "config.name must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: a number from a workflow input meets the behavior's string input as its text",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const definition = (pattern: string) => ({
+      name: "replicated",
+      inputs: {
+        properties: { replicas: { type: "string" as const, pattern } },
+      },
+      methods: {
+        execute: { arguments: { value: "${{ string(inputs.replicas) }}" } },
+      },
+    });
+    const received = await runDefinitionStep(
+      definition("^[0-9]+$"),
+      "execute",
+      undefined,
+      { replicas: 3 },
+    );
+    assertEquals(received, [{ value: "3" }]);
+    const error = await assertRejects(() =>
+      runDefinitionStep(definition("^[a-z]+$"), "execute", undefined, {
+        replicas: 3,
+      })
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "replicas must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: a numeric string that is not exactly its number fails the behavior's integer input, since the string is what is delivered",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const counted = {
+      name: "counted",
+      inputs: {
+        properties: {
+          count: { type: "integer" as const, minimum: 1, maximum: 5 },
+        },
+      },
+      methods: {
+        execute: { arguments: { value: "${{ string(inputs.count) }}" } },
+      },
+    };
+    const messages: Record<string, string> = {
+      "3.9": "count must be an integer",
+      "1e0": "count must be an integer",
+      " 4": "count must be an integer",
+      "0x5": "count must be an integer",
+    };
+    for (const [count, message] of Object.entries(messages)) {
+      const error = await assertRejects(() =>
+        runDefinitionStep(counted, "execute", { count }, {})
+      );
+      assertStringIncludes((error as Error).message, message, count);
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: text shaped like a secret sentinel is checked, not skipped as a secret",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const error = await assertRejects(() =>
+      runDefinitionStep(guardedDefinition, "execute", {
+        branch: `__SWAMP_VSEC_${"0".repeat(32)}_1__`,
+      }, {})
+    );
+    assertStringIncludes(
+      (error as Error).message,
+      "branch must match the pattern ^[a-z]+$",
+    );
+  },
+});
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: an authoring problem in an input the step does not read does not fail the step",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const received = await runDefinitionStep(
+      {
+        name: "echo",
+        inputs: {
+          properties: {
+            region: { type: "string", enum: ["us", "eu"], default: "asia" },
+            phone: { type: "string", pattern: "^\\d{3}\\-\\d{4}$" },
+          },
+        },
+        methods: { execute: { arguments: { value: "ok" } } },
+      },
+      "execute",
+      undefined,
+      {},
+    );
+    assertEquals(received, [{ value: "ok" }]);
   },
 });
 
@@ -13893,6 +14444,35 @@ Deno.test("resume: number, integer and boolean key=value overrides reach steps t
       off: true,
     });
     assertEquals([...resumed!.resumeInputs].sort(), ["count", "flag", "n"]);
+  });
+});
+
+Deno.test("resume: refuses an override that breaks a pattern", async () => {
+  await withTempDir(async (tempDir) => {
+    const workflow = typedWorkflow({
+      properties: {
+        envs: { type: "array", items: { type: "string", pattern: "^[a-z]$" } },
+      },
+      required: ["envs"],
+    }, [eachStep("deploy-${{ self.env }}", "${{ inputs.envs }}")]);
+    const { service, failed } = await failTyped(
+      tempDir,
+      workflow,
+      ["deploy-b"],
+      { envs: ["a", "b"] },
+    );
+    const error = await assertRejects(
+      () =>
+        drainResume(service, workflow.name, failed.id, {
+          inputs: { envs: '["a","B;x"]' },
+        }),
+      UserError,
+    );
+    assertStringIncludes(
+      error.message,
+      "envs[1] must match the pattern ^[a-z]$",
+    );
+    assertEquals(error.code, "input_validation_failed");
   });
 });
 

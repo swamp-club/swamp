@@ -28,6 +28,7 @@ import {
 import {
   initializeV3BucketDatastore,
   inspectV3BucketTarget,
+  inspectV3SeedTarget,
   V2_ROOT_INDEX_KEYS,
 } from "./v3_bucket_setup.ts";
 
@@ -268,4 +269,67 @@ Deno.test("inspectV3BucketTarget: an extension's format refusal never reaches th
     );
     assertEquals(state, { kind: "refused", reason }, refuseFetch);
   }
+});
+
+Deno.test("inspectV3SeedTarget: an empty prefix is new, and only the seed id that marked it resumes, whatever it already holds (swamp-club#5507)", async () => {
+  const { remote, provider: p } = provider();
+  assertEquals(
+    await inspectV3SeedTarget(p, "@test/bucket", "/repo", undefined, "run-1"),
+    { kind: "new" },
+  );
+  await initializeV3BucketDatastore(p, "@test/bucket", "1.0.0", {
+    seed: "run-1",
+  });
+  await remote.datastoreControlPlaneStore!().put(
+    "writer/fence-000000000001",
+    new Uint8Array(),
+  );
+  await remote.storage!().put(
+    "_default",
+    "a".repeat(64),
+    new Uint8Array([1]),
+    AbortSignal.timeout(5_000),
+  );
+  assertEquals(
+    await inspectV3SeedTarget(p, "@test/bucket", "/repo", undefined, "run-1"),
+    { kind: "resume" },
+  );
+  const other = await inspectV3SeedTarget(
+    p,
+    "@test/bucket",
+    "/repo",
+    undefined,
+    "run-2",
+  );
+  assertEquals(other.kind, "refused");
+  assertStringIncludes(
+    other.kind === "refused" ? other.reason : "",
+    "another migration run (run-1)",
+  );
+});
+
+Deno.test("inspectV3SeedTarget: a v3 datastore a plain setup marked, or v2 data, is refused (swamp-club#5507)", async () => {
+  const setUp = provider();
+  await initializeV3BucketDatastore(setUp.provider, "@test/bucket", "1.0.0");
+  assertEquals(
+    await inspectV3SeedTarget(
+      setUp.provider,
+      "@test/bucket",
+      "/repo",
+      undefined,
+      "run-1",
+    ),
+    { kind: "refused", reason: "it is already a v3 datastore" },
+  );
+  const v2 = provider({ rootFiles: { ".datastore-index.json": "{}" } });
+  assertEquals(
+    (await inspectV3SeedTarget(
+      v2.provider,
+      "@test/bucket",
+      "/repo",
+      undefined,
+      "run-1",
+    )).kind,
+    "refused",
+  );
 });

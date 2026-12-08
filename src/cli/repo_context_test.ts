@@ -55,6 +55,7 @@ import {
   ensureManagedConfigBase,
   flushSinglePhasePush,
   flushTwoPhasePush,
+  localCacheComplete,
   type LockProgressWriter,
   ManagedConfigUnresolvedError,
   MODEL_LOCK_HEAD_MAX_BACKOFF_MS,
@@ -6951,4 +6952,32 @@ Deno.test("acquireModelLocks: syncedModels names the behaviors whose confined sc
       datastoreTypeRegistry.invalidateType(typeName);
     }
   }
+});
+
+Deno.test("localCacheComplete: only a lazy datastore whose sync may hydrate later is incomplete", () => {
+  const custom = (hydrationStrategy?: "lazy" | "full") => ({
+    type: "@test/remote",
+    config: {},
+    datastorePath: "/remote",
+    ...(hydrationStrategy ? { hydrationStrategy } : {}),
+  });
+  const hydrateFile = () => Promise.resolve(true);
+  assertEquals(
+    localCacheComplete({ type: "filesystem", path: "/repo" }, undefined),
+    true,
+  );
+  assertEquals(localCacheComplete(custom(), undefined), true);
+  assertEquals(localCacheComplete(custom("full"), { hydrateFile }), true);
+  assertEquals(localCacheComplete(custom("lazy"), undefined), false);
+  assertEquals(localCacheComplete(custom("lazy"), { hydrateFile }), false);
+  assertEquals(
+    localCacheComplete(custom("lazy"), {
+      capabilities: () => ({ lazyHydration: true }),
+    }),
+    false,
+  );
+  assertEquals(
+    localCacheComplete(custom("lazy"), { capabilities: () => ({}) }),
+    true,
+  );
 });

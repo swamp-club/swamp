@@ -111,7 +111,9 @@ import {
   filterWorkflowSearchItems,
   workflowSearch,
   type WorkflowSearchDeps,
+  type WorkflowSearchItem,
 } from "../../libswamp/workflows/search.ts";
+import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import {
   createStepLockHook,
   createWorkflowRunDeps,
@@ -922,6 +924,7 @@ export async function handleWorkflowSearch(
     const libCtx = handlerLibSwampContext(ctx);
     const deps: WorkflowSearchDeps = {
       findAllWorkflows: () => ctx.repoContext.workflowRepo.findAll(),
+      currentWorkspace: createCurrentWorkspaceLookup(ctx.repoDir),
     };
 
     let result: Record<string, unknown> | undefined;
@@ -943,14 +946,7 @@ export async function handleWorkflowSearch(
       return;
     }
 
-    const data = (result ?? {}) as {
-      results?: Array<{
-        id: string;
-        name: string;
-        description?: string;
-        guidance?: { description: string };
-      }>;
-    };
+    const data = (result ?? {}) as { results?: WorkflowSearchItem[] };
     const canonical = canonicalResources(ctx);
     // filtered before paging, so total counts matches and a page holds only them
     const { page, total } = paginate(

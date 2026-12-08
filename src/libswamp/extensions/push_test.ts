@@ -57,6 +57,7 @@ import {
   listTarGzEntries,
 } from "../../infrastructure/archive/tar_archive.ts";
 import { keyFingerprint } from "../../domain/auth/auth_credentials.ts";
+import { analyzeExtensionSafety } from "../../domain/extensions/extension_safety_analyzer.ts";
 import { emptyArchiveIndex } from "./extension_tree_index_test_helpers.ts";
 import type {
   ExtensionKindDir,
@@ -2144,6 +2145,49 @@ Deno.test("extensionPushPrepare: an inline acceptance covers a safety warning on
   });
 });
 
+Deno.test("extensionPushPrepare: an imported file also listed under include is scanned once, so its inline acceptance is not stale", async () => {
+  await withAcceptanceFixture({}, async (dir) => {
+    await Deno.mkdir(join(dir, "models", "_lib"));
+    const runner = join(dir, "models", "_lib", "runner.ts");
+    await Deno.writeTextFile(
+      runner,
+      [
+        "export function run(cmd: string, args: string[]) {",
+        "  // swamp-quality-ignore deno-command: argv only, no shell",
+        "  return new Deno.Command(cmd, { args });",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const entry = join(dir, "models", "a.ts");
+    await Deno.writeTextFile(
+      entry,
+      'import { run } from "./_lib/runner.ts";\nexport const go = run;\n',
+    );
+    const input = acceptanceInput(dir, [entry, runner]);
+    const result = await extensionPushPrepare(
+      ctx,
+      makePrepareDeps({ analyzeExtensionSafety }),
+      {
+        ...input,
+        modelEntryPoints: [entry],
+        includeFilePaths: [runner],
+      },
+    );
+    assertEquals(result.safetyWarnings, []);
+    assertEquals(
+      result.acceptances.accepted.map((a) => [a.ruleId, a.line]),
+      [["deno-command", 3]],
+    );
+    assertEquals(
+      result.reviewRulesResult.warnings.filter((w) =>
+        w.ruleId === "stale-acceptance"
+      ),
+      [],
+    );
+  });
+});
+
 Deno.test("extensionPushPrepare: an acceptance whose rule no longer fires is a stale-acceptance warning at the comment", async () => {
   await withAcceptanceFixture({
     "models/a.ts": [
@@ -2341,9 +2385,8 @@ Deno.test("extensionPushPrepare: the bare-specifiers finding names only the bare
     assertEquals(bare[0].severity, "medium");
     assertEquals(
       bare[0].message,
-      "Extension has bare imports that ship as written, which the " +
-        "registry's scorer cannot resolve, so it would score the " +
-        'documentation factors 0: "lodash". Push rewrites a bare import only when the ' +
+      "Extension has bare imports that ship as written, which nothing " +
+        'reading the published source can resolve: "lodash". Push rewrites a bare import only when the ' +
         "project's Deno config (deno.json or deno.jsonc imports, an " +
         "importMap file, a scope covering the module, or a workspace root's " +
         "imports) resolves it to an npm:, jsr:, node: or URL specifier, or, " +
@@ -3635,6 +3678,135 @@ Deno.test("extensionPushPrepare: a module deno info cannot load because it does 
       `Cannot read the imports of ${join("models", "broken.ts")}`,
     );
   });
+});
+
+const VALID_WORKFLOW = `id: 6f1c0d4e-1b7a-4c2e-9a51-3c7b0b1e2a11
+name: "@test/deploy"
+guidance:
+  description: Deploy the service.
+  body: Run it after the build passes.
+jobs:
+  - name: main
+    steps:
+      - name: echo
+        task:
+          type: model_method
+          modelIdOrName: echo-model
+          methodName: run
+`;
+
+const UNKNOWN_KEY_WORKFLOW = VALID_WORKFLOW.replace(
+  "guidance:",
+  "bogusKey: hello\nguidance:",
+);
+
+async function withWorkflowFixture(
+  workflows: Record<string, string>,
+  fn: (dir: string, input: ExtensionPushPrepareInput) => Promise<void>,
+): Promise<void> {
+  await withCollectFixture({}, async (dir, input) => {
+    await Deno.mkdir(join(dir, "workflows"));
+    const workflowFiles = [];
+    for (const [name, content] of Object.entries(workflows)) {
+      const sourcePath = join(dir, "workflows", name);
+      await Deno.writeTextFile(sourcePath, content);
+      workflowFiles.push({ sourcePath, archiveName: name });
+    }
+    await fn(dir, { ...input, workflowFiles });
+  });
+}
+
+Deno.test("extensionPushPrepare: a workflow with an unknown key fails the push naming the file and key", async () => {
+  await withWorkflowFixture(
+    { "deploy.yaml": UNKNOWN_KEY_WORKFLOW },
+    async (_dir, input) => {
+      const error = await assertRejects(() =>
+        extensionPushPrepare(ctx, makePrepareDeps(), {
+          ...input,
+          localGates: "enforce",
+        })
+      );
+      const message = (error as Error).message;
+      assertStringIncludes(message, `${join("workflows", "deploy.yaml")}: `);
+      assertStringIncludes(message, "Unknown key 'bogusKey'");
+    },
+  );
+});
+
+Deno.test("extensionPushPrepare: a workflow whose YAML does not parse fails the push by name", async () => {
+  await withWorkflowFixture(
+    { "deploy.yaml": "jobs: [\n" },
+    async (_dir, input) => {
+      const error = await assertRejects(() =>
+        extensionPushPrepare(ctx, makePrepareDeps(), {
+          ...input,
+          localGates: "enforce",
+        })
+      );
+      assertStringIncludes(
+        (error as Error).message,
+        `${join("workflows", "deploy.yaml")}: `,
+      );
+    },
+  );
+});
+
+Deno.test("extensionPushPrepare: an empty workflow file fails the workflow-schema gate by name", async () => {
+  await withWorkflowFixture({ "empty.yaml": "" }, async (_dir, input) => {
+    const result = await extensionPushPrepare(ctx, makePrepareDeps(), input);
+    assertEquals(result.gateFailures.map((f) => f.gate), ["workflow-schema"]);
+    assertStringIncludes(
+      result.gateFailures[0].message,
+      `${join("workflows", "empty.yaml")}: `,
+    );
+  });
+});
+
+Deno.test("extensionPushPrepare: a valid workflow using guidance passes the workflow-schema gate and is packaged", async () => {
+  await withWorkflowFixture(
+    { "deploy.yaml": VALID_WORKFLOW },
+    async (_dir, input) => {
+      const result = await extensionPushPrepare(ctx, makePrepareDeps(), input);
+      assertEquals(result.gateFailures, []);
+      const entries = await archiveEntries(result.archiveBytes);
+      assertEquals(entries.includes("extension/workflows/deploy.yaml"), true);
+    },
+  );
+});
+
+Deno.test("extensionPushPrepare: collect mode records the workflow-schema gate and leaves the invalid workflow out of the archive", async () => {
+  await withWorkflowFixture(
+    { "deploy.yaml": VALID_WORKFLOW, "broken.yaml": UNKNOWN_KEY_WORKFLOW },
+    async (_dir, input) => {
+      const result = await extensionPushPrepare(ctx, makePrepareDeps(), input);
+      assertEquals(result.gateFailures.map((f) => f.gate), [
+        "workflow-schema",
+      ]);
+      assertStringIncludes(
+        result.gateFailures[0].message,
+        `${join("workflows", "broken.yaml")}: `,
+      );
+      const entries = await archiveEntries(result.archiveBytes);
+      assertEquals(entries.includes("extension/workflows/deploy.yaml"), true);
+      assertEquals(entries.includes("extension/workflows/broken.yaml"), false);
+    },
+  );
+});
+
+Deno.test("extensionPushPrepare: a symlinked workflow is left to the safety gate, never read by the workflow-schema gate", async () => {
+  await withWorkflowFixture(
+    { "linked.yaml": UNKNOWN_KEY_WORKFLOW },
+    async (_dir, input) => {
+      const linked = input.workflowFiles[0].sourcePath;
+      const result = await extensionPushPrepare(ctx, makePrepareDeps(), {
+        ...input,
+        symlinkedPaths: new Map([[linked, linked]]),
+      });
+      const gates = result.gateFailures.map((f) => f.gate);
+      assertEquals(gates.includes("safety"), true);
+      assertEquals(gates.includes("workflow-schema"), false);
+    },
+  );
 });
 
 Deno.test("extensionPushPrepare: a bundle the import scan cannot read fails as a swamp bug", async () => {

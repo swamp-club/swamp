@@ -955,6 +955,17 @@ Deno.test("YamlDefinitionRepository.findByName fast path works for name-based fi
   });
 });
 
+// rotation authorizes by name, so a case variant must never resolve
+Deno.test("YamlDefinitionRepository.findByName does not match a case variant of the name", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(dir);
+    await repo.save(testType, createTestDefinition("prod-01"));
+
+    assertEquals(await repo.findByName(testType, "PROD-01"), null);
+    assertNotEquals(await repo.findByName(testType, "prod-01"), null);
+  });
+});
+
 Deno.test("YamlDefinitionRepository.findByName falls through when file name diverges from content name", async () => {
   await withTempDir(async (dir) => {
     const repo = new YamlDefinitionRepository(dir);

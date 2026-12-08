@@ -17,8 +17,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { join } from "@std/path";
-import { UserError } from "../../domain/errors.ts";
 import { matchBehavior } from "../../domain/models/behavior_match.ts";
 import {
   type BehaviorQuery,
@@ -29,12 +27,10 @@ import type {
   BehaviorWorkspace,
 } from "../../domain/models/behavior_summary.ts";
 import type {
-  WorkspaceBehaviors,
   WorkspaceBehaviorSource,
   WorkspaceScanLimit,
   WorkspaceSkipReason,
 } from "../../domain/models/workspace_behavior_source.ts";
-import { parseWorkspaceName } from "../../domain/workspace/workspace_name.ts";
 import type {
   WorkspaceEntry,
   WorkspaceRegistry,
@@ -47,11 +43,18 @@ import {
 } from "../../infrastructure/persistence/definition_scan_source.ts";
 import { IndexedBehaviorSource } from "../../infrastructure/persistence/indexed_behavior_source.ts";
 import { getSwampDataDir } from "../../infrastructure/persistence/paths.ts";
-import { WorkspaceRegistryFileRepository } from "../../infrastructure/persistence/workspace_registry_file_repository.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import type { LibSwampContext } from "../context.ts";
 import { cancelled, type SwampError } from "../errors.ts";
 import { workspaceErrorEvent } from "./workspace_error_event.ts";
+import {
+  chooseWorkspaces,
+  compareText,
+  crossWorkspaceRegistryAccess,
+  namedByEveryWorkspaceFilter,
+  scanEachWorkspace,
+  skippedOf,
+} from "./cross_workspace_scan.ts";
 import {
   loadWorkspaceRegistry,
   type WorkspaceRegistryAccess,
@@ -141,20 +144,7 @@ export function createCrossWorkspaceSearchDeps(
       : {}),
   });
   return {
-    registryAccess: {
-      dataDir,
-      registry: new WorkspaceRegistryFileRepository(options.configDir),
-      now: () => new Date(),
-      repo: {
-        isRepo: async (path) => {
-          try {
-            return (await Deno.stat(join(path, ".swamp.yaml"))).isFile;
-          } catch {
-            return false;
-          }
-        },
-      },
-    },
+    registryAccess: crossWorkspaceRegistryAccess(dataDir, options.configDir),
     source,
     forgetUnregistered: (registered) => source.forgetUnregistered(registered),
     concurrency: DEFAULT_CROSS_WORKSPACE_SCAN_CONCURRENCY,
@@ -164,80 +154,6 @@ export function createCrossWorkspaceSearchDeps(
       : {}),
     [Symbol.dispose]: () => source[Symbol.dispose](),
   };
-}
-
-function chooseWorkspaces(
-  registry: WorkspaceRegistry,
-  selection: CrossWorkspaceSearchInput["workspaces"],
-): WorkspaceEntry[] {
-  if (selection === "all") return registry.list();
-  const names = [...new Set(selection.map(parseWorkspaceName))];
-  const unknown = names.filter((name) => registry.get(name) === undefined);
-  if (unknown.length > 0) {
-    const quoted = unknown.map((name) => `"${name}"`).join(", ");
-    throw new UserError(
-      `No workspace named ${quoted}. Run 'swamp workspace list' to see them.`,
-      "not_found",
-    );
-  }
-  return names.flatMap((name) => registry.get(name) ?? []);
-}
-
-// matchBehavior needs every workspace: filter to name the result's workspace,
-// so a workspace no filter names can contribute nothing and is not scanned.
-function namedByEveryWorkspaceFilter(
-  query: BehaviorQuery,
-  entry: WorkspaceEntry,
-): boolean {
-  const name = entry.name.toLowerCase();
-  return query.workspaces.every((w) => w.toLowerCase() === name);
-}
-
-type ScanOutcome = WorkspaceBehaviors | { readonly kind: "timed_out" };
-
-async function scanWithTimeout(
-  ctx: LibSwampContext,
-  source: WorkspaceBehaviorSource,
-  workspace: BehaviorWorkspace,
-  timeoutMs: number,
-  stop: AbortSignal,
-): Promise<ScanOutcome> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = new Promise<ScanOutcome>((resolve) => {
-    timer = setTimeout(() => resolve({ kind: "timed_out" }), timeoutMs);
-  });
-  let onStop: (() => void) | undefined;
-  const stopped = new Promise<ScanOutcome>((resolve) => {
-    onStop = () => resolve({ kind: "stopped", workspace });
-    if (stop.aborted) onStop();
-    else stop.addEventListener("abort", onStop, { once: true });
-  });
-  // aborted once this scan is no longer awaited, so an abandoned one stops
-  // between files instead of running on outside the concurrency bound
-  const abandoned = new AbortController();
-  const scan = Promise.resolve().then(() =>
-    source.summaries(workspace, AbortSignal.any([stop, abandoned.signal]))
-  );
-  try {
-    return await Promise.race([scan, timedOut, stopped]);
-  } catch (error) {
-    ctx.logger.debug`Scan of workspace ${workspace.name} failed: ${
-      String(error)
-    }`;
-    return {
-      kind: "skipped",
-      workspace,
-      reason: "unreadable",
-    };
-  } finally {
-    clearTimeout(timer);
-    if (onStop) stop.removeEventListener("abort", onStop);
-    abandoned.abort();
-    // Deno cannot cancel a blocked open: an abandoned scan keeps its blocking
-    // thread, outside the concurrency bound, until the open returns. It must
-    // never reject unhandled.
-    scan.catch(() => {});
-  }
 }
 
 /** a failure only leaves cached rows behind */
@@ -261,22 +177,12 @@ function forgetUnregistered(
   }
 }
 
-function compareText(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
 function compareResults(
   a: CrossWorkspaceBehaviorResult,
   b: CrossWorkspaceBehaviorResult,
 ): number {
   return compareText(a.workspace.name, b.workspace.name) ||
     compareText(a.name, b.name) || compareText(a.id, b.id);
-}
-
-interface Settled {
-  readonly slot: number;
-  readonly entry: WorkspaceEntry;
-  readonly outcome: ScanOutcome;
 }
 
 /**
@@ -305,91 +211,51 @@ export async function* crossWorkspaceBehaviorSearch(
         return;
       }
       chosen = chosen.filter((entry) =>
-        namedByEveryWorkspaceFilter(input.query, entry)
+        namedByEveryWorkspaceFilter(input.query.workspaces, entry)
       );
       ctx.logger.debug`Searching ${chosen.length} workspaces`;
       const isInternalType = input.includeInternal
         ? undefined
         : deps.isInternalType;
 
-      const concurrency = Math.max(1, Math.floor(deps.concurrency));
-      let nextIndex = 0;
-      const inFlight = new Map<number, Promise<Settled>>();
-      let nextSlot = 0;
       const results: CrossWorkspaceBehaviorResult[] = [];
       const scanned: CrossWorkspaceScanned[] = [];
       const skipped: CrossWorkspaceSkipped[] = [];
-      const done = new AbortController();
-      const stop = AbortSignal.any([ctx.signal, done.signal]);
 
-      try {
-        while (nextIndex < chosen.length || inFlight.size > 0) {
-          while (
-            !ctx.signal.aborted && nextIndex < chosen.length &&
-            inFlight.size < concurrency
-          ) {
-            const entry = chosen[nextIndex++];
-            const slot = nextSlot++;
-            const workspace = { name: entry.name, folder: entry.path };
-            inFlight.set(
-              slot,
-              scanWithTimeout(
-                ctx,
-                deps.source,
-                workspace,
-                deps.scanTimeoutMs,
-                stop,
-              ).then((outcome) => ({ slot, entry, outcome })),
-            );
+      for await (
+        const { entry, outcome } of scanEachWorkspace(
+          ctx,
+          chosen,
+          (workspace, signal) => deps.source.summaries(workspace, signal),
+          { concurrency: deps.concurrency, scanTimeoutMs: deps.scanTimeoutMs },
+        )
+      ) {
+        if (outcome.kind === "scanned") {
+          const workspace = {
+            name: entry.name,
+            folder: outcome.workspace.folder,
+          };
+          const trusted = registry.isTrusted(entry.path);
+          let matched = 0;
+          for (const summary of outcome.summaries) {
+            if (isInternalType?.(summary.type)) continue;
+            const result = { ...summary, workspace, trusted };
+            if (!matchBehavior(input.query, result)) continue;
+            results.push(result);
+            matched++;
           }
-          if (inFlight.size === 0) break;
-          const { slot, entry, outcome } = await Promise.race(
-            inFlight.values(),
-          );
-          inFlight.delete(slot);
-          // a source stops only once its signal aborts, which means the search stopped
-          if (outcome.kind === "stopped" || ctx.signal.aborted) break;
-
-          if (outcome.kind === "scanned") {
-            const workspace = {
-              name: entry.name,
-              folder: outcome.workspace.folder,
-            };
-            const trusted = registry.isTrusted(entry.path);
-            let matched = 0;
-            for (const summary of outcome.summaries) {
-              if (isInternalType?.(summary.type)) continue;
-              const result = { ...summary, workspace, trusted };
-              if (!matchBehavior(input.query, result)) continue;
-              results.push(result);
-              matched++;
-            }
-            const data = {
-              workspace: entry.name,
-              brokenFiles: outcome.brokenFiles,
-              matched,
-            };
-            scanned.push(data);
-            yield { kind: "workspace_scanned" as const, data };
-          } else {
-            const data: CrossWorkspaceSkipped = outcome.kind === "timed_out"
-              ? { workspace: entry.name, reason: "timed_out" }
-              : {
-                workspace: entry.name,
-                reason: outcome.reason,
-                ...(outcome.reason === "too_large" &&
-                    outcome.limit !== undefined
-                  ? { limit: outcome.limit }
-                  : {}),
-              };
-            skipped.push(data);
-            yield { kind: "workspace_skipped" as const, data };
-          }
+          const data = {
+            workspace: entry.name,
+            brokenFiles: outcome.brokenFiles,
+            matched,
+          };
+          scanned.push(data);
+          yield { kind: "workspace_scanned" as const, data };
+        } else {
+          const data = skippedOf(entry, outcome);
+          skipped.push(data);
+          yield { kind: "workspace_skipped" as const, data };
         }
-      } finally {
-        // stopping settles every started scan at once, so this never waits
-        done.abort();
-        await Promise.allSettled(inFlight.values());
       }
 
       if (!ctx.signal.aborted) forgetUnregistered(ctx, deps, registry);

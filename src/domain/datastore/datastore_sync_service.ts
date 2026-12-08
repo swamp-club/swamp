@@ -215,6 +215,139 @@ export interface DatastoreSyncService {
   migrateMonolithToShards?(
     options?: DatastoreSyncOptions,
   ): Promise<MigrateIndexResult>;
+
+  /**
+   * no write of any kind; throws rather than repairs an unreadable index
+   * (index_shard_missing for a lost shard); the index it reports is consistent
+   * only while the caller holds the datastore lock
+   */
+  readRemoteIndex?(options?: RemoteIndexOptions): Promise<RemoteIndexSnapshot>;
+
+  /** parses the cache's own records as they stand; writes nothing */
+  localSyncState?(options?: RemoteIndexOptions): Promise<LocalSyncState>;
+
+  /** for a namespace-relative path: true when it is the sync's own bookkeeping, not data */
+  isInternalPath?(relPath: string): boolean;
+
+  /**
+   * never binds the service and writes nothing; root candidates are read but
+   * kept apart, unjudged, since whether they moved lives only in a cache's sidecar
+   */
+  readControlPlane?(
+    options?: ControlPlaneSnapshotOptions,
+  ): Promise<ControlPlaneSnapshot>;
+}
+
+export interface ControlPlaneSnapshotOptions extends RemoteIndexOptions {
+  /** keys under these prefixes are neither read nor listed */
+  readonly skipPrefixes?: readonly string[];
+}
+
+/** a namespace's control plane, and the root keys a move would carry to it */
+export interface ControlPlaneSnapshot {
+  readonly own: AsyncIterable<ControlPlaneEntry>;
+  /** empty for a solo read, or when the move's own guard does not hold */
+  readonly rootCandidates: readonly ControlPlaneCandidate[];
+}
+
+export interface ControlPlaneEntry {
+  /** relative to the control plane, without _control/ */
+  readonly key: string;
+  readonly objectKey: string;
+  /** from the read that returned these bytes */
+  readonly version: string;
+  readonly bytes: Uint8Array;
+}
+
+export interface ControlPlaneCandidate {
+  /** relative to the control plane, without _control/ */
+  readonly key: string;
+  readonly objectKey: string;
+  readonly version: string;
+  /** the root object's own bytes, never the namespace's copy */
+  readonly bytes: Uint8Array;
+}
+
+export interface RemoteIndexOptions {
+  readonly namespace?: string;
+  readonly signal?: AbortSignal;
+}
+
+/** the remote index and, joined to it, the object listing, as one read saw them */
+export interface RemoteIndexSnapshot {
+  /** the index's commit sequence or ETag, compared with the cache's own */
+  readonly fingerprint: string;
+  readonly entries: AsyncIterable<RemoteIndexEntry>;
+  /** each index object the read used, by key; its key set moves with the layout */
+  readonly indexVersions?: Readonly<Record<string, string>>;
+}
+
+export interface RemoteIndexEntry {
+  /** namespace-relative, as the cache holds it */
+  readonly relPath: string;
+  /** the bucket key; a root key for a namespace whose data has not moved */
+  readonly objectKey: string;
+  readonly size: number;
+  readonly sha256?: string;
+  /** absent when the listing holds no object for the entry */
+  readonly object?: RemoteObjectState;
+}
+
+export interface RemoteObjectState {
+  readonly size: number;
+  /** the listing's raw ETag or generation, compared only as a raw string */
+  readonly version: string;
+  /** 32 lowercase hex or absent; proves local bytes only by equality, so a non-MD5 ETag just fetches */
+  readonly md5?: string;
+}
+
+export interface LocalSyncState {
+  /** unpushed work of any kind, a whole-cache invalidation included */
+  readonly dirty: boolean;
+  readonly dirtyPaths: readonly string[];
+  readonly dirtyPathsOverflowed: boolean;
+  /** some content was never downloaded */
+  readonly lazy: boolean;
+  readonly peerDeleted: readonly string[];
+  readonly dataKeyMigrated?: boolean;
+  /** this cache moved the asked namespace's root control plane; absent is unknown */
+  readonly controlPlaneKeysMigrated?: boolean;
+  /** the remote fingerprint at the last sync, when the cache recorded one */
+  readonly fingerprint?: string;
+  /** a snapshot taken when localSyncState was called */
+  fileRecord(relPath: string): LocalFileRecord | undefined;
+}
+
+/** the members migrating a v2 datastore from its cache needs, in the order checked */
+export const MIGRATION_READ_MEMBERS = [
+  "readRemoteIndex",
+  "localSyncState",
+  "isInternalPath",
+  "fetchContent",
+  "controlPlaneStore",
+] as const;
+
+/** empty when the service has them all */
+export function missingMigrationReadMembers(
+  service: DatastoreSyncService,
+): string[] {
+  return MIGRATION_READ_MEMBERS.filter((member) =>
+    typeof service[member] !== "function"
+  );
+}
+
+/**
+ * trusted only by identity: readVersion equal to the listed version, else an md5
+ * candidate equal to the bytes' MD5, else fetched; mtime and size never trust,
+ * they only qualify the record, which counts while they equal the file's stat
+ */
+export interface LocalFileRecord {
+  readonly mtime: string;
+  readonly size: number;
+  /** the version the download returned; absent for files older extensions wrote */
+  readonly readVersion?: string;
+  /** false when the record was seeded from size and mtime, never hashed: it vouches for nothing */
+  readonly sha256Verified: boolean;
 }
 
 export interface NamespaceContaminationSummary {

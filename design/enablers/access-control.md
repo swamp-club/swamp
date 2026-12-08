@@ -1547,23 +1547,43 @@ and `authorizeRetag` in `src/serve/handlers/shared.ts`, called from the
 The `access` kind names the server's own control plane. Each name is one
 resource, so a grant can hand out one right without `access:*`:
 
-| Resource                        | `read`                                                                           | `admin`                                            |
-| ------------------------------- | -------------------------------------------------------------------------------- | -------------------------------------------------- |
-| `access:*`                      | Every `read` below                                                               | Everything, and the fallback when no grant matches |
-| `access:grant`, `access:group`  | `access.grant.list`, `access.group.list`                                         | —                                                  |
-| `access:token`                  | `access.token.list`: name, principal, state, expiry and last use, never a secret | —                                                  |
-| `access:worker`                 | `worker.list`, and the workers in `/api/v1/health`                               | —                                                  |
-| `access:audit`                  | —                                                                                | `audit.*` requests                                 |
-| `access:swamp/app-approval`     | The whole app catalog in `app.list`, read-only                                   | `app.approve`, `app.revoke`                        |
-| `access:swamp/apps/<name>`      | List and open that app                                                           | —                                                  |
-| `access:swamp/federation`       | List and get members                                                             | Join tokens and member removal                     |
-| `access:swamp/extension-update` | —                                                                                | `extension.update` without `admin` on `model`      |
-| `access:swamp/<record type>`    | Decided as `admin`                                                               | That control-plane record type                     |
+| Resource                                  | `read`                                                                           | `admin`                                            |
+| ----------------------------------------- | -------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `access:*`                                | Every `read` below                                                               | Everything, and the fallback when no grant matches |
+| `access:grant`, `access:group`            | `access.grant.list`, `access.group.list`                                         | —                                                  |
+| `access:token`                            | `access.token.list`: name, principal, state, expiry and last use, never a secret | —                                                  |
+| `access:worker`                           | `worker.list`, and the workers in `/api/v1/health`                               | —                                                  |
+| `access:audit`                            | —                                                                                | `audit.*` requests                                 |
+| `access:swamp/app-approval`               | The whole app catalog in `app.list`, read-only                                   | `app.approve`, `app.revoke`                        |
+| `access:swamp/apps/<name>`                | List and open that app                                                           | —                                                  |
+| `access:swamp/federation`                 | List and get members                                                             | Join tokens and member removal                     |
+| `access:swamp/extension-update`           | —                                                                                | `extension.update` without `admin` on `model`      |
+| `access:swamp/worker-token-rotate/<name>` | —                                                                                | `worker.token.rotate` of that token                |
+| `access:swamp/repo-files`                 | `file.read`, `file.list`: any repository file outside the fixed exclusions       | —                                                  |
+| `access:swamp/<record type>`              | Decided as `admin`                                                               | That control-plane record type                     |
 
-Minting, revealing, rotating and revoking tokens, `worker.queue.list`,
-`worker.lease.list` and `worker.token.list` stay on `admin` on `access:*`:
-queued dispatches and leases name workflows and behaviors the reader may not
-read, and worker tokens carry where their secrets are kept. A grant of `read` on
+Minting, revealing and revoking tokens, rotating server tokens,
+`worker.queue.list`, `worker.lease.list` and `worker.token.list` stay on
+`admin` on `access:*`: queued dispatches and leases name workflows and
+behaviors the reader may not read, and worker tokens carry where their secrets
+are kept.
+
+Rotating one worker token through `worker.token.rotate` is `admin` on
+`access:swamp/worker-token-rotate/<name>`, so a scheduled rotation needs no
+`access:*`; a selector ending in `*` covers a prefix of names. The reply
+carries the successor credential, so the grant is the power to enroll a worker
+under that name: scope it to the tokens the job owns. The grant reaches no
+other request. Reveal, revoke, mint, list and running the `rotate` method as a
+behavior stay on `access:*`; a checkout rotating without `--server` writes
+storage itself or, in team mode, is decided as `admin` on the
+`swamp/enrollment-token` record. A caller that loses the reply either reveals
+with `access:*` or rotates again, retiring the original token at once. An
+`access:*` grant matches the resource, since `*` matches every access name, so
+only a deny on the resource refuses an `access:*` admin; a wider grant such as
+`admin` on `access:swamp/*` reaches it too. No ceiling can name the `access`
+kind, so an integration or delegated token never rotates through it, and
+`--restricted-commands` still applies first. The token name is the definition
+name the rotation looks up, matched exactly. A grant of `read` on
 `access:*` reaches token metadata and workers as well as grants and groups. A
 deny of `read` on `access:worker` hides workers from an `access:*` admin in
 `/api/v1/health` too, as it does from `worker.list`.
@@ -1581,10 +1601,10 @@ never adds an extension; `extension.pull`, `install` and `rm` keep `admin` on
 as trusted as the code it installs. It is a separate resource from `model`: a
 deny of `admin` on `model` does not cancel it.
 
-Implementation: `TOKEN_LIST_RESOURCE` and `WORKER_INVENTORY_RESOURCE` in
-`src/domain/access/access_resources.ts`, `EXTENSION_UPDATE_RESOURCE` in
-`src/serve/handlers/admin_handlers.ts`, `refuseUnlockedInstalls` in
-`src/libswamp/extensions/pull.ts`. Guard:
+Implementation: `TOKEN_LIST_RESOURCE`, `WORKER_INVENTORY_RESOURCE` and
+`workerTokenRotateResource` in `src/domain/access/access_resources.ts`,
+`EXTENSION_UPDATE_RESOURCE` in `src/serve/handlers/admin_handlers.ts`,
+`refuseUnlockedInstalls` in `src/libswamp/extensions/pull.ts`. Guard:
 `integration/serve_read_only_inventory_test.ts`.
 
 ## Grant evaluation model

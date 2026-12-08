@@ -19,7 +19,12 @@
 
 import { assertEquals } from "@std/assert";
 import fc from "fast-check";
-import { extractExpressions, readSetMap } from "./expression_parser.ts";
+import {
+  delimiterDataMap,
+  extractExpressions,
+  readSetMap,
+  valueHoldsDelimiter,
+} from "./expression_parser.ts";
 import {
   indexPath,
   keyPath,
@@ -127,21 +132,18 @@ Deno.test("spliceOrigin: the authored raws of a computed read match the unskippe
         );
         const result = { copied: inputs, text: "${{ env.X }} ${{ inputs.a }}" };
         const origin = spliceOrigin('inputs.a + ""', context, result);
-        const expected = map.isAuthored
-          ? undefined
-          : referenceRaws(inputs, map);
+        const raws = referenceRaws(inputs, map);
+        const expectedMap = map.isAuthored
+          ? delimiterDataMap(result, (raw) => raws.has(raw))
+          : readSetMap(result, raws);
+        const expected = expectedMap.isAuthored ? undefined : raws;
         assertEquals(
           origin.authoredRaws === undefined
             ? undefined
             : [...origin.authoredRaws].sort(),
           expected === undefined ? undefined : [...expected].sort(),
         );
-        assertEquals(
-          origin.map.toData(),
-          (expected === undefined
-            ? ProvenanceMap.authored()
-            : readSetMap(result, expected)).toData(),
-        );
+        assertEquals(origin.map.toData(), expectedMap.toData());
       },
     ),
     { numRuns: 2000 },
@@ -256,13 +258,15 @@ Deno.test("spliceOrigin: a model read matches the unskipped scan and reads no da
         const origin = spliceOrigin(celExpression, context, value);
         const modelMap = incrementalModelMap(plain);
         if (modelMap.isAuthored && !readsOtherData) {
-          assertEquals(origin.authoredRaws, undefined);
-          assertEquals(origin.map.isAuthored, true);
+          const raws = referenceRaws(plain, modelMap);
+          const expected = delimiterDataMap(value, (raw) => raws.has(raw));
+          assertEquals(origin.map.toData(), expected.toData());
+          assertEquals(
+            origin.authoredRaws && [...origin.authoredRaws].sort(),
+            expected.isAuthored ? undefined : [...raws].sort(),
+          );
         } else {
           const expected = referenceRaws(plain, modelMap);
-          for (const expr of extractExpressions(celExpression)) {
-            expected.add(expr.raw);
-          }
           assertEquals(
             [...origin.authoredRaws ?? []].sort(),
             [...expected].sort(),
@@ -278,7 +282,11 @@ Deno.test("spliceOrigin: a model read matches the unskipped scan and reads no da
             context,
             lazy[name],
           );
-          const map = incrementalModelMap(plain, name);
+          const bound = incrementalModelMap(plain, name);
+          const map = bound.isWholeData ||
+              (bound.isAuthored && !valueHoldsDelimiter(plain[name]))
+            ? bound
+            : bound.union(delimiterDataMap(plain[name], () => true, bound));
           assertEquals(direct.map.toData(), map.toData());
           assertEquals(
             [...direct.authoredRaws ?? []].sort(),
@@ -289,5 +297,50 @@ Deno.test("spliceOrigin: a model read matches the unskipped scan and reads no da
       },
     ),
     { numRuns: 1000 },
+  );
+});
+
+Deno.test("spliceOrigin: no opening delimiter a constant-only expression produces is authored", () => {
+  const piece = fc.constantFrom("$", "{", "{{", "${{", " env.X }}", "x", "}}");
+  fc.assert(
+    fc.property(
+      fc.array(fc.tuple(piece, fc.boolean()), { minLength: 1, maxLength: 6 }),
+      (parts) => {
+        const cel = parts.map(([text, wrapped]) =>
+          wrapped ? `literal('${text}')` : `'${text}'`
+        ).join(" + ");
+        const value = parts.map(([text]) => text).join("");
+        const origin = spliceOrigin(cel, { inputs: {} }, value);
+        for (
+          let at = value.indexOf("${{");
+          at !== -1;
+          at = value.indexOf("${{", at + 1)
+        ) {
+          assertEquals(origin.map.overlapsData("", at, at + 3), true, cel);
+        }
+        if (!value.includes("${{")) {
+          assertEquals(origin.map.isAuthored, true, cel);
+        }
+      },
+    ),
+  );
+});
+
+Deno.test("spliceOrigin: a constant-only record whose key holds a delimiter marks its keys data", () => {
+  const piece = fc.constantFrom("$", "{{", "${{", " env.X }}", "x");
+  fc.assert(
+    fc.property(
+      fc.array(piece, { minLength: 1, maxLength: 4 }),
+      (parts) => {
+        const key = parts.join("");
+        const cel = `{${parts.map((p) => `'${p}'`).join(" + ")}: 'v'}`;
+        const origin = spliceOrigin(cel, { inputs: {} }, { [key]: "v" });
+        assertEquals(
+          origin.map.hasDataKeysAt(""),
+          key.includes("${{"),
+          cel,
+        );
+      },
+    ),
   );
 });

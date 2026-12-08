@@ -3621,3 +3621,97 @@ Deno.test("CatalogStore.replaceModelRows: writes nothing and answers false on a 
     store.close();
   }
 });
+
+function publishedRef(store: CatalogStore, version: number) {
+  const ref = store.listPublishedRows("").find((r) =>
+    r.data_name === "my-data" && r.version === version
+  );
+  if (ref === undefined) throw new Error(`no published row v${version}`);
+  return ref;
+}
+
+Deno.test("CatalogStore.removeVanishedRows: removes the selected rows still gone, recomputes the name's latest, and leaves pending rows, rename forwards, the generation and the populated flag alone", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (const version of [1, 2, 3]) {
+      store.upsertNewVersion(makeRow({ version, id: `id-${version}` }));
+    }
+    store.upsert(makeRow({ version: 4, is_latest: 0, is_pending: 1 }));
+    store.recordRename(makeForward({ data_name: "old", renamed_to: "x" }));
+    store.markPopulated();
+    const generation = store.generation();
+
+    const removed = store.removeVanishedRows(
+      [publishedRef(store, 2), publishedRef(store, 3)],
+      () => true,
+    );
+
+    assertEquals(removed, 2);
+    assertEquals(
+      storedRows(store).map((r) =>
+        `${r.version}:${r.is_latest}:${r.is_pending}`
+      ),
+      ["1:1:0", "4:0:1"],
+    );
+    assertEquals(
+      store.findRenameTarget("", "test-model", "model-001", "old"),
+      "x",
+    );
+    assertEquals(store.generation(), generation);
+    assertEquals(store.isPopulated(), true);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.removeVanishedRows: keeps a row written again under the same version since it was selected, and one its check no longer finds gone", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (const version of [1, 2]) {
+      store.upsertNewVersion(makeRow({ version, id: `id-${version}` }));
+    }
+    const selected = [publishedRef(store, 1), publishedRef(store, 2)];
+    // a save reused version 2 after selection: a new row under the same key
+    store.upsertNewVersion(makeRow({ version: 2, id: "id-2-again" }));
+
+    const removed = store.removeVanishedRows(
+      selected,
+      (row) => row.version !== 1,
+    );
+
+    assertEquals(removed, 0);
+    assertEquals(
+      storedRows(store).map((r) => `${r.version}:${r.id}`),
+      ["1:id-1", "2:id-2-again"],
+    );
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.removeVanishedAndUpsert: removes and writes in one transaction, flagging each touched name", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (const version of [1, 2, 3]) {
+      store.upsertNewVersion(makeRow({ version, id: `old-${version}` }));
+    }
+    store.markPopulated();
+
+    store.removeVanishedAndUpsert(
+      [publishedRef(store, 2), publishedRef(store, 3)],
+      () => true,
+      [makeRow({ version: 1, id: "new-1", is_latest: 0 })],
+    );
+
+    assertEquals(
+      storedRows(store).map((r) => `${r.version}:${r.id}:${r.is_latest}`),
+      ["1:new-1:1"],
+    );
+    assertEquals(store.isPopulated(), true);
+  } finally {
+    store.close();
+  }
+});

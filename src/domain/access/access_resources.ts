@@ -45,6 +45,15 @@ export const WORKER_INVENTORY_RESOURCE: AccessResource = {
   fields: {},
 };
 
+/** admin rotates that one token and nothing else; reveal, revoke and mint stay on access:* */
+export function workerTokenRotateResource(tokenName: string): AccessResource {
+  return {
+    kind: "access",
+    name: `swamp/worker-token-rotate/${tokenName}`,
+    fields: {},
+  };
+}
+
 export const RUN_CONDITION_FIELD = "run";
 
 export interface RunConditionValue {

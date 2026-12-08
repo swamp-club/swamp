@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
+import type { InputsSchema } from "../definitions/definition.ts";
 import {
   DefaultWorkflowValidationService,
   type MethodResolution,
@@ -3635,6 +3636,79 @@ Deno.test("fails literal() output a run would refuse to save in a direct step's 
   }
 });
 
+Deno.test("fails swamp expression text a constant builds in a direct step's globalArgs", async () => {
+  for (
+    const value of [
+      "${{ literal('${{') }} inputs.version }}",
+      "${{ '${{ inputs.version }}' }}",
+      "${{ '$' + '{{ inputs.version }}' }}",
+      "${{ literal('$') }}{{ inputs.version }}",
+    ]
+  ) {
+    const results = await service.validate(foreignTextWorkflow(
+      StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+        env: { V: value },
+      }),
+    ));
+    assertEquals(results.filter((r) => !r.passed).map((r) => r.error), [
+      "globalArgs.env.V holds expression text a constant built that a run refuses to save in the step's definition:\n" +
+      "  globalArgs.env.V: ${{ inputs.version }} (reads a swamp namespace)\n" +
+      "A global argument stores another system's expression text as text, and refuses swamp's own expressions. " +
+      "Pass the value as a step input for a method argument instead",
+    ], value);
+  }
+});
+
+Deno.test("passes a constant delimiter beside an expression that reads a binding in a direct step's globalArgs", async () => {
+  const results = await service.validate(foreignTextWorkflow(
+    StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+      env: { V: "${{ literal('${{') }}${{ inputs.x }}" },
+    }),
+  ));
+  assertEquals(
+    results.filter((r) => !r.passed && r.error?.includes("constant built")),
+    [],
+  );
+});
+
+Deno.test("passes a constant delimiter beside a constant that fails to evaluate in a direct step's globalArgs", async () => {
+  const results = await service.validate(foreignTextWorkflow(
+    StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+      env: { V: "${{ literal('${{') }}${{ int('x') }}" },
+    }),
+  ));
+  assertEquals(
+    results.filter((r) => !r.passed && r.error?.includes("constant built")),
+    [],
+  );
+});
+
+Deno.test("reports literal() output in a whole-field record of a direct step's globalArgs once", async () => {
+  const results = await service.validate(foreignTextWorkflow(
+    StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+      env: "${{ {'V': literal('${{ inputs.version }}')} }}",
+    }),
+  ));
+  assertEquals(results.filter((r) => !r.passed).length, 1);
+});
+
+Deno.test("passes another system's expression text a constant builds in a direct step's globalArgs", async () => {
+  for (
+    const value of [
+      "${{ literal('${{') }} github.sha }}",
+      "${{ '${{ github.sha }}' }}",
+      "${{ literal('$') }}{{ github.sha }}",
+    ]
+  ) {
+    const results = await service.validate(foreignTextWorkflow(
+      StepTask.directExecution("command/shell", "emit-model", "execute", {}, {
+        env: { V: value },
+      }),
+    ));
+    assertEquals(results.filter((r) => !r.passed), [], value);
+  }
+});
+
 Deno.test("passes literal() output of another system's text in a direct step's globalArgs, whatever it would evaluate to", async () => {
   for (
     const produced of [
@@ -4522,4 +4596,76 @@ Deno.test("validateStepInputs: another type's step keeps its inherited placement
     results.find((r) => r.name.startsWith("Placement for")),
     undefined,
   );
+});
+
+function inputSchemaWorkflow(inputs: InputsSchema): Workflow {
+  return Workflow.create({
+    name: "input-schema",
+    inputs,
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({
+            name: "collect",
+            task: StepTask.model("test-model", "run"),
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+async function inputSchemaResults(workflow: Workflow) {
+  return (await service.validate(workflow)).filter((r) =>
+    r.name === "Input schema"
+  );
+}
+
+Deno.test("validate: Input schema passes for enforced keywords and is absent without inputs", async () => {
+  const results = await inputSchemaResults(inputSchemaWorkflow({
+    properties: { sha: { type: "string", pattern: "^[0-9a-f]{40}$" } },
+  }));
+  assertEquals(results.map((r) => [r.passed, r.warning]), [[true, false]]);
+  const none = Workflow.create({
+    name: "no-inputs",
+    jobs: [
+      Job.create({
+        name: "main",
+        steps: [
+          Step.create({
+            name: "collect",
+            task: StepTask.model("test-model", "run"),
+          }),
+        ],
+      }),
+    ],
+  });
+  assertEquals(await inputSchemaResults(none), []);
+});
+
+Deno.test("validate: Input schema fails a pattern that does not compile and a default its schema refuses", async () => {
+  const [result] = await inputSchemaResults(inputSchemaWorkflow({
+    properties: {
+      branch: { type: "string", pattern: "([a-z]" },
+      sha: { type: "string", pattern: "^[0-9a-f]+$", default: "XYZ" },
+    },
+  }));
+  assertEquals(result.passed, false);
+  assertStringIncludes(
+    result.error ?? "",
+    "inputs.branch.pattern: pattern is not a valid regular expression",
+  );
+  assertStringIncludes(result.error ?? "", "inputs.sha.default:");
+});
+
+Deno.test("validate: Input schema warns on a keyword that is not enforced", async () => {
+  const results = await inputSchemaResults(inputSchemaWorkflow({
+    properties: { email: { type: "string", format: "email" } },
+  }));
+  assertEquals(results.map((r) => [r.passed, r.warning]), [
+    [true, false],
+    [true, true],
+  ]);
+  assertStringIncludes(results[1].error ?? "", "inputs.email.format");
 });

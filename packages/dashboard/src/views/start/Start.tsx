@@ -51,8 +51,14 @@ import {
   useAction,
   useHandOff,
   useLaunch,
+  workspacePanelId,
   WorkspaceSections,
+  type WorkspaceTab,
+  workspaceTabId,
+  WorkspaceTabs,
 } from "./parts.tsx";
+import { BehaviorSearchPanel } from "./BehaviorSearch.tsx";
+import { showSearchTabs } from "./behavior_search.ts";
 import {
   PastSessionsHero,
   PastSessionsPanel,
@@ -115,6 +121,7 @@ import {
   sortWorkspaces,
   splitHarnesses,
   splitTask,
+  START_EXAMPLES,
   START_TOKEN_KEY,
   taskCreatedLabel,
   taskStatusLabel,
@@ -130,7 +137,6 @@ import {
   type WorkspaceSortKey,
 } from "./helpers.ts";
 import type {
-  ExamplePrompt,
   HarnessList,
   LaunchEvent,
   LaunchFailure,
@@ -141,31 +147,6 @@ import type {
   WorkspaceList,
   WorkspaceSummary,
 } from "./types.ts";
-
-const EXAMPLES: ExamplePrompt[] = [
-  {
-    id: "pods",
-    signal: "kubeconfig",
-    text: "Show me which pods are failing in staging.\n\n" +
-      "For each one, include the namespace, how many times it restarted in " +
-      "the last 24 hours, and the last error from its logs. Ignore anything " +
-      "in kube-system.",
-  },
-  {
-    id: "aws",
-    signal: "awsConfig",
-    text: "List the VPCs in my dev AWS account.\n\n" +
-      "Flag any that have no flow logs enabled, and any default VPC that " +
-      "still has resources in it.",
-  },
-  {
-    id: "gha",
-    text: "Summarise yesterday's failed GitHub Actions runs.\n\n" +
-      "Group them by repository and workflow, show the step that failed and " +
-      "the first error line, and call out anything that failed more than " +
-      "once.",
-  },
-];
 
 const STOPPED_MESSAGE =
   "This page has stopped. Run `swamp start` to come back.";
@@ -1378,10 +1359,33 @@ function WorkspaceScreen({ status, client, onStatus }: ScreenProps) {
     null,
   );
   const closePast = useCallback(() => setPastOpen(false), []);
+  const [tab, setTab] = useState<WorkspaceTab>("workspaces");
+  // Mounted from the first visit on, hidden while the tabs are, so its query
+  // and results outlive a tab switch, a form or the past-sessions panel.
+  const [searchSeen, setSearchSeen] = useState(false);
+  const chooseTab = (next: WorkspaceTab) => {
+    setTab(next);
+    if (next === "behaviors") setSearchSeen(true);
+  };
+  const closeSearch = useCallback(() => setTab("workspaces"), []);
+  const tabsShown = showSearchTabs({
+    listLoaded: list !== null,
+    workspaces: existing.length,
+    firstRun,
+    formOpen: formOverList,
+    pastOpen,
+  });
+  const searchOpen = tabsShown && tab === "behaviors";
   useNavReport(
     false,
     busy,
-    pastOpen ? closePast : formOverList ? cancelForm : null,
+    pastOpen
+      ? closePast
+      : formOverList
+      ? cancelForm
+      : searchOpen
+      ? closeSearch
+      : null,
     pastOpen,
   );
   const now = new Date();
@@ -1712,11 +1716,24 @@ function WorkspaceScreen({ status, client, onStatus }: ScreenProps) {
             backSlot={pastBackSlot}
           />
         )}
+        tabs={tabsShown && (
+          <WorkspaceTabs
+            tab={tab}
+            onChange={chooseTab}
+            searchMounted={searchSeen}
+          />
+        )}
         workspaces={!pastOpen && list !== null && (
           <form
             ref={formRef}
             className={`start-workspace-form${firstRun ? " start-panel" : ""}`}
             onSubmit={submit}
+            role={tabsShown ? "tabpanel" : undefined}
+            id={tabsShown ? workspacePanelId("workspaces") : undefined}
+            aria-labelledby={tabsShown
+              ? workspaceTabId("workspaces")
+              : undefined}
+            hidden={searchOpen}
           >
             {firstRun
               ? (
@@ -1840,6 +1857,21 @@ function WorkspaceScreen({ status, client, onStatus }: ScreenProps) {
               </p>
             )}
           </form>
+        )}
+        search={searchSeen && existing.length > 0 && (
+          <div
+            role="tabpanel"
+            id={workspacePanelId("behaviors")}
+            aria-labelledby={workspaceTabId("behaviors")}
+            hidden={!searchOpen}
+          >
+            <BehaviorSearchPanel
+              client={client}
+              workspaces={existing.map((w) => w.name)}
+              disabled={busy}
+              onOpen={open}
+            />
+          </div>
         )}
         after={!pastOpen && list !== null && firstRun && <FirstRunSteps />}
       />
@@ -2089,7 +2121,7 @@ function WorkspaceRow(
 function TaskScreen({ status, client, onStatus }: ScreenProps) {
   const [text, setText] = useState(status.task?.text ?? "");
   const { busy, error, run } = useAction(onStatus);
-  const examples = orderExamples(EXAMPLES, status.signals);
+  const examples = orderExamples(START_EXAMPLES, status.signals);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   // One idea per visit, so the placeholder doesn't change while shown.
   const [idea] = useState(() => pickFirstTaskIdea(Math.random()));
@@ -2129,6 +2161,11 @@ function TaskScreen({ status, client, onStatus }: ScreenProps) {
         : (
           <>
             <h2 tabIndex={-1}>What do you want Swamp to do?</h2>
+            <p>
+              Describe a goal. Your agent turns it into a reusable behavior,
+              runs it and shows you the output, and you can run it again
+              whenever you need it.
+            </p>
             <p>
               Write as much as you like. All of it goes into the brief for your
               agent.

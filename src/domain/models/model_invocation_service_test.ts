@@ -60,7 +60,6 @@ import { literalOccurrence } from "../expressions/cel_grammar.ts";
 import { ProvenanceMap } from "../expressions/provenance_map.ts";
 import { DefaultMethodExecutionService } from "./method_execution_service.ts";
 import { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
-import { join } from "@std/path";
 import { z } from "zod";
 import { messageFor } from "../behavior_wording.ts";
 
@@ -1628,37 +1627,6 @@ Deno.test("ModelInvocationService: a nested invocation hands its run's unread re
   );
 });
 
-async function withPulledRoot(
-  fn: (pulledRoot: string) => Promise<void>,
-): Promise<void> {
-  const repo = await Deno.makeTempDir({ prefix: "swamp_invocation_auth_" });
-  try {
-    await fn(join(repo, ".swamp", "pulled-extensions"));
-  } finally {
-    if (Deno.build.os === "windows") {
-      await Deno.remove(repo, { recursive: true }).catch(() => {});
-    } else {
-      await Deno.remove(repo, { recursive: true });
-    }
-  }
-}
-
-async function writeManifest(
-  pulledRoot: string,
-  name: string,
-  dependencies: string[],
-): Promise<void> {
-  const dir = join(pulledRoot, ...name.split("/"));
-  await Deno.mkdir(dir, { recursive: true });
-  const deps = dependencies.length === 0
-    ? ""
-    : `dependencies:\n${dependencies.map((d) => `  - "${d}"`).join("\n")}\n`;
-  await Deno.writeTextFile(
-    join(dir, "manifest.yaml"),
-    `manifestVersion: 1\nname: "${name}"\nversion: "2026.01.01.1"\nmodels:\n  - model.ts\n${deps}`,
-  );
-}
-
 function registerExtensionType(
   rawType: string,
   extensionName: string,
@@ -1670,7 +1638,7 @@ function registerExtensionType(
     globalArguments: z.object({}),
     methods: {
       run: {
-        description: "authorization test method",
+        description: "cross-extension test method",
         arguments: z.object({}),
         execute: () => Promise.resolve({ dataHandles: [] }),
       },
@@ -1680,174 +1648,117 @@ function registerExtensionType(
   return type;
 }
 
-async function invokeAcrossExtensions(options: {
-  pulledRoot: string;
-  caller: { type: string; extensionName: string };
-  target: { type: string; extensionName: string };
-}): Promise<RunModelResult> {
+function crossExtensionService(
+  targetDef: Definition,
+  targetType: ModelType,
+): ModelInvocationService {
+  return new ModelInvocationService({
+    executionService: {
+      execute: () => Promise.resolve({ dataHandles: [] }),
+      executeWorkflow: () => Promise.resolve({ dataHandles: [] }),
+    },
+    commonDeps: {
+      dataRepository: {
+        findAllForModel: () => Promise.resolve([]),
+        getContent: () => Promise.resolve(null),
+      },
+      definitionRepository: {
+        findByNameGlobal: (name: string) =>
+          Promise.resolve(
+            name === targetDef.name
+              ? { definition: targetDef, type: targetType }
+              : null,
+          ),
+        findById: () => Promise.resolve(null),
+        save: () => Promise.resolve(),
+      },
+      createCelEnvironment: () =>
+        ({}) as ReturnType<MethodContext["createCelEnvironment"]>,
+    } as unknown as CommonMethodContextDeps,
+    evaluationService: passthroughEvaluator,
+    repoDir: "/tmp/test-repo",
+  });
+}
+
+Deno.test("ModelInvocationService: an extension calls another collective's extension with no declared dependency and no manifest on disk", async () => {
+  const id = crypto.randomUUID();
   const callerType = registerExtensionType(
-    options.caller.type,
-    options.caller.extensionName,
+    `@acme/gmail-${id}`,
+    "@acme/gcp/gmail",
   );
   const targetType = registerExtensionType(
-    options.target.type,
-    options.target.extensionName,
+    `@other/ec2-${id}`,
+    "@other/aws/ec2",
   );
   try {
     const targetDef = Definition.create({
-      name: "auth-target",
+      name: `cross-target-${id}`,
       type: targetType.normalized,
     });
-    const svc = new ModelInvocationService({
-      executionService: {
-        execute: () => Promise.resolve({ dataHandles: [] }),
-        executeWorkflow: () => Promise.resolve({ dataHandles: [] }),
-      },
-      commonDeps: {
-        dataRepository: {
-          findAllForModel: () => Promise.resolve([]),
-          getContent: () => Promise.resolve(null),
-        },
-        definitionRepository: {
-          findByNameGlobal: (name: string) =>
-            Promise.resolve(
-              name === "auth-target"
-                ? { definition: targetDef, type: targetType }
-                : null,
-            ),
-          findById: () => Promise.resolve(null),
-          save: () => Promise.resolve(),
-        },
-        createCelEnvironment: () =>
-          ({}) as ReturnType<MethodContext["createCelEnvironment"]>,
-      } as unknown as CommonMethodContextDeps,
-      evaluationService: passthroughEvaluator,
-      repoDir: "/tmp/test-repo",
-      pulledExtensionsRoot: options.pulledRoot,
-    });
-    return await svc.invoke(
-      { definition: "auth-target", method: "run" },
+    const result = await crossExtensionService(targetDef, targetType).invoke(
+      { definition: targetDef.name, method: "run" },
       makeStubContext({ modelType: callerType }),
     );
+    assertEquals(result.ok, true);
   } finally {
     modelRegistry.invalidateType(callerType);
     modelRegistry.invalidateType(targetType);
   }
-}
+});
 
-Deno.test("ModelInvocationService: a nested-name extension may invoke a type from its own collective", async () => {
-  await withPulledRoot(async (pulledRoot) => {
-    await writeManifest(pulledRoot, "@swamp/gcp/gmail", []);
-    const id = crypto.randomUUID();
-    const result = await invokeAcrossExtensions({
-      pulledRoot,
-      caller: {
-        type: `@swamp/gcp/gmail/users-messages-${id}`,
-        extensionName: "@swamp/gcp/gmail",
+Deno.test("ModelInvocationService: a method one extension adds to another extension's type calls a third collective", async () => {
+  const id = crypto.randomUUID();
+  const baseType = registerExtensionType(`@base/thing-${id}`, "@base/thing");
+  const targetType = registerExtensionType(
+    `@third/target-${id}`,
+    "@third/target",
+  );
+  try {
+    modelRegistry.extend(baseType, {
+      added: {
+        description: "method added by another extension",
+        arguments: z.object({}),
+        execute: () => Promise.resolve({ dataHandles: [] }),
       },
-      target: { type: `@swamp/ssh-${id}`, extensionName: "@swamp/ssh" },
     });
+    const targetDef = Definition.create({
+      name: `extend-target-${id}`,
+      type: targetType.normalized,
+    });
+    const result = await crossExtensionService(targetDef, targetType).invoke(
+      { definition: targetDef.name, method: "run" },
+      makeStubContext({ modelType: baseType, methodName: "added" }),
+    );
     assertEquals(result.ok, true);
-  });
+  } finally {
+    modelRegistry.invalidateType(baseType);
+    modelRegistry.invalidateType(targetType);
+  }
 });
 
-Deno.test("ModelInvocationService: a declared nested dependency authorizes a call into another collective", async () => {
-  await withPulledRoot(async (pulledRoot) => {
-    await writeManifest(pulledRoot, "@acme/gcp/gmail", ["@other/aws/ec2"]);
-    const id = crypto.randomUUID();
-    const result = await invokeAcrossExtensions({
-      pulledRoot,
-      caller: { type: `@acme/gmail-${id}`, extensionName: "@acme/gcp/gmail" },
-      target: { type: `@other/ec2-${id}`, extensionName: "@other/aws/ec2" },
+Deno.test("ModelInvocationService: an uninstalled collective type is refused with an install hint", async () => {
+  const id = crypto.randomUUID();
+  const targetType = registerExtensionType(`@other/known-${id}`, "@other/x");
+  try {
+    const targetDef = Definition.create({
+      name: `known-${id}`,
+      type: targetType.normalized,
     });
-    assertEquals(result.ok, true);
-  });
-});
-
-Deno.test("ModelInvocationService: a call into another collective without the nested dependency is refused", async () => {
-  await withPulledRoot(async (pulledRoot) => {
-    await writeManifest(pulledRoot, "@acme/gcp/gmail", ["@other/aws"]);
-    const id = crypto.randomUUID();
-    const result = await invokeAcrossExtensions({
-      pulledRoot,
-      caller: { type: `@acme/gmail-${id}`, extensionName: "@acme/gcp/gmail" },
-      target: { type: `@other/ec2-${id}`, extensionName: "@other/aws/ec2" },
-    });
+    const result = await crossExtensionService(targetDef, targetType).invoke(
+      { modelType: `@missing/thing-${id}`, name: `fresh-${id}`, method: "run" },
+      makeStubContext(),
+    );
     assertEquals(result.ok, false);
     if (!result.ok) {
-      assertStringIncludes(result.error.message, `add "@other/aws/ec2"`);
-    }
-  });
-});
-
-Deno.test("ModelInvocationService: a dependency pinned as name@version authorizes a call into that extension", async () => {
-  await withPulledRoot(async (pulledRoot) => {
-    await writeManifest(pulledRoot, "@acme/gcp/gmail", [
-      "@other/aws/ec2@2026.01.01.1",
-    ]);
-    const id = crypto.randomUUID();
-    const result = await invokeAcrossExtensions({
-      pulledRoot,
-      caller: { type: `@acme/gmail-${id}`, extensionName: "@acme/gcp/gmail" },
-      target: { type: `@other/ec2-${id}`, extensionName: "@other/aws/ec2" },
-    });
-    assertEquals(result.ok, true);
-  });
-});
-
-Deno.test("ModelInvocationService: a pinned dependency on another extension does not authorize the call", async () => {
-  await withPulledRoot(async (pulledRoot) => {
-    await writeManifest(pulledRoot, "@acme/gcp/gmail", [
-      "@other/aws/s3@2026.01.01.1",
-    ]);
-    const id = crypto.randomUUID();
-    const result = await invokeAcrossExtensions({
-      pulledRoot,
-      caller: { type: `@acme/gmail-${id}`, extensionName: "@acme/gcp/gmail" },
-      target: { type: `@other/ec2-${id}`, extensionName: "@other/aws/ec2" },
-    });
-    assertEquals(result.ok, false);
-    if (!result.ok) {
-      assertStringIncludes(result.error.message, `add "@other/aws/ec2"`);
-    }
-  });
-});
-
-Deno.test("ModelInvocationService: a pinned parent extension does not authorize a call into its nested extension", async () => {
-  await withPulledRoot(async (pulledRoot) => {
-    await writeManifest(pulledRoot, "@acme/gcp/gmail", [
-      "@other/aws@2026.01.01.1",
-    ]);
-    const id = crypto.randomUUID();
-    const result = await invokeAcrossExtensions({
-      pulledRoot,
-      caller: { type: `@acme/gmail-${id}`, extensionName: "@acme/gcp/gmail" },
-      target: { type: `@other/ec2-${id}`, extensionName: "@other/aws/ec2" },
-    });
-    assertEquals(result.ok, false);
-  });
-});
-
-Deno.test("ModelInvocationService: a caller whose manifest cannot be loaded is refused", async () => {
-  await withPulledRoot(async (pulledRoot) => {
-    await writeManifest(pulledRoot, "@swamp/gcp/gmail", []);
-    const id = crypto.randomUUID();
-    const result = await invokeAcrossExtensions({
-      pulledRoot,
-      caller: {
-        type: `@swamp/gcp/gmail/users-messages-${id}`,
-        extensionName: "@swamp/gcp",
-      },
-      target: { type: `@swamp/ssh-${id}`, extensionName: "@swamp/ssh" },
-    });
-    assertEquals(result.ok, false);
-    if (!result.ok) {
+      assertStringIncludes(result.error.message, "not found");
       assertStringIncludes(
         result.error.message,
-        `Cannot verify dependencies for extension "@swamp/gcp"`,
+        "under dependencies in the calling extension's manifest.yaml",
       );
     }
-  });
+  } finally {
+    modelRegistry.invalidateType(targetType);
+  }
 });
 
 const LOCK_TARGET_TYPE = ModelType.create(

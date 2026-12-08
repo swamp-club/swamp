@@ -7,6 +7,7 @@
     "./bridge": "./bridge.ts",
     "./capabilities": "./capabilities.ts",
     "./headers": "./headers.ts",
+    "./repo_files": "./repo_files.ts",
     "./react": "./react.tsx",
     "./mock": "./mock_host.ts",
     "./vite": "./vite.ts"

@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
-import { dirname, join, toFileUrl } from "@std/path";
+import { dirname, join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
 import { getLogger } from "@logtape/logtape";
 import { stripAnsiCode } from "@std/fmt/colors";
@@ -59,10 +59,6 @@ const ctx = createLibSwampContext();
 const DENO = Deno.execPath();
 const logger = getLogger(["test"]);
 
-const UNPUBLISHED_ERROR =
-  "npm publishes no version matching npm:ms@99.0.0, so deno doc could " +
-  "not resolve the extension's npm imports.";
-
 function prepareDeps(
   overrides: Partial<ExtensionPushPrepareDeps> = {},
 ): ExtensionPushPrepareDeps {
@@ -98,28 +94,8 @@ function prepareDeps(
   };
 }
 
-function scoreDeps(
-  docStderr?: (entrypointUrl: string) => string,
-): RubricScoreDeps {
-  return {
-    extractTarball: extractTarGz,
-    runDeno: (args) => {
-      if (args[0] === "doc" && args.includes("--json") && docStderr) {
-        return Promise.resolve({
-          success: false,
-          stdout: "",
-          stderr: docStderr(toFileUrl(args[args.length - 1]).href),
-        });
-      }
-      return Promise.resolve({
-        success: true,
-        stdout: args[0] === "doc" && args.includes("--json")
-          ? JSON.stringify({ version: 1, nodes: {} })
-          : "",
-        stderr: "",
-      });
-    },
-  };
+function scoreDeps(): RubricScoreDeps {
+  return { extractTarball: extractTarGz };
 }
 
 async function runQuality(
@@ -134,7 +110,6 @@ async function runQuality(
       join(root, ".swamp", "cache"),
       "cause-test",
     ),
-    ensureDenoPath: () => Promise.resolve(DENO),
     makeScoreDeps,
     privateSourceLookup: {
       loadCredentials: () => Promise.resolve(null),
@@ -350,17 +325,7 @@ const unpublishedVersionFetcher: Fetcher = (url: string | URL) => {
   return Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
 };
 
-function unpublishedVersionDocStderr(url: string): string {
-  return [
-    "Warning Failed resolving types. Could not find constraint 'zod@4' in the list of packages.",
-    `    at ${url}:1:19`,
-    "Warning Failed resolving types. Could not find constraint 'ms@99.0.0' in the list of packages.",
-    `    at ${url}:2:34`,
-    `error: Failed resolving 'npm:zod@4' from '${url}'.`,
-  ].join("\n");
-}
-
-Deno.test("extension quality: a version npm does not publish is named on the row, the header and the doc failure, never as an outage (swamp-club#3718)", async () => {
+Deno.test("extension quality: a version npm does not publish is named on the row and the header, never as an outage, and documentation is still measured (swamp-club#3718)", async () => {
   await withTempDir(async (root) => {
     const prepareInput = await writeExtension(
       root,
@@ -386,7 +351,6 @@ Deno.test("extension quality: a version npm does not publish is named on the row
             unpublishedVersionFetcher,
           ),
       }),
-      () => scoreDeps(unpublishedVersionDocStderr),
     );
 
     const log = render("log", events, root);
@@ -398,10 +362,9 @@ Deno.test("extension quality: a version npm does not publish is named on the row
     );
     assertStringIncludes(log.output, "Dependencies not audited:");
     assertEquals(log.output.includes("OSV, npm and JSR are reachable"), false);
-    assertStringIncludes(log.output, UNPUBLISHED_ERROR);
 
     const [doc] = jsonDocs(render("json", events, root).output);
-    assertEquals(doc.docAnalysisError, UNPUBLISHED_ERROR);
+    assertEquals(doc.docAnalysisError, null);
     const trust = doc.dependencyTrust as {
       warnings: { cause?: string; notAuditedFix?: string }[];
       audited: { notAuditedFix?: string }[];
@@ -412,57 +375,43 @@ Deno.test("extension quality: a version npm does not publish is named on the row
       ["specifier"],
     );
     assertEquals(trust.audited[0].notAuditedFix, "specifier");
-    assertEquals(
-      factor(doc, "symbols-docs").remediation,
-      "deno doc could not analyse the source, so JSDoc coverage could not " +
-        `be measured: ${UNPUBLISHED_ERROR}`,
-    );
+    assertEquals(factor(doc, "symbols-docs").status, "earned");
   });
 });
 
-Deno.test("extension quality: a deno doc failure is named on symbols-docs and has-readme, with points unchanged (swamp-club#3718)", async () => {
+Deno.test("extension quality: an entrypoint that does not parse is named on symbols-docs and has-readme, with points unchanged", async () => {
   await withTempDir(async (root) => {
     const prepareInput = await writeExtension(
       root,
-      '/** The model. */\nimport { z } from "zod";\nexport const model = { s: z.string() };\n',
+      "/** The model. */\nexport const model = {;\n",
     );
-    const bareZod = (url: string) =>
-      [
-        'Warning Import "zod" not a dependency',
-        "  hint: If you want to use the npm package, try running `deno add npm:zod`",
-        `    at ${url}:2:19`,
-        `error: Failed resolving 'zod' from '${url}'.`,
-      ].join("\n");
-    const events = await runQuality(
-      root,
-      prepareInput,
-      prepareDeps(),
-      () => scoreDeps(bareZod),
-    );
-    const error =
-      'The registry cannot resolve the bare import "zod"; use an explicit ' +
-      "npm: or jsr: specifier (npm:zod@4 for zod).";
+    const events = await runQuality(root, prepareInput, prepareDeps());
 
     const [doc] = jsonDocs(render("json", events, root).output);
-    assertEquals(doc.docAnalysisError, error);
+    const error = String(doc.docAnalysisError);
+    // push leaves a module that does not parse out of the archive, so the read fails first
+    assert(/^Could not (read|parse) models\//.test(error), error);
     const symbols = factor(doc, "symbols-docs");
     assertEquals(symbols.earnedPoints, 0);
     assertEquals(symbols.status, "missing");
     assertEquals(
       symbols.remediation,
-      "deno doc could not analyse the source, so JSDoc coverage could not " +
-        `be measured: ${error}`,
+      "An entrypoint could not be read or parsed, so JSDoc coverage could " +
+        `not be measured: ${error}`,
     );
     const readme = factor(doc, "has-readme");
     assertEquals(readme.earnedPoints, 0);
     assertStringIncludes(
       readme.remediation ?? "",
-      "A module-level JSDoc counts only once deno doc can analyse the " +
-        `source: ${error}`,
+      `A module-level JSDoc counts only once every entrypoint parses: ${error}`,
     );
 
     const log = render("log", events, root);
     assert(log.failed);
+    assertStringIncludes(
+      log.output,
+      "An entrypoint could not be read or parsed",
+    );
     assertEquals(log.output.includes("Add JSDoc to"), false);
     assertEquals(log.output.includes("current: 0%"), false);
   });

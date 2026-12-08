@@ -20,6 +20,7 @@
 // deno-lint-ignore verbatim-module-syntax
 import React from "react";
 import { Box, Text } from "ink";
+import { Fzf, type FzfResultItem } from "fzf";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import {
   filterWorkflowSearchItems as filterWorkflows,
@@ -40,6 +41,23 @@ import {
 import { renderInteractivePicker } from "./components/search_picker.tsx";
 import { renderMarkdownToTerminal } from "../markdown_renderer.ts";
 import { createSearchListRenderer } from "./search_result_list.ts";
+import {
+  parseWorkflowQuery,
+  printWorkflowQuery,
+} from "../../domain/workflows/workflow_query.ts";
+import { matchWorkflow } from "../../domain/workflows/workflow_match.ts";
+import type { WorkflowReferences } from "../../domain/workflows/workflow_summary.ts";
+import type {
+  CrossWorkspaceWorkflowResult,
+  CrossWorkspaceWorkflowSearchData,
+  CrossWorkspaceWorkflowSearchEvent,
+} from "../../libswamp/workspace/cross_workspace_workflow_search.ts";
+import { writeOutput } from "../../infrastructure/logging/logger.ts";
+import { dim, yellow } from "@std/fmt/colors";
+import {
+  crossWorkspaceSearchFooter,
+  UNTRUSTED_MARKER,
+} from "./model_search.tsx";
 
 export interface WorkflowPreviewDetail {
   yaml: string;
@@ -58,6 +76,50 @@ export interface WorkflowSearchRendererResult {
 export interface WorkflowSearchRenderer
   extends SearchRenderer<WorkflowSearchEvent, WorkflowSearchItem> {
   selectedAction(): string | undefined;
+}
+
+const FzfOf = Fzf as unknown as new <T>(
+  items: readonly T[],
+  options: { selector: (item: T) => string },
+) => { find(query: string): FzfResultItem<T>[] };
+
+const INDENT_2 = "  ";
+const DYNAMIC_REFERENCES_NOTE = "uses references decided at run time";
+
+function workflowPickerLabel(item: WorkflowSearchItem): string {
+  return `${item.name} ${item.id} ${item.description ?? ""}`;
+}
+
+// fuzzy matches follow word matches so a dropped letter still finds its workflow
+export function matchWorkflowPickerItems(
+  items: readonly WorkflowSearchItem[],
+  queryText: string,
+): WorkflowSearchItem[] {
+  const query = parseWorkflowQuery(queryText);
+  const candidates = filterWorkflows(
+    items,
+    printWorkflowQuery({ ...query, terms: [] }),
+  );
+  if (query.terms.length === 0) return candidates;
+  const words = filterWorkflows(candidates, queryText);
+  const matched = new Set(words);
+  const fuzzy = new FzfOf(
+    candidates.filter((item) => !matched.has(item)),
+    { selector: workflowPickerLabel },
+  ).find(query.terms.join(" ")).map((r) => r.item);
+  return [...words, ...fuzzy];
+}
+
+function formatUses(item: { references?: WorkflowReferences }): string {
+  const refs = item.references;
+  if (!refs) return "";
+  return [...refs.definitions, ...refs.types, ...refs.workflows].map(esc)
+    .join(", ");
+}
+
+function formatTags(tags: Readonly<Record<string, string>> | undefined) {
+  return Object.entries(tags ?? {}).map(([k, v]) => `${esc(k)}=${esc(v)}`)
+    .join(", ");
 }
 
 class JsonWorkflowSearchRenderer implements WorkflowSearchRenderer {
@@ -116,7 +178,7 @@ class InkWorkflowSearchRenderer implements WorkflowSearchRenderer {
         >(
           e.data.results,
           e.data.query,
-          (item) => `${item.name} ${item.id} ${item.description ?? ""}`,
+          workflowPickerLabel,
           renderWorkflowResultLine,
           renderWorkflowPreview,
           renderWorkflowScrollback,
@@ -124,6 +186,7 @@ class InkWorkflowSearchRenderer implements WorkflowSearchRenderer {
           {
             fetchPreview: this.fetchPreview,
             previewKeyFn: (item) => item.id,
+            match: matchWorkflowPickerItems,
             actions: [
               { key: "r", label: "Run", action: "run" },
             ],
@@ -200,6 +263,25 @@ function renderWorkflowPreview(
         {`${item.jobCount} jobs`}
       </Text>,
     );
+    const tags = formatTags(item.tags);
+    if (tags) {
+      lines.push(
+        <Text key="tags" dimColor wrap="truncate-end">{`tags: ${tags}`}</Text>,
+      );
+    }
+    const uses = formatUses(item);
+    if (uses) {
+      lines.push(
+        <Text key="uses" dimColor wrap="truncate-end">{`uses: ${uses}`}</Text>,
+      );
+    }
+    if (item.dynamicReferences) {
+      lines.push(
+        <Text key="dynamic" dimColor wrap="truncate-end">
+          {DYNAMIC_REFERENCES_NOTE}
+        </Text>,
+      );
+    }
     return (
       <Box flexDirection="column" marginLeft={1} width={innerWidth}>
         {lines}
@@ -229,10 +311,285 @@ function renderWorkflowScrollback(
   detail: WorkflowPreviewDetail | undefined,
 ): string {
   if (!detail) {
-    return `${esc(item.name)} (${item.jobCount} jobs)`;
+    const lines = [`${esc(item.name)} (${item.jobCount} jobs)`];
+    const tags = formatTags(item.tags);
+    if (tags) lines.push(`${INDENT_2}tags: ${tags}`);
+    const uses = formatUses(item);
+    if (uses) lines.push(`${INDENT_2}uses: ${uses}`);
+    if (item.dynamicReferences) {
+      lines.push(`${INDENT_2}${DYNAMIC_REFERENCES_NOTE}`);
+    }
+    return lines.join("\n");
   }
 
   return renderMarkdownToTerminal(
     `**${detail.name}**\n\n\`\`\`yaml\n${detail.yaml}\n\`\`\``,
   );
+}
+
+export type CrossWorkspaceWorkflowSearchRenderer = SearchRenderer<
+  CrossWorkspaceWorkflowSearchEvent,
+  CrossWorkspaceWorkflowResult
+>;
+
+// two checkouts of one repo share workflow ids
+function crossWorkspaceResultKey(item: CrossWorkspaceWorkflowResult): string {
+  return `${item.workspace.name}\u0000${item.id}`;
+}
+
+function crossWorkspacePickerLabel(item: CrossWorkspaceWorkflowResult): string {
+  return `${item.workspace.name} ${item.name} ${item.id} ${
+    item.description ?? ""
+  }`;
+}
+
+/**
+ * Word matches keep the results' workspace grouping; fuzzy matches follow,
+ * and filters hold for both.
+ */
+export function matchCrossWorkspaceWorkflowPickerItems(
+  items: readonly CrossWorkspaceWorkflowResult[],
+  queryText: string,
+): CrossWorkspaceWorkflowResult[] {
+  const query = parseWorkflowQuery(queryText);
+  const filtersOnly = { ...query, terms: [] };
+  const candidates = items.filter((item) => matchWorkflow(filtersOnly, item));
+  if (query.terms.length === 0) return candidates;
+  const words = candidates.filter((item) => matchWorkflow(query, item));
+  const matched = new Set(words);
+  const fuzzy = new FzfOf(
+    candidates.filter((item) => !matched.has(item)),
+    { selector: crossWorkspacePickerLabel },
+  ).find(query.terms.join(" ")).map((r) => r.item);
+  return [...words, ...fuzzy];
+}
+
+export function crossWorkspaceWorkflowSearchJson(
+  data: CrossWorkspaceWorkflowSearchData,
+): Record<string, unknown> {
+  return {
+    query: data.query,
+    results: data.results.map((r) => ({
+      workspace: r.workspace.name,
+      folder: r.workspace.folder,
+      trusted: r.trusted,
+      id: r.id,
+      name: r.name,
+      ...(r.description !== undefined ? { description: r.description } : {}),
+      tags: Object.fromEntries(Object.entries(r.tags)),
+      jobCount: r.jobCount,
+      stepCount: r.stepCount,
+      references: {
+        definitions: [...r.references.definitions],
+        types: [...r.references.types],
+        workflows: [...r.references.workflows],
+      },
+      dynamicReferences: r.dynamicReferences,
+    })),
+    scanned: data.scanned.map((s) => ({
+      workspace: s.workspace,
+      brokenFiles: s.brokenFiles,
+      matched: s.matched,
+    })),
+    skipped: data.skipped.map((s) => ({
+      workspace: s.workspace,
+      reason: s.reason,
+      ...(s.limit !== undefined
+        ? { limit: { name: s.limit.name, value: s.limit.value } }
+        : {}),
+    })),
+  };
+}
+
+function countsText(item: CrossWorkspaceWorkflowResult): string {
+  const plural = (n: number, word: string) =>
+    `${n} ${word}${n === 1 ? "" : "s"}`;
+  return `${plural(item.jobCount, "job")}, ${plural(item.stepCount, "step")}`;
+}
+
+export function renderCrossWorkspaceWorkflowResultLine(
+  item: CrossWorkspaceWorkflowResult,
+  workspaceWidth: number,
+  trustColumn = false,
+): React.ReactElement {
+  // the picker truncates rows at the end, so the marker sits before the name
+  const markerCell = !item.trusted
+    ? <Text color="yellow">{`${UNTRUSTED_MARKER} `}</Text>
+    : trustColumn
+    ? " ".repeat(UNTRUSTED_MARKER.length + 1)
+    : null;
+  return (
+    <Text>
+      <Text dimColor>{esc(item.workspace.name).padEnd(workspaceWidth)}</Text>
+      {" "}
+      {markerCell}
+      {esc(item.name)} <Text dimColor>({countsText(item)})</Text>
+    </Text>
+  );
+}
+
+export function renderCrossWorkspaceWorkflowPreview(
+  item: CrossWorkspaceWorkflowResult,
+  width: number,
+): React.ReactElement {
+  const innerWidth = Math.max(10, width - 1);
+  const tags = formatTags(item.tags);
+  const uses = formatUses(item);
+  return (
+    <Box flexDirection="column" marginLeft={1} width={innerWidth}>
+      <Text bold wrap="truncate-end">{esc(item.name)}</Text>
+      <Text dimColor wrap="truncate-end">
+        workspace: {esc(item.workspace.name)}
+        {item.trusted ? "" : " (untrusted)"}
+      </Text>
+      <Text dimColor wrap="truncate-end">
+        folder: {esc(item.workspace.folder)}
+      </Text>
+      <Text dimColor wrap="truncate-end">{countsText(item)}</Text>
+      {item.description !== undefined
+        ? <Text wrap="wrap">{esc(item.description)}</Text>
+        : null}
+      {tags ? <Text dimColor wrap="truncate-end">tags: {tags}</Text> : null}
+      {uses ? <Text dimColor wrap="truncate-end">uses: {uses}</Text> : null}
+      {item.dynamicReferences
+        ? (
+          <Text dimColor wrap="truncate-end">
+            {DYNAMIC_REFERENCES_NOTE}
+          </Text>
+        )
+        : null}
+    </Box>
+  );
+}
+
+export function renderCrossWorkspaceWorkflowScrollback(
+  item: CrossWorkspaceWorkflowResult,
+): string {
+  const lines = [
+    `${esc(item.name)} (${countsText(item)})`,
+    `${INDENT_2}id: ${esc(item.id)}`,
+    `${INDENT_2}workspace: ${esc(item.workspace.name)}${
+      item.trusted ? "" : " (untrusted)"
+    }`,
+    `${INDENT_2}folder: ${esc(item.workspace.folder)}`,
+  ];
+  if (item.description !== undefined) {
+    lines.push(`${INDENT_2}${esc(item.description)}`);
+  }
+  const tags = formatTags(item.tags);
+  if (tags) lines.push(`${INDENT_2}tags: ${tags}`);
+  const uses = formatUses(item);
+  if (uses) lines.push(`${INDENT_2}uses: ${uses}`);
+  if (item.dynamicReferences) {
+    lines.push(`${INDENT_2}${DYNAMIC_REFERENCES_NOTE}`);
+  }
+  return lines.join("\n");
+}
+
+class JsonCrossWorkspaceWorkflowSearchRenderer
+  implements CrossWorkspaceWorkflowSearchRenderer {
+  selectedItem(): CrossWorkspaceWorkflowResult | undefined {
+    return undefined;
+  }
+
+  handlers(): EventHandlers<CrossWorkspaceWorkflowSearchEvent> {
+    return {
+      workspace_scanned: () => {},
+      workspace_skipped: () => {},
+      completed: (e) => {
+        console.log(
+          JSON.stringify(crossWorkspaceWorkflowSearchJson(e.data), null, 2),
+        );
+      },
+      error: (e) => {
+        throw new UserError(e.error.message);
+      },
+    };
+  }
+}
+
+// no run action: a workflow runs in its own repo, never from another's search
+class InkCrossWorkspaceWorkflowSearchRenderer
+  implements CrossWorkspaceWorkflowSearchRenderer {
+  private _selected: CrossWorkspaceWorkflowResult | undefined;
+
+  constructor(private readonly pickerQuery: string | undefined) {}
+
+  selectedItem(): CrossWorkspaceWorkflowResult | undefined {
+    return this._selected;
+  }
+
+  handlers(): EventHandlers<CrossWorkspaceWorkflowSearchEvent> {
+    return {
+      workspace_scanned: () => {},
+      workspace_skipped: () => {},
+      completed: async (e) => {
+        const workspaceWidth = e.data.results.reduce(
+          (width, r) => Math.max(width, esc(r.workspace.name).length),
+          0,
+        );
+        // picker mode sends an empty query, so the workspace: filter drops
+        // nothing and only an empty registry gets here
+        if (e.data.scanned.length === 0 && e.data.skipped.length === 0) {
+          writeOutput(yellow(`No workspace is registered`));
+          writeOutput(
+            dim(
+              "Register an existing repo with 'swamp workspace import <path>', or make one with 'swamp workspace create <name>'.",
+            ),
+          );
+          return;
+        }
+        if (e.data.scanned.length === 0) {
+          writeOutput(yellow(`No workspace could be searched`));
+          for (const line of crossWorkspaceSearchFooter(e.data, "workflow")) {
+            writeOutput(line);
+          }
+          return;
+        }
+        const trustColumn = e.data.results.some((r) => !r.trusted);
+        const result = await renderInteractivePicker<
+          CrossWorkspaceWorkflowResult,
+          undefined
+        >(
+          [...e.data.results],
+          this.pickerQuery ?? e.data.query,
+          crossWorkspacePickerLabel,
+          (item) =>
+            renderCrossWorkspaceWorkflowResultLine(
+              item,
+              workspaceWidth,
+              trustColumn,
+            ),
+          (item, _detail, width) =>
+            renderCrossWorkspaceWorkflowPreview(item, width),
+          (item) => renderCrossWorkspaceWorkflowScrollback(item),
+          "workflows",
+          {
+            previewKeyFn: crossWorkspaceResultKey,
+            commandName: "workflow search",
+            match: matchCrossWorkspaceWorkflowPickerItems,
+          },
+        );
+        if (result) this._selected = result.item;
+        for (const line of crossWorkspaceSearchFooter(e.data, "workflow")) {
+          writeOutput(line);
+        }
+      },
+      error: (e) => {
+        throw new UserError(e.error.message);
+      },
+    };
+  }
+}
+
+export function createCrossWorkspaceWorkflowSearchRenderer(
+  mode: OutputMode,
+  options: { pickerQuery?: string } = {},
+): CrossWorkspaceWorkflowSearchRenderer {
+  switch (mode) {
+    case "json":
+      return new JsonCrossWorkspaceWorkflowSearchRenderer();
+    case "log":
+      return new InkCrossWorkspaceWorkflowSearchRenderer(options.pickerQuery);
+  }
 }

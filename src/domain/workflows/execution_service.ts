@@ -47,8 +47,13 @@ import {
 import { buildExpandedStepGraph } from "./expanded_step_graph.ts";
 import { coerceToSuffix } from "./data_suffix.ts";
 import { coerceInputTypes } from "../inputs/input_coercion.ts";
+import { secretOccurrencesOf } from "../vaults/secret_occurrences.ts";
 import { deepMerge } from "../inputs/input_merge.ts";
-import { InputValidationService } from "../inputs/input_validation_service.ts";
+import {
+  InputValidationService,
+  MIXED_INPUT,
+  UNRESOLVED_INPUT,
+} from "../inputs/input_validation_service.ts";
 import {
   CANCELLED_STEP_ERROR,
   // deno-lint-ignore verbatim-module-syntax
@@ -331,6 +336,7 @@ import {
   resolveAvailableExpressionsPair,
 } from "../expressions/available_expression_resolver.ts";
 import {
+  isDeliveredWithMethod,
   sensitiveSpliceSanitizer,
   SplicePair,
 } from "../expressions/splice_pair.ts";
@@ -350,6 +356,7 @@ import {
   replayInputs,
 } from "./persisted_workflow.ts";
 import {
+  containsExpression,
   extractCelExpression,
   extractExpressions,
   replaceExpressions,
@@ -388,6 +395,7 @@ import {
 import {
   alignProvenance,
   type DirectInputsProvenance,
+  indexPath,
   keyPath,
   keySegment,
   methodArgumentPath,
@@ -862,6 +870,79 @@ function abortReason(signal: AbortSignal): string {
   return signal.reason instanceof Error ? signal.reason.message : "aborted";
 }
 
+// per leaf: one resolved later (authored text, a secret, an opaque object)
+// becomes a stand-in; data joined to such text becomes a mixed one, refused
+// wherever a value constraint applies
+function inputsForCheck(
+  inputs: Record<string, unknown>,
+  provenance: ProvenanceMap,
+  authored: ReadonlySet<string>,
+  secretSpans: (text: string) => [number, number][] = () => [],
+): Record<string, unknown> {
+  const mark = (value: unknown, path: string): unknown => {
+    if (typeof value === "string") {
+      const later: [number, number][] = [...secretSpans(value)];
+      for (const expr of extractExpressions(value)) {
+        const span: [number, number] = [
+          expr.start ?? 0,
+          expr.end ?? value.length,
+        ];
+        if (authored.has(expr.raw) && !provenance.overlapsData(path, ...span)) {
+          later.push(span);
+        }
+      }
+      if (later.length === 0) return value;
+      later.sort((a, b) => a[0] - b[0]);
+      let cursor = 0;
+      for (const [start, end] of [...later, [value.length, value.length]]) {
+        if (start > cursor && provenance.overlapsData(path, cursor, start)) {
+          return MIXED_INPUT;
+        }
+        cursor = Math.max(cursor, end);
+      }
+      return UNRESOLVED_INPUT;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item, index) => mark(item, indexPath(path, index)));
+    }
+    if (typeof value === "object" && value !== null) {
+      const prototype = Object.getPrototypeOf(value);
+      if (prototype !== Object.prototype && prototype !== null) {
+        return UNRESOLVED_INPUT;
+      }
+      return Object.fromEntries(
+        Object.entries(value).map((
+          [key, item],
+        ) => [key, mark(item, keyPath(path, key))]),
+      );
+    }
+    return value;
+  };
+  return Object.fromEntries(
+    Object.entries(inputs).map((
+      [key, value],
+    ) => [key, mark(value, keyPath("", key))]),
+  );
+}
+
+// a dynamic read reads every input
+function definitionInputsRead(
+  definition: Definition,
+  methodName: string,
+): { names: Set<string>; all: boolean } {
+  const names = new Set<string>();
+  let all = false;
+  const delivered = extractExpressions(definition.toData()).filter((expr) =>
+    isDeliveredWithMethod(expr.path, methodName)
+  );
+  for (const expr of delivered) {
+    const read = inputNamesRead(expr.celExpression);
+    if (read.opaque) all = true;
+    for (const name of read.names) names.add(name);
+  }
+  return { names, all };
+}
+
 /**
  * only supplied keys are checked, each by its value merged over the stored
  * inputs, since a partial nested override is complete only once merged; the run
@@ -988,7 +1069,6 @@ export interface StepExecutionContext {
   jobName: string;
   stepName: string;
   repoDir: string;
-  pulledExtensionsRoot?: string;
   signal: AbortSignal;
   expressionContext?: ExpressionContext;
   workflowRun?: WorkflowRun;
@@ -1763,7 +1843,6 @@ export class DefaultStepExecutor implements StepExecutor {
         },
         evaluationService: invocationEvaluator,
         repoDir: ctx.repoDir,
-        pulledExtensionsRoot: ctx.pulledExtensionsRoot,
       });
     }
 
@@ -2418,6 +2497,42 @@ export class DefaultStepExecutor implements StepExecutor {
       attachBindingProvenance(ctx.expressionContext, {
         inputs: inputsProvenance,
       });
+
+      const definitionInputs = originalDefinition.inputs;
+      if (definitionInputs) {
+        const validationService = new InputValidationService();
+        const secrets = secretOccurrencesOf(stepSecretBag.registry);
+        const read = definitionInputsRead(originalDefinition, task.methodName);
+        const declared = Object.fromEntries(
+          Object.entries(ctx.expressionContext.inputs).filter(([key]) =>
+            (read.all || read.names.has(key)) &&
+            validationService.declaresInput(key, definitionInputs)
+          ),
+        );
+        const { errors } = validationService.validateProvided(
+          coerceInputTypes(
+            inputsForCheck(
+              declared,
+              inputsProvenance,
+              stepInputAuthored(),
+              (text) =>
+                secrets.occurrencesIn(text).map((o): [number, number] => [
+                  o.start,
+                  o.end,
+                ]),
+            ),
+            definitionInputs,
+            { exact: true },
+          ),
+          definitionInputs,
+        );
+        if (errors.length > 0) {
+          throw new Error(
+            `Inputs for behavior "${originalDefinition.name}" do not match its input schema: ` +
+              errors.map((e) => e.message).join("; "),
+          );
+        }
+      }
 
       ({
         definition: evaluatedDefinition,
@@ -7637,7 +7752,6 @@ export class WorkflowExecutionService {
           jobName: job.name,
           stepName,
           repoDir: this.repoDir,
-          pulledExtensionsRoot: this.pulledExtensionsRoot,
           signal: options.signal ?? new AbortController().signal,
           ...(this.eventBus !== undefined ? { eventBus: this.eventBus } : {}),
           expressionContext: stepExprContext,
@@ -8464,17 +8578,32 @@ export class WorkflowExecutionService {
     }));
     if (childWorkflow?.inputs) {
       const validationService = new InputValidationService();
-      const undeclared = typeof evaluatedInputs === "object" &&
+      const supplied = typeof evaluatedInputs === "object" &&
           evaluatedInputs !== null && !Array.isArray(evaluatedInputs)
-        ? validationService.undeclaredInputs(
-          evaluatedInputs,
-          childWorkflow.inputs,
-        )
+        ? evaluatedInputs
+        : undefined;
+      let mismatches = supplied
+        ? validationService.undeclaredInputs(supplied, childWorkflow.inputs)
         : [];
-      if (undeclared.length > 0) {
+      if (supplied && mismatches.length === 0) {
+        const settled = inputsForCheck(
+          validationService.defaultsForCheck(
+            supplied,
+            childWorkflow.inputs,
+            containsExpression,
+          ),
+          inputsProvenance,
+          inheritedExpressions,
+        );
+        mismatches = validationService.validateProvided(
+          coerceInputTypes(settled, childWorkflow.inputs, { exact: true }),
+          childWorkflow.inputs,
+        ).errors;
+      }
+      if (mismatches.length > 0) {
         const errorMessage =
           `Inputs for workflow "${childWorkflow.name}" do not match its input schema: ` +
-          undeclared.map((e) => e.message).join("; ");
+          mismatches.map((e) => e.message).join("; ");
         stepRun.fail(errorMessage);
         if (allowFailure) {
           stepRun.markAllowedFailure();

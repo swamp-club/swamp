@@ -45,9 +45,11 @@ import {
  * and code from outside npm and JSR is not audited (swamp-club#4018).
  * #3970 and #4018 share v6 by decision on #4018: the dependency rules of
  * that release are one version, and the registry rescores under it once
- * both are in (#3973, #3980).
+ * both are in (#3973, #3980). v7: documentation is measured by parsing the
+ * archive's own source instead of `deno doc`, following re-exports only
+ * inside the archive (swamp-club#5493).
  */
-export const RUBRIC_VERSION = 6;
+export const RUBRIC_VERSION = 7;
 
 /**
  * Status of one scorecard row.
@@ -106,7 +108,7 @@ export interface RubricInputs {
    * {@link RUBRIC_VERSION}.
    */
   scoredWith: number;
-  /** What the README and `deno doc` said; null when the version was never analysed. */
+  /** What the README and the documentation measure said; null when the version was never analysed. */
   analysis: VersionAnalysis | null;
   /** The declared license is a valid SPDX expression. */
   licenseDeclared: boolean | null;
@@ -117,7 +119,7 @@ export interface RubricInputs {
   platforms: readonly string[];
   repository: RepositoryEvidence;
   /**
-   * Why `deno doc` could not analyse the source, or null when it could.
+   * Why documentation could not be measured, or null when it was.
    * Only the remediation text reads it; the analysis already scores the
    * documentation factors 0.
    */
@@ -197,9 +199,10 @@ export function composeScore(inputs: RubricInputs): RubricScore {
         "factor. For per-directory layouts (manifest beside README), opt " +
         "in with `paths.base: manifest`. " +
         (inputs.docAnalysisError === null
-          ? "Or add a module-level JSDoc at the top of every entrypoint file."
-          : "A module-level JSDoc counts only once deno doc can analyse " +
-            `the source: ${inputs.docAnalysisError}`),
+          ? "Or add a module-level JSDoc with an `@module` tag to every " +
+            "entrypoint file."
+          : "A module-level JSDoc counts only once every entrypoint " +
+            `parses: ${inputs.docAnalysisError}`),
     ),
     versionRow(
       "readme-example",
@@ -398,8 +401,8 @@ function symbolsRow(
     earned ? 1 : 0,
     "per-version",
     docAnalysisError !== null
-      ? "deno doc could not analyse the source, so JSDoc coverage could " +
-        `not be measured: ${docAnalysisError}`
+      ? "An entrypoint could not be read or parsed, so JSDoc coverage " +
+        `could not be measured: ${docAnalysisError}`
       : `Add JSDoc to ≥${
         Math.round(SYMBOLS_DOCS_FULL_THRESHOLD * 100)
       }% of exported symbols in entrypoints (current: ${

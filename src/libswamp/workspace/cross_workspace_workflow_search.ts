@@ -1,0 +1,208 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import type { BehaviorWorkspace } from "../../domain/models/behavior_summary.ts";
+import { matchWorkflow } from "../../domain/workflows/workflow_match.ts";
+import {
+  printWorkflowQuery,
+  type WorkflowQuery,
+} from "../../domain/workflows/workflow_query.ts";
+import type { WorkflowSummary } from "../../domain/workflows/workflow_summary.ts";
+import type { WorkspaceWorkflowSource } from "../../domain/workflows/workspace_workflow_source.ts";
+import type {
+  WorkspaceEntry,
+  WorkspaceRegistry,
+} from "../../domain/workspace/workspace_registry.ts";
+import {
+  DEFAULT_DEFINITION_SCAN_LIMITS,
+  type DefinitionScanLimits,
+} from "../../infrastructure/persistence/definition_scan_source.ts";
+import { getSwampDataDir } from "../../infrastructure/persistence/paths.ts";
+import { WorkflowScanSource } from "../../infrastructure/persistence/workflow_scan_source.ts";
+import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
+import type { LibSwampContext } from "../context.ts";
+import { cancelled, type SwampError } from "../errors.ts";
+import {
+  chooseWorkspaces,
+  compareText,
+  crossWorkspaceRegistryAccess,
+  namedByEveryWorkspaceFilter,
+  scanEachWorkspace,
+  skippedOf,
+} from "./cross_workspace_scan.ts";
+import {
+  type CrossWorkspaceScanned,
+  type CrossWorkspaceSkipped,
+  DEFAULT_CROSS_WORKSPACE_SCAN_CONCURRENCY,
+  DEFAULT_CROSS_WORKSPACE_SCAN_TIMEOUT_MS,
+} from "./cross_workspace_search.ts";
+import { workspaceErrorEvent } from "./workspace_error_event.ts";
+import {
+  loadWorkspaceRegistry,
+  type WorkspaceRegistryAccess,
+} from "./workspace_store.ts";
+
+/** trust is read from the registry at search time, never stored on a summary */
+export interface CrossWorkspaceWorkflowResult extends WorkflowSummary {
+  readonly workspace: BehaviorWorkspace;
+  readonly trusted: boolean;
+}
+
+export interface CrossWorkspaceWorkflowSearchData {
+  readonly query: string;
+  readonly results: readonly CrossWorkspaceWorkflowResult[];
+  readonly scanned: readonly CrossWorkspaceScanned[];
+  readonly skipped: readonly CrossWorkspaceSkipped[];
+}
+
+export type CrossWorkspaceWorkflowSearchEvent =
+  | { kind: "workspace_scanned"; data: CrossWorkspaceScanned }
+  | { kind: "workspace_skipped"; data: CrossWorkspaceSkipped }
+  | { kind: "completed"; data: CrossWorkspaceWorkflowSearchData }
+  | { kind: "error"; error: SwampError };
+
+export interface CrossWorkspaceWorkflowSearchInput {
+  readonly query: WorkflowQuery;
+  readonly workspaces: "all" | readonly string[];
+}
+
+export interface CrossWorkspaceWorkflowSearchDeps {
+  readonly registryAccess: WorkspaceRegistryAccess;
+  readonly source: WorkspaceWorkflowSource;
+  readonly concurrency: number;
+  readonly scanTimeoutMs: number;
+}
+
+export function createCrossWorkspaceWorkflowSearchDeps(
+  options: {
+    configDir?: string;
+    dataDir?: string;
+    limits?: DefinitionScanLimits;
+  } = {},
+): CrossWorkspaceWorkflowSearchDeps {
+  return {
+    registryAccess: crossWorkspaceRegistryAccess(
+      options.dataDir ?? getSwampDataDir(),
+      options.configDir,
+    ),
+    source: new WorkflowScanSource(
+      options.limits ?? DEFAULT_DEFINITION_SCAN_LIMITS,
+    ),
+    concurrency: DEFAULT_CROSS_WORKSPACE_SCAN_CONCURRENCY,
+    scanTimeoutMs: DEFAULT_CROSS_WORKSPACE_SCAN_TIMEOUT_MS,
+  };
+}
+
+function compareResults(
+  a: CrossWorkspaceWorkflowResult,
+  b: CrossWorkspaceWorkflowResult,
+): number {
+  return compareText(a.workspace.name, b.workspace.name) ||
+    compareText(a.name, b.name) || compareText(a.id, b.id);
+}
+
+/**
+ * Reaches another workspace only through the source: it never opens that
+ * workspace's repo context, loads its extensions or resolves its datastore.
+ */
+export async function* crossWorkspaceWorkflowSearch(
+  ctx: LibSwampContext,
+  deps: CrossWorkspaceWorkflowSearchDeps,
+  input: CrossWorkspaceWorkflowSearchInput,
+): AsyncIterable<CrossWorkspaceWorkflowSearchEvent> {
+  const queryText = printWorkflowQuery(input.query);
+  yield* withGeneratorSpan(
+    "swamp.workspace.workflow_search",
+    { "search.query": queryText },
+    (async function* () {
+      let chosen: WorkspaceEntry[];
+      let registry: WorkspaceRegistry;
+      try {
+        registry = await loadWorkspaceRegistry(deps.registryAccess, {
+          readOnly: true,
+        });
+        chosen = chooseWorkspaces(registry, input.workspaces);
+      } catch (error) {
+        yield workspaceErrorEvent(error);
+        return;
+      }
+      chosen = chosen.filter((entry) =>
+        namedByEveryWorkspaceFilter(input.query.workspaces, entry)
+      );
+      ctx.logger.debug`Searching ${chosen.length} workspaces for workflows`;
+
+      const results: CrossWorkspaceWorkflowResult[] = [];
+      const scanned: CrossWorkspaceScanned[] = [];
+      const skipped: CrossWorkspaceSkipped[] = [];
+
+      for await (
+        const { entry, outcome } of scanEachWorkspace(
+          ctx,
+          chosen,
+          (workspace, signal) => deps.source.summaries(workspace, signal),
+          { concurrency: deps.concurrency, scanTimeoutMs: deps.scanTimeoutMs },
+        )
+      ) {
+        if (outcome.kind === "scanned") {
+          const workspace = {
+            name: entry.name,
+            folder: outcome.workspace.folder,
+          };
+          const trusted = registry.isTrusted(entry.path);
+          let matched = 0;
+          for (const summary of outcome.summaries) {
+            const result = { ...summary, workspace, trusted };
+            if (!matchWorkflow(input.query, result)) continue;
+            results.push(result);
+            matched++;
+          }
+          const data = {
+            workspace: entry.name,
+            brokenFiles: outcome.brokenFiles,
+            matched,
+          };
+          scanned.push(data);
+          yield { kind: "workspace_scanned" as const, data };
+        } else {
+          const data = skippedOf(entry, outcome);
+          skipped.push(data);
+          yield { kind: "workspace_skipped" as const, data };
+        }
+      }
+
+      if (ctx.signal.aborted) {
+        yield { kind: "error" as const, error: cancelled() };
+        return;
+      }
+      yield {
+        kind: "completed" as const,
+        data: {
+          query: queryText,
+          results: results.sort(compareResults),
+          scanned: scanned.sort((a, b) =>
+            compareText(a.workspace, b.workspace)
+          ),
+          skipped: skipped.sort((a, b) =>
+            compareText(a.workspace, b.workspace)
+          ),
+        },
+      };
+    })(),
+  );
+}

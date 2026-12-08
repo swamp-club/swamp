@@ -211,6 +211,16 @@ function groupKeyOf(row: CatalogDataName): string {
   return `${row.namespace}\0${row.type_normalized}\0${row.model_id}\0${row.data_name}`;
 }
 
+/** a published catalog row as selected, so a later removal can tell it was not written again */
+export interface PublishedRowRef {
+  readonly namespace: string;
+  readonly type_normalized: string;
+  readonly model_id: string;
+  readonly data_name: string;
+  readonly version: number;
+  readonly id: string;
+}
+
 export interface CatalogRowKey {
   readonly namespace: string;
   readonly type_normalized: string;
@@ -1030,6 +1040,116 @@ export class CatalogStore {
     }
   }
 
+  listPublishedRows(
+    namespace: string,
+    typesNormalized?: readonly string[],
+  ): PublishedRowRef[] {
+    const select =
+      `SELECT namespace, type_normalized, model_id, data_name, version, id
+         FROM catalog WHERE namespace = ? AND is_pending = 0`;
+    if (typesNormalized === undefined) {
+      return this.db.prepare(select).all(
+        namespace,
+      ) as unknown as PublishedRowRef[];
+    }
+    if (typesNormalized.length === 0) return [];
+    const placeholders = typesNormalized.map(() => "?").join(", ");
+    return this.db.prepare(
+      `${select} AND type_normalized IN (${placeholders})`,
+    ).all(namespace, ...typesNormalized) as unknown as PublishedRowRef[];
+  }
+
+  /**
+   * re-checks each row in its transaction (published, same id, still gone);
+   * leaves the generation, populated flag and rename forwards alone
+   */
+  removeVanishedRows(
+    candidates: readonly PublishedRowRef[],
+    stillGone: (row: PublishedRowRef) => boolean,
+  ): number {
+    if (candidates.length === 0) return 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const removed = this.#removeVanished(candidates, stillGone);
+      this.db.exec("COMMIT");
+      return removed;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * removeVanishedRows and upsertNamesRecomputingFlags in one transaction, for
+   * a populated catalog that readers keep using
+   */
+  removeVanishedAndUpsert(
+    candidates: readonly PublishedRowRef[],
+    stillGone: (row: PublishedRowRef) => boolean,
+    rows: readonly CatalogRow[],
+  ): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.#removeVanished(candidates, stillGone);
+      const written = this.#writeUnlessPending(rows);
+      const groups = new Map(written.map((row) => [groupKeyOf(row), row]));
+      for (const row of groups.values()) {
+        this.recomputeGroupFlags(
+          row.namespace,
+          row.type_normalized,
+          row.model_id,
+          row.data_name,
+          () => {},
+        );
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  #removeVanished(
+    candidates: readonly PublishedRowRef[],
+    stillGone: (row: PublishedRowRef) => boolean,
+  ): number {
+    const current = this.#prepareCached(
+      `SELECT id FROM catalog WHERE ${NAME_COLUMNS} AND version = ?
+         AND is_pending = 0`,
+    );
+    const remove = this.#prepareCached(
+      `DELETE FROM catalog WHERE ${NAME_COLUMNS} AND version = ?
+         AND is_pending = 0`,
+    );
+    const touched = new Map<string, PublishedRowRef>();
+    let removed = 0;
+    for (const row of candidates) {
+      const key = [
+        row.namespace,
+        row.type_normalized,
+        row.model_id,
+        row.data_name,
+        row.version,
+      ] as const;
+      const now = current.get(...key) as { id: string } | undefined;
+      // a row written again since selection is someone else's to keep
+      if (now === undefined || now.id !== row.id || !stillGone(row)) continue;
+      remove.run(...key);
+      removed++;
+      touched.set(groupKeyOf(row), row);
+    }
+    for (const row of touched.values()) {
+      this.recomputeGroupFlags(
+        row.namespace,
+        row.type_normalized,
+        row.model_id,
+        row.data_name,
+        () => {},
+      );
+    }
+    return removed;
+  }
+
   #writeUnlessPending(
     rows: readonly CatalogRow[],
     computeFlags?: (rows: CatalogRow[]) => void,
@@ -1695,6 +1815,21 @@ export class CatalogStore {
       model_id: row.model_id,
       model_name: row.model_name,
     }));
+  }
+
+  latestOwnerVersions(
+    typeNormalized: string,
+    modelId: string,
+    namespace: string,
+  ): Array<{ data_name: string; version: number }> {
+    const stmt = this.db.prepare(
+      `SELECT data_name, version FROM catalog
+       WHERE type_normalized = ? AND model_id = ? AND namespace = ?
+         AND is_latest = 1 AND lifecycle != 'deleted'`,
+    );
+    return stmt.all(typeNormalized, modelId, namespace) as Array<
+      { data_name: string; version: number }
+    >;
   }
 
   /** every behavior name any non-deleted version of the owner's data was written under */

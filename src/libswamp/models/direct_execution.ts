@@ -74,7 +74,12 @@ import {
   jsonSuffixHint,
 } from "../../domain/inputs/input_validation_service.ts";
 import type { SwampError } from "../errors.ts";
-import { validationFailed, wordedSwampError } from "../errors.ts";
+import {
+  behaviorOrphaned,
+  validationFailed,
+  wordedSwampError,
+} from "../errors.ts";
+import type { RecordedDataOwner } from "../../domain/data/data_query_service.ts";
 import { wordedText } from "../../domain/behavior_wording.ts";
 import { FileLock } from "../../infrastructure/persistence/file_lock.ts";
 import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
@@ -92,6 +97,15 @@ export interface DirectExecutionDeps {
   ) => ModelDefinition | undefined | Promise<ModelDefinition | undefined>;
   saveDefinition: (type: ModelType, definition: Definition) => Promise<void>;
   getDefinitionPath: (type: ModelType, id: string) => string;
+  /** false on a v3 datastore, where reconnect refuses */
+  orphansReconnectable?: boolean;
+  /** true once the lookup could not reach the datastore */
+  datastoreUnchecked?: () => boolean;
+  /** absent where no catalog is at hand; a create then checks nothing */
+  findOrphanedOwners?: (
+    name: string,
+    type: ModelType,
+  ) => Promise<readonly RecordedDataOwner[]>;
 }
 
 export interface RoutedInputs {
@@ -553,6 +567,29 @@ export async function resolveOrCreateDefinition(
       persistedGlobal,
       dataRangeCheck,
     );
+  }
+
+  // data recorded under the name with no definition is a run whose binding
+  // was lost: a new id would leave it orphaned for good
+  if (
+    deps.findOrphanedOwners &&
+    !isIntegrationModelType(resolvedType.normalized)
+  ) {
+    const orphaned = await deps.findOrphanedOwners(
+      definitionName,
+      resolvedType,
+    );
+    if (orphaned.length > 0) {
+      return {
+        ok: false,
+        error: behaviorOrphaned(
+          definitionName,
+          orphaned,
+          deps.orphansReconnectable,
+          deps.datastoreUnchecked?.(),
+        ),
+      };
+    }
   }
 
   // Only a new definition must meet the naming rule; an existing one whose

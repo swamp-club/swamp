@@ -17,27 +17,20 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import {
-  join,
-  resolve,
-  SEPARATOR,
-  toFileUrl as pathToFileUrl,
-} from "@std/path";
+import { join, resolve, SEPARATOR } from "@std/path";
 import type {
   ExtensionManifest,
   PublishVisibility,
 } from "./extension_manifest.ts";
 import {
-  describeDocFailure,
-  describeUnpublishedSpecifiers,
-  DOC_FAILURE_FALLBACK,
-} from "@swamp-club/extension-scoring/doc-failure";
+  type DocumentationMeasurement,
+  measureDocumentation,
+} from "@swamp-club/extension-scoring/documentation";
 import {
   type AnalysisFactors,
   composeScore,
   computeAnalysisFactors,
   dependencyTrustEarnedPoints,
-  type DocOutput,
   type FactorStatus,
   gradeForPercentage,
   type NotAuditedFix,
@@ -47,9 +40,6 @@ import {
   type ScoreGrade,
 } from "@swamp-club/extension-scoring/rubric";
 import {
-  CONTROLLED_DENO_JSON,
-  denoDocJsonArgs,
-  denoDocLintArgs,
   DOC_FILE_DIRS,
   EntrypointEscapesRootError,
   entrypointPaths,
@@ -57,12 +47,9 @@ import {
   LICENSE_FILENAMES,
   presentInOrder,
   README_FILENAMES,
-  STRIPPED_CONFIG_DIRS,
-  STRIPPED_CONFIG_FILES,
 } from "@swamp-club/extension-scoring/archive";
 import { isValidManifestLicense } from "@swamp-club/extension-scoring/licensing";
 import { markErrorPaths } from "../errors.ts";
-import { plainDenoEnv } from "../runtime/deno_plain_env.ts";
 
 /**
  * rubric rules live in @swamp-club/extension-scoring, shared with the registry;
@@ -91,10 +78,7 @@ export interface RubricScore {
   allPassed: boolean;
   provisionalPoints: number;
   maxClientEarnablePoints: number;
-  /**
-   * Why `deno doc` could not analyse the source, or null when it could.
-   * When set, the documentation factors score 0, as on the registry.
-   */
+  /** Why documentation could not be measured, or null; when set, the documentation factors score 0. */
   docAnalysisError: string | null;
 }
 
@@ -196,108 +180,23 @@ export type ExtractTarball = (
 ) => Promise<void>;
 
 export interface RubricScoreDeps {
-  /**
-   * Runs `deno`. `denoDir`, when given, is an empty cache directory the run
-   * must use instead of the usual one.
-   */
-  runDeno: (
-    args: string[],
-    cwd: string,
-    denoDir?: string,
-  ) => Promise<{ success: boolean; stdout: string; stderr: string }>;
   extractTarball: ExtractTarball;
-  /**
-   * Run `deno doc` as the registry does: an empty cache and only the
-   * environment deno needs, so no registry token, npm config or warm cache
-   * can make the local score differ from the registry's.
-   */
-  isolated?: boolean;
-}
-
-/**
- * The variables an isolated `deno doc` keeps: what deno needs to run and
- * reach the network on each platform, never a registry token or npm
- * config.
- */
-const ISOLATED_ENV_KEYS: readonly string[] = [
-  "PATH",
-  "HOME",
-  "USERPROFILE",
-  "SystemRoot",
-  "SYSTEMROOT",
-  "windir",
-  "TEMP",
-  "TMP",
-  "TMPDIR",
-  "APPDATA",
-  "LOCALAPPDATA",
-  "HTTP_PROXY",
-  "HTTPS_PROXY",
-  "NO_PROXY",
-  "http_proxy",
-  "https_proxy",
-  "no_proxy",
-  "DENO_CERT",
-  "DENO_TLS_CA_STORE",
-  "SSL_CERT_FILE",
-];
-
-export function isolatedDenoEnv(
-  baseEnv: Record<string, string>,
-  denoDir: string,
-): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const key of ISOLATED_ENV_KEYS) {
-    if (baseEnv[key] !== undefined) env[key] = baseEnv[key];
-  }
-  env.DENO_DIR = denoDir;
-  env.NO_COLOR = "1";
-  return env;
 }
 
 export function createRubricScoreDeps(
-  denoPath: string,
   extractTarball: ExtractTarball,
-  denoEnv?: Record<string, string>,
-  isolated = false,
 ): RubricScoreDeps {
-  const baseEnv = denoEnv ?? Deno.env.toObject();
-  const plainEnv = plainDenoEnv(baseEnv);
-  return {
-    isolated,
-    runDeno: async (args, cwd, denoDir) => {
-      const cmd = new Deno.Command(denoPath, {
-        args,
-        cwd,
-        stdout: "piped",
-        stderr: "piped",
-        ...(denoDir === undefined ? { env: plainEnv } : {
-          env: isolatedDenoEnv(Deno.env.toObject(), denoDir),
-          clearEnv: true,
-        }),
-      });
-      const out = await cmd.output();
-      return {
-        success: out.success,
-        stdout: new TextDecoder().decode(out.stdout),
-        stderr: new TextDecoder().decode(out.stderr),
-      };
-    },
-    extractTarball,
-  };
+  return { extractTarball };
 }
+
+/** Largest entrypoint or re-exported module, in bytes, the scorer reads. */
+const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
 
 export async function scoreExtensionTarball(
   tarballBytes: Uint8Array,
   manifest: ExtensionManifest,
   deps: RubricScoreDeps,
-  options?: LocalScoreOptions & {
-    /**
-     * Specifiers npm publishes no version for, from the dependency audit:
-     * they name the cause when deno's own output does not.
-     */
-    unpublishedSpecifiers?: string[];
-  },
+  options?: LocalScoreOptions,
 ): Promise<RubricScore> {
   const tmpDir = await Deno.makeTempDir({ prefix: "swamp_quality_" });
   try {
@@ -318,66 +217,22 @@ export async function scoreExtensionTarball(
     // common case is extractDir/extension/manifest.yaml.
     const logicalRoot = await findManifestRoot(extractDir);
 
-    for (const name of STRIPPED_CONFIG_FILES) {
-      await Deno.remove(join(logicalRoot, name)).catch(() => {});
-    }
-    for (const name of STRIPPED_CONFIG_DIRS) {
-      await Deno.remove(join(logicalRoot, name), { recursive: true })
-        .catch(() => {});
-    }
-    await Deno.writeTextFile(
-      join(logicalRoot, "deno.json"),
-      CONTROLLED_DENO_JSON,
-    );
-
     const rootAbs = resolve(logicalRoot);
     const entrypoints = collectEntrypoints(logicalRoot, rootAbs, manifest);
 
     const readme = await findReadme(logicalRoot);
     const hasLicenseFile = await findLicenseFile(logicalRoot);
 
-    let denoDir: string | undefined;
-    if (deps.isolated) {
-      denoDir = join(tmpDir, "deno_dir");
-      await Deno.mkdir(denoDir);
-    }
-
-    let doc: DocOutput = { version: 1, nodes: {} };
-    let lintOutput = "";
-    let docAnalysisError: string | null = null;
-    if (entrypoints.length > 0) {
-      try {
-        doc = await runDenoDocJson(entrypoints, logicalRoot, deps, denoDir);
-      } catch (err) {
-        if (!(err instanceof DenoDocFailedError)) throw err;
-        docAnalysisError = describeDocFailure(
-          err.output,
-          await fileUrlRoots(rootAbs),
-        );
-        const unpublished = options?.unpublishedSpecifiers ?? [];
-        if (
-          docAnalysisError === DOC_FAILURE_FALLBACK && unpublished.length > 0
-        ) {
-          docAnalysisError = describeUnpublishedSpecifiers(unpublished);
-        }
-      }
-      if (docAnalysisError === null) {
-        lintOutput = await runDenoDocLint(
-          entrypoints,
-          logicalRoot,
-          deps,
-          denoDir,
-        );
-      }
-    }
+    const documentation: DocumentationMeasurement = await measureDocumentation(
+      entrypoints,
+      await confinedReader(rootAbs),
+    );
+    const docAnalysisError = documentation.failure;
 
     const analysis = computeAnalysisFactors({
-      entrypointUrls: entrypoints.map(toFileUrl),
       readme,
       hasLicenseFile,
-      doc,
-      rawLintOutput: lintOutput,
-      docFailed: docAnalysisError !== null,
+      documentation,
     });
 
     return composeLocalScore(
@@ -389,6 +244,25 @@ export async function scoreExtensionTarball(
   } finally {
     await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
   }
+}
+
+// the archive may hold symlinks: a read whose real path leaves the root's real
+// path, or is not a regular file, answers null
+async function confinedReader(
+  rootAbs: string,
+): Promise<(path: string) => Promise<string | null>> {
+  const realRoot = await Deno.realPath(rootAbs);
+  return async (path) => {
+    try {
+      const real = await Deno.realPath(join(rootAbs, ...path.split("/")));
+      if (!real.startsWith(realRoot + SEPARATOR)) return null;
+      const info = await Deno.stat(real);
+      if (!info.isFile || info.size > MAX_SOURCE_BYTES) return null;
+      return await Deno.readTextFile(real);
+    } catch {
+      return null;
+    }
+  };
 }
 
 export async function findManifestRoot(extractDir: string): Promise<string> {
@@ -420,6 +294,7 @@ export async function findManifestRoot(extractDir: string): Promise<string> {
   return found === "" ? extractDir : join(extractDir, ...found.split("/"));
 }
 
+/** The manifest's entrypoints, archive-relative with forward slashes. */
 export function collectEntrypoints(
   root: string,
   rootAbs: string,
@@ -434,7 +309,7 @@ export function collectEntrypoints(
     }
     throw err;
   }
-  return paths.map((p) => {
+  for (const p of paths) {
     const entryAbs = resolve(root, ...p.split("/"));
     if (entryAbs !== rootAbs && !entryAbs.startsWith(rootAbs + SEPARATOR)) {
       throw markErrorPaths(
@@ -442,8 +317,8 @@ export function collectEntrypoints(
         [p],
       );
     }
-    return entryAbs;
-  });
+  }
+  return paths;
 }
 
 async function listNames(dir: string): Promise<string[]> {
@@ -485,59 +360,4 @@ async function findLicenseFile(root: string): Promise<boolean> {
     }
   }
   return false;
-}
-
-function toFileUrl(abs: string): string {
-  return new URL("file://" + abs).href;
-}
-
-/**
- * The extraction root as deno's `file://` URLs spell it — the resolved
- * path and, where it differs (a symlinked temp dir), the real path.
- */
-async function fileUrlRoots(rootAbs: string): Promise<string[]> {
-  const spellings = [rootAbs];
-  try {
-    const real = await Deno.realPath(rootAbs);
-    if (real !== rootAbs) spellings.push(real);
-  } catch {
-    // the resolved spelling alone
-  }
-  return spellings.map((p) => decodeURIComponent(pathToFileUrl(p).pathname));
-}
-
-class DenoDocFailedError extends Error {
-  constructor(readonly output: string) {
-    super("deno doc --json failed");
-    this.name = "DenoDocFailedError";
-  }
-}
-
-async function runDenoDocJson(
-  entrypoints: string[],
-  cwd: string,
-  deps: RubricScoreDeps,
-  denoDir: string | undefined,
-): Promise<DocOutput> {
-  const result = await deps.runDeno(denoDocJsonArgs(entrypoints), cwd, denoDir);
-  if (!result.success) {
-    throw new DenoDocFailedError(result.stderr + "\n" + result.stdout);
-  }
-  try {
-    return JSON.parse(result.stdout) as DocOutput;
-  } catch {
-    // scored as a failure to analyse, as the registry does
-    throw new DenoDocFailedError("");
-  }
-}
-
-async function runDenoDocLint(
-  entrypoints: string[],
-  cwd: string,
-  deps: RubricScoreDeps,
-  denoDir: string | undefined,
-): Promise<string> {
-  // `deno doc --lint` exits 0 even with diagnostics; we parse the text.
-  const result = await deps.runDeno(denoDocLintArgs(entrypoints), cwd, denoDir);
-  return result.stdout + result.stderr;
 }

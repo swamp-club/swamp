@@ -33,7 +33,12 @@ import {
   relative,
   SEPARATOR,
 } from "@std/path";
-import { stringify as stringifyYaml } from "@std/yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
+import {
+  Workflow,
+  type WorkflowInput,
+} from "../../domain/workflows/workflow.ts";
+import { WorkflowSchemaError } from "../../domain/workflows/workflow_schema_error.ts";
 import {
   createTarGz,
   extractTarGz,
@@ -327,6 +332,7 @@ export type LocalGate =
   | "apps"
   | "safety"
   | "source-syntax"
+  | "workflow-schema"
   | "dependency-trust"
   | "skills"
   | "fmt-lint"
@@ -1266,12 +1272,16 @@ export async function extensionPushPrepare(
     ...input.workflowFiles.map((wf) => wf.sourcePath),
     ...input.additionalFilePaths,
   ];
+  // an include: entry can name a file an entry point already imports; a second
+  // scan would double its findings and leave its acceptance reported stale.
   const allFiles = [
-    ...qualityFiles,
-    ...Object.values(input.dataFilesByKind ?? {}).flat(),
-    ...input.includeFilePaths,
-    ...input.binaryFilePaths,
-    ...(sidecar ? [sidecar.path] : []),
+    ...new Set([
+      ...qualityFiles,
+      ...Object.values(input.dataFilesByKind ?? {}).flat(),
+      ...input.includeFilePaths,
+      ...input.binaryFilePaths,
+      ...(sidecar ? [sidecar.path] : []),
+    ]),
   ];
   const binaryExemptSet = new Set(input.binaryFilePaths);
   // a file with a symlink on its path is refused by the symlink rule without
@@ -1333,6 +1343,44 @@ export async function extensionPushPrepare(
   }
   if (unparsed.length > 0) {
     failGate("source-syntax", validationFailed(unparsed.join("\n")));
+  }
+
+  // checked against this binary's schema only: a workflow it accepts can still
+  // carry a key an older swamp refuses
+  const invalidWorkflows: string[] = [];
+  for (const wf of input.workflowFiles) {
+    if (rejectedFiles.has(wf.sourcePath) || symlinked.has(wf.sourcePath)) {
+      continue;
+    }
+    const name = relative(input.repoDir, wf.sourcePath);
+    let text: string;
+    try {
+      text = await Deno.readTextFile(wf.sourcePath);
+    } catch {
+      continue;
+    }
+    try {
+      Workflow.fromData(parseYaml(text) as WorkflowInput);
+    } catch (error) {
+      rejectedFiles.add(wf.sourcePath);
+      invalidWorkflows.push(
+        error instanceof WorkflowSchemaError
+          ? error.inFile(name).message
+          : `${name}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+      );
+    }
+  }
+  if (invalidWorkflows.length > 0) {
+    failGate(
+      "workflow-schema",
+      validationFailed(
+        `Extension workflows fail the workflow schema; fix them and try again:\n${
+          invalidWorkflows.join("\n")
+        }`,
+      ),
+    );
   }
 
   // a rejected file (only collect mode gets here) is left out of later gates
@@ -1888,9 +1936,8 @@ export function bareImportResolverFor(
 }
 
 export function bareSpecifiersMessage(names: string[]): string {
-  return "Extension has bare imports that ship as written, which the " +
-    "registry's scorer cannot resolve, so it would score the documentation " +
-    "factors 0: " +
+  return "Extension has bare imports that ship as written, which nothing " +
+    "reading the published source can resolve: " +
     `${names.map((n) => JSON.stringify(n)).join(", ")}. Push rewrites a ` +
     "bare import only when the project's Deno config (deno.json or " +
     "deno.jsonc imports, an importMap file, a scope covering the module, " +
@@ -2150,9 +2197,7 @@ export async function runQualityFindings(
   }
   const reviewRulesResult = await deps.checkReviewRules(reviewInput);
 
-  // the server-side scorer cannot resolve bare imports that ship as written;
-  // push rewrites those Deno resolves or an installed package.json dependency
-  // covers, so only the rest count.
+  // only bare imports push cannot rewrite count: the archive ships no config to resolve them
   const sourceFiles = [
     ...input.allModelFiles,
     ...input.allVaultFiles,

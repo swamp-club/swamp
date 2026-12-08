@@ -195,6 +195,8 @@ function storeOf(
     setStagingPageLimit: (ns, p, e) => copy.setStagingPageLimit(ns, p, e),
     followState: (ns) => copy.followState(ns),
     setFollowState: (ns, at, idle) => copy.setFollowState(ns, at, idle),
+    batchReadRefused: (ns) => copy.batchReadRefused(ns),
+    setBatchReadRefused: (ns, refused) => copy.setBatchReadRefused(ns, refused),
   };
 }
 
@@ -409,7 +411,23 @@ Deno.test("ServeCompactionFollower: a copy that follows in batches across comman
           await lazy.close();
         }
       }),
-      { numRuns: 60 },
+      {
+        numRuns: 60,
+        examples: [[{
+          // every batch read refused, at a cost one budget fits only once
+          saves: 1,
+          leases: [1],
+          keep: 0,
+          budgets: [400],
+          costs: [374],
+          refusals: [true],
+          failures: [false],
+          later: 4,
+          hot: [false],
+          tooLargeAbove: undefined,
+          refolds: [true],
+        }]],
+      },
     );
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(() => {});

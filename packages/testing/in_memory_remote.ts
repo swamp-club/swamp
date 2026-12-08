@@ -170,12 +170,22 @@
  * @module
  */
 
+import { createHash } from "node:crypto";
 import { dirname, join, normalize } from "@std/path";
 import type {
+  ControlPlaneCandidate,
+  ControlPlaneEntry,
+  ControlPlaneSnapshot,
+  ControlPlaneSnapshotOptions,
   ControlPlaneStore,
   DatastoreStorage,
   DatastoreSyncOptions,
   DatastoreSyncService,
+  LocalFileRecord,
+  LocalSyncState,
+  RemoteIndexEntry,
+  RemoteIndexOptions,
+  RemoteIndexSnapshot,
   RepairUnpushedFilesOptions,
   ReplicaPathStore,
   StoredChunk,
@@ -496,6 +506,24 @@ export interface ConnectOptions {
    * leaves the method out, as an extension that predates it would.
    */
   repairUnpushedFiles?: boolean;
+  /**
+   * Whether the service has `readRemoteIndex`, `localSyncState` and
+   * `isInternalPath`. Default true; false leaves them out, as an extension
+   * that predates them would.
+   */
+  migrationRead?: boolean;
+  /**
+   * Whether the service has `readControlPlane`. Default true when the
+   * remote has a control plane; false leaves it out.
+   */
+  controlPlaneRead?: boolean;
+  /**
+   * The namespaces whose root control plane this cache moved:
+   * `localSyncState` reports `controlPlaneKeysMigrated` for the namespace
+   * asked from it. Absent leaves the field out, as a provider that does not
+   * record it would.
+   */
+  controlPlaneKeysMigrated?: readonly string[];
 }
 
 /** A remote datastore shared by any number of simulated machines. */
@@ -509,6 +537,19 @@ export interface InMemoryRemote {
    * index commit never ran leaves one. Other machines cannot pull it.
    */
   storeObject(key: string, bytes: Uint8Array): void;
+  /** Deletes an object out of band, leaving its index entry, as a lost commit does. */
+  removeObject(key: string): void;
+  /**
+   * Indexes and stores `relPath` at its root key for `namespace`, as a
+   * namespace whose data has not moved holds it.
+   */
+  putRootKeyObject(
+    namespace: string,
+    relPath: string,
+    bytes: Uint8Array,
+  ): void;
+  /** Every mutating call the remote has served: objects, index, control plane, chunks. */
+  writeCount(): number;
   /** Fails the next matching operation with `error`. */
   failNext(
     op: InMemoryRemoteFailure,
@@ -688,6 +729,10 @@ function isInternalCacheFile(rel: string): boolean {
   const base = rel.split("/").at(-1) ?? rel;
   return base === ".lock" || base === ".namespace.json" ||
     base === "_catalog.db" || base.startsWith("_catalog.db-");
+}
+
+function hexDigest(algorithm: "md5" | "sha256", bytes: Uint8Array): string {
+  return createHash(algorithm).update(bytes).digest("hex");
 }
 
 function sameBytes(a: Uint8Array, b: Uint8Array | undefined): boolean {
@@ -929,13 +974,30 @@ export function createInMemoryRemote(
   // Control-plane records, keyed `_control/<key>` or
   // `<namespace>/_control/<key>` as the extensions store them.
   const controlRecords = new Map<string, Uint8Array>();
+  // Each record's version, moved by every write and delete as an ETag would.
+  const controlVersions = new Map<string, number>();
+  let controlSeq = 0;
+  const setControl = (fullKey: string, data: Uint8Array): void => {
+    controlRecords.set(fullKey, data);
+    controlVersions.set(fullKey, ++controlSeq);
+  };
+  const deleteControl = (fullKey: string): void => {
+    controlRecords.delete(fullKey);
+    controlVersions.set(fullKey, ++controlSeq);
+  };
   const controlKey = (namespace: string | undefined, key: string) =>
     namespace ? `${namespace}/_control/${key}` : `_control/${key}`;
+  // The writer lease, the lineage and the format marker stay at the root
+  // whatever the namespace, as the extensions' move leaves them.
+  const isDatastoreWideControlKey = (key: string) =>
+    key.startsWith("writer/") || key.startsWith("lineage/") ||
+    key === "datastore-format";
   const rateLimit = options?.mutationRateLimit;
   const lastMutation = new Map<string, number>();
   const mutationLog: InMemoryMutationRecord[] = [];
   // Throws before the write, so a refused write leaves the object as it was.
   const mutate = (objectKey: string): void => {
+    writes++;
     if (rateLimit === undefined) return;
     const at = (rateLimit.now ?? Date.now)();
     const last = lastMutation.get(objectKey);
@@ -957,6 +1019,25 @@ export function createInMemoryRemote(
 
   // Stored objects, written at once by prepare and push.
   const objects = new Map<string, Uint8Array>();
+  // Each object's version, as an ETag or a generation names it.
+  const objectVersions = new Map<string, string>();
+  let versionSeq = 0;
+  // Every mutating call this remote has served, for the no-writes cases.
+  let writes = 0;
+  const setObject = (key: string, bytes: Uint8Array): void => {
+    writes++;
+    objects.set(key, bytes);
+    objectVersions.set(key, `v${++versionSeq}`);
+  };
+  const deleteObject = (key: string): void => {
+    writes++;
+    objects.delete(key);
+    objectVersions.delete(key);
+  };
+  // What each cache recorded when it downloaded a file, keyed by cache.
+  const fileRecords = new Map<string, Map<string, LocalFileRecord>>();
+  // Namespace-relative entries whose object still sits at its root key.
+  const rootKeyEntries = new Map<string, Set<string>>();
   // The published index: what other machines see when they pull.
   const committed = new Map<string, Uint8Array>();
   let commitSeq = 0;
@@ -1015,6 +1096,7 @@ export function createInMemoryRemote(
     deletes: readonly string[],
   ): number {
     let deleted = 0;
+    if (uploads.size > 0 || deletes.length > 0) writes++;
     for (const [key, bytes] of uploads) committed.set(key, bytes);
     for (const key of deletes) {
       if (committed.delete(key)) deleted++;
@@ -1178,6 +1260,16 @@ export function createInMemoryRemote(
     };
 
     const loadSidecar = () => sidecars.get(key);
+    /** Forgets the download record of a cache-relative path. */
+    const dropRecord = (rel: string): void => {
+      const records = fileRecords.get(key);
+      if (records === undefined) return;
+      records.delete(
+        namespace !== undefined && rel.startsWith(`${namespace}/`)
+          ? rel.slice(namespace.length + 1)
+          : rel,
+      );
+    };
     const ensureSidecar = (): Sidecar => {
       let sidecar = sidecars.get(key);
       if (!sidecar) {
@@ -1310,6 +1402,7 @@ export function createInMemoryRemote(
           }
         }
         removed.push(rel);
+        dropRecord(rel);
       }
       return removed;
     }
@@ -1417,7 +1510,7 @@ export function createInMemoryRemote(
         // (S3SYNC:2911). With per-path generations the uploads mark nothing
         // and a scoped push keeps its path marks; only a whole-cache push,
         // which no mark covered, leaves the cache bulk-dirty.
-        for (const [rel, bytes] of plan.uploads) objects.set(rel, bytes);
+        for (const [rel, bytes] of plan.uploads) setObject(rel, bytes);
         const keepsPathMarks = !semantics.commitClearsLaterMarks &&
           plan.scoped;
         if (plan.uploads.size > 0 && !keepsPathMarks) {
@@ -1425,8 +1518,8 @@ export function createInMemoryRemote(
         }
         throw failure.error;
       }
-      for (const [rel, bytes] of plan.uploads) objects.set(rel, bytes);
-      for (const rel of plan.deletes) objects.delete(rel);
+      for (const [rel, bytes] of plan.uploads) setObject(rel, bytes);
+      for (const rel of plan.deletes) deleteObject(rel);
       // Another machine may have committed while this push read its files.
       const upToDate = commitSeq === baseSeq;
       const deleted = publish(plan.uploads, plan.deletes);
@@ -1464,8 +1557,8 @@ export function createInMemoryRemote(
       const walked = walkedSidecar(sidecar, marks);
       const removed = await removeBeforePush(walked);
       const plan = await planPush(walked);
-      for (const [rel, bytes] of plan.uploads) objects.set(rel, bytes);
-      for (const rel of plan.deletes) objects.delete(rel);
+      for (const [rel, bytes] of plan.uploads) setObject(rel, bytes);
+      for (const rel of plan.deletes) deleteObject(rel);
       record({
         instance,
         op: "prepare",
@@ -1560,6 +1653,22 @@ export function createInMemoryRemote(
         await Deno.mkdir(dirname(path), { recursive: true });
         await Deno.writeFile(path, bytes);
         downloaded.push(rel);
+        const stat = await Deno.stat(path);
+        let records = fileRecords.get(key);
+        if (records === undefined) fileRecords.set(key, records = new Map());
+        // Namespace-relative, as the migration members speak.
+        const recordPath = namespace !== undefined &&
+            rel.startsWith(`${namespace}/`)
+          ? rel.slice(namespace.length + 1)
+          : rel;
+        records.set(recordPath, {
+          mtime: (stat.mtime ?? new Date(0)).toISOString(),
+          size: stat.size,
+          ...(objectVersions.has(rel)
+            ? { readVersion: objectVersions.get(rel)! }
+            : {}),
+          sha256Verified: true,
+        });
       }
 
       const removed: string[] = [];
@@ -1571,6 +1680,7 @@ export function createInMemoryRemote(
           try {
             await Deno.remove(join(cacheDir, ...rel.split("/")));
             removed.push(rel);
+            dropRecord(rel);
           } catch (error) {
             if (!(error instanceof Deno.errors.NotFound)) throw error;
           }
@@ -1615,6 +1725,14 @@ export function createInMemoryRemote(
 
     function markDirty(options?: DatastoreSyncOptions): Promise<void> {
       const relPath = options?.relPath;
+      // A local edit's bytes are not what any download read.
+      if (relPath) {
+        const rel = toCacheRelative(relPath);
+        if (rel === undefined) fileRecords.delete(key);
+        else dropRecord(rel);
+      } else {
+        fileRecords.delete(key);
+      }
       const sidecar = ensureSidecar();
       const markBulk = (overflow: boolean) => markBulkOn(sidecar, overflow);
       // Without generations a repeated mark leaves no trace.
@@ -1785,7 +1903,7 @@ export function createInMemoryRemote(
             refused.add(rel);
             continue;
           }
-          if (!objects.has(rel)) objects.set(rel, bytes);
+          if (!objects.has(rel)) setObject(rel, bytes);
           created.set(rel, bytes);
         }
         // Commits the entries and leaves the sidecar alone: the dirty state
@@ -1856,7 +1974,7 @@ export function createInMemoryRemote(
             reach();
             const fullKey = controlKey(namespace, key);
             mutate(fullKey);
-            controlRecords.set(fullKey, data.slice());
+            setControl(fullKey, data.slice());
             written(fullKey);
             return Promise.resolve();
           } catch (error) {
@@ -1869,7 +1987,7 @@ export function createInMemoryRemote(
             const fullKey = controlKey(namespace, key);
             if (controlRecords.has(fullKey)) return Promise.resolve(false);
             mutate(fullKey);
-            controlRecords.set(fullKey, data.slice());
+            setControl(fullKey, data.slice());
             written(fullKey);
             return Promise.resolve(true);
           } catch (error) {
@@ -1881,7 +1999,7 @@ export function createInMemoryRemote(
             reach();
             const fullKey = controlKey(namespace, key);
             mutate(fullKey);
-            controlRecords.delete(fullKey);
+            deleteControl(fullKey);
             record({
               instance,
               op: "controlPlane",
@@ -1910,6 +2028,146 @@ export function createInMemoryRemote(
       };
     }
 
+    /**
+     * The index (`committed`) joined to the objects. Entries are
+     * namespace-relative; a namespace's root-key entries keep their root key.
+     */
+    function readRemoteIndex(
+      readOptions?: RemoteIndexOptions,
+    ): Promise<RemoteIndexSnapshot> {
+      try {
+        readOptions?.signal?.throwIfAborted();
+        checkReachable("fetch", instance);
+        const ns = readOptions?.namespace || undefined;
+        const prefix = ns === undefined ? "" : `${ns}/`;
+        const roots = ns === undefined
+          ? new Set<string>()
+          : rootKeyEntries.get(ns) ?? new Set<string>();
+        const entries: RemoteIndexEntry[] = [];
+        for (const [objectKey, bytes] of committed) {
+          const isRoot = roots.has(objectKey);
+          if (!isRoot && !objectKey.startsWith(prefix)) continue;
+          if (
+            !isRoot && ns === undefined &&
+            [...rootKeyEntries.keys()].some((n) =>
+              objectKey.startsWith(`${n}/`)
+            )
+          ) {
+            continue;
+          }
+          const object = objects.get(objectKey);
+          entries.push({
+            relPath: isRoot ? objectKey : objectKey.slice(prefix.length),
+            objectKey,
+            size: bytes.length,
+            sha256: hexDigest("sha256", bytes),
+            ...(object === undefined ? {} : {
+              object: {
+                size: object.length,
+                version: objectVersions.get(objectKey)!,
+                md5: hexDigest("md5", object),
+              },
+            }),
+          });
+        }
+        return Promise.resolve({
+          fingerprint: String(commitSeq),
+          // One index object, at one global sequence: another namespace's
+          // push moves it too, which only errs toward a refusal.
+          indexVersions: {
+            [`${prefix}.datastore-index.json`]: String(commitSeq),
+          },
+          entries: (async function* () {
+            yield* entries;
+          })(),
+        });
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    }
+
+    function localSyncState(
+      _options?: RemoteIndexOptions,
+    ): Promise<LocalSyncState> {
+      const sidecar = loadSidecar();
+      const records = new Map(fileRecords.get(key) ?? []);
+      return Promise.resolve({
+        dirty: (sidecar?.localDirty ?? false) || (sidecar?.bulk ?? false) ||
+          (sidecar?.dirtyPaths.size ?? 0) > 0,
+        dirtyPaths: [...(sidecar?.dirtyPaths ?? [])].sort(),
+        dirtyPathsOverflowed: sidecar?.overflowed ?? false,
+        lazy: false,
+        peerDeleted: [...(peerDeletedKeys.get(key) ?? [])].sort(),
+        ...(connectOptions?.controlPlaneKeysMigrated === undefined ? {} : {
+          controlPlaneKeysMigrated: _options?.namespace !== undefined &&
+            connectOptions.controlPlaneKeysMigrated.includes(
+              _options.namespace,
+            ),
+        }),
+        ...(sidecar?.commitSeq === undefined
+          ? {}
+          : { fingerprint: String(sidecar.commitSeq) }),
+        fileRecord: (relPath) => records.get(relPath),
+      });
+    }
+
+    /**
+     * Models the `readControlPlane` contract: reads only, never binds. Root
+     * candidates follow the extensions' move guard, which needs a monolith.
+     */
+    function readControlPlane(
+      options?: ControlPlaneSnapshotOptions,
+    ): Promise<ControlPlaneSnapshot> {
+      try {
+        options?.signal?.throwIfAborted();
+        checkReachable("controlPlane", instance);
+        const ns = options?.namespace || undefined;
+        const skip = options?.skipPrefixes ?? [];
+        const kept = (key: string) =>
+          !skip.some((prefix) => key.startsWith(prefix));
+        const prefix = controlKey(ns, "");
+        const own: ControlPlaneEntry[] = [];
+        for (const [fullKey, bytes] of [...controlRecords].sort()) {
+          if (!fullKey.startsWith(prefix)) continue;
+          const key = fullKey.slice(prefix.length);
+          if (!kept(key)) continue;
+          reads.push({ instance, key: fullKey });
+          own.push({
+            key,
+            objectKey: fullKey,
+            version: String(controlVersions.get(fullKey)),
+            bytes: bytes.slice(),
+          });
+        }
+        const rootPrefix = controlKey(undefined, "");
+        const rootCandidates: ControlPlaneCandidate[] = ns === undefined ||
+            !monolithIndex
+          ? []
+          : [...controlRecords.keys()].sort()
+            .filter((fullKey) => fullKey.startsWith(rootPrefix))
+            .map((fullKey) => fullKey.slice(rootPrefix.length))
+            .filter((key) => kept(key) && !isDatastoreWideControlKey(key))
+            .map((key) => {
+              const objectKey = `${rootPrefix}${key}`;
+              reads.push({ instance, key: objectKey });
+              return {
+                key,
+                objectKey,
+                version: String(controlVersions.get(objectKey)),
+                bytes: controlRecords.get(objectKey)!.slice(),
+              };
+            });
+        return Promise.resolve({
+          own: (async function* () {
+            yield* own;
+          })(),
+          rootCandidates,
+        });
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    }
+
     return {
       pullChanged,
       pushChanged,
@@ -1917,12 +2175,20 @@ export function createInMemoryRemote(
       preparePush,
       commitPush,
       capabilities: () => ({ ...capabilities }),
+      ...(connectOptions?.migrationRead === false ? {} : {
+        readRemoteIndex,
+        localSyncState,
+        isInternalPath: isInternalCacheFile,
+      }),
       ...(connectOptions?.fetchContent === false ? {} : { fetchContent }),
       ...(connectOptions?.clearDirty === false ? {} : { clearDirty }),
       ...(connectOptions?.repairUnpushedFiles === false
         ? {}
         : { repairUnpushedFiles }),
       ...(controlPlane ? { controlPlaneStore } : {}),
+      ...(controlPlane && connectOptions?.controlPlaneRead !== false
+        ? { readControlPlane }
+        : {}),
     };
   }
 
@@ -1950,7 +2216,7 @@ export function createInMemoryRemote(
           reach();
           const fullKey = controlKey(undefined, key);
           mutate(fullKey);
-          controlRecords.set(fullKey, data.slice());
+          setControl(fullKey, data.slice());
           record({
             instance,
             op: "controlPlane",
@@ -1968,7 +2234,7 @@ export function createInMemoryRemote(
           const fullKey = controlKey(undefined, key);
           if (controlRecords.has(fullKey)) return Promise.resolve(false);
           mutate(fullKey);
-          controlRecords.set(fullKey, data.slice());
+          setControl(fullKey, data.slice());
           record({
             instance,
             op: "controlPlane",
@@ -1985,7 +2251,7 @@ export function createInMemoryRemote(
           reach();
           const fullKey = controlKey(undefined, key);
           mutate(fullKey);
-          controlRecords.delete(fullKey);
+          deleteControl(fullKey);
           record({
             instance,
             op: "controlPlane",
@@ -2059,8 +2325,19 @@ export function createInMemoryRemote(
     connect,
     files: () => new Map(committed),
     storeObject(key, bytes) {
-      objects.set(key, bytes.slice());
+      setObject(key, bytes.slice());
     },
+    removeObject(key) {
+      deleteObject(key);
+    },
+    putRootKeyObject(namespace, relPath, bytes) {
+      setObject(relPath, bytes.slice());
+      committed.set(relPath, bytes.slice());
+      let keys = rootKeyEntries.get(namespace);
+      if (keys === undefined) rootKeyEntries.set(namespace, keys = new Set());
+      keys.add(relPath);
+    },
+    writeCount: () => writes,
     failNext(op, error, failOptions) {
       failures.push({
         op,
@@ -2076,7 +2353,7 @@ export function createInMemoryRemote(
       if (!controlPlane) {
         throw new Error("seedControlPlane needs the controlPlane option");
       }
-      controlRecords.set(controlKey(seedOptions?.namespace, key), data.slice());
+      setControl(controlKey(seedOptions?.namespace, key), data.slice());
     },
     controlPlaneRecords: () =>
       new Map([...controlRecords].map(([k, v]) => [k, v.slice()])),

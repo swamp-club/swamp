@@ -23,6 +23,7 @@
  * the process's hold on the writer lock
  */
 
+import { ensureV3BaseFilesOwnerIndex } from "./base_files_owner_index.ts";
 import { clearServeUnreachableLatches } from "./serve_datastore_client.ts";
 import { bindRenewalUnanswered } from "./explicit_model_leases.ts";
 import { dirname, join, resolve } from "@std/path";
@@ -542,6 +543,17 @@ interface V3FollowInFlight {
   readonly done: Promise<void>;
   readonly abort: AbortController;
   readonly startedAt: number;
+}
+
+/** serve's own store, once per store and off this thread; see base_files_owner_index.ts */
+export function ensureV3BaseFilesOwnerIndexAt(
+  repoDir: string,
+  config: V3DatastoreConfig,
+): Promise<boolean> {
+  return ensureV3BaseFilesOwnerIndex(
+    v3DatastoreFor(repoDir, config).commitStore,
+    v3CommitsDbPath(config.path, repoDir),
+  );
 }
 
 /** the directory this checkout's copy of the datastore, and its sidecar's files, live in */
@@ -3144,7 +3156,11 @@ export async function followServeCompactionAtCommandEnd(
  * and the sync and lease releases are bounded
  */
 export async function closeV3Datastores(
-  options: { readonly storageUnreachable?: boolean } = {},
+  options: {
+    readonly storageUnreachable?: boolean;
+    /** a published log must stay exactly as written until it is verified */
+    readonly skipCompaction?: boolean;
+  } = {},
 ): Promise<void> {
   // copy work a take left running must not reopen a handle after the close
   const follows = [...repoState().follows.values()];
@@ -3230,7 +3246,11 @@ export async function closeV3Datastores(
   // a writer folds history the policy does not retain before it lets go of the
   // lock: compaction is the single writer's
   await withSpan("swamp.datastore.v3.close.compact", {}, async () => {
-    for (const handle of unreachable ? [] : handles) {
+    for (
+      const handle of unreachable || options.skipCompaction === true
+        ? []
+        : handles
+    ) {
       const blocker = await v3CompactionBlocker(handle);
       if (blocker === "sidecar_gone") {
         logger

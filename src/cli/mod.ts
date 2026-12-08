@@ -115,6 +115,7 @@ import { webhookKindAdapter } from "../domain/extensions/webhook_kind_adapter.ts
 import { modelRegistry } from "../domain/models/model.ts";
 import { vaultTypeRegistry } from "../domain/vaults/vault_type_registry.ts";
 import { setConsoleGuardJsonMode } from "../domain/models/console_guard.ts";
+import { guardV2Pushes } from "../infrastructure/persistence/v2_push_format_guard.ts";
 import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
 import { reportRegistry } from "../domain/reports/report_registry.ts";
 import { webhookTypeRegistry } from "../domain/webhooks/webhook_type_registry.ts";
@@ -518,6 +519,9 @@ export async function configureStartupExtensions(
     deferCatalog = false,
     readDatastoreEnv,
   } = options;
+  // a v2 push re-reads the format marker, so a run that passed the guard and
+  // then waited out a migration's lock never writes into a moved datastore
+  datastoreTypeRegistry.setProviderDecorator(guardV2Pushes);
   const { baseDir: effectiveExtDir, byKind: ownDirs } = ownExtensionDirs({
     repoDir,
     marker,

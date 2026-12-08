@@ -35,6 +35,16 @@
   font-size: 0.72rem;
 }
 
+.app-row-title {
+  color: inherit;
+  text-decoration: none;
+}
+
+.app-row-title:hover,
+.app-row-title:focus-visible {
+  text-decoration: underline;
+}
+
 .app-row-actions {
   display: flex;
   align-items: center;

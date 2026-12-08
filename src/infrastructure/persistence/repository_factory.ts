@@ -23,6 +23,7 @@
  * operations
  */
 
+import type { AutoDefinitionRecovery } from "../../domain/models/model_lookup.ts";
 import type { RetentionWatermarkRepository } from "../../domain/retention/retention_watermark.ts";
 import type { EvaluationTrust } from "../datastore_v3/trusted_evaluations.ts";
 import type {
@@ -297,6 +298,8 @@ export interface RepositoryFactoryConfig {
    * hydrated yet
    */
   filterStaleRows?: boolean;
+  /** see DataQueryServiceOptions.localCacheComplete */
+  localCacheComplete?: boolean;
   /**
    * set only for v3; the factory gives the context its own hook when markDirty
    * is absent and marks it requireUnit, so a write outside a commit-log unit is
@@ -336,6 +339,8 @@ export interface RepositoryContext {
   unreadableContent?: UnreadableContentLookup;
   commitLog?: CommitLogEngine;
   autoDefinitionsDir: string;
+  /** set only on a v2 datastore that syncs a local cache */
+  recoverAutoDefinition?: AutoDefinitionRecovery;
   /**
    * code building its own data repositories for this repo passes it on, so
    * their writes keep the same caps
@@ -497,6 +502,7 @@ export function createRepositoryContext(
   const dataQueryService = new DataQueryService(catalogStore, unifiedDataRepo, {
     filterStaleRows: config.filterStaleRows ?? true,
     backfill: config.catalogStore === undefined,
+    localCacheComplete: config.localCacheComplete ?? false,
   });
   const outputRepo = new YamlOutputRepository(
     repoDir,

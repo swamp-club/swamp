@@ -36,6 +36,7 @@ import {
   fakeAudioMedia,
   fakeTimers,
 } from "./audio_media_test_helpers.ts";
+import type { HostClipboard } from "./host_clipboard.ts";
 
 interface Sent {
   frame: BridgeFrame;
@@ -67,6 +68,7 @@ function setup(
     capabilities: string[];
     run: string[];
     methods?: { behavior: string; type: string; methods: string[] }[];
+    files?: string[];
   },
   overrides: Partial<BrokerHost> = {},
 ) {
@@ -118,6 +120,7 @@ appBridgeConformanceSuite({
         capabilities: grant.capabilities,
         run: grant.run,
         methods: grant.methods ?? [],
+        files: grant.files ?? [],
       },
       theme: { mode: "light", tokens: {} },
       connected: true,
@@ -163,6 +166,13 @@ appBridgeConformanceSuite({
       },
     });
     return app;
+  },
+  startClipboard: (grant, { personAction }) => {
+    const { broker: _broker, app, copied } = setupClipboard(
+      grant.capabilities,
+      { personActed: () => personAction },
+    );
+    return { port: app, copied: () => copied };
   },
 });
 
@@ -808,4 +818,176 @@ Deno.test("AppBroker: hiding the dashboard ends the recording; closing releases 
   assertEquals(other.live, 1);
   closed.broker.close();
   assertEquals(other.live, 0);
+});
+
+Deno.test("AppBroker: a file read goes to serve as only the checked path and its options", async () => {
+  const { sent, post } = setup({
+    capabilities: ["files:read"],
+    run: [],
+    files: ["theme/**"],
+  });
+  await post({
+    type: "file.read",
+    id: "r",
+    payload: { path: "theme/a.css", encoding: "bytes", sneaky: "x" },
+  });
+  assertEquals(sent.length, 1);
+  assertEquals(sent[0].frame.type, "file.read");
+  assertEquals(sent[0].frame.payload, {
+    path: "theme/a.css",
+    encoding: "bytes",
+  });
+});
+
+Deno.test("AppBroker: a listing with no patterns asks serve for the app's own", async () => {
+  const { sent, post } = setup({
+    capabilities: ["files:read"],
+    run: [],
+    files: ["theme/**", "docs/*.md"],
+  });
+  await post({ type: "file.list", id: "l" });
+  assertEquals(sent[0].frame.payload, {
+    patterns: ["theme/**", "docs/*.md"],
+  });
+});
+
+Deno.test("AppBroker: a refused file read never reaches serve", async () => {
+  const { sent, post, framesFor } = setup({
+    capabilities: ["files:read"],
+    run: [],
+    files: ["theme/**"],
+  });
+  await post({ type: "file.read", id: "n", payload: { path: ".env" } });
+  assertEquals(sent.length, 0);
+  assertEquals(framesFor("n")[0].error?.code, "app_capability_denied");
+});
+
+function setupClipboard(
+  capabilities: readonly string[],
+  overrides: Partial<HostClipboard> = {},
+  offer = true,
+) {
+  const { app, host } = fakePair();
+  const received: HostMessage[] = [];
+  app.onmessage = (event) => received.push(event.data as HostMessage);
+  const copied: string[] = [];
+  const clipboard: HostClipboard = {
+    personActed: () => true,
+    write: (text) => {
+      copied.push(text);
+      return Promise.resolve(true);
+    },
+    ...overrides,
+  };
+  const broker = new AppBroker(host, {
+    app: {
+      name: "@acme/studio",
+      title: "Studio",
+      local: false,
+      capabilities: [...capabilities],
+      run: [],
+      methods: [],
+    },
+    theme: { mode: "light", tokens: {} },
+    connected: true,
+    path: "/",
+    ...(offer ? { clipboard } : {}),
+    host: {
+      sendFrame: () => {},
+      isHttpRead: () => false,
+      request: () => Promise.resolve({}),
+      subscribeHealth: () => () => {},
+      navigate: () => {},
+      close: () => {},
+    },
+  });
+  const copy = (id: string, text: string) => {
+    app.postMessage({ kind: "clipboard-write", id, text });
+    return drain();
+  };
+  const results = () =>
+    received.flatMap((message) =>
+      message.kind === "clipboard-write-result" ? [message] : []
+    );
+  return { broker, app, received, copied, copy, results };
+}
+
+Deno.test("AppBroker: init offers copying only when the dashboard has a clipboard", async () => {
+  const offered = setupClipboard([]);
+  const without = setupClipboard([], {}, false);
+  await drain();
+  const features = (received: HostMessage[]) =>
+    received[0]?.kind === "init" ? received[0].features : undefined;
+  assertEquals(features(offered.received), ["clipboard-write"]);
+  assertEquals(features(without.received), []);
+});
+
+Deno.test("AppBroker: a dashboard without a clipboard ignores a copy", async () => {
+  const { copy, results } = setupClipboard(["clipboard:write"], {}, false);
+  await copy("c1", "x");
+  assertEquals(results(), []);
+});
+
+Deno.test("AppBroker: a copy reads the person's action when it arrives, before writing", async () => {
+  const order: string[] = [];
+  const { copy, results } = setupClipboard(["clipboard:write"], {
+    personActed: () => {
+      order.push("checked");
+      return true;
+    },
+    write: () => {
+      order.push("wrote");
+      return Promise.resolve(true);
+    },
+  });
+  await copy("c1", "ref");
+  assertEquals(order, ["checked", "wrote"]);
+  assertEquals(results().map((r) => r.outcome), ["copied"]);
+});
+
+Deno.test("AppBroker: a refused copy never reaches the clipboard and says why", async () => {
+  for (
+    const [capabilities, acted, outcome] of [
+      [[], true, "denied"],
+      [["clipboard:write"], false, "no_action"],
+    ] as const
+  ) {
+    let wrote = false;
+    const { copy, results } = setupClipboard(capabilities, {
+      personActed: () => acted,
+      write: () => {
+        wrote = true;
+        return Promise.resolve(true);
+      },
+    });
+    await copy("c1", "x");
+    assertEquals(results().map((r) => r.outcome), [outcome]);
+    assert(typeof results()[0].reason === "string");
+    assertEquals(wrote, false);
+  }
+});
+
+Deno.test("AppBroker: a browser that refuses or throws answers failed", async () => {
+  for (
+    const write of [
+      () => Promise.resolve(false),
+      () => Promise.reject(new Error("NotAllowedError")),
+    ]
+  ) {
+    const { copy, results } = setupClipboard(["clipboard:write"], { write });
+    await copy("c1", "x");
+    assertEquals(results().map((r) => r.outcome), ["failed"]);
+  }
+});
+
+Deno.test("AppBroker: a copy that settles after the broker closed posts nothing", async () => {
+  let finish = (_copied: boolean) => {};
+  const { broker, copy, results } = setupClipboard(["clipboard:write"], {
+    write: () => new Promise((resolve) => (finish = resolve)),
+  });
+  await copy("c1", "x");
+  broker.close();
+  finish(true);
+  await drain();
+  assertEquals(results(), []);
 });

@@ -288,6 +288,12 @@ function overlaps(a: string, b: string): boolean {
 
 let constantEvaluator: CelEvaluator | undefined;
 
+/** for CEL with no free roots only: it is evaluated against an empty context */
+export function evaluateConstant(cel: string): unknown {
+  constantEvaluator ??= new CelEvaluator();
+  return constantEvaluator.evaluate(cel, {});
+}
+
 interface ConstantOutputs {
   byConstant: Map<string, Set<string>>;
   all: Set<string>;
@@ -312,8 +318,7 @@ function constantOutputs(authored: ReadonlySet<string>): ConstantOutputs {
     if (cel === null || freeRoots(cel)?.size !== 0) continue;
     let value: unknown;
     try {
-      constantEvaluator ??= new CelEvaluator();
-      value = constantEvaluator.evaluate(cel, {});
+      value = evaluateConstant(cel);
     } catch {
       continue;
     }

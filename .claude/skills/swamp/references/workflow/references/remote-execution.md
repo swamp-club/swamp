@@ -51,17 +51,20 @@ least 40 seconds), so a schedule as long as the lifetime never lets the token
 lapse; an explicit duration counts from the rotation. Only `--server` reports
 the workers a rotation missed. Rotating again retires the old secret at once,
 even for workers not yet reached, so if the new token is lost, read it back with
-`swamp worker token reveal <name>` instead. Pass a stable `--cache-dir` to keep
-the machine identity across restarts — the default temp cache directory yields a
-fresh identity (and thus needs a fresh token) per process. A token's secret is
-never released to a dispatched step, whatever vault holds it
-(`reserved_secret`), so deliver a token to its host outside workflows. Manage
-tokens with `swamp worker token list`, `swamp worker token rotate <name>`,
-`swamp worker token reveal <name>` and `swamp worker token revoke <name>`;
-inspect the pool with `swamp worker list`, or visually in the dashboard's
-Workers view (`/dashboard/workers` on a serve started with `--dashboard`):
-workers grouped by label, per-slot lease state, and a selector box that shows
-where a step's placement would land.
+`swamp worker token reveal <name>` instead (reveal needs `admin` on `access:*`).
+A scheduled rotation needs no `access:*`: grant `admin` on
+`access:swamp/worker-token-rotate/<name>` (or a `web-*` prefix) and rotate with
+`--server`; that grant reaches no reveal, revoke or mint. Pass a stable
+`--cache-dir` to keep the machine identity across restarts — the default temp
+cache directory yields a fresh identity (and thus needs a fresh token) per
+process. A token's secret is never released to a dispatched step, whatever vault
+holds it (`reserved_secret`), so deliver a token to its host outside workflows.
+Manage tokens with `swamp worker token list`,
+`swamp worker token rotate <name>`, `swamp worker token reveal <name>` and
+`swamp worker token revoke <name>`; inspect the pool with `swamp worker list`,
+or visually in the dashboard's Workers view (`/dashboard/workers` on a serve
+started with `--dashboard`): workers grouped by label, per-slot lease state, and
+a selector box that shows where a step's placement would land.
 
 ### Containing a leaked token
 

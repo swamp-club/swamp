@@ -42,6 +42,7 @@ const descriptor = {
   capabilities: [],
   run: [],
   methods: [],
+  files: [],
 };
 
 const launchKey: AppLaunchKey = {

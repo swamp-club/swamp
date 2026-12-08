@@ -866,6 +866,7 @@ import {
   compactRetentionQuietly,
   confirmV3Replicated,
   enableV3ServeTeamMode,
+  ensureV3BaseFilesOwnerIndexAt,
   holdV3Writer,
   keepV3WriterMarkers,
   onV3CommitOutcome,
@@ -10303,6 +10304,8 @@ export const serveCommand = new Command()
         location.path,
         () => leadership.leader(),
       );
+      // once per store, off this thread: the lease keeps renewing meanwhile
+      await ensureV3BaseFilesOwnerIndexAt(resolvedRepoDir, location);
       await leadership.start(v3Follows ? "follower" : "writer");
       if (leadership.role === "follower") {
         // boot read the latest grants; the leader's release replaces them
@@ -10443,6 +10446,7 @@ export const serveCommand = new Command()
               status: s.status,
               tokenName: s.tokenName,
               disconnectedAt: s.disconnectedAt,
+              lastSeenAt: s.lastSeenAt,
             }];
           });
         },

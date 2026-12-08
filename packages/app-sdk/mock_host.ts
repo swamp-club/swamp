@@ -27,13 +27,119 @@ import type {
 import {
   AUDIO_RECORD_FEATURE,
   BRIDGE_VERSION,
+  type BridgeFeature,
+  CLIPBOARD_WRITE_FEATURE,
   isAppMessage,
 } from "./bridge.ts";
+import { decideClipboardWrite } from "./clipboard.ts";
 import {
   CANCEL_REQUEST,
   decideAppRequest,
   healthForGrant,
 } from "./capabilities.ts";
+import {
+  checkRepoPath,
+  decideFileRequest,
+  excludedReason,
+  FILE_LIST_MAX_ENTRIES,
+  FILE_LIST_REQUEST,
+  FILE_READ_MAX_BYTES,
+  FILE_READ_REQUEST,
+  matchesAnyPattern,
+} from "./repo_files.ts";
+
+/** Repository files by path, as text or bytes, for an app with `files:read`. */
+export type MockFiles = Readonly<Record<string, string | Uint8Array>>;
+
+interface MockFileError {
+  readonly code: string;
+  readonly message: string;
+}
+
+async function hexDigest(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes.slice());
+  return [...new Uint8Array(digest)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+/** Serve's answer to an allowed file request, played from `files`. */
+async function answerFile(
+  files: MockFiles,
+  type: string,
+  payload: Record<string, unknown>,
+): Promise<{ payload: unknown } | { error: MockFileError }> {
+  if (type === FILE_LIST_REQUEST) {
+    const patterns = payload.patterns as string[];
+    const matched = Object.keys(files)
+      .filter((path) =>
+        checkRepoPath(path).ok && excludedReason(path) === null &&
+        matchesAnyPattern(path, patterns)
+      )
+      .sort();
+    const listed = matched.slice(0, FILE_LIST_MAX_ENTRIES).map((path) => {
+      const content = files[path];
+      const size = typeof content === "string"
+        ? new TextEncoder().encode(content).length
+        : content.length;
+      return { path, size, mtime: null };
+    });
+    return {
+      payload: {
+        data: { files: listed, truncated: matched.length > listed.length },
+      },
+    };
+  }
+  const path = payload.path as string;
+  if (!Object.hasOwn(files, path)) {
+    return {
+      error: { code: "file_not_found", message: `${path} does not exist.` },
+    };
+  }
+  const content = files[path];
+  const bytes = typeof content === "string"
+    ? new TextEncoder().encode(content)
+    : content;
+  if (bytes.length > FILE_READ_MAX_BYTES) {
+    return {
+      error: {
+        code: "file_too_large",
+        message:
+          `${path} is ${bytes.length} bytes; a read is capped at ${FILE_READ_MAX_BYTES} bytes.`,
+      },
+    };
+  }
+  const encoding = payload.encoding === "bytes" ? "bytes" : "text";
+  const digest = await hexDigest(bytes);
+  const facts = { path, size: bytes.length, mtime: null, digest, encoding };
+  if (payload.ifDigest === digest) {
+    return { payload: { data: { ...facts, unchanged: true } } };
+  }
+  if (encoding === "bytes") {
+    return {
+      payload: {
+        data: { ...facts, unchanged: false, content: toBase64(bytes) },
+      },
+    };
+  }
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return { payload: { data: { ...facts, unchanged: false, content: text } } };
+  } catch {
+    return {
+      error: {
+        code: "file_not_text",
+        message: `${path} is not UTF-8 text; read it with encoding: "bytes".`,
+      },
+    };
+  }
+}
 
 /** What the mock host's microphone does when an app with `microphone` records. */
 export interface MockAudio {
@@ -45,11 +151,23 @@ export interface MockAudio {
   readonly outcome?: "denied" | "unsupported" | "error";
 }
 
+/** What the mock host's clipboard does when an app copies. */
+export interface MockClipboard {
+  /** Whether a person's click or key press came just before each copy; true by default. */
+  readonly personAction?: boolean;
+  /** Fails every allowed copy this way, as a browser that refuses the write. */
+  readonly outcome?: "failed";
+}
+
 export interface MockHostOptions {
   readonly app?: Partial<AppInfo>;
   /** Offers recording, as a dashboard does; leave unset to play an older host. */
   readonly audio?: MockAudio;
+  /** Offers copying, as a dashboard does; leave unset to play an older host. */
+  readonly clipboard?: MockClipboard;
   readonly theme?: AppTheme;
+  /** Answers file.read and file.list with serve's rules, for an app given `files:read` and `files:`. */
+  readonly files?: MockFiles;
   /** Replies by request type: a payload, or a function of the request. */
   readonly responses?: Readonly<
     Record<string, unknown | ((payload: unknown) => unknown)>
@@ -119,6 +237,8 @@ export function createMockHost(options: MockHostOptions = {}): {
   readonly port: BridgePort;
   sendTheme(theme: AppTheme): void;
   sendHealth(snapshot: unknown): void;
+  /** Each text the mock host copied, oldest first. */
+  readonly copied: readonly string[];
 } {
   const [appPort, hostPort] = pair();
   const app: AppInfo = {
@@ -127,6 +247,7 @@ export function createMockHost(options: MockHostOptions = {}): {
     capabilities: [],
     run: [],
     methods: [],
+    files: [],
     local: false,
     ...options.app,
   };
@@ -169,9 +290,41 @@ export function createMockHost(options: MockHostOptions = {}): {
 
   const recording = new Set<string>();
   const finishing = new Set<string>();
+  const copied: string[] = [];
   hostPort.onmessage = (event) => {
     const message = event.data;
     if (!isAppMessage(message)) return;
+    if (message.kind === "clipboard-write") {
+      const clipboard = options.clipboard;
+      if (clipboard === undefined) return;
+      const { id } = message;
+      const decision = decideClipboardWrite(
+        app,
+        message.text,
+        clipboard.personAction ?? true,
+      );
+      if (!decision.allowed) {
+        post({
+          kind: "clipboard-write-result",
+          id,
+          outcome: decision.outcome,
+          reason: decision.reason,
+        });
+        return;
+      }
+      if (clipboard.outcome !== undefined) {
+        post({
+          kind: "clipboard-write-result",
+          id,
+          outcome: clipboard.outcome,
+          reason: `Mock copy ${clipboard.outcome}.`,
+        });
+        return;
+      }
+      copied.push(message.text);
+      post({ kind: "clipboard-write-result", id, outcome: "copied" });
+      return;
+    }
     if (message.kind === "audio-record-start") {
       const audio = options.audio;
       if (audio === undefined) return;
@@ -254,6 +407,32 @@ export function createMockHost(options: MockHostOptions = {}): {
       });
       return;
     }
+    const files = options.files;
+    if (
+      files !== undefined &&
+      (type === FILE_READ_REQUEST || type === FILE_LIST_REQUEST)
+    ) {
+      // the payload serve gets is the one the broker rewrites to
+      const sent = decideFileRequest(app.files ?? [], type, payload);
+      // decideAppRequest above already refused anything this would
+      if (!sent.allowed) return;
+      void answerFile(files, type, sent.payload).then(
+        (answer) =>
+          "error" in answer
+            ? reply({ type: "error", id, error: answer.error })
+            : reply({ type, id, payload: answer.payload }),
+        (error: unknown) =>
+          reply({
+            type: "error",
+            id,
+            error: {
+              code: "mock_file_failed",
+              message: error instanceof Error ? error.message : String(error),
+            },
+          }),
+      );
+      return;
+    }
     const stream = options.streams?.[type];
     if (stream !== undefined) {
       void play(type, id, payload, stream).catch((error: unknown) =>
@@ -290,7 +469,12 @@ export function createMockHost(options: MockHostOptions = {}): {
     theme: options.theme ?? DEFAULT_THEME,
     connected: true,
     path: "/",
-    features: options.audio === undefined ? [] : [AUDIO_RECORD_FEATURE],
+    features: [
+      ...(options.audio === undefined ? [] : [AUDIO_RECORD_FEATURE] as const),
+      ...(options.clipboard === undefined
+        ? []
+        : [CLIPBOARD_WRITE_FEATURE] as const),
+    ] satisfies BridgeFeature[],
   });
 
   return {
@@ -298,5 +482,6 @@ export function createMockHost(options: MockHostOptions = {}): {
     sendTheme: (theme) => post({ kind: "theme", theme }),
     sendHealth: (snapshot) =>
       post({ kind: "health", snapshot: healthForGrant(app, snapshot) }),
+    copied,
   };
 }

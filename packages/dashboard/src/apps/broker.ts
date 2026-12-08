@@ -30,14 +30,24 @@ import {
   type AppTheme,
   AUDIO_RECORD_FEATURE,
   BRIDGE_VERSION,
+  type BridgeFeature,
   type BridgeFrame,
   type BridgePort,
+  CLIPBOARD_WRITE_FEATURE,
+  type ClipboardWrite,
   type HostMessage,
   isAppMessage,
 } from "../../../app-sdk/bridge.ts";
+import { decideClipboardWrite } from "../../../app-sdk/clipboard.ts";
+import {
+  decideFileRequest,
+  FILE_LIST_REQUEST,
+  FILE_READ_REQUEST,
+} from "../../../app-sdk/repo_files.ts";
 import { endsRequest } from "../../../client/stream.ts";
 import type { Timers } from "../client/connection.ts";
 import { type AudioMedia, HostRecorder } from "./host_recorder.ts";
+import type { HostClipboard } from "./host_clipboard.ts";
 
 export const APP_RUN_TAG = "swamp.app";
 
@@ -79,6 +89,8 @@ export interface BrokerOptions {
   readonly host: BrokerHost;
   /** The dashboard's microphone; without it the host offers no recording. */
   readonly audio?: { readonly media: AudioMedia; readonly timers: Timers };
+  /** The dashboard's clipboard; without it the host offers no copying. */
+  readonly clipboard?: HostClipboard;
 }
 
 /** Runs in the dashboard's realm, out of the app's reach, so what it refuses stays refused. */
@@ -103,6 +115,7 @@ export class AppBroker {
       capabilities: options.app.capabilities,
       run: options.app.run,
       methods: options.app.methods,
+      files: options.app.files ?? [],
     };
     this.#recorder = options.audio === undefined ? null : new HostRecorder(
       options.audio.media,
@@ -118,7 +131,12 @@ export class AppBroker {
       theme: options.theme,
       connected: options.connected,
       path: options.path,
-      features: this.#recorder === null ? [] : [AUDIO_RECORD_FEATURE],
+      features: [
+        ...(this.#recorder === null ? [] : [AUDIO_RECORD_FEATURE] as const),
+        ...(options.clipboard === undefined
+          ? []
+          : [CLIPBOARD_WRITE_FEATURE] as const),
+      ] satisfies BridgeFeature[],
     });
   }
 
@@ -226,7 +244,44 @@ export class AppBroker {
       case "audio-record-stop":
         this.#recorder?.stop(message.id);
         return;
+      case "clipboard-write":
+        this.#copy(message);
+        return;
     }
+  }
+
+  #copy(message: ClipboardWrite): void {
+    const clipboard = this.#options.clipboard;
+    if (clipboard === undefined) return;
+    const { id } = message;
+    // read now: the person's activation lapses while a write is awaited
+    const decision = decideClipboardWrite(
+      this.#grant,
+      message.text,
+      clipboard.personActed(),
+    );
+    if (!decision.allowed) {
+      this.#post({
+        kind: "clipboard-write-result",
+        id,
+        outcome: decision.outcome,
+        reason: decision.reason,
+      });
+      return;
+    }
+    clipboard.write(message.text).then(
+      (copied) => copied,
+      () => false,
+    ).then((copied) =>
+      this.#post(
+        copied ? { kind: "clipboard-write-result", id, outcome: "copied" } : {
+          kind: "clipboard-write-result",
+          id,
+          outcome: "failed",
+          reason: "The browser refused to write to the clipboard.",
+        },
+      )
+    );
   }
 
   #handleFrame(frame: BridgeFrame): void {
@@ -298,6 +353,15 @@ export class AppBroker {
   /** Only what an app may choose about a run; checks and locks stay as set. */
   #outboundPayload(frame: BridgeFrame): unknown {
     if (frame.type === METHOD_REQUEST) return this.#methodPayload(frame);
+    // serve reads exactly the checked path, or the patterns, that were allowed
+    if (frame.type === FILE_READ_REQUEST || frame.type === FILE_LIST_REQUEST) {
+      const decision = decideFileRequest(
+        this.#grant.files ?? [],
+        frame.type,
+        frame.payload,
+      );
+      return decision.allowed ? decision.payload : {};
+    }
     // the dashboard reads one reply; a reply in parts is for swamp's own CLI
     if (frame.type === "data.query" || frame.type === "data.get") {
       return without("inParts", frame.payload);

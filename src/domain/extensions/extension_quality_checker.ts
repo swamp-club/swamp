@@ -334,8 +334,8 @@ export function denoToolConfigArgs(denoConfigPath?: string): string[] {
 }
 
 /**
- * swamp requires explicit npm:/jsr: prefixes (the registry scorer cannot
- * resolve bare specifiers), which no-import-prefix forbids
+ * swamp requires explicit npm:/jsr: prefixes (the published source ships no
+ * config to resolve bare specifiers), which no-import-prefix forbids
  */
 export const EXTENSION_LINT_RULE_EXCLUDES: readonly string[] = [
   "no-import-prefix",

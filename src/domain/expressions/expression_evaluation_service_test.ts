@@ -43,6 +43,7 @@ import {
   containsEnvExpression,
   containsRuntimeExpression,
   containsVaultExpression,
+  evaluateConstant,
   ExpressionEvaluationService,
   partitionAuthored,
   partitionAuthoredAt,
@@ -2963,4 +2964,9 @@ Deno.test("resolveRuntimeExpressionsInDefinition: a definition with no runtime e
     );
     assertEquals(result.provenance, incoming);
   });
+});
+
+Deno.test("evaluateConstant: evaluates literal() against an empty context and rejects a free root", () => {
+  assertEquals(evaluateConstant("literal('${{') + ' x'"), "${{ x");
+  assertThrows(() => evaluateConstant("inputs.version"));
 });

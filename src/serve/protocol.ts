@@ -22,6 +22,10 @@ import type { JoinTokenView } from "../domain/serve/join_token.ts";
 import type { ServeMemberRecord } from "../domain/serve/serve_member.ts";
 import type { ServeMemberLiveRecord } from "../domain/serve/member_live_view.ts";
 import type { HubLinkView } from "../domain/serve/hub_link.ts";
+import type {
+  RepoFileListData,
+  RepoFileReadData,
+} from "../domain/apps/repo_file_reader.ts";
 
 export interface WorkflowRunPayload {
   /** kinds newer than old clients, sent only when listed */
@@ -151,6 +155,7 @@ export interface AppListEntry {
   capabilities: readonly string[];
   run: readonly string[];
   methods: readonly AppMethodEntry[];
+  files: readonly string[];
   capabilityKey: string;
   approvedBy?: string;
   approvedAt?: string;
@@ -172,6 +177,7 @@ export interface AppLaunchData {
   capabilities: readonly string[];
   run: readonly string[];
   methods: readonly AppMethodEntry[];
+  files: readonly string[];
 }
 
 export interface AppApproveData {
@@ -179,6 +185,7 @@ export interface AppApproveData {
   capabilities: readonly string[];
   run: readonly string[];
   methods: readonly AppMethodEntry[];
+  files: readonly string[];
   capabilityKey: string;
   approvedBy: string;
   approvedAt: string;
@@ -857,6 +864,27 @@ export interface VaultAnnotatePayload {
   clear?: boolean;
 }
 
+/** Needs read on access:swamp/repo-files; an app also needs a files: pattern for the path. */
+export interface FileReadPayload {
+  path: string;
+  /** "text" (the default) must be UTF-8; "bytes" comes back as base64. */
+  encoding?: "text" | "bytes";
+  ifDigest?: string;
+}
+
+export interface FileListPayload {
+  /** An app may leave this out for all of its own files: patterns. */
+  patterns?: string[];
+}
+
+export interface FileReadResponse {
+  data: RepoFileReadData;
+}
+
+export interface FileListResponse {
+  data: RepoFileListData;
+}
+
 export interface WorkerListPayload {
   showAll?: boolean;
   /**
@@ -1316,6 +1344,8 @@ export type ServerRequest =
     payload?: ReportTypeSearchPayload;
   }
   | { type: "worker.list"; id: string; payload?: WorkerListPayload }
+  | { type: "file.read"; id: string; payload: FileReadPayload }
+  | { type: "file.list"; id: string; payload?: FileListPayload }
   | {
     type: "worker.queue.list";
     id: string;
@@ -2787,6 +2817,8 @@ export type ServerMessage =
     payload: ReportTypeSearchResponse;
   }
   | { type: "worker.list"; id: string; payload: WorkerListResponse }
+  | { type: "file.read"; id: string; payload: FileReadResponse }
+  | { type: "file.list"; id: string; payload: FileListResponse }
   | {
     type: "worker.queue.list";
     id: string;

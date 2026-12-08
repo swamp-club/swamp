@@ -106,6 +106,7 @@ const GUARDED_PINNED = [
   // runs only on a handle the command opened behind the guard
   "src/infrastructure/datastore_v3/serve_compaction_follow.ts:ServeCompactionFollower",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:ensureV3CopyCurrentNow",
+  "src/infrastructure/datastore_v3/v3_repo_context.ts:ensureV3BaseFilesOwnerIndexAt",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:startV3ReplicationUpkeep",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:recoverAndMarkTraced",
   "src/infrastructure/datastore_v3/v3_repo_context.ts:refuseUnlessOwner",
@@ -120,6 +121,12 @@ const GUARDED_PINNED = [
   "src/infrastructure/datastore_v3/v3_repo_context.ts:v3RetentionHistory",
   // datastore compact --history, after requireInitializedRepo's guard
   "src/infrastructure/datastore_v3/v3_repo_context.ts:compactV3HistoryNow",
+  // the bucket migration's freeze: its caller resolved the v2 datastore behind
+  // the guard, and the freeze's own marker refuses v2 clients
+  "src/infrastructure/datastore_v3/migration/bucket_freeze.ts:refuseHeldModelLocks",
+  "src/infrastructure/datastore_v3/migration/bucket_freeze.ts:takeLock",
+  // reads only the format marker, inside a push the caller already guarded
+  "src/infrastructure/persistence/v2_push_format_guard.ts:readMarkerFresh (x2)",
   "src/infrastructure/datastore_v3/v3_config_adoption.ts:planV3ConfigAdoption",
   "src/serve/handlers/admin_handlers.ts:handleDatastoreStatus",
   "src/cli/commands/datastore_lock.ts:datastoreLockReleaseCommand (x2)",
@@ -157,6 +164,9 @@ const GUARDED_PINNED = [
   "src/libswamp/datastores/lock.ts:scanCustomModelLocks",
   "src/libswamp/datastores/setup.ts:datastoreSetupExtension",
   "src/libswamp/datastores/sync.ts:createDatastoreSyncDeps",
+  // reads the target's marker first and goes on only for an empty prefix,
+  // which it then marks format 3, or a prefix its own seed id marked
+  "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts:seedV3BucketDatastore (x2)",
 ];
 
 Deno.test("every production path that opens a datastore is behind the format guard", async () => {

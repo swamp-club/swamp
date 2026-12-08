@@ -69,6 +69,11 @@ export {
   type BridgeFeature,
   type BridgeFrame,
   type BridgePort,
+  CLIPBOARD_MAX_CHARS,
+  CLIPBOARD_WRITE_FEATURE,
+  type ClipboardWrite,
+  type ClipboardWriteOutcome,
+  type ClipboardWriteResult,
   type HostMessage,
   isAppMessage,
 } from "./bridge.ts";
@@ -83,6 +88,14 @@ export {
   recordAudio,
   type RecordedAudio,
 } from "./audio.ts";
+export {
+  CLIPBOARD_CAPABILITY,
+  type ClipboardChannel,
+  type ClipboardDecision,
+  ClipboardWriteError,
+  copyText,
+  decideClipboardWrite,
+} from "./clipboard.ts";
 export {
   type BridgeListeners,
   type BridgeSession,
@@ -117,6 +130,34 @@ export {
 export {
   createMockHost,
   type MockAudio,
+  type MockClipboard,
+  type MockFiles,
   type MockHostOptions,
   type MockStreamEvent,
 } from "./mock_host.ts";
+export {
+  checkRepoPath,
+  excludedReason,
+  FILE_LIST_MAX_ENTRIES,
+  FILE_LIST_MAX_VISITED,
+  FILE_LIST_REQUEST,
+  FILE_READ_MAX_BYTES,
+  FILE_READ_REQUEST,
+  FILE_READS_IN_FLIGHT,
+  FILES_CAPABILITY,
+  FILES_MAX_PATTERNS,
+  matchesAnyPattern,
+  matchesPattern,
+  patternProblem,
+  type RepoPathCheck,
+} from "./repo_files.ts";
+export {
+  listRepoFiles,
+  readRepoFile,
+  type ReadRepoFileOptions,
+  type RepoBytesFile,
+  type RepoFile,
+  type RepoFileUnchanged,
+  type RepoTextFile,
+  toRepoFile,
+} from "./repo_files_client.ts";

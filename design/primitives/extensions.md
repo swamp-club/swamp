@@ -248,8 +248,9 @@ parsing and the account gate) leaves exactly one document on stdout.
 `extension quality` packages through the same prepare phase, on a cache hit
 too, but skips the registry checks and makes no registry call. It runs the
 local gates in `collect` mode (`localGates`): each failed gate (content
-collectives, the additionalFiles allowlist, safety, dependency trust,
-skills, fmt/lint, upgrade chain, review errors, archive size) is recorded
+collectives, the additionalFiles allowlist, safety, source syntax, workflow
+schema, dependency trust, skills, fmt/lint, upgrade chain, review errors,
+archive size) is recorded
 instead of thrown, files a check rejected (hidden, symlink, disallowed type,
 oversized, unreadable, disallowed additionalFiles) are left out of the
 archive (never copied into it), and the rubric is scored and printed beside
@@ -258,13 +259,20 @@ fmt, lint and review would read a symlink's target and quote it. Such an
 archive is never cached or uploaded. A push enforces: the first failure
 throws.
 
-The rubric runs `deno doc` on the archive as the registry does, with the
-author's config stripped. When the source does not resolve (a bare import
-that ships as written, a module missing from the archive), the failure is
-scored the way the registry scores it (swamp-club#3370), not thrown: lint is
-skipped, the documentation factors score 0, and `docAnalysisError` names
-what did not resolve. Quality then fails; a bare-specifiers finding, when
-there is one, is the reason given.
+The workflow schema gate loads every packaged workflow through
+`Workflow.fromData` and refuses one that does not parse or fails the schema,
+naming the file and the failing key. It checks against the pushing binary's
+schema only, so a key a newer swamp added (such as `guidance`) passes even
+though an older swamp refuses it; serve logs each extension workflow it
+cannot load once, naming the file and the reason.
+
+The rubric measures documentation by parsing the archive's own source, with
+no subprocess and no dependency download (swamp-club#5493): module docs carry
+an `@module` tag, a declaration is documented by the last JSDoc before its
+statement, and re-exports are followed only between files inside the
+archive. An entrypoint that cannot be read or parsed is scored, not thrown:
+the documentation factors score 0, `docAnalysisError` names the file, and
+quality fails.
 
 The rubric and every rule it rests on live in the
 `@swamp-club/extension-scoring` package (`packages/extension-scoring`,
@@ -272,16 +280,16 @@ swamp-club#3781), which swamp builds from source as a workspace member and the
 registry imports from JSR: the factor table and `composeScore`, the archive
 layout rules (README and LICENSE names matched exactly against a listing,
 entrypoints always prefixed with their kind directory, the manifest-root search,
-the `deno doc` arguments), the SPDX license policy, the secret-docs detector and
-the files it reads, the dependency audit's extraction, resolution, record and
-evaluation, and the doc-failure describer. Swamp keeps only the I/O around it:
-extracting the archive, running `deno doc`, reading files and fetching from npm,
-OSV and JSR. The package ships the vectors both sides test against
-(`vectors/*.json`) and stays pure TypeScript with no runtime APIs, which
-`integration/extension_scoring_package_rules_test.ts` enforces. A rule change
-that can move a score bumps `RUBRIC_VERSION` (v5 is the first shared rubric; v6, swamp-club#3970, frees a locked range of the loose point).
-`swamp extension quality --isolated` runs `deno doc` with an empty cache and a
-minimal environment, as the registry does.
+the documentation measure), the SPDX license policy, the secret-docs detector
+and the files it reads, and the dependency audit's extraction, resolution,
+record and evaluation. Swamp keeps only the I/O around it: extracting the
+archive, reading files and fetching from npm, OSV and JSR. The package ships
+the vectors both sides test against (`vectors/*.json`) and stays pure TypeScript
+with no runtime APIs, which `integration/extension_scoring_package_rules_test.ts`
+enforces. A rule change that can move a score bumps `RUBRIC_VERSION` (v5 is the
+first shared rubric; v6, swamp-club#3970, frees a locked range of the loose
+point; v7, swamp-club#5493, measures documentation from source).
+`swamp extension quality --isolated` is accepted and has no effect.
 
 The package cache (`.swamp/cache/packages/<hash>/`) records the swamp
 version that wrote each entry and is reused only by that version, because a
@@ -833,7 +841,8 @@ check rejects, since it refuses any tar entry containing `..` or starting with
 - `labels`: categorization labels (e.g., `["aws", "kubernetes"]`), at most
   `MAX_LABELS = 20` (`src/domain/extensions/extension_manifest.ts`).
 - `dependencies`: extension names (`@collective/name`) this extension needs.
-  They are pulled automatically.
+  They are pulled automatically. They grant nothing at runtime:
+  `context.runModel()` may call any installed behavior.
 
 A pulled manifest is another author's, so `parseExtensionManifest` bounds it
 before it parses anything (swamp-club#3862). The file may be at most
@@ -1666,8 +1675,8 @@ package.json declares for the package (`dependencies`, then
 `deno install` layouts resolve the same way.
 
 The registry's dependency scan then audits these imports as `npm:`/`jsr:`
-specifiers, `deno doc` resolves them so the extension is scored, and a pulled
-extension's source rebundles without the author's config.
+specifiers, and a pulled extension's source rebundles without the author's
+config.
 
 ## Per-Subdirectory Extension Identity
 
@@ -2829,10 +2838,7 @@ only: a v2 archive whose source breaks the canonical form; push again),
 `unexpected` (the audit threw) or `other`. Only an `outage` clears on a re-run,
 so `extension quality`'s dependency-trust row and the quality and push
 not-audited headers say to re-run only when every unaudited dependency's fix is
-`outage`. When `deno doc` fails and its output names nothing (one unpublished
-npm version fails all of deno's npm resolution, and deno names whichever import
-it was resolving), quality's `docAnalysisError` names the `specifier`
-dependencies instead.
+`outage`.
 
 ### jsr Dependencies
 

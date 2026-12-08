@@ -42,6 +42,10 @@ import type { WorkflowRunView } from "../src/libswamp/workflows/workflow_run_vie
 import type { WorkflowHistoryLogsCompletedData } from "../src/libswamp/workflows/history_logs.ts";
 import type { WorkerListData } from "../src/libswamp/worker/list.ts";
 import type {
+  RepoFileListData,
+  RepoFileReadData,
+} from "../src/domain/apps/repo_file_reader.ts";
+import type {
   AppLaunchData as LibAppLaunchData,
   AppListData as LibAppListData,
   AppSummary,
@@ -121,6 +125,14 @@ const _replies: {
     WorkflowHistoryLogsCompletedData
   >;
   workerList: Same<client.WorkerListReply["data"], WorkerListData>;
+  fileRead: Same<
+    Writable<client.FileReadReply["data"]>,
+    Writable<RepoFileReadData>
+  >;
+  fileList: Same<
+    Writable<client.FileListReply["data"]>,
+    Writable<RepoFileListData>
+  >;
   federationMemberList: Same<
     client.FederationMemberListReply,
     ServeMessagePayload<"federation.member.list">
@@ -151,6 +163,8 @@ const _replies: {
   workflowHistoryGet: true,
   workflowHistoryLogs: true,
   workerList: true,
+  fileRead: true,
+  fileList: true,
   federationMemberList: true,
   federationMemberGet: true,
   serverVersion: true,
@@ -277,6 +291,8 @@ const APP_REQUEST_TYPES: Record<client.AppRequestType, true> = {
   "worker.list": true,
   "federation.member.list": true,
   "federation.member.get": true,
+  "file.read": true,
+  "file.list": true,
   "server.version": true,
 };
 

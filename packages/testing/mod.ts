@@ -146,7 +146,11 @@ export type {
 } from "./datastore_test_context.ts";
 
 export type {
+  ControlPlaneCandidate,
+  ControlPlaneEntry,
   ControlPlaneReadOptions,
+  ControlPlaneSnapshot,
+  ControlPlaneSnapshotOptions,
   ControlPlaneStore,
   DatastoreControlPlaneStore,
   DatastoreHealthResult,
@@ -156,8 +160,14 @@ export type {
   DatastoreSyncService,
   DatastoreVerifier,
   DistributedLock,
+  LocalFileRecord,
+  LocalSyncState,
   LockInfo,
   LockOptions,
+  RemoteIndexEntry,
+  RemoteIndexOptions,
+  RemoteIndexSnapshot,
+  RemoteObjectState,
   RepairUnpushedFilesOptions,
   ReplicaPathStore,
   StorageCapabilities,

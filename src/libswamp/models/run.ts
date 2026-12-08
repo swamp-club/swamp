@@ -126,7 +126,6 @@ import {
   type CommonMethodContextDeps,
 } from "../../domain/models/method_context.ts";
 import { createExtensionCelEnvironment } from "../../infrastructure/cel/cel_evaluator.ts";
-import { resolvePulledExtensionsRoot } from "../../infrastructure/persistence/paths.ts";
 import type {
   DataArtifactView,
   ModelMethodRunView,
@@ -143,6 +142,7 @@ import {
   InputValidationService,
 } from "../../domain/inputs/mod.ts";
 import {
+  containsExpression,
   extractInputReferences,
   readSetMap,
 } from "../../domain/expressions/expression_parser.ts";
@@ -161,7 +161,10 @@ import {
   withGeneratorSpan,
   withGeneratorTraceContext,
 } from "../../infrastructure/tracing/mod.ts";
-import { resolveOrCreateDefinition } from "./direct_execution.ts";
+import {
+  type DirectExecutionDeps,
+  resolveOrCreateDefinition,
+} from "./direct_execution.ts";
 import { autoGc, type AutoGcLifecycleDeps } from "../data/gc.ts";
 import { DefaultDataLifecycleService } from "../../domain/data/data_lifecycle_service.ts";
 import { ActiveRun } from "../../domain/models/active_run.ts";
@@ -357,6 +360,10 @@ export interface ModelMethodRunDeps {
   ) => Promise<void>;
   getDefinitionPath?: (type: ModelType, id: string) => string;
   autoDefinitionsDir?: string;
+  /** a create of a name whose data has no definition is refused */
+  findOrphanedOwners?: DirectExecutionDeps["findOrphanedOwners"];
+  orphansReconnectable?: boolean;
+  datastoreUnchecked?: DirectExecutionDeps["datastoreUnchecked"];
   runTracker?: RunTrackerRepository;
   eventBus?: EventBus;
   workflowRepo?:
@@ -640,6 +647,9 @@ export async function* modelMethodRun(
                         await save(type, definition);
                       },
                     getDefinitionPath: deps.getDefinitionPath,
+                    findOrphanedOwners: deps.findOrphanedOwners,
+                    orphansReconnectable: deps.orphansReconnectable,
+                    datastoreUnchecked: deps.datastoreUnchecked,
                   },
                   typeArg,
                   input.definitionName,
@@ -814,7 +824,11 @@ export async function* modelMethodRun(
               };
 
               const validationResult = validationService.validate(
-                inputsWithDefaults,
+                validationService.defaultsForCheck(
+                  inputs,
+                  definition.inputs,
+                  containsExpression,
+                ),
                 effectiveSchema,
               );
               if (!validationResult.valid) {
@@ -1503,9 +1517,6 @@ export async function* modelMethodRun(
                     commonDeps,
                     evaluationService,
                     repoDir: deps.repoDir,
-                    pulledExtensionsRoot: resolvePulledExtensionsRoot(
-                      deps.repoDir,
-                    ),
                   });
               }
 

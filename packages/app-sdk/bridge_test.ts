@@ -50,3 +50,28 @@ Deno.test("isAppMessage: refuses a recording message with a bad field", () => {
     assertEquals(isAppMessage(message), false, JSON.stringify(message));
   }
 });
+
+Deno.test("isAppMessage: accepts a clipboard write of any length", () => {
+  assertEquals(
+    isAppMessage({ kind: "clipboard-write", id: "c", text: "" }),
+    true,
+  );
+  assertEquals(
+    isAppMessage({ kind: "clipboard-write", id: "c", text: "x".repeat(5e6) }),
+    true,
+  );
+});
+
+Deno.test("isAppMessage: refuses a clipboard write with a bad field", () => {
+  for (
+    const message of [
+      { kind: "clipboard-write", id: "c" },
+      { kind: "clipboard-write", id: "c", text: 7 },
+      { kind: "clipboard-write", id: "", text: "x" },
+      { kind: "clipboard-write", id: "x".repeat(129), text: "x" },
+      { kind: "clipboard-write", text: "x" },
+    ]
+  ) {
+    assertEquals(isAppMessage(message), false, JSON.stringify(message));
+  }
+});

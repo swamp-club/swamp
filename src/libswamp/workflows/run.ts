@@ -51,6 +51,7 @@ import {
   type StepResourceRef,
 } from "../../domain/workflows/step_output_resolver.ts";
 import type { WebhookPayload } from "../../domain/expressions/model_resolver.ts";
+import { containsExpression } from "../../domain/expressions/expression_parser.ts";
 import type {
   ApprovalView,
   StepArtifactsData,
@@ -1187,7 +1188,11 @@ export async function* workflowRun(
               workflow.inputs,
             );
             const result = validationService.validate(
-              inputsWithDefaults,
+              validationService.defaultsForCheck(
+                coercedInputs,
+                workflow.inputs,
+                containsExpression,
+              ),
               workflow.inputs,
             );
             if (!result.valid) {

@@ -353,6 +353,7 @@ import {
 import { resolveSourceBaseDirs } from "../infrastructure/persistence/git_worktree.ts";
 import type { ExtensionWorkflowRepository } from "../infrastructure/persistence/extension_workflow_repository.ts";
 import { importCheckoutControlPlane } from "../infrastructure/persistence/checkout_control_plane_import.ts";
+import { autoDefinitionRecovery } from "./auto_definition_recovery.ts";
 import {
   escapeControlCharacters,
   escapeControlCharactersInText,
@@ -488,6 +489,24 @@ function buildHydrateFileHook(
     }
     return hydrated;
   };
+}
+
+function attachAutoDefinitionRecovery(
+  repoContext: RepositoryContext,
+  syncService: DatastoreSyncService | undefined,
+  config: DatastoreConfig,
+  repoDir: string,
+): void {
+  const hydrate = syncService && isCustomDatastoreConfig(config) &&
+      config.cachePath
+    ? buildHydrateFileHook(syncService, config.cachePath, repoDir, config.type)
+    : undefined;
+  repoContext.recoverAutoDefinition = autoDefinitionRecovery(
+    syncService,
+    config,
+    repoContext.autoDefinitionsDir,
+    hydrate,
+  );
 }
 
 async function fileExists(path: string): Promise<boolean> {
@@ -899,6 +918,26 @@ export async function v3LocationOf(
     : location;
 }
 
+/**
+ * a lazy cache may lack what the datastore holds, unless its sync service is
+ * at hand and provably pulls everything (no hydrateFile, no lazyHydration)
+ */
+export function localCacheComplete(
+  config: DatastoreConfig,
+  syncService:
+    | Pick<DatastoreSyncService, "hydrateFile" | "capabilities">
+    | undefined,
+): boolean {
+  if (
+    !isCustomDatastoreConfig(config) || config.hydrationStrategy !== "lazy"
+  ) {
+    return true;
+  }
+  if (syncService === undefined) return false;
+  return syncService.hydrateFile === undefined &&
+    syncService.capabilities?.().lazyHydration !== true;
+}
+
 /** a filesystem config carries none, so its checkout's marker says */
 function hydrationStrategyOf(
   resolution: {
@@ -1232,9 +1271,19 @@ export async function requireInitializedRepoReadOnly(
     autoGc: marker?.autoGc === true,
     filterStaleRows: !isCustomDatastoreConfig(datastoreConfig) ||
       v3 !== undefined,
+    localCacheComplete: localCacheComplete(
+      datastoreConfig,
+      readOnlySyncService,
+    ),
     ...v3Factory,
     ...factoryConfig,
   });
+  attachAutoDefinitionRecovery(
+    repoContext,
+    readOnlySyncService,
+    datastoreConfig,
+    repoPath.value,
+  );
 
   markForwardedRunRecords(repoContext, v3);
 
@@ -1597,9 +1646,16 @@ export function requireInitializedRepo(
       autoGc: marker?.autoGc === true,
       filterStaleRows: !isCustomDatastoreConfig(datastoreConfig) ||
         v3 !== undefined,
+      localCacheComplete: localCacheComplete(datastoreConfig, syncService),
       ...v3Factory,
       ...factoryConfig,
     });
+    attachAutoDefinitionRecovery(
+      repoContext,
+      syncService,
+      datastoreConfig,
+      repoPath.value,
+    );
     markForwardedRunRecords(repoContext, v3);
     attachSignalWaits(
       repoContext,
@@ -1805,9 +1861,16 @@ export async function requireInitializedRepoUnlocked(
     autoGc: marker?.autoGc === true,
     filterStaleRows: !isCustomDatastoreConfig(datastoreConfig) ||
       v3 !== undefined,
+    localCacheComplete: localCacheComplete(datastoreConfig, syncService),
     ...v3Factory,
     ...factoryConfig,
   });
+  attachAutoDefinitionRecovery(
+    repoContext,
+    syncService,
+    datastoreConfig,
+    repoPath.value,
+  );
   markForwardedRunRecords(repoContext, v3);
   attachSignalWaits(
     repoContext,

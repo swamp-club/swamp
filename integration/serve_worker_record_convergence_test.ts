@@ -28,6 +28,7 @@ import {
   type WorkerEnrollment,
   WorkerStateSchema,
 } from "../src/domain/models/worker/worker_model.ts";
+import type { DataRecord } from "../src/domain/data/data_record.ts";
 import { RepoPath } from "../src/domain/repo/repo_path.ts";
 import { RepoService } from "../src/domain/repo/repo_service.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
@@ -45,6 +46,10 @@ import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
 import { modelMethodRun } from "../src/libswamp/models/run.ts";
 import { ensureWorkerDefinition } from "../src/libswamp/worker/ensure_definition.ts";
+import {
+  createWorkerListDeps,
+  workerList,
+} from "../src/libswamp/worker/list.ts";
 import { workerPrune } from "../src/libswamp/worker/prune.ts";
 import { createWorkerModelRunDeps } from "../src/libswamp/worker/run_deps.ts";
 import { createWorkerTokenNameQuery } from "../src/serve/bookkeeping_gc.ts";
@@ -270,6 +275,159 @@ Deno.test("serve worker record: a peer's colliding stale versions are pulled ove
       } finally {
         oldServe.repoContext.catalogStore.close();
         newServe.repoContext.catalogStore.close();
+      }
+    });
+  } finally {
+    dispose();
+  }
+});
+
+async function listed(clone: Clone) {
+  for await (
+    const event of workerList(
+      createLibSwampContext(),
+      createWorkerListDeps(
+        clone.repoContext.dataQueryService,
+        clone.repoContext.definitionRepo,
+      ),
+      { includeDisconnected: true },
+    )
+  ) {
+    if (event.kind === "error") throw new Error(event.error.message);
+    if (event.kind === "completed") {
+      return event.data.workers.filter((w) => w.name === WORKER);
+    }
+  }
+  throw new Error("worker list did not complete");
+}
+
+async function storedRecords(clone: Clone) {
+  const records = await clone.repoContext.dataQueryService.query(
+    `modelType == "${WORKER_MODEL_TYPE.normalized}" && name == "${WORKER_STATE_DATA_NAME}"`,
+    { loadAttributes: true },
+  ) as DataRecord[];
+  return records.map((r) => ({
+    modelId: r.modelId,
+    state: WorkerStateSchema.parse(r.attributes),
+  }));
+}
+
+// two serves create the name's definition apart, and the first's worker leaves
+// after it has pulled the second's definition
+async function splitAcrossDefinitions(a: Clone, b: Clone) {
+  const left = crypto.randomUUID();
+  const stays = crypto.randomUUID();
+  await ensureWorkerDefinition(a.dir, a.repoContext, WORKER);
+  await enroll(a, left);
+  await ensureWorkerDefinition(b.dir, b.repoContext, WORKER);
+  await enroll(b, stays);
+  await push(a);
+  await push(b);
+  await pull(a);
+  await pull(b);
+  for (const status of ["draining", "disconnected"] as const) {
+    await a.ledger.recordStatus(WORKER, { status }, enrollment(left));
+  }
+  await push(a);
+  await pull(b);
+  return { left, stays };
+}
+
+Deno.test("serve worker record: a worker two serves enrolled before either pulled is listed once, from the definition holding its name", async () => {
+  const remote = createInMemoryRemote();
+  const { typeName, dispose } = registerTestDatastoreType(remote);
+  try {
+    await withTempDir(async (dir) => {
+      await initRepo(join(dir, "a"), typeName);
+      await initRepo(join(dir, "b"), typeName);
+      const a = await openClone(join(dir, "a"));
+      const b = await openClone(join(dir, "b"));
+      try {
+        const { left, stays } = await splitAcrossDefinitions(a, b);
+        // the departed instance's record is still stored, under the other id
+        assertEquals(
+          (await storedRecords(b)).map((r) => r.state.instanceUuid).sort(),
+          [left, stays].sort(),
+        );
+        for (const clone of [a, b]) {
+          const workers = await listed(clone);
+          assertEquals(workers.length, 1);
+          assertEquals(workers[0].instanceUuid, stays);
+          assertEquals(workers[0].status, "idle");
+        }
+      } finally {
+        a.repoContext.catalogStore.close();
+        b.repoContext.catalogStore.close();
+      }
+    });
+  } finally {
+    dispose();
+  }
+});
+
+Deno.test("serve worker record: prune removes the record a peer's definition orphaned while the live name keeps its own", async () => {
+  const remote = createInMemoryRemote();
+  const { typeName, dispose } = registerTestDatastoreType(remote);
+  try {
+    await withTempDir(async (dir) => {
+      await initRepo(join(dir, "a"), typeName);
+      await initRepo(join(dir, "b"), typeName);
+      const a = await openClone(join(dir, "a"));
+      const b = await openClone(join(dir, "b"));
+      try {
+        const { stays } = await splitAcrossDefinitions(a, b);
+        const named = await b.repoContext.definitionRepo.findByName(
+          WORKER_MODEL_TYPE,
+          workerDefinitionName(WORKER),
+        );
+        assert(named !== null);
+        for await (
+          const event of workerPrune(createLibSwampContext(), {
+            listWorkers: async () =>
+              (await storedRecords(b)).map(({ modelId, state }) => ({
+                name: state.name,
+                definitionName: workerDefinitionName(state.name),
+                definitionId: modelId,
+                status: state.status,
+                tokenName: state.tokenName,
+                disconnectedAt: state.disconnectedAt,
+                lastSeenAt: state.lastSeenAt,
+              })),
+            listTokens: () => Promise.resolve([]),
+            isLive: (name) => name === WORKER,
+            findDefinitionId: async (definitionName) =>
+              (await b.repoContext.definitionRepo.findByName(
+                WORKER_MODEL_TYPE,
+                definitionName,
+              ))?.id ?? null,
+            deleteOrphanRecord: (definitionId) =>
+              runInRootUnitOfWork(
+                b.repoContext,
+                { flush: undefined },
+                () =>
+                  b.repoContext.unifiedDataRepo.delete(
+                    WORKER_MODEL_TYPE,
+                    definitionId,
+                    WORKER_STATE_DATA_NAME,
+                  ),
+              ),
+            deleteWorker: () => {
+              throw new Error("the named definition is never deleted");
+            },
+            pruneBindings: () => {
+              throw new Error("no bindings are pruned");
+            },
+          }, { gracePeriodMs: 0, dryRun: false })
+        ) {
+          if (event.kind === "error") throw new Error(event.error.message);
+        }
+        b.repoContext.catalogStore.invalidate();
+        const left = await storedRecords(b);
+        assertEquals(left.map((r) => r.modelId), [named.id]);
+        assertEquals(left[0].state.instanceUuid, stays);
+      } finally {
+        a.repoContext.catalogStore.close();
+        b.repoContext.catalogStore.close();
       }
     });
   } finally {

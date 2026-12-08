@@ -86,7 +86,8 @@ async function stageRepo(root: string): Promise<void> {
   );
   await Deno.mkdir(join(root, "workflows"), { recursive: true });
   for (const n of WORKFLOWS) {
-    const body = `name: "@test/repro-${n}"\njobs: {}\n`;
+    const body = `id: ${crypto.randomUUID()}\nname: "@test/repro-${n}"\n` +
+      "jobs:\n  - name: main\n    steps:\n      - name: echo\n        task:\n          type: model_method\n          modelIdOrName: echo\n          methodName: run\n";
     await Deno.writeTextFile(
       join(root, "workflows", `workflow-repro-${n}.yaml`),
       body,

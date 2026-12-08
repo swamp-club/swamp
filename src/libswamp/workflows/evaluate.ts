@@ -311,8 +311,13 @@ async function evaluateWorkflowInternal(
     : coerceInputTypes(inputs, workflow.inputs);
 
   if (workflow.inputs) {
-    const validation = new InputValidationService().validate(
-      coercedInputs,
+    const validationService = new InputValidationService();
+    const validation = validationService.validate(
+      validationService.defaultsForCheck(
+        coerceInputTypes(inputs, workflow.inputs),
+        workflow.inputs,
+        containsExpression,
+      ),
       workflow.inputs,
     );
     if (!validation.valid) {

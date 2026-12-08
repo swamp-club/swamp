@@ -293,6 +293,7 @@ export function createModelValidateDeps(
         {
           refuseLiteralSensitiveGlobals: true,
           method: options?.method,
+          checkInputSchema: true,
           // an auto-definition is direct execution's ephemeral instance, which
           // a run fills only with the global arguments it was given
           requireGlobalArguments: async () =>

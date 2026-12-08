@@ -3963,6 +3963,53 @@ Deno.test("validateServerRequest: data.query rejects predicate over 4096 chars",
   assertStringIncludes(result as string, "predicate");
 });
 
+Deno.test("validateServerRequest: model.search refuses a query over 1024 chars", () => {
+  const result = validateServerRequest({
+    type: "model.search",
+    id: "req-1",
+    payload: { query: "a ".repeat(512) + "a" },
+  });
+  assertEquals(typeof result, "string");
+  assertStringIncludes(result as string, "query");
+});
+
+Deno.test("validateServerRequest: model.search accepts a 1024-char query and no payload", () => {
+  for (
+    const input of [
+      {
+        type: "model.search",
+        id: "req-1",
+        payload: { query: "a".repeat(1024) },
+      },
+      { type: "model.search", id: "req-1" },
+    ]
+  ) {
+    assertEquals(typeof validateServerRequest(input), "object");
+  }
+});
+
+Deno.test("handleMessage answers an over-length model.search query with invalid_request", () => {
+  const mock = createMockSocket();
+  const active = new Map<string, AbortController>();
+
+  handleMessage(
+    mock as unknown as WebSocket,
+    stubCtx,
+    active,
+    makeEvent(JSON.stringify({
+      type: "model.search",
+      id: "req-long",
+      payload: { query: "a".repeat(1025) },
+    })),
+  );
+
+  assertEquals(mock.sent.length, 1);
+  const msg = parseSent(mock);
+  assertEquals(msg.type, "error");
+  assertEquals(msg.id, "req-long");
+  assertEquals((msg.error as Record<string, unknown>).code, "invalid_request");
+});
+
 Deno.test("validateServerRequest: data.query rejects limit over 10000", () => {
   const input = {
     type: "data.query",
@@ -4984,7 +5031,7 @@ Deno.test("authorizeOrReject: worker.token.reveal requires admin on access:*", a
   assertEquals((msg.error as Record<string, unknown>).code, "unauthorized");
 });
 
-Deno.test("authorizeOrReject: worker.token.rotate requires admin on access:*", async () => {
+Deno.test("authorizeOrReject: worker.token.rotate is refused without a grant on the rotate resource or access:*", async () => {
   const mock = createMockSocket();
   const active = new Map<string, AbortController>();
   using ctx = makeCtx(modeTokenConfig, []);
@@ -5009,6 +5056,116 @@ Deno.test("authorizeOrReject: worker.token.rotate requires admin on access:*", a
     String((msg.error as Record<string, unknown>).message),
     "admin",
   );
+});
+
+function rotateGrant(
+  pattern: string,
+  effect: Grant["effect"] = "allow",
+  id = "grant-rotate",
+): Grant {
+  return makeGrant({
+    id,
+    effect,
+    subject: { kind: "user", name: "adam" },
+    resource: { kind: "access", pattern },
+    actions: ["admin"],
+  });
+}
+
+async function sendWorkerRequest(
+  grants: Grant[],
+  request: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const mock = createMockSocket();
+  const active = new Map<string, AbortController>();
+  using ctx = makeCtx(modeTokenConfig, grants);
+  // no token definition exists, so a rotation past authorization is not found
+  const repoContext = {
+    ...stubRepoContext,
+    definitionRepo: {
+      ...stubRepoContext.definitionRepo,
+      findByName: () => Promise.resolve(null),
+    },
+  } as unknown as ConnectionContext["repoContext"];
+  handleMessage(
+    mock as unknown as WebSocket,
+    { ...ctx, repoContext },
+    active,
+    makeEvent(JSON.stringify(request)),
+    testPrincipal,
+  );
+  await waitFor(() => mock.sent.length >= 1, "worker request answered");
+  // let the handler finish before the repo dir is removed
+  await waitFor(() => active.size === 0, "worker request settled");
+  return parseSent(mock);
+}
+
+function errorCode(msg: Record<string, unknown>): unknown {
+  return msg.type === "error"
+    ? (msg.error as Record<string, unknown>).code
+    : undefined;
+}
+
+function assertRotateNotFound(msg: Record<string, unknown>): void {
+  assertEquals(errorCode(msg), "worker_token_rotate_failed");
+  assertStringIncludes(
+    String((msg.error as Record<string, unknown>).message),
+    "not found",
+  );
+}
+
+Deno.test("authorizeOrReject: worker.token.rotate passes on admin on that token's rotate resource", async () => {
+  const msg = await sendWorkerRequest(
+    [rotateGrant("swamp/worker-token-rotate/wt")],
+    { type: "worker.token.rotate", id: "wtr-n1", payload: { name: "wt" } },
+  );
+  assertRotateNotFound(msg);
+});
+
+Deno.test("authorizeOrReject: worker.token.rotate is refused for a token outside the grant's prefix", async () => {
+  const msg = await sendWorkerRequest(
+    [rotateGrant("swamp/worker-token-rotate/web-*")],
+    { type: "worker.token.rotate", id: "wtr-n2", payload: { name: "db-01" } },
+  );
+  assertEquals(errorCode(msg), "unauthorized");
+});
+
+Deno.test("authorizeOrReject: a worker-token rotate grant reaches no other worker token request", async () => {
+  const grants = [rotateGrant("swamp/worker-token-rotate/*")];
+  const requests = [
+    { type: "worker.token.reveal", id: "wtr-n3", payload: { name: "wt" } },
+    { type: "worker.token.revoke", id: "wtr-n4", payload: { name: "wt" } },
+    {
+      type: "worker.token.create",
+      id: "wtr-n5",
+      payload: { name: "wt", durationMs: 3600000 },
+    },
+    { type: "worker.token.list", id: "wtr-n6" },
+  ];
+  for (const request of requests) {
+    const msg = await sendWorkerRequest(grants, request);
+    assertEquals(errorCode(msg), "unauthorized", request.type);
+  }
+});
+
+Deno.test("authorizeOrReject: a deny on one token's rotate resource refuses an access:* admin for that token only", async () => {
+  const grants = [
+    rotateGrant("*", "allow", "grant-admin"),
+    rotateGrant("swamp/worker-token-rotate/wt", "deny", "grant-deny"),
+  ];
+  const denied = await sendWorkerRequest(grants, {
+    type: "worker.token.rotate",
+    id: "wtr-n7",
+    payload: { name: "wt" },
+  });
+  assertEquals(errorCode(denied), "unauthorized");
+
+  const other = await sendWorkerRequest(grants, {
+    type: "worker.token.rotate",
+    id: "wtr-n8",
+    payload: { name: "other" },
+  });
+  assertRotateNotFound(other);
 });
 
 Deno.test("authorizeOrReject: model.edit requires write on model:<name>", async () => {
@@ -6009,4 +6166,18 @@ Deno.test("handleRunAttach: a parked run serve refused is not retried for, since
 
   assertEquals(sent.some((frame) => frame.type === "run.elsewhere"), false);
   assertEquals((sent[0].error as Record<string, unknown>).code, "not_found");
+});
+
+Deno.test("validateServerRequest: workflow.search takes a query of up to 1024 characters", () => {
+  const search = (query: string) =>
+    validateServerRequest({
+      type: "workflow.search",
+      id: "req-1",
+      payload: { query },
+    });
+  const accepted = search("a ".repeat(512));
+  assertEquals(typeof accepted, "object");
+  const refused = search("a ".repeat(512) + "a");
+  assertEquals(typeof refused, "string");
+  assertStringIncludes(refused as string, "query");
 });

@@ -20,6 +20,7 @@
 import { assert, assertEquals } from "@std/assert";
 import fc from "fast-check";
 import {
+  AUTHORED_ORIGIN,
   containsExpression,
   extractCelExpression,
   extractExpressions,
@@ -407,5 +408,37 @@ Deno.test("replaceExpressions: a lone expression keeps the evaluated value's typ
       },
     ),
     { numRuns: 200 },
+  );
+});
+
+Deno.test("replaceExpressionsTracked: a delimiter split across two splices is data, whatever their standing", () => {
+  fc.assert(
+    fc.property(
+      arbLiteral,
+      fc.integer({ min: 1, max: 2 }),
+      arbLiteral,
+      fc.boolean(),
+      (prefix, cut, suffix, authored) => {
+        const target = "${{ env.X }}";
+        const result = replaceExpressionsTracked(
+          { v: `${prefix}\${{ inputs.a }}\${{ inputs.b }}${suffix}` },
+          new Map([
+            ["${{ inputs.a }}", target.slice(0, cut)],
+            ["${{ inputs.b }}", target.slice(cut)],
+          ]),
+          ProvenanceMap.authored(),
+          () => authored ? AUTHORED_ORIGIN : { map: ProvenanceMap.data() },
+        );
+        const out = (result.data as { v: string }).v;
+        assertEquals(out, `${prefix}${target}${suffix}`);
+        assert(
+          result.provenance.overlapsData(
+            "v",
+            prefix.length,
+            prefix.length + target.length,
+          ),
+        );
+      },
+    ),
   );
 });

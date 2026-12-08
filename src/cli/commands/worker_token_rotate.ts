@@ -77,7 +77,10 @@ token's remaining time, up to a tenth of the lifetime (at least 40
 seconds), so rotating on a schedule as long as that lifetime never lets
 it lapse. Rotating again retires the old token at once, including for workers a
 running orchestrator has not yet sent the new token. The new token is printed
-once; if that output is lost, read it back with "swamp worker token reveal".`,
+once; if that output is lost, read it back with "swamp worker token reveal",
+which needs admin on access:*. With --server, rotating needs admin on
+access:swamp/worker-token-rotate/<name> or on access:*, so a scheduled job
+can hold a grant for its own tokens only.`,
     )
     .example(
       "Rotate a token and deliver it to its connected workers",
@@ -142,7 +145,7 @@ once; if that output is lost, read it back with "swamp worker token reveal".`,
       throw new UserError(
         `${message}\nThe rotation may already have landed. Read the current token with: swamp worker token reveal ${name} --server ${
           redactServerUrl(server) ?? "<url>"
-        }`,
+        } (needs admin on access:*). Without that, rotate again for a fresh token; that retires the original token at once, including for machines never given the lost one.`,
         error instanceof MalformedServerReplyError ? error.code : undefined,
       );
     }

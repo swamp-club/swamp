@@ -304,11 +304,7 @@ export interface MethodContext {
    */
   createCelEnvironment: () => Environment;
 
-  /**
-   * calls another model's method inline; the caller's extension must declare
-   * the target in manifest dependencies (built-ins, user models and
-   * same-extension calls are exempt). Not available remotely.
-   */
+  /** calls any installed model's method inline. Not available remotely. */
   runModel?: (options: RunModelOptions) => Promise<RunModelResult>;
 
   /**
@@ -665,8 +661,7 @@ export interface ModelDefinition<
 
   /**
    * scoped name of the providing extension, set by the loader at registration;
-   * undefined for built-in and user-authored models. Used for runtime
-   * dependency authorization.
+   * undefined for built-in and user-authored models
    */
   extensionName?: string;
 
