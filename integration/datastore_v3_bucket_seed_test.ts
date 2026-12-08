@@ -49,6 +49,7 @@ import {
   member,
   recordShas,
   restoredCopy,
+  SEED_ID,
   withWorld,
 } from "./datastore_v3_bucket_seed_helpers.ts";
 
@@ -525,14 +526,14 @@ Deno.test({
         world.target(),
         result.cursor,
         scratch,
-        signal,
+        { signal },
       );
       assertEquals(past.restored, true);
       assertEquals(past.commitsPast, 0);
       assertEquals(past.liveServes, []);
       assert(past.restoreMs >= 0);
       assertEquals(
-        (await inspectPublishedV3(world.target(), 0, scratch, signal))
+        (await inspectPublishedV3(world.target(), 0, scratch, { signal }))
           .commitsPast,
         result.commits,
       );
@@ -541,7 +542,7 @@ Deno.test({
           world.target(),
           result.cursor - 1,
           scratch,
-          signal,
+          { signal },
         )).commitsPast,
         1,
       );
@@ -561,9 +562,32 @@ Deno.test({
         world.target(),
         0,
         join(world.root, "count"),
-        AbortSignal.timeout(60_000),
+        { signal: AbortSignal.timeout(60_000) },
       );
       assertEquals(past.restored, false);
     }, { empty: true });
+  },
+});
+
+Deno.test({
+  name:
+    "inspectPublishedV3: with the run's own seed back on the prefix, as finish and revert leave it, the run reads it and nobody else does (swamp-club#5512)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      const result = await world.seed();
+      const scratch = join(world.root, "count");
+      const signal = AbortSignal.timeout(60_000);
+      const past = await inspectPublishedV3(world.target(), 0, scratch, {
+        signal,
+        seedId: SEED_ID,
+      });
+      assertEquals(past.restored, true);
+      assertEquals(past.commitsPast, result.commits);
+      await assertRejects(
+        () => inspectPublishedV3(world.target(), 0, scratch, { signal }),
+        V3DatastoreBeingSeededError,
+      );
+    });
   },
 });

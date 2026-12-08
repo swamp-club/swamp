@@ -666,7 +666,19 @@ Deno.test("switch then finish, property: whatever late write lands and whenever,
           world.hooks = undefined;
           await freeze.release().catch(() => {});
           if (world.record.state !== "bucket_switched") {
-            await revertSwitchedBucketRun(world.deps);
+            // a live v3 serve refuses the revert until it stops
+            const refused = await revertSwitchedBucketRun(world.deps).then(
+              () => false,
+              (error) => {
+                assert(String(error).includes("v3 serve is running"));
+                return true;
+              },
+            );
+            if (refused) {
+              assert(world.v3.liveServes.length > 0);
+              world.v3.liveServes = [];
+              await revertSwitchedBucketRun(world.deps);
+            }
             await assertBackOnV2(world, `${when} ${kind} stop ${crashAt}`);
             return;
           }
@@ -766,5 +778,48 @@ Deno.test("finishBucketRun: with another swamp process running, a late write ref
     assertEquals(world.record.bucket.finishReverting, undefined);
     assertEquals(world.record.state, "bucket_switched");
     assertEquals(world.config.datastore, "v3");
+  });
+});
+
+Deno.test("finishBucketRun: a v2 re-read that fails refuses and changes nothing, never reverting a migration nothing wrote to (swamp-club#5512)", async () => {
+  await withWorld(async (world) => {
+    const freeze = await world.freeze();
+    await switchBucketRun(freeze, world.deps);
+    world.remote.point = new Error("token expired");
+    const puts = world.events.length;
+    await assertRejects(
+      () => finishBucketRun(world.deps),
+      Error,
+      "could not be read again",
+    );
+    assertEquals(world.record.state, "bucket_switched");
+    assertEquals(world.record.bucket.lateWrites, undefined);
+    assertEquals(
+      world.events.slice(puts).filter((e) => e.startsWith("v3 put")),
+      [],
+    );
+    assertEquals(world.config.datastore, "v3");
+  });
+});
+
+Deno.test("revertSwitchedBucketRun: after a switch it refuses while a v3 serve runs, reopening v3, and otherwise reports v3's own commits, which stay in v3 (swamp-club#5512)", async () => {
+  await withWorld(async (world) => {
+    const freeze = await world.freeze();
+    await switchBucketRun(freeze, world.deps);
+    world.v3.liveServes = ["heartbeats/s1"];
+    await assertRejects(
+      () => revertSwitchedBucketRun(world.deps),
+      Error,
+      "v3 serve is running",
+    );
+    assertEquals((await v3Marker(world)).seed, undefined);
+    assertEquals(world.config.datastore, "v3");
+    assertEquals(world.record.state, "bucket_switched");
+
+    world.v3.liveServes = [];
+    world.v3.commits = 3;
+    const outcome = await revertSwitchedBucketRun(world.deps);
+    assertEquals(outcome, { switched: true, commitsAfterSwitch: 3 });
+    await assertBackOnV2(world, "reverted");
   });
 });

@@ -714,9 +714,19 @@ export async function inspectPublishedV3(
   target: CustomDatastoreConfig,
   cursor: number,
   scratchDir: string,
-  signal?: AbortSignal,
-  now: () => number = Date.now,
+  options: {
+    readonly signal?: AbortSignal;
+    /** the run whose seed marks the prefix while it is read */
+    readonly seedId?: string;
+    readonly now?: () => number;
+  } = {},
 ): Promise<PublishedV3State> {
+  const { signal } = options;
+  const now = options.now ?? Date.now;
+  // a revert or finish has put the run's own seed back before it reads
+  using _allowed = options.seedId === undefined
+    ? undefined
+    : allowV3SeededDatastore(options.seedId);
   const dir = join(scratchDir, `count-${crypto.randomUUID()}`);
   await Deno.mkdir(dir, { recursive: true, mode: 0o700 });
   const started = performance.now();

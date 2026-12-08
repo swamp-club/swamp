@@ -353,7 +353,7 @@ Deno.test("revertMigration: a switched bucket run goes back through the switch's
   await using w = await world();
   await rehearse(w);
   await cutOver(w);
-  await revertMigration(w.setup.repoDir, w.setup.runId, {
+  const report = await revertMigration(w.setup.repoDir, w.setup.runId, {
     scan: () => Promise.resolve([]),
     bucket: {
       markerStore: w.deps.markerStore,
@@ -364,9 +364,19 @@ Deno.test("revertMigration: a switched bucket run goes back through the switch's
         source: w.source,
         service: w.deps.service,
         v3Provider: w.v3Provider,
+        inspectV3ForTesting: () =>
+          Promise.resolve({
+            restored: true,
+            commitsPast: 2,
+            liveServes: [],
+            restoreMs: 1,
+          }),
       },
     },
   });
+  // the switched run went back: v3's own commits are reported, not undone
+  assertEquals(report.commitsAfterSwitch, 2);
+  assertEquals(report.finishedCutover, false);
   const run = await readMigrationRun(w.setup.repoDir, w.setup.runId);
   assertEquals(run?.state, "reverted");
   assertEquals(await w.v2Marker(), undefined);

@@ -81,7 +81,7 @@ import {
   type BucketSwitchRecord,
   type BucketSwitchRevertContext,
   type BucketSwitchState,
-  isSliceBState,
+  isBucketSwitchState,
   revertSwitchedBucketRunFor,
 } from "./bucket_switch.ts";
 import { CalVer } from "../../../domain/models/calver.ts";
@@ -346,7 +346,7 @@ async function readRun(
  * on disk before it returns, file and directory both: a state written ahead of
  * a move must survive a power loss the move survives
  */
-/** the slice B steps persist their run through this, as the runner does */
+/** persists the run record; the bucket switch, finish and revert write through it */
 export function writeMigrationRun(
   repoDir: string,
   run: MigrationRunRecord,
@@ -2056,7 +2056,7 @@ export async function revertBucketRun(
 ): Promise<RevertReport> {
   if (
     run.state !== "freezing" && run.state !== "built" &&
-    !isSliceBState(run.state)
+    !isBucketSwitchState(run.state)
   ) {
     throw new MigrationRefusedError(
       `Migration run ${run.runId} is ${run.state}; this release cannot revert it.`,
@@ -2091,7 +2091,7 @@ export async function revertBucketRun(
     );
   }
   // a seeded or switched run keeps its lock for its nonce: that lock is no live freeze
-  if (isSliceBState(run.state)) {
+  if (isBucketSwitchState(run.state)) {
     return await revertSwitchedBucketRunFor(repoDir, run, deps);
   }
   const nonce = run.bucket?.nonce;

@@ -7293,13 +7293,16 @@ with the push re-read and the seed check (older binaries ignore `seed` too).
 On a FileLock with its same-host pid check, a retained lock holds only
 against other hosts; bucket locks have no such rule.
 
-**Finish** runs the late-write check again.
+**Finish** runs the late-write check again. A v2 re-read that fails refuses
+and changes nothing: at finish, unlike at the switch, a late write can revert.
 - Nothing changed: it records `finished`. The moved marker, the kept locks
   and every v2 object stay; deleting the objects is a separate step. A re-run
   finds the run finished, and a finished run cannot be reverted.
 - A late write: it goes back only when v3 provably holds nothing of its own.
-  1. Record the intent, then put the seed back first, so no new v3 open can
-     write while it looks.
+  1. Refuse while another swamp process runs on this machine, as revert does:
+     one that opened v3 before the seed returns could still commit. Record
+     the intent, then put the seed back first, so no new v3 open can write
+     while it looks.
   2. Restore the published lineage afresh (`inspectPublishedV3`), never a
      local copy that may lag the head, and give the restore's time.
   3. Refuse, reopening v3 as it was, when nothing was restored (its commits
@@ -7310,10 +7313,13 @@ against other hosts; bucket locks have no such rule.
      the v3 commits.
   4. Only then revert, reopening v2.
 
-**Revert** frees every recorded lock nonce (a retain may have landed before it
-failed), and whenever the switch was recorded puts the seed back with the
+**Revert**, whenever the switch was recorded, puts the seed back with the
 idempotent `restoreV3SeedMarker`, so the abandoned prefix refuses ordinary
-opens again, and restores `.swamp.yaml`. It sets the checkout's v3 copy
+opens again. Once the seed had been cleared, it then restores the published
+lineage, reading it as the run's own seed allows: a live v3 serve refuses,
+reopening v3, and v3's own commits since the switch are reported, staying in
+v3. It frees every recorded lock nonce (a retain may have landed before it
+failed) and restores `.swamp.yaml`. It sets the checkout's v3 copy
 aside, and last puts back the v2 marker the freeze replaced, from the run
 record, only while the marker still carries the run's nonce. The v3 prefix is
 left inert.
