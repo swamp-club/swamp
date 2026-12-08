@@ -52,8 +52,8 @@ async function removeQuietly(path: string): Promise<void> {
 }
 
 /**
- * the decoded text of the bytes spooled, as one TextDecoder streaming over them
- * with no flush, so a sequence cut off at the end is dropped, as the whole decode drops it
+ * the decoded text of the bytes spooled, as one unflushed decode of all of them,
+ * so a sequence cut off at the end is dropped, as the whole decode drops it
  */
 export class SpooledStdout implements LongTextSource, AsyncDisposable {
   readonly [LONG_TEXT_SOURCE] = true as const;

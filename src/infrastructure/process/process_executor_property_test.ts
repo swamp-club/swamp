@@ -117,10 +117,7 @@ Deno.test("streamLines: normalizeCrlf output equals the LF form of the input", a
   );
 });
 
-/**
- * reference collector that streamLines must match; one decode of all the bytes,
- * as Deno's streaming decoder drops a BOM that starts a later chunk
- */
+/** reference collector that streamLines must match, decoding all the bytes at once */
 async function referenceLines(
   pieces: readonly Uint8Array[],
   normalizeCrlf: boolean,

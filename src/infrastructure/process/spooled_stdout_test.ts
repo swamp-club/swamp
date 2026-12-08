@@ -182,7 +182,7 @@ Deno.test("StdoutSpoolWriter: a BOM starting a later write is counted and read b
     const spool = await writer.finish();
     try {
       const expected = new TextDecoder().decode(Uint8Array.from(writes.flat()));
-      assertEquals(expected, "a﻿bc");
+      assertEquals(expected, "a\ufeffbc");
       assertEquals(spool.units, expected.length);
       assertEquals(readLongText(spool), expected);
       assertEquals([...spool.textSlices(2)].join(""), expected);

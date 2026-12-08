@@ -38,13 +38,13 @@ Deno.test("Utf8StreamDecoder: strips a leading BOM after empty reads", () => {
 });
 
 Deno.test("Utf8StreamDecoder: keeps a BOM that starts a later read", () => {
-  assertEquals(decodeReads([[0x00], [0xef, 0xbb, 0xbf]]), "\u0000﻿");
+  assertEquals(decodeReads([[0x00], [0xef, 0xbb, 0xbf]]), "\u0000\ufeff");
 });
 
 Deno.test("Utf8StreamDecoder: keeps a second BOM after a leading one", () => {
   assertEquals(
     decodeReads([[0xef, 0xbb, 0xbf], [0xef, 0xbb, 0xbf, 0x61]]),
-    "﻿a",
+    "\ufeffa",
   );
 });
 

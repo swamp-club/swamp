@@ -185,8 +185,8 @@ Deno.test("streamLines: a BOM starting a later read reaches onLine as it reaches
   const lines: string[] = [];
   const result = await streamLines(stream, (line) => lines.push(line));
 
-  assertEquals(result, "\u0000﻿\nb");
-  assertEquals(lines, ["\u0000﻿", "b"]);
+  assertEquals(result, "\u0000\ufeff\nb");
+  assertEquals(lines, ["\u0000\ufeff", "b"]);
   assertEquals(lines.join("\n"), result);
 });
 

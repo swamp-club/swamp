@@ -17,10 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * a streaming UTF-8 decode, never flushed, that matches one decode of all the
- * bytes: Deno's streaming TextDecoder drops a BOM that starts a later chunk
- */
+/** one unflushed decode, read by read; Deno's streaming decoder drops a BOM starting a later chunk */
 export class Utf8StreamDecoder {
   readonly #decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   #started = false;
