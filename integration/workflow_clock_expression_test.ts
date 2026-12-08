@@ -197,7 +197,6 @@ Deno.test("clock expressions: a workflow step reads the clock when it runs, and 
     const run = await runWorkflow(repo, dir, workflow.name);
     const after = Date.now();
     assertEquals(run.status, "succeeded", JSON.stringify(run.toData()));
-    // the guard is true, so only the unguarded step ran
     assertEquals(executions.map((e) => e.label), ["nightly"]);
     assertReadWithin(executions[0], before, after);
 

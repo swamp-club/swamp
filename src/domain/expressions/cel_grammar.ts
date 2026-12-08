@@ -54,11 +54,7 @@ const EVALUATION_GRAMMAR = new Environment({
   enableOptionalTypes: true,
 });
 
-/**
- * knows CEL's standard functions, literal and the clock, but not the namespace
- * receivers (data.latest, file.contents), so only expressions that read no root
- * identifier are checked with it
- */
+/** has no namespace receivers, so only root-free expressions are checked with it */
 const CONSTANT_CHECKER = new Environment({
   unlistedVariablesAreDyn: true,
   enableOptionalTypes: true,
