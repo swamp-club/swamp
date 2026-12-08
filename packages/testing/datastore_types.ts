@@ -109,9 +109,9 @@ export interface DatastoreSyncOptions {
    */
   relPath?: string;
   /**
-   * For `fetchContent`: a "migration in progress" format marker (its
-   * `migrating.nonce` set) passes only when that nonce equals this. Every
-   * other marker, nonce and caller still refuses as before.
+   * For `fetchContent`: the migration run's own format marker passes only
+   * with this nonce, as its `migrating.nonce` or, once moved, its top-level
+   * `nonce`. Every other marker, nonce and caller still refuses as before.
    */
   migrationNonce?: string;
   /** Domain-level sync context, passed when the extension advertises scopedSync. */
@@ -301,9 +301,9 @@ export interface ControlPlaneCandidate {
 /** Options for {@link DatastoreSyncService.readRemoteIndex}. */
 export interface RemoteIndexOptions {
   /**
-   * A "migration in progress" format marker passes the strict format read
-   * only when its `migrating.nonce` equals this; every other marker, nonce
-   * and caller still refuses.
+   * The migration run's own format marker passes the strict format read
+   * only with this nonce, as its `migrating.nonce` or, once moved, its
+   * top-level `nonce`; every other marker, nonce and caller still refuses.
    */
   readonly migrationNonce?: string;
   readonly namespace?: string;

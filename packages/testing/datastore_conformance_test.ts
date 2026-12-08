@@ -1261,44 +1261,56 @@ function withControlPlane(
   });
 }
 
+/** a break applied to the second service and every one reconnected on its cache */
+function withEverySecond(
+  fixture: InMemoryRoundTripFixture,
+  wrap: (service: DatastoreSyncService) => DatastoreSyncService,
+): SyncServiceRoundTripFixture {
+  const reconnect = fixture.reconnectSecond;
+  return {
+    ...withSecond(fixture, wrap(fixture.second.service)),
+    ...(reconnect ? { reconnectSecond: () => wrap(reconnect()) } : {}),
+  };
+}
+
 /** Each read method dropping the migration nonce it was given. */
 function migrationNonceBreaks(): BrokenImplementation[] {
   return [
     {
       caseName: "migration-nonce-remote-index",
       bug: "readRemoteIndex drops the migration nonce",
-      breakFixture: (fixture) => {
-        const service = fixture.second.service;
-        return withSecond(fixture, {
+      breakFixture: (fixture) =>
+        withEverySecond(fixture, (service) => ({
           ...service,
           readRemoteIndex: (options?: RemoteIndexOptions) =>
             service.readRemoteIndex!({ ...options, migrationNonce: undefined }),
-        });
-      },
+        })),
     },
     {
       caseName: "migration-nonce-control-plane",
       bug: "readControlPlane drops the migration nonce",
       breakFixture: (fixture) =>
-        withControlPlane(
-          fixture,
-          (read, options) => read({ ...options, migrationNonce: undefined }),
-        ),
+        withEverySecond(fixture, (service) => ({
+          ...service,
+          readControlPlane: (options?: ControlPlaneSnapshotOptions) =>
+            service.readControlPlane!({
+              ...options,
+              migrationNonce: undefined,
+            }),
+        })),
     },
     {
       caseName: "migration-nonce-fetch",
       bug: "fetchContent drops the migration nonce",
-      breakFixture: (fixture) => {
-        const service = fixture.second.service;
-        return withSecond(fixture, {
+      breakFixture: (fixture) =>
+        withEverySecond(fixture, (service) => ({
           ...service,
           fetchContent: (relPath: string, options?: DatastoreSyncOptions) =>
             service.fetchContent!(relPath, {
               ...options,
               migrationNonce: undefined,
             }),
-        });
-      },
+        })),
     },
   ];
 }

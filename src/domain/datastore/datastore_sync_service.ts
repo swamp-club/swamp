@@ -90,8 +90,8 @@ export interface DatastoreSyncOptions {
   relPath?: string;
   context?: SyncContext;
   /**
-   * for fetchContent: a "migration in progress" format marker passes only when
-   * its migrating.nonce equals this; every other marker and caller still refuses
+   * for fetchContent: the run's own marker passes only with this nonce, as its
+   * migrating.nonce or a moved marker's top-level nonce; all else refuses
    */
   migrationNonce?: string;
   /**
@@ -276,7 +276,10 @@ export interface ControlPlaneCandidate {
 export interface RemoteIndexOptions {
   readonly namespace?: string;
   readonly signal?: AbortSignal;
-  /** a "migration in progress" format marker passes only with its own nonce */
+  /**
+   * the run's own marker passes the strict read with its nonce: a migrating
+   * marker's migrating.nonce, or a moved marker's top-level nonce
+   */
   readonly migrationNonce?: string;
 }
 
