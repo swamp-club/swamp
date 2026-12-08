@@ -992,8 +992,7 @@ Deno.test("serve root units: an inline model.method.run whose lock push fails ha
         payload: LOCKED_RUN,
       });
     });
-    // the unpublished version keeps its record and loses its marks before the
-    // behavior lock goes
+    // the failed push's recorded version is cleared from the next unlocked push
     assertEquals(timeline, [
       "pull",
       "release",

@@ -203,13 +203,13 @@ export const datastoreSyncCommand = new Command()
     const engine = await peekRepoDatastoreEngine(repoDirOption);
     const confirm = !!(options.yes || options.confirm);
 
-    // before the global lock, which the behavior locks this takes wait on
     if (mode === "push" && !confirm) {
       const pending = recordedVersionsPendingRefusal(
         await recordedVersionCount(repoDirOption),
       );
       if (pending) throw pending;
     }
+    // before the global lock, which the behavior locks this takes wait on
     const recordedVersions = publishesRecordedVersions(mode, confirm)
       ? await publishRecordedVersionsBeforeSync({
         repoDir: repoDirOption,

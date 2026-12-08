@@ -45,7 +45,7 @@ export interface DatastoreSyncData {
   filesPushed?: number;
   filesPulled?: number;
   filesHydrated?: number;
-  /** recorded data versions the datastore confirmed under their locks */
+  /** recorded data versions published under their behavior locks */
   recordedVersionsPublished?: number;
   /** recorded data versions dropped: another run wrote the same number */
   recordedVersionsDropped?: number;

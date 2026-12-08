@@ -1376,8 +1376,6 @@ async function onWarnings(
 
 const PASSED_DEADLINE = "passed its deadline";
 
-// a push past its deadline keeps the behavior lock up to one more sync timeout
-// while its upload may still land, so no other clone pulls first meanwhile
 for (const twoPhaseSync of [true, false]) {
   Deno.test(`acquireModelLocks: a push past its deadline holds the lock until its upload lands; a whole late push counts as published and the next run reads that version (twoPhaseSync=${twoPhaseSync})`, async () => {
     const held = holdUploads();
@@ -1786,3 +1784,41 @@ Deno.test("acquireModelLocks: a push with no versions that finishes after its de
     await Promise.all(held.state.inflight);
   }
 });
+
+for (const twoPhaseSync of [true, false]) {
+  Deno.test(`publishRecordedVersions: a republish that fails leaves the recorded version unmarked, so an unlocked push keeps the version another clone then writes (twoPhaseSync=${twoPhaseSync})`, async () => {
+    await withClones(twoPhaseSync, async (c) => {
+      await saveAndPush(c.repoA, c.modelId, '{"by":"base"}');
+      const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}', {
+        dataIds: true,
+      });
+      try {
+        c.remote.failNext(twoPhaseSync ? "prepare" : "push");
+        await assertRejects(() => a.flush());
+      } finally {
+        await a.close();
+      }
+      const sync = await openUnlocked(c.repoA);
+      try {
+        c.remote.failNext(twoPhaseSync ? "prepare" : "push");
+        assertEquals((await sync.publishRecorded()).left, 1);
+      } finally {
+        await sync.close();
+      }
+      const b = await lockAndSave(c.repoB, c.modelId, '{"by":"b"}');
+      try {
+        await b.flush();
+      } finally {
+        await b.close();
+      }
+      assertEquals(b.version, a.version);
+      const later = await openUnlocked(c.repoA);
+      try {
+        await later.pushUnlocked();
+      } finally {
+        await later.close();
+      }
+      assertEquals(remoteBody(c.remote, c.modelId, b.version), '{"by":"b"}');
+    });
+  });
+}

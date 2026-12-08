@@ -2991,7 +2991,7 @@ function heldForOtherRunsMessage(
 }
 
 export interface DeferredPublishOutcome {
-  /** recorded versions the datastore confirmed */
+  /** recorded versions published */
   readonly published: number;
   /** recorded versions dropped because another clone wrote the same number */
   readonly dropped: number;
@@ -3602,7 +3602,7 @@ async function clearUnconfirmedMarks(
     await syncService.clearDirty([...rels]);
   } catch (error) {
     logger
-      .debug`Clearing the marks of unpublished data versions failed: ${error}`;
+      .warn`Clearing the dirty marks of unpublished data versions failed, so a push from this checkout that takes no behavior lock may send them unchecked: ${error}`;
   }
 }
 
@@ -4064,7 +4064,6 @@ export async function acquirePublishLocksOrDefer(
 export interface RecordedVersionsOutcome extends DeferredPublishOutcome {
   /** versions still recorded, which a push without their lock must not send */
   readonly left: number;
-  /** the behaviors those versions belong to */
   readonly leftBehaviors?: readonly string[];
 }
 
@@ -5033,6 +5032,7 @@ export async function acquireModelLocks(
     // fail the run
     let failure: unknown;
     let outcome: DeferredPublishOutcome = { published: 0, dropped };
+    let deferredSettled = false;
     try {
       const unconfirmed = await publish();
       const ownLeft = unconfirmed.filter((w) => ownKeys.has(versionKey(w)));
@@ -5043,6 +5043,7 @@ export async function acquireModelLocks(
           .warn`${deferredLeft} data version(s) an earlier run left are not confirmed on the datastore yet; the next run that locks the behavior on this host publishes them again.`;
       } else {
         await settleDeferred();
+        deferredSettled = true;
         outcome = { published: toPublish.filter(isDeferred).length, dropped };
       }
       if (ownLeft.length > 0) {
@@ -5051,25 +5052,33 @@ export async function acquireModelLocks(
     } catch (error) {
       failure = error;
     }
-    // a refused push already discarded the run's versions and settled their
-    // marks; a refusal of the credentials keeps none, as a later lock would be
-    // refused the same way
-    if (
+    // a refused push already discarded the staged versions and settled their
+    // marks; a refusal of the credentials keeps no record of the run's own, as
+    // a later lock would be refused the same way
+    const ownKept = !(
       ownUnconfirmed.length === 0 || failure instanceof ModelLockLostError ||
       isDatastoreAuthorizationError(failure)
-    ) {
+    );
+    if (!ownKept) {
       try {
         await removePendingPublishes(cachePath, ownRecords);
       } catch (error) {
         logger
           .warn`Removing the record of this run's published data failed: ${error}`;
       }
-    } else {
-      // a version left unrecorded keeps its marks, the only way it still
-      // reaches the datastore
-      const recordedKeys = new Set(ownRecorded.map(versionKey));
+    }
+    if (!(failure instanceof ModelLockLostError)) {
+      // staging marked every version it sent; one still recorded loses that
+      // mark, and one left unrecorded keeps it, the only way it still goes up
+      const ownRecordedKeys = new Set(ownRecorded.map(versionKey));
+      const stillRecorded = [
+        ...(ownKept
+          ? ownUnconfirmed.filter((w) => ownRecordedKeys.has(versionKey(w)))
+          : []),
+        ...(deferredSettled ? [] : toPublish.filter(isDeferred)),
+      ];
       await clearUnconfirmedMarks(
-        ownUnconfirmed.filter((w) => recordedKeys.has(versionKey(w))),
+        stillRecorded,
         publishContext.unifiedDataRepo,
         syncService,
         cachePath,
