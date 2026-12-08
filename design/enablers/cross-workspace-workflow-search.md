@@ -168,8 +168,10 @@ applied: it configures the searching process, not another workspace.
 - **Precedence.** As `CompositeWorkflowRepository` does: a workflow in
   `workflows/` wins a name over one in this folder, and within it the first in
   walk order wins. Precedence is applied in the scan, before the query, so a
-  shadowed copy never matches. A folder that resolves to `workflows/` is not
-  walked twice, and a folder above `workflows/` (such as `.`) skips it.
+  shadowed copy never matches. When the folder is `workflows/` or lies above
+  it (such as `.`), the walk reads `workflows/` like the local repository
+  does, nested and non-`workflow-*` files included, and skips only the files
+  the `workflows/` listing already read.
 - **Limits.** The folder shares the file, entry, depth and byte limits with
   `workflows/`, but a limit it crosses drops only its own summaries: the
   workspace stays `scanned` with the `workflows/` results, and the folder is

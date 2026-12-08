@@ -22,7 +22,7 @@ import {
   promises as fsPromises,
   type Stats,
 } from "node:fs";
-import { isAbsolute, join, resolve } from "@std/path";
+import { basename, isAbsolute, join, resolve } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import {
   isAlias,
@@ -135,7 +135,7 @@ export async function listExtensionWorkflowFiles(
   workflowsDir: string,
   limits: DefinitionScanLimits,
   listedBefore: { readonly files: number; readonly entries: number },
-  skipDir?: string,
+  alreadyListed?: ReadonlySet<string>,
 ): Promise<DefinitionListing> {
   const listing = await listYamlTree(
     workflowsDir,
@@ -143,7 +143,7 @@ export async function listExtensionWorkflowFiles(
     (name) =>
       EXTENSION_WORKFLOW_FILE.test(name) && !MANIFEST_FILENAMES.has(name),
     listedBefore,
-    skipDir,
+    alreadyListed,
   );
   if (listing.kind === "too_large") return listing;
   return {
@@ -159,7 +159,7 @@ async function listYamlTree(
   limits: DefinitionScanLimits,
   include: (name: string) => boolean,
   listedBefore: { readonly files: number; readonly entries: number },
-  skipDir?: string,
+  alreadyListed?: ReadonlySet<string>,
 ): Promise<DefinitionListing> {
   const files: DefinitionFileListing[] = [];
   let entriesSeen = listedBefore.entries;
@@ -184,12 +184,12 @@ async function listYamlTree(
     for (const entry of sortDirEntriesByName(entries)) {
       const path = join(dir, entry.name);
       if ((entry.isFile || entry.isSymlink) && include(entry.name)) {
+        if (alreadyListed?.has(path)) continue;
         if (listedBefore.files + files.length >= limits.maxFiles) {
           return { name: "files", value: limits.maxFiles };
         }
         files.push({ path, pathSegments });
       } else if (entry.isDirectory) {
-        if (path === skipDir) continue;
         if (pathSegments.length + 1 > limits.maxDepth) {
           return { name: "depth", value: limits.maxDepth };
         }
@@ -568,8 +568,6 @@ type ExtensionWorkflowsDir =
     readonly kind: "found";
     readonly dir: string;
     readonly folder: string;
-    /** workflows/, skipped when it lies below dir so no file is read twice */
-    readonly skipDir: string | undefined;
   }
   | {
     readonly kind: "unsearched";
@@ -583,7 +581,6 @@ type ExtensionWorkflowsDir =
 async function resolveExtensionWorkflowsDir(
   realFolder: string,
   configured: unknown,
-  primaryDir: string,
 ): Promise<ExtensionWorkflowsDir> {
   // a falsy value falls back to the default, as resolveWorkflowsDir reads it
   if (configured && typeof configured !== "string") {
@@ -636,12 +633,25 @@ async function resolveExtensionWorkflowsDir(
     if (hasProcessWideIoErrorCode(error)) throw error;
     return unsearched("unreadable");
   }
-  const primaryReal = await Deno.realPath(primaryDir).catch(() => undefined);
-  if (real === primaryReal) return { kind: "none" };
-  return { kind: "found", dir: real, folder, skipDir: primaryReal };
+  return { kind: "found", dir: real, folder };
 }
 
 const NOT_A_STRING = "(not a string)";
+
+/** the extension walk reads workflows/ too when it lies below, minus these */
+async function realPathsOf(
+  primaryDir: string,
+  files: readonly DefinitionFileListing[],
+): Promise<ReadonlySet<string>> {
+  let real: string;
+  try {
+    real = await Deno.realPath(primaryDir);
+  } catch (error) {
+    if (hasProcessWideIoErrorCode(error)) throw error;
+    return new Set();
+  }
+  return new Set(files.map((file) => join(real, basename(file.path))));
+}
 
 /** checks names only: neither the sources file nor a lockfile is read */
 async function unsearchedExtensionFolders(
@@ -953,7 +963,6 @@ export async function scanWorkspace(
       const extension = await resolveExtensionWorkflowsDir(
         realFolder,
         marker.workflowsDir,
-        workflowsDir,
       );
       if (extension.kind === "unsearched") {
         unsearched.push(extension.unsearched);
@@ -971,7 +980,7 @@ export async function scanWorkspace(
               files: listedBefore.files + listing.files.length,
               entries: listing.entries,
             },
-            extension.skipDir,
+            await realPathsOf(workflowsDir, listing.files),
           );
         } catch (error) {
           if (hasProcessWideIoErrorCode(error)) throw error;

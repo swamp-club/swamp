@@ -485,13 +485,19 @@ Deno.test("listExtensionWorkflowFiles: every listed path lies under the folder w
   });
 });
 
-Deno.test("WorkflowScanSource: a workflowsDir naming workflows/ is not listed twice", async () => {
+Deno.test("WorkflowScanSource: a workflowsDir naming workflows/ reads its other files as the local repo does, and no file twice", async () => {
   await withTempDir(async (dir) => {
     await makeRepo(dir, marker("workflows"));
     await writeWorkflow(dir, "a");
+    await write(join(dir, "workflows", "workflow-bad.yaml"), "name: [x\n");
     await write(join(dir, "workflows", "other.yaml"), workflowYaml("other"));
+    await write(
+      join(dir, "workflows", "sub", "deep.yaml"),
+      workflowYaml("deep"),
+    );
     const result = scanned(await scan(dir));
-    assertEquals(names(result), ["a"]);
+    assertEquals(names(result), ["a", "other", "deep"]);
+    assertEquals(result.brokenFiles, 1);
     assertEquals(result.unsearched, undefined);
   });
 });
@@ -707,14 +713,15 @@ Deno.test({
   },
 });
 
-Deno.test("WorkflowScanSource: with a workflowsDir of ., workflows/ is not walked a second time", async () => {
+Deno.test("WorkflowScanSource: with a workflowsDir of ., files below workflows/ are found and its listed files are not read twice", async () => {
   await withTempDir(async (dir) => {
     await makeRepo(dir, marker("."));
     await writeWorkflow(dir, "a");
     await write(join(dir, "workflows", "workflow-bad.yaml"), "name: [x\n");
+    await write(join(dir, "workflows", "sub", "c.yaml"), workflowYaml("c"));
     await write(join(dir, "flows", "b.yaml"), workflowYaml("b"));
     const result = scanned(await scan(dir));
-    assertEquals(names(result), ["a", "b"]);
+    assertEquals(names(result).sort(), ["a", "b", "c"]);
     assertEquals(result.brokenFiles, 1);
   });
 });

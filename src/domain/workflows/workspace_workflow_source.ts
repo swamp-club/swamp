@@ -28,7 +28,7 @@ import type { WorkflowSummary } from "./workflow_summary.ts";
 export type UnsearchedWorkflowFolder =
   | {
     readonly kind: "workflows_dir";
-    /** the extension-workflows folder, as the marker names it or the default */
+    /** as the marker names it, else the default; a placeholder when not a string */
     readonly folder: string;
     readonly reason: "outside_workspace" | "unreadable";
   }
@@ -40,7 +40,7 @@ export type UnsearchedWorkflowFolder =
   }
   /** source extensions are resolved only by loading them */
   | { readonly kind: "extension_sources" }
-  /** a pulled extension holds a workflows folder */
+  /** a pulled extension's workflows folder has an entry, or one could not be ruled out */
   | { readonly kind: "pulled_extensions" };
 
 export type WorkspaceWorkflows =
