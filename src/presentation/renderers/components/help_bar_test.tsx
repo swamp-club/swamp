@@ -56,7 +56,7 @@ Deno.test({
 });
 
 Deno.test({
-  name: "HelpBar: a legend follows the picker's hints",
+  name: "HelpBar: a legend leads the picker's hints",
   ...inkTestOptions,
   fn: () => {
     const { lastFrame } = render(
@@ -65,7 +65,7 @@ Deno.test({
 
     assertEquals(
       lastFrame(),
-      "↑/↓ navigate  Enter select  Esc cancel  ! untrusted workspace",
+      "! untrusted workspace  ↑/↓ navigate  Enter select  Esc cancel",
     );
   },
 });

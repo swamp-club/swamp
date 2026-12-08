@@ -44,11 +44,10 @@ Log output groups results by workspace. Each picker row leads with the
 definition name, then its type, then the workspace cut to 16 characters in the
 middle; the workspace is left out when every result comes from one workspace. A
 row from an untrusted workspace starts with `!`, explained in the help bar.
-After it closes the command
-lists skipped workspaces, each with a plain-English reason, and broken-file
-counts. When no workspace could be searched, it prints those skips instead of
-opening the picker. JSON output keeps each skip's reason code and has this
-shape:
+After the picker closes the command lists skipped workspaces, each with a
+plain-English reason, and broken-file counts. When no workspace could be
+searched, it prints those skips instead of opening the picker. JSON output keeps
+each skip's reason code and has this shape:
 
 ```json
 {

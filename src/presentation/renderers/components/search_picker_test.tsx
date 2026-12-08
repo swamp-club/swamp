@@ -179,7 +179,7 @@ Deno.test({
       );
       assertStringIncludes(
         withLegend.lastFrame() ?? "",
-        "Esc cancel  ! untrusted workspace",
+        "! untrusted workspace  ↑/↓ navigate",
       );
       assertEquals((without.lastFrame() ?? "").includes("untrusted"), false);
     } finally {
