@@ -2987,7 +2987,7 @@ export async function handleWorkerTokenRotate(
   _controller: AbortController,
   principal: Principal | null,
 ): Promise<void> {
-  // an access:* admin passes through the admin fallback
+  // an access:* grant matches this resource too, so access:* admins keep it
   if (
     !authorizeOrReject(
       socket,

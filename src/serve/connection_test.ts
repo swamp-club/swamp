@@ -5031,7 +5031,7 @@ Deno.test("authorizeOrReject: worker.token.reveal requires admin on access:*", a
   assertEquals((msg.error as Record<string, unknown>).code, "unauthorized");
 });
 
-Deno.test("authorizeOrReject: worker.token.rotate requires admin on the token's rotate resource or access:*", async () => {
+Deno.test("authorizeOrReject: worker.token.rotate is refused without a grant on the rotate resource or access:*", async () => {
   const mock = createMockSocket();
   const active = new Map<string, AbortController>();
   using ctx = makeCtx(modeTokenConfig, []);
@@ -5079,15 +5079,23 @@ async function sendWorkerRequest(
   const mock = createMockSocket();
   const active = new Map<string, AbortController>();
   using ctx = makeCtx(modeTokenConfig, grants);
+  // no token definition exists, so a rotation past authorization is not found
+  const repoContext = {
+    ...stubRepoContext,
+    definitionRepo: {
+      ...stubRepoContext.definitionRepo,
+      findByName: () => Promise.resolve(null),
+    },
+  } as unknown as ConnectionContext["repoContext"];
   handleMessage(
     mock as unknown as WebSocket,
-    ctx,
+    { ...ctx, repoContext },
     active,
     makeEvent(JSON.stringify(request)),
     testPrincipal,
   );
   await waitFor(() => mock.sent.length >= 1, "worker request answered");
-  // a request past authorization writes into the repo dir; let it finish
+  // let the handler finish before the repo dir is removed
   await waitFor(() => active.size === 0, "worker request settled");
   return parseSent(mock);
 }
@@ -5098,13 +5106,20 @@ function errorCode(msg: Record<string, unknown>): unknown {
     : undefined;
 }
 
+function assertRotateNotFound(msg: Record<string, unknown>): void {
+  assertEquals(errorCode(msg), "worker_token_rotate_failed");
+  assertStringIncludes(
+    String((msg.error as Record<string, unknown>).message),
+    "not found",
+  );
+}
+
 Deno.test("authorizeOrReject: worker.token.rotate passes on admin on that token's rotate resource", async () => {
   const msg = await sendWorkerRequest(
     [rotateGrant("swamp/worker-token-rotate/wt")],
     { type: "worker.token.rotate", id: "wtr-n1", payload: { name: "wt" } },
   );
-  // past authorization: the handler ran and found no such token
-  assertEquals(errorCode(msg), "worker_token_rotate_failed");
+  assertRotateNotFound(msg);
 });
 
 Deno.test("authorizeOrReject: worker.token.rotate is refused for a token outside the grant's prefix", async () => {
@@ -5150,7 +5165,7 @@ Deno.test("authorizeOrReject: a deny on one token's rotate resource refuses an a
     id: "wtr-n8",
     payload: { name: "other" },
   });
-  assertEquals(errorCode(other), "worker_token_rotate_failed");
+  assertRotateNotFound(other);
 });
 
 Deno.test("authorizeOrReject: model.edit requires write on model:<name>", async () => {

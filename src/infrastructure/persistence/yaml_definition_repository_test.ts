@@ -955,8 +955,7 @@ Deno.test("YamlDefinitionRepository.findByName fast path works for name-based fi
   });
 });
 
-// worker token rotation authorizes on the name it looks up, so a case variant
-// must not resolve, even on a case-insensitive filesystem
+// rotation authorizes by name, so a case variant must never resolve
 Deno.test("YamlDefinitionRepository.findByName does not match a case variant of the name", async () => {
   await withTempDir(async (dir) => {
     const repo = new YamlDefinitionRepository(dir);
