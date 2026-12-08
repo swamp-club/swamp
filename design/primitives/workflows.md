@@ -782,7 +782,10 @@ supplies the value.
 
 A run started with `--last-evaluated` replays the evaluated workflow cache,
 whose steps were resolved when it was written, so it runs and records the
-inputs the cache was evaluated with. The cache records them (`evaluatedInputs`,
+inputs the cache was evaluated with. Runtime expressions (`vault`, `env` and
+clock reads such as `now()`) are kept raw in the cache, so a replay reads the
+current clock rather than the time the cache was written
+(`design/enablers/expressions.md`, Clock). The cache records them (`evaluatedInputs`,
 written by `workflow evaluate` and by every fresh run, after type coercion and
 schema defaults; `{}` for a workflow evaluated with none). The cache is read
 once per start, in the libswamp run path, through the supersede deps'
@@ -3275,6 +3278,16 @@ through `workflow.baselineInputs` only for trigger-fired runs, those with a
 (`src/cli/commands/workflow_run.ts`), both get caller inputs over schema
 defaults. The operator supplies inputs, so a manual run that needs a value
 `trigger.inputs` would have supplied passes it with `--input`.
+
+On a scheduled fire, a `trigger.inputs` expression that reads the clock and
+nothing but `env` resolves at fire time (`resolvesOnScheduledFire`,
+`src/domain/workflows/trigger_input_resolver.ts`), so
+`since: "${{ (now() - duration('72h')).format('%F') }}"` gives each fire its own
+rolling window, recorded as the run's input. Every other `trigger.inputs`
+expression reaches a scheduled run as written, as it always has: a fire has no
+payload and binds no vault. A resolved value is not the authored literal, so
+input provenance treats it as data. A catch-up fire reads the clock when it
+runs, not at the slot it makes up for.
 
 #### Webhook Payload Extraction
 

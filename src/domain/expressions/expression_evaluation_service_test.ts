@@ -40,6 +40,7 @@ import { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_
 import {
   authoredConstantsProducing,
   collectAuthoredExpressions,
+  containsClockExpression,
   containsEnvExpression,
   containsRuntimeExpression,
   containsVaultExpression,
@@ -298,6 +299,47 @@ Deno.test("containsVaultExpression returns true for quoted args with spaces", ()
     ),
     true,
   );
+});
+
+Deno.test("containsClockExpression: a free now() call is a clock read wherever it sits", () => {
+  for (
+    const cel of [
+      "now()",
+      "now().format('%F')",
+      "(now() - duration('72h')).format('%Y-%m-%d')",
+      "inputs.prefix + now().format('%T')",
+      "inputs.on ? now() : timestamp(inputs.t)",
+      "now ( )",
+    ]
+  ) {
+    assertEquals(containsClockExpression(cel), true, cel);
+    assertEquals(containsRuntimeExpression(cel), true, cel);
+  }
+});
+
+Deno.test("containsClockExpression: string text, receiver calls and a plain timestamp are not clock reads", () => {
+  for (
+    const cel of [
+      "'now()'",
+      "inputs.now()",
+      "inputs.now",
+      "literal('{{ now() }}')",
+      "timestamp('2026-01-01T00:00:00Z').format('%F')",
+      "run.startedAt",
+    ]
+  ) {
+    assertEquals(containsClockExpression(cel), false, cel);
+  }
+  assertEquals(
+    containsRuntimeExpression("timestamp(inputs.t).format('%F')"),
+    false,
+  );
+});
+
+Deno.test("containsClockExpression: unparseable text falls back to a textual scan outside strings", () => {
+  assertEquals(containsClockExpression("now() +"), true);
+  assertEquals(containsClockExpression("'now()' +"), false);
+  assertEquals(containsClockExpression("inputs.now() +"), false);
 });
 
 Deno.test("containsEnvExpression returns true for env references", () => {
@@ -1356,6 +1398,148 @@ Deno.test("resolveRuntimeExpressionsInDefinition: resolves an env expression the
 
       assertEquals(result.definition.globalArguments.token, "resolved");
     });
+  });
+});
+
+function utcDay(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+Deno.test("evaluateDefinition: a clock read stays raw while its neighbours evaluate, and every runtime resolution reads the clock again", async () => {
+  await withTempDir(async (repoDir) => {
+    const definitionRepo = new YamlDefinitionRepository(repoDir);
+    const service = new ExpressionEvaluationService(definitionRepo, repoDir);
+    const since = "${{ (now() - duration('72h')).format('%Y-%m-%d') }}";
+    const stamp = "${{ now() }}";
+    const definition = Definition.create({
+      name: "clock-model",
+      globalArguments: { region: "${{ 'eu-' + 'west' }}", since, stamp },
+      methods: {
+        execute: { arguments: { run: "echo ${{ now().format('%F') }}" } },
+      },
+    });
+
+    const result = await service.evaluateDefinition(
+      definition,
+      ModelType.create("command/shell"),
+      new RunSensitiveValues(),
+    );
+    assertEquals(result.definition.globalArguments, {
+      region: "eu-west",
+      since,
+      stamp,
+    });
+    assertEquals(
+      result.definition.getMethodArguments("execute").run,
+      "echo ${{ now().format('%F') }}",
+    );
+
+    // the evaluated definition is what a --last-evaluated replay starts from
+    for (let replay = 0; replay < 2; replay++) {
+      const before = Date.now();
+      const runtime = await service.resolveRuntimeExpressionsInDefinition(
+        result.definition,
+        undefined,
+        undefined,
+        result.authoredExpressions,
+      );
+      const after = Date.now();
+      const args = runtime.definition.globalArguments;
+      const resolvedAt = Date.parse(args.stamp as string);
+      assertEquals(resolvedAt >= before && resolvedAt <= after, true);
+      assertEquals(
+        [utcDay(before - 72 * 3_600_000), utcDay(after - 72 * 3_600_000)]
+          .includes(args.since as string),
+        true,
+      );
+      assertEquals(
+        [`echo ${utcDay(before)}`, `echo ${utcDay(after)}`].includes(
+          runtime.definition.getMethodArguments("execute").run as string,
+        ),
+        true,
+      );
+    }
+  });
+});
+
+Deno.test("evaluateDefinition: a clock read that also reads an input is deferred whole and resolved with that input", async () => {
+  await withTempDir(async (repoDir) => {
+    const definitionRepo = new YamlDefinitionRepository(repoDir);
+    const service = new ExpressionEvaluationService(definitionRepo, repoDir);
+    const label = "${{ inputs.prefix + '-' + now().format('%Y') }}";
+    const definition = Definition.create({
+      name: "clock-input-model",
+      globalArguments: { label },
+    });
+    const result = await service.evaluateDefinition(
+      definition,
+      ModelType.create("command/shell"),
+      new RunSensitiveValues(),
+      { prefix: "nightly" },
+    );
+    assertEquals(result.definition.globalArguments.label, label);
+
+    const year = new Date().getUTCFullYear();
+    const runtime = await service.resolveRuntimeExpressionsInDefinition(
+      result.definition,
+      undefined,
+      makeContext({ inputs: { prefix: "nightly" } }),
+      result.authoredExpressions,
+    );
+    assertEquals(
+      [`nightly-${year}`, `nightly-${year + 1}`].includes(
+        runtime.definition.globalArguments.label as string,
+      ),
+      true,
+    );
+  });
+});
+
+Deno.test("resolveRuntimeExpressionsInDefinition: leaves a clock read absent from the authored set as text", async () => {
+  await withTempDir(async (repoDir) => {
+    const definitionRepo = new YamlDefinitionRepository(repoDir);
+    const service = new ExpressionEvaluationService(definitionRepo, repoDir);
+    const definition = Definition.create({
+      name: "injected-clock-model",
+      globalArguments: { note: "${{ now().format('%F') }}" },
+    });
+    const result = await service.resolveRuntimeExpressionsInDefinition(
+      definition,
+      undefined,
+      undefined,
+      new Set<string>(),
+    );
+    assertEquals(
+      result.definition.globalArguments.note,
+      "${{ now().format('%F') }}",
+    );
+  });
+});
+
+Deno.test("resolveAllExpressionsInData: a clock read is not registered with the redactor", async () => {
+  await withTempDir(async (repoDir) => {
+    const definitionRepo = new YamlDefinitionRepository(repoDir);
+    const service = new ExpressionEvaluationService(definitionRepo, repoDir);
+    let addedSecrets = 0;
+    const redactor = new SecretRedactor();
+    const origAdd = redactor.addSecret.bind(redactor);
+    redactor.addSecret = (v: string) => {
+      addedSecrets++;
+      origAdd(v);
+    };
+    const data = {
+      run: "echo ${{ now().format('%F') }}",
+      stamp: "${{ now() }}",
+    };
+    const result = await service.resolveAllExpressionsInData(
+      data,
+      makeContext(),
+      redactor,
+      collectAuthoredExpressions(data),
+    ) as { run: string; stamp: string };
+    assertEquals(addedSecrets, 0);
+    assertEquals(result.run.startsWith("echo 2"), true);
+    assertEquals(redactor.redact(result.stamp), result.stamp);
   });
 });
 

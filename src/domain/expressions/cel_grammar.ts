@@ -28,6 +28,7 @@ import {
   prepareVaultSource,
   rewriteHyphenatedModelRefs,
 } from "./vault_call_syntax.ts";
+import { registerClockFunctions } from "./cel_clock.ts";
 
 export function transformHyphenatedModelRefs(expression: string): string {
   return rewriteHyphenatedModelRefs(expression).text;
@@ -53,16 +54,13 @@ const EVALUATION_GRAMMAR = new Environment({
   enableOptionalTypes: true,
 });
 
-/**
- * knows CEL's standard functions and literal, but not the namespace receivers
- * (data.latest, file.contents), so only expressions that read no root
- * identifier are checked with it
- */
+/** has no namespace receivers, so only root-free expressions are checked with it */
 const CONSTANT_CHECKER = new Environment({
   unlistedVariablesAreDyn: true,
   enableOptionalTypes: true,
 });
 CONSTANT_CHECKER.registerFunction(LITERAL_FUNCTION_SIGNATURE, literal);
+registerClockFunctions(CONSTANT_CHECKER);
 
 /**
  * mixed int and double arithmetic, which the evaluator adds overloads for, does
@@ -88,6 +86,28 @@ function parseForEvaluation(celExpression: string): ASTNode | undefined {
 
 export function parsesAsCel(celExpression: string): boolean {
   return parseForEvaluation(celExpression) !== undefined;
+}
+
+/** undefined when the text does not parse */
+export function callsFreeFunction(
+  celExpression: string,
+  name: string,
+): boolean | undefined {
+  const ast = parseForEvaluation(celExpression);
+  if (ast === undefined) return undefined;
+  return astCallsFreeFunction(ast, name);
+}
+
+function astCallsFreeFunction(node: ASTNode, name: string): boolean {
+  if (node.op === "call" && node.args[0] === name) return true;
+  const visit = (value: unknown): boolean => {
+    if (Array.isArray(value)) return value.some(visit);
+    if (value !== null && typeof value === "object" && "op" in value) {
+      return astCallsFreeFunction(value as ASTNode, name);
+    }
+    return false;
+  };
+  return visit(node.args);
 }
 
 export function freeRoots(celExpression: string): Set<string> | undefined {

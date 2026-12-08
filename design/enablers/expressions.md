@@ -22,8 +22,9 @@ Swamp has three CEL surfaces:
    factory (`src/infrastructure/cel/cel_evaluator.ts`). It also registers
    `literal(string): string`, which returns its argument unchanged, for
    passing another service's template text through (see
-   [Other Services' Template Syntax](#other-services-template-syntax)). The
-   extension baseline does not have it.
+   [Other Services' Template Syntax](#other-services-template-syntax)). It
+   also registers the clock, `now()` and `timestamp.format()` (see
+   [Clock](#clock)). The extension baseline has neither.
 2. **Extension-author-facing**: `createExtensionCelEnvironment()` is the same
    factory without the swamp-internal namespace types. `MethodContext` exposes
    it as `ctx.createCelEnvironment()`, so extension methods can evaluate
@@ -45,7 +46,8 @@ Swamp has three CEL surfaces:
    (resource fields, principal context). The variable list lives in
    `src/domain/access/condition_fields.ts`, shared with the runtime evaluator
    in `policy_snapshot_loader.ts`; how a condition on a field a resource does
-   not carry is decided is in `design/enablers/access-control.md`.
+   not carry is decided is in `design/enablers/access-control.md`. There is
+   no clock either, so a decision never depends on when it is made.
 
 All three share the arithmetic overloads from `registerArithmeticOverloads()`
 (bigint/double mixes), so arithmetic evaluates the same on every surface. They
@@ -57,6 +59,56 @@ JSON mapping): `int` and `uint` become numbers within the safe-integer range
 (bigint beyond it), a timestamp its ISO 8601 string, a duration its CEL string
 (`90s`, `-1.5s`), bytes a base64 string, and an optional its value or null — at
 any depth in a list or map.
+
+## Clock
+
+Workflow and behavior-definition expressions can read the current time
+(`src/domain/expressions/cel_clock.ts`):
+
+- `now()` returns a timestamp. Used bare, it renders as its ISO 8601 / RFC 3339
+  string, the form most APIs take for a `since` argument.
+- An offset is cel-js timestamp arithmetic: `now() - duration('72h')`. A
+  duration string has no day unit, so three days is `72h`. The getters
+  (`getFullYear()`, `getHours(tz)` and the rest) work on any timestamp.
+- `timestamp.format(layout)` and `timestamp.format(layout, tz)` format a
+  timestamp with a strict strftime subset: `%Y %m %d %H %M %S %L`
+  (milliseconds) `%j %a %b %z %F` (`%Y-%m-%d`) `%T` (`%H:%M:%S`) and `%%`.
+  Other text is copied as written. An unsupported directive or a lone
+  trailing `%` fails the evaluation and names it, rather than printing a value
+  nobody asked for. The zone defaults to UTC. A zone argument is an IANA name
+  or a fixed offset such as `+05:30`, the forms the cel-js getters accept, and
+  an unknown zone fails naming it. `%z` is the zone's offset at that instant,
+  with seconds for historical offsets that have them.
+
+  strftime is used rather than Go's reference layout (`2006-01-02`, Sprig and
+  Argo) or LDML tokens (`yyyy-MM-dd`). It is the layout the shell `date`
+  command, Ansible, Jinja and Python use, and it has no trap like LDML's
+  `YYYY`/`DD` (week-year and day-of-year), which reads right for most of a
+  year.
+
+A clock read is a **runtime expression**, like `vault` and `env`
+(`containsClockExpression`): any expression with a free `now()` call. Workflow
+evaluation, the definition pass and the persisted evaluated caches keep it as
+raw `${{ }}`, and it is evaluated when the step or method runs. So
+`swamp workflow evaluate` shows it unresolved, and a `--last-evaluated` replay
+reads the clock again instead of the time the cache was written. Guards and
+assert predicates already evaluate at step time. `swamp workflow evaluate`
+expands a `forEach` itself, so it leaves one whose `in` reads the clock
+unexpanded, to expand when the step runs. A scheduled fire resolves a clock
+read in `trigger.inputs` at fire time (see `design/primitives/workflows.md`,
+Trigger Inputs).
+
+Each evaluation reads its own instant, so two steps of one run can straddle a
+date boundary. `run.startedAt` is the run's fixed instant:
+`timestamp(run.startedAt).format('%F')` agrees across every step of a run.
+
+The clock is absent from grant conditions (above), `swamp data query`
+predicates and workflow-run filters. Those decide over stored records, and a
+result that depended on when it was asked could not be reproduced.
+
+A sensitive field still treats a clock expression as a constant: a layout
+copies its text, so `now().format('hunter2')` would store a cleartext secret,
+and the field refuses it as it refuses `literal('hunter2')`.
 
 ## Behavior Data
 
@@ -643,8 +695,8 @@ at run start.
 ## Definition Evaluation
 
 The CLI and workflow paths share one pass over a behavior definition
-(`evaluateDefinitionExpressions`, `src/domain/expressions/`). Vault, `env`, and
-deferred references are left for the runtime pass.
+(`evaluateDefinitionExpressions`, `src/domain/expressions/`). Vault, `env`,
+clock and deferred references are left for the runtime pass.
 
 `env` is the process environment minus `SWAMP_OAUTH_CLIENT_SECRET` and
 `SWAMP_API_KEY`, matched case-insensitively (`buildEnvContext`,
@@ -675,8 +727,8 @@ the original CEL message and the argument path, rather than handing the method
 `${{ ... }}` text. Global arguments the method reads directly are guarded
 lazily by the Proxy on `context.globalArgs`.
 
-**The runtime pass is scoped to the method being run.** It resolves the `vault`
-and `env` references of the global arguments and of the invoked method's
+**The runtime pass is scoped to the method being run.** It resolves the `vault`,
+`env` and clock references of the global arguments and of the invoked method's
 arguments only (`resolveRuntimeExpressionsInDefinition` with its `methodName`,
 the paths `isDeliveredWithMethod` accepts). Another method's are left as
 authored, and nothing is substituted into them: a reference there is neither

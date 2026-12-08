@@ -112,6 +112,9 @@ export const ALLOWED_OPERATOR_SIGNATURES: readonly string[] = [
 
 export const INTERNAL_FUNCTION_SIGNATURES: readonly string[] = [
   "literal(string): string",
+  "now(): google.protobuf.Timestamp",
+  "google.protobuf.Timestamp.format(string): string",
+  "google.protobuf.Timestamp.format(string, string): string",
   "CelFileNamespace.contents(string, string): dyn",
   "CelDataNamespace.latest(string, string): dyn",
   "CelDataNamespace.version(string, string, int): dyn",

@@ -80,6 +80,7 @@ import {
   ProvenanceMap,
 } from "../expressions/provenance_map.ts";
 import {
+  containsClockExpression,
   containsEnvExpression,
   containsVaultExpression,
 } from "../expressions/expression_evaluation_service.ts";
@@ -1068,12 +1069,15 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           const hasEnv = exprs.some((e) =>
             containsEnvExpression(e.celExpression)
           );
-          // A runtime expression left unresolved is most often one that arrived
-          // as data content rather than being written in the definition — the
-          // runtime pass only resolves author-written references. Say so, rather
-          // than sending the user to check a vault that is working fine.
+          const hasClock = exprs.some((e) =>
+            containsClockExpression(e.celExpression)
+          );
+          // unresolved runtime text is usually data content, never evaluated;
+          // say so rather than blame a working vault
           const hint = hasVault || hasEnv
             ? " (contains a vault.get() or env reference that was not resolved — expression syntax arriving as data content is left as literal text and never evaluated; if you wrote this reference in the definition, check vault configuration and run with --log-level debug for details)"
+            : hasClock
+            ? " (contains a now() call that was not resolved — expression syntax arriving as data content is left as literal text and never evaluated)"
             : "";
           throw new Error(
             `Unresolved expression in globalArguments.${prop}${hint}: ${

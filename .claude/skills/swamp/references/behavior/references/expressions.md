@@ -43,6 +43,27 @@ a global argument the method then fails with
 `Unresolved expression in globalArguments.<field>`. Put such text in a method
 argument instead, where `literal()` passes it through unchanged.
 
+## Current Time
+
+Use `now()` for dates instead of a custom date behavior or a shell `date` step:
+
+```yaml
+since: ${{ (now() - duration('72h')).format('%Y-%m-%d') }} # 3 days ago, UTC
+stamp: ${{ now() }} # RFC 3339, e.g. 2026-12-08T16:26:26.102Z
+local: ${{ now().format('%F %H:%M %z', 'America/New_York') }}
+```
+
+- Offsets use `duration()`, which has no day unit: three days is `'72h'`.
+- `format(layout[, tz])` takes only `%Y %m %d %H %M %S %L %j %a %b %z %F %T %%`
+  (strftime). Any other directive fails the run. The zone defaults to UTC and
+  takes an IANA name or a fixed offset such as `'+05:30'`.
+- `now()` is read when the step or method runs, and again on every
+  `--last-evaluated` replay; `swamp workflow evaluate` shows it unresolved and
+  leaves a `forEach` over it unexpanded. For one instant shared by every step of
+  a workflow run, use `timestamp(run.startedAt)` instead.
+- Not available in grant conditions, `swamp data query` predicates or workflow
+  run filters, and refused in a sensitive field, as a constant would be.
+
 > **Combining two behaviors' data?** An expression that calls `data.*` inside a
 > `map`/`filter`/`exists` lambda, or looks records up with `filter(...)[0]`,
 > belongs in a behavior method — see [joins.md](../../data/references/joins.md).

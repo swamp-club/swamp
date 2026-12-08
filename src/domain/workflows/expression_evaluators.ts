@@ -443,10 +443,8 @@ export class WorkflowExpressionEvaluator {
       if (forEachInExpressions.has(expr.raw)) {
         continue;
       }
-      // trigger.inputs are resolved at fire time (TriggerInputResolver for
-      // webhook runs; static literals for scheduled runs), not during
-      // workflow-body evaluation — leave them raw so a `webhook.*` reference
-      // doesn't evaluate against a context that lacks the payload.
+      // trigger.inputs resolve at fire time, never here: a `webhook.*`
+      // reference would have no payload
       if (isTriggerInputsPath(expr.path)) {
         deferredPaths.add(expr.path);
         continue;

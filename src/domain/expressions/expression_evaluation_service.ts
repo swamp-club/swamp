@@ -81,7 +81,7 @@ import {
   bindingProvenanceOf,
   spliceOrigin,
 } from "./splice_origin.ts";
-import { BINDING_MACROS, freeRoots } from "./cel_grammar.ts";
+import { BINDING_MACROS, callsFreeFunction, freeRoots } from "./cel_grammar.ts";
 import {
   lexSegments,
   maskLiteralCalls,
@@ -123,6 +123,8 @@ const VAULT_PATTERN = /(?<![.\w])vault\b/;
  * the persist phase, where the context also carries the process environment
  */
 const ENV_PATTERN = /(?<![.\w])env\b/;
+
+const NOW_CALL_PATTERN = /(?<![.\w])now\s*\(/;
 
 /**
  * a view of the run's registry when the context carries the run's sensitive
@@ -239,10 +241,20 @@ export function containsEnvExpression(celExpression: string): boolean {
   }
 }
 
+/**
+ * a clock read is runtime so no evaluated workflow or persisted definition
+ * stores its value and a replay reads the clock again
+ */
+export function containsClockExpression(celExpression: string): boolean {
+  return callsFreeFunction(celExpression, "now") ??
+    NOW_CALL_PATTERN.test(stripStringLiterals(celExpression));
+}
+
 export function containsRuntimeExpression(celExpression: string): boolean {
   return isDeferredExpression(celExpression) ||
     containsVaultExpression(celExpression) ||
-    containsEnvExpression(celExpression);
+    containsEnvExpression(celExpression) ||
+    containsClockExpression(celExpression);
 }
 
 /**

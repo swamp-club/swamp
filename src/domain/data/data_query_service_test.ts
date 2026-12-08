@@ -36,6 +36,7 @@ import {
 import { FileSystemUnifiedDataRepository } from "../../infrastructure/persistence/unified_data_repository.ts";
 import {
   computeLatestFlags,
+  createQueryEnvironment,
   type DataQueryOptions,
   DataQueryService,
   type ForeignContentFetcher,
@@ -8679,4 +8680,16 @@ Deno.test("DataQueryService rename forwards: a latest read by the old name scope
   );
   assertEquals(clauses.some((c) => c.includes("data_name")), false);
   catalog.close();
+});
+
+Deno.test("createQueryEnvironment: a query predicate cannot read the clock", () => {
+  const env = createQueryEnvironment();
+  for (
+    const predicate of [
+      'now() > timestamp("2020-01-01T00:00:00Z")',
+      'timestamp("2020-01-01T00:00:00Z").format("%F") == "2020-01-01"',
+    ]
+  ) {
+    assertEquals(env.check(predicate).valid, false, predicate);
+  }
 });

@@ -752,6 +752,9 @@ Deno.test("findLiteralSensitiveGlobalArgs: flags a constant expression, which st
       "${{ 'hunter2' }}",
       "${{ 'hun' + 'ter2' }}",
       "${{ inputs.key }} ${{ literal('hunter2') }}",
+      // a format layout copies its text, so a clock read can carry a secret
+      "${{ now().format('hunter2') }}",
+      "${{ now() }}",
     ]
   ) {
     assertEquals(

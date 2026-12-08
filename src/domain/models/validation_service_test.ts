@@ -2618,7 +2618,34 @@ Deno.test("validateModel accepts a valid CalVer typeVersion", async () => {
 });
 
 Deno.test("validateModel rejects a constant expression calling a function swamp does not have", async () => {
-  for (const message of ["${{ now() }}", "${{ literal(123) }}"]) {
+  for (const message of ["${{ today() }}", "${{ literal(123) }}"]) {
+    const { expressionPaths } = await validateWith(testExprModel, {
+      name: "test-definition",
+      globalArguments: { message },
+    });
+    assertEquals(expressionPaths?.passed, false, message);
+  }
+});
+
+Deno.test("validateModel accepts clock expressions, which read no binding", async () => {
+  for (
+    const message of [
+      "${{ now() }}",
+      "${{ now().format('%F') }}",
+      "${{ (now() - duration('72h')).format('%Y-%m-%d', 'Europe/Paris') }}",
+      "since ${{ now().format('%F') }} at ${{ now().format('%T') }}",
+    ]
+  ) {
+    const { expressionPaths } = await validateWith(testExprModel, {
+      name: "test-definition",
+      globalArguments: { message },
+    });
+    assertEquals(expressionPaths?.passed, true, message);
+  }
+});
+
+Deno.test("validateModel rejects a clock expression with a wrong argument type", async () => {
+  for (const message of ["${{ now(1) }}", "${{ now().format(1) }}"]) {
     const { expressionPaths } = await validateWith(testExprModel, {
       name: "test-definition",
       globalArguments: { message },

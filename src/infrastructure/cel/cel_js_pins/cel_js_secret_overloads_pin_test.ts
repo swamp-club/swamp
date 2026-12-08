@@ -138,14 +138,14 @@ Deno.test(
     assertEquals(functionRefusalSignatures(builtins).length, 56);
     assertEquals(
       functionRefusalSignatures(SWAMP_FUNCTION_SIGNATURES).length,
-      50,
+      54,
     );
     assertEquals(operatorRefusalSignatures().length, 293);
     assertEquals(operatorRefusalSignatures(namespaceTypes).length, 388);
 
     const { registration } = internalEnvironment();
     assertEquals(registration.operators.length, 388);
-    assertEquals(registration.functions.length, 106);
+    assertEquals(registration.functions.length, 110);
   },
 );
 
