@@ -28,7 +28,7 @@ import { UserError } from "../errors.ts";
 export const V3_BUCKET_MIN_EXTENSION_VERSION = "2026.10.16.5";
 
 /** a migration reads through its own freeze marker from this release on */
-export const V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION = "2026.12.08.1";
+export const V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION = "2026.12.08.2";
 
 export const V3_HOSTING_UNSUPPORTED_CODE = "datastore_v3_hosting_unsupported";
 

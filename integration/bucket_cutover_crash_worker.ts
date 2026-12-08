@@ -112,7 +112,7 @@ self.onmessage = async (event: MessageEvent<CrashRequest>) => {
       provider,
       datastorePath: lockRoot,
       markerStore,
-      extension: { name: "@swamp/s3-datastore", version: "2026.12.08.1" },
+      extension: { name: "@swamp/s3-datastore", version: "2026.12.08.2" },
       writtenBy: "test",
       scanProcesses: () => Promise.resolve([]),
       verify: async () => {
