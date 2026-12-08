@@ -156,7 +156,6 @@ interface SuspendedWorkflow {
   runs: WorkflowRun[];
 }
 
-/** rows go by workflow name, then oldest run first */
 function byStartThenId(a: WorkflowRun, b: WorkflowRun): number {
   const at = a.startedAt?.getTime() ?? 0;
   const bt = b.startedAt?.getTime() ?? 0;
@@ -178,8 +177,7 @@ export async function* workflowApprovals(
       yield { kind: "resolving" };
 
       const logger = getLogger(["swamp", "workflow", "approvals"]);
-      // runs first, so a definition is read only when one of its runs is
-      // suspended: with nothing suspended this costs one pass of the run indexes
+      // runs first: with nothing suspended, no definition is read
       const runsByWorkflow = await withSpan(
         "swamp.workflow.suspended_runs.find",
         {},
@@ -210,9 +208,9 @@ export async function* workflowApprovals(
             try {
               workflow = await deps.workflowRepo.findById(workflowId);
             } catch (error) {
-              // findAll skipped a broken definition: one must not fail the listing
+              // one broken definition must not fail the listing
               logger
-                .warn`Skipping suspended runs of workflow ${workflowId}: its definition cannot be read: ${error}`;
+                .warn`Skipping suspended runs of workflow ${workflowId}: its definition cannot be read: ${error}. Run 'swamp doctor workflows --json' to see all errors.`;
               continue;
             }
             // a run whose definition is gone has no gate to list
@@ -220,6 +218,7 @@ export async function* workflowApprovals(
             loaded.push({ workflow, runs: runs.sort(byStartThenId) });
           }
           span.setAttribute("workflows.count", loaded.length);
+          // rows go by workflow name, then oldest run first
           return loaded.sort((a, b) =>
             compareText(a.workflow.name, b.workflow.name)
           );
