@@ -58,6 +58,16 @@ export interface BuiltV3Target {
   readonly records: number;
   /** names whose high-water mark was raised to v2's next-version floor */
   readonly floorsCarried: number;
+  /** names v2 reads at a lower version than their greatest; built as v2 reads them */
+  readonly backwardsLatest: readonly BackwardsLatest[];
+}
+
+export interface BackwardsLatest {
+  readonly type: string;
+  readonly modelId: string;
+  readonly name: string;
+  readonly latest: number;
+  readonly greatest: number;
 }
 
 /** where a build leaves its commit log in its staging directory */
@@ -148,7 +158,13 @@ async function changesForName(
   v2Root: string,
   records: NameRecords,
   changes: ModelChanges,
-): Promise<{ groups: TypedChange[][]; versions: number }> {
+): Promise<
+  {
+    groups: TypedChange[][];
+    versions: number;
+    backwards?: BackwardsLatest;
+  }
+> {
   const groups: TypedChange[][] = [];
   const ordered = [...records.versions.entries()].sort(([a], [b]) => a - b);
   for (const [version, { raw, metadata }] of ordered) {
@@ -168,12 +184,23 @@ async function changesForName(
     });
     groups.push(written);
   }
+  let backwards: BackwardsLatest | undefined;
   if (records.latest !== undefined) {
     const version = await latestVersionOf(
       v2Root,
       records.latest,
       ordered.map(([v]) => v),
     );
+    const greatest = ordered.at(-1)?.[0];
+    if (greatest !== undefined && version < greatest) {
+      backwards = {
+        type: records.type,
+        modelId: records.modelId,
+        name: records.name,
+        latest: version,
+        greatest,
+      };
+    }
     const bytes = await Deno.readFile(join(v2Root, records.latest.path))
       .catch(() => new TextEncoder().encode(String(version)));
     groups.push([
@@ -187,7 +214,11 @@ async function changesForName(
       ),
     ]);
   }
-  return { groups, versions: ordered.length };
+  return {
+    groups,
+    versions: ordered.length,
+    ...(backwards !== undefined ? { backwards } : {}),
+  };
 }
 
 /**
@@ -248,6 +279,7 @@ export async function buildV3Target(
   let versions = 0;
   let records = 0;
   let floorsCarried = 0;
+  const backwardsLatest: BackwardsLatest[] = [];
   try {
     for (const names of byModel.values()) {
       input.signal.throwIfAborted();
@@ -259,6 +291,9 @@ export async function buildV3Target(
         const built = await changesForName(input.v2Root, records, changes);
         for (const group of built.groups) await add(group);
         versions += built.versions;
+        if (built.backwards !== undefined) {
+          backwardsLatest.push(built.backwards);
+        }
       }
       await flush();
     }
@@ -318,5 +353,6 @@ export async function buildV3Target(
     versions,
     records,
     floorsCarried,
+    backwardsLatest,
   };
 }

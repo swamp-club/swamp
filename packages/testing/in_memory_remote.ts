@@ -186,6 +186,7 @@ import type {
   RemoteIndexEntry,
   RemoteIndexOptions,
   RemoteIndexSnapshot,
+  RemoteUnindexedObject,
   RepairUnpushedFilesOptions,
   ReplicaPathStore,
   StoredChunk,
@@ -512,6 +513,12 @@ export interface ConnectOptions {
    * that predates them would.
    */
   migrationRead?: boolean;
+  /**
+   * How `readRemoteIndex` lists objects the index does not name: "listed"
+   * (default), "absent" as an extension that predates it, or "fails" as a
+   * listing the provider could not finish.
+   */
+  unindexedListing?: "listed" | "absent" | "fails";
   /**
    * Whether the service has `readControlPlane`. Default true when the
    * remote has a control plane; false leaves it out.
@@ -2121,6 +2128,26 @@ export function createInMemoryRemote(
             }),
           });
         }
+        // read-only: objects under the namespace the index does not name,
+        // never the sync's own files
+        const unindexed: RemoteUnindexedObject[] = [];
+        for (const [objectKey, bytes] of objects) {
+          if (committed.has(objectKey) || !objectKey.startsWith(prefix)) {
+            continue;
+          }
+          if (
+            ns === undefined &&
+            [...rootKeyEntries.keys()].some((n) =>
+              objectKey.startsWith(`${n}/`)
+            )
+          ) {
+            continue;
+          }
+          const relPath = objectKey.slice(prefix.length);
+          if (isInternalCacheFile(relPath)) continue;
+          unindexed.push({ relPath, objectKey, size: bytes.length });
+        }
+        const listing = connectOptions?.unindexedListing ?? "listed";
         return Promise.resolve({
           fingerprint: String(commitSeq),
           // One index object, at one global sequence: another namespace's
@@ -2131,6 +2158,14 @@ export function createInMemoryRemote(
           entries: (async function* () {
             yield* entries;
           })(),
+          ...(listing === "absent" ? {} : {
+            unindexed: (async function* () {
+              if (listing === "fails") {
+                throw new Error("the bucket listing could not be finished");
+              }
+              yield* unindexed;
+            })(),
+          }),
         });
       } catch (error) {
         return Promise.reject(error);
