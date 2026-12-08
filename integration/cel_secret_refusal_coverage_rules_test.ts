@@ -34,6 +34,11 @@ import {
   LATEST_RUN_FUNCTION,
   MODEL_FUNCTIONS,
 } from "../src/domain/data/query_predicate.ts";
+import {
+  FORMAT_FUNCTION_SIGNATURE,
+  FORMAT_IN_ZONE_FUNCTION_SIGNATURE,
+  NOW_FUNCTION_SIGNATURE,
+} from "../src/domain/expressions/cel_clock.ts";
 import { LITERAL_FUNCTION_SIGNATURE } from "../src/domain/expressions/cel_grammar.ts";
 import {
   createExtensionCelEnvironment,
@@ -74,6 +79,17 @@ const REGISTERING_FILES: ReadonlyMap<string, Bindings> = new Map([
     new Map([
       ["LATEST_RUN_FUNCTION", [LATEST_RUN_FUNCTION]],
       ["fn", [...MODEL_FUNCTIONS]],
+    ]),
+  ],
+  [
+    "src/domain/expressions/cel_clock.ts",
+    new Map([
+      ["NOW_FUNCTION_SIGNATURE", [NOW_FUNCTION_SIGNATURE]],
+      ["FORMAT_FUNCTION_SIGNATURE", [FORMAT_FUNCTION_SIGNATURE]],
+      [
+        "FORMAT_IN_ZONE_FUNCTION_SIGNATURE",
+        [FORMAT_IN_ZONE_FUNCTION_SIGNATURE],
+      ],
     ]),
   ],
   [
@@ -236,7 +252,7 @@ Deno.test("every secret-capable position of a cel-js built-in and of a swamp reg
     }
   }
   assertEquals(counts, {
-    refusal: 81,
+    refusal: 84,
     "named-delivery": 6,
     "argument-walk": 4,
     container: 16,
@@ -247,11 +263,11 @@ Deno.test("every secret-capable position of a cel-js built-in and of a swamp reg
   assertEquals(functionRefusalSignatures(builtins).length, 56);
   assertEquals(
     functionRefusalSignatures([...SWAMP_FUNCTION_SIGNATURES]).length,
-    50,
+    54,
   );
   assertEquals(
     functionRefusalSignatures(INTERNAL_FUNCTION_SIGNATURES).length,
-    44,
+    48,
   );
   assertEquals(
     functionRefusalSignatures(QUERY_VIEW_FUNCTION_SIGNATURES).length,
@@ -275,7 +291,7 @@ Deno.test("production half: with typed secrets on, the internal environment defi
     ...functionRefusalSignatures(INTERNAL_FUNCTION_SIGNATURES),
     ...functionRefusalSignatures(TYPED_VAULT_FUNCTION_SIGNATURES),
   ].sort();
-  assertEquals(expected.length, 103);
+  assertEquals(expected.length, 107);
   const secretBearing = definedFunctions(
     createInternalCelEnvironment(),
   ).filter((signature) => {

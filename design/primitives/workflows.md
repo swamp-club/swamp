@@ -782,7 +782,10 @@ supplies the value.
 
 A run started with `--last-evaluated` replays the evaluated workflow cache,
 whose steps were resolved when it was written, so it runs and records the
-inputs the cache was evaluated with. The cache records them (`evaluatedInputs`,
+inputs the cache was evaluated with. Runtime expressions (`vault`, `env` and
+clock reads such as `now()`) are kept raw in the cache, so a replay reads the
+current clock rather than the time the cache was written
+(`design/enablers/expressions.md`, Clock). The cache records them (`evaluatedInputs`,
 written by `workflow evaluate` and by every fresh run, after type coercion and
 schema defaults; `{}` for a workflow evaluated with none). The cache is read
 once per start, in the libswamp run path, through the supersede deps'

@@ -2127,6 +2127,84 @@ Deno.test("CelEvaluator: literal() text is not rewritten as a hyphenated model r
   );
 });
 
+Deno.test("CelEvaluator: now() is the evaluation instant, rendered as its ISO 8601 string", async () => {
+  const evaluator = new CelEvaluator();
+  for (
+    const evaluate of [
+      (cel: string) => evaluator.evaluate(cel, {}),
+      (cel: string) => evaluator.evaluateAsync(cel, {}),
+    ]
+  ) {
+    const before = Date.now();
+    const value = await evaluate("now()");
+    const after = Date.now();
+    assertEquals(typeof value, "string");
+    const instant = Date.parse(value as string);
+    assertEquals(new Date(instant).toISOString(), value);
+    assertEquals(instant >= before && instant <= after, true);
+  }
+});
+
+Deno.test("CelEvaluator: now() offsets with duration() and formats with a strftime layout", () => {
+  const evaluator = new CelEvaluator();
+  const before = new Date();
+  const since = evaluator.evaluate(
+    "(now() - duration('72h')).format('%Y-%m-%d')",
+    {},
+  );
+  const after = new Date();
+  const threeDaysBefore = (d: Date) =>
+    new Date(d.getTime() - 72 * 3_600_000).toISOString().slice(0, 10);
+  assertEquals(
+    [threeDaysBefore(before), threeDaysBefore(after)].includes(since as string),
+    true,
+  );
+  assertEquals(
+    evaluator.evaluate("now() - duration('1h') < now()", {}),
+    true,
+  );
+});
+
+Deno.test("CelEvaluator: format reads its layout and zone from bindings", () => {
+  const evaluator = new CelEvaluator();
+  assertEquals(
+    evaluator.evaluate(
+      "timestamp(inputs.at).format(inputs.layout, inputs.zone)",
+      {
+        inputs: {
+          at: "2026-07-01T12:00:00Z",
+          layout: "%F %H:%M %z",
+          zone: "Europe/London",
+        },
+      },
+    ),
+    "2026-07-01 13:00 +0100",
+  );
+});
+
+Deno.test("CelEvaluator: an unsupported format directive or unknown zone is an evaluation error", async () => {
+  const evaluator = new CelEvaluator();
+  assertThrows(
+    () => evaluator.evaluate("now().format('%Q')", {}),
+    Error,
+    "unsupported directive %Q",
+  );
+  await assertRejects(
+    () => evaluator.evaluateAsync("now().format('%F', 'Mars/Olympus')", {}),
+    Error,
+    'unknown time zone "Mars/Olympus"',
+  );
+});
+
+Deno.test("createExtensionCelEnvironment: does NOT pre-register now() or format", () => {
+  const env = createExtensionCelEnvironment();
+  assertThrows(() => env.evaluate("now()"), Error);
+  assertThrows(
+    () => env.evaluate("timestamp('2026-01-01T00:00:00Z').format('%F')"),
+    Error,
+  );
+});
+
 Deno.test("createExtensionCelEnvironment: does NOT pre-register literal()", () => {
   const env = createExtensionCelEnvironment();
   assertThrows(() => env.evaluate("literal('x')"), Error);

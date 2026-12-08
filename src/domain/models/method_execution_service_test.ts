@@ -2545,6 +2545,40 @@ Deno.test("execute - Proxy throws for an unresolved swamp expression in globalAr
   );
 });
 
+Deno.test("execute - an unresolved now() in globalArgs says data content is never evaluated", async () => {
+  const service = new DefaultMethodExecutionService();
+
+  const model: ModelDefinition = {
+    type: ModelType.create("test/unresolved-clock"),
+    version: "1",
+    methods: {
+      run: {
+        description: "Test method",
+        arguments: z.object({}),
+        execute: (_args: Record<string, unknown>, context) => {
+          const _val = context.globalArgs.since;
+          return Promise.resolve({});
+        },
+      },
+    },
+  };
+
+  const definition = Definition.create({
+    name: "test-definition",
+    globalArguments: { since: "${{ now().format('%F') }}" },
+    methods: { run: { arguments: {} } },
+  });
+
+  const { context } = createTestContext({ modelType: model.type });
+  const error = await assertRejects(
+    () => service.execute(definition, model.methods.run, context),
+    Error,
+    "Unresolved expression in globalArguments.since",
+  );
+  assertStringIncludes(error.message, "contains a now() call");
+  assertEquals(error.message.includes("vault configuration"), false);
+});
+
 function unreadTicket(): { unread: RunSensitiveValues; reference: string } {
   const key = crypto.randomUUID();
   const reference = `\${{ vault.get('infra', '${key}') }}`;

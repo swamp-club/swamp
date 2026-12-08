@@ -41,6 +41,7 @@ import {
   prepareCheckedVaultCalls,
   type VaultEvaluationScope,
 } from "./cel_vault_namespace.ts";
+import { registerClockFunctions } from "../../domain/expressions/cel_clock.ts";
 import { coerceBigInts, coerceBigIntsShared } from "./cel_coercion.ts";
 import { composeDataName } from "../../domain/data/mod.ts";
 import type { NamespaceReader } from "../../domain/data/namespace.ts";
@@ -910,6 +911,7 @@ function buildInternalEnvironment(mode: SecretMode): Environment {
   // swamp expression with another service's template text:
   // `${{ inputs.env }} on ${{ literal('{{host.name}}') }}`.
   env.registerFunction(LITERAL_FUNCTION_SIGNATURE, literal);
+  registerClockFunctions(env);
 
   env.registerFunction(
     "CelFileNamespace.contents(string, string): dyn",

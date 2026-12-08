@@ -369,6 +369,21 @@ execution time** — not in workflow-level fields like `description`.
 The flat `workflowRunId` variable is also available (equivalent to `run.id`) for
 backward compatibility with `data.query()` predicates.
 
+`run.startedAt` is one instant for the whole run, while `now()` is read by each
+step as it runs (and again on `--last-evaluated` replays). Use
+`timestamp(run.startedAt)` when steps must agree on a date, `now()` for a
+rolling window in a scheduled run:
+
+```yaml
+inputs:
+  since: ${{ (now() - duration('72h')).format('%Y-%m-%d') }}
+  runDay: ${{ timestamp(run.startedAt).format('%F') }}
+```
+
+`format` takes strftime directives (`%Y %m %d %H %M %S %L %j %a %b %z %F %T %%`)
+and an optional zone, defaulting to UTC; see
+[expressions.md](../../behavior/references/expressions.md#current-time).
+
 Use `run.id` to prevent data collisions when the same workflow runs
 concurrently:
 

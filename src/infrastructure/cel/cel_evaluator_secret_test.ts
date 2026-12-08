@@ -247,7 +247,7 @@ Deno.test("CelEvaluator typed secrets: every operator refusal the inventory yiel
 
 Deno.test("CelEvaluator typed secrets: every function refusal the inventory yields refuses with its code, absorbed or not, with two secrets too", () => {
   const signatures = internalFunctionRefusals();
-  assertEquals(signatures.length, 103);
+  assertEquals(signatures.length, 107);
   for (const signature of signatures) {
     const code = signature.startsWith("CelModelNamespace.method(")
       ? SECRET_DESTINATION_REFUSED

@@ -31,7 +31,10 @@ import {
   type WorkflowEvaluateItemData,
 } from "./evaluate.ts";
 import type { PassEvaluator } from "../../domain/expressions/expression_evaluation_service.ts";
-import { prepareExpressionsIn } from "../../infrastructure/cel/cel_evaluator.ts";
+import {
+  CelEvaluator,
+  prepareExpressionsIn,
+} from "../../infrastructure/cel/cel_evaluator.ts";
 
 function passOver(
   evaluate: (expression: string, context: Record<string, unknown>) => unknown,
@@ -988,6 +991,58 @@ Deno.test("evaluate: steps.* references stay raw", async () => {
     (steps[1].task as { inputs: Record<string, unknown> }).inputs.status,
     "${{ steps.write.status }}",
   );
+});
+
+Deno.test("evaluate: clock reads stay raw so a --last-evaluated replay reads the clock again", async () => {
+  const sinceInput = "${{ (now() - duration('72h')).format('%Y-%m-%d') }}";
+  const mixedInput = "${{ inputs.name + ' at ' + now().format('%T') }}";
+  const stepName = "probe-${{ now().format('%F') }}";
+  const workflow = Workflow.fromData({
+    id: "00000000-0000-4000-8000-000000000041",
+    name: "clock-reads",
+    inputs: {},
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "probe",
+        guard: "${{ now().getHours() > 25 }}",
+        task: {
+          type: "model_method",
+          modelIdOrName: "reader",
+          methodName: "run",
+          inputs: { since: sinceInput, mixed: mixedInput, label: stepName },
+        },
+      }],
+    }],
+  });
+  const evaluator = new CelEvaluator();
+  const seen: string[] = [];
+  const deps = makeDeps({
+    findWorkflowByName: () => Promise.resolve(workflow),
+    findWorkflowById: () => Promise.resolve(workflow),
+    passEvaluatorFor: passOver((expr, ctx) => {
+      seen.push(expr);
+      return evaluator.evaluate(expr, ctx);
+    }),
+  });
+  const events = await collect<WorkflowEvaluateEvent>(
+    workflowEvaluate(createLibSwampContext(), deps, {
+      workflowIdOrName: workflow.name,
+      inputs: { name: "picked" },
+    }),
+  );
+  const completed = events[events.length - 1] as Extract<
+    WorkflowEvaluateEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  const step = (completed.data as WorkflowEvaluateItemData).jobs![0].steps[0];
+  assertEquals(
+    (step.task as { inputs: Record<string, unknown> }).inputs,
+    { since: sinceInput, mixed: mixedInput, label: stepName },
+  );
+  assertEquals(step.guard, "${{ now().getHours() > 25 }}");
+  assertEquals(seen.filter((expr) => expr.includes("now(")), []);
 });
 
 Deno.test("evaluate: string boolean inputs are coerced to native booleans", async () => {

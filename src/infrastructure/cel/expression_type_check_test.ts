@@ -123,3 +123,35 @@ Deno.test("checkExpressionTypes: refuses exactly the expressions whose evaluatio
     );
   }
 });
+
+Deno.test("checkExpressionTypes: the clock and its format overloads are accepted", () => {
+  for (
+    const expression of [
+      "now()",
+      "now().format('%F')",
+      "now().format('%F', 'UTC')",
+      "(now() - duration('72h')).format('%Y-%m-%d')",
+      "timestamp(inputs.s).format(inputs.s, inputs.s)",
+      "now().getFullYear() > 2000",
+      "inputs.s + now().format('%T')",
+    ]
+  ) {
+    assertEquals(checkExpressionTypes(expression), undefined, expression);
+  }
+});
+
+Deno.test("checkExpressionTypes: wrong clock argument types are refused before any run", () => {
+  for (
+    const expression of [
+      "now(1)",
+      "now().format()",
+      "now().format(1)",
+      "now().format('%F', 1)",
+      "'2026-01-01'.format('%F')",
+      "now() + 1",
+    ]
+  ) {
+    assert(checkExpressionTypes(expression) !== undefined, expression);
+    assert(evaluationThrows(expression), expression);
+  }
+});
