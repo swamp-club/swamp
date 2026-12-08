@@ -128,12 +128,15 @@ export interface BehaviorIndexEntry {
 export interface WorkflowIndexRow {
   readonly fingerprint: unknown;
   readonly summary: WorkflowSummary;
+  /** the file was read as an extension workflow, which needs a top-level jobs key */
+  readonly requireJobs: boolean;
 }
 
 export interface WorkflowIndexEntry {
   readonly workflowFile: string;
   readonly fingerprint: RecordFingerprint;
   readonly summary: WorkflowSummary;
+  readonly requireJobs: boolean;
 }
 
 export interface BehaviorIndexOptions {
@@ -416,6 +419,7 @@ function prepareSchema(
           workflow_file    TEXT NOT NULL,
           fingerprint      TEXT NOT NULL,
           summary          TEXT NOT NULL,
+          require_jobs     INTEGER NOT NULL,
           UNIQUE (workspace_folder, workflow_file)
         );
         CREATE TABLE workflow_references (
@@ -505,6 +509,7 @@ function collectWorkflowRows(
     rows.set(file, {
       fingerprint: parseJson(row.fingerprint),
       summary: createWorkflowSummary({ ...summary, workspace }),
+      requireJobs: row.require_jobs === 1,
     });
   }
 }
@@ -785,7 +790,7 @@ export class BehaviorIndex implements Disposable {
     const rows = new Map<string, WorkflowIndexRow>();
     this.#read((db) => {
       const found = db.prepare(
-        "SELECT workflow_file, fingerprint, summary FROM workflow_rows WHERE workspace_folder = ?",
+        "SELECT workflow_file, fingerprint, summary, require_jobs FROM workflow_rows WHERE workspace_folder = ?",
       ).all(storedKey(workspace.folder));
       collectWorkflowRows(found, workspace, rows);
     });
@@ -842,7 +847,7 @@ export class BehaviorIndex implements Disposable {
     }
     const completed = this.#read((db) => {
       const found = db.prepare(`
-        SELECT workspace_folder, workflow_file, fingerprint, summary
+        SELECT workspace_folder, workflow_file, fingerprint, summary, require_jobs
         FROM workflow_rows
         WHERE ${conditions.join(" AND ")}
       `).all(...params);
@@ -883,11 +888,12 @@ export class BehaviorIndex implements Disposable {
     return this.#write((db) => {
       const statement = db.prepare(`
         INSERT INTO workflow_rows
-          (workspace_folder, workflow_file, fingerprint, summary)
-        VALUES (?, ?, ?, ?)
+          (workspace_folder, workflow_file, fingerprint, summary, require_jobs)
+        VALUES (?, ?, ?, ?, ?)
         ON CONFLICT (workspace_folder, workflow_file) DO UPDATE SET
           fingerprint = excluded.fingerprint,
-          summary = excluded.summary
+          summary = excluded.summary,
+          require_jobs = excluded.require_jobs
         RETURNING id
       `);
       const removeReferences = db.prepare(
@@ -911,6 +917,7 @@ export class BehaviorIndex implements Disposable {
           storedKey(entry.workflowFile),
           storedFingerprint(entry.fingerprint),
           storedWorkflowSummary(entry.summary),
+          entry.requireJobs ? 1 : 0,
         );
         const id = row?.id;
         if (typeof id !== "number") throw new Error("upsert returned no id");

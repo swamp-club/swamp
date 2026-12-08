@@ -28,6 +28,7 @@ import {
   DEFAULT_DEFINITION_SCAN_LIMITS,
   type DefinitionScanLimits,
   readListedWorkflow,
+  statListedFile,
 } from "./definition_scan_source.ts";
 import { IndexedWorkflowSource } from "./indexed_workflow_source.ts";
 import { WorkflowScanSource } from "./workflow_scan_source.ts";
@@ -76,8 +77,9 @@ function workflowKey(name: string): string {
 async function makeRepo(
   dir: string,
   workflows: Record<string, string>,
+  marker = "swampVersion: '1'\n",
 ): Promise<void> {
-  await write(join(dir, ".swamp.yaml"), "swampVersion: '1'\n");
+  await write(join(dir, ".swamp.yaml"), marker);
   for (const [name, text] of Object.entries(workflows)) {
     await write(workflowPath(dir, name), text);
   }
@@ -560,5 +562,71 @@ Deno.test("IndexedWorkflowSource: workflow rows and behavior rows share the file
     using index = indexed(dataDir);
     assertEquals(index.workspaceFolders(), []);
     assertEquals(index.workflowWorkspaceFolders(), [repo]);
+  });
+});
+
+Deno.test("IndexedWorkflowSource: extension workflows under the marker's workflowsDir answer from rows, and what was left unsearched is still reported", async () => {
+  await withTempDir(async (dir) => {
+    const repo = join(dir, "infra");
+    const dataDir = join(dir, "data");
+    await makeRepo(
+      repo,
+      { deploy: workflowYaml("deploy") },
+      "swampVersion: '1'\nworkflowsDir: flows\n",
+    );
+    await write(join(repo, "flows", "verify.yaml"), workflowYaml("verify"));
+    await write(
+      join(repo, "flows", "nested", "release.yml"),
+      workflowYaml("release"),
+    );
+    await write(join(repo, "flows", "rows.yaml"), "rows: [1, 2]\n");
+    const workspace = { name: "infra", folder: repo };
+
+    const cold = await searchOnce(dataDir, workspace);
+    const warm = await searchOnce(dataDir, workspace);
+
+    assertEquals(cold.result, await live(workspace));
+    assertEquals(warm.result, await live(workspace));
+    assertEquals(names(warm.result), ["deploy", "release", "verify"]);
+    assertEquals(warm.reads, [join(repo, "flows", "rows.yaml")]);
+    using index = indexed(dataDir);
+    const rows = index.workflowRowsFor(workspace);
+    assertEquals(rows.get(join("flows", "verify.yaml"))?.requireJobs, true);
+    assertEquals(rows.get(workflowKey("deploy"))?.requireJobs, false);
+  });
+});
+
+Deno.test("IndexedWorkflowSource: a row read under the other jobs rule never answers, even while its stat matches", async () => {
+  await withTempDir(async (dir) => {
+    const repo = join(dir, "infra");
+    const dataDir = join(dir, "data");
+    await makeRepo(repo, {}, "swampVersion: '1'\nworkflowsDir: flows\n");
+    const file = join(repo, "flows", "verify.yaml");
+    await write(file, workflowYaml("verify"));
+    const workspace = { name: "infra", folder: repo };
+    const stat = await statListedFile(file);
+    assert(stat.fingerprint !== undefined);
+    {
+      using index = indexed(dataDir);
+      const seeded = await live(workspace);
+      assert(seeded.kind === "scanned");
+      index.upsertWorkflows(repo, [{
+        workflowFile: join("flows", "verify.yaml"),
+        fingerprint: stat.fingerprint,
+        summary: { ...seeded.summaries[0], name: "stale" },
+        requireJobs: false,
+      }]);
+    }
+
+    const { result, reads } = await searchOnce(dataDir, workspace);
+
+    assertEquals(reads, [file]);
+    assertEquals(result, await live(workspace));
+    using index = indexed(dataDir);
+    const row = index.workflowRowsFor(workspace).get(
+      join("flows", "verify.yaml"),
+    );
+    assertEquals(row?.requireJobs, true);
+    assertEquals(row?.summary.name, "verify");
   });
 });

@@ -71,7 +71,9 @@ type Content =
     readonly via: "model" | "type" | "workflow";
   }
   | { readonly kind: "broken" }
-  | { readonly kind: "empty" };
+  | { readonly kind: "empty" }
+  /** parses as YAML, but an extension workflow needs a top-level jobs key */
+  | { readonly kind: "rows" };
 
 const contentArb: fc.Arbitrary<Content> = fc.oneof(
   {
@@ -94,15 +96,19 @@ const contentArb: fc.Arbitrary<Content> = fc.oneof(
   },
   { weight: 1, arbitrary: fc.constant({ kind: "broken" as const }) },
   { weight: 1, arbitrary: fc.constant({ kind: "empty" as const }) },
+  { weight: 1, arbitrary: fc.constant({ kind: "rows" as const }) },
 );
 
 interface FileSpec {
   readonly workspace: 0 | 1;
+  /** flows is the marker's workflowsDir, read as extension workflows */
+  readonly folder: "workflows" | "flows";
   readonly file: string;
 }
 
 const fileSpecArb: fc.Arbitrary<FileSpec> = fc.record({
   workspace: fc.constantFrom(0 as const, 1 as const),
+  folder: fc.constantFrom("workflows" as const, "flows" as const),
   file: fc.constantFrom(...FILES),
 });
 
@@ -137,11 +143,15 @@ const queryArb: fc.Arbitrary<WorkflowQuery> = fc.tuple(
       "uses:@swamp::aws::s3",
       "uses:child",
     ),
-    { nil: undefined },
+    { nil: undefined, freq: 1 },
   ),
-  fc.option(fc.constantFrom("tag:env", "tag:team=deploy"), { nil: undefined }),
+  fc.option(fc.constantFrom("tag:env", "tag:team=deploy"), {
+    nil: undefined,
+    freq: 1,
+  }),
   fc.option(fc.constantFrom("workspace:w0", "workspace:w1"), {
     nil: undefined,
+    freq: 1,
   }),
 ).map(([terms, uses, tag, workspace]) =>
   parseWorkflowQuery(
@@ -170,6 +180,8 @@ function yamlText(content: Content): string {
       return "name: [unclosed\n";
     case "empty":
       return "";
+    case "rows":
+      return "rows: [1, 2]\n";
     case "valid":
       return [
         `id: ${crypto.randomUUID()}`,
@@ -193,7 +205,9 @@ function yamlText(content: Content): string {
 }
 
 function pathOf(repos: readonly string[], at: FileSpec): string {
-  return join(repos[at.workspace], "workflows", `workflow-${at.file}.yaml`);
+  return at.folder === "workflows"
+    ? join(repos[at.workspace], "workflows", `workflow-${at.file}.yaml`)
+    : join(repos[at.workspace], "flows", `${at.file}.yaml`);
 }
 
 // the settled clock turns off the racy-stat window, so each write gets its own mtime
@@ -269,7 +283,7 @@ Deno.test("IndexedWorkflowSource: a search through the index returns what a live
             await Deno.mkdir(join(repo, "workflows"), { recursive: true });
             await Deno.writeTextFile(
               join(repo, ".swamp.yaml"),
-              "swampVersion: '1'\n",
+              "swampVersion: '1'\nworkflowsDir: flows\n",
             );
           }
           for (const mutation of initial) await apply(repos, mutation);

@@ -97,9 +97,12 @@ export class IndexedWorkflowSource
               );
             }
             const key = relative(scanned.folder, file.path);
+            const requireJobs = file.requireJobs === true;
+            const row = rows.get(key);
+            // a row read under the other jobs rule may parse differently
             const check = await checkIndexedFile(
               file.path,
-              rows.get(key),
+              row?.requireJobs === requireJobs ? row : undefined,
               limits.maxFileBytes,
             );
             if (check.kind === "hit") {
@@ -108,6 +111,7 @@ export class IndexedWorkflowSource
                 workflowFile: key,
                 fingerprint: check.fingerprint,
                 summary: check.summary,
+                requireJobs,
               });
               return {
                 kind: "summary" as const,
@@ -132,6 +136,7 @@ export class IndexedWorkflowSource
                 workflowFile: key,
                 fingerprint: read.fingerprint,
                 summary: outcome.summary,
+                requireJobs,
               });
             }
             return outcome;

@@ -220,7 +220,8 @@ entry, absent when empty; log mode lists each partly searched workspace under
 of their own:
 
 - `workflow_rows`, keyed by workspace folder and the workflow file's path
-  relative to it, holding the summary and the file's fingerprint;
+  relative to it, holding the summary, the file's fingerprint, and whether the
+  file was read as an extension workflow, which needs a top-level `jobs` key;
 - `workflow_references`, one row per recorded reference: a `name` key for a
   definition or workflow name, lowercased, and a `type` key for a normalized
   type;
@@ -230,7 +231,8 @@ of their own:
 
 `IndexedWorkflowSource` reads through them as `IndexedBehaviorSource` does
 through the behavior rows, with the same rules: a row answers for a listed file
-only while a stat of the file matches it; a link, a stat too recent to trust,
+only while a stat of the file matches it and the file is listed under the same
+`jobs` rule; a link, a stat too recent to trust,
 and a broken or empty file are never stored; a stopped scan changes no rows; a
 skipped or missing workspace loses its rows; a write blocked by another process
 is dropped, and holds writes for the rest of the search. The two sources share

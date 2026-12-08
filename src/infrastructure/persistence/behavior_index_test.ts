@@ -1048,10 +1048,12 @@ function workflowEntry(
     references?: Partial<WorkflowReferences>;
   } = {},
   mtimeMs = 1,
+  requireJobs = false,
 ): WorkflowIndexEntry {
   return {
     workflowFile: file,
     fingerprint: fingerprint(mtimeMs),
+    requireJobs,
     summary: createWorkflowSummary({
       workspace: WORKSPACE,
       id: `id-${file}`,
@@ -1099,6 +1101,26 @@ Deno.test("BehaviorIndex.upsertWorkflows: round-trips a row with the caller's wo
   assert(fingerprintMatches(row.fingerprint, written.fingerprint));
   assertEquals(row.summary, { ...written.summary, workspace: renamed });
   assertEquals(index.workflowWorkspaceFolders(), [WORKSPACE.folder]);
+});
+
+Deno.test("BehaviorIndex.upsertWorkflows: keeps which jobs rule a row's file was read under, and replaces it", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsertWorkflows(WORKSPACE.folder, [
+    workflowEntry("flows/a.yaml", {}, 1, true),
+    workflowEntry("workflows/workflow-b.yaml"),
+  ]);
+  const rows = index.workflowRowsFor(WORKSPACE);
+  assertEquals(rows.get("flows/a.yaml")?.requireJobs, true);
+  assertEquals(rows.get("workflows/workflow-b.yaml")?.requireJobs, false);
+
+  index.upsertWorkflows(WORKSPACE.folder, [
+    workflowEntry("flows/a.yaml", {}, 2, false),
+  ]);
+  assertEquals(
+    index.workflowRowsFor(WORKSPACE).get("flows/a.yaml")?.requireJobs,
+    false,
+  );
 });
 
 Deno.test("BehaviorIndex.workflowRowsFor: leaves out a row whose summary does not parse", () => {

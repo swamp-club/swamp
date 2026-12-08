@@ -271,6 +271,7 @@ function assertCandidatesCoverMatches(fullTextSearch: boolean): void {
                 workflowFile: `workflow-${i}.yaml`,
                 fingerprint: { mtimeMs: i, size: i },
                 summary,
+                requireJobs: i % 3 === 0,
               }]
               : []
           ),
