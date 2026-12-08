@@ -28,6 +28,7 @@ export interface PickerMatch<T> {
   readonly similar: readonly T[];
 }
 
+// a display cap, so suggestions never bury the matches; not a contract
 export const SIMILAR_LIMIT = 20;
 
 const FzfOf = Fzf as unknown as new <T>(
@@ -55,11 +56,37 @@ export function splitPickerMatches<T>(
   return { matches: words, similar };
 }
 
-/** where the similar divider goes; none when it would leave no item row */
-export function similarDividerIndex(
-  matchCount: number,
-  similarCount: number,
-  resultsHeight: number,
-): number | undefined {
-  return similarCount > 0 && resultsHeight > 1 ? matchCount : undefined;
+export interface DividedWindow {
+  readonly start: number;
+  readonly end: number;
+  /** the divider is drawn before this row, or after the last row when equal to end */
+  readonly dividerAt?: number;
+}
+
+/**
+ * Re-fits the scrolled window [start, start + height) of `total` rows with the
+ * similar divider as one more row before `similarStart`: it takes a row only
+ * while on screen, and `selected` stays visible. No divider fits in one row.
+ */
+export function fitSimilarDivider(
+  start: number,
+  height: number,
+  total: number,
+  selected: number,
+  similarStart: number | undefined,
+): DividedWindow {
+  const end = Math.min(start + height, total);
+  if (similarStart === undefined || height < 2) return { start, end };
+  const virtual = (row: number) => row + (row >= similarStart ? 1 : 0);
+  const selectedRow = virtual(selected);
+  let top = start > similarStart ? start + 1 : start;
+  if (selectedRow >= top + height) top = selectedRow - height + 1;
+  if (selectedRow < top) top = selectedRow;
+  top = Math.max(0, Math.min(top, total + 1 - height));
+  const bottom = Math.min(top + height, total + 1);
+  const toRow = (v: number) => v <= similarStart ? v : v - 1;
+  const fitted = { start: toRow(top), end: toRow(bottom) };
+  return top <= similarStart && similarStart < bottom
+    ? { ...fitted, dividerAt: similarStart }
+    : fitted;
 }

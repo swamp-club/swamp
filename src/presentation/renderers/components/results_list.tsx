@@ -30,8 +30,10 @@ export interface ResultsListProps<T> {
   scrollMetrics: ScrollMetrics;
   renderLine: (item: T) => React.ReactElement;
   width: number;
-  /** the index of the first similar row, which a dim divider precedes */
-  dividerIndex?: number;
+  /** the row a dim divider precedes; equal to the window's end, it follows the last */
+  dividerAt?: number;
+  /** the index of the first similar row, to count those hidden below */
+  similarStart?: number;
 }
 
 export function ResultsList<T>(
@@ -43,8 +45,20 @@ export function ResultsList<T>(
     scrollMetrics,
     renderLine,
     width,
-    dividerIndex,
+    dividerAt,
+    similarStart,
   } = props;
+  const end = scrollMetrics.moreAboveCount + visibleItems.length;
+  const similarBelow = similarStart === undefined ? 0 : Math.min(
+    scrollMetrics.moreBelowCount,
+    end + scrollMetrics.moreBelowCount - Math.max(end, similarStart),
+  );
+  const divider = (
+    <Text dimColor wrap="truncate-end">
+      {INDENT}
+      {SIMILAR_DIVIDER}
+    </Text>
+  );
 
   return (
     <Box flexDirection="column" width={width} overflow="hidden">
@@ -56,38 +70,33 @@ export function ResultsList<T>(
       {visibleItems.map((item, index) => {
         const absoluteIndex = index + scrollMetrics.moreAboveCount;
         const isSelected = absoluteIndex === selectedIndex;
-        const row = (
-          <Box key={index} width={width} overflow="hidden">
-            {isSelected
-              ? (
-                <Text inverse bold wrap="truncate-end">
-                  {" "}
-                  <ResultLineWrapper renderLine={renderLine} item={item} />
-                  {" "}
-                </Text>
-              )
-              : (
-                <Text wrap="truncate-end">
-                  {INDENT}
-                  <ResultLineWrapper renderLine={renderLine} item={item} />
-                </Text>
-              )}
-          </Box>
-        );
-        if (absoluteIndex !== dividerIndex) return row;
         return (
           <React.Fragment key={index}>
-            <Text dimColor wrap="truncate-end">
-              {INDENT}
-              {SIMILAR_DIVIDER}
-            </Text>
-            {row}
+            {absoluteIndex === dividerAt && divider}
+            <Box width={width} overflow="hidden">
+              {isSelected
+                ? (
+                  <Text inverse bold wrap="truncate-end">
+                    {" "}
+                    <ResultLineWrapper renderLine={renderLine} item={item} />
+                    {" "}
+                  </Text>
+                )
+                : (
+                  <Text wrap="truncate-end">
+                    {INDENT}
+                    <ResultLineWrapper renderLine={renderLine} item={item} />
+                  </Text>
+                )}
+            </Box>
           </React.Fragment>
         );
       })}
+      {dividerAt === end && divider}
       {scrollMetrics.hasMoreBelow && (
         <Text dimColor>
           {INDENT}... {scrollMetrics.moreBelowCount} more below
+          {similarBelow > 0 ? ` (${similarBelow} similar)` : ""}
         </Text>
       )}
     </Box>

@@ -22,7 +22,7 @@ import React, { useCallback, useMemo, useRef, useState } from "react";
 import { Box, render, Text, useApp, useInput } from "ink";
 import { Fzf, type FzfResultItem } from "fzf";
 import { suppressInkTtyErrors } from "../../output/ink_lifecycle.ts";
-import { type PickerMatch, similarDividerIndex } from "./picker_match.ts";
+import { fitSimilarDivider, type PickerMatch } from "./picker_match.ts";
 
 const CURSOR = "\u258F";
 import {
@@ -118,22 +118,26 @@ export function SearchPicker<T, D = T>(
     return { results: [...matches, ...similar], matchCount: matches.length };
   }, [fzf, match, items, query]);
   const similarCount = results.length - matchCount;
-  const dividerIndex = similarDividerIndex(
-    matchCount,
-    similarCount,
-    layout.resultsHeight,
-  );
-  const listHeight = layout.resultsHeight -
-    (dividerIndex === undefined ? 0 : 1);
+  const similarStart = similarCount > 0 ? matchCount : undefined;
   const countText = `${matchCount} / ${items.length}`;
   const similarText = similarCount > 0 ? ` (+${similarCount} similar)` : "";
 
-  const {
+  const { selectedIndex, setSelectedIndex, scrollOffset: listOffset } =
+    useScrollableList(results, layout.resultsHeight, [query], initialIndex);
+  const listWindow = fitSimilarDivider(
+    listOffset,
+    layout.resultsHeight,
+    results.length,
     selectedIndex,
-    setSelectedIndex,
-    visibleItems: visibleResults,
-    scrollMetrics,
-  } = useScrollableList(results, listHeight, [query], initialIndex);
+    similarStart,
+  );
+  const visibleResults = results.slice(listWindow.start, listWindow.end);
+  const scrollMetrics = {
+    hasMoreAbove: listWindow.start > 0,
+    hasMoreBelow: listWindow.end < results.length,
+    moreAboveCount: listWindow.start,
+    moreBelowCount: results.length - listWindow.end,
+  };
 
   const highlightedItem = results.length > 0 && selectedIndex < results.length
     ? results[selectedIndex]
@@ -279,7 +283,8 @@ export function SearchPicker<T, D = T>(
         scrollMetrics={scrollMetrics}
         renderLine={renderResultLine}
         width={layout.resultsWidth}
-        dividerIndex={dividerIndex}
+        dividerAt={listWindow.dividerAt}
+        similarStart={similarStart}
       />
     );
 
