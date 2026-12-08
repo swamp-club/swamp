@@ -215,16 +215,18 @@ interface BackfillWalk {
 }
 
 // per catalog, not per service: serve keeps several services on one catalog,
-// and a stop before the catalog closes must reach the walks of every one
+// and a stop or a failed walk must reach every one of them; a stale reader
+// never sees a walk's error, so after a failed one the next read waits, and a
+// failure that persists reaches the caller
 const walksByCatalog = new WeakMap<
   CatalogStore,
-  { stopped: boolean; walks: Set<BackfillWalk> }
+  { stopped: boolean; staleWalkFailed: boolean; walks: Set<BackfillWalk> }
 >();
 
 function walksOf(catalog: CatalogStore) {
   let state = walksByCatalog.get(catalog);
   if (!state) {
-    state = { stopped: false, walks: new Set() };
+    state = { stopped: false, staleWalkFailed: false, walks: new Set() };
     walksByCatalog.set(catalog, state);
   }
   return state;
@@ -446,9 +448,6 @@ export class DataQueryService {
   private readonly foreignContentCache = new Map<string, Uint8Array>();
   private readonly filterStaleRows: boolean;
   private readonly backfill: boolean;
-  // a stale reader never sees a walk's error, so after a failed one the next
-  // read waits, and a failure that persists reaches the caller
-  private staleWalkFailed = false;
   private staleIdleUntil = 0;
 
   constructor(
@@ -959,7 +958,8 @@ export class DataQueryService {
   /** true when the read goes on with the catalog as it stands, without waiting */
   async ensurePopulated(options?: EnsurePopulatedOptions): Promise<boolean> {
     if (this.catalogStore.isPopulated() || !this.backfill) return false;
-    const stale = options?.allowStale === true && !this.staleWalkFailed &&
+    const stale = options?.allowStale === true &&
+      !walksOf(this.catalogStore).staleWalkFailed &&
       this.catalogStore.wasPopulated();
     await withSpan(
       "swamp.data.catalog.populate",
@@ -1054,12 +1054,12 @@ export class DataQueryService {
       controller,
       settled: entry.promise.then(
         () => {
-          this.staleWalkFailed = false;
+          state.staleWalkFailed = false;
         },
         (error) => {
           // a waiting caller receives the error itself
           if (!stale || controller.signal.aborted) return;
-          this.staleWalkFailed = true;
+          state.staleWalkFailed = true;
           logger
             .warn`Rebuilding the data catalog failed; queries answer from the previous catalog and the next one waits for a retry: ${error}`;
         },
@@ -1098,11 +1098,12 @@ export class DataQueryService {
     return this.runQuery(predicate, options);
   }
 
-  // a stale read beside a rebuild first leaves the event loop idle as long as
-  // the last one ran, capped, so back-to-back reads cannot starve the walk's I/O
+  // a stale read beside a rebuild first yields the event loop for at least a
+  // turn, and as long as the last one ran up to a cap, so back-to-back reads
+  // cannot starve the walk's I/O
   private async paced<T>(run: () => Promise<T>): Promise<T> {
-    const idleMs = this.staleIdleUntil - performance.now();
-    if (idleMs > 0 && this.backfillInFlight(true)) {
+    if (this.backfillInFlight(true)) {
+      const idleMs = Math.max(0, this.staleIdleUntil - performance.now());
       await new Promise((resolve) => setTimeout(resolve, idleMs));
     }
     const started = performance.now();

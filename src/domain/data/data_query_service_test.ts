@@ -7344,6 +7344,24 @@ Deno.test("DataQueryService.query: a stale read beside a rebuild leaves the even
   await stopped;
 });
 
+Deno.test("DataQueryService.query: a stale walk another service on the catalog started and lost makes this service's next read wait", async () => {
+  const fx = await invalidatedAfterPull("swamp-query-stale-failed-shared-");
+  using _cleanup = fx.cleanup;
+  const other = new DataQueryService(fx.catalog, fx.dataRepo);
+
+  fx.failWalks(1);
+  await other.query("true", { allowStaleCatalog: true });
+  fx.release();
+  await fx.service.backfillsSettled();
+  assertEquals(
+    (await fx.service.query('modelName == "late"', {
+      allowStaleCatalog: true,
+    })).length,
+    3,
+    "the read waited for a walk that succeeded",
+  );
+});
+
 Deno.test("DataQueryService.stopBackfills: reaches every service's walk on the catalog and refuses new ones", async () => {
   const fx = await invalidatedAfterPull("swamp-query-stale-stop-all-");
   using _cleanup = fx.cleanup;

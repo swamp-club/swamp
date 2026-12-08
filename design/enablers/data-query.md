@@ -791,24 +791,25 @@ The catalog fills incrementally:
    migration call it because the rows then name paths that no longer hold them.
    A schema rebuild that drops the table clears it too. So a catalog that never
    held a complete walk, or whose rows moved, is never read stale. After a
-   stale-started walk fails, the next read waits for its own walk, so a failure
-   that persists reaches the caller instead of leaving it on old rows. A stale
-   reader sees data another checkout pushed once the walk commits it; serve's
-   own writes are visible at once through write-through.
-   `DataQueryService.stopBackfills()` aborts the walks of every service on the
-   catalog (between model directories on disk, between model types and between
-   the chunk transactions of the commit and the latest-flag pass) and refuses
-   new ones, so a stale read after it starts no walk and a read that waits
-   fails. Serve calls it before it closes the catalog and waits at most 2 s, so
-   one large model still walking cannot take the time of the stages after it,
-   such as the closing v3 replication sync; an aborted walk writes nothing at
-   its next check. A walk a stale reader starts roots its own trace, since the
-   reader replies before it ends. While a rebuild runs, a read answered stale
-   first leaves the event loop idle for as long as the last one ran, at most 50
-   ms: the walk is thousands of small file reads, and back-to-back queries would
-   otherwise take the loop between every one of them and stretch a sub-second
-   rebuild past thirty seconds. Reads are not serialized, so a slow one holds no
-   other back, and a read that waits for the walk is never paced.
+   stale-started walk fails, the next read on any service of the catalog waits
+   for its own walk, so a failure that persists reaches the caller instead of
+   leaving it on old rows. A stale reader sees data another checkout pushed once
+   the walk commits it; serve's own writes are visible at once through
+   write-through. `DataQueryService.stopBackfills()` aborts the walks of every
+   service on the catalog (between model directories on disk, between model
+   types and between the chunk transactions of the commit and the latest-flag
+   pass) and refuses new ones, so a stale read after it starts no walk and a
+   read that waits fails. Serve calls it before it closes the catalog and waits
+   at most 2 s, so one large model still walking cannot take the time of the
+   stages after it, such as the closing v3 replication sync; an aborted walk
+   writes nothing at its next check. A walk a stale reader starts roots its own
+   trace, since the reader replies before it ends. While a rebuild runs, a read
+   answered stale first yields the event loop for at least one turn, and for as
+   long as the last one ran up to 50 ms: the walk is thousands of small file
+   reads, and back-to-back queries would otherwise take the loop between every
+   one of them and stretch a sub-second rebuild past thirty seconds. Reads are
+   not serialized, so a slow one holds no other back, and a read that waits for
+   the walk is never paced.
    One gap is accepted: when a pull both adds a record's new version and
    removes its old version's file, a stale read drops the old row as absent
    and returns no version of that record until the walk commits the new one.
