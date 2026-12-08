@@ -17,8 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 // stands in for a migrate-v3 cut-over killed part-way: it rehearses, takes
-// the freeze over a file-backed marker and locks, reports once the marker is
-// down, and parks until the test terminates it
+// the freeze over a file-backed marker and locks, reports at the point the
+// test asked for, and parks there until the test terminates it
 
 import "../src/domain/models/models.ts";
 import { walk } from "@std/fs";
@@ -30,10 +30,13 @@ import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { LOADED } from "./graph_worker.ts";
 import { FileLock } from "../src/infrastructure/persistence/file_lock.ts";
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
+import type { FreezeControlPlane } from "../src/infrastructure/datastore_v3/migration/bucket_freeze.ts";
+import { V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION } from "../src/domain/datastore/v3_hosting.ts";
 import { v2StoreFixture } from "../src/infrastructure/datastore_v3/migration/v2_store_fixture.ts";
 import {
   type BucketCutOverDeps,
   bucketCutOverToBuilt,
+  type BucketSourceIdentity,
   rehearseBucketMigration,
 } from "../src/infrastructure/datastore_v3/migration/migration_runner.ts";
 
@@ -42,11 +45,17 @@ export interface CrashRequest {
   readonly repoDir: string;
   readonly markerDir: string;
   readonly lockRoot: string;
+  /** after the run records its nonce but before the marker, or once the marker is down */
+  readonly crashAt: "before-marker" | "after-marker";
+  readonly ttlMs: number;
+  readonly identity: BucketSourceIdentity;
 }
 
 export type CrashMessage =
-  | { readonly marked: true }
+  | { readonly crashed: CrashRequest["crashAt"] }
   | { readonly failed: string };
+
+const park = () => new Promise<never>(() => {});
 
 declare const self: Worker;
 
@@ -54,7 +63,7 @@ await initializeLogging({});
 self.postMessage(LOADED);
 
 self.onmessage = async (event: MessageEvent<CrashRequest>) => {
-  const { root, repoDir, markerDir, lockRoot } = event.data;
+  const { root, repoDir, markerDir, lockRoot, crashAt, ttlMs } = event.data;
   try {
     await using store = await v2StoreFixture([
       { kind: "save", model: 0, name: 0, bytes: 100, keep: 10 },
@@ -75,7 +84,21 @@ self.onmessage = async (event: MessageEvent<CrashRequest>) => {
     await writer.pushChanged();
     const reader = remote.connect(cacheRoot);
     await reader.pullChanged();
-    const markerStore = new FileSystemControlPlaneStore(markerDir);
+    const files = new FileSystemControlPlaneStore(markerDir);
+    const markerStore: FreezeControlPlane = {
+      get: (key) => files.get(key),
+      list: (prefix) => files.list(prefix),
+      delete: (key) => files.delete(key),
+      put: async (key, bytes) => {
+        const migrating = key === "datastore-format" &&
+          new TextDecoder().decode(bytes).includes('"migrating"');
+        if (migrating && crashAt === "before-marker") {
+          self.postMessage({ crashed: crashAt } satisfies CrashMessage);
+          await park();
+        }
+        await files.put(key, bytes);
+      },
+    };
     const provider = {
       createLock: (_path: string, options?: Record<string, unknown>) =>
         new FileLock(lockRoot, { ...options, sameHostPidCheck: false }),
@@ -102,23 +125,24 @@ self.onmessage = async (event: MessageEvent<CrashRequest>) => {
       service: reader as unknown as DatastoreSyncService,
       source: {
         kind: "bucket",
-        identity: {
-          datastoreType: "@swamp/s3-datastore",
-          datastorePath: lockRoot,
-        },
+        identity: event.data.identity,
         read: "cache",
         cacheRoot,
       },
       provider,
       datastorePath: lockRoot,
       markerStore,
-      extension: { name: "@swamp/s3-datastore", version: "2026.12.08.2" },
+      extension: {
+        name: "@swamp/s3-datastore",
+        version: V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION,
+      },
+      ttlMs,
       writtenBy: "test",
       scanProcesses: () => Promise.resolve([]),
       verify: async () => {
         // the marker is down and the run is recorded: die here
-        self.postMessage({ marked: true } satisfies CrashMessage);
-        await new Promise<never>(() => {});
+        self.postMessage({ crashed: "after-marker" } satisfies CrashMessage);
+        await park();
         return { ok: true, mismatches: [] };
       },
     };

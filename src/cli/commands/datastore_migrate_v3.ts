@@ -41,6 +41,7 @@ import { swampPath } from "../../infrastructure/persistence/paths.ts";
 import { resolveDatastoreConfig } from "../resolve_datastore.ts";
 import { registerShutdownHandler } from "../../infrastructure/process/shutdown_handlers.ts";
 import {
+  bucketLocatorOf,
   type BucketReadDeps,
   type BucketRevertDeps,
   type BucketSourceIdentity,
@@ -146,6 +147,9 @@ interface BucketContext {
   readonly identity: BucketSourceIdentity;
   readonly cacheRoot: string;
   readonly listNamespaces: (path: string) => Promise<string[]>;
+  readonly provider: BucketRevertDeps["provider"];
+  readonly repoDir: string;
+  readonly datastorePath: string;
 }
 
 /** the provider pieces a bucket migration reads through, or why it can't */
@@ -186,6 +190,12 @@ async function bucketContext(
       }. Update the extension and run the command again.`,
     );
   }
+  const locator = bucketLocatorOf(config.config);
+  if (locator === undefined) {
+    throw new UserError(
+      `migrate-v3 tells one bucket from another by the datastore config's bucket, and this ${config.type} config has none. Nothing was changed.`,
+    );
+  }
   const markerStore = store as BucketRevertDeps["markerStore"];
   const lineage = (await markerStore.list("lineage/")).sort();
   return {
@@ -195,6 +205,7 @@ async function bucketContext(
       datastoreType: config.type,
       ...(config.namespace ? { namespace: config.namespace } : {}),
       datastorePath: config.datastorePath,
+      locator,
       ...(lineage.length > 0
         ? {
           lineageSha256: createHash("sha256").update(lineage.join("\n"))
@@ -204,6 +215,9 @@ async function bucketContext(
     },
     cacheRoot,
     listNamespaces: (path) => provider.listNamespaces!(path),
+    provider,
+    repoDir,
+    datastorePath: config.datastorePath,
   };
 }
 
@@ -223,6 +237,34 @@ async function refuseOtherNamespaces(
       ),
       [config.datastorePath],
     );
+  }
+  if (config.namespace) await refuseRootData(bucket, config.namespace);
+}
+
+/** the root's own v2 data would be left behind by a namespace's migration */
+async function refuseRootData(
+  bucket: BucketContext,
+  namespace: string,
+): Promise<void> {
+  // a service of its own each: a read may bind a service to the namespace it names
+  const scratch = await Deno.makeTempDir({ prefix: "swamp-migrate-root-" });
+  try {
+    const serviceAt = () =>
+      bucket.provider.createSyncService!(bucket.repoDir, scratch);
+    const rootKeys = new Set<string>();
+    const root = await serviceAt().readRemoteIndex!({});
+    for await (const entry of root.entries) rootKeys.add(entry.objectKey);
+    if (rootKeys.size === 0) return;
+    // a namespace whose data has not moved keeps root keys of its own
+    const own = await serviceAt().readRemoteIndex!({ namespace });
+    for await (const entry of own.entries) rootKeys.delete(entry.objectKey);
+    if (rootKeys.size > 0) {
+      throw new UserError(
+        `migrate-v3 moves namespace ${namespace}, but the bucket's root also holds ${rootKeys.size} v2 objects of its own, which it would leave behind. Nothing was changed.`,
+      );
+    }
+  } finally {
+    await Deno.remove(scratch, { recursive: true }).catch(() => {});
   }
 }
 
@@ -389,6 +431,8 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
             bucket = {
               markerStore: current.markerStore,
               identity: current.identity,
+              provider: current.provider,
+              datastorePath: current.datastorePath,
             };
           }
           const report = await revertMigration(repoDir, runId, {

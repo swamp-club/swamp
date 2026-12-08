@@ -28,10 +28,15 @@ import type { DatastoreProvider } from "../../../domain/datastore/datastore_prov
 import type { DatastoreSyncService } from "../../../domain/datastore/datastore_sync_service.ts";
 import { FileLock } from "../../persistence/file_lock.ts";
 import { v2StoreFixture } from "./v2_store_fixture.ts";
+import { V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION } from "../../../domain/datastore/v3_hosting.ts";
+import { DATASTORE_FORMAT_MARKER_KEY } from "../../../domain/datastore/datastore_format.ts";
 import {
   BUCKET_FREEZE_POINT_FILE,
+  type BucketBuilt,
   type BucketCutOverDeps,
   bucketCutOverToBuilt,
+  type BucketRevertDeps,
+  type BucketSourceIdentity,
   cutOverMigration,
   type MigrationSetup,
   type MigrationVerify,
@@ -114,6 +119,7 @@ async function world(namespace?: string): Promise<World> {
         datastoreType: "@swamp/s3-datastore",
         ...(namespace ? { namespace } : {}),
         datastorePath: lockRoot,
+        locator: { bucket: "bucket-x", region: "eu-west-1" },
       },
       read: "cache",
       cacheRoot,
@@ -121,7 +127,10 @@ async function world(namespace?: string): Promise<World> {
     provider,
     datastorePath: lockRoot,
     markerStore,
-    extension: { name: "@swamp/s3-datastore", version: "2026.12.08.2" },
+    extension: {
+      name: "@swamp/s3-datastore",
+      version: V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION,
+    },
     writtenBy: "test",
     verify: okVerify,
     scanProcesses: () => Promise.resolve([]),
@@ -144,6 +153,36 @@ async function world(namespace?: string): Promise<World> {
 }
 
 const signal = () => AbortSignal.timeout(120_000);
+
+function revertDeps(
+  w: World,
+  identity: Partial<BucketSourceIdentity> = {},
+): BucketRevertDeps {
+  return {
+    markerStore: w.deps.markerStore,
+    identity: { ...w.deps.source.identity, ...identity },
+    provider: w.deps.provider,
+    datastorePath: w.deps.datastorePath,
+  };
+}
+
+const noScan = () => Promise.resolve([]);
+
+/** what a killed cut-over leaves: its marker down, its lock gone */
+async function abandon(w: World, built: BucketBuilt): Promise<Uint8Array> {
+  const marker = (await w.deps.markerStore.get(DATASTORE_FORMAT_MARKER_KEY))!;
+  await built.freeze.release();
+  await w.deps.markerStore.put(DATASTORE_FORMAT_MARKER_KEY, marker);
+  return marker;
+}
+
+async function builtRun(w: World): Promise<BucketBuilt> {
+  await rehearseBucketMigration(w.setup, w.deps, {
+    signal: signal(),
+    verify: okVerify,
+  });
+  return await bucketCutOverToBuilt(w.setup, w.deps, { signal: signal() });
+}
 
 Deno.test("rehearseBucketMigration: builds and verifies from the bucket, writes nothing remote, and leaves no scratch", async () => {
   await using w = await world();
@@ -299,34 +338,24 @@ Deno.test("rehearseBucketMigration: a run frozen or built is not rehearsed over"
   }
 });
 
-Deno.test("revertMigration: a built bucket run clears the migration's marker by its nonce, and refuses another datastore", async () => {
+Deno.test("revertMigration: a built bucket run reverts on the bucket it froze, and refuses the same type pointed at another bucket", async () => {
   await using w = await world();
-  await rehearseBucketMigration(w.setup, w.deps, {
-    signal: signal(),
-    verify: okVerify,
-  });
-  const built = await bucketCutOverToBuilt(w.setup, w.deps, {
-    signal: signal(),
-  });
-  // as if the process died: the freeze is never released
-  void built;
+  await abandon(w, await builtRun(w));
   await assertRejects(
     () =>
       revertMigration(w.setup.repoDir, "run-1", {
-        bucket: {
-          markerStore: w.deps.markerStore,
-          identity: { ...w.deps.source.identity, datastorePath: "/elsewhere" },
-        },
+        scan: noScan,
+        bucket: revertDeps(w, {
+          locator: { bucket: "bucket-y", region: "eu-west-1" },
+        }),
       }),
     Error,
     "point it back at the frozen datastore",
   );
   assert(w.markerOf()?.migrating !== undefined);
   await revertMigration(w.setup.repoDir, "run-1", {
-    bucket: {
-      markerStore: w.deps.markerStore,
-      identity: w.deps.source.identity,
-    },
+    scan: noScan,
+    bucket: revertDeps(w),
   });
   assertEquals(w.markerOf(), undefined);
   assertEquals(
@@ -334,6 +363,130 @@ Deno.test("revertMigration: a built bucket run clears the migration's marker by 
     "reverted",
   );
 });
+
+Deno.test("revertMigration: a config that names no bucket refuses", async () => {
+  await using w = await world();
+  await abandon(w, await builtRun(w));
+  await assertRejects(
+    () =>
+      revertMigration(w.setup.repoDir, "run-1", {
+        scan: noScan,
+        bucket: revertDeps(w, { locator: undefined }),
+      }),
+    Error,
+    "names no bucket",
+  );
+});
+
+Deno.test("revertMigration: a bucket run whose freeze is still held refuses", async () => {
+  await using w = await world();
+  const built = await builtRun(w);
+  try {
+    await assertRejects(
+      () =>
+        revertMigration(w.setup.repoDir, "run-1", {
+          scan: noScan,
+          bucket: revertDeps(w),
+        }),
+      Error,
+      "still running in another process",
+    );
+    assertEquals(w.markerOf()?.migrating?.nonce, built.freeze.nonce);
+  } finally {
+    await built.freeze.release();
+  }
+});
+
+Deno.test("revertMigration: another swamp process refuses a bucket revert", async () => {
+  await using w = await world();
+  await abandon(w, await builtRun(w));
+  await assertRejects(
+    () =>
+      revertMigration(w.setup.repoDir, "run-1", {
+        scan: () =>
+          Promise.resolve([{ pid: 4242, command: "swamp serve" }] as never),
+        bucket: revertDeps(w),
+      }),
+    Error,
+    "Other swamp processes are running",
+  );
+});
+
+for (
+  const [what, marker, refusal] of [
+    [
+      "a moved marker",
+      {
+        format: 2,
+        minReaderFormat: 1000,
+        movedTo: "s3://elsewhere",
+        nonce: "",
+      },
+      "can't undo a switch",
+    ],
+    [
+      "another run's migration marker",
+      { format: 2, minReaderFormat: 1000, migrating: { nonce: "another" } },
+      "belongs to another run",
+    ],
+    ["a marker the run neither replaced nor wrote", { format: 3 }, "neither"],
+    ["a marker that is not JSON", "{not json", "not valid JSON"],
+  ] as const
+) {
+  Deno.test(`revertMigration: ${what} refuses, and the run stays unreverted`, async () => {
+    await using w = await world();
+    const built = await builtRun(w);
+    const nonce = built.freeze.nonce;
+    await abandon(w, built);
+    const bytes = typeof marker === "string" ? marker : JSON.stringify(
+      "movedTo" in marker ? { ...marker, nonce } : marker,
+    );
+    await w.deps.markerStore.put(DATASTORE_FORMAT_MARKER_KEY, encode(bytes));
+    await assertRejects(
+      () =>
+        revertMigration(w.setup.repoDir, "run-1", {
+          scan: noScan,
+          bucket: revertDeps(w),
+        }),
+      Error,
+      refusal,
+    );
+    assertEquals(
+      new TextDecoder().decode(w.remote.controlPlaneRecords().get(MARKER)),
+      bytes,
+    );
+    assertEquals(
+      (await readMigrationRun(w.setup.repoDir, "run-1"))?.state,
+      "built",
+    );
+  });
+}
+
+for (
+  const [what, version] of [
+    ["an older extension", "2026.12.08.1"],
+    ["an extension of unknown version", undefined],
+    ["an extension whose version is not CalVer", "latest"],
+  ] as const
+) {
+  Deno.test(`bucketCutOverToBuilt: ${what} refuses before the freeze`, async () => {
+    await using w = await world();
+    await rehearseBucketMigration(w.setup, w.deps, {
+      signal: signal(),
+      verify: okVerify,
+    });
+    await assertRejects(
+      () =>
+        bucketCutOverToBuilt(w.setup, {
+          ...w.deps,
+          extension: { name: "@swamp/s3-datastore", version } as never,
+        }, { signal: signal() }),
+      Error,
+      "or later",
+    );
+    assertEquals(w.markerOf(), undefined);
+  });
+}
 
 Deno.test("revertMigration: a bucket run puts back the exact marker the freeze replaced", async () => {
   await using w = await world();
@@ -343,13 +496,14 @@ Deno.test("revertMigration: a bucket run puts back the exact marker the freeze r
     signal: signal(),
     verify: okVerify,
   });
-  await bucketCutOverToBuilt(w.setup, w.deps, { signal: signal() });
+  await abandon(
+    w,
+    await bucketCutOverToBuilt(w.setup, w.deps, { signal: signal() }),
+  );
   assert(w.markerOf()?.migrating !== undefined);
   await revertMigration(w.setup.repoDir, "run-1", {
-    bucket: {
-      markerStore: w.deps.markerStore,
-      identity: w.deps.source.identity,
-    },
+    scan: noScan,
+    bucket: revertDeps(w),
   });
   assertEquals(w.remote.controlPlaneRecords().get(MARKER), prior);
 });

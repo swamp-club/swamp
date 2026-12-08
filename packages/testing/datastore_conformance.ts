@@ -1982,22 +1982,33 @@ function migrationNonceCases(): RoundTripCase[] {
       await fixture.putFormatMarker!(migrating);
       await read(fixture, rel, NONCE);
       for (const wrong of [undefined, "another-nonce"]) {
-        await assertRejects(
+        await assertFormatRefusal(
           () => read(fixture, rel, wrong),
-          Error,
-          undefined,
           `${name} must refuse the migration marker with nonce ${wrong}`,
         );
       }
       await fixture.putFormatMarker!(moved);
-      await assertRejects(
+      await assertFormatRefusal(
         () => read(fixture, rel, NONCE),
-        Error,
-        undefined,
         `${name} must refuse a marker without migrating, whatever the nonce`,
       );
     },
   }));
+}
+
+/** core tells a format refusal from a transport failure only by this code */
+async function assertFormatRefusal(
+  read: () => Promise<unknown>,
+  message: string,
+): Promise<void> {
+  const error = await assertRejects(read, Error, undefined, message);
+  assertEquals(
+    (error as { code?: unknown }).code,
+    "datastore_format_unsupported",
+    `${message}, with the code datastore_format_unsupported, not ${
+      (error as Error).message
+    }`,
+  );
 }
 
 function controlPlaneReadCases(): RoundTripCase[] {

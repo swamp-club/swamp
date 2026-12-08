@@ -18,6 +18,9 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
+import { waitFor } from "@swamp-club/swamp-testing";
+import type { DatastoreProvider } from "../src/domain/datastore/datastore_provider.ts";
+import { FileLock } from "../src/infrastructure/persistence/file_lock.ts";
 import { FileSystemControlPlaneStore } from "../src/infrastructure/persistence/fs_control_plane_store.ts";
 import {
   readMigrationRun,
@@ -29,67 +32,117 @@ import type {
 } from "./bucket_cutover_crash_worker.ts";
 import { startLoadedWorker } from "./graph_worker.ts";
 
-Deno.test({
-  name:
-    "bucket cut-over: killed after the migration marker, revert puts v2's own marker back by the run's nonce",
-  sanitizeResources: false,
-  sanitizeOps: false,
-  fn: async () => {
-    const root = await Deno.makeTempDir({ prefix: "swamp-bucket-crash-" });
-    const repoDir = join(root, "repo");
-    const markerDir = join(root, "bucket");
-    const lockRoot = join(root, "locks");
-    for (const dir of [repoDir, markerDir, lockRoot]) {
-      await Deno.mkdir(dir, { recursive: true });
-    }
-    const prior = '{"format":2,"writtenBy":"swamp 2026.11.30.1"}';
-    await new FileSystemControlPlaneStore(markerDir).put(
-      "datastore-format",
-      new TextEncoder().encode(prior),
-    );
-    let report: (message: CrashMessage) => void = () => {};
-    const reported = new Promise<CrashMessage>((resolve) => report = resolve);
-    const worker = await startLoadedWorker<CrashMessage>(
-      new URL("./bucket_cutover_crash_worker.ts", import.meta.url),
-      { loadTimeoutMs: 60_000, attempts: 3, onMessage: (m) => report(m) },
-    );
-    try {
-      worker.postMessage(
-        { root, repoDir, markerDir, lockRoot } satisfies CrashRequest,
-      );
-      const outcome = await reported;
-      assertEquals(outcome, { marked: true });
-      worker.terminate();
+const noScan = () => Promise.resolve([]);
 
-      const markerStore = new FileSystemControlPlaneStore(markerDir);
-      const run = await readMigrationRun(repoDir, "crash");
-      assertEquals(run?.state, "freezing");
-      const marker = JSON.parse(
-        new TextDecoder().decode((await markerStore.get("datastore-format"))!),
-      );
-      assertEquals(marker.migrating.nonce, run?.bucket?.nonce);
+const identityAt = (lockRoot: string) => ({
+  datastoreType: "@swamp/s3-datastore",
+  datastorePath: lockRoot,
+  locator: { bucket: "crash-bucket" },
+});
 
-      await revertMigration(repoDir, "crash", {
-        bucket: {
-          markerStore,
-          identity: {
-            datastoreType: "@swamp/s3-datastore",
+/** the dead worker's lock stays fresh for its TTL; revert waits it out */
+async function revertOnceStale(
+  repoDir: string,
+  markerStore: FileSystemControlPlaneStore,
+  lockRoot: string,
+): Promise<void> {
+  const provider = {
+    createLock: (_path: string, options?: Record<string, unknown>) =>
+      new FileLock(lockRoot, { ...options, sameHostPidCheck: false }),
+  } as unknown as DatastoreProvider;
+  await waitFor(
+    async () => {
+      try {
+        await revertMigration(repoDir, "crash", {
+          scan: noScan,
+          bucket: {
+            markerStore,
+            identity: identityAt(lockRoot),
+            provider,
             datastorePath: lockRoot,
           },
-        },
-      });
-      assertEquals(
-        new TextDecoder().decode((await markerStore.get("datastore-format"))!),
-        prior,
-        "v2's own marker is back, byte for byte, in place of the migration's",
+        });
+        return true;
+      } catch (error) {
+        if (!String(error).includes("still running in another process")) {
+          throw error;
+        }
+        return false;
+      }
+    },
+    "the dead cut-over's lock to go stale",
+    { timeoutMs: 30_000 },
+  );
+}
+
+for (const crashAt of ["before-marker", "after-marker"] as const) {
+  Deno.test({
+    name:
+      `bucket cut-over: killed ${crashAt}, revert, once its lock is stale, leaves v2's own marker byte for byte`,
+    sanitizeResources: false,
+    sanitizeOps: false,
+    fn: async () => {
+      const root = await Deno.makeTempDir({ prefix: "swamp-bucket-crash-" });
+      const repoDir = join(root, "repo");
+      const markerDir = join(root, "bucket");
+      const lockRoot = join(root, "locks");
+      for (const dir of [repoDir, markerDir, lockRoot]) {
+        await Deno.mkdir(dir, { recursive: true });
+      }
+      const prior = '{"format":2,"writtenBy":"swamp 2026.11.30.1"}';
+      const markerStore = new FileSystemControlPlaneStore(markerDir);
+      await markerStore.put(
+        "datastore-format",
+        new TextEncoder().encode(prior),
       );
-      assertEquals(
-        (await readMigrationRun(repoDir, "crash"))?.state,
-        "reverted",
+      let report: (message: CrashMessage) => void = () => {};
+      const reported = new Promise<CrashMessage>((resolve) => report = resolve);
+      const worker = await startLoadedWorker<CrashMessage>(
+        new URL("./bucket_cutover_crash_worker.ts", import.meta.url),
+        { loadTimeoutMs: 60_000, attempts: 3, onMessage: (m) => report(m) },
       );
-    } finally {
-      worker.terminate();
-      await Deno.remove(root, { recursive: true }).catch(() => {});
-    }
-  },
-});
+      try {
+        worker.postMessage(
+          {
+            root,
+            repoDir,
+            markerDir,
+            lockRoot,
+            crashAt,
+            ttlMs: 1_500,
+            identity: identityAt(lockRoot),
+          } satisfies CrashRequest,
+        );
+        assertEquals(await reported, { crashed: crashAt });
+        worker.terminate();
+
+        const run = await readMigrationRun(repoDir, "crash");
+        assertEquals(run?.state, "freezing");
+        assertEquals(run?.bucket?.priorMarker, prior);
+        const current = new TextDecoder().decode(
+          (await markerStore.get("datastore-format"))!,
+        );
+        if (crashAt === "after-marker") {
+          assertEquals(JSON.parse(current).migrating.nonce, run?.bucket?.nonce);
+        } else {
+          assertEquals(current, prior);
+        }
+
+        await revertOnceStale(repoDir, markerStore, lockRoot);
+        assertEquals(
+          new TextDecoder().decode(
+            (await markerStore.get("datastore-format"))!,
+          ),
+          prior,
+        );
+        assertEquals(
+          (await readMigrationRun(repoDir, "crash"))?.state,
+          "reverted",
+        );
+      } finally {
+        worker.terminate();
+        await Deno.remove(root, { recursive: true }).catch(() => {});
+      }
+    },
+  });
+}

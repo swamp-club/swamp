@@ -70,6 +70,7 @@ import {
   type BucketFreeze,
   type BucketFreezeDeps,
   type FreezeControlPlane,
+  GLOBAL_LOCK_KEY,
   holdBucketFreeze,
   restoreMarker,
 } from "./bucket_freeze.ts";
@@ -113,6 +114,37 @@ export interface BucketSourceIdentity {
   readonly datastorePath: string;
   /** sha256 of the root _control/lineage/ listing, when there is one */
   readonly lineageSha256?: string;
+  /** which bucket; a bucket extension's datastorePath is the checkout's, so it can't tell two apart */
+  readonly locator?: BucketLocator;
+}
+
+/** where a bucket is, from its provider config; never a credential */
+export interface BucketLocator {
+  readonly bucket: string;
+  readonly prefix?: string;
+  readonly endpoint?: string;
+  readonly region?: string;
+}
+
+/** an allow-list: any other config field may be a secret */
+export function bucketLocatorOf(
+  config: Readonly<Record<string, unknown>>,
+): BucketLocator | undefined {
+  const text = (key: string) => {
+    const value = config[key];
+    return typeof value === "string" && value.length > 0 ? value : undefined;
+  };
+  const bucket = text("bucket");
+  if (bucket === undefined) return undefined;
+  const prefix = text("prefix");
+  const endpoint = text("endpoint");
+  const region = text("region");
+  return {
+    bucket,
+    ...(prefix !== undefined ? { prefix } : {}),
+    ...(endpoint !== undefined ? { endpoint } : {}),
+    ...(region !== undefined ? { region } : {}),
+  };
 }
 
 export interface BucketSource {
@@ -1428,7 +1460,7 @@ export async function revertMigration(
         `Migration run ${runId} migrated a bucket datastore; revert it from the repository whose datastore it froze.`,
       );
     }
-    return await revertBucketRun(repoDir, run, options.bucket);
+    return await revertBucketRun(repoDir, run, options.bucket, options.scan);
   }
   if (
     run.state !== "switched" && run.state !== "switching" &&
@@ -1593,8 +1625,18 @@ async function writeJsonInRun(
   const dir = runDirOf(repoDir, runId);
   await Deno.mkdir(dir, { recursive: true });
   const tmp = join(dir, `${name}.${crypto.randomUUID()}.tmp`);
-  await Deno.writeTextFile(tmp, JSON.stringify(value));
+  const file = await Deno.open(tmp, { write: true, createNew: true });
+  try {
+    const bytes = new TextEncoder().encode(JSON.stringify(value));
+    for (let at = 0; at < bytes.length;) {
+      at += await file.write(bytes.subarray(at));
+    }
+    await file.sync();
+  } finally {
+    file.close();
+  }
   await Deno.rename(tmp, join(dir, name));
+  await syncDirectoryStrict(dir);
 }
 
 async function removeTree(path: string): Promise<void> {
@@ -1922,7 +1964,13 @@ export async function bucketCutOverToBuilt(
 
 function assertMigrationExtension(deps: BucketCutOverDeps): void {
   const version = deps.extension.version;
-  if (version === undefined || !CalVer.isValid(version)) return;
+  if (version === undefined || !CalVer.isValid(version)) {
+    throw new MigrationRefusedError(
+      `The ${deps.source.identity.datastoreType} datastore extension's version ${
+        version === undefined ? "is unknown" : `${version} is not a CalVer`
+      }; migrating needs ${V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION} or later. Update it and run cutover again. Nothing was changed.`,
+    );
+  }
   if (
     CalVer.compare(
       CalVer.create(version),
@@ -1939,6 +1987,9 @@ export interface BucketRevertDeps {
   /** the root plane of the datastore the repository's config names now */
   readonly markerStore: FreezeControlPlane;
   readonly identity: BucketSourceIdentity;
+  /** for the v2 global lock a live freeze holds */
+  readonly provider: DatastoreProvider;
+  readonly datastorePath: string;
 }
 
 /**
@@ -1949,6 +2000,7 @@ export async function revertBucketRun(
   repoDir: string,
   run: MigrationRunRecord,
   deps: BucketRevertDeps,
+  scan: typeof scanForOtherSwampProcesses = scanForOtherSwampProcesses,
 ): Promise<RevertReport> {
   if (run.state !== "freezing" && run.state !== "built") {
     throw new MigrationRefusedError(
@@ -1956,6 +2008,13 @@ export async function revertBucketRun(
     );
   }
   const recorded = run.source!.identity;
+  if (recorded.locator === undefined || deps.identity.locator === undefined) {
+    throw new MigrationRefusedError(
+      `Migration run ${run.runId} can't tell which bucket it froze: ${
+        recorded.locator === undefined ? "the run" : "this repository's config"
+      } names no bucket. Nothing was changed.`,
+    );
+  }
   if (
     JSON.stringify(sortedIdentity(recorded)) !==
       JSON.stringify(sortedIdentity(deps.identity))
@@ -1968,25 +2027,62 @@ export async function revertBucketRun(
       }; point it back at the frozen datastore, then revert. Nothing was changed.`,
     );
   }
+  const others = await scan();
+  if (others.length > 0) {
+    throw new FreezeRefusedError(
+      `Other swamp processes are running; stop them, then run revert again. Nothing was changed: ${
+        describeProcesses(others)
+      }`,
+    );
+  }
   const nonce = run.bucket?.nonce;
+  const held = await deps.provider.createLock(deps.datastorePath, {
+    lockKey: GLOBAL_LOCK_KEY,
+  }).inspect();
+  if (
+    held !== null && nonce !== undefined && held.nonce === nonce &&
+    Date.now() - Date.parse(held.acquiredAt) <= held.ttlMs
+  ) {
+    throw new MigrationRefusedError(
+      `Migration run ${run.runId} is still running in another process (${held.hostname}, pid ${held.pid}): it holds the v2 lock. Stop it, or wait for its lock to expire, then revert. Nothing was changed.`,
+    );
+  }
+  const prior = run.bucket?.priorMarker ?? null;
   const bytes = await deps.markerStore.get(DATASTORE_FORMAT_MARKER_KEY);
-  if (bytes !== null && nonce !== undefined) {
-    const prior = run.bucket?.priorMarker ?? null;
-    const cleared = await restoreMarker(
+  const text = bytes === null ? null : new TextDecoder().decode(bytes);
+  // absent, or still the marker the freeze read: it never wrote its own
+  if (text !== null && text !== prior) {
+    let marker: { movedTo?: unknown; migrating?: { nonce?: unknown } };
+    try {
+      marker = JSON.parse(text);
+    } catch {
+      throw new MigrationRefusedError(
+        `The datastore's format marker is not valid JSON, so revert can't tell whose it is. Nothing was changed.`,
+      );
+    }
+    if (marker?.movedTo !== undefined) {
+      throw new MigrationRefusedError(
+        `The datastore's format marker says it moved to ${
+          String(marker.movedTo)
+        }; migration run ${run.runId} can't undo a switch. Nothing was changed.`,
+      );
+    }
+    if (nonce === undefined || marker?.migrating?.nonce !== nonce) {
+      throw new MigrationRefusedError(
+        marker?.migrating !== undefined
+          ? `The datastore's migration marker belongs to another run, not ${run.runId}; revert that run instead. Nothing was changed.`
+          : `The datastore's format marker is neither the one migration run ${run.runId} replaced nor its own; something else rewrote it. Nothing was changed.`,
+      );
+    }
+    const restored = await restoreMarker(
       deps.markerStore,
       nonce,
       prior === null ? null : new TextEncoder().encode(prior),
     );
-    if (!cleared) {
-      let other: unknown;
-      try {
-        other = JSON.parse(new TextDecoder().decode(bytes))?.migrating;
-      } catch { /* not a migration marker */ }
-      if (other !== undefined) {
-        throw new MigrationRefusedError(
-          `The datastore's migration marker belongs to another run, not ${run.runId}; revert that run instead. Nothing was changed.`,
-        );
-      }
+    if (!restored) {
+      throw new MigrationRefusedError(
+        `The datastore's migration marker changed while revert ran; run revert again. Nothing was changed.`,
+      );
     }
   }
   run.state = "reverted";
@@ -2001,13 +2097,21 @@ function sortedIdentity(identity: BucketSourceIdentity) {
     namespace: identity.namespace ?? null,
     datastorePath: identity.datastorePath,
     lineageSha256: identity.lineageSha256 ?? null,
+    bucket: identity.locator?.bucket ?? null,
+    prefix: identity.locator?.prefix ?? null,
+    endpoint: identity.locator?.endpoint ?? null,
+    region: identity.locator?.region ?? null,
   };
 }
 
 function describeIdentity(identity: BucketSourceIdentity): string {
-  return `${identity.datastoreType} ${identity.datastorePath}${
-    identity.namespace ? ` (namespace ${identity.namespace})` : ""
-  }`;
+  return `${identity.datastoreType} ${
+    identity.locator === undefined
+      ? identity.datastorePath
+      : `${identity.locator.bucket}${
+        identity.locator.prefix ? `/${identity.locator.prefix}` : ""
+      }`
+  }${identity.namespace ? ` (namespace ${identity.namespace})` : ""}`;
 }
 
 /** reads the run record for a command that dispatches on its source */
