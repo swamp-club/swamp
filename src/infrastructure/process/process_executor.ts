@@ -34,7 +34,7 @@ import {
   type StdoutSpoolOptions,
   StdoutSpoolWriter,
 } from "./spooled_stdout.ts";
-import { Utf8StreamDecoder } from "./utf8_stream_decoder.ts";
+import { Utf8StreamDecoder } from "../../domain/utf8_stream_decoder.ts";
 
 const spoolLogger = getLogger(["process", "stdout-spool"]);
 

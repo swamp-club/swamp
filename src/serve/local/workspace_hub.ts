@@ -23,6 +23,7 @@
  * browser origin
  */
 
+import { Utf8DecoderStream } from "../../domain/utf8_stream_decoder.ts";
 import { APP_BASE_HEADER } from "../app_assets.ts";
 import { endOnAbort } from "../stream_abort.ts";
 import { getLogger } from "@logtape/logtape";
@@ -781,7 +782,7 @@ export async function spawnDashboardChild(repoDir: string): Promise<HubChild> {
   const status = process.status;
   const stderrTail: string[] = [];
   const stderrDrained = (async () => {
-    const reader = process.stderr.pipeThrough(new TextDecoderStream())
+    const reader = process.stderr.pipeThrough(new Utf8DecoderStream())
       .getReader();
     let partial = "";
     while (true) {
@@ -798,7 +799,7 @@ export async function spawnDashboardChild(repoDir: string): Promise<HubChild> {
   })();
 
   const lines = process.stdout
-    .pipeThrough(new TextDecoderStream())
+    .pipeThrough(new Utf8DecoderStream())
     .getReader();
   let buffered = "";
   let port: number | null = null;

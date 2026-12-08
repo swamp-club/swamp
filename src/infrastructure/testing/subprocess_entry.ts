@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { Utf8StreamDecoder } from "../../domain/utf8_stream_decoder.ts";
 import { toFileUrl } from "@std/path";
 
 interface ImportRequest {
@@ -36,7 +37,7 @@ function respond(data: Record<string, unknown>): void {
   console.log(JSON.stringify(data));
 }
 
-const decoder = new TextDecoder("utf-8");
+const decoder = new Utf8StreamDecoder();
 const buf = new Uint8Array(65536);
 let remainder = "";
 
@@ -55,7 +56,7 @@ async function readLine(): Promise<string> {
       remainder = "";
       return last;
     }
-    remainder += decoder.decode(buf.subarray(0, n), { stream: true });
+    remainder += decoder.decode(buf.subarray(0, n));
   }
 }
 

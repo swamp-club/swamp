@@ -24,7 +24,7 @@ import {
   type LongTextSource,
 } from "../../domain/models/long_text_source.ts";
 import { removeAbandonedTempFiles } from "../persistence/abandoned_temp_files.ts";
-import { Utf8StreamDecoder } from "./utf8_stream_decoder.ts";
+import { Utf8StreamDecoder } from "../../domain/utf8_stream_decoder.ts";
 
 export const STDOUT_SPOOL_PREFIX = "swamp-stdout-";
 

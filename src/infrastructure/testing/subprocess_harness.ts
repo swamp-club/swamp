@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { Utf8DecoderStream } from "../../domain/utf8_stream_decoder.ts";
 import { dirname, fromFileUrl, join } from "@std/path";
 
 const ENTRY_SCRIPT = join(
@@ -55,7 +56,7 @@ export async function spawnExtensionProcess(): Promise<SubprocessHandle> {
   const process = command.spawn();
   const stdin = process.stdin.getWriter();
   const reader = process.stdout
-    .pipeThrough(new TextDecoderStream())
+    .pipeThrough(new Utf8DecoderStream())
     .pipeThrough(new LineStream())
     .getReader();
 
