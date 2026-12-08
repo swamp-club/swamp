@@ -692,6 +692,8 @@ const PINNED_FS_STORAGE_IMPORTERS: readonly string[] = [
   "src/infrastructure/datastore_v3/migration/migration_post_verify.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
   "src/infrastructure/datastore_v3/migration/migration_runner.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
   "src/infrastructure/datastore_v3/migration/v3_target_builder.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
+  // the bucket seed reads the chunks the builder staged
+  "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts -> src/infrastructure/persistence/fs_datastore_storage.ts",
 ];
 
 Deno.test("datastore v3: no production code imports the filesystem storage", async () => {
@@ -720,7 +722,7 @@ const STORAGE_CALL = /\.storage\??\.?\(/;
 const PINNED_STORAGE_CALLS: readonly string[] = [
   // swamp-club#3534: setup checks a bucket holds no chunk, and the binding
   // gives a bucket v3 datastore its chunk storage.
-  "src/infrastructure/datastore_v3/v3_bucket_setup.ts:105",
+  "src/infrastructure/datastore_v3/v3_bucket_setup.ts:110",
   "src/infrastructure/datastore_v3/v3_datastore_binding.ts:311",
 ];
 
@@ -1217,6 +1219,8 @@ const PINNED_V3_DATASTORE_FOR_CALLERS: readonly string[] = [
   // Called with a repository context open, which made the copy current.
   "src/cli/last_evaluated_trust.ts",
   "src/serve/handlers/admin_handlers.ts",
+  // Under the seed's writer hold, which ensureV3CopyCurrent made current.
+  "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts",
 ];
 
 Deno.test("datastore v3: v3DatastoreFor's callers are pinned", async () => {

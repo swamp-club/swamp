@@ -18,14 +18,19 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { DatastoreProvider } from "../../domain/datastore/datastore_provider.ts";
+import { UserError } from "../../domain/errors.ts";
 import {
   DATASTORE_FORMAT_MARKER_KEY,
   DATASTORE_FORMAT_MARKER_MAX_BYTES,
   DATASTORE_FORMAT_UNSUPPORTED_CODE,
+  DatastoreFormatMismatchError,
   parseDatastoreFormatMarker,
   V3_DATASTORE_FORMAT,
 } from "../../domain/datastore/datastore_format.ts";
-import { writeControlPlaneFormatMarker } from "../persistence/datastore_format_marker_writer.ts";
+import {
+  datastoreFormatMarkerText,
+  writeControlPlaneFormatMarker,
+} from "../persistence/datastore_format_marker_writer.ts";
 import { datastoreWriterLeaseStore } from "./datastore_writer_lease_store.ts";
 import { confirmV3BucketMarker } from "./v3_datastore_binding.ts";
 
@@ -205,12 +210,121 @@ export async function initializeV3BucketDatastore(
   provider: DatastoreProvider,
   datastoreType: string,
   writtenBy: string,
+  options: { readonly seed?: string } = {},
 ): Promise<void> {
   const store = datastoreWriterLeaseStore(provider, datastoreType);
   const created = await writeControlPlaneFormatMarker(store, {
     format: V3_DATASTORE_FORMAT,
     minReaderFormat: V3_DATASTORE_FORMAT,
     writtenBy,
+    ...(options.seed !== undefined ? { seed: options.seed } : {}),
   });
   if (!created) await confirmV3BucketMarker(store, datastoreType);
+}
+
+/**
+ * only the run whose seed id the marker names may clear it; read, checked and
+ * rewritten without compare-and-swap, so it is safe only under that run's freeze
+ */
+export async function clearV3SeedMarker(
+  provider: DatastoreProvider,
+  datastoreType: string,
+  seedId: string,
+  options: { readonly timeoutMs?: number } = {},
+): Promise<"cleared" | "already_clear"> {
+  const store = datastoreWriterLeaseStore(provider, datastoreType);
+  const source = `_control/${DATASTORE_FORMAT_MARKER_KEY} on ${datastoreType}`;
+  const bytes = await store.get(DATASTORE_FORMAT_MARKER_KEY, {
+    signal: AbortSignal.timeout(
+      options.timeoutMs ?? V3_BUCKET_PROBE_TIMEOUT_MS,
+    ),
+  });
+  if (bytes === null) {
+    throw new UserError(
+      `${source} is missing, so seed ${seedId} cannot be cleared. Nothing was changed.`,
+    );
+  }
+  const { seed, ...marker } = parseDatastoreFormatMarker(bytes, source);
+  if (marker.format !== V3_DATASTORE_FORMAT) {
+    throw new DatastoreFormatMismatchError(V3_DATASTORE_FORMAT, marker.format);
+  }
+  if (seed === undefined) return "already_clear";
+  if (seed !== seedId) {
+    throw new UserError(
+      `${source} names migration run ${seed}, not ${seedId}; it was not cleared. Nothing was changed.`,
+    );
+  }
+  await store.put(
+    DATASTORE_FORMAT_MARKER_KEY,
+    new TextEncoder().encode(datastoreFormatMarkerText(marker)),
+  );
+  return "cleared";
+}
+
+export type V3SeedTargetState =
+  | { readonly kind: "new" }
+  /** this seed's own marker: what the prefix holds is the seed's own work */
+  | { readonly kind: "resume" }
+  | { readonly kind: "refused"; readonly reason: string };
+
+/**
+ * a prefix another seed, or a plain setup, marked is refused: only the run
+ * that wrote the marker may build on what the prefix already holds
+ */
+export async function inspectV3SeedTarget(
+  provider: DatastoreProvider,
+  datastoreType: string,
+  repoDir: string,
+  namespace: string | undefined,
+  seedId: string,
+  options: { readonly timeoutMs?: number } = {},
+): Promise<V3SeedTargetState> {
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await datastoreWriterLeaseStore(provider, datastoreType).get(
+      DATASTORE_FORMAT_MARKER_KEY,
+      {
+        signal: AbortSignal.timeout(
+          options.timeoutMs ?? V3_BUCKET_PROBE_TIMEOUT_MS,
+        ),
+      },
+    );
+  } catch (error) {
+    return {
+      kind: "refused",
+      reason: `it could not be inspected (${
+        error instanceof Error ? error.message : String(error)
+      })`,
+    };
+  }
+  if (bytes !== null && bytes.byteLength <= DATASTORE_FORMAT_MARKER_MAX_BYTES) {
+    let marker: { readonly format: number; readonly seed?: string } | undefined;
+    try {
+      marker = parseDatastoreFormatMarker(
+        bytes,
+        `_control/${DATASTORE_FORMAT_MARKER_KEY} on ${datastoreType}`,
+      );
+    } catch {
+      marker = undefined;
+    }
+    if (marker?.format === V3_DATASTORE_FORMAT) {
+      if (marker.seed === seedId) return { kind: "resume" };
+      return {
+        kind: "refused",
+        reason: marker.seed === undefined
+          ? "it is already a v3 datastore"
+          : `another migration run (${marker.seed}) is seeding it`,
+      };
+    }
+  }
+  const state = await inspectV3BucketTarget(
+    provider,
+    datastoreType,
+    repoDir,
+    namespace,
+    options,
+  );
+  return state.kind === "resumable"
+    ? { kind: "refused", reason: "it is already a v3 datastore" }
+    : state;
 }

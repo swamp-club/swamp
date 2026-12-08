@@ -437,6 +437,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/serve/sync_gate.ts: runGated": VALUE_FREE_STATUS,
   },
   "file-write": {
+    "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts: writeProgress":
+      "Writes the seed's id, step, counts and timings and the target's type, namespace and config digest; never the config or a value derived from an expression.",
     "src/infrastructure/datastore_v3/migration/v2_bucket_reader.ts: probeFolding":
       "Writes two empty probe files to learn how the scratch filesystem folds names; no content at all.",
     "src/infrastructure/datastore_v3/migration/v2_bucket_reader.ts: writeAtomic":

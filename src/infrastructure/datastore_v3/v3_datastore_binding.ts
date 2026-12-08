@@ -394,6 +394,32 @@ export async function confirmV3BucketMarker(
   if (marker.format !== V3_DATASTORE_FORMAT) {
     throw new DatastoreFormatMismatchError(V3_DATASTORE_FORMAT, marker.format);
   }
+  if (marker.seed !== undefined && !allowedSeeds().has(marker.seed)) {
+    throw new V3DatastoreBeingSeededError(datastoreType, marker.seed);
+  }
+}
+
+export const V3_DATASTORE_BEING_SEEDED_CODE = "datastore_v3_being_seeded";
+
+export class V3DatastoreBeingSeededError extends UserError {
+  constructor(readonly datastoreType: string, readonly seed: string) {
+    super(
+      `This ${datastoreType} v3 datastore is being seeded by migration run ${seed}, and opens once the migration switches to it. Nothing was changed.`,
+      V3_DATASTORE_BEING_SEEDED_CODE,
+    );
+    this.name = "V3DatastoreBeingSeededError";
+  }
+}
+
+const allowedSeeds = processRuntimeSlot(() => new Set<string>());
+
+/**
+ * only the migration run that is seeding a datastore, and its verification,
+ * may open it while its marker names that run
+ */
+export function allowV3SeededDatastore(seedId: string): Disposable {
+  allowedSeeds().add(seedId);
+  return { [Symbol.dispose]: () => allowedSeeds().delete(seedId) };
 }
 
 export function resetV3BucketBindingsForTesting(): void {
