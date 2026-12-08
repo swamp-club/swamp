@@ -132,6 +132,7 @@ Deno.test({
 function renderPicker(
   initialIndex: number | undefined,
   onSelect: (item: string) => void,
+  onCancel: () => void = () => {},
 ) {
   return render(
     <SearchPicker<string>
@@ -144,7 +145,7 @@ function renderPicker(
       itemLabel="items"
       initialIndex={initialIndex}
       onSelect={(item) => onSelect(item)}
-      onCancel={() => {}}
+      onCancel={onCancel}
     />,
   );
 }
@@ -384,3 +385,29 @@ Deno.test({
     assertStringIncludes(picker.lastFrame() ?? "", "charlie");
   },
 });
+
+for (const [keyName, key] of [["Ctrl-C", "\x03"], ["Esc", "\x1b"]]) {
+  Deno.test({
+    name: `SearchPicker: ${keyName} cancels without selecting`,
+    ...inkTestOptions,
+    fn: async () => {
+      const selected: string[] = [];
+      let cancels = 0;
+      const picker = renderPicker(
+        undefined,
+        (item) => selected.push(item),
+        () => cancels++,
+      );
+      await waitFor(
+        () => (picker.lastFrame() ?? "").includes("charlie"),
+        "the picker to draw its rows",
+      );
+
+      picker.stdin.write(key);
+      await waitFor(() => cancels > 0, "the picker to cancel");
+
+      assertEquals(cancels, 1);
+      assertEquals(selected, []);
+    },
+  });
+}

@@ -19,9 +19,9 @@
 
 // deno-lint-ignore verbatim-module-syntax
 import React, { useCallback, useMemo, useRef, useState } from "react";
-import { Box, render, Text, useApp, useInput } from "ink";
+import { Box, Text, useApp, useInput } from "ink";
 import { Fzf, type FzfResultItem } from "fzf";
-import { suppressInkTtyErrors } from "../../output/ink_lifecycle.ts";
+import { runInkPrompt } from "../../output/ink_lifecycle.ts";
 
 const CURSOR = "\u258F";
 import {
@@ -428,44 +428,35 @@ export async function renderInteractivePicker<T, D = T>(
     Deno.stdout.writeSync(new TextEncoder().encode("\x1b[?1049h"));
   }
 
-  const result = await new Promise<PickerResult<T> | undefined>((resolve) => {
-    const cleanupTty = suppressInkTtyErrors();
-    const { waitUntilExit } = render(
-      <SearchPicker
-        items={items}
-        initialQuery={initialQuery}
-        selector={selector}
-        match={options?.match}
-        renderResultLine={renderResultLine}
-        renderPreview={renderPreview}
-        renderScrollback={renderScrollback}
-        previewLineCount={options?.previewLineCount}
-        fetchPreview={options?.fetchPreview}
-        previewKeyFn={options?.previewKeyFn}
-        itemLabel={itemLabel}
-        commandName={options?.commandName}
-        emptyHint={options?.emptyHint}
-        actions={options?.actions}
-        initialIndex={options?.initialIndex}
-        onSelect={(item, scrollback, action) => {
-          // Only print scrollback for default select (Enter), not action keys
-          if (!action) {
-            pendingScrollback = scrollback;
-          }
-          resolve({ item, action });
-        }}
-        onCancel={() => {
-          resolve(undefined);
-        }}
-      />,
-    );
-    waitUntilExit().then(() => {
-      cleanupTty();
-    }).catch(() => {
-      cleanupTty();
-      resolve(undefined);
-    });
-  });
+  const result = await runInkPrompt<PickerResult<T>>((settle) => (
+    <SearchPicker
+      items={items}
+      initialQuery={initialQuery}
+      selector={selector}
+      match={options?.match}
+      renderResultLine={renderResultLine}
+      renderPreview={renderPreview}
+      renderScrollback={renderScrollback}
+      previewLineCount={options?.previewLineCount}
+      fetchPreview={options?.fetchPreview}
+      previewKeyFn={options?.previewKeyFn}
+      itemLabel={itemLabel}
+      commandName={options?.commandName}
+      emptyHint={options?.emptyHint}
+      actions={options?.actions}
+      initialIndex={options?.initialIndex}
+      onSelect={(item, scrollback, action) => {
+        // Only print scrollback for default select (Enter), not action keys
+        if (!action) {
+          pendingScrollback = scrollback;
+        }
+        settle({ item, action });
+      }}
+      onCancel={() => {
+        settle(undefined);
+      }}
+    />
+  ));
 
   if (isTTY) {
     Deno.stdout.writeSync(new TextEncoder().encode("\x1b[?1049l"));

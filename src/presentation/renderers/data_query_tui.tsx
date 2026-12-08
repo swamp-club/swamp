@@ -19,12 +19,12 @@
 
 // deno-lint-ignore verbatim-module-syntax
 import React, { useCallback, useMemo, useRef, useState } from "react";
-import { Box, render, Text, useApp, useInput } from "ink";
+import { Box, Text, useApp, useInput } from "ink";
 import type {
   DataQueryData,
   DataQueryDeps,
 } from "../../libswamp/data/query.ts";
-import { suppressInkTtyErrors } from "../output/ink_lifecycle.ts";
+import { runInkPrompt } from "../output/ink_lifecycle.ts";
 import { useTerminalSize } from "../output/hooks/useTerminalSize.ts";
 import { BrandLine } from "./components/picker_borders.tsx";
 import {
@@ -502,24 +502,14 @@ export async function renderInteractiveQuery(
     Deno.stdout.writeSync(new TextEncoder().encode("\x1b[?1049h"));
   }
 
-  await new Promise<void>((resolve) => {
-    const cleanupTty = suppressInkTtyErrors();
-    const { waitUntilExit } = render(
-      <DataQueryTUI
-        deps={deps}
-        onExit={(scrollback) => {
-          pendingScrollback = scrollback;
-        }}
-      />,
-    );
-    waitUntilExit().then(() => {
-      cleanupTty();
-      resolve();
-    }).catch(() => {
-      cleanupTty();
-      resolve();
-    });
-  });
+  await runInkPrompt<never>(() => (
+    <DataQueryTUI
+      deps={deps}
+      onExit={(scrollback) => {
+        pendingScrollback = scrollback;
+      }}
+    />
+  ));
 
   if (isTTY) {
     Deno.stdout.writeSync(new TextEncoder().encode("\x1b[?1049l"));
