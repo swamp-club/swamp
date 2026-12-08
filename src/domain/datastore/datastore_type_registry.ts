@@ -45,6 +45,10 @@ export class DatastoreTypeRegistry {
   private extensionsLoaded = false;
   private typeLoadPromises = new Map<string, Promise<void>>();
   private typeLoader: ((type: string) => Promise<void>) | null = null;
+  private decorateProvider:
+    | ((provider: DatastoreProvider) => DatastoreProvider)
+    | null = null;
+  private decorated = new WeakMap<DatastoreTypeInfo, DatastoreTypeInfo>();
 
   setLoader(loader: () => Promise<void>): void {
     this.extensionLoader = loader;
@@ -52,6 +56,14 @@ export class DatastoreTypeRegistry {
 
   setTypeLoader(loader: (type: string) => Promise<void>): void {
     this.typeLoader = loader;
+  }
+
+  /** applied to every provider a registered type creates from now on */
+  setProviderDecorator(
+    decorate: ((provider: DatastoreProvider) => DatastoreProvider) | null,
+  ): void {
+    this.decorateProvider = decorate;
+    this.decorated = new WeakMap();
   }
 
   registerLazy(entry: LazyDatastoreEntry): void {
@@ -143,7 +155,21 @@ export class DatastoreTypeRegistry {
   }
 
   get(type: string): DatastoreTypeInfo | undefined {
-    return this.types.get(type.toLowerCase());
+    const info = this.types.get(type.toLowerCase());
+    const decorate = this.decorateProvider;
+    const create = info?.createProvider;
+    if (info === undefined || decorate === null || create === undefined) {
+      return info;
+    }
+    let decorated = this.decorated.get(info);
+    if (decorated === undefined) {
+      decorated = {
+        ...info,
+        createProvider: (config) => decorate(create(config)),
+      };
+      this.decorated.set(info, decorated);
+    }
+    return decorated;
   }
 
   getAll(): DatastoreTypeInfo[] {

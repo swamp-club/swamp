@@ -852,6 +852,9 @@ const PINNED_DIRECT_PUSHES: readonly string[] = [
   // the coordinator's push, made by runInCoordinatorRoot's flush and the mod.ts
   // teardown safety net
   "src/infrastructure/persistence/datastore_sync_coordinator.ts: flushDatastoreSyncNamed",
+  // the wrapper every provider's sync service gets: it re-reads the format
+  // marker, then forwards the caller's own push
+  "src/infrastructure/persistence/v2_push_format_guard.ts: guardService",
   // deliberate exception: datastore sync owns its pull and push by design
   "src/cli/commands/datastore_sync.ts: datastoreSyncCommand",
   "src/libswamp/datastores/sync.ts: createDatastoreSyncDeps (x2)",

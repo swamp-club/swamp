@@ -27,6 +27,7 @@ import {
   BUCKET_FREEZE_TTL_MS,
   type BucketFreezeDeps,
   clearMigrationMarker,
+  CLOCK_SKEW_MARGIN_MS,
   type FreezeControlPlane,
   holdBucketFreeze,
   MIGRATING_MIN_READER_FORMAT,
@@ -247,7 +248,8 @@ Deno.test("holdBucketFreeze: a running v2 serve refuses before any lock; a stale
     assertEquals(deps.markerStore.records.has(MARKER), false);
     deps.markerStore.records.set(
       "heartbeats/serve-1",
-      heartbeat(now - 120_000),
+      // stale by serve's rule and past the clock-skew margin
+      heartbeat(now - 90_000 - CLOCK_SKEW_MARGIN_MS - 1_000),
     );
     deps.markerStore.records.set(
       "heartbeats/serve-2",
@@ -389,7 +391,8 @@ Deno.test("BucketFreeze: a main-thread block shorter than the TTL keeps the hold
   await withBucket(async (deps) => {
     const ttlMs = 3_000;
     await using freeze = await holdBucketFreeze({ ...deps, ttlMs });
-    const { worker, result } = await competitor(deps.root, ttlMs, 2_000);
+    // the writer waits well past the TTL: only the heartbeat keeps it out
+    const { worker, result } = await competitor(deps.root, ttlMs, 6_000);
     try {
       blockFor(1_500);
       assertEquals((await result).took, false);
@@ -506,4 +509,94 @@ Deno.test("serveHeartbeatFresh: judges a heartbeat as serve itself does, so a ch
       undefined,
     );
   }
+});
+
+Deno.test("holdBucketFreeze: a second migrator refuses a datastore another run moved, or left migrating after a crash, or one already v3 (swamp-club#5506)", async () => {
+  await withBucket(async (deps) => {
+    const first = await holdBucketFreeze(deps);
+    await first.release({ marker: "moved", movedTo: "s3://new/prefix" });
+    await assertRejects(
+      () => holdBucketFreeze(deps),
+      FreezeRefusedError,
+      "already moved to s3://new/prefix",
+    );
+    assertEquals(await exists(lockFile(deps.root)), false);
+    // a crashed run's marker, its lock long gone
+    deps.markerStore.records.set(
+      MARKER,
+      new TextEncoder().encode(JSON.stringify({
+        format: 2,
+        minReaderFormat: MIGRATING_MIN_READER_FORMAT,
+        migrating: { startedAt: "2026-12-07T00:00:00Z", host: "b", nonce: "x" },
+      })),
+    );
+    await assertRejects(
+      () => holdBucketFreeze(deps),
+      FreezeRefusedError,
+      "Another migration",
+    );
+    assertEquals(await exists(lockFile(deps.root)), false);
+    deps.markerStore.records.set(
+      MARKER,
+      new TextEncoder().encode(JSON.stringify({ format: 3 })),
+    );
+    await assertRejects(
+      () => holdBucketFreeze(deps),
+      FreezeRefusedError,
+      "already format 3",
+    );
+  });
+});
+
+Deno.test("holdBucketFreeze: a serve whose clock runs two minutes behind still counts as running, as does a per-model lock aged past its TTL by less than the skew margin (swamp-club#5506)", async () => {
+  const now = Date.parse("2026-12-08T00:00:00Z");
+  await withBucket(async (deps) => {
+    deps.markerStore.records.set(
+      "heartbeats/behind",
+      heartbeat(now - 90_000 - 120_000),
+    );
+    await assertRejects(
+      () => holdBucketFreeze({ ...deps, now: () => now }),
+      FreezeRefusedError,
+      "v2 serve is running",
+    );
+    deps.markerStore.records.delete("heartbeats/behind");
+    const model = "data/aws-ec2/6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b";
+    await Deno.mkdir(join(deps.root, model), { recursive: true });
+    await Deno.writeTextFile(
+      join(deps.root, model, ".lock"),
+      JSON.stringify({
+        holder: "b",
+        hostname: "b",
+        pid: 1,
+        acquiredAt: new Date(now - 30_000 - 120_000).toISOString(),
+        ttlMs: 30_000,
+        nonce: crypto.randomUUID(),
+      }),
+    );
+    await assertRejects(
+      () =>
+        holdBucketFreeze({
+          ...deps,
+          modelLockKeys: [`${model}/.lock`],
+          now: () => now,
+        }),
+      FreezeRefusedError,
+      "Per-model locks are held",
+    );
+  });
+});
+
+Deno.test("BucketFreeze.assertHeld: a lock that names this holder but carries no nonce is not taken for this hold (swamp-club#5506)", async () => {
+  await withBucket(async (deps) => {
+    await using freeze = await holdBucketFreeze(deps);
+    const body = JSON.parse(await Deno.readTextFile(lockFile(deps.root)));
+    delete body.nonce;
+    await Deno.writeTextFile(lockFile(deps.root), JSON.stringify(body));
+    await assertRejects(
+      () => freeze.assertHeld("the switch"),
+      FreezeRefusedError,
+      "no longer held",
+    );
+  });
 });

@@ -7137,12 +7137,19 @@ yet.
   - an extension older than `V3_BUCKET_MIN_EXTENSION_VERSION`, or one without
     the v3 hooks;
   - another swamp process on this machine (the filesystem freeze's scan);
-  - any fresh v2 serve heartbeat in the control plane. A store that can't be
-    read refuses too: a running serve is never assumed away.
+  - any fresh v2 serve heartbeat in the control plane, judged by serve's own
+    rule (`serveHeartbeatFresh`) plus a five-minute margin for a serve whose
+    clock runs behind. A store that can't be read refuses too: a running serve
+    is never assumed away. A per-model lock is judged the same way: held until
+    its TTL and the margin have passed.
 - **Then** it takes the v2 global lock, and the namespace's, through
   `provider.createLock` with a 15-minute TTL in the lock's body, which waiters
   honour. It refuses, releasing that lock, if any per-model lock the caller
   names is held.
+- **Then** it refuses a marker it finds already there: another run's
+  `migrating` marker (revert that run first), a `movedTo`, or a format of 3 or
+  more. So two migrators run one after the other never migrate over each
+  other.
 - **Then** it hands the caller the lock's nonce (`onNonce`), so the run record
   holds it first. Only then does it write a migration marker to
   `_control/datastore-format`: `{format: 2, minReaderFormat: 1000, writtenBy,
@@ -7179,10 +7186,20 @@ refuses the switch and leaves v2 the source of truth.
 | writer | stopped by |
 |---|---|
 | A guard-bearing CLI or CI job started after the marker | Core's guard (`minReaderFormat` above its formats) and the extension's sync gate (`minReaderFormat` of 3 or more) refuse it before any write. If its marker read fails open, it falls to the next row. |
-| A guard-bearing CLI or CI job already past its guard, or an old binary | It waits for the global lock and times out, so it can't write the index. A data upload made before the lock is an unindexed object the reader ignores. A delete made before the lock is caught by the late-write check, which refuses the switch. |
+| A guard-bearing CLI or CI job already past its guard | It waits for the global lock, for up to twice the TTL. If the freeze ends while it waits, it resumes after the marker has changed, and its push re-reads the marker before writing (`guardV2Pushes`, every push path of a current core, whatever its extension), so it **refuses on resume**. A data upload made before the lock is an unindexed object the reader ignores. A delete made before the lock is caught by the late-write check, which refuses the switch. |
+| An old binary (no format guard, no push re-read) | It waits for the global lock like the row above, but nothing re-reads the marker when it resumes, so a write after the switch is **caught at finish by the late-write check (S5)**. Running a guard-bearing core on every machine is the migration's precondition. |
 | A v2 serve running when the freeze starts | Its heartbeat is fresh, so the freeze refuses. |
 | A v2 serve started during the freeze | A guard-bearing serve refuses to start. An old one is seen at the next check, which refuses. Its GC, startup push, API and control-plane writes in between are caught by the late-write check. |
 | A hand-written object or control-plane key | The late-write check refuses the switch. |
+
+**Pushes re-read the marker.** The format guard runs once per process and
+caches its answer, so it can't stop a run that passed it before the freeze
+began. Core therefore wraps every provider a datastore type creates
+(`guardV2Pushes`, set at startup through `setProviderDecorator`). Each
+`pushChanged` first reads `_control/datastore-format` afresh, and refuses a
+`migrating` marker, a `movedTo`, or a format this swamp can't read, before the
+extension writes anything. A marker that can't be read passes, as the format
+guard's own read does; the late-write check is the backstop.
 
 **After a crash.** The marker stays, failing closed: every guard-bearing client
 refuses the datastore. `swamp datastore migrate-v3 revert` clears it. By hand,

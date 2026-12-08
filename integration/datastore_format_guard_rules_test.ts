@@ -125,6 +125,8 @@ const GUARDED_PINNED = [
   // the guard, and the freeze's own marker refuses v2 clients
   "src/infrastructure/datastore_v3/migration/bucket_freeze.ts:refuseHeldModelLocks",
   "src/infrastructure/datastore_v3/migration/bucket_freeze.ts:takeLock",
+  // reads only the format marker, inside a push the caller already guarded
+  "src/infrastructure/persistence/v2_push_format_guard.ts:readMarkerFresh (x2)",
   "src/infrastructure/datastore_v3/v3_config_adoption.ts:planV3ConfigAdoption",
   "src/serve/handlers/admin_handlers.ts:handleDatastoreStatus",
   "src/cli/commands/datastore_lock.ts:datastoreLockReleaseCommand (x2)",

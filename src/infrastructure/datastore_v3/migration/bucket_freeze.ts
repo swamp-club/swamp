@@ -47,6 +47,9 @@ export const MIGRATING_MIN_READER_FORMAT = 1000;
 /** v2 serve's own staleness for a heartbeat that names none */
 const SERVE_HEARTBEAT_STALE_MS = 90_000;
 
+/** how far another host's clock may lag: a record is stale only past this too */
+export const CLOCK_SKEW_MARGIN_MS = 5 * 60 * 1000;
+
 const GLOBAL_LOCK_KEY = ".datastore.lock";
 
 /** a waiter for a lock another holder has gives up here, holding nothing */
@@ -153,7 +156,7 @@ export class BucketFreeze implements AsyncDisposable {
           }), so the freeze can't be confirmed. Nothing was changed.`,
         );
       }
-      if (!lockStillNames(current, taken)) {
+      if (!stillThisHold(current, taken)) {
         this.#lockLost = true;
         throw new FreezeRefusedError(
           `The v2 lock ${key} is no longer held by this migration before ${step}: ` +
@@ -234,7 +237,7 @@ export class BucketFreeze implements AsyncDisposable {
     for (const { lock, taken } of [...this.#locks].reverse()) {
       try {
         // a lost lock is another holder's now: releasing it would remove theirs
-        if (this.#lockLost || !lockStillNames(await lock.inspect(), taken)) {
+        if (this.#lockLost || !stillThisHold(await lock.inspect(), taken)) {
           continue;
         }
         await lock.release();
@@ -298,6 +301,7 @@ export async function holdBucketFreeze(
     const nonce = locks[0].taken.nonce!;
     await deps.onNonce?.(nonce);
     const prior = await readMarker(deps.markerStore, deps.signal);
+    refuseMigratedPrior(prior);
     const startedAt = new Date((deps.now ?? Date.now)()).toISOString();
     marking = { nonce, prior };
     await deps.markerStore.put(
@@ -338,6 +342,46 @@ export async function holdBucketFreeze(
       }
     }
     throw error;
+  }
+}
+
+/** the nonce too, and both defined: a lock with no nonce can't be told from another */
+function stillThisHold(current: LockInfo | null, taken: LockInfo): boolean {
+  return lockStillNames(current, taken) && current?.nonce !== undefined &&
+    current.nonce === taken.nonce;
+}
+
+/** another run's migration, a moved datastore or a v3 one is never migrated over */
+function refuseMigratedPrior(prior: Uint8Array | null): void {
+  if (prior === null) return;
+  let record;
+  try {
+    record = JSON.parse(new TextDecoder().decode(prior));
+  } catch {
+    throw new FreezeRefusedError(
+      `The datastore format marker _control/${DATASTORE_FORMAT_MARKER_KEY} is not ` +
+        "valid JSON, so the datastore's state can't be told. Nothing was changed.",
+    );
+  }
+  if (record?.migrating !== undefined) {
+    throw new FreezeRefusedError(
+      `Another migration of this datastore started at ${
+        String(record.migrating.startedAt)
+      } on ${String(record.migrating.host)} and was never finished or ` +
+        "reverted. Revert it first (`swamp datastore migrate-v3 revert`). " +
+        "Nothing was changed.",
+    );
+  }
+  if (typeof record?.movedTo === "string") {
+    throw new FreezeRefusedError(
+      `This datastore has already moved to ${record.movedTo}. Nothing was changed.`,
+    );
+  }
+  const required = record?.minReaderFormat ?? record?.format;
+  if (typeof required === "number" && required >= 3) {
+    throw new FreezeRefusedError(
+      `This datastore is already format ${required}, not v2. Nothing was changed.`,
+    );
   }
 }
 
@@ -431,7 +475,7 @@ async function refuseHeldModelLocks(
     // a lock that doesn't say when it was taken, or by whom, is held, never assumed stale
     if (
       info.holderUnknown === true || !Number.isFinite(acquired) ||
-      now - acquired <= info.ttlMs
+      now - acquired <= info.ttlMs + CLOCK_SKEW_MARGIN_MS
     ) {
       held.push(key);
     }
@@ -474,7 +518,8 @@ async function refuseRunningServe(
         );
       }
       if (bytes === null) continue;
-      const fresh = serveHeartbeatFresh(bytes, now);
+      // judged as if this host's clock were behind theirs: refusing errs safe
+      const fresh = serveHeartbeatFresh(bytes, now - CLOCK_SKEW_MARGIN_MS);
       if (fresh === undefined) {
         throw new FreezeRefusedError(
           `The v2 serve heartbeat ${key} is not readable, so a running serve can't be ` +

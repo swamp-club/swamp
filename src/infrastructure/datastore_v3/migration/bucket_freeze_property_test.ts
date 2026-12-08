@@ -101,39 +101,42 @@ Deno.test("BucketFreeze: across random steps, a check passes iff the lock is sti
           let stolen = false;
           let serving = false;
           let failed = false;
-          for (const op of ops) {
-            if (op === "steal" && !stolen) {
-              thief = new FileLock(root, {
-                lockKey: ".datastore.lock",
-                maxWaitMs: 1_000,
-                retryIntervalMs: 20,
-              });
-              await thief.forceRelease(freeze.nonce);
-              await thief.acquire();
-              stolen = true;
-            } else if (op === "serve") {
-              store.records.set(
-                "heartbeats/s",
-                new TextEncoder().encode(JSON.stringify({
-                  instanceId: "s",
-                  hostname: "h",
-                  pid: 1,
-                  startedAt: new Date(now).toISOString(),
-                  heartbeatAt: new Date(now).toISOString(),
-                })),
-              );
-              serving = true;
-            } else if (op === "assert") {
-              const passed = await freeze.assertHeld("a step").then(
-                () => true,
-                () => false,
-              );
-              // a check that once failed keeps failing: the hold is gone for good
-              assertEquals(passed, !failed && !stolen && !serving);
-              if (!passed) failed = true;
+          try {
+            for (const op of ops) {
+              if (op === "steal" && !stolen) {
+                thief = new FileLock(root, {
+                  lockKey: ".datastore.lock",
+                  maxWaitMs: 1_000,
+                  retryIntervalMs: 20,
+                });
+                await thief.forceRelease(freeze.nonce);
+                await thief.acquire();
+                stolen = true;
+              } else if (op === "serve") {
+                store.records.set(
+                  "heartbeats/s",
+                  new TextEncoder().encode(JSON.stringify({
+                    instanceId: "s",
+                    hostname: "h",
+                    pid: 1,
+                    startedAt: new Date(now).toISOString(),
+                    heartbeatAt: new Date(now).toISOString(),
+                  })),
+                );
+                serving = true;
+              } else if (op === "assert") {
+                const passed = await freeze.assertHeld("a step").then(
+                  () => true,
+                  () => false,
+                );
+                // a check that once failed keeps failing: the hold is gone for good
+                assertEquals(passed, !failed && !stolen && !serving);
+                if (!passed) failed = true;
+              }
             }
+          } finally {
+            await freeze.release().catch(() => {});
           }
-          await freeze.release().catch(() => {});
           assertEquals(store.records.get(MARKER), prior);
           const lockLeft = await Deno.stat(join(root, ".datastore.lock")).then(
             () => true,
