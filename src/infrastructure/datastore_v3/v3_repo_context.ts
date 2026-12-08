@@ -3162,6 +3162,35 @@ export async function closeV3Datastores(
     readonly skipCompaction?: boolean;
   } = {},
 ): Promise<void> {
+  // one span per close: each phase is an attribute, not a child span
+  await withSpan(
+    "swamp.datastore.v3.close",
+    {},
+    (span) =>
+      closeAll(options, async (phase, fn) => {
+        const started = performance.now();
+        try {
+          return await fn();
+        } finally {
+          span.setAttribute(
+            `swamp.datastore.v3.close.${phase}_ms`,
+            performance.now() - started,
+          );
+        }
+      }, (counts) => span.setAttributes(counts)),
+  );
+}
+
+type ClosePhase = <T>(phase: string, fn: () => Promise<T>) => Promise<T>;
+
+async function closeAll(
+  options: {
+    readonly storageUnreachable?: boolean;
+    readonly skipCompaction?: boolean;
+  },
+  timed: ClosePhase,
+  count: (counts: Record<string, number>) => void,
+): Promise<void> {
   // copy work a take left running must not reopen a handle after the close
   const follows = [...repoState().follows.values()];
   repoState().follows.clear();
@@ -3175,9 +3204,8 @@ export async function closeV3Datastores(
       Deno.unrefTimer(timer);
     }),
   ]);
-  await withSpan(
-    "swamp.datastore.v3.close.feed_stop",
-    {},
+  await timed(
+    "feed_stop",
     () =>
       Promise.all(
         repoState().feedWatches.splice(0).map((watch) => watch.stop()),
@@ -3245,7 +3273,7 @@ export async function closeV3Datastores(
   );
   // a writer folds history the policy does not retain before it lets go of the
   // lock: compaction is the single writer's
-  await withSpan("swamp.datastore.v3.close.compact", {}, async () => {
+  await timed("compact", async () => {
     for (
       const handle of unreachable || options.skipCompaction === true
         ? []
@@ -3274,12 +3302,18 @@ export async function closeV3Datastores(
   );
   repoState().replications.clear();
   repoState().owedReplications.clear();
+  count({
+    "swamp.datastore.v3.close.datastores": handles.length,
+    "swamp.datastore.v3.close.syncs": heldEntries.length + owed.length,
+    "swamp.datastore.v3.close.dropped_work": dropped.length,
+    "swamp.datastore.v3.close.retiring": retiring.length,
+    "swamp.datastore.v3.close.dirty_checkouts": marked.size,
+  });
   const deadlineMs = unreachable
     ? UNREACHABLE_SYNC_DEADLINE_MS
     : v3SyncDeadlineMs();
-  const synced = await withSpan(
-    "swamp.datastore.v3.close.sync",
-    {},
+  const synced = await timed(
+    "sync",
     () =>
       Promise.allSettled([
         ...heldEntries.map(async ([datastore, uses]) => {
@@ -3341,7 +3375,7 @@ export async function closeV3Datastores(
   }
   // After the closing sync, which serve's drain deadline is for, and before
   // the stores close.
-  await withSpan("swamp.datastore.v3.close.retire_queued", {}, async () => {
+  await timed("retire_queued", async () => {
     for (const { key, handle, current } of retiring) {
       // one left undone keeps the marker, whose recovery sweeps the name;
       // serve's drain may leave runs writing there, so none is swept then
@@ -3359,13 +3393,13 @@ export async function closeV3Datastores(
       }
     }
   });
-  await withSpan("swamp.datastore.v3.close.dropped_work", {}, async () => {
+  await timed("dropped_work", async () => {
     for (const { key, handle, current } of dropped) {
       await recoverDroppedWork(key, handle, current, unreachable);
     }
   });
   // before the stores close; a checkout whose marker stays keeps its names
-  await withSpan("swamp.datastore.v3.close.dirty_names", {}, async () => {
+  await timed("dirty_names", async () => {
     for (const [key, handle] of entries) {
       const checkout = key.split("\0")[0];
       if (!marked.has(key) || keepsMarker(checkout)) continue;
@@ -3403,18 +3437,18 @@ export async function closeV3Datastores(
   }
   // Close before releasing, so no other writer starts while this process
   // still has the commit log open.
-  const closed = await withSpan(
-    "swamp.datastore.v3.close.stores",
-    {},
+  const closed = await timed(
+    "stores",
     () => Promise.allSettled(handles.map((handle) => handle.close())),
   );
   // The sidecars go after the stores, the lease after the sidecars.
   const unheld = await Promise.allSettled(
     held.flat().map((use) => use.release()),
   );
-  const released = await withSpan(
-    "swamp.datastore.v3.close.releases",
-    {},
+  // counted here: the teardown sections add their releases just above
+  count({ "swamp.datastore.v3.close.releases": pending.length });
+  const released = await timed(
+    "releases",
     () =>
       Promise.allSettled(
         pending.map((release) =>
