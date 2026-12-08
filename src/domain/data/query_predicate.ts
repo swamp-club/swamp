@@ -451,6 +451,27 @@ export function extractStringEquality(
   return extractAnyStringEquality(ast, new Set([field]));
 }
 
+/**
+ * a CEL int literal only, within the safe range, so the number bound into SQL
+ * equals the literal; a double literal stays in CEL
+ */
+export function extractIntegerEquality(
+  ast: ASTNode,
+  field: string,
+): number | null {
+  for (const conjunct of topLevelConjuncts(ast)) {
+    const eq = equalityOperands(conjunct);
+    if (
+      eq?.field === field && typeof eq.value === "bigint" &&
+      eq.value >= BigInt(Number.MIN_SAFE_INTEGER) &&
+      eq.value <= BigInt(Number.MAX_SAFE_INTEGER)
+    ) {
+      return Number(eq.value);
+    }
+  }
+  return null;
+}
+
 function isTypeTagReference(node: ASTNode): boolean {
   if (node.op === "id") return node.args === "dataType";
   if (node.op !== "." && node.op !== "[]") return false;

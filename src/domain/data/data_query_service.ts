@@ -52,6 +52,7 @@ import {
   collectLatestRunWorkflows,
   collectModelReferences,
   collectRootIdentifiers,
+  extractIntegerEquality,
   extractModelCall,
   extractModelNameEquality,
   extractStringEquality,
@@ -1525,6 +1526,37 @@ export class DataQueryService {
     if (lifecycleLiteral !== null) {
       whereClauses.push("lifecycle = ?");
       whereParams.push(lifecycleLiteral);
+    }
+
+    // The predicate reads these fields from the row's own columns
+    // (rowToRecord) and the rename overlay replaces only name, so a literal
+    // equality pushes down exactly in either mode.
+    for (
+      const [field, column] of [
+        ["workflowRunId", "workflow_run_id"],
+        ["jobName", "job_name"],
+        ["stepName", "step_name"],
+      ] as const
+    ) {
+      const literal = extractStringEquality(userAst, field);
+      if (literal !== null) {
+        whereClauses.push(`${column} = ?`);
+        whereParams.push(literal);
+      }
+    }
+    // Only history mode: a latest-only read by name follows rename forwards,
+    // matching rows whose data_name differs from the literal.
+    if (opensHistory) {
+      const historyName = extractStringEquality(userAst, "name");
+      if (historyName !== null) {
+        whereClauses.push("data_name = ?");
+        whereParams.push(historyName);
+      }
+      const versionLiteral = extractIntegerEquality(userAst, "version");
+      if (versionLiteral !== null) {
+        whereClauses.push("version = ?");
+        whereParams.push(versionLiteral);
+      }
     }
 
     // data_type is the type tag or "" on every catalog writer, so an

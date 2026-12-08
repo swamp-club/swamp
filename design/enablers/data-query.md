@@ -991,6 +991,10 @@ the CEL AST and pushes them into SQL WHERE clauses:
 | `modelId == "<literal>"` | `WHERE model_id = ?` | Top-level AND conjuncts only |
 | `lifecycle == "<literal>"` | `WHERE lifecycle = ?` | Top-level AND conjuncts only; catalog pull stores only `active`, `deleted` or `""`, so the column equals the field |
 | `workflowRunId == latestRun("<literal>")` | `WHERE workflow_run_id = ?` | Top-level AND conjuncts only, with the resolved run id; a workflow with no runs matches nothing |
+| `workflowRunId == "<literal>"` | `WHERE workflow_run_id = ?` | Top-level AND conjuncts only, in latest and history mode; the field is read from the column |
+| `jobName == "<literal>"`, `stepName == "<literal>"` | `WHERE job_name = ?`, `WHERE step_name = ?` | Top-level AND conjuncts only, in latest and history mode; each field is read from its column |
+| `name == "<literal>"` | `WHERE data_name = ?` | History mode only (the predicate references `version` or `isLatest`): a latest-only read by name follows rename forwards, so its rows can carry another `data_name` |
+| `version == <int literal>` | `WHERE version = ?` | Top-level AND conjuncts only, safe-range int literals; a double literal stays in CEL |
 | `tags.type == "<literal>"`, `tags["type"]`, `dataType` | `WHERE data_type = ?` | Top-level AND conjuncts only, non-empty literal; every catalog writer stores the `type` tag or `""` in `data_type`, so the column equals the tag |
 
 All other predicates stay CEL-only and run per row on the narrowed set: OR
@@ -1008,8 +1012,9 @@ in CEL.
 1. Parse predicate into AST
 2. Validate field references
 3. Extract SQL pushdown clauses (isLatest, modelName, specName, modelType,
-   modelId and type tag equality, model()); resolve rename forwards for a
-   latest-only `name == "<literal>"`
+   modelId, workflowRunId, jobName, stepName and type tag equality, model(),
+   and in history mode name and version equality); resolve rename forwards
+   for a latest-only `name == "<literal>"`
 4. Detect whether the filter or the select expression references
    `attributes` or `content` (referencesAttributes / referencesContent)
 5. SELECT * from catalog with WHERE pushdown
