@@ -24,6 +24,7 @@ import {
   type LongTextSource,
 } from "../../domain/models/long_text_source.ts";
 import { removeAbandonedTempFiles } from "../persistence/abandoned_temp_files.ts";
+import { Utf8StreamDecoder } from "./utf8_stream_decoder.ts";
 
 export const STDOUT_SPOOL_PREFIX = "swamp-stdout-";
 
@@ -51,8 +52,8 @@ async function removeQuietly(path: string): Promise<void> {
 }
 
 /**
- * the decoded text of the bytes spooled, as one TextDecoder streaming over them
- * with no flush, so a sequence cut off at the end is dropped, as the whole decode drops it
+ * the decoded text of the bytes spooled, as one unflushed decode of all of them,
+ * so a sequence cut off at the end is dropped, as the whole decode drops it
  */
 export class SpooledStdout implements LongTextSource, AsyncDisposable {
   readonly [LONG_TEXT_SOURCE] = true as const;
@@ -76,7 +77,7 @@ export class SpooledStdout implements LongTextSource, AsyncDisposable {
     // two units, so a slice ending on a high surrogate still moves forward
     const sliceUnits = Math.max(2, units);
     const buffer = new Uint8Array(READ_BYTES);
-    const decoder = new TextDecoder();
+    const decoder = new Utf8StreamDecoder();
     let remaining = this.units;
     let position = 0;
     let pending = "";
@@ -87,7 +88,7 @@ export class SpooledStdout implements LongTextSource, AsyncDisposable {
       const eof = read === 0;
       if (!eof) {
         position += read;
-        pending += decoder.decode(buffer.subarray(0, read), { stream: true });
+        pending += decoder.decode(buffer.subarray(0, read));
       }
       let offset = 0;
       while (
@@ -144,7 +145,7 @@ export class StdoutSpoolWriter {
   #endsWithLf = false;
   #tooLong = false;
   #closed = false;
-  readonly #decoder = new TextDecoder();
+  readonly #decoder = new Utf8StreamDecoder();
 
   private constructor(
     private readonly file: Deno.FsFile,
@@ -192,7 +193,6 @@ export class StdoutSpoolWriter {
     for (let at = 0; at < bytes.length; at += DECODE_PIECE_BYTES) {
       const text = this.#decoder.decode(
         bytes.subarray(at, at + DECODE_PIECE_BYTES),
-        { stream: true },
       );
       if (text.length > 0) {
         this.#units += text.length;
