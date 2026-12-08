@@ -17,11 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { join, SEPARATOR } from "@std/path";
+import { dirname, join, SEPARATOR } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import {
-  CONTROL_PLANE_NOT_CARRIED_PREFIXES,
+  CHECKOUT_IMPORT_SENTINEL,
   isCarriedControlKey,
   TOKEN_SECRETS_KEY,
 } from "../../domain/datastore/control_plane_carry.ts";
@@ -58,11 +58,7 @@ export async function sourceControlKeys(
   const leftBehind: string[] = [];
   for (const key of all.sort()) {
     if (isCarriedControlKey(key)) carried.push(key);
-    else if (
-      CONTROL_PLANE_NOT_CARRIED_PREFIXES.some((p) => key.startsWith(p))
-    ) {
-      leftBehind.push(key);
-    }
+    else if (key.startsWith("active-runs/")) leftBehind.push(key);
   }
   return { carried, leftBehind };
 }
@@ -144,4 +140,27 @@ export async function copyControlPlaneToStore(
     }
   }
   return { copied: absent.length, present: source.size - absent.length };
+}
+
+/** the same mark serve's import leaves in a checkout it moved */
+export async function controlPlaneMoved(sourceDir: string): Promise<boolean> {
+  try {
+    await Deno.stat(
+      join(sourceDir, "_control", ...CHECKOUT_IMPORT_SENTINEL.split("/")),
+    );
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
+export async function markControlPlaneMoved(sourceDir: string): Promise<void> {
+  const path = join(
+    sourceDir,
+    "_control",
+    ...CHECKOUT_IMPORT_SENTINEL.split("/"),
+  );
+  await Deno.mkdir(dirname(path), { recursive: true });
+  await Deno.writeTextFile(path, new Date().toISOString());
 }

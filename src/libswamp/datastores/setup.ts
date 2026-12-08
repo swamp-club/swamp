@@ -102,8 +102,10 @@ import {
 } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { summarizeSyncError } from "../../infrastructure/persistence/sync_error_diagnostic.ts";
 import {
+  controlPlaneMoved,
   copyControlPlaneToStore,
   leftBehindGroups,
+  markControlPlaneMoved,
   sourceControlKeys,
 } from "../../infrastructure/persistence/control_plane_copy.ts";
 import { YamlVaultConfigRepository } from "../../infrastructure/persistence/yaml_vault_config_repository.ts";
@@ -1186,6 +1188,7 @@ export async function* datastoreSetupExtension(
         | undefined;
       let migrationSkips: readonly string[] = [];
       let cleanupKeeps: readonly string[] = [];
+      let controlCarried = false;
       let keptConfigPaths: string[] = [];
       // Config files left out of the copy because the cache already holds
       // them. A cache left by an earlier failed setup can hold every one,
@@ -1288,7 +1291,9 @@ export async function* datastoreSetupExtension(
 
           // serve keeps its plane in the repo's .swamp, whatever the datastore path
           const controlDir = swampPath(input.repoDir);
-          const controlKeys = (await sourceControlKeys(controlDir)).carried;
+          const controlKeys = await controlPlaneMoved(controlDir)
+            ? []
+            : (await sourceControlKeys(controlDir)).carried;
           let pushFailed = false;
           // always pass namespace so the extension scopes the push to
           // {namespace}/ on the remote
@@ -1351,6 +1356,7 @@ export async function* datastoreSetupExtension(
             } else {
               try {
                 await copyControlPlaneToStore(controlDir, store, controlKeys);
+                controlCarried = true;
               } catch (error) {
                 failed(error instanceof Error ? error.message : String(error));
               }
@@ -1476,6 +1482,11 @@ export async function* datastoreSetupExtension(
         }
         await deps.updateRepoConfig(input.repoDir, persistedConfig);
         await deps.invalidateCatalog(input.repoDir);
+        if (controlCarried) {
+          // the local plane is frozen from here: a later setup must not bring
+          // back what the new serve has since deleted
+          await markControlPlaneMoved(swampPath(input.repoDir));
+        }
       }
 
       // Only after a complete transfer: a timeout-only commit may leave the

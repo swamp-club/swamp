@@ -324,3 +324,41 @@ Deno.test("datastoreSetupExtension: serve's plane in the repo's .swamp is carrie
     }
   });
 });
+
+Deno.test("datastoreSetupExtension: once its plane has moved, a later setup does not bring back what the new serve deleted (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const first = createInMemoryRemote({ controlPlane: true });
+    const second = createInMemoryRemote({ controlPlane: true });
+    const one = registerTestDatastoreType(first);
+    const two = registerTestDatastoreType(second);
+    try {
+      const { repoDir } = await arrange(dir, first, false);
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "pending-runs", "run-1.json"),
+        '{"queued":true}',
+      );
+      assertEquals((await runSetup(repoDir, one.typeName)).data.errors, []);
+      assertEquals(
+        await exists(
+          join(
+            repoDir,
+            ".swamp",
+            "_control",
+            "migration",
+            "imported-to-datastore",
+          ),
+        ),
+        true,
+      );
+      await runSetup(repoDir, two.typeName);
+      const keys = [...second.controlPlaneRecords().keys()];
+      assert(
+        !keys.some((k) => k.endsWith("pending-runs/run-1.json")),
+        JSON.stringify(keys),
+      );
+    } finally {
+      one.dispose();
+      two.dispose();
+    }
+  });
+});
