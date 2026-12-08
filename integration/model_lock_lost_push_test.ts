@@ -65,6 +65,7 @@ import {
   acquirePublishLocksOrDefer,
   publishRecordedVersions,
   publishRecordedVersionsBeforeSync,
+  recordedVersionCount,
   requireInitializedRepoUnlocked,
   type SyncCallWrapper,
 } from "../src/cli/repo_context.ts";
@@ -1619,6 +1620,7 @@ for (const twoPhaseSync of [true, false]) {
             published: 0,
             dropped: 0,
             left: 1,
+            leftBehaviors: [`${modelType.normalized}/${c.modelId}`],
           });
         } finally {
           await sync.close();
@@ -1694,6 +1696,7 @@ for (const twoPhaseSync of [true, false]) {
             } finally {
               await a.close();
             }
+            assertEquals(await recordedVersionCount(c.repoA), 1);
             held.state.armed = true;
             let outcome: unknown;
             const warnings = await onWarnings((message) => {
@@ -1712,7 +1715,12 @@ for (const twoPhaseSync of [true, false]) {
             assertEquals(
               outcome,
               twoPhaseSync
-                ? { published: 0, dropped: 0, left: 1 }
+                ? {
+                  published: 0,
+                  dropped: 0,
+                  left: 1,
+                  leftBehaviors: [`${modelType.normalized}/${c.modelId}`],
+                }
                 : { published: 1, dropped: 0, left: 0 },
             );
           }, { wrapA: held.wrap }),
@@ -1746,6 +1754,32 @@ Deno.test("acquireModelLocks: a push that finishes after its deadline on a datas
             await a.close();
           }
         }, { wrapA: held.wrap, noFetchA: true }),
+    );
+  } finally {
+    held.gate.resolve();
+    await Promise.all(held.state.inflight);
+  }
+});
+
+Deno.test("acquireModelLocks: a push with no versions that finishes after its deadline still fails, since no publish check follows it", async () => {
+  const held = holdUploads();
+  try {
+    await withMockedEnv(
+      SHORT_SYNC_TIMEOUT,
+      () =>
+        withClones(false, async (c) => {
+          held.state.armed = true;
+          const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}');
+          try {
+            await onWarnings((message) => {
+              if (message.includes(PASSED_DEADLINE)) held.gate.resolve();
+            }, async () => {
+              await assertRejects(() => a.flushNothing(), SyncTimeoutError);
+            });
+          } finally {
+            await a.close();
+          }
+        }, { wrapA: held.wrap }),
     );
   } finally {
     held.gate.resolve();

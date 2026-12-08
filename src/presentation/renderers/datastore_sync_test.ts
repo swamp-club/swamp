@@ -250,7 +250,7 @@ Deno.test("LogDatastoreSyncRenderer: names the recorded versions published and d
     console.log = originalLog;
   }
   const out = logs.join("\n");
-  assertEquals(out.includes("Published 2 data version(s)"), true);
+  assertEquals(out.includes("Published 2 data version(s) left over"), true);
   assertEquals(out.includes("dropped 1 data version(s)"), true);
   assertEquals(out.includes("Pushed 4 files"), true);
 });

@@ -22,6 +22,7 @@ import { UserError } from "../../domain/errors.ts";
 import {
   parseTimeoutFlag,
   publishesRecordedVersions,
+  recordedVersionsPendingRefusal,
   recordedVersionsRefusal,
 } from "./datastore_sync.ts";
 
@@ -107,17 +108,41 @@ Deno.test("parseTimeoutFlag: rejects non-number inputs defensively", () => {
   );
 });
 
-Deno.test("publishesRecordedVersions: every mode that can push, previewing or not", () => {
-  assertEquals(publishesRecordedVersions("push"), true);
-  assertEquals(publishesRecordedVersions("sync"), true);
-  assertEquals(publishesRecordedVersions("pull"), false);
-  assertEquals(publishesRecordedVersions("hydrate"), false);
+Deno.test("publishesRecordedVersions: a sync or a confirmed push, never a preview", () => {
+  assertEquals(publishesRecordedVersions("sync", false), true);
+  assertEquals(publishesRecordedVersions("push", true), true);
+  assertEquals(publishesRecordedVersions("push", false), false);
+  assertEquals(publishesRecordedVersions("pull", true), false);
+  assertEquals(publishesRecordedVersions("hydrate", true), false);
 });
 
-Deno.test("recordedVersionsRefusal: refuses while recorded versions are left, naming the count and code", () => {
-  assertEquals(recordedVersionsRefusal({ left: 0 }), undefined);
-  const refusal = recordedVersionsRefusal({ left: 2 });
+Deno.test("recordedVersionsPendingRefusal: a push without --yes refuses while versions are recorded", () => {
+  assertEquals(recordedVersionsPendingRefusal(0), undefined);
+  const refusal = recordedVersionsPendingRefusal(3);
+  assertEquals(refusal?.code, "datastore_recorded_versions_pending");
+  assertEquals(
+    refusal?.message.includes("swamp datastore sync --push --yes"),
+    true,
+  );
+});
+
+Deno.test("recordedVersionsRefusal: refuses while recorded versions are left, naming the count, behaviors, what was settled and the code", () => {
+  assertEquals(
+    recordedVersionsRefusal({ published: 0, dropped: 0, left: 0 }),
+    undefined,
+  );
+  const refusal = recordedVersionsRefusal({
+    published: 1,
+    dropped: 1,
+    left: 2,
+    leftBehaviors: ["t/m"],
+  });
   assertEquals(refusal instanceof UserError, true);
   assertEquals(refusal?.code, "datastore_recorded_versions_unpublished");
   assertEquals(refusal?.message.startsWith("2 data version(s)"), true);
+  assertEquals(refusal?.message.includes("(t/m)"), true);
+  assertEquals(
+    refusal?.message.includes("1 were published and 1 dropped"),
+    true,
+  );
 });
