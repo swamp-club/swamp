@@ -1996,17 +1996,10 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
       const indexDir = this.getLocalIndexDir(workflowId);
       const index = await this.validateIndex(runsDir, indexDir, sharedSignal);
       await this.warnLeftOut(runsDir);
-      if (index) {
-        return {
-          snapshot: RunIndexSnapshot.of(indexToSummaries(index.entries)),
-          fromIndex: index.inStep,
-        };
-      }
+      if (!index) return { snapshot: RunIndexSnapshot.of([]), fromIndex: true };
       return {
-        snapshot: RunIndexSnapshot.of(
-          await this.readSummariesByWorkflowId(workflowId),
-        ),
-        fromIndex: false,
+        snapshot: RunIndexSnapshot.of(indexToSummaries(index.entries)),
+        fromIndex: index.inStep,
       };
     }, signal);
   }
@@ -2225,6 +2218,7 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     return validated?.entries ?? null;
   }
 
+  /** null only when the runs directory holds no run records */
   private async validateIndex(
     runsDir: string,
     indexDir: string,
