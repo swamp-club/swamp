@@ -1738,8 +1738,7 @@ async function loadUserWebhooks(
 
 /**
  * entries found only in the in-repo lockfile are reported separately, since
- * extension install restores only the resolved one; an entry already gone
- * entirely awaits the auto-resolver and is not reported
+ * extension install restores only the resolved one
  */
 export async function checkPulledExtensionsOnDisk(
   repoDir: string,

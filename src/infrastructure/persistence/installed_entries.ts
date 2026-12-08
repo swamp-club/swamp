@@ -274,7 +274,7 @@ export interface StalePulledExtension {
 /**
  * entries whose on-disk manifest version differs from the exact version the
  * lockfile pins, in lockfile order; the rule extension list applies to
- * onDiskVersion. An entry with no readable manifest is left to the missing check.
+ * onDiskVersion
  */
 export function findStalePulledExtensions(
   repoDir: string,
