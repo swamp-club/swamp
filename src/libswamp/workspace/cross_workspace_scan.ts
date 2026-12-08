@@ -25,6 +25,13 @@ import type {
   WorkspaceSkipReason,
 } from "../../domain/models/workspace_behavior_source.ts";
 import { parseWorkspaceName } from "../../domain/workspace/workspace_name.ts";
+import {
+  type ForeignFilter,
+  namedWorkspaceSkipWarnings,
+  type SearchScopeWarning,
+  searchScopeWarnings,
+} from "../../domain/workspace/search_scope_warnings.ts";
+import { findClosestMatch } from "../../domain/string_distance.ts";
 import type {
   WorkspaceEntry,
   WorkspaceRegistry,
@@ -82,12 +89,48 @@ export function chooseWorkspaces(
   const unknown = names.filter((name) => registry.get(name) === undefined);
   if (unknown.length > 0) {
     const quoted = unknown.map((name) => `"${name}"`).join(", ");
+    const registered = registry.list().map((entry) => entry.name);
+    const hints = unknown.flatMap((name) => {
+      const closest = findClosestMatch(name, registered);
+      return closest === undefined ? [] : [`"${closest}"`];
+    });
+    const didYouMean = hints.length > 0
+      ? ` Did you mean ${[...new Set(hints)].join(", ")}?`
+      : "";
     throw new UserError(
-      `No workspace named ${quoted}. Run 'swamp workspace list' to see them.`,
+      `No workspace named ${quoted}.${didYouMean} Run 'swamp workspace list' to see them.`,
       "not_found",
     );
   }
   return names.flatMap((name) => registry.get(name) ?? []);
+}
+
+/** `chosen` is the selection before workspace: filters prune it */
+export function selectionScopeWarnings(
+  registry: WorkspaceRegistry,
+  chosen: readonly WorkspaceEntry[],
+  query: {
+    readonly workspaces: readonly string[];
+    readonly terms: readonly string[];
+  },
+  foreignFilters: readonly ForeignFilter[],
+): SearchScopeWarning[] {
+  return searchScopeWarnings({
+    workspaceFilters: query.workspaces,
+    terms: query.terms,
+    foreignFilters,
+    registered: registry.list().map((entry) => entry.name),
+    searched: { kind: "workspaces", names: chosen.map((entry) => entry.name) },
+  });
+}
+
+export function selectionSkipWarnings(
+  selection: "all" | readonly string[],
+  skipped: readonly CrossWorkspaceSkipped[],
+): SearchScopeWarning[] {
+  return selection === "all"
+    ? []
+    : namedWorkspaceSkipWarnings(selection, skipped);
 }
 
 // a match needs every workspace: filter to name the result's workspace, so a

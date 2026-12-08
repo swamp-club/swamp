@@ -36,7 +36,16 @@ const awkwardChar = fc.oneof(
 const awkwardText = fc.oneof(
   fc.stringOf(awkwardChar, { minLength: 1, maxLength: 12 }),
   fc.tuple(
-    fc.constantFrom("type:", "tag:", "workspace:", "uses:", "uses", '"'),
+    fc.constantFrom(
+      "type:",
+      "tag:",
+      "workspace:",
+      "uses:",
+      "USES:",
+      "Tag:",
+      "uses",
+      '"',
+    ),
     fc.stringOf(awkwardChar, { maxLength: 6 }),
   ).map(([prefix, rest]) => prefix + rest),
 );
@@ -89,7 +98,8 @@ Deno.test("parseWorkflowQuery: splits any text into the same tokens as parseBeha
         workflow.terms.length + workflow.uses.length,
         behavior.terms.length + behavior.types.length,
       );
-      if (!text.includes("type:") && !text.includes("uses:")) {
+      const lower = text.toLowerCase();
+      if (!lower.includes("type:") && !lower.includes("uses:")) {
         assertEquals(workflow.terms, behavior.terms);
         assertEquals(workflow.uses, []);
       }

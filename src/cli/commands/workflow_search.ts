@@ -49,7 +49,10 @@ import {
   parseWorkflowQuery,
   workflowQueryTextOf,
 } from "../../domain/workflows/workflow_query.ts";
-import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
+import {
+  createCurrentWorkspaceLookup,
+  createRegisteredWorkspaceNamesLookup,
+} from "../../libswamp/workspace/current_workspace.ts";
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
 import {
   requestServerResponse,
@@ -115,6 +118,7 @@ async function crossWorkspaceSearchAction(
       createCrossWorkspaceWorkflowSearchDeps(),
       {
         query: picker ? emptyWorkflowQuery : parseWorkflowQuery(query ?? ""),
+        scopeQuery: parseWorkflowQuery(query ?? ""),
         workspaces,
       },
     ),
@@ -175,6 +179,7 @@ export async function workflowSearchAction(
   const deps: WorkflowSearchDeps = {
     findAllWorkflows: () => repo.findAll(),
     currentWorkspace: createCurrentWorkspaceLookup(repoDir),
+    registeredWorkspaceNames: createRegisteredWorkspaceNamesLookup(),
   };
 
   const fetchPreview = picker ? createWorkflowFetchPreview(repo) : undefined;

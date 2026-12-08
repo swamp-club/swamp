@@ -45,6 +45,25 @@ Deno.test("splitQueryTokens: splits on whitespace and reads known prefixes as fi
   );
 });
 
+Deno.test("splitQueryTokens: a prefix in any case reads as its lowercase filter", () => {
+  assertEquals(splitQueryTokens("USES:x Workspace:Infra TAG:k=v", PREFIXES), [
+    { kind: "filter", prefix: "uses:", value: "x" },
+    { kind: "filter", prefix: WORKSPACE_PREFIX, value: "Infra" },
+    { kind: "tag", filter: { key: "k", value: "v" } },
+  ]);
+});
+
+Deno.test("joinQueryArguments: a split filter part in any case stays a filter", () => {
+  assertEquals(
+    joinQueryArguments(["deploy", "USES:a b"], PREFIXES),
+    'deploy uses:"a b"',
+  );
+});
+
+Deno.test("printQueryTerm: quotes a term that starts with a prefix in any case", () => {
+  assertEquals(printQueryTerm("Uses:x", PREFIXES), '"Uses:x"');
+});
+
 Deno.test("splitQueryTokens: a prefix the caller does not pass is free text", () => {
   assertEquals(splitQueryTokens("type:aws", PREFIXES), [
     { kind: "term", text: "type:aws" },

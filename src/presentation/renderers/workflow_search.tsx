@@ -23,7 +23,6 @@ import { Box, Text } from "ink";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import {
   filterWorkflowSearchItems as filterWorkflows,
-  type WorkflowSearchData,
   type WorkflowSearchEvent,
   type WorkflowSearchItem,
 } from "../../libswamp/workflows/search.ts";
@@ -76,6 +75,10 @@ import {
   crossWorkspaceRowOptions,
   UNTRUSTED_LEGEND,
 } from "./cross_workspace_row.tsx";
+import {
+  searchScopeWarningsJson,
+  writeSearchScopeWarnings,
+} from "./search_scope_warning_text.ts";
 
 export interface WorkflowPreviewDetail {
   yaml: string;
@@ -153,9 +156,10 @@ class JsonWorkflowSearchRenderer implements WorkflowSearchRenderer {
       resolving: () => {},
       completed: (e) => {
         const filtered = filterWorkflows(e.data.results, e.data.query);
-        const output: WorkflowSearchData = {
+        const output = {
           query: e.data.query,
           results: filtered,
+          warnings: searchScopeWarningsJson(e.data.warnings),
         };
         console.log(JSON.stringify(output, null, 2));
       },
@@ -211,6 +215,8 @@ class InkWorkflowSearchRenderer implements WorkflowSearchRenderer {
           this._selected = result.item;
           this._action = result.action;
         }
+        // the picker owns the alternate screen, so warnings go to scrollback after it
+        writeSearchScopeWarnings(e.data.warnings);
       },
       error: (e) => {
         throw new UserError(e.error.message);
@@ -235,6 +241,7 @@ export function createWorkflowSearchRenderer(
               itemLabel: "workflows",
               items: (e) => filterWorkflows(e.data.results, e.data.query),
               renderEntry: (item) => renderWorkflowScrollback(item, undefined),
+              beforeList: (e) => writeSearchScopeWarnings(e.data.warnings),
               toError: (error) => new UserError(error.message),
             },
           ),
@@ -416,6 +423,7 @@ export function crossWorkspaceWorkflowSearchJson(
         ? { limit: { name: s.limit.name, value: s.limit.value } }
         : {}),
     })),
+    warnings: searchScopeWarningsJson(data.warnings),
   };
 }
 
@@ -578,7 +586,7 @@ class JsonCrossWorkspaceWorkflowSearchRenderer
         );
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw new UserError(e.error.message, e.error.code);
       },
     };
   }
@@ -669,7 +677,7 @@ class PlainCrossWorkspaceWorkflowSearchRenderer
         });
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw new UserError(e.error.message, e.error.code);
       },
     };
   }

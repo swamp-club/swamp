@@ -35,6 +35,7 @@ export interface SearchListConfig<E extends SearchListEvent, T> {
   items: (event: CompletedOf<E>) => T[];
   renderEntry: (item: T) => string;
   emptyHint?: (event: CompletedOf<E>) => string | undefined;
+  beforeList?: (event: CompletedOf<E>) => void;
   afterList?: (event: CompletedOf<E>) => void;
   toError: (error: SwampError) => Error;
 }
@@ -65,6 +66,7 @@ export function createSearchListRenderer<E extends SearchListEvent, T>(
       const handlers = {
         resolving: () => {},
         completed: (e: CompletedOf<E>) => {
+          config.beforeList?.(e);
           writeSearchResultList(
             config.items(e),
             config.renderEntry,

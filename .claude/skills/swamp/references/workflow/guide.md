@@ -147,6 +147,12 @@ way from its own repo. Aliases (`*name`) are read, but a file whose aliases
 expand past 10,000 nodes counts as unreadable. A `scanned` entry with
 `unsearched` names folders that may hold more workflows but were not read.
 
+Read `warnings` before concluding that nothing exists: a mistyped or
+contradictory `workspace:` filter, a `workspace:` that only filters the current
+repo (use `--workspace`), or a `type:` term read as text each come back as an
+empty result with a warning that has a `code`, a `message` and, for an unknown
+name, a `suggestion`.
+
 ## Workflow Guidance
 
 A workflow may carry `guidance` from the people who maintain it: when it fits a

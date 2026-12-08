@@ -34,7 +34,16 @@ const awkwardChar = fc.oneof(
 const awkwardText = fc.oneof(
   fc.stringOf(awkwardChar, { minLength: 1, maxLength: 12 }),
   fc.tuple(
-    fc.constantFrom("type:", "tag:", "workspace:", "type", '"'),
+    fc.constantFrom(
+      "type:",
+      "tag:",
+      "workspace:",
+      "TYPE:",
+      "Tag:",
+      "WorkSpace:",
+      "type",
+      '"',
+    ),
     fc.stringOf(awkwardChar, { maxLength: 6 }),
   ).map(([prefix, rest]) => prefix + rest),
 );

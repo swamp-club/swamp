@@ -371,6 +371,7 @@ Deno.test("mcp route: tools/call runs the request as the authenticated caller, u
     assertEquals(result.structuredContent, {
       results: [{ id: "w1", name: "deploy" }],
       total: 1,
+      warnings: [],
     });
     assertEquals(seen, [{
       type: "workflow.search",

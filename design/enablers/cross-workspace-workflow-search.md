@@ -234,6 +234,12 @@ registry read, per-workspace timeout, cancellation and `scanned`/`skipped`
 reply. A search for both kinds runs one walk per workspace and splits its
 result, so the start page's combined search costs one scan, not two.
 
+Both services, and current-repo `workflowSearch`, add the behavior search's
+[scope warnings](cross-workspace-behavior-search.md#scope-warnings), built by
+the same domain function. Here `foreign_filter` fires for `type:`, which only
+the behavior search knows. Filter names ignore case, as in the behavior query,
+because the two share a tokenizer.
+
 ## Start page
 
 `start.behaviors.search` becomes `start.search`, with

@@ -54,7 +54,10 @@ import {
   parseBehaviorQuery,
 } from "../../domain/models/behavior_query.ts";
 import { UserError } from "../../domain/errors.ts";
-import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
+import {
+  createCurrentWorkspaceLookup,
+  createRegisteredWorkspaceNamesLookup,
+} from "../../libswamp/workspace/current_workspace.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import {
@@ -159,6 +162,7 @@ async function crossWorkspaceSearchAction(
       deps,
       {
         query: picker ? emptyBehaviorQuery : parseBehaviorQuery(query ?? ""),
+        scopeQuery: parseBehaviorQuery(query ?? ""),
         workspaces,
         includeInternal: options.all === true,
       },
@@ -220,6 +224,7 @@ export async function modelSearchAction(
     findAllGlobal: () => repoContext.definitionRepo.findAllGlobal(),
     isInternalType: (type: string) => modelRegistry.isInternal(type),
     currentWorkspace: createCurrentWorkspaceLookup(repoDir),
+    registeredWorkspaceNames: createRegisteredWorkspaceNamesLookup(),
   };
 
   // The picker filters as the user types, so it gets every definition and
@@ -233,6 +238,7 @@ export async function modelSearchAction(
   await consumeStream(
     modelSearch(libCtx, deps, {
       query: picker ? undefined : query,
+      scopeQuery: query,
       includeInternal,
     }),
     renderer.handlers(),

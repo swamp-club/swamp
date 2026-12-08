@@ -40,6 +40,7 @@ import type {
   CrossWorkspaceWorkflowSearchData,
 } from "../../libswamp/workspace/cross_workspace_workflow_search.ts";
 import { captureLog } from "./search_list_test_helpers.ts";
+import { UserError } from "../../domain/errors.ts";
 import type { WorkflowSearchItem } from "../../libswamp/workflows/search.ts";
 import { parseWorkflowQuery } from "../../domain/workflows/workflow_query.ts";
 import { matchWorkflow } from "../../domain/workflows/workflow_match.ts";
@@ -260,6 +261,7 @@ function crossData(
 ): CrossWorkspaceWorkflowSearchData {
   return {
     query: "",
+    warnings: [],
     results,
     scanned: [...new Set(results.map((r) => r.workspace.name))].map((w) => ({
       workspace: w,
@@ -279,6 +281,45 @@ function frameOf(element: React.ReactElement) {
     instance.unmount();
   }
 }
+
+Deno.test("crossWorkspaceWorkflowSearchJson: warnings carry their code, fields and CLI message", () => {
+  const json = crossWorkspaceWorkflowSearchJson(crossData([], {
+    warnings: [{
+      code: "unknown_workspace",
+      workspace: "alpah",
+      suggestion: "alpha",
+    }],
+  }));
+  assertEquals(json.warnings, [{
+    code: "unknown_workspace",
+    workspace: "alpah",
+    suggestion: "alpha",
+    message: 'No registered workspace is named "alpah"; did you mean "alpha"?',
+  }]);
+});
+
+Deno.test("createWorkflowSearchRenderer: non-interactive log writes warnings before the list", async () => {
+  const lines = await captureLog(() =>
+    createWorkflowSearchRenderer("log", undefined, { interactive: false })
+      .handlers().completed({
+        kind: "completed",
+        data: {
+          query: "",
+          results: [],
+          warnings: [{
+            code: "foreign_filter",
+            term: "type:aws",
+            prefix: "type:",
+            understoodBy: "behavior",
+          }],
+        },
+      })
+  );
+  assertStringIncludes(
+    stripAnsiCode(lines[0]),
+    'Warning: type: filters behavior search only, so "type:aws" was matched as text',
+  );
+});
 
 Deno.test("crossWorkspaceWorkflowSearchJson: results are flat with workspace, folder, trust, counts and references", () => {
   const json = crossWorkspaceWorkflowSearchJson(crossData([
@@ -325,6 +366,7 @@ Deno.test("crossWorkspaceWorkflowSearchJson: results are flat with workspace, fo
       reason: "too_large",
       limit: { name: "files", value: 3 },
     }],
+    warnings: [],
   });
 });
 
@@ -339,6 +381,7 @@ Deno.test("createCrossWorkspaceWorkflowSearchRenderer: JSON prints one object an
     results: [],
     scanned: [],
     skipped: [],
+    warnings: [],
   });
   let thrown: unknown;
   try {
@@ -351,8 +394,9 @@ Deno.test("createCrossWorkspaceWorkflowSearchRenderer: JSON prints one object an
   } catch (error) {
     thrown = error;
   }
-  assert(thrown instanceof Error);
+  assert(thrown instanceof UserError);
   assertStringIncludes(thrown.message, "No workspace named");
+  assertEquals(thrown.code, "not_found");
 });
 
 Deno.test("createCrossWorkspaceWorkflowSearchRenderer: with no workspace registered, log mode names workspace import and create", async () => {

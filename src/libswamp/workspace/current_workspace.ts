@@ -61,3 +61,26 @@ export async function lookUpCurrentWorkspace(
     return undefined;
   }
 }
+
+export function createRegisteredWorkspaceNamesLookup(): () => Promise<
+  readonly string[]
+> {
+  return async () => {
+    const loaded = await new WorkspaceRegistryFileRepository().load();
+    return loaded?.list().map((entry) => entry.name) ?? [];
+  };
+}
+
+/** undefined when absent or failing: warnings then never call a name unknown */
+export async function lookUpRegisteredWorkspaceNames(
+  ctx: LibSwampContext,
+  lookup: (() => Promise<readonly string[]>) | undefined,
+): Promise<readonly string[] | undefined> {
+  if (!lookup) return undefined;
+  try {
+    return await lookup();
+  } catch (error) {
+    ctx.logger.debug`Workspace registry lookup failed: ${String(error)}`;
+    return undefined;
+  }
+}

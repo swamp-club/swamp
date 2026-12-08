@@ -46,7 +46,7 @@ function result(
 function data(
   results: CrossWorkspaceBehaviorResult[],
 ): CrossWorkspaceSearchData {
-  return { query: "web", results, scanned: [], skipped: [] };
+  return { query: "web", results, scanned: [], skipped: [], warnings: [] };
 }
 
 Deno.test("toStartBehaviorSearchReply: maps each field the page shows and drops method overrides", () => {
@@ -71,6 +71,7 @@ Deno.test("toStartBehaviorSearchReply: maps each field the page shows and drops 
         limit: { name: "files", value: 3 },
       },
     ],
+    warnings: [],
   });
 
   assertEquals(reply, {

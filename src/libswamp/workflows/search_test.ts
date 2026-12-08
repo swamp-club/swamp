@@ -307,3 +307,35 @@ Deno.test("filterWorkflowSearchItems: filtering its own output changes nothing",
     assertEquals(filterWorkflowSearchItems(once, query), once);
   }
 });
+
+Deno.test("workflowSearch: warns on another workspace's name and a behavior-only filter", async () => {
+  const events = await collect<WorkflowSearchEvent>(
+    workflowSearch(
+      createLibSwampContext(),
+      makeDeps({
+        currentWorkspace: () =>
+          Promise.resolve({ name: "infra", folder: "/repos/infra" }),
+        registeredWorkspaceNames: () => Promise.resolve(["infra", "apps"]),
+      }),
+      { query: "workspace:apps type:aws" },
+    ),
+  );
+  const completed = events.at(-1) as Extract<
+    WorkflowSearchEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.data.warnings, [
+    {
+      code: "workspace_not_searched",
+      workspace: "apps",
+      scope: "current_repo",
+      currentWorkspace: "infra",
+    },
+    {
+      code: "foreign_filter",
+      term: "type:aws",
+      prefix: "type:",
+      understoodBy: "behavior",
+    },
+  ]);
+});

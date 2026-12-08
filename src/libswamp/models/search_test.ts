@@ -363,3 +363,73 @@ Deno.test("filterModelSearchItems: a workspace filter holds for an item carrying
     ["model-a"],
   );
 });
+
+async function searchWarnings(
+  input: { query?: string; scopeQuery?: string },
+  overrides: Partial<ModelSearchDeps> = {},
+) {
+  const deps = makeDeps({
+    findAllGlobal: () => Promise.resolve(DESCRIBED_RESULTS),
+    currentWorkspace: () =>
+      Promise.resolve({ name: "infra", folder: "/repos/infra" }),
+    ...overrides,
+  });
+  return completedData(
+    await collect<ModelSearchEvent>(
+      modelSearch(createLibSwampContext(), deps, input),
+    ),
+  );
+}
+
+Deno.test("modelSearch: a workspace: filter naming another registered workspace warns", async () => {
+  const data = await searchWarnings({ query: "workspace:apps" }, {
+    registeredWorkspaceNames: () => Promise.resolve(["infra", "apps"]),
+  });
+  assertEquals(data.results, []);
+  assertEquals(data.warnings, [{
+    code: "workspace_not_searched",
+    workspace: "apps",
+    scope: "current_repo",
+    currentWorkspace: "infra",
+  }]);
+});
+
+Deno.test("modelSearch: an unknown workspace: name is suggested from the registry", async () => {
+  const data = await searchWarnings({ query: "workspace:infar" }, {
+    registeredWorkspaceNames: () => Promise.resolve(["infra", "apps"]),
+  });
+  assertEquals(data.warnings, [{
+    code: "unknown_workspace",
+    workspace: "infar",
+    suggestion: "infra",
+  }]);
+});
+
+Deno.test("modelSearch: without a registry lookup, as over serve, no name is called unknown", async () => {
+  const data = await searchWarnings({ query: "workspace:infar" });
+  assertEquals(data.warnings, [{
+    code: "workspace_not_searched",
+    workspace: "infar",
+    scope: "current_repo",
+    currentWorkspace: "infra",
+  }]);
+});
+
+Deno.test("modelSearch: a registry lookup that throws never fails the search", async () => {
+  const data = await searchWarnings({ query: "web" }, {
+    registeredWorkspaceNames: () => Promise.reject(new Error("broken")),
+  });
+  assertEquals(data.results.map((r) => r.name), ["prod-web-1", "web-staging"]);
+  assertEquals(data.warnings, []);
+});
+
+Deno.test("modelSearch: scopeQuery feeds warnings without filtering results", async () => {
+  const data = await searchWarnings({ scopeQuery: "uses:x" });
+  assertEquals(data.results.length, 3);
+  assertEquals(data.warnings, [{
+    code: "foreign_filter",
+    term: "uses:x",
+    prefix: "uses:",
+    understoodBy: "workflow",
+  }]);
+});

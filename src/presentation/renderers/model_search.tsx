@@ -54,6 +54,11 @@ import {
   crossWorkspaceRowOptions,
   UNTRUSTED_LEGEND,
 } from "./cross_workspace_row.tsx";
+import {
+  searchScopeWarningLines,
+  searchScopeWarningsJson,
+  writeSearchScopeWarnings,
+} from "./search_scope_warning_text.ts";
 import { carryModelWording } from "../../domain/behavior_wording.ts";
 import {
   parseBehaviorQuery,
@@ -158,7 +163,15 @@ class JsonModelSearchRenderer implements ModelSearchRenderer {
 
         if (!this.fetchTypeDetail) {
           console.log(
-            JSON.stringify({ query: e.data.query, results: filtered }, null, 2),
+            JSON.stringify(
+              {
+                query: e.data.query,
+                results: filtered,
+                warnings: searchScopeWarningsJson(e.data.warnings),
+              },
+              null,
+              2,
+            ),
           );
           return;
         }
@@ -184,7 +197,15 @@ class JsonModelSearchRenderer implements ModelSearchRenderer {
         }));
 
         console.log(
-          JSON.stringify({ query: e.data.query, results }, null, 2),
+          JSON.stringify(
+            {
+              query: e.data.query,
+              results,
+              warnings: searchScopeWarningsJson(e.data.warnings),
+            },
+            null,
+            2,
+          ),
         );
       },
       error: (e) => {
@@ -240,6 +261,8 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
         if (result) {
           this._selected = result.item;
         }
+        // the picker owns the alternate screen, so warnings go to scrollback after it
+        writeSearchScopeWarnings(e.data.warnings);
       },
       error: (e) => {
         throw carryModelWording(e.error, new UserError(e.error.message));
@@ -277,6 +300,7 @@ export function createModelSearchRenderer(
           itemLabel: modelSearchPickerLabels(surface).itemLabel,
           items: (e) => filterModelSearchItems(e.data.results, e.data.query),
           renderEntry: (item) => renderModelScrollback(item, undefined),
+          beforeList: (e) => writeSearchScopeWarnings(e.data.warnings),
           toError: (error) =>
             carryModelWording(error, new UserError(error.message)),
         });
@@ -501,6 +525,7 @@ export function crossWorkspaceSearchJson(
         ? { limit: { name: s.limit.name, value: s.limit.value } }
         : {}),
     })),
+    warnings: searchScopeWarningsJson(data.warnings),
   };
 }
 
@@ -525,10 +550,12 @@ function skipReasonText(skip: CrossWorkspaceSkipped): string {
 
 /** what the picker cannot show: workspaces left out and files it could not read */
 export function crossWorkspaceSearchFooter(
-  data: Pick<CrossWorkspaceSearchData, "scanned" | "skipped">,
+  data:
+    & Pick<CrossWorkspaceSearchData, "scanned" | "skipped">
+    & Partial<Pick<CrossWorkspaceSearchData, "warnings">>,
   fileKind: "definition" | "workflow" = "definition",
 ): string[] {
-  const lines: string[] = [];
+  const lines: string[] = searchScopeWarningLines(data.warnings);
   if (data.skipped.length > 0) {
     lines.push(yellow("Skipped workspaces:"));
     for (const skip of data.skipped) {
@@ -823,7 +850,10 @@ class JsonCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
         );
       },
       error: (e) => {
-        throw carryModelWording(e.error, new UserError(e.error.message));
+        throw carryModelWording(
+          e.error,
+          new UserError(e.error.message, e.error.code),
+        );
       },
     };
   }
@@ -883,7 +913,10 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
         }
       },
       error: (e) => {
-        throw carryModelWording(e.error, new UserError(e.error.message));
+        throw carryModelWording(
+          e.error,
+          new UserError(e.error.message, e.error.code),
+        );
       },
     };
   }

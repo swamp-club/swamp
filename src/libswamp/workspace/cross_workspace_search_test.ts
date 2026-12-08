@@ -342,7 +342,13 @@ Deno.test("crossWorkspaceBehaviorSearch: an empty name list completes with nothi
       workspaces: [],
     }),
   );
-  assertEquals(data, { query: "", results: [], scanned: [], skipped: [] });
+  assertEquals(data, {
+    query: "",
+    results: [],
+    scanned: [],
+    skipped: [],
+    warnings: [],
+  });
   assertEquals(source.calls, []);
 });
 
@@ -724,4 +730,95 @@ Deno.test("crossWorkspaceBehaviorSearch: a timed-out scan's signal aborts when i
   }
   assertEquals(abortedWhenSkipped, true);
   assertEquals(fineSawAbort, false);
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: a mistyped workspace: filter completes empty with a did-you-mean warning", async () => {
+  const source = immediate(["web"]);
+  const data = completedOf(
+    await search(
+      deps(new FakeRegistry([entry("platform-infra"), entry("apps")]), source),
+      { query: parseBehaviorQuery("workspace:platform-infr") },
+    ),
+  );
+  assertEquals(data.results, []);
+  assertEquals(source.calls, []);
+  assertEquals(data.warnings, [{
+    code: "unknown_workspace",
+    workspace: "platform-infr",
+    suggestion: "platform-infra",
+  }]);
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: a workspace: filter outside the --workspace selection warns", async () => {
+  const data = completedOf(
+    await search(
+      deps(new FakeRegistry([entry("alpha"), entry("beta")]), immediate([])),
+      { workspaces: ["beta"], query: parseBehaviorQuery("workspace:alpha") },
+    ),
+  );
+  assertEquals(data.warnings, [{
+    code: "workspace_not_searched",
+    workspace: "alpha",
+    scope: "workspaces",
+  }]);
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: two workspace: filters and a workflow-only filter warn", async () => {
+  const data = completedOf(
+    await search(
+      deps(new FakeRegistry([entry("a"), entry("b")]), immediate(["web"])),
+      { query: parseBehaviorQuery("workspace:a workspace:b uses:x") },
+    ),
+  );
+  assertEquals(data.warnings, [
+    { code: "contradictory_workspace_filters", workspaces: ["a", "b"] },
+    {
+      code: "foreign_filter",
+      term: "uses:x",
+      prefix: "uses:",
+      understoodBy: "workflow",
+    },
+  ]);
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: a skipped workspace named with --workspace warns, a swept one does not", async () => {
+  const source = new FakeSource((w) =>
+    Promise.resolve({ kind: "skipped", workspace: w, reason: "missing" })
+  );
+  const registry = () => new FakeRegistry([entry("gone")]);
+  const named = completedOf(
+    await search(deps(registry(), source), { workspaces: ["gone"] }),
+  );
+  assertEquals(named.warnings, [{
+    code: "named_workspace_skipped",
+    workspace: "gone",
+    reason: "missing",
+  }]);
+  const swept = completedOf(await search(deps(registry(), source)));
+  assertEquals(swept.warnings, []);
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: scopeQuery feeds warnings without filtering results", async () => {
+  const source = immediate(["web"]);
+  const data = completedOf(
+    await search(deps(new FakeRegistry([entry("a")]), source), {
+      query: emptyBehaviorQuery,
+      scopeQuery: parseBehaviorQuery("workspace:typo"),
+    }),
+  );
+  assertEquals(data.results.map((r) => r.name), ["web"]);
+  assertEquals(data.warnings.map((w) => w.code), ["unknown_workspace"]);
+});
+
+Deno.test("crossWorkspaceBehaviorSearch: an unknown --workspace name suggests the closest registered one", async () => {
+  const error = errorOf(
+    await search(
+      deps(new FakeRegistry([entry("platform-infra")]), immediate([])),
+      {
+        workspaces: ["platform-infr"],
+      },
+    ),
+  );
+  assertEquals(error.code, "not_found");
+  assertStringIncludes(error.message, `Did you mean "platform-infra"?`);
 });
