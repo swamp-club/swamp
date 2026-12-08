@@ -151,14 +151,34 @@ export function seedProgressPath(seedDir: string): string {
 export async function readV3SeedProgress(
   seedDir: string,
 ): Promise<V3SeedProgress | undefined> {
+  const path = seedProgressPath(seedDir);
+  let text: string;
   try {
-    return JSON.parse(
-      await Deno.readTextFile(seedProgressPath(seedDir)),
-    ) as V3SeedProgress;
+    text = await Deno.readTextFile(path);
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return undefined;
     throw error;
   }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    value = undefined;
+  }
+  const progress = value as Partial<V3SeedProgress> | undefined;
+  if (
+    progress?.v !== 1 || typeof progress.seedId !== "string" ||
+    typeof progress.target?.type !== "string" ||
+    typeof progress.target?.configSha256 !== "string"
+  ) {
+    throw markErrorPaths(
+      new V3SeedRefusedError(
+        `${path} is not a seed record swamp wrote. Remove the seed directory to start the seed again. Nothing was changed.`,
+      ),
+      [path],
+    );
+  }
+  return progress as V3SeedProgress;
 }
 
 /**
@@ -247,6 +267,23 @@ export async function seedV3BucketDatastore(
     await initializeV3BucketDatastore(provider, target.type, input.writtenBy, {
       seed: seedId,
     });
+    // a seed that lost the race to mark the prefix must not build on it
+    const marked = await inspectV3SeedTarget(
+      provider,
+      target.type,
+      checkout,
+      namespace,
+      seedId,
+    );
+    if (marked.kind !== "resume") {
+      throw new V3SeedRefusedError(
+        `The v3 target cannot be seeded: ${
+          marked.kind === "refused"
+            ? marked.reason
+            : "its marker could not be confirmed"
+        }. Nothing was changed.`,
+      );
+    }
   }
   await progress("marker");
 
@@ -344,7 +381,6 @@ function refuseNestedTarget(
   source: CustomDatastoreConfig,
   target: CustomDatastoreConfig,
 ): void {
-  if (source.type !== target.type) return;
   const bucketOf = (c: CustomDatastoreConfig) => c.config.bucket;
   const prefixOf = (c: CustomDatastoreConfig) =>
     typeof c.config.prefix === "string"

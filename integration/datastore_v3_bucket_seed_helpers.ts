@@ -26,6 +26,7 @@ import {
 } from "../src/cli/repo_context.ts";
 import { RepoPath } from "../src/domain/repo/repo_path.ts";
 import { RepoService } from "../src/domain/repo/repo_service.ts";
+import type { WritableDatastoreControlPlaneStore } from "../src/domain/datastore/control_plane_store.ts";
 import type { CustomDatastoreConfig } from "../src/domain/datastore/datastore_config.ts";
 import {
   createInMemoryRemote,
@@ -82,7 +83,13 @@ export const SEED_ID = "run-0001";
 /** a temp root under /tmp: a sidecar's socket path must stay short */
 export async function withWorld(
   fn: (world: World) => Promise<void>,
-  options: { readonly empty?: boolean } = {},
+  options: {
+    readonly empty?: boolean;
+    /** every datastore-wide control-plane store the provider hands out */
+    readonly wrapControlPlane?: (
+      store: WritableDatastoreControlPlaneStore,
+    ) => WritableDatastoreControlPlaneStore;
+  } = {},
 ): Promise<void> {
   const root = await Deno.realPath(
     await Deno.makeTempDir({ dir: "/tmp", prefix: "swamp-v3-seed-" }),
@@ -93,10 +100,21 @@ export async function withWorld(
     replicaTarget: { type: "s3", bucket: "team-bucket", prefix: "" },
     replicaPaths: true,
   });
-  const type = registerTestDatastoreType(remote, {
-    datastoreWideLease: true,
-    listNamespaces: () => Promise.resolve([]),
-  });
+  const wrap = options.wrapControlPlane;
+  const type = registerTestDatastoreType(
+    wrap === undefined ? remote : {
+      connect: (...args) => remote.connect(...args),
+      datastoreControlPlaneStore: () =>
+        wrap(remote.datastoreControlPlaneStore!()),
+      storage: () => remote.storage!(),
+      replicaTarget: () => remote.replicaTarget!(),
+      replicaPaths: () => remote.replicaPaths!(),
+    },
+    {
+      datastoreWideLease: true,
+      listNamespaces: () => Promise.resolve([]),
+    },
+  );
   const started = new Set<number>();
   setV3ReplicationForTesting({
     processes: {

@@ -51,6 +51,30 @@ import {
 
 await initializeLogging({});
 
+/** what a seed could have written: control-plane keys and stored chunks */
+async function bucketState(
+  world: {
+    readonly remote: {
+      controlPlaneRecords(): ReadonlyMap<string, Uint8Array>;
+      storage?(): {
+        list(
+          ns: string,
+          signal: AbortSignal,
+        ): AsyncIterable<{ sha256: string }>;
+      };
+    };
+  },
+): Promise<{ control: string[]; chunks: string[] }> {
+  const signal = AbortSignal.timeout(10_000);
+  const chunks = (await Array.fromAsync(
+    world.remote.storage!().list("_default", signal),
+  )).map((c) => c.sha256).sort();
+  return {
+    control: [...world.remote.controlPlaneRecords().keys()].sort(),
+    chunks,
+  };
+}
+
 Deno.test({
   name:
     "seedV3BucketDatastore: a member's fresh checkout restores the seeded prefix and reads every migrated record (swamp-club#5507)",
@@ -178,17 +202,14 @@ Deno.test({
         () => world.seed({ stopAfterForTesting: "chunks" }),
         V3SeedStoppedForTesting,
       );
-      const before = world.remote.ops().length;
+      const before = await bucketState(world);
       const refused = await assertRejects(
         () =>
           world.seed({ seedId: "run-0002", seedDir: join(world.root, "b") }),
         V3SeedRefusedError,
       );
       assertStringIncludes(refused.message, "run-0001");
-      const writes = world.remote.ops().slice(before).filter((op) =>
-        /put|delete/i.test(op.op)
-      );
-      assertEquals(writes, []);
+      assertEquals(await bucketState(world), before);
     });
   },
 });
@@ -199,7 +220,6 @@ Deno.test({
   ignore: SIDECAR_TESTS_IGNORED,
   async fn() {
     await withWorld(async (world) => {
-      const before = world.remote.ops().length;
       for (
         const [source, target] of [
           ["v2", "v2/v3"],
@@ -221,7 +241,7 @@ Deno.test({
           V3SeedRefusedError,
         );
       }
-      assertEquals(world.remote.ops().slice(before), []);
+      assertEquals(await bucketState(world), { control: [], chunks: [] });
     });
   },
 });
@@ -376,6 +396,49 @@ Deno.test({
         V3SeedRefusedError,
         "another target",
       );
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a seed that loses the race to mark an empty prefix refuses it, and writes nothing to it (swamp-club#5507)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    // another seed marks the prefix after this one judged it empty
+    let hidden = true;
+    await withWorld(async (world) => {
+      const plane = world.remote.datastoreControlPlaneStore!();
+      await plane.put(
+        "datastore-format",
+        new TextEncoder().encode(
+          JSON.stringify({ format: 3, minReaderFormat: 3, seed: "run-other" }),
+        ),
+      );
+      const refused = await assertRejects(
+        () => world.seed(),
+        V3SeedRefusedError,
+      );
+      assertStringIncludes(refused.message, "run-other");
+      assertEquals(await bucketState(world), {
+        control: ["_control/datastore-format"],
+        chunks: [],
+      });
+    }, {
+      wrapControlPlane: (store) => ({
+        ...store,
+        get: (key, options) =>
+          hidden && key === "datastore-format"
+            ? Promise.resolve(null)
+            : store.get(key, options),
+        putIfAbsent: (key, data) => {
+          if (key === "datastore-format") hidden = false;
+          return store.putIfAbsent(key, data);
+        },
+        put: (key, data) => store.put(key, data),
+        delete: (key) => store.delete(key),
+        list: (prefix) => store.list(prefix),
+      }),
     });
   },
 });
