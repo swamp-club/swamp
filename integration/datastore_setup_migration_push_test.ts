@@ -160,3 +160,71 @@ for (const hydrated of [true, false]) {
     });
   });
 }
+
+Deno.test("datastoreSetupExtension: the source's _control reaches the remote's control plane, never through the file push (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "approvals", "run-1.json"),
+        '{"approved":true}',
+      );
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "heartbeats", "serve-1"),
+        "alive",
+      );
+      const completed = await runSetup(repoDir, typeName);
+      assertEquals(completed.data.errors, []);
+      const keys = [...remote.controlPlaneRecords().keys()];
+      assert(
+        keys.some((k) => k.endsWith("approvals/run-1.json")),
+        JSON.stringify(keys),
+      );
+      assert(!keys.some((k) => k.includes("heartbeats/")));
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: a control-plane key the remote holds with other bytes fails setup and leaves .swamp in place (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "approvals", "run-1.json"),
+        '{"approved":true}',
+      );
+      // a teammate's setup already put the key, with other content
+      const teammate = remote.connect(join(dir, "other-cache"), {
+        instance: "other",
+      });
+      await teammate.pullChanged({ namespace: NS });
+      await teammate.controlPlaneStore!().put(
+        "approvals/run-1.json",
+        new TextEncoder().encode('{"approved":false}'),
+      );
+      const completed = await runSetup(repoDir, typeName);
+      assert(
+        completed.data.errors.some((e) => e.includes("approvals/run-1.json")),
+        JSON.stringify(completed.data.errors),
+      );
+      assertEquals(
+        await exists(join(repoDir, ".swamp", "_control", "approvals")),
+        true,
+      );
+      assertEquals(await exists(join(repoDir, ".swamp", "data")), true);
+      assert(
+        !(await Deno.readTextFile(join(repoDir, ".swamp.yaml")))
+          .includes(typeName),
+        "the repository still points at its old datastore",
+      );
+    } finally {
+      dispose();
+    }
+  });
+});

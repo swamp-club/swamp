@@ -101,6 +101,10 @@ import {
   RepoMarkerRepository,
 } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { summarizeSyncError } from "../../infrastructure/persistence/sync_error_diagnostic.ts";
+import {
+  copyControlPlaneToStore,
+  sourceControlKeys,
+} from "../../infrastructure/persistence/control_plane_copy.ts";
 import { YamlVaultConfigRepository } from "../../infrastructure/persistence/yaml_vault_config_repository.ts";
 import { isLocalEncryptionType } from "../../domain/vaults/local_encryption_key_source.ts";
 import { SyncTimeoutError } from "../../domain/datastore/datastore_sync_service.ts";
@@ -856,6 +860,30 @@ async function* setupV3Extension(
     }
   }
 
+  // a v3 datastore starts with an empty control plane, so keys there would be
+  // left behind
+  for (
+    const dir of [
+      swampPath(input.repoDir),
+      ...(!input.skipMigration && input.outgoingDatastorePath
+        ? [input.outgoingDatastorePath]
+        : []),
+    ]
+  ) {
+    const keys = await sourceControlKeys(dir);
+    if (keys.length > 0) {
+      yield refuse(
+        `${dir}/_control holds ${keys.length} control-plane keys (${
+          keys.slice(0, 10).join(", ")
+        }${keys.length > 10 ? ", …" : ""}), which a new v3 datastore would ` +
+          "leave behind. Move them with swamp datastore migrate-v3, or remove " +
+          `${dir}/_control deliberately and re-create its tokens and ` +
+          "approvals after setup.",
+      );
+      return;
+    }
+  }
+
   if (target.kind === "resumable") {
     ctx.logger
       .info`Resuming the v3 setup of this ${input.type} datastore: it holds only its format marker`;
@@ -1277,6 +1305,30 @@ export async function* datastoreSetupExtension(
                 error,
               );
               errors.push(summary);
+            }
+          }
+          // the sync treats _control as its own and never uploads it, so it is
+          // copied into the plane the push just bound, before anything switches
+          if (errors.length === 0) {
+            const keys = await sourceControlKeys(sourceDir);
+            if (keys.length > 0) {
+              onlyTimeouts = false;
+              const store = syncService.controlPlaneStore?.();
+              if (store === undefined) {
+                errors.push(
+                  `${input.type} offers no control-plane store, so the ${keys.length} control-plane keys in ${sourceDir}/_control cannot be carried over`,
+                );
+              } else {
+                try {
+                  await copyControlPlaneToStore(sourceDir, store);
+                } catch (error) {
+                  errors.push(
+                    `Copying the control plane failed: ${
+                      error instanceof Error ? error.message : String(error)
+                    }`,
+                  );
+                }
+              }
             }
           }
         }

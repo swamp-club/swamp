@@ -593,6 +593,15 @@ Deno.test({
         },
         "holds records",
       ],
+      [
+        "control-plane keys in the repo (swamp-club#5574)",
+        async (_bucket, repoDir) => {
+          const key = swampPath(repoDir, "_control", "approvals", "run-1.json");
+          await Deno.mkdir(dirname(key), { recursive: true });
+          await Deno.writeTextFile(key, "{}");
+        },
+        "_control holds 1 control-plane keys (approvals/run-1.json)",
+      ],
     ];
     for (const [name, seed, message, options] of cases) {
       await withRoot(async (root, bucket) => {
