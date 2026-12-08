@@ -33,7 +33,15 @@ import {
   createWorkflowSummary,
   workflowSummaryOf,
 } from "../../domain/workflows/workflow_summary.ts";
-import { lookUpCurrentWorkspace } from "../workspace/current_workspace.ts";
+import {
+  lookUpCurrentWorkspace,
+  lookUpRegisteredWorkspaceNames,
+} from "../workspace/current_workspace.ts";
+import {
+  type SearchScopeWarning,
+  searchScopeWarnings,
+  WORKFLOW_SEARCH_FOREIGN_FILTERS,
+} from "../../domain/workspace/search_scope_warnings.ts";
 
 // tags, references, dynamicReferences and workspace are absent from an older serve's reply
 export interface WorkflowSearchItem {
@@ -56,6 +64,8 @@ export interface WorkflowSearchItem {
 export interface WorkflowSearchData {
   query: string;
   results: WorkflowSearchItem[];
+  /** absent from an older serve's reply */
+  warnings?: SearchScopeWarning[];
 }
 
 export type WorkflowSearchEvent =
@@ -66,6 +76,8 @@ export type WorkflowSearchEvent =
 export interface WorkflowSearchDeps {
   findAllWorkflows(): Promise<readonly Workflow[]>;
   currentWorkspace?: () => Promise<BehaviorWorkspace | undefined>;
+  /** left out over serve, so a remote caller never learns the host's other workspaces */
+  registeredWorkspaceNames?: () => Promise<readonly string[]>;
 }
 
 export interface WorkflowSearchInput {
@@ -112,14 +124,16 @@ export async function* workflowSearch(
     (async function* () {
       yield { kind: "resolving" };
 
-      const [allWorkflows, workspace] = await Promise.all([
+      const [allWorkflows, workspace, registered] = await Promise.all([
         withSpan("swamp.workflow.definitions.load", {}, async (span) => {
           const found = await deps.findAllWorkflows();
           span.setAttribute("workflows.count", found.length);
           return found;
         }),
         lookUpCurrentWorkspace(ctx, deps.currentWorkspace),
+        lookUpRegisteredWorkspaceNames(ctx, deps.registeredWorkspaceNames),
       ]);
+      const scope = parseWorkflowQuery(input.query ?? "");
       const results: WorkflowSearchItem[] = allWorkflows.map((w) => {
         const summary = workflowSummaryOf(w);
         return {
@@ -149,6 +163,16 @@ export async function* workflowSearch(
         data: {
           query: input.query ?? "",
           results,
+          warnings: searchScopeWarnings({
+            workspaceFilters: scope.workspaces,
+            terms: scope.terms,
+            foreignFilters: WORKFLOW_SEARCH_FOREIGN_FILTERS,
+            registered,
+            searched: {
+              kind: "current_repo",
+              ...(workspace !== undefined ? { workspace: workspace.name } : {}),
+            },
+          }),
         },
       };
     })(),

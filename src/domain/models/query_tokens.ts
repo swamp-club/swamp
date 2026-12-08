@@ -82,10 +82,26 @@ function textOf(chars: readonly TokenChar[]): string {
   return chars.map((c) => c.ch).join("");
 }
 
+// ASCII-only folding: full Unicode folding maps the Kelvin sign onto "k"
+function asciiLower(ch: string): string {
+  return ch >= "A" && ch <= "Z"
+    ? String.fromCharCode(ch.charCodeAt(0) + 32)
+    : ch;
+}
+
+/** Filter names ignore case: `TAG:k` is the filter `tag:k`. Prefixes are lowercase. */
+export function startsWithFilterPrefix(text: string, prefix: string): boolean {
+  if (text.length < prefix.length) return false;
+  for (let i = 0; i < prefix.length; i++) {
+    if (asciiLower(text[i]) !== prefix[i]) return false;
+  }
+  return true;
+}
+
 function hasUnquotedPrefix(chars: readonly TokenChar[], prefix: string) {
   if (chars.length < prefix.length) return false;
   for (let i = 0; i < prefix.length; i++) {
-    if (chars[i].quoted || chars[i].ch !== prefix[i]) return false;
+    if (chars[i].quoted || asciiLower(chars[i].ch) !== prefix[i]) return false;
   }
   return true;
 }
@@ -145,7 +161,7 @@ function printValue(text: string): string {
 
 // a split filter stays a filter; any other part becomes one phrase
 function requoteArgument(part: string, prefixes: readonly string[]): string {
-  const prefix = prefixes.find((p) => part.startsWith(p));
+  const prefix = prefixes.find((p) => startsWithFilterPrefix(part, p));
   const rest = prefix === undefined ? "" : part.slice(prefix.length);
   if (prefix === undefined || rest.length === 0 || /^\s/.test(rest)) {
     return quote(part);
@@ -183,7 +199,8 @@ export function printQueryTerm(
   term: string,
   prefixes: readonly string[],
 ): string {
-  return needsQuote(term) || prefixes.some((p) => term.startsWith(p))
+  return needsQuote(term) ||
+      prefixes.some((p) => startsWithFilterPrefix(term, p))
     ? quote(term)
     : term;
 }

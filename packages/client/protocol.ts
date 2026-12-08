@@ -1781,9 +1781,41 @@ export interface ModelSearchItem {
   workspace?: string;
 }
 
+// unexported: a named export would grow the app platform's SDK surface
+type SearchScopeWarning =
+  | {
+    readonly code: "contradictory_workspace_filters";
+    readonly workspaces: readonly string[];
+  }
+  | {
+    readonly code: "unknown_workspace";
+    readonly workspace: string;
+    readonly suggestion?: string;
+  }
+  | {
+    readonly code: "workspace_not_searched";
+    readonly workspace: string;
+    readonly scope: "current_repo" | "workspaces";
+    /** current_repo only: the name this repo is registered under, absent when unregistered or unknown */
+    readonly currentWorkspace?: string;
+  }
+  | {
+    readonly code: "named_workspace_skipped";
+    readonly workspace: string;
+    readonly reason: string;
+  }
+  | {
+    readonly code: "foreign_filter";
+    readonly term: string;
+    readonly prefix: string;
+    readonly understoodBy: "behavior" | "workflow";
+  };
+
 export interface ModelSearchData {
   query: string;
   results: ModelSearchItem[];
+  /** absent from an older serve's reply */
+  warnings?: SearchScopeWarning[];
 }
 
 export interface ModelSearchReply {
@@ -1918,6 +1950,8 @@ export interface WorkflowSearchData {
   query: string;
   /** The requested page. */
   results: WorkflowSearchItem[];
+  /** absent from an older serve's reply */
+  warnings?: SearchScopeWarning[];
 }
 
 export interface WorkflowSearchReply {

@@ -43,7 +43,7 @@ export const emptyWorkflowQuery: WorkflowQuery = {
   uses: [],
 };
 
-const USES_PREFIX = "uses:";
+export const USES_PREFIX = "uses:";
 // type: is free text here, since a workflow has no type
 const FILTER_PREFIXES = [TAG_PREFIX, WORKSPACE_PREFIX, USES_PREFIX];
 

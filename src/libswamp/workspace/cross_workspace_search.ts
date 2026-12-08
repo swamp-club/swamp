@@ -35,6 +35,10 @@ import type {
   WorkspaceEntry,
   WorkspaceRegistry,
 } from "../../domain/workspace/workspace_registry.ts";
+import {
+  BEHAVIOR_SEARCH_FOREIGN_FILTERS,
+  type SearchScopeWarning,
+} from "../../domain/workspace/search_scope_warnings.ts";
 import { behaviorIndexPath } from "../../infrastructure/persistence/behavior_index.ts";
 import {
   DEFAULT_DEFINITION_SCAN_LIMITS,
@@ -53,6 +57,8 @@ import {
   crossWorkspaceRegistryAccess,
   namedByEveryWorkspaceFilter,
   scanEachWorkspace,
+  selectionScopeWarnings,
+  selectionSkipWarnings,
   skippedOf,
 } from "./cross_workspace_scan.ts";
 import {
@@ -92,6 +98,7 @@ export interface CrossWorkspaceSearchData {
   readonly results: readonly CrossWorkspaceBehaviorResult[];
   readonly scanned: readonly CrossWorkspaceScanned[];
   readonly skipped: readonly CrossWorkspaceSkipped[];
+  readonly warnings: readonly SearchScopeWarning[];
 }
 
 export type CrossWorkspaceSearchEvent =
@@ -102,6 +109,8 @@ export type CrossWorkspaceSearchEvent =
 
 export interface CrossWorkspaceSearchInput {
   readonly query: BehaviorQuery;
+  /** what warnings read, when the picker filters the typed text itself; defaults to query */
+  readonly scopeQuery?: BehaviorQuery;
   readonly workspaces: "all" | readonly string[];
   readonly includeInternal?: boolean;
 }
@@ -210,6 +219,12 @@ export async function* crossWorkspaceBehaviorSearch(
         yield workspaceErrorEvent(error);
         return;
       }
+      const warnings = selectionScopeWarnings(
+        registry,
+        chosen,
+        input.scopeQuery ?? input.query,
+        BEHAVIOR_SEARCH_FOREIGN_FILTERS,
+      );
       chosen = chosen.filter((entry) =>
         namedByEveryWorkspaceFilter(input.query.workspaces, entry)
       );
@@ -274,6 +289,10 @@ export async function* crossWorkspaceBehaviorSearch(
           skipped: skipped.sort((a, b) =>
             compareText(a.workspace, b.workspace)
           ),
+          warnings: [
+            ...warnings,
+            ...selectionSkipWarnings(input.workspaces, skipped),
+          ],
         },
       };
     })(),

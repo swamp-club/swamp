@@ -24,6 +24,8 @@ import type React from "react";
 import type { PreviewSections } from "./components/preview_pane.tsx";
 import { PREVIEW_TEXT_MAX_ROWS } from "./components/preview_text.ts";
 import { captureLog } from "./search_list_test_helpers.ts";
+import { UserError } from "../../domain/errors.ts";
+import { buildErrorJson } from "../output/error_output.ts";
 import { parseBehaviorQuery } from "../../domain/models/behavior_query.ts";
 import { matchBehavior } from "../../domain/models/behavior_match.ts";
 import type {
@@ -297,6 +299,7 @@ Deno.test("JsonModelSearchRenderer: re-filters an unfiltered reply from an older
   assertEquals(JSON.parse(logs[0]), {
     query: "web prod",
     results: [items[0]],
+    warnings: [],
   });
 });
 
@@ -414,6 +417,7 @@ function crossData(
 ): CrossWorkspaceSearchData {
   return {
     query: "",
+    warnings: [],
     results,
     scanned: [...new Set(results.map((r) => r.workspace.name))].map((w) => ({
       workspace: w,
@@ -523,6 +527,7 @@ Deno.test("createCrossWorkspaceSearchRenderer: JSON prints one object and throws
     results: [],
     scanned: [],
     skipped: [],
+    warnings: [],
   });
   let thrown: unknown;
   try {
@@ -535,8 +540,10 @@ Deno.test("createCrossWorkspaceSearchRenderer: JSON prints one object and throws
   } catch (error) {
     thrown = error;
   }
-  assert(thrown instanceof Error);
+  assert(thrown instanceof UserError);
   assertStringIncludes(thrown.message, "No workspace named");
+  assertEquals(thrown.code, "not_found");
+  assertEquals(buildErrorJson(thrown).code, "not_found");
 });
 
 Deno.test("createCrossWorkspaceSearchRenderer: with no workspace registered, log mode names workspace import and create and never opens the picker", async () => {
@@ -962,4 +969,165 @@ Deno.test("renderCrossWorkspaceScrollback: prints a multi-line description line 
     crossResult("apps", "api", { description: "first\n\tsecond\n\nthird" }),
   ).split("\n");
   assertEquals(lines.slice(4, 8), ["  first", "      second", "", "  third"]);
+});
+
+Deno.test("createCrossWorkspaceSearchRenderer: non-interactive log prints a scope warning before the rows, leaving a named skip to the skip list", async () => {
+  const lines = await captureLog(() =>
+    plainBehaviorRenderer().handlers().completed({
+      kind: "completed",
+      data: crossData([crossResult("apps", "web")], {
+        query: "web uses:deploy",
+        skipped: [{ workspace: "gone", reason: "missing" }],
+        warnings: [
+          {
+            code: "named_workspace_skipped",
+            workspace: "gone",
+            reason: "missing",
+          },
+          {
+            code: "foreign_filter",
+            term: "uses:deploy",
+            prefix: "uses:",
+            understoodBy: "workflow",
+          },
+        ],
+      }),
+    })
+  );
+  assertEquals(lines.map(stripAnsiCode), [
+    `Warning: uses: filters workflow search only, so "uses:deploy" was matched as text; try 'swamp workflow search'`,
+    "web  (command/shell)  apps",
+    "",
+    "behaviors: 1",
+    "Skipped workspaces:",
+    "  gone: folder not found",
+  ]);
+});
+
+Deno.test("createCrossWorkspaceSearchRenderer: non-interactive log with a mistyped workspace: filter that left nothing to search prints the warning in place of the generic line", async () => {
+  const lines = await captureLog(() =>
+    plainBehaviorRenderer().handlers().completed({
+      kind: "completed",
+      data: crossData([], {
+        query: "workspace:platform-infr",
+        warnings: [{
+          code: "unknown_workspace",
+          workspace: "platform-infr",
+          suggestion: "platform-infra",
+        }],
+      }),
+    })
+  );
+  assertEquals(lines.map(stripAnsiCode), [
+    'Warning: No registered workspace is named "platform-infr"; did you mean "platform-infra"?',
+  ]);
+});
+
+Deno.test("createCrossWorkspaceSearchRenderer: non-interactive log with a workspace: filter outside --workspace says which flag to add", async () => {
+  const lines = await captureLog(() =>
+    plainBehaviorRenderer().handlers().completed({
+      kind: "completed",
+      data: crossData([], {
+        query: "workspace:alpha",
+        warnings: [{
+          code: "workspace_not_searched",
+          workspace: "alpha",
+          scope: "workspaces",
+        }],
+      }),
+    })
+  );
+  assertEquals(lines.map(stripAnsiCode), [
+    "Warning: workspace:alpha names a workspace this search left out; add --workspace alpha",
+  ]);
+});
+
+Deno.test("createCrossWorkspaceSearchRenderer: non-interactive log with only a foreign filter still prints the generic no-match line after it", async () => {
+  const lines = await captureLog(() =>
+    plainBehaviorRenderer().handlers().completed({
+      kind: "completed",
+      data: crossData([], {
+        query: "workspace:nope uses:x",
+        warnings: [{
+          code: "foreign_filter",
+          term: "uses:x",
+          prefix: "uses:",
+          understoodBy: "workflow",
+        }],
+      }),
+    })
+  );
+  assertEquals(lines.map(stripAnsiCode), [
+    `Warning: uses: filters workflow search only, so "uses:x" was matched as text; try 'swamp workflow search'`,
+    "No registered workspace matches the workspace: filter",
+    "Run 'swamp workspace list' to see them, or 'swamp workspace import <path>' to register one.",
+  ]);
+});
+
+Deno.test("createCrossWorkspaceSearchRenderer: a non-interactive error keeps its code", async () => {
+  const handlers = plainBehaviorRenderer().handlers();
+  let thrown: unknown;
+  try {
+    await handlers.error(
+      {
+        kind: "error",
+        error: { code: "not_found", message: 'No workspace named "nope"' },
+      } as Parameters<typeof handlers.error>[0],
+    );
+  } catch (error) {
+    thrown = error;
+  }
+  assert(thrown instanceof UserError);
+  assertEquals(buildErrorJson(thrown).code, "not_found");
+});
+
+Deno.test("createModelSearchRenderer: JSON carries a warning's code and CLI message", async () => {
+  const lines = await captureLog(() =>
+    createModelSearchRenderer("json").handlers().completed({
+      kind: "completed",
+      data: {
+        query: "workspace:apps",
+        results: [],
+        warnings: [{
+          code: "workspace_not_searched",
+          workspace: "apps",
+          scope: "current_repo",
+          currentWorkspace: "infra",
+        }],
+      },
+    })
+  );
+  assertEquals(JSON.parse(lines.join("\n")).warnings, [{
+    code: "workspace_not_searched",
+    workspace: "apps",
+    scope: "current_repo",
+    currentWorkspace: "infra",
+    message:
+      'workspace:apps only filters this repo, registered as "infra"; use --workspace apps to search that workspace',
+  }]);
+});
+
+Deno.test("createModelSearchRenderer: a --server list words warnings for the server's repo, without --workspace", async () => {
+  const lines = await captureLog(() =>
+    createModelSearchRenderer("log", {}, "behavior", {
+      interactive: false,
+      remote: true,
+    }).handlers().completed({
+      kind: "completed",
+      data: {
+        query: "workspace:apps",
+        results: [],
+        warnings: [{
+          code: "workspace_not_searched",
+          workspace: "apps",
+          scope: "current_repo",
+          currentWorkspace: "infra",
+        }],
+      },
+    })
+  );
+  assertEquals(
+    stripAnsiCode(lines[0]),
+    'Warning: workspace:apps only filters the server\'s repo, registered as "infra"',
+  );
 });

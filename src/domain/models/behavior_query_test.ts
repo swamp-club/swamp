@@ -55,10 +55,35 @@ Deno.test("parseBehaviorQuery: reads type, tag and workspace filters", () => {
   );
 });
 
-Deno.test("parseBehaviorQuery: filter prefixes are case-sensitive", () => {
+Deno.test("parseBehaviorQuery: filter prefixes ignore case", () => {
   assertEquals(
-    parseBehaviorQuery("Type:x TAG:a=b"),
-    query({ terms: ["Type:x", "TAG:a=b"] }),
+    parseBehaviorQuery("Type:x TAG:a=b WORKSPACE:Infra"),
+    query({
+      types: ["x"],
+      tags: [{ key: "a", value: "b" }],
+      workspaces: ["Infra"],
+    }),
+  );
+});
+
+Deno.test("parseBehaviorQuery: a quoted prefix in any case stays free text", () => {
+  assertEquals(
+    parseBehaviorQuery('"TAG:a=b" "Type:x"'),
+    query({ terms: ["TAG:a=b", "Type:x"] }),
+  );
+});
+
+Deno.test("parseBehaviorQuery: only ASCII letters fold, so a Kelvin sign is not a k", () => {
+  assertEquals(
+    parseBehaviorQuery("wor\u212Aspace:x"),
+    query({ terms: ["wor\u212Aspace:x"] }),
+  );
+});
+
+Deno.test("printBehaviorQuery: quotes a term that starts with a prefix in any case", () => {
+  assertEquals(
+    printBehaviorQuery(query({ terms: ["TAG:a=b"] })),
+    '"TAG:a=b"',
   );
 });
 

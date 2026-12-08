@@ -23,7 +23,6 @@ import { Box, Text } from "ink";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import {
   filterWorkflowSearchItems as filterWorkflows,
-  type WorkflowSearchData,
   type WorkflowSearchEvent,
   type WorkflowSearchItem,
 } from "../../libswamp/workflows/search.ts";
@@ -68,6 +67,7 @@ import { yellow } from "@std/fmt/colors";
 import {
   crossWorkspaceSearchFooter,
   writeCrossWorkspacePlainList,
+  writeCrossWorkspaceWarnings,
   writeUnsearchedWorkspaces,
 } from "./model_search.tsx";
 import {
@@ -76,6 +76,11 @@ import {
   crossWorkspaceRowOptions,
   UNTRUSTED_LEGEND,
 } from "./cross_workspace_row.tsx";
+import {
+  type SearchPlace,
+  searchScopeWarningsJson,
+  writeSearchScopeWarnings,
+} from "./search_scope_warning_text.ts";
 
 export interface WorkflowPreviewDetail {
   yaml: string;
@@ -140,6 +145,8 @@ function formatTags(tags: Readonly<Record<string, string>> | undefined) {
 class JsonWorkflowSearchRenderer implements WorkflowSearchRenderer {
   private _selected: WorkflowSearchItem | undefined;
 
+  constructor(private readonly place: SearchPlace = "local") {}
+
   selectedItem(): WorkflowSearchItem | undefined {
     return this._selected;
   }
@@ -153,9 +160,10 @@ class JsonWorkflowSearchRenderer implements WorkflowSearchRenderer {
       resolving: () => {},
       completed: (e) => {
         const filtered = filterWorkflows(e.data.results, e.data.query);
-        const output: WorkflowSearchData = {
+        const output = {
           query: e.data.query,
           results: filtered,
+          warnings: searchScopeWarningsJson(e.data.warnings, this.place),
         };
         console.log(JSON.stringify(output, null, 2));
       },
@@ -211,6 +219,8 @@ class InkWorkflowSearchRenderer implements WorkflowSearchRenderer {
           this._selected = result.item;
           this._action = result.action;
         }
+        // the picker owns the alternate screen, so warnings go to scrollback after it
+        writeSearchScopeWarnings(e.data.warnings);
       },
       error: (e) => {
         throw new UserError(e.error.message);
@@ -226,7 +236,9 @@ export function createWorkflowSearchRenderer(
 ): WorkflowSearchRenderer {
   switch (mode) {
     case "json":
-      return new JsonWorkflowSearchRenderer();
+      return new JsonWorkflowSearchRenderer(
+        options.remote ? "server" : "local",
+      );
     case "log":
       if (options.interactive === false) {
         return {
@@ -235,6 +247,11 @@ export function createWorkflowSearchRenderer(
               itemLabel: "workflows",
               items: (e) => filterWorkflows(e.data.results, e.data.query),
               renderEntry: (item) => renderWorkflowScrollback(item, undefined),
+              beforeList: (e) =>
+                writeSearchScopeWarnings(
+                  e.data.warnings,
+                  options.remote ? "server" : "local",
+                ),
               toError: (error) => new UserError(error.message),
             },
           ),
@@ -416,6 +433,7 @@ export function crossWorkspaceWorkflowSearchJson(
         ? { limit: { name: s.limit.name, value: s.limit.value } }
         : {}),
     })),
+    warnings: searchScopeWarningsJson(data.warnings),
   };
 }
 
@@ -578,7 +596,7 @@ class JsonCrossWorkspaceWorkflowSearchRenderer
         );
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw new UserError(e.error.message, e.error.code);
       },
     };
   }
@@ -634,6 +652,7 @@ class InkCrossWorkspaceWorkflowSearchRenderer
           },
         );
         if (result) this._selected = result.item;
+        writeCrossWorkspaceWarnings(e.data);
         for (const line of crossWorkspaceSearchFooter(e.data, "workflow")) {
           writeOutput(line);
         }
@@ -642,7 +661,7 @@ class InkCrossWorkspaceWorkflowSearchRenderer
         }
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw new UserError(e.error.message, e.error.code);
       },
     };
   }
@@ -669,7 +688,7 @@ class PlainCrossWorkspaceWorkflowSearchRenderer
         });
       },
       error: (e) => {
-        throw new UserError(e.error.message);
+        throw new UserError(e.error.message, e.error.code);
       },
     };
   }

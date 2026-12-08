@@ -44,7 +44,7 @@ export const emptyBehaviorQuery: BehaviorQuery = {
   workspaces: [],
 };
 
-const TYPE_PREFIX = "type:";
+export const TYPE_PREFIX = "type:";
 const FILTER_PREFIXES = [TYPE_PREFIX, TAG_PREFIX, WORKSPACE_PREFIX];
 
 /** Never throws: the picker parses the query on every keystroke. */

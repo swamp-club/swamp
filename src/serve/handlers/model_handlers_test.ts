@@ -4340,3 +4340,51 @@ Deno.test("handleModelSearch: filters by its query after the resource filter, an
     });
   });
 });
+
+Deno.test("handleModelSearch: warnings name no workspace from the host's registry beyond this repo's own", async () => {
+  await withTempDir(async (dir) => {
+    const repoDir = await Deno.realPath(dir);
+    const configDir = join(repoDir, "config");
+    await new WorkspaceRegistryFileRepository(configDir).update((r) => {
+      r.register({
+        name: "infra",
+        path: repoDir,
+        createdAt: "2026-12-01T00:00:00.000Z",
+      });
+      r.register({
+        name: "secret-project",
+        path: join(repoDir, "elsewhere"),
+        createdAt: "2026-12-01T00:00:00.000Z",
+      });
+    });
+    const definitionRepo = new YamlDefinitionRepository(repoDir);
+    const ctx = usageSummaryCtx(
+      repoDir,
+      definitionRepo,
+      new YamlOutputRepository(repoDir),
+      new YamlWorkflowRepository(repoDir),
+      [grant({ actions: ["read"], resource: { kind: "model", pattern: "*" } })],
+    );
+    const socket = createMockSocket();
+    await withMockedEnv(
+      { SWAMP_CONFIG_DIR: configDir },
+      () =>
+        handleModelSearch(
+          socket,
+          ctx,
+          "req-1",
+          new AbortController(),
+          EDITOR,
+          { query: "workspace:secret-projct" },
+        ),
+    );
+    const [response] = frames(socket);
+    assertEquals(response.payload.data.warnings, [{
+      code: "workspace_not_searched",
+      workspace: "secret-projct",
+      scope: "current_repo",
+      currentWorkspace: "infra",
+    }]);
+    assertEquals(JSON.stringify(response).includes("secret-project"), false);
+  });
+});

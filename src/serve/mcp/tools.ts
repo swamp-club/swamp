@@ -24,6 +24,10 @@ import {
   sanitizeErrorForClient,
 } from "../handlers/shared.ts";
 import { MAX_HTTP_ACTION_BODY_BYTES } from "../protocol.ts";
+import {
+  readSearchScopeWarnings,
+  type SearchScopeWarning,
+} from "../../domain/workspace/search_scope_warnings.ts";
 
 export type ServeReply =
   | { readonly ok: true; readonly payload: unknown }
@@ -204,7 +208,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
     name: "workflow_search",
     title: "Search workflows",
     description:
-      "Search the workflows on this swamp server that your token may read. Every word must appear in a workflow's name, id, description or a tag value; quote a phrase to keep its words together. Filters: tag:key=value, tag:key, workspace:name, and uses:x for workflows whose steps call the behavior, type (or a type below it) or workflow x directly. A result with guidance carries its description, which says when to use the workflow.",
+      "Search the workflows on this swamp server that your token may read. Every word must appear in a workflow's name, id, description or a tag value; quote a phrase to keep its words together. Filters: tag:key=value, tag:key, workspace:name, and uses:x for workflows whose steps call the behavior, type (or a type below it) or workflow x directly. A result with guidance carries its description, which says when to use the workflow. Filter names ignore case; warnings say when the filters cannot match, such as workspace: naming another workspace.",
     inputSchema: z.object({
       query: z.string().max(1024).optional().describe(
         "Words, quoted phrases and tag:, workspace: or uses: filters; leave it out to list every workflow.",
@@ -236,6 +240,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         return ok({
           results: payload.data?.results ?? [],
           total: payload.total ?? 0,
+          warnings: scopeWarningsOf(reply.payload, deps),
         });
       }),
   },
@@ -684,7 +689,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
     name: "behavior_search",
     title: "Search behaviors",
     description:
-      `Search the behaviors on this swamp server that your token may read, by name, type or description: each one's name, type and description. At most ${BEHAVIOR_MAX_LIMIT} (default ${BEHAVIOR_DEFAULT_LIMIT}). Describe one and its methods with behavior_get.`,
+      `Search the behaviors on this swamp server that your token may read, by name, type or description: each one's name, type and description. At most ${BEHAVIOR_MAX_LIMIT} (default ${BEHAVIOR_DEFAULT_LIMIT}). Describe one and its methods with behavior_get. Filter names ignore case; warnings say when the filters cannot match, such as workspace: naming another workspace.`,
     inputSchema: z.object({
       query: z.string().max(1024).optional().describe(
         "Text to match; leave it out to list every behavior.",
@@ -706,7 +711,10 @@ export const MCP_TOOLS: readonly McpTool[] = [
         });
         if (!reply.ok) return refusedBehaviorList(reply);
         const results = listOf(reply.payload, "results");
-        return ok(paged(results, args));
+        return ok({
+          ...paged(results, args),
+          warnings: scopeWarningsOf(reply.payload, deps),
+        });
       }),
   },
   {
@@ -1159,6 +1167,50 @@ export function cutContent(
   const kept = new TextDecoder("utf-8", { fatal: false })
     .decode(bytes.subarray(0, DATA_REPLY_MAX_BYTES)).replace(/\uFFFD$/, "");
   return { content: kept, truncated: true, contentLength: bytes.length };
+}
+
+// worded for MCP: another workspace answers at its own endpoint, not through a flag
+function mcpScopeWarningText(
+  warning: SearchScopeWarning,
+  deps: McpToolDeps,
+): string {
+  switch (warning.code) {
+    case "contradictory_workspace_filters":
+      return `${
+        warning.workspaces.map((w) => `workspace:${w}`).join(" and ")
+      } can't all match: a result belongs to one workspace. Keep one`;
+    case "unknown_workspace":
+      return `No workspace is named "${warning.workspace}"`;
+    case "workspace_not_searched": {
+      const there = deps.hostAddress === undefined
+        ? "that workspace's own address"
+        : `${deps.hostAddress}/w/${encodeURIComponent(warning.workspace)}/mcp`;
+      return `workspace:${warning.workspace} only filters the workspace this endpoint answers for${
+        warning.currentWorkspace !== undefined
+          ? `, "${warning.currentWorkspace}"`
+          : ""
+      }; connect to ${there} to search that workspace`;
+    }
+    case "named_workspace_skipped":
+      return `Workspace "${warning.workspace}" was not searched (${warning.reason})`;
+    case "foreign_filter":
+      return `${warning.prefix} filters ${warning.understoodBy} search only, so "${warning.term}" was matched as text; try ${
+        warning.understoodBy === "workflow"
+          ? "workflow_search"
+          : "behavior_search"
+      }`;
+  }
+}
+
+function scopeWarningsOf(
+  payload: unknown,
+  deps: McpToolDeps,
+): Record<string, unknown>[] {
+  const data = isRecord(payload) && isRecord(payload.data)
+    ? payload.data
+    : payload;
+  return readSearchScopeWarnings(isRecord(data) ? data.warnings : undefined)
+    .map((w) => ({ ...w, message: mcpScopeWarningText(w, deps) }));
 }
 
 function paged(

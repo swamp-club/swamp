@@ -315,3 +315,39 @@ Deno.test("crossWorkspaceWorkflowSearch: an aborted search starts no more scans 
   assert(event.kind === "error");
   assertEquals(event.error.code, "cancelled");
 });
+
+Deno.test("crossWorkspaceWorkflowSearch: a mistyped workspace: filter and a behavior-only filter warn", async () => {
+  const source = scannedWith((w) => [workflow(w, "deploy")]);
+  const data = completedOf(
+    await search(deps(new FakeRegistry([entry("alpha")]), source), {
+      query: parseWorkflowQuery("workspace:alpah type:aws"),
+    }),
+  );
+  assertEquals(data.results, []);
+  assertEquals(data.warnings, [
+    { code: "unknown_workspace", workspace: "alpah", suggestion: "alpha" },
+    {
+      code: "foreign_filter",
+      term: "type:aws",
+      prefix: "type:",
+      understoodBy: "behavior",
+    },
+  ]);
+});
+
+Deno.test("crossWorkspaceWorkflowSearch: scopeQuery feeds warnings and a named skipped workspace warns", async () => {
+  const source: WorkspaceWorkflowSource = {
+    summaries: (w) =>
+      Promise.resolve({ kind: "skipped", workspace: w, reason: "missing" }),
+  };
+  const data = completedOf(
+    await search(deps(new FakeRegistry([entry("gone")]), source), {
+      workspaces: ["gone"],
+      scopeQuery: parseWorkflowQuery("workspace:other"),
+    }),
+  );
+  assertEquals(data.warnings.map((w) => w.code), [
+    "unknown_workspace",
+    "named_workspace_skipped",
+  ]);
+});

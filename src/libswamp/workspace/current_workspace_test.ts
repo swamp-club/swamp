@@ -20,8 +20,16 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { WorkspaceRegistryFileRepository } from "../../infrastructure/persistence/workspace_registry_file_repository.ts";
-import { assertPathEquals } from "../../infrastructure/persistence/path_test_helpers.ts";
-import { findCurrentWorkspace } from "./current_workspace.ts";
+import {
+  assertPathEquals,
+  withMockedEnv,
+} from "../../infrastructure/persistence/path_test_helpers.ts";
+import { createLibSwampContext } from "../context.ts";
+import {
+  createRegisteredWorkspaceNamesLookup,
+  findCurrentWorkspace,
+  lookUpRegisteredWorkspaceNames,
+} from "./current_workspace.ts";
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   // The real path, as imports register folders by it (/var vs /private/var).
@@ -95,4 +103,49 @@ Deno.test({
 Deno.test("findCurrentWorkspace: a registry that cannot be read rejects, for the caller to handle", async () => {
   const registry = { load: () => Promise.reject(new Error("unreadable")) };
   await assertRejects(() => findCurrentWorkspace(registry, "/repo"), Error);
+});
+
+Deno.test("createRegisteredWorkspaceNamesLookup: no registry file reads as no names", async () => {
+  await withTempDir(async (dir) => {
+    const names = await withMockedEnv(
+      { SWAMP_CONFIG_DIR: join(dir, "config") },
+      () => createRegisteredWorkspaceNamesLookup()(),
+    );
+    assertEquals(names, []);
+  });
+});
+
+Deno.test("createRegisteredWorkspaceNamesLookup: lists every registered name", async () => {
+  await withTempDir(async (dir) => {
+    const configDir = join(dir, "config");
+    await new WorkspaceRegistryFileRepository(configDir).update((r) => {
+      r.register({
+        name: "infra",
+        path: join(dir, "a"),
+        createdAt: "2026-12-01T00:00:00.000Z",
+      });
+      r.register({
+        name: "apps",
+        path: join(dir, "b"),
+        createdAt: "2026-12-01T00:00:00.000Z",
+      });
+    });
+    const names = await withMockedEnv(
+      { SWAMP_CONFIG_DIR: configDir },
+      () => createRegisteredWorkspaceNamesLookup()(),
+    );
+    assertEquals([...names].sort(), ["apps", "infra"]);
+  });
+});
+
+Deno.test("lookUpRegisteredWorkspaceNames: a lookup that throws, or none, reads as unknown", async () => {
+  const ctx = createLibSwampContext();
+  assertEquals(
+    await lookUpRegisteredWorkspaceNames(
+      ctx,
+      () => Promise.reject(new Error("broken")),
+    ),
+    undefined,
+  );
+  assertEquals(await lookUpRegisteredWorkspaceNames(ctx, undefined), undefined);
 });

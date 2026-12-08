@@ -27,7 +27,15 @@ import {
   type BehaviorWorkspace,
   createBehaviorSummary,
 } from "../../domain/models/behavior_summary.ts";
-import { lookUpCurrentWorkspace } from "../workspace/current_workspace.ts";
+import {
+  lookUpCurrentWorkspace,
+  lookUpRegisteredWorkspaceNames,
+} from "../workspace/current_workspace.ts";
+import {
+  BEHAVIOR_SEARCH_FOREIGN_FILTERS,
+  type SearchScopeWarning,
+  searchScopeWarnings,
+} from "../../domain/workspace/search_scope_warnings.ts";
 
 export interface ModelSearchItem {
   id: string;
@@ -42,6 +50,8 @@ export interface ModelSearchItem {
 export interface ModelSearchData {
   query: string;
   results: ModelSearchItem[];
+  /** absent from an older serve's reply */
+  warnings?: SearchScopeWarning[];
 }
 
 export type ModelSearchEvent =
@@ -63,10 +73,14 @@ export interface ModelSearchDeps {
   >;
   isInternalType?: (type: string) => boolean;
   currentWorkspace?: () => Promise<BehaviorWorkspace | undefined>;
+  /** left out over serve, so a remote caller never learns the host's other workspaces */
+  registeredWorkspaceNames?: () => Promise<readonly string[]>;
 }
 
 export interface ModelSearchInput {
   query?: string;
+  /** what warnings read, when the picker filters the typed text itself; defaults to query */
+  scopeQuery?: string;
   includeInternal?: boolean;
 }
 
@@ -110,10 +124,12 @@ export async function* modelSearch(
     (async function* () {
       yield { kind: "resolving" };
 
-      const [allResults, workspace] = await Promise.all([
+      const [allResults, workspace, registered] = await Promise.all([
         deps.findAllGlobal(),
         lookUpCurrentWorkspace(ctx, deps.currentWorkspace),
+        lookUpRegisteredWorkspaceNames(ctx, deps.registeredWorkspaceNames),
       ]);
+      const scope = parseBehaviorQuery(input.scopeQuery ?? input.query ?? "");
       const visible = input.includeInternal || !deps.isInternalType
         ? allResults
         : allResults.filter((r) => !deps.isInternalType!(r.type.normalized));
@@ -135,6 +151,16 @@ export async function* modelSearch(
         data: {
           query: input.query ?? "",
           results: filterModelSearchItems(items, input.query),
+          warnings: searchScopeWarnings({
+            workspaceFilters: scope.workspaces,
+            terms: scope.terms,
+            foreignFilters: BEHAVIOR_SEARCH_FOREIGN_FILTERS,
+            registered,
+            searched: {
+              kind: "current_repo",
+              ...(workspace !== undefined ? { workspace: workspace.name } : {}),
+            },
+          }),
         },
       };
     })(),

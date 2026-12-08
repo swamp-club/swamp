@@ -48,12 +48,19 @@ import {
 import type { OutputMode } from "../output/output.ts";
 import { UserError } from "../../domain/errors.ts";
 import { escapeControlCharacters as esc } from "../../domain/control_characters.ts";
+import { readSearchScopeWarnings } from "../../domain/workspace/search_scope_warnings.ts";
 import {
   CrossWorkspaceRow,
   type CrossWorkspaceRowOptions,
   crossWorkspaceRowOptions,
   UNTRUSTED_LEGEND,
 } from "./cross_workspace_row.tsx";
+import {
+  type SearchPlace,
+  searchScopeWarningLines,
+  searchScopeWarningsJson,
+  writeSearchScopeWarnings,
+} from "./search_scope_warning_text.ts";
 import { carryModelWording } from "../../domain/behavior_wording.ts";
 import {
   parseBehaviorQuery,
@@ -141,9 +148,14 @@ export function matchModelPickerItems(
 class JsonModelSearchRenderer implements ModelSearchRenderer {
   private _selected: ModelSearchItem | undefined;
   private readonly fetchTypeDetail: ModelTypeDetailFetcher | undefined;
+  private readonly place: SearchPlace;
 
-  constructor(fetchTypeDetail?: ModelTypeDetailFetcher) {
+  constructor(
+    fetchTypeDetail?: ModelTypeDetailFetcher,
+    place: SearchPlace = "local",
+  ) {
     this.fetchTypeDetail = fetchTypeDetail;
+    this.place = place;
   }
 
   selectedItem(): ModelSearchItem | undefined {
@@ -158,7 +170,15 @@ class JsonModelSearchRenderer implements ModelSearchRenderer {
 
         if (!this.fetchTypeDetail) {
           console.log(
-            JSON.stringify({ query: e.data.query, results: filtered }, null, 2),
+            JSON.stringify(
+              {
+                query: e.data.query,
+                results: filtered,
+                warnings: searchScopeWarningsJson(e.data.warnings, this.place),
+              },
+              null,
+              2,
+            ),
           );
           return;
         }
@@ -184,7 +204,15 @@ class JsonModelSearchRenderer implements ModelSearchRenderer {
         }));
 
         console.log(
-          JSON.stringify({ query: e.data.query, results }, null, 2),
+          JSON.stringify(
+            {
+              query: e.data.query,
+              results,
+              warnings: searchScopeWarningsJson(e.data.warnings, this.place),
+            },
+            null,
+            2,
+          ),
         );
       },
       error: (e) => {
@@ -240,6 +268,8 @@ class InkModelSearchRenderer implements ModelSearchRenderer {
         if (result) {
           this._selected = result.item;
         }
+        // the picker owns the alternate screen, so warnings go to scrollback after it
+        writeSearchScopeWarnings(e.data.warnings);
       },
       error: (e) => {
         throw carryModelWording(e.error, new UserError(e.error.message));
@@ -270,13 +300,21 @@ export function createModelSearchRenderer(
 ): ModelSearchRenderer {
   switch (mode) {
     case "json":
-      return new JsonModelSearchRenderer(fetchers.typeDetail);
+      return new JsonModelSearchRenderer(
+        fetchers.typeDetail,
+        options.remote ? "server" : "local",
+      );
     case "log":
       if (options.interactive === false) {
         return createSearchListRenderer<ModelSearchEvent, ModelSearchItem>({
           itemLabel: modelSearchPickerLabels(surface).itemLabel,
           items: (e) => filterModelSearchItems(e.data.results, e.data.query),
           renderEntry: (item) => renderModelScrollback(item, undefined),
+          beforeList: (e) =>
+            writeSearchScopeWarnings(
+              e.data.warnings,
+              options.remote ? "server" : "local",
+            ),
           toError: (error) =>
             carryModelWording(error, new UserError(error.message)),
         });
@@ -501,6 +539,7 @@ export function crossWorkspaceSearchJson(
         ? { limit: { name: s.limit.name, value: s.limit.value } }
         : {}),
     })),
+    warnings: searchScopeWarningsJson(data.warnings),
   };
 }
 
@@ -664,16 +703,37 @@ export function renderCrossWorkspaceScrollback(
   return lines.join("\n");
 }
 
-/** prints why no workspace was searched; false when at least one was */
+export type CrossWorkspaceOutline =
+  & Pick<CrossWorkspaceSearchData, "scanned" | "skipped">
+  & { readonly warnings?: unknown };
+
+/** a scope warning that already says why a workspace: filter left nothing to search */
+function explainsEmptyScope(warnings: unknown): boolean {
+  return readSearchScopeWarnings(warnings).some((w) =>
+    w.code === "unknown_workspace" || w.code === "workspace_not_searched" ||
+    w.code === "contradictory_workspace_filters"
+  );
+}
+
+export function writeCrossWorkspaceWarnings(
+  data: Pick<CrossWorkspaceOutline, "warnings">,
+): void {
+  for (const line of searchScopeWarningLines(data.warnings)) writeOutput(line);
+}
+
+/** prints why no workspace was searched, scope warnings first; false when at least one was */
 export function writeUnsearchedWorkspaces(
-  data: Pick<CrossWorkspaceSearchData, "scanned" | "skipped">,
+  data: CrossWorkspaceOutline,
   fileKind: "definition" | "workflow",
   workspaceFiltered: boolean,
   extraFooter: readonly string[] = [],
 ): boolean {
-  if (data.scanned.length === 0 && data.skipped.length === 0) {
+  if (data.scanned.length > 0) return false;
+  writeCrossWorkspaceWarnings(data);
+  if (data.skipped.length === 0) {
     // a workspace: filter drops the workspaces it does not name before any scan
     if (workspaceFiltered) {
+      if (explainsEmptyScope(data.warnings)) return true;
       writeOutput(
         yellow(`No registered workspace matches the workspace: filter`),
       );
@@ -692,15 +752,12 @@ export function writeUnsearchedWorkspaces(
     );
     return true;
   }
-  if (data.scanned.length === 0) {
-    writeOutput(yellow(`No workspace could be searched`));
-    for (const line of crossWorkspaceSearchFooter(data, fileKind)) {
-      writeOutput(line);
-    }
-    for (const line of extraFooter) writeOutput(line);
-    return true;
+  writeOutput(yellow(`No workspace could be searched`));
+  for (const line of crossWorkspaceSearchFooter(data, fileKind)) {
+    writeOutput(line);
   }
-  return false;
+  for (const line of extraFooter) writeOutput(line);
+  return true;
 }
 
 export interface CrossWorkspacePlainRow {
@@ -721,9 +778,7 @@ export interface CrossWorkspacePlainListOptions<T> {
 
 /** one line per result so the list survives grep; rows arrive sorted by workspace */
 export function writeCrossWorkspacePlainList<T extends CrossWorkspacePlainRow>(
-  data: Pick<CrossWorkspaceSearchData, "scanned" | "skipped"> & {
-    readonly results: readonly T[];
-  },
+  data: CrossWorkspaceOutline & { readonly results: readonly T[] },
   options: CrossWorkspacePlainListOptions<T>,
 ): void {
   const extraFooter = options.extraFooter ?? [];
@@ -737,6 +792,7 @@ export function writeCrossWorkspacePlainList<T extends CrossWorkspacePlainRow>(
   ) {
     return;
   }
+  writeCrossWorkspaceWarnings(data);
   if (data.results.length === 0) {
     writeOutput(yellow(`No matching ${options.itemLabel} found`));
   } else {
@@ -794,7 +850,10 @@ class PlainCrossWorkspaceSearchRenderer
         });
       },
       error: (e) => {
-        throw carryModelWording(e.error, new UserError(e.error.message));
+        throw carryModelWording(
+          e.error,
+          new UserError(e.error.message, e.error.code),
+        );
       },
     };
   }
@@ -823,7 +882,10 @@ class JsonCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
         );
       },
       error: (e) => {
-        throw carryModelWording(e.error, new UserError(e.error.message));
+        throw carryModelWording(
+          e.error,
+          new UserError(e.error.message, e.error.code),
+        );
       },
     };
   }
@@ -878,12 +940,16 @@ class InkCrossWorkspaceSearchRenderer implements CrossWorkspaceSearchRenderer {
           },
         );
         if (result) this._selected = result.item;
+        writeCrossWorkspaceWarnings(e.data);
         for (const line of crossWorkspaceSearchFooter(e.data)) {
           writeOutput(line);
         }
       },
       error: (e) => {
-        throw carryModelWording(e.error, new UserError(e.error.message));
+        throw carryModelWording(
+          e.error,
+          new UserError(e.error.message, e.error.code),
+        );
       },
     };
   }

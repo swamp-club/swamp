@@ -33,6 +33,10 @@ import type {
   WorkspaceRegistry,
 } from "../../domain/workspace/workspace_registry.ts";
 import {
+  type SearchScopeWarning,
+  WORKFLOW_SEARCH_FOREIGN_FILTERS,
+} from "../../domain/workspace/search_scope_warnings.ts";
+import {
   DEFAULT_DEFINITION_SCAN_LIMITS,
   type DefinitionScanLimits,
 } from "../../infrastructure/persistence/definition_scan_source.ts";
@@ -47,6 +51,8 @@ import {
   crossWorkspaceRegistryAccess,
   namedByEveryWorkspaceFilter,
   scanEachWorkspace,
+  selectionScopeWarnings,
+  selectionSkipWarnings,
   skippedOf,
 } from "./cross_workspace_scan.ts";
 import {
@@ -77,6 +83,7 @@ export interface CrossWorkspaceWorkflowSearchData {
   readonly results: readonly CrossWorkspaceWorkflowResult[];
   readonly scanned: readonly CrossWorkspaceWorkflowScanned[];
   readonly skipped: readonly CrossWorkspaceSkipped[];
+  readonly warnings: readonly SearchScopeWarning[];
 }
 
 export type CrossWorkspaceWorkflowSearchEvent =
@@ -87,6 +94,8 @@ export type CrossWorkspaceWorkflowSearchEvent =
 
 export interface CrossWorkspaceWorkflowSearchInput {
   readonly query: WorkflowQuery;
+  /** what warnings read, when the picker filters the typed text itself; defaults to query */
+  readonly scopeQuery?: WorkflowQuery;
   readonly workspaces: "all" | readonly string[];
 }
 
@@ -150,6 +159,12 @@ export async function* crossWorkspaceWorkflowSearch(
         yield workspaceErrorEvent(error);
         return;
       }
+      const warnings = selectionScopeWarnings(
+        registry,
+        chosen,
+        input.scopeQuery ?? input.query,
+        WORKFLOW_SEARCH_FOREIGN_FILTERS,
+      );
       chosen = chosen.filter((entry) =>
         namedByEveryWorkspaceFilter(input.query.workspaces, entry)
       );
@@ -212,6 +227,10 @@ export async function* crossWorkspaceWorkflowSearch(
           skipped: skipped.sort((a, b) =>
             compareText(a.workspace, b.workspace)
           ),
+          warnings: [
+            ...warnings,
+            ...selectionSkipWarnings(input.workspaces, skipped),
+          ],
         },
       };
     })(),

@@ -111,6 +111,7 @@ Deno.test("workflow_search: sends workflow.search with a default limit and answe
   assertEquals(result.structuredContent, {
     results: [{ id: "w1", name: "deploy" }],
     total: 1,
+    warnings: [],
   });
   assertEquals(JSON.parse(result.content[0].text), result.structuredContent);
 });
@@ -863,7 +864,70 @@ Deno.test("behavior_search: pages serve's full list itself", async () => {
   assertEquals(result.structuredContent, {
     results: [{ name: "b1" }, { name: "b2" }],
     total: 5,
+    warnings: [],
   });
+});
+
+Deno.test("behavior_search: a warning names the other workspace's endpoint, not a CLI flag or the refused workspace argument", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: {
+      data: {
+        query: "workspace:apps",
+        results: [],
+        warnings: [
+          {
+            code: "workspace_not_searched",
+            workspace: "apps",
+            scope: "current_repo",
+            currentWorkspace: "infra",
+          },
+          { code: "from_a_newer_serve", workspace: "x" },
+        ],
+      },
+    },
+  });
+  const result = await tool("behavior_search").run(
+    { query: "workspace:apps" },
+    CALLER,
+    deps,
+  );
+  assertEquals(result.structuredContent?.warnings, [{
+    code: "workspace_not_searched",
+    workspace: "apps",
+    scope: "current_repo",
+    currentWorkspace: "infra",
+    message:
+      'workspace:apps only filters the workspace this endpoint answers for, "infra"; connect to that workspace\'s own address to search that workspace',
+  }]);
+  assertEquals(result.content[0].text.includes("--workspace"), false);
+});
+
+Deno.test("workflow_search: passes serve's warnings through, worded for MCP", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: {
+      data: {
+        results: [],
+        warnings: [{
+          code: "foreign_filter",
+          term: "type:aws",
+          prefix: "type:",
+          understoodBy: "behavior",
+        }],
+      },
+      total: 0,
+    },
+  });
+  const result = await tool("workflow_search").run(
+    { query: "type:aws" },
+    CALLER,
+    deps,
+  );
+  assertEquals(
+    (result.structuredContent?.warnings as { message: string }[])[0].message,
+    'type: filters behavior search only, so "type:aws" was matched as text; try behavior_search',
+  );
 });
 
 Deno.test("behavior_type_search: filters by query in the tool, since serve answers every type", async () => {
@@ -1216,4 +1280,46 @@ Deno.test("behavior_run_logs: a run the token may not read stays hidden, and a r
     }),
   );
   assertStringIncludes(running.content[0].text, "run_running");
+});
+
+Deno.test("behavior_search: on a host, a warning names the other workspace's /mcp endpoint", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: {
+      data: {
+        results: [],
+        warnings: [{
+          code: "workspace_not_searched",
+          workspace: "apps",
+          scope: "current_repo",
+        }],
+      },
+    },
+  }, { workspace: "infra", hostAddress: "https://host.example" });
+  const result = await tool("behavior_search").run({}, CALLER, deps);
+  assertStringIncludes(
+    (result.structuredContent?.warnings as { message: string }[])[0].message,
+    "connect to https://host.example/w/apps/mcp",
+  );
+});
+
+Deno.test("behavior_search: a workspace name in the endpoint hint is URL-encoded", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: {
+      data: {
+        results: [],
+        warnings: [{
+          code: "workspace_not_searched",
+          workspace: "a b/../c",
+          scope: "current_repo",
+        }],
+      },
+    },
+  }, { workspace: "infra", hostAddress: "https://host.example" });
+  const result = await tool("behavior_search").run({}, CALLER, deps);
+  assertStringIncludes(
+    (result.structuredContent?.warnings as { message: string }[])[0].message,
+    "connect to https://host.example/w/a%20b%2F..%2Fc/mcp",
+  );
 });

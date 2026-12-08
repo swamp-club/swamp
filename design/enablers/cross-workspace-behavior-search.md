@@ -84,7 +84,8 @@ JSON output keeps each skip's reason code and has this shape:
       "reason": "too_large",
       "limit": { "name": "files", "value": 5000 }
     }
-  ]
+  ],
+  "warnings": []
 }
 ```
 
@@ -127,7 +128,9 @@ open runs to the end of the query, so a half-typed query in the
 picker still parses. Parsing never fails.
 
 A token that starts with an unquoted `type:`, `tag:` or `workspace:` is a
-filter, and the rest of the token is its value: `type:"a b"` is a filter, while
+filter, in any letter case: `TAG:env=prod` is the filter `tag:env=prod`. Only
+ASCII letters fold, so no other character can spell a prefix. The rest of the
+token is the filter's value: `type:"a b"` is a filter, while
 `"type:x"` is free text. `tag:k=v` splits at the first unquoted `=`. A filter
 with an empty value, such as `type:` or `tag:=v`, is read as free text, and an
 empty quoted token is dropped, so a query never holds an empty term.
@@ -299,6 +302,43 @@ about the process, not the file, so it still reports `unreadable`. Broken YAML
 files are counted per workspace in the result. They are not logged one warning
 line per file.
 
+### Scope warnings
+
+A scope that cannot be what the user meant still returns its empty result and
+exits 0, because a filter narrows and never refuses. The search adds a warning
+that says why. `completed` carries `warnings`; JSON prints each warning with its
+`code`, its fields and a `message`, and log output prints them after the picker
+closes, or before a plain list. When a `workspace:` filter leaves no workspace
+to search, the warning that says why takes the place of the generic "No
+registered workspace matches" line.
+
+| Code                              | When                                                                               |
+| --------------------------------- | ---------------------------------------------------------------------------------- |
+| `contradictory_workspace_filters` | Two different `workspace:` values, which no result can satisfy                     |
+| `unknown_workspace`               | No registered workspace has the `workspace:` name; `suggestion` is the closest one |
+| `workspace_not_searched`          | The workspace is registered but outside what was searched; `scope` says which      |
+| `named_workspace_skipped`         | A workspace named with `--workspace` was skipped; `reason` is the skip reason      |
+| `foreign_filter`                  | A term starts with a filter only the workflow search knows (`uses:`)               |
+
+`SearchScopeWarning` (`src/domain/workspace/search_scope_warnings.ts`) is a
+value object with no wording. The CLI words each code with `--workspace` as the
+remedy, except over `--server`, which refuses that flag; `/mcp` names the other
+workspace's own endpoint, since its `workspace` argument answers only for the
+endpoint's workspace. `named_workspace_skipped` never fires for
+`--all-workspaces`, and log output leaves it to the skip list, which gives the
+reason in plain words. A serve reply's warnings are read entry by entry: a code
+this build does not know, or a malformed entry, is dropped rather than failing
+the reply.
+
+Current-repo search warns too. On the CLI it reads registered names, so it can
+call a name unknown and suggest one. Serve passes no registry: its warnings
+name only the query's values and the repo's own registered name, so a remote
+caller learns nothing about the host's other workspaces. The start page does not
+show warnings yet.
+
+An unknown `--workspace` name is still an error with code `not_found`, and the
+message adds `Did you mean "<name>"?` when a registered name is close.
+
 ## Method names
 
 A definition's `methods` map holds only the methods it overrides with its own
@@ -358,8 +398,9 @@ margin over that and is about 300 times a realistic scan.
 A workspace whose name cannot satisfy every `workspace:` filter in the query is
 not scanned, because `matchBehavior` would reject all its summaries.
 Results are the same as scanning it. A `workspace:` filter stays a filter, not a
-selection: a name no workspace has matches nothing and is not an error. Two
-different `workspace:` filters match nothing, because every filter must hold.
+selection: a name no workspace has matches nothing and is not an error, but
+carries a [scope warning](#scope-warnings). Two different `workspace:` filters
+match nothing, because every filter must hold, and warn too.
 
 It emits `workspace_scanned` with the workspace's broken-file count,
 `workspace_skipped` with the reason, and `completed`. `completed` also lists the

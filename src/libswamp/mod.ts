@@ -2369,7 +2369,10 @@ export {
   type WorkspaceFolderState,
   type WorkspaceSummary,
 } from "./workspace/deps.ts";
-export { createCurrentWorkspaceLookup } from "./workspace/current_workspace.ts";
+export {
+  createCurrentWorkspaceLookup,
+  createRegisteredWorkspaceNamesLookup,
+} from "./workspace/current_workspace.ts";
 export {
   createCrossWorkspaceSearchDeps,
   type CrossWorkspaceBehaviorResult,
