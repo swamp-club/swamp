@@ -37,6 +37,8 @@ import type {
 } from "../../libswamp/workspace/cross_workspace_workflow_search.ts";
 import { captureLog } from "./search_list_test_helpers.ts";
 import type { WorkflowSearchItem } from "../../libswamp/workflows/search.ts";
+import { parseWorkflowQuery } from "../../domain/workflows/workflow_query.ts";
+import { matchWorkflow } from "../../domain/workflows/workflow_match.ts";
 
 function workflow(name: string, jobCount = 1): WorkflowSearchItem {
   return {
@@ -152,26 +154,65 @@ const PICKER_ITEMS: WorkflowSearchItem[] = [
   { ...workflow("deploy-db"), tags: { team: "data" } },
 ];
 
-function picked(query: string): string[] {
-  return matchWorkflowPickerItems(PICKER_ITEMS, query).map((item) => item.name);
+function split(
+  query: string,
+  items: readonly WorkflowSearchItem[] = PICKER_ITEMS,
+): { matches: string[]; similar: string[] } {
+  const { matches, similar } = matchWorkflowPickerItems(items, query);
+  return {
+    matches: matches.map((item) => item.name),
+    similar: similar.map((item) => item.name),
+  };
 }
 
-Deno.test("matchWorkflowPickerItems: an empty query keeps every item in order", () => {
-  assertEquals(picked(""), ["deploy-web", "backup-db", "deploy-db"]);
+function picked(query: string): string[] {
+  const { matches, similar } = split(query);
+  return [...matches, ...similar];
+}
+
+Deno.test("matchWorkflowPickerItems: an empty query matches every item in order", () => {
+  assertEquals(split(""), {
+    matches: ["deploy-web", "backup-db", "deploy-db"],
+    similar: [],
+  });
 });
 
-Deno.test("matchWorkflowPickerItems: a typo still finds its workflow by fuzzy match", () => {
-  assertEquals(picked("dploy-web")[0], "deploy-web");
+Deno.test("matchWorkflowPickerItems: a typo still finds its workflow as similar", () => {
+  const { matches, similar } = split("dploy-web");
+  assertEquals(matches, []);
+  assertEquals(similar[0], "deploy-web");
 });
 
-Deno.test("matchWorkflowPickerItems: word matches, including descriptions, come before fuzzy ones", () => {
-  assertEquals(picked("tier")[0], "deploy-web");
-  assertEquals(picked("db").slice(0, 2), ["backup-db", "deploy-db"]);
+Deno.test("matchWorkflowPickerItems: word matches, including descriptions, are the matches", () => {
+  assertEquals(split("tier").matches, ["deploy-web"]);
+  assertEquals(split("db").matches, ["backup-db", "deploy-db"]);
 });
 
-Deno.test("matchWorkflowPickerItems: filters hold for fuzzy matches too", () => {
-  assertEquals(picked("tag:team=data dploy"), ["deploy-db"]);
-  assertEquals(picked("uses:@swamp/aws"), ["deploy-web"]);
+Deno.test("matchWorkflowPickerItems: filters hold for similar rows too", () => {
+  assertEquals(split("tag:team=data dploy"), {
+    matches: [],
+    similar: ["deploy-db"],
+  });
+  assertEquals(split("uses:@swamp/aws").matches, ["deploy-web"]);
+});
+
+Deno.test("matchWorkflowPickerItems: a description is matched by word, never fuzzily", () => {
+  const shared =
+    "Provisions the shared network, then deploys services and notifies the on-call channel.";
+  const items: WorkflowSearchItem[] = [
+    { ...workflow("rollout"), description: shared },
+    { ...workflow("network"), description: shared },
+    { ...workflow("zone-sync"), description: "pushes dns records" },
+  ];
+  assertEquals(split("dns", items), { matches: ["zone-sync"], similar: [] });
+});
+
+Deno.test("matchWorkflowPickerItems: a UUID id is matched by substring, never fuzzily", () => {
+  const items: WorkflowSearchItem[] = [
+    { ...workflow("cache"), id: "0d0b0000-0000-4000-8000-000000000000" },
+  ];
+  assertEquals(split("db", items), { matches: [], similar: [] });
+  assertEquals(split("0d0b0000", items).matches, ["cache"]);
 });
 
 Deno.test("matchWorkflowPickerItems: re-parses the query on each keystroke", () => {
@@ -183,7 +224,7 @@ Deno.test("matchWorkflowPickerItems: re-parses the query on each keystroke", () 
     matchWorkflowPickerItems(
       [{ ...workflow("notes"), description: "what uses: means" }],
       "uses:",
-    ).map((item) => item.name),
+    ).matches.map((item) => item.name),
     ["notes"],
   );
   assertEquals(seen[5], []);
@@ -450,7 +491,7 @@ Deno.test("cross-workspace workflow output escapes control characters and termin
   }
 });
 
-Deno.test("matchCrossWorkspaceWorkflowPickerItems: word matches come first, fuzzy ones follow, and filters hold", () => {
+Deno.test("matchCrossWorkspaceWorkflowPickerItems: word matches are the matches, fuzzy ones are similar, and filters hold", () => {
   const items = [
     crossResult("a", "deploy-web", { tags: { tier: "web" } }),
     crossResult("a", "dploy-api"),
@@ -459,21 +500,57 @@ Deno.test("matchCrossWorkspaceWorkflowPickerItems: word matches come first, fuzz
     }),
   ];
   const words = matchCrossWorkspaceWorkflowPickerItems(items, "deploy");
-  assertEquals(words.map((i) => i.id), ["a-deploy-web", "b-deploy-db"]);
-  const fuzzy = matchCrossWorkspaceWorkflowPickerItems(items, "dploy");
-  assertEquals(fuzzy[0].id, "a-dploy-api");
+  assertEquals(words.matches.map((i) => i.id), ["a-deploy-web", "b-deploy-db"]);
+  assertEquals(words.similar, []);
+  const typo = matchCrossWorkspaceWorkflowPickerItems(items, "dploy");
+  assertEquals(typo.matches.map((i) => i.id), ["a-dploy-api"]);
   assertEquals(
-    fuzzy.slice(1).map((i) => i.id).sort(),
+    typo.similar.map((i) => i.id).sort(),
     ["a-deploy-web", "b-deploy-db"],
   );
   assertEquals(
-    matchCrossWorkspaceWorkflowPickerItems(items, "uses:db").map((i) => i.id),
+    matchCrossWorkspaceWorkflowPickerItems(items, "uses:db").matches.map((i) =>
+      i.id
+    ),
     ["b-deploy-db"],
   );
-  assertEquals(
-    matchCrossWorkspaceWorkflowPickerItems(items, "dploy workspace:a").map((
-      i,
-    ) => i.id),
-    ["a-dploy-api", "a-deploy-web"],
+  const filtered = matchCrossWorkspaceWorkflowPickerItems(
+    items,
+    "dploy workspace:a",
   );
+  assertEquals(filtered.matches.map((i) => i.id), ["a-dploy-api"]);
+  assertEquals(filtered.similar.map((i) => i.id), ["a-deploy-web"]);
+});
+
+Deno.test("matchCrossWorkspaceWorkflowPickerItems: neither a workspace name nor a description suggests a row", () => {
+  const shared =
+    "Provisions the shared network, then deploys services and notifies the on-call channel.";
+  const uuid = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
+  const items = [
+    crossResult("dns-ops", "rollout", { id: uuid(1), description: shared }),
+    crossResult("infra", "network", { id: uuid(2), description: shared }),
+    crossResult("infra", "zone-sync", {
+      id: uuid(3),
+      description: "pushes dns records",
+    }),
+  ];
+  const dns = matchCrossWorkspaceWorkflowPickerItems(items, "dns");
+  assertEquals(dns.matches.map((i) => i.name), ["zone-sync"]);
+  assertEquals(dns.similar, []);
+});
+
+Deno.test("matchCrossWorkspaceWorkflowPickerItems: the matches are the rows matchWorkflow accepts, as --json returns", () => {
+  const items = [
+    crossResult("a", "deploy-web", { description: "ships the web tier" }),
+    crossResult("a", "dploy-api"),
+    crossResult("b", "backup-db", { tags: { team: "data" } }),
+  ];
+  for (const q of ["deploy", "tier", "data", "dploy workspace:a", "zzz"]) {
+    const query = parseWorkflowQuery(q);
+    assertEquals(
+      matchCrossWorkspaceWorkflowPickerItems(items, q).matches,
+      items.filter((item) => matchWorkflow(query, item)),
+      q,
+    );
+  }
 });

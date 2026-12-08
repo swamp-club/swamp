@@ -21,6 +21,8 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { stripAnsiCode } from "@std/fmt/colors";
 import { render } from "ink-testing-library";
 import { captureLog } from "./search_list_test_helpers.ts";
+import { parseBehaviorQuery } from "../../domain/models/behavior_query.ts";
+import { matchBehavior } from "../../domain/models/behavior_match.ts";
 import type {
   CrossWorkspaceBehaviorResult,
   CrossWorkspaceSearchData,
@@ -326,33 +328,64 @@ const PICKER_ITEMS: ModelSearchItem[] = [
   { id: "id-4", name: "web-staging", type: "@swamp/aws/ec2", tags: {} },
 ];
 
-function pickerNames(query: string): string[] {
-  return matchModelPickerItems(PICKER_ITEMS, query).map((item) => item.name);
+function pickerNames(
+  query: string,
+  items: readonly ModelSearchItem[] = PICKER_ITEMS,
+): { matches: string[]; similar: string[] } {
+  const { matches, similar } = matchModelPickerItems(items, query);
+  return {
+    matches: matches.map((item) => item.name),
+    similar: similar.map((item) => item.name),
+  };
 }
 
-Deno.test("matchModelPickerItems: an empty query keeps every item in order", () => {
-  assertEquals(pickerNames(""), [
+Deno.test("matchModelPickerItems: an empty query matches every item in order", () => {
+  assertEquals(pickerNames(""), {
+    matches: ["web-prod", "db-prod", "storefront", "web-staging"],
+    similar: [],
+  });
+});
+
+Deno.test("matchModelPickerItems: a typo still finds its behavior as similar", () => {
+  assertEquals(pickerNames("webprd"), { matches: [], similar: ["web-prod"] });
+});
+
+Deno.test("matchModelPickerItems: word matches, including descriptions, are the matches", () => {
+  assertEquals(pickerNames("prod").matches, [
     "web-prod",
     "db-prod",
     "storefront",
-    "web-staging",
   ]);
-});
-
-Deno.test("matchModelPickerItems: a typo still finds its behavior by fuzzy match", () => {
-  assertEquals(pickerNames("webprd"), ["web-prod"]);
-});
-
-Deno.test("matchModelPickerItems: word matches, including descriptions, come before fuzzy ones", () => {
-  assertEquals(pickerNames("prod"), ["web-prod", "db-prod", "storefront"]);
   // only db-prod has rds as a word; the other two match it fuzzily
-  assertEquals(pickerNames("rds"), ["db-prod", "web-prod", "storefront"]);
+  assertEquals(pickerNames("rds"), {
+    matches: ["db-prod"],
+    similar: ["web-prod", "storefront"],
+  });
 });
 
-Deno.test("matchModelPickerItems: filters hold for fuzzy matches too", () => {
-  assertEquals(pickerNames("type:@swamp/aws/rds webprd"), []);
-  assertEquals(pickerNames("type:@swamp/aws prd"), ["web-prod", "db-prod"]);
-  assertEquals(pickerNames("type:command/shell"), ["storefront"]);
+Deno.test("matchModelPickerItems: filters hold for similar rows too", () => {
+  assertEquals(pickerNames("type:@swamp/aws/rds webprd"), {
+    matches: [],
+    similar: [],
+  });
+  assertEquals(pickerNames("type:@swamp/aws prd"), {
+    matches: [],
+    similar: ["web-prod", "db-prod"],
+  });
+  assertEquals(pickerNames("type:command/shell").matches, ["storefront"]);
+});
+
+Deno.test("matchModelPickerItems: a UUID id is matched by substring, never fuzzily", () => {
+  const items: ModelSearchItem[] = [
+    {
+      id: "0d0b0000-0000-4000-8000-000000000000",
+      name: "cache",
+      type: "command/shell",
+      tags: {},
+    },
+  ];
+  assertEquals(pickerNames("db", items), { matches: [], similar: [] });
+  assertEquals(pickerNames("0d0b0000", items).matches, ["cache"]);
 });
 
 function crossResult(
@@ -689,21 +722,60 @@ Deno.test("crossWorkspaceResultKey: the same id in two workspaces gets two keys"
   assert(crossWorkspaceResultKey(a) !== crossWorkspaceResultKey(b));
 });
 
-Deno.test("matchCrossWorkspacePickerItems: word matches keep workspace order, fuzzy ones follow, and filters hold", () => {
+Deno.test("matchCrossWorkspacePickerItems: word matches keep workspace order, fuzzy ones are similar, and filters hold", () => {
   const items = [
     crossResult("apps", "web-api"),
-    crossResult("apps", "wbe"),
+    crossResult("apps", "wexb"),
     crossResult("infra", "web"),
   ];
+  const web = matchCrossWorkspacePickerItems(items, "web");
   assertEquals(
-    matchCrossWorkspacePickerItems(items, "web").map(crossWorkspaceResultKey),
-    [items[0], items[2], items[1]].map(crossWorkspaceResultKey),
+    web.matches.map(crossWorkspaceResultKey),
+    [items[0], items[2]].map(crossWorkspaceResultKey),
   );
   assertEquals(
-    matchCrossWorkspacePickerItems(items, "web workspace:infra").map((r) =>
-      r.workspace.name
-    ),
-    ["infra"],
+    web.similar.map(crossWorkspaceResultKey),
+    [items[1]].map(crossWorkspaceResultKey),
   );
-  assertEquals(matchCrossWorkspacePickerItems(items, ""), items);
+  const filtered = matchCrossWorkspacePickerItems(items, "web workspace:infra");
+  assertEquals(filtered.matches.map((r) => r.workspace.name), ["infra"]);
+  assertEquals(filtered.similar, []);
+  assertEquals(matchCrossWorkspacePickerItems(items, ""), {
+    matches: items,
+    similar: [],
+  });
+});
+
+Deno.test("matchCrossWorkspacePickerItems: a workspace name alone never matches or suggests a row", () => {
+  const uuid = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
+  const items = [
+    crossResult("aws-infra", "web", { id: uuid(1) }),
+    crossResult("aws-infra", "cache", { id: uuid(2) }),
+    crossResult("apps", "aws-sync", { id: uuid(3) }),
+  ];
+  const aws = matchCrossWorkspacePickerItems(items, "aws");
+  assertEquals(aws.matches.map((r) => r.name), ["aws-sync"]);
+  assertEquals(aws.similar, []);
+  // as when --workspace names the workspace being searched for
+  assertEquals(
+    matchCrossWorkspacePickerItems(items, "infra workspace:aws-infra"),
+    { matches: [], similar: [] },
+  );
+});
+
+Deno.test("matchCrossWorkspacePickerItems: the matches are the rows matchBehavior accepts, as --json returns", () => {
+  const items = [
+    crossResult("apps", "web-api", { description: "serves the api" }),
+    crossResult("apps", "wexb"),
+    crossResult("infra", "db", { tags: { tier: "data" } }),
+    crossResult("infra", "web"),
+  ];
+  for (const q of ["web", "api", "data", "db workspace:infra", "zzz"]) {
+    const query = parseBehaviorQuery(q);
+    assertEquals(
+      matchCrossWorkspacePickerItems(items, q).matches,
+      items.filter((item) => matchBehavior(query, item)),
+      q,
+    );
+  }
 });

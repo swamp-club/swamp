@@ -20,7 +20,6 @@
 // deno-lint-ignore verbatim-module-syntax
 import React from "react";
 import { Box, Text } from "ink";
-import { Fzf, type FzfResultItem } from "fzf";
 import { dim, yellow } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { ModelGetData } from "../../libswamp/models/get.ts";
@@ -42,6 +41,10 @@ import type {
   SearchRendererOptions,
 } from "./search_renderer.ts";
 import { createSearchListRenderer } from "./search_result_list.ts";
+import {
+  type PickerMatch,
+  splitPickerMatches,
+} from "./components/picker_match.ts";
 import type { OutputMode } from "../output/output.ts";
 import { UserError } from "../../domain/errors.ts";
 import { escapeControlCharacters as esc } from "../../domain/control_characters.ts";
@@ -96,36 +99,29 @@ export interface ModelSearchRendererOptions extends SearchRendererOptions {
   pickerQuery?: string;
 }
 
-const FzfOf = Fzf as unknown as new <T>(
-  items: readonly T[],
-  options: { selector: (item: T) => string },
-) => { find(query: string): FzfResultItem<T>[] };
-
+// ids are UUIDs, which most hex-letter queries match as a subsequence
 function modelPickerLabel(item: ModelSearchItem): string {
-  return `${item.name} ${item.type} ${item.id}`;
+  return `${item.name} ${item.type}`;
 }
 
 /**
- * The picker's match: filters always hold, word matches come first, then fuzzy
- * matches over name, type and id, so a typo still finds its behavior.
+ * The picker's match: filters always hold, word matches are the matches, and
+ * fuzzy matches over name and type are similar, so a typo still finds its
+ * behavior.
  */
 export function matchModelPickerItems(
   items: readonly ModelSearchItem[],
   queryText: string,
-): ModelSearchItem[] {
+): PickerMatch<ModelSearchItem> {
   const query = parseBehaviorQuery(queryText);
   const candidates = filterModelSearchItems(
     items,
     printBehaviorQuery({ ...query, terms: [] }),
   );
-  if (query.terms.length === 0) return candidates;
-  const words = filterModelSearchItems(candidates, queryText);
-  const matched = new Set(words);
-  const fuzzy = new FzfOf(
-    candidates.filter((item) => !matched.has(item)),
-    { selector: modelPickerLabel },
-  ).find(query.terms.join(" ")).map((r) => r.item);
-  return [...words, ...fuzzy];
+  const words = query.terms.length === 0
+    ? candidates
+    : filterModelSearchItems(candidates, queryText);
+  return splitPickerMatches(candidates, words, modelPickerLabel, query.terms);
 }
 
 class JsonModelSearchRenderer implements ModelSearchRenderer {
@@ -427,29 +423,31 @@ export function crossWorkspaceResultKey(
   return `${item.workspace.name}\u0000${item.id}`;
 }
 
+// a workspace name would match every row it holds, and ids are UUIDs
 function crossWorkspacePickerLabel(item: CrossWorkspaceBehaviorResult): string {
-  return `${item.workspace.name} ${item.name} ${item.type} ${item.id}`;
+  return `${item.name} ${item.type}`;
 }
 
 /**
- * Word matches keep the results' workspace grouping; fuzzy matches follow,
- * and filters hold for both.
+ * Word matches keep the results' workspace grouping; fuzzy matches are
+ * similar, and filters hold for both.
  */
 export function matchCrossWorkspacePickerItems(
   items: readonly CrossWorkspaceBehaviorResult[],
   queryText: string,
-): CrossWorkspaceBehaviorResult[] {
+): PickerMatch<CrossWorkspaceBehaviorResult> {
   const query = parseBehaviorQuery(queryText);
   const filtersOnly = { ...query, terms: [] };
   const candidates = items.filter((item) => matchBehavior(filtersOnly, item));
-  if (query.terms.length === 0) return candidates;
-  const words = candidates.filter((item) => matchBehavior(query, item));
-  const matched = new Set(words);
-  const fuzzy = new FzfOf(
-    candidates.filter((item) => !matched.has(item)),
-    { selector: crossWorkspacePickerLabel },
-  ).find(query.terms.join(" ")).map((r) => r.item);
-  return [...words, ...fuzzy];
+  const words = query.terms.length === 0
+    ? candidates
+    : candidates.filter((item) => matchBehavior(query, item));
+  return splitPickerMatches(
+    candidates,
+    words,
+    crossWorkspacePickerLabel,
+    query.terms,
+  );
 }
 
 export function crossWorkspaceSearchJson(

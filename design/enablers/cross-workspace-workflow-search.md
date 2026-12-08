@@ -32,6 +32,12 @@ their reasons, and the count of files a scan could not read. Without either
 flag, `workflow search` searches the current repo as today, through the new
 matcher.
 
+In the picker, current repo and across workspaces, the rows `matchWorkflow`
+accepts are the matches and the header counts them alone. The similar rows
+below the divider are fuzzy matches over the name only. A description, the
+workspace name or the UUID id would let almost any short query match as a
+subsequence; the word pass already matches a description or id by substring.
+
 On the start page, the **Search behaviors** tab becomes **Search**, with an
 All / Behaviors / Workflows choice beside the workspace picker. Results stay
 grouped by workspace; inside a group, behaviors and workflows are separate
