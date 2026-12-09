@@ -568,7 +568,6 @@ Deno.test("createDeviceAuthDeps: with pathScopedPush a login mint pushes only it
     });
     const syncGate = createSyncGate();
     try {
-      // a run push holds the gate shared and a poller pull queues behind it
       await syncGate.acquireShared();
       let pulled = false;
       const pull = syncGate.acquire().then(() => {

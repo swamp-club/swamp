@@ -1938,6 +1938,37 @@ const ROUND_TRIP_CASES: readonly RoundTripCase[] = [
     },
   },
   {
+    name: "path-scoped-push-failed-keeps-marks",
+    skip: (fixture) =>
+      skipWithoutPathScopedPush(fixture) ??
+        (fixture.failNextPush
+          ? undefined
+          : "the factory has no failNextPush hook to inject a transport failure"),
+    run: async ({ first, second, failNextPush }) => {
+      const named = `${ROOT}/path-scoped-push-failed-keeps-marks/raw`;
+      const bytes = sampleBytes("failed-keeps-marks");
+      await markAndWrite(first, named, bytes);
+      failNextPush!();
+      await assertRejects(
+        () => first.service.pushChanged({ relPaths: [named] }),
+        Error,
+        undefined,
+        "a push of named paths must reject when its transport fails",
+      );
+      assertChanged(
+        await first.service.pushChanged(),
+        "first pushChanged() after a rejected push of named paths",
+      );
+      assertChanged(await second.service.pullChanged(), "second pullChanged()");
+      await assertHasBytes(
+        second,
+        named,
+        bytes,
+        "a rejected push of named paths must leave its marks for the next push",
+      );
+    },
+  },
+  {
     // A scoped pull may read more of the remote index than its behaviors'
     // part, notably for a behavior with no data of its own yet; whatever it
     // reads, it must change no other behavior's files.

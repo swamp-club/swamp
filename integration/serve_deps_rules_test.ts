@@ -647,6 +647,22 @@ Deno.test("only the login mints take the sync gate ahead of queued waiters", asy
     "withLoginMintSyncGate callers",
     policy,
   );
+  const aheadOrders: string[] = [];
+  for await (const path of productionSourceFiles(join(ROOT, "src"))) {
+    const lines = (await Deno.readTextFile(path)).split("\n");
+    const owners = topLevelOwners(lines);
+    lines.forEach((line, i) => {
+      if (!isCommentLine(line) && /\bahead: true\b/.test(line)) {
+        aheadOrders.push(`${normalise(relative(ROOT, path))}:${owners[i]}`);
+      }
+    });
+  }
+  assertPinnedSet(
+    aheadOrders,
+    ["src/serve/sync_gate.ts:withLoginMintSyncGate"],
+    "ahead gate orders",
+    policy,
+  );
   assertPinnedSet(
     await callers("runLoginMint")(),
     [

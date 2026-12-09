@@ -80,7 +80,7 @@ export function createDeviceTokenRedemptions(
   // keyed by the code itself only while its redemption runs, so a second
   // request finds the first without awaiting anything
   const inFlight = new Map<string, Promise<RedeemedDeviceToken>>();
-  // insertion order is grant order, so the first entry is the oldest
+  // live server tokens; insertion order is grant order, so the first is oldest
   const granted = new Map<
     string,
     { readonly redemption: DeviceTokenRedemption; readonly until: number }

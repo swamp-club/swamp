@@ -96,8 +96,8 @@ export interface SyncCapabilities {
   /** Supports two-phase push: `preparePush` then `commitPush`. */
   twoPhaseSync?: boolean;
   /**
-   * `pushChanged` honors `DatastoreSyncOptions.relPaths`. Checked by
-   * `assertPathScopedPushConformance`.
+   * `pushChanged` honors `DatastoreSyncOptions.relPaths`. Checked by the
+   * `path-scoped-push` cases of `assertSyncServiceRoundTripConformance`.
    */
   pathScopedPush?: boolean;
   /** Supports a dry-run `previewPush`. */
@@ -133,6 +133,7 @@ export interface DatastoreSyncOptions {
    * - Never record the cache as fully reconciled with the remote (for
    *   example by arming a pull fast path), since other marks may stand.
    * - Upload the paths or reject: never resolve `0` having skipped them.
+   * - A rejected push leaves every mark in place, so a later push sends them.
    */
   relPaths?: readonly string[];
   /**

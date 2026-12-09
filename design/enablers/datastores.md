@@ -1114,7 +1114,7 @@ If the gate never frees, it skips the cycle and logs a warning with its count of
 consecutive skips. After `POLLER_ESCALATE_AFTER_SKIPS` (three) skips in a row it
 queues for the gate instead, so a steady stream of run pushes can delay a poller
 but never starve it. Only a login mint's push of its own token paths goes ahead
-of a queued poller, for one hold. A poller never pulls ungated, and `stop()`
+of a queued poller, one batch at a time. A poller never pulls ungated, and `stop()`
 ends any wait for the gate at once.
 
 The RuntimeDataPoller gives **eventual visibility**, not immediate consistency.
@@ -1148,7 +1148,8 @@ capabilities(): SyncCapabilities {
 **`pathScopedPush`**: when `true`, `pushChanged` honours `relPaths`. It pushes
 exactly those cache-relative paths, marked or not, and never walks the whole
 cache, even under a bulk mark. It clears only their marks, by generation, never
-arms the pull fast path, and uploads them or rejects. Only the login mints send
+arms the pull fast path, and uploads them or rejects; a rejected push leaves
+every mark in place. Only the login mints send
 it, and they fall back to a namespace push when it rejects. The `path-scoped-push`
 cases of `assertSyncServiceRoundTripConformance` check it.
 
@@ -2432,8 +2433,10 @@ The gate has two modes:
   mode in the push lane ahead of queued waiters and pushes only its token's
   definition file and data folder. It runs alongside run pushes, never
   alongside a pull, so a sign-in no longer waits for workflow pushes to drain.
-  It still waits for an exclusive holder. A queued waiter is delayed by at most
-  one such push, bounded by the push timeout. A fitness test pins the login
+  It still waits for an exclusive holder. Only one batch of login mints passes
+  queued waiters at a time: a login arriving while another holds the gate this
+  way waits in turn. A queued waiter is so delayed by at most one batch, each
+  bounded by the push timeout. A fitness test pins the login
   mints as its only callers.
 
 The fitness test in `integration/serve_deps_rules_test.ts` fails the build if a

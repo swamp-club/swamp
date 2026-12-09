@@ -1324,3 +1324,35 @@ Deno.test("handleDeviceAuth: overlapping polls of an expired device code audit t
     1,
   );
 });
+
+Deno.test("handleDeviceAuth: a request sharing a refused sign-in is audited with its own address", async () => {
+  const sink = createCollectingSink();
+  const emitter = new AuditEmitter([sink]);
+  let releasePoll!: () => void;
+  const pollHeld = new Promise<void>((resolve) => releasePoll = resolve);
+  const redemptions = countingRedemptions();
+  const base = {
+    pollForToken: async () => {
+      await pollHeld;
+      return { accessToken: "access", tokenType: "Bearer" };
+    },
+    checkAdmission: () => ({ admitted: false, reason: "not listed" }),
+    auditEmitter: emitter,
+    redemptions,
+  };
+  const first = handleDeviceAuth(
+    postRequest("/auth/device/token", { deviceCode: "code" }),
+    makeMockDeps({ ...base, sourceIp: "10.0.0.1" }),
+  );
+  const second = handleDeviceAuth(
+    postRequest("/auth/device/token", { deviceCode: "code" }),
+    makeMockDeps({ ...base, sourceIp: "10.0.0.2" }),
+  );
+  await waitFor(() => redemptions.entered === 2, "both polls reached redeem");
+  releasePoll();
+  const [a, b] = await Promise.all([first, second]);
+  assertEquals([a?.status, b?.status], [403, 403]);
+  await emitter.flush();
+  const denied = sink.events.filter((e) => e.action === "auth.login.denied");
+  assertEquals(denied.map((e) => e.sourceIp), ["10.0.0.1", "10.0.0.2"]);
+});

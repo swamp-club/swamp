@@ -21,6 +21,9 @@ export type RunSyncLane = "pull" | "push";
 
 interface Waiter {
   readonly lane: RunSyncLane;
+  /** queued in front of the ordinary waiters */
+  readonly jumped: boolean;
+  /** held as an ahead hold once granted */
   readonly ahead: boolean;
   grant: () => void;
 }
@@ -29,11 +32,12 @@ interface Waiter {
  * a pull never overlaps a push: an older remote marker read before a push
  * committed could overwrite the local one after the push verified it. Waiters
  * are granted in arrival order, so no lane starves; an ahead acquirer passes
- * them for one hold.
+ * them only while no other ahead hold is active.
  */
 export class RunSyncLanes {
   #active: RunSyncLane | undefined;
   #holders = 0;
+  #aheadHolders = 0;
   readonly #queue: Waiter[] = [];
 
   get active(): RunSyncLane | undefined {
@@ -58,12 +62,14 @@ export class RunSyncLanes {
         signal.reason ?? new DOMException("Aborted", "AbortError"),
       );
     }
+    const jumped = ahead && this.#aheadHolders === 0;
     if (
-      (ahead || this.#queue.length === 0) &&
+      (jumped || this.#queue.length === 0) &&
       (this.#active === undefined || this.#active === lane)
     ) {
       this.#active = lane;
       this.#holders++;
+      if (ahead) this.#aheadHolders++;
       return Promise.resolve();
     }
     return new Promise<void>((resolve, reject) => {
@@ -77,6 +83,7 @@ export class RunSyncLanes {
       };
       const waiter: Waiter = {
         lane,
+        jumped,
         ahead,
         grant: () => {
           signal?.removeEventListener("abort", onAbort);
@@ -84,8 +91,8 @@ export class RunSyncLanes {
         },
       };
       signal?.addEventListener("abort", onAbort, { once: true });
-      if (ahead) {
-        const firstBehind = this.#queue.findIndex((queued) => !queued.ahead);
+      if (jumped) {
+        const firstBehind = this.#queue.findIndex((queued) => !queued.jumped);
         this.#queue.splice(
           firstBehind === -1 ? this.#queue.length : firstBehind,
           0,
@@ -97,9 +104,15 @@ export class RunSyncLanes {
     });
   }
 
-  release(): void {
+  release(ahead = false): void {
     if (this.#holders === 0) {
       throw new Error("RunSyncLanes: release() without a holder");
+    }
+    if (ahead) {
+      if (this.#aheadHolders === 0) {
+        throw new Error("RunSyncLanes: release(true) without an ahead holder");
+      }
+      this.#aheadHolders--;
     }
     this.#holders--;
     if (this.#holders === 0) this.#active = undefined;
@@ -113,6 +126,7 @@ export class RunSyncLanes {
       this.#queue.shift();
       this.#active = head.lane;
       this.#holders++;
+      if (head.ahead) this.#aheadHolders++;
       head.grant();
     }
   }

@@ -330,6 +330,7 @@ const PATH_SCOPED_PUSH_CASES = [
   "path-scoped-push-unmarked",
   "path-scoped-push-under-bulk",
   "path-scoped-push-keeps-pull",
+  "path-scoped-push-failed-keeps-marks",
 ];
 
 const ALL_ROUND_TRIP_CASES = [
@@ -1217,6 +1218,25 @@ const BROKEN_IMPLEMENTATIONS: BrokenImplementation[] = [
         },
         pullChanged: (options) =>
           armed ? Promise.resolve(0) : service.pullChanged(options),
+      });
+    },
+  },
+  {
+    caseName: "path-scoped-push-failed-keeps-marks",
+    bug: "a rejected push of named paths drops their marks",
+    remoteOptions: { capabilities: PATH_SCOPED },
+    breakFixture: (fixture) => {
+      const { service } = fixture.first;
+      return withFirst(fixture, {
+        ...service,
+        pushChanged: async (options) => {
+          try {
+            return await service.pushChanged(options);
+          } catch (error) {
+            if (options?.relPaths) await service.clearDirty!(options.relPaths);
+            throw error;
+          }
+        },
       });
     },
   },

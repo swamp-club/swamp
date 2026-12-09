@@ -93,13 +93,7 @@ export interface DatastoreSyncOptions {
    * Forward-slash-normalized, so convert to native separators on Windows
    */
   relPath?: string;
-  /**
-   * pushChanged only, never preparePush or commitPush: walk and upload these
-   * cache-relative paths (in markDirty's form) whether or not they are marked,
-   * never the whole cache; clear only their marks, by generation; leave bulk
-   * and overflow marks set; never arm the commit sequence, since other marks
-   * may stand; upload them or reject, never resolve 0 having skipped them
-   */
+  /** pushChanged only, under pathScopedPush; contract in packages/testing/datastore_types.ts */
   relPaths?: readonly string[];
   context?: SyncContext;
   /**

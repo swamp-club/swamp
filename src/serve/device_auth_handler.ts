@@ -320,6 +320,15 @@ async function handleDeviceToken(
       : { redemption: await run(), shared: false };
 
     if (redemption.kind === "not_admitted") {
+      if (shared) {
+        emitAuthAuditEvent(
+          deps,
+          "auth.login.denied",
+          "denied",
+          undefined,
+          "shared a refused sign-in another request for the same device code redeemed",
+        );
+      }
       return jsonResponse(403, {
         error: "Not admitted",
         reason: redemption.reason,
@@ -406,10 +415,8 @@ async function redeemDeviceCode(
       } catch (err) {
         if (!(err instanceof DeviceGrantPollError)) throw err;
         span.setAttribute("oauth.poll.outcome", err.code);
-        // Pending, slow_down, expired and denied are the normal outcomes of
-        // polling a device grant, so they must not mark the span ERROR — a
-        // login polls pending every few seconds. The error is handed out
-        // and rethrown below, after the span has ended.
+        // pending, slow_down, expired and denied are normal polling outcomes,
+        // so they must not mark the span ERROR; rethrown after the span ends
         if (err.code === "unknown") throw err;
         return { tokenResponse: undefined, pollError: err };
       }
@@ -696,7 +703,7 @@ export interface LoginMintOptions {
 /**
  * with a service that declares pathScopedPush, a login mint pushes only its
  * token's paths and so shares the gate with run pushes; otherwise, or when
- * that push fails, the namespace push runs under the exclusive gate as before
+ * that push fails, the namespace push runs under the exclusive gate
  */
 async function runLoginMint<T>(
   repoContext: RepositoryContext,

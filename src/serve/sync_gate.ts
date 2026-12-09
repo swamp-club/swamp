@@ -236,7 +236,7 @@ async function inRunSyncLane<T>(
   try {
     return await fn();
   } finally {
-    if (held) lanes.release();
+    if (held) lanes.release(order.ahead);
   }
 }
 
@@ -289,6 +289,7 @@ async function runGated<T>(
   } finally {
     if (held) {
       if (mode === "exclusive") gate.release();
+      else if (order.ahead) gate.releaseSharedAhead();
       else gate.releaseShared();
     }
   }

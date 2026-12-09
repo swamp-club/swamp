@@ -212,7 +212,7 @@ Deno.test("ReadWriteLock: acquireSharedAhead is granted past a queued exclusive 
   assertEquals(lock.sharedHolders, 2);
   assertEquals(exclusive.granted, false);
 
-  lock.releaseShared();
+  lock.releaseSharedAhead();
   lock.releaseShared();
   await exclusive.done;
   assertEquals(lock.exclusiveHeld, true);
@@ -234,7 +234,7 @@ Deno.test("ReadWriteLock: acquireSharedAhead waits at the head behind an exclusi
   assertEquals(queuedExclusive.granted, false);
   assertEquals(queuedShared.granted, false);
 
-  lock.releaseShared();
+  lock.releaseSharedAhead();
   await queuedExclusive.done;
   assertEquals(queuedShared.granted, false);
   lock.release();
@@ -269,4 +269,35 @@ Deno.test("ReadWriteLock: aborting a queued ahead acquirer admits the waiters be
   assertEquals(lock.waiters, 1);
   lock.release();
   await shared.done;
+});
+
+Deno.test("ReadWriteLock: an ahead acquirer arriving while another ahead hold is active waits in turn", async () => {
+  const lock = new ReadWriteLock();
+  await lock.acquireShared();
+  const exclusive = track(lock.acquire());
+  await flushMicrotasks();
+  await lock.acquireSharedAhead();
+
+  const second = track(lock.acquireSharedAhead());
+  await flushMicrotasks();
+  assertEquals(second.granted, false);
+
+  lock.releaseSharedAhead();
+  lock.releaseShared();
+  await exclusive.done;
+  assertEquals(second.granted, false);
+  lock.release();
+  await second.done;
+  lock.releaseSharedAhead();
+  assertEquals(lock.sharedHolders, 0);
+});
+
+Deno.test("ReadWriteLock: releaseSharedAhead without an ahead holder throws", async () => {
+  const lock = new ReadWriteLock();
+  await lock.acquireShared();
+  assertThrows(
+    () => lock.releaseSharedAhead(),
+    Error,
+    "without an ahead holder",
+  );
 });
