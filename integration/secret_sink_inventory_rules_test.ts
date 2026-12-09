@@ -439,6 +439,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/serve/sync_gate.ts: runGated": VALUE_FREE_STATUS,
   },
   "file-write": {
+    "src/infrastructure/persistence/control_plane_copy.ts: writeControlPlaneToFilesystem":
+      "Writes the datastore's own control-plane records byte for byte; nothing is evaluated from an expression.",
     "src/infrastructure/persistence/control_plane_copy.ts: markControlPlaneMoved":
       "Writes only the current time as the moved mark; never a value derived from an expression.",
     "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts: writeProgress":

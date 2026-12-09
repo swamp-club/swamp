@@ -103,6 +103,12 @@ function makeDeps(
     inspectV3BucketTarget: () => Promise.resolve({ kind: "new" }),
     createV3BucketDatastore: () => Promise.resolve(),
     currentDatastore: () => Promise.resolve({ engine: "v2" }),
+    readOutgoingControlPlane: () =>
+      Promise.resolve({
+        entries: new Map(),
+        leftAtRoot: [],
+        heartbeats: new Map(),
+      }),
     ...overrides,
   };
 }
