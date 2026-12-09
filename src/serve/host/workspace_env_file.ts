@@ -41,6 +41,8 @@ export interface WorkspaceEnvFileDeps {
   /** production passes checkFileNotBroadlyReadable, which runs icacls on Windows */
   readonly checkPrivate: (path: string) => Promise<SecurityCheckResult>;
   readonly os?: typeof Deno.build.os;
+  /** named in the Windows fix, so it runs as written in cmd and PowerShell alike */
+  readonly user?: string;
 }
 
 // long enough to spare icacls on every rescan, short enough that a widened ACL is caught within a minute
@@ -56,7 +58,13 @@ export function cachedPrivacyCheck(
 ): (path: string) => Promise<SecurityCheckResult> {
   const passed = new Map<string, { stamp: string; at: number }>();
   return async (path) => {
-    const info = await Deno.stat(path);
+    let info: Deno.FileInfo;
+    try {
+      info = await Deno.stat(path);
+    } catch (error) {
+      passed.delete(path);
+      throw error;
+    }
     const stamp = `${info.mtime?.getTime() ?? "?"}:${info.size}`;
     const hit = passed.get(path);
     if (
@@ -112,15 +120,15 @@ export async function readWorkspaceEnvFile(
     const privacy = await deps.checkPrivate(path);
     if (!privacy.ok) {
       return refused(
-        privacyReason(privacy.reason, path, deps.os ?? Deno.build.os),
+        privacyReason(privacy.reason, path, {
+          os: deps.os ?? Deno.build.os,
+          user: deps.user ?? Deno.env.get("USERNAME"),
+        }),
       );
     }
-    const text = await Deno.readTextFile(path);
-    // a link swapped in between the checks and the read is caught here
-    if (
-      await Deno.realPath(path) !== realFile ||
-      new TextEncoder().encode(text).length > MAX_WORKSPACE_ENV_BYTES
-    ) {
+    const text = await readBounded(path);
+    // a link or a larger file swapped in between the checks and the read is caught here
+    if (text === null || await Deno.realPath(path) !== realFile) {
       return refused("it changed while the host was reading it");
     }
     const parsed = WorkspaceEnv.parse(text, deps.os);
@@ -133,19 +141,36 @@ export async function readWorkspaceEnvFile(
   }
 }
 
+/** the file's text, or null when it holds more than the limit; never reads past it */
+async function readBounded(path: string): Promise<string | null> {
+  using file = await Deno.open(path);
+  const buffer = new Uint8Array(MAX_WORKSPACE_ENV_BYTES + 1);
+  let filled = 0;
+  while (filled < buffer.length) {
+    const read = await file.read(buffer.subarray(filled));
+    if (read === null) break;
+    filled += read;
+  }
+  if (filled > MAX_WORKSPACE_ENV_BYTES) return null;
+  return new TextDecoder().decode(buffer.subarray(0, filled));
+}
+
 /** the check's first sentence without the path the status already names */
 function privacyReason(
   reason: string,
   path: string,
-  os: typeof Deno.build.os,
+  context: { readonly os: typeof Deno.build.os; readonly user?: string },
 ): string {
-  const first = reason.split(/\.\s/)[0].replaceAll(`'${path}'`, "it")
+  // the path goes first: one with ". " in it would split the sentence
+  const first = reason.replaceAll(`'${path}'`, "it").split(/\.\s/)[0]
     .replace(/\.$/, "");
   const sentence = first.charAt(0).toLowerCase() + first.slice(1);
   if (!sentence.includes("insecure")) return sentence;
   // a file under C:\ inherits read access for every local user
-  const fix = os === "windows"
-    ? `icacls "${path}" /inheritance:r /grant:r "%USERNAME%:F"`
+  const fix = context.os === "windows"
+    ? `icacls "${path}" /inheritance:r /grant:r "${
+      context.user ?? "%USERNAME%"
+    }:F"`
     : "chmod 600";
   return `${sentence}; let only its owner read it (${fix})`;
 }

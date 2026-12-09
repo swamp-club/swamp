@@ -112,6 +112,7 @@ Deno.test("readWorkspaceEnvFile: on Windows the refusal names the icacls fix, no
     const path = await writeEnvFile(folder, "TOKEN=secret\n");
     const read = await readWorkspaceEnvFile(folder, {
       os: "windows",
+      user: "Docker",
       checkPrivate: (p) =>
         Promise.resolve({
           ok: false,
@@ -121,7 +122,7 @@ Deno.test("readWorkspaceEnvFile: on Windows the refusal names the icacls fix, no
     });
     assertEquals(
       refusal(read),
-      `it has insecure ACL: principal 'BUILTIN\\Users' has Read or higher access; let only its owner read it (icacls "${path}" /inheritance:r /grant:r "%USERNAME%:F")`,
+      `it has insecure ACL: principal 'BUILTIN\\Users' has Read or higher access; let only its owner read it (icacls "${path}" /inheritance:r /grant:r "Docker:F")`,
     );
   });
 });
@@ -272,5 +273,63 @@ Deno.test("cachedPrivacyCheck: a refusal is never kept, so a fixed file passes a
     open = false;
     assertEquals((await check(path)).ok, true);
     assertEquals(calls, 3);
+  });
+});
+
+Deno.test("readWorkspaceEnvFile: a path with a period and a space in it keeps the whole reason", async () => {
+  await withTempDir(async (dir) => {
+    const folder = join(dir, "acme. inc");
+    const path = await writeEnvFile(folder, "TOKEN=secret\n");
+    const read = await readWorkspaceEnvFile(folder, {
+      os: "linux",
+      checkPrivate: (p) =>
+        Promise.resolve({
+          ok: false,
+          reason: `'${p}' has insecure permissions (0o644). ` +
+            `Run 'chmod 600 ${p}' to fix.`,
+        }),
+    });
+    assertEquals(read, {
+      kind: "refused",
+      path,
+      reason:
+        "it has insecure permissions (0o644); let only its owner read it (chmod 600)",
+    });
+  });
+});
+
+Deno.test("readWorkspaceEnvFile: a file exactly at the limit is read, one byte over is refused", async () => {
+  await withTempDir(async (folder) => {
+    const line = "A=";
+    await writeEnvFile(
+      folder,
+      line + "x".repeat(MAX_WORKSPACE_ENV_BYTES - line.length),
+    );
+    const read = await readWorkspaceEnvFile(folder, PRIVATE);
+    assert(read.kind === "found");
+    assertEquals(read.env.entries().A.length, MAX_WORKSPACE_ENV_BYTES - 2);
+  });
+});
+
+Deno.test("cachedPrivacyCheck: a removed file is forgotten, so one written again is checked", async () => {
+  await withEnvFile(async (path) => {
+    let calls = 0;
+    const check = cachedPrivacyCheck(() => {
+      calls++;
+      return Promise.resolve({ ok: true });
+    }, () => 0);
+    await check(path);
+    const text = await Deno.readTextFile(path);
+    const stat = await Deno.stat(path);
+    await Deno.remove(path);
+    let threw = false;
+    await check(path).catch(() => {
+      threw = true;
+    });
+    assert(threw);
+    await Deno.writeTextFile(path, text);
+    await Deno.utime(path, stat.atime ?? new Date(), stat.mtime ?? new Date());
+    await check(path);
+    assertEquals(calls, 2);
   });
 });

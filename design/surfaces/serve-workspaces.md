@@ -319,7 +319,8 @@ live serve is not restarted, so a suspend and resume applies it now. The root
 ignores the file and warns at startup: it is the operator's own serve and runs
 with the host's environment. The file is in the repo because it holds the
 team's own credentials, which go with the workspace and are deleted with it;
-swamp's managed `.gitignore` section ignores `.swamp/`. The OAuth client
+swamp's managed `.gitignore` section ignores `.swamp/`, and a repo that turned
+that section off must ignore the file itself. The OAuth client
 secret is the operator's and must not reach a team, so a folder holding it
 keeps the workspace stopped.
 No serve setting is passed: an environment variable outranks each

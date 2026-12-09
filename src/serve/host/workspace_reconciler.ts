@@ -34,7 +34,7 @@ import {
 import { HOST_CONFIG_FILE } from "./host_layout.ts";
 import type { ServeChildSpec } from "./serve_process.ts";
 import type { StatusWriter } from "./status_writer.ts";
-import type { ServeSupervisor } from "./supervisor.ts";
+import type { ServeStatus, ServeSupervisor } from "./supervisor.ts";
 import type { WorkspaceFolders } from "./workspace_roster.ts";
 import type { HostedWorkspaceFolder } from "../../libswamp/workspace/hosted_roster.ts";
 import {
@@ -96,13 +96,13 @@ export interface WorkspaceReconciler {
     scan: WorkspaceScan,
     reads: WantedReads,
     folders: WorkspaceFolders,
-    envReads?: WorkspaceEnvReads,
+    envReads: WorkspaceEnvReads,
   ): readonly string[];
   reconcile(
     scan: WorkspaceScan,
     reads: WantedReads,
     folders: WorkspaceFolders,
-    envReads?: WorkspaceEnvReads,
+    envReads: WorkspaceEnvReads,
   ): void;
   /** the workspaces last reconciled that the host serves: none being removed or wanted deleted */
   served(): readonly string[];
@@ -371,7 +371,7 @@ export function createWorkspaceReconciler(
     const envRead = settleEnvRead(
       entry,
       latestEnvRead,
-      supervisor.lookup(workspaceServe(name)) !== undefined,
+      isLive(supervisor.lookup(workspaceServe(name))),
     );
     const held = listing === null
       ? null
@@ -559,16 +559,18 @@ export function createWorkspaceReconciler(
     );
   };
 
-  // an editor's save can be read half-written, so a known serve acts only on a read seen on two rescans running
+  // an editor's save can be read half-written, so a live serve, whose next
+  // spawn may come at any time, acts only on a read seen on two rescans running;
+  // a stopped one starts only from this step, so it takes the latest read
   const settleEnvRead = (
     entry: Known,
     read: WorkspaceEnvRead,
-    known: boolean,
+    live: boolean,
   ): WorkspaceEnvRead => {
     const key = envReadKey(read);
     const repeated = key === entry.envSeen;
     entry.envSeen = key;
-    if (!known || repeated) entry.envSettled = read;
+    if (!live || repeated) entry.envSettled = read;
     return entry.envSettled;
   };
 
@@ -864,12 +866,12 @@ export function createWorkspaceReconciler(
     });
 
   return {
-    begin(scan, reads, folders, envReads = new Map()) {
+    begin(scan, reads, folders, envReads) {
       apply(scan, reads, folders, envReads);
       return served();
     },
 
-    reconcile(scan, reads, folders, envReads = new Map()) {
+    reconcile(scan, reads, folders, envReads) {
       apply(scan, reads, folders, envReads);
     },
 
@@ -879,6 +881,11 @@ export function createWorkspaceReconciler(
       while (pending.size > 0) await Promise.all([...pending]);
     },
   };
+}
+
+function isLive(status: ServeStatus | undefined): boolean {
+  return status !== undefined && status.wanted === "running" &&
+    status.observed !== "stopped" && status.observed !== "failed";
 }
 
 function envReadKey(read: WorkspaceEnvRead): string {

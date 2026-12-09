@@ -798,7 +798,12 @@ Deno.test("createWorkspaceReconciler: begin names only the workspaces it handed 
   assertEquals(vanished.get("edge-dns")?.kind, "vanished");
   h.registered.delete("edge-dns");
   assertEquals(
-    h.reconciler.begin(listed, vanished, h.foldersOf(listed, vanished)),
+    h.reconciler.begin(
+      listed,
+      vanished,
+      h.foldersOf(listed, vanished),
+      h.envReads,
+    ),
     [],
   );
   await own(h, "edge-dns");
@@ -1484,4 +1489,70 @@ Deno.test("createWorkspaceReconciler: an environment file caught half-saved on o
   h.port.of("mine")[0].exit(1);
   await waitFor(() => h.port.of("mine").length === 2, "restarted");
   assertEquals(lastSpecEnv(h, "mine"), { TEAM: "mine" });
+});
+
+Deno.test("createWorkspaceReconciler: a workspace listed again starts with its environment file as read on that rescan", async () => {
+  await using h = await harness();
+  const folder = await operatorRepo(h, "alpha");
+  await want(h.dir, "alpha", `wanted: active\nfolder: ${folder}\n`);
+  h.envReads.set("alpha", envFound("TEAM=alpha"));
+  await h.begin();
+  await waitFor(() => h.observed("alpha") === "ready", "started");
+
+  h.registered.delete("alpha");
+  h.envReads.delete("alpha");
+  await h.rescan();
+  await h.rescan();
+  await waitFor(() => h.observed("alpha") === "stopped", "stopped unlisted");
+  await h.reconciler.drain();
+  await h.statusWriter.drain();
+
+  // listing it again, as an operator does, writes its wanted file afresh
+  await want(h.dir, "alpha", `wanted: active\nfolder: ${folder}\n`);
+  h.registered.set("alpha", { folder });
+  h.envReads.set("alpha", envFound("TEAM=alpha-new"));
+  await h.rescan();
+  await waitFor(() => h.port.of("alpha").length === 2, "started again");
+  assertEquals(lastSpecEnv(h, "alpha"), { TEAM: "alpha-new" });
+});
+
+Deno.test("createWorkspaceReconciler: an edit made while suspended reaches a resume on the same rescan", async () => {
+  await using h = await harness();
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);
+  h.envReads.set("mine", envFound("TEAM=before"));
+  await h.begin();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+  await want(h.dir, "mine", `wanted: suspended\nfolder: ${folder}\n`);
+  await h.rescan();
+  await waitFor(() => h.observed("mine") === "stopped", "suspended");
+
+  h.envReads.set("mine", envFound("TEAM=after"));
+  await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);
+  await h.rescan();
+  await waitFor(() => h.port.of("mine").length === 2, "resumed");
+  assertEquals(lastSpecEnv(h, "mine"), { TEAM: "after" });
+});
+
+Deno.test("createWorkspaceReconciler: a file refused while suspended keeps a resume from starting it", async () => {
+  await using h = await harness();
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);
+  h.envReads.set("mine", envFound("TEAM=before"));
+  await h.begin();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+  await want(h.dir, "mine", `wanted: suspended\nfolder: ${folder}\n`);
+  await h.rescan();
+  await waitFor(() => h.observed("mine") === "stopped", "suspended");
+
+  h.envReads.set("mine", {
+    kind: "refused",
+    path: join(folder, ".swamp", "serve.env"),
+    reason: "it has insecure permissions (0o644)",
+  });
+  await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);
+  await h.rescan();
+  await h.rescan();
+  assertEquals(h.port.of("mine").length, 1);
+  assert((await reasonOf(h, "mine")).includes("insecure permissions"));
 });
