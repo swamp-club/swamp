@@ -57,11 +57,15 @@ async function setUp(
   overrides?: Partial<FileSupervisorPrimitives>,
 ) {
   const paths = {
+    specPath: join(dir, "spec.json"),
     pidRecordPath: join(dir, "pid.json"),
     stopRequestPath: join(dir, "stop-requested"),
     restartRequestPath: join(dir, "restart-requested"),
   };
   const logPath = join(dir, "serve.log");
+  if (!(await exists(paths.specPath))) {
+    await Deno.writeTextFile(paths.specPath, "{}");
+  }
   const deps = await fileSupervisorDeps(
     { ...paths, logPath },
     primitives(overrides),
@@ -166,7 +170,7 @@ Deno.test("fileSupervisorDeps: the pid record is written and removed", async () 
   await using dir = await makeTempDaemonDir();
   const { paths, log, deps } = await setUp(dir.path);
   await using _ = log;
-  await deps.writePidRecord({ supervisorPid: 7, childPid: 8 });
+  await deps.writePidRecord({ supervisorPid: Deno.pid, childPid: 8 });
   assertEquals(
     JSON.parse(await Deno.readTextFile(paths.pidRecordPath)).childPid,
     8,
@@ -242,4 +246,51 @@ Deno.test("fileSupervisorDeps: an oversized log that cannot be rolled does not k
   deps.log("started");
   await deps.flush();
   assertEquals((await Deno.stat(logPath)).size > LOG_ROLL_BYTES, true);
+});
+
+Deno.test("fileSupervisorDeps: a removed spec stops the supervisor, so one enable or disable missed is not left running", async () => {
+  await using dir = await makeTempDaemonDir();
+  const { paths, log, deps } = await setUp(dir.path);
+  await using _ = log;
+  const { seen, requests } = recorder();
+  const unwatch = deps.watch(requests);
+  try {
+    await Deno.remove(paths.specPath);
+    await waitFor(
+      () => seen.includes("stop: The daemon's spec was removed or replaced"),
+      "the removed spec to stop the supervisor",
+    );
+  } finally {
+    unwatch();
+  }
+});
+
+Deno.test("fileSupervisorDeps: a rewritten spec stops the supervisor that read the old one", async () => {
+  await using dir = await makeTempDaemonDir();
+  const { paths, log, deps } = await setUp(dir.path);
+  await using _ = log;
+  const { seen, requests } = recorder();
+  const unwatch = deps.watch(requests);
+  try {
+    await Deno.writeTextFile(paths.specPath, "{}");
+    await Deno.utime(paths.specPath, new Date(), new Date(2001, 0, 1));
+    await waitFor(
+      () => seen.includes("stop: The daemon's spec was removed or replaced"),
+      "the rewritten spec to stop the supervisor",
+    );
+  } finally {
+    unwatch();
+  }
+});
+
+Deno.test("fileSupervisorDeps: the pid record is left alone once another supervisor owns it", async () => {
+  await using dir = await makeTempDaemonDir();
+  const { paths, log, deps } = await setUp(dir.path);
+  await using _ = log;
+  await deps.writePidRecord({ supervisorPid: Deno.pid + 1 });
+  await deps.removePidRecord();
+  assertEquals(await exists(paths.pidRecordPath), true);
+  await deps.writePidRecord({ supervisorPid: Deno.pid });
+  await deps.removePidRecord();
+  assertEquals(await exists(paths.pidRecordPath), false);
 });

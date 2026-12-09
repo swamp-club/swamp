@@ -21,6 +21,7 @@ import { dirname } from "@std/path";
 import type { ProcessJob } from "../process/windows_job.ts";
 import { isRecordedProcess } from "./windows_process_probe.ts";
 import {
+  parseSupervisorPidRecord,
   renderSupervisorPidRecord,
   type SupervisorPidRecord,
   type SupervisorSpec,
@@ -261,15 +262,27 @@ async function openLog(path: string): Promise<OpenLog> {
 async function rollOpenLog(current: OpenLog, path: string): Promise<OpenLog> {
   try {
     await Deno.rename(path, `${path}.1`);
-  } catch {
-    return { file: current.file, size: 0 };
+  } catch (error) {
+    // NotFound: an earlier roll renamed the log but could not reopen it
+    if (!(error instanceof Deno.errors.NotFound)) {
+      return { file: current.file, size: 0 };
+    }
   }
   try {
     const file = await Deno.open(path, { create: true, append: true });
     current.file.close();
     return { file, size: 0 };
   } catch {
-    return { file: current.file, size: 0 };
+    return current;
+  }
+}
+
+async function specStamp(path: string): Promise<string | undefined> {
+  try {
+    const info = await Deno.stat(path);
+    return `${info.mtime?.getTime()}:${info.size}`;
+  } catch {
+    return undefined;
   }
 }
 
@@ -290,6 +303,7 @@ async function takeFile(path: string): Promise<boolean> {
 }
 
 export interface FileSupervisorPaths {
+  readonly specPath: string;
   readonly pidRecordPath: string;
   readonly stopRequestPath: string;
   readonly restartRequestPath: string;
@@ -321,6 +335,7 @@ export async function fileSupervisorDeps(
   await takeFile(paths.stopRequestPath);
   await takeFile(paths.restartRequestPath);
   const parentStart = primitives.processStart(primitives.parentPid);
+  const startedSpec = await specStamp(paths.specPath);
 
   const encoder = new TextEncoder();
   let log = await openLog(paths.logPath);
@@ -364,6 +379,11 @@ export async function fileSupervisorDeps(
           requests.stop("Stop requested");
         }
         if (await takeFile(paths.restartRequestPath)) requests.restart();
+        // an enable or disable that ran before this supervisor recorded
+        // itself could not stop it; a removed or rewritten spec still does
+        if (await specStamp(paths.specPath) !== startedSpec) {
+          requests.stop("The daemon's spec was removed or replaced");
+        }
         if (
           parentStart !== undefined &&
           !isRecordedProcess(
@@ -414,6 +434,12 @@ export async function fileSupervisorDeps(
       );
     },
     async removePidRecord() {
+      // a newer supervisor may own the record by now
+      const text = await Deno.readTextFile(paths.pidRecordPath).catch(() =>
+        undefined
+      );
+      if (text === undefined) return;
+      if (parseSupervisorPidRecord(text)?.supervisorPid !== Deno.pid) return;
       await Deno.remove(paths.pidRecordPath).catch(() => {});
     },
     sleep(ms, signal) {

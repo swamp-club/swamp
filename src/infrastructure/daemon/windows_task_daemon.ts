@@ -17,7 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { WINDOWS_STOP_MARGIN_SECONDS } from "./windows_stop_timeouts.ts";
+import {
+  WINDOWS_FALLBACK_STOP_TIMEOUT_SECONDS,
+  WINDOWS_STOP_MARGIN_SECONDS,
+} from "./windows_stop_timeouts.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import { requestStop } from "../process/windows_stop_request.ts";
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
@@ -186,7 +189,8 @@ export class WindowsTaskDaemon {
     if (record !== undefined) {
       // a spec someone broke must not keep disable from stopping the daemon
       const spec = await this.readSpec().catch(() => undefined);
-      const timeout = spec?.stopTimeoutSeconds ?? 60;
+      const timeout = spec?.stopTimeoutSeconds ??
+        WINDOWS_FALLBACK_STOP_TIMEOUT_SECONDS;
       await this.stopSupervisor(record, task, timeout);
     }
     await this.deps.runKey.delete(this.runKeyEntry);

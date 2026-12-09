@@ -22,3 +22,6 @@ export const WINDOWS_SERVE_STOP_TIMEOUT_SECONDS = 60;
 
 /** how long past its stop timeout disable waits before it ends the task */
 export const WINDOWS_STOP_MARGIN_SECONDS = 10;
+
+/** the longest any daemon's spec asks for, used when the spec cannot be read */
+export const WINDOWS_FALLBACK_STOP_TIMEOUT_SECONDS = 300;

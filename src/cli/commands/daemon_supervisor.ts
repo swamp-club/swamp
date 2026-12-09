@@ -70,6 +70,7 @@ export const daemonSupervisorCommand = new Command()
     }
     const deps = await fileSupervisorDeps(
       {
+        specPath,
         pidRecordPath: files.pidRecord,
         stopRequestPath: files.stopRequest,
         restartRequestPath: files.restartRequest,

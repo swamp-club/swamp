@@ -2649,18 +2649,20 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   ended if it is still stopping once the spec's stop timeout has passed since
   the first ask, and exits 0 so the task's restart-on-failure never relaunches
   it. The supervisor also drains and exits when its conhost goes, since
-  `schtasks /End` ends only the conhost. `disable` writes the stop request,
-  waits the stop timeout plus 10 s (serve's is 60 s, the same cap as launchd,
-  so enable warns, as on macOS, about a `--shutdown-drain-timeout` over 35 s),
-  then ends the task and kills the supervisor, whose job takes the child with
-  it. A restart (the update's restart-daemons) stops only the child, which the
-  supervisor starts again at once from the binary now on disk; the supervisor
-  itself moves to a new binary only at the next sign-in. Status matches
-  recorded process start times (`windows_process_probe.ts`), so a reused pid
-  is not taken for the daemon. Sign-out and shutdown end the session's
-  processes without a drain; serve's crash recovery covers the runs they cut
-  off. SIGHUP reload does not exist on Windows: use `swamp serve reload
-  --server`.
+  `schtasks /End` ends only the conhost. It stops too when its spec is removed
+  or rewritten, so an enable or disable that ran before it recorded itself
+  cannot leave it running, and it removes the pid record only while the record
+  is still its own. `disable` writes the stop request, waits the stop timeout
+  plus 10 s (serve's is 60 s, the same cap as launchd, so enable warns, as on
+  macOS, about a `--shutdown-drain-timeout` over 35 s), then ends the task and
+  kills the supervisor, whose job takes the child with it. A restart (the
+  update's restart-daemons) stops only the child, which the supervisor starts
+  again at once from the binary now on disk; the supervisor itself moves to a
+  new binary only at the next sign-in. Status matches recorded process start
+  times (`windows_process_probe.ts`), so a reused pid is not taken for the
+  daemon. Sign-out and shutdown end the session's processes without a drain;
+  serve's crash recovery covers the runs they cut off. SIGHUP reload does not
+  exist on Windows: use `swamp serve reload --server`.
 - **Dashboard.** The same bundle also runs with no serve, on local repos: see
   [local dashboard](../surfaces/local-dashboard.md). Serve never sends its
   `local` flag, so everything below is unchanged by it.
