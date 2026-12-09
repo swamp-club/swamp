@@ -518,7 +518,7 @@ async function planeOf(
   return reader.controlPlaneStore!();
 }
 
-/** a repo already on the first bucket, its plane carried there by #5574's setup */
+/** a repo already on the first bucket, its plane carried there by setup */
 async function onFirstBucket(
   dir: string,
   first: ReturnType<typeof createInMemoryRemote>,
@@ -589,12 +589,12 @@ Deno.test("datastoreSetupExtension: bucket to bucket refuses on a conflicting ke
           "heartbeats/serve-1",
           encodeText(JSON.stringify({ heartbeatAt: new Date().toISOString() })),
         ),
-      "still running",
+      "heartbeat within the last 90 seconds",
     ],
     [
       "keyless values",
       (old) => old.put("token-secrets/values/t1", encodeText("secret")),
-      "no key beside them",
+      "Nothing was copied. To move without it, run setup with --skip-migration",
     ],
   ];
   for (const [name, seed, expected] of cases) {
@@ -673,6 +673,12 @@ Deno.test("datastoreSetupFilesystem: bucket back to filesystem brings the bucket
       );
       const last = events.at(-1)!;
       assertEquals(last.kind, "completed", JSON.stringify(last));
+      assert(
+        events.some((e) =>
+          e.kind === "warning" && e.data.code === "control_plane_set_aside"
+        ),
+        "the set-aside is reported",
+      );
       assertEquals(
         await Deno.readTextFile(
           join(fsDatastore, "_control", "waits", "w1.json"),
@@ -694,6 +700,36 @@ Deno.test("datastoreSetupFilesystem: bucket back to filesystem brings the bucket
       assertEquals(asides.length, 1, "the stale local plane is set aside");
     } finally {
       one.dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: --skip-migration leaves a bucket without reading its plane, the way off a bucket that cannot be read (swamp-club#5591)", async () => {
+  await withTempDir(async (dir) => {
+    const first = createInMemoryRemote({ controlPlane: true });
+    const second = createInMemoryRemote({ controlPlane: true });
+    const one = registerTestDatastoreType(first);
+    const two = registerTestDatastoreType(second);
+    try {
+      const repoDir = await onFirstBucket(dir, first, one.typeName);
+      // read, this live heartbeat would refuse the move
+      await (await planeOf(first, dir, "seed-old")).put(
+        "heartbeats/serve-1",
+        encodeText(JSON.stringify({ heartbeatAt: new Date().toISOString() })),
+      );
+      const completed = await runSetup(repoDir, two.typeName, {
+        outgoingCachePath: join(repoDir, ".test-cache"),
+        skipMigration: true,
+      });
+      assertEquals(completed.data.errors, []);
+      assertEquals(
+        await (await planeOf(second, dir, "check")).get("waits/w1.json"),
+        null,
+        "the plane stays on the first bucket",
+      );
+    } finally {
+      one.dispose();
+      two.dispose();
     }
   });
 });

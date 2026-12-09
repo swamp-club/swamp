@@ -1015,13 +1015,9 @@ async function readPlane(
     ? SKIPPED_CONTROL_PREFIXES
     : SKIPPED_CONTROL_PREFIXES.filter((p) => p !== "heartbeats/");
   // Re-applied here: a provider that reads too much must not widen the tree.
-  const kept = (key: string) => {
-    if (heartbeats !== undefined && key.startsWith("heartbeats/")) {
-      return false;
-    }
-    return key !== DATASTORE_FORMAT_MARKER_KEY &&
-      !SKIPPED_CONTROL_PREFIXES.some((prefix) => key.startsWith(prefix));
-  };
+  const kept = (key: string) =>
+    key !== DATASTORE_FORMAT_MARKER_KEY &&
+    !SKIPPED_CONTROL_PREFIXES.some((prefix) => key.startsWith(prefix));
   const collect = (key: string, bytes: Uint8Array) => {
     if (heartbeats !== undefined && key.startsWith("heartbeats/")) {
       heartbeats.set(key, bytes);

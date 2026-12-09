@@ -226,6 +226,7 @@ export async function clearControlPlaneMoved(dir: string): Promise<void> {
 /** values with no key beside them are unreadable beside any other key */
 export function preflightTokenSecrets(
   source: ReadonlyMap<string, Uint8Array>,
+  /** a directory holding the plane, or a description of where it lives */
   removeFrom: string,
 ): void {
   const hasValues = [...source.keys()].some((k) =>
@@ -233,9 +234,13 @@ export function preflightTokenSecrets(
   );
   if (hasValues && !source.has(TOKEN_SECRETS_KEY)) {
     throw new ControlPlaneCopyError(
-      `This datastore's token secrets have no key beside them (an external key encrypts them), so beside the target's key they would be unreadable. Nothing was copied. Remove ${
-        join(removeFrom, "_control", "token-secrets")
-      }, run setup again, and mint those tokens again on the new datastore`,
+      `This datastore's token secrets have no key beside them (an external key encrypts them), so beside the target's key they would be unreadable. Nothing was copied.${
+        removeFrom.includes(" ")
+          ? ""
+          : ` Remove ${
+            join(removeFrom, "_control", "token-secrets")
+          }, run setup again, and mint those tokens again on the new datastore.`
+      }`,
     );
   }
 }
