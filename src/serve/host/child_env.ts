@@ -85,6 +85,30 @@ export function hostChildEnv(
   return env;
 }
 
+/** a name the host drops or pins, which a workspace's own environment file cannot set */
+export function isHostControlledEnvName(name: string): boolean {
+  return DROPPED_NAMES.has(name.toUpperCase());
+}
+
+/** `childEnv` with a workspace's own values laid over it */
+export function withWorkspaceEnv(
+  childEnv: Readonly<Record<string, string>>,
+  overlay: Readonly<Record<string, string>>,
+  os: typeof Deno.build.os = Deno.build.os,
+): Record<string, string> {
+  const env = { ...childEnv };
+  if (os === "windows") {
+    // Windows spells names in any case, so Path would sit beside PATH
+    const overridden = new Set(
+      Object.keys(overlay).map((name) => name.toUpperCase()),
+    );
+    for (const name of Object.keys(env)) {
+      if (overridden.has(name.toUpperCase())) delete env[name];
+    }
+  }
+  return { ...env, ...overlay };
+}
+
 /** the serve settings set in the host's environment that no child is given, sorted */
 export function withheldServeSettings(
   hostEnv: Readonly<Record<string, string>>,

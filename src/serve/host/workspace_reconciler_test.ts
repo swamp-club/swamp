@@ -52,6 +52,8 @@ import {
 } from "./workspace_reconciler.ts";
 import type { HostedWorkspaceFolder } from "../../libswamp/workspace/hosted_roster.ts";
 import type { WorkspaceFolders } from "./workspace_roster.ts";
+import { WorkspaceEnv } from "./workspace_env.ts";
+import type { WorkspaceEnvRead } from "./workspace_env_file.ts";
 
 const CREATOR = "user:sub-alice";
 
@@ -141,6 +143,8 @@ interface Harness extends AsyncDisposable {
   readonly stillRegistered: Set<string>;
   /** names a removal unregistered, in order */
   readonly unregistered: string[];
+  /** each workspace's environment file as the host would read it */
+  readonly envReads: Map<string, WorkspaceEnvRead>;
   onUnregister: (name: string) => Promise<void>;
   foldersOf(scan: WorkspaceScan, reads: WantedReads): WorkspaceFolders;
   begin(): Promise<readonly string[]>;
@@ -188,18 +192,19 @@ async function harness(
   const wantedMatch = new Map<string, boolean>();
   const stillRegistered = new Set<string>();
   const unregistered: string[] = [];
+  const envReads = new Map<string, WorkspaceEnvRead>();
   const hooks = {
     onUnregister: (_name: string): Promise<void> => Promise.resolve(),
   };
   const reconciler = createWorkspaceReconciler({
     workspacesDir: dir,
     supervisor,
-    specOf: (name, folder) => ({
+    specOf: (name, folder, env) => ({
       id: workspaceServe(name),
       repoDir: folder,
       address: `http://127.0.0.1/w/${name}`,
       trustedHost: "127.0.0.1",
-      env: {},
+      env: env.entries(),
     }),
     repository,
     statusWriter,
@@ -263,7 +268,7 @@ async function harness(
   };
   const reconcileScan = async (scan: WorkspaceScan) => {
     const reads = await readWantedFiles(repository, scan);
-    reconciler.reconcile(scan, reads, foldersOf(scan, reads));
+    reconciler.reconcile(scan, reads, foldersOf(scan, reads), envReads);
   };
   return {
     dir,
@@ -278,6 +283,7 @@ async function harness(
     wantedMatch,
     stillRegistered,
     unregistered,
+    envReads,
     get onUnregister() {
       return hooks.onUnregister;
     },
@@ -289,7 +295,7 @@ async function harness(
     async begin() {
       const scan = await scanWorkspaces(dir);
       const reads = await readWantedFiles(repository, scan);
-      return reconciler.begin(scan, reads, foldersOf(scan, reads));
+      return reconciler.begin(scan, reads, foldersOf(scan, reads), envReads);
     },
     async rescan() {
       await reconcileScan(await scanWorkspaces(dir));
@@ -1340,4 +1346,110 @@ Deno.test("createWorkspaceReconciler: a deleted wanted file a create wrote for a
   await h.reconciler.drain();
   assert(await exists(join(folder, REPO_MARKER_FILE)), "folder kept");
   assertEquals(h.unregistered, []);
+});
+
+function envFound(text: string): WorkspaceEnvRead {
+  const parsed = WorkspaceEnv.parse(text, "linux");
+  if (!parsed.ok) throw new Error(parsed.reason);
+  return { kind: "found", env: parsed.env };
+}
+
+const lastSpecEnv = (h: Harness, name: string) =>
+  h.port.of(name).at(-1)?.spec.env;
+
+Deno.test("createWorkspaceReconciler: each workspace starts with its own environment file's values", async () => {
+  await using h = await harness();
+  const alpha = await operatorRepo(h, "alpha");
+  const beta = await operatorRepo(h, "beta");
+  const plain = await operatorRepo(h, "plain");
+  await want(h.dir, "alpha", `wanted: active\nfolder: ${alpha}\n`);
+  await want(h.dir, "beta", `wanted: active\nfolder: ${beta}\n`);
+  await want(h.dir, "plain", `wanted: active\nfolder: ${plain}\n`);
+  h.envReads.set("alpha", envFound("TEAM=alpha\nTZ=Asia/Tokyo"));
+  h.envReads.set("beta", envFound("TEAM=beta"));
+  h.envReads.set("plain", { kind: "none" });
+  await h.begin();
+  for (const name of ["alpha", "beta", "plain"]) {
+    await waitFor(() => h.observed(name) === "ready", `${name} started`);
+  }
+  assertEquals(lastSpecEnv(h, "alpha"), { TEAM: "alpha", TZ: "Asia/Tokyo" });
+  assertEquals(lastSpecEnv(h, "beta"), { TEAM: "beta" });
+  assertEquals(lastSpecEnv(h, "plain"), {});
+});
+
+Deno.test("createWorkspaceReconciler: a refused environment file holds a running workspace stopped, says why, and a fix starts it", async () => {
+  await using h = await harness();
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);
+  h.envReads.set("mine", envFound("TEAM=mine"));
+  await h.begin();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+
+  const path = join(folder, ".swamp", "serve.env");
+  h.envReads.set("mine", {
+    kind: "refused",
+    path,
+    reason: "line 2 is not NAME=value",
+  });
+  await h.rescan();
+  await waitFor(() => h.observed("mine") === "stopped", "held stopped");
+  const reason = await reasonOf(h, "mine");
+  assert(reason.includes(path), reason);
+  assert(reason.includes("line 2 is not NAME=value"), reason);
+  assert(reason.includes("not started"), reason);
+
+  h.envReads.set("mine", envFound("TEAM=fixed"));
+  await h.rescan();
+  await waitFor(() => h.observed("mine") === "ready", "started once fixed");
+  assertEquals(lastSpecEnv(h, "mine"), { TEAM: "fixed" });
+  assert(!(await reasonOf(h, "mine")).includes("serve.env"));
+});
+
+Deno.test("createWorkspaceReconciler: a workspace whose environment file is refused at startup is never spawned", async () => {
+  await using h = await harness();
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);
+  h.envReads.set("mine", {
+    kind: "refused",
+    path: join(folder, ".swamp", "serve.env"),
+    reason: "it is a symbolic link",
+  });
+  await h.begin();
+  await h.rescan();
+  assertEquals(h.port.of("mine").length, 0);
+  assert((await reasonOf(h, "mine")).includes("symbolic link"));
+});
+
+Deno.test("createWorkspaceReconciler: a changed environment file reaches the next start without restarting a live serve", async () => {
+  await using h = await harness();
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);
+  h.envReads.set("mine", envFound("TEAM=before"));
+  await h.begin();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+
+  h.envReads.set("mine", envFound("TEAM=after"));
+  await h.rescan();
+  await h.rescan();
+  assertEquals(h.port.of("mine").length, 1);
+  assertEquals(h.observed("mine"), "ready");
+
+  h.port.of("mine")[0].exit(1);
+  await waitFor(() => h.port.of("mine").length === 2, "restarted");
+  assertEquals(lastSpecEnv(h, "mine"), { TEAM: "after" });
+});
+
+Deno.test("createWorkspaceReconciler: removing the environment file returns the next start to the host's environment", async () => {
+  await using h = await harness();
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);
+  h.envReads.set("mine", envFound("TEAM=mine"));
+  await h.begin();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+
+  h.envReads.delete("mine");
+  await h.rescan();
+  h.port.of("mine")[0].exit(1);
+  await waitFor(() => h.port.of("mine").length === 2, "restarted");
+  assertEquals(lastSpecEnv(h, "mine"), {});
 });

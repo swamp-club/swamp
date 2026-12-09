@@ -37,6 +37,18 @@ import {
   type HostStateLock,
 } from "../../infrastructure/persistence/host_state_lock.ts";
 import { type HostConfig, isWithin } from "./host_config.ts";
+import {
+  checkFileNotBroadlyReadable,
+  type SecurityCheckResult,
+} from "../../infrastructure/security/file_security_check.ts";
+import { withWorkspaceEnv } from "./child_env.ts";
+import { WorkspaceEnv } from "./workspace_env.ts";
+import {
+  readWorkspaceEnvFile,
+  WORKSPACE_ENV_FILE,
+  type WorkspaceEnvRead,
+} from "./workspace_env_file.ts";
+import type { WorkspaceFolders } from "./workspace_roster.ts";
 import { RootListener, rootRoute } from "./root_route.ts";
 import type { ServeChildSpec, ServeProcessPort } from "./serve_process.ts";
 import { createStatusWriter, type StatusWriter } from "./status_writer.ts";
@@ -92,6 +104,8 @@ export interface ServeHostOptions {
   readonly rootWorkspace?: () => Promise<RootWorkspace>;
   readonly onWorkspaceChange?: (change: WorkspaceChange) => void;
   readonly rescanMs?: number;
+  /** whether a workspace's environment file is private; checkFileNotBroadlyReadable when absent */
+  readonly checkEnvFilePrivate?: (path: string) => Promise<SecurityCheckResult>;
   readonly supervisor?: Pick<
     ServeSupervisorOptions,
     "clock" | "policy" | "readyTimeoutMs" | "stopGraceMs"
@@ -200,6 +214,11 @@ async function startLocked(
     problems: registryProblems,
   });
   const folders = await roster.read(reads);
+  const envFileDeps = {
+    checkPrivate: options.checkEnvFilePrivate ?? checkFileNotBroadlyReadable,
+  };
+  const envReads = await readWorkspaceEnvFiles(folders, envFileDeps);
+  if (root !== null) await warnIgnoredRootEnvFile(root);
 
   const statusWriter = createStatusWriter({
     workspacesDir: config.stateDir,
@@ -248,12 +267,16 @@ async function startLocked(
       .warn`Signing in to a workspace through the root is off: the host's listener is not plain http on loopback and address ${config.address} is http, so a workspace cannot verify the root's reply. Set an https address in host.yaml and restart the host`;
   }
 
-  const specOf = (id: ServeId, repoDir: string): ServeChildSpec => ({
+  const specOf = (
+    id: ServeId,
+    repoDir: string,
+    env: WorkspaceEnv = WorkspaceEnv.EMPTY,
+  ): ServeChildSpec => ({
     id,
     repoDir,
     address: id.kind === "root" ? config.address : config.childAddress(id.name),
     trustedHost: config.trustedHost,
-    env: childEnv,
+    env: env.isEmpty() ? childEnv : withWorkspaceEnv(childEnv, env.entries()),
     oauthClient: config.oauthClient,
     ...(id.kind === "root"
       ? {
@@ -286,7 +309,7 @@ async function startLocked(
       secretFile !== null && isWithin(realPathSyncOrSelf(folder), secretFile),
     configSource: config.source,
     supervisor,
-    specOf: (name, folder) => specOf(workspaceServe(name), folder),
+    specOf: (name, folder, env) => specOf(workspaceServe(name), folder, env),
     repository,
     statusWriter,
   });
@@ -304,7 +327,7 @@ async function startLocked(
     // no await between the bind and these adds, so no request sees a
     // scanned workspace before the supervisor knows it
     if (root !== null) supervisor.add(specOf(ROOT_SERVE, root));
-    started = reconciler.begin(scan, reads, folders);
+    started = reconciler.begin(scan, reads, folders, envReads);
     stack.watcher = watchWorkspaces({
       dir: config.stateDir,
       // changes are reported against what the host announced it started
@@ -313,10 +336,12 @@ async function startLocked(
       onChange: (change) => options.onWorkspaceChange?.(change),
       onRescan: async (rescan) => {
         const rescanReads = await readWantedFiles(repository, rescan);
+        const rescanFolders = await roster.read(rescanReads);
         reconciler.reconcile(
           rescan,
           rescanReads,
-          await roster.read(rescanReads),
+          rescanFolders,
+          await readWorkspaceEnvFiles(rescanFolders, envFileDeps),
         );
       },
       served: () => reconciler.served(),
@@ -424,6 +449,27 @@ export function hostDirectory(
     workspace: (name) => routeOf(workspaceServe(name)),
     root: () => root === null ? undefined : routeOf(ROOT_SERVE),
   };
+}
+
+async function readWorkspaceEnvFiles(
+  folders: WorkspaceFolders,
+  deps: Parameters<typeof readWorkspaceEnvFile>[1],
+): Promise<Map<string, WorkspaceEnvRead>> {
+  const listed = [...folders.workspaces.values()];
+  const reads = await Promise.all(
+    listed.map((listing) => readWorkspaceEnvFile(listing.folder, deps)),
+  );
+  return new Map(listed.map((listing, i) => [listing.name, reads[i]]));
+}
+
+// the root is the operator's own serve and runs with the host's environment
+async function warnIgnoredRootEnvFile(root: string): Promise<void> {
+  const path = join(root, WORKSPACE_ENV_FILE);
+  const present = await Deno.lstat(path).then(() => true, () => false);
+  if (present) {
+    logger
+      .warn`The root's ${path} is ignored: the root runs with the host's own environment. Set those variables in the host's environment, or move them into a workspace`;
+  }
 }
 
 // a folder may be relinked after the roster resolved it

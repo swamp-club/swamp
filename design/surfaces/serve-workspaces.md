@@ -294,6 +294,28 @@ the host's environment, as plain serve inherits its operator's, so models and
 workers see what they would under plain serve. `SWAMP_REPO_DIR` and `SWAMP_DATASTORE` are dropped, since they would
 point every workspace at one repo or datastore, and `SWAMP_HOME` and
 `SWAMP_CONFIG_DIR` are pinned (`src/serve/host/child_env.ts`).
+A workspace adds to or overrides that environment with `.swamp/serve.env` in
+its own repo (`src/serve/host/workspace_env.ts`): blank lines, `#` comments
+and `NAME=value`, optionally after `export`, with quotes around a whole value
+stripped and nothing expanded. The host reads it at startup and at every
+rescan and lays it over the inherited environment when it spawns that
+workspace's serve, so workers get it through the workspace's own
+`dispatch-env-allow` as they get anything else. A relative path in it resolves
+against the workspace's repo, where the child runs, not where the host
+started. It cannot set a name the host drops, pins or blanks, nor a serve
+setting, which belongs in the workspace's `serve.yaml`. The host keeps the
+workspace stopped, naming the line or the cause in its status but never a
+value, while the file is malformed, larger than 64 KiB, a link, outside the
+repo by its real path, or readable by others (the check `swamp` applies to a
+vault key file). A running workspace is stopped at the next rescan when its
+file turns bad. A change to a good file reaches the workspace's next start; a
+live serve is not restarted, so a suspend and resume applies it now. The root
+ignores the file and warns at startup: it is the operator's own serve and runs
+with the host's environment. The file is in the repo because it holds the
+team's own credentials, which go with the workspace and are deleted with it;
+swamp's managed `.gitignore` section ignores `.swamp/`. The OAuth client
+secret is the operator's and must not reach a team, so a folder holding it
+keeps the workspace stopped.
 No serve setting is passed: an environment variable outranks each
 workspace's `serve.yaml`, so one would set grants, addresses and policy (the
 explicit-grant rules, the dispatch allow-list, run limits) for every workspace,
@@ -311,9 +333,12 @@ by every workspace, as plain serve's operator is trusted by its repo. Every
 workspace's models see the host's whole environment, cloud credentials
 included, by the same rules as under plain serve: code inside the serve reads
 all of it, a method's external tool gets it without `SWAMP_*`, and a worker
-gets what the workspace's own `dispatch-env-allow` lets through. Two workspaces
-cannot hold different credentials. Only serve settings are held back, because
-they would override a team's `serve.yaml` where the team cannot see it.
+gets what the workspace's own `dispatch-env-allow` lets through. Only serve
+settings are held back, because they would override a team's `serve.yaml`
+where the team cannot see it. A workspace's `.swamp/serve.env` lets two
+workspaces hold different credentials, but it separates configuration, not
+trust: every workspace's code runs as the host's user and can read another
+workspace's file.
 
 A serve with auth mode `none` relies on its loopback bind and its Host check to
 stay private. Behind the router that bind no longer hides it, so a host whose

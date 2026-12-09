@@ -45,11 +45,15 @@ import {
   type WorkspaceScan,
 } from "../../infrastructure/persistence/hosted_workspace_folder_scan.ts";
 import { createdOwnership } from "../../libswamp/workspace/hosted_roster.ts";
+import { WorkspaceEnv } from "./workspace_env.ts";
+import type { WorkspaceEnvRead } from "./workspace_env_file.ts";
 
 const logger = getSwampLogger(["serve", "host", "workspaces"]);
 
 export type WantedRead = HostedWorkspaceRead | { readonly kind: "vanished" };
 export type WantedReads = ReadonlyMap<string, WantedRead>;
+/** each listed workspace's own environment file; a name with none is absent */
+export type WorkspaceEnvReads = ReadonlyMap<string, WorkspaceEnvRead>;
 
 export interface WorkspaceReconcilerOptions {
   readonly workspacesDir: string;
@@ -57,7 +61,11 @@ export interface WorkspaceReconcilerOptions {
     ServeSupervisor,
     "add" | "setWanted" | "resume" | "setSpec" | "lookup" | "whenStopped"
   >;
-  readonly specOf: (name: string, folder: string) => ServeChildSpec;
+  readonly specOf: (
+    name: string,
+    folder: string,
+    env: WorkspaceEnv,
+  ) => ServeChildSpec;
   readonly repository: HostedWorkspaceRepository;
   readonly statusWriter: Pick<StatusWriter, "setProblem" | "forget" | "track">;
   readonly rename?: (from: string, to: string) => Promise<void>;
@@ -88,11 +96,13 @@ export interface WorkspaceReconciler {
     scan: WorkspaceScan,
     reads: WantedReads,
     folders: WorkspaceFolders,
+    envReads?: WorkspaceEnvReads,
   ): readonly string[];
   reconcile(
     scan: WorkspaceScan,
     reads: WantedReads,
     folders: WorkspaceFolders,
+    envReads?: WorkspaceEnvReads,
   ): void;
   /** the workspaces last reconciled that the host serves: none being removed or wanted deleted */
   served(): readonly string[];
@@ -108,6 +118,8 @@ interface Known {
   listedFrom: "registry" | "wanted_file" | null;
   /** the folder the supervisor's spec names, so a changed folder reaches the next start */
   specFolder: string | null;
+  /** the environment file's values the supervisor's spec carries */
+  specEnv: WorkspaceEnv;
   /** the last wanted record read whole; null for no file */
   record: HostedWorkspace | null;
   /** whether that record was written for the folder it would act on */
@@ -221,6 +233,7 @@ export function createWorkspaceReconciler(
         operator: false,
         listedFrom: null,
         specFolder: null,
+        specEnv: WorkspaceEnv.EMPTY,
         record: null,
         recordMatches: true,
         recordFolder: null,
@@ -242,6 +255,7 @@ export function createWorkspaceReconciler(
     scan: WorkspaceScan,
     reads: WantedReads,
     folders: WorkspaceFolders,
+    envReads: WorkspaceEnvReads,
   ) => {
     applied = folders.workspaces;
     registered = folders.registered;
@@ -263,6 +277,7 @@ export function createWorkspaceReconciler(
         folders.workspaces.get(name) ?? null,
         folders.wantedMatches.get(name),
         read,
+        envReads.get(name) ?? { kind: "none" },
       );
     }
   };
@@ -277,6 +292,7 @@ export function createWorkspaceReconciler(
     listing: HostedWorkspaceFolder | null,
     readMatches: boolean | undefined,
     read: HostedWorkspaceRead,
+    envRead: WorkspaceEnvRead,
   ) => {
     const entry = knownOf(name);
     if (listing !== null) entry.operator = listing.owner === "operator";
@@ -349,7 +365,7 @@ export function createWorkspaceReconciler(
     }
     const held = listing === null
       ? null
-      : heldReason(name, listing, record, recordMatches);
+      : heldReason(name, listing, record, recordMatches, envRead);
     if (held !== entry.held && held !== null) {
       logger.warn("Workspace {name} is not started: {reason}", {
         name,
@@ -395,10 +411,29 @@ export function createWorkspaceReconciler(
       return;
     }
     entry.listedFrom = listing.fromWantedFile ? "wanted_file" : "registry";
-    if (status !== undefined && entry.specFolder !== listing.folder) {
-      // a live serve keeps its folder; its next start runs in this one
-      supervisor.setSpec(specOf(name, listing.folder));
+    // a refused file holds the workspace, so its spec keeps the last values
+    const env = envRead.kind === "found"
+      ? envRead.env
+      : envRead.kind === "none"
+      ? WorkspaceEnv.EMPTY
+      : entry.specEnv;
+    if (
+      status !== undefined &&
+      (entry.specFolder !== listing.folder || !env.equals(entry.specEnv))
+    ) {
+      if (
+        entry.specFolder === listing.folder && held === null &&
+        status.observed !== "stopped" && status.wanted === "running"
+      ) {
+        logger.info(
+          "Workspace {name}'s environment file changed; it applies when the workspace next starts. Suspend and resume the workspace to apply it now",
+          { name },
+        );
+      }
+      // a live serve keeps its folder and environment; its next start runs with these
+      supervisor.setSpec(specOf(name, listing.folder, env));
       entry.specFolder = listing.folder;
+      entry.specEnv = env;
     }
     const wanted = held === null ? serveWantedOfRecord(record) : "suspended";
     if (status === undefined || !hadFolder || status.wanted === "deleted") {
@@ -407,8 +442,9 @@ export function createWorkspaceReconciler(
       entry.standDown = null;
       statusWriter.track(name);
       if (status === undefined) {
-        supervisor.add(specOf(name, listing.folder), wanted);
+        supervisor.add(specOf(name, listing.folder, env), wanted);
         entry.specFolder = listing.folder;
+        entry.specEnv = env;
       } else if (wanted === "running") {
         // resume, not wanted running: a re-added folder also clears failed
         supervisor.resume(id);
@@ -518,6 +554,7 @@ export function createWorkspaceReconciler(
     listing: HostedWorkspaceFolder,
     record: HostedWorkspace | null,
     recordMatches: boolean,
+    envRead: WorkspaceEnvRead,
   ): string | null => {
     if (record?.wanted === "deleted" && listing.owner === "operator") {
       return `Its wanted file says deleted, but no request created ${listing.folder}, so nothing was removed. Run swamp workspace remove ${name} on the host to stop listing it`;
@@ -537,6 +574,9 @@ export function createWorkspaceReconciler(
       return `${listing.folder} holds the OAuth client's secret file named by oauth-client.secret-file in ${
         options.configSource ?? HOST_CONFIG_FILE
       }, so it is not started: a repo's own git, sync or team can copy it. Move the file outside every repo the host runs`;
+    }
+    if (envRead.kind === "refused") {
+      return `Its environment file ${envRead.path} is refused: ${envRead.reason}, so it is not started. Fix or remove the file to start it`;
     }
     return null;
   };
@@ -801,13 +841,13 @@ export function createWorkspaceReconciler(
     });
 
   return {
-    begin(scan, reads, folders) {
-      apply(scan, reads, folders);
+    begin(scan, reads, folders, envReads = new Map()) {
+      apply(scan, reads, folders, envReads);
       return served();
     },
 
-    reconcile(scan, reads, folders) {
-      apply(scan, reads, folders);
+    reconcile(scan, reads, folders, envReads = new Map()) {
+      apply(scan, reads, folders, envReads);
     },
 
     served,
