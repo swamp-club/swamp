@@ -26,6 +26,7 @@ import {
   type Kernel32Liveness,
   processGoneWith,
   processHostIdentity,
+  raiseOpenFileLimitAtStart,
   tryRaiseOpenFileLimit,
   windowsProcessGone,
 } from "./process.ts";
@@ -186,4 +187,59 @@ Deno.test("tryRaiseOpenFileLimit: returns raised=false on Windows", () => {
     (result as { raised: false; reason: string }).reason,
     "windows",
   );
+});
+
+function limitLogger() {
+  const info: string[] = [];
+  const warn: string[] = [];
+  const text = (first: string | TemplateStringsArray, values: unknown[]) =>
+    typeof first === "string"
+      ? first
+      : first.reduce((out, part, i) =>
+        out + part + (i < values.length ? String(values[i]) : ""), "");
+  const logger = {
+    info: (first: string | TemplateStringsArray, ...values: unknown[]) =>
+      info.push(text(first, values)),
+    warn: (first: string | TemplateStringsArray, ...values: unknown[]) =>
+      warn.push(text(first, values)),
+  } as unknown as Parameters<typeof raiseOpenFileLimitAtStart>[0];
+  return { info, warn, logger };
+}
+
+Deno.test("raiseOpenFileLimitAtStart: a raise logs one info line and no check", () => {
+  const { info, warn, logger } = limitLogger();
+  let checked = 0;
+  raiseOpenFileLimitAtStart(logger, {
+    raise: () => ({ raised: true, from: 1024, to: 8192 }),
+    check: () => {
+      checked++;
+      return null;
+    },
+  });
+  assertEquals(info, ["raised open-file limit from 1024 to 8192"]);
+  assertEquals(warn, []);
+  assertEquals(checked, 0);
+});
+
+Deno.test("raiseOpenFileLimitAtStart: a limit left too low warns with the reason and the advice", () => {
+  const { info, warn, logger } = limitLogger();
+  raiseOpenFileLimitAtStart(logger, {
+    raise: () => ({ raised: false, reason: "hard limit too low" }),
+    check: () => ({ message: "open-file limit is 1024" }),
+  });
+  assertEquals(info, []);
+  assertEquals(warn, [
+    "could not raise open-file limit automatically (hard limit too low)",
+    "open-file limit is 1024",
+  ]);
+});
+
+Deno.test("raiseOpenFileLimitAtStart: a limit already sufficient logs nothing", () => {
+  const { info, warn, logger } = limitLogger();
+  raiseOpenFileLimitAtStart(logger, {
+    raise: () => ({ raised: false, reason: "already sufficient" }),
+    check: () => null,
+  });
+  assertEquals(info, []);
+  assertEquals(warn, []);
 });

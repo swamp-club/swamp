@@ -313,3 +313,119 @@ Deno.test("createStatusWriter: forget during a write that then fails does not wa
   await forgetting;
   await writer.drain();
 });
+
+function named(name: string, extra: Partial<ServeStatus> = {}): ServeStatus {
+  return status({ id: workspaceServe(name), ...extra });
+}
+
+Deno.test("createStatusWriter: no more writes than maxConcurrentWrites are in flight, and every workspace is written", async () => {
+  const writes = new GatedWrites();
+  const writer = createStatusWriter({
+    workspacesDir: "/unused",
+    write: writes.write,
+    maxConcurrentWrites: 3,
+  });
+  const names = Array.from({ length: 10 }, (_, i) => `ws${i}`);
+  for (const name of names) writer.report(named(name, { observed: "stopped" }));
+  assertEquals(writes.waiting, 3);
+  let peak = writes.waiting;
+  while (writes.written.length < names.length) {
+    writes.release();
+    await waitFor(
+      () =>
+        writes.written.length === names.length ||
+        writes.waiting === Math.min(3, names.length - writes.written.length),
+      "the next queued write",
+    );
+    peak = Math.max(peak, writes.waiting);
+  }
+  await writer.drain();
+  assertEquals(peak, 3);
+  assertEquals(writes.written.map((w) => w.name), names);
+});
+
+Deno.test("createStatusWriter: statuses reported while queued coalesce into one write of the last", async () => {
+  const writes = new GatedWrites();
+  const writer = createStatusWriter({
+    workspacesDir: "/unused",
+    write: writes.write,
+    maxConcurrentWrites: 1,
+  });
+  writer.report(named("first"));
+  writer.report(named("queued", { observed: "starting" }));
+  writer.report(named("queued", { observed: "ready" }));
+  writes.release();
+  await waitFor(() => writes.waiting === 1, "the queued write");
+  writes.release();
+  await writer.drain();
+  assertEquals(
+    writes.written.map((w) => [w.name, w.status.state]),
+    [["first", "starting"], ["queued", "ready"]],
+  );
+});
+
+Deno.test("createStatusWriter: forget takes a queued workspace out at once, and track writes it again", async () => {
+  const writes = new GatedWrites();
+  const writer = createStatusWriter({
+    workspacesDir: "/unused",
+    write: writes.write,
+    maxConcurrentWrites: 1,
+  });
+  writer.report(named("holding"));
+  writer.report(named("queued"));
+  // returns while the only permit is still held, so it never waited behind the queue
+  await writer.forget("queued");
+  assertEquals(writes.waiting, 1);
+  writes.release();
+  await writer.drain();
+  assertEquals(writes.written.map((w) => w.name), ["holding"]);
+
+  writer.track("queued");
+  writer.report(named("queued", { observed: "ready" }));
+  writes.release();
+  await writer.drain();
+  assertEquals(
+    writes.written.map((w) => [w.name, w.status.state]),
+    [["holding", "starting"], ["queued", "ready"]],
+  );
+});
+
+Deno.test("createStatusWriter: a failed write waiting to retry holds no permit", async () => {
+  const writes = new GatedWrites();
+  const writer = createStatusWriter({
+    workspacesDir: "/unused",
+    write: writes.write,
+    maxConcurrentWrites: 1,
+    retryMs: 60_000,
+  });
+  writer.report(named("failing"));
+  writer.report(named("next"));
+  writes.failNext = true;
+  writes.release();
+  await waitFor(() => writes.waiting === 1, "the next workspace's write");
+  writes.release();
+  await waitFor(() => writes.written.length === 1, "the next write lands");
+  assertEquals(writes.written.map((w) => w.name), ["next"]);
+  // ends the retry wait so the test leaves no timer
+  await writer.forget("failing");
+  await writer.drain();
+});
+
+Deno.test("createStatusWriter: markShutDown rewrites every file as stopped with more workspaces than the cap", async () => {
+  const written = new Map<string, string>();
+  const writer = createStatusWriter({
+    workspacesDir: "/unused",
+    write: (name, status) => {
+      written.set(name, status.state);
+      return Promise.resolve();
+    },
+    maxConcurrentWrites: 2,
+  });
+  const names = Array.from({ length: 7 }, (_, i) => `ws${i}`);
+  for (const name of names) writer.report(named(name, { observed: "ready" }));
+  await writer.drain();
+  writer.markShutDown();
+  await writer.drain();
+  assertEquals([...written.keys()], names);
+  assertEquals(new Set(written.values()), new Set(["stopped"]));
+});

@@ -26,6 +26,7 @@ import {
   getSwampDataDir,
 } from "../../infrastructure/persistence/paths.ts";
 import { registerShutdownHandler } from "../../infrastructure/process/shutdown_handlers.ts";
+import { raiseOpenFileLimitAtStart } from "../../infrastructure/runtime/process.ts";
 import {
   createServeHostRenderer,
   type ServeHostRenderer,
@@ -102,10 +103,12 @@ export async function runServeHost(
   config: HostConfig,
   out: {
     readonly renderer: ServeHostRenderer;
-    readonly logger: Pick<Logger, "warn">;
+    readonly logger: Pick<Logger, "info" | "warn">;
   },
 ): Promise<void> {
   const { renderer, logger } = out;
+  // systemd's default soft limit of 1024 is too low for a host of many running workspaces
+  raiseOpenFileLimitAtStart(logger);
   const hostEnv = Deno.env.toObject();
   for (const name of withheldServeSettings(hostEnv)) {
     logger.warn(

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 import { hostname } from "node:os";
+import type { Logger } from "@logtape/logtape";
 
 /**
  * hostname plus, on Linux, the pid namespace, so containers sharing a hostname
@@ -257,6 +258,33 @@ export function checkOpenFileLimit(): {
       `Raise it to at least ${MIN_RECOMMENDED_NOFILE} with ` +
       `'ulimit -n ${MIN_RECOMMENDED_NOFILE}' or LimitNOFILE=${MIN_RECOMMENDED_NOFILE} in the systemd unit`,
   };
+}
+
+export interface OpenFileLimitDeps {
+  readonly raise: () => RaiseLimitResult;
+  readonly check: () => { readonly message: string } | null;
+}
+
+/** raises the soft limit for a long-running server, or warns when it stays too low */
+export function raiseOpenFileLimitAtStart(
+  logger: Pick<Logger, "info" | "warn">,
+  deps: OpenFileLimitDeps = {
+    raise: tryRaiseOpenFileLimit,
+    check: checkOpenFileLimit,
+  },
+): void {
+  const raiseResult = deps.raise();
+  if (raiseResult.raised) {
+    logger
+      .info`raised open-file limit from ${raiseResult.from} to ${raiseResult.to}`;
+    return;
+  }
+  const fileLimitWarning = deps.check();
+  if (fileLimitWarning) {
+    logger
+      .warn`could not raise open-file limit automatically (${raiseResult.reason})`;
+    logger.warn(fileLimitWarning.message);
+  }
 }
 
 export interface Kernel32Liveness {
