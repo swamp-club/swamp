@@ -49,6 +49,7 @@ const NO_LOCK = "treated as no lock";
 export async function readPackageLockValidity(
   packageDir: string,
   installed: readonly InstalledPackage[],
+  importsInstalled: boolean,
 ): Promise<PackageLockValidity> {
   const lockPath = join(resolve(packageDir), "package-lock.json");
   const invalid = (reason: string): PackageLockValidity => ({
@@ -102,6 +103,15 @@ export async function readPackageLockValidity(
     return unreadable("it has no packages map");
   }
 
+  // an empty list for a bundle that reads node_modules means push could not
+  // see what it holds, never that every package matches
+  if (importsInstalled && installed.length === 0) {
+    return invalid(
+      `package-lock.json cannot be matched against node_modules: the ` +
+        `bundle imports installed packages, but push found none of them ` +
+        `there; ${NO_LOCK}`,
+    );
+  }
   const sorted = [...installed].sort((a, b) =>
     a.path < b.path ? -1 : a.path > b.path ? 1 : 0
   );
@@ -110,7 +120,7 @@ export async function readPackageLockValidity(
         Object.hasOwn(packages, entry.path)
       ? packages[entry.path]
       : undefined;
-    const lockedVersion = isRecord(locked) ? locked.version : undefined;
+    const lockedVersion = lockedVersionOf(packages, locked);
     if (typeof lockedVersion !== "string") {
       return invalid(
         `package-lock.json does not match node_modules: the lock has no ` +
@@ -126,6 +136,23 @@ export async function readPackageLockValidity(
     }
   }
   return { valid: true, lockPath };
+}
+
+/** npm records a linked package (file:, npm link) at its link's target */
+function lockedVersionOf(
+  packages: Record<string, unknown>,
+  locked: unknown,
+): unknown {
+  if (!isRecord(locked)) return undefined;
+  if (locked.link !== true) return locked.version;
+  const target = locked.resolved;
+  if (typeof target !== "string" || !isSafeLockKey(target)) return undefined;
+  const resolved = Object.hasOwn(packages, target)
+    ? packages[target]
+    : undefined;
+  return isRecord(resolved) && resolved.link !== true
+    ? resolved.version
+    : undefined;
 }
 
 /**
