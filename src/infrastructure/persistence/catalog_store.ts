@@ -815,6 +815,8 @@ export class CatalogStore {
     this.#walDrainBytes = options.walDrainBytes ?? WAL_DRAIN_BYTES;
     this.db = this.openConnection(dbPath);
     this.initializeWithRetry();
+    // a WAL an earlier run left is old growth, not this store's
+    this.#walBaseline = this.#walBytes();
   }
 
   // once the WAL is walDrainBytes past the last drain, new readers wait for the
@@ -825,9 +827,12 @@ export class CatalogStore {
         await this.#drain.promise;
         continue;
       }
+      const wal = this.#walBytes();
+      // a checkpoint outside a drain (gc, prune, retention) can truncate it
+      if (wal < this.#walBaseline) this.#walBaseline = wal;
       if (
         this.#openSnapshots.size > 0 &&
-        this.#walBytes() - this.#walBaseline > this.#walDrainBytes
+        wal - this.#walBaseline > this.#walDrainBytes
       ) {
         this.#drain = Promise.withResolvers<void>();
         continue;

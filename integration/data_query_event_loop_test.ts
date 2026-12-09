@@ -150,48 +150,39 @@ Deno.test("data query: writes landing while a broad query holds its snapshot dra
     }
   };
 
-  const select = "name";
-  let walWhenFirstDone = -1;
-  const first = repo.service.query('name != ""', { select }).then(
-    (results) => {
-      walWhenFirstDone = walSize();
-      return results as string[];
-    },
+  // a broad query paused mid-walk holds this snapshot while the writes land
+  const held = await repo.catalog.acquireReadSnapshot();
+  assert(held);
+  const type = ModelType.create("test/drain-writes");
+  const body = new TextEncoder().encode(
+    JSON.stringify({ pad: "x".repeat(4000) }),
   );
-  const second = (async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const type = ModelType.create("test/drain-writes");
-    const body = new TextEncoder().encode(
-      JSON.stringify({ pad: "x".repeat(4000) }),
+  let written = 0;
+  while (written < 10 || walSize() <= DRAIN) {
+    await repo.dataRepo.save(
+      type,
+      "writer",
+      Data.create({
+        name: `w-${written++}`,
+        contentType: "application/json",
+        lifetime: "infinite",
+        garbageCollection: 10,
+        tags: { type: "resource", modelName: "writer" },
+        ownerDefinition: { ownerType: "manual", ownerRef: "test" },
+      }),
+      body,
     );
-    let written = 0;
-    while (written < 10 || walSize() <= DRAIN) {
-      await repo.dataRepo.save(
-        type,
-        "writer",
-        Data.create({
-          name: `w-${written++}`,
-          contentType: "application/json",
-          lifetime: "infinite",
-          garbageCollection: 10,
-          tags: { type: "resource", modelName: "writer" },
-          ownerDefinition: { ownerType: "manual", ownerRef: "test" },
-        }),
-        body,
-      );
-    }
-    return {
-      written,
-      results: await repo.service.query('name != ""', { select }) as string[],
-    };
-  })();
+  }
 
-  const [firstResults, { written, results }] = await Promise.all([
-    first,
-    second,
-  ]);
-  assertEquals(walWhenFirstDone, 0, "the first query's release truncated it");
-  assertEquals(firstResults.length, NAMES);
+  let walAtRelease = -1;
+  const next = repo.service.query('name != ""', { select: "name" });
+  setTimeout(() => {
+    held[Symbol.dispose]();
+    walAtRelease = walSize();
+  }, 0);
+  const results = await next as string[];
+
+  assertEquals(walAtRelease, 0, "the held snapshot's release truncated it");
   assertEquals(results.length, NAMES + written);
   assertEquals(repo.catalog.snapshotConnections.open, 0);
 });

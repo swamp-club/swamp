@@ -1135,9 +1135,13 @@ the checkpoint, which can then truncate the WAL. Growth is measured from the
 last drain rather than from zero because SQLite reuses a restarted WAL file
 without shrinking it. If a reader in another process keeps that checkpoint
 partial, the baseline moves to the size it left, so the store does not drain in
-a loop. `close()` and `vacuum()` end a drain too. The wait yields, so the event
-loop stays free; the cost is that a query arriving during a drain, a narrow one
-included, waits for up to the longest open broad query. `openReadSnapshot()` is
+a loop; it starts at the size of a WAL an earlier run left, and comes down
+whenever a checkpoint outside a drain (gc, prune, retention) truncates the WAL,
+so the bound does not creep up. `close()` and `vacuum()` end a drain too. The
+wait yields, so the event loop stays free; the costs are that a query arriving
+during a drain, a narrow one included, waits for up to the longest open broad
+query, and that the drain's checkpoint copies the WAL back synchronously on the
+turn of the query that releases last. `openReadSnapshot()` is
 the synchronous primitive behind it, for the store and its tests only.
 
 `querySync`, which CEL data functions in expressions use, reads the live

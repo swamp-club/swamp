@@ -3952,8 +3952,10 @@ function walSize(path: string): number {
 }
 
 let grownRows = 0;
+// grows the WAL by more than past bytes from where it stands
 function growWal(store: CatalogStore, path: string, past: number): void {
-  while (walSize(path) <= past) {
+  const start = walSize(path);
+  while (walSize(path) <= start + past) {
     const n = grownRows++;
     store.upsert(
       makeRow({
@@ -4087,6 +4089,65 @@ Deno.test("CatalogStore.acquireReadSnapshot: vacuum() during a drain releases it
     assert(after);
     assertEquals([...after.iterate()].length, store.count());
   } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: a truncation outside a drain lowers the baseline, so the next growth drains at the threshold again", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  const other = new DatabaseSync(tempDb.path, { readOnly: true });
+  try {
+    store.upsert(makeRow());
+    other.exec("BEGIN");
+    other.prepare("SELECT count(*) FROM catalog").get();
+    const first = await store.acquireReadSnapshot();
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const partial = store.acquireReadSnapshot();
+    first![Symbol.dispose]();
+    (await partial)![Symbol.dispose]();
+    assert(walSize(tempDb.path) > SMALL_DRAIN, "the other reader kept it");
+
+    other.exec("ROLLBACK");
+    store.checkpoint();
+    assertEquals(walSize(tempDb.path), 0);
+
+    const held = await store.acquireReadSnapshot();
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const waiting = store.acquireReadSnapshot();
+    assertEquals(await settledYet(waiting), false);
+    held![Symbol.dispose]();
+    (await waiting)![Symbol.dispose]();
+  } finally {
+    other.close();
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: a WAL an earlier run left does not make the first overlap drain", async () => {
+  using tempDb = makeTempDb();
+  const earlier = new CatalogStore(tempDb.path);
+  // another connection keeps the WAL file when the earlier store closes
+  const other = new DatabaseSync(tempDb.path, { readOnly: true });
+  try {
+    earlier.upsert(makeRow());
+    other.exec("BEGIN");
+    other.prepare("SELECT count(*) FROM catalog").get();
+    growWal(earlier, tempDb.path, SMALL_DRAIN * 2);
+    other.exec("ROLLBACK");
+  } finally {
+    earlier.close();
+  }
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  try {
+    assert(walSize(tempDb.path) > SMALL_DRAIN * 2, "the WAL file is left");
+    using _held = await store.acquireReadSnapshot();
+    store.upsert(makeRow({ data_name: "after", id: "after" }));
+    const next = store.acquireReadSnapshot();
+    assertEquals(await settledYet(next), true);
+    (await next)![Symbol.dispose]();
+  } finally {
+    other.close();
     store.close();
   }
 });
