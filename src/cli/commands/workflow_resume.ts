@@ -57,6 +57,7 @@ import { runHasDeadOwner } from "../../domain/workflows/orphaned_run_reaper.ts";
 import { openSignalWaitMessage } from "../../domain/workflows/signal_wait.ts";
 import { findUnsettledWait } from "../../domain/workflows/signal_wait_cleanup.ts";
 import { createDirectTypeResolver } from "../direct_type_resolver.ts";
+import { DefinitionIdIndex } from "../../infrastructure/persistence/definition_id_index.ts";
 import { YamlEvaluatedWorkflowRepository } from "../../infrastructure/persistence/yaml_evaluated_workflow_repository.ts";
 import {
   WorkflowExecutionService,
@@ -312,6 +313,13 @@ export async function resumeRunLocally(
     cliCtx.logger.info`Resume input(s) supplied: ${resumeKeys.join(", ")}`;
   }
 
+  // steps look their definitions up here rather than each walk every
+  // definition file; it reads them all once, on the first lookup
+  const definitionIndex = new DefinitionIdIndex(repoContext.definitionRepo);
+  repoContext.definitionRepo.useNameIndex(definitionIndex);
+  repoContext.definitionRepo.observeSaves((path) =>
+    definitionIndex.noteWritten(path)
+  );
   const directResolver = createDirectTypeResolver(repoDir, repoContext);
 
   const ephemeral = createEphemeralStore(
@@ -354,6 +362,7 @@ export async function resumeRunLocally(
   service.ownerLiveness = liveness;
   const runCheckpointer = new WorkflowRunCheckpointer(repoContext);
   service.runCheckpointer = runCheckpointer;
+  service.useDefinitionNameIndex(definitionIndex);
 
   const abort = new AbortController();
   cancelOnLeaseLost(stepLeaseLost.signal, abort);
@@ -554,6 +563,7 @@ export async function resumeRunLocally(
       : worded;
   } finally {
     await runCheckpointer.close();
+    await definitionIndex.close();
     shutdownHandle.dispose();
     exitSuppress.dispose();
     ephemeral.dispose();

@@ -4829,3 +4829,70 @@ Deno.test("YamlDefinitionRepository.observeSaves: the observer gets the path eac
     );
   });
 });
+
+Deno.test("YamlDefinitionRepository.isAutoDefinition: with a name index attached, answers as the walk does", async () => {
+  await withTempDir(async (dir) => {
+    const primaryDir = join(dir, "models");
+    const secondaryDir = join(dir, ".swamp", "auto-definitions");
+    const primaryRepo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      primaryDir,
+      false,
+    );
+    const secondaryRepo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      secondaryDir,
+      false,
+    );
+    const otherType = ModelType.create("test/other");
+    const authored = createTestDefinition("authored");
+    const auto = createTestDefinition("auto");
+    const primaryBoth = createTestDefinition("both");
+    const autoBoth = createTestDefinition("both");
+    const firstTwin = createTestDefinition("twin");
+    const secondTwin = createTestDefinition("twin");
+    await primaryRepo.save(testType, authored);
+    await secondaryRepo.save(testType, auto);
+    await primaryRepo.save(testType, primaryBoth);
+    await secondaryRepo.save(testType, autoBoth);
+    await primaryRepo.save(testType, firstTwin);
+    await primaryRepo.save(otherType, secondTwin);
+    const { repo, calls } = indexedRepository(dir);
+
+    assertEquals(await repo.isAutoDefinition(authored, testType), false);
+    assertEquals(await repo.isAutoDefinition(auto, testType), true);
+    assertEquals(await repo.isAutoDefinition(primaryBoth, testType), false);
+    assertEquals(await repo.isAutoDefinition(autoBoth, testType), true);
+    assertEquals(await repo.isAutoDefinition(firstTwin, testType), false);
+    assertEquals(await repo.isAutoDefinition(secondTwin, otherType), false);
+    assert(calls.lookups > 0);
+  });
+});
+
+Deno.test("YamlDefinitionRepository.isAutoDefinition: with a name index attached, an auto-definition is told apart without walking models/", async () => {
+  await withTempDir(async (dir) => {
+    await writeNumberedDefinitions(dir, 12);
+    const auto = createTestDefinition("zz-auto");
+    await new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, ".swamp", "auto-definitions"),
+      false,
+    ).save(testType, auto);
+    const walked = new YamlDefinitionRepository(dir);
+    const { repo } = indexedRepository(dir);
+    await repo.findByNameGlobalFromIndex("def-00");
+
+    const viaWalk = await lookupTally(async () => {
+      assertEquals(await walked.isAutoDefinition(auto, testType), true);
+    });
+    const viaIndex = await lookupTally(async () => {
+      assertEquals(await repo.isAutoDefinition(auto, testType), true);
+    });
+
+    assert((viaWalk.filesRead ?? 0) >= 12);
+    assert((viaIndex.filesRead ?? 0) <= 1);
+  });
+});

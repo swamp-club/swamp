@@ -79,6 +79,7 @@ import {
   swampPath,
 } from "../../infrastructure/persistence/paths.ts";
 import { RunTrackerStore } from "../../infrastructure/persistence/run_tracker_store.ts";
+import { DefinitionIdIndex } from "../../infrastructure/persistence/definition_id_index.ts";
 import { WorkflowRunCheckpointer } from "../../infrastructure/persistence/workflow_run_checkpointer.ts";
 import { localNestedCascade } from "../local_nested_cascade.ts";
 import { createDirectTypeResolver } from "../direct_type_resolver.ts";
@@ -480,6 +481,13 @@ export const workflowRunCommand = new Command()
     let shutdownHandle: { dispose(): void } | undefined;
     let currentRunId: string | undefined;
     const executionTrackers = new Set<RunTrackerStore>();
+    // steps look their definitions up here rather than each walk every
+    // definition file; it reads them all once, on the first lookup
+    const definitionIndex = new DefinitionIdIndex(repoContext.definitionRepo);
+    repoContext.definitionRepo.useNameIndex(definitionIndex);
+    repoContext.definitionRepo.observeSaves((path) =>
+      definitionIndex.noteWritten(path)
+    );
     const syncService = unlocked.syncService;
     const namespace = isCustomDatastoreConfig(unlocked.datastoreConfig)
       ? unlocked.datastoreConfig.namespace
@@ -581,6 +589,7 @@ export const workflowRunCommand = new Command()
                 );
                 service.signalWaits = signalWaitsOf(repoContext);
                 service.runCheckpointer = runCheckpointer;
+                service.useDefinitionNameIndex(definitionIndex);
                 if (repoContext.commitLog !== undefined) {
                   service.reportLock = reportLockHook;
                 }
@@ -822,6 +831,7 @@ export const workflowRunCommand = new Command()
       for (const tracker of executionTrackers) tracker.close();
       executionTrackers.clear();
       await runCheckpointer.close();
+      await definitionIndex.close();
       shutdownHandle?.dispose();
       exitSuppress.dispose();
     }

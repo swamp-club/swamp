@@ -2159,7 +2159,12 @@ declares which id and which name, and for each regular file the name, type and
 tags naming and authorizing read of it. A direct-type workflow step in serve looks its
 definition name up across every type in the same index (swamp-club#4037), so a
 step whose definition does not exist yet does not read every definition to find
-that out; serve's other lookups by name still read the definitions themselves. A
+that out. A workflow step by name, a direct-type step's access check, a
+`modelMethod` call in a guard or assert, and the check whether a step's
+definition is an auto-definition read the same index, in serve and in the CLI's
+`workflow run` and `workflow resume`, which keep an index of their own for the
+command (swamp-club#5611); serve's other lookups by name still read the
+definitions themselves. A
 definition file serve cannot read fails those steps' lookups, as it fails the
 owner check, until it is fixed or removed. Each request first checks the stat of
 every definition directory. A directory whose stat moved, or was less than 2 s

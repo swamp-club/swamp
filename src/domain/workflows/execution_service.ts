@@ -292,7 +292,10 @@ import {
 import { buildMethodContext } from "../models/method_context.ts";
 import { detectEnvVarUsageInDefinition } from "../models/env_var_detector.ts";
 import { acceptsMethodArgumentKey } from "../models/zod_type_coercion.ts";
-import { findDefinitionByIdOrName } from "../models/model_lookup.ts";
+import {
+  findDefinitionByIdOrName,
+  findDefinitionByIdOrNameIndexed,
+} from "../models/model_lookup.ts";
 import {
   type ReservedTagLookups,
   reservedWorkflowRunTag,
@@ -2160,7 +2163,7 @@ export class DefaultStepExecutor implements StepExecutor {
       // id, before it can save one; one of another type is refused there
       const authoredName = task.modelName;
       await checkStepAccess(async () => {
-        const found = await findDefinitionByIdOrName(
+        const found = await findDefinitionByIdOrNameIndexed(
           definitionRepo,
           authoredName,
         );
@@ -2302,7 +2305,7 @@ export class DefaultStepExecutor implements StepExecutor {
           ),
       );
     } else if (task.modelIdOrName) {
-      const lookupResult = await findDefinitionByIdOrName(
+      const lookupResult = await findDefinitionByIdOrNameIndexed(
         definitionRepo,
         task.modelIdOrName,
       );
@@ -3645,6 +3648,22 @@ export class WorkflowExecutionService {
    * shared with nested runs' services, so a stopped child stops its parent
    */
   stoppedRuns = new Set<string>();
+
+  #definitionNameIndex:
+    | Parameters<YamlDefinitionRepository["useNameIndex"]>[0]
+    | undefined;
+
+  /**
+   * step lookups by name and the auto-definition check read this index rather
+   * than walk every definition; set before the first run, and passed to
+   * nested runs' services
+   */
+  useDefinitionNameIndex(
+    index: Parameters<YamlDefinitionRepository["useNameIndex"]>[0],
+  ): void {
+    this.definitionRepo.useNameIndex(index);
+    this.#definitionNameIndex = index;
+  }
 
   /**
    * a step's start save, by run, job, step and forEach iteration: the step
@@ -8659,6 +8678,9 @@ export class WorkflowExecutionService {
     childService.reportLock = this.reportLock;
     childService.stoppedRuns = this.stoppedRuns;
     childService.eventBus = this.eventBus;
+    if (this.#definitionNameIndex) {
+      childService.useDefinitionNameIndex(this.#definitionNameIndex);
+    }
 
     let childRun: WorkflowRun | undefined;
     // the child's suspended event is the parent step's outcome, as its
@@ -8951,7 +8973,7 @@ export class WorkflowExecutionService {
             (h) => h.kind === "resource",
           );
           if (resourceHandle) {
-            const def = await findDefinitionByIdOrName(
+            const def = await findDefinitionByIdOrNameIndexed(
               this.definitionRepo,
               modelName,
             );

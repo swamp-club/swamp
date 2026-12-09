@@ -283,8 +283,12 @@ Supported branches: serve with its definition index (every `swamp serve`), the
 full scan a `CanonicalResources` without an index falls back to (no
 `owner_index`; the definition repository's shared `definition_scan` and
 `definition_lookup` phases appear under `output_walk` where that branch runs
-them), and the CLI (no read policy). The datastore engine does not change the
-phases.
+them), and the CLI (no read policy). The CLI's `workflow run` and
+`workflow resume` keep a definition index of their own for the command, for
+their steps' lookups by name (swamp-club#5611), so their traces carry the
+`global_index` `definition_scan` and the index's
+`swamp.serve.definition_index.*` spans, whose names keep the serve prefix. The
+datastore engine does not change the phases.
 
 ## Behavior history search
 

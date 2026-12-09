@@ -24,15 +24,22 @@ import { modelRegistry } from "../domain/models/model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import { findDefinitionByIdOrName } from "../domain/models/model_lookup.ts";
 import { YamlDefinitionRepository } from "../infrastructure/persistence/yaml_definition_repository.ts";
+import { DefinitionIdIndex } from "../infrastructure/persistence/definition_id_index.ts";
+import { Definition } from "../domain/definitions/definition.ts";
 import { createDirectTypeResolver } from "./direct_type_resolver.ts";
 
 interface Fixture {
   type: string;
+  repoDir: string;
   resolve: ReturnType<typeof createDirectTypeResolver>;
   storedGlobals: (name: string) => Promise<Record<string, unknown>>;
+  walks: string[];
 }
 
-async function withFixture(fn: (f: Fixture) => Promise<void>): Promise<void> {
+async function withFixture(
+  fn: (f: Fixture) => Promise<void>,
+  options: { indexed?: boolean } = {},
+): Promise<void> {
   const repoDir = await Deno.makeTempDir({ prefix: "swamp-direct-resolver-" });
   const type = `test/direct-resolver-${crypto.randomUUID()}`;
   modelRegistry.register({
@@ -56,14 +63,32 @@ async function withFixture(fn: (f: Fixture) => Promise<void>): Promise<void> {
       undefined,
       autoDefinitionsDir,
     );
+  const definitionRepo = repoFor();
+  const walks: string[] = [];
+  const findByNameGlobal = definitionRepo.findByNameGlobal.bind(
+    definitionRepo,
+  );
+  definitionRepo.findByNameGlobal = (name) => {
+    walks.push(name);
+    return findByNameGlobal(name);
+  };
+  const index = options.indexed
+    ? new DefinitionIdIndex(definitionRepo)
+    : undefined;
+  if (index) {
+    definitionRepo.useNameIndex(index);
+    definitionRepo.observeSaves((path) => index.noteWritten(path));
+  }
   try {
     await fn({
       type,
+      repoDir,
       resolve: createDirectTypeResolver(repoDir, {
-        definitionRepo: repoFor(),
+        definitionRepo,
         autoDefinitionsDir,
         markDirty: undefined,
       }),
+      walks,
       storedGlobals: async (name) => {
         const found = await findDefinitionByIdOrName(repoFor(), name);
         if (!found) throw new Error(`no stored definition ${name}`);
@@ -71,6 +96,7 @@ async function withFixture(fn: (f: Fixture) => Promise<void>): Promise<void> {
       },
     });
   } finally {
+    await index?.close();
     modelRegistry.invalidateType(type);
     const cleanup = Deno.remove(repoDir, { recursive: true });
     await (Deno.build.os === "windows" ? cleanup.catch(() => {}) : cleanup);
@@ -166,4 +192,73 @@ Deno.test("createDirectTypeResolver: a leading @ resolves to the type registered
       repoPath: "/checkouts/a",
     });
   });
+});
+
+Deno.test("createDirectTypeResolver: with a definition index, a new name is created and then adopted without a walk", async () => {
+  await withFixture(async (f) => {
+    const first = await f.resolve(f.type, "probe", "status", {}, {
+      repoPath: "/checkouts/a",
+    }, "unrestricted");
+    const second = await f.resolve(f.type, "probe", "status", {}, {
+      repoPath: "/checkouts/a",
+    }, "unrestricted");
+
+    assertEquals(first.created, true);
+    assertEquals(second.created, false);
+    assertEquals(second.definition.id, first.definition.id);
+    assertEquals(f.walks, []);
+  }, { indexed: true });
+});
+
+Deno.test("createDirectTypeResolver: with a definition index, a definition another repository wrote is adopted, not duplicated", async () => {
+  await withFixture(async (f) => {
+    await f.resolve(f.type, "warm", "status", {}, {}, "unrestricted");
+    const other = new YamlDefinitionRepository(
+      f.repoDir,
+      undefined,
+      join(f.repoDir, ".swamp", "auto-definitions"),
+      false,
+    );
+    const written = Definition.create({
+      name: "elsewhere",
+      type: f.type,
+      globalArguments: { repoPath: "/checkouts/z" },
+    });
+    await other.save(ModelType.create(f.type), written);
+
+    const result = await f.resolve(
+      f.type,
+      "elsewhere",
+      "status",
+      {},
+      undefined,
+      "unrestricted",
+    );
+
+    assertEquals(result.created, false);
+    assertEquals(result.definition.id, written.id);
+    assertEquals(f.walks, []);
+  }, { indexed: true });
+});
+
+Deno.test("createDirectTypeResolver: with a definition index, a definition of the same name and another type in models/ is still refused", async () => {
+  await withFixture(async (f) => {
+    const primary = new YamlDefinitionRepository(
+      f.repoDir,
+      undefined,
+      join(f.repoDir, "models"),
+      false,
+    );
+    await primary.save(
+      ModelType.create("command/shell"),
+      Definition.create({ name: "taken", globalArguments: {} }),
+    );
+
+    await assertRejects(
+      () => f.resolve(f.type, "taken", "status", {}, {}, "unrestricted"),
+      Error,
+      "Type mismatch",
+    );
+    assertEquals(f.walks, []);
+  }, { indexed: true });
 });

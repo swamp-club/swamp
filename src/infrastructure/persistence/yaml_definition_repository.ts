@@ -602,15 +602,19 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   }
 
   /**
-   * serve attaches an index once; a CLI command attaches none, since building
-   * one reads every definition where a walk stops at the first match.
-   * findByNameGlobal never consults it.
+   * serve, workflow run and workflow resume attach an index once; other CLI
+   * commands attach none, since building one reads every definition where a
+   * walk stops at the first match. findByNameGlobal never consults it.
    */
   useNameIndex(index: DefinitionNameIndex): void {
     if (this.nameIndex) {
       throw new Error("This definition repository already has a name index");
     }
     this.nameIndex = index;
+  }
+
+  attachedNameIndex(): DefinitionNameIndex | undefined {
+    return this.nameIndex;
   }
 
   /**
@@ -765,12 +769,31 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     type: ModelType,
   ): Promise<boolean> {
     if (!this.secondaryBaseDir) return false;
-    const byName = await this.findByNamePrimary(definition.name);
+    const byName = await this.findByNamePrimaryFromIndex(definition.name);
     if (byName?.definition.id === definition.id) return false;
     if (byName === null) return true;
     // A definition of this name in models/ with another ID: confirm by ID
     // rather than trust the name.
     return !(await this.findAll(type)).some((d) => d.id === definition.id);
+  }
+
+  // the index answers primary definitions first, so an auto-definition as its
+  // first match means no primary definition has the name
+  private async findByNamePrimaryFromIndex(
+    name: string,
+  ): Promise<{ definition: Definition; type: ModelType } | null> {
+    if (!this.nameIndex) return await this.findByNamePrimary(name);
+    const hinted = await this.readPrimaryHint(name);
+    if (hinted) return hinted;
+    const match = await this.nameIndex.findByName(name);
+    if (!match?.primary) return null;
+    this.idToActualPath.set(match.definition.id as DefinitionId, match.path);
+    this.globalNameToActualPath.set(name, {
+      path: match.path,
+      pathSegments: match.segments,
+      primary: true,
+    });
+    return { definition: match.definition, type: match.type };
   }
 
   private async findByNamePrimary(

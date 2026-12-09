@@ -29846,3 +29846,105 @@ Deno.test({
     assertEquals(received, [{ user: "root@pam" }]);
   },
 });
+
+Deno.test({
+  name:
+    "DefaultStepExecutor: with a name index on its definition repository, a step by name and its auto-definition check read the index, not a walk",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const { z } = await import("zod");
+    const { modelRegistry } = await import("../models/model.ts");
+    const { DefinitionIdIndex } = await import(
+      "../../infrastructure/persistence/definition_id_index.ts"
+    );
+    const { initializeLogging } = await import(
+      "../../infrastructure/logging/logger.ts"
+    );
+    await initializeLogging({});
+
+    await withTempDir(async (tempDir) => {
+      const modelType = ModelType.create(
+        `@test-5611/indexed-${crypto.randomUUID().slice(0, 8)}`,
+      );
+      let ran = 0;
+      modelRegistry.register({
+        type: modelType,
+        version: "2026.01.01.1",
+        globalArguments: z.object({}),
+        resources: {},
+        methods: {
+          touch: {
+            description: "counts its runs",
+            arguments: z.object({}),
+            execute: () => {
+              ran++;
+              return Promise.resolve({});
+            },
+          },
+        },
+      });
+      const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+      const autoDir = join(tempDir, ".swamp", "auto-definitions");
+      const definitionRepo = new YamlDefinitionRepository(
+        tempDir,
+        undefined,
+        undefined,
+        autoDir,
+      );
+      const index = new DefinitionIdIndex(definitionRepo);
+      const lookups: string[] = [];
+      definitionRepo.useNameIndex({
+        findByName: (name) => {
+          lookups.push(name);
+          return index.findByName(name);
+        },
+      });
+      const walks: string[] = [];
+      const findByNameGlobal = definitionRepo.findByNameGlobal.bind(
+        definitionRepo,
+      );
+      definitionRepo.findByNameGlobal = (name) => {
+        walks.push(name);
+        return findByNameGlobal(name);
+      };
+      try {
+        const definition = Definition.create({
+          name: "auto-target",
+          type: modelType.normalized,
+        });
+        await new YamlDefinitionRepository(tempDir, undefined, autoDir, false)
+          .save(modelType, definition);
+
+        const step = Step.create({
+          name: "step",
+          task: StepTask.model(definition.name, "touch"),
+        });
+        await new DefaultStepExecutor().execute(step, {
+          sensitiveValues: new RunSensitiveValues(),
+          workflowId: createWorkflowId(crypto.randomUUID()),
+          workflowRunId: crypto.randomUUID(),
+          workflowName: "wf",
+          jobName: "job",
+          stepName: "step",
+          repoDir: tempDir,
+          signal: new AbortController().signal,
+          step,
+          catalogStore,
+          definitionRepo,
+          authoredExpressions: new Set(),
+          expressionContext: { model: {}, env: {}, inputs: {} },
+        });
+
+        assertEquals(ran, 1);
+        assertEquals(walks, []);
+        // one for the step's lookup, one for its auto-definition check
+        assertEquals(lookups, ["auto-target", "auto-target"]);
+      } finally {
+        await index.close();
+        catalogStore.close();
+        modelRegistry.invalidateType(modelType);
+      }
+    });
+  },
+});
