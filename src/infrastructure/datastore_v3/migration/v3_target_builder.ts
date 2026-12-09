@@ -60,6 +60,40 @@ export interface BuiltV3Target {
   readonly floorsCarried: number;
   /** names v2 reads at a lower version than their greatest; built as v2 reads them */
   readonly backwardsLatest: readonly BackwardsLatest[];
+  /** versions v3's first retention pass will trim, by each name's integer limit */
+  readonly overDeclaredLimit: OverDeclaredLimitSummary;
+}
+
+/** names over their declared garbageCollection count; durations are not counted */
+export interface OverDeclaredLimitSummary {
+  readonly total: number;
+  /** the most-trimmed names, at most OVER_LIMIT_SHOWN */
+  readonly names: readonly OverDeclaredLimit[];
+}
+
+export interface OverDeclaredLimit {
+  readonly type: string;
+  readonly modelId: string;
+  readonly name: string;
+  readonly versions: number;
+  readonly limit: number;
+  readonly trimmed: number;
+}
+
+export const OVER_LIMIT_SHOWN = 20;
+
+/** the newest version's declaration decides, as v3's retention judges a name */
+function integerLimitOf(metadata: unknown): number | undefined {
+  const declared = (metadata as { garbageCollection?: unknown } | null)
+    ?.garbageCollection;
+  const limit = typeof declared === "number"
+    ? declared
+    : typeof declared === "string" && /^\d+$/.test(declared)
+    ? Number(declared)
+    : undefined;
+  return limit !== undefined && Number.isSafeInteger(limit) && limit >= 1
+    ? limit
+    : undefined;
 }
 
 export interface BackwardsLatest {
@@ -163,9 +197,11 @@ async function changesForName(
     groups: TypedChange[][];
     versions: number;
     backwards?: BackwardsLatest;
+    overLimit?: OverDeclaredLimit;
   }
 > {
   const groups: TypedChange[][] = [];
+  let newestMetadata: unknown;
   const ordered = [...records.versions.entries()].sort(([a], [b]) => a - b);
   for (const [version, { raw, metadata }] of ordered) {
     if (raw === undefined || metadata === undefined) {
@@ -175,15 +211,30 @@ async function changesForName(
     }
     const metadataBytes = await Deno.readFile(join(v2Root, metadata.path));
     const rawPath = join(v2Root, raw.path);
+    newestMetadata = parseYaml(new TextDecoder().decode(metadataBytes));
     const written = changes.writeVersion(MIGRATION_WRITE, {
       name: records.name,
       version,
-      metadata: parseYaml(new TextDecoder().decode(metadataBytes)),
+      metadata: newestMetadata as Parameters<
+        ModelChanges["writeVersion"]
+      >[1]["metadata"],
       metadataBytes,
       raw: async () => (await Deno.open(rawPath, { read: true })).readable,
     });
     groups.push(written);
   }
+  const limit = integerLimitOf(newestMetadata);
+  const overLimit: OverDeclaredLimit | undefined =
+    limit !== undefined && ordered.length > limit
+      ? {
+        type: records.type,
+        modelId: records.modelId,
+        name: records.name,
+        versions: ordered.length,
+        limit,
+        trimmed: ordered.length - limit,
+      }
+      : undefined;
   let backwards: BackwardsLatest | undefined;
   if (records.latest !== undefined) {
     const version = await latestVersionOf(
@@ -218,6 +269,7 @@ async function changesForName(
     groups,
     versions: ordered.length,
     ...(backwards !== undefined ? { backwards } : {}),
+    ...(overLimit !== undefined ? { overLimit } : {}),
   };
 }
 
@@ -280,6 +332,7 @@ export async function buildV3Target(
   let records = 0;
   let floorsCarried = 0;
   const backwardsLatest: BackwardsLatest[] = [];
+  const overLimit: OverDeclaredLimit[] = [];
   try {
     for (const names of byModel.values()) {
       input.signal.throwIfAborted();
@@ -294,6 +347,7 @@ export async function buildV3Target(
         if (built.backwards !== undefined) {
           backwardsLatest.push(built.backwards);
         }
+        if (built.overLimit !== undefined) overLimit.push(built.overLimit);
       }
       await flush();
     }
@@ -354,5 +408,10 @@ export async function buildV3Target(
     records,
     floorsCarried,
     backwardsLatest,
+    overDeclaredLimit: {
+      total: overLimit.reduce((n, o) => n + o.trimmed, 0),
+      names: overLimit.sort((a, b) => b.trimmed - a.trimmed)
+        .slice(0, OVER_LIMIT_SHOWN),
+    },
   };
 }

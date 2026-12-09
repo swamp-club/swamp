@@ -7421,10 +7421,17 @@ steps below use only shipped commands.
 4. Everyone is on the minimum core release and on `@swamp/s3-datastore` or
    `@swamp/gcs-datastore` at `2026.12.08.2` or later. Cut-over refuses an
    older extension.
-5. The operator rehearses, as often as wanted, while v2 still serves:
+5. Every member's binary must be at least the release that recognises the
+   migration and moved markers. Older binaries refuse the datastore with
+   "needs format 1000 … upgrade swamp" rather than "moved to …".
+6. The operator rehearses, as often as wanted, while v2 still serves:
    `swamp datastore migrate-v3 rehearse --target <dir>` (add `--full-read`
    when the operator's cache is not freshly pulled). Resolve any refusal it
-   lists before the window.
+   lists before the window. Its damage report also counts versions over
+   their name's declared `garbageCollection` limit: v2 keeps them until its
+   own retention runs, but the first retention pass on v3 (claim's, or the
+   serve's) trims every name to its limit. Back them up, or raise the limit,
+   before the window if they matter.
 
 **During the window**
 1. Stop every v2 serve. The freeze refuses while a fresh v2 serve heartbeat is
@@ -7432,7 +7439,11 @@ steps below use only shipped commands.
 2. Rehearse once more, then cut over from the operator's machine:
    `swamp datastore migrate-v3 cutover --to-prefix <prefix>` (or
    `--to-bucket <name>`). Writes are frozen until it switches; the command
-   prints the freeze time, and v2 is left marked as moved.
+   prints the freeze time, and v2 is left marked as moved. A cut-over by a
+   release whose core could not retain the extension's lock warns that v2's
+   lock could not be kept: v2 is then unlocked after the switch, guarded
+   only by the moved marker and finish's late-write check, so finish
+   promptly.
 3. Run `swamp datastore migrate-v3 finish --run <run>` before any v3 serve
    starts. It re-reads v2 for anything written since the freeze. A late write
    is reverted cleanly only while v3 holds nothing of its own and no v3 serve
