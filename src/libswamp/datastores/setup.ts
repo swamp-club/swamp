@@ -511,7 +511,8 @@ export async function* datastoreSetupFilesystem(
           };
           return;
         }
-        if (outgoing.source.size > 0) outgoingPlane = outgoing.source;
+        // even an empty plane is authoritative: the stale local one is set aside
+        outgoingPlane = outgoing.source;
       }
       // Under --skip-migration an unreadable source is still the current
       // datastore: nothing is read from it, but a switch away from it must

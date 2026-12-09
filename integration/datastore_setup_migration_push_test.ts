@@ -760,3 +760,49 @@ Deno.test("datastoreSetupExtension: --skip-migration leaves a bucket without rea
     }
   });
 });
+
+Deno.test("datastoreSetupFilesystem: from a bucket with an empty plane, the stale local plane is still set aside, never brought back (swamp-club#5591)", async () => {
+  await withTempDir(async (dir) => {
+    const first = createInMemoryRemote({ controlPlane: true });
+    const one = registerTestDatastoreType(first);
+    try {
+      const { repoDir } = await arrange(dir, first, false);
+      assertEquals((await runSetup(repoDir, one.typeName)).data.errors, []);
+      // written locally after the move, while the bucket's plane is empty
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "pending-runs", "stale.json"),
+        "{}",
+      );
+      const events = await collect<DatastoreSetupEvent>(
+        datastoreSetupFilesystem(
+          createLibSwampContext(),
+          createDatastoreSetupDeps(
+            repoDir,
+            () => Promise.resolve(undefined),
+            (_repoDir, value) => Promise.resolve(value),
+          ),
+          {
+            datastorePath: join(dir, "back-on-fs"),
+            repoDir,
+            skipMigration: false,
+            outgoingCachePath: join(repoDir, ".test-cache"),
+          },
+        ),
+      );
+      assertEquals(
+        events.at(-1)?.kind,
+        "completed",
+        JSON.stringify(events.at(-1)),
+      );
+      assertEquals(
+        await exists(
+          join(repoDir, ".swamp", "_control", "pending-runs", "stale.json"),
+        ),
+        false,
+        "the stale local plane is not live again",
+      );
+    } finally {
+      one.dispose();
+    }
+  });
+});
