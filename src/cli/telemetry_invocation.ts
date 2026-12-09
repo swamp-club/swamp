@@ -101,6 +101,8 @@ export const REDACTED_ARGUMENTS: ReadonlySet<string> = new Set([
   "path",
   "predicate",
   "principal",
+  // `daemon-supervisor <spec>`: a path under the user's profile.
+  "spec",
   "unexpected",
   "url",
   "value",

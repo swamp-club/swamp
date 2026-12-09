@@ -603,7 +603,9 @@ hangup and drains like SIGTERM.
 #### Running it as a service
 
 `swamp serve host daemon enable|disable|status` installs the host as
-`swamp-serve-host` (systemd) or `club.swamp.serve-host` (launchd), beside any
+`swamp-serve-host` (systemd), `club.swamp.serve-host` (launchd) or the
+per-user `swamp-serve-host-<SID>` task with its Run key entry (Windows, see
+**Daemon units** in [serve](../primitives/serve.md)), beside any
 `swamp-serve`. Both services share the schedulers in
 `src/infrastructure/daemon/*_service_scheduler.ts`; each has its own unit and
 rendering. Enable refuses what a start would, through the checks a start runs

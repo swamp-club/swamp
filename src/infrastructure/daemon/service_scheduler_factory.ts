@@ -35,6 +35,12 @@ import {
   type SystemdServiceUnit,
 } from "./systemd_service_scheduler.ts";
 import { hasSystemctl } from "./has_systemctl.ts";
+import {
+  HOST_TASK,
+  SERVE_TASK,
+  type WindowsTaskJob,
+  WindowsTaskServiceScheduler,
+} from "./windows_task_service_scheduler.ts";
 
 export async function resolveServiceMode(
   options?: { user?: boolean },
@@ -71,12 +77,19 @@ export async function resolveServiceMode(
 
 export interface ServiceSchedulerOptions {
   mode?: LaunchdMode;
+  os?: typeof Deno.build.os;
 }
 
 export function createServiceScheduler(
   options?: ServiceSchedulerOptions,
 ): Promise<ServiceScheduler> {
-  return createScheduler("swamp serve daemon", SERVE_JOB, SERVE_UNIT, options);
+  return createScheduler(
+    "swamp serve daemon",
+    SERVE_JOB,
+    SERVE_UNIT,
+    SERVE_TASK,
+    options,
+  );
 }
 
 export function createHostServiceScheduler(
@@ -86,6 +99,7 @@ export function createHostServiceScheduler(
     "swamp serve host daemon",
     HOST_JOB,
     HOST_UNIT,
+    HOST_TASK,
     options,
   );
 }
@@ -94,10 +108,12 @@ async function createScheduler<C>(
   command: string,
   job: LaunchdServiceJob<C>,
   unit: SystemdServiceUnit<C>,
+  task: WindowsTaskJob<C>,
   options?: ServiceSchedulerOptions,
 ): Promise<ServiceScheduler<C>> {
   const mode = options?.mode ?? "agent";
-  switch (Deno.build.os) {
+  const os = options?.os ?? Deno.build.os;
+  switch (os) {
     case "darwin":
       return new LaunchdServiceScheduler(mode, job);
     case "linux":
@@ -109,9 +125,12 @@ async function createScheduler<C>(
           "If you need support for your init system, please file a feature request:\n\n" +
           "  swamp issue feature",
       );
+    // a per-user task started at sign-in; the system-wide Windows service is not built yet
+    case "windows":
+      return new WindowsTaskServiceScheduler(task);
     default:
       throw new UserError(
-        `${command} is not yet supported on ${Deno.build.os}`,
+        `${command} is not yet supported on ${os}`,
       );
   }
 }

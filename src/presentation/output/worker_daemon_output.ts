@@ -21,7 +21,11 @@ import { bold, dim, green, red } from "@std/fmt/colors";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import type { WorkerDaemonStatus } from "../../domain/worker/worker_daemon_scheduler.ts";
 import type { OutputMode } from "./output.ts";
-import { type ServiceMode, serviceModeLabel } from "./serve_daemon_output.ts";
+import {
+  type ServiceMode,
+  serviceModeLabel,
+  userServiceStartLine,
+} from "./serve_daemon_output.ts";
 
 /**
  * `extraHeaderNames` lists the SWAMP_SERVE_EXTRA_HEADERS names written into
@@ -59,7 +63,9 @@ export function renderWorkerDaemonEnabled(
       );
       writeOutput(
         dim(
-          "  To start at boot: loginctl enable-linger $USER (Linux) or re-run with sudo (macOS)",
+          userServiceStartLine(
+            "loginctl enable-linger $USER (Linux) or re-run with sudo (macOS)",
+          ),
         ),
       );
     }

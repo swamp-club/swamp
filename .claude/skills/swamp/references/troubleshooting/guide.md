@@ -63,6 +63,7 @@ found), see [references/version-check.md](references/version-check.md).
 | Every command fails with `auth_gate_blocked`       | Account required → see below                                      |
 | `datastore_format_unsupported` / `_marker_invalid` | Datastore format → see below                                      |
 | Windows blocks `deno.exe`, esbuild or Litestream   | Blocked program → see below                                       |
+| Windows serve/worker daemon not running            | Windows daemons → see below                                       |
 | `datastore_v3_run_partly_committed` (exit 1)       | Tier 2 → run the `workflow recover` it names, in that checkout    |
 | `datastore_v3_commit_partly_committed` (exit 1)    | Tier 2 → part landed; check the datastore before re-running       |
 | `datastore_v3_*_unreachable` (exit 75 or 1)        | Tier 2 → 75: retry when reachable; 1: an earlier change landed    |
@@ -146,5 +147,23 @@ home directory into a folder it allows:
 
 The README section "Windows: running swamp from an allowed folder" has the full
 PowerShell walkthrough.
+
+### Windows daemons
+
+`swamp serve daemon`, `serve host daemon` and `worker daemon` on Windows are
+per-user: a scheduled task `swamp-<daemon>-<user SID>` that the user's Run key
+entry `swamp-<daemon>` starts at sign-in. Nothing runs before someone signs in
+and there is no start at boot yet.
+
+- `swamp <...> daemon status` prints the log path,
+  `%LOCALAPPDATA%\swamp\daemons\<daemon>\<daemon>.log`. Lines tagged
+  `[supervisor]` record each start, exit, restart and stop; the rest is the
+  daemon's own output.
+- Enabled but stopped after a sign-in: check that the user has not turned the
+  `swamp-<daemon>` entry off in Settings → Apps → Startup, then sign out and in,
+  or re-run `enable`.
+- Sign-out and shutdown end the daemon without a drain, and a later sign-in
+  starts it again. A daemon whose supervisor was killed stays stopped until the
+  next sign-in or `enable`.
 
 For detailed walkthroughs of each tier, see [reference.md](reference.md).

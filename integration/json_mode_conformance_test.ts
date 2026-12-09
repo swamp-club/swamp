@@ -88,6 +88,12 @@ const EXEMPT_COMMAND_PATHS = new Map<string, string>([
     "audit record",
     "internal hook sink — reads hook JSON on stdin, emits nothing on stdout",
   ],
+  // Started by a Windows daemon's scheduled task with no console; it writes
+  // only to the daemon log, which no caller reads in a mode.
+  [
+    "daemon-supervisor",
+    "internal Windows daemon supervisor — output goes to the daemon log",
+  ],
 ]);
 
 interface LeafCommand {

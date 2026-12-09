@@ -352,7 +352,7 @@ const hostDaemonEnableCommand = new Command()
   )
   .option(
     "--user",
-    "Install as a per-user service (systemd --user / launchd agent)",
+    "Install as a per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
   )
   .option(
     `${CLUB_API_KEY_FILE_FLAG} <path:string>`,
@@ -386,7 +386,7 @@ const hostDaemonDisableCommand = new Command()
   .description("Disable and remove the swamp serve host daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
   )
   .example("Disable the host daemon", `${DAEMON_COMMAND} disable --user`)
   .action(async function (options: AnyOptions) {
@@ -409,7 +409,7 @@ const hostDaemonStatusCommand = new Command()
   .description("Show the status of the swamp serve host daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
   )
   .example("Check the host daemon's status", `${DAEMON_COMMAND} status --user`)
   .action(async function (options: AnyOptions) {

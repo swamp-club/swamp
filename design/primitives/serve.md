@@ -2614,6 +2614,41 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   boot. User services (`default.target`, launchd agents) run only while the
   user is logged in. To start a user service at boot, enable systemd lingering
   (`loginctl enable-linger $USER`) or install system-wide.
+
+  **Windows:** serve, serve host and worker daemons are always per-user; a
+  system-wide Windows service is not built yet (swamp-club#5610). Enable
+  registers a scheduled task with no trigger, `swamp-<daemon>-<user SID>`
+  (`InteractiveToken`, `LeastPrivilege`, `ExecutionTimeLimit PT0S`), and a
+  `swamp-<daemon>` value in the user's `HKCU\…\Run` key that starts it through
+  a headless `conhost.exe` at sign-in, then starts it. Windows refuses a logon
+  trigger to a user without admin rights, and the Run key needs none. The task
+  runs `conhost.exe --headless swamp daemon-supervisor <spec>`, a hidden
+  command (`src/cli/commands/daemon_supervisor.ts`,
+  `src/infrastructure/daemon/windows_daemon_supervisor.ts`). A task action has
+  no environment and cmd.exe quoting is unsafe, so the spec JSON carries the
+  binary, arguments, environment (`SWAMP_HOME`, `SWAMP_CONFIG_DIR`), working
+  directory and restart policy. It, the pid record and the log live in
+  `%LOCALAPPDATA%\swamp\daemons\<daemon>\`, never under `SWAMP_HOME`: Deno
+  ignores file modes on Windows and the profile is private to the user, while
+  the forwarded arguments can carry secrets. The supervisor appends the
+  child's output to `<daemon>.log` (rolled once past 10 MiB at start), puts
+  the child in a kill-on-close Job Object so it cannot outlive the supervisor,
+  and restarts it 10 s after a failure (serve and serve host always, a worker
+  only on a non-zero exit). Stop and restart requests are files in that
+  directory (`stop-requested`, `restart-requested`), polled each second,
+  because the session-local stop event cannot be reached from another session
+  such as an SSH shell; a stop drains the child through its stop event. The
+  supervisor also drains and exits when its conhost goes, since
+  `schtasks /End` ends only the conhost. `disable` writes the stop request,
+  waits the stop timeout plus 10 s, then ends the task and kills the
+  supervisor, whose job takes the child with it. A restart (the update's
+  restart-daemons) stops only the child, which the supervisor starts again at
+  once from the binary now on disk; the supervisor itself moves to a new binary
+  only at the next sign-in. Status matches recorded process start times
+  (`windows_process_probe.ts`), so a reused pid is not taken for the daemon.
+  Sign-out and shutdown end the session's processes without a drain; serve's
+  crash recovery covers the runs they cut off. SIGHUP reload does not exist on
+  Windows: use `swamp serve reload --server`.
 - **Dashboard.** The same bundle also runs with no serve, on local repos: see
   [local dashboard](../surfaces/local-dashboard.md). Serve never sends its
   `local` flag, so everything below is unchanged by it.

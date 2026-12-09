@@ -67,7 +67,7 @@ const daemonEnableCommand = new Command()
   )
   .option(
     "--user",
-    "Install as a per-user service (systemd --user / launchd agent)",
+    "Install as a per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
   )
   .option(
     "--repo-dir <dir:string>",
@@ -448,7 +448,7 @@ const daemonDisableCommand = new Command()
   .description("Disable and remove the swamp serve daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
   )
   .example("Disable daemon", "swamp serve daemon disable")
   .action(async function (options: AnyOptions) {
@@ -472,7 +472,7 @@ const daemonStatusCommand = new Command()
   .description("Show the status of the swamp serve daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
   )
   .example("Check daemon status", "swamp serve daemon status")
   .action(async function (options: AnyOptions) {
