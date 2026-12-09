@@ -45,9 +45,10 @@ export class WorkspaceEnv {
     text: string,
     os: typeof Deno.build.os = Deno.build.os,
   ): WorkspaceEnvParse {
-    const values: Record<string, string> = {};
+    // no prototype, so a variable named __proto__ is kept like any other
+    const values: Record<string, string> = Object.create(null);
     const seen = new Set<string>();
-    const lines = text.split(/\r?\n/);
+    const lines = text.split(/\r\n|\r|\n/);
     for (let index = 0; index < lines.length; index++) {
       const lineNumber = index + 1;
       const line = lines[index].trim();
@@ -58,12 +59,18 @@ export class WorkspaceEnv {
       if (!NAME.test(name)) {
         return refused(`line ${lineNumber} is not NAME=value`);
       }
-      const value = unquoted(assignment.slice(equals + 1));
-      if (value === null) {
+      const unquote = unquoted(assignment.slice(equals + 1));
+      if (unquote.kind === "unclosed") {
         return refused(
           `line ${lineNumber} sets ${name} with a quote that is not closed`,
         );
       }
+      if (unquote.kind === "trailing") {
+        return refused(
+          `line ${lineNumber} sets ${name} with text after its closing quote; a comment needs a line of its own`,
+        );
+      }
+      const value = unquote.value;
       if (value.includes("\0")) {
         return refused(
           `line ${lineNumber} sets ${name} with a NUL character, which no environment variable can hold`,
@@ -86,6 +93,7 @@ export class WorkspaceEnv {
   }
 
   entries(): Readonly<Record<string, string>> {
+    // spread defines keys as data, so an own __proto__ survives the copy
     return { ...this.values };
   }
 
@@ -107,10 +115,16 @@ function refused(reason: string): WorkspaceEnvParse {
   return { ok: false, reason };
 }
 
-/** null for a value that opens a quote it does not close */
-function unquoted(raw: string): string | null {
+type Unquoted =
+  | { readonly kind: "value"; readonly value: string }
+  | { readonly kind: "unclosed" }
+  | { readonly kind: "trailing" };
+
+function unquoted(raw: string): Unquoted {
   const first = raw[0];
-  if (first !== '"' && first !== "'") return raw;
-  if (raw.length < 2 || raw[raw.length - 1] !== first) return null;
-  return raw.slice(1, -1);
+  if (first !== '"' && first !== "'") return { kind: "value", value: raw };
+  if (raw.length >= 2 && raw[raw.length - 1] === first) {
+    return { kind: "value", value: raw.slice(1, -1) };
+  }
+  return { kind: raw.indexOf(first, 1) === -1 ? "unclosed" : "trailing" };
 }

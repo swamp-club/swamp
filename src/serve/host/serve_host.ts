@@ -44,6 +44,7 @@ import {
 import { withWorkspaceEnv } from "./child_env.ts";
 import { WorkspaceEnv } from "./workspace_env.ts";
 import {
+  cachedPrivacyCheck,
   readWorkspaceEnvFile,
   WORKSPACE_ENV_FILE,
   type WorkspaceEnvRead,
@@ -214,8 +215,13 @@ async function startLocked(
     problems: registryProblems,
   });
   const folders = await roster.read(reads);
+  const checkPrivate = options.checkEnvFilePrivate ??
+    checkFileNotBroadlyReadable;
   const envFileDeps = {
-    checkPrivate: options.checkEnvFilePrivate ?? checkFileNotBroadlyReadable,
+    // on Windows the check runs icacls, once per workspace per rescan
+    checkPrivate: Deno.build.os === "windows"
+      ? cachedPrivacyCheck(checkPrivate)
+      : checkPrivate,
   };
   const envReads = await readWorkspaceEnvFiles(folders, envFileDeps);
   if (root !== null) await warnIgnoredRootEnvFile(root);

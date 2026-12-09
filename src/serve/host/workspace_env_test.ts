@@ -166,3 +166,38 @@ Deno.test("WorkspaceEnv.entries: a copy, so a caller cannot change the value obj
   entries.A = "changed";
   assertEquals(r.env.entries(), { A: "1" });
 });
+
+Deno.test("WorkspaceEnv.parse: keeps a variable named __proto__ as its own entry", () => {
+  const entries = parsed(WorkspaceEnv.parse("__proto__=x\nA=1", "linux"));
+  assert(Object.hasOwn(entries, "__proto__"));
+  assertEquals(Object.keys(entries), ["__proto__", "A"]);
+  assertEquals(entries["__proto__"], "x");
+  assertEquals(Object.getPrototypeOf(entries), Object.prototype);
+});
+
+Deno.test("WorkspaceEnv.parse: a lone carriage return ends a line, as LF and CRLF do", () => {
+  assertEquals(parsed(WorkspaceEnv.parse("A=1\rB=2\r\nC=3\nD=4", "linux")), {
+    A: "1",
+    B: "2",
+    C: "3",
+    D: "4",
+  });
+});
+
+Deno.test("WorkspaceEnv.parse: text after a closing quote is refused for what it is", () => {
+  assertEquals(
+    refusal(WorkspaceEnv.parse(`TOKEN="abc" # note`, "linux")),
+    "line 1 sets TOKEN with text after its closing quote; a comment needs a line of its own",
+  );
+  assertEquals(
+    refusal(WorkspaceEnv.parse(`TOKEN='a'b`, "linux")),
+    "line 1 sets TOKEN with text after its closing quote; a comment needs a line of its own",
+  );
+});
+
+Deno.test("WorkspaceEnv.parse: an unquoted value may be any word, including ones the parser uses itself", () => {
+  assertEquals(
+    parsed(WorkspaceEnv.parse("A=unclosed\nB=trailing\nC=value", "linux")),
+    { A: "unclosed", B: "trailing", C: "value" },
+  );
+});

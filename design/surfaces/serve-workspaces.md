@@ -307,8 +307,14 @@ setting, which belongs in the workspace's `serve.yaml`. The host keeps the
 workspace stopped, naming the line or the cause in its status but never a
 value, while the file is malformed, larger than 64 KiB, a link, outside the
 repo by its real path, or readable by others (the check `swamp` applies to a
-vault key file). A running workspace is stopped at the next rescan when its
-file turns bad. A change to a good file reaches the workspace's next start; a
+vault key file). Once a workspace's serve is known, the host acts on a changed
+file only when two rescans in a row read it the same way, so an editor's save
+caught half-written neither stops it nor drops its values; a running workspace
+is then stopped when its file turns bad. On Windows a passed permission check is
+kept for up to a minute while the file's modification time and size hold, since
+each check runs `icacls`. A file created outside the user's profile inherits
+read access for every local user there and is refused until its inheritance is
+removed; the refusal names the `icacls` command. A change to a good file reaches the workspace's next start; a
 live serve is not restarted, so a suspend and resume applies it now. The root
 ignores the file and warns at startup: it is the operator's own serve and runs
 with the host's environment. The file is in the repo because it holds the

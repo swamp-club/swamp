@@ -125,10 +125,11 @@ any registered workspace. On macOS a drain past 60 s is cut short. Under cron or
   teams that trust each other and the operator.
 - `.swamp/serve.env` in a workspace's repo adds to or overrides the host's
   environment for that workspace: `NAME=value` lines, quotes stripped, nothing
-  expanded, `chmod 600`. A bad file keeps the workspace stopped, with the reason
-  in its status. Serve settings and the names the host pins stay out of it. A
-  change applies at the next start (suspend and resume). The root ignores it. It
-  separates configuration, not trust.
+  expanded, readable only by its owner (`chmod 600`; on Windows the refusal
+  names the `icacls` fix). A bad file keeps the workspace stopped, with the
+  reason in its status. Serve settings and the names the host pins stay out of
+  it. A change applies at the next start (suspend and resume). The root ignores
+  it. It separates configuration, not trust.
 - Serve settings in the host's environment (`SWAMP_GRANTS_FILE` and the like)
   are not passed on. Each workspace's serve settings come from its own repo.
 - A workspace is never renamed: its tokens and checkouts are keyed by its

@@ -80,11 +80,12 @@ Deno.test("WorkspaceEnv.equals: symmetric, and true exactly when the entries mat
 
 Deno.test("WorkspaceEnv.parse: a refusal never carries a value from the file", () => {
   const secret = fc.stringMatching(/^[A-Za-z0-9]{12,24}$/).filter((s) =>
-    !/^line|NAME|value|sets|quote|closed|host|workspace|serve|second|time/i
+    !/line|NAME|value|sets|quote|closed|host|workspace|serve|second|time|text|after|comment|needs|own/i
       .test(s)
   );
   const brokenLine = fc.constantFrom(
     (s: string) => `TOKEN="${s}`,
+    (s: string) => `TOKEN="${s}" # ${s}`,
     (s: string) => `TOKEN = ${s}`,
     (s: string) => `${s}`,
     (s: string) => `SWAMP_HOME=${s}`,

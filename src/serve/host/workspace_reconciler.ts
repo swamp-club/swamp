@@ -120,6 +120,9 @@ interface Known {
   specFolder: string | null;
   /** the environment file's values the supervisor's spec carries */
   specEnv: WorkspaceEnv;
+  /** the last environment file read, as a key, and the read last acted on */
+  envSeen: string | null;
+  envSettled: WorkspaceEnvRead;
   /** the last wanted record read whole; null for no file */
   record: HostedWorkspace | null;
   /** whether that record was written for the folder it would act on */
@@ -234,6 +237,8 @@ export function createWorkspaceReconciler(
         listedFrom: null,
         specFolder: null,
         specEnv: WorkspaceEnv.EMPTY,
+        envSeen: null,
+        envSettled: { kind: "none" },
         record: null,
         recordMatches: true,
         recordFolder: null,
@@ -292,7 +297,7 @@ export function createWorkspaceReconciler(
     listing: HostedWorkspaceFolder | null,
     readMatches: boolean | undefined,
     read: HostedWorkspaceRead,
-    envRead: WorkspaceEnvRead,
+    latestEnvRead: WorkspaceEnvRead,
   ) => {
     const entry = knownOf(name);
     if (listing !== null) entry.operator = listing.owner === "operator";
@@ -363,6 +368,11 @@ export function createWorkspaceReconciler(
       }
       entry.problem = problem;
     }
+    const envRead = settleEnvRead(
+      entry,
+      latestEnvRead,
+      supervisor.lookup(workspaceServe(name)) !== undefined,
+    );
     const held = listing === null
       ? null
       : heldReason(name, listing, record, recordMatches, envRead);
@@ -547,6 +557,19 @@ export function createWorkspaceReconciler(
         );
       }),
     );
+  };
+
+  // an editor's save can be read half-written, so a known serve acts only on a read seen on two rescans running
+  const settleEnvRead = (
+    entry: Known,
+    read: WorkspaceEnvRead,
+    known: boolean,
+  ): WorkspaceEnvRead => {
+    const key = envReadKey(read);
+    const repeated = key === entry.envSeen;
+    entry.envSeen = key;
+    if (!known || repeated) entry.envSettled = read;
+    return entry.envSettled;
   };
 
   const heldReason = (
@@ -856,6 +879,19 @@ export function createWorkspaceReconciler(
       while (pending.size > 0) await Promise.all([...pending]);
     },
   };
+}
+
+function envReadKey(read: WorkspaceEnvRead): string {
+  switch (read.kind) {
+    case "none":
+      return "none";
+    case "found":
+      return `found:${
+        JSON.stringify(Object.entries(read.env.entries()).sort())
+      }`;
+    case "refused":
+      return `refused:${JSON.stringify([read.path, read.reason])}`;
+  }
 }
 
 function sameRecord(

@@ -2155,6 +2155,7 @@ Deno.test({
       }, "the status to name the environment file");
       const reason = String((await readStatus(h, "exposed"))?.reason);
       assert(reason.includes("insecure permissions"), reason);
+      assertEquals(reason.split("serve.env").length - 1, 1, reason);
       assert(!reason.includes("team-secret"), reason);
 
       await Deno.chmod(join(exposed, ".swamp", "serve.env"), 0o600);

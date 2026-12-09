@@ -20,7 +20,9 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import {
+  cachedPrivacyCheck,
   MAX_WORKSPACE_ENV_BYTES,
+  PRIVACY_CHECK_TTL_MS,
   readWorkspaceEnvFile,
   type WorkspaceEnvRead,
 } from "./workspace_env_file.ts";
@@ -89,7 +91,9 @@ Deno.test("readWorkspaceEnvFile: refuses a file the privacy check finds broadly 
         checked.push(p);
         return Promise.resolve({
           ok: false,
-          reason: `'${p}' has insecure permissions (0o644).`,
+          reason: `'${p}' has insecure permissions (0o644). ` +
+            `Expected permissions no wider than 0o600. ` +
+            `Run 'chmod 600 ${p}' to fix.`,
         });
       },
     });
@@ -97,8 +101,28 @@ Deno.test("readWorkspaceEnvFile: refuses a file the privacy check finds broadly 
     assertEquals(read, {
       kind: "refused",
       path,
-      reason: `'${path}' has insecure permissions (0o644)`,
+      reason:
+        "it has insecure permissions (0o644); let only its owner read it (chmod 600)",
     });
+  });
+});
+
+Deno.test("readWorkspaceEnvFile: on Windows the refusal names the icacls fix, not chmod", async () => {
+  await withTempDir(async (folder) => {
+    const path = await writeEnvFile(folder, "TOKEN=secret\n");
+    const read = await readWorkspaceEnvFile(folder, {
+      os: "windows",
+      checkPrivate: (p) =>
+        Promise.resolve({
+          ok: false,
+          reason:
+            `'${p}' has insecure ACL: principal 'BUILTIN\\Users' has Read or higher access. Remove that ACE.`,
+        }),
+    });
+    assertEquals(
+      refusal(read),
+      `it has insecure ACL: principal 'BUILTIN\\Users' has Read or higher access; let only its owner read it (icacls "${path}" /inheritance:r /grant:r "%USERNAME%:F")`,
+    );
   });
 });
 
@@ -191,4 +215,62 @@ Deno.test({
       assertEquals(read.env.entries(), { TZ: "UTC" });
     });
   },
+});
+
+async function withEnvFile(
+  fn: (path: string) => Promise<void>,
+): Promise<void> {
+  await withTempDir(async (folder) => {
+    await fn(await writeEnvFile(folder, "A=1\n"));
+  });
+}
+
+Deno.test("cachedPrivacyCheck: a passed check is kept while the file and the minute hold", async () => {
+  await withEnvFile(async (path) => {
+    let calls = 0;
+    let now = 1_000;
+    const check = cachedPrivacyCheck(() => {
+      calls++;
+      return Promise.resolve({ ok: true });
+    }, () => now);
+    assertEquals(await check(path), { ok: true });
+    now += PRIVACY_CHECK_TTL_MS - 1;
+    assertEquals(await check(path), { ok: true });
+    assertEquals(calls, 1);
+    now += 1;
+    assertEquals(await check(path), { ok: true });
+    assertEquals(calls, 2);
+  });
+});
+
+Deno.test("cachedPrivacyCheck: a changed file is checked again", async () => {
+  await withEnvFile(async (path) => {
+    let calls = 0;
+    const check = cachedPrivacyCheck(() => {
+      calls++;
+      return Promise.resolve({ ok: true });
+    }, () => 0);
+    await check(path);
+    await Deno.writeTextFile(path, "A=1\nB=2\n");
+    await check(path);
+    assertEquals(calls, 2);
+  });
+});
+
+Deno.test("cachedPrivacyCheck: a refusal is never kept, so a fixed file passes at once", async () => {
+  await withEnvFile(async (path) => {
+    let open = true;
+    let calls = 0;
+    const check = cachedPrivacyCheck(() => {
+      calls++;
+      return Promise.resolve(
+        open ? { ok: false, reason: "broad" } : { ok: true },
+      );
+    }, () => 0);
+    assertEquals((await check(path)).ok, false);
+    assertEquals((await check(path)).ok, false);
+    open = false;
+    assertEquals((await check(path)).ok, true);
+    assertEquals(calls, 3);
+  });
 });

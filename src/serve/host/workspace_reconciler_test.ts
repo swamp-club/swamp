@@ -1392,6 +1392,7 @@ Deno.test("createWorkspaceReconciler: a refused environment file holds a running
     reason: "line 2 is not NAME=value",
   });
   await h.rescan();
+  await h.rescan();
   await waitFor(() => h.observed("mine") === "stopped", "held stopped");
   const reason = await reasonOf(h, "mine");
   assert(reason.includes(path), reason);
@@ -1399,6 +1400,7 @@ Deno.test("createWorkspaceReconciler: a refused environment file holds a running
   assert(reason.includes("not started"), reason);
 
   h.envReads.set("mine", envFound("TEAM=fixed"));
+  await h.rescan();
   await h.rescan();
   await waitFor(() => h.observed("mine") === "ready", "started once fixed");
   assertEquals(lastSpecEnv(h, "mine"), { TEAM: "fixed" });
@@ -1449,7 +1451,37 @@ Deno.test("createWorkspaceReconciler: removing the environment file returns the 
 
   h.envReads.delete("mine");
   await h.rescan();
+  await h.rescan();
   h.port.of("mine")[0].exit(1);
   await waitFor(() => h.port.of("mine").length === 2, "restarted");
   assertEquals(lastSpecEnv(h, "mine"), {});
+});
+
+Deno.test("createWorkspaceReconciler: an environment file caught half-saved on one rescan neither stops a live serve nor drops its values", async () => {
+  await using h = await harness();
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);
+  h.envReads.set("mine", envFound("TEAM=mine"));
+  await h.begin();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+
+  // truncated: an empty file, then a partial line, each seen on one rescan only
+  h.envReads.set("mine", envFound(""));
+  await h.rescan();
+  h.envReads.set("mine", {
+    kind: "refused",
+    path: join(folder, ".swamp", "serve.env"),
+    reason: "line 1 is not NAME=value",
+  });
+  await h.rescan();
+  h.envReads.set("mine", envFound("TEAM=mine"));
+  await h.rescan();
+  await h.rescan();
+  assertEquals(h.observed("mine"), "ready");
+  assertEquals(h.port.of("mine").length, 1);
+  assertEquals(await reasonOf(h, "mine"), "");
+
+  h.port.of("mine")[0].exit(1);
+  await waitFor(() => h.port.of("mine").length === 2, "restarted");
+  assertEquals(lastSpecEnv(h, "mine"), { TEAM: "mine" });
 });
