@@ -26,7 +26,11 @@ export type DeviceTokenRedemption =
     readonly principalId: string;
     readonly userInfo: OAuthUserInfo;
   }
-  | { readonly kind: "not_admitted"; readonly reason: string };
+  | {
+    readonly kind: "not_admitted";
+    readonly reason: string;
+    readonly sub: string;
+  };
 
 export interface RedeemedDeviceToken {
   readonly redemption: DeviceTokenRedemption;
@@ -46,7 +50,8 @@ export interface DeviceTokenRedemptions {
   ): Promise<RedeemedDeviceToken>;
 }
 
-export const DEVICE_TOKEN_REPLAY_MS = 120_000;
+/** long enough for the poll after one that timed out, and no longer */
+export const DEVICE_TOKEN_REPLAY_MS = 30_000;
 export const MAX_REMEMBERED_DEVICE_TOKENS = 1_000;
 
 export interface DeviceTokenRedemptionsOptions {

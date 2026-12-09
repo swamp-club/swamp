@@ -23,16 +23,14 @@ interface Waiter {
   readonly mode: LockMode;
   /** queued in front of the ordinary waiters */
   readonly jumped: boolean;
-  /** held as an ahead hold once granted */
   readonly ahead: boolean;
   grant: () => void;
 }
 
 /**
- * FIFO read/write lock: a queued exclusive acquirer blocks later shared ones so
- * it cannot starve. An acquireSharedAhead passes queued waiters only while no
- * other ahead hold is active, so a queued acquirer waits for at most one batch
- * of them. tryAcquire takes exclusive only when idle and never queues
+ * FIFO: a queued exclusive acquirer blocks later shared ones so it cannot starve;
+ * acquireSharedAhead passes queued waiters only while no other ahead hold is
+ * active; tryAcquire takes exclusive only when idle and never queues
  */
 export class ReadWriteLock {
   #sharedHolders = 0;

@@ -23,16 +23,14 @@ interface Waiter {
   readonly lane: RunSyncLane;
   /** queued in front of the ordinary waiters */
   readonly jumped: boolean;
-  /** held as an ahead hold once granted */
   readonly ahead: boolean;
   grant: () => void;
 }
 
 /**
  * a pull never overlaps a push: an older remote marker read before a push
- * committed could overwrite the local one after the push verified it. Waiters
- * are granted in arrival order, so no lane starves; an ahead acquirer passes
- * them only while no other ahead hold is active.
+ * committed could overwrite the local one after the push verified it. FIFO,
+ * but an ahead acquirer passes waiters while no other ahead hold is active
  */
 export class RunSyncLanes {
   #active: RunSyncLane | undefined;

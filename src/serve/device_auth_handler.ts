@@ -325,7 +325,7 @@ async function handleDeviceToken(
           deps,
           "auth.login.denied",
           "denied",
-          undefined,
+          redemption.sub,
           "shared a refused sign-in another request for the same device code redeemed",
         );
       }
@@ -474,7 +474,11 @@ async function redeemDeviceCode(
       undefined,
       userInfo,
     );
-    return { kind: "not_admitted", reason: admissionResult.reason };
+    return {
+      kind: "not_admitted",
+      reason: admissionResult.reason,
+      sub: userInfo.sub,
+    };
   }
 
   const principalId = oauthPrincipalId(userInfo.sub);
@@ -748,8 +752,8 @@ async function runLoginMint<T>(
   );
   if (unpushed !== undefined) {
     const paths = unpushed;
-    // the gate is not reentrant, so the fallback waits for the shared hold
-    // to end; the token's marks are still standing for it
+    // outside the shared hold, since the gate is not reentrant; the token's
+    // marks are still standing for it
     await withSpan(
       "swamp.serve.auth.mint.push",
       { "datastore.push.fallback": true },

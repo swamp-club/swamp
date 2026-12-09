@@ -128,6 +128,7 @@ Deno.test("createDeviceTokenRedemptions: a refusal or failure is shared with joi
       Promise.resolve<DeviceTokenRedemption>({
         kind: "not_admitted",
         reason: "no",
+        sub: "user-1",
       }),
   );
   assertEquals(refused.shared, false);

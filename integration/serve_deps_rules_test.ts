@@ -657,6 +657,23 @@ Deno.test("only the login mints take the sync gate ahead of queued waiters", asy
       }
     });
   }
+  const laneOrders: string[] = [];
+  for await (const path of productionSourceFiles(join(ROOT, "src"))) {
+    const lines = (await Deno.readTextFile(path)).split("\n");
+    const owners = topLevelOwners(lines);
+    lines.forEach((line, i) => {
+      // a lane acquire passes its ahead flag as the third argument
+      if (!isCommentLine(line) && /\.acquire\([^()]*,[^()]*,/.test(line)) {
+        laneOrders.push(`${normalise(relative(ROOT, path))}:${owners[i]}`);
+      }
+    });
+  }
+  assertPinnedSet(
+    laneOrders,
+    ["src/serve/sync_gate.ts:inRunSyncLane"],
+    "run sync lane acquires with an order",
+    policy,
+  );
   assertPinnedSet(
     aheadOrders,
     ["src/serve/sync_gate.ts:withLoginMintSyncGate"],

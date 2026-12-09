@@ -91,11 +91,54 @@ Deno.test("pollDeviceToken: a slow answer is never overlapped by another request
   assertEquals(state.maxInFlight, 1);
 });
 
-Deno.test("pollDeviceToken: each request is bounded well past a slow sign-in", async () => {
+Deno.test("pollDeviceToken: each request is bounded past a slow sign-in, and never past the grant", async () => {
+  const timeouts: number[] = [];
+  let at = 0;
+  const { fetchFn } = scripted([
+    json(202, { status: "pending" }),
+    new Response(null, { status: 204 }),
+  ]);
+  await pollDeviceToken(options(fetchFn, {
+    expiresInSec: 300,
+    now: () => at,
+    sleep: () => {
+      at += 50_000;
+      return Promise.resolve();
+    },
+    timeoutSignal: (ms) => {
+      timeouts.push(ms);
+      return new AbortController().signal;
+    },
+  }));
+  assertEquals(timeouts, [DEVICE_TOKEN_REQUEST_TIMEOUT_MS, 200_000]);
+});
+
+Deno.test("pollDeviceToken: the last request before expiry is bounded by the time left", async () => {
+  const timeouts: number[] = [];
+  let at = 0;
+  const { fetchFn } = scripted([new Response(null, { status: 204 })]);
+  await pollDeviceToken(options(fetchFn, {
+    expiresInSec: 300,
+    now: () => at,
+    sleep: () => {
+      at += 250_000;
+      return Promise.resolve();
+    },
+    timeoutSignal: (ms) => {
+      timeouts.push(ms);
+      return new AbortController().signal;
+    },
+  }));
+  assertEquals(timeouts, [50_000]);
+});
+
+Deno.test("pollDeviceToken: a grant without expiresIn still polls", async () => {
   const { state, fetchFn } = scripted([new Response(null, { status: 204 })]);
-  await pollDeviceToken(options(fetchFn));
-  assertEquals(state.signals[0].aborted, false);
-  assertEquals(DEVICE_TOKEN_REQUEST_TIMEOUT_MS >= 200_000, true);
+  assertEquals(
+    await pollDeviceToken(options(fetchFn, { expiresInSec: 0 })),
+    { kind: "authenticated" },
+  );
+  assertEquals(state.requests, 1);
 });
 
 Deno.test("pollDeviceToken: network errors and gateway answers without a serve error are retried", async () => {

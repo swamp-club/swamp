@@ -889,9 +889,10 @@ waiters, and pushes only its token's paths (see the sync gate in
 
 A device code is redeemed at most once per serve and sign-in route
 (`device_token_redemptions.ts`): a poll that arrives while a redemption runs
-joins it, and one within two minutes of a grant gets the same token, keyed by
+joins it, and one within 30 seconds of a grant gets the same token, keyed by
 the route and a hash of the code, so a grant is never replayed to another
-route. Each request that shares a redemption is audited from its own address.
+route. Each request that shares a grant or a refusal is audited from its own
+address; an expired or denied device code is audited once.
 
 Across replicas the lock is the datastore's distributed lock, so it orders
 the GC after another replica's re-mint or rotation of the same name, and the

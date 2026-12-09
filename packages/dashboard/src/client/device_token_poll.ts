@@ -40,6 +40,7 @@ export interface PollDeviceTokenOptions {
   readonly fetchFn?: (input: string, init: RequestInit) => Promise<Response>;
   readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   readonly now?: () => number;
+  readonly timeoutSignal?: (ms: number) => AbortSignal;
 }
 
 function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -82,7 +83,10 @@ export async function pollDeviceToken(
   const now = options.now ?? Date.now;
   const { signal } = options;
   const intervalMs = (options.intervalSec || 5) * 1000;
-  const deadline = now() + options.expiresInSec * 1000;
+  const timeoutSignal = options.timeoutSignal ??
+    ((ms: number) => AbortSignal.timeout(ms));
+  // RFC 8628 requires expires_in; a provider that leaves it out gets 15 minutes
+  const deadline = now() + (options.expiresInSec || 900) * 1000;
 
   while (!signal.aborted) {
     await sleep(intervalMs, signal);
@@ -99,7 +103,7 @@ export async function pollDeviceToken(
         body: JSON.stringify({ deviceCode: options.deviceCode }),
         signal: AbortSignal.any([
           signal,
-          AbortSignal.timeout(Math.min(DEVICE_TOKEN_REQUEST_TIMEOUT_MS, left)),
+          timeoutSignal(Math.min(DEVICE_TOKEN_REQUEST_TIMEOUT_MS, left)),
         ]),
       });
     } catch {
