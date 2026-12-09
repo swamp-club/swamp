@@ -184,6 +184,12 @@ export type DatastoreSetupWarningData =
     vaultName: string;
   }
   | {
+    /** --skip-migration from a bucket: an explicit choice, never a silent one */
+    code: "control_plane_not_carried";
+    message: string;
+    datastoreType: string;
+  }
+  | {
     /** a filesystem target's previous local plane, renamed aside, never merged */
     code: "control_plane_set_aside";
     message: string;
@@ -346,7 +352,12 @@ export interface DatastoreSetupDeps {
   currentDatastore: (
     repoDir: string,
   ) => Promise<
-    { engine: DatastoreEngine; namespace?: string; repoId?: string }
+    {
+      engine: DatastoreEngine;
+      namespace?: string;
+      repoId?: string;
+      type?: string;
+    }
   >;
   /** the current bucket datastore's control plane; writes nothing */
   readOutgoingControlPlane: (
@@ -476,6 +487,9 @@ export async function* datastoreSetupFilesystem(
       // --skip-migration leaves it there, the way off an unreadable bucket
       let outgoingPlane: ReadonlyMap<string, Uint8Array> | undefined;
       let setAsidePlanes: readonly string[] = [];
+      if (input.outgoingCachePath !== undefined && input.skipMigration) {
+        yield await planeLeftOnBucket(deps, input.repoDir);
+      }
       if (input.outgoingCachePath !== undefined && !input.skipMigration) {
         const outgoing = await outgoingControlPlane(
           deps,
@@ -1343,6 +1357,8 @@ export async function* datastoreSetupExtension(
             return;
           }
           control = { ...outgoing, conflicts: [] };
+        } else {
+          yield await planeLeftOnBucket(deps, input.repoDir);
         }
       } else if (
         await controlPlaneMovedTo(swampPath(input.repoDir)) === undefined
@@ -2481,15 +2497,24 @@ async function inspectV3Target(path: string): Promise<V3TargetState> {
 
 async function currentDatastore(
   repoDir: string,
-): Promise<{ engine: DatastoreEngine; namespace?: string; repoId?: string }> {
+): Promise<
+  {
+    engine: DatastoreEngine;
+    namespace?: string;
+    repoId?: string;
+    type?: string;
+  }
+> {
   const marker = await new RepoMarkerRepository().read(
     RepoPath.create(repoDir),
   );
   const namespace = marker?.datastore?.namespace;
+  const type = marker?.datastore?.type;
   return {
     engine: datastoreBlockEngine(repoDir, marker?.datastore),
     ...(namespace ? { namespace } : {}),
     ...(marker?.repoId ? { repoId: marker.repoId } : {}),
+    ...(typeof type === "string" ? { type } : {}),
   };
 }
 
@@ -2595,4 +2620,22 @@ async function outgoingControlPlane(
     );
   }
   return { source, leftBehind: [] };
+}
+
+/** the warning that the plane stayed behind on the bucket being left */
+async function planeLeftOnBucket(
+  deps: DatastoreSetupDeps,
+  repoDir: string,
+): Promise<DatastoreSetupEvent> {
+  const datastoreType = (await deps.currentDatastore(repoDir)).type ??
+    "the current";
+  return {
+    kind: "warning",
+    data: {
+      code: "control_plane_not_carried",
+      message:
+        `The control plane was not carried: --skip-migration leaves it on the ${datastoreType} datastore this repository is leaving. Server tokens, approvals, schedules and suspended-run waits stay there, not on the new datastore.`,
+      datastoreType,
+    },
+  };
 }

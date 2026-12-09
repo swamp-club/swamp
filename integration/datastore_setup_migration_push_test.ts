@@ -717,11 +717,38 @@ Deno.test("datastoreSetupExtension: --skip-migration leaves a bucket without rea
         "heartbeats/serve-1",
         encodeText(JSON.stringify({ heartbeatAt: new Date().toISOString() })),
       );
-      const completed = await runSetup(repoDir, two.typeName, {
-        outgoingCachePath: join(repoDir, ".test-cache"),
-        skipMigration: true,
-      });
+      const events = await collect<DatastoreSetupEvent>(
+        datastoreSetupExtension(
+          createLibSwampContext(),
+          createDatastoreSetupDeps(
+            repoDir,
+            () => Promise.resolve(undefined),
+            (_repoDir, value) => Promise.resolve(value),
+          ),
+          {
+            type: two.typeName,
+            config: { bucket: "test-bucket" },
+            repoDir,
+            repoId: "repo-4100",
+            skipMigration: true,
+            namespace: NS,
+            outgoingCachePath: join(repoDir, ".test-cache"),
+          },
+        ),
+      );
+      const completed = events.at(-1)!;
+      assert(completed.kind === "completed", JSON.stringify(completed));
       assertEquals(completed.data.errors, []);
+      const notCarried = events.find((e) =>
+        e.kind === "warning" && e.data.code === "control_plane_not_carried"
+      );
+      assert(
+        notCarried?.kind === "warning" &&
+          notCarried.data.message.includes(
+            `leaves it on the ${one.typeName} datastore`,
+          ),
+        "a skipped plane is never silent",
+      );
       assertEquals(
         await (await planeOf(second, dir, "check")).get("waits/w1.json"),
         null,
