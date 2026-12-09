@@ -244,6 +244,11 @@ export const SERVE_UPSTREAM_COMMANDS: Readonly<
     reason:
       "installs into this checkout, as without serve; only --server installs on serve (swamp-club#4281)",
   },
+  "daemon-supervisor": {
+    applies: false,
+    reason:
+      "starts the serve or worker its spec names, which binds its own storage",
+  },
   "first-rule": { applies: true, reason: NO_REPO },
   help: { applies: true, reason: NO_REPO },
   inbox: { applies: true, reason: NO_REPO },

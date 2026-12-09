@@ -86,6 +86,7 @@ const DAEMON_LABEL = "Host daemon";
 // the children's grace, then the host's own shutdown
 const SYSTEMD_STOP_TIMEOUT_SECONDS = DEFAULT_STOP_GRACE_MS / 1000 + 60;
 
+// Windows has no service manager cap, so like systemd it gets the full grace
 export function hostStopTimeoutSeconds(os: typeof Deno.build.os): number {
   return os === "darwin"
     ? LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS
@@ -346,13 +347,13 @@ async function hostRoot(
 const hostDaemonEnableCommand = new Command()
   .name("enable")
   .description(
-    "Enable swamp serve host as a system daemon (launchd/systemd), beside any swamp serve daemon. " +
+    "Enable swamp serve host as a system daemon (launchd/systemd, or a per-user sign-in task on Windows), beside any swamp serve daemon. " +
       "It is started from host.yaml in the config dir, which is created with the defaults when there is none; a host that could not start from it is refused. " +
       "A --user service keeps this shell's PATH; a system-wide one keeps the system's and serves root's own workspaces. Besides SWAMP_HOME and SWAMP_CONFIG_DIR, nothing else in this shell's environment is carried to the service.",
   )
   .option(
     "--user",
-    "Install as a per-user service (systemd --user / launchd agent)",
+    "Install as a per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
   )
   .option(
     `${CLUB_API_KEY_FILE_FLAG} <path:string>`,
@@ -386,7 +387,7 @@ const hostDaemonDisableCommand = new Command()
   .description("Disable and remove the swamp serve host daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
   )
   .example("Disable the host daemon", `${DAEMON_COMMAND} disable --user`)
   .action(async function (options: AnyOptions) {
@@ -409,7 +410,7 @@ const hostDaemonStatusCommand = new Command()
   .description("Show the status of the swamp serve host daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
   )
   .example("Check the host daemon's status", `${DAEMON_COMMAND} status --user`)
   .action(async function (options: AnyOptions) {

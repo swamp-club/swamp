@@ -315,6 +315,9 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/domain/models/bundle.ts: bundleExtension": TOOLING,
     "src/infrastructure/daemon/has_systemctl.ts: hasSystemctl": TOOLING,
     "src/infrastructure/daemon/launchd_job.ts: launchctl": TOOLING,
+    "src/infrastructure/daemon/schtasks.ts: runCommand": TOOLING,
+    "src/infrastructure/daemon/windows_daemon_supervisor.ts: fileSupervisorDeps":
+      "Starts the swamp binary named in a daemon spec that enable wrote from operator-supplied CLI arguments; no expression is evaluated into its argv.",
     "src/infrastructure/daemon/launchd_service_scheduler.ts: LaunchdServiceScheduler":
       TOOLING,
     "src/infrastructure/daemon/launchd_service_scheduler.ts: getUid": TOOLING,

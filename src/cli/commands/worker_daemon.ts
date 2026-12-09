@@ -293,12 +293,12 @@ export function collectWorkerEnv(options: AnyOptions): Record<string, string> {
 export const workerDaemonEnableCommand = new Command()
   .name("enable")
   .description(
-    "Enable swamp worker as a system daemon (launchd/systemd). SWAMP_SERVE_EXTRA_HEADERS set in this shell is written into the service, as worker connect would read it; sudo drops it unless run as sudo -E or sudo --preserve-env=SWAMP_SERVE_EXTRA_HEADERS.",
+    "Enable swamp worker as a system daemon (launchd/systemd, or a per-user sign-in task on Windows). SWAMP_SERVE_EXTRA_HEADERS set in this shell is written into the service, as worker connect would read it; sudo drops it unless run as sudo -E or sudo --preserve-env=SWAMP_SERVE_EXTRA_HEADERS.",
   )
   .arguments("[url:string]")
   .option(
     "--user",
-    "Install as a per-user service (systemd --user / launchd agent)",
+    "Install as a per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
   )
   .option(
     "--token <token:string>",
@@ -474,7 +474,7 @@ const daemonDisableCommand = new Command()
   .description("Disable and remove the swamp worker daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
   )
   .example("Disable worker daemon", "swamp worker daemon disable")
   .action(async function (options: AnyOptions) {
@@ -498,7 +498,7 @@ const daemonStatusCommand = new Command()
   .description("Show the status of the swamp worker daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
   )
   .example("Check worker daemon status", "swamp worker daemon status")
   .action(async function (options: AnyOptions) {

@@ -58,6 +58,16 @@ const BOOT_HINT =
 // a system-wide host serves root's workspaces, so sudo is no way to start this user's at boot
 const HOST_BOOT_HINT = "loginctl enable-linger $USER (Linux)";
 
+/** a per-user Windows task has no way to start before sign-in until the system-wide service exists */
+export function userServiceStartLine(
+  bootHint: string,
+  os: typeof Deno.build.os = Deno.build.os,
+): string {
+  return os === "windows"
+    ? "  Starts when you sign in to Windows; starting at boot is not available on Windows yet"
+    : `  To start at boot: ${bootHint}`;
+}
+
 function writeEnabledLines(
   name: string,
   serviceMode: ServiceMode,
@@ -76,7 +86,7 @@ function writeEnabledLines(
         green("✓")
       } ${name} enabled as ${label} — runs while you are logged in`,
     );
-    writeOutput(dim(`  To start at boot: ${bootHint}`));
+    writeOutput(dim(userServiceStartLine(bootHint)));
   }
 }
 

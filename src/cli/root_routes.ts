@@ -211,6 +211,19 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
     load: async () =>
       (await import("./commands/invite_link.ts")).firstRuleCommand,
   },
+  // Started by a Windows daemon's scheduled task, never by hand.
+  {
+    name: "daemon-supervisor",
+    shortDescription:
+      "Run a Windows daemon under its scheduled task (internal)",
+    arguments: "<spec:string>",
+    aliases: [],
+    hidden: true,
+    module: "src/cli/commands/daemon_supervisor.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./commands/daemon_supervisor.ts")).daemonSupervisorCommand,
+  },
   {
     name: "auth",
     shortDescription: "Manage swamp-club authentication.",

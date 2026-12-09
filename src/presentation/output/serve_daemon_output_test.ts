@@ -27,6 +27,7 @@ import {
   renderDaemonEnabled,
   renderDaemonStatus,
   renderHostDaemonEnabled,
+  userServiceStartLine,
 } from "./serve_daemon_output.ts";
 
 function captureLogs(run: () => void): string {
@@ -278,4 +279,19 @@ Deno.test("renderDaemonDisabled: log mode names the host daemon", () => {
     captureLogs(() => renderDaemonDisabled("log", "user", "Host daemon")),
   );
   assertStringIncludes(output, "Host daemon disabled");
+});
+
+Deno.test("userServiceStartLine: Windows says the daemon starts at sign-in and has no start at boot", () => {
+  const line = userServiceStartLine("loginctl enable-linger", "windows");
+  assertStringIncludes(line, "Starts when you sign in to Windows");
+  assertFalse(line.includes("loginctl"));
+});
+
+Deno.test("userServiceStartLine: elsewhere it gives the boot hint", () => {
+  for (const os of ["linux", "darwin"] as const) {
+    assertEquals(
+      userServiceStartLine("loginctl enable-linger", os),
+      "  To start at boot: loginctl enable-linger",
+    );
+  }
 });

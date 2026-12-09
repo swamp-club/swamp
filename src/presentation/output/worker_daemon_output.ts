@@ -17,11 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { bold, dim, green, red } from "@std/fmt/colors";
+import { bold, dim, green, red, yellow } from "@std/fmt/colors";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import type { WorkerDaemonStatus } from "../../domain/worker/worker_daemon_scheduler.ts";
 import type { OutputMode } from "./output.ts";
-import { type ServiceMode, serviceModeLabel } from "./serve_daemon_output.ts";
+import {
+  type ServiceMode,
+  serviceModeLabel,
+  userServiceStartLine,
+} from "./serve_daemon_output.ts";
 
 /**
  * `extraHeaderNames` lists the SWAMP_SERVE_EXTRA_HEADERS names written into
@@ -59,7 +63,9 @@ export function renderWorkerDaemonEnabled(
       );
       writeOutput(
         dim(
-          "  To start at boot: loginctl enable-linger $USER (Linux) or re-run with sudo (macOS)",
+          userServiceStartLine(
+            "loginctl enable-linger $USER (Linux) or re-run with sudo (macOS)",
+          ),
         ),
       );
     }
@@ -108,6 +114,22 @@ export function renderWorkerDaemonStatus(
   }
 
   const label = serviceModeLabel(serviceMode);
+
+  if (!status.enabled && status.running) {
+    writeOutput(
+      `${dim(`Status (${label}):`)} ${
+        yellow("not configured")
+      }, but still running${
+        status.pid === undefined ? "" : ` as PID ${status.pid}`
+      }`,
+    );
+    writeOutput(
+      `${dim("Run")} ${bold("swamp worker daemon disable")} ${
+        dim("to stop it")
+      }`,
+    );
+    return;
+  }
 
   if (!status.enabled) {
     writeOutput(

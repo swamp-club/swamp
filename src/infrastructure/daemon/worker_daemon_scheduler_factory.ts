@@ -24,6 +24,7 @@ import { LaunchdWorkerScheduler } from "./launchd_worker_scheduler.ts";
 import { SystemdWorkerScheduler } from "./systemd_worker_scheduler.ts";
 import { UnsupportedPlatformWorkerScheduler } from "./unsupported_platform_worker_scheduler.ts";
 import { hasSystemctl } from "./has_systemctl.ts";
+import { WindowsTaskWorkerScheduler } from "./windows_task_worker_scheduler.ts";
 
 export interface WorkerDaemonSchedulerOptions {
   mode?: LaunchdMode;
@@ -47,6 +48,8 @@ export async function createWorkerDaemonScheduler(
           "If you need support for your init system, please file a feature request:\n\n" +
           "  swamp issue feature",
       );
+    case "windows":
+      return new WindowsTaskWorkerScheduler();
     default:
       return new UnsupportedPlatformWorkerScheduler(os);
   }

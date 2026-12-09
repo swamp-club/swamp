@@ -162,8 +162,9 @@ host already stops a child there by closing its stdin, which
 for SIGTERM (`src/cli/commands/serve_host.ts`). Windows has no SIGHUP, so
 `swamp serve reload` reaches a serve there only with `--server`, and the parity
 suite checks it that way. The parity test runs on Linux, macOS and Windows.
-Running a host as a Windows service is not part of stage 1: `swamp serve daemon`
-covers systemd and launchd only.
+`swamp serve host daemon` keeps a host running on Windows as a per-user task
+started at sign-in (see **Daemon units** in [serve](../primitives/serve.md)); a
+system-wide Windows service is not built yet.
 
 ## Proving parity
 
