@@ -935,3 +935,23 @@ Deno.test("readV2BucketTree: orphans are 'not checked', never none, when the ext
     assertEquals(report.orphans, { checked: false, groups: [] });
   }
 });
+
+Deno.test("readV2BucketTree: a dead serve's active-run records are not carried into v3; the rest of its plane is (swamp-club#5574)", async () => {
+  await using w = await world();
+  await w.push(DATA);
+  await w.reader.pullChanged();
+  for (
+    const key of ["active-runs/run-1", "waits/w1", "claims/pending-runs/r"]
+  ) {
+    w.remote.seedControlPlane(key, encode(key));
+  }
+  const { freezePoint } = await w.read();
+  assertEquals(Object.keys(freezePoint.controlPlane).sort(), [
+    "claims/pending-runs/r",
+    "waits/w1",
+  ]);
+  assertEquals(
+    (await treeFiles(w.scratch)).has("_control/active-runs/run-1"),
+    false,
+  );
+});

@@ -30,9 +30,11 @@ import {
   createDatastoreSetupDeps,
   type DatastoreSetupEvent,
   datastoreSetupExtension,
+  datastoreSetupFilesystem,
 } from "../src/libswamp/datastores/setup.ts";
 import { collect } from "../src/libswamp/testing.ts";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
+import { SyncTimeoutError } from "../src/domain/datastore/datastore_sync_service.ts";
 
 await initializeLogging({});
 
@@ -107,6 +109,11 @@ async function arrange(
 async function runSetup(
   repoDir: string,
   typeName: string,
+  extra: {
+    outgoingDatastorePath?: string;
+    outgoingCachePath?: string;
+    skipMigration?: boolean;
+  } = {},
 ): Promise<Extract<DatastoreSetupEvent, { kind: "completed" }>> {
   const events = await collect<DatastoreSetupEvent>(
     datastoreSetupExtension(
@@ -123,6 +130,7 @@ async function runSetup(
         repoId: "repo-4100",
         skipMigration: false,
         namespace: NS,
+        ...extra,
       },
     ),
   );
@@ -160,3 +168,367 @@ for (const hydrated of [true, false]) {
     });
   });
 }
+
+Deno.test("datastoreSetupExtension: the source's _control reaches the remote's control plane, all but active-run records, never through the file push (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "approvals", "run-1.json"),
+        '{"approved":true}',
+      );
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "active-runs", "run-2"),
+        "owned-by-old-serve",
+      );
+      const completed = await runSetup(repoDir, typeName);
+      assertEquals(completed.data.errors, []);
+      const keys = [...remote.controlPlaneRecords().keys()];
+      assert(
+        keys.some((k) => k.endsWith("approvals/run-1.json")),
+        JSON.stringify(keys),
+      );
+      assert(!keys.some((k) => k.includes("active-runs/")));
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: a control-plane key the remote holds with other bytes fails setup and leaves .swamp in place (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "approvals", "run-1.json"),
+        '{"approved":true}',
+      );
+      // a teammate's setup already put the key, with other content
+      const teammate = remote.connect(join(dir, "other-cache"), {
+        instance: "other",
+      });
+      await teammate.pullChanged({ namespace: NS });
+      await teammate.controlPlaneStore!().put(
+        "approvals/run-1.json",
+        new TextEncoder().encode('{"approved":false}'),
+      );
+      const completed = await runSetup(repoDir, typeName);
+      assert(
+        completed.data.errors.some((e) => e.includes("approvals/run-1.json")),
+        JSON.stringify(completed.data.errors),
+      );
+      assertEquals(
+        await exists(join(repoDir, ".swamp", "_control", "approvals")),
+        true,
+      );
+      assertEquals(await exists(join(repoDir, ".swamp", "data")), true);
+      assert(
+        !(await Deno.readTextFile(join(repoDir, ".swamp.yaml")))
+          .includes(typeName),
+        "the repository still points at its old datastore",
+      );
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: a namespaced source holding only _control still pushes, so its keys land in the namespace's plane and hydration runs (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      await Deno.remove(join(repoDir, ".swamp", "data"), { recursive: true });
+      await Deno.remove(join(repoDir, ".swamp", "workflow-runs"), {
+        recursive: true,
+      });
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "approvals", "run-1.json"),
+        '{"approved":true}',
+      );
+      const completed = await runSetup(repoDir, typeName);
+      assertEquals(completed.data.errors, []);
+      const teammate = remote.connect(join(dir, "check-cache"), {
+        instance: "check",
+      });
+      await teammate.pullChanged({ namespace: NS });
+      const held = await teammate.controlPlaneStore!().get(
+        "approvals/run-1.json",
+      );
+      assertEquals(new TextDecoder().decode(held!), '{"approved":true}');
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: a push that times out leaves the control plane uncopied and the repository on its old datastore (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "approvals", "run-1.json"),
+        '{"approved":true}',
+      );
+      remote.failNext("push", new SyncTimeoutError(typeName, "push", 1_000));
+      const completed = await runSetup(repoDir, typeName);
+      assert(
+        completed.data.errors.some((e) => e.includes("did not finish")),
+        JSON.stringify(completed.data.errors),
+      );
+      assert(
+        !(await Deno.readTextFile(join(repoDir, ".swamp.yaml")))
+          .includes(typeName),
+        "the repository still points at its old datastore",
+      );
+      assertEquals(
+        await exists(join(repoDir, ".swamp", "_control", "approvals")),
+        true,
+      );
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: serve's plane in the repo's .swamp is carried when the data comes from a datastore elsewhere (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      const outgoing = join(dir, "external-datastore");
+      await writeFile(join(outgoing, "data", "theirs", "b.json"), '{"b":1}');
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "pending-runs", "run-1.json"),
+        '{"queued":true}',
+      );
+      const completed = await runSetup(repoDir, typeName, {
+        outgoingDatastorePath: outgoing,
+      });
+      assertEquals(completed.data.errors, []);
+      const teammate = remote.connect(join(dir, "check-cache"), {
+        instance: "check",
+      });
+      await teammate.pullChanged({ namespace: NS });
+      assertEquals(
+        new TextDecoder().decode(
+          (await teammate.controlPlaneStore!().get("pending-runs/run-1.json"))!,
+        ),
+        '{"queued":true}',
+      );
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: once the plane has moved, no later setup brings back what its serve deleted, to the same target or another (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const first = createInMemoryRemote({ controlPlane: true });
+    const second = createInMemoryRemote({ controlPlane: true });
+    const one = registerTestDatastoreType(first);
+    const two = registerTestDatastoreType(second);
+    try {
+      const { repoDir } = await arrange(dir, first, false);
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "pending-runs", "run-1.json"),
+        '{"queued":true}',
+      );
+      assertEquals((await runSetup(repoDir, one.typeName)).data.errors, []);
+      const checker = first.connect(join(dir, "check-1"), { instance: "c1" });
+      await checker.pullChanged({ namespace: NS });
+      await checker.controlPlaneStore!().delete("pending-runs/run-1.json");
+      await runSetup(repoDir, one.typeName);
+      assertEquals(
+        await checker.controlPlaneStore!().get("pending-runs/run-1.json"),
+        null,
+        "a setup again to the same target does not bring it back",
+      );
+      await runSetup(repoDir, two.typeName);
+      assert(
+        ![...second.controlPlaneRecords().keys()].some((k) =>
+          k.endsWith("pending-runs/run-1.json")
+        ),
+        "the stale local plane never reaches another target",
+      );
+    } finally {
+      one.dispose();
+      two.dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: waits kept under the datastore path are carried with the repo's plane (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      const outgoing = join(dir, "external-datastore");
+      await writeFile(join(outgoing, "data", "theirs", "b.json"), '{"b":1}');
+      await writeFile(join(outgoing, "_control", "waits", "w1.json"), "wait");
+      const completed = await runSetup(repoDir, typeName, {
+        outgoingDatastorePath: outgoing,
+      });
+      assertEquals(completed.data.errors, []);
+      assert(
+        [...remote.controlPlaneRecords().keys()].some((k) =>
+          k.endsWith("waits/w1.json")
+        ),
+      );
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: --skip-migration with a control plane to carry, or a serve still running, refuses and switches nothing (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "pending-runs", "run-1.json"),
+        "{}",
+      );
+      const setup = (skipMigration: boolean) =>
+        collect<DatastoreSetupEvent>(
+          datastoreSetupExtension(
+            createLibSwampContext(),
+            createDatastoreSetupDeps(
+              repoDir,
+              () => Promise.resolve(undefined),
+              (_repoDir, value) => Promise.resolve(value),
+            ),
+            {
+              type: typeName,
+              config: { bucket: "test-bucket" },
+              repoDir,
+              repoId: "repo-4100",
+              skipMigration,
+              namespace: NS,
+            },
+          ),
+        );
+      const skipped = await setup(true);
+      assertEquals(
+        skipped.at(-1)?.kind === "error" &&
+          skipped.at(-1)!.kind === "error" &&
+          (skipped.at(-1) as { error: { code: string } }).error.code,
+        "datastore_control_plane_not_carried",
+      );
+      await Deno.writeTextFile(
+        join(repoDir, ".swamp", "serve.pid"),
+        String(Deno.ppid),
+      );
+      const running = await setup(false);
+      assertEquals(
+        (running.at(-1) as { error?: { code: string } }).error?.code,
+        "datastore_serve_running",
+      );
+      assert(
+        !(await Deno.readTextFile(join(repoDir, ".swamp.yaml")))
+          .includes(typeName),
+      );
+    } finally {
+      dispose();
+    }
+  });
+});
+
+Deno.test("datastore setup: filesystem to a bucket, back to filesystem, then another bucket carries the plane again (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const first = createInMemoryRemote({ controlPlane: true });
+    const second = createInMemoryRemote({ controlPlane: true });
+    const one = registerTestDatastoreType(first);
+    const two = registerTestDatastoreType(second);
+    try {
+      const { repoDir } = await arrange(dir, first, false);
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "pending-runs", "run-1.json"),
+        "{}",
+      );
+      assertEquals((await runSetup(repoDir, one.typeName)).data.errors, []);
+      const back = await collect<DatastoreSetupEvent>(
+        datastoreSetupFilesystem(
+          createLibSwampContext(),
+          createDatastoreSetupDeps(
+            repoDir,
+            () => Promise.resolve(undefined),
+            (_repoDir, value) => Promise.resolve(value),
+          ),
+          {
+            datastorePath: join(repoDir, ".swamp"),
+            repoDir,
+            skipMigration: true,
+          },
+        ),
+      );
+      assertEquals(back.at(-1)?.kind, "completed", JSON.stringify(back.at(-1)));
+      assertEquals(
+        await exists(
+          join(
+            repoDir,
+            ".swamp",
+            "_control",
+            "migration",
+            "imported-to-datastore",
+          ),
+        ),
+        false,
+        "back on filesystem, the plane is the repo's own again",
+      );
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "pending-runs", "run-2.json"),
+        "{}",
+      );
+      await runSetup(repoDir, two.typeName);
+      assert(
+        [...second.controlPlaneRecords().keys()].some((k) =>
+          k.endsWith("pending-runs/run-2.json")
+        ),
+      );
+    } finally {
+      one.dispose();
+      two.dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: from a bucket datastore, a stale local .swamp/_control is never carried, and --skip-migration does not refuse (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      // left by a filesystem serve before the repo moved to its first bucket
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "pending-runs", "stale.json"),
+        "{}",
+      );
+      const oldCache = join(dir, "old-bucket-cache");
+      await writeFile(join(oldCache, "data", "x", "c.json"), '{"c":1}');
+      const moved = await runSetup(repoDir, typeName, {
+        outgoingCachePath: oldCache,
+      });
+      assertEquals(moved.data.errors, []);
+      assert(
+        ![...remote.controlPlaneRecords().keys()].some((k) =>
+          k.endsWith("pending-runs/stale.json")
+        ),
+        "the stale plane never reaches the new bucket",
+      );
+    } finally {
+      dispose();
+    }
+  });
+});

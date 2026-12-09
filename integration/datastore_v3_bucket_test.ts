@@ -2087,3 +2087,38 @@ for (
     },
   });
 }
+
+Deno.test({
+  name:
+    "v3 bucket: setup leaves the repo's own .swamp/_control to serve's import, and refuses keys in an outside datastore's plane (swamp-club#5574)",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await withRoot(async (root, bucket) => {
+      const repoDir = join(root, "repo");
+      await initRepo(repoDir);
+      const own = swampPath(repoDir, "_control", "dashboard-sessions", "s1");
+      await Deno.mkdir(dirname(own), { recursive: true });
+      await Deno.writeTextFile(own, "{}");
+      const outside = join(root, "outside");
+      const key = join(outside, "_control", "waits", "w1.json");
+      await Deno.mkdir(dirname(key), { recursive: true });
+      await Deno.writeTextFile(key, "{}");
+      assertStringIncludes(
+        errorOf(
+          await setupBucket(repoDir, bucket, {
+            outgoingDatastorePath: outside,
+          }),
+        ) ?? "",
+        "_control holds 1 control-plane keys (waits/w1.json)",
+      );
+    });
+    await withRoot(async (root, bucket) => {
+      const repoDir = join(root, "repo");
+      await initRepo(repoDir);
+      const own = swampPath(repoDir, "_control", "dashboard-sessions", "s1");
+      await Deno.mkdir(dirname(own), { recursive: true });
+      await Deno.writeTextFile(own, "{}");
+      assertEquals(errorOf(await setupBucket(repoDir, bucket)), undefined);
+    });
+  },
+});

@@ -18,30 +18,24 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * moves records outliving a serve process into the shared control plane, once;
- * created only where absent; token secrets move as a set only if the store
- * keeps its key, else they'd be unreadable
+ * moves the checkout's control plane into the shared one, once, by the shared
+ * carry rule; created only where absent; token secrets move as a set only if
+ * the store keeps their key, else they'd be unreadable
  */
 
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
+import {
+  CHECKOUT_IMPORT_SENTINEL,
+  isCarriedControlKey,
+  TOKEN_SECRETS_KEY,
+  TOKEN_SECRETS_PREFIX,
+} from "../../domain/datastore/control_plane_carry.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 import type { AtomicControlPlaneStore } from "./control_plane_signal_wait_store.ts";
 
 const logger = getSwampLogger(["serve", "control-plane"]);
 
-export const CHECKOUT_CONTROL_PLANE_IMPORT_PREFIXES: readonly string[] = [
-  "pending-runs/",
-  "fire-records/",
-  "schedule-pauses/",
-  "schedule-states/",
-  "dashboard-sessions/",
-  "_audit/",
-];
-
-const TOKEN_SECRETS_PREFIX = "token-secrets/";
-const TOKEN_SECRETS_KEY = "token-secrets/encryption-key";
-
-export const CHECKOUT_IMPORT_SENTINEL = "migration/imported-to-datastore";
+export { CHECKOUT_IMPORT_SENTINEL };
 
 export async function importCheckoutControlPlane(
   checkout: ControlPlaneStore,
@@ -49,9 +43,15 @@ export async function importCheckoutControlPlane(
 ): Promise<number> {
   if (await checkout.get(CHECKOUT_IMPORT_SENTINEL) !== null) return 0;
   let created = 0;
-  for (const prefix of CHECKOUT_CONTROL_PLANE_IMPORT_PREFIXES) {
-    created += await copyAbsent(checkout, shared, await checkout.list(prefix));
-  }
+  const keys = await checkout.list("");
+  created += await copyAbsent(
+    checkout,
+    shared,
+    keys.filter((key) =>
+      isCarriedControlKey(key) &&
+      !key.startsWith(TOKEN_SECRETS_PREFIX)
+    ),
+  );
   const secrets = await checkout.list(TOKEN_SECRETS_PREFIX);
   const key = secrets.includes(TOKEN_SECRETS_KEY)
     ? await checkout.get(TOKEN_SECRETS_KEY)
