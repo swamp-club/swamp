@@ -835,6 +835,16 @@ function skipWithoutRepairUnpushed(
 }
 const NO_TWO_PHASE = "the sync service has no preparePush/commitPush";
 
+const NO_PATH_SCOPED_PUSH = "capabilities() does not declare pathScopedPush";
+
+function skipWithoutPathScopedPush(
+  fixture: SyncServiceRoundTripFixture,
+): string | undefined {
+  return fixture.first.service.capabilities?.().pathScopedPush === true
+    ? undefined
+    : NO_PATH_SCOPED_PUSH;
+}
+
 function skipWithoutTwoPhase(
   fixture: SyncServiceRoundTripFixture,
 ): string | undefined {
@@ -1799,6 +1809,131 @@ const ROUND_TRIP_CASES: readonly RoundTripCase[] = [
         rel,
         theirs,
         "repairUnpushedFiles must never overwrite a key the remote holds",
+      );
+    },
+  },
+  {
+    name: "path-scoped-push",
+    skip: skipWithoutPathScopedPush,
+    run: async ({ first, second }) => {
+      const named = `${ROOT}/path-scoped-push/named`;
+      const other = `${ROOT}/path-scoped-push/other/raw`;
+      const namedBytes = sampleBytes("named");
+      const otherBytes = sampleBytes("other");
+      await markAndWrite(first, `${named}/raw`, namedBytes);
+      await markAndWrite(first, other, otherBytes);
+      assertChanged(
+        await first.service.pushChanged({ relPaths: [named] }),
+        "first pushChanged() of named paths",
+      );
+      assertChanged(await second.service.pullChanged(), "second pullChanged()");
+      await assertHasBytes(
+        second,
+        `${named}/raw`,
+        namedBytes,
+        "a named folder must push",
+      );
+      await assertAbsent(
+        second,
+        other,
+        "a push of named paths must not push another marked path",
+      );
+      assertChanged(
+        await first.service.pushChanged(),
+        "first pushChanged() after a push of named paths",
+      );
+      assertChanged(await second.service.pullChanged(), "second pullChanged()");
+      await assertHasBytes(
+        second,
+        other,
+        otherBytes,
+        "a mark outside the named paths must survive their push",
+      );
+    },
+  },
+  {
+    name: "path-scoped-push-unmarked",
+    skip: skipWithoutPathScopedPush,
+    run: async ({ first, second }) => {
+      const named = `${ROOT}/path-scoped-push-unmarked/raw`;
+      const bytes = sampleBytes("unmarked");
+      await writeLocal(first.cacheDir, named, bytes);
+      assertChanged(
+        await first.service.pushChanged({ relPaths: [named] }),
+        "first pushChanged() of an unmarked named path",
+      );
+      assertChanged(await second.service.pullChanged(), "second pullChanged()");
+      await assertHasBytes(
+        second,
+        named,
+        bytes,
+        "a named path must push whether or not it is marked",
+      );
+    },
+  },
+  {
+    name: "path-scoped-push-under-bulk",
+    skip: skipWithoutPathScopedPush,
+    run: async ({ first, second }) => {
+      const named = `${ROOT}/path-scoped-push-under-bulk/named/raw`;
+      const unmarked = `${ROOT}/path-scoped-push-under-bulk/unmarked/raw`;
+      const namedBytes = sampleBytes("bulk-named");
+      const unmarkedBytes = sampleBytes("bulk-unmarked");
+      await first.service.markDirty();
+      await markAndWrite(first, named, namedBytes);
+      await writeLocal(first.cacheDir, unmarked, unmarkedBytes);
+      assertChanged(
+        await first.service.pushChanged({ relPaths: [named] }),
+        "first pushChanged() of a named path under a bulk mark",
+      );
+      assertChanged(await second.service.pullChanged(), "second pullChanged()");
+      await assertHasBytes(
+        second,
+        named,
+        namedBytes,
+        "a named path must push under a bulk mark",
+      );
+      await assertAbsent(
+        second,
+        unmarked,
+        "a push of named paths must not walk the whole cache under a bulk mark",
+      );
+      assertChanged(
+        await first.service.pushChanged(),
+        "first pushChanged() after a push of named paths",
+      );
+      assertChanged(await second.service.pullChanged(), "second pullChanged()");
+      await assertHasBytes(
+        second,
+        unmarked,
+        unmarkedBytes,
+        "a bulk mark must survive a push of named paths",
+      );
+    },
+  },
+  {
+    // A push of named paths leaves other changes unreconciled, so it must
+    // not let the next pull skip the remote as already held.
+    name: "path-scoped-push-keeps-pull",
+    skip: skipWithoutPathScopedPush,
+    run: async ({ first }) => {
+      const lost = `${ROOT}/path-scoped-push-keeps-pull/lost/raw`;
+      const named = `${ROOT}/path-scoped-push-keeps-pull/named/raw`;
+      const lostBytes = sampleBytes("lost");
+      await markAndWrite(first, lost, lostBytes);
+      assertChanged(await first.service.pushChanged(), "first pushChanged()");
+      await Deno.remove(localPath(first.cacheDir, lost));
+      await markAndWrite(first, named, sampleBytes("keeps-pull"));
+      assertChanged(
+        await first.service.pushChanged({ relPaths: [named] }),
+        "first pushChanged() of a named path",
+      );
+      assertCount(await first.service.pullChanged(), "first pullChanged()");
+      await assertHasBytes(
+        first,
+        lost,
+        lostBytes,
+        "a pull after a push of named paths must restore a file the cache lost",
       );
     },
   },

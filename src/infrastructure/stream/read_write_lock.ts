@@ -21,12 +21,14 @@ type LockMode = "shared" | "exclusive";
 
 interface Waiter {
   readonly mode: LockMode;
+  readonly ahead: boolean;
   grant: () => void;
 }
 
 /**
  * FIFO read/write lock: a queued exclusive acquirer blocks later shared ones so
- * it cannot starve; tryAcquire takes exclusive only when idle and never queues
+ * it cannot starve, except an acquireSharedAhead, which delays it by at most
+ * its own hold; tryAcquire takes exclusive only when idle and never queues
  */
 export class ReadWriteLock {
   #sharedHolders = 0;
@@ -51,6 +53,14 @@ export class ReadWriteLock {
 
   acquireShared(signal?: AbortSignal): Promise<void> {
     return this.#enqueue("shared", signal);
+  }
+
+  /**
+   * shared, granted past queued waiters whenever no exclusive holder runs, and
+   * queued ahead of them, in arrival order among its kind, while one does
+   */
+  acquireSharedAhead(signal?: AbortSignal): Promise<void> {
+    return this.#enqueue("shared", signal, true);
   }
 
   tryAcquire(): boolean {
@@ -85,7 +95,11 @@ export class ReadWriteLock {
     else this.#sharedHolders++;
   }
 
-  #enqueue(mode: LockMode, signal?: AbortSignal): Promise<void> {
+  #enqueue(
+    mode: LockMode,
+    signal?: AbortSignal,
+    ahead = false,
+  ): Promise<void> {
     if (signal?.aborted) {
       return Promise.reject(
         signal.reason ?? new DOMException("Aborted", "AbortError"),
@@ -94,7 +108,7 @@ export class ReadWriteLock {
 
     // jump straight in only when nobody is queued: granting past a queued
     // exclusive acquirer would let shared holders starve it
-    if (this.#queue.length === 0 && this.#canGrant(mode)) {
+    if ((ahead || this.#queue.length === 0) && this.#canGrant(mode)) {
       this.#take(mode);
       return Promise.resolve();
     }
@@ -111,12 +125,22 @@ export class ReadWriteLock {
       };
       const waiter: Waiter = {
         mode,
+        ahead,
         grant: () => {
           signal?.removeEventListener("abort", onAbort);
           resolve();
         },
       };
-      this.#queue.push(waiter);
+      if (ahead) {
+        const firstBehind = this.#queue.findIndex((queued) => !queued.ahead);
+        this.#queue.splice(
+          firstBehind === -1 ? this.#queue.length : firstBehind,
+          0,
+          waiter,
+        );
+      } else {
+        this.#queue.push(waiter);
+      }
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }

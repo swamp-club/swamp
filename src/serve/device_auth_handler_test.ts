@@ -33,6 +33,11 @@ import {
   oauthPrincipalId,
 } from "./device_auth_handler.ts";
 import { DeviceGrantPollError } from "./oauth_client.ts";
+import {
+  createDeviceTokenRedemptions,
+  type DeviceTokenRedemptions,
+} from "./device_token_redemptions.ts";
+import { waitFor } from "@swamp-club/swamp-testing";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
 import type { AuditEvent } from "../domain/serve_audit/audit_event.ts";
@@ -1140,5 +1145,182 @@ Deno.test("createExchangeTokenMinter: refuses an OAuth identity with no email be
       }),
     Error,
     "needs an email",
+  );
+});
+
+const DASHBOARD_ROUTES = {
+  startPath: "/auth/dashboard/device",
+  tokenPath: "/auth/dashboard/device/token",
+  client: "direct:dashboard",
+  onAuthenticated: () => Promise.resolve(new Response(null, { status: 204 })),
+};
+
+/** a provider that grants a device code once and refuses it after, as OAuth providers do */
+function grantOnce(): Pick<DeviceAuthDeps, "pollForToken"> & { polls: number } {
+  const state = {
+    polls: 0,
+    pollForToken: () => {
+      state.polls++;
+      return state.polls === 1
+        ? Promise.resolve({ accessToken: "access", tokenType: "Bearer" })
+        : Promise.reject(
+          new DeviceGrantPollError(
+            "unknown",
+            "Token request failed: 400 invalid_grant",
+          ),
+        );
+    },
+  };
+  return state;
+}
+
+Deno.test("handleDeviceAuth: a poll overlapping a slow sign-in for the same device code joins it instead of a 502", async () => {
+  const provider = grantOnce();
+  let mints = 0;
+  let releaseMint!: () => void;
+  const mintHeld = new Promise<void>((resolve) => releaseMint = resolve);
+  const redemptions = countingRedemptions();
+  const deps = makeMockDeps({
+    pollForToken: provider.pollForToken,
+    mintServerToken: async () => {
+      mints++;
+      await mintHeld;
+      return "oauth-abc.secret";
+    },
+    redemptions,
+  });
+  const first = handleDeviceAuth(
+    postRequest("/auth/dashboard/device/token", { deviceCode: "code" }),
+    deps,
+    DASHBOARD_ROUTES,
+  );
+  const second = handleDeviceAuth(
+    postRequest("/auth/dashboard/device/token", { deviceCode: "code" }),
+    deps,
+    DASHBOARD_ROUTES,
+  );
+  await waitFor(() => mints === 1, "the first poll is minting");
+  await waitFor(() => redemptions.entered === 2, "the second poll joined");
+  releaseMint();
+  const [a, b] = await Promise.all([first, second]);
+  assertEquals([a?.status, b?.status], [204, 204]);
+  assertEquals(provider.polls, 1);
+  assertEquals(mints, 1);
+});
+
+Deno.test("handleDeviceAuth: a CLI poll repeated after its sign-in completed gets the same token and principal", async () => {
+  const provider = grantOnce();
+  const deps = makeMockDeps({
+    pollForToken: provider.pollForToken,
+    redemptions: createDeviceTokenRedemptions(),
+  });
+  const first = await handleDeviceAuth(
+    postRequest("/auth/device/token", { deviceCode: "code" }),
+    deps,
+  );
+  const repeat = await handleDeviceAuth(
+    postRequest("/auth/device/token", { deviceCode: "code" }),
+    deps,
+  );
+  assertEquals(repeat?.status, 200);
+  assertEquals(await repeat?.json(), await first?.json());
+  assertEquals(provider.polls, 1);
+});
+
+Deno.test("handleDeviceAuth: a dashboard sign-in is never replayed to the CLI route, which returns the token", async () => {
+  const provider = grantOnce();
+  const deps = makeMockDeps({
+    pollForToken: provider.pollForToken,
+    redemptions: createDeviceTokenRedemptions(),
+  });
+  const dashboard = await handleDeviceAuth(
+    postRequest("/auth/dashboard/device/token", { deviceCode: "code" }),
+    deps,
+    DASHBOARD_ROUTES,
+  );
+  const cli = await handleDeviceAuth(
+    postRequest("/auth/device/token", { deviceCode: "code" }),
+    deps,
+  );
+  assertEquals(dashboard?.status, 204);
+  assertEquals(cli?.status, 502);
+  assertEquals(provider.polls, 2);
+});
+
+Deno.test("handleDeviceAuth: a request sharing a sign-in is audited with its own address, and the login side effects run once", async () => {
+  const sink = createCollectingSink();
+  const emitter = new AuditEmitter([sink]);
+  const redemptions = createDeviceTokenRedemptions();
+  let stored = 0;
+  const base = {
+    pollForToken: grantOnce().pollForToken,
+    storeAccessToken: () => {
+      stored++;
+      return Promise.resolve();
+    },
+    auditEmitter: emitter,
+    redemptions,
+  };
+  await handleDeviceAuth(
+    postRequest("/auth/device/token", { deviceCode: "code" }),
+    makeMockDeps({ ...base, sourceIp: "10.0.0.1" }),
+  );
+  await handleDeviceAuth(
+    postRequest("/auth/device/token", { deviceCode: "code" }),
+    makeMockDeps({ ...base, sourceIp: "10.0.0.2" }),
+  );
+  await emitter.flush();
+  const completed = sink.events.filter((e) =>
+    e.action === "auth.login.completed"
+  );
+  assertEquals(completed.map((e) => e.sourceIp), ["10.0.0.1", "10.0.0.2"]);
+  assertEquals(completed[0].detail, undefined);
+  assertStringIncludes(completed[1].detail ?? "", "shared a sign-in");
+  assertEquals(stored, 1);
+});
+
+/** counts requests that reached the redemption, which a joiner does at once */
+function countingRedemptions(): DeviceTokenRedemptions & { entered: number } {
+  const inner = createDeviceTokenRedemptions();
+  const counting = {
+    entered: 0,
+    redeem: (...args: Parameters<DeviceTokenRedemptions["redeem"]>) => {
+      counting.entered++;
+      return inner.redeem(...args);
+    },
+  };
+  return counting;
+}
+
+Deno.test("handleDeviceAuth: overlapping polls of an expired device code audit the expiry once", async () => {
+  const sink = createCollectingSink();
+  const emitter = new AuditEmitter([sink]);
+  let releasePoll!: () => void;
+  const pollHeld = new Promise<void>((resolve) => releasePoll = resolve);
+  const redemptions = countingRedemptions();
+  const deps = makeMockDeps({
+    pollForToken: async () => {
+      await pollHeld;
+      throw new DeviceGrantPollError("expired_token", "expired");
+    },
+    auditEmitter: emitter,
+    redemptions,
+  });
+  const first = handleDeviceAuth(
+    postRequest("/auth/device/token", { deviceCode: "code" }),
+    deps,
+  );
+  const second = handleDeviceAuth(
+    postRequest("/auth/device/token", { deviceCode: "code" }),
+    deps,
+  );
+  await waitFor(() => redemptions.entered === 2, "both polls reached redeem");
+  releasePoll();
+  const [a, b] = await Promise.all([first, second]);
+  assertEquals([a?.status, b?.status], [410, 410]);
+  await emitter.flush();
+  assertEquals(
+    sink.events.filter((e) => e.action === "auth.login.expired").length,
+    1,
   );
 });

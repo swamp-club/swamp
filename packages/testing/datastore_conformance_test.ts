@@ -325,6 +325,13 @@ const WITH_MONOLITH = {
   monolithFactory: inMemoryRemoteFactory({ monolithIndex: true }),
 };
 
+const PATH_SCOPED_PUSH_CASES = [
+  "path-scoped-push",
+  "path-scoped-push-unmarked",
+  "path-scoped-push-under-bulk",
+  "path-scoped-push-keeps-pull",
+];
+
 const ALL_ROUND_TRIP_CASES = [
   "round-trip",
   "push-deletes",
@@ -348,6 +355,7 @@ const ALL_ROUND_TRIP_CASES = [
   "repair-unpushed-classifies",
   "repair-unpushed-peer-deleted",
   "repair-unpushed-already-present",
+  ...PATH_SCOPED_PUSH_CASES,
   "scoped-pull-confined",
   ...MIGRATION_READ_CASE_NAMES(false),
   ...MIGRATION_READ_CASE_NAMES(true),
@@ -357,8 +365,11 @@ const ALL_ROUND_TRIP_CASES = [
   ...MONOLITH,
 ];
 
-/** Skipped for a service that does not declare confined scoped pulls. */
-const UNDECLARED = ["scoped-pull-confined"];
+/** A remote that honors pushes of named paths. */
+const PATH_SCOPED = { twoPhaseSync: true, pathScopedPush: true } as const;
+
+/** Skipped for a service that does not declare the capability each needs. */
+const UNDECLARED = [...PATH_SCOPED_PUSH_CASES, "scoped-pull-confined"];
 
 /** Capabilities and semantics of a remote whose scoped pulls are confined. */
 const CONFINED = {
@@ -366,6 +377,7 @@ const CONFINED = {
     twoPhaseSync: true,
     scopedSync: true,
     scopedPullConfined: true,
+    pathScopedPush: true,
   },
   semantics: { confinesScopedPulls: true },
 } as const;
@@ -1122,6 +1134,89 @@ const BROKEN_IMPLEMENTATIONS: BrokenImplementation[] = [
           await service.pushChanged();
           return summary;
         },
+      });
+    },
+  },
+  {
+    caseName: "path-scoped-push",
+    bug: "a push of named paths pushes every marked path",
+    remoteOptions: { capabilities: PATH_SCOPED },
+    breakFixture: (fixture) => {
+      const { service } = fixture.first;
+      return withFirst(fixture, {
+        ...service,
+        pushChanged: (options) =>
+          service.pushChanged(
+            options?.relPaths ? { ...options, relPaths: undefined } : options,
+          ),
+      });
+    },
+  },
+  {
+    caseName: "path-scoped-push-unmarked",
+    bug: "a push of named paths pushes only those that are marked",
+    remoteOptions: { capabilities: PATH_SCOPED },
+    breakFixture: (fixture) => {
+      const { service } = fixture.first;
+      const marked = new Set<string>();
+      return withFirst(fixture, {
+        ...service,
+        markDirty: async (options) => {
+          if (options?.relPath) marked.add(options.relPath);
+          await service.markDirty(options);
+        },
+        pushChanged: async (options) => {
+          if (!options?.relPaths) return await service.pushChanged(options);
+          const relPaths = options.relPaths.filter((path) =>
+            [...marked].some((mark) =>
+              mark === path || mark.startsWith(`${path}/`)
+            )
+          );
+          if (relPaths.length === 0) return 0;
+          return await service.pushChanged({ ...options, relPaths });
+        },
+      });
+    },
+  },
+  {
+    caseName: "path-scoped-push-under-bulk",
+    bug: "under a bulk mark a push of named paths walks the whole cache",
+    remoteOptions: { capabilities: PATH_SCOPED },
+    breakFixture: (fixture) => {
+      const { service } = fixture.first;
+      let bulk = false;
+      return withFirst(fixture, {
+        ...service,
+        markDirty: async (options) => {
+          if (!options?.relPath) bulk = true;
+          await service.markDirty(options);
+        },
+        pushChanged: async (options) => {
+          const whole = !options?.relPaths || bulk;
+          if (whole) bulk = false;
+          return await service.pushChanged(
+            whole ? { ...options, relPaths: undefined } : options,
+          );
+        },
+      });
+    },
+  },
+  {
+    caseName: "path-scoped-push-keeps-pull",
+    bug: "a pull after a push of named paths takes the fast path",
+    remoteOptions: { capabilities: PATH_SCOPED },
+    breakFixture: (fixture) => {
+      const { service } = fixture.first;
+      let armed = false;
+      return withFirst(fixture, {
+        ...service,
+        pushChanged: async (options) => {
+          const pushed = await service.pushChanged(options);
+          armed = options?.relPaths !== undefined;
+          return pushed;
+        },
+        pullChanged: (options) =>
+          armed ? Promise.resolve(0) : service.pullChanged(options),
       });
     },
   },

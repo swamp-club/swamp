@@ -326,6 +326,7 @@ import {
   createExchangeTokenMinter,
   handleDeviceAuth,
 } from "../../serve/device_auth_handler.ts";
+import { createDeviceTokenRedemptions } from "../../serve/device_token_redemptions.ts";
 import { handleSignInCodeRedeem } from "../../serve/sign_in_code_redeem_handler.ts";
 import {
   dashboardSessionLimited,
@@ -2771,8 +2772,8 @@ export const serveCommand = new Command()
     takeRetentionCandidate();
 
     // one gate per serve process, shared by pollers, WebSocket mutation
-    // handlers and the device-auth mint path, so a pull never lands between a
-    // local delete and its push
+    // handlers and the login mints, so a pull never lands between a local
+    // delete and its push
     const syncGate = syncService ? createSyncGate() : undefined;
 
     const datastoreEngine = resolverEngine(repoDatastoreResolver);
@@ -4997,6 +4998,15 @@ export const serveCommand = new Command()
     const syncedCachePath = isCustomDatastoreConfig(datastoreConfig)
       ? datastoreConfig.cachePath
       : undefined;
+    const loginMint = {
+      ...(syncedCachePath !== undefined
+        ? {
+          toMarkPath: (absPath: string) =>
+            cacheRelativeMarkPath(absPath, syncedCachePath, resolvedRepoDir),
+        }
+        : {}),
+      redemptions: createDeviceTokenRedemptions(),
+    };
     const refreshRunRecord = runRecordsSynced && syncService?.hydrateFile &&
         syncedCachePath !== undefined
       ? async (workflowId: WorkflowId, runId: WorkflowRunId) => {
@@ -8845,6 +8855,7 @@ export const serveCommand = new Command()
             connectionCtx.resolvedUserNames,
             connectionCtx.confirmReplicated,
             rememberUsernames,
+            loginMint,
           );
         }
         if (isDashboardSessionRequest && authConfig.mode !== "none") {
@@ -9045,6 +9056,8 @@ export const serveCommand = new Command()
                   serveNamespace,
                   syncGate,
                   connectionCtx.confirmReplicated,
+                  undefined,
+                  loginMint,
                 ),
                 sourceIp: clientAddress(),
                 auditEmitter: connectionCtx.auditEmitter,

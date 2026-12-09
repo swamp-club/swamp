@@ -849,6 +849,8 @@ const PINNED_DIRECT_PUSHES: readonly string[] = [
   // the bound
   "src/infrastructure/persistence/push_paths.ts: pushModelLockScope (x3)",
   "src/infrastructure/persistence/push_paths.ts: pushNamespaceCounted",
+  // a login mint's root flush pushes only its token's paths (pathScopedPush)
+  "src/infrastructure/persistence/push_paths.ts: pushOwnPaths",
   // the coordinator's push, made by runInCoordinatorRoot's flush and the mod.ts
   // teardown safety net
   "src/infrastructure/persistence/datastore_sync_coordinator.ts: flushDatastoreSyncNamed",

@@ -1540,10 +1540,67 @@ export function createInMemoryRemote(
       peerDeletedKeys.set(key, recorded);
     }
 
+    /**
+     * A push of named paths only: it walks them whether or not they are
+     * marked, never the whole cache, clears only their marks, and never arms
+     * the pull fast path, since other marks may stand.
+     */
+    async function pushPaths(relPaths: readonly string[]): Promise<number> {
+      const failure = checkReachable("push", instance);
+      const sidecar = loadSidecar();
+      const named = [...new Set(relPaths)].sort();
+      const marks = new Map<string, number>();
+      for (const [rel, gen] of sidecar?.pathGens ?? []) {
+        if (named.some((path) => rel === path || isUnder(rel, path))) {
+          marks.set(rel, gen);
+        }
+      }
+      const snapshot = new Map(committed);
+      const walked: Sidecar = {
+        ...(sidecar ?? ensureSidecar()),
+        dirtyPaths: new Set(named),
+        bulk: false,
+        overflowed: false,
+      };
+      const removed = await removeBeforePush(walked);
+      const plan = await planPush(walked);
+      if (failure) {
+        // The objects landed but no index commit did; the marks all stay.
+        for (const [rel, bytes] of plan.uploads) setObject(rel, bytes);
+        throw failure.error;
+      }
+      for (const [rel, bytes] of plan.uploads) setObject(rel, bytes);
+      for (const rel of plan.deletes) deleteObject(rel);
+      const deleted = publish(plan.uploads, plan.deletes);
+      const live = ensureSidecar();
+      for (const [rel, gen] of marks) {
+        if (live.pathGens.get(rel) !== gen) continue;
+        live.dirtyPaths.delete(rel);
+        live.pathGens.delete(rel);
+      }
+      live.localDirty = live.bulk || live.dirtyPaths.size > 0;
+      live.commitSeq = undefined;
+      await recordPushed(true, snapshot, plan.uploads, plan.deletes);
+      record({
+        instance,
+        op: "push",
+        paths: [...plan.uploads.keys()],
+        deleted: plan.deletes.filter((rel) => !committed.has(rel)),
+        ...(removed.length > 0 ? { removed } : {}),
+      });
+      return plan.uploads.size + deleted;
+    }
+
     async function pushChanged(
       options?: DatastoreSyncOptions,
     ): Promise<number> {
       bindNamespace(options?.namespace);
+      if (
+        capabilities.pathScopedPush === true &&
+        (options?.relPaths?.length ?? 0) > 0
+      ) {
+        return await pushPaths(options!.relPaths!);
+      }
       const sidecar = loadSidecar();
       // The fast path reads only the local sidecar, so it succeeds offline
       // and never reaches an injected failure (S3SYNC:1945-1954).

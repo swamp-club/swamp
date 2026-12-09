@@ -882,7 +882,16 @@ across their writes, so a write lands either before the re-read or after the
 unit, with or without a remote datastore (swamp-club#2534). Serve only creates
 the sync gate with a remote datastore, so the lock, not the gate, is what
 serialises them. The OAuth login mint holds the gate but not the lock; its
-random names make a clash with a collected token a chance collision.
+random names make a clash with a collected token a chance collision. With a
+datastore declaring `pathScopedPush` it holds the gate shared, ahead of queued
+waiters, and pushes only its token's paths (see the sync gate in
+`design/enablers/datastores.md`).
+
+A device code is redeemed at most once per serve and sign-in route
+(`device_token_redemptions.ts`): a poll that arrives while a redemption runs
+joins it, and one within two minutes of a grant gets the same token, keyed by
+the route and a hash of the code, so a grant is never replayed to another
+route. Each request that shares a redemption is audited from its own address.
 
 Across replicas the lock is the datastore's distributed lock, so it orders
 the GC after another replica's re-mint or rotation of the same name, and the

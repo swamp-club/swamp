@@ -201,3 +201,72 @@ Deno.test("ReadWriteLock: release without a holder throws", () => {
   assertThrows(() => lock.release(), Error, "without an exclusive holder");
   assertThrows(() => lock.releaseShared(), Error, "without a shared holder");
 });
+
+Deno.test("ReadWriteLock: acquireSharedAhead is granted past a queued exclusive while shared holders run", async () => {
+  const lock = new ReadWriteLock();
+  await lock.acquireShared();
+  const exclusive = track(lock.acquire());
+  await flushMicrotasks();
+
+  await lock.acquireSharedAhead();
+  assertEquals(lock.sharedHolders, 2);
+  assertEquals(exclusive.granted, false);
+
+  lock.releaseShared();
+  lock.releaseShared();
+  await exclusive.done;
+  assertEquals(lock.exclusiveHeld, true);
+});
+
+Deno.test("ReadWriteLock: acquireSharedAhead waits at the head behind an exclusive holder", async () => {
+  const lock = new ReadWriteLock();
+  await lock.acquire();
+  const queuedExclusive = track(lock.acquire());
+  const queuedShared = track(lock.acquireShared());
+  const ahead = track(lock.acquireSharedAhead());
+  await flushMicrotasks();
+  assertEquals(ahead.granted, false);
+  assertEquals(lock.waiters, 3);
+
+  lock.release();
+  await ahead.done;
+  await flushMicrotasks();
+  assertEquals(queuedExclusive.granted, false);
+  assertEquals(queuedShared.granted, false);
+
+  lock.releaseShared();
+  await queuedExclusive.done;
+  assertEquals(queuedShared.granted, false);
+  lock.release();
+  await queuedShared.done;
+});
+
+Deno.test("ReadWriteLock: ahead acquirers keep arrival order among themselves", async () => {
+  const lock = new ReadWriteLock();
+  await lock.acquire();
+  const order: string[] = [];
+  const first = lock.acquireSharedAhead().then(() => order.push("first"));
+  const exclusive = track(lock.acquire());
+  const second = lock.acquireSharedAhead().then(() => order.push("second"));
+  await flushMicrotasks();
+
+  lock.release();
+  await Promise.all([first, second]);
+  assertEquals(order, ["first", "second"]);
+  assertEquals(exclusive.granted, false);
+});
+
+Deno.test("ReadWriteLock: aborting a queued ahead acquirer admits the waiters behind it", async () => {
+  const lock = new ReadWriteLock();
+  await lock.acquire();
+  const controller = new AbortController();
+  const ahead = lock.acquireSharedAhead(controller.signal);
+  const shared = track(lock.acquireShared());
+  await flushMicrotasks();
+
+  controller.abort();
+  await assertRejects(() => ahead);
+  assertEquals(lock.waiters, 1);
+  lock.release();
+  await shared.done;
+});

@@ -19,7 +19,10 @@
 
 import { ReadWriteLock } from "../stream/read_write_lock.ts";
 
-/** FIFO among queued acquirers, so a queued exclusive acquirer cannot be starved */
+/**
+ * FIFO among queued acquirers, so a queued exclusive acquirer cannot be
+ * starved; only an ahead shared acquirer passes it, for one hold
+ */
 export type SyncGate = ReadWriteLock;
 
 export function createSyncGate(): SyncGate {

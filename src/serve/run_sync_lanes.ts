@@ -21,13 +21,15 @@ export type RunSyncLane = "pull" | "push";
 
 interface Waiter {
   readonly lane: RunSyncLane;
+  readonly ahead: boolean;
   grant: () => void;
 }
 
 /**
  * a pull never overlaps a push: an older remote marker read before a push
  * committed could overwrite the local one after the push verified it. Waiters
- * are granted in arrival order, so no lane starves.
+ * are granted in arrival order, so no lane starves; an ahead acquirer passes
+ * them for one hold.
  */
 export class RunSyncLanes {
   #active: RunSyncLane | undefined;
@@ -46,14 +48,18 @@ export class RunSyncLanes {
     return this.#queue.length;
   }
 
-  acquire(lane: RunSyncLane, signal?: AbortSignal): Promise<void> {
+  acquire(
+    lane: RunSyncLane,
+    signal?: AbortSignal,
+    ahead = false,
+  ): Promise<void> {
     if (signal?.aborted) {
       return Promise.reject(
         signal.reason ?? new DOMException("Aborted", "AbortError"),
       );
     }
     if (
-      this.#queue.length === 0 &&
+      (ahead || this.#queue.length === 0) &&
       (this.#active === undefined || this.#active === lane)
     ) {
       this.#active = lane;
@@ -71,13 +77,23 @@ export class RunSyncLanes {
       };
       const waiter: Waiter = {
         lane,
+        ahead,
         grant: () => {
           signal?.removeEventListener("abort", onAbort);
           resolve();
         },
       };
       signal?.addEventListener("abort", onAbort, { once: true });
-      this.#queue.push(waiter);
+      if (ahead) {
+        const firstBehind = this.#queue.findIndex((queued) => !queued.ahead);
+        this.#queue.splice(
+          firstBehind === -1 ? this.#queue.length : firstBehind,
+          0,
+          waiter,
+        );
+      } else {
+        this.#queue.push(waiter);
+      }
     });
   }
 

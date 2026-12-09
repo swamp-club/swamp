@@ -57,8 +57,19 @@ import { stageWritesThenPush } from "./stage_writes_then_push.ts";
 import type { DatastoreSyncService } from "../domain/datastore/datastore_sync_service.ts";
 import { findDefinitionByIdOrName } from "../domain/models/model_lookup.ts";
 
-import { type SyncGate, withSyncGate } from "./sync_gate.ts";
-import { pushNamespace } from "../infrastructure/persistence/push_paths.ts";
+import {
+  type SyncGate,
+  withLoginMintSyncGate,
+  withSyncGate,
+} from "./sync_gate.ts";
+import {
+  pushNamespace,
+  pushOwnPaths,
+} from "../infrastructure/persistence/push_paths.ts";
+import type {
+  DeviceTokenRedemption,
+  DeviceTokenRedemptions,
+} from "./device_token_redemptions.ts";
 import { readBodyWithLimit } from "./webhook.ts";
 import {
   displayPrincipal,
@@ -118,6 +129,7 @@ export interface DeviceAuthDeps {
   readonly sourceIp?: string;
   readonly resolvedUserNames?: Readonly<Record<string, string>>;
   readonly onUsernamesResolved?: UsernamesResolved;
+  readonly redemptions?: DeviceTokenRedemptions;
 }
 
 export interface DeviceAuthRoutes {
@@ -302,128 +314,32 @@ async function handleDeviceToken(
   const deviceCode = body.deviceCode;
 
   try {
-    const signal = AbortSignal.timeout(30_000);
-    const polled = await withSpan(
-      "swamp.serve.auth.poll_token",
-      {},
-      async (span) => {
-        try {
-          const tokenResponse = await deps.pollForToken(
-            deps.authConfig.oauthProvider,
-            deps.authConfig.oauthClientId,
-            deps.clientSecret,
-            deviceCode,
-            signal,
-          );
-          span.setAttribute("oauth.poll.outcome", "granted");
-          return { tokenResponse };
-        } catch (err) {
-          if (!(err instanceof DeviceGrantPollError)) throw err;
-          span.setAttribute("oauth.poll.outcome", err.code);
-          // Pending, slow_down, expired and denied are the normal outcomes of
-          // polling a device grant, so they must not mark the span ERROR — a
-          // login polls pending every few seconds. The error is handed out
-          // and rethrown below, after the span has ended.
-          if (err.code === "unknown") throw err;
-          return { pollError: err };
-        }
-      },
-    );
-    if ("pollError" in polled) throw polled.pollError;
-    const { tokenResponse } = polled;
+    const run = () => redeemDeviceCode(deps, deviceCode, client);
+    const { redemption, shared } = deps.redemptions
+      ? await deps.redemptions.redeem(client, deviceCode, run)
+      : { redemption: await run(), shared: false };
 
-    const userInfo = await withSpan(
-      "swamp.serve.auth.userinfo",
-      {},
-      () =>
-        deps.getUserInfo(
-          deps.authConfig.oauthProvider,
-          tokenResponse.accessToken,
-          deps.authConfig.groupsField,
-          signal,
-        ),
-    );
-
-    const admissionResult = deps.checkAdmission(
-      userInfo.sub,
-      userInfo.collectives,
-      deps.authConfig.allowedCollectives,
-      deps.authConfig.allowedUsers,
-    );
-
-    if (!admissionResult.admitted) {
-      const read = collectivesRead(userInfo, deps.authConfig.groupsField);
-      if (deps.authConfig.allowedCollectives.length > 0) {
-        logger.info(
-          "Admission denied for {sub}: {reason}; {read}. swamp-club leaves personal collectives out of userinfo; admit a personal collective owner with --allowed-users",
-          { sub: userInfo.sub, reason: admissionResult.reason, read },
-        );
-      } else {
-        logger.info("Admission denied for {sub}: {reason}; {read}", {
-          sub: userInfo.sub,
-          reason: admissionResult.reason,
-          read,
-        });
-      }
-      emitAuthAuditEvent(
-        deps,
-        "auth.login.denied",
-        "denied",
-        userInfo.sub,
-        `${admissionResult.reason}; ${read}`,
-        undefined,
-        userInfo,
-      );
+    if (redemption.kind === "not_admitted") {
       return jsonResponse(403, {
         error: "Not admitted",
-        reason: admissionResult.reason,
+        reason: redemption.reason,
       });
     }
 
-    const principalId = oauthPrincipalId(userInfo.sub);
-    const token = await withSpan(
-      "swamp.serve.auth.mint",
-      { "auth.principal.id": principalId },
-      async (span) => {
-        const minted = await deps.mintServerToken(
-          principalId,
-          userInfo.email,
-          [...userInfo.collectives],
-          [...userInfo.groups],
-          deps.repoDir,
-          deps.repoContext,
-          userInfo.username,
-          client,
-        );
-        span.setAttribute("token.name", minted.split(".")[0]);
-        return minted;
-      },
-    );
-
-    const tokenName = token.split(".")[0];
-    await withSpan(
-      "swamp.serve.auth.store_access_token",
-      { "token.name": tokenName },
-      () => deps.storeAccessToken(tokenName, tokenResponse.accessToken),
-    );
-    logger.info("Stored OAuth access token for {name}", {
-      name: tokenName,
-    });
-
-    logger.info("OAuth device flow completed for {principal}", {
-      principal: principalId,
-    });
-    const learned = usernameFromLogin(principalId, userInfo);
-    if (Object.keys(learned).length > 0) deps.onUsernamesResolved?.(learned);
-    emitAuthAuditEvent(
-      deps,
-      "auth.login.completed",
-      "success",
-      userInfo.sub,
-      undefined,
-      tokenName,
-      userInfo,
-    );
+    const { token, principalId, userInfo } = redemption;
+    if (shared) {
+      // the redemption ran for another request; this one still gets its own
+      // audit record, from its own address
+      emitAuthAuditEvent(
+        deps,
+        "auth.login.completed",
+        "success",
+        userInfo.sub,
+        "shared a sign-in another request for the same device code redeemed",
+        token.split(".")[0],
+        userInfo,
+      );
+    }
     if (onAuthenticated) return await onAuthenticated(token);
     return jsonResponse(200, {
       token,
@@ -443,10 +359,8 @@ async function handleDeviceToken(
         case "slow_down":
           return jsonResponse(202, { status: "pending", slowDown: true });
         case "expired_token":
-          emitAuthAuditEvent(deps, "auth.login.expired", "failure");
           return jsonResponse(410, { error: "Device code expired" });
         case "access_denied":
-          emitAuthAuditEvent(deps, "auth.login.denied", "denied");
           return jsonResponse(403, {
             error: "Authorization denied by user",
           });
@@ -465,6 +379,144 @@ async function handleDeviceToken(
   }
 }
 
+/**
+ * polls, admits and mints once for a device code; audits and side effects
+ * happen here, so a request that shares the outcome repeats none of them
+ */
+async function redeemDeviceCode(
+  deps: DeviceAuthDeps,
+  deviceCode: string,
+  client: string,
+): Promise<DeviceTokenRedemption> {
+  const signal = AbortSignal.timeout(30_000);
+  const polled = await withSpan(
+    "swamp.serve.auth.poll_token",
+    {},
+    async (span) => {
+      try {
+        const tokenResponse = await deps.pollForToken(
+          deps.authConfig.oauthProvider,
+          deps.authConfig.oauthClientId,
+          deps.clientSecret,
+          deviceCode,
+          signal,
+        );
+        span.setAttribute("oauth.poll.outcome", "granted");
+        return { tokenResponse, pollError: undefined };
+      } catch (err) {
+        if (!(err instanceof DeviceGrantPollError)) throw err;
+        span.setAttribute("oauth.poll.outcome", err.code);
+        // Pending, slow_down, expired and denied are the normal outcomes of
+        // polling a device grant, so they must not mark the span ERROR — a
+        // login polls pending every few seconds. The error is handed out
+        // and rethrown below, after the span has ended.
+        if (err.code === "unknown") throw err;
+        return { tokenResponse: undefined, pollError: err };
+      }
+    },
+  );
+  if (polled.pollError !== undefined) {
+    if (polled.pollError.code === "expired_token") {
+      emitAuthAuditEvent(deps, "auth.login.expired", "failure");
+    } else if (polled.pollError.code === "access_denied") {
+      emitAuthAuditEvent(deps, "auth.login.denied", "denied");
+    }
+    throw polled.pollError;
+  }
+  const { tokenResponse } = polled;
+
+  const userInfo = await withSpan(
+    "swamp.serve.auth.userinfo",
+    {},
+    () =>
+      deps.getUserInfo(
+        deps.authConfig.oauthProvider,
+        tokenResponse.accessToken,
+        deps.authConfig.groupsField,
+        signal,
+      ),
+  );
+
+  const admissionResult = deps.checkAdmission(
+    userInfo.sub,
+    userInfo.collectives,
+    deps.authConfig.allowedCollectives,
+    deps.authConfig.allowedUsers,
+  );
+
+  if (!admissionResult.admitted) {
+    const read = collectivesRead(userInfo, deps.authConfig.groupsField);
+    if (deps.authConfig.allowedCollectives.length > 0) {
+      logger.info(
+        "Admission denied for {sub}: {reason}; {read}. swamp-club leaves personal collectives out of userinfo; admit a personal collective owner with --allowed-users",
+        { sub: userInfo.sub, reason: admissionResult.reason, read },
+      );
+    } else {
+      logger.info("Admission denied for {sub}: {reason}; {read}", {
+        sub: userInfo.sub,
+        reason: admissionResult.reason,
+        read,
+      });
+    }
+    emitAuthAuditEvent(
+      deps,
+      "auth.login.denied",
+      "denied",
+      userInfo.sub,
+      `${admissionResult.reason}; ${read}`,
+      undefined,
+      userInfo,
+    );
+    return { kind: "not_admitted", reason: admissionResult.reason };
+  }
+
+  const principalId = oauthPrincipalId(userInfo.sub);
+  const token = await withSpan(
+    "swamp.serve.auth.mint",
+    { "auth.principal.id": principalId },
+    async (span) => {
+      const minted = await deps.mintServerToken(
+        principalId,
+        userInfo.email,
+        [...userInfo.collectives],
+        [...userInfo.groups],
+        deps.repoDir,
+        deps.repoContext,
+        userInfo.username,
+        client,
+      );
+      span.setAttribute("token.name", minted.split(".")[0]);
+      return minted;
+    },
+  );
+
+  const tokenName = token.split(".")[0];
+  await withSpan(
+    "swamp.serve.auth.store_access_token",
+    { "token.name": tokenName },
+    () => deps.storeAccessToken(tokenName, tokenResponse.accessToken),
+  );
+  logger.info("Stored OAuth access token for {name}", {
+    name: tokenName,
+  });
+
+  logger.info("OAuth device flow completed for {principal}", {
+    principal: principalId,
+  });
+  const learned = usernameFromLogin(principalId, userInfo);
+  if (Object.keys(learned).length > 0) deps.onUsernamesResolved?.(learned);
+  emitAuthAuditEvent(
+    deps,
+    "auth.login.completed",
+    "success",
+    userInfo.sub,
+    undefined,
+    tokenName,
+    userInfo,
+  );
+  return { kind: "granted", token, principalId, userInfo };
+}
+
 const TOKEN_DATA_NAME = "token-main";
 const DEFAULT_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -480,8 +532,12 @@ async function mintServerTokenImpl(
   namespace?: string,
   username?: string,
   client: string = DIRECT_CLI_CLIENT,
-  options: { readonly expiresAtMs?: number; readonly oauthIdentity?: boolean } =
-    {},
+  options: {
+    readonly expiresAtMs?: number;
+    readonly oauthIdentity?: boolean;
+    /** replaces the namespace push of the token's paths */
+    readonly pushPaths?: (absPaths: readonly string[]) => Promise<void>;
+  } = {},
 ): Promise<string> {
   const tokenName = `oauth-${crypto.randomUUID().slice(0, 8)}`;
   const secretKey = serverTokenSecretKey(tokenName);
@@ -591,18 +647,21 @@ async function mintServerTokenImpl(
       // an ungated push between mark and write clears the mark, so mark the
       // token's paths again; per path, as a bare markDirty() turns every
       // login's push into a walk of the whole cache
-      await stageWritesThenPush(
-        repoContext,
-        [
-          ...(savedDefinitionPath ? [savedDefinitionPath] : []),
-          repoContext.unifiedDataRepo.getDataNameDir(
-            SERVER_TOKEN_MODEL_TYPE,
-            def.id,
-            TOKEN_DATA_NAME,
-          ),
-        ],
-        { flush: () => pushNamespace(syncService, namespace) },
-      );
+      const paths = [
+        ...(savedDefinitionPath ? [savedDefinitionPath] : []),
+        repoContext.unifiedDataRepo.getDataNameDir(
+          SERVER_TOKEN_MODEL_TYPE,
+          def.id,
+          TOKEN_DATA_NAME,
+        ),
+      ];
+      if (options.pushPaths) {
+        await options.pushPaths(paths);
+      } else {
+        await stageWritesThenPush(repoContext, paths, {
+          flush: () => pushNamespace(syncService, namespace),
+        });
+      }
     });
 
     await withSpan("swamp.serve.auth.mint.verify", {}, async () => {
@@ -626,6 +685,75 @@ async function mintServerTokenImpl(
   });
 
   return `${tokenName}.${plaintext}`;
+}
+
+/** what a login mint needs to push only its own token's paths */
+export interface LoginMintOptions {
+  /** the cache-relative mark key of a path, or undefined when it has none */
+  readonly toMarkPath?: (absPath: string) => string | undefined;
+}
+
+/**
+ * with a service that declares pathScopedPush, a login mint pushes only its
+ * token's paths and so shares the gate with run pushes; otherwise, or when
+ * that push fails, the namespace push runs under the exclusive gate as before
+ */
+async function runLoginMint<T>(
+  repoContext: RepositoryContext,
+  syncService: DatastoreSyncService | undefined,
+  namespace: string | undefined,
+  syncGate: SyncGate | undefined,
+  options: LoginMintOptions,
+  mint: (
+    pushPaths: ((absPaths: readonly string[]) => Promise<void>) | undefined,
+  ) => Promise<T>,
+): Promise<T> {
+  const { toMarkPath } = options;
+  if (
+    syncService === undefined || toMarkPath === undefined ||
+    syncService.capabilities?.().pathScopedPush !== true
+  ) {
+    return await withSyncGate(syncGate, () => mint(undefined));
+  }
+  let unpushed: readonly string[] | undefined;
+  const minted = await withLoginMintSyncGate(
+    syncGate,
+    () =>
+      mint(async (absPaths) => {
+        const relPaths = absPaths.map(toMarkPath);
+        if (relPaths.some((rel) => rel === undefined)) {
+          unpushed = absPaths;
+          return;
+        }
+        try {
+          await stageWritesThenPush(repoContext, absPaths, {
+            flush: () =>
+              pushOwnPaths(syncService, namespace, relPaths as string[]),
+          });
+        } catch (error) {
+          logger
+            .warn`Login mint push of its own paths failed, pushing the namespace instead: ${
+            error instanceof Error ? error.message : String(error)
+          }`;
+          unpushed = absPaths;
+        }
+      }),
+  );
+  if (unpushed !== undefined) {
+    const paths = unpushed;
+    // the gate is not reentrant, so the fallback waits for the shared hold
+    // to end; the token's marks are still standing for it
+    await withSpan(
+      "swamp.serve.auth.mint.push",
+      { "datastore.push.fallback": true },
+      () =>
+        withSyncGate(syncGate, () =>
+          stageWritesThenPush(repoContext, paths, {
+            flush: () => pushNamespace(syncService, namespace),
+          })),
+    );
+  }
+  return minted;
 }
 
 export interface ExchangeMintInput {
@@ -654,6 +782,7 @@ export function createExchangeTokenMinter(
   syncGate?: SyncGate,
   confirmReplicated?: () => Promise<void>,
   now: () => number = Date.now,
+  loginMint: LoginMintOptions = {},
 ): (input: ExchangeMintInput) => Promise<ExchangeMinted> {
   return async (input) => {
     const expiresAtMs = Math.min(
@@ -664,21 +793,32 @@ export function createExchangeTokenMinter(
       throw new Error("An OAuth login identity needs an email");
     }
     // mint and push are one unit a poller pull must not interleave with
-    const token = await withSyncGate(syncGate, () =>
-      mintServerTokenImpl(
-        input.principalId,
-        input.email ?? "",
-        [...input.collectives],
-        [...input.groups],
-        repoDir,
-        repoContext,
-        defaultVault,
-        syncService,
-        namespace,
-        input.username ?? undefined,
-        DIRECT_CLI_CLIENT,
-        { expiresAtMs, oauthIdentity: input.oauthIdentity },
-      ));
+    const token = await runLoginMint(
+      repoContext,
+      syncService,
+      namespace,
+      syncGate,
+      loginMint,
+      (pushPaths) =>
+        mintServerTokenImpl(
+          input.principalId,
+          input.email ?? "",
+          [...input.collectives],
+          [...input.groups],
+          repoDir,
+          repoContext,
+          defaultVault,
+          syncService,
+          namespace,
+          input.username ?? undefined,
+          DIRECT_CLI_CLIENT,
+          {
+            expiresAtMs,
+            oauthIdentity: input.oauthIdentity,
+            ...(pushPaths ? { pushPaths } : {}),
+          },
+        ),
+    );
     await confirmReplicated?.();
     return { token, expiresAt: new Date(expiresAtMs).toISOString() };
   };
@@ -707,6 +847,9 @@ export function createDeviceAuthDeps(
   resolvedUserNames?: Readonly<Record<string, string>>,
   confirmReplicated?: () => Promise<void>,
   onUsernamesResolved?: UsernamesResolved,
+  loginMint: LoginMintOptions & {
+    readonly redemptions?: DeviceTokenRedemptions;
+  } = {},
 ): DeviceAuthDeps {
   return {
     authConfig,
@@ -730,23 +873,31 @@ export function createDeviceAuthDeps(
       // mint and push are one unit a poller pull must not interleave with;
       // never reached from a gated handler, so the non-reentrant gate is safe;
       // the token is handed out outside the gate once replicated
-      withSyncGate(syncGate, () =>
-        mintServerTokenImpl(
-          principalId,
-          principalEmail,
-          collectives,
-          groups,
-          rd,
-          rc,
-          defaultVault,
-          syncService,
-          namespace,
-          username,
-          client,
-        )).then(async (minted) => {
-          await confirmReplicated?.();
-          return minted;
-        }),
+      runLoginMint(
+        rc,
+        syncService,
+        namespace,
+        syncGate,
+        loginMint,
+        (pushPaths) =>
+          mintServerTokenImpl(
+            principalId,
+            principalEmail,
+            collectives,
+            groups,
+            rd,
+            rc,
+            defaultVault,
+            syncService,
+            namespace,
+            username,
+            client,
+            pushPaths ? { pushPaths } : {},
+          ),
+      ).then(async (minted) => {
+        await confirmReplicated?.();
+        return minted;
+      }),
     storeAccessToken: async (tokenName: string, accessToken: string) => {
       const vaultService = await VaultService.fromRepository(
         repoDir,
@@ -763,5 +914,6 @@ export function createDeviceAuthDeps(
     sourceIp,
     resolvedUserNames,
     onUsernamesResolved,
+    ...(loginMint.redemptions ? { redemptions: loginMint.redemptions } : {}),
   };
 }
