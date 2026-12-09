@@ -45,18 +45,27 @@ function matchesTag(filter: TagFilter, summary: WorkflowSummary) {
   );
 }
 
-function matchesUses(value: string, summary: WorkflowSummary): boolean {
+/** never stored with the summary: they hang on definition files, not the workflow's own */
+export interface MatchableWorkflow extends WorkflowSummary {
+  /** normalized types of the definitions the steps name, resolved at search time */
+  readonly typesFromDefinitions?: readonly string[];
+}
+
+function matchesUses(value: string, summary: MatchableWorkflow): boolean {
   const lower = value.toLowerCase();
   const { definitions, types, workflows } = summary.references;
   return definitions.some((d) => d.toLowerCase() === lower) ||
     workflows.some((w) => w.toLowerCase() === lower) ||
-    types.some((t) => matchesTypeFilter(value, t));
+    types.some((t) => matchesTypeFilter(value, t)) ||
+    (summary.typesFromDefinitions ?? []).some((t) =>
+      matchesTypeFilter(value, t)
+    );
 }
 
 /** Every term and every filter must hold; an empty query matches all. */
 export function matchWorkflow(
   query: WorkflowQuery,
-  summary: WorkflowSummary,
+  summary: MatchableWorkflow,
 ): boolean {
   if (!matchesTerms(query.terms, summary)) return false;
   if (!query.tags.every((tag) => matchesTag(tag, summary))) return false;

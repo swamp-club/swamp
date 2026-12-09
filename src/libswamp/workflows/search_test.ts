@@ -28,6 +28,7 @@ import {
 } from "../../infrastructure/tracing/span_test_helpers.ts";
 import {
   filterWorkflowSearchItems,
+  readDefinitionTypeEntries,
   workflowSearch,
   type WorkflowSearchDeps,
   type WorkflowSearchEvent,
@@ -338,4 +339,90 @@ Deno.test("workflowSearch: warns on another workspace's name and a behavior-only
       understoodBy: "behavior",
     },
   ]);
+});
+
+Deno.test("workflowSearch: a result carries the types of the definitions its steps name, and uses:<type> finds it", async () => {
+  const deps = makeDeps({
+    findDefinitions: () =>
+      Promise.resolve([
+        { id: crypto.randomUUID(), name: "builder", type: "command/shell" },
+        { id: crypto.randomUUID(), name: "unused", type: "@swamp/aws/s3" },
+      ]),
+  });
+  const data = await completedOf(deps);
+  const deploy = data.results.find((r) => r.name === "deploy")!;
+  assertEquals(deploy.typesFromDefinitions, ["command/shell"]);
+  assertEquals(deploy.references?.types, ["@swamp/aws/ec2"]);
+  assertEquals(
+    filterWorkflowSearchItems(data.results, "uses:command").map((r) => r.name),
+    ["deploy"],
+  );
+  assertEquals(
+    filterWorkflowSearchItems(data.results, "uses:@swamp/aws/s3"),
+    [],
+  );
+});
+
+Deno.test("workflowSearch: without findDefinitions a result has no typesFromDefinitions", async () => {
+  const data = await completedOf(makeDeps());
+  assertEquals(
+    data.results.every((r) => r.typesFromDefinitions === undefined),
+    true,
+  );
+});
+
+Deno.test("filterWorkflowSearchItems: keeps a match made through a definition, as when the remote CLI re-filters serve's reply", () => {
+  const item: WorkflowSearchItem = {
+    id: "wf",
+    name: "roll-out",
+    jobCount: 1,
+    stepCount: 1,
+    hasInputs: false,
+    references: { definitions: ["web"], types: [], workflows: [] },
+    typesFromDefinitions: ["@swamp/kubernetes/deployment"],
+  };
+  const reply = JSON.parse(JSON.stringify([item])) as WorkflowSearchItem[];
+  assertEquals(
+    filterWorkflowSearchItems(reply, "uses:@swamp/kubernetes").map((r) =>
+      r.name
+    ),
+    ["roll-out"],
+  );
+  const { typesFromDefinitions: _, ...older } = item;
+  assertEquals(
+    filterWorkflowSearchItems([older], "uses:@swamp/kubernetes"),
+    [],
+  );
+});
+
+Deno.test("readDefinitionTypeEntries: marks auto-definitions and falls back to findAllGlobal", async () => {
+  const definition = (name: string) => ({ id: `${name}-id`, name });
+  const type = { normalized: "command/shell" };
+  const withAuto = {
+    findAllIncludingAutoGlobal: () =>
+      Promise.resolve([
+        { definition: definition("a"), type },
+        { definition: definition("b"), type, auto: true as const },
+      ]),
+    findAllGlobal: () => Promise.reject(new Error("not used")),
+  };
+  assertEquals(
+    await readDefinitionTypeEntries(
+      withAuto as unknown as Parameters<typeof readDefinitionTypeEntries>[0],
+    ),
+    [
+      { id: "a-id", name: "a", type: "command/shell" },
+      { id: "b-id", name: "b", type: "command/shell", auto: true },
+    ],
+  );
+  const primaryOnly = {
+    findAllGlobal: () =>
+      Promise.resolve([{ definition: definition("a"), type }]),
+  };
+  assertEquals(
+    await readDefinitionTypeEntries(
+      primaryOnly as unknown as Parameters<typeof readDefinitionTypeEntries>[0],
+    ),
+    [{ id: "a-id", name: "a", type: "command/shell" }],
+  );
 });

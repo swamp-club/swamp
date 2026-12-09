@@ -521,6 +521,7 @@ Deno.test("cross-workspace workflow output escapes control characters and termin
       types: [`type${bad}`],
       workflows: [`wf${bad}`],
     },
+    typesFromDefinitions: [`resolved${bad}`],
     workspace: { name: `ws${bad}`, folder: `/repos/f${bad}` },
   });
   const outputs = [
@@ -536,7 +537,9 @@ Deno.test("cross-workspace workflow output escapes control characters and termin
     assertEquals(output.includes("\r"), false, JSON.stringify(output));
   }
   const scrollback = outputs[2];
-  for (const field of ["def", "type", "wf", "k", "v", "desc", "id"]) {
+  for (
+    const field of ["def", "type", "wf", "k", "v", "desc", "id", "resolved"]
+  ) {
     assertStringIncludes(scrollback, field);
   }
 });
@@ -854,4 +857,97 @@ Deno.test("renderCrossWorkspaceWorkflowScrollback: prints a multi-line descripti
     crossResult("infra", "deploy", { description: "first\n\tsecond\n\nthird" }),
   ).split("\n");
   assertEquals(lines.slice(4, 8), ["  first", "      second", "", "  third"]);
+});
+
+Deno.test("createWorkflowSearchRenderer: non-interactive log names the types a workflow reaches through its definitions", async () => {
+  const renderer = createWorkflowSearchRenderer("log", undefined, {
+    interactive: false,
+  });
+  const lines = await captureLog(() =>
+    renderer.handlers().completed({
+      kind: "completed",
+      data: {
+        query: "uses:command",
+        results: [{
+          ...workflow("deploy"),
+          references: { definitions: ["builder"], types: [], workflows: [] },
+          typesFromDefinitions: ["command/shell"],
+        }],
+      },
+    })
+  );
+  assertEquals(lines, [
+    "deploy (1 jobs)\n  uses: builder\n  types via definitions: command/shell",
+    "",
+    "workflows: 1",
+  ]);
+});
+
+Deno.test("matchWorkflowPickerItems: uses:<type> keeps a row that reaches the type through a definition", () => {
+  const items: WorkflowSearchItem[] = [
+    {
+      ...workflow("roll-out"),
+      references: { definitions: ["web"], types: [], workflows: [] },
+      typesFromDefinitions: ["@swamp/kubernetes/deployment"],
+    },
+    workflow("other"),
+  ];
+  assertEquals(
+    matchWorkflowPickerItems(items, "uses:@swamp/kubernetes").matches.map((
+      i,
+    ) => i.name),
+    ["roll-out"],
+  );
+});
+
+Deno.test("cross-workspace workflow output: types via definitions show in scrollback, preview and JSON", () => {
+  const item = crossResult("infra", "deploy", {
+    references: { definitions: ["db"], types: [], workflows: [] },
+    typesFromDefinitions: ["@swamp/aws/rds"],
+  });
+  assertStringIncludes(
+    renderCrossWorkspaceWorkflowScrollback(item),
+    "  types via definitions: @swamp/aws/rds",
+  );
+  assertStringIncludes(
+    sectionsFrame(crossWorkspaceWorkflowPreviewSections(item, 200)),
+    "types via definitions: @swamp/aws/rds",
+  );
+  const json = crossWorkspaceWorkflowSearchJson(crossData([item]));
+  const [result] = json.results as Array<Record<string, unknown>>;
+  assertEquals(result.typesFromDefinitions, ["@swamp/aws/rds"]);
+  const [plain] = crossWorkspaceWorkflowSearchJson(
+    crossData([crossResult("infra", "plain")]),
+  ).results as Array<Record<string, unknown>>;
+  assertEquals("typesFromDefinitions" in plain, false);
+});
+
+Deno.test("cross-workspace workflow output: a workspace whose definitions were not read says so in JSON and the footer", () => {
+  const scanned = [
+    { workspace: "plain", brokenFiles: 0, matched: 1 },
+    {
+      workspace: "big",
+      brokenFiles: 0,
+      matched: 1,
+      unresolvedDefinitionTypes: {
+        reason: "too_large" as const,
+        limit: { name: "files" as const, value: 3 },
+      },
+    },
+    {
+      workspace: "slow",
+      brokenFiles: 0,
+      matched: 0,
+      unresolvedDefinitionTypes: { reason: "timed_out" as const },
+    },
+  ];
+  assertEquals(
+    crossWorkspaceWorkflowSearchJson(crossData([], { scanned })).scanned,
+    scanned,
+  );
+  assertEquals(crossWorkspaceUnsearchedFooter(scanned).map(stripAnsiCode), [
+    "Not searched:",
+    "  big: definitions, so uses:<type> matched only types steps name directly (over the files scan limit of 3)",
+    "  slow: definitions, so uses:<type> matched only types steps name directly (timed out)",
+  ]);
 });

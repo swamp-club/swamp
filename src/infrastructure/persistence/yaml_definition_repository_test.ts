@@ -593,6 +593,33 @@ Deno.test("YamlDefinitionRepository.findByNameGlobal finds definition in seconda
   });
 });
 
+Deno.test("YamlDefinitionRepository.findAllIncludingAutoGlobal lists primary definitions first and marks auto-definitions", async () => {
+  await withTempDir(async (dir) => {
+    const primaryDir = join(dir, "models");
+    const secondaryDir = join(dir, ".swamp", "auto-definitions");
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      primaryDir,
+      secondaryDir,
+    );
+    const secondaryRepo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      secondaryDir,
+      false,
+    );
+    await secondaryRepo.save(testType, createTestDefinition("made-by-a-run"));
+    await repo.save(testType, createTestDefinition("written-by-hand"));
+
+    const all = await repo.findAllIncludingAutoGlobal();
+    assertEquals(
+      all.map((entry) => [entry.definition.name, entry.auto ?? false]),
+      [["written-by-hand", false], ["made-by-a-run", true]],
+    );
+  });
+});
+
 Deno.test("YamlDefinitionRepository.findByNameGlobal prefers primary over secondary", async () => {
   await withTempDir(async (dir) => {
     const primaryDir = join(dir, "models");

@@ -21,6 +21,7 @@ import { Command } from "@cliffy/command";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
+  readDefinitionTypeEntries,
   workflowSearch,
   type WorkflowSearchData,
   type WorkflowSearchDeps,
@@ -179,6 +180,8 @@ export async function workflowSearchAction(
 
   const deps: WorkflowSearchDeps = {
     findAllWorkflows: () => repo.findAll(),
+    findDefinitions: () =>
+      readDefinitionTypeEntries(repoContext.definitionRepo),
     currentWorkspace: createCurrentWorkspaceLookup(repoDir),
     registeredWorkspaceNames: createRegisteredWorkspaceNamesLookup(),
   };
@@ -239,7 +242,7 @@ export const workflowSearchCommand = withRemoteOptions(
     )
     .example("Filter by tag", "swamp workflow search deploy tag:team=platform")
     .example(
-      "Workflows whose steps call a behavior, type or workflow",
+      "Workflows whose steps call a behavior, a type (directly or through a behavior of it) or a workflow",
       "swamp workflow search uses:@swamp/aws/ec2",
     )
     .example(

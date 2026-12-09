@@ -228,6 +228,7 @@ export {
 
 export {
   filterWorkflowSearchItems,
+  readDefinitionTypeEntries,
   workflowSearch,
   type WorkflowSearchData,
   type WorkflowSearchDeps,
@@ -2396,6 +2397,7 @@ export {
   type CrossWorkspaceWorkflowSearchDeps,
   type CrossWorkspaceWorkflowSearchEvent,
   type CrossWorkspaceWorkflowSearchInput,
+  type UnresolvedDefinitionTypes,
 } from "./workspace/cross_workspace_workflow_search.ts";
 export {
   workspaceGet,

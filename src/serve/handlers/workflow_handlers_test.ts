@@ -250,6 +250,7 @@ function makeSearchCtx(
   workflowCount = 5,
   guided: readonly number[] = [],
   decorate: (i: number) => Record<string, unknown> = () => ({}),
+  definitions: { definition: Definition; type: ModelType }[] = [],
 ): ConnectionContext {
   const workflows = Array.from(
     { length: workflowCount },
@@ -280,6 +281,10 @@ function makeSearchCtx(
     ),
     authConfig: { ...searchAuthBase, mode: grants ? "token" : "none" },
     repoContext: {
+      definitionRepo: {
+        findAllGlobal: () => Promise.resolve(definitions),
+        findAllIncludingAutoGlobal: () => Promise.resolve(definitions),
+      },
       workflowRepo: {
         findAll: () => Promise.resolve(workflows),
         findById: (id: string) =>
@@ -488,6 +493,56 @@ Deno.test("handleWorkflowSearch: uses: and tag: filter, and results carry refere
   const tagged = await searchFor({ query: "tag:team=platform" });
   assertEquals(names(tagged, "name"), ["wf-0"]);
   assertEquals(names(tagged, "tags"), [{ team: "platform" }]);
+});
+
+Deno.test("handleWorkflowSearch: uses:<type> reaches a definition's type only when the reader may read the definition", async () => {
+  const callsDefinition = (i: number) => ({
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "s",
+        task: {
+          type: "model_method",
+          modelIdOrName: i === 0 ? "secret-db" : "open-db",
+          methodName: "get",
+        },
+      }],
+    }],
+  });
+  const definitions = [
+    { name: "secret-db", type: "@swamp/aws/rds" },
+    { name: "open-db", type: "command/shell" },
+  ].map(({ name, type }) => ({
+    definition: Definition.create({ name }),
+    type: ModelType.create(type),
+  }));
+  const modelGrant = (pattern: string): Grant => ({
+    ...readGrant(`model-${pattern}`, pattern),
+    resource: { kind: "model", pattern },
+  });
+  const search = async (query: string, grants: Grant[]) => {
+    const { socket, frames } = makeSearchSocket();
+    await handleWorkflowSearch(
+      socket,
+      makeSearchCtx(grants, 1, 2, [], callsDefinition, definitions),
+      "req-types",
+      new AbortController(),
+      searchPrincipal,
+      { query },
+    );
+    return frames[0];
+  };
+
+  const narrow = [readGrant("wf", "*"), modelGrant("open-*")];
+  assertEquals(names(await search("uses:@swamp/aws/rds", narrow), "name"), []);
+  const all = await search("", narrow);
+  assertEquals(names(all, "typesFromDefinitions"), [[], ["command/shell"]]);
+  assertEquals(names(await search("uses:command", narrow), "name"), ["wf-1"]);
+
+  const wide = [readGrant("wf", "*"), modelGrant("*")];
+  assertEquals(names(await search("uses:@swamp/aws/rds", wide), "name"), [
+    "wf-0",
+  ]);
 });
 
 Deno.test("handleWorkflowSearch: total counts matches the reader may see, before paging", async () => {
@@ -2719,10 +2774,14 @@ Deno.test("handleWorkflowSearch: traces the search, its definitions load, author
     ]);
     const search = assertChildren(spans, "swamp.workflow.search", [
       "swamp.workflow.definitions.load",
+      "swamp.workflow.search.definition_types",
     ]);
     assertEquals(search.attributes["search.results"], 5);
     const load = findSpan(spans, "swamp.workflow.definitions.load");
     assertEquals(load.attributes["workflows.count"], 5);
+    const types = findSpan(spans, "swamp.workflow.search.definition_types");
+    assertEquals(types.attributes["definitions.count"], 0);
+    assertEquals(types.attributes["definition_types.considered"], 0);
 
     const authorize = findSpan(spans, "swamp.serve.authorize");
     assertEquals(authorize.attributes["workflow_search.considered"], 5);

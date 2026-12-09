@@ -117,14 +117,14 @@ This works for both naming conventions. The `path` is also returned by
 `swamp workflow search [query] --json` takes the same query language as behavior
 search:
 
-| Query               | Matches                                                            |
-| ------------------- | ------------------------------------------------------------------ |
-| `deploy web`        | every word in the name, id, description or a tag value (any order) |
-| `"web tier"`        | the quoted phrase as one term                                      |
-| `tag:team=platform` | tag `team` with value `platform` (`tag:team` for any value)        |
-| `workspace:infra`   | only when the repo is registered as `infra`                        |
-| `uses:web-server`   | workflows whose steps name that behavior, nested workflow, or type |
-| `uses:@swamp/aws`   | a type or any type below it (`@swamp/aws/ec2`)                     |
+| Query               | Matches                                                                                                    |
+| ------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `deploy web`        | every word in the name, id, description or a tag value (any order)                                         |
+| `"web tier"`        | the quoted phrase as one term                                                                              |
+| `tag:team=platform` | tag `team` with value `platform` (`tag:team` for any value)                                                |
+| `workspace:infra`   | only when the repo is registered as `infra`                                                                |
+| `uses:web-server`   | workflows whose steps name that behavior, nested workflow, or type                                         |
+| `uses:@swamp/aws`   | a type or any type below it (`@swamp/aws/ec2`), named by a step or reached through a behavior of that type |
 
 The query may span several arguments, quoted as you would type them:
 `swamp workflow search deploy "web tier" tag:tier="web tier"` keeps the phrase
@@ -134,8 +134,13 @@ phrase alone.
 
 `uses:` reads steps one level deep and skips a reference written as an
 expression; such a result has `dynamicReferences: true`, so check it with
-`swamp workflow get`. `type:` is plain text here. Results carry `tags`,
-`references` and `dynamicReferences`.
+`swamp workflow get`. A step that calls a behavior by name or id also matches
+`uses:<its type>`; the result lists those types in `typesFromDefinitions`. Over
+`--server`, only behaviors you may read are followed. Across workspaces, a
+workspace whose behaviors could not be read is listed in `scanned` with
+`unresolvedDefinitionTypes`, and matched only the types its steps name. `type:`
+is plain text here. Results carry `tags`, `references`, `typesFromDefinitions`
+and `dynamicReferences`.
 
 To check whether another registered workspace already has a workflow for the
 task, or which workflows anywhere call a behavior, search with

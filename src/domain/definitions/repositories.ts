@@ -81,10 +81,11 @@ export interface DefinitionRepository {
 
   /**
    * one scan for a caller that needs findAllByIdGlobal for many ids: it groups
-   * this by id instead of scanning once per id
+   * this by id instead of scanning once per id. Primary definitions come
+   * first; auto-definitions are marked.
    */
   findAllIncludingAutoGlobal?(): Promise<
-    { definition: Definition; type: ModelType }[]
+    { definition: Definition; type: ModelType; auto?: true }[]
   >;
 
   /**

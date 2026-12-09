@@ -60,6 +60,7 @@ import type {
   CrossWorkspaceWorkflowScanned,
   CrossWorkspaceWorkflowSearchData,
   CrossWorkspaceWorkflowSearchEvent,
+  UnresolvedDefinitionTypes,
 } from "../../libswamp/workspace/cross_workspace_workflow_search.ts";
 import type { UnsearchedWorkflowFolder } from "../../domain/workflows/workspace_workflow_source.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
@@ -135,6 +136,14 @@ function formatUses(item: { references?: WorkflowReferences }): string {
   if (!refs) return "";
   return [...refs.definitions, ...refs.types, ...refs.workflows].map(esc)
     .join(", ");
+}
+
+const TYPES_FROM_DEFINITIONS_LABEL = "types via definitions";
+
+function formatTypesFromDefinitions(
+  item: { typesFromDefinitions?: readonly string[] },
+): string {
+  return (item.typesFromDefinitions ?? []).map(esc).join(", ");
 }
 
 function formatTags(tags: Readonly<Record<string, string>> | undefined) {
@@ -307,6 +316,14 @@ function renderWorkflowPreview(
         <Text key="uses" dimColor wrap="truncate-end">{`uses: ${uses}`}</Text>,
       );
     }
+    const viaDefinitions = formatTypesFromDefinitions(item);
+    if (viaDefinitions) {
+      lines.push(
+        <Text key="via" dimColor wrap="truncate-end">
+          {`${TYPES_FROM_DEFINITIONS_LABEL}: ${viaDefinitions}`}
+        </Text>,
+      );
+    }
     if (item.dynamicReferences) {
       lines.push(
         <Text key="dynamic" dimColor wrap="truncate-end">
@@ -348,6 +365,12 @@ function renderWorkflowScrollback(
     if (tags) lines.push(`${INDENT_2}tags: ${tags}`);
     const uses = formatUses(item);
     if (uses) lines.push(`${INDENT_2}uses: ${uses}`);
+    const viaDefinitions = formatTypesFromDefinitions(item);
+    if (viaDefinitions) {
+      lines.push(
+        `${INDENT_2}${TYPES_FROM_DEFINITIONS_LABEL}: ${viaDefinitions}`,
+      );
+    }
     if (item.dynamicReferences) {
       lines.push(`${INDENT_2}${DYNAMIC_REFERENCES_NOTE}`);
     }
@@ -416,6 +439,9 @@ export function crossWorkspaceWorkflowSearchJson(
         types: [...r.references.types],
         workflows: [...r.references.workflows],
       },
+      ...(r.typesFromDefinitions !== undefined
+        ? { typesFromDefinitions: [...r.typesFromDefinitions] }
+        : {}),
       dynamicReferences: r.dynamicReferences,
     })),
     scanned: data.scanned.map((s) => ({
@@ -424,6 +450,21 @@ export function crossWorkspaceWorkflowSearchJson(
       matched: s.matched,
       ...(s.unsearched !== undefined
         ? { unsearched: s.unsearched.map(unsearchedJson) }
+        : {}),
+      ...(s.unresolvedDefinitionTypes !== undefined
+        ? {
+          unresolvedDefinitionTypes: {
+            reason: s.unresolvedDefinitionTypes.reason,
+            ...(s.unresolvedDefinitionTypes.limit !== undefined
+              ? {
+                limit: {
+                  name: s.unresolvedDefinitionTypes.limit.name,
+                  value: s.unresolvedDefinitionTypes.limit.value,
+                },
+              }
+              : {}),
+          },
+        }
         : {}),
     })),
     skipped: data.skipped.map((s) => ({
@@ -469,15 +510,38 @@ function unsearchedText(folder: UnsearchedWorkflowFolder): string {
   }
 }
 
+function unresolvedText(unresolved: UnresolvedDefinitionTypes): string {
+  const why = (() => {
+    switch (unresolved.reason) {
+      case "too_large":
+        return unresolved.limit !== undefined
+          ? `over the ${unresolved.limit.name} scan limit of ${unresolved.limit.value}`
+          : "over a scan limit";
+      case "timed_out":
+        return "timed out";
+      default:
+        return "could not be read";
+    }
+  })();
+  return `definitions, so uses:<type> matched only types steps name directly (${why})`;
+}
+
 /** workspaces searched only in part, which the shared footer cannot name */
 export function crossWorkspaceUnsearchedFooter(
   scanned: readonly CrossWorkspaceWorkflowScanned[],
 ): string[] {
-  const partial = scanned.filter((s) => s.unsearched !== undefined);
+  const partial = scanned.filter((s) =>
+    s.unsearched !== undefined || s.unresolvedDefinitionTypes !== undefined
+  );
   if (partial.length === 0) return [];
   const lines = [yellow("Not searched:")];
   for (const s of partial) {
-    const what = (s.unsearched ?? []).map(unsearchedText).join(", ");
+    const what = [
+      ...(s.unsearched ?? []).map(unsearchedText),
+      ...(s.unresolvedDefinitionTypes !== undefined
+        ? [unresolvedText(s.unresolvedDefinitionTypes)]
+        : []),
+    ].join(", ");
     lines.push(`${INDENT_2}${esc(s.workspace)}: ${what}`);
   }
   return lines;
@@ -522,6 +586,14 @@ export function crossWorkspaceWorkflowPreviewSections(
   if (uses) {
     body.push(
       <Text key="uses" dimColor wrap="truncate-end">uses: {uses}</Text>,
+    );
+  }
+  const viaDefinitions = formatTypesFromDefinitions(item);
+  if (viaDefinitions) {
+    body.push(
+      <Text key="via" dimColor wrap="truncate-end">
+        {TYPES_FROM_DEFINITIONS_LABEL}: {viaDefinitions}
+      </Text>,
     );
   }
   if (item.dynamicReferences) {
@@ -574,6 +646,10 @@ export function renderCrossWorkspaceWorkflowScrollback(
   if (tags) lines.push(`${INDENT_2}tags: ${tags}`);
   const uses = formatUses(item);
   if (uses) lines.push(`${INDENT_2}uses: ${uses}`);
+  const viaDefinitions = formatTypesFromDefinitions(item);
+  if (viaDefinitions) {
+    lines.push(`${INDENT_2}${TYPES_FROM_DEFINITIONS_LABEL}: ${viaDefinitions}`);
+  }
   if (item.dynamicReferences) {
     lines.push(`${INDENT_2}${DYNAMIC_REFERENCES_NOTE}`);
   }

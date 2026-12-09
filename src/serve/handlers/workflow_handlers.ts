@@ -109,6 +109,7 @@ import { workflowSchema } from "../../libswamp/workflows/schema.ts";
 import { workflowsDirFor } from "../../libswamp/workflows/broken_workflow.ts";
 import {
   filterWorkflowSearchItems,
+  readDefinitionTypeEntries,
   workflowSearch,
   type WorkflowSearchDeps,
   type WorkflowSearchItem,
@@ -923,9 +924,29 @@ export async function handleWorkflowSearch(
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
+    const canonical = canonicalResources(ctx);
     const deps: WorkflowSearchDeps = {
       findAllWorkflows: () => ctx.repoContext.workflowRepo.findAll(),
       currentWorkspace: createCurrentWorkspaceLookup(ctx.repoDir),
+      // narrowed before matching: a uses:<type> match would otherwise tell the
+      // caller the type of a definition it may not read
+      findDefinitions: async () => {
+        const entries = await readDefinitionTypeEntries(
+          ctx.repoContext.definitionRepo,
+        );
+        const readable = await filterByResources(
+          entries,
+          (entry) => canonical.model(entry.id, entry.name, entry.type),
+          socket,
+          principal,
+          "read",
+          ctx,
+        );
+        setActiveSpanAttributes({
+          "definition_types.considered": entries.length,
+        });
+        return readable;
+      },
     };
 
     let result: Record<string, unknown> | undefined;
@@ -948,7 +969,6 @@ export async function handleWorkflowSearch(
     }
 
     const data = (result ?? {}) as { results?: WorkflowSearchItem[] };
-    const canonical = canonicalResources(ctx);
     const matched = filterWorkflowSearchItems(
       data.results ?? [],
       payload?.query,

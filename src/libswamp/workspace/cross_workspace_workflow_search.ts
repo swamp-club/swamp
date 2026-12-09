@@ -18,6 +18,15 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { BehaviorWorkspace } from "../../domain/models/behavior_summary.ts";
+import type {
+  WorkspaceBehaviorSource,
+  WorkspaceScanLimit,
+  WorkspaceSkipReason,
+} from "../../domain/models/workspace_behavior_source.ts";
+import {
+  DefinitionTypeLookup,
+  typesThroughDefinitions,
+} from "../../domain/workflows/definition_types.ts";
 import { matchWorkflow } from "../../domain/workflows/workflow_match.ts";
 import {
   printWorkflowQuery,
@@ -26,6 +35,7 @@ import {
 import type { WorkflowSummary } from "../../domain/workflows/workflow_summary.ts";
 import type {
   UnsearchedWorkflowFolder,
+  WorkspaceWorkflows,
   WorkspaceWorkflowSource,
 } from "../../domain/workflows/workspace_workflow_source.ts";
 import type {
@@ -39,8 +49,10 @@ import {
 import {
   DEFAULT_DEFINITION_SCAN_LIMITS,
   type DefinitionScanLimits,
+  DefinitionScanSource,
 } from "../../infrastructure/persistence/definition_scan_source.ts";
 import { behaviorIndexPath } from "../../infrastructure/persistence/behavior_index.ts";
+import { IndexedBehaviorSource } from "../../infrastructure/persistence/indexed_behavior_source.ts";
 import { IndexedWorkflowSource } from "../../infrastructure/persistence/indexed_workflow_source.ts";
 import { getSwampDataDir } from "../../infrastructure/persistence/paths.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
@@ -73,11 +85,22 @@ import {
 export interface CrossWorkspaceWorkflowResult extends WorkflowSummary {
   readonly workspace: BehaviorWorkspace;
   readonly trusted: boolean;
+  /** absent when the workspace's definitions were not read */
+  readonly typesFromDefinitions?: readonly string[];
+}
+
+/** why a workspace's definitions were not read, so uses:<type> saw only types its steps name */
+export interface UnresolvedDefinitionTypes {
+  readonly reason: WorkspaceSkipReason | "timed_out";
+  /** set only for too_large */
+  readonly limit?: WorkspaceScanLimit;
 }
 
 export interface CrossWorkspaceWorkflowScanned extends CrossWorkspaceScanned {
   /** absent when every folder that may hold workflows was searched */
   readonly unsearched?: readonly UnsearchedWorkflowFolder[];
+  /** absent when the workspace's definitions were read */
+  readonly unresolvedDefinitionTypes?: UnresolvedDefinitionTypes;
 }
 
 export interface CrossWorkspaceWorkflowSearchData {
@@ -104,6 +127,8 @@ export interface CrossWorkspaceWorkflowSearchInput {
 export interface CrossWorkspaceWorkflowSearchDeps {
   readonly registryAccess: WorkspaceRegistryAccess;
   readonly source: WorkspaceWorkflowSource;
+  /** reads the definitions uses:<type> resolves steps' definition names through; without it they are not resolved */
+  readonly behaviors?: WorkspaceBehaviorSource;
   readonly concurrency: number;
   readonly scanTimeoutMs: number;
   /** drops what a source caches for workspaces no longer registered; must touch no workspace folder, and never changes results */
@@ -125,22 +150,115 @@ export function createCrossWorkspaceWorkflowSearchDeps(
   } = {},
 ): CrossWorkspaceWorkflowSearchDeps & Disposable {
   const dataDir = options.dataDir ?? getSwampDataDir();
-  const source = new IndexedWorkflowSource({
-    indexPath: behaviorIndexPath(dataDir),
-    limits: options.limits ?? DEFAULT_DEFINITION_SCAN_LIMITS,
+  const limits = options.limits ?? DEFAULT_DEFINITION_SCAN_LIMITS;
+  const index = {
     ...(options.indexClock !== undefined ? { now: options.indexClock } : {}),
     ...(options.indexBusyTimeoutMs !== undefined
       ? { index: { busyTimeoutMs: options.indexBusyTimeoutMs } }
       : {}),
+  };
+  const source = new IndexedWorkflowSource({
+    indexPath: behaviorIndexPath(dataDir),
+    limits,
+    ...index,
+  });
+  const behaviors = new IndexedBehaviorSource({
+    indexPath: behaviorIndexPath(dataDir),
+    scan: new DefinitionScanSource(limits),
+    ...index,
   });
   return {
     registryAccess: crossWorkspaceRegistryAccess(dataDir, options.configDir),
     source,
-    forgetUnregistered: (registered) => source.forgetUnregistered(registered),
+    behaviors,
+    forgetUnregistered: (registered) => {
+      source.forgetUnregistered(registered);
+      behaviors.forgetUnregistered(registered);
+    },
     concurrency: DEFAULT_CROSS_WORKSPACE_SCAN_CONCURRENCY,
     scanTimeoutMs: DEFAULT_CROSS_WORKSPACE_SCAN_TIMEOUT_MS,
-    [Symbol.dispose]: () => source[Symbol.dispose](),
+    [Symbol.dispose]: () => {
+      try {
+        source[Symbol.dispose]();
+      } finally {
+        behaviors[Symbol.dispose]();
+      }
+    },
   };
+}
+
+type DefinitionTypes =
+  | { readonly kind: "resolved"; readonly lookup: DefinitionTypeLookup }
+  | { readonly kind: "unresolved"; readonly why: UnresolvedDefinitionTypes }
+  | { readonly kind: "not_read" };
+
+type WorkspaceRead =
+  | Exclude<WorkspaceWorkflows, { readonly kind: "scanned" }>
+  | (Extract<WorkspaceWorkflows, { readonly kind: "scanned" }> & {
+    readonly definitionTypes: DefinitionTypes;
+  });
+
+// ends before the workspace's own timeout, so a slow definition read costs
+// only resolution and never the workflows already found
+function definitionReadBudgetMs(scanTimeoutMs: number): number {
+  return Math.floor(scanTimeoutMs * 3 / 4);
+}
+
+async function readDefinitionTypes(
+  behaviors: WorkspaceBehaviorSource,
+  workspace: BehaviorWorkspace,
+  signal: AbortSignal,
+  budgetMs: number,
+): Promise<DefinitionTypes> {
+  const outOfTime = new AbortController();
+  const timer = setTimeout(() => outOfTime.abort(), budgetMs);
+  try {
+    const read = await behaviors.summaries(
+      workspace,
+      AbortSignal.any([signal, outOfTime.signal]),
+    );
+    if (read.kind === "scanned") {
+      return {
+        kind: "resolved",
+        lookup: DefinitionTypeLookup.of(read.summaries),
+      };
+    }
+    if (read.kind === "skipped") {
+      return {
+        kind: "unresolved",
+        why: {
+          reason: read.reason,
+          ...(read.limit !== undefined ? { limit: read.limit } : {}),
+        },
+      };
+    }
+    return { kind: "unresolved", why: { reason: "timed_out" } };
+  } catch {
+    return { kind: "unresolved", why: { reason: "unreadable" } };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readWorkspace(
+  deps: CrossWorkspaceWorkflowSearchDeps,
+  workspace: BehaviorWorkspace,
+  signal: AbortSignal,
+): Promise<WorkspaceRead> {
+  const behaviors = deps.behaviors;
+  const [workflows, definitionTypes] = await Promise.all([
+    deps.source.summaries(workspace, signal),
+    behaviors === undefined
+      ? Promise.resolve<DefinitionTypes>({ kind: "not_read" })
+      : readDefinitionTypes(
+        behaviors,
+        workspace,
+        signal,
+        definitionReadBudgetMs(deps.scanTimeoutMs),
+      ),
+  ]);
+  if (workflows.kind !== "scanned") return workflows;
+  return { ...workflows, definitionTypes };
 }
 
 function compareResults(
@@ -195,7 +313,7 @@ export async function* crossWorkspaceWorkflowSearch(
         const { entry, outcome } of scanEachWorkspace(
           ctx,
           chosen,
-          (workspace, signal) => deps.source.summaries(workspace, signal),
+          (workspace, signal) => readWorkspace(deps, workspace, signal),
           { concurrency: deps.concurrency, scanTimeoutMs: deps.scanTimeoutMs },
         )
       ) {
@@ -205,9 +323,22 @@ export async function* crossWorkspaceWorkflowSearch(
             folder: outcome.workspace.folder,
           };
           const trusted = registry.isTrusted(entry.path);
+          const types = outcome.definitionTypes;
           let matched = 0;
           for (const summary of outcome.summaries) {
-            const result = { ...summary, workspace, trusted };
+            const result: CrossWorkspaceWorkflowResult = {
+              ...summary,
+              workspace,
+              trusted,
+              ...(types.kind === "resolved"
+                ? {
+                  typesFromDefinitions: typesThroughDefinitions(
+                    summary.references,
+                    types.lookup,
+                  ),
+                }
+                : {}),
+            };
             if (!matchWorkflow(input.query, result)) continue;
             results.push(result);
             matched++;
@@ -218,6 +349,9 @@ export async function* crossWorkspaceWorkflowSearch(
             matched,
             ...(outcome.unsearched !== undefined
               ? { unsearched: outcome.unsearched }
+              : {}),
+            ...(types.kind === "unresolved"
+              ? { unresolvedDefinitionTypes: types.why }
               : {}),
           };
           scanned.push(data);
