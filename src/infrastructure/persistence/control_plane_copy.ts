@@ -187,8 +187,8 @@ function markPath(dir: string): string {
 }
 
 /**
- * the mark serve's import also leaves; setup records the target it moved to,
- * so only a setup to that same target skips the copy
+ * the mark serve's import also leaves; while it is present the local plane
+ * is stale, and setup copies none of it
  */
 export async function controlPlaneMovedTo(
   dir: string,

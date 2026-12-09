@@ -875,15 +875,12 @@ async function* setupV3Extension(
     }
   }
 
-  // a v3 datastore starts with an empty control plane, so keys there would be
-  // left behind
+  // serve's v3 import moves the repo's own .swamp/_control at its first boot;
+  // an outside datastore's plane it never reads would be left behind
   for (
-    const dir of [
-      swampPath(input.repoDir),
-      ...(!input.skipMigration && input.outgoingDatastorePath
-        ? [input.outgoingDatastorePath]
-        : []),
-    ]
+    const dir of !input.skipMigration && input.outgoingDatastorePath
+      ? [input.outgoingDatastorePath]
+      : []
   ) {
     const keys = await controlPlaneMovedTo(swampPath(input.repoDir)) !==
         undefined
