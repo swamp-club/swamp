@@ -507,7 +507,6 @@ Deno.test("datastore setup: filesystem to a bucket, back to filesystem, then ano
 
 const encodeText = (text: string) => new TextEncoder().encode(text);
 
-/** a store bound to the remote plane the setup wrote into */
 async function planeOf(
   remote: ReturnType<typeof createInMemoryRemote>,
   dir: string,

@@ -268,7 +268,8 @@ const DATASTORE_PATH_PREFIXES = [
 /**
  * the remote plane is authoritative: the repo's own _control is set aside by
  * rename, never merged or deleted; an outside datastore's plane is never moved,
- * since other repositories may read it, so one that holds anything refuses
+ * since other repositories may read it: writing waits or retention into one that
+ * already holds files refuses
  */
 export async function writeControlPlaneToFilesystem(
   source: ReadonlyMap<string, Uint8Array>,
