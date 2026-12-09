@@ -2043,3 +2043,132 @@ Deno.test("serve host: a root workspace whose folder is inside the state folder 
   );
   assertEquals(port.children.length, 0);
 });
+
+async function writeServeEnv(
+  folder: string,
+  text: string,
+  mode = 0o600,
+): Promise<void> {
+  await Deno.mkdir(join(folder, ".swamp"), { recursive: true });
+  const path = join(folder, ".swamp", "serve.env");
+  await Deno.writeTextFile(path, text, { mode });
+  // the umask may have narrowed a wider mode the test asked for
+  if (Deno.build.os !== "windows") await Deno.chmod(path, mode);
+}
+
+/** start() with a host environment, and on Windows a privacy check that passes, as temp ACLs vary */
+async function startWithEnv(
+  h: HostDirs,
+  yaml: string,
+  port: StandInPort,
+  childEnv: Record<string, string>,
+): Promise<ServeHost> {
+  await Deno.writeTextFile(join(h.configDir, "host.yaml"), yaml);
+  return await startServeHost({
+    config: HostConfig.parse(
+      yaml,
+      hostLayout({ configDir: h.configDir, dataDir: h.dataDir }),
+    ),
+    processPort: port,
+    childEnv,
+    workspaceStore: hostWorkspaceStore({
+      dataDir: h.dataDir,
+      configDir: h.configDir,
+    }),
+    configuredParent: hostConfiguredParent(h.configDir),
+    rescanMs: RESCAN_MS,
+    ...(Deno.build.os === "windows"
+      ? { checkEnvFilePrivate: () => Promise.resolve({ ok: true } as const) }
+      : {}),
+  });
+}
+
+Deno.test("serve host: two workspaces each start with their own value for one variable, and one with no file gets the host's", async () => {
+  await using h = await hostDirs();
+  await makeRepo(join(h.configDir, "root-repo"));
+  await writeServeEnv(
+    join(h.configDir, "root-repo"),
+    "TEAM_ACCOUNT=root-should-not-see-this\n",
+  );
+  const alpha = await makeWorkspace(h, "alpha");
+  const beta = await makeWorkspace(h, "beta");
+  await makeWorkspace(h, "plain");
+  await writeServeEnv(alpha, "TEAM_ACCOUNT=alpha-account\nTZ=Asia/Tokyo\n");
+  await writeServeEnv(beta, "export TEAM_ACCOUNT='beta-account'\n");
+  const port = new StandInPort();
+  const host = await startWithEnv(
+    h,
+    "address: http://127.0.0.1\nlisten: {port: 0}\nroot: root-repo",
+    port,
+    { PATH: "/usr/bin", TEAM_ACCOUNT: "host-account", TZ: "UTC" },
+  );
+  try {
+    const envOf = (serve: string) => port.of(serve)[0].spec.env;
+    assertEquals(envOf("workspace:alpha"), {
+      PATH: "/usr/bin",
+      TEAM_ACCOUNT: "alpha-account",
+      TZ: "Asia/Tokyo",
+    });
+    assertEquals(envOf("workspace:beta"), {
+      PATH: "/usr/bin",
+      TEAM_ACCOUNT: "beta-account",
+      TZ: "UTC",
+    });
+    const hostEnv = {
+      PATH: "/usr/bin",
+      TEAM_ACCOUNT: "host-account",
+      TZ: "UTC",
+    };
+    assertEquals(envOf("workspace:plain"), hostEnv);
+    assertEquals(envOf("root"), hostEnv);
+  } finally {
+    await host.shutdown();
+  }
+});
+
+Deno.test({
+  name:
+    "serve host: a workspace whose environment file others can read is not started and its status says why, until the file is made private",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await using h = await hostDirs();
+    await makeRepo(join(h.configDir, "root-repo"));
+    const exposed = await makeWorkspace(h, "exposed");
+    await makeWorkspace(h, "fine");
+    await writeServeEnv(exposed, "CLOUD_TOKEN=team-secret\n", 0o644);
+    const port = new StandInPort();
+    const host = await startWithEnv(
+      h,
+      "address: http://127.0.0.1\nlisten: {port: 0}\nroot: root-repo",
+      port,
+      { PATH: "/usr/bin" },
+    );
+    try {
+      await waitFor(
+        () => port.of("workspace:fine").length > 0,
+        "the other workspace to start",
+      );
+      assertEquals(port.of("workspace:exposed").length, 0);
+      await waitFor(async () => {
+        const reason = (await readStatus(h, "exposed"))?.reason;
+        return typeof reason === "string" && reason.includes("serve.env");
+      }, "the status to name the environment file");
+      const reason = String((await readStatus(h, "exposed"))?.reason);
+      assert(reason.includes("insecure permissions"), reason);
+      assertEquals(reason.split("serve.env").length - 1, 1, reason);
+      assert(!reason.includes("team-secret"), reason);
+
+      await Deno.chmod(join(exposed, ".swamp", "serve.env"), 0o600);
+      await waitFor(
+        () => port.of("workspace:exposed").length > 0,
+        "the workspace to start once its file is private",
+      );
+      assertEquals(
+        port.of("workspace:exposed")[0].spec.env.CLOUD_TOKEN,
+        "team-secret",
+      );
+    } finally {
+      await host.shutdown();
+    }
+  },
+});

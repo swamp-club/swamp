@@ -221,7 +221,7 @@ export async function withHostRoot(
       const rescan = async () => {
         const scan = await scanWorkspaces(workspacesDir);
         const reads = await readWantedFiles(wanted, scan);
-        reconciler.reconcile(scan, reads, await roster.read(reads));
+        reconciler.reconcile(scan, reads, await roster.read(reads), new Map());
         await reconciler.drain();
         await statusWriter.drain();
       };

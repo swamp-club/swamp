@@ -21,7 +21,12 @@ import { assertEquals } from "@std/assert";
 import { resolve } from "@std/path";
 import { mergeServeOptions } from "../serve_config.ts";
 import { SERVE_ENV_MAP } from "../serve_env_map.ts";
-import { hostChildEnv, withheldServeSettings } from "./child_env.ts";
+import {
+  hostChildEnv,
+  isHostControlledEnvName,
+  withheldServeSettings,
+  withWorkspaceEnv,
+} from "./child_env.ts";
 
 const HOST_CWD = resolve("host-cwd");
 const PINNED = {
@@ -169,4 +174,73 @@ Deno.test("hostChildEnv: a workspace's stricter serve.yaml policy holds against 
     (name) => env[name],
   );
   assertEquals(merged.approveRequiresExplicitGrant, true);
+});
+
+Deno.test("isHostControlledEnvName: every name the host drops or pins, in any case, and no other", () => {
+  for (
+    const name of [
+      "SWAMP_REPO_DIR",
+      "SWAMP_DATASTORE",
+      "swamp_home",
+      "SWAMP_CONFIG_DIR",
+      "SWAMP_SERVE_CERT_FILE",
+      "SWAMP_SERVE_KEY_FILE",
+      "SWAMP_OAUTH_CLIENT_SECRET",
+      "SWAMP_OAUTH_CLIENT_SECRET_FILE",
+      ...Object.values(SERVE_ENV_MAP).filter((name) =>
+        name !== "SWAMP_CA_CERT"
+      ),
+    ]
+  ) {
+    assertEquals(isHostControlledEnvName(name), true, name);
+  }
+  for (
+    const name of [
+      "PATH",
+      "TZ",
+      "KUBECONFIG",
+      "AWS_ACCESS_KEY_ID",
+      "SWAMP_CA_CERT",
+      "SWAMP_API_KEY_FILE",
+      "SWAMP_NO_TELEMETRY",
+    ]
+  ) {
+    assertEquals(isHostControlledEnvName(name), false, name);
+  }
+});
+
+Deno.test("withWorkspaceEnv: a workspace's values add to and override the inherited ones", () => {
+  assertEquals(
+    withWorkspaceEnv(
+      { PATH: "/usr/bin", TZ: "UTC", SWAMP_HOME: "/data/swamp" },
+      { TZ: "Asia/Tokyo", KUBECONFIG: "/team/kube" },
+      "linux",
+    ),
+    {
+      PATH: "/usr/bin",
+      TZ: "Asia/Tokyo",
+      SWAMP_HOME: "/data/swamp",
+      KUBECONFIG: "/team/kube",
+    },
+  );
+});
+
+Deno.test("withWorkspaceEnv: an empty overlay leaves the inherited environment as it is", () => {
+  const inherited = { PATH: "/usr/bin", TZ: "UTC" };
+  assertEquals(withWorkspaceEnv(inherited, {}, "linux"), inherited);
+});
+
+Deno.test("withWorkspaceEnv: on Windows a name replaces an inherited one spelled in another case", () => {
+  assertEquals(
+    withWorkspaceEnv(
+      { Path: "C:\\Windows", TZ: "UTC" },
+      { PATH: "C:\\team" },
+      "windows",
+    ),
+    { TZ: "UTC", PATH: "C:\\team" },
+  );
+  assertEquals(
+    withWorkspaceEnv({ Path: "a" }, { PATH: "b" }, "linux"),
+    { Path: "a", PATH: "b" },
+  );
 });

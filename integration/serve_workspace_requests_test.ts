@@ -222,7 +222,12 @@ async function withRoot(fn: (root: Root) => Promise<void>): Promise<void> {
         rescan: async () => {
           const scan = await scanWorkspaces(workspacesDir);
           const reads = await readWantedFiles(wantedRepository, scan);
-          reconciler.reconcile(scan, reads, await roster.read(reads));
+          reconciler.reconcile(
+            scan,
+            reads,
+            await roster.read(reads),
+            new Map(),
+          );
         },
         tokenCtx: () =>
           createServeCtx(repo, [ROOT_ADMIN_GRANT("alice")], {
