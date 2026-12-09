@@ -2401,6 +2401,14 @@ gone. After a crash, the reconciliation loop handles the dead instance once
 
 ## Lifecycle and operations
 
+- **Which build is running.** The dashboard asks `server.version` once per
+  connection. The System page shows the version, the git SHA and the start
+  time (now less the health snapshot's `uptimeMs`); the sidebar footer shows
+  the version, with the rest on hover. A serve that refuses the request (an
+  operator listed it in `restrictedCommands`) shows no version or SHA. The version comes from the socket and
+  the start time from the health stream, so behind a load balancer that does
+  not pin both to one member they can describe different members during a
+  rolling upgrade.
 - **Process guards.** `installUnhandledRejectionGuard` swallows unhandled
   rejections and uncaught errors from extension code so the daemon stays up
   (`src/serve/unhandled_rejection_guard.ts`). The open-file limit is raised at

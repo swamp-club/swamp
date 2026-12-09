@@ -39,6 +39,10 @@ import {
   WORKER_SUMMARY_KEYS,
 } from "./PageSkeletons.tsx";
 import { RouteLink } from "../components/RouteLink.tsx";
+import { ServerVersionRows } from "../components/ServerVersionRows.tsx";
+import { deploymentPill } from "./deployment_pill.ts";
+import { formatLatency } from "../lib/format.ts";
+import type { ServerVersion } from "../client/server_version.ts";
 
 interface ClusterInstance {
   instanceId: string;
@@ -65,7 +69,11 @@ interface WorkerInfo {
 }
 
 export function System(
-  { health, denied }: { health: HealthSnapshot | null; denied: boolean },
+  { health, denied, serverVersion = null }: {
+    health: HealthSnapshot | null;
+    denied: boolean;
+    serverVersion?: ServerVersion | null;
+  },
 ) {
   const healthState = healthViewState(health, denied);
   const clusterReq = useRequest("cluster.instances");
@@ -247,13 +255,7 @@ export function System(
           <div className="panel">
             <div className="panel-header">
               <div className="panel-title">Deployment</div>
-              <StatusPill
-                status={health.deploymentMode === "durable"
-                  ? "succeeded"
-                  : health.deploymentMode === "durable (limited)"
-                  ? "suspended"
-                  : "cancelled"}
-              />
+              <StatusPill {...deploymentPill(health.deploymentMode)} />
             </div>
             <div className="system-kv-list">
               <div className="sys-row system-kv-row">
@@ -286,6 +288,10 @@ export function System(
                   )}
                 </span>
               </div>
+              <ServerVersionRows
+                serverVersion={serverVersion}
+                uptimeMs={health.uptimeMs}
+              />
               {(!health.components || health.components.length === 0) && (
                 <div className="sys-row system-kv-row">
                   <span className="sys-key">components</span>
@@ -302,7 +308,7 @@ export function System(
                       {c.healthy ? "healthy" : c.message ?? "unhealthy"}
                       {c.latencyMs !== undefined && c.latencyMs > 0 && (
                         <span className="system-component-latency">
-                          {c.latencyMs}ms
+                          {formatLatency(c.latencyMs)}
                         </span>
                       )}
                     </span>

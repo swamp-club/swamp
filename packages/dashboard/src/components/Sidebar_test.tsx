@@ -22,7 +22,16 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryStorage } from "../client/memory_storage_test_helpers.ts";
-import { Sidebar, workspaceSwitcherKind } from "./Sidebar.tsx";
+import {
+  serverVersionTitle,
+  Sidebar,
+  workspaceSwitcherKind,
+} from "./Sidebar.tsx";
+import {
+  type ServerVersion,
+  serverVersionFrom,
+} from "../client/server_version.ts";
+import type { HealthSnapshot } from "../client/useHealthStream.ts";
 import { NAV_ICONS } from "./nav_icons.tsx";
 import type { LogoutStep } from "./logout_confirm.ts";
 
@@ -37,13 +46,16 @@ function render(
     swampifyVisible?: boolean;
     appCount?: number;
     canReviewApps?: boolean;
+    serverVersion?: ServerVersion | null;
+    health?: HealthSnapshot | null;
   } = {},
 ): string {
   return renderToStaticMarkup(
     <Sidebar
       activeView="overview"
       onNavigate={() => {}}
-      health={null}
+      health={options.health ?? null}
+      serverVersion={options.serverVersion}
       approvalCount={0}
       agentSessionsVisible={options.agentSessionsVisible}
       swampifyVisible={options.swampifyVisible}
@@ -149,4 +161,60 @@ Deno.test("workspaceSwitcherKind: the local hub's list on a local workspace page
   // before /auth/info answers, a local page is not yet known to be local
   assertEquals(kind("repo1", false, false, null), null);
   assertEquals(kind(null, false, true, null), null);
+});
+
+const RELEASE = serverVersionFrom({
+  version: "20261207.185327.0-sha.acf28990",
+  gitSha: "acf28990",
+})!;
+
+Deno.test("Sidebar: the footer shows the version, leaving the SHA to the tooltip", () => {
+  const html = render({ serverVersion: RELEASE });
+  assertStringIncludes(
+    html,
+    '<span class="sidebar-meta-label">version:</span> 20261207.185327.0<',
+  );
+  assert(!html.includes("sha:"));
+  assertStringIncludes(
+    html,
+    'title="swamp 20261207.185327.0-sha.acf28990 (acf28990)"',
+  );
+});
+
+Deno.test("Sidebar: the footer labels the instance id and uptime", () => {
+  const html = render({
+    health: {
+      instanceId: "f62ed8ff-0000-4000-8000-000000000000",
+      uptimeMs: 297_000,
+      ready: true,
+    } as HealthSnapshot,
+  });
+  assertStringIncludes(
+    html,
+    '<span class="sidebar-meta-label">instance:</span> f62ed8ff<',
+  );
+  assertStringIncludes(
+    html,
+    '<span class="sidebar-meta-label">up:</span> 4m 57s<',
+  );
+});
+
+Deno.test("Sidebar: the footer shows no version line when serve gave none", () => {
+  assert(!render({ serverVersion: null }).includes("sidebar-version"));
+  assert(!render().includes("sidebar-version"));
+});
+
+Deno.test("serverVersionTitle: adds when the instance started", () => {
+  const now = Date.UTC(2026, 11, 9, 15, 0);
+  const health = { uptimeMs: 3 * 3_600_000 } as HealthSnapshot;
+  const title = serverVersionTitle(RELEASE, health, now);
+  assert(
+    title.startsWith(
+      "swamp 20261207.185327.0-sha.acf28990 (acf28990), started ",
+    ),
+  );
+  assertEquals(
+    serverVersionTitle(serverVersionFrom({ version: "1.2.3" })!, null, now),
+    "swamp 1.2.3",
+  );
 });

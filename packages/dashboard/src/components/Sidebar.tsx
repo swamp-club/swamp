@@ -22,7 +22,11 @@ import type { HealthSnapshot } from "../client/useHealthStream.ts";
 import type { View } from "../types.ts";
 import { buildPath, isPlainLeftClick } from "../routes.ts";
 import { BEHAVIORS_LABEL } from "../lib/behavior_labels.ts";
-import { formatCompactCount, formatDuration } from "../lib/format.ts";
+import {
+  formatCompactCount,
+  formatDuration,
+  formatShortDateTime,
+} from "../lib/format.ts";
 import { Logo } from "./Logo.tsx";
 import { useBrandName } from "../theme/useCustomTheme.ts";
 import { NavIcon } from "./nav_icons.tsx";
@@ -40,6 +44,10 @@ import {
 } from "./logout_confirm.ts";
 import { PAGE_WORKSPACE } from "../client/workspace_path.ts";
 import { APPS_BASE } from "../apps/apps_routes.ts";
+import {
+  instanceStartedAt,
+  type ServerVersion,
+} from "../client/server_version.ts";
 
 export type { View };
 
@@ -155,6 +163,8 @@ interface SidebarProps {
   activeView: View;
   onNavigate: (view: View) => void;
   health: HealthSnapshot | null;
+  /** The serve's `server.version` reply, or null when it gave none. */
+  serverVersion?: ServerVersion | null;
   approvalCount: number;
   /**
    * True when the viewer can read at least one agent session. The Agent
@@ -218,6 +228,7 @@ export function Sidebar({
   pendingAppCount = 0,
   onNavigate,
   health,
+  serverVersion = null,
   approvalCount,
   agentSessionsVisible = false,
   swampifyVisible = false,
@@ -536,10 +547,23 @@ export function Sidebar({
               </span>
             </div>
             <div className="sidebar-health-text sidebar-health-meta">
-              {health.instanceId.slice(0, 8)} &middot;{" "}
-              {formatDuration(health.uptimeMs)} uptime
+              <span className="sidebar-meta-label">instance:</span>{" "}
+              {health.instanceId.slice(0, 8)}
+            </div>
+            <div className="sidebar-health-text sidebar-health-meta sidebar-meta-line">
+              <span className="sidebar-meta-label">up:</span>{" "}
+              {formatDuration(health.uptimeMs)}
             </div>
           </>
+        )}
+        {serverVersion && (
+          <div
+            className="sidebar-health-text sidebar-health-meta sidebar-meta-line sidebar-version"
+            title={serverVersionTitle(serverVersion, health)}
+          >
+            <span className="sidebar-meta-label">version:</span>{" "}
+            {serverVersion.shortVersion}
+          </div>
         )}
         {/* The local dashboard has no login to leave. */}
         {showsLogout(local, authMode) && (
@@ -628,4 +652,18 @@ export function Sidebar({
 
 function SectionLabel({ text }: { text: string }) {
   return <div className="sidebar-section-label">{text}</div>;
+}
+
+export function serverVersionTitle(
+  serverVersion: ServerVersion,
+  health: HealthSnapshot | null,
+  now: number = Date.now(),
+): string {
+  const build = serverVersion.gitSha === ""
+    ? `swamp ${serverVersion.version}`
+    : `swamp ${serverVersion.version} (${serverVersion.gitSha})`;
+  if (!health) return build;
+  return `${build}, started ${
+    formatShortDateTime(instanceStartedAt(health.uptimeMs, now))
+  }`;
 }

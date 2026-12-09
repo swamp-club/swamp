@@ -30,6 +30,8 @@ import { SwampProvider, useSwamp } from "./client/SwampProvider.tsx";
 import { useAuditStream } from "./client/useAuditStream.ts";
 import { auditEnabled } from "./client/audit_state.ts";
 import { useHealthStream } from "./client/useHealthStream.ts";
+import { useRequest } from "./client/useRequest.ts";
+import { serverVersionFrom } from "./client/server_version.ts";
 import { useApps } from "./apps/useApps.ts";
 import { AppsArea } from "./apps/AppsArea.tsx";
 import { appPagePath, isAppsPath } from "./apps/apps_routes.ts";
@@ -207,6 +209,9 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
   );
   const auditStream = useAuditStream();
   const apps = useApps(false);
+  // Dashboard remounts per connection, so this asks once per connection; a
+  // refusal leaves it null and shows nothing.
+  const serverVersion = serverVersionFrom(useRequest("server.version").data);
 
   // a dashboard link to an app lands on /apps
   useEffect(() => {
@@ -284,6 +289,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
         activeView={view}
         onNavigate={navigateAndClose}
         health={health}
+        serverVersion={serverVersion}
         approvalCount={approvalCount}
         agentSessionsVisible={agentSessionsVisible}
         swampifyVisible={swampifyVisible}
@@ -432,7 +438,11 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
               {view === "extensions" && <Extensions />}
               {view === "workers" && <Workers health={health} />}
               {view === "system" && (
-                <System health={health} denied={healthDenied} />
+                <System
+                  health={health}
+                  denied={healthDenied}
+                  serverVersion={serverVersion}
+                />
               )}
             </>
           )}

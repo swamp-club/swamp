@@ -190,6 +190,17 @@
   color: var(--sidebar-text);
   opacity: 0.6;
   margin-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-meta-label {
+  opacity: 0.75;
+}
+
+.sidebar-meta-line {
+  margin-top: 1px;
 }
 
 .sidebar-logout {

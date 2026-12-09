@@ -69,6 +69,16 @@ export function formatDuration(ms: number | undefined | null): string {
   return `${formatCount(days)}d ${hours % 24}h`;
 }
 
+/** A check's latency: "<1ms", "4.2ms", "38ms", then as `formatDuration`. */
+export function formatLatency(ms: number | undefined | null): string {
+  if (ms === undefined || ms === null || !Number.isFinite(ms) || ms < 0) {
+    return "—";
+  }
+  if (ms < 1) return "<1ms";
+  if (ms < 10) return `${ms.toFixed(1)}ms`;
+  return formatDuration(ms);
+}
+
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
