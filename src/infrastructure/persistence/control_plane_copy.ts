@@ -278,7 +278,13 @@ export async function writeControlPlaneToFilesystem(
 ): Promise<{ readonly written: number; readonly setAside: readonly string[] }> {
   preflightTokenSecrets(source, repoSwampDir);
   const outside = resolve(datastoreDir) !== resolve(repoSwampDir);
-  if (outside && await holdsFiles(join(datastoreDir, "_control"))) {
+  const writesOutside = [...source.keys()].some((key) =>
+    DATASTORE_PATH_PREFIXES.some((p) => key.startsWith(p))
+  );
+  if (
+    outside && writesOutside &&
+    await holdsFiles(join(datastoreDir, "_control"))
+  ) {
     throw new ControlPlaneCopyError(
       `${
         join(datastoreDir, "_control")

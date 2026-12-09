@@ -356,3 +356,26 @@ Deno.test("writeControlPlaneToFilesystem: a key that would leave _control is ref
     );
   });
 });
+
+Deno.test("writeControlPlaneToFilesystem: an outside target's existing plane is left alone when no waits or retention would be written there (swamp-club#5591)", async () => {
+  await withSource({}, async (repo) => {
+    const ds = await Deno.makeTempDir({ prefix: "control-write-shared-" });
+    try {
+      await Deno.mkdir(join(ds, "_control", "waits"), { recursive: true });
+      await Deno.writeTextFile(join(ds, "_control", "waits", "theirs"), "x");
+      const result = await writeControlPlaneToFilesystem(
+        new Map([["pending-runs/r1.json", new TextEncoder().encode("run")]]),
+        repo,
+        ds,
+        "t3",
+      );
+      assertEquals(result.written, 1);
+      assertEquals(
+        await Deno.readTextFile(join(ds, "_control", "waits", "theirs")),
+        "x",
+      );
+    } finally {
+      await Deno.remove(ds, { recursive: true });
+    }
+  });
+});
