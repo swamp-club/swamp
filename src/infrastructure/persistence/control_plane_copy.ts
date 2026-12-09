@@ -64,7 +64,6 @@ export async function sourceControlKeys(
   return { carried, leftBehind };
 }
 
-/** the left-behind keys' top-level paths, with how many each holds */
 export function leftBehindGroups(
   keys: readonly string[],
 ): { readonly prefix: string; readonly count: number }[] {
@@ -90,7 +89,6 @@ const equal = (a: Uint8Array, b: Uint8Array) =>
 export interface GatheredControlPlane {
   readonly source: ReadonlyMap<string, Uint8Array>;
   readonly leftBehind: readonly string[];
-  /** keys two directories hold with different content */
   readonly conflicts: readonly string[];
 }
 

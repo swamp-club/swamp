@@ -1236,8 +1236,10 @@ export async function* datastoreSetupExtension(
         input.namespace,
         input.config,
       );
-      const control = await controlPlaneMovedTo(swampPath(input.repoDir)) ===
-          controlTarget
+      // once moved, the local plane is stale for every target until a switch
+      // back to a filesystem datastore clears the mark
+      const control = await controlPlaneMovedTo(swampPath(input.repoDir)) !==
+          undefined
         ? undefined
         : await gatherControlPlane([swampPath(input.repoDir), sourceDir]);
       if (control !== undefined && control.conflicts.length > 0) {

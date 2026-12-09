@@ -326,7 +326,7 @@ Deno.test("datastoreSetupExtension: serve's plane in the repo's .swamp is carrie
   });
 });
 
-Deno.test("datastoreSetupExtension: a setup again to the same target does not bring back what its serve deleted; a setup to another target carries the plane (swamp-club#5574)", async () => {
+Deno.test("datastoreSetupExtension: once the plane has moved, no later setup brings back what its serve deleted, to the same target or another (swamp-club#5574)", async () => {
   await withTempDir(async (dir) => {
     const first = createInMemoryRemote({ controlPlane: true });
     const second = createInMemoryRemote({ controlPlane: true });
@@ -350,10 +350,10 @@ Deno.test("datastoreSetupExtension: a setup again to the same target does not br
       );
       await runSetup(repoDir, two.typeName);
       assert(
-        [...second.controlPlaneRecords().keys()].some((k) =>
+        ![...second.controlPlaneRecords().keys()].some((k) =>
           k.endsWith("pending-runs/run-1.json")
         ),
-        "another target receives the plane",
+        "the stale local plane never reaches another target",
       );
     } finally {
       one.dispose();
