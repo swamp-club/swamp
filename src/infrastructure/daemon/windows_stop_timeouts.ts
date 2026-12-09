@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+// matches launchd's cap on a stopping serve; a host passes its own timeout
 export const WINDOWS_SERVE_STOP_TIMEOUT_SECONDS = 60;
 
 /** how long past its stop timeout disable waits before it ends the task */

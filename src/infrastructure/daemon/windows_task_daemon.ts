@@ -60,7 +60,6 @@ export interface WindowsTaskDaemonDeps {
   readonly runKey: RunKey;
   readonly processStart: ProcessStartProbe;
   readonly requestStop: (pid: number) => boolean;
-  /** ends a process outright */
   readonly kill: (pid: number) => void;
   readonly sleep: (ms: number) => Promise<void>;
   readonly now: () => number;
@@ -218,11 +217,7 @@ export class WindowsTaskDaemon {
     }
   }
 
-  /**
-   * A request file reaches the supervisor from any session and it drains the
-   * child; past the stop timeout the task is ended and the supervisor killed,
-   * and its Job Object takes the child with it.
-   */
+  // killing the supervisor is enough: its Job Object takes the child with it
   private async stopSupervisor(
     record: SupervisorPidRecord,
     task: string,

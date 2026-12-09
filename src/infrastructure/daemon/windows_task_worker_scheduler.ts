@@ -31,7 +31,7 @@ import {
   type WindowsTaskDaemonDeps,
 } from "./windows_task_daemon.ts";
 
-// as long as the systemd worker unit gives a draining worker
+// the systemd worker unit's stop timeout, so a draining worker gets the same time
 const WORKER_STOP_TIMEOUT_SECONDS = 300;
 
 export function workerLaunch(

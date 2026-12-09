@@ -40,8 +40,6 @@ export interface WindowsTaskJob<C> {
   launch(config: C): DaemonLaunch;
 }
 
-// as long as launchd allows a stopping serve; the host carries its own
-
 export function serveLaunch(config: ServiceConfig): DaemonLaunch {
   const args = [
     "serve",
