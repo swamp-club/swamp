@@ -277,12 +277,13 @@ async function rollOpenLog(current: OpenLog, path: string): Promise<OpenLog> {
   }
 }
 
-async function specStamp(path: string): Promise<string | undefined> {
+/** null when the spec is gone, undefined when it could not be checked this time */
+async function specStamp(path: string): Promise<string | null | undefined> {
   try {
     const info = await Deno.stat(path);
     return `${info.mtime?.getTime()}:${info.size}`;
-  } catch {
-    return undefined;
+  } catch (error) {
+    return error instanceof Deno.errors.NotFound ? null : undefined;
   }
 }
 
@@ -335,7 +336,8 @@ export async function fileSupervisorDeps(
   await takeFile(paths.stopRequestPath);
   await takeFile(paths.restartRequestPath);
   const parentStart = primitives.processStart(primitives.parentPid);
-  const startedSpec = await specStamp(paths.specPath);
+  // the spec was read just before this, so one already gone counts as removed
+  let startedSpec = await specStamp(paths.specPath);
 
   const encoder = new TextEncoder();
   let log = await openLog(paths.logPath);
@@ -381,7 +383,11 @@ export async function fileSupervisorDeps(
         if (await takeFile(paths.restartRequestPath)) requests.restart();
         // an enable or disable that ran before this supervisor recorded
         // itself could not stop it; a removed or rewritten spec still does
-        if (await specStamp(paths.specPath) !== startedSpec) {
+        const spec = await specStamp(paths.specPath);
+        if (startedSpec === undefined) startedSpec = spec;
+        if (
+          startedSpec === null || (spec !== undefined && spec !== startedSpec)
+        ) {
           requests.stop("The daemon's spec was removed or replaced");
         }
         if (

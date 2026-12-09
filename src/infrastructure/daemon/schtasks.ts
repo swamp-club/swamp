@@ -62,7 +62,7 @@ export class Schtasks {
   async start(name: string): Promise<void> {
     await this.require(
       ["/Run", "/TN", name],
-      `The scheduled task ${name} is registered but could not be started`,
+      `The scheduled task ${name} could not be started`,
     );
   }
 

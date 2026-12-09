@@ -149,6 +149,14 @@ export class WindowsTaskDaemon {
       ],
       workingDirectory: files.dir,
     });
+    // Task Scheduler expands %NAME% in a task's command, arguments and folder
+    for (const path of [launch.binaryPath, files.spec]) {
+      if (path.includes("%")) {
+        throw new UserError(
+          `Windows would read the % in ${path} as an environment variable when it starts the daemon. Install swamp, or set LOCALAPPDATA, to a path without %, then run enable again.`,
+        );
+      }
+    }
     const task = await this.taskName();
     try {
       await Deno.mkdir(files.dir, { recursive: true });
@@ -163,8 +171,15 @@ export class WindowsTaskDaemon {
       await this.rollBack(task);
       if (error instanceof Deno.errors.PermissionDenied) {
         throw markErrorPaths(
-          new UserError(`Permission denied writing to ${files.dir}.`),
+          new UserError(
+            `Permission denied writing to ${files.dir}. Enable undid its changes; make the folder writable for your user and run enable again.`,
+          ),
           [files.dir],
+        );
+      }
+      if (error instanceof UserError) {
+        throw new UserError(
+          `${error.message} Enable undid its changes, so no task or sign-in entry is left; fix this and run enable again.`,
         );
       }
       throw error;

@@ -297,3 +297,30 @@ Deno.test("WindowsTaskServiceScheduler: disable stops a running daemon whose spe
   assertFalse(windows.processes.has(supervisor));
   assertEquals(await scheduler.status(), { enabled: false, running: false });
 });
+
+Deno.test("WindowsTaskServiceScheduler: a refused start says enable undid its changes, and leaves nothing behind", async () => {
+  await using dir = await makeTempDaemonDir();
+  const windows = new FakeWindows(dir.path);
+  windows.refuse.add("/Run");
+  const scheduler = new WindowsTaskServiceScheduler(SERVE_TASK, windows.deps());
+  const error = await assertRejects(() => scheduler.enable(config), UserError);
+  assertStringIncludes(error.message, "could not be started");
+  assertStringIncludes(error.message, "Enable undid its changes");
+  assertFalse(error.message.includes("is registered"));
+  assertEquals(windows.tasks.size, 0);
+  assertEquals(windows.runKey.size, 0);
+  assertEquals(await scheduler.status(), { enabled: false, running: false });
+});
+
+Deno.test("WindowsTaskServiceScheduler: a binary path with % is refused before anything is written", async () => {
+  await using dir = await makeTempDaemonDir();
+  const windows = new FakeWindows(dir.path);
+  const scheduler = new WindowsTaskServiceScheduler(SERVE_TASK, windows.deps());
+  await assertRejects(
+    () => scheduler.enable({ ...config, binaryPath: "C:\\100%\\swamp.exe" }),
+    UserError,
+    "environment variable",
+  );
+  assertEquals(windows.tasks.size, 0);
+  assertFalse(await exists(join(windows.daemonDir("serve"), "spec.json")));
+});

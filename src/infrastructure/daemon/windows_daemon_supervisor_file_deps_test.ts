@@ -294,3 +294,31 @@ Deno.test("fileSupervisorDeps: the pid record is left alone once another supervi
   await deps.removePidRecord();
   assertEquals(await exists(paths.pidRecordPath), false);
 });
+
+Deno.test("fileSupervisorDeps: a spec already gone when supervising starts stops the supervisor, even if a new one appears", async () => {
+  await using dir = await makeTempDaemonDir();
+  const specPath = join(dir.path, "spec.json");
+  const log = join(dir.path, "serve.log");
+  const deps = await fileSupervisorDeps(
+    {
+      specPath,
+      pidRecordPath: join(dir.path, "pid.json"),
+      stopRequestPath: join(dir.path, "stop-requested"),
+      restartRequestPath: join(dir.path, "restart-requested"),
+      logPath: log,
+    },
+    primitives(),
+  );
+  await using _ = { [Symbol.asyncDispose]: () => deps.close() };
+  await Deno.writeTextFile(specPath, "{}");
+  const { seen, requests } = recorder();
+  const unwatch = deps.watch(requests);
+  try {
+    await waitFor(
+      () => seen.includes("stop: The daemon's spec was removed or replaced"),
+      "the missing spec to stop the supervisor",
+    );
+  } finally {
+    unwatch();
+  }
+});

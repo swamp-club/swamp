@@ -2621,10 +2621,12 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   (`InteractiveToken`, `LeastPrivilege`, `ExecutionTimeLimit PT0S`), and a
   `swamp-<daemon>` value in the user's `HKCU\…\Run` key that starts it through
   a headless `conhost.exe` at sign-in, then starts it; a step Windows refuses
-  undoes the ones before it, so nothing is left reading as enabled. Windows
-  refuses a logon trigger to a user without admin rights, and the Run key
-  needs none. The task runs `conhost.exe --headless swamp daemon-supervisor
-  <spec>`, a hidden command (`src/cli/commands/daemon_supervisor.ts`,
+  undoes the ones before it, so nothing is left reading as enabled. It refuses
+  a binary or spec path containing `%`, which Task Scheduler would expand as
+  an environment variable. Windows refuses a logon trigger to a user without
+  admin rights, and the Run key needs none. The task runs `conhost.exe
+  --headless swamp daemon-supervisor <spec>`, a hidden command
+  (`src/cli/commands/daemon_supervisor.ts`,
   `src/infrastructure/daemon/windows_daemon_supervisor.ts`). A task action has
   no environment and cmd.exe quoting is unsafe, so the spec JSON carries the
   binary, arguments, environment (`SWAMP_HOME`, `SWAMP_CONFIG_DIR`), working
