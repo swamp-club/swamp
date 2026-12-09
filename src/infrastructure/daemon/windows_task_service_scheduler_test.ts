@@ -274,3 +274,16 @@ Deno.test("WindowsTaskServiceScheduler: enable looks the user's SID up once", as
   await scheduler.enable(config);
   assertEquals(windows.sidLookups, 1);
 });
+
+Deno.test("WindowsTaskServiceScheduler: disable stops a supervisor that never started its child", async () => {
+  await using dir = await makeTempDaemonDir();
+  const windows = new FakeWindows(dir.path);
+  windows.childStarts = false;
+  const scheduler = new WindowsTaskServiceScheduler(SERVE_TASK, windows.deps());
+  await scheduler.enable(config);
+  assertEquals((await scheduler.status()).running, true);
+  const supervisor = windows.supervisorPid!;
+  await scheduler.disable();
+  assertFalse(windows.processes.has(supervisor));
+  assertEquals(await scheduler.status(), { enabled: false, running: false });
+});

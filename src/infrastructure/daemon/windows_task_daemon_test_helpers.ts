@@ -37,6 +37,8 @@ export class FakeWindows {
   readonly runKey = new Map<string, string>();
   readonly processes = new Map<number, string>();
   supervisor: SupervisorBehavior = "honors-stop";
+  /** a started supervisor that cannot spawn its child records itself alone */
+  childStarts = true;
   /** commands that answer as refused, such as "/Create" or "add" */
   readonly refuse = new Set<string>();
   sidLookups = 0;
@@ -129,17 +131,21 @@ export class FakeWindows {
       case "/Run": {
         const daemon = name.replace(/^swamp-/, "").replace(`-${TEST_SID}`, "");
         this.supervisorPid = this.nextPid++;
-        this.childPid = this.nextPid++;
+        this.childPid = this.childStarts ? this.nextPid++ : undefined;
         this.processes.set(this.supervisorPid, `start-${this.supervisorPid}`);
-        this.processes.set(this.childPid, `start-${this.childPid}`);
+        if (this.childPid !== undefined) {
+          this.processes.set(this.childPid, `start-${this.childPid}`);
+        }
         this.pidRecordPath = join(this.daemonDir(daemon), "pid.json");
         Deno.writeTextFileSync(
           this.pidRecordPath,
           renderSupervisorPidRecord({
             supervisorPid: this.supervisorPid,
             supervisorStart: `start-${this.supervisorPid}`,
-            childPid: this.childPid,
-            childStart: `start-${this.childPid}`,
+            ...(this.childPid === undefined ? {} : {
+              childPid: this.childPid,
+              childStart: `start-${this.childPid}`,
+            }),
           }),
         );
         return ok;

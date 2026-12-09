@@ -68,6 +68,7 @@ function world(
   const attempts = new Map<number, number>();
   const sleeps: FakeSleep[] = [];
   const drains: FakeSleep[] = [];
+  const stopWaits: FakeSleep[] = [];
   const jobs: { pid: number; terminated: boolean }[] = [];
   const records: SupervisorPidRecord[] = [];
   const lines: string[] = [];
@@ -130,7 +131,12 @@ function world(
         if (signal.aborted) return resolve();
         const wake = () => resolve();
         signal.addEventListener("abort", wake, { once: true });
-        (ms === OUTPUT_DRAIN_MS ? drains : sleeps).push({ ms, signal, wake });
+        const kind = ms === OUTPUT_DRAIN_MS
+          ? drains
+          : ms === 60_000
+          ? stopWaits
+          : sleeps;
+        kind.push({ ms, signal, wake });
       });
     },
     log: (message) => lines.push(message),
@@ -143,6 +149,7 @@ function world(
     attempts,
     sleeps,
     drains,
+    stopWaits,
     jobs,
     records,
     lines,
@@ -157,8 +164,9 @@ function world(
 Deno.test("superviseDaemon: a stop request stops the child gracefully and ends with 0", async () => {
   const w = world();
   const done = superviseDaemon(spec("always"), w.deps);
-  await waitFor(() => w.records.length === 1, "records to reach 1");
-  assertEquals(w.records[0], {
+  await waitFor(() => w.records.length === 2, "records to reach 2");
+  assertEquals(w.records[0], { supervisorPid: 7, supervisorStart: "start-7" });
+  assertEquals(w.records[1], {
     supervisorPid: 7,
     supervisorStart: "start-7",
     childPid: 100,
@@ -359,4 +367,50 @@ Deno.test("superviseDaemon: the job is closed when the child exits, before its o
   );
   w.requests().stop("Stop requested");
   assertEquals(await done, 0);
+});
+
+Deno.test("superviseDaemon: the supervisor is recorded before its first spawn, so disable can find it when the spawn fails", async () => {
+  const w = world();
+  w.spawnFailures.push("missing");
+  const done = superviseDaemon(spec("always"), w.deps);
+  await waitFor(() => w.sleeps.length === 1, "the retry delay to start");
+  assertEquals(w.records, [{ supervisorPid: 7, supervisorStart: "start-7" }]);
+  w.requests().stop("Stop requested");
+  assertEquals(await done, 0);
+});
+
+Deno.test("superviseDaemon: a child that took the stop but is still stopping after the stop timeout is ended", async () => {
+  const w = world();
+  const done = superviseDaemon(spec("on-failure"), w.deps);
+  await waitFor(() => w.children.length === 1, "children to reach 1");
+  w.requests().restart();
+  await waitFor(() => w.stopWaits.length === 1, "the stop timeout to start");
+  assertEquals(w.killed, []);
+  w.stopWaits[0].wake();
+  await waitFor(() => w.killed.length === 1, "the child to be ended");
+  assertEquals(w.killed, [100]);
+  w.children[0].exit(1);
+  await waitFor(() => w.children.length === 2, "the restart");
+  w.requests().stop("Stop requested");
+  w.children[1].exit(0);
+  assertEquals(await done, 0);
+});
+
+Deno.test("superviseDaemon: the log names the subcommand, never the arguments that may carry secrets", async () => {
+  const cases: [string[], string][] = [
+    [["serve", "--repo-dir", "r", "--webhook", "gh:deploy:s3cr3t"], "serve"],
+    [["serve", "host", "--config-dir", "c"], "serve host"],
+    [["worker", "connect", "wss://o", "--token", "a.b"], "worker connect"],
+  ];
+  for (const [args, command] of cases) {
+    const w = world();
+    const done = superviseDaemon({ ...spec("always"), args }, w.deps);
+    await waitFor(() => w.children.length === 1, "children to reach 1");
+    assertEquals(w.lines.includes(`Started ${command} as pid 100`), true);
+    assertEquals(w.lines.some((line) => line.includes("s3cr3t")), false);
+    assertEquals(w.lines.some((line) => line.includes("a.b")), false);
+    w.requests().stop("Stop requested");
+    w.children[0].exit(0);
+    await done;
+  }
 });

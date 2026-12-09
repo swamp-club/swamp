@@ -33,6 +33,7 @@ import { windowsProcessStart } from "../../infrastructure/daemon/windows_process
 import {
   daemonFiles,
   parseSupervisorSpec,
+  type SupervisorSpec,
 } from "../../infrastructure/daemon/windows_supervisor_spec.ts";
 import { basename, dirname } from "@std/path";
 
@@ -49,20 +50,27 @@ export const daemonSupervisorCommand = new Command()
         "swamp daemon-supervisor runs only on Windows, started by a daemon's scheduled task.",
       );
     }
-    const spec = parseSupervisorSpec(
-      await Deno.readTextFile(specPath),
-      specPath,
-    );
     const files = daemonFiles(
       dirname(dirname(specPath)),
       basename(dirname(specPath)),
     );
-    await Deno.mkdir(dirname(spec.logPath), { recursive: true });
-    await rollLog(spec.logPath);
-    using log = await Deno.open(spec.logPath, {
-      create: true,
-      append: true,
-    });
+    await Deno.mkdir(files.dir, { recursive: true });
+    await rollLog(files.log);
+    using log = await Deno.open(files.log, { create: true, append: true });
+    let spec: SupervisorSpec;
+    try {
+      spec = parseSupervisorSpec(await Deno.readTextFile(specPath), specPath);
+    } catch (error) {
+      // the task's console is hidden, so the log is the only place this shows
+      await log.write(
+        new TextEncoder().encode(
+          `${new Date().toISOString()} [supervisor] ${
+            error instanceof Error ? error.message : String(error)
+          }\n`,
+        ),
+      );
+      throw error;
+    }
     const deps = await fileSupervisorDeps(
       {
         pidRecordPath: files.pidRecord,

@@ -80,16 +80,23 @@ export async function superviseDaemon(
   // a child still starting has no stop listener yet, so it is asked again
   // before it is killed, and each child is asked only once
   const deliverStop = async (running: RunningChild): Promise<void> => {
+    const { pid } = running.child;
     for (let attempt = 0; attempt < STOP_REQUEST_ATTEMPTS; attempt++) {
       if (running.exited.signal.aborted) return;
-      if (deps.requestStop(running.child.pid)) return;
+      if (deps.requestStop(pid)) {
+        await deps.sleep(spec.stopTimeoutSeconds * 1000, running.exited.signal);
+        if (running.exited.signal.aborted) return;
+        deps.log(
+          `Pid ${pid} was still stopping after ${spec.stopTimeoutSeconds} s; ending it`,
+        );
+        deps.kill(pid);
+        return;
+      }
       await deps.sleep(STOP_REQUEST_RETRY_MS, running.exited.signal);
     }
     if (running.exited.signal.aborted) return;
-    deps.log(
-      `Pid ${running.child.pid} did not take the stop request; ending it`,
-    );
-    deps.kill(running.child.pid);
+    deps.log(`Pid ${pid} did not take the stop request; ending it`);
+    deps.kill(pid);
   };
   const stopChild = (running: RunningChild | undefined) => {
     if (running === undefined || running.stopping !== undefined) return;
@@ -120,7 +127,11 @@ export async function superviseDaemon(
     );
   };
   const supervisorStart = deps.processStart(deps.pid);
+  // the subcommand alone: the arguments after it can carry webhook secrets
+  const command = commandWords(spec.args);
   try {
+    // recorded before any spawn, so disable finds a supervisor that cannot start its child
+    await deps.writePidRecord({ supervisorPid: deps.pid, supervisorStart });
     while (true) {
       restartRequested = false;
       let child: SupervisedChild;
@@ -148,7 +159,7 @@ export async function superviseDaemon(
         childPid: child.pid,
         childStart: deps.processStart(child.pid),
       });
-      deps.log(`Started ${spec.args.join(" ")} as pid ${child.pid}`);
+      deps.log(`Started ${command} as pid ${child.pid}`);
       if (stopped.signal.aborted || restartRequested) stopChild(running);
 
       const code = await child.status;
@@ -184,6 +195,15 @@ export async function superviseDaemon(
     unwatch();
     await deps.removePidRecord();
   }
+}
+
+function commandWords(args: readonly string[]): string {
+  const words: string[] = [];
+  for (const arg of args.slice(0, 2)) {
+    if (!/^[a-z]+$/.test(arg)) break;
+    words.push(arg);
+  }
+  return words.join(" ");
 }
 
 async function drainOutput(

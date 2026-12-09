@@ -2631,31 +2631,35 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   directory and restart policy. It, the pid record and the log live in
   `%LOCALAPPDATA%\swamp\daemons\<daemon>\`, never under `SWAMP_HOME`: Deno
   ignores file modes on Windows and the profile is private to the user, while
-  the forwarded arguments can carry secrets. The supervisor appends the
-  child's output to `<daemon>.log` (rolled once past 10 MiB at start), puts
-  the child in a kill-on-close Job Object so it cannot outlive the supervisor,
-  and restarts it 10 s after a failure (serve and serve host always, a worker
-  only on a non-zero exit). A binary or working directory it cannot start is
-  logged and retried on the same delay. Once the child exits the supervisor
-  closes its job before it waits, at most 5 s, for the child's output, since a
-  descendant such as Litestream holds the pipes open. Stop and restart
-  requests are files in that directory (`stop-requested`,
-  `restart-requested`), polled each second, because the session-local stop
-  event cannot be reached from another session such as an SSH shell; a stop
-  drains the child through its stop event, asked again for up to 10 s while it
-  starts before it is killed, and exits 0 so the task's restart-on-failure
-  never relaunches it. The supervisor also drains and exits when its conhost
-  goes, since `schtasks /End` ends only the conhost. `disable` writes the stop
-  request, waits the stop timeout plus 10 s (serve's is 60 s, so enable warns,
-  as on macOS, about a `--shutdown-drain-timeout` over 45 s), then ends the
-  task and kills the supervisor, whose job takes the child with it. A restart
-  (the update's restart-daemons) stops only the child, which the supervisor
-  starts again at once from the binary now on disk; the supervisor itself
-  moves to a new binary only at the next sign-in. Status matches recorded
-  process start times (`windows_process_probe.ts`), so a reused pid is not
-  taken for the daemon. Sign-out and shutdown end the session's processes
-  without a drain; serve's crash recovery covers the runs they cut off. SIGHUP
-  reload does not exist on Windows: use `swamp serve reload --server`.
+  the forwarded arguments can carry secrets. The supervisor records itself in
+  the pid record before it starts anything, appends the child's output to
+  `<daemon>.log` (rolled once past 10 MiB at start; its own lines name only
+  the subcommand, since the arguments can carry secrets, and a spec it cannot
+  read is logged there too), puts the child in a kill-on-close Job Object so
+  it cannot outlive the supervisor, and restarts it 10 s after a failure
+  (serve and serve host always, a worker only on a non-zero exit). A binary or
+  working directory it cannot start is logged and retried on the same delay.
+  Once the child exits the supervisor closes its job before it waits, at most
+  5 s, for the child's output, since a descendant such as Litestream holds the
+  pipes open. Stop and restart requests are files in that directory
+  (`stop-requested`, `restart-requested`), polled each second, because the
+  session-local stop event cannot be reached from another session such as an
+  SSH shell; a stop drains the child through its stop event, asked again for
+  up to 10 s while it starts before it is killed, and ended if it is still
+  stopping after the spec's stop timeout, and exits 0 so the task's
+  restart-on-failure never relaunches it. The supervisor also drains and exits
+  when its conhost goes, since `schtasks /End` ends only the conhost.
+  `disable` writes the stop request, waits the stop timeout plus 10 s (serve's
+  is 60 s, so enable warns, as on macOS, about a `--shutdown-drain-timeout`
+  over 45 s), then ends the task and kills the supervisor, whose job takes the
+  child with it. A restart (the update's restart-daemons) stops only the
+  child, which the supervisor starts again at once from the binary now on
+  disk; the supervisor itself moves to a new binary only at the next sign-in.
+  Status matches recorded process start times (`windows_process_probe.ts`), so
+  a reused pid is not taken for the daemon. Sign-out and shutdown end the
+  session's processes without a drain; serve's crash recovery covers the runs
+  they cut off. SIGHUP reload does not exist on Windows: use `swamp serve
+  reload --server`.
 - **Dashboard.** The same bundle also runs with no serve, on local repos: see
   [local dashboard](../surfaces/local-dashboard.md). Serve never sends its
   `local` flag, so everything below is unchanged by it.
