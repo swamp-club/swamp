@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertRejects } from "@std/assert";
+import { join, resolve } from "@std/path";
 import {
   describeProcesses,
   FreezeRefusedError,
@@ -388,20 +389,31 @@ Deno.test("scanForOtherSwampProcesses: a listing killed by the timeout refuses a
   );
 });
 
-function scopeProbe(cwds: Record<number, string>, repos: string[]) {
+const at = (...parts: string[]) => join(resolve("/repos"), ...parts);
+const DB = join(resolve("/tmp"), "swamp-501", "mine", "commits.db");
+const OTHER_DB = join(resolve("/tmp"), "swamp-501", "other", "commits.db");
+
+function scopeProbe(
+  cwds: Record<number, string>,
+  repos: string[],
+  envs: Record<number, Record<string, string> | undefined> = {},
+) {
   return {
     cwdOf: (pid: number) => Promise.resolve(cwds[pid]),
+    envOf: (pid: number) => Promise.resolve(pid in envs ? envs[pid] : {}),
     realPath: (path: string) => Promise.resolve(path),
     isFile: (path: string) =>
-      Promise.resolve(repos.some((repo) => path === `${repo}/.swamp.yaml`)),
+      Promise.resolve(
+        repos.some((repo) => path === join(repo, ".swamp.yaml")),
+      ),
   };
 }
 
 function scopeFor(keysByRepo: Record<string, string[] | undefined>) {
   return {
-    repoDir: "/repos/mine",
+    repoDir: at("mine"),
     datastoreKeys: new Set(["fs|/data/shared", "s3|bucket|v2"]),
-    ownCommitsDbs: new Set(["/tmp/swamp-501/mine/commits.db"]),
+    ownCommitsDbs: new Set([DB]),
     datastoreKeysOf: (repo: string) => Promise.resolve(keysByRepo[repo]),
   };
 }
@@ -417,20 +429,20 @@ Deno.test("processesInScope: this repo's own replication supervisor is not count
     [
       row(
         10,
-        "/usr/local/bin/swamp __swamp_v3_replication_supervisor --db /tmp/swamp-501/mine/commits.db --idle-ms 300000",
+        `/usr/local/bin/swamp __swamp_v3_replication_supervisor --db ${DB} --idle-ms 300000`,
       ),
       row(
         11,
-        'C:\\swamp.exe __swamp_v3_replication_supervisor --db "/tmp/swamp-501/mine/commits.db" --tick-ms 1000',
+        `C:\\swamp.exe __swamp_v3_replication_supervisor --db "${DB}" --tick-ms 1000`,
       ),
       // another repo's supervisor is placed like any other process
       row(
         12,
-        "swamp __swamp_v3_replication_supervisor --db /tmp/swamp-501/other/commits.db",
+        `swamp __swamp_v3_replication_supervisor --db ${OTHER_DB}`,
       ),
     ],
     scopeFor({}),
-    scopeProbe({ 12: "/repos/mine" }, ["/repos/mine"]),
+    scopeProbe({ 12: at("mine") }, [at("mine")]),
   );
   assertEquals(kept.map((r) => r.pid), [12]);
 });
@@ -444,24 +456,67 @@ Deno.test("processesInScope: a process in another repo on another datastore does
       row(4, "swamp serve"), // a working directory it cannot read
       row(5, "swamp data get"), // a repo whose config it cannot read
       row(6, "swamp auth whoami"), // in no repo at all
-      row(7, "swamp data list --repo-dir /repos/mine"), // named, not cwd
+      row(7, `swamp data list --repo-dir ${at("mine")}`), // named, not cwd
     ],
     scopeFor({
-      "/repos/other": ["fs|/data/elsewhere"],
-      "/repos/twin": ["s3|bucket|v2"],
-      "/repos/broken": undefined,
+      [at("other")]: ["fs|/data/elsewhere"],
+      [at("twin")]: ["s3|bucket|v2"],
+      [at("broken")]: undefined,
     }),
     scopeProbe(
       {
-        1: "/repos/other/sub",
-        2: "/repos/mine",
-        3: "/repos/twin",
-        5: "/repos/broken",
-        6: "/home/me",
-        7: "/repos/other",
+        1: at("other", "sub"),
+        2: at("mine"),
+        3: at("twin"),
+        5: at("broken"),
+        6: join(resolve("/home"), "me"),
+        7: at("other"),
       },
-      ["/repos/mine", "/repos/other", "/repos/twin", "/repos/broken"],
+      [at("mine"), at("other"), at("twin"), at("broken")],
     ),
   );
   assertEquals(kept.map((r) => r.pid), [2, 3, 4, 5, 6, 7]);
+});
+
+Deno.test("processesInScope: a process whose environment names this repo or a datastore, or cannot be read, counts wherever it runs (swamp-club#5595)", async () => {
+  const kept = await processesInScope(
+    [
+      row(1, "swamp data put x"), // SWAMP_REPO_DIR names this repo
+      row(2, "swamp data put y"), // SWAMP_DATASTORE overrides any repo's config
+      row(3, "swamp data put z"), // environment unreadable
+      row(4, "swamp data put w --datastore s3:bucket/v2"),
+      row(5, "swamp data list --repo-dir ../mine"), // relative to its own cwd
+      row(6, "swamp data list --repo-dir mine"), // relative, cwd unknown
+      row(7, "swamp data list"), // plain process in the other repo: dropped
+    ],
+    scopeFor({ [at("other")]: ["fs|/data/elsewhere"] }),
+    scopeProbe(
+      {
+        1: at("other"),
+        2: at("other"),
+        3: at("other"),
+        4: at("other"),
+        5: at("other"),
+        7: at("other"),
+      },
+      [at("mine"), at("other")],
+      {
+        1: { SWAMP_REPO_DIR: at("mine") },
+        2: { SWAMP_DATASTORE: "s3:bucket/v2" },
+        3: undefined,
+      },
+    ),
+  );
+  assertEquals(kept.map((r) => r.pid), [1, 2, 3, 4, 5, 6]);
+});
+
+Deno.test("processesInScope: a relative --repo-dir is resolved from the process's own working directory, not this one's (swamp-club#5595)", async () => {
+  // resolved from this test's cwd, "other" names an unrelated repo
+  const decoy = resolve("other");
+  const kept = await processesInScope(
+    [row(8, "swamp data put x --repo-dir other")],
+    scopeFor({ [decoy]: ["fs|/data/elsewhere"] }),
+    scopeProbe({ 8: at("mine") }, [at("mine"), decoy]),
+  );
+  assertEquals(kept.map((r) => r.pid), [8]);
 });

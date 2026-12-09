@@ -19,7 +19,7 @@
 
 import { UserError } from "../../../domain/errors.ts";
 import type { V2Manifest } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
-import { dirname, join } from "@std/path";
+import { dirname, isAbsolute, join, resolve } from "@std/path";
 import { FileLock, readLockFileState } from "../../persistence/file_lock.ts";
 
 export interface ProcessRow {
@@ -361,6 +361,8 @@ export interface SwampProcessScope {
 export interface ProcessProbe {
   /** the process's working directory; undefined when it cannot be read */
   cwdOf(pid: number): Promise<string | undefined>;
+  /** the process's environment; undefined when it cannot be read */
+  envOf(pid: number): Promise<Readonly<Record<string, string>> | undefined>;
   realPath(path: string): Promise<string | undefined>;
   isFile(path: string): Promise<boolean>;
 }
@@ -402,8 +404,22 @@ export async function processesInScope(
       const real = db === undefined ? undefined : await probe.realPath(db);
       if (real !== undefined && scope.ownCommitsDbs.has(real)) continue;
     }
-    const named = argValue(row.args, "--repo-dir");
-    const dir = named ?? await probe.cwdOf(row.pid);
+    // a datastore named outside its repo's config cannot be placed by it
+    if (/(?:^|\s)--datastore(?:=|\s)/.test(row.args)) {
+      kept.push(row);
+      continue;
+    }
+    const env = await probe.envOf(row.pid);
+    if (env === undefined || env.SWAMP_DATASTORE) {
+      kept.push(row);
+      continue;
+    }
+    const cwd = await probe.cwdOf(row.pid);
+    let dir: string | undefined = argValue(row.args, "--repo-dir") ??
+      env.SWAMP_REPO_DIR ?? cwd;
+    if (dir !== undefined && !isAbsolute(dir)) {
+      dir = cwd === undefined ? undefined : resolve(cwd, dir);
+    }
     const real = dir === undefined ? undefined : await probe.realPath(dir);
     const root = real === undefined ? undefined : await repoRootOf(real, probe);
     if (root === undefined || root === scope.repoDir) {
@@ -438,6 +454,37 @@ const defaultProcessProbe: ProcessProbe = {
         l.startsWith("n")
       );
       return line?.slice(1);
+    } catch {
+      return undefined;
+    }
+  },
+  async envOf(pid) {
+    try {
+      if (Deno.build.os === "linux") {
+        const raw = await Deno.readTextFile(`/proc/${pid}/environ`);
+        return Object.fromEntries(
+          raw.split("\0").filter(Boolean).map((entry) => {
+            const at = entry.indexOf("=");
+            return [entry.slice(0, at), entry.slice(at + 1)];
+          }),
+        );
+      }
+      if (Deno.build.os !== "darwin") return undefined;
+      const { success, stdout } = await new Deno.Command("ps", {
+        args: ["eww", "-o", "command=", "-p", String(pid)],
+        stdout: "piped",
+        stderr: "null",
+        signal: AbortSignal.timeout(10_000),
+      }).output();
+      const text = new TextDecoder().decode(stdout);
+      // ps leaves the environment out where it may not show it
+      if (!success || !/\sPATH=/.test(text)) return undefined;
+      const env: Record<string, string> = {};
+      for (const name of ["SWAMP_REPO_DIR", "SWAMP_DATASTORE"]) {
+        const value = text.match(new RegExp(`\\s${name}=(\\S*)`))?.[1];
+        if (value !== undefined) env[name] = value;
+      }
+      return env;
     } catch {
       return undefined;
     }

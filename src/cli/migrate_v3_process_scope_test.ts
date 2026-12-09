@@ -1,0 +1,122 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals } from "@std/assert";
+import { join } from "@std/path";
+import { RepoPath } from "../domain/repo/repo_path.ts";
+import { RepoMarkerRepository } from "../infrastructure/persistence/repo_marker_repository.ts";
+import { migrationProcessScope } from "./migrate_v3_process_scope.ts";
+
+async function withRepos(
+  fn: (root: string, mine: string) => Promise<void>,
+): Promise<void> {
+  const root = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-scope-" }),
+  );
+  try {
+    const mine = join(root, "mine");
+    await Deno.mkdir(mine);
+    await new RepoMarkerRepository().write(RepoPath.create(mine), {
+      swampVersion: "test",
+      initializedAt: new Date(0).toISOString(),
+    });
+    await fn(root, mine);
+  } finally {
+    await Deno.remove(root, { recursive: true }).catch(() => {});
+  }
+}
+
+async function otherRepo(root: string, name: string, yaml: string) {
+  const dir = join(root, name);
+  await Deno.mkdir(dir);
+  await Deno.writeTextFile(join(dir, ".swamp.yaml"), yaml);
+  return dir;
+}
+
+Deno.test("migrationProcessScope: another repo's datastore is read as written, and anything it cannot place is unknown (swamp-club#5595)", async () => {
+  await withRepos(async (root, mine) => {
+    const scope = await migrationProcessScope(mine, "run");
+    const keys = (dir: string) => scope.datastoreKeysOf(dir);
+    assertEquals(
+      await keys(await otherRepo(root, "plain", "swampVersion: x\n")),
+      [`fs|${join(root, "plain", ".swamp")}`],
+    );
+    const shared = join(root, "shared");
+    await Deno.mkdir(shared);
+    assertEquals(
+      await keys(
+        await otherRepo(
+          root,
+          "fs",
+          `datastore:\n  type: filesystem\n  path: ${shared}\n`,
+        ),
+      ),
+      [`fs|${shared}`],
+    );
+    assertEquals(
+      await keys(
+        await otherRepo(
+          root,
+          "nested",
+          "datastore:\n  type: '@swamp/s3-datastore'\n  config:\n    bucket: b\n    prefix: /team/v2/\n",
+        ),
+      ),
+      ["bucket|b|team/v2"],
+    );
+    assertEquals(
+      await keys(
+        await otherRepo(
+          root,
+          "beside",
+          "datastore:\n  type: s3\n  bucket: b\n  prefix: team/v2\n",
+        ),
+      ),
+      ["bucket|b|team/v2"],
+    );
+    assertEquals(
+      await keys(
+        await otherRepo(
+          root,
+          "nobucket",
+          "datastore:\n  type: '@acme/store'\n  config:\n    region: x\n",
+        ),
+      ),
+      undefined,
+    );
+    assertEquals(
+      await keys(
+        await otherRepo(
+          root,
+          "expr",
+          "datastore:\n  type: s3\n  config:\n    bucket: ${{ env.BUCKET }}\n",
+        ),
+      ),
+      undefined,
+    );
+    assertEquals(await keys(join(root, "missing")), undefined);
+  });
+});
+
+Deno.test("migrationProcessScope: this repo's own datastore is in scope (swamp-club#5595)", async () => {
+  await withRepos(async (_root, mine) => {
+    const scope = await migrationProcessScope(mine, "run");
+    assertEquals(scope.repoDir, mine);
+    assertEquals([...scope.datastoreKeys], [`fs|${join(mine, ".swamp")}`]);
+  });
+});

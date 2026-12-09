@@ -17,7 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { resolve } from "@std/path";
+import { join, resolve } from "@std/path";
+import { parse as parseYaml } from "@std/yaml";
 import {
   type DatastoreConfig,
   isCustomDatastoreConfig,
@@ -43,16 +44,11 @@ async function canonical(path: string): Promise<string> {
   }
 }
 
-function bucketKey(
-  type: string,
-  bucket: unknown,
-  prefix: unknown,
-): string | undefined {
+/** by bucket and prefix alone: a type's aliases must not hide an overlap */
+function bucketKey(bucket: unknown, prefix: unknown): string | undefined {
   if (typeof bucket !== "string" || bucket === "") return undefined;
-  const trimmed = typeof prefix === "string"
-    ? prefix.replace(/^\/+|\/+$/g, "")
-    : "";
-  return `${type}|${bucket}|${trimmed}`;
+  if (prefix !== undefined && typeof prefix !== "string") return undefined;
+  return `bucket|${bucket}|${(prefix ?? "").replace(/^\/+|\/+$/g, "")}`;
 }
 
 async function configOf(repoDir: string): Promise<DatastoreConfig> {
@@ -67,14 +63,42 @@ async function keysOf(
   config: DatastoreConfig,
 ): Promise<string[]> {
   if (isCustomDatastoreConfig(config)) {
-    const key = bucketKey(
-      config.type,
-      config.config.bucket,
-      config.config.prefix,
-    );
+    const key = bucketKey(config.config.bucket, config.config.prefix);
     return key === undefined ? [] : [key];
   }
   return [`fs|${await canonical(resolve(repoDir, config.path))}`];
+}
+
+/**
+ * another repo's datastore from its .swamp.yaml as written: nothing is
+ * resolved, installed or evaluated, and what cannot be read is unknown
+ */
+async function writtenKeysOf(
+  repoDir: string,
+): Promise<string[] | undefined> {
+  try {
+    const marker = parseYaml(
+      await Deno.readTextFile(join(repoDir, ".swamp.yaml")),
+    ) as { datastore?: Record<string, unknown> } | null;
+    if (JSON.stringify(marker ?? {}).includes("${{")) return undefined;
+    const datastore = marker?.datastore;
+    if (datastore === undefined) {
+      return [`fs|${await canonical(join(repoDir, ".swamp"))}`];
+    }
+    if (datastore.type === undefined || datastore.type === "filesystem") {
+      const path = datastore.path ?? ".swamp";
+      if (typeof path !== "string") return undefined;
+      return [`fs|${await canonical(resolve(repoDir, path))}`];
+    }
+    const config = (datastore.config ?? {}) as Record<string, unknown>;
+    const key = bucketKey(
+      config.bucket ?? datastore.bucket,
+      config.prefix ?? datastore.prefix,
+    );
+    return key === undefined ? undefined : [key];
+  } catch {
+    return undefined;
+  }
 }
 
 /** this repo, the datastores its run can write, and its own commits database */
@@ -87,11 +111,9 @@ export async function migrationProcessScope(
   const datastoreKeys = new Set(await keysOf(root, config));
   const run = await readMigrationRun(root, runId).catch(() => undefined);
   const source = run?.source?.identity;
-  const sourceKey = source === undefined ? undefined : bucketKey(
-    source.datastoreType,
-    source.locator?.bucket,
-    source.locator?.prefix,
-  );
+  const sourceKey = source === undefined
+    ? undefined
+    : bucketKey(source.locator?.bucket, source.locator?.prefix);
   if (sourceKey !== undefined) datastoreKeys.add(sourceKey);
   if (run?.source === undefined && run?.v2Root !== undefined) {
     datastoreKeys.add(`fs|${await canonical(run.v2Root)}`);
@@ -109,13 +131,7 @@ export async function migrationProcessScope(
     repoDir: root,
     datastoreKeys,
     ownCommitsDbs,
-    async datastoreKeysOf(other) {
-      try {
-        return await keysOf(other, await configOf(other));
-      } catch {
-        return undefined;
-      }
-    },
+    datastoreKeysOf: writtenKeysOf,
   };
 }
 
@@ -124,8 +140,13 @@ export async function scopedSwampScan(
   repoDir: string,
   runId: string,
 ): Promise<ProcessRow[]> {
-  return await processesInScope(
-    await scanForOtherSwampProcesses(),
-    await migrationProcessScope(repoDir, runId),
-  );
+  const rows = await scanForOtherSwampProcesses();
+  let scope: SwampProcessScope;
+  try {
+    scope = await migrationProcessScope(repoDir, runId);
+  } catch {
+    // without a scope every swamp process counts, as before
+    return rows;
+  }
+  return await processesInScope(rows, scope);
 }
