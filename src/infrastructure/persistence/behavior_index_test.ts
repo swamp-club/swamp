@@ -26,11 +26,20 @@ import {
 } from "../../domain/models/behavior_query.ts";
 import { createBehaviorSummary } from "../../domain/models/behavior_summary.ts";
 import {
+  emptyWorkflowQuery,
+  type WorkflowQuery,
+} from "../../domain/workflows/workflow_query.ts";
+import {
+  createWorkflowSummary,
+  type WorkflowReferences,
+} from "../../domain/workflows/workflow_summary.ts";
+import {
   BEHAVIOR_INDEX_VERSION,
   BehaviorIndex,
   type BehaviorIndexEntry,
   type BehaviorIndexOpenResult,
   behaviorIndexPath,
+  type WorkflowIndexEntry,
 } from "./behavior_index.ts";
 import {
   fingerprintMatches,
@@ -940,7 +949,7 @@ Deno.test("BehaviorIndex.upsert: a damaged text table answers corrupt and moves 
   assert(Deno.statSync(`${tmp.path}.corrupt`).isFile);
 });
 
-Deno.test("BehaviorIndex.open: a version 1 file rebuilds into version 2 with FTS5", () => {
+Deno.test("BehaviorIndex.open: a version 1 file rebuilds into the current version with FTS5", () => {
   using tmp = makeTempIndex();
   Deno.mkdirSync(dirname(tmp.path), { recursive: true });
   writeRaw(
@@ -1010,6 +1019,9 @@ Deno.test("BehaviorIndex.open: a current version whose mode and tables disagree 
       "DELETE FROM behavior_meta;",
       "DROP TABLE behavior_meta;",
       "DROP TABLE behavior_text;",
+      "DROP TABLE workflow_text;",
+      "DROP TABLE workflow_references;",
+      "DROP TABLE workflow_rows;",
       "UPDATE behavior_meta SET value = 'plain';",
     ]
   ) {
@@ -1025,4 +1037,321 @@ Deno.test("BehaviorIndex.open: a current version whose mode and tables disagree 
     assertEquals(index.rowsFor(WORKSPACE).size, 0, damage);
     assertEquals(textMatchRow(tmp.path), "fts5", damage);
   }
+});
+
+function workflowEntry(
+  file: string,
+  props: {
+    name?: string;
+    description?: string;
+    tags?: Record<string, string>;
+    references?: Partial<WorkflowReferences>;
+  } = {},
+  mtimeMs = 1,
+  requireJobs = false,
+): WorkflowIndexEntry {
+  return {
+    workflowFile: file,
+    fingerprint: fingerprint(mtimeMs),
+    requireJobs,
+    summary: createWorkflowSummary({
+      workspace: WORKSPACE,
+      id: `id-${file}`,
+      name: props.name ?? file,
+      description: props.description,
+      tags: props.tags,
+      jobCount: 1,
+      stepCount: 2,
+      references: props.references,
+      dynamicReferences: false,
+    }),
+  };
+}
+
+function workflowQuery(
+  terms: string[],
+  uses: string[] = [],
+): WorkflowQuery {
+  return { ...emptyWorkflowQuery, terms, uses };
+}
+
+function workflowCandidates(
+  index: BehaviorIndex,
+  q: WorkflowQuery,
+  workspace = WORKSPACE,
+): string[] | undefined {
+  const rows = index.workflowCandidatesFor([workspace], q)?.get(
+    workspace.folder,
+  );
+  return rows === undefined ? undefined : [...rows.keys()].sort();
+}
+
+Deno.test("BehaviorIndex.upsertWorkflows: round-trips a row with the caller's workspace attached", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  const written = workflowEntry("workflows/workflow-a.yaml", {
+    references: { definitions: ["db"], types: ["@swamp/aws/s3"] },
+  });
+  assertEquals(index.upsertWorkflows(WORKSPACE.folder, [written]), {
+    written: true,
+  });
+  const renamed = { name: "renamed", folder: WORKSPACE.folder };
+  const row = index.workflowRowsFor(renamed).get(written.workflowFile);
+  assert(row !== undefined);
+  assert(fingerprintMatches(row.fingerprint, written.fingerprint));
+  assertEquals(row.summary, { ...written.summary, workspace: renamed });
+  assertEquals(index.workflowWorkspaceFolders(), [WORKSPACE.folder]);
+});
+
+Deno.test("BehaviorIndex.upsertWorkflows: keeps which jobs rule a row's file was read under, and replaces it", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsertWorkflows(WORKSPACE.folder, [
+    workflowEntry("flows/a.yaml", {}, 1, true),
+    workflowEntry("workflows/workflow-b.yaml"),
+  ]);
+  const rows = index.workflowRowsFor(WORKSPACE);
+  assertEquals(rows.get("flows/a.yaml")?.requireJobs, true);
+  assertEquals(rows.get("workflows/workflow-b.yaml")?.requireJobs, false);
+
+  index.upsertWorkflows(WORKSPACE.folder, [
+    workflowEntry("flows/a.yaml", {}, 2, false),
+  ]);
+  assertEquals(
+    index.workflowRowsFor(WORKSPACE).get("flows/a.yaml")?.requireJobs,
+    false,
+  );
+});
+
+Deno.test("BehaviorIndex.workflowRowsFor: leaves out a row whose summary does not parse", () => {
+  using tmp = makeTempIndex();
+  {
+    using index = opened(BehaviorIndex.open(tmp.path));
+    index.upsertWorkflows(WORKSPACE.folder, [workflowEntry("a.yaml")]);
+  }
+  writeRaw(tmp.path, "UPDATE workflow_rows SET summary = '{\"id\": 1}';");
+  using index = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(index.workflowRowsFor(WORKSPACE).size, 0);
+});
+
+Deno.test("BehaviorIndex.upsertWorkflows: replacing a row replaces its text and references", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsertWorkflows(WORKSPACE.folder, [
+    workflowEntry("a.yaml", {
+      description: "alpha",
+      references: { definitions: ["old-db"] },
+    }),
+  ]);
+  index.upsertWorkflows(WORKSPACE.folder, [
+    workflowEntry("a.yaml", {
+      description: "beta",
+      references: { definitions: ["new-db"] },
+    }, 2),
+  ]);
+  assertEquals(workflowCandidates(index, workflowQuery(["alpha"])), []);
+  assertEquals(workflowCandidates(index, workflowQuery(["beta"])), ["a.yaml"]);
+  assertEquals(workflowCandidates(index, workflowQuery([], ["old-db"])), []);
+  assertEquals(
+    workflowCandidates(index, workflowQuery([], ["NEW-DB"])),
+    ["a.yaml"],
+  );
+});
+
+Deno.test("BehaviorIndex.workflowCandidatesFor: uses: matches a name, a type, and a type above it", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsertWorkflows(WORKSPACE.folder, [
+    workflowEntry("a.yaml", { references: { definitions: ["Db"] } }),
+    workflowEntry("b.yaml", { references: { types: ["@swamp/aws/s3"] } }),
+    workflowEntry("c.yaml", { references: { workflows: ["child"] } }),
+    workflowEntry("d.yaml", { references: { types: ["@swamp/aws-x/s3"] } }),
+  ]);
+  const uses = (value: string) =>
+    workflowCandidates(index, workflowQuery([], [value]));
+  assertEquals(uses("db"), ["a.yaml"]);
+  assertEquals(uses("@swamp/aws/s3"), ["b.yaml"]);
+  assertEquals(uses("@SWAMP/aws"), ["b.yaml"]);
+  assertEquals(uses("@swamp::aws"), ["b.yaml"]);
+  assertEquals(uses("@swamp"), ["b.yaml", "d.yaml"]);
+  assertEquals(uses("@swamp/aw"), []);
+  assertEquals(uses("child"), ["c.yaml"]);
+  assertEquals(uses("%"), []);
+  assertEquals(
+    workflowCandidates(index, workflowQuery([], ["db", "child"])),
+    [],
+  );
+});
+
+Deno.test("BehaviorIndex.workflowCandidatesFor: narrows free text and treats FTS5 syntax as text", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsertWorkflows(WORKSPACE.folder, [
+    workflowEntry("a.yaml", { description: "deploys the web tier" }),
+    workflowEntry("b.yaml", { tags: { env: "Production" } }),
+  ]);
+  assertEquals(workflowCandidates(index, workflowQuery(["WEB"])), ["a.yaml"]);
+  assertEquals(
+    workflowCandidates(index, workflowQuery(["product"])),
+    ["b.yaml"],
+  );
+  for (const term of ['"', "OR", "NEAR(a b)", "name:web", "*", "a AND"]) {
+    assert(workflowCandidates(index, workflowQuery([term])) !== undefined);
+  }
+  // a term FTS5 cannot answer reads every row
+  assertEquals(
+    workflowCandidates(index, workflowQuery(["zz"])),
+    ["a.yaml", "b.yaml"],
+  );
+});
+
+Deno.test("BehaviorIndex.deleteWorkflowFiles and deleteWorkflowWorkspace: remove rows, text and references", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  const refs = { references: { definitions: ["db"] }, description: "alpha" };
+  index.upsertWorkflows(WORKSPACE.folder, [
+    workflowEntry("a.yaml", refs),
+    workflowEntry("b.yaml", refs),
+  ]);
+  index.upsertWorkflows(OTHER.folder, [workflowEntry("a.yaml", refs)]);
+
+  assertEquals(index.deleteWorkflowFiles(WORKSPACE.folder, ["b.yaml"]), {
+    written: true,
+  });
+  assertEquals(
+    workflowCandidates(index, workflowQuery(["alpha"], ["db"])),
+    ["a.yaml"],
+  );
+  assertEquals(index.deleteWorkflowWorkspace(WORKSPACE.folder), {
+    written: true,
+  });
+  assertEquals(workflowCandidates(index, workflowQuery(["alpha"])), []);
+  assertEquals(
+    workflowCandidates(index, workflowQuery(["alpha"], ["db"]), OTHER),
+    ["a.yaml"],
+  );
+  assertEquals(index.workflowWorkspaceFolders(), [OTHER.folder]);
+
+  const db = new DatabaseSync(tmp.path);
+  try {
+    const references = db.prepare(
+      "SELECT COUNT(*) AS n FROM workflow_references",
+    ).get()?.n;
+    assertEquals(references, 1);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("BehaviorIndex: behavior and workflow operations leave each other's rows alone", () => {
+  using tmp = makeTempIndex();
+  using index = opened(BehaviorIndex.open(tmp.path));
+  index.upsert(WORKSPACE.folder, [described("models/a.yaml", {})]);
+  index.upsertWorkflows(WORKSPACE.folder, [workflowEntry("workflows/a.yaml")]);
+
+  index.deleteWorkspace(WORKSPACE.folder);
+  assertEquals(index.workflowRowsFor(WORKSPACE).size, 1);
+
+  index.upsert(WORKSPACE.folder, [described("models/a.yaml", {})]);
+  index.deleteWorkflowWorkspace(WORKSPACE.folder);
+  assertEquals(index.rowsFor(WORKSPACE).size, 1);
+  assertEquals(index.workspaceFolders(), [WORKSPACE.folder]);
+  assertEquals(index.workflowWorkspaceFolders(), []);
+});
+
+Deno.test("BehaviorIndex.open: a version 2 file rebuilds with workflow tables", () => {
+  using tmp = makeTempIndex();
+  Deno.mkdirSync(dirname(tmp.path), { recursive: true });
+  writeRaw(
+    tmp.path,
+    `CREATE TABLE behavior_rows (
+       id INTEGER PRIMARY KEY, workspace_folder TEXT NOT NULL,
+       definition_file TEXT NOT NULL, fingerprint TEXT NOT NULL,
+       summary TEXT NOT NULL, UNIQUE (workspace_folder, definition_file)
+     );
+     CREATE TABLE behavior_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+     INSERT INTO behavior_meta VALUES ('text_match', 'plain');
+     INSERT INTO behavior_rows (workspace_folder, definition_file, fingerprint, summary)
+       VALUES ('"${WORKSPACE.folder}"', '"a.yaml"', '{}', '{}');
+     PRAGMA user_version = 2;`,
+  );
+
+  using index = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(index.textMatch, "fts5");
+  assertEquals(index.workspaceFolders(), []);
+  assertEquals(
+    index.upsertWorkflows(WORKSPACE.folder, [workflowEntry("a.yaml")]),
+    { written: true },
+  );
+});
+
+Deno.test("BehaviorIndex: without FTS5 workflow rows are kept plain and narrowed only by uses:", () => {
+  using tmp = makeTempIndex();
+  using index = opened(
+    BehaviorIndex.open(tmp.path, { fullTextSearch: false }),
+  );
+  index.upsertWorkflows(WORKSPACE.folder, [
+    workflowEntry("a.yaml", { references: { definitions: ["db"] } }),
+    workflowEntry("b.yaml"),
+  ]);
+  assertEquals(
+    workflowCandidates(index, workflowQuery(["zzz"])),
+    ["a.yaml", "b.yaml"],
+  );
+  assertEquals(workflowCandidates(index, workflowQuery([], ["db"])), [
+    "a.yaml",
+  ]);
+  assertEquals(index.deleteWorkflowFiles(WORKSPACE.folder, ["a.yaml"]), {
+    written: true,
+  });
+  assertEquals(workflowCandidates(index, workflowQuery([])), ["b.yaml"]);
+});
+
+Deno.test("BehaviorIndex.workflowCandidatesFor: a damaged workflow text table answers undefined and is rebuilt", () => {
+  using tmp = makeTempIndex();
+  const first = opened(BehaviorIndex.open(tmp.path));
+  first.upsertWorkflows(
+    WORKSPACE.folder,
+    Array.from(
+      { length: 200 },
+      (_, i) => workflowEntry(`w${i}.yaml`, { description: `words ${i}` }),
+    ),
+  );
+  first.close();
+  corruptTable(tmp.path, "workflow_text_data");
+
+  const damaged = opened(BehaviorIndex.open(tmp.path));
+  assertEquals(
+    damaged.workflowCandidatesFor([WORKSPACE], workflowQuery(["words"])),
+    undefined,
+  );
+  assertFalse(damaged.isOpen);
+  assert(Deno.statSync(`${tmp.path}.corrupt`).isFile);
+
+  using rebuilt = opened(BehaviorIndex.open(tmp.path));
+  rebuilt.upsertWorkflows(WORKSPACE.folder, [
+    workflowEntry("a.yaml", { name: "words" }),
+  ]);
+  assertEquals(workflowCandidates(rebuilt, workflowQuery(["words"])), [
+    "a.yaml",
+  ]);
+});
+
+Deno.test("BehaviorIndex: every workflow operation on a closed index answers a miss", () => {
+  using tmp = makeTempIndex();
+  const index = opened(BehaviorIndex.open(tmp.path));
+  index.close();
+  assertEquals(index.workflowRowsFor(WORKSPACE).size, 0);
+  assertEquals(
+    index.workflowCandidatesFor([WORKSPACE], emptyWorkflowQuery),
+    undefined,
+  );
+  assertEquals(index.workflowWorkspaceFolders(), []);
+  const closed = { written: false, reason: "closed" } as const;
+  assertEquals(
+    index.upsertWorkflows(WORKSPACE.folder, [workflowEntry("a.yaml")]),
+    closed,
+  );
+  assertEquals(index.deleteWorkflowFiles(WORKSPACE.folder, ["a.yaml"]), closed);
+  assertEquals(index.deleteWorkflowWorkspace(WORKSPACE.folder), closed);
 });

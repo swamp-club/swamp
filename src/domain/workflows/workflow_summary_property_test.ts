@@ -20,7 +20,12 @@
 import { assertEquals } from "@std/assert";
 import fc from "fast-check";
 import { Workflow } from "./workflow.ts";
-import { workflowSummaryOf } from "./workflow_summary.ts";
+import {
+  createWorkflowSummary,
+  workflowSummaryFromData,
+  workflowSummaryOf,
+  workflowSummaryToData,
+} from "./workflow_summary.ts";
 
 const word = fc.tuple(
   fc.constantFrom("a", "b", "z"),
@@ -106,5 +111,53 @@ Deno.test("workflowSummaryOf: static references are recorded and never mark the 
       },
     ),
     { numRuns: 300 },
+  );
+});
+
+Deno.test("workflowSummaryFromData: any summary survives a JSON round trip unchanged", () => {
+  fc.assert(
+    fc.property(
+      fc.record({
+        id: fc.string(),
+        name: fc.string(),
+        description: fc.option(fc.string(), { nil: undefined }),
+        tags: fc.dictionary(fc.string(), fc.string()),
+        jobCount: fc.nat(),
+        stepCount: fc.nat(),
+        definitions: fc.array(fc.string(), { maxLength: 4 }),
+        types: fc.array(fc.string(), { maxLength: 4 }),
+        workflows: fc.array(fc.string(), { maxLength: 4 }),
+        dynamicReferences: fc.boolean(),
+        workspace: fc.option(
+          fc.record({ name: fc.string(), folder: fc.string() }),
+          { nil: undefined },
+        ),
+      }),
+      (props) => {
+        const summary = createWorkflowSummary({
+          ...(props.workspace !== undefined
+            ? { workspace: props.workspace }
+            : {}),
+          id: props.id,
+          name: props.name,
+          ...(props.description !== undefined
+            ? { description: props.description }
+            : {}),
+          tags: props.tags,
+          jobCount: props.jobCount,
+          stepCount: props.stepCount,
+          references: {
+            definitions: props.definitions,
+            types: props.types,
+            workflows: props.workflows,
+          },
+          dynamicReferences: props.dynamicReferences,
+        });
+        const stored = JSON.parse(
+          JSON.stringify(workflowSummaryToData(summary)),
+        );
+        assertEquals(workflowSummaryFromData(stored), summary);
+      },
+    ),
   );
 });

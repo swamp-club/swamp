@@ -59,6 +59,27 @@ export interface SettledWorkspaceScan<T> {
   readonly outcome: Exclude<ScanOutcome<T>, { readonly kind: "stopped" }>;
 }
 
+/** a failure only leaves cached rows behind */
+export function forgetUnregistered(
+  ctx: LibSwampContext,
+  forget: ((registered: readonly BehaviorWorkspace[]) => void) | undefined,
+  registry: WorkspaceRegistry,
+): void {
+  if (forget === undefined) return;
+  try {
+    forget(
+      registry.list().map((entry) => ({
+        name: entry.name,
+        folder: entry.path,
+      })),
+    );
+  } catch (error) {
+    ctx.logger.debug`Forgetting unregistered workspaces failed: ${
+      String(error)
+    }`;
+  }
+}
+
 // writable: a search must load it with readOnly: true
 export function crossWorkspaceRegistryAccess(
   dataDir: string,

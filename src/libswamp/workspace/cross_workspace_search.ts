@@ -55,6 +55,7 @@ import {
   chooseWorkspaces,
   compareText,
   crossWorkspaceRegistryAccess,
+  forgetUnregistered,
   namedByEveryWorkspaceFilter,
   scanEachWorkspace,
   selectionScopeWarnings,
@@ -165,27 +166,6 @@ export function createCrossWorkspaceSearchDeps(
   };
 }
 
-/** a failure only leaves cached rows behind */
-function forgetUnregistered(
-  ctx: LibSwampContext,
-  deps: CrossWorkspaceSearchDeps,
-  registry: WorkspaceRegistry,
-): void {
-  if (deps.forgetUnregistered === undefined) return;
-  try {
-    deps.forgetUnregistered(
-      registry.list().map((entry) => ({
-        name: entry.name,
-        folder: entry.path,
-      })),
-    );
-  } catch (error) {
-    ctx.logger.debug`Forgetting unregistered workspaces failed: ${
-      String(error)
-    }`;
-  }
-}
-
 function compareResults(
   a: CrossWorkspaceBehaviorResult,
   b: CrossWorkspaceBehaviorResult,
@@ -273,7 +253,9 @@ export async function* crossWorkspaceBehaviorSearch(
         }
       }
 
-      if (!ctx.signal.aborted) forgetUnregistered(ctx, deps, registry);
+      if (!ctx.signal.aborted) {
+        forgetUnregistered(ctx, deps.forgetUnregistered, registry);
+      }
       if (ctx.signal.aborted) {
         yield { kind: "error" as const, error: cancelled() };
         return;

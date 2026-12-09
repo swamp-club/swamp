@@ -40,8 +40,9 @@ import {
   DEFAULT_DEFINITION_SCAN_LIMITS,
   type DefinitionScanLimits,
 } from "../../infrastructure/persistence/definition_scan_source.ts";
+import { behaviorIndexPath } from "../../infrastructure/persistence/behavior_index.ts";
+import { IndexedWorkflowSource } from "../../infrastructure/persistence/indexed_workflow_source.ts";
 import { getSwampDataDir } from "../../infrastructure/persistence/paths.ts";
-import { WorkflowScanSource } from "../../infrastructure/persistence/workflow_scan_source.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import type { LibSwampContext } from "../context.ts";
 import { cancelled, type SwampError } from "../errors.ts";
@@ -49,6 +50,7 @@ import {
   chooseWorkspaces,
   compareText,
   crossWorkspaceRegistryAccess,
+  forgetUnregistered,
   namedByEveryWorkspaceFilter,
   scanEachWorkspace,
   selectionScopeWarnings,
@@ -104,25 +106,40 @@ export interface CrossWorkspaceWorkflowSearchDeps {
   readonly source: WorkspaceWorkflowSource;
   readonly concurrency: number;
   readonly scanTimeoutMs: number;
+  /** drops what a source caches for workspaces no longer registered; must touch no workspace folder, and never changes results */
+  readonly forgetUnregistered?: (
+    registered: readonly BehaviorWorkspace[],
+  ) => void;
 }
 
+/** dispose it to close the behavior index */
 export function createCrossWorkspaceWorkflowSearchDeps(
   options: {
     configDir?: string;
     dataDir?: string;
     limits?: DefinitionScanLimits;
+    /** for tests: the clock that decides whether a file's stat is too recent to index */
+    indexClock?: () => number;
+    /** how long a write waits on another process's lock on the index; unset keeps the index's default */
+    indexBusyTimeoutMs?: number;
   } = {},
-): CrossWorkspaceWorkflowSearchDeps {
+): CrossWorkspaceWorkflowSearchDeps & Disposable {
+  const dataDir = options.dataDir ?? getSwampDataDir();
+  const source = new IndexedWorkflowSource({
+    indexPath: behaviorIndexPath(dataDir),
+    limits: options.limits ?? DEFAULT_DEFINITION_SCAN_LIMITS,
+    ...(options.indexClock !== undefined ? { now: options.indexClock } : {}),
+    ...(options.indexBusyTimeoutMs !== undefined
+      ? { index: { busyTimeoutMs: options.indexBusyTimeoutMs } }
+      : {}),
+  });
   return {
-    registryAccess: crossWorkspaceRegistryAccess(
-      options.dataDir ?? getSwampDataDir(),
-      options.configDir,
-    ),
-    source: new WorkflowScanSource(
-      options.limits ?? DEFAULT_DEFINITION_SCAN_LIMITS,
-    ),
+    registryAccess: crossWorkspaceRegistryAccess(dataDir, options.configDir),
+    source,
+    forgetUnregistered: (registered) => source.forgetUnregistered(registered),
     concurrency: DEFAULT_CROSS_WORKSPACE_SCAN_CONCURRENCY,
     scanTimeoutMs: DEFAULT_CROSS_WORKSPACE_SCAN_TIMEOUT_MS,
+    [Symbol.dispose]: () => source[Symbol.dispose](),
   };
 }
 
@@ -212,6 +229,9 @@ export async function* crossWorkspaceWorkflowSearch(
         }
       }
 
+      if (!ctx.signal.aborted) {
+        forgetUnregistered(ctx, deps.forgetUnregistered, registry);
+      }
       if (ctx.signal.aborted) {
         yield { kind: "error" as const, error: cancelled() };
         return;
