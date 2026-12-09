@@ -392,6 +392,12 @@ const ROWS_READ = "rows-read";
 type MatchStep = typeof ROW_MATCHED | typeof ROWS_READ;
 
 const QUERY_CATALOG_READ = "swamp.data.query.catalog_read";
+const QUERY_SNAPSHOT_WAIT_MS = "swamp.data.query.snapshot_wait_ms";
+
+/** one query's time spent waiting for a snapshot, across all its passes */
+interface SnapshotWait {
+  ms: number;
+}
 // slices of the event loop a match holds before it yields; each yield costs
 // a clamped timer turn, so shorter slices slow a broad query
 const DEFAULT_MATCH_SLICE_MS = 20;
@@ -1232,6 +1238,7 @@ export class DataQueryService {
       : undefined;
     // Shared across batches, so a row is downloaded at most once.
     const tried = new Set<string>();
+    const snapshotWait: SnapshotWait = { ms: 0 };
     while (true) {
       const matched = await this.matchWithHydration(
         predicate,
@@ -1242,6 +1249,7 @@ export class DataQueryService {
         latestRuns,
         tried,
         models,
+        snapshotWait,
       );
       // walk violations and matches in evaluation order and stop where the page
       // fills; a violation the caller may not read is dropped so the error
@@ -1300,6 +1308,9 @@ export class DataQueryService {
       batch *= 4;
     }
 
+    setActiveSpanAttributes({
+      [QUERY_SNAPSHOT_WAIT_MS]: Math.round(snapshotWait.ms),
+    });
     return last ? { results, last } : { results };
   }
 
@@ -1494,6 +1505,7 @@ export class DataQueryService {
     latestRuns: LatestRuns,
     tried = new Set<string>(),
     models: ResolvedModels = NO_MODELS,
+    snapshotWait: SnapshotWait = { ms: 0 },
   ): Promise<MatchResult> {
     let collectLimit = options?.limit;
     let downloadedBefore = false;
@@ -1505,6 +1517,7 @@ export class DataQueryService {
         missing,
         latestRuns,
         models,
+        snapshotWait,
       );
       let hydrated = false;
       for (const [key, row] of missing) {
@@ -1528,6 +1541,7 @@ export class DataQueryService {
             undefined,
             latestRuns,
             models,
+            snapshotWait,
           );
       }
       // This pass reached rows a previous download had not: the rows that
@@ -1569,8 +1583,11 @@ export class DataQueryService {
     missingContent: Map<string, CatalogRow> | undefined,
     latestRuns: LatestRuns,
     models: ResolvedModels,
+    snapshotWait: SnapshotWait,
   ): Promise<MatchResult> {
-    using snapshot = this.catalogStore.openReadSnapshot();
+    const waitStarted = performance.now();
+    using snapshot = await this.catalogStore.acquireReadSnapshot();
+    snapshotWait.ms += performance.now() - waitStarted;
     setActiveSpanAttributes({
       [QUERY_CATALOG_READ]: snapshot ? "snapshot" : "live",
     });

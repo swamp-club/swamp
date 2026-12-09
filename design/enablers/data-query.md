@@ -1122,8 +1122,23 @@ reader to reach the end of the WAL and holds off writers while it waits, and a
 snapshot's reader may be parked in serve's thread, which that wait would block,
 whether the checkpoint runs on another store in serve (data gc, prune) or in
 another process whose wait stalls serve's next write. A checkpoint a reader is
-behind copies back what it can and returns; the WAL also grows while a broad
-query holds its snapshot, by at most what is written during the query.
+behind copies back what it can and returns.
+
+Overlapping snapshots keep the WAL from restarting: while some snapshot is
+always open on an older point of it, no checkpoint can restart it, and it grows
+at the write rate for as long as the overlap lasts. The async path therefore
+takes its snapshot with `acquireReadSnapshot()`, which drains: once the WAL file
+has grown `walDrainBytes` (16 MiB by default, four times SQLite's default
+auto-checkpoint) past where the last drain left it while snapshots are open,
+new readers wait for the open snapshots to finish, and the last one out runs
+the checkpoint, which can then truncate the WAL. Growth is measured from the
+last drain rather than from zero because SQLite reuses a restarted WAL file
+without shrinking it. If a reader in another process keeps that checkpoint
+partial, the baseline moves to the size it left, so the store does not drain in
+a loop. `close()` and `vacuum()` end a drain too. The wait yields, so the event
+loop stays free; the cost is that a query arriving during a drain, a narrow one
+included, waits for up to the longest open broad query. `openReadSnapshot()` is
+the synchronous primitive behind it, for the store and its tests only.
 
 `querySync`, which CEL data functions in expressions use, reads the live
 connection and never yields.

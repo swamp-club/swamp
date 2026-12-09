@@ -197,6 +197,8 @@ export interface CatalogStoreOptions {
    * repositories, whose writes then invalidate this catalog
    */
   writeTracker?: SharedDatastoreWriteTracker;
+  /** WAL growth past the last drain that makes new snapshots wait for one */
+  walDrainBytes?: number;
 }
 
 function rowKey(row: {
@@ -693,6 +695,8 @@ function closeQuietly(db: DatabaseSync | undefined): void {
 export const MAX_OPEN_SNAPSHOTS = 8;
 /** released connections kept for reuse; the rest are closed */
 export const MAX_IDLE_SNAPSHOTS = 2;
+/** four times SQLite's default auto-checkpoint of 1000 4 KiB pages */
+export const WAL_DRAIN_BYTES = 16 * 1024 * 1024;
 
 export class CatalogSnapshotClosedError extends Error {
   constructor() {
@@ -799,18 +803,48 @@ export class CatalogStore {
   #statements = new Map<string, StatementSync>();
   #openSnapshots = new Set<CatalogReadSnapshot>();
   #idleSnapshots: DatabaseSync[] = [];
+  readonly #walDrainBytes: number;
+  // the WAL size the last drain left: after a restart SQLite reuses the WAL
+  // file without shrinking it, so growth is measured from here, not from 0
+  #walBaseline = 0;
+  #drain: PromiseWithResolvers<void> | undefined;
 
   constructor(dbPath: string, options: CatalogStoreOptions = {}) {
     this.dbPath = dbPath;
     this.writeTracker = options.writeTracker;
+    this.#walDrainBytes = options.walDrainBytes ?? WAL_DRAIN_BYTES;
     this.db = this.openConnection(dbPath);
     this.initializeWithRetry();
   }
 
   /**
-   * undefined for an in-memory or closed store, which has no second
-   * connection to its database, past MAX_OPEN_SNAPSHOTS, or when the
-   * snapshot cannot open: the caller then reads the live store
+   * a snapshot for a walk that may yield. Overlapping snapshots keep the WAL
+   * from ever restarting, so once it has grown walDrainBytes past the last
+   * drain, new readers wait for the open snapshots to finish and the last one
+   * checkpoints; the wait yields, it never blocks the event loop
+   */
+  async acquireReadSnapshot(): Promise<CatalogReadSnapshot | undefined> {
+    while (true) {
+      if (this.#drain !== undefined) {
+        await this.#drain.promise;
+        continue;
+      }
+      if (
+        this.#openSnapshots.size > 0 &&
+        this.#walBytes() - this.#walBaseline > this.#walDrainBytes
+      ) {
+        this.#drain = Promise.withResolvers<void>();
+        continue;
+      }
+      return this.openReadSnapshot();
+    }
+  }
+
+  /**
+   * the store's own primitive behind acquireReadSnapshot, which callers use
+   * so no snapshot skips a drain. undefined for an in-memory or closed store,
+   * which has no second connection to its database, past MAX_OPEN_SNAPSHOTS,
+   * or when the snapshot cannot open: the caller then reads the live store
    */
   openReadSnapshot(): CatalogReadSnapshot | undefined {
     if (this.closed || this.dbPath === ":memory:") return undefined;
@@ -854,13 +888,41 @@ export class CatalogStore {
       db.exec("ROLLBACK");
     } catch {
       closeQuietly(db);
+      this.#settleDrain();
       return;
     }
     if (this.closed || this.#idleSnapshots.length >= MAX_IDLE_SNAPSHOTS) {
       closeQuietly(db);
-      return;
+    } else {
+      this.#idleSnapshots.push(db);
     }
-    this.#idleSnapshots.push(db);
+    this.#settleDrain();
+  }
+
+  // the last snapshot out ends the drain: with no reader on an old WAL mark the
+  // checkpoint can restart and truncate the WAL; a reader in another process
+  // can still keep it partial, so the baseline moves to what it left
+  #settleDrain(): void {
+    if (this.#drain === undefined || this.#openSnapshots.size > 0) return;
+    if (!this.closed) {
+      try {
+        this.checkpoint();
+      } catch (error) {
+        logger.debug`Catalog WAL drain checkpoint failed: ${error}`;
+      }
+      this.#walBaseline = this.#walBytes();
+    }
+    const drain = this.#drain;
+    this.#drain = undefined;
+    drain.resolve();
+  }
+
+  #walBytes(): number {
+    try {
+      return Deno.statSync(`${this.dbPath}-wal`).size;
+    } catch {
+      return 0;
+    }
   }
 
   // before the main connection closes or its file is swapped: a reader left
@@ -870,6 +932,7 @@ export class CatalogStore {
     this.#openSnapshots.clear();
     for (const db of this.#idleSnapshots) closeQuietly(db);
     this.#idleSnapshots = [];
+    this.#settleDrain();
   }
 
   /**
@@ -2994,6 +3057,7 @@ export class CatalogStore {
     try {
       this.db = this.openConnection(this.dbPath);
       this.db.exec("PRAGMA journal_mode=WAL");
+      this.#walBaseline = 0;
     } catch (error) {
       this.closed = true;
       throw error;

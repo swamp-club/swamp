@@ -8925,3 +8925,67 @@ Deno.test("DataQueryService.query: an in-memory catalog answers as querySync doe
   );
   assertEquals(catalog.snapshotConnections, { open: 0, idle: 0 });
 });
+
+Deno.test("DataQueryService.query: a broad query arriving during a WAL drain waits for the open snapshot without holding the event loop", async () => {
+  await withCapturedSpans(async (spans) => {
+    const dir = Deno.makeTempDirSync({ prefix: "swamp-query-drain-test-" });
+    const dbPath = join(dir, ".swamp", "data", "_catalog.db");
+    const catalog = new CatalogStore(dbPath, { walDrainBytes: 64 * 1024 });
+    using _cleanup = cleanupOnDispose(catalog, dir);
+    catalog.markPopulated();
+    seedItems(catalog, 100);
+    const service = new DataQueryService(
+      catalog,
+      new FileSystemUnifiedDataRepository(dir, undefined, catalog),
+      { matchSliceMs: 0 },
+    );
+    // snapshots already open when each query opens its own
+    const openBefore: number[] = [];
+    const openReadSnapshot = catalog.openReadSnapshot.bind(catalog);
+    catalog.openReadSnapshot = () => {
+      openBefore.push(catalog.snapshotConnections.open);
+      return openReadSnapshot();
+    };
+
+    const order: string[] = [];
+    const first = service.query('name != ""', { select: "name" }).then(
+      (results) => {
+        order.push("first");
+        return results;
+      },
+    );
+    const second = new Promise<unknown[]>((resolve, reject) =>
+      setTimeout(() => {
+        let n = 0;
+        while (n < 10 || Deno.statSync(`${dbPath}-wal`).size <= 64 * 1024) {
+          catalog.upsert(
+            makeRow({
+              data_name: `grown-${n++}`,
+              id: crypto.randomUUID(),
+              tags: JSON.stringify({ type: "resource", pad: "x".repeat(2000) }),
+            }),
+          );
+        }
+        withSpan(
+          "test.drained",
+          {},
+          () => service.query('name != ""', { select: "name" }),
+        ).then((results) => {
+          order.push("second");
+          resolve(results);
+        }, reject);
+        setTimeout(() => order.push("timer"), 0);
+      }, 0)
+    );
+    const [firstResults, secondResults] = await Promise.all([first, second]);
+
+    assertEquals(openBefore, [0, 0], "the second opened after the first left");
+    assertEquals(order, ["timer", "first", "second"]);
+    assertEquals(firstResults.length, 100);
+    assert(secondResults.length >= 110, "the second sees the rows written");
+    const waited = findSpan(spans, "test.drained").attributes[
+      "swamp.data.query.snapshot_wait_ms"
+    ];
+    assertEquals(typeof waited, "number");
+  });
+});
