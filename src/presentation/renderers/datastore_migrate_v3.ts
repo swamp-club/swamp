@@ -110,6 +110,15 @@ function logDamage(
       logger.warn`  … and ${latest.length - DAMAGE_SHOWN} more`;
     }
   }
+  const over = damage.overDeclaredLimit;
+  if (over !== undefined && over.total > 0) {
+    logger
+      .warn`${over.total} versions are over their name's declared garbageCollection limit: v3's first retention pass will trim them (back up or raise the limit first to keep them)`;
+    for (const n of over.names) {
+      logger
+        .warn`  ${n.type}/${n.modelId}/${n.name}: ${n.versions} versions, limit ${n.limit}, ${n.trimmed} trimmed`;
+    }
+  }
   const orphans = damage.orphans;
   if (orphans !== undefined && !orphans.checked) {
     logger
@@ -277,7 +286,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               logger
                 .info`Next: swamp datastore migrate-v3 finish --run ${data.runId}, or migrate-v3 revert --run ${data.runId} to switch back`;
               logger
-                .info`For a team, after finish: commit this .swamp.yaml, run swamp datastore claim --address <serve address> before starting v3 serves from it, and have each member pull it and run swamp doctor datastores --repair -y`;
+                .info`For a team, after finish: commit this .swamp.yaml, run swamp datastore claim --address <serve address> before starting v3 serves from it (with --trusted-hosts for that address), and have each member pull it; a member refused for v2 records in .swamp/ runs swamp doctor datastores --repair -y`;
               break;
             }
             logger

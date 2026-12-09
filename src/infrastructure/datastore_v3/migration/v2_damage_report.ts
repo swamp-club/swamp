@@ -17,7 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { BackwardsLatest } from "./v3_target_builder.ts";
+import type {
+  BackwardsLatest,
+  OverDeclaredLimitSummary,
+} from "./v3_target_builder.ts";
 import type { V2BucketReadReport, V2Orphans } from "./v2_bucket_reader.ts";
 
 /** written beside the run's record at rehearse and cutover */
@@ -29,6 +32,8 @@ export const V2_DAMAGE_FILE = "damage.json";
  */
 export interface V2DamageReport {
   readonly backwardsLatest: readonly BackwardsLatest[];
+  /** not damage: versions v3's first retention pass trims to each name's limit */
+  readonly overDeclaredLimit?: OverDeclaredLimitSummary;
   /** a bucket source only */
   readonly orphans?: V2Orphans;
   /** a bucket source only: objects whose bytes differ from their index sha256 */
@@ -36,11 +41,17 @@ export interface V2DamageReport {
 }
 
 export function v2DamageReport(
-  backwardsLatest: readonly BackwardsLatest[],
+  built: {
+    readonly backwardsLatest: readonly BackwardsLatest[];
+    readonly overDeclaredLimit?: OverDeclaredLimitSummary;
+  },
   read?: Pick<V2BucketReadReport, "orphans" | "indexDisagreements">,
 ): V2DamageReport {
   return {
-    backwardsLatest,
+    backwardsLatest: built.backwardsLatest,
+    ...(built.overDeclaredLimit !== undefined
+      ? { overDeclaredLimit: built.overDeclaredLimit }
+      : {}),
     ...(read !== undefined
       ? {
         orphans: read.orphans,

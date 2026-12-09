@@ -7421,10 +7421,17 @@ steps below use only shipped commands.
 4. Everyone is on the minimum core release and on `@swamp/s3-datastore` or
    `@swamp/gcs-datastore` at `2026.12.08.2` or later. Cut-over refuses an
    older extension.
-5. The operator rehearses, as often as wanted, while v2 still serves:
+5. Every member's binary must be at least the release that recognises the
+   migration and moved markers. Older binaries refuse the datastore with
+   "needs format 1000 … upgrade swamp" rather than "moved to …".
+6. The operator rehearses, as often as wanted, while v2 still serves:
    `swamp datastore migrate-v3 rehearse --target <dir>` (add `--full-read`
    when the operator's cache is not freshly pulled). Resolve any refusal it
-   lists before the window.
+   lists before the window. Its damage report also counts versions over
+   their name's declared `garbageCollection` limit: v2 keeps them until its
+   own retention runs, but the first retention pass on v3 (claim's, or the
+   serve's) trims every name to its limit. Back them up, or raise the limit,
+   before the window if they matter.
 
 **During the window**
 1. Stop every v2 serve. The freeze refuses while a fresh v2 serve heartbeat is
@@ -7432,7 +7439,11 @@ steps below use only shipped commands.
 2. Rehearse once more, then cut over from the operator's machine:
    `swamp datastore migrate-v3 cutover --to-prefix <prefix>` (or
    `--to-bucket <name>`). Writes are frozen until it switches; the command
-   prints the freeze time, and v2 is left marked as moved.
+   prints the freeze time, and v2 is left marked as moved. A cut-over by a
+   release whose core could not retain the extension's lock warns that v2's
+   lock could not be kept: v2 is then unlocked after the switch, guarded
+   only by the moved marker and finish's late-write check, so finish
+   promptly.
 3. Run `swamp datastore migrate-v3 finish --run <run>` before any v3 serve
    starts. It re-reads v2 for anything written since the freeze. A late write
    is reverted cleanly only while v3 holds nothing of its own and no v3 serve
@@ -7443,17 +7454,26 @@ steps below use only shipped commands.
    `swamp datastore claim --address <the address members will use>`
    (or, once serve runs, the same with `--server <that address>`). From here
    direct writes to the datastore are refused, and writes go through serve.
-5. Start the v3 serves from the committed config.
+5. Start the v3 serves from the committed config, with `--trusted-hosts`
+   naming the address members use: serve rejects WebSocket upgrades to a
+   host it does not trust, which the client reports as a refused token. To
+   move the claim to another address later, `swamp datastore release` first;
+   a serve started with a different `--address` refuses.
 
 **After the window**
 1. Each member pulls the committed `.swamp.yaml` and points at the serve
-   (`serverAddress`). A checkout whose `.swamp/` still holds v2's
-   materialised records is refused on its first v3 open. Run
-   `swamp doctor datastores --repair -y` to set them aside; the next command
-   joins through serve's head base. These are v2's copies of records the
-   migration already brought into v3.
-2. Resume CI and scheduled jobs against the serve.
-3. v2's locks are kept for 7 days against older binaries. Finish well before
+   (`serverAddress`); the next command joins through serve's head base. Only
+   if that first command refuses because `.swamp/` still holds v2's
+   materialised records, run `swamp doctor datastores --repair -y` to set
+   them aside (through serve this needs `admin` on `access:*`, so an admin
+   runs it or grants it). Those are v2's copies of records the migration
+   already brought into v3.
+2. Check nothing was lost: rebuild a manifest of every record and version
+   (name, version, sha256) from a member and compare it with one taken
+   before the window. Through serve, `swamp data query` returns 1,000 rows
+   by default and at most 10,000 per call, so page a larger store.
+3. Resume CI and scheduled jobs against the serve.
+4. v2's locks are kept for 7 days against older binaries. Finish well before
    then.
 
 **Revert and crash recovery**

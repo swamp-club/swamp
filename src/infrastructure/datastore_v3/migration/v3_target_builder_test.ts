@@ -328,3 +328,25 @@ Deno.test("buildV3Target: a name whose latest marker names an older version is r
     [["vpc", 1, 3]],
   );
 });
+
+Deno.test("buildV3Target: versions over a name's declared garbageCollection count are reported for v3's first retention pass, and all are still built (swamp-club#5567)", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 2 },
+    { kind: "save", model: 0, name: 0, bytes: 20, keep: 2 },
+    { kind: "save", model: 0, name: 0, bytes: 30, keep: 2 },
+    { kind: "save", model: 0, name: 0, bytes: 40, keep: 2 },
+    { kind: "save", model: 1, name: 1, bytes: 10, keep: 10 },
+  ]);
+  const built = await buildV3Target({
+    v2Root: store.datastoreRoot,
+    manifest: (await walkV2Datastore(store.datastoreRoot)).manifest,
+    stagingDir: join(store.repoDir, "staging"),
+    signal: AbortSignal.timeout(60_000),
+  });
+  assertEquals(built.versions, 5);
+  assertEquals(built.overDeclaredLimit.total, 2);
+  assertEquals(
+    built.overDeclaredLimit.names.map((n) => [n.versions, n.limit, n.trimmed]),
+    [[4, 2, 2]],
+  );
+});

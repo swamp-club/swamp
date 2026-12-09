@@ -854,7 +854,7 @@ export async function rehearseMigration(
     true,
     options.signal,
   );
-  const damage = v2DamageReport(built.backwardsLatest);
+  const damage = v2DamageReport(built);
   await writeJsonInRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE, damage);
   return {
     runId: setup.runId,
@@ -1164,7 +1164,7 @@ export async function cutOverMigration(
       false,
       options.signal,
     );
-    const damage = v2DamageReport(builtTarget.backwardsLatest);
+    const damage = v2DamageReport(builtTarget);
     await writeJsonInRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE, damage);
     options.signal.throwIfAborted();
     const built = SqliteCommitStore.open(builtTarget.commitsDbPath);
@@ -1763,7 +1763,7 @@ export async function rehearseBucketMigration(
       REHEARSAL_FREEZE_POINT_FILE,
       tree.freezePoint,
     );
-    const damage = v2DamageReport(report.damage.backwardsLatest, tree.report);
+    const damage = v2DamageReport(report.damage, tree.report);
     await writeJsonInRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE, damage);
     return { ...report, damage, bucketRead: tree.report };
   } finally {
@@ -1969,7 +1969,7 @@ export async function bucketCutOverToBuilt(
       BUCKET_FREEZE_POINT_FILE,
       tree.freezePoint,
     );
-    const damage = v2DamageReport(built.backwardsLatest, tree.report);
+    const damage = v2DamageReport(built, tree.report);
     await writeJsonInRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE, damage);
     run.state = "built";
     run.bucket = { ...run.bucket!, readReport: tree.report };

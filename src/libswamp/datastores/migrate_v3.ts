@@ -73,6 +73,18 @@ export interface MigrateV3Damage {
     readonly latest: number;
     readonly greatest: number;
   }[];
+  /** versions v3's first retention pass trims to each name's integer garbageCollection */
+  readonly overDeclaredLimit?: {
+    readonly total: number;
+    readonly names: readonly {
+      readonly type: string;
+      readonly modelId: string;
+      readonly name: string;
+      readonly versions: number;
+      readonly limit: number;
+      readonly trimmed: number;
+    }[];
+  };
   /** a bucket source only: objects the index does not name, left in v2 */
   readonly orphans?: {
     /** false when the extension could not list them */
