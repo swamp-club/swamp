@@ -620,3 +620,81 @@ Deno.test("property: run, job, step, history name and version pushdown returns t
     ),
   );
 });
+
+Deno.test("property: an async query that yields after every row returns what querySync does", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-yield-prop-" });
+  using _cleanup = {
+    [Symbol.dispose]() {
+      try {
+        Deno.removeSync(dir, { recursive: true });
+      } catch (error) {
+        // Windows refuses while V8 still holds the SQLite handle.
+        if (Deno.build.os !== "windows") throw error;
+      }
+    },
+  };
+  const arbConjunct = fc.oneof(
+    fc.constantFrom("", "r1", "r2").map((v) =>
+      `workflowRunId == ${JSON.stringify(v)}`
+    ),
+    fc.constantFrom("log", "out").map((v) => `name == ${JSON.stringify(v)}`),
+    fc.integer({ min: 0, max: 4 }).map((v) => `version >= ${v}`),
+    fc.constantFrom("j1", "j2").map((v) =>
+      `(jobName == ${JSON.stringify(v)} || stepName == "s1")`
+    ),
+    fc.constant("isLatest == false"),
+  );
+  await fc.assert(
+    fc.asyncProperty(
+      fc.array(
+        fc.record({
+          run: fc.constantFrom("", "r1", "r2"),
+          job: fc.constantFrom("", "j1", "j2"),
+          step: fc.constantFrom("", "s1", "s2"),
+          name: fc.constantFrom("log", "out"),
+          version: fc.integer({ min: 1, max: 4 }),
+          latest: fc.boolean(),
+        }),
+        { maxLength: 20 },
+      ),
+      fc.array(arbConjunct, { minLength: 1, maxLength: 3 }),
+      fc.option(fc.integer({ min: 1, max: 5 }), { nil: undefined }),
+      async (rows, conjuncts, limit) => {
+        const catalog = new CatalogStore(
+          join(dir, `${crypto.randomUUID()}.db`),
+        );
+        try {
+          catalog.markPopulated();
+          rows.forEach((row, i) => {
+            catalog.upsert({
+              ...makeRow(row.version, row.step),
+              is_latest: row.latest ? 1 : 0,
+              is_step_latest: row.latest ? 1 : 0,
+              model_id: `m${i}`,
+              data_name: row.name,
+              id: crypto.randomUUID(),
+              workflow_run_id: row.run,
+              job_name: row.job,
+            });
+          });
+          const service = new DataQueryService(
+            catalog,
+            new FileSystemUnifiedDataRepository(dir, undefined, catalog),
+            { matchSliceMs: 0 },
+          );
+          const predicate = conjuncts.join(" && ");
+          const options = { select: "modelId", limit };
+          assertEquals(
+            await service.query(predicate, options),
+            service.querySync(predicate, options),
+            predicate,
+          );
+          assertEquals(catalog.snapshotConnections.open, 0);
+        } finally {
+          catalog.close();
+        }
+      },
+    ),
+    { numRuns: 60 },
+  );
+});

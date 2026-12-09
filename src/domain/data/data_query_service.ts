@@ -23,6 +23,7 @@ import { Environment } from "cel-js";
 import { coerceBigIntsShared } from "../../infrastructure/cel/cel_evaluator.ts";
 import type {
   CatalogRow,
+  CatalogRowSource,
   CatalogSortOrder,
   CatalogStore,
   PublishedRowRef,
@@ -34,7 +35,11 @@ import {
   querySortTagKey,
 } from "./query_sort.ts";
 import { isUnreadableContentError } from "../datastore/unreadable_content.ts";
-import { runDetached, withSpan } from "../../infrastructure/tracing/mod.ts";
+import {
+  runDetached,
+  setActiveSpanAttributes,
+  withSpan,
+} from "../../infrastructure/tracing/mod.ts";
 import { isSafePathSegment } from "./foreign_catalog_export.ts";
 import {
   type ContentAvailability,
@@ -381,6 +386,16 @@ interface QueryViolation {
   error?: ResourceTooLargeToLoadError;
 }
 
+const ROW_MATCHED = "row";
+/** the catalog is no longer read: hydration reads files only */
+const ROWS_READ = "rows-read";
+type MatchStep = typeof ROW_MATCHED | typeof ROWS_READ;
+
+const QUERY_CATALOG_READ = "swamp.data.query.catalog_read";
+// slices of the event loop a match holds before it yields; each yield costs
+// a clamped timer turn, so shorter slices slow a broad query
+const DEFAULT_MATCH_SLICE_MS = 20;
+
 interface MatchResult {
   records: DataRecord[];
   selectParsed?: (ctx: Record<string, unknown>) => unknown;
@@ -424,6 +439,8 @@ export interface DataQueryServiceOptions {
    * above a walked name's latest marker are dropped
    */
   localCacheComplete?: boolean;
+  /** tests pass 0 to yield after every row */
+  matchSliceMs?: number;
 }
 
 function nameKeyOf(row: NamedRow): string {
@@ -468,6 +485,7 @@ export class DataQueryService {
   private readonly backfill: boolean;
   private readonly localCacheComplete: boolean;
   private staleIdleUntil = 0;
+  private readonly matchSliceMs: number;
 
   constructor(
     private readonly catalogStore: CatalogStore,
@@ -477,6 +495,7 @@ export class DataQueryService {
     this.filterStaleRows = options?.filterStaleRows ?? false;
     this.backfill = options?.backfill ?? true;
     this.localCacheComplete = options?.localCacheComplete ?? false;
+    this.matchSliceMs = options?.matchSliceMs ?? DEFAULT_MATCH_SLICE_MS;
     this.queryEnv = createQueryEnvironment();
   }
 
@@ -1480,7 +1499,7 @@ export class DataQueryService {
     let downloadedBefore = false;
     while (true) {
       const missing = new Map<string, CatalogRow>();
-      const matched = this.executeMatch(
+      const matched = await this.executeMatchAsync(
         predicate,
         { ...options, limit: collectLimit },
         missing,
@@ -1501,13 +1520,15 @@ export class DataQueryService {
         if (await this.rowHasContent(row)) hydrated = true;
       }
       if (!hydrated) {
-        return collectLimit === options?.limit ? matched : this.executeMatch(
-          predicate,
-          options,
-          undefined,
-          latestRuns,
-          models,
-        );
+        return collectLimit === options?.limit
+          ? matched
+          : await this.executeMatchAsync(
+            predicate,
+            options,
+            undefined,
+            latestRuns,
+            models,
+          );
       }
       // This pass reached rows a previous download had not: the rows that
       // download synced stopped matching, so widen the window.
@@ -1526,6 +1547,65 @@ export class DataQueryService {
     models: ResolvedModels = NO_MODELS,
     synchronous = false,
   ): MatchResult {
+    const steps = this.matchSteps(
+      predicate,
+      options,
+      missingContent,
+      latestRuns,
+      models,
+      synchronous,
+      this.catalogStore,
+    );
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return step.value;
+  }
+
+  // the walk yields only on a snapshot: a yielding read of the live catalog
+  // could see a replaced row twice or two latest versions of one name
+  private async executeMatchAsync(
+    predicate: string,
+    options: DataQueryOptions | undefined,
+    missingContent: Map<string, CatalogRow> | undefined,
+    latestRuns: LatestRuns,
+    models: ResolvedModels,
+  ): Promise<MatchResult> {
+    using snapshot = this.catalogStore.openReadSnapshot();
+    setActiveSpanAttributes({
+      [QUERY_CATALOG_READ]: snapshot ? "snapshot" : "live",
+    });
+    const steps = this.matchSteps(
+      predicate,
+      options,
+      missingContent,
+      latestRuns,
+      models,
+      false,
+      snapshot ?? this.catalogStore,
+    );
+    let sliceStart = performance.now();
+    let step = steps.next();
+    while (!step.done) {
+      if (step.value === ROWS_READ) snapshot?.[Symbol.dispose]();
+      if (snapshot && performance.now() - sliceStart >= this.matchSliceMs) {
+        await yieldToEventLoop();
+        sliceStart = performance.now();
+      }
+      step = steps.next();
+    }
+    return step.value;
+  }
+
+  /** yields between rows and hydrated matches, so a driver may pause there */
+  private *matchSteps(
+    predicate: string,
+    options: DataQueryOptions | undefined,
+    missingContent: Map<string, CatalogRow> | undefined,
+    latestRuns: LatestRuns,
+    models: ResolvedModels,
+    synchronous: boolean,
+    source: CatalogRowSource,
+  ): Generator<MatchStep, MatchResult> {
     if (options?.after && !options.sort) {
       throw new UserError("A query cursor needs the sort it was made with");
     }
@@ -1765,7 +1845,7 @@ export class DataQueryService {
     const sort = options?.sort;
     const sortKeys = new WeakMap<CatalogRow, string>();
     const sortedRows = (order: CatalogSortOrder) => {
-      const sorted = this.catalogStore.iterateSorted(
+      const sorted = source.iterateSorted(
         whereClauses.join(" AND "),
         whereParams,
         order,
@@ -1785,11 +1865,11 @@ export class DataQueryService {
         after: options?.after,
       })
       : whereClauses.length > 0
-      ? this.catalogStore.iterateFiltered(
+      ? source.iterateFiltered(
         whereClauses.join(" AND "),
         whereParams,
       )
-      : this.catalogStore.iterate();
+      : source.iterate();
     const positions: QueryCursorPosition[] = [];
     const positionOf = (row: CatalogRow): QueryCursorPosition => ({
       key: sortKeys.get(row) ?? "",
@@ -1810,6 +1890,7 @@ export class DataQueryService {
     const needsHydration = !needsAttributes && !selectParsed;
     const matchedRows: CatalogRow[] = [];
     for (const row of rows) {
+      yield ROW_MATCHED;
       // The old name's latest version is a confirmed rename marker, so a row
       // still under that name (left by a sync or a failed catalog write) is
       // not its latest version: data get reads the forwarded item instead.
@@ -1946,6 +2027,8 @@ export class DataQueryService {
       }
     }
 
+    yield ROWS_READ;
+
     // hydrate matched records when the predicate did not need attributes; with
     // filterStaleRows, rows whose backing file is absent are dropped, since a
     // stale isLatest row with empty content would win [0] selection
@@ -1956,6 +2039,7 @@ export class DataQueryService {
       const keptBefore: number[] = [];
       const hydrationViolations: QueryViolation[] = [];
       for (let i = 0; i < results.length; i++) {
+        yield ROW_MATCHED;
         keptBefore.push(writeIndex);
         const row = matchedRows[i];
         if (this.filterStaleRows && row.namespace === ownNamespace) {
