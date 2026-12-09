@@ -26,6 +26,12 @@ import {
   withSpan,
 } from "../../infrastructure/tracing/mod.ts";
 import type { BehaviorWorkspace } from "../../domain/models/behavior_summary.ts";
+import type { DefinitionRepository } from "../../domain/definitions/repositories.ts";
+import {
+  type DefinitionTypeEntry,
+  DefinitionTypeLookup,
+  typesThroughDefinitions,
+} from "../../domain/workflows/definition_types.ts";
 import type { Workflow } from "../../domain/workflows/workflow.ts";
 import { matchWorkflow } from "../../domain/workflows/workflow_match.ts";
 import { parseWorkflowQuery } from "../../domain/workflows/workflow_query.ts";
@@ -43,7 +49,7 @@ import {
   WORKFLOW_SEARCH_FOREIGN_FILTERS,
 } from "../../domain/workspace/search_scope_warnings.ts";
 
-// tags, references, dynamicReferences and workspace are absent from an older serve's reply
+// tags, references, typesFromDefinitions, dynamicReferences and workspace are absent from an older serve's reply
 export interface WorkflowSearchItem {
   id: string;
   name: string;
@@ -56,6 +62,8 @@ export interface WorkflowSearchItem {
   guidance?: { description: string };
   tags?: Record<string, string>;
   references?: { definitions: string[]; types: string[]; workflows: string[] };
+  /** normalized types of the definitions the steps name, resolved at search time */
+  typesFromDefinitions?: string[];
   dynamicReferences?: boolean;
   /** the current repo's registered name; never its folder */
   workspace?: string;
@@ -78,6 +86,23 @@ export interface WorkflowSearchDeps {
   currentWorkspace?: () => Promise<BehaviorWorkspace | undefined>;
   /** left out over serve, so a remote caller never learns the host's other workspaces */
   registeredWorkspaceNames?: () => Promise<readonly string[]>;
+  /** what uses:<type> resolves steps' definition names through; over serve, only what the caller may read */
+  findDefinitions?: () => Promise<readonly DefinitionTypeEntry[]>;
+}
+
+/** every definition a step could name, auto-definitions included and marked */
+export async function readDefinitionTypeEntries(
+  definitionRepo: DefinitionRepository,
+): Promise<DefinitionTypeEntry[]> {
+  const found = definitionRepo.findAllIncludingAutoGlobal
+    ? await definitionRepo.findAllIncludingAutoGlobal()
+    : await definitionRepo.findAllGlobal();
+  return found.map((entry) => ({
+    id: entry.definition.id,
+    name: entry.definition.name,
+    type: entry.type.normalized,
+    ...("auto" in entry && entry.auto ? { auto: true } : {}),
+  }));
 }
 
 export interface WorkflowSearchInput {
@@ -92,9 +117,8 @@ export function filterWorkflowSearchItems(
 ): WorkflowSearchItem[] {
   const query = parseWorkflowQuery(queryText ?? "");
   return items.filter((item) =>
-    matchWorkflow(
-      query,
-      createWorkflowSummary({
+    matchWorkflow(query, {
+      ...createWorkflowSummary({
         // matchWorkflow reads only the workspace name
         ...(item.workspace !== undefined
           ? { workspace: { name: item.workspace, folder: "" } }
@@ -109,7 +133,10 @@ export function filterWorkflowSearchItems(
           ? { references: item.references }
           : {}),
       }),
-    )
+      ...(item.typesFromDefinitions !== undefined
+        ? { typesFromDefinitions: item.typesFromDefinitions }
+        : {}),
+    })
   );
 }
 
@@ -124,7 +151,8 @@ export async function* workflowSearch(
     (async function* () {
       yield { kind: "resolving" };
 
-      const [allWorkflows, workspace, registered] = await Promise.all([
+      const findDefinitions = deps.findDefinitions;
+      const [allWorkflows, workspace, registered, lookup] = await Promise.all([
         withSpan("swamp.workflow.definitions.load", {}, async (span) => {
           const found = await deps.findAllWorkflows();
           span.setAttribute("workflows.count", found.length);
@@ -132,6 +160,24 @@ export async function* workflowSearch(
         }),
         lookUpCurrentWorkspace(ctx, deps.currentWorkspace),
         lookUpRegisteredWorkspaceNames(ctx, deps.registeredWorkspaceNames),
+        findDefinitions === undefined ? undefined : withSpan(
+          "swamp.workflow.search.definition_types",
+          {},
+          async (span) => {
+            try {
+              const entries = await findDefinitions();
+              span.setAttribute("definitions.count", entries.length);
+              return DefinitionTypeLookup.of(entries);
+            } catch (error) {
+              // a search with no uses: filter must not fail on one unreadable definition
+              ctx.logger
+                .warn`Definitions could not be read, so uses:<type> matched only types steps name directly: ${
+                String(error)
+              }`;
+              return undefined;
+            }
+          },
+        ),
       ]);
       const scope = parseWorkflowQuery(input.query ?? "");
       const results: WorkflowSearchItem[] = allWorkflows.map((w) => {
@@ -152,6 +198,14 @@ export async function* workflowSearch(
             types: [...summary.references.types],
             workflows: [...summary.references.workflows],
           },
+          ...(lookup !== undefined
+            ? {
+              typesFromDefinitions: typesThroughDefinitions(
+                summary.references,
+                lookup,
+              ),
+            }
+            : {}),
           dynamicReferences: summary.dynamicReferences,
           ...(workspace !== undefined ? { workspace: workspace.name } : {}),
         };

@@ -18,7 +18,14 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
-import type { BehaviorWorkspace } from "../../domain/models/behavior_summary.ts";
+import {
+  type BehaviorWorkspace,
+  createBehaviorSummary,
+} from "../../domain/models/behavior_summary.ts";
+import type {
+  WorkspaceBehaviors,
+  WorkspaceBehaviorSource,
+} from "../../domain/models/workspace_behavior_source.ts";
 import {
   emptyWorkflowQuery,
   parseWorkflowQuery,
@@ -350,4 +357,132 @@ Deno.test("crossWorkspaceWorkflowSearch: scopeQuery feeds warnings and a named s
     "unknown_workspace",
     "named_workspace_skipped",
   ]);
+});
+
+class FakeBehaviors implements WorkspaceBehaviorSource {
+  constructor(
+    private readonly answer: (
+      workspace: BehaviorWorkspace,
+      signal?: AbortSignal,
+    ) => Promise<WorkspaceBehaviors>,
+  ) {}
+  summaries(
+    workspace: BehaviorWorkspace,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceBehaviors> {
+    return this.answer(workspace, signal);
+  }
+}
+
+function definitionsOf(types: Record<string, string>) {
+  return new FakeBehaviors((w) =>
+    Promise.resolve({
+      kind: "scanned",
+      workspace: w,
+      summaries: Object.entries(types).map(([name, type]) =>
+        createBehaviorSummary({
+          workspace: w,
+          id: crypto.randomUUID(),
+          name,
+          type,
+        })
+      ),
+      brokenFiles: 0,
+    })
+  );
+}
+
+const callsWeb = scannedWith((w) => [
+  workflow(w, "roll-out", { references: { definitions: ["web"] } }),
+  workflow(w, "direct", { references: { types: ["@swamp/aws/s3"] } }),
+]);
+
+Deno.test("crossWorkspaceWorkflowSearch: uses:<type> matches a step that calls a definition of that type", async () => {
+  const registry = new FakeRegistry([entry("one")]);
+  const d = deps(registry, callsWeb, {
+    behaviors: definitionsOf({ web: "@swamp/kubernetes/deployment" }),
+  });
+  const data = completedOf(
+    await search(d, { query: parseWorkflowQuery("uses:@swamp/kubernetes") }),
+  );
+  assertEquals(data.results.map((r) => r.name), ["roll-out"]);
+  assertEquals(data.results[0].typesFromDefinitions, [
+    "@swamp/kubernetes/deployment",
+  ]);
+  assertEquals(data.results[0].references.types, []);
+  assertEquals(data.scanned[0].unresolvedDefinitionTypes, undefined);
+});
+
+Deno.test("crossWorkspaceWorkflowSearch: definitions resolve only within their own workspace", async () => {
+  const registry = new FakeRegistry([entry("one"), entry("two")]);
+  const behaviors = new FakeBehaviors((w) =>
+    definitionsOf(w.name === "one" ? { web: "command/shell" } : {})
+      .summaries(w)
+  );
+  const data = completedOf(
+    await search(deps(registry, callsWeb, { behaviors }), {
+      query: parseWorkflowQuery("uses:command/shell"),
+    }),
+  );
+  assertEquals(data.results.map((r) => `${r.workspace.name}/${r.name}`), [
+    "one/roll-out",
+  ]);
+});
+
+Deno.test("crossWorkspaceWorkflowSearch: a skipped definition read keeps direct matches and says why types were not resolved", async () => {
+  const registry = new FakeRegistry([entry("one")]);
+  const behaviors = new FakeBehaviors((w) =>
+    Promise.resolve({
+      kind: "skipped",
+      workspace: w,
+      reason: "too_large",
+      limit: { name: "files", value: 10 },
+    })
+  );
+  const data = completedOf(
+    await search(deps(registry, callsWeb, { behaviors }), {
+      query: parseWorkflowQuery("uses:@swamp/aws/s3"),
+    }),
+  );
+  assertEquals(data.results.map((r) => r.name), ["direct"]);
+  assertEquals(data.results[0].typesFromDefinitions, undefined);
+  assertEquals(data.scanned[0].unresolvedDefinitionTypes, {
+    reason: "too_large",
+    limit: { name: "files", value: 10 },
+  });
+});
+
+Deno.test("crossWorkspaceWorkflowSearch: a definition read that throws marks the workspace unreadable for types only", async () => {
+  const registry = new FakeRegistry([entry("one")]);
+  const behaviors = new FakeBehaviors(() =>
+    Promise.reject(new Error("index gone"))
+  );
+  const data = completedOf(
+    await search(deps(registry, callsWeb, { behaviors })),
+  );
+  assertEquals(data.results.map((r) => r.name), ["direct", "roll-out"]);
+  assertEquals(data.scanned[0].unresolvedDefinitionTypes, {
+    reason: "unreadable",
+  });
+});
+
+Deno.test("crossWorkspaceWorkflowSearch: a definition read past its budget is stopped and the workflows still answer", async () => {
+  const registry = new FakeRegistry([entry("one")]);
+  const behaviors = new FakeBehaviors((w, signal) =>
+    new Promise((resolve) => {
+      signal?.addEventListener(
+        "abort",
+        () => resolve({ kind: "stopped", workspace: w }),
+        { once: true },
+      );
+    })
+  );
+  const data = completedOf(
+    await search(deps(registry, callsWeb, { behaviors, scanTimeoutMs: 400 })),
+  );
+  assertEquals(data.skipped, []);
+  assertEquals(data.results.map((r) => r.name), ["direct", "roll-out"]);
+  assertEquals(data.scanned[0].unresolvedDefinitionTypes, {
+    reason: "timed_out",
+  });
 });

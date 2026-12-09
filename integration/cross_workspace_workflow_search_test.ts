@@ -377,3 +377,89 @@ Deno.test("crossWorkspaceWorkflowSearch and crossWorkspaceBehaviorSearch: share 
     assertEquals(index.workflowWorkspaceFolders(), [repo]);
   });
 });
+
+Deno.test("crossWorkspaceWorkflowSearch: uses:<type> follows a step's definition name to its type, read fresh from the definition file on every search", async () => {
+  await withTempDir(async (dir) => {
+    const configDir = join(dir, "config");
+    const dataDir = join(dir, "data");
+    const repo = join(dir, "repos", "infra");
+    await makeRepo(repo, {
+      "backup": workflow("backup", callsDb),
+      "deploy-web": workflow("deploy-web", syncsS3),
+    });
+    const defined = (type: string) =>
+      join(repo, "models", ...type.split("/"), "db.yaml");
+    const dbText = `id: ${crypto.randomUUID()}\nname: db\nversion: 1\n`;
+    await write(defined("@swamp/aws/rds"), dbText);
+    await new WorkspaceRegistryFileRepository(configDir).update((r) => {
+      r.register({
+        name: "infra",
+        path: repo,
+        createdAt: "2026-10-14T10:00:00.000Z",
+        origin: "imported",
+      });
+    });
+    const uses = async (text: string) => {
+      const data = await run(
+        configDir,
+        dataDir,
+        parseWorkflowQuery(text),
+        10,
+      );
+      assertEquals(data.scanned[0].unresolvedDefinitionTypes, undefined);
+      return data.results.map((r) => [r.name, r.typesFromDefinitions]);
+    };
+
+    assertEquals(await uses("uses:@swamp/aws"), [
+      ["backup", ["@swamp/aws/rds"]],
+      ["deploy-web", []],
+    ]);
+    assertEquals(await uses("uses:@swamp/aws/rds"), [
+      ["backup", ["@swamp/aws/rds"]],
+    ]);
+
+    await Deno.remove(defined("@swamp/aws/rds"));
+    await write(defined("command/shell"), dbText);
+    assertEquals(await uses("uses:@swamp/aws/rds"), []);
+    assertEquals(await uses("uses:command"), [["backup", ["command/shell"]]]);
+  });
+});
+
+Deno.test("crossWorkspaceWorkflowSearch: a workspace whose definitions exceed the scan limits still answers with its direct types", async () => {
+  await withTempDir(async (dir) => {
+    const configDir = join(dir, "config");
+    const dataDir = join(dir, "data");
+    const repo = join(dir, "repos", "infra");
+    await makeRepo(repo, {
+      "backup": workflow("backup", callsDb),
+      "deploy-web": workflow("deploy-web", syncsS3),
+    });
+    for (const name of ["db", "a", "b", "c"]) {
+      await write(
+        join(repo, "models", "command", "shell", `${name}.yaml`),
+        `id: ${crypto.randomUUID()}\nname: ${name}\nversion: 1\n`,
+      );
+    }
+    await new WorkspaceRegistryFileRepository(configDir).update((r) => {
+      r.register({
+        name: "infra",
+        path: repo,
+        createdAt: "2026-10-14T10:00:00.000Z",
+        origin: "imported",
+      });
+    });
+
+    const data = await run(
+      configDir,
+      dataDir,
+      parseWorkflowQuery("uses:@swamp/aws"),
+      3,
+    );
+    assertEquals(data.results.map((r) => r.name), ["deploy-web"]);
+    assertEquals(data.skipped, []);
+    assertEquals(data.scanned[0].unresolvedDefinitionTypes, {
+      reason: "too_large",
+      limit: { name: "files", value: 3 },
+    });
+  });
+});

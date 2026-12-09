@@ -2429,6 +2429,7 @@ export const WorkflowSearchReplySchema = dataOf(
         types: z.array(text),
         workflows: z.array(text),
       }).optional(),
+      typesFromDefinitions: z.array(text).optional(),
       dynamicReferences: z.boolean().optional(),
       workspace: z.string().optional(),
     })),

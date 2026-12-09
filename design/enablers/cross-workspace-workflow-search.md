@@ -9,8 +9,9 @@ last-verified: 2026-12-07 @ 803c3ec9a
 **Status:** Phases 1 and 2 have shipped: the query language and the
 current-repo matcher (swamp-club#5492), `workflow search --all-workspaces`
 (swamp-club#5482), and the index it now reads through, `IndexedWorkflowSource`
-(swamp-club#5483). Index narrowing is built but not on the CLI path; see
-[The index](#the-index). The start page has not started. It follows
+(swamp-club#5483). `uses:<type>` also reaches types through the definitions a
+step names (swamp-club#5542). Index narrowing is built but not on the CLI path;
+see [The index](#the-index). The start page has not started. It follows
 [cross-workspace behavior search](./cross-workspace-behavior-search.md), which
 left workflows out and named its port per primitive so this could follow.
 Phases 1 to 3 are swamp-club#5482, swamp-club#5483 and swamp-club#5484.
@@ -106,10 +107,35 @@ references decided at run time".
 
 `uses:x` holds when x equals a recorded definition or workflow name
 (case-insensitive), or names a recorded type or a type above it, with
-`type:`'s normalization and prefix rule from the behavior query. Nested
-workflows are not expanded: a scan reads files one at a time, and following a
-name into another file would make one result depend on several files' rows.
-`uses:` therefore answers "which workflows call this directly".
+`type:`'s normalization and prefix rule from the behavior query, or names a
+type reached through a recorded definition (below). Nested workflows are not
+expanded. `uses:` therefore answers "which workflows call this, one level
+deep".
+
+#### Types reached through a definition
+
+Most steps call a definition by name, so the recorded types alone leave
+`uses:<type>` nearly always empty. At search time, `typesThroughDefinitions`
+(`src/domain/workflows/definition_types.ts`) maps each recorded definition to
+its type through a `DefinitionTypeLookup` built from the same workspace's
+definitions. `matchWorkflow` reads them from the item's optional
+`typesFromDefinitions`, and results carry that list, without the types the
+steps already name, so a caller sees where each type came from.
+
+- **Never stored.** A workflow row depends on its own file alone; a type
+  through a definition depends on the definition's file, so it is resolved on
+  every search and kept out of `WorkflowSummary` and its stored form.
+- **As a run resolves.** An exact, case-sensitive name first, a primary
+  definition shadowing an auto-definition of the same name; then an id, only
+  when the reference is a UUID. A name several primary definitions share gives
+  all their types, where a run calls the first it reads: a deliberate superset.
+- **Current repo:** `findAllIncludingAutoGlobal`, which marks auto-definitions.
+- **Serve and MCP:** only definitions the caller may read
+  (`canonical.model`), narrowed before matching, since a match would otherwise
+  reveal an unreadable definition's type.
+- **Across workspaces:** each workspace's definitions through
+  `IndexedBehaviorSource`, read beside its workflows; see
+  [Application service](#application-service).
 
 ## Reading another workspace
 
@@ -253,7 +279,10 @@ queried keys take one mapping (lowercased, NUL replaced, lone surrogates made
 well formed), which can merge two keys but never split one, so a lookup only
 gains candidates. `tag:` and `workspace:` never reach the index. Like
 `candidatesFor`, it is not on the CLI path, since every listed file still needs
-a stat; it is kept for phase 4's host-level search.
+a stat; it is kept for phase 4's host-level search. Its `uses:` lookup knows
+only the types steps name, so before it goes on any path a `uses:<type>` lookup
+must also take the rows naming a definition of that type, or it drops what
+`matchWorkflow` accepts.
 
 Adding the tables bumped the index's stored-form version to 3, so every row,
 behavior rows included, is rebuilt once.
@@ -271,6 +300,16 @@ workspaces, the per-workspace timeout and the concurrency loop, live in
 registry read, per-workspace timeout, cancellation and `scanned`/`skipped`
 reply. A search for both kinds runs one walk per workspace and splits its
 result, so the start page's combined search costs one scan, not two.
+
+The workflow search also reads each workspace's definitions through an
+`IndexedBehaviorSource` on the same index file, beside its workflows and under
+the same signal, to resolve [types through a
+definition](#types-reached-through-a-definition). The definition read gets
+three quarters of the workspace's timeout, so a slow one costs only
+resolution. If it is skipped, too large, stopped or fails, the workspace still
+answers with the types its steps name, and its `scanned` entry carries
+`unresolvedDefinitionTypes` with the reason, listed under "Not searched" in log
+mode. Its `forgetUnregistered` runs beside the workflow source's.
 
 Both services, and current-repo `workflowSearch`, add the behavior search's
 [scope warnings](cross-workspace-behavior-search.md#scope-warnings), built by
@@ -349,9 +388,10 @@ text reaches a task, brief or launch prompt.
 ## Known limits
 
 - `uses:` does not follow nested workflows or resolve expressions.
-- `uses:` compares the recorded reference as written. `modelIdOrName` may hold
-  a definition's id, and resolving an id to a name would need another file's
-  row, so `uses:<name>` misses a step that names its definition by id.
+- `uses:<name>` compares the recorded reference as written, so it misses a step
+  that names its definition by id; `uses:<type>` resolves ids.
+- Across workspaces, auto-definitions are not read, so a step naming one
+  matches `uses:<type>` only in its own repo.
 - Workflows from extension sources and pulled extensions are not searched; a
   workspace holding them is reported with `unsearched`.
 - An extension-workflows folder outside the workspace is not searched, though

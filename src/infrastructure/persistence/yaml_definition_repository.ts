@@ -999,17 +999,18 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   }
 
   async findAllIncludingAutoGlobal(): Promise<
-    { definition: Definition; type: ModelType }[]
+    { definition: Definition; type: ModelType; auto?: true }[]
   > {
-    const found: { definition: Definition; type: ModelType }[] = [];
-    for (const dir of [this.baseDir, this.secondaryBaseDir]) {
-      if (!dir) continue;
-      // without recording paths: the last definition read for an id must not
-      // become where findById looks next, or an auto-definition would shadow a
-      // primary one
-      await this.collectAllDefinitions(dir, [], found, false);
-    }
+    const found: { definition: Definition; type: ModelType; auto?: true }[] =
+      [];
+    // without recording paths: the last definition read for an id must not
+    // become where findById looks next, or an auto-definition would shadow a
+    // primary one
+    await this.collectAllDefinitions(this.baseDir, [], found, false);
     if (this.secondaryBaseDir) {
+      const auto: { definition: Definition; type: ModelType }[] = [];
+      await this.collectAllDefinitions(this.secondaryBaseDir, [], auto, false);
+      for (const entry of auto) found.push({ ...entry, auto: true });
       await warnUnreadableLeftOut(
         this.unreadableContent,
         this.secondaryBaseDir,

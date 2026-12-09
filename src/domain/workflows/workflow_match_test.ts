@@ -76,6 +76,20 @@ Deno.test("matchWorkflow: uses: matches a type or a type above it", () => {
   assertEquals(matches("uses:@swamp/aws/ec2/instance"), false);
 });
 
+Deno.test("matchWorkflow: uses: matches a type a step reaches through a definition", () => {
+  const summary = {
+    ...createWorkflowSummary(DEPLOY),
+    typesFromDefinitions: ["@swamp/kubernetes/deployment"],
+  };
+  const hit = (text: string) =>
+    matchWorkflow(parseWorkflowQuery(text), summary);
+  assertEquals(hit("uses:@swamp/kubernetes/deployment"), true);
+  assertEquals(hit("uses:@swamp/kubernetes"), true);
+  assertEquals(hit("uses:@swamp::Kubernetes::Deployment"), true);
+  assertEquals(hit("uses:@swamp/kube"), false);
+  assertEquals(matches("uses:@swamp/kubernetes/deployment"), false);
+});
+
 Deno.test("matchWorkflow: uses: matches a nested workflow name, one level deep", () => {
   assertEquals(matches("uses:notify-slack"), true);
   assertEquals(matches("uses:Notify-Slack"), true);

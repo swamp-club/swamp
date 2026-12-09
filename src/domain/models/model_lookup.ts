@@ -23,15 +23,11 @@ import type { Definition, DefinitionId } from "../definitions/definition.ts";
 import { createDefinitionId } from "../definitions/definition.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
 import { wordedText, wordedUserError } from "../behavior_wording.ts";
+import { isUuid } from "./uuid.ts";
 
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+export { isUuid };
 
 const PARTIAL_ID_PATTERN = /^[0-9a-f-]{3,}$/i;
-
-export function isUuid(value: string): boolean {
-  return UUID_PATTERN.test(value);
-}
 
 export function isPartialId(value: string): boolean {
   return PARTIAL_ID_PATTERN.test(value);

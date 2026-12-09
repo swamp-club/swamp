@@ -137,3 +137,24 @@ Deno.test("matchWorkflow: filtering twice equals filtering once", () => {
     { numRuns: 500 },
   );
 });
+
+Deno.test("matchWorkflow: types found through definitions only ever add results, and none changes nothing", () => {
+  fc.assert(
+    fc.property(
+      query,
+      summary,
+      fc.array(word, { maxLength: 3 }),
+      (q, s, resolved) => {
+        const without = matchWorkflow(q, s);
+        assertEquals(
+          matchWorkflow(q, { ...s, typesFromDefinitions: [] }),
+          without,
+        );
+        if (without) {
+          assert(matchWorkflow(q, { ...s, typesFromDefinitions: resolved }));
+        }
+      },
+    ),
+    { numRuns: 500 },
+  );
+});
