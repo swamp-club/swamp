@@ -1009,11 +1009,20 @@ async function readPlane(
   state: LocalSyncState | undefined,
   signal: AbortSignal | undefined,
   migrationNonce: string | undefined,
+  heartbeats?: Map<string, Uint8Array>,
 ): Promise<{ entries: PlaneEntry[]; ignored: ControlPlaneCandidate[] }> {
+  const skipped = heartbeats === undefined
+    ? SKIPPED_CONTROL_PREFIXES
+    : SKIPPED_CONTROL_PREFIXES.filter((p) => p !== "heartbeats/");
   // Re-applied here: a provider that reads too much must not widen the tree.
   const kept = (key: string) =>
     key !== DATASTORE_FORMAT_MARKER_KEY &&
     !SKIPPED_CONTROL_PREFIXES.some((prefix) => key.startsWith(prefix));
+  const collect = (key: string, bytes: Uint8Array) => {
+    if (heartbeats !== undefined && key.startsWith("heartbeats/")) {
+      heartbeats.set(key, bytes);
+    }
+  };
   const entries: PlaneEntry[] = [];
   let ignored: ControlPlaneCandidate[] = [];
   if (typeof service.readControlPlane === "function") {
@@ -1022,10 +1031,11 @@ async function readPlane(
       const snapshot = await service.readControlPlane({
         namespace,
         signal,
-        skipPrefixes: SKIPPED_CONTROL_PREFIXES,
+        skipPrefixes: skipped,
         migrationNonce,
       });
       for await (const entry of snapshot.own) {
+        collect(entry.key, entry.bytes);
         if (kept(entry.key)) entries.push(entry);
       }
       candidates = snapshot.rootCandidates.filter((c) => kept(c.key));
@@ -1042,6 +1052,11 @@ async function readPlane(
   } else {
     const source = service.controlPlaneStore!();
     for (const key of (await source.list("")).sort()) {
+      if (heartbeats !== undefined && key.startsWith("heartbeats/")) {
+        const beat = await source.get(key);
+        if (beat !== null) collect(key, beat);
+        continue;
+      }
       if (!kept(key)) continue;
       const bytes = await source.get(key);
       if (bytes !== null) entries.push({ key, bytes });
@@ -1100,6 +1115,7 @@ function refuseUnsupportedKeys(keys: readonly string[]): void {
   const all = new Set(keys);
   const bad = keys.filter((key) =>
     key.endsWith(".tmp") || key.startsWith("/") || key.endsWith("/") ||
+    key.includes("\\") || /^[A-Za-z]:/.test(key) ||
     key.split("/").some((seg) => seg === "" || seg === "." || seg === "..") ||
     [...all].some((other) => other.startsWith(`${key}/`))
   );
@@ -1136,4 +1152,53 @@ function hashPlane(
     };
   }
   return hashed;
+}
+
+export interface BucketControlPlane {
+  /** the plane by key, before any carry rule */
+  readonly entries: ReadonlyMap<string, Uint8Array>;
+  /** root keys a namespace move would still have to carry */
+  readonly leftAtRoot: readonly string[];
+  readonly heartbeats: ReadonlyMap<string, Uint8Array>;
+}
+
+/**
+ * the plane of a bucket datastore that setup moves away from, read the way the
+ * migration reads it; writes nothing
+ */
+export async function readBucketControlPlane(
+  service: DatastoreSyncService,
+  namespace: string | undefined,
+  signal?: AbortSignal,
+): Promise<BucketControlPlane> {
+  if (
+    typeof service.readControlPlane !== "function" &&
+    (namespace !== undefined || service.controlPlaneStore === undefined)
+  ) {
+    throw new V2BucketReadRefusedError(
+      "namespaced_source_unsupported",
+      namespace === undefined
+        ? "The datastore extension offers no control-plane read; update the extension, then retry"
+        : `Namespace ${
+          JSON.stringify(namespace)
+        } cannot have its control plane read by this datastore extension; update the extension, then retry`,
+    );
+  }
+  const state = typeof service.localSyncState === "function"
+    ? await service.localSyncState({ namespace, signal }).catch(() => undefined)
+    : undefined;
+  const heartbeats = new Map<string, Uint8Array>();
+  const { entries, ignored } = await readPlane(
+    service,
+    namespace,
+    state,
+    signal,
+    undefined,
+    heartbeats,
+  );
+  return {
+    entries: new Map(entries.map((e) => [e.key, e.bytes])),
+    leftAtRoot: ignored.map((c) => c.objectKey).sort(),
+    heartbeats,
+  };
 }

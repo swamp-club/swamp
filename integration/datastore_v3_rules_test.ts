@@ -155,6 +155,10 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/migration_runner.ts",
   "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/v2_freeze.ts",
   "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts",
+  // setup reads a v2 bucket's control plane with the migration's read-only
+  // reader and the freeze's heartbeat rule; it writes nothing v3
+  "src/libswamp/datastores/setup.ts -> src/infrastructure/datastore_v3/migration/bucket_freeze.ts",
+  "src/libswamp/datastores/setup.ts -> src/infrastructure/datastore_v3/migration/v2_bucket_reader.ts",
   // swamp-club#3250, the shared typed staging route: type-only imports of
   // `TypedChange`, which a repository's builder returns and the commit-log
   // adapter's registered stager takes. Nothing runs v3 code through them

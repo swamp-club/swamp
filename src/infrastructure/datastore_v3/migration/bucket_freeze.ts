@@ -45,7 +45,7 @@ export const BUCKET_FREEZE_TTL_MS = 15 * 60 * 1000;
 export const MIGRATING_MIN_READER_FORMAT = 1000;
 
 /** v2 serve's own staleness for a heartbeat that names none */
-const SERVE_HEARTBEAT_STALE_MS = 90_000;
+export const SERVE_HEARTBEAT_STALE_MS = 90_000;
 
 /** how far another host's clock may lag: a record is stale only past this too */
 export const CLOCK_SKEW_MARGIN_MS = 5 * 60 * 1000;

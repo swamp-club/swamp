@@ -29,6 +29,7 @@ import {
   leftBehindGroups,
   markControlPlaneMoved,
   sourceControlKeys,
+  writeControlPlaneToFilesystem,
 } from "./control_plane_copy.ts";
 
 async function sourceOf(dir: string): Promise<Map<string, Uint8Array>> {
@@ -247,5 +248,134 @@ Deno.test("controlPlaneMovedTo: names the setup target the plane moved to, reads
       "2026-12-09T00:00:00Z",
     );
     assertEquals(await controlPlaneMovedTo(dir), "");
+  });
+});
+
+Deno.test("writeControlPlaneToFilesystem: sets each local plane aside, writes waits and retention under the datastore path and the rest under .swamp, and refuses an existing set-aside name (swamp-club#5591)", async () => {
+  await withSource({ "pending-runs/stale.json": "old" }, async (repo) => {
+    const ds = await Deno.makeTempDir({ prefix: "control-write-ds-" });
+    try {
+      const source = new Map([
+        ["pending-runs/r1.json", new TextEncoder().encode("run")],
+        ["waits/w1.json", new TextEncoder().encode("wait")],
+        ["retention/watermarks/x", new TextEncoder().encode("mark")],
+      ]);
+      const result = await writeControlPlaneToFilesystem(
+        source,
+        repo,
+        ds,
+        "t1",
+      );
+      assertEquals(result.written, 3);
+      assertEquals(result.setAside, [join(repo, "_control.set-aside-t1")]);
+      assertEquals(
+        await Deno.readTextFile(
+          join(repo, "_control", "pending-runs", "r1.json"),
+        ),
+        "run",
+      );
+      assertEquals(
+        await Deno.readTextFile(join(ds, "_control", "waits", "w1.json")),
+        "wait",
+      );
+      assertEquals(
+        await Deno.readTextFile(
+          join(repo, "_control.set-aside-t1", "pending-runs", "stale.json"),
+        ),
+        "old",
+      );
+      await assertRejects(
+        () => writeControlPlaneToFilesystem(source, repo, ds, "t9"),
+        ControlPlaneCopyError,
+        "already holds a control plane, which other repositories",
+      );
+      await assertRejects(
+        () => writeControlPlaneToFilesystem(source, repo, repo, "t1"),
+        ControlPlaneCopyError,
+        "already exists",
+      );
+    } finally {
+      await Deno.remove(ds, { recursive: true });
+    }
+  });
+});
+
+Deno.test("copyControlPlaneToStore: a local source names what to remove, even under a path with a space; a remote one gives the --skip-migration way out (swamp-club#5591)", async () => {
+  const parent = await Deno.makeTempDir({ prefix: "control copy " });
+  try {
+    const dir = join(parent, "Jane Doe repo");
+    await Deno.mkdir(join(dir, "_control", "token-secrets", "values"), {
+      recursive: true,
+    });
+    await Deno.writeTextFile(
+      join(dir, "_control", "token-secrets", "values", "t1"),
+      "secret",
+    );
+    const keyless = await sourceOf(dir);
+    await assertRejects(
+      async () => await copyControlPlaneToStore(memoryStore(), keyless, dir),
+      ControlPlaneCopyError,
+      `Remove ${join(dir, "_control", "token-secrets")}`,
+    );
+    const keyed = memoryStore();
+    keyed.held.set(
+      "token-secrets/encryption-key",
+      new TextEncoder().encode("theirs"),
+    );
+    const source = new Map([
+      ["token-secrets/encryption-key", new TextEncoder().encode("ours")],
+    ]);
+    await assertRejects(
+      async () => await copyControlPlaneToStore(keyed, source, undefined),
+      ControlPlaneCopyError,
+      "run setup with --skip-migration",
+    );
+  } finally {
+    await Deno.remove(parent, { recursive: true });
+  }
+});
+
+Deno.test("writeControlPlaneToFilesystem: a key that would leave _control is refused, nothing is written outside it, and the error says how to restore the set-aside plane (swamp-club#5591)", async () => {
+  await withSource({ "pending-runs/old.json": "old" }, async (repo) => {
+    await assertRejects(
+      () =>
+        writeControlPlaneToFilesystem(
+          new Map([["pending-runs/../../escaped", new Uint8Array([1])]]),
+          repo,
+          repo,
+          "t2",
+        ),
+      ControlPlaneCopyError,
+      `rename ${join(repo, "_control.set-aside-t2")} back to ${
+        join(repo, "_control")
+      }`,
+    );
+    assertEquals(
+      await Deno.lstat(join(repo, "escaped")).then(() => true, () => false),
+      false,
+    );
+  });
+});
+
+Deno.test("writeControlPlaneToFilesystem: an outside target's existing plane is left alone when no waits or retention would be written there (swamp-club#5591)", async () => {
+  await withSource({}, async (repo) => {
+    const ds = await Deno.makeTempDir({ prefix: "control-write-shared-" });
+    try {
+      await Deno.mkdir(join(ds, "_control", "waits"), { recursive: true });
+      await Deno.writeTextFile(join(ds, "_control", "waits", "theirs"), "x");
+      const result = await writeControlPlaneToFilesystem(
+        new Map([["pending-runs/r1.json", new TextEncoder().encode("run")]]),
+        repo,
+        ds,
+        "t3",
+      );
+      assertEquals(result.written, 1);
+      assertEquals(
+        await Deno.readTextFile(join(ds, "_control", "waits", "theirs")),
+        "x",
+      );
+    } finally {
+      await Deno.remove(ds, { recursive: true });
+    }
   });
 });

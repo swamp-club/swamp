@@ -166,6 +166,8 @@ const GUARDED_PINNED = [
   "src/libswamp/datastores/lock.ts:scanCustomModelLocks",
   "src/libswamp/datastores/setup.ts:datastoreSetupExtension",
   "src/libswamp/datastores/sync.ts:createDatastoreSyncDeps",
+  // reads the current datastore's plane, which setup has already checked is v2
+  "src/libswamp/datastores/setup.ts:createDatastoreSetupDeps",
   // reads the target's marker first and goes on only for an empty prefix,
   // which it then marks format 3, or a prefix its own seed id marked
   "src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts:seedV3BucketDatastore (x2)",

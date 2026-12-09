@@ -33,6 +33,7 @@ import type {
 } from "../../../domain/datastore/datastore_sync_service.ts";
 import { compareFreezePoint } from "./freeze_point_compare.ts";
 import {
+  readBucketControlPlane,
   readFreezePointOnly,
   readV2BucketTree,
   type ReadV2BucketTreeOptions,
@@ -954,4 +955,35 @@ Deno.test("readV2BucketTree: a dead serve's active-run records are not carried i
     (await treeFiles(w.scratch)).has("_control/active-runs/run-1"),
     false,
   );
+});
+
+Deno.test("readBucketControlPlane: reads the plane and its heartbeats apart, writing nothing (swamp-club#5591)", async () => {
+  await using w = await world();
+  await w.push(DATA);
+  await w.reader.pullChanged();
+  for (const key of ["waits/w1", "heartbeats/serve-1", "datastore-format"]) {
+    w.remote.seedControlPlane(
+      key,
+      encode(key === "datastore-format" ? '{"format":2}' : key),
+    );
+  }
+  const before = w.remote.writeCount();
+  const plane = await readBucketControlPlane(w.service(), undefined);
+  assertEquals([...plane.entries.keys()], ["waits/w1"]);
+  assertEquals([...plane.heartbeats.keys()], ["heartbeats/serve-1"]);
+  assertEquals(w.remote.writeCount(), before);
+});
+
+Deno.test("readBucketControlPlane: a key with a backslash or a drive letter is refused, so it never becomes a path (swamp-club#5591)", async () => {
+  for (const key of ["pending-runs/x\\..\\..\\evil", "C:/evil"]) {
+    await using w = await world();
+    await w.push(DATA);
+    await w.reader.pullChanged();
+    w.remote.seedControlPlane(key, encode("bad"));
+    await assertRejects(
+      () => readBucketControlPlane(w.service(), undefined),
+      V2BucketReadRefusedError,
+      "cannot be laid out as files",
+    );
+  }
 });

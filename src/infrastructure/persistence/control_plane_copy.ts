@@ -17,8 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { dirname, join, SEPARATOR } from "@std/path";
+import { dirname, join, resolve, SEPARATOR } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
+import { assertContainedPath } from "./safe_path.ts";
+import {
+  WAIT_OUTCOME_PREFIX,
+  WAIT_REGISTRATION_PREFIX,
+} from "../../domain/workflows/signal_wait_records.ts";
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import {
   CHECKOUT_IMPORT_SENTINEL,
@@ -75,6 +80,9 @@ export function leftBehindGroups(
   return [...counts].map(([prefix, count]) => ({ prefix, count }));
 }
 
+const REMOTE_SOURCE_HINT =
+  "To move without the plane, run setup with --skip-migration: it then stays on the current datastore";
+
 export class ControlPlaneCopyError extends UserError {
   constructor(message: string) {
     super(message, "datastore_control_plane_copy_failed");
@@ -126,18 +134,10 @@ export async function gatherControlPlane(
 export async function copyControlPlaneToStore(
   store: ControlPlaneStore,
   source: ReadonlyMap<string, Uint8Array>,
-  removeFrom: string,
+  /** the local directory the plane came from; undefined for a remote one */
+  removeFrom: string | undefined,
 ): Promise<{ readonly copied: number; readonly present: number }> {
-  const hasValues = [...source.keys()].some((k) =>
-    k.startsWith(TOKEN_SECRETS_PREFIX) && k !== TOKEN_SECRETS_KEY
-  );
-  if (hasValues && !source.has(TOKEN_SECRETS_KEY)) {
-    throw new ControlPlaneCopyError(
-      `This datastore's token secrets have no key beside them (an external key encrypts them), so beside the target's key they would be unreadable. Nothing was copied. Remove ${
-        join(removeFrom, "_control", "token-secrets")
-      }, run setup again, and mint those tokens again on the new datastore`,
-    );
-  }
+  preflightTokenSecrets(source, removeFrom);
   const conflicts: string[] = [];
   const absent: string[] = [];
   for (const [key, bytes] of source) {
@@ -147,18 +147,26 @@ export async function copyControlPlaneToStore(
   }
   if (conflicts.includes(TOKEN_SECRETS_KEY)) {
     throw new ControlPlaneCopyError(
-      `The target already has another token secrets key, so this datastore's token secrets would be unreadable there. Nothing was copied. To join it, remove ${
-        join(removeFrom, "_control", "token-secrets")
-      }, run setup again, and mint those tokens again on the new datastore`,
+      `The target already has another token secrets key, so this datastore's token secrets would be unreadable there. Nothing was copied. ${
+        removeFrom === undefined
+          ? REMOTE_SOURCE_HINT
+          : `To join it, remove ${
+            join(removeFrom, "_control", "token-secrets")
+          }, run setup again, and mint those tokens again on the new datastore`
+      }`,
     );
   }
   if (conflicts.length > 0) {
     throw new ControlPlaneCopyError(
       `The target already holds ${conflicts.length} control-plane keys with other content: ${
         conflicts.join(", ")
-      }. Nothing was copied. Keep the target's: remove those files under ${
-        join(removeFrom, "_control")
-      } and run setup again`,
+      }. Nothing was copied. ${
+        removeFrom === undefined
+          ? REMOTE_SOURCE_HINT
+          : `Keep the target's: remove those files under ${
+            join(removeFrom, "_control")
+          } and run setup again`
+      }`,
     );
   }
   // the key first, so values never land beside another key
@@ -226,4 +234,120 @@ export async function clearControlPlaneMoved(dir: string): Promise<void> {
   await Deno.remove(markPath(dir)).catch((error) => {
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   });
+}
+
+/** values with no key beside them are unreadable beside any other key */
+export function preflightTokenSecrets(
+  source: ReadonlyMap<string, Uint8Array>,
+  /** the local directory the plane came from; undefined for a remote one */
+  removeFrom: string | undefined,
+): void {
+  const hasValues = [...source.keys()].some((k) =>
+    k.startsWith(TOKEN_SECRETS_PREFIX) && k !== TOKEN_SECRETS_KEY
+  );
+  if (hasValues && !source.has(TOKEN_SECRETS_KEY)) {
+    throw new ControlPlaneCopyError(
+      `This datastore's token secrets have no key beside them (an external key encrypts them), so beside the target's key they would be unreadable. Nothing was copied.${
+        removeFrom === undefined
+          ? ""
+          : ` Remove ${
+            join(removeFrom, "_control", "token-secrets")
+          }, run setup again, and mint those tokens again on the new datastore.`
+      }`,
+    );
+  }
+}
+
+/** a filesystem serve reads these from the datastore path, the rest from .swamp */
+const DATASTORE_PATH_PREFIXES = [
+  WAIT_REGISTRATION_PREFIX,
+  WAIT_OUTCOME_PREFIX,
+  "retention/",
+];
+
+// the remote plane wins: the repo's own _control is renamed aside, never merged;
+// an outside datastore's plane is never moved, as other repositories may read it
+export async function writeControlPlaneToFilesystem(
+  source: ReadonlyMap<string, Uint8Array>,
+  repoSwampDir: string,
+  datastoreDir: string,
+  stamp: string,
+): Promise<{ readonly written: number; readonly setAside: readonly string[] }> {
+  preflightTokenSecrets(source, repoSwampDir);
+  const outside = resolve(datastoreDir) !== resolve(repoSwampDir);
+  const writesOutside = [...source.keys()].some((key) =>
+    DATASTORE_PATH_PREFIXES.some((p) => key.startsWith(p))
+  );
+  if (
+    outside && writesOutside &&
+    await holdsFiles(join(datastoreDir, "_control"))
+  ) {
+    throw new ControlPlaneCopyError(
+      `${
+        join(datastoreDir, "_control")
+      } already holds a control plane, which other repositories using that datastore may read, so it is not replaced. Nothing was changed. Choose a datastore path with no control plane, or run setup with --skip-migration to leave the plane on the current datastore`,
+    );
+  }
+  const from = join(repoSwampDir, "_control");
+  const to = join(repoSwampDir, `_control.set-aside-${stamp}`);
+  const moves: string[] = [];
+  if (await exists(from)) {
+    if (await exists(to)) {
+      throw new ControlPlaneCopyError(
+        `${to} already exists, so the current control plane cannot be set aside without overwriting it. Nothing was changed. Move it away and run setup again`,
+      );
+    }
+    await Deno.rename(from, to);
+    moves.push(to);
+  }
+  try {
+    for (const [key, bytes] of source) {
+      const root = DATASTORE_PATH_PREFIXES.some((p) => key.startsWith(p))
+        ? datastoreDir
+        : repoSwampDir;
+      // the bucket's keys are shared team data: a key must never leave _control
+      assertContainedPath(key, join(root, "_control"));
+      const path = join(root, "_control", ...key.split("/"));
+      await Deno.mkdir(dirname(path), { recursive: true });
+      await Deno.writeFile(path, bytes);
+      if (!equal(await Deno.readFile(path), bytes)) {
+        throw new ControlPlaneCopyError(
+          `The control-plane key ${key} did not read back as written`,
+        );
+      }
+    }
+  } catch (error) {
+    throw new ControlPlaneCopyError(
+      `${error instanceof Error ? error.message : String(error)}${
+        moves.length > 0
+          ? `. The local control plane was set aside at ${
+            moves[0]
+          }: to restore it, move the partly written ${from} away, then rename ${
+            moves[0]
+          } back to ${from}`
+          : ""
+      }`,
+    );
+  }
+  return { written: source.size, setAside: moves };
+}
+
+async function holdsFiles(dir: string): Promise<boolean> {
+  try {
+    for await (const _ of Deno.readDir(dir)) return true;
+    return false;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await Deno.lstat(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
 }

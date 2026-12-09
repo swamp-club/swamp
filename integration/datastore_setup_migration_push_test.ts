@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import "../src/domain/models/models.ts";
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { dirname, join } from "@std/path";
 import { createInMemoryRemote } from "@swamp-club/swamp-testing";
 import { RepoPath } from "../src/domain/repo/repo_path.ts";
@@ -113,6 +113,7 @@ async function runSetup(
     outgoingDatastorePath?: string;
     outgoingCachePath?: string;
     skipMigration?: boolean;
+    namespace?: string;
   } = {},
 ): Promise<Extract<DatastoreSetupEvent, { kind: "completed" }>> {
   const events = await collect<DatastoreSetupEvent>(
@@ -504,31 +505,351 @@ Deno.test("datastore setup: filesystem to a bucket, back to filesystem, then ano
   });
 });
 
-Deno.test("datastoreSetupExtension: from a bucket datastore, a stale local .swamp/_control is never carried, and --skip-migration does not refuse (swamp-club#5574)", async () => {
+const encodeText = (text: string) => new TextEncoder().encode(text);
+
+async function planeOf(
+  remote: ReturnType<typeof createInMemoryRemote>,
+  dir: string,
+  name: string,
+) {
+  const reader = remote.connect(join(dir, name), { instance: name });
+  await reader.pullChanged({ namespace: NS });
+  return reader.controlPlaneStore!();
+}
+
+/** a repo already on the first bucket, its plane carried there by setup */
+async function onFirstBucket(
+  dir: string,
+  first: ReturnType<typeof createInMemoryRemote>,
+  firstType: string,
+): Promise<string> {
+  const { repoDir } = await arrange(dir, first, false);
+  await writeFile(
+    join(repoDir, ".swamp", "_control", "pending-runs", "run-1.json"),
+    '{"queued":true}',
+  );
+  assertEquals((await runSetup(repoDir, firstType)).data.errors, []);
+  const plane = await planeOf(first, dir, "first-plane");
+  await plane.put("waits/w1.json", encodeText("wait"));
+  await plane.put("active-runs/old-serve/r1", encodeText("run"));
+  return repoDir;
+}
+
+Deno.test("datastoreSetupExtension: bucket to bucket carries the outgoing bucket's plane, not the stale local one, and leaves active runs (swamp-club#5591)", async () => {
   await withTempDir(async (dir) => {
-    const remote = createInMemoryRemote({ controlPlane: true });
-    const { typeName, dispose } = registerTestDatastoreType(remote);
+    const first = createInMemoryRemote({ controlPlane: true });
+    const second = createInMemoryRemote({ controlPlane: true });
+    const one = registerTestDatastoreType(first);
+    const two = registerTestDatastoreType(second);
     try {
-      const { repoDir } = await arrange(dir, remote, false);
-      // left by a filesystem serve before the repo moved to its first bucket
+      const repoDir = await onFirstBucket(dir, first, one.typeName);
+      // written locally after the move: stale, and never the source
       await writeFile(
         join(repoDir, ".swamp", "_control", "pending-runs", "stale.json"),
         "{}",
       );
-      const oldCache = join(dir, "old-bucket-cache");
-      await writeFile(join(oldCache, "data", "x", "c.json"), '{"c":1}');
-      const moved = await runSetup(repoDir, typeName, {
-        outgoingCachePath: oldCache,
+      const completed = await runSetup(repoDir, two.typeName, {
+        outgoingCachePath: join(repoDir, ".test-cache"),
       });
-      assertEquals(moved.data.errors, []);
-      assert(
-        ![...remote.controlPlaneRecords().keys()].some((k) =>
-          k.endsWith("pending-runs/stale.json")
+      assertEquals(completed.data.errors, []);
+      const plane = await planeOf(second, dir, "second-plane");
+      assertEquals(
+        new TextDecoder().decode((await plane.get("waits/w1.json"))!),
+        "wait",
+      );
+      assert((await plane.get("pending-runs/run-1.json")) !== null);
+      assertEquals(await plane.get("active-runs/old-serve/r1"), null);
+      assertEquals(await plane.get("pending-runs/stale.json"), null);
+    } finally {
+      one.dispose();
+      two.dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: bucket to bucket refuses on a conflicting key, a serve still beating on the old bucket, or token values with no key, and switches nothing (swamp-club#5591)", async () => {
+  const cases: [
+    string,
+    (
+      oldPlane: { put(k: string, v: Uint8Array): Promise<void> },
+      newPlane: { put(k: string, v: Uint8Array): Promise<void> },
+    ) => Promise<void>,
+    string,
+  ][] = [
+    [
+      "conflict",
+      (_old, fresh) => fresh.put("waits/w1.json", encodeText("another wait")),
+      "waits/w1.json",
+    ],
+    [
+      "live serve",
+      (old) =>
+        old.put(
+          "heartbeats/serve-1",
+          encodeText(JSON.stringify({ heartbeatAt: new Date().toISOString() })),
         ),
-        "the stale plane never reaches the new bucket",
+      "for clock skew), or left one that cannot be read (serve-1)",
+    ],
+    [
+      "keyless values",
+      (old) => old.put("token-secrets/values/t1", encodeText("secret")),
+      "Nothing was copied. To move without it, run setup with --skip-migration",
+    ],
+  ];
+  for (const [name, seed, expected] of cases) {
+    await withTempDir(async (dir) => {
+      const first = createInMemoryRemote({ controlPlane: true });
+      const second = createInMemoryRemote({ controlPlane: true });
+      const one = registerTestDatastoreType(first);
+      const two = registerTestDatastoreType(second);
+      try {
+        const repoDir = await onFirstBucket(dir, first, one.typeName);
+        await seed(
+          await planeOf(first, dir, "seed-old"),
+          await planeOf(second, dir, "seed-new"),
+        );
+        const events = await collect<DatastoreSetupEvent>(
+          datastoreSetupExtension(
+            createLibSwampContext(),
+            createDatastoreSetupDeps(
+              repoDir,
+              () => Promise.resolve(undefined),
+              (_repoDir, value) => Promise.resolve(value),
+            ),
+            {
+              type: two.typeName,
+              config: { bucket: "test-bucket" },
+              repoDir,
+              repoId: "repo-4100",
+              skipMigration: false,
+              namespace: NS,
+              outgoingCachePath: join(repoDir, ".test-cache"),
+            },
+          ),
+        );
+        const last = events.at(-1)!;
+        const text = last.kind === "error"
+          ? last.error.message
+          : last.kind === "completed"
+          ? last.data.errors.join("; ")
+          : "";
+        assert(text.includes(expected), `${name}: ${text}`);
+        assert(
+          (await Deno.readTextFile(join(repoDir, ".swamp.yaml")))
+            .includes(one.typeName),
+          `${name}: the repository stays on the first bucket`,
+        );
+      } finally {
+        one.dispose();
+        two.dispose();
+      }
+    });
+  }
+});
+
+Deno.test("datastoreSetupFilesystem: bucket back to filesystem brings the bucket's plane down where a filesystem serve reads it, setting the stale local plane aside (swamp-club#5591)", async () => {
+  await withTempDir(async (dir) => {
+    const first = createInMemoryRemote({ controlPlane: true });
+    const one = registerTestDatastoreType(first);
+    try {
+      const repoDir = await onFirstBucket(dir, first, one.typeName);
+      const fsDatastore = join(dir, "back-on-fs");
+      const events = await collect<DatastoreSetupEvent>(
+        datastoreSetupFilesystem(
+          createLibSwampContext(),
+          createDatastoreSetupDeps(
+            repoDir,
+            () => Promise.resolve(undefined),
+            (_repoDir, value) => Promise.resolve(value),
+          ),
+          {
+            datastorePath: fsDatastore,
+            repoDir,
+            skipMigration: false,
+            outgoingCachePath: join(repoDir, ".test-cache"),
+          },
+        ),
+      );
+      const last = events.at(-1)!;
+      assertEquals(last.kind, "completed", JSON.stringify(last));
+      assert(
+        events.some((e) =>
+          e.kind === "warning" && e.data.code === "control_plane_set_aside"
+        ),
+        "the set-aside is reported",
+      );
+      assertEquals(
+        await Deno.readTextFile(
+          join(fsDatastore, "_control", "waits", "w1.json"),
+        ),
+        "wait",
+      );
+      assertEquals(
+        await Deno.readTextFile(
+          join(repoDir, ".swamp", "_control", "pending-runs", "run-1.json"),
+        ),
+        '{"queued":true}',
+      );
+      assertEquals(
+        await exists(join(repoDir, ".swamp", "_control", "active-runs")),
+        false,
+      );
+      const asides = [...Deno.readDirSync(join(repoDir, ".swamp"))]
+        .filter((e) => e.name.startsWith("_control.set-aside-"));
+      assertEquals(asides.length, 1, "the stale local plane is set aside");
+    } finally {
+      one.dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: --skip-migration leaves a bucket without reading its plane, the way off a bucket that cannot be read (swamp-club#5591)", async () => {
+  await withTempDir(async (dir) => {
+    const first = createInMemoryRemote({ controlPlane: true });
+    const second = createInMemoryRemote({ controlPlane: true });
+    const one = registerTestDatastoreType(first);
+    const two = registerTestDatastoreType(second);
+    try {
+      const repoDir = await onFirstBucket(dir, first, one.typeName);
+      // read, this live heartbeat would refuse the move
+      await (await planeOf(first, dir, "seed-old")).put(
+        "heartbeats/serve-1",
+        encodeText(JSON.stringify({ heartbeatAt: new Date().toISOString() })),
+      );
+      const events = await collect<DatastoreSetupEvent>(
+        datastoreSetupExtension(
+          createLibSwampContext(),
+          createDatastoreSetupDeps(
+            repoDir,
+            () => Promise.resolve(undefined),
+            (_repoDir, value) => Promise.resolve(value),
+          ),
+          {
+            type: two.typeName,
+            config: { bucket: "test-bucket" },
+            repoDir,
+            repoId: "repo-4100",
+            skipMigration: true,
+            namespace: NS,
+            outgoingCachePath: join(repoDir, ".test-cache"),
+          },
+        ),
+      );
+      const completed = events.at(-1)!;
+      assert(completed.kind === "completed", JSON.stringify(completed));
+      assertEquals(completed.data.errors, []);
+      const notCarried = events.find((e) =>
+        e.kind === "warning" && e.data.code === "control_plane_not_carried"
+      );
+      assert(
+        notCarried?.kind === "warning" &&
+          notCarried.data.message.includes(
+            `leaves it on the ${one.typeName} datastore`,
+          ),
+        "a skipped plane is never silent",
+      );
+      assertEquals(
+        await (await planeOf(second, dir, "check")).get("waits/w1.json"),
+        null,
+        "the plane stays on the first bucket",
       );
     } finally {
-      dispose();
+      one.dispose();
+      two.dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupFilesystem: from a bucket with an empty plane, the stale local plane is still set aside, never brought back (swamp-club#5591)", async () => {
+  await withTempDir(async (dir) => {
+    const first = createInMemoryRemote({ controlPlane: true });
+    const one = registerTestDatastoreType(first);
+    try {
+      const { repoDir } = await arrange(dir, first, false);
+      assertEquals((await runSetup(repoDir, one.typeName)).data.errors, []);
+      // written locally after the move, while the bucket's plane is empty
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "pending-runs", "stale.json"),
+        "{}",
+      );
+      const events = await collect<DatastoreSetupEvent>(
+        datastoreSetupFilesystem(
+          createLibSwampContext(),
+          createDatastoreSetupDeps(
+            repoDir,
+            () => Promise.resolve(undefined),
+            (_repoDir, value) => Promise.resolve(value),
+          ),
+          {
+            datastorePath: join(dir, "back-on-fs"),
+            repoDir,
+            skipMigration: false,
+            outgoingCachePath: join(repoDir, ".test-cache"),
+          },
+        ),
+      );
+      assertEquals(
+        events.at(-1)?.kind,
+        "completed",
+        JSON.stringify(events.at(-1)),
+      );
+      assertEquals(
+        await exists(
+          join(repoDir, ".swamp", "_control", "pending-runs", "stale.json"),
+        ),
+        false,
+        "the stale local plane is not live again",
+      );
+    } finally {
+      one.dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupFilesystem: an outside datastore path that already holds a control plane is refused, never renamed away from the repositories that read it (swamp-club#5591)", async () => {
+  await withTempDir(async (dir) => {
+    const first = createInMemoryRemote({ controlPlane: true });
+    const one = registerTestDatastoreType(first);
+    try {
+      const repoDir = await onFirstBucket(dir, first, one.typeName);
+      const shared = join(dir, "shared-fs");
+      await writeFile(join(shared, "_control", "waits", "theirs.json"), "{}");
+      const events = await collect<DatastoreSetupEvent>(
+        datastoreSetupFilesystem(
+          createLibSwampContext(),
+          createDatastoreSetupDeps(
+            repoDir,
+            () => Promise.resolve(undefined),
+            (_repoDir, value) => Promise.resolve(value),
+          ),
+          {
+            datastorePath: shared,
+            repoDir,
+            skipMigration: false,
+            outgoingCachePath: join(repoDir, ".test-cache"),
+          },
+        ),
+      );
+      const last = events.at(-1)!;
+      const text = last.kind === "completed"
+        ? last.data.errors.join("; ")
+        : last.kind === "error"
+        ? last.error.message
+        : "";
+      assertStringIncludes(text, "already holds a control plane");
+      assertEquals(
+        await Deno.readTextFile(
+          join(shared, "_control", "waits", "theirs.json"),
+        ),
+        "{}",
+      );
+      assert(
+        (await Deno.readTextFile(join(repoDir, ".swamp.yaml"))).includes(
+          one.typeName,
+        ),
+      );
+    } finally {
+      one.dispose();
     }
   });
 });

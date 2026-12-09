@@ -108,9 +108,21 @@ import {
   gatherControlPlane,
   leftBehindGroups,
   markControlPlaneMoved,
+  preflightTokenSecrets,
   sourceControlKeys,
+  writeControlPlaneToFilesystem,
 } from "../../infrastructure/persistence/control_plane_copy.ts";
 import { isProcessAlive } from "../../infrastructure/process/process_kill.ts";
+import {
+  type BucketControlPlane,
+  readBucketControlPlane,
+} from "../../infrastructure/datastore_v3/migration/v2_bucket_reader.ts";
+import {
+  CLOCK_SKEW_MARGIN_MS,
+  SERVE_HEARTBEAT_STALE_MS,
+  serveHeartbeatFresh,
+} from "../../infrastructure/datastore_v3/migration/bucket_freeze.ts";
+import { isCarriedControlKey } from "../../domain/datastore/control_plane_carry.ts";
 import { createHash } from "node:crypto";
 import { YamlVaultConfigRepository } from "../../infrastructure/persistence/yaml_vault_config_repository.ts";
 import { isLocalEncryptionType } from "../../domain/vaults/local_encryption_key_source.ts";
@@ -171,6 +183,18 @@ export type DatastoreSetupWarningData =
     code: "local_default_vault";
     message: string;
     vaultName: string;
+  }
+  | {
+    /** --skip-migration from a bucket: an explicit choice, never a silent one */
+    code: "control_plane_not_carried";
+    message: string;
+    datastoreType: string;
+  }
+  | {
+    /** a filesystem target's previous local plane, renamed aside, never merged */
+    code: "control_plane_set_aside";
+    message: string;
+    paths: string[];
   }
   | {
     /** control-plane keys bound to the old host, named by prefix, never shown */
@@ -329,8 +353,19 @@ export interface DatastoreSetupDeps {
   currentDatastore: (
     repoDir: string,
   ) => Promise<
-    { engine: DatastoreEngine; namespace?: string; repoId?: string }
+    {
+      engine: DatastoreEngine;
+      namespace?: string;
+      repoId?: string;
+      type?: string;
+    }
   >;
+  /** the current bucket datastore's control plane; writes nothing */
+  readOutgoingControlPlane: (
+    repoDir: string,
+    cachePath: string,
+    signal: AbortSignal,
+  ) => Promise<BucketControlPlane>;
 }
 
 const MOVE_OFF_V3_REFUSAL: DatastoreSetupEvent = {
@@ -449,6 +484,37 @@ export async function* datastoreSetupFilesystem(
         ? undefined
         : source.freshNamespace;
       const migrate = !input.skipMigration && !freshNamespace;
+      // from a bucket, its plane is authoritative and must come down with it;
+      // --skip-migration leaves it there, the way off an unreadable bucket
+      let outgoingPlane: ReadonlyMap<string, Uint8Array> | undefined;
+      let setAsidePlanes: readonly string[] = [];
+      if (input.outgoingCachePath !== undefined && input.skipMigration) {
+        yield await planeLeftOnBucket(deps, input.repoDir);
+      }
+      if (input.outgoingCachePath !== undefined && !input.skipMigration) {
+        const outgoing = await outgoingControlPlane(
+          deps,
+          input.repoDir,
+          input.outgoingCachePath,
+        );
+        if ("refusal" in outgoing) {
+          yield outgoing.refusal;
+          return;
+        }
+        if (outgoing.source.size > 0 && freshNamespace) {
+          yield {
+            kind: "error",
+            error: {
+              code: "datastore_control_plane_not_carried",
+              message:
+                `${outgoing.source.size} control-plane keys on the current datastore would be left behind: this setup copies nothing into a fresh namespace. Nothing was changed. ${LEAVE_PLANE_HINT}.`,
+            },
+          };
+          return;
+        }
+        // even an empty plane is authoritative: the stale local one is set aside
+        outgoingPlane = outgoing.source;
+      }
       // Under --skip-migration an unreadable source is still the current
       // datastore: nothing is read from it, but a switch away from it must
       // still drop the catalog.
@@ -569,6 +635,28 @@ export async function* datastoreSetupFilesystem(
         }
       }
 
+      if (errors.length === 0 && outgoingPlane !== undefined) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const datastoreDir = freshNamespace
+          ? join(input.datastorePath, freshNamespace)
+          : input.datastorePath;
+        try {
+          const written = await writeControlPlaneToFilesystem(
+            outgoingPlane,
+            swampPath(input.repoDir),
+            datastoreDir,
+            stamp,
+          );
+          setAsidePlanes = written.setAside;
+        } catch (error) {
+          errors.push(
+            `The current datastore's control plane was not brought down (${
+              error instanceof Error ? error.message : String(error)
+            }); the repository stays on it.`,
+          );
+        }
+      }
+
       // persists before source cleanup, so a crash leaves orphaned source data
       // (harmless) rather than a repo still pointing at the old datastore with
       // its cache cleaned up
@@ -588,6 +676,19 @@ export async function* datastoreSetupFilesystem(
             freshNamespace,
             repoId,
           );
+        }
+        if (setAsidePlanes.length > 0) {
+          yield {
+            kind: "warning",
+            data: {
+              code: "control_plane_set_aside",
+              message:
+                `The bucket's control plane replaced the local one, which was set aside at ${
+                  setAsidePlanes.join(" and ")
+                }; nothing in it was merged or deleted.`,
+              paths: [...setAsidePlanes],
+            },
+          };
         }
       }
 
@@ -1233,12 +1334,38 @@ export async function* datastoreSetupExtension(
         input.namespace,
         input.config,
       );
-      // only a filesystem datastore's serve keeps its plane locally; once moved,
-      // or from a bucket, the local plane is stale and none of it is carried
-      const control = input.outgoingCachePath !== undefined ||
-          await controlPlaneMovedTo(swampPath(input.repoDir)) !== undefined
-        ? undefined
-        : await gatherControlPlane([swampPath(input.repoDir), sourceDir]);
+      // from a bucket, its own plane is the source; from a filesystem datastore,
+      // the local plane, unless it already moved and is stale
+      let control:
+        | {
+          source: ReadonlyMap<string, Uint8Array>;
+          leftBehind: readonly string[];
+          conflicts: readonly string[];
+        }
+        | undefined;
+      if (input.outgoingCachePath !== undefined) {
+        if (!input.skipMigration) {
+          const outgoing = await outgoingControlPlane(
+            deps,
+            input.repoDir,
+            input.outgoingCachePath,
+          );
+          if ("refusal" in outgoing) {
+            yield outgoing.refusal;
+            return;
+          }
+          control = { ...outgoing, conflicts: [] };
+        } else {
+          yield await planeLeftOnBucket(deps, input.repoDir);
+        }
+      } else if (
+        await controlPlaneMovedTo(swampPath(input.repoDir)) === undefined
+      ) {
+        control = await gatherControlPlane([
+          swampPath(input.repoDir),
+          sourceDir,
+        ]);
+      }
       if (control !== undefined && control.conflicts.length > 0) {
         yield {
           kind: "error",
@@ -1269,9 +1396,17 @@ export async function* datastoreSetupExtension(
                     : syncService && !syncService.controlPlaneStore
                     ? `${input.type} offers no control-plane store`
                     : "this setup has nothing to push them with"
-                }. Run setup without --skip-migration to carry them, or remove ${
-                  join(swampPath(input.repoDir), "_control")
-                } deliberately and re-create its tokens and approvals after setup. Nothing was changed.`,
+                }. Nothing was changed. ${
+                  input.outgoingCachePath !== undefined
+                    ? LEAVE_PLANE_HINT
+                    : `${
+                      input.skipMigration
+                        ? "Run setup without --skip-migration to carry them, or remove"
+                        : "Remove"
+                    } ${
+                      join(swampPath(input.repoDir), "_control")
+                    } deliberately and re-create its tokens and approvals after setup`
+                }.`,
             },
           };
           return;
@@ -1426,7 +1561,9 @@ export async function* datastoreSetupExtension(
                 await copyControlPlaneToStore(
                   store,
                   control!.source,
-                  swampPath(input.repoDir),
+                  input.outgoingCachePath === undefined
+                    ? swampPath(input.repoDir)
+                    : undefined,
                 );
                 controlCarried = true;
               } catch (error) {
@@ -2142,6 +2279,39 @@ export function createDatastoreSetupDeps(
     inspectV3Target,
     hasDatastoreRecords,
     currentDatastore,
+    readOutgoingControlPlane: async (repoDir, cachePath, signal) => {
+      const marker = await new RepoMarkerRepository().read(
+        RepoPath.create(repoDir),
+      );
+      const block = marker?.datastore as
+        | {
+          type?: string;
+          config?: Record<string, unknown>;
+          namespace?: string;
+        }
+        | undefined;
+      const type = block?.type;
+      if (type === undefined || type === "filesystem") {
+        throw new UserError(
+          "The current datastore is not an extension datastore, so it has no remote control plane to read",
+        );
+      }
+      await datastoreTypeRegistry.ensureTypeLoaded(type);
+      const provider = datastoreTypeRegistry.get(type)?.createProvider?.(
+        await resolveConfigExpressions(repoDir, block?.config ?? {}),
+      );
+      const service = provider?.createSyncService?.(repoDir, cachePath);
+      if (service === undefined) {
+        throw new UserError(
+          `The ${type} datastore offers no sync service, so its control plane cannot be read; update the extension, then retry`,
+        );
+      }
+      return await readBucketControlPlane(
+        service,
+        block?.namespace || undefined,
+        signal,
+      );
+    },
     createV3Datastore: (path) =>
       initializeV3Datastore(path, options.swampVersion ?? "unknown"),
     assertV3BucketHost: (provider, type) => {
@@ -2325,15 +2495,24 @@ async function inspectV3Target(path: string): Promise<V3TargetState> {
 
 async function currentDatastore(
   repoDir: string,
-): Promise<{ engine: DatastoreEngine; namespace?: string; repoId?: string }> {
+): Promise<
+  {
+    engine: DatastoreEngine;
+    namespace?: string;
+    repoId?: string;
+    type?: string;
+  }
+> {
   const marker = await new RepoMarkerRepository().read(
     RepoPath.create(repoDir),
   );
   const namespace = marker?.datastore?.namespace;
+  const type = marker?.datastore?.type;
   return {
     engine: datastoreBlockEngine(repoDir, marker?.datastore),
     ...(namespace ? { namespace } : {}),
     ...(marker?.repoId ? { repoId: marker.repoId } : {}),
+    ...(typeof type === "string" ? { type } : {}),
   };
 }
 
@@ -2364,4 +2543,91 @@ async function liveServePid(repoDir: string): Promise<number | undefined> {
       isProcessAlive(pid)
     ? pid
     : undefined;
+}
+
+const OUTGOING_PLANE_TIMEOUT_MS = 120_000;
+
+const LEAVE_PLANE_HINT =
+  "To move without it, run setup with --skip-migration: the plane then stays on the current datastore";
+
+/**
+ * the outgoing bucket's plane under the shared carry rule, or the refusal that
+ * keeps the repo where it is; never read under --skip-migration, which is the
+ * way off a bucket that cannot be read
+ */
+async function outgoingControlPlane(
+  deps: DatastoreSetupDeps,
+  repoDir: string,
+  cachePath: string,
+): Promise<
+  | { readonly source: Map<string, Uint8Array>; readonly leftBehind: string[] }
+  | { readonly refusal: DatastoreSetupEvent }
+> {
+  const refusal = (code: string, message: string) => ({
+    refusal: { kind: "error" as const, error: { code, message } },
+  });
+  let plane: BucketControlPlane;
+  try {
+    plane = await deps.readOutgoingControlPlane(
+      repoDir,
+      cachePath,
+      AbortSignal.timeout(OUTGOING_PLANE_TIMEOUT_MS),
+    );
+  } catch (error) {
+    return refusal(
+      "datastore_control_plane_unreadable",
+      `The current datastore's control plane could not be read (${
+        error instanceof Error ? error.message : String(error)
+      }), so it would be left behind. Nothing was changed. ${LEAVE_PLANE_HINT}.`,
+    );
+  }
+  const now = Date.now();
+  // the freeze's own margin: another host's clock may run behind this one
+  const live = [...plane.heartbeats].filter(([, bytes]) =>
+    serveHeartbeatFresh(bytes, now - CLOCK_SKEW_MARGIN_MS) !== false
+  ).map(([key]) => key.slice("heartbeats/".length));
+  if (live.length > 0) {
+    return refusal(
+      "datastore_serve_running",
+      `A serve on the current datastore has beaten its heartbeat within the last ${
+        (SERVE_HEARTBEAT_STALE_MS + CLOCK_SKEW_MARGIN_MS) / 1000
+      } seconds (its ${SERVE_HEARTBEAT_STALE_MS / 1000} s window plus ${
+        CLOCK_SKEW_MARGIN_MS / 1000
+      } s for clock skew), or left one that cannot be read (${
+        live.join(", ")
+      }); stop it and wait for its heartbeat to age out, so nothing it writes after the copy is lost. Nothing was changed. ${LEAVE_PLANE_HINT}.`,
+    );
+  }
+  const source = new Map<string, Uint8Array>();
+  for (const [key, bytes] of plane.entries) {
+    if (isCarriedControlKey(key)) source.set(key, bytes);
+  }
+  try {
+    preflightTokenSecrets(source, undefined);
+  } catch (error) {
+    return refusal(
+      "datastore_control_plane_copy_failed",
+      `${
+        error instanceof Error ? error.message : String(error)
+      } ${LEAVE_PLANE_HINT}.`,
+    );
+  }
+  return { source, leftBehind: [] };
+}
+
+async function planeLeftOnBucket(
+  deps: DatastoreSetupDeps,
+  repoDir: string,
+): Promise<DatastoreSetupEvent> {
+  const datastoreType = (await deps.currentDatastore(repoDir)).type ??
+    "the current";
+  return {
+    kind: "warning",
+    data: {
+      code: "control_plane_not_carried",
+      message:
+        `The control plane was not carried: --skip-migration leaves it on the ${datastoreType} datastore this repository is leaving. Server tokens, approvals, schedules and suspended-run waits stay there, not on the new datastore.`,
+      datastoreType,
+    },
+  };
 }
