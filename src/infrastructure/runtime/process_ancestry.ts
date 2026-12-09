@@ -160,21 +160,34 @@ export function workingDirectoryOf(pid: number): string | undefined {
   });
 }
 
-/** Linux only, as workingDirectoryOf */
+/**
+ * Linux only, as workingDirectoryOf. Another process's environment can hold
+ * secrets: only the named variables leave this function, the rest is dropped.
+ */
 export function environmentOf(
   pid: number,
+  names: readonly string[],
 ): Readonly<Record<string, string>> | undefined {
   if (Deno.build.os !== "linux") return undefined;
   return withLibc((lib) => {
     const text = readProcFile(lib, `/proc/${pid}/environ`, PROC_FILE_MAXSIZE);
     if (text === undefined) return undefined;
-    return Object.fromEntries(
-      text.split("\0").filter((entry) => entry.includes("=")).map((entry) => {
-        const at = entry.indexOf("=");
-        return [entry.slice(0, at), entry.slice(at + 1)];
-      }),
-    );
+    return pickEnvironment(text, names);
   });
+}
+
+export function pickEnvironment(
+  environ: string,
+  names: readonly string[],
+): Record<string, string> {
+  const picked: Record<string, string> = {};
+  for (const entry of environ.split("\0")) {
+    const at = entry.indexOf("=");
+    if (at > 0 && names.includes(entry.slice(0, at))) {
+      picked[entry.slice(0, at)] = entry.slice(at + 1);
+    }
+  }
+  return picked;
 }
 
 export function parseProcCmdline(text: string): string[] {

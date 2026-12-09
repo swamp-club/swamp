@@ -477,6 +477,9 @@ export async function processesInScope(
   return kept;
 }
 
+/** the only variables of another process the scan reads */
+const SCOPE_ENV = ["SWAMP_REPO_DIR", "SWAMP_DATASTORE"] as const;
+
 const defaultProcessProbe: ProcessProbe = {
   async cwdOf(pid) {
     try {
@@ -499,7 +502,7 @@ const defaultProcessProbe: ProcessProbe = {
   },
   async envOf(pid) {
     try {
-      if (Deno.build.os === "linux") return environmentOf(pid);
+      if (Deno.build.os === "linux") return environmentOf(pid, SCOPE_ENV);
       if (Deno.build.os !== "darwin") return undefined;
       const { success, stdout } = await new Deno.Command("ps", {
         args: ["eww", "-o", "command=", "-p", String(pid)],
@@ -511,7 +514,7 @@ const defaultProcessProbe: ProcessProbe = {
       // ps leaves the environment out where it may not show it
       if (!success || !/\sPATH=/.test(text)) return undefined;
       const env: Record<string, string> = {};
-      for (const name of ["SWAMP_REPO_DIR", "SWAMP_DATASTORE"]) {
+      for (const name of SCOPE_ENV) {
         const found = [
           ...text.matchAll(new RegExp(`\\s${name}=(\\S*)(?:\\s+(\\S+))?`, "g")),
         ];

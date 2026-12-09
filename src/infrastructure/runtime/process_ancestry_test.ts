@@ -30,6 +30,7 @@ import {
   parseProcStatExited,
   parseProcStatParentPid,
   parseProcStatStartTicks,
+  pickEnvironment,
   processStateOf,
   startTimeOf,
   stripDeletedSuffix,
@@ -241,6 +242,26 @@ Deno.test({
   fn: () => {
     assertEquals(workingDirectoryOf(Deno.pid), Deno.realPathSync(Deno.cwd()));
     // the environment the process started with: Deno itself prepends to PATH
-    assert(environmentOf(Deno.pid)?.PATH?.includes("/usr/bin"));
+    const picked = environmentOf(Deno.pid, ["PATH"]);
+    assertEquals(Object.keys(picked ?? {}), ["PATH"]);
+    assert(picked?.PATH?.includes("/usr/bin"));
   },
+});
+
+Deno.test("pickEnvironment: returns only the named variables, never the rest (swamp-club#5595)", () => {
+  const environ = [
+    "AWS_SECRET_ACCESS_KEY=s3cr3t",
+    "SWAMP_REPO_DIR=/srv/repo",
+    "TOKEN=a=b",
+    "SWAMP_DATASTORE=",
+    "NOEQUALS",
+    "",
+  ].join("\0");
+  const picked = pickEnvironment(environ, [
+    "SWAMP_REPO_DIR",
+    "SWAMP_DATASTORE",
+  ]);
+  assertEquals(picked, { SWAMP_REPO_DIR: "/srv/repo", SWAMP_DATASTORE: "" });
+  assertEquals(JSON.stringify(picked).includes("s3cr3t"), false);
+  assertEquals(pickEnvironment(environ, []), {});
 });
