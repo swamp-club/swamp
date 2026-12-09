@@ -142,9 +142,9 @@ export const ITERATE_PAGE_SIZE = 1000;
 export interface CatalogCheckpointStats {
   walPagesTotal: number;
   walPagesCheckpointed: number;
-  /** passive while a read snapshot is open: it copies back what it can */
-  mode: "truncate" | "passive";
 }
+
+const BUSY_TIMEOUT_MS = 5000;
 
 /**
  * bump when the table structure changes; a differing stored version drops the
@@ -696,7 +696,9 @@ export const MAX_IDLE_SNAPSHOTS = 2;
 
 export class CatalogSnapshotClosedError extends Error {
   constructor() {
-    super("The data catalog was closed while a query was reading it");
+    super(
+      "The data catalog was closed or compacted while a query was reading it",
+    );
     this.name = "CatalogSnapshotClosedError";
   }
 }
@@ -774,11 +776,15 @@ export class CatalogReadSnapshot implements CatalogRowSource, Disposable {
 
   // checked before every row, so a page is never read on a closed connection
   *#guarded<T>(rows: Iterator<T>): IterableIterator<T> {
-    while (true) {
-      this.#open();
-      const next = rows.next();
-      if (next.done) return;
-      yield next.value;
+    try {
+      while (true) {
+        this.#open();
+        const next = rows.next();
+        if (next.done) return;
+        yield next.value;
+      }
+    } finally {
+      rows.return?.();
     }
   }
 }
@@ -837,7 +843,7 @@ export class CatalogStore {
 
   #openSnapshotConnection(): DatabaseSync {
     const db = new DatabaseSync(this.dbPath, { readOnly: true });
-    db.exec("PRAGMA busy_timeout=5000");
+    db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
     return db;
   }
 
@@ -873,7 +879,7 @@ export class CatalogStore {
   private openConnection(path: string): DatabaseSync {
     ensureDirSync(dirname(path));
     const db = new DatabaseSync(path);
-    db.exec("PRAGMA busy_timeout=5000");
+    db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
     // the statement journals the dirty triggers force stay off disk; they only
     // undo a failed statement, so durability is still the WAL's
     db.exec("PRAGMA temp_store=MEMORY");
@@ -2802,17 +2808,23 @@ export class CatalogStore {
   }
 
   checkpoint(): CatalogCheckpointStats {
-    // TRUNCATE busy-waits for every reader, and an open snapshot's reader is
-    // parked in this thread: it could never finish, so the wait would block the
-    // event loop for the whole busy_timeout. PASSIVE never waits.
-    const mode = this.#openSnapshots.size > 0 ? "passive" : "truncate";
-    const row = this.db.prepare(
-      `PRAGMA wal_checkpoint(${mode.toUpperCase()})`,
-    ).get() as { busy: number; log: number; checkpointed: number };
+    // TRUNCATE waits, holding off writers, for every reader to reach the WAL's
+    // end; a query's snapshot reader may be parked in serve's thread, where the
+    // wait would block the turn it needs to finish, so copy what it can instead
+    this.db.exec("PRAGMA busy_timeout=0");
+    let row: { busy: number; log: number; checkpointed: number };
+    try {
+      row = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as {
+        busy: number;
+        log: number;
+        checkpointed: number;
+      };
+    } finally {
+      this.db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
+    }
     return {
       walPagesTotal: row.log,
       walPagesCheckpointed: row.checkpointed,
-      mode,
     };
   }
 

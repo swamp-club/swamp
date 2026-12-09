@@ -3841,35 +3841,66 @@ Deno.test("CatalogStore.close: an open snapshot's next read throws CatalogSnapsh
   }
 });
 
-Deno.test("CatalogStore.checkpoint: with a snapshot open it checkpoints what it can instead of waiting on the snapshot's reader", () => {
+// holds a read transaction from another thread, so a checkpoint that waited on
+// it would wait out the reader's own release instead of returning partial
+const PARKED_READER = `
+import { DatabaseSync } from "node:sqlite";
+self.onmessage = (event) => {
+  const { path, wake } = event.data;
+  const db = new DatabaseSync(path, { readOnly: true });
+  db.exec("BEGIN");
+  db.prepare("SELECT count(*) FROM catalog").get();
+  self.postMessage("reading");
+  Atomics.wait(new Int32Array(wake), 0, 0, 3000);
+  db.exec("ROLLBACK");
+  db.close();
+  self.postMessage("released");
+};
+`;
+
+Deno.test("CatalogStore.checkpoint: a reader on an older snapshot leaves it partial instead of waiting for the reader", async () => {
   using tempDb = makeTempDb();
   const store = new CatalogStore(tempDb.path);
+  const url = URL.createObjectURL(
+    new Blob([PARKED_READER], { type: "application/javascript" }),
+  );
+  const worker = new Worker(url, { type: "module" });
+  const wake = new SharedArrayBuffer(4);
   try {
     store.upsert(makeRow({ data_name: "before", id: "before" }));
     store.checkpoint();
-    const snapshot = store.openReadSnapshot();
-    assert(snapshot);
-    try {
-      for (let i = 0; i < 20; i++) {
-        store.upsert(makeRow({ data_name: `after-${i}`, id: `after-${i}` }));
-      }
-      const partial = store.checkpoint();
-      assertEquals(partial.mode, "passive");
-      assert(partial.walPagesTotal > 0);
-      assertLess(partial.walPagesCheckpointed, partial.walPagesTotal);
-      assertEquals([...snapshot.iterate()].map((row) => row.data_name), [
-        "before",
-      ]);
-    } finally {
-      snapshot[Symbol.dispose]();
+    const messages: string[] = [];
+    let arrived = Promise.withResolvers<void>();
+    worker.onmessage = (event) => {
+      messages.push(event.data);
+      arrived.resolve();
+    };
+    worker.postMessage({ path: tempDb.path, wake });
+    await arrived.promise;
+    assertEquals(messages, ["reading"]);
+
+    arrived = Promise.withResolvers<void>();
+    for (let i = 0; i < 20; i++) {
+      store.upsert(makeRow({ data_name: `after-${i}`, id: `after-${i}` }));
     }
+    const partial = store.checkpoint();
+    Atomics.store(new Int32Array(wake), 0, 1);
+    Atomics.notify(new Int32Array(wake), 0);
+    assert(partial.walPagesTotal > 0);
+    assertLess(partial.walPagesCheckpointed, partial.walPagesTotal);
+
+    await arrived.promise;
+    assertEquals(messages, ["reading", "released"]);
     assertEquals(store.checkpoint(), {
       walPagesTotal: 0,
       walPagesCheckpointed: 0,
-      mode: "truncate",
     });
     assertEquals(store.count(), 21);
   } finally {
+    Atomics.store(new Int32Array(wake), 0, 1);
+    Atomics.notify(new Int32Array(wake), 0);
+    worker.terminate();
+    URL.revokeObjectURL(url);
     store.close();
   }
 });

@@ -1112,10 +1112,18 @@ catalog (an ephemeral run catalog has no second connection to its database), a
 query reads the live connection without yielding, as before, and records
 `swamp.data.query.catalog_read: live` on its span. `close()` and `vacuum()`
 close every snapshot first; a query whose snapshot closed under it fails with
-`CatalogSnapshotClosedError`. While a snapshot is open, `checkpoint()` runs a PASSIVE
-checkpoint: TRUNCATE waits for every reader, and a snapshot's reader is parked
-in serve's own thread, so it would sleep out the busy timeout and block the
-event loop.
+`CatalogSnapshotClosedError`. Only the row walk reads the snapshot: the rename
+forwards, latest runs and model() targets a query resolves first come from the
+live store, read in the same turn the snapshot opens.
+
+A parked snapshot changes what a checkpoint may wait for. `checkpoint()` runs
+`wal_checkpoint(TRUNCATE)` with no busy timeout: TRUNCATE waits for every
+reader to reach the end of the WAL and holds off writers while it waits, and a
+snapshot's reader may be parked in serve's thread, which that wait would block,
+whether the checkpoint runs on another store in serve (data gc, prune) or in
+another process whose wait stalls serve's next write. A checkpoint a reader is
+behind copies back what it can and returns; the WAL also grows while a broad
+query holds its snapshot, by at most what is written during the query.
 
 `querySync`, which CEL data functions in expressions use, reads the live
 connection and never yields.
