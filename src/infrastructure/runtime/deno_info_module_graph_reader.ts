@@ -349,6 +349,23 @@ function jsrDistTagsOf(
   return [...found.values()];
 }
 
+async function realPackageJsonDir(dir: string): Promise<string> {
+  try {
+    return await Deno.realPath(dir);
+  } catch (error) {
+    throw markErrorPaths(
+      new UserError(
+        `Cannot resolve the real path of ${dir} (${
+          error instanceof Error ? error.message : String(error)
+        }), so its installed packages cannot be checked against ` +
+          `package-lock.json or listed in the dependency audit. Check that ` +
+          `the directory exists and is readable, and try again.`,
+      ),
+      [dir],
+    );
+  }
+}
+
 function relativeForward(dir: string, path: string): string {
   return relative(dir, path).split(SEPARATOR).join("/");
 }
@@ -504,7 +521,12 @@ export class DenoInfoModuleGraphReader implements ModuleGraphReader {
       );
     }
     let packageJson: unknown;
-    if (!project.denoConfigPath && project.packageJsonDir) {
+    // deno info names installed modules by real path: one read through a
+    // symlink would otherwise fall outside the project and leave the audit
+    const realPackageDir = !project.denoConfigPath && project.packageJsonDir
+      ? await realPackageJsonDir(project.packageJsonDir)
+      : undefined;
+    if (realPackageDir !== undefined && project.packageJsonDir) {
       // read as installed (--node-modules-dir=manual), a bare import names a
       // file in node_modules; name the package installed there instead
       packageJson = await readProjectPackageJson(project.packageJsonDir);
@@ -517,7 +539,7 @@ export class DenoInfoModuleGraphReader implements ModuleGraphReader {
       if (installed.stale.length > 0) graph.staleInstalls = installed.stale;
       graph.installedPackages = await installedPackagesOf(
         json,
-        project.packageJsonDir,
+        realPackageDir,
       );
     }
     if (
@@ -537,8 +559,8 @@ export class DenoInfoModuleGraphReader implements ModuleGraphReader {
     };
     const unaudited = await unauditedCodeOf(
       json,
-      project.packageJsonDir && !project.denoConfigPath
-        ? { dir: project.packageJsonDir, packageJson }
+      realPackageDir !== undefined
+        ? { dir: realPackageDir, packageJson }
         : undefined,
     );
     if (unaudited.length > 0) graph.unaudited = unaudited;

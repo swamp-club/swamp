@@ -374,6 +374,125 @@ Deno.test("DenoInfoModuleGraphReader: a package.json project resolves bare impor
   }
 });
 
+/**
+ * a package.json project in a real directory, read through a symlink to it;
+ * fn gets the symlinked project dir, or the test ends early where the platform
+ * refuses the symlink
+ */
+async function withSymlinkedPackageProject(
+  write: (realDir: string) => Promise<void>,
+  fn: (linkedDir: string) => Promise<void>,
+): Promise<void> {
+  const outer = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "graph-reader-symlink-" }),
+  );
+  try {
+    const realDir = join(outer, "real");
+    await Deno.mkdir(realDir);
+    await write(realDir);
+    const linkedDir = join(outer, "link");
+    try {
+      await Deno.symlink(realDir, linkedDir, { type: "dir" });
+    } catch (error) {
+      if (Deno.build.os === "windows") return;
+      throw error;
+    }
+    await fn(linkedDir);
+  } finally {
+    await Deno.remove(outer, { recursive: true }).catch((error) => {
+      if (Deno.build.os !== "windows") throw error;
+    });
+  }
+}
+
+async function writeInstalled(
+  dir: string,
+  name: string,
+  version: string,
+): Promise<string> {
+  await Deno.mkdir(dir, { recursive: true });
+  await Deno.writeTextFile(
+    join(dir, "package.json"),
+    JSON.stringify({ name, version, main: "index.js", type: "module" }),
+  );
+  const source = "export const g = 2;\n";
+  await Deno.writeTextFile(join(dir, "index.js"), source);
+  return source;
+}
+
+Deno.test("DenoInfoModuleGraphReader: a package.json project read through a symlink lists its installed packages, so package-lock.json is checked against them", async () => {
+  await withSymlinkedPackageProject(
+    async (dir) => {
+      await writeInstalled(join(dir, "node_modules", "foo"), "foo", "1.2.0");
+      await Deno.writeTextFile(
+        join(dir, "package.json"),
+        '{"dependencies":{"foo":"^1.0.0"}}\n',
+      );
+      await Deno.writeTextFile(
+        join(dir, "m.ts"),
+        'import { g } from "foo";\nexport { g };\n',
+      );
+    },
+    async (dir) => {
+      const graph = await new DenoInfoModuleGraphReader(
+        Deno.execPath(),
+        undefined,
+        { readOnlyLock: true },
+      ).read(join(dir, "m.ts"), { packageJsonDir: dir });
+      assertEquals(graph.installedPackages, [{
+        path: "node_modules/foo",
+        version: "1.2.0",
+      }]);
+    },
+  );
+});
+
+Deno.test("DenoInfoModuleGraphReader: a package.json project read through a symlink lists a file: dependency as unaudited", async () => {
+  let source = "";
+  await withSymlinkedPackageProject(
+    async (dir) => {
+      await writeInstalled(
+        join(dir, "vendor", "local-dep"),
+        "local-dep",
+        "1.0.0",
+      );
+      source = await writeInstalled(
+        join(dir, "node_modules", "local-dep"),
+        "local-dep",
+        "1.0.0",
+      );
+      await Deno.writeTextFile(
+        join(dir, "package.json"),
+        '{"dependencies":{"local-dep":"file:./vendor/local-dep"}}\n',
+      );
+      await Deno.writeTextFile(
+        join(dir, "m.ts"),
+        'import { g } from "local-dep";\nexport { g };\n',
+      );
+    },
+    async (dir) => {
+      const graph = await new DenoInfoModuleGraphReader(
+        Deno.execPath(),
+        undefined,
+        { readOnlyLock: true },
+      ).read(join(dir, "m.ts"), { packageJsonDir: dir });
+      const digest = new Uint8Array(
+        await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(source),
+        ),
+      );
+      const hex = Array.from(digest, (b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      assertEquals(graph.unaudited, [{
+        kind: "package-json",
+        origin: "file:./vendor/local-dep",
+        modules: { "node_modules/local-dep/index.js": `sha256:${hex}` },
+      }]);
+    },
+  );
+});
+
 // Deno itself refuses TypeScript under node_modules once a project config
 // or package.json is in play (ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING),
 // so the no-project case is the one swamp alone could break.
