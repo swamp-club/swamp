@@ -21,7 +21,13 @@ import { assertEquals, assertGreater } from "@std/assert";
 import { walk } from "@std/fs/walk";
 import { join, relative, SEPARATOR } from "@std/path";
 import { UNGATED_PUSH_HANDLERS } from "../src/serve/sync_gate.ts";
-import { callArguments } from "./arch_fitness_helpers.ts";
+import {
+  assertPinnedSet,
+  callArguments,
+  isCommentLine,
+  productionSourceFiles,
+  topLevelOwners,
+} from "./arch_fitness_helpers.ts";
 
 const ROOT = join(import.meta.dirname!, "..");
 const SERVE_HANDLERS_DIR = join(ROOT, "src", "serve", "handlers");
@@ -605,5 +611,82 @@ Deno.test("method runs under a model lock name the definition they locked", asyn
       "creates it again under a new id. Pass the id the lock was taken for as " +
       "lockedDefinitionId so such a run is refused.\n\nViolations:\n" +
       violations.join("\n"),
+  );
+});
+
+// going ahead of queued waiters is safe only for a push of a token's own
+// paths: anything else taking it could starve a poller pull
+Deno.test("only the login mints take the sync gate ahead of queued waiters", async () => {
+  const callers = (name: string) => async () => {
+    const found: string[] = [];
+    for await (const path of productionSourceFiles(join(ROOT, "src"))) {
+      const lines = (await Deno.readTextFile(path)).split("\n");
+      const owners = topLevelOwners(lines);
+      lines.forEach((line, i) => {
+        if (isCommentLine(line)) return;
+        if (!new RegExp(`\\b${name}\\(`).test(line)) return;
+        if (new RegExp(`function\\s+${name}\\b`).test(line)) return;
+        // a method declaration, not a call
+        if (new RegExp(`^\\s*${name}\\(.*\\{\\s*$`).test(line)) return;
+        found.push(`${normalise(relative(ROOT, path))}:${owners[i]}`);
+      });
+    }
+    return found;
+  };
+  const policy =
+    "Taking the gate ahead of queued waiters is reserved for a login mint's push of its own token paths.";
+  assertPinnedSet(
+    await callers("acquireSharedAhead")(),
+    ["src/serve/sync_gate.ts:runGated"],
+    "acquireSharedAhead callers",
+    policy,
+  );
+  assertPinnedSet(
+    await callers("withLoginMintSyncGate")(),
+    ["src/serve/device_auth_handler.ts:runLoginMint"],
+    "withLoginMintSyncGate callers",
+    policy,
+  );
+  const aheadOrders: string[] = [];
+  for await (const path of productionSourceFiles(join(ROOT, "src"))) {
+    const lines = (await Deno.readTextFile(path)).split("\n");
+    const owners = topLevelOwners(lines);
+    lines.forEach((line, i) => {
+      if (!isCommentLine(line) && /\bahead: true\b/.test(line)) {
+        aheadOrders.push(`${normalise(relative(ROOT, path))}:${owners[i]}`);
+      }
+    });
+  }
+  const laneOrders: string[] = [];
+  for await (const path of productionSourceFiles(join(ROOT, "src"))) {
+    const lines = (await Deno.readTextFile(path)).split("\n");
+    const owners = topLevelOwners(lines);
+    lines.forEach((line, i) => {
+      // a lane acquire passes its ahead flag as the third argument
+      if (!isCommentLine(line) && /\.acquire\([^()]*,[^()]*,/.test(line)) {
+        laneOrders.push(`${normalise(relative(ROOT, path))}:${owners[i]}`);
+      }
+    });
+  }
+  assertPinnedSet(
+    laneOrders,
+    ["src/serve/sync_gate.ts:inRunSyncLane"],
+    "run sync lane acquires with an order",
+    policy,
+  );
+  assertPinnedSet(
+    aheadOrders,
+    ["src/serve/sync_gate.ts:withLoginMintSyncGate"],
+    "ahead gate orders",
+    policy,
+  );
+  assertPinnedSet(
+    await callers("runLoginMint")(),
+    [
+      "src/serve/device_auth_handler.ts:createExchangeTokenMinter",
+      "src/serve/device_auth_handler.ts:createDeviceAuthDeps",
+    ],
+    "runLoginMint callers",
+    policy,
   );
 });

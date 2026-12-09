@@ -28,6 +28,7 @@ import {
   type PollerGateState,
   pollerGateTiming,
   SYNC_GATED_REQUESTS,
+  withLoginMintSyncGate,
   withRunSyncGate,
   withSharedSyncGate,
   withSyncGate,
@@ -715,5 +716,58 @@ Deno.test("gatedPull: outside a diagnostic area, as the config and runtime polle
       spans.filter((s) => s.name.startsWith("swamp.diagnostic.")).length,
       0,
     );
+  });
+});
+
+Deno.test("withLoginMintSyncGate: runs alongside a shared run push and past a queued exclusive waiter", async () => {
+  const gate = createSyncGate();
+  let releasePush!: () => void;
+  const pushHeld = new Promise<void>((resolve) => releasePush = resolve);
+  const runPush = withSharedSyncGate(gate, () => pushHeld);
+  await waitFor(() => gate.sharedHolders === 1, "the run push holds the gate");
+  let pulled = false;
+  const pull = withSyncGate(gate, () => {
+    pulled = true;
+    return Promise.resolve();
+  });
+  await waitFor(() => gate.waiters === 1, "a waiter is queued");
+
+  assertEquals(
+    await withLoginMintSyncGate(gate, () => Promise.resolve("minted")),
+    "minted",
+  );
+  assertEquals(pulled, false);
+
+  releasePush();
+  await Promise.all([runPush, pull]);
+  assertEquals(pulled, true);
+});
+
+Deno.test("withLoginMintSyncGate: never runs alongside a pull", async () => {
+  const gate = createSyncGate();
+  let releasePull!: () => void;
+  const pullHeld = new Promise<void>((resolve) => releasePull = resolve);
+  const pull = withSyncGate(gate, () => pullHeld);
+  await waitFor(() => gate.exclusiveHeld, "the pull holds the gate");
+
+  let minted = false;
+  const mint = withLoginMintSyncGate(gate, () => {
+    minted = true;
+    return Promise.resolve();
+  });
+  await waitFor(() => gate.waiters === 1, "a waiter is queued");
+  assertEquals(minted, false);
+
+  releasePull();
+  await Promise.all([pull, mint]);
+  assertEquals(minted, true);
+});
+
+Deno.test("withLoginMintSyncGate: records shared mode taken ahead on the gate wait span", async () => {
+  await withCapturedSpans(async (spans) => {
+    await withLoginMintSyncGate(createSyncGate(), () => Promise.resolve());
+    const wait = findSpan(spans, "swamp.serve.sync_gate.wait");
+    assertEquals(wait.attributes["sync_gate.mode"], "shared");
+    assertEquals(wait.attributes["sync_gate.ahead"], true);
   });
 });

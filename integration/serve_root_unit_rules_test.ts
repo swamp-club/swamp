@@ -265,6 +265,10 @@ const PINNED_SERVE_ROOT_ENTRY_POINTS: readonly string[] = [
   // root covers only the marks and the push, and the writes before them run in
   // a root of their own with no push
   "src/serve/device_auth_handler.ts: mintServerTokenImpl (x2)",
+  // the login mint's push of its own paths and its namespace fallback, after
+  // mintServerTokenImpl's write root has closed; reached only from the sign-in
+  // routes, never inside a run's root
+  "src/serve/device_auth_handler.ts: runLoginMint (x2)",
   "src/serve/grant_write_tracking.ts: createGrantWriteCommit",
   "src/serve/grant_write_tracking.ts: publishGrantWrites",
   "src/serve/handlers/access_handlers.ts: handleAccessReload (x2)",

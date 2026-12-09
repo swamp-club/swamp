@@ -40,6 +40,7 @@ import {
   pushGlobalLockAtEnd,
   pushModelLockScope,
   pushNamespace,
+  pushOwnPaths,
 } from "./push_paths.ts";
 import {
   type CustomDatastoreConfig,
@@ -236,4 +237,30 @@ Deno.test("pushGlobalLockAtEnd: a failed push after the command completed is thr
   );
   assertEquals(error.code, "datastore_push_failed");
   assertEquals(lock.releases(), 1);
+});
+
+Deno.test("pushOwnPaths: pushes only the named paths in the namespace, with the deadline's signal", async () => {
+  const { pushes, service } = recordingService();
+  await pushOwnPaths(service, "ns", [
+    "ns/auto-definitions/a.yaml",
+    "ns/data/b",
+  ]);
+  assertEquals(pushes[0]?.namespace, "ns");
+  assertEquals(pushes[0]?.relPaths, [
+    "ns/auto-definitions/a.yaml",
+    "ns/data/b",
+  ]);
+  assertInstanceOf(pushes[0]?.signal, AbortSignal);
+});
+
+Deno.test("pushOwnPaths: a push that never settles fails at its bound", async () => {
+  const { service } = recordingService(() => new Promise(() => {}));
+  await assertRejects(
+    () =>
+      pushOwnPaths(service, "ns", ["ns/data/b"], {
+        label: "@test/wedged",
+        timeoutMs: 50,
+      }),
+    SyncTimeoutError,
+  );
 });

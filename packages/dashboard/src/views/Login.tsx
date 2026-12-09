@@ -18,7 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { serverPath } from "../client/workspace_path.ts";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { pollDeviceToken } from "../client/device_token_poll.ts";
+import { useCallback, useEffect, useState } from "react";
 import { useSwamp } from "../client/SwampProvider.tsx";
 import { useBrandName } from "../theme/useCustomTheme.ts";
 import { Logo } from "../components/Logo.tsx";
@@ -155,64 +156,30 @@ function OAuthLogin(
       });
   }, []);
 
-  const inFlight = useRef(false);
-
   useEffect(() => {
     if (!grant || state !== "waiting") return;
 
     const ac = new AbortController();
-
-    const interval = setInterval(async () => {
-      if (inFlight.current) return;
-      inFlight.current = true;
-      try {
-        const resp = await fetch(serverPath("/auth/dashboard/device/token"), {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ deviceCode: grant.deviceCode }),
-          signal: AbortSignal.any([ac.signal, AbortSignal.timeout(5_000)]),
-        });
-
-        if (resp.status === 202) return;
-        if (resp.ok) {
-          await resp.body?.cancel();
-          await onAuthenticated();
-          return;
-        }
-
-        let data: Record<string, string>;
-        try {
-          data = await resp.json();
-        } catch {
-          setError("Unexpected response from server. Please try again.");
-          setState("error");
-          return;
-        }
-
-        if (resp.status === 410) {
-          setError("Login expired. Please try again.");
-          setState("error");
-        } else if (resp.status === 403) {
-          const message = data.reason
-            ? `${data.error}: ${data.reason}`
-            : data.error || "Access denied";
-          setError(message);
-          setState("error");
-        } else {
-          setError(data.error || "Login failed. Please try again.");
-          setState("error");
-        }
-      } catch (err: unknown) {
-        if (err instanceof DOMException && err.name === "AbortError") return;
-      } finally {
-        inFlight.current = false;
+    pollDeviceToken({
+      url: serverPath("/auth/dashboard/device/token"),
+      deviceCode: grant.deviceCode,
+      intervalSec: grant.interval,
+      expiresInSec: grant.expiresIn,
+      signal: ac.signal,
+    }).then(async (outcome) => {
+      if (outcome.kind === "authenticated") {
+        await onAuthenticated();
+      } else if (outcome.kind === "failed") {
+        setError(outcome.message);
+        setState("error");
       }
-    }, (grant.interval || 5) * 1000);
+    }).catch((err: unknown) => {
+      if (ac.signal.aborted) return;
+      setError(err instanceof Error ? err.message : "Login failed");
+      setState("error");
+    });
 
-    return () => {
-      clearInterval(interval);
-      ac.abort();
-    };
+    return () => ac.abort();
   }, [grant, state, onAuthenticated]);
 
   return (

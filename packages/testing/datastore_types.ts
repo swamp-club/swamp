@@ -95,6 +95,11 @@ export interface SyncCapabilities {
   namespacedSync?: boolean;
   /** Supports two-phase push: `preparePush` then `commitPush`. */
   twoPhaseSync?: boolean;
+  /**
+   * `pushChanged` honors `DatastoreSyncOptions.relPaths`. Checked by the
+   * `path-scoped-push` cases of `assertSyncServiceRoundTripConformance`.
+   */
+  pathScopedPush?: boolean;
   /** Supports a dry-run `previewPush`. */
   previewPush?: boolean;
   /** Supports a control-plane store for small remote records. */
@@ -115,6 +120,22 @@ export interface DatastoreSyncOptions {
    * `DatastoreSyncService.markDirty` JSDoc for the full contract.
    */
   relPath?: string;
+  /**
+   * For `pushChanged` only, never `preparePush` or `commitPush`, and sent
+   * only to a service declaring `pathScopedPush`: push exactly these
+   * cache-relative paths (the form `markDirty` receives), files or folders,
+   * whether or not they are marked dirty.
+   *
+   * - Never walk the whole cache or assemble the whole index, even under a
+   *   standing bulk or overflow mark.
+   * - Clear only the per-path marks under these paths whose generation is
+   *   unchanged since the push began; bulk and overflow marks stay set.
+   * - Never record the cache as fully reconciled with the remote (for
+   *   example by arming a pull fast path), since other marks may stand.
+   * - Upload the paths or reject: never resolve `0` having skipped them.
+   * - A rejected push leaves every mark in place, so a later push sends them.
+   */
+  relPaths?: readonly string[];
   /**
    * For `fetchContent`: the migration run's own format marker passes only
    * with this nonce, as its `migrating.nonce` or, once moved, its top-level

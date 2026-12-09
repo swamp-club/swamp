@@ -21,15 +21,20 @@ type LockMode = "shared" | "exclusive";
 
 interface Waiter {
   readonly mode: LockMode;
+  /** queued in front of the ordinary waiters */
+  readonly jumped: boolean;
+  readonly ahead: boolean;
   grant: () => void;
 }
 
 /**
- * FIFO read/write lock: a queued exclusive acquirer blocks later shared ones so
- * it cannot starve; tryAcquire takes exclusive only when idle and never queues
+ * FIFO: a queued exclusive acquirer blocks later shared ones so it cannot starve;
+ * acquireSharedAhead passes queued waiters only while no other ahead hold is
+ * active; tryAcquire takes exclusive only when idle and never queues
  */
 export class ReadWriteLock {
   #sharedHolders = 0;
+  #aheadHolders = 0;
   #exclusiveHeld = false;
   readonly #queue: Waiter[] = [];
 
@@ -53,6 +58,15 @@ export class ReadWriteLock {
     return this.#enqueue("shared", signal);
   }
 
+  /**
+   * shared; released with releaseSharedAhead. With no other ahead hold active
+   * it is granted past queued waiters, or queued in front of them while an
+   * exclusive holder runs; otherwise it waits in turn like acquireShared
+   */
+  acquireSharedAhead(signal?: AbortSignal): Promise<void> {
+    return this.#enqueue("shared", signal, true);
+  }
+
   tryAcquire(): boolean {
     if (this.#queue.length > 0 || !this.#canGrant("exclusive")) return false;
     this.#exclusiveHeld = true;
@@ -65,6 +79,16 @@ export class ReadWriteLock {
     }
     this.#exclusiveHeld = false;
     this.#drain();
+  }
+
+  releaseSharedAhead(): void {
+    if (this.#aheadHolders === 0) {
+      throw new Error(
+        "ReadWriteLock: releaseSharedAhead() without an ahead holder",
+      );
+    }
+    this.#aheadHolders--;
+    this.releaseShared();
   }
 
   releaseShared(): void {
@@ -80,22 +104,28 @@ export class ReadWriteLock {
     return mode === "shared" || this.#sharedHolders === 0;
   }
 
-  #take(mode: LockMode): void {
+  #take(mode: LockMode, ahead: boolean): void {
     if (mode === "exclusive") this.#exclusiveHeld = true;
     else this.#sharedHolders++;
+    if (ahead) this.#aheadHolders++;
   }
 
-  #enqueue(mode: LockMode, signal?: AbortSignal): Promise<void> {
+  #enqueue(
+    mode: LockMode,
+    signal?: AbortSignal,
+    ahead = false,
+  ): Promise<void> {
     if (signal?.aborted) {
       return Promise.reject(
         signal.reason ?? new DOMException("Aborted", "AbortError"),
       );
     }
 
-    // jump straight in only when nobody is queued: granting past a queued
-    // exclusive acquirer would let shared holders starve it
-    if (this.#queue.length === 0 && this.#canGrant(mode)) {
-      this.#take(mode);
+    // jump straight in only when nobody is queued, or for the one ahead batch:
+    // granting past a queued exclusive acquirer would otherwise starve it
+    const jumped = ahead && this.#aheadHolders === 0;
+    if ((jumped || this.#queue.length === 0) && this.#canGrant(mode)) {
+      this.#take(mode, ahead);
       return Promise.resolve();
     }
 
@@ -111,12 +141,23 @@ export class ReadWriteLock {
       };
       const waiter: Waiter = {
         mode,
+        jumped,
+        ahead,
         grant: () => {
           signal?.removeEventListener("abort", onAbort);
           resolve();
         },
       };
-      this.#queue.push(waiter);
+      if (jumped) {
+        const firstBehind = this.#queue.findIndex((queued) => !queued.jumped);
+        this.#queue.splice(
+          firstBehind === -1 ? this.#queue.length : firstBehind,
+          0,
+          waiter,
+        );
+      } else {
+        this.#queue.push(waiter);
+      }
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
@@ -124,7 +165,7 @@ export class ReadWriteLock {
   #drain(): void {
     while (this.#queue.length > 0 && this.#canGrant(this.#queue[0].mode)) {
       const next = this.#queue.shift()!;
-      this.#take(next.mode);
+      this.#take(next.mode, next.ahead);
       next.grant();
     }
   }

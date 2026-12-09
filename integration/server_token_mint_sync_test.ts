@@ -21,7 +21,10 @@ import { assert, assertEquals, assertExists } from "@std/assert";
 import { ensureDir } from "@std/fs";
 import { isAbsolute, join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
-import { buildMarkDirtyHook } from "../src/cli/repo_context.ts";
+import {
+  buildMarkDirtyHook,
+  cacheRelativeMarkPath,
+} from "../src/cli/repo_context.ts";
 import type { ServeAuthConfig } from "../src/domain/access/serve_auth_config.ts";
 import type {
   DatastoreSyncOptions,
@@ -498,6 +501,228 @@ Deno.test("createDeviceAuthDeps: mintServerToken records the OAuth login identit
         )).oauthIdentity,
         { email: "two@example.com" },
       );
+    } finally {
+      repoContext.catalogStore.close();
+    }
+  });
+});
+
+function createPathScopedSyncService(
+  failScopedPush = false,
+): { service: DatastoreSyncService; events: SyncEvent[] } {
+  const recording = createRecordingSyncService();
+  const service: DatastoreSyncService = {
+    ...recording.service,
+    capabilities: () => ({ pathScopedPush: true }),
+    pushChanged(options?: DatastoreSyncOptions): Promise<number | void> {
+      recording.events.push({ kind: "push", options: options ?? {} });
+      if (failScopedPush && options?.relPaths) {
+        return Promise.reject(new Error("scoped push refused"));
+      }
+      return Promise.resolve(1);
+    },
+  };
+  return { service, events: recording.events };
+}
+
+function loginMintDeps(
+  dir: string,
+  repoContext: ReturnType<typeof createRepositoryContext>,
+  service: DatastoreSyncService,
+  syncGate: ReturnType<typeof createSyncGate> | undefined,
+  toMarkPath: (absPath: string) => string | undefined,
+): DeviceAuthDeps {
+  return createDeviceAuthDeps(
+    AUTH_CONFIG,
+    "test-client-secret",
+    dir,
+    repoContext,
+    undefined,
+    service,
+    "infra",
+    syncGate,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { toMarkPath },
+  );
+}
+
+function pushesOf(events: SyncEvent[]): DatastoreSyncOptions[] {
+  return events.flatMap((e) => e.kind === "push" ? [e.options] : []);
+}
+
+Deno.test("createDeviceAuthDeps: with pathScopedPush a login mint pushes only its token's paths, alongside a run push and past a queued pull", async () => {
+  await withTempDir(async (dir) => {
+    await writeTokenSecretsVault(dir);
+    const { service, events } = createPathScopedSyncService();
+    const cacheRoot = swampPath(dir);
+    const repoContext = createRepositoryContext({
+      repoDir: dir,
+      enableIndexing: false,
+      namespace: "infra",
+      markDirty: buildMarkDirtyHook(service, cacheRoot, dir),
+    });
+    const syncGate = createSyncGate();
+    try {
+      await syncGate.acquireShared();
+      let pulled = false;
+      const pull = syncGate.acquire().then(() => {
+        pulled = true;
+        syncGate.release();
+      });
+      const deps = loginMintDeps(
+        dir,
+        repoContext,
+        service,
+        syncGate,
+        (abs) => cacheRelativeMarkPath(abs, cacheRoot, dir),
+      );
+      const token = await deps.mintServerToken(
+        "user:user-1",
+        "user@example.com",
+        ["team-a"],
+        [],
+        dir,
+        repoContext,
+      );
+      assertEquals(pulled, false, "the queued pull never overlaps the mint");
+
+      const pushes = pushesOf(events);
+      assertEquals(pushes.length, 1);
+      assertEquals(pushes[0].namespace, "infra");
+      const relPaths = [...(pushes[0].relPaths ?? [])];
+      assertEquals(relPaths.length, 2);
+      assert(relPaths.some((p) => p.startsWith("auto-definitions/")));
+      assert(relPaths.some((p) => p.endsWith("/token-main")));
+      const marked = events.flatMap((e) =>
+        e.kind === "mark" && e.relPath ? [e.relPath] : []
+      );
+      for (const rel of relPaths) {
+        assert(marked.includes(rel), `${rel} is pushed under its mark key`);
+      }
+      assertExists(
+        await findDefinitionByIdOrName(
+          repoContext.definitionRepo,
+          token.split(".")[0],
+        ),
+      );
+
+      syncGate.releaseShared();
+      await pull;
+    } finally {
+      repoContext.catalogStore.close();
+    }
+  });
+});
+
+Deno.test("createDeviceAuthDeps: a login mint whose scoped push fails pushes the namespace under the exclusive gate instead", async () => {
+  await withTempDir(async (dir) => {
+    await writeTokenSecretsVault(dir);
+    const { service, events } = createPathScopedSyncService(true);
+    const cacheRoot = swampPath(dir);
+    const repoContext = createRepositoryContext({
+      repoDir: dir,
+      enableIndexing: false,
+      namespace: "infra",
+      markDirty: buildMarkDirtyHook(service, cacheRoot, dir),
+    });
+    try {
+      const deps = loginMintDeps(
+        dir,
+        repoContext,
+        service,
+        createSyncGate(),
+        (abs) => cacheRelativeMarkPath(abs, cacheRoot, dir),
+      );
+      await deps.mintServerToken(
+        "user:user-1",
+        "user@example.com",
+        ["team-a"],
+        [],
+        dir,
+        repoContext,
+      );
+      const pushes = pushesOf(events);
+      assertEquals(pushes.length, 2);
+      assertEquals(pushes[0].relPaths?.length, 2);
+      assertEquals(pushes[1].relPaths, undefined);
+      assertEquals(pushes[1].namespace, "infra");
+    } finally {
+      repoContext.catalogStore.close();
+    }
+  });
+});
+
+Deno.test("createDeviceAuthDeps: a login mint whose paths have no mark key pushes the namespace, never a partial list", async () => {
+  await withTempDir(async (dir) => {
+    await writeTokenSecretsVault(dir);
+    const { service, events } = createPathScopedSyncService();
+    const repoContext = createRepositoryContext({
+      repoDir: dir,
+      enableIndexing: false,
+      namespace: "infra",
+      markDirty: buildMarkDirtyHook(service, swampPath(dir), dir),
+    });
+    try {
+      let calls = 0;
+      const deps = loginMintDeps(
+        dir,
+        repoContext,
+        service,
+        createSyncGate(),
+        (_abs) => calls++ === 0 ? "auto-definitions/x.yaml" : undefined,
+      );
+      await deps.mintServerToken(
+        "user:user-1",
+        "user@example.com",
+        ["team-a"],
+        [],
+        dir,
+        repoContext,
+      );
+      const pushes = pushesOf(events);
+      assertEquals(pushes.length, 1);
+      assertEquals(pushes[0].relPaths, undefined);
+    } finally {
+      repoContext.catalogStore.close();
+    }
+  });
+});
+
+Deno.test("createDeviceAuthDeps: without pathScopedPush a login mint pushes the namespace as before", async () => {
+  await withTempDir(async (dir) => {
+    await writeTokenSecretsVault(dir);
+    const { service, events } = createRecordingSyncService();
+    const cacheRoot = swampPath(dir);
+    const repoContext = createRepositoryContext({
+      repoDir: dir,
+      enableIndexing: false,
+      namespace: "infra",
+      markDirty: buildMarkDirtyHook(service, cacheRoot, dir),
+    });
+    try {
+      const deps = loginMintDeps(
+        dir,
+        repoContext,
+        service,
+        createSyncGate(),
+        (abs) => cacheRelativeMarkPath(abs, cacheRoot, dir),
+      );
+      await deps.mintServerToken(
+        "user:user-1",
+        "user@example.com",
+        ["team-a"],
+        [],
+        dir,
+        repoContext,
+      );
+      const pushes = pushesOf(events);
+      assertEquals(pushes.length, 1);
+      assertEquals(pushes[0].relPaths, undefined);
     } finally {
       repoContext.catalogStore.close();
     }

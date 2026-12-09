@@ -53,6 +53,11 @@ export interface SyncCapabilities {
    */
   twoPhaseSync?: boolean;
   /**
+   * pushChanged honors relPaths; core sends relPaths only to an extension that
+   * declares this, and otherwise pushes the namespace
+   */
+  pathScopedPush?: boolean;
+  /**
    * a dry-run that returns file counts without uploading anything; core uses it
    * to gate sync --push behind a confirmation prompt
    */
@@ -88,6 +93,8 @@ export interface DatastoreSyncOptions {
    * Forward-slash-normalized, so convert to native separators on Windows
    */
   relPath?: string;
+  /** pushChanged only, under pathScopedPush; contract in packages/testing/datastore_types.ts */
+  relPaths?: readonly string[];
   context?: SyncContext;
   /**
    * for fetchContent: the run's own marker passes only with this nonce, as its

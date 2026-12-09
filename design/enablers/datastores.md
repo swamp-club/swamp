@@ -1113,8 +1113,9 @@ idle, retrying every second for most of its interval without joining the queue.
 If the gate never frees, it skips the cycle and logs a warning with its count of
 consecutive skips. After `POLLER_ESCALATE_AFTER_SKIPS` (three) skips in a row it
 queues for the gate instead, so a steady stream of run pushes can delay a poller
-but never starve it. A poller never pulls ungated, and `stop()` ends any wait
-for the gate at once.
+but never starve it. Only a login mint's push of its own token paths goes ahead
+of a queued poller, one batch at a time. A poller never pulls ungated, and `stop()`
+ends any wait for the gate at once.
 
 The RuntimeDataPoller gives **eventual visibility**, not immediate consistency.
 An idle peer sees committed output within one polling interval of it reaching
@@ -1142,7 +1143,15 @@ capabilities(): SyncCapabilities {
 `SyncCapabilities` (`src/domain/datastore/datastore_sync_service.ts`) has
 `scopedSync`, `scopedPullConfined`, `lazyHydration`, `namespacedSync`,
 `twoPhaseSync`, `previewPush` (makes `sync --push` preview first unless
-`--yes`/`--confirm`), `controlPlane` and `configRefresh`.
+`--yes`/`--confirm`), `controlPlane`, `configRefresh` and `pathScopedPush`.
+
+**`pathScopedPush`**: when `true`, `pushChanged` honours `relPaths`. It pushes
+exactly those cache-relative paths, marked or not, and never walks the whole
+cache, even under a bulk mark. It clears only their marks, by generation, never
+arms the pull fast path, and uploads them or rejects; a rejected push leaves
+every mark in place. Only the login mints send
+it, and they fall back to a namespace push when it rejects. The `path-scoped-push`
+cases of `assertSyncServiceRoundTripConformance` check it.
 
 **`controlPlane`**: when `true`, the sync service exposes `controlPlaneStore()`
 for small records read and written in the datastore directly. A workflow that
@@ -2229,7 +2238,8 @@ and cleared the mark, and the writer's own push then had nothing to upload.
 Serve's gate now keeps run pushes (shared mode) out of every handler mutation
 (exclusive mode), so a run finishing at the same moment can no
 longer do this to a gated handler (swamp-club#2405). Concurrent runs still
-share the gate and can still do it to each other. The OAuth mint and
+share the gate and can still do it to each other, and so can a login mint that
+shares it (below), which the re-mark covers. The OAuth mint and
 `access.reload` also re-mark their paths, by path, after the writes and just
 before `pushChanged()`: the mint for the token's definition file and data
 folder, `access.reload` for each grant definition it created and each grant data
@@ -2372,7 +2382,8 @@ file from the cache, then `pushChanged()`. The push picks delete or upload by
 checking the file on disk (rule 2). A poller pull between the steps puts the
 file back, so the push re-uploads it and the delete is silently undone
 (swamp-club#2247). Serve closes this window with the **sync gate**
-(`src/serve/sync_gate.ts`), an in-process FIFO read/write lock.
+(`src/serve/sync_gate.ts`), an in-process FIFO read/write lock with one
+exception: a login mint's shared hold goes ahead of queued waiters.
 
 **Runs sync under the gate too.** Serve shares one sync service instance across
 pollers, handlers and runs, and a pull prunes index entries whose objects were
@@ -2387,7 +2398,9 @@ The gate has two modes:
 - **Exclusive**, held across:
   - a whole mutating handler, at its dispatch site in `connection.ts`
     (`withSyncGate`);
-  - the server-token mint in `device_auth_handler.ts`;
+  - the login mints in `device_auth_handler.ts` (device flow and
+    `/auth/exchange`) when the datastore does not declare `pathScopedPush`, and
+    their fallback push when a push of their own paths fails;
   - the worker GC cycle in `worker_gc_service.ts`: the whole worker prune and
     its push as one unit, then each bookkeeping reap batch (up to 100 ended
     step leases and pending dispatches, `bookkeeping_gc.ts`) with its push as
@@ -2415,6 +2428,16 @@ The gate has two modes:
   runs alone: `wrapSync` is called with `push-alone` and serve takes the
   exclusive mode (`withRunSyncGate`), so a run whose earlier attempts other
   pushes undid still publishes under heavy fan-out.
+- **Login mints, shared and ahead** (`withLoginMintSyncGate`, swamp-club#5584):
+  with a datastore declaring `pathScopedPush`, a login mint takes the shared
+  mode in the push lane ahead of queued waiters and pushes only its token's
+  definition file and data folder. It runs alongside run pushes, never
+  alongside a pull, so a sign-in no longer waits for workflow pushes to drain.
+  It still waits for an exclusive holder. Only one batch of login mints passes
+  queued waiters at a time: a login arriving while another holds the gate this
+  way waits in turn. A queued waiter is so delayed by at most one batch, each
+  bounded by the push timeout. A fitness test pins the login
+  mints as its only callers.
 
 The fitness test in `integration/serve_deps_rules_test.ts` fails the build if a
 serve function pushes outside the gate: a raw push outside a

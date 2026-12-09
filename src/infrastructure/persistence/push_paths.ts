@@ -80,6 +80,27 @@ export async function pushNamespace(
   );
 }
 
+/**
+ * only for a service declaring pathScopedPush: pushes these cache-relative
+ * paths and nothing else that is marked
+ */
+export async function pushOwnPaths(
+  syncService: Pick<DatastoreSyncService, "pushChanged">,
+  namespace: string | undefined,
+  relPaths: readonly string[],
+  bound: PushBound = {
+    label: "datastore",
+    timeoutMs: resolveEnvSyncTimeoutMs(),
+  },
+): Promise<void> {
+  await runBoundedSync(
+    bound.label,
+    "push",
+    bound.timeoutMs,
+    (signal) => syncService.pushChanged({ namespace, relPaths, signal }),
+  );
+}
+
 export function pushNamespaceCounted(
   syncService: Pick<DatastoreSyncService, "pushChanged">,
   namespace: string | undefined,
