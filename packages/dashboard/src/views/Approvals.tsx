@@ -37,7 +37,11 @@ import {
   type ResumableRun,
   resumeStateFor,
 } from "../client/resume_state.ts";
-import { useActiveRunsRefetch } from "../client/useActiveRunsRefetch.ts";
+import {
+  ACTIVE_RUNS_REFETCH_MS,
+  useActiveRunsRefetch,
+  useApprovalsRefetch,
+} from "../client/useActiveRunsRefetch.ts";
 import type { HealthSnapshot } from "../client/useHealthStream.ts";
 import { useRequestAllPages } from "../client/useRequestAllPages.ts";
 import { useWorkflowCatalog } from "../client/useWorkflowCatalog.ts";
@@ -151,12 +155,27 @@ export function Approvals(
   const suspendedRuns = useMemo(() => suspendedData ?? [], [suspendedData]);
   // Runs serve drives now, whoever approved them (swamp-club#3005).
   const servedRuns = activeRunIds(health?.activeRuns);
-  const refetchGatesAndRuns = useCallback(() => {
+  const refetchGates = useCallback(() => {
     refetch();
-    refetchSuspended();
     refetchWaits();
-  }, [refetch, refetchSuspended, refetchWaits]);
-  useActiveRunsRefetch(health?.activeRuns, suspendedRuns, refetchGatesAndRuns);
+  }, [refetch, refetchWaits]);
+  const refetchGatesAndRuns = useCallback(() => {
+    refetchGates();
+    refetchSuspended();
+  }, [refetchGates, refetchSuspended]);
+  useActiveRunsRefetch(
+    health?.activeRuns,
+    suspendedRuns,
+    refetchSuspended,
+    ACTIVE_RUNS_REFETCH_MS,
+  );
+  useApprovalsRefetch(
+    suspendedRuns,
+    health?.activeRuns,
+    [...pendingApprovals(data), ...expiredApprovals(data)].map((a) => a.runId),
+    refetchGates,
+    suspendedData != null,
+  );
   const [notice, setNotice] = useState<string | null>(null);
   const [resumingRuns, setResumingRuns] = useState<ReadonlySet<string>>(
     () => new Set(),

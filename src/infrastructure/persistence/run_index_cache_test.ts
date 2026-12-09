@@ -22,10 +22,13 @@ import { waitFor } from "@swamp-club/swamp-testing";
 import { RunIndexSnapshot } from "../../domain/workflows/run_index_snapshot.ts";
 import type { WorkflowRunSummary } from "../../domain/workflows/workflow_run_summary.ts";
 import {
+  type FollowedRunIndex,
   type LoadedRunIndex,
+  RUN_INDEX_REVALIDATE_MS,
   RunIndexCache,
   type RunIndexStamp,
 } from "./run_index_cache.ts";
+import type { RunIndexPosition } from "./workflow_run_index.ts";
 import { withCapturedSpans } from "../tracing/span_test_helpers.ts";
 
 const NOW = Date.UTC(2026, 5, 1);
@@ -498,4 +501,199 @@ Deno.test("RunIndexCache: overlapping reads with no index file share one load of
   d.releases[0]({ snapshot: empty, fromIndex: true });
   for (const read of await Promise.all(reads)) assertStrictEquals(read, empty);
   assertEquals(d.releases.length, 1);
+});
+
+function positionAt(offset: number): RunIndexPosition {
+  return {
+    file: { mtimeMs: OLD, size: offset, ctimeMs: OLD, ino: 1 },
+    offset,
+    header: new Uint8Array(),
+    anchor: new Uint8Array(),
+  };
+}
+
+function followHarness(options: { now?: () => number } = {}) {
+  const stamps = new Map<string, RunIndexStamp | undefined>();
+  const followedFrom: number[] = [];
+  let next: (from: FollowedRunIndex) => FollowedRunIndex | null = () => null;
+  let loads = 0;
+  const cache = new RunIndexCache({
+    stamp: (id) => Promise.resolve(stamps.get(id)),
+    follow: (_id, from) => {
+      followedFrom.push(from.position.offset);
+      return Promise.resolve(next(from));
+    },
+    now: options.now ?? (() => NOW),
+  });
+  const load = (snapshot: RunIndexSnapshot, offset = 100) =>
+  (): Promise<
+    LoadedRunIndex
+  > => {
+    loads++;
+    return Promise.resolve({
+      snapshot,
+      fromIndex: true,
+      position: positionAt(offset),
+    });
+  };
+  return {
+    cache,
+    stamps,
+    load,
+    followedFrom,
+    answer(fn: (from: FollowedRunIndex) => FollowedRunIndex | null) {
+      next = fn;
+    },
+    get loads() {
+      return loads;
+    },
+  };
+}
+
+Deno.test("RunIndexCache: a changed stamp follows the appended lines from the kept position, and the followed snapshot answers the next read", async () => {
+  const h = followHarness();
+  h.stamps.set("wf", stampAt(OLD, OLD));
+  await h.cache.get("wf", h.load(snapshotOf(2)));
+
+  const grown = snapshotOf(3);
+  h.answer(() => ({ snapshot: grown, position: positionAt(150) }));
+  h.stamps.set("wf", stampAt(OLD + 1, OLD + 1, 11));
+  assertStrictEquals(await h.cache.get("wf", h.load(snapshotOf(9))), grown);
+  assertStrictEquals(await h.cache.get("wf", h.load(snapshotOf(9))), grown);
+  assertEquals(h.loads, 1);
+  assertEquals(h.followedFrom, [100]);
+  assertEquals(h.cache.runs, 3);
+
+  h.stamps.set("wf", stampAt(OLD + 2, OLD + 2, 12));
+  await h.cache.get("wf", h.load(snapshotOf(9)));
+  assertEquals(h.followedFrom, [100, 150]);
+});
+
+Deno.test("RunIndexCache: a follow that cannot tell reads the index whole", async () => {
+  const h = followHarness();
+  h.stamps.set("wf", stampAt(OLD, OLD));
+  await h.cache.get("wf", h.load(snapshotOf(2)));
+  h.answer(() => null);
+  h.stamps.set("wf", stampAt(OLD + 1, OLD));
+  const whole = snapshotOf(4);
+  assertStrictEquals(await h.cache.get("wf", h.load(whole, 200)), whole);
+  assertEquals(h.loads, 2);
+  assertEquals(h.cache.runs, 4);
+});
+
+Deno.test("RunIndexCache: a snapshot read inside the racy window, or while the stamp moved, is followed by the next read but never answers from its stamp", async () => {
+  const h = followHarness();
+  h.stamps.set("wf", stampAt(NOW - 500, NOW - 500));
+  await h.cache.get("wf", h.load(snapshotOf(2)));
+  assertEquals(h.cache.runs, 2);
+
+  h.answer((from) => from);
+  await h.cache.get("wf", h.load(snapshotOf(9)));
+  await h.cache.get("wf", h.load(snapshotOf(9)));
+  assertEquals(h.loads, 1);
+  assertEquals(h.followedFrom, [100, 100]);
+
+  const moved = followHarness();
+  moved.stamps.set("wf", stampAt(OLD, OLD));
+  await moved.cache.get("wf", () => {
+    moved.stamps.set("wf", stampAt(OLD + 1, OLD + 1));
+    return Promise.resolve({
+      snapshot: snapshotOf(1),
+      fromIndex: true,
+      position: positionAt(100),
+    });
+  });
+  moved.answer((from) => from);
+  await moved.cache.get("wf", moved.load(snapshotOf(9)));
+  assertEquals(moved.followedFrom, [100]);
+  await moved.cache.get("wf", moved.load(snapshotOf(9)));
+  assertEquals(moved.followedFrom, [100]);
+});
+
+Deno.test("RunIndexCache: a followed index is read whole again once the revalidation interval has passed", async () => {
+  let now = NOW;
+  const h = followHarness({ now: () => now });
+  h.stamps.set("wf", stampAt(OLD, OLD));
+  await h.cache.get("wf", h.load(snapshotOf(2)));
+  h.answer((from) => ({ ...from, position: positionAt(120) }));
+
+  now = NOW + RUN_INDEX_REVALIDATE_MS - 1;
+  h.stamps.set("wf", stampAt(OLD + 1, OLD));
+  await h.cache.get("wf", h.load(snapshotOf(2)));
+  assertEquals(h.loads, 1);
+
+  now = NOW + RUN_INDEX_REVALIDATE_MS;
+  h.stamps.set("wf", stampAt(OLD + 2, OLD));
+  await h.cache.get("wf", h.load(snapshotOf(2)));
+  assertEquals(h.loads, 2);
+  assertEquals(h.followedFrom, [100]);
+});
+
+Deno.test("RunIndexCache: a follow whose starting snapshot was replaced meanwhile is returned but not kept", async () => {
+  const h = followHarness();
+  h.stamps.set("wf", stampAt(OLD, OLD));
+  await h.cache.get("wf", h.load(snapshotOf(2)));
+  const followed = snapshotOf(3);
+  h.answer(() => {
+    h.cache.delete("wf");
+    return { snapshot: followed, position: positionAt(150) };
+  });
+  h.stamps.set("wf", stampAt(OLD + 1, OLD));
+  assertStrictEquals(await h.cache.get("wf", h.load(snapshotOf(9))), followed);
+  assertEquals(h.cache.runs, 0);
+  const whole = snapshotOf(4);
+  assertStrictEquals(await h.cache.get("wf", h.load(whole)), whole);
+  assertEquals(h.loads, 2);
+});
+
+Deno.test("RunIndexCache: a load without a position, or a cache without a follow, keeps today's whole reads", async () => {
+  const h = followHarness();
+  h.stamps.set("wf", stampAt(OLD, OLD));
+  await h.cache.get(
+    "wf",
+    () => Promise.resolve({ snapshot: snapshotOf(2), fromIndex: true }),
+  );
+  h.stamps.set("wf", stampAt(OLD + 1, OLD));
+  await h.cache.get("wf", h.load(snapshotOf(2)));
+  assertEquals(h.followedFrom, []);
+  assertEquals(h.loads, 1);
+});
+
+Deno.test("RunIndexCache: from a position stat'ed inside the racy window, only growth is followed, since a rewrite in place in the same tick keeps its fingerprint", async () => {
+  const h = followHarness();
+  h.stamps.set("wf", stampAt(OLD, OLD));
+  const racyPosition: RunIndexPosition = {
+    ...positionAt(100),
+    file: { mtimeMs: NOW - 500, size: 100, ctimeMs: NOW - 500, ino: 1 },
+  };
+  await h.cache.get("wf", () => {
+    return Promise.resolve({
+      snapshot: snapshotOf(2),
+      fromIndex: true,
+      position: racyPosition,
+    });
+  });
+
+  h.answer((from) => from);
+  h.stamps.set("wf", stampAt(OLD + 1, OLD));
+  const whole = snapshotOf(2);
+  assertStrictEquals(await h.cache.get("wf", h.load(whole, 100)), whole);
+  assertEquals(h.followedFrom, [100]);
+
+  const racy = followHarness();
+  racy.stamps.set("wf", stampAt(OLD, OLD));
+  await racy.cache.get("wf", () =>
+    Promise.resolve({
+      snapshot: snapshotOf(2),
+      fromIndex: true,
+      position: racyPosition,
+    }));
+  const grown = snapshotOf(3);
+  racy.answer(() => ({ snapshot: grown, position: positionAt(150) }));
+  racy.stamps.set("wf", stampAt(OLD + 1, OLD));
+  assertStrictEquals(
+    await racy.cache.get("wf", racy.load(snapshotOf(9))),
+    grown,
+  );
+  assertEquals(racy.loads, 0);
 });
