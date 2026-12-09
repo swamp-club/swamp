@@ -973,3 +973,17 @@ Deno.test("readBucketControlPlane: reads the plane and its heartbeats apart, wri
   assertEquals([...plane.heartbeats.keys()], ["heartbeats/serve-1"]);
   assertEquals(w.remote.writeCount(), before);
 });
+
+Deno.test("readBucketControlPlane: a key with a backslash or a drive letter is refused, so it never becomes a path (swamp-club#5591)", async () => {
+  for (const key of ["pending-runs/x\\..\\..\\evil", "C:/evil"]) {
+    await using w = await world();
+    await w.push(DATA);
+    await w.reader.pullChanged();
+    w.remote.seedControlPlane(key, encode("bad"));
+    await assertRejects(
+      () => readBucketControlPlane(w.service(), undefined),
+      V2BucketReadRefusedError,
+      "cannot be laid out as files",
+    );
+  }
+});

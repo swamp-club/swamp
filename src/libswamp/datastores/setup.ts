@@ -2622,7 +2622,6 @@ async function outgoingControlPlane(
   return { source, leftBehind: [] };
 }
 
-/** the warning that the plane stayed behind on the bucket being left */
 async function planeLeftOnBucket(
   deps: DatastoreSetupDeps,
   repoDir: string,

@@ -19,6 +19,7 @@
 
 import { dirname, join, SEPARATOR } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
+import { assertContainedPath } from "./safe_path.ts";
 import {
   WAIT_OUTCOME_PREFIX,
   WAIT_REGISTRATION_PREFIX,
@@ -293,6 +294,8 @@ export async function writeControlPlaneToFilesystem(
     const root = DATASTORE_PATH_PREFIXES.some((p) => key.startsWith(p))
       ? datastoreDir
       : repoSwampDir;
+    // the bucket's keys are shared team data: a key must never leave _control
+    assertContainedPath(key, join(root, "_control"));
     const path = join(root, "_control", ...key.split("/"));
     await Deno.mkdir(dirname(path), { recursive: true });
     await Deno.writeFile(path, bytes);

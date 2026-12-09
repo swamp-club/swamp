@@ -329,3 +329,20 @@ Deno.test("copyControlPlaneToStore: a local source names what to remove, even un
     await Deno.remove(parent, { recursive: true });
   }
 });
+
+Deno.test("writeControlPlaneToFilesystem: a key that would leave _control is refused, and nothing is written outside it (swamp-club#5591)", async () => {
+  await withSource({}, async (repo) => {
+    await assertRejects(() =>
+      writeControlPlaneToFilesystem(
+        new Map([["pending-runs/../../escaped", new Uint8Array([1])]]),
+        repo,
+        repo,
+        "t2",
+      )
+    );
+    assertEquals(
+      await Deno.lstat(join(repo, "escaped")).then(() => true, () => false),
+      false,
+    );
+  });
+});

@@ -1115,6 +1115,7 @@ function refuseUnsupportedKeys(keys: readonly string[]): void {
   const all = new Set(keys);
   const bad = keys.filter((key) =>
     key.endsWith(".tmp") || key.startsWith("/") || key.endsWith("/") ||
+    key.includes("\\") || /^[A-Za-z]:/.test(key) ||
     key.split("/").some((seg) => seg === "" || seg === "." || seg === "..") ||
     [...all].some((other) => other.startsWith(`${key}/`))
   );
