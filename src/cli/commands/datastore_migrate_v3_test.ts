@@ -459,30 +459,33 @@ Deno.test("datastore migrate-v3: after a cutover, the scan ignores this repo's o
     join(unrelated, ".swamp.yaml"),
     "swampVersion: test\n",
   );
-  const kept = await processesInScope(
-    [
+  try {
+    const kept = await processesInScope(
+      [
+        {
+          pid: 900001,
+          ppid: 1,
+          args: `swamp __swamp_v3_replication_supervisor --db ${db}`,
+        },
+        { pid: 900002, ppid: 1, args: `swamp data list --repo-dir ${repo}` },
+        {
+          pid: 900003,
+          ppid: 1,
+          args: `swamp data list --repo-dir ${await Deno.realPath(unrelated)}`,
+        },
+      ],
+      scope,
+      // in-process: no ps; the rows' places come from their arguments alone
       {
-        pid: 900001,
-        ppid: 1,
-        args: `swamp __swamp_v3_replication_supervisor --db ${db}`,
+        cwdOf: () => Promise.resolve(undefined),
+        envOf: () => Promise.resolve({}),
+        realPath: (path) => Deno.realPath(path).catch(() => undefined),
+        isFile: (path) =>
+          Deno.stat(path).then((s) => s.isFile).catch(() => false),
       },
-      { pid: 900002, ppid: 1, args: `swamp data list --repo-dir ${repo}` },
-      {
-        pid: 900003,
-        ppid: 1,
-        args: `swamp data list --repo-dir ${await Deno.realPath(unrelated)}`,
-      },
-    ],
-    scope,
-    // in-process: no ps; the rows' places come from their arguments alone
-    {
-      cwdOf: () => Promise.resolve(undefined),
-      envOf: () => Promise.resolve({}),
-      realPath: (path) => Deno.realPath(path).catch(() => undefined),
-      isFile: (path) =>
-        Deno.stat(path).then((s) => s.isFile).catch(() => false),
-    },
-  );
-  assertEquals(kept.map((r) => r.pid), [900002]);
-  await Deno.remove(unrelated, { recursive: true });
+    );
+    assertEquals(kept.map((r) => r.pid), [900002]);
+  } finally {
+    await Deno.remove(unrelated, { recursive: true });
+  }
 });

@@ -119,6 +119,10 @@ export async function migrationProcessScope(
   if (run?.source === undefined && run?.v2Root !== undefined) {
     datastoreKeys.add(`fs|${await canonical(run.v2Root)}`);
   }
+  if (datastoreKeys.size === 0) {
+    // nothing to compare others against: every process must count
+    throw new Error("no datastore key for this repository");
+  }
   const ownCommitsDbs = new Set<string>();
   if (config.format === 3) {
     try {

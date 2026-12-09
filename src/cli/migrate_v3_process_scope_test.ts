@@ -17,9 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { RepoPath } from "../domain/repo/repo_path.ts";
+import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
 import { RepoMarkerRepository } from "../infrastructure/persistence/repo_marker_repository.ts";
 import { migrationProcessScope } from "./migrate_v3_process_scope.ts";
 
@@ -131,5 +132,34 @@ Deno.test("migrationProcessScope: this repo's own datastore is in scope (swamp-c
     const scope = await migrationProcessScope(mine, "run");
     assertEquals(scope.repoDir, mine);
     assertEquals([...scope.datastoreKeys], [`fs|${join(mine, ".swamp")}`]);
+  });
+});
+
+Deno.test("migrationProcessScope: a repo whose own datastore names no bucket builds no scope, so every process counts (swamp-club#5595)", async () => {
+  await withRepos(async (_root, mine) => {
+    const type = `test-nobucket-${crypto.randomUUID()}`;
+    datastoreTypeRegistry.register({
+      type,
+      name: "No bucket",
+      description: "names its bucket another way",
+      isBuiltIn: false,
+      createProvider: () =>
+        ({
+          resolveDatastorePath: (repo: string) => join(repo, ".store"),
+        }) as never,
+    });
+    try {
+      await Deno.writeTextFile(
+        join(mine, ".swamp.yaml"),
+        `swampVersion: test\ndatastore:\n  type: '${type}'\n  config:\n    bucketName: b\n`,
+      );
+      await assertRejects(
+        () => migrationProcessScope(mine, "run"),
+        Error,
+        "no datastore key",
+      );
+    } finally {
+      datastoreTypeRegistry.invalidateType(type);
+    }
   });
 });
