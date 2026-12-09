@@ -27,6 +27,7 @@ import {
   isAppDeviceCapability,
   isAppReadCapability,
   isGatedAppReadCapability,
+  methodRunTypes,
 } from "./capabilities.ts";
 
 Deno.test("decideAppRequest: a capability allows only its own requests", () => {
@@ -116,6 +117,83 @@ Deno.test("decideAppRequest: a listed name cannot be run as another type", () =>
   assertEquals(
     decide({ modelIdOrName: "plan", methodName: "x", definitionName: "other" }),
     false,
+  );
+});
+
+const TYPE_WIDE = {
+  capabilities: [],
+  run: [],
+  methods: [
+    { type: "@swamp/agent", methods: ["run", "resetHistory"] },
+    { type: "@acme/agent", methods: ["run"] },
+    { behavior: "pinned", type: "@swamp/agent", methods: ["run"] },
+  ],
+};
+
+Deno.test("methodRunTypes: a type-wide entry covers any behavior, pinned to its type", () => {
+  assertEquals(
+    methodRunTypes(TYPE_WIDE, {
+      modelIdOrName: "any",
+      methodName: "resetHistory",
+    }),
+    ["@swamp/agent"],
+  );
+  assertEquals(
+    decideAppRequest(TYPE_WIDE, "model.method.run", {
+      modelIdOrName: "any",
+      methodName: "delete",
+    }),
+    { allowed: false, reason: "This app may not run delete on any." },
+  );
+});
+
+Deno.test("methodRunTypes: a method several type-wide entries list may act on any of their types", () => {
+  assertEquals(
+    methodRunTypes(TYPE_WIDE, { modelIdOrName: "any", methodName: "run" }),
+    ["@swamp/agent", "@acme/agent"],
+  );
+});
+
+Deno.test("methodRunTypes: a named entry decides alone, never widened by a type-wide one", () => {
+  assertEquals(
+    methodRunTypes(TYPE_WIDE, { modelIdOrName: "pinned", methodName: "run" }),
+    ["@swamp/agent"],
+  );
+  assertEquals(
+    methodRunTypes(TYPE_WIDE, {
+      modelIdOrName: "pinned",
+      methodName: "resetHistory",
+    }),
+    null,
+  );
+});
+
+Deno.test("methodRunTypes: a direct run is covered only for the type-wide entry's own type", () => {
+  const run = (typeArg: string) =>
+    methodRunTypes(TYPE_WIDE, {
+      modelIdOrName: "fresh",
+      methodName: "run",
+      typeArg,
+      definitionName: "fresh",
+    });
+  assertEquals(run("@acme/agent"), ["@acme/agent"]);
+  assertEquals(run("command/shell"), null);
+  assertEquals(
+    methodRunTypes(TYPE_WIDE, {
+      modelIdOrName: "fresh",
+      methodName: "resetHistory",
+      typeArg: "@acme/agent",
+    }),
+    null,
+  );
+});
+
+Deno.test("methodRunTypes: no method name, or no entry, covers nothing", () => {
+  assertEquals(methodRunTypes(TYPE_WIDE, { modelIdOrName: "any" }), null);
+  assertEquals(methodRunTypes(TYPE_WIDE, undefined), null);
+  assertEquals(
+    methodRunTypes(METHODS, { modelIdOrName: "other", methodName: "x" }),
+    null,
   );
 });
 

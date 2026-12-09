@@ -371,7 +371,10 @@ const ModelMethodRunRequestSchema = z.object({
     runtimeTags: boundedRecord(z.string(), z.string()).optional(),
     typeArg: z.string().optional(),
     definitionName: z.string().optional(),
-    expectedType: z.string().min(1).optional(),
+    expectedType: z.union([
+      z.string().min(1),
+      z.array(z.string().min(1)).min(1).max(50),
+    ]).optional(),
     skipAllReports: z.boolean().optional(),
     skipReportNames: z.array(z.string()).optional(),
     skipReportLabels: z.array(z.string()).optional(),

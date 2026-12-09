@@ -1,5 +1,5 @@
 {
-  "minor": 9,
+  "minor": 10,
   "exports": {
     "sdk": [
       "APP_DEVICE_CAPABILITIES",
@@ -302,6 +302,7 @@
       "matchesAnyPattern",
       "matchesPattern",
       "methodRunReducer",
+      "methodRunTypes",
       "patternProblem",
       "readRepoFile",
       "recordAudio",

@@ -170,3 +170,21 @@ Deno.test("declaredPlatformProblem: clipboard:write needs platform 1.9", () => {
     null,
   );
 });
+
+Deno.test("declaredPlatformProblem: a methods entry for every behavior of a type needs platform 1.10", () => {
+  const declared = (minor: number, behavior?: string) =>
+    declaredPlatformProblem({
+      platform: { major: 1, minor },
+      capabilities: [],
+      methods: [{
+        ...(behavior !== undefined ? { behavior } : {}),
+        type: "@swamp/agent",
+      }],
+    });
+  assertEquals(
+    declared(9),
+    'It grants methods on any behavior of type @swamp/agent, added in app platform 1.10, but app.yaml declares platform 1.9. Set platform: "1.10" in app.yaml.',
+  );
+  assertEquals(declared(10), null);
+  assertEquals(declared(0, "board"), null);
+});

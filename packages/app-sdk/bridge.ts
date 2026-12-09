@@ -48,7 +48,8 @@ export interface AppInfo {
   readonly capabilities: readonly string[];
   readonly run: readonly string[];
   readonly methods: readonly {
-    readonly behavior: string;
+    /** Absent: every behavior of `type` (from platform 1.10). */
+    readonly behavior?: string;
     readonly type: string;
     readonly methods: readonly string[];
   }[];

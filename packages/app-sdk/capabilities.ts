@@ -106,7 +106,8 @@ export const ALWAYS_ALLOWED_REQUESTS: readonly string[] = ["server.version"];
 
 /** The type is pinned: a request can name its own type, and `command/shell` under a listed name would run anything. */
 export interface AppMethodGrant {
-  readonly behavior: string;
+  /** Absent: every behavior of `type` (from platform 1.10). */
+  readonly behavior?: string;
   readonly type: string;
   readonly methods: readonly string[];
 }
@@ -197,37 +198,60 @@ export function holdsExpression(value: unknown): boolean {
   return false;
 }
 
-function decideMethod(grant: AppGrant, payload: unknown): RequestDecision {
+interface MethodRunFields {
+  readonly modelIdOrName?: unknown;
+  readonly methodName?: unknown;
+  readonly typeArg?: unknown;
+  readonly definitionName?: unknown;
+}
+
+/**
+ * The types a method run may act on, as the grant pins them, or null when no
+ * entry covers it. The decision and the broker's type pin both read this, so
+ * what is allowed and what serve is told to enforce cannot drift apart.
+ */
+export function methodRunTypes(
+  grant: Pick<AppGrant, "methods">,
+  payload: unknown,
+): readonly string[] | null {
   const { modelIdOrName, methodName, typeArg, definitionName } =
-    (payload ?? {}) as {
-      modelIdOrName?: unknown;
-      methodName?: unknown;
-      typeArg?: unknown;
-      definitionName?: unknown;
-    };
-  const allowed = grant.methods.find((entry) =>
-    entry.behavior === modelIdOrName
+    (payload ?? {}) as MethodRunFields;
+  if (typeof methodName !== "string") return null;
+  // a named entry decides alone; it never widens to a type-wide entry
+  const named = grant.methods.find((entry) =>
+    entry.behavior !== undefined && entry.behavior === modelIdOrName
   );
-  if (
-    allowed !== undefined &&
-    (typeArg === undefined || typeArg === allowed.type) &&
-    (definitionName === undefined || definitionName === allowed.behavior)
-  ) {
-    if (
-      typeof methodName === "string" && allowed.methods.includes(methodName)
-    ) {
-      return { allowed: true };
-    }
-    return {
-      allowed: false,
-      reason: `This app may not run ${String(methodName)} on ${
-        String(modelIdOrName)
-      }.`,
-    };
+  if (named !== undefined) {
+    return (typeArg === undefined || typeArg === named.type) &&
+        (definitionName === undefined ||
+          definitionName === named.behavior) &&
+        named.methods.includes(methodName)
+      ? [named.type]
+      : null;
   }
+  const types = grant.methods
+    .filter((entry) =>
+      entry.behavior === undefined &&
+      (typeArg === undefined || typeArg === entry.type) &&
+      entry.methods.includes(methodName)
+    )
+    .map((entry) => entry.type);
+  return types.length > 0 ? types : null;
+}
+
+function decideMethod(grant: AppGrant, payload: unknown): RequestDecision {
+  if (methodRunTypes(grant, payload) !== null) return { allowed: true };
+  const { modelIdOrName, methodName } = (payload ?? {}) as MethodRunFields;
+  const listed = grant.methods.some((entry) =>
+    entry.behavior === undefined || entry.behavior === modelIdOrName
+  );
   return {
     allowed: false,
-    reason: `This app may not run methods of ${String(modelIdOrName)}.`,
+    reason: listed
+      ? `This app may not run ${String(methodName)} on ${
+        String(modelIdOrName)
+      }.`
+      : `This app may not run methods of ${String(modelIdOrName)}.`,
   };
 }
 

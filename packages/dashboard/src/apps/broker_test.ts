@@ -67,7 +67,7 @@ function setup(
   grant: {
     capabilities: string[];
     run: string[];
-    methods?: { behavior: string; type: string; methods: string[] }[];
+    methods?: { behavior?: string; type: string; methods: string[] }[];
     files?: string[];
   },
   overrides: Partial<BrokerHost> = {},
@@ -696,6 +696,31 @@ Deno.test("AppBroker: a method's inputs always stay data", async () => {
     inputs: { title: "${{ vault.get('x', 'y') }}" },
     runtimeTags: { [APP_RUN_TAG]: "@acme/cost" },
   });
+});
+
+Deno.test("AppBroker: a type-wide grant pins its types, never the app's", async () => {
+  const pinned = async (methodName: string) => {
+    const { sent, post } = setup({
+      capabilities: [],
+      run: [],
+      methods: [
+        { type: "@swamp/agent", methods: ["run", "resetHistory"] },
+        { type: "@acme/agent", methods: ["run"] },
+      ],
+    });
+    await post({
+      type: "model.method.run",
+      id: "a",
+      payload: {
+        modelIdOrName: "helper",
+        methodName,
+        expectedType: "command/shell",
+      },
+    });
+    return (sent[0].frame.payload as { expectedType?: unknown }).expectedType;
+  };
+  assertEquals(await pinned("resetHistory"), "@swamp/agent");
+  assertEquals(await pinned("run"), ["@swamp/agent", "@acme/agent"]);
 });
 
 Deno.test("AppBroker: an app never asks for a stored definition, by either path", async () => {

@@ -103,3 +103,39 @@ Deno.test("model.method.run: an expectedType with no behavior to check is refuse
     assertEquals(error?.error.code, "method_type_mismatch");
   });
 });
+
+Deno.test("model.method.run: a behavior whose type is in an expectedType set runs", async () => {
+  await withServeRepo(async (repo) => {
+    await saveModel(repo, "deploy");
+    const frames = await sendRequest(createServeCtx(repo), {
+      type: "model.method.run",
+      id: crypto.randomUUID(),
+      payload: {
+        modelIdOrName: "deploy",
+        methodName: "noop",
+        expectedType: ["@acme/harmless", repo.modelType.normalized],
+      },
+    });
+    assertEquals(errorFrame(frames), undefined);
+  });
+});
+
+Deno.test("model.method.run: a behavior whose type is outside an expectedType set is refused before it runs", async () => {
+  await withServeRepo(async (repo) => {
+    await saveModel(repo, "deploy");
+    const frames = await sendRequest(createServeCtx(repo), {
+      type: "model.method.run",
+      id: crypto.randomUUID(),
+      payload: {
+        modelIdOrName: "deploy",
+        methodName: "noop",
+        expectedType: ["@acme/harmless", "@acme/other"],
+      },
+    });
+    const error = errorFrame(frames) as
+      | { error: { code: string } }
+      | undefined;
+    assertEquals(error?.error.code, "method_type_mismatch");
+    assertEquals(frames.some((frame) => frame.type === "event"), false);
+  });
+});

@@ -23,6 +23,7 @@ import {
   decideAppRequest,
   healthForGrant,
   METHOD_REQUEST,
+  methodRunTypes,
   RUN_REQUEST,
 } from "../../../app-sdk/capabilities.ts";
 import {
@@ -396,15 +397,15 @@ export class AppBroker {
       definitionName,
       runtimeTags,
     } = frame.payload as Record<string, unknown>;
-    const pinned = this.#grant.methods.find((entry) =>
-      entry.behavior === modelIdOrName
-    );
+    const pinned = methodRunTypes(this.#grant, frame.payload);
     return {
       modelIdOrName,
       methodName,
       literalInputs: true,
       // taken from the grant, never the app, so serve refuses any other type
-      ...(pinned !== undefined ? { expectedType: pinned.type } : {}),
+      ...(pinned !== null
+        ? { expectedType: pinned.length === 1 ? pinned[0] : [...pinned] }
+        : {}),
       ...(inputs !== undefined ? { inputs } : {}),
       ...(typeArg !== undefined ? { typeArg } : {}),
       ...(definitionName !== undefined ? { definitionName } : {}),

@@ -17,9 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/** A behavior an app may call, and the methods of it the operator approved. */
+/** A behavior an app may call, or with no behavior every one of its type, and the methods of it the operator approved. */
 export interface AppMethodEntry {
-  behavior: string;
+  behavior?: string;
   type: string;
   methods: string[];
 }
@@ -75,9 +75,13 @@ export function capabilityLabels(
     ...entry.files.map((pattern) => `files: ${pattern}`),
     ...entry.run.map((name) => `run: ${name}`),
     ...entry.methods.map((method) =>
-      `methods of ${method.behavior} (${method.type}): [${
-        method.methods.join(", ")
-      }]`
+      method.behavior === undefined
+        ? `methods ${
+          method.methods.join(", ")
+        } on any behavior of type ${method.type}`
+        : `methods of ${method.behavior} (${method.type}): [${
+          method.methods.join(", ")
+        }]`
     ),
   ];
 }

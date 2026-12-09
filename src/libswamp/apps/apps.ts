@@ -58,9 +58,9 @@ export interface AppDeps {
   platforms?: () => Promise<readonly HeldPlatform[]>;
 }
 
-/** A behavior an app may call, and the only methods of it the app may run. */
+/** Methods an app may run on one behavior, or with no behavior on any of the type; a request by a named entry's name is decided by that entry alone. */
 export interface AppMethod {
-  readonly behavior: string;
+  readonly behavior?: string;
   readonly type: string;
   readonly methods: readonly string[];
 }
@@ -113,6 +113,7 @@ async function summarize(
   const declared = declaredPlatformProblem({
     platform: requirement,
     capabilities: app.descriptor.capabilities,
+    methods: app.descriptor.methods,
   });
   return {
     name: app.descriptor.name,
