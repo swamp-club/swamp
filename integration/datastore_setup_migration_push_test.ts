@@ -109,7 +109,11 @@ async function arrange(
 async function runSetup(
   repoDir: string,
   typeName: string,
-  extra: { outgoingDatastorePath?: string } = {},
+  extra: {
+    outgoingDatastorePath?: string;
+    outgoingCachePath?: string;
+    skipMigration?: boolean;
+  } = {},
 ): Promise<Extract<DatastoreSetupEvent, { kind: "completed" }>> {
   const events = await collect<DatastoreSetupEvent>(
     datastoreSetupExtension(
@@ -496,6 +500,35 @@ Deno.test("datastore setup: filesystem to a bucket, back to filesystem, then ano
     } finally {
       one.dispose();
       two.dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: from a bucket datastore, a stale local .swamp/_control is never carried, and --skip-migration does not refuse (swamp-club#5574)", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      // left by a filesystem serve before the repo moved to its first bucket
+      await writeFile(
+        join(repoDir, ".swamp", "_control", "pending-runs", "stale.json"),
+        "{}",
+      );
+      const oldCache = join(dir, "old-bucket-cache");
+      await writeFile(join(oldCache, "data", "x", "c.json"), '{"c":1}');
+      const moved = await runSetup(repoDir, typeName, {
+        outgoingCachePath: oldCache,
+      });
+      assertEquals(moved.data.errors, []);
+      assert(
+        ![...remote.controlPlaneRecords().keys()].some((k) =>
+          k.endsWith("pending-runs/stale.json")
+        ),
+        "the stale plane never reaches the new bucket",
+      );
+    } finally {
+      dispose();
     }
   });
 });

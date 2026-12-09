@@ -1233,10 +1233,10 @@ export async function* datastoreSetupExtension(
         input.namespace,
         input.config,
       );
-      // once moved, the local plane is stale for every target until a switch
-      // back to a filesystem datastore clears the mark
-      const control = await controlPlaneMovedTo(swampPath(input.repoDir)) !==
-          undefined
+      // only a filesystem datastore's serve keeps its plane locally; once moved,
+      // or from a bucket, the local plane is stale and none of it is carried
+      const control = input.outgoingCachePath !== undefined ||
+          await controlPlaneMovedTo(swampPath(input.repoDir)) !== undefined
         ? undefined
         : await gatherControlPlane([swampPath(input.repoDir), sourceDir]);
       if (control !== undefined && control.conflicts.length > 0) {
@@ -1254,7 +1254,10 @@ export async function* datastoreSetupExtension(
         return;
       }
       if (control !== undefined && control.source.size > 0) {
-        if (input.skipMigration || freshNamespace || !syncService) {
+        if (
+          input.skipMigration || freshNamespace ||
+          !syncService?.controlPlaneStore
+        ) {
           yield {
             kind: "error",
             error: {
@@ -1263,6 +1266,8 @@ export async function* datastoreSetupExtension(
                 `${control.source.size} control-plane keys (tokens, approvals, waits and the rest) would be left behind: ${
                   input.skipMigration
                     ? "--skip-migration copies nothing"
+                    : syncService && !syncService.controlPlaneStore
+                    ? `${input.type} offers no control-plane store`
                     : "this setup has nothing to push them with"
                 }. Run setup without --skip-migration to carry them, or remove ${
                   join(swampPath(input.repoDir), "_control")
