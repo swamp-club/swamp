@@ -265,12 +265,8 @@ const DATASTORE_PATH_PREFIXES = [
   "retention/",
 ];
 
-/**
- * the remote plane is authoritative: the repo's own _control is set aside by
- * rename, never merged or deleted; an outside datastore's plane is never moved,
- * since other repositories may read it: writing waits or retention into one that
- * already holds files refuses
- */
+// the remote plane wins: the repo's own _control is renamed aside, never merged;
+// an outside datastore's plane is never moved, as other repositories may read it
 export async function writeControlPlaneToFilesystem(
   source: ReadonlyMap<string, Uint8Array>,
   repoSwampDir: string,
