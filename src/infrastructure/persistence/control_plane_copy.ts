@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { dirname, join, SEPARATOR } from "@std/path";
+import { dirname, join, resolve, SEPARATOR } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
 import { assertContainedPath } from "./safe_path.ts";
 import {
@@ -266,8 +266,9 @@ const DATASTORE_PATH_PREFIXES = [
 ];
 
 /**
- * the remote plane is authoritative: each local _control is set aside by
- * rename, never merged or deleted, before any key is written and read back
+ * the remote plane is authoritative: the repo's own _control is set aside by
+ * rename, never merged or deleted; an outside datastore's plane is never moved,
+ * since other repositories may read it, so one that holds anything refuses
  */
 export async function writeControlPlaneToFilesystem(
   source: ReadonlyMap<string, Uint8Array>,
@@ -276,36 +277,66 @@ export async function writeControlPlaneToFilesystem(
   stamp: string,
 ): Promise<{ readonly written: number; readonly setAside: readonly string[] }> {
   preflightTokenSecrets(source, repoSwampDir);
-  const roots = [...new Set([repoSwampDir, datastoreDir])];
-  const moves: { from: string; to: string }[] = [];
-  for (const root of roots) {
-    const from = join(root, "_control");
-    const to = join(root, `_control.set-aside-${stamp}`);
-    if (!await exists(from)) continue;
+  const outside = resolve(datastoreDir) !== resolve(repoSwampDir);
+  if (outside && await holdsFiles(join(datastoreDir, "_control"))) {
+    throw new ControlPlaneCopyError(
+      `${
+        join(datastoreDir, "_control")
+      } already holds a control plane, which other repositories using that datastore may read, so it is not replaced. Nothing was changed. Choose a datastore path with no control plane, or run setup with --skip-migration to leave the plane on the current datastore`,
+    );
+  }
+  const from = join(repoSwampDir, "_control");
+  const to = join(repoSwampDir, `_control.set-aside-${stamp}`);
+  const moves: string[] = [];
+  if (await exists(from)) {
     if (await exists(to)) {
       throw new ControlPlaneCopyError(
         `${to} already exists, so the current control plane cannot be set aside without overwriting it. Nothing was changed. Move it away and run setup again`,
       );
     }
-    moves.push({ from, to });
+    await Deno.rename(from, to);
+    moves.push(to);
   }
-  for (const { from, to } of moves) await Deno.rename(from, to);
-  for (const [key, bytes] of source) {
-    const root = DATASTORE_PATH_PREFIXES.some((p) => key.startsWith(p))
-      ? datastoreDir
-      : repoSwampDir;
-    // the bucket's keys are shared team data: a key must never leave _control
-    assertContainedPath(key, join(root, "_control"));
-    const path = join(root, "_control", ...key.split("/"));
-    await Deno.mkdir(dirname(path), { recursive: true });
-    await Deno.writeFile(path, bytes);
-    if (!equal(await Deno.readFile(path), bytes)) {
-      throw new ControlPlaneCopyError(
-        `The control-plane key ${key} did not read back as written`,
-      );
+  try {
+    for (const [key, bytes] of source) {
+      const root = DATASTORE_PATH_PREFIXES.some((p) => key.startsWith(p))
+        ? datastoreDir
+        : repoSwampDir;
+      // the bucket's keys are shared team data: a key must never leave _control
+      assertContainedPath(key, join(root, "_control"));
+      const path = join(root, "_control", ...key.split("/"));
+      await Deno.mkdir(dirname(path), { recursive: true });
+      await Deno.writeFile(path, bytes);
+      if (!equal(await Deno.readFile(path), bytes)) {
+        throw new ControlPlaneCopyError(
+          `The control-plane key ${key} did not read back as written`,
+        );
+      }
     }
+  } catch (error) {
+    throw new ControlPlaneCopyError(
+      `${error instanceof Error ? error.message : String(error)}${
+        moves.length > 0
+          ? `. The local control plane was set aside at ${
+            moves[0]
+          }: to restore it, move the partly written ${from} away, then rename ${
+            moves[0]
+          } back to ${from}`
+          : ""
+      }`,
+    );
   }
-  return { written: source.size, setAside: moves.map((m) => m.to) };
+  return { written: source.size, setAside: moves };
+}
+
+async function holdsFiles(dir: string): Promise<boolean> {
+  try {
+    for await (const _ of Deno.readDir(dir)) return true;
+    return false;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
 }
 
 async function exists(path: string): Promise<boolean> {

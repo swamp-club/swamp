@@ -285,7 +285,12 @@ Deno.test("writeControlPlaneToFilesystem: sets each local plane aside, writes wa
         "old",
       );
       await assertRejects(
-        () => writeControlPlaneToFilesystem(source, repo, ds, "t1"),
+        () => writeControlPlaneToFilesystem(source, repo, ds, "t9"),
+        ControlPlaneCopyError,
+        "already holds a control plane, which other repositories",
+      );
+      await assertRejects(
+        () => writeControlPlaneToFilesystem(source, repo, repo, "t1"),
         ControlPlaneCopyError,
         "already exists",
       );
@@ -330,15 +335,20 @@ Deno.test("copyControlPlaneToStore: a local source names what to remove, even un
   }
 });
 
-Deno.test("writeControlPlaneToFilesystem: a key that would leave _control is refused, and nothing is written outside it (swamp-club#5591)", async () => {
-  await withSource({}, async (repo) => {
-    await assertRejects(() =>
-      writeControlPlaneToFilesystem(
-        new Map([["pending-runs/../../escaped", new Uint8Array([1])]]),
-        repo,
-        repo,
-        "t2",
-      )
+Deno.test("writeControlPlaneToFilesystem: a key that would leave _control is refused, nothing is written outside it, and the error says how to restore the set-aside plane (swamp-club#5591)", async () => {
+  await withSource({ "pending-runs/old.json": "old" }, async (repo) => {
+    await assertRejects(
+      () =>
+        writeControlPlaneToFilesystem(
+          new Map([["pending-runs/../../escaped", new Uint8Array([1])]]),
+          repo,
+          repo,
+          "t2",
+        ),
+      ControlPlaneCopyError,
+      `rename ${join(repo, "_control.set-aside-t2")} back to ${
+        join(repo, "_control")
+      }`,
     );
     assertEquals(
       await Deno.lstat(join(repo, "escaped")).then(() => true, () => false),

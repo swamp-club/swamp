@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import "../src/domain/models/models.ts";
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { dirname, join } from "@std/path";
 import { createInMemoryRemote } from "@swamp-club/swamp-testing";
 import { RepoPath } from "../src/domain/repo/repo_path.ts";
@@ -589,7 +589,7 @@ Deno.test("datastoreSetupExtension: bucket to bucket refuses on a conflicting ke
           "heartbeats/serve-1",
           encodeText(JSON.stringify({ heartbeatAt: new Date().toISOString() })),
         ),
-      "heartbeat within the last 90 seconds",
+      "for clock skew), or left one that cannot be read (serve-1)",
     ],
     [
       "keyless values",
@@ -800,6 +800,54 @@ Deno.test("datastoreSetupFilesystem: from a bucket with an empty plane, the stal
         ),
         false,
         "the stale local plane is not live again",
+      );
+    } finally {
+      one.dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupFilesystem: an outside datastore path that already holds a control plane is refused, never renamed away from the repositories that read it (swamp-club#5591)", async () => {
+  await withTempDir(async (dir) => {
+    const first = createInMemoryRemote({ controlPlane: true });
+    const one = registerTestDatastoreType(first);
+    try {
+      const repoDir = await onFirstBucket(dir, first, one.typeName);
+      const shared = join(dir, "shared-fs");
+      await writeFile(join(shared, "_control", "waits", "theirs.json"), "{}");
+      const events = await collect<DatastoreSetupEvent>(
+        datastoreSetupFilesystem(
+          createLibSwampContext(),
+          createDatastoreSetupDeps(
+            repoDir,
+            () => Promise.resolve(undefined),
+            (_repoDir, value) => Promise.resolve(value),
+          ),
+          {
+            datastorePath: shared,
+            repoDir,
+            skipMigration: false,
+            outgoingCachePath: join(repoDir, ".test-cache"),
+          },
+        ),
+      );
+      const last = events.at(-1)!;
+      const text = last.kind === "completed"
+        ? last.data.errors.join("; ")
+        : last.kind === "error"
+        ? last.error.message
+        : "";
+      assertStringIncludes(text, "already holds a control plane");
+      assertEquals(
+        await Deno.readTextFile(
+          join(shared, "_control", "waits", "theirs.json"),
+        ),
+        "{}",
+      );
+      assert(
+        (await Deno.readTextFile(join(repoDir, ".swamp.yaml"))).includes(
+          one.typeName,
+        ),
       );
     } finally {
       one.dispose();

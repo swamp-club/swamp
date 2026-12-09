@@ -118,6 +118,7 @@ import {
   readBucketControlPlane,
 } from "../../infrastructure/datastore_v3/migration/v2_bucket_reader.ts";
 import {
+  CLOCK_SKEW_MARGIN_MS,
   SERVE_HEARTBEAT_STALE_MS,
   serveHeartbeatFresh,
 } from "../../infrastructure/datastore_v3/migration/bucket_freeze.ts";
@@ -651,11 +652,7 @@ export async function* datastoreSetupFilesystem(
           errors.push(
             `The current datastore's control plane was not brought down (${
               error instanceof Error ? error.message : String(error)
-            }); the repository stays on it. Any local _control set aside is at ${
-              [swampPath(input.repoDir), datastoreDir].map((d) =>
-                join(d, `_control.set-aside-${stamp}`)
-              ).join(" and ")
-            }: rename it back to _control to restore it`,
+            }); the repository stays on it.`,
           );
         }
       }
@@ -2585,25 +2582,20 @@ async function outgoingControlPlane(
     );
   }
   const now = Date.now();
+  // the freeze's own margin: another host's clock may run behind this one
   const live = [...plane.heartbeats].filter(([, bytes]) =>
-    serveHeartbeatFresh(bytes, now) !== false
+    serveHeartbeatFresh(bytes, now - CLOCK_SKEW_MARGIN_MS) !== false
   ).map(([key]) => key.slice("heartbeats/".length));
   if (live.length > 0) {
     return refusal(
       "datastore_serve_running",
       `A serve on the current datastore has beaten its heartbeat within the last ${
-        SERVE_HEARTBEAT_STALE_MS / 1000
-      } seconds, or left one that cannot be read (${
+        (SERVE_HEARTBEAT_STALE_MS + CLOCK_SKEW_MARGIN_MS) / 1000
+      } seconds (its ${SERVE_HEARTBEAT_STALE_MS / 1000} s window plus ${
+        CLOCK_SKEW_MARGIN_MS / 1000
+      } s for clock skew), or left one that cannot be read (${
         live.join(", ")
       }); stop it and wait for its heartbeat to age out, so nothing it writes after the copy is lost. Nothing was changed. ${LEAVE_PLANE_HINT}.`,
-    );
-  }
-  if (plane.leftAtRoot.length > 0) {
-    return refusal(
-      "datastore_control_plane_unmoved",
-      `${plane.leftAtRoot.length} control-plane keys still sit at the bucket's root, not yet moved into the namespace (${
-        plane.leftAtRoot.slice(0, 10).join(", ")
-      }); run swamp datastore sync once on the current datastore to move them, then run setup again. Nothing was changed.`,
     );
   }
   const source = new Map<string, Uint8Array>();
