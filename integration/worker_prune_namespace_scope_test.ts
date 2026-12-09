@@ -23,6 +23,7 @@ import { join } from "@std/path";
 import { Data } from "../src/domain/data/data.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import type { CustomDatastoreConfig } from "../src/domain/datastore/datastore_config.ts";
+import { ENROLLMENT_TOKEN_MODEL_TYPE } from "../src/domain/models/worker/enrollment_token_model.ts";
 import { WORKER_MODEL_TYPE } from "../src/domain/models/worker/worker_model.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import type { CatalogRow } from "../src/infrastructure/persistence/catalog_store.ts";
@@ -77,16 +78,30 @@ function workerState(
 }
 
 function foreignWorkerRow(modelId: string): CatalogRow {
+  return foreignRow(
+    WORKER_MODEL_TYPE.normalized,
+    modelId,
+    "worker-w1",
+    "state-main",
+  );
+}
+
+function foreignRow(
+  typeNormalized: string,
+  modelId: string,
+  modelName: string,
+  dataName: string,
+): CatalogRow {
   return {
     namespace: "team-b",
-    type_normalized: WORKER_MODEL_TYPE.normalized,
+    type_normalized: typeNormalized,
     model_id: modelId,
-    data_name: "state-main",
+    data_name: dataName,
     id: crypto.randomUUID(),
     version: 1,
     is_latest: 1,
     is_step_latest: 1,
-    model_name: "worker-w1",
+    model_name: modelName,
     spec_name: "",
     data_type: "resource",
     content_type: "application/json",
@@ -470,4 +485,83 @@ Deno.test("worker prune (CLI deps): a stale worker in a solo repo is still prune
       null,
     );
   });
+});
+
+function tokenState(machineIds: string[]): Record<string, unknown> {
+  return {
+    name: "tok",
+    state: "enrolled",
+    createdAt: STALE_AT,
+    expiresAt: new Date(Date.now() + 48 * GRACE_MS).toISOString(),
+    vaultName: "v",
+    secretKey: "k",
+    bindings: machineIds.map((machineId) => ({
+      machineId,
+      enrolledAt: STALE_AT,
+    })),
+  };
+}
+
+Deno.test("createWorkerPruneListing: a pulled foreign token of a local token's name never stands in for it", async () => {
+  const dir = await Deno.makeTempDir();
+  const ctx = createRepositoryContext({
+    repoDir: dir,
+    enableIndexing: false,
+    namespace: "team-a",
+    markDirty: () => Promise.resolve(),
+    fetchForeignContent: () =>
+      Promise.resolve(
+        new TextEncoder().encode(JSON.stringify(tokenState(["m-foreign"]))),
+      ),
+  });
+  try {
+    const localId = crypto.randomUUID();
+    await runInRootUnitOfWork(ctx, { flush: undefined }, async () => {
+      const data = Data.create({
+        name: "token-main",
+        contentType: "application/json",
+        lifetime: "infinite",
+        garbageCollection: 10,
+        tags: { type: "resource", modelName: "tok" },
+        ownerDefinition: { ownerType: "model-method", ownerRef: localId },
+      });
+      await ctx.unifiedDataRepo.save(
+        ENROLLMENT_TOKEN_MODEL_TYPE,
+        localId,
+        data,
+        new TextEncoder().encode(JSON.stringify(tokenState(["m-local"]))),
+      );
+    });
+    await ctx.dataQueryService.query(`name == "token-main"`);
+    ctx.catalogStore.bulkUpsertForeign("team-b", [
+      foreignRow(
+        ENROLLMENT_TOKEN_MODEL_TYPE.normalized,
+        crypto.randomUUID(),
+        "tok",
+        "token-main",
+      ),
+    ]);
+    const unscoped = await ctx.dataQueryService.query(
+      `modelType == "${ENROLLMENT_TOKEN_MODEL_TYPE.normalized}" && name == "token-main"`,
+    );
+    assertEquals(unscoped.length, 2, "the foreign token is in the catalog");
+
+    const tokens = await createWorkerPruneListing(
+      ctx.dataQueryService,
+      ctx.unifiedDataRepo.namespace,
+      libSwampContextForRepo(ctx),
+    ).listTokens();
+
+    assertEquals(
+      tokens.map((t) => [t.name, t.bindings.map((b) => b.machineId)]),
+      [["tok", ["m-local"]]],
+    );
+  } finally {
+    ctx.catalogStore.close();
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
 });
