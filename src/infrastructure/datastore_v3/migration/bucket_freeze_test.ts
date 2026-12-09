@@ -23,6 +23,8 @@ import { waitFor } from "@swamp-club/swamp-testing";
 import type { DatastoreProvider } from "../../../domain/datastore/datastore_provider.ts";
 import { LockTimeoutError } from "../../../domain/datastore/distributed_lock.ts";
 import { FileLock } from "../../persistence/file_lock.ts";
+import { datastoreKindAdapter } from "../../../domain/extensions/datastore_kind_adapter.ts";
+import { datastoreTypeRegistry } from "../../../domain/datastore/datastore_type_registry.ts";
 import {
   BUCKET_FREEZE_TTL_MS,
   type BucketFreezeDeps,
@@ -719,4 +721,46 @@ Deno.test("BucketFreeze.release: a lock that cannot be retained, or whose retain
       assertEquals(await exists(lockFile(deps.root)), false, kind);
     });
   }
+});
+
+Deno.test("BucketFreeze.release: a provider loaded as an extension keeps its lock on a moved release, through core's lock wrapper (swamp-club#5567)", async () => {
+  await withBucket(async (deps) => {
+    const type = `@test/retain-${crypto.randomUUID().slice(0, 8)}`;
+    const base = deps.provider;
+    datastoreKindAdapter.register(
+      type,
+      {
+        type,
+        name: "Retaining",
+        description: "An extension whose lock can be retained",
+        createProvider: () => base,
+      },
+      {},
+      {
+        absolutePath: "/ext/datastore.ts",
+        denoPath: "/usr/bin/false",
+        denoRuntime: {
+          ensureDeno: () => Promise.resolve("/usr/bin/false"),
+          getDenoEnv: () => ({}),
+        },
+        repoDir: null,
+      },
+    );
+    try {
+      const provider = datastoreTypeRegistry.get(type)!.createProvider!({});
+      const freeze = await holdBucketFreeze({ ...deps, provider });
+      const outcome = await freeze.release({
+        marker: "moved",
+        movedTo: "s3://new/prefix",
+        retainMs: 60_000,
+      });
+      assertEquals(outcome.locks, [{ nonce: freeze.nonce, retained: true }]);
+      const kept = JSON.parse(await Deno.readTextFile(lockFile(deps.root)));
+      assertEquals(kept.ttlMs, 60_000);
+      await new FileLock(deps.root, { lockKey: ".datastore.lock" })
+        .forceRelease(freeze.nonce);
+    } finally {
+      datastoreTypeRegistry.invalidateType(type);
+    }
+  });
 });
