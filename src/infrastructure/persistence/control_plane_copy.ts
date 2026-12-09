@@ -24,6 +24,7 @@ import {
   CHECKOUT_IMPORT_SENTINEL,
   isCarriedControlKey,
   TOKEN_SECRETS_KEY,
+  TOKEN_SECRETS_PREFIX,
 } from "../../domain/datastore/control_plane_carry.ts";
 
 export interface SourceControlKeys {
@@ -85,18 +86,59 @@ export class ControlPlaneCopyError extends UserError {
 const equal = (a: Uint8Array, b: Uint8Array) =>
   a.byteLength === b.byteLength && a.every((byte, i) => byte === b[i]);
 
+/** what each carried key holds, from every directory a serve's plane lives in */
+export interface GatheredControlPlane {
+  readonly source: ReadonlyMap<string, Uint8Array>;
+  readonly leftBehind: readonly string[];
+  /** keys two directories hold with different content */
+  readonly conflicts: readonly string[];
+}
+
+/**
+ * a filesystem serve keeps its plane in the repo's .swamp, but waits and
+ * retention keep theirs under the datastore path; both are carried
+ */
+export async function gatherControlPlane(
+  dirs: readonly string[],
+): Promise<GatheredControlPlane> {
+  const source = new Map<string, Uint8Array>();
+  const leftBehind = new Set<string>();
+  const conflicts = new Set<string>();
+  for (const dir of new Set(dirs)) {
+    const keys = await sourceControlKeys(dir);
+    for (const key of keys.leftBehind) leftBehind.add(key);
+    for (const key of keys.carried) {
+      const bytes = await Deno.readFile(join(dir, "_control", key));
+      const prior = source.get(key);
+      if (prior !== undefined && !equal(prior, bytes)) conflicts.add(key);
+      else source.set(key, bytes);
+    }
+  }
+  return {
+    source,
+    leftBehind: [...leftBehind].sort(),
+    conflicts: [...conflicts].sort(),
+  };
+}
+
 /**
  * every key is checked before any is written, so a conflict leaves the
  * target untouched; equal bytes are a resumed copy. Each write is read back
  */
 export async function copyControlPlaneToStore(
-  sourceDir: string,
   store: ControlPlaneStore,
-  carried: readonly string[],
+  source: ReadonlyMap<string, Uint8Array>,
+  removeFrom: string,
 ): Promise<{ readonly copied: number; readonly present: number }> {
-  const source = new Map<string, Uint8Array>();
-  for (const key of carried) {
-    source.set(key, await Deno.readFile(join(sourceDir, "_control", key)));
+  const hasValues = [...source.keys()].some((k) =>
+    k.startsWith(TOKEN_SECRETS_PREFIX) && k !== TOKEN_SECRETS_KEY
+  );
+  if (hasValues && !source.has(TOKEN_SECRETS_KEY)) {
+    throw new ControlPlaneCopyError(
+      `This datastore's token secrets have no key beside them (an external key encrypts them), so beside the target's key they would be unreadable. Nothing was copied. Remove ${
+        join(removeFrom, "_control", "token-secrets")
+      }, run setup again, and mint those tokens again on the new datastore`,
+    );
   }
   const conflicts: string[] = [];
   const absent: string[] = [];
@@ -108,7 +150,7 @@ export async function copyControlPlaneToStore(
   if (conflicts.includes(TOKEN_SECRETS_KEY)) {
     throw new ControlPlaneCopyError(
       `The target already has another token secrets key, so this datastore's token secrets would be unreadable there. Nothing was copied. To join it, remove ${
-        join(sourceDir, "_control", "token-secrets")
+        join(removeFrom, "_control", "token-secrets")
       }, run setup again, and mint those tokens again on the new datastore`,
     );
   }
@@ -117,7 +159,7 @@ export async function copyControlPlaneToStore(
       `The target already holds ${conflicts.length} control-plane keys with other content: ${
         conflicts.join(", ")
       }. Nothing was copied. Keep the target's: remove those files under ${
-        join(sourceDir, "_control")
+        join(removeFrom, "_control")
       } and run setup again`,
     );
   }
@@ -142,25 +184,48 @@ export async function copyControlPlaneToStore(
   return { copied: absent.length, present: source.size - absent.length };
 }
 
-/** the same mark serve's import leaves in a checkout it moved */
-export async function controlPlaneMoved(sourceDir: string): Promise<boolean> {
+function markPath(dir: string): string {
+  return join(dir, "_control", ...CHECKOUT_IMPORT_SENTINEL.split("/"));
+}
+
+/**
+ * the mark serve's import also leaves; setup records the target it moved to,
+ * so only a setup to that same target skips the copy
+ */
+export async function controlPlaneMovedTo(
+  dir: string,
+): Promise<string | undefined> {
+  let text: string;
   try {
-    await Deno.stat(
-      join(sourceDir, "_control", ...CHECKOUT_IMPORT_SENTINEL.split("/")),
-    );
-    return true;
+    text = await Deno.readTextFile(markPath(dir));
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return false;
+    if (error instanceof Deno.errors.NotFound) return undefined;
     throw error;
+  }
+  try {
+    const target = (JSON.parse(text) as { target?: unknown }).target;
+    return typeof target === "string" ? target : "";
+  } catch {
+    // serve's import writes a bare timestamp: moved, to no setup target
+    return "";
   }
 }
 
-export async function markControlPlaneMoved(sourceDir: string): Promise<void> {
-  const path = join(
-    sourceDir,
-    "_control",
-    ...CHECKOUT_IMPORT_SENTINEL.split("/"),
-  );
+export async function markControlPlaneMoved(
+  dir: string,
+  target: string,
+): Promise<void> {
+  const path = markPath(dir);
   await Deno.mkdir(dirname(path), { recursive: true });
-  await Deno.writeTextFile(path, new Date().toISOString());
+  await Deno.writeTextFile(
+    path,
+    JSON.stringify({ target, at: new Date().toISOString() }),
+  );
+}
+
+/** a repo back on its own filesystem datastore keeps its plane there again */
+export async function clearControlPlaneMoved(dir: string): Promise<void> {
+  await Deno.remove(markPath(dir)).catch((error) => {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  });
 }

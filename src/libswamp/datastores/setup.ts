@@ -102,12 +102,16 @@ import {
 } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { summarizeSyncError } from "../../infrastructure/persistence/sync_error_diagnostic.ts";
 import {
-  controlPlaneMoved,
+  clearControlPlaneMoved,
+  controlPlaneMovedTo,
   copyControlPlaneToStore,
+  gatherControlPlane,
   leftBehindGroups,
   markControlPlaneMoved,
   sourceControlKeys,
 } from "../../infrastructure/persistence/control_plane_copy.ts";
+import { isProcessAlive } from "../../infrastructure/process/process_kill.ts";
+import { createHash } from "node:crypto";
 import { YamlVaultConfigRepository } from "../../infrastructure/persistence/yaml_vault_config_repository.ts";
 import { isLocalEncryptionType } from "../../domain/vaults/local_encryption_key_source.ts";
 import { SyncTimeoutError } from "../../domain/datastore/datastore_sync_service.ts";
@@ -576,6 +580,8 @@ export async function* datastoreSetupFilesystem(
           directories: input.directories ?? undefined,
           ...(freshNamespace ? { namespace: freshNamespace } : {}),
         });
+        // back on a filesystem datastore, serve writes its plane here again
+        await clearControlPlaneMoved(swampPath(input.repoDir));
         if (freshNamespace && repoId) {
           await writeNamespaceManifest(
             input.datastorePath,
@@ -879,7 +885,10 @@ async function* setupV3Extension(
         : []),
     ]
   ) {
-    const keys = (await sourceControlKeys(dir)).carried;
+    const keys = await controlPlaneMovedTo(swampPath(input.repoDir)) !==
+        undefined
+      ? []
+      : (await sourceControlKeys(dir)).carried;
     if (keys.length > 0) {
       yield refuse(
         `${join(dir, "_control")} holds ${keys.length} control-plane keys (${
@@ -1220,6 +1229,65 @@ export async function* datastoreSetupExtension(
         }
       }
 
+      // a serve's plane: the repo's .swamp, and the datastore path for waits
+      // and retention
+      const controlTarget = controlPlaneTargetOf(
+        input.type,
+        input.namespace,
+        input.config,
+      );
+      const control = await controlPlaneMovedTo(swampPath(input.repoDir)) ===
+          controlTarget
+        ? undefined
+        : await gatherControlPlane([swampPath(input.repoDir), sourceDir]);
+      if (control !== undefined && control.conflicts.length > 0) {
+        yield {
+          kind: "error",
+          error: {
+            code: "datastore_control_plane_conflict",
+            message: `${
+              swampPath(input.repoDir)
+            }/_control and ${sourceDir}/_control hold ${control.conflicts.length} control-plane keys with different content (${
+              control.conflicts.join(", ")
+            }). Keep one copy of each, then run setup again. Nothing was changed.`,
+          },
+        };
+        return;
+      }
+      if (control !== undefined && control.source.size > 0) {
+        if (input.skipMigration || freshNamespace || !syncService) {
+          yield {
+            kind: "error",
+            error: {
+              code: "datastore_control_plane_not_carried",
+              message:
+                `${control.source.size} control-plane keys (tokens, approvals, waits and the rest) would be left behind: ${
+                  input.skipMigration
+                    ? "--skip-migration copies nothing"
+                    : "this setup has nothing to push them with"
+                }. Run setup without --skip-migration to carry them, or remove ${
+                  join(swampPath(input.repoDir), "_control")
+                } deliberately and re-create its tokens and approvals after setup. Nothing was changed.`,
+            },
+          };
+          return;
+        }
+        const pid = await liveServePid(input.repoDir);
+        if (pid !== undefined) {
+          yield {
+            kind: "error",
+            error: {
+              code: "datastore_serve_running",
+              message:
+                `swamp serve is running for this repository (pid ${pid}, from ${
+                  swampPath(input.repoDir, "serve.pid")
+                }); stop it first, so nothing it writes after the copy is lost. Nothing was changed.`,
+            },
+          };
+          return;
+        }
+      }
+
       if (!input.skipMigration && !freshNamespace && syncService) {
         yield { kind: "migrating" };
 
@@ -1289,11 +1357,7 @@ export async function* datastoreSetupExtension(
           filesCopied = result.filesCopied;
           migrationResult = result;
 
-          // serve keeps its plane in the repo's .swamp, whatever the datastore path
-          const controlDir = swampPath(input.repoDir);
-          const controlKeys = await controlPlaneMoved(controlDir)
-            ? []
-            : (await sourceControlKeys(controlDir)).carried;
+          const controlKeys = [...(control?.source.keys() ?? [])];
           let pushFailed = false;
           // always pass namespace so the extension scopes the push to
           // {namespace}/ on the remote
@@ -1341,7 +1405,7 @@ export async function* datastoreSetupExtension(
               onlyTimeouts = false;
               errors.push(
                 `The ${controlKeys.length} control-plane keys in ${
-                  join(controlDir, "_control")
+                  join(swampPath(input.repoDir), "_control")
                 } were not carried over: ${reason}`,
               );
             };
@@ -1355,7 +1419,11 @@ export async function* datastoreSetupExtension(
               failed(`${input.type} offers no control-plane store`);
             } else {
               try {
-                await copyControlPlaneToStore(controlDir, store, controlKeys);
+                await copyControlPlaneToStore(
+                  store,
+                  control!.source,
+                  swampPath(input.repoDir),
+                );
                 controlCarried = true;
               } catch (error) {
                 failed(error instanceof Error ? error.message : String(error));
@@ -1426,9 +1494,7 @@ export async function* datastoreSetupExtension(
       }
 
       if (errors.length === 0 && migrationResult !== undefined) {
-        const { leftBehind } = await sourceControlKeys(
-          swampPath(input.repoDir),
-        );
+        const leftBehind = control?.leftBehind ?? [];
         if (leftBehind.length > 0) {
           const groups = leftBehindGroups(leftBehind);
           yield {
@@ -1485,7 +1551,7 @@ export async function* datastoreSetupExtension(
         if (controlCarried) {
           // the local plane is frozen from here: a later setup must not bring
           // back what the new serve has since deleted
-          await markControlPlaneMoved(swampPath(input.repoDir));
+          await markControlPlaneMoved(swampPath(input.repoDir), controlTarget);
         }
       }
 
@@ -2265,4 +2331,33 @@ async function currentDatastore(
     ...(namespace ? { namespace } : {}),
     ...(marker?.repoId ? { repoId: marker.repoId } : {}),
   };
+}
+
+/** the datastore a plane moved to: type, namespace, bucket and prefix, never credentials */
+function controlPlaneTargetOf(
+  type: string,
+  namespace: string | undefined,
+  config: Record<string, unknown>,
+): string {
+  return createHash("sha256").update(JSON.stringify([
+    type,
+    namespace ?? "",
+    typeof config.bucket === "string" ? config.bucket : "",
+    typeof config.prefix === "string" ? config.prefix : "",
+  ])).digest("hex");
+}
+
+/** a serve started as a daemon or with --hot-reload names itself in serve.pid */
+async function liveServePid(repoDir: string): Promise<number | undefined> {
+  let text: string;
+  try {
+    text = await Deno.readTextFile(swampPath(repoDir, "serve.pid"));
+  } catch {
+    return undefined;
+  }
+  const pid = Number.parseInt(text.trim(), 10);
+  return Number.isSafeInteger(pid) && pid > 0 && pid !== Deno.pid &&
+      isProcessAlive(pid)
+    ? pid
+    : undefined;
 }

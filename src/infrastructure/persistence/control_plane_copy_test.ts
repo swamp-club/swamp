@@ -21,11 +21,19 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { dirname, join } from "@std/path";
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import {
+  clearControlPlaneMoved,
   ControlPlaneCopyError,
+  controlPlaneMovedTo,
   copyControlPlaneToStore,
+  gatherControlPlane,
   leftBehindGroups,
+  markControlPlaneMoved,
   sourceControlKeys,
 } from "./control_plane_copy.ts";
+
+async function sourceOf(dir: string): Promise<Map<string, Uint8Array>> {
+  return new Map((await gatherControlPlane([dir])).source);
+}
 
 function memoryStore(
   options: { putIfAbsent?: boolean; corrupt?: boolean } = {},
@@ -104,15 +112,21 @@ Deno.test("copyControlPlaneToStore: copies the carried keys, the token key first
   await withSource(SOURCE, async (dir) => {
     for (const putIfAbsent of [true, false]) {
       const store = memoryStore({ putIfAbsent });
-      assertEquals(await copyControlPlaneToStore(dir, store, CARRIED), {
-        copied: 5,
-        present: 0,
-      });
+      assertEquals(
+        await copyControlPlaneToStore(store, await sourceOf(dir), dir),
+        {
+          copied: 5,
+          present: 0,
+        },
+      );
       assertEquals([...store.held.keys()][0], "token-secrets/encryption-key");
-      assertEquals(await copyControlPlaneToStore(dir, store, CARRIED), {
-        copied: 0,
-        present: 5,
-      });
+      assertEquals(
+        await copyControlPlaneToStore(store, await sourceOf(dir), dir),
+        {
+          copied: 0,
+          present: 5,
+        },
+      );
     }
   });
 });
@@ -125,7 +139,8 @@ Deno.test("copyControlPlaneToStore: another token key in the target refuses befo
       new TextEncoder().encode("key-b"),
     );
     await assertRejects(
-      () => copyControlPlaneToStore(dir, keyed, CARRIED),
+      async () =>
+        await copyControlPlaneToStore(keyed, await sourceOf(dir), dir),
       ControlPlaneCopyError,
       "remove " + join(dir, "_control", "token-secrets") +
         ", run setup again, and mint those tokens again",
@@ -137,7 +152,8 @@ Deno.test("copyControlPlaneToStore: another token key in the target refuses befo
       new TextEncoder().encode("other"),
     );
     await assertRejects(
-      () => copyControlPlaneToStore(dir, conflicting, CARRIED),
+      async () =>
+        await copyControlPlaneToStore(conflicting, await sourceOf(dir), dir),
       ControlPlaneCopyError,
       "1 control-plane keys with other content: pending-runs/run-1.json. Nothing was copied",
     );
@@ -147,8 +163,12 @@ Deno.test("copyControlPlaneToStore: another token key in the target refuses befo
       "a conflict found first writes nothing",
     );
     await assertRejects(
-      () =>
-        copyControlPlaneToStore(dir, memoryStore({ corrupt: true }), CARRIED),
+      async () =>
+        await copyControlPlaneToStore(
+          memoryStore({ corrupt: true }),
+          await sourceOf(dir),
+          dir,
+        ),
       ControlPlaneCopyError,
       "did not read back",
     );
@@ -177,5 +197,55 @@ Deno.test("sourceControlKeys: serve's import sentinel is the checkout's own, not
     "migration/imported-to-datastore": "2026-12-08T00:00:00Z",
   }, async (dir) => {
     assertEquals(await sourceControlKeys(dir), { carried: [], leftBehind: [] });
+  });
+});
+
+Deno.test("gatherControlPlane: carries both the repo's and the datastore path's plane, and names a key they hold differently (swamp-club#5574)", async () => {
+  await withSource({ "pending-runs/r1": "a" }, async (repo) => {
+    await withSource(
+      { "waits/w1": "wait", "pending-runs/r1": "a" },
+      async (ds) => {
+        const gathered = await gatherControlPlane([repo, ds]);
+        assertEquals([...gathered.source.keys()].sort(), [
+          "pending-runs/r1",
+          "waits/w1",
+        ]);
+        assertEquals(gathered.conflicts, []);
+      },
+    );
+    await withSource({ "pending-runs/r1": "b" }, async (ds) => {
+      assertEquals((await gatherControlPlane([repo, ds])).conflicts, [
+        "pending-runs/r1",
+      ]);
+    });
+  });
+});
+
+Deno.test("copyControlPlaneToStore: token values with no key beside them refuse, since the target's key cannot read them (swamp-club#5574)", async () => {
+  await withSource({ "token-secrets/values/worker": "secret" }, async (dir) => {
+    const store = memoryStore();
+    await assertRejects(
+      async () =>
+        await copyControlPlaneToStore(store, await sourceOf(dir), dir),
+      ControlPlaneCopyError,
+      "no key beside them",
+    );
+    assertEquals(store.held.size, 0);
+  });
+});
+
+Deno.test("controlPlaneMovedTo: names the setup target the plane moved to, reads serve's bare mark as moved, and clears (swamp-club#5574)", async () => {
+  await withSource({}, async (dir) => {
+    assertEquals(await controlPlaneMovedTo(dir), undefined);
+    await markControlPlaneMoved(dir, "target-a");
+    assertEquals(await controlPlaneMovedTo(dir), "target-a");
+    await clearControlPlaneMoved(dir);
+    assertEquals(await controlPlaneMovedTo(dir), undefined);
+    await Deno.mkdir(join(dir, "_control", "migration"), { recursive: true });
+    await Deno.writeTextFile(
+      join(dir, "_control", "migration", "imported-to-datastore"),
+      "2026-12-09T00:00:00Z",
+    );
+    assertEquals(await controlPlaneMovedTo(dir), "");
   });
 });
