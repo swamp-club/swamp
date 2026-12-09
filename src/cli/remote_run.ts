@@ -2023,6 +2023,15 @@ interface HandshakeProbe {
   status?: number;
   location?: string;
   refused: boolean;
+  /** serve's own reason for a 403 it gives a host or origin it does not trust */
+  refusal?: string;
+}
+
+const ORIGIN_REFUSAL =
+  /^Forbidden: ((?:untrusted|malformed) (?:host|origin): .*)$/;
+
+function originRefusalMessage(wsUrl: string, refusal: string): string {
+  return `${wsUrl} refused the connection (${refusal}); start serve with --trusted-hosts naming that host, or connect through an address serve trusts`;
 }
 
 // kept in step with isConnectionRefused in packages/client, which src cannot import
@@ -2088,11 +2097,15 @@ async function probeHandshake(
       redirect: "manual",
       signal: AbortSignal.timeout(HANDSHAKE_PROBE_TIMEOUT_MS),
     });
-    await response.body?.cancel();
+    const refusal = response.status === 403
+      ? (await response.text()).slice(0, 512).trim().match(ORIGIN_REFUSAL)
+        ?.[1]
+      : (await response.body?.cancel(), undefined);
     const location = response.headers.get("location");
     return {
       status: response.status,
       ...(location !== null && { location }),
+      ...(refusal !== undefined && { refusal }),
       refused: false,
     };
   } catch (error) {
@@ -2115,12 +2128,16 @@ function describeHandshakeStatus(
   statusCode: number,
   originalMessage: string,
   location?: string,
+  refusal?: string,
 ): string {
   if (isRedirectStatus(statusCode)) {
     return describeRefusedRedirect(wsUrl, "", statusCode, location ?? null);
   }
   if (statusCode === 429) {
     return "Rate-limited by server — try again later";
+  }
+  if (statusCode === 403 && refusal !== undefined) {
+    return originRefusalMessage(wsUrl, refusal);
   }
   if (statusCode === 401 || statusCode === 403) {
     return authFailedMessage(wsUrl);
@@ -2149,8 +2166,12 @@ export function describeStatuslessFailure(
   probedStatus: number | undefined,
   sentToken: boolean,
   probedLocation?: string,
+  probedRefusal?: string,
 ): string {
   if (probedStatus === undefined) return originalMessage;
+  if (probedStatus === 403 && probedRefusal !== undefined) {
+    return originRefusalMessage(wsUrl, probedRefusal);
+  }
   if (probedStatus === 401 || probedStatus === 403) {
     if (!sentToken) return authFailedMessage(wsUrl);
     if (new URL(wsUrl).protocol === "wss:") {
@@ -2207,16 +2228,18 @@ async function diagnoseConnectFailure(
     // the server answered with a status of its own; the probe below only covers
     // connections that never got one
     const status = parseInt(statusMatch[1], 10);
-    // the WebSocket error carries no Location; the tokenless probe reads it
-    const location = isRedirectStatus(status)
-      ? (await probeHandshake(wsUrl, headers, caCerts)).location
+    // the WebSocket error carries no Location or body; the tokenless probe
+    // reads them
+    const probe = isRedirectStatus(status) || status === 403
+      ? await probeHandshake(wsUrl, headers, caCerts)
       : undefined;
     return {
       message: describeHandshakeStatus(
         wsUrl,
         status,
         originalMessage,
-        location,
+        probe?.location,
+        probe?.refusal,
       ),
       ...(RESTART_STATUSES.has(status) && { unreachable: `HTTP ${status}` }),
     };
@@ -2234,6 +2257,7 @@ async function diagnoseConnectFailure(
     probed,
     sentToken,
     probe.location,
+    probe.refusal,
   );
   if (!message.includes(originalMessage)) {
     logger.debug`Connect failure reported as ${message}: ${originalMessage}`;

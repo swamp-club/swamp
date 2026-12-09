@@ -227,6 +227,25 @@ export async function repairLostV3FormatMarker(
   return renderer.overallStatus;
 }
 
+/** true when this checkout's own records stopped it joining and were repaired */
+async function repairOwnCheckout(
+  repoDir: string,
+  outputMode: OutputMode,
+  confirm: boolean,
+): Promise<boolean> {
+  try {
+    await resolveDatastoreForRepo(repoDir);
+    return false;
+  } catch (error) {
+    return await repairPreV3CheckoutRecords(
+      repoDir,
+      error,
+      outputMode,
+      confirm,
+    ) !== undefined;
+  }
+}
+
 export async function repairPreV3CheckoutRecords(
   repoDir: string,
   refusal: unknown,
@@ -1328,6 +1347,16 @@ export const doctorDatastoresCommand = withRemoteOptions(
   }
 
   const server = resolveServeUrl(options.server as string | undefined);
+  // a member's own checkout routed to serve implicitly: moving its own pre-v3
+  // records aside is local, and nothing here writes the shared datastore
+  if (server && options.repair && options.server === undefined) {
+    const local = await repairOwnCheckout(
+      resolveRepoDir(options.repoDir),
+      cliCtx.outputMode,
+      Boolean(options.yes),
+    );
+    if (local) return;
+  }
   if (server) {
     const token = await resolveServerTokenFromOptions(
       server,

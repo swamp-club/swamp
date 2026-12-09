@@ -7454,17 +7454,26 @@ steps below use only shipped commands.
    `swamp datastore claim --address <the address members will use>`
    (or, once serve runs, the same with `--server <that address>`). From here
    direct writes to the datastore are refused, and writes go through serve.
-5. Start the v3 serves from the committed config.
+5. Start the v3 serves from the committed config, with `--trusted-hosts`
+   naming the address members use: serve rejects WebSocket upgrades to a
+   host it does not trust, which the client reports as a refused token. To
+   move the claim to another address later, `swamp datastore release` first;
+   a serve started with a different `--address` refuses.
 
 **After the window**
 1. Each member pulls the committed `.swamp.yaml` and points at the serve
-   (`serverAddress`). A checkout whose `.swamp/` still holds v2's
-   materialised records is refused on its first v3 open. Run
-   `swamp doctor datastores --repair -y` to set them aside; the next command
-   joins through serve's head base. These are v2's copies of records the
-   migration already brought into v3.
-2. Resume CI and scheduled jobs against the serve.
-3. v2's locks are kept for 7 days against older binaries. Finish well before
+   (`serverAddress`); the next command joins through serve's head base. Only
+   if that first command refuses because `.swamp/` still holds v2's
+   materialised records, run `swamp doctor datastores --repair -y` to set
+   them aside (through serve this needs `admin` on `access:*`, so an admin
+   runs it or grants it). Those are v2's copies of records the migration
+   already brought into v3.
+2. Check nothing was lost: rebuild a manifest of every record and version
+   (name, version, sha256) from a member and compare it with one taken
+   before the window. Through serve, `swamp data query` returns 1,000 rows
+   by default and at most 10,000 per call, so page a larger store.
+3. Resume CI and scheduled jobs against the serve.
+4. v2's locks are kept for 7 days against older binaries. Finish well before
    then.
 
 **Revert and crash recovery**

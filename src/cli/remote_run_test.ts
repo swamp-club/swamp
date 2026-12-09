@@ -6053,3 +6053,46 @@ Deno.test("requireRunGcWorkflowScope: refuses a serve that would collect every w
     }
   }
 });
+
+Deno.test("describeStatuslessFailure: serve's untrusted-host 403 names the host and --trusted-hosts, not the token (swamp-club#5567)", () => {
+  const message = describeStatuslessFailure(
+    "ws://10.0.0.5:9090/",
+    "websocket error",
+    403,
+    true,
+    undefined,
+    "untrusted host: 10.0.0.5:9090",
+  );
+  assertStringIncludes(message, "untrusted host: 10.0.0.5:9090");
+  assertStringIncludes(message, "--trusted-hosts");
+  assert(!message.includes("token"));
+});
+
+Deno.test({
+  name:
+    "requestServerResponse: an upgrade serve refuses as an untrusted host reports that, not a refused token (swamp-club#5567)",
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const server = Deno.serve(
+      { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+      (req) =>
+        new Response(`Forbidden: untrusted host: ${req.headers.get("host")}`, {
+          status: 403,
+        }),
+    );
+    try {
+      const error = await assertRejects(() =>
+        requestServerResponse(
+          { server: `http://127.0.0.1:${server.addr.port}`, token: "t" },
+          { type: "doctor.datastores", payload: {} },
+          z.unknown(),
+        )
+      );
+      assertStringIncludes((error as Error).message, "untrusted host");
+      assertStringIncludes((error as Error).message, "--trusted-hosts");
+    } finally {
+      await server.shutdown();
+    }
+  },
+});
