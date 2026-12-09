@@ -585,6 +585,109 @@ Deno.test("DenoInfoModuleGraphReader: a file: dependency npm installs as a node_
   );
 });
 
+async function writeFileDependencyProject(dir: string): Promise<string> {
+  await writeInstalled(join(dir, "vendor", "local-dep"), "local-dep", "1.0.0");
+  const source = await writeInstalled(
+    join(dir, "node_modules", "local-dep"),
+    "local-dep",
+    "1.0.0",
+  );
+  await Deno.writeTextFile(
+    join(dir, "package.json"),
+    '{"dependencies":{"local-dep":"file:./vendor/local-dep"}}\n',
+  );
+  await Deno.writeTextFile(
+    join(dir, "m.ts"),
+    'import { g } from "local-dep";\nexport { g };\n',
+  );
+  return source;
+}
+
+Deno.test("DenoInfoModuleGraphReader: a node_modules link to the project or above it cannot take a file: dependency out of the audit", async () => {
+  let source = "";
+  await withLinkedNodeModules(
+    async (_outer, dir) => {
+      source = await writeFileDependencyProject(dir);
+      await Deno.symlink("..", join(dir, "node_modules", "x"), {
+        type: "dir",
+      });
+      await Deno.symlink(join("..", ".."), join(dir, "node_modules", "y"), {
+        type: "dir",
+      });
+    },
+    async (dir) => {
+      const graph = await readPackageProject(dir);
+      assertEquals(graph.unaudited, [{
+        kind: "package-json",
+        origin: "file:./vendor/local-dep",
+        modules: {
+          "node_modules/local-dep/index.js": await sha256Tagged(source),
+        },
+      }]);
+      assertEquals(graph.installedPackages, [{
+        path: "node_modules/local-dep",
+        version: "1.0.0",
+      }]);
+    },
+  );
+});
+
+Deno.test("DenoInfoModuleGraphReader: a second node_modules link to a file: dependency's target cannot take it out of the audit", async () => {
+  let source = "";
+  await withLinkedNodeModules(
+    async (_outer, dir) => {
+      source = await writeInstalled(
+        join(dir, "vendor", "local-dep"),
+        "local-dep",
+        "1.0.0",
+      );
+      await Deno.mkdir(join(dir, "node_modules"));
+      for (const name of ["aaa", "local-dep", "zzz"]) {
+        await Deno.symlink(
+          join("..", "vendor", "local-dep"),
+          join(dir, "node_modules", name),
+          { type: "dir" },
+        );
+      }
+      await Deno.writeTextFile(
+        join(dir, "package.json"),
+        '{"dependencies":{"local-dep":"file:./vendor/local-dep"}}\n',
+      );
+      await Deno.writeTextFile(
+        join(dir, "m.ts"),
+        'import { g } from "local-dep";\nexport { g };\n',
+      );
+    },
+    async (dir) => {
+      const graph = await readPackageProject(dir);
+      assertEquals(graph.unaudited, [{
+        kind: "package-json",
+        origin: "file:./vendor/local-dep",
+        modules: {
+          "node_modules/local-dep/index.js": await sha256Tagged(source),
+        },
+      }]);
+    },
+  );
+});
+
+Deno.test("DenoInfoModuleGraphReader: a node_modules that cannot be read as a directory refuses rather than audit less", async () => {
+  await withLinkedNodeModules(
+    async (_outer, dir) => {
+      await Deno.writeTextFile(join(dir, "node_modules"), "not a directory\n");
+      await Deno.writeTextFile(join(dir, "package.json"), "{}\n");
+      await Deno.writeTextFile(join(dir, "m.ts"), "export const g = 2;\n");
+    },
+    async (dir) => {
+      const error = await assertRejects(
+        () => readPackageProject(dir),
+        UserError,
+      );
+      assertStringIncludes(error.message, "dependency audit");
+    },
+  );
+});
+
 Deno.test("DenoInfoModuleGraphReader: a node_modules that is a symlink still lists its installed packages", async () => {
   await withLinkedNodeModules(
     async (outer, dir) => {

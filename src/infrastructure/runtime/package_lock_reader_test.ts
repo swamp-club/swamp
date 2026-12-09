@@ -264,6 +264,51 @@ Deno.test("readPackageLockValidity: a packages value that is not an object is no
   });
 });
 
+Deno.test("readPackageLockValidity: a linked package (file:, npm link) matches the version the lock records at its target", async () => {
+  await withTempDir(async (dir) => {
+    await writeLock(
+      dir,
+      v3Lock({
+        "node_modules/local-dep": { resolved: "vendor/local-dep", link: true },
+        "vendor/local-dep": { version: "1.0.0" },
+      }),
+    );
+    const installed = [{ path: "node_modules/local-dep", version: "1.0.0" }];
+    assertEquals(
+      (await readPackageLockValidity(dir, installed, true)).valid,
+      true,
+    );
+    const moved = await readPackageLockValidity(
+      dir,
+      [{ path: "node_modules/local-dep", version: "1.1.0" }],
+      true,
+    );
+    assertEquals(moved.valid, false);
+  });
+});
+
+Deno.test("readPackageLockValidity: a link whose target is outside the lock's keys, or is itself a link, is no lock", async () => {
+  for (
+    const packages of [
+      { "node_modules/a": { resolved: "../elsewhere/a", link: true } },
+      {
+        "node_modules/a": { resolved: "vendor/a", link: true },
+        "vendor/a": { resolved: "vendor/b", link: true, version: "1.0.0" },
+      },
+    ]
+  ) {
+    await withTempDir(async (dir) => {
+      await writeLock(dir, v3Lock(packages));
+      const result = await readPackageLockValidity(
+        dir,
+        [{ path: "node_modules/a", version: "1.0.0" }],
+        true,
+      );
+      assertEquals(result.valid, false);
+    });
+  }
+});
+
 Deno.test("readPackageLockValidity: no installed package found for a bundle that imports installed packages is no lock, with a warning", async () => {
   await withTempDir(async (dir) => {
     await writeLock(dir, v3Lock({ "node_modules/ms": { version: "2.1.3" } }));

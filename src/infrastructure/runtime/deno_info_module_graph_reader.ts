@@ -386,44 +386,54 @@ interface NodeModulesLink {
   spelled: string;
 }
 
-/**
- * a node_modules entry that links outside node_modules (npm's file:, npm link,
- * a linked node_modules) is named by deno info at its target; such modules are
- * spelled back under node_modules so the lock check and the audit see them.
- * Links inside node_modules (Deno's and pnpm's stores) keep their real path.
- */
-async function nodeModulesLinks(
+interface NodeModulesLayout {
+  nodeModules: NodeModulesLink;
+  entries: NodeModulesLink[];
+}
+
+/** deno info names a package linked from outside node_modules at its target */
+async function nodeModulesLayout(
   packageDir: string,
-): Promise<NodeModulesLink[]> {
-  const nodeModules = join(packageDir, "node_modules");
-  const realNodeModules = await realPathIfPresent(nodeModules);
-  if (realNodeModules === undefined) return [];
-  const links: NodeModulesLink[] = realNodeModules === nodeModules
-    ? []
-    : [{ real: realNodeModules, spelled: nodeModules }];
-  const entries = async (dir: string) => {
-    const found: Deno.DirEntry[] = [];
-    for await (const entry of Deno.readDir(dir)) found.push(entry);
-    return found;
-  };
+): Promise<NodeModulesLayout | undefined> {
+  const spelledRoot = join(packageDir, "node_modules");
+  const realRoot = await realPathIfPresent(spelledRoot);
+  if (realRoot === undefined) return undefined;
+  const entries: NodeModulesLink[] = [];
   const consider = async (spelled: string) => {
     const real = await realPathIfPresent(spelled);
-    if (real !== undefined && !isSameOrUnder(real, realNodeModules)) {
-      links.push({ real, spelled });
+    // a link into node_modules, or to it or above it, would claim its files
+    if (
+      real !== undefined && !isSameOrUnder(real, realRoot) &&
+      !isSameOrUnder(realRoot, real)
+    ) {
+      entries.push({ real, spelled });
     }
   };
-  for (const entry of await entries(nodeModules)) {
+  for (const entry of await dirEntries(spelledRoot)) {
     if (entry.name.startsWith(".")) continue;
-    const spelled = join(nodeModules, entry.name);
+    const spelled = join(spelledRoot, entry.name);
     if (entry.name.startsWith("@") && entry.isDirectory) {
-      for (const scoped of await entries(spelled)) {
+      for (const scoped of await dirEntries(spelled)) {
         if (scoped.isSymlink) await consider(join(spelled, scoped.name));
       }
     } else if (entry.isSymlink) {
       await consider(spelled);
     }
   }
-  return links.sort((a, b) => b.real.length - a.real.length);
+  return {
+    nodeModules: { real: realRoot, spelled: spelledRoot },
+    entries: entries.sort((a, b) => b.real.length - a.real.length),
+  };
+}
+
+async function dirEntries(dir: string): Promise<Deno.DirEntry[]> {
+  const found: Deno.DirEntry[] = [];
+  try {
+    for await (const entry of Deno.readDir(dir)) found.push(entry);
+  } catch (error) {
+    throw cannotResolve(dir, error);
+  }
+  return found;
 }
 
 function isSameOrUnder(path: string, root: string): boolean {
@@ -440,16 +450,21 @@ async function realPathIfPresent(path: string): Promise<string | undefined> {
   }
 }
 
+function respelled(real: string, link: NodeModulesLink): string {
+  return link.spelled + real.slice(link.real.length);
+}
+
 function projectModulePaths(
   json: unknown,
-  links: readonly NodeModulesLink[],
+  layout: NodeModulesLayout | undefined,
 ): ProjectModulePath[] {
   return fileModulePaths(json).map((real) => {
-    const link = links.find((l) => isSameOrUnder(real, l.real));
-    return {
-      real,
-      spelled: link ? link.spelled + real.slice(link.real.length) : real,
-    };
+    if (layout === undefined) return { real, spelled: real };
+    if (isSameOrUnder(real, layout.nodeModules.real)) {
+      return { real, spelled: respelled(real, layout.nodeModules) };
+    }
+    const link = layout.entries.find((l) => isSameOrUnder(real, l.real));
+    return { real, spelled: link ? respelled(real, link) : real };
   });
 }
 
@@ -483,9 +498,7 @@ async function installedPackagesOf(
  */
 async function unauditedCodeOf(
   json: unknown,
-  packageProject:
-    | { dir: string; packageJson: unknown; paths: ProjectModulePath[] }
-    | undefined,
+  packageProject: { dir: string; packageJson: unknown } | undefined,
 ): Promise<UnauditedDependency[]> {
   const rootDir = denoInfoRootDir(json);
   const unaudited: UnauditedDependency[] = [];
@@ -503,19 +516,26 @@ async function unauditedCodeOf(
     unaudited.push({ kind: "url", origin: closure.origin, modules });
   }
   if (packageProject) {
+    const paths = fileModulePaths(json);
     for (const dep of nonRegistryDependencies(packageProject.packageJson)) {
-      const prefix = join(packageProject.dir, "node_modules", dep.name) +
-        SEPARATOR;
+      // each dependency is matched at its own link's target, so no other
+      // node_modules entry can take its files out of the audit
+      const spelled = join(packageProject.dir, "node_modules", dep.name);
+      const real = await realPathIfPresent(spelled);
       const modules: Record<string, string> = {};
-      const under = packageProject.paths
-        .filter((p) => p.spelled.startsWith(prefix))
-        .sort((a, b) =>
-          a.spelled < b.spelled ? -1 : a.spelled > b.spelled ? 1 : 0
-        );
-      for (const path of under) {
-        const sha = await fileSha256(path.real);
-        if (sha) {
-          modules[relativeForward(packageProject.dir, path.spelled)] = sha;
+      if (real !== undefined) {
+        const under = paths.filter((p) => p.startsWith(real + SEPARATOR))
+          .sort();
+        for (const path of under) {
+          const sha = await fileSha256(path);
+          if (sha) {
+            modules[
+              relativeForward(
+                packageProject.dir,
+                respelled(path, { real, spelled }),
+              )
+            ] = sha;
+          }
         }
       }
       if (Object.keys(modules).length > 0) {
@@ -619,7 +639,7 @@ export class DenoInfoModuleGraphReader implements ModuleGraphReader {
       : undefined;
     const projectPaths = realPackageDir === undefined
       ? []
-      : projectModulePaths(json, await nodeModulesLinks(realPackageDir));
+      : projectModulePaths(json, await nodeModulesLayout(realPackageDir));
     if (realPackageDir !== undefined && project.packageJsonDir) {
       // read as installed (--node-modules-dir=manual), a bare import names a
       // file in node_modules; name the package installed there instead
@@ -654,7 +674,7 @@ export class DenoInfoModuleGraphReader implements ModuleGraphReader {
     const unaudited = await unauditedCodeOf(
       json,
       realPackageDir !== undefined
-        ? { dir: realPackageDir, packageJson, paths: projectPaths }
+        ? { dir: realPackageDir, packageJson }
         : undefined,
     );
     if (unaudited.length > 0) graph.unaudited = unaudited;

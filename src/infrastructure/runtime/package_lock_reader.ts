@@ -120,7 +120,7 @@ export async function readPackageLockValidity(
         Object.hasOwn(packages, entry.path)
       ? packages[entry.path]
       : undefined;
-    const lockedVersion = isRecord(locked) ? locked.version : undefined;
+    const lockedVersion = lockedVersionOf(packages, locked);
     if (typeof lockedVersion !== "string") {
       return invalid(
         `package-lock.json does not match node_modules: the lock has no ` +
@@ -136,6 +136,23 @@ export async function readPackageLockValidity(
     }
   }
   return { valid: true, lockPath };
+}
+
+/** npm records a linked package (file:, npm link) at its link's target */
+function lockedVersionOf(
+  packages: Record<string, unknown>,
+  locked: unknown,
+): unknown {
+  if (!isRecord(locked)) return undefined;
+  if (locked.link !== true) return locked.version;
+  const target = locked.resolved;
+  if (typeof target !== "string" || !isSafeLockKey(target)) return undefined;
+  const resolved = Object.hasOwn(packages, target)
+    ? packages[target]
+    : undefined;
+  return isRecord(resolved) && resolved.link !== true
+    ? resolved.version
+    : undefined;
 }
 
 /**
