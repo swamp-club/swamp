@@ -518,9 +518,16 @@ const defaultProcessProbe: ProcessProbe = {
       if (!success || !/\sPATH=/.test(text)) return undefined;
       const env: Record<string, string> = {};
       for (const name of ["SWAMP_REPO_DIR", "SWAMP_DATASTORE"]) {
-        const found = [...text.matchAll(new RegExp(`\\s${name}=(\\S*)`, "g"))];
-        // the command's own text can carry the name; then it cannot be told
+        const found = [
+          ...text.matchAll(new RegExp(`\\s${name}=(\\S*)(?:\\s+(\\S+))?`, "g")),
+        ];
+        // the command's own text can carry the name, and a value with a space
+        // reads as more words: neither can be told apart
         if (found.length > 1) return undefined;
+        const next = found[0]?.[2];
+        if (next !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(next)) {
+          return undefined;
+        }
         if (found.length === 1) env[name] = found[0][1];
       }
       return env;

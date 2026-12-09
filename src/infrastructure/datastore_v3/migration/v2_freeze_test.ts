@@ -412,7 +412,7 @@ function scopeProbe(
 function scopeFor(keysByRepo: Record<string, string[] | undefined>) {
   return {
     repoDir: at("mine"),
-    datastoreKeys: new Set(["fs|/data/shared", "s3|bucket|v2"]),
+    datastoreKeys: new Set(["fs|/data/shared", "bucket|bucket|v2"]),
     ownCommitsDbs: new Set([DB]),
     datastoreKeysOf: (repo: string) => Promise.resolve(keysByRepo[repo]),
   };
@@ -460,7 +460,7 @@ Deno.test("processesInScope: a process in another repo on another datastore does
     ],
     scopeFor({
       [at("other")]: ["fs|/data/elsewhere"],
-      [at("twin")]: ["s3|bucket|v2"],
+      [at("twin")]: ["bucket|bucket|v2"],
       [at("broken")]: undefined,
     }),
     scopeProbe(

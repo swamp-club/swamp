@@ -149,7 +149,7 @@ export function scopedSwampScan(
     scope ??= migrationProcessScope(repoDir, runId).catch(() => undefined);
     const rows = await scanForOtherSwampProcesses();
     const built = await scope;
-    // without a scope every swamp process counts, as before
+    // without a scope every swamp process counts
     return built === undefined ? rows : await processesInScope(rows, built);
   };
 }

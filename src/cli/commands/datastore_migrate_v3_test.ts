@@ -452,6 +452,13 @@ Deno.test("datastore migrate-v3: after a cutover, the scan ignores this repo's o
   assertEquals(scope.ownCommitsDbs.size, 1);
   const [db] = [...scope.ownCommitsDbs];
   const repo = await Deno.realPath(store.repoDir);
+  // a repo of its own on a datastore of its own: its process cannot write here
+  const unrelated = join(repo, "..", `unrelated-${crypto.randomUUID()}`);
+  await Deno.mkdir(unrelated);
+  await Deno.writeTextFile(
+    join(unrelated, ".swamp.yaml"),
+    "swampVersion: test\n",
+  );
   const kept = await processesInScope(
     [
       {
@@ -460,8 +467,22 @@ Deno.test("datastore migrate-v3: after a cutover, the scan ignores this repo's o
         args: `swamp __swamp_v3_replication_supervisor --db ${db}`,
       },
       { pid: 900002, ppid: 1, args: `swamp data list --repo-dir ${repo}` },
+      {
+        pid: 900003,
+        ppid: 1,
+        args: `swamp data list --repo-dir ${await Deno.realPath(unrelated)}`,
+      },
     ],
     scope,
+    // in-process: no ps; the rows' places come from their arguments alone
+    {
+      cwdOf: () => Promise.resolve(undefined),
+      envOf: () => Promise.resolve({}),
+      realPath: (path) => Deno.realPath(path).catch(() => undefined),
+      isFile: (path) =>
+        Deno.stat(path).then((s) => s.isFile).catch(() => false),
+    },
   );
   assertEquals(kept.map((r) => r.pid), [900002]);
+  await Deno.remove(unrelated, { recursive: true });
 });
