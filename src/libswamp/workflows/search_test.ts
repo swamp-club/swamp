@@ -426,3 +426,20 @@ Deno.test("readDefinitionTypeEntries: marks auto-definitions and falls back to f
     [{ id: "a-id", name: "a", type: "command/shell" }],
   );
 });
+
+Deno.test("workflowSearch: definitions that cannot be read leave typesFromDefinitions off and the search still answers", async () => {
+  const data = await completedOf(makeDeps({
+    findDefinitions: () => Promise.reject(new Error("EACCES: models/x.yaml")),
+  }));
+  assertEquals(data.results.map((r) => r.name), ["deploy", "test"]);
+  assertEquals(
+    data.results.every((r) => r.typesFromDefinitions === undefined),
+    true,
+  );
+  assertEquals(
+    filterWorkflowSearchItems(data.results, "uses:@swamp/aws/ec2").map((r) =>
+      r.name
+    ),
+    ["deploy"],
+  );
+});

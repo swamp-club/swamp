@@ -242,7 +242,7 @@ export const workflowSearchCommand = withRemoteOptions(
     )
     .example("Filter by tag", "swamp workflow search deploy tag:team=platform")
     .example(
-      "Workflows whose steps call a behavior, a type (directly or through a behavior of it) or a workflow",
+      "Workflows whose steps call a behavior, workflow or type (directly or via a behavior of that type)",
       "swamp workflow search uses:@swamp/aws/ec2",
     )
     .example(

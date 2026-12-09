@@ -519,6 +519,8 @@ function unresolvedText(unresolved: UnresolvedDefinitionTypes): string {
           : "over a scan limit";
       case "timed_out":
         return "timed out";
+      case "managed_config":
+        return "managed config";
       default:
         return "could not be read";
     }
@@ -529,18 +531,21 @@ function unresolvedText(unresolved: UnresolvedDefinitionTypes): string {
 /** workspaces searched only in part, which the shared footer cannot name */
 export function crossWorkspaceUnsearchedFooter(
   scanned: readonly CrossWorkspaceWorkflowScanned[],
+  options: { readonly unresolvedTypes?: boolean } = {},
 ): string[] {
+  const withUnresolved = options.unresolvedTypes ?? true;
+  const unresolvedOf = (s: CrossWorkspaceWorkflowScanned) =>
+    withUnresolved ? s.unresolvedDefinitionTypes : undefined;
   const partial = scanned.filter((s) =>
-    s.unsearched !== undefined || s.unresolvedDefinitionTypes !== undefined
+    s.unsearched !== undefined || unresolvedOf(s) !== undefined
   );
   if (partial.length === 0) return [];
   const lines = [yellow("Not searched:")];
   for (const s of partial) {
+    const unresolved = unresolvedOf(s);
     const what = [
       ...(s.unsearched ?? []).map(unsearchedText),
-      ...(s.unresolvedDefinitionTypes !== undefined
-        ? [unresolvedText(s.unresolvedDefinitionTypes)]
-        : []),
+      ...(unresolved !== undefined ? [unresolvedText(unresolved)] : []),
     ].join(", ");
     lines.push(`${INDENT_2}${esc(s.workspace)}: ${what}`);
   }
@@ -760,7 +765,10 @@ class PlainCrossWorkspaceWorkflowSearchRenderer
           fileKind: "workflow",
           workspaceFiltered:
             parseWorkflowQuery(e.data.query).workspaces.length > 0,
-          extraFooter: crossWorkspaceUnsearchedFooter(e.data.scanned),
+          // a plain list cannot be re-queried, so the note matters only to a uses: query
+          extraFooter: crossWorkspaceUnsearchedFooter(e.data.scanned, {
+            unresolvedTypes: parseWorkflowQuery(e.data.query).uses.length > 0,
+          }),
         });
       },
       error: (e) => {

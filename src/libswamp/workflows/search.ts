@@ -49,7 +49,7 @@ import {
   WORKFLOW_SEARCH_FOREIGN_FILTERS,
 } from "../../domain/workspace/search_scope_warnings.ts";
 
-// tags, references, dynamicReferences and workspace are absent from an older serve's reply
+// tags, references, typesFromDefinitions, dynamicReferences and workspace are absent from an older serve's reply
 export interface WorkflowSearchItem {
   id: string;
   name: string;
@@ -164,9 +164,18 @@ export async function* workflowSearch(
           "swamp.workflow.search.definition_types",
           {},
           async (span) => {
-            const entries = await findDefinitions();
-            span.setAttribute("definitions.count", entries.length);
-            return DefinitionTypeLookup.of(entries);
+            try {
+              const entries = await findDefinitions();
+              span.setAttribute("definitions.count", entries.length);
+              return DefinitionTypeLookup.of(entries);
+            } catch (error) {
+              // a search with no uses: filter must not fail on one unreadable definition
+              ctx.logger
+                .warn`Definitions could not be read, so uses:<type> matched only types steps name directly: ${
+                String(error)
+              }`;
+              return undefined;
+            }
           },
         ),
       ]);

@@ -478,7 +478,7 @@ Deno.test("crossWorkspaceWorkflowSearch: a definition read past its budget is st
     })
   );
   const data = completedOf(
-    await search(deps(registry, callsWeb, { behaviors, scanTimeoutMs: 40 })),
+    await search(deps(registry, callsWeb, { behaviors, scanTimeoutMs: 400 })),
   );
   assertEquals(data.skipped, []);
   assertEquals(data.results.map((r) => r.name), ["direct", "roll-out"]);

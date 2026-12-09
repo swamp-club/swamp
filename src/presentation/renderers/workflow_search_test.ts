@@ -951,3 +951,31 @@ Deno.test("cross-workspace workflow output: a workspace whose definitions were n
     "  slow: definitions, so uses:<type> matched only types steps name directly (timed out)",
   ]);
 });
+
+Deno.test("crossWorkspaceUnsearchedFooter: the unresolved-types note can be left out, keeping unsearched folders, and names managed config", () => {
+  const scanned = [
+    {
+      workspace: "managed",
+      brokenFiles: 0,
+      matched: 1,
+      unresolvedDefinitionTypes: { reason: "managed_config" as const },
+    },
+    {
+      workspace: "partial",
+      brokenFiles: 0,
+      matched: 1,
+      unsearched: [{ kind: "pulled_extensions" as const }],
+      unresolvedDefinitionTypes: { reason: "unreadable" as const },
+    },
+  ];
+  assertEquals(
+    crossWorkspaceUnsearchedFooter(scanned, { unresolvedTypes: false }).map(
+      stripAnsiCode,
+    ),
+    ["Not searched:", "  partial: workflows from pulled extensions"],
+  );
+  assertStringIncludes(
+    crossWorkspaceUnsearchedFooter(scanned).map(stripAnsiCode)[1],
+    "(managed config)",
+  );
+});

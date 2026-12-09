@@ -414,7 +414,6 @@ Deno.test("crossWorkspaceWorkflowSearch: uses:<type> follows a step's definition
       ["backup", ["@swamp/aws/rds"]],
       ["deploy-web", []],
     ]);
-    // warm: both kinds of row exist, and the workflow file is untouched
     assertEquals(await uses("uses:@swamp/aws/rds"), [
       ["backup", ["@swamp/aws/rds"]],
     ]);
