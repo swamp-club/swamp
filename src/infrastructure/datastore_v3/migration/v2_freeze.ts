@@ -19,7 +19,7 @@
 
 import { UserError } from "../../../domain/errors.ts";
 import type { V2Manifest } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 import { FileLock, readLockFileState } from "../../persistence/file_lock.ts";
 
 export interface ProcessRow {
@@ -345,3 +345,115 @@ export async function holdV2GlobalLock(
   }
   return lock;
 }
+
+/** what a migration step's scan counts: this repo and its datastores */
+export interface SwampProcessScope {
+  /** this repo, canonical */
+  readonly repoDir: string;
+  /** identity keys of every datastore this run can write: v2's and v3's */
+  readonly datastoreKeys: ReadonlySet<string>;
+  /** this repo's v3 commits databases, canonical: its own supervisor's --db */
+  readonly ownCommitsDbs: ReadonlySet<string>;
+  /** the datastore keys another repo's config names; undefined if unreadable */
+  datastoreKeysOf(repoDir: string): Promise<readonly string[] | undefined>;
+}
+
+export interface ProcessProbe {
+  /** the process's working directory; undefined when it cannot be read */
+  cwdOf(pid: number): Promise<string | undefined>;
+  realPath(path: string): Promise<string | undefined>;
+  isFile(path: string): Promise<boolean>;
+}
+
+const SUPERVISOR_ARG = "__swamp_v3_replication_supervisor";
+
+function argValue(args: string, flag: string): string | undefined {
+  const match = args.match(
+    new RegExp(`(?:^|\\s)${flag}(?:=|\\s+)("([^"]*)"|'([^']*)'|(\\S+))`),
+  );
+  return match === null ? undefined : match[2] ?? match[3] ?? match[4];
+}
+
+async function repoRootOf(
+  dir: string,
+  probe: ProcessProbe,
+): Promise<string | undefined> {
+  for (let at = dir;;) {
+    if (await probe.isFile(join(at, ".swamp.yaml"))) return at;
+    const parent = dirname(at);
+    if (parent === at) return undefined;
+    at = parent;
+  }
+}
+
+/**
+ * keeps the processes that can write this repo's datastores; one that cannot
+ * be placed counts, so the scan stays closed where it cannot see
+ */
+export async function processesInScope(
+  rows: readonly ProcessRow[],
+  scope: SwampProcessScope,
+  probe: ProcessProbe = defaultProcessProbe,
+): Promise<ProcessRow[]> {
+  const kept: ProcessRow[] = [];
+  for (const row of rows) {
+    if (row.args.includes(SUPERVISOR_ARG)) {
+      const db = argValue(row.args, "--db");
+      const real = db === undefined ? undefined : await probe.realPath(db);
+      if (real !== undefined && scope.ownCommitsDbs.has(real)) continue;
+    }
+    const named = argValue(row.args, "--repo-dir");
+    const dir = named ?? await probe.cwdOf(row.pid);
+    const real = dir === undefined ? undefined : await probe.realPath(dir);
+    const root = real === undefined ? undefined : await repoRootOf(real, probe);
+    if (root === undefined || root === scope.repoDir) {
+      kept.push(row);
+      continue;
+    }
+    const keys = await scope.datastoreKeysOf(root);
+    if (
+      keys === undefined || keys.some((key) => scope.datastoreKeys.has(key))
+    ) {
+      kept.push(row);
+    }
+  }
+  return kept;
+}
+
+const defaultProcessProbe: ProcessProbe = {
+  async cwdOf(pid) {
+    try {
+      if (Deno.build.os === "linux") {
+        return await Deno.readLink(`/proc/${pid}/cwd`);
+      }
+      if (Deno.build.os !== "darwin") return undefined;
+      const { success, stdout } = await new Deno.Command("lsof", {
+        args: ["-a", "-p", String(pid), "-d", "cwd", "-Fn"],
+        stdout: "piped",
+        stderr: "null",
+        signal: AbortSignal.timeout(10_000),
+      }).output();
+      if (!success) return undefined;
+      const line = new TextDecoder().decode(stdout).split("\n").find((l) =>
+        l.startsWith("n")
+      );
+      return line?.slice(1);
+    } catch {
+      return undefined;
+    }
+  },
+  async realPath(path) {
+    try {
+      return await Deno.realPath(path);
+    } catch {
+      return undefined;
+    }
+  },
+  async isFile(path) {
+    try {
+      return (await Deno.stat(path)).isFile;
+    } catch {
+      return false;
+    }
+  },
+};

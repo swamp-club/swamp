@@ -25,6 +25,8 @@ import {
   otherSwampProcesses,
   parseProcessTable,
   parseWindowsProcessList,
+  processesInScope,
+  type ProcessRow,
   scanForOtherSwampProcesses,
 } from "./v2_freeze.ts";
 
@@ -384,4 +386,82 @@ Deno.test("scanForOtherSwampProcesses: a listing killed by the timeout refuses a
     FreezeRefusedError,
     "longer than 20 ms",
   );
+});
+
+function scopeProbe(cwds: Record<number, string>, repos: string[]) {
+  return {
+    cwdOf: (pid: number) => Promise.resolve(cwds[pid]),
+    realPath: (path: string) => Promise.resolve(path),
+    isFile: (path: string) =>
+      Promise.resolve(repos.some((repo) => path === `${repo}/.swamp.yaml`)),
+  };
+}
+
+function scopeFor(keysByRepo: Record<string, string[] | undefined>) {
+  return {
+    repoDir: "/repos/mine",
+    datastoreKeys: new Set(["fs|/data/shared", "s3|bucket|v2"]),
+    ownCommitsDbs: new Set(["/tmp/swamp-501/mine/commits.db"]),
+    datastoreKeysOf: (repo: string) => Promise.resolve(keysByRepo[repo]),
+  };
+}
+
+const row = (pid: number, args: string): ProcessRow => ({
+  pid,
+  ppid: 1,
+  args,
+});
+
+Deno.test("processesInScope: this repo's own replication supervisor is not counted, by its --db, on any listing (swamp-club#5595)", async () => {
+  const kept = await processesInScope(
+    [
+      row(
+        10,
+        "/usr/local/bin/swamp __swamp_v3_replication_supervisor --db /tmp/swamp-501/mine/commits.db --idle-ms 300000",
+      ),
+      row(
+        11,
+        'C:\\swamp.exe __swamp_v3_replication_supervisor --db "/tmp/swamp-501/mine/commits.db" --tick-ms 1000',
+      ),
+      // another repo's supervisor is placed like any other process
+      row(
+        12,
+        "swamp __swamp_v3_replication_supervisor --db /tmp/swamp-501/other/commits.db",
+      ),
+    ],
+    scopeFor({}),
+    scopeProbe({ 12: "/repos/mine" }, ["/repos/mine"]),
+  );
+  assertEquals(kept.map((r) => r.pid), [12]);
+});
+
+Deno.test("processesInScope: a process in another repo on another datastore does not count; this repo, the same datastore, and anything unplaced do (swamp-club#5595)", async () => {
+  const kept = await processesInScope(
+    [
+      row(1, "swamp workflow run x"), // another repo, another datastore
+      row(2, "swamp model method run y"), // this repo
+      row(3, "swamp data list"), // another checkout of the same datastore
+      row(4, "swamp serve"), // a working directory it cannot read
+      row(5, "swamp data get"), // a repo whose config it cannot read
+      row(6, "swamp auth whoami"), // in no repo at all
+      row(7, "swamp data list --repo-dir /repos/mine"), // named, not cwd
+    ],
+    scopeFor({
+      "/repos/other": ["fs|/data/elsewhere"],
+      "/repos/twin": ["s3|bucket|v2"],
+      "/repos/broken": undefined,
+    }),
+    scopeProbe(
+      {
+        1: "/repos/other/sub",
+        2: "/repos/mine",
+        3: "/repos/twin",
+        5: "/repos/broken",
+        6: "/home/me",
+        7: "/repos/other",
+      },
+      ["/repos/mine", "/repos/other", "/repos/twin", "/repos/broken"],
+    ),
+  );
+  assertEquals(kept.map((r) => r.pid), [2, 3, 4, 5, 6, 7]);
 });

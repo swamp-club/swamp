@@ -291,6 +291,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Runs df with fixed arguments on a directory path to read free space; nothing else is passed in.",
     "src/infrastructure/datastore_v3/migration/v2_freeze.ts: defaultRun":
       "Runs ps with fixed arguments to list processes; nothing is passed in.",
+    "src/infrastructure/datastore_v3/migration/v2_freeze.ts: defaultProcessProbe":
+      "Runs lsof with fixed arguments and a process id to read that process's working directory; nothing else is passed in.",
     "src/cli/commands/app.ts: runVite":
       "Runs the app's own Vite through node with fixed arguments; only NO_COLOR is passed in, never a value derived from an expression.",
     "src/cli/commands/datastore_setup.ts: datastoreSetupCommand":

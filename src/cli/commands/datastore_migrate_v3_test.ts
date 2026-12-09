@@ -33,6 +33,8 @@ import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { v2StoreFixture } from "../../infrastructure/datastore_v3/migration/v2_store_fixture.ts";
 import { createDatastoreMigrateV3Command } from "./datastore_migrate_v3.ts";
+import { migrationProcessScope } from "../migrate_v3_process_scope.ts";
+import { processesInScope } from "../../infrastructure/datastore_v3/migration/v2_freeze.ts";
 
 await initializeLogging({});
 
@@ -431,4 +433,35 @@ Deno.test("datastore migrate-v3: finish refuses a run that switched no bucket da
     Error,
     "for a bucket datastore",
   );
+});
+
+Deno.test("datastore migrate-v3: after a cutover, the scan ignores this repo's own replication supervisor and still counts a process in the repo (swamp-club#5595)", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 100, keep: 10 },
+  ]);
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date(0).toISOString(),
+  });
+  const target = join(store.repoDir, "v3");
+  const common = ["--repo-dir", store.repoDir, "--run", "scope"];
+  await migrateV3(["rehearse", "--target", target, ...common]);
+  await migrateV3(["cutover", "--target", target, ...common]);
+
+  const scope = await migrationProcessScope(store.repoDir, "scope");
+  assertEquals(scope.ownCommitsDbs.size, 1);
+  const [db] = [...scope.ownCommitsDbs];
+  const repo = await Deno.realPath(store.repoDir);
+  const kept = await processesInScope(
+    [
+      {
+        pid: 900001,
+        ppid: 1,
+        args: `swamp __swamp_v3_replication_supervisor --db ${db}`,
+      },
+      { pid: 900002, ppid: 1, args: `swamp data list --repo-dir ${repo}` },
+    ],
+    scope,
+  );
+  assertEquals(kept.map((r) => r.pid), [900002]);
 });
