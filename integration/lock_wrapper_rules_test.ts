@@ -33,7 +33,6 @@ function lockMembers(source: string): string[] {
     .map((m) => m[1]).sort();
 }
 
-/** the members `withCoreLockErrors` forwards to the extension's lock */
 function forwarded(source: string): string[] {
   const body = source.match(
     /export function withCoreLockErrors\([\s\S]*?\n\}/,
