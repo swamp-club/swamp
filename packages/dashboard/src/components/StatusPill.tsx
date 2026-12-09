@@ -32,11 +32,14 @@ const STYLED_STATUSES = new Set([
   "idle",
 ]);
 
-export function StatusPill({ status }: { status: string }) {
+/** `label` replaces the text when `status` only picks the colour. */
+export function StatusPill(
+  { status, label }: { status: string; label?: string },
+) {
   const variant = STYLED_STATUSES.has(status) ? status : "pending";
   return (
     <span className={`status-pill status-pill--${variant}`}>
-      {status}
+      {label ?? status}
     </span>
   );
 }

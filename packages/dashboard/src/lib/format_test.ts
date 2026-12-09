@@ -23,6 +23,7 @@ import {
   formatCompactCount,
   formatCount,
   formatDuration,
+  formatLatency,
   formatRelativeTime,
   pluralize,
 } from "./format.ts";
@@ -77,4 +78,13 @@ Deno.test("formatAbsoluteTime: UTC without milliseconds", () => {
     formatAbsoluteTime("2026-10-12T14:03:22.123Z"),
     "2026-10-12 14:03:22 UTC",
   );
+});
+
+Deno.test("formatLatency: rounds a check's latency for display", () => {
+  assertEquals(formatLatency(0.3873090000124648), "<1ms");
+  assertEquals(formatLatency(4.2172), "4.2ms");
+  assertEquals(formatLatency(38.4), "38ms");
+  assertEquals(formatLatency(1_520), "1.5s");
+  assertEquals(formatLatency(undefined), "—");
+  assertEquals(formatLatency(-1), "—");
 });
