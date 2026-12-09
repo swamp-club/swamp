@@ -31,8 +31,12 @@ import { ensureDirSync } from "@std/fs";
 import { stringify as stringifyYaml } from "@std/yaml";
 import {
   type CatalogRow,
+  type CatalogRowSource,
   CatalogStore,
+  ITERATE_PAGE_SIZE,
+  MAX_OPEN_SNAPSHOTS,
 } from "../../infrastructure/persistence/catalog_store.ts";
+import { withSpan } from "../../infrastructure/tracing/mod.ts";
 import { FileSystemUnifiedDataRepository } from "../../infrastructure/persistence/unified_data_repository.ts";
 import {
   computeLatestFlags,
@@ -5592,13 +5596,28 @@ function seedModelIdentities(catalog: CatalogStore): void {
   }));
 }
 
+function spyRowSources(
+  catalog: CatalogStore,
+  spy: (source: CatalogRowSource) => void,
+): void {
+  spy(catalog);
+  const openReadSnapshot = catalog.openReadSnapshot.bind(catalog);
+  catalog.openReadSnapshot = () => {
+    const snapshot = openReadSnapshot();
+    if (snapshot) spy(snapshot);
+    return snapshot;
+  };
+}
+
 function recordedFilters(catalog: CatalogStore): string[] {
   const filters: string[] = [];
-  const original = catalog.iterateFiltered.bind(catalog);
-  catalog.iterateFiltered = (where, params) => {
-    filters.push(where);
-    return original(where, params);
-  };
+  spyRowSources(catalog, (source) => {
+    const original = source.iterateFiltered.bind(source);
+    source.iterateFiltered = (where, params) => {
+      filters.push(where);
+      return original(where, params);
+    };
+  });
   return filters;
 }
 
@@ -8493,14 +8512,16 @@ Deno.test("DataQueryService.refreshTypes: removes a refreshed type's rows a pull
 /** the WHERE clauses each catalog read is given; a whole-catalog read throws */
 function spyCatalogReads(catalog: CatalogStore): string[] {
   const clauses: string[] = [];
-  const iterateFiltered = catalog.iterateFiltered.bind(catalog);
-  catalog.iterate = () => {
-    throw new Error("read the whole catalog");
-  };
-  catalog.iterateFiltered = (whereClause, params) => {
-    clauses.push(whereClause);
-    return iterateFiltered(whereClause, params);
-  };
+  spyRowSources(catalog, (source) => {
+    const iterateFiltered = source.iterateFiltered.bind(source);
+    source.iterate = () => {
+      throw new Error("read the whole catalog");
+    };
+    source.iterateFiltered = (whereClause, params) => {
+      clauses.push(whereClause);
+      return iterateFiltered(whereClause, params);
+    };
+  });
   return clauses;
 }
 
@@ -8692,4 +8713,215 @@ Deno.test("createQueryEnvironment: a query predicate cannot read the clock", () 
   ) {
     assertEquals(env.check(predicate).valid, false, predicate);
   }
+});
+
+function setupYieldingTest(sliceMs = 0): {
+  catalog: CatalogStore;
+  service: DataQueryService;
+  dir: string;
+} & Disposable {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-yield-test-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  catalog.markPopulated();
+  const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  const service = new DataQueryService(catalog, dataRepo, {
+    matchSliceMs: sliceMs,
+  });
+  return { catalog, service, dir, ...cleanupOnDispose(catalog, dir) };
+}
+
+function seedItems(catalog: CatalogStore, count: number): void {
+  for (let i = 0; i < count; i++) {
+    catalog.upsert(
+      makeRow({ data_name: `item-${i}`, id: crypto.randomUUID() }),
+    );
+  }
+}
+
+/** the order a timer set before the query and the query itself finish in */
+async function timerOrder(
+  service: DataQueryService,
+  predicate: string,
+): Promise<string[]> {
+  const order: string[] = [];
+  const timer = new Promise<void>((resolve) =>
+    setTimeout(() => {
+      order.push("timer");
+      resolve();
+    }, 0)
+  );
+  await service.query(predicate, { select: "name" });
+  order.push("query");
+  await timer;
+  return order;
+}
+
+Deno.test("DataQueryService.query: a broad query yields the event loop while it walks the catalog", async () => {
+  using t = setupYieldingTest();
+  seedItems(t.catalog, 50);
+  assertEquals(await timerOrder(t.service, 'name != ""'), ["timer", "query"]);
+
+  // the same walk without a slice to give up holds the loop to the end
+  using unyielding = setupYieldingTest(Infinity);
+  seedItems(unyielding.catalog, 50);
+  assertEquals(await timerOrder(unyielding.service, 'name != ""'), [
+    "query",
+    "timer",
+  ]);
+});
+
+Deno.test("DataQueryService.query: a broad query without select yields through hydration and returns every match", async () => {
+  using t = setupYieldingTest();
+  seedItems(t.catalog, 20);
+  const order: string[] = [];
+  const timer = new Promise<void>((resolve) =>
+    setTimeout(() => {
+      order.push("timer");
+      resolve();
+    }, 0)
+  );
+  const results = await t.service.query('name != ""') as DataRecord[];
+  order.push("query");
+  await timer;
+  assertEquals(order, ["timer", "query"]);
+  assertEquals(results.length, 20);
+});
+
+Deno.test("DataQueryService.query: writes landing while a query walks leave its result as the catalog stood when it began", async () => {
+  // past one page, so the walk reads the catalog again after the writes
+  using t = setupYieldingTest(Infinity);
+  const count = ITERATE_PAGE_SIZE + 20;
+  seedItems(t.catalog, count);
+  t.catalog.upsert(makeRow({ data_name: "flip", id: crypto.randomUUID() }));
+  const select = 'name + "@" + string(version)';
+  const before = (t.service.querySync('name != ""', { select }) as string[])
+    .sort();
+
+  // the writes a serve request would make while the walk yields
+  let wrote = false;
+  spyRowSources(t.catalog, (source) => {
+    const original = source.iterateFiltered.bind(source);
+    source.iterateFiltered = function* (where, params) {
+      for (const row of original(where, params)) {
+        yield row;
+        if (wrote) continue;
+        wrote = true;
+        t.catalog.upsertNewVersion(
+          makeRow({ data_name: "flip", id: crypto.randomUUID(), version: 2 }),
+        );
+        // replaced, so its rowid moves past the rows still to be read
+        t.catalog.upsert(
+          makeRow({ data_name: "item-0", id: crypto.randomUUID(), size: 9 }),
+        );
+        t.catalog.removeVersion(
+          "",
+          "test-model",
+          "model-001",
+          `item-${count - 1}`,
+          1,
+          computeLatestFlags,
+        );
+        t.catalog.upsert(
+          makeRow({ data_name: "added", id: crypto.randomUUID() }),
+        );
+      }
+    };
+  });
+  const during = await t.service.query('name != ""', { select }) as string[];
+  assert(wrote);
+  assertEquals(during.slice().sort(), before);
+
+  const after = await t.service.query('name != ""', { select }) as string[];
+  assert(after.includes("flip@2"));
+  assert(!after.includes("flip@1"));
+  assert(!after.includes(`item-${count - 1}@1`));
+  assert(after.includes("added@1"));
+});
+
+Deno.test("DataQueryService.query: a walk that fails mid-catalog surfaces its own error and releases the snapshot", async () => {
+  using t = setupYieldingTest();
+  seedItems(t.catalog, 10);
+  spyRowSources(t.catalog, (source) => {
+    const original = source.iterateFiltered.bind(source);
+    source.iterateFiltered = function* (where, params) {
+      let read = 0;
+      for (const row of original(where, params)) {
+        if (++read > 3) throw new Error("catalog page unreadable");
+        yield row;
+      }
+    };
+  });
+  await assertRejects(
+    () => t.service.query('name != ""', { select: "name" }),
+    Error,
+    "catalog page unreadable",
+  );
+  assertEquals(t.catalog.snapshotConnections, { open: 0, idle: 1 });
+});
+
+Deno.test("DataQueryService.query: a query its limit stops early releases the snapshot", async () => {
+  using t = setupYieldingTest();
+  seedItems(t.catalog, 10);
+  const results = await t.service.query('name != ""', {
+    select: "name",
+    limit: 2,
+  });
+  assertEquals(results.length, 2);
+  assertEquals(t.catalog.snapshotConnections, { open: 0, idle: 1 });
+});
+
+Deno.test("DataQueryService.query: past the open-snapshot cap a query reads the live catalog, records it, and returns every match", async () => {
+  await withCapturedSpans(async (spans) => {
+    using t = setupYieldingTest();
+    seedItems(t.catalog, 10);
+    const held = Array.from(
+      { length: MAX_OPEN_SNAPSHOTS },
+      () => t.catalog.openReadSnapshot(),
+    );
+    try {
+      const results = await withSpan(
+        "test.capped",
+        {},
+        () => t.service.query('name != ""', { select: "name" }),
+      );
+      assertEquals(results.length, 10);
+      assertEquals(
+        findSpan(spans, "test.capped").attributes[
+          "swamp.data.query.catalog_read"
+        ],
+        "live",
+      );
+    } finally {
+      for (const snapshot of held) snapshot?.[Symbol.dispose]();
+    }
+    await withSpan(
+      "test.snapshot",
+      {},
+      () => t.service.query('name != ""', { select: "name" }),
+    );
+    assertEquals(
+      findSpan(spans, "test.snapshot").attributes[
+        "swamp.data.query.catalog_read"
+      ],
+      "snapshot",
+    );
+  });
+});
+
+Deno.test("DataQueryService.query: an in-memory catalog answers as querySync does, without a snapshot", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-memory-test-" });
+  const catalog = new CatalogStore(":memory:");
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  catalog.markPopulated();
+  seedItems(catalog, 10);
+  const service = new DataQueryService(
+    catalog,
+    new FileSystemUnifiedDataRepository(dir, undefined, catalog),
+    { matchSliceMs: 0 },
+  );
+  assertEquals(
+    await service.query('name != ""', { select: "name" }),
+    service.querySync('name != ""', { select: "name" }),
+  );
+  assertEquals(catalog.snapshotConnections, { open: 0, idle: 0 });
 });

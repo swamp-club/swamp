@@ -31,8 +31,11 @@ import {
   CATALOG_COLUMNS,
   CATALOG_SCHEMA_VERSION,
   type CatalogRow,
+  CatalogSnapshotClosedError,
   CatalogStore,
   ITERATE_PAGE_SIZE,
+  MAX_IDLE_SNAPSHOTS,
+  MAX_OPEN_SNAPSHOTS,
   type RenameForwardRow,
 } from "./catalog_store.ts";
 import { computeLatestFlags } from "../../domain/data/data_query_service.ts";
@@ -3711,6 +3714,228 @@ Deno.test("CatalogStore.removeVanishedAndUpsert: removes and writes in one trans
       ["1:new-1:1"],
     );
     assertEquals(store.isPopulated(), true);
+  } finally {
+    store.close();
+  }
+});
+
+function snapshotKeys(rows: Iterable<CatalogRow>): string[] {
+  return [...rows].map((row) =>
+    `${row.data_name}@${row.version}:${row.is_latest}`
+  ).sort();
+}
+
+Deno.test("CatalogStore.openReadSnapshot: writes committed after it opens are unseen by its pages", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (let i = 0; i < ITERATE_PAGE_SIZE + 5; i++) {
+      store.upsert(makeRow({ data_name: `item-${i}`, id: `id-${i}` }));
+    }
+    store.upsert(makeRow({ data_name: "flip", id: "flip-1" }));
+    const before = snapshotKeys(store.iterate());
+
+    const snapshot = store.openReadSnapshot();
+    assert(snapshot);
+    try {
+      const rows = snapshot.iterate();
+      const first = rows.next();
+      assert(!first.done);
+      store.upsertNewVersion(
+        makeRow({ data_name: "flip", id: "flip-2", version: 2 }),
+      );
+      // replaced, so its rowid moves past the rows still to be read
+      store.upsert(makeRow({ data_name: "item-0", id: "id-0", size: 9 }));
+      store.removeVersion(
+        "",
+        "test-model",
+        "model-001",
+        `item-${ITERATE_PAGE_SIZE}`,
+        1,
+        computeLatestFlags,
+      );
+      assertEquals(snapshotKeys([first.value, ...rows]), before);
+      assertEquals(
+        snapshotKeys(snapshot.iterateFiltered("is_latest = ?", [1])),
+        before.filter((key) => key.endsWith(":1")),
+      );
+    } finally {
+      snapshot[Symbol.dispose]();
+    }
+    assert(snapshotKeys(store.iterate()).includes("flip@2:1"));
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.openReadSnapshot: a disposed snapshot's connection is pooled and reused", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.upsert(makeRow());
+    const first = store.openReadSnapshot();
+    assert(first);
+    assertEquals(store.snapshotConnections, { open: 1, idle: 0 });
+    first[Symbol.dispose]();
+    first[Symbol.dispose]();
+    assertEquals(store.snapshotConnections, { open: 0, idle: 1 });
+
+    const second = store.openReadSnapshot();
+    assert(second);
+    assertEquals(store.snapshotConnections, { open: 1, idle: 0 });
+    store.upsert(makeRow({ data_name: "later", id: "later" }));
+    assertEquals([...second.iterate()].length, 1);
+    second[Symbol.dispose]();
+    using third = store.openReadSnapshot();
+    // the pooled connection reads afresh, not the second snapshot's state
+    assertEquals([...third!.iterate()].length, 2);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.openReadSnapshot: past the open cap it returns undefined, and the idle pool is bounded", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.upsert(makeRow());
+    const snapshots = Array.from(
+      { length: MAX_OPEN_SNAPSHOTS },
+      () => store.openReadSnapshot(),
+    );
+    assert(snapshots.every((snapshot) => snapshot !== undefined));
+    assertEquals(store.openReadSnapshot(), undefined);
+    for (const snapshot of snapshots) snapshot![Symbol.dispose]();
+    assertEquals(store.snapshotConnections, {
+      open: 0,
+      idle: MAX_IDLE_SNAPSHOTS,
+    });
+    using again = store.openReadSnapshot();
+    assert(again);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.close: an open snapshot's next read throws CatalogSnapshotClosedError, and its dispose does not throw", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (let i = 0; i < 3; i++) {
+      store.upsert(makeRow({ data_name: `item-${i}`, id: `id-${i}` }));
+    }
+    const idle = store.openReadSnapshot();
+    idle![Symbol.dispose]();
+    const snapshot = store.openReadSnapshot();
+    assert(snapshot);
+    const rows = snapshot.iterate();
+    assert(!rows.next().done);
+    store.close();
+    assertEquals(store.snapshotConnections, { open: 0, idle: 0 });
+    assertThrows(() => rows.next(), CatalogSnapshotClosedError);
+    assertThrows(() => [...snapshot.iterate()], CatalogSnapshotClosedError);
+    snapshot[Symbol.dispose]();
+    assertEquals(store.openReadSnapshot(), undefined);
+  } finally {
+    store.close();
+  }
+});
+
+// holds a read transaction from another thread, so a checkpoint that waited on
+// it would wait out the reader's own release instead of returning partial
+const PARKED_READER = `
+import { DatabaseSync } from "node:sqlite";
+self.onmessage = (event) => {
+  const { path, wake } = event.data;
+  const db = new DatabaseSync(path, { readOnly: true });
+  db.exec("BEGIN");
+  db.prepare("SELECT count(*) FROM catalog").get();
+  self.postMessage("reading");
+  Atomics.wait(new Int32Array(wake), 0, 0, 3000);
+  db.exec("ROLLBACK");
+  db.close();
+  self.postMessage("released");
+};
+`;
+
+Deno.test("CatalogStore.checkpoint: a reader on an older snapshot leaves it partial instead of waiting for the reader", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  const url = URL.createObjectURL(
+    new Blob([PARKED_READER], { type: "application/javascript" }),
+  );
+  const worker = new Worker(url, { type: "module" });
+  const wake = new SharedArrayBuffer(4);
+  try {
+    store.upsert(makeRow({ data_name: "before", id: "before" }));
+    store.checkpoint();
+    const messages: string[] = [];
+    let arrived = Promise.withResolvers<void>();
+    worker.onmessage = (event) => {
+      messages.push(event.data);
+      arrived.resolve();
+    };
+    worker.postMessage({ path: tempDb.path, wake });
+    await arrived.promise;
+    assertEquals(messages, ["reading"]);
+
+    arrived = Promise.withResolvers<void>();
+    for (let i = 0; i < 20; i++) {
+      store.upsert(makeRow({ data_name: `after-${i}`, id: `after-${i}` }));
+    }
+    const partial = store.checkpoint();
+    Atomics.store(new Int32Array(wake), 0, 1);
+    Atomics.notify(new Int32Array(wake), 0);
+    assert(partial.walPagesTotal > 0);
+    assertLess(partial.walPagesCheckpointed, partial.walPagesTotal);
+
+    await arrived.promise;
+    assertEquals(messages, ["reading", "released"]);
+    assertEquals(store.checkpoint(), {
+      walPagesTotal: 0,
+      walPagesCheckpointed: 0,
+    });
+    assertEquals(store.count(), 21);
+  } finally {
+    Atomics.store(new Int32Array(wake), 0, 1);
+    Atomics.notify(new Int32Array(wake), 0);
+    worker.terminate();
+    URL.revokeObjectURL(url);
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.vacuum: closes open snapshots before the swap, which still succeeds", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (let i = 0; i < 10; i++) {
+      store.upsert(makeRow({ data_name: `item-${i}`, id: `id-${i}` }));
+    }
+    const pooled = store.openReadSnapshot();
+    pooled![Symbol.dispose]();
+    const snapshot = store.openReadSnapshot();
+    assert(snapshot);
+    const rows = snapshot.iterate();
+    assert(!rows.next().done);
+
+    assertEquals(store.vacuum(), true);
+    assertEquals(store.snapshotConnections, { open: 0, idle: 0 });
+    assertThrows(() => rows.next(), CatalogSnapshotClosedError);
+    snapshot[Symbol.dispose]();
+    assertEquals(store.count(), 10);
+    using after = store.openReadSnapshot();
+    assertEquals([...after!.iterate()].length, 10);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.openReadSnapshot: an in-memory store has no snapshot", () => {
+  const store = new CatalogStore(":memory:");
+  try {
+    store.upsert(makeRow());
+    assertEquals(store.openReadSnapshot(), undefined);
   } finally {
     store.close();
   }

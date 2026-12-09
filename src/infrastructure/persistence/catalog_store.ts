@@ -144,6 +144,8 @@ export interface CatalogCheckpointStats {
   walPagesCheckpointed: number;
 }
 
+const BUSY_TIMEOUT_MS = 5000;
+
 /**
  * bump when the table structure changes; a differing stored version drops the
  * catalog and rebuilds it by backfill
@@ -565,6 +567,228 @@ const NEXT_STEP_NAME = `SELECT step_name FROM catalog
   WHERE ${NAME_COLUMNS} AND step_name > ?
   ORDER BY step_name LIMIT 1`;
 
+function* iterateRowsOf(db: DatabaseSync): IterableIterator<CatalogRow> {
+  const stmt = db.prepare(
+    "SELECT * FROM catalog ORDER BY rowid LIMIT ? OFFSET ?",
+  );
+  let offset = 0;
+  while (true) {
+    const rows = stmt.all(
+      ITERATE_PAGE_SIZE,
+      offset,
+    ) as unknown as CatalogRow[];
+    if (rows.length === 0) break;
+    yield* rows;
+    if (rows.length < ITERATE_PAGE_SIZE) break;
+    offset += ITERATE_PAGE_SIZE;
+  }
+}
+
+function* iterateFilteredRowsOf(
+  db: DatabaseSync,
+  whereClause: string,
+  params: readonly (string | number)[],
+): IterableIterator<CatalogRow> {
+  let offset = 0;
+  while (true) {
+    const stmt = db.prepare(
+      `SELECT * FROM catalog WHERE ${whereClause} ORDER BY rowid LIMIT ? OFFSET ?`,
+    );
+    const rows = stmt.all(
+      ...params,
+      ITERATE_PAGE_SIZE,
+      offset,
+    ) as unknown as CatalogRow[];
+    if (rows.length === 0) break;
+    yield* rows;
+    if (rows.length < ITERATE_PAGE_SIZE) break;
+    offset += ITERATE_PAGE_SIZE;
+  }
+}
+
+/**
+ * total order by sort value then row identity; pages start after the previous
+ * last row, not an offset; a tag sort has no index, so pages double in size
+ * up to MAX_SORTED_PAGE_SIZE to keep scans logarithmic
+ */
+function* iterateSortedRowsOf(
+  db: DatabaseSync,
+  whereClause: string,
+  params: readonly (string | number)[],
+  order: CatalogSortOrder,
+): IterableIterator<SortedCatalogRow> {
+  if (order.tagKey !== null && /["\\]/.test(order.tagKey)) {
+    throw new Error(`Invalid sort tag key: ${order.tagKey}`);
+  }
+  const byTag = order.column === undefined && order.tagKey !== null;
+  // zero-padded, so the text key, and a cursor holding it, compares in
+  // numeric order
+  const sortExpr = order.column === "size"
+    ? "printf('%020d', COALESCE(size, 0))"
+    : !byTag
+    ? "created_at"
+    : "COALESCE(CASE WHEN json_valid(tags) THEN CAST(json_extract(tags, ?) AS TEXT) END, '')";
+  const sortParams = byTag ? [`$."${order.tagKey}"`] : [];
+  const dir = order.direction === "desc" ? "DESC" : "ASC";
+  const cmp = order.direction === "desc" ? "<" : ">";
+  const orderBy = [
+    "sort_key",
+    ...CATALOG_IDENTITY_COLUMNS,
+  ].map((column) => `${column} ${dir}`).join(", ");
+  const inner = `SELECT *, ${sortExpr} AS sort_key FROM catalog WHERE ${
+    whereClause || "1"
+  }`;
+  const firstPage = db.prepare(
+    `SELECT * FROM (${inner}) ORDER BY ${orderBy} LIMIT ?`,
+  );
+  const nextPage = db.prepare(
+    `SELECT * FROM (${inner}) WHERE (sort_key, ${
+      CATALOG_IDENTITY_COLUMNS.join(", ")
+    }) ${cmp} (?, ?, ?, ?, ?, ?) ORDER BY ${orderBy} LIMIT ?`,
+  );
+  let after = order.after;
+  let pageSize = ITERATE_PAGE_SIZE;
+  while (true) {
+    const raw = (after
+      ? nextPage.all(
+        ...sortParams,
+        ...params,
+        after.key,
+        ...after.id,
+        pageSize,
+      )
+      : firstPage.all(
+        ...sortParams,
+        ...params,
+        pageSize,
+      )) as unknown as (CatalogRow & { sort_key: string })[];
+    for (const { sort_key: sortKey, ...row } of raw) {
+      yield { row, sortKey };
+    }
+    if (raw.length < pageSize) break;
+    pageSize = Math.min(pageSize * 2, MAX_SORTED_PAGE_SIZE);
+    const last = raw[raw.length - 1];
+    after = {
+      key: last.sort_key,
+      id: [
+        last.namespace,
+        last.type_normalized,
+        last.model_id,
+        last.data_name,
+        last.version,
+      ],
+    };
+  }
+}
+
+function closeQuietly(db: DatabaseSync | undefined): void {
+  try {
+    db?.close();
+  } catch {
+    // already closed
+  }
+}
+
+/** past this many open snapshots a reader uses the main connection */
+export const MAX_OPEN_SNAPSHOTS = 8;
+/** released connections kept for reuse; the rest are closed */
+export const MAX_IDLE_SNAPSHOTS = 2;
+
+export class CatalogSnapshotClosedError extends Error {
+  constructor() {
+    super(
+      "The data catalog was closed or compacted while a query was reading it",
+    );
+    this.name = "CatalogSnapshotClosedError";
+  }
+}
+
+/** the catalog reads a query walks, from the live store or one snapshot */
+export interface CatalogRowSource {
+  iterate(): IterableIterator<CatalogRow>;
+  iterateFiltered(
+    whereClause: string,
+    params: readonly (string | number)[],
+  ): IterableIterator<CatalogRow>;
+  iterateSorted(
+    whereClause: string,
+    params: readonly (string | number)[],
+    order: CatalogSortOrder,
+  ): IterableIterator<SortedCatalogRow>;
+}
+
+/**
+ * every page reads the catalog as it stood when the snapshot opened, so a
+ * reader may yield between rows while writers commit
+ */
+export class CatalogReadSnapshot implements CatalogRowSource, Disposable {
+  #db: DatabaseSync | undefined;
+  readonly #release: (db: DatabaseSync, snapshot: CatalogReadSnapshot) => void;
+
+  constructor(
+    db: DatabaseSync,
+    release: (db: DatabaseSync, snapshot: CatalogReadSnapshot) => void,
+  ) {
+    this.#db = db;
+    this.#release = release;
+  }
+
+  iterate(): IterableIterator<CatalogRow> {
+    return this.#guarded(iterateRowsOf(this.#open()));
+  }
+
+  iterateFiltered(
+    whereClause: string,
+    params: readonly (string | number)[],
+  ): IterableIterator<CatalogRow> {
+    return this.#guarded(
+      iterateFilteredRowsOf(this.#open(), whereClause, params),
+    );
+  }
+
+  iterateSorted(
+    whereClause: string,
+    params: readonly (string | number)[],
+    order: CatalogSortOrder,
+  ): IterableIterator<SortedCatalogRow> {
+    return this.#guarded(
+      iterateSortedRowsOf(this.#open(), whereClause, params, order),
+    );
+  }
+
+  /** the store closed the connection under this snapshot */
+  invalidate(): void {
+    closeQuietly(this.#db);
+    this.#db = undefined;
+  }
+
+  // never throws, so it cannot replace the error that ended the walk
+  [Symbol.dispose](): void {
+    const db = this.#db;
+    this.#db = undefined;
+    if (db !== undefined) this.#release(db, this);
+  }
+
+  #open(): DatabaseSync {
+    if (this.#db === undefined) throw new CatalogSnapshotClosedError();
+    return this.#db;
+  }
+
+  // checked before every row, so a page is never read on a closed connection
+  *#guarded<T>(rows: Iterator<T>): IterableIterator<T> {
+    try {
+      while (true) {
+        this.#open();
+        const next = rows.next();
+        if (next.done) return;
+        yield next.value;
+      }
+    } finally {
+      rows.return?.();
+    }
+  }
+}
+
 export class CatalogStore {
   private db: DatabaseSync;
   private readonly dbPath: string;
@@ -573,6 +797,8 @@ export class CatalogStore {
   // statements of the current connection only: one prepared on a closed
   // connection throws when run
   #statements = new Map<string, StatementSync>();
+  #openSnapshots = new Set<CatalogReadSnapshot>();
+  #idleSnapshots: DatabaseSync[] = [];
 
   constructor(dbPath: string, options: CatalogStoreOptions = {}) {
     this.dbPath = dbPath;
@@ -582,13 +808,78 @@ export class CatalogStore {
   }
 
   /**
+   * undefined for an in-memory or closed store, which has no second
+   * connection to its database, past MAX_OPEN_SNAPSHOTS, or when the
+   * snapshot cannot open: the caller then reads the live store
+   */
+  openReadSnapshot(): CatalogReadSnapshot | undefined {
+    if (this.closed || this.dbPath === ":memory:") return undefined;
+    if (this.#openSnapshots.size >= MAX_OPEN_SNAPSHOTS) return undefined;
+    let db: DatabaseSync | undefined;
+    try {
+      db = this.#idleSnapshots.pop() ?? this.#openSnapshotConnection();
+      db.exec("BEGIN");
+      // the first read fixes the snapshot, so a write after this call is unseen
+      db.prepare("SELECT 1 FROM catalog LIMIT 1").get();
+    } catch (error) {
+      logger.debug`Catalog read snapshot unavailable: ${error}`;
+      closeQuietly(db);
+      return undefined;
+    }
+    const snapshot = new CatalogReadSnapshot(
+      db,
+      (released, owner) => this.#releaseSnapshot(released, owner),
+    );
+    this.#openSnapshots.add(snapshot);
+    return snapshot;
+  }
+
+  get snapshotConnections(): { open: number; idle: number } {
+    return {
+      open: this.#openSnapshots.size,
+      idle: this.#idleSnapshots.length,
+    };
+  }
+
+  #openSnapshotConnection(): DatabaseSync {
+    const db = new DatabaseSync(this.dbPath, { readOnly: true });
+    db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
+    return db;
+  }
+
+  // a connection whose transaction did not end is closed, never pooled
+  #releaseSnapshot(db: DatabaseSync, snapshot: CatalogReadSnapshot): void {
+    this.#openSnapshots.delete(snapshot);
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      closeQuietly(db);
+      return;
+    }
+    if (this.closed || this.#idleSnapshots.length >= MAX_IDLE_SNAPSHOTS) {
+      closeQuietly(db);
+      return;
+    }
+    this.#idleSnapshots.push(db);
+  }
+
+  // before the main connection closes or its file is swapped: a reader left
+  // open would hold deleted WAL sidecars, or block the rename on Windows
+  #closeSnapshots(): void {
+    for (const snapshot of this.#openSnapshots) snapshot.invalidate();
+    this.#openSnapshots.clear();
+    for (const db of this.#idleSnapshots) closeQuietly(db);
+    this.#idleSnapshots = [];
+  }
+
+  /**
    * WAL mode is set elsewhere (with retry on construction, explicitly on the
    * reopen in vacuum), so this only sets busy_timeout
    */
   private openConnection(path: string): DatabaseSync {
     ensureDirSync(dirname(path));
     const db = new DatabaseSync(path);
-    db.exec("PRAGMA busy_timeout=5000");
+    db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
     // the statement journals the dirty triggers force stay off disk; they only
     // undo a failed statement, so durability is still the WAL's
     db.exec("PRAGMA temp_store=MEMORY");
@@ -1620,116 +1911,23 @@ export class CatalogStore {
     ];
   }
 
-  *iterate(): IterableIterator<CatalogRow> {
-    const stmt = this.db.prepare(
-      "SELECT * FROM catalog ORDER BY rowid LIMIT ? OFFSET ?",
-    );
-    let offset = 0;
-    while (true) {
-      const rows = stmt.all(
-        ITERATE_PAGE_SIZE,
-        offset,
-      ) as unknown as CatalogRow[];
-      if (rows.length === 0) break;
-      yield* rows;
-      if (rows.length < ITERATE_PAGE_SIZE) break;
-      offset += ITERATE_PAGE_SIZE;
-    }
+  iterate(): IterableIterator<CatalogRow> {
+    return iterateRowsOf(this.db);
   }
 
-  *iterateFiltered(
+  iterateFiltered(
     whereClause: string,
     params: readonly (string | number)[],
   ): IterableIterator<CatalogRow> {
-    let offset = 0;
-    while (true) {
-      const stmt = this.db.prepare(
-        `SELECT * FROM catalog WHERE ${whereClause} ORDER BY rowid LIMIT ? OFFSET ?`,
-      );
-      const rows = stmt.all(
-        ...params,
-        ITERATE_PAGE_SIZE,
-        offset,
-      ) as unknown as CatalogRow[];
-      if (rows.length === 0) break;
-      yield* rows;
-      if (rows.length < ITERATE_PAGE_SIZE) break;
-      offset += ITERATE_PAGE_SIZE;
-    }
+    return iterateFilteredRowsOf(this.db, whereClause, params);
   }
 
-  /**
-   * total order by sort value then row identity; pages start after the previous
-   * last row, not an offset; a tag sort has no index, so pages double in size
-   * up to MAX_SORTED_PAGE_SIZE to keep scans logarithmic
-   */
-  *iterateSorted(
+  iterateSorted(
     whereClause: string,
     params: readonly (string | number)[],
     order: CatalogSortOrder,
   ): IterableIterator<SortedCatalogRow> {
-    if (order.tagKey !== null && /["\\]/.test(order.tagKey)) {
-      throw new Error(`Invalid sort tag key: ${order.tagKey}`);
-    }
-    const byTag = order.column === undefined && order.tagKey !== null;
-    // zero-padded, so the text key, and a cursor holding it, compares in
-    // numeric order
-    const sortExpr = order.column === "size"
-      ? "printf('%020d', COALESCE(size, 0))"
-      : !byTag
-      ? "created_at"
-      : "COALESCE(CASE WHEN json_valid(tags) THEN CAST(json_extract(tags, ?) AS TEXT) END, '')";
-    const sortParams = byTag ? [`$."${order.tagKey}"`] : [];
-    const dir = order.direction === "desc" ? "DESC" : "ASC";
-    const cmp = order.direction === "desc" ? "<" : ">";
-    const orderBy = [
-      "sort_key",
-      ...CATALOG_IDENTITY_COLUMNS,
-    ].map((column) => `${column} ${dir}`).join(", ");
-    const inner = `SELECT *, ${sortExpr} AS sort_key FROM catalog WHERE ${
-      whereClause || "1"
-    }`;
-    const firstPage = this.db.prepare(
-      `SELECT * FROM (${inner}) ORDER BY ${orderBy} LIMIT ?`,
-    );
-    const nextPage = this.db.prepare(
-      `SELECT * FROM (${inner}) WHERE (sort_key, ${
-        CATALOG_IDENTITY_COLUMNS.join(", ")
-      }) ${cmp} (?, ?, ?, ?, ?, ?) ORDER BY ${orderBy} LIMIT ?`,
-    );
-    let after = order.after;
-    let pageSize = ITERATE_PAGE_SIZE;
-    while (true) {
-      const raw = (after
-        ? nextPage.all(
-          ...sortParams,
-          ...params,
-          after.key,
-          ...after.id,
-          pageSize,
-        )
-        : firstPage.all(
-          ...sortParams,
-          ...params,
-          pageSize,
-        )) as unknown as (CatalogRow & { sort_key: string })[];
-      for (const { sort_key: sortKey, ...row } of raw) {
-        yield { row, sortKey };
-      }
-      if (raw.length < pageSize) break;
-      pageSize = Math.min(pageSize * 2, MAX_SORTED_PAGE_SIZE);
-      const last = raw[raw.length - 1];
-      after = {
-        key: last.sort_key,
-        id: [
-          last.namespace,
-          last.type_normalized,
-          last.model_id,
-          last.data_name,
-          last.version,
-        ],
-      };
-    }
+    return iterateSortedRowsOf(this.db, whereClause, params, order);
   }
 
   *iterateNamespace(namespace: string): IterableIterator<CatalogRow> {
@@ -2610,9 +2808,20 @@ export class CatalogStore {
   }
 
   checkpoint(): CatalogCheckpointStats {
-    const row = this.db.prepare(
-      "PRAGMA wal_checkpoint(TRUNCATE)",
-    ).get() as { busy: number; log: number; checkpointed: number };
+    // TRUNCATE waits, holding off writers, for every reader to reach the WAL's
+    // end; a query's snapshot reader may be parked in serve's thread, where the
+    // wait would block the turn it needs to finish, so copy what it can instead
+    this.db.exec("PRAGMA busy_timeout=0");
+    let row: { busy: number; log: number; checkpointed: number };
+    try {
+      row = this.db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as {
+        busy: number;
+        log: number;
+        checkpointed: number;
+      };
+    } finally {
+      this.db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
+    }
     return {
       walPagesTotal: row.log,
       walPagesCheckpointed: row.checkpointed,
@@ -2755,6 +2964,7 @@ export class CatalogStore {
     // Swap the rebuilt file into place. Close first so Windows releases the
     // handle, then drop the stale WAL/SHM sidecars of the old file before the
     // rename so they cannot shadow the new database.
+    this.#closeSnapshots();
     this.db.close();
     this.#statements.clear();
     this.removeDbFiles(this.dbPath, { keepMain: true });
@@ -3111,6 +3321,7 @@ export class CatalogStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.#closeSnapshots();
     this.#statements.clear();
     this.db.close();
   }

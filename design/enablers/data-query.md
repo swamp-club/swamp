@@ -1071,8 +1071,10 @@ in CEL.
 5. SELECT * from catalog with WHERE pushdown
    (via paged LIMIT/OFFSET queries using stmt.all(), or keyset pages in
    the sort's order for a sorted query; content is never a column, so
-   this is metadata only)
-6. For each row:
+   this is metadata only); an async query reads one snapshot of the
+   catalog, see below
+6. For each row (an async query yields the event loop once a time slice
+   has passed, here and between the matches it hydrates):
    a. Project row into query record
    b. If step 4 found a content reference in the filter:
       load content from disk for this row (a non-text row records a
@@ -1089,6 +1091,42 @@ in CEL.
 Iteration uses paged `stmt.all()` with `LIMIT/OFFSET`, so rows arrive in
 bounded batches. Content loads per row only when needed, and the query stops as
 soon as it reaches the limit.
+
+A query the predicate cannot narrow walks the whole catalog, so the async path
+(`query`, `queryPage`: serve's `data.query`, the CLI and libswamp) does not
+hold the event loop for the walk. It reads every page through a
+`CatalogReadSnapshot`: a read-only connection to the catalog file inside one
+SQLite transaction, so all pages see the catalog as it stood when the query
+began. It yields to the event loop whenever 20 ms of matching has passed, so
+other serve requests run during a broad query; each yield costs a clamped timer
+turn, which is why the slice is not shorter. The snapshot is released when the
+rows are read, before hydration, which reads files only.
+
+The snapshot is what makes yielding safe. Reading the live connection between
+yields could see a replaced row twice (`INSERT OR REPLACE` gives it a new
+rowid, so neither offset nor rowid paging is stable) or two latest versions of
+one name (a stale read runs beside a rebuild that commits latest flags chunk by
+chunk). A query therefore only yields on a snapshot. The store keeps at most 8
+snapshot connections open and 2 idle; past the cap, and for an in-memory
+catalog (an ephemeral run catalog has no second connection to its database), a
+query reads the live connection without yielding, as before, and records
+`swamp.data.query.catalog_read: live` on its span. `close()` and `vacuum()`
+close every snapshot first; a query whose snapshot closed under it fails with
+`CatalogSnapshotClosedError`. Only the row walk reads the snapshot: the rename
+forwards, latest runs and model() targets a query resolves first come from the
+live store, read in the same turn the snapshot opens.
+
+A parked snapshot changes what a checkpoint may wait for. `checkpoint()` runs
+`wal_checkpoint(TRUNCATE)` with no busy timeout: TRUNCATE waits for every
+reader to reach the end of the WAL and holds off writers while it waits, and a
+snapshot's reader may be parked in serve's thread, which that wait would block,
+whether the checkpoint runs on another store in serve (data gc, prune) or in
+another process whose wait stalls serve's next write. A checkpoint a reader is
+behind copies back what it can and returns; the WAL also grows while a broad
+query holds its snapshot, by at most what is written during the query.
+
+`querySync`, which CEL data functions in expressions use, reads the live
+connection and never yields.
 
 If neither the predicate nor the projection references `attributes` or
 `content`, no content loads at all. Both ASTs are walked for those identifiers
