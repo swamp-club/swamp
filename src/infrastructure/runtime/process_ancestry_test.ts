@@ -20,6 +20,7 @@
 import { assert, assertEquals, assertNotEquals } from "@std/assert";
 import {
   commandLineOf,
+  environmentOf,
   executablePathOf,
   findAncestor,
   isSameExecutable,
@@ -32,6 +33,7 @@ import {
   processStateOf,
   startTimeOf,
   stripDeletedSuffix,
+  workingDirectoryOf,
 } from "./process_ancestry.ts";
 
 const inspectable = Deno.build.os === "linux" || Deno.build.os === "darwin";
@@ -229,5 +231,16 @@ Deno.test({
   ignore: inspectable,
   fn() {
     assertEquals(processStateOf(Deno.pid), undefined);
+  },
+});
+
+Deno.test({
+  name:
+    "workingDirectoryOf and environmentOf: read a process's cwd and environment through libc (swamp-club#5595)",
+  ignore: Deno.build.os !== "linux",
+  fn: () => {
+    assertEquals(workingDirectoryOf(Deno.pid), Deno.realPathSync(Deno.cwd()));
+    // the environment the process started with: Deno itself prepends to PATH
+    assert(environmentOf(Deno.pid)?.PATH?.includes("/usr/bin"));
   },
 });

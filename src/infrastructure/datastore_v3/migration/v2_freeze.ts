@@ -21,6 +21,10 @@ import { UserError } from "../../../domain/errors.ts";
 import type { V2Manifest } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import { dirname, isAbsolute, join, resolve, SEPARATOR } from "@std/path";
 import { FileLock, readLockFileState } from "../../persistence/file_lock.ts";
+import {
+  environmentOf,
+  workingDirectoryOf,
+} from "../../runtime/process_ancestry.ts";
 
 export interface ProcessRow {
   readonly pid: number;
@@ -450,7 +454,7 @@ export async function processesInScope(
       kept.push(row);
       continue;
     }
-    let dir: string | undefined = named ?? env.SWAMP_REPO_DIR ?? cwd;
+    let dir: string | undefined = named ?? (env.SWAMP_REPO_DIR || cwd);
     if (dir !== undefined && !isAbsolute(dir)) {
       dir = cwd === undefined ? undefined : resolve(cwd, dir);
     }
@@ -476,9 +480,7 @@ export async function processesInScope(
 const defaultProcessProbe: ProcessProbe = {
   async cwdOf(pid) {
     try {
-      if (Deno.build.os === "linux") {
-        return await Deno.readLink(`/proc/${pid}/cwd`);
-      }
+      if (Deno.build.os === "linux") return workingDirectoryOf(pid);
       if (Deno.build.os !== "darwin") return undefined;
       const { success, stdout } = await new Deno.Command("lsof", {
         args: ["-a", "-p", String(pid), "-d", "cwd", "-Fn"],
@@ -497,15 +499,7 @@ const defaultProcessProbe: ProcessProbe = {
   },
   async envOf(pid) {
     try {
-      if (Deno.build.os === "linux") {
-        const raw = await Deno.readTextFile(`/proc/${pid}/environ`);
-        return Object.fromEntries(
-          raw.split("\0").filter(Boolean).map((entry) => {
-            const at = entry.indexOf("=");
-            return [entry.slice(0, at), entry.slice(at + 1)];
-          }),
-        );
-      }
+      if (Deno.build.os === "linux") return environmentOf(pid);
       if (Deno.build.os !== "darwin") return undefined;
       const { success, stdout } = await new Deno.Command("ps", {
         args: ["eww", "-o", "command=", "-p", String(pid)],

@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { join, resolve } from "@std/path";
+import { basename, dirname, join, resolve } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import {
   type DatastoreConfig,
@@ -36,11 +36,18 @@ import { v3CommitsDbPath } from "../infrastructure/datastore_v3/v3_datastore.ts"
 import { v3DatastoreConfigOf } from "../infrastructure/datastore_v3/v3_repo_context.ts";
 import { resolveDatastoreConfig } from "./resolve_datastore.ts";
 
+/** a path not created yet resolves through its nearest existing parent */
 async function canonical(path: string): Promise<string> {
-  try {
-    return await Deno.realPath(path);
-  } catch {
-    return resolve(path);
+  const absolute = resolve(path);
+  for (let at = absolute, rest = "";;) {
+    try {
+      return join(await Deno.realPath(at), rest);
+    } catch {
+      const parent = dirname(at);
+      if (parent === at) return absolute;
+      rest = join(basename(at), rest);
+      at = parent;
+    }
   }
 }
 
