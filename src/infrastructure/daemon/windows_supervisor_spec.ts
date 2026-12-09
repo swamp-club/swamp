@@ -48,13 +48,10 @@ export function parseSupervisorSpec(
   let raw: unknown;
   try {
     raw = JSON.parse(text);
-  } catch (error) {
+  } catch {
+    // the parser's message quotes the input, which can hold forwarded secrets
     throw markErrorPaths(
-      new UserError(
-        `The daemon spec ${path} is not valid JSON: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      ),
+      new UserError(`The daemon spec ${path} is not valid JSON.`),
       [path],
     );
   }

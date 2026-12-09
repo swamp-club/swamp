@@ -122,3 +122,11 @@ Deno.test("windowsDaemonBaseDir: refuses when LOCALAPPDATA is unset or empty", (
   assertThrows(() => windowsDaemonBaseDir(() => undefined), UserError);
   assertThrows(() => windowsDaemonBaseDir(() => ""), UserError);
 });
+
+Deno.test("parseSupervisorSpec: a JSON error does not quote the spec, which can hold secrets", () => {
+  const error = assertThrows(
+    () => parseSupervisorSpec('{"args":["--token","s3cr3t"', "spec.json"),
+    UserError,
+  );
+  assertEquals(error.message.includes("s3cr3t"), false);
+});

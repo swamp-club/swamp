@@ -285,3 +285,15 @@ Deno.test("WindowsTaskServiceScheduler: disable stops a supervisor that never st
   assertFalse(windows.processes.has(supervisor));
   assertEquals(await scheduler.status(), { enabled: false, running: false });
 });
+
+Deno.test("WindowsTaskServiceScheduler: disable stops a running daemon whose spec was broken by hand", async () => {
+  await using dir = await makeTempDaemonDir();
+  const windows = new FakeWindows(dir.path);
+  const scheduler = new WindowsTaskServiceScheduler(SERVE_TASK, windows.deps());
+  await scheduler.enable(config);
+  const supervisor = windows.supervisorPid!;
+  await Deno.writeTextFile(join(windows.daemonDir("serve"), "spec.json"), "{");
+  await scheduler.disable();
+  assertFalse(windows.processes.has(supervisor));
+  assertEquals(await scheduler.status(), { enabled: false, running: false });
+});

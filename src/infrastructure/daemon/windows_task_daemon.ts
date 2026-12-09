@@ -184,7 +184,9 @@ export class WindowsTaskDaemon {
     const task = await this.taskName();
     const record = await this.livePidRecord();
     if (record !== undefined) {
-      const timeout = (await this.readSpec())?.stopTimeoutSeconds ?? 60;
+      // a spec someone broke must not keep disable from stopping the daemon
+      const spec = await this.readSpec().catch(() => undefined);
+      const timeout = spec?.stopTimeoutSeconds ?? 60;
       await this.stopSupervisor(record, task, timeout);
     }
     await this.deps.runKey.delete(this.runKeyEntry);

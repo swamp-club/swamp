@@ -139,6 +139,10 @@ export async function superviseDaemon(
     // recorded before any spawn, so disable finds a supervisor that cannot start its child
     await deps.writePidRecord({ supervisorPid: deps.pid, supervisorStart });
     while (true) {
+      if (stopped.signal.aborted) {
+        deps.log("Stopped before the daemon started");
+        return 0;
+      }
       restartRequested = false;
       let child: SupervisedChild;
       try {
@@ -240,12 +244,33 @@ export async function rollLog(path: string): Promise<void> {
   }
 }
 
-async function openLog(
-  path: string,
-): Promise<{ file: Deno.FsFile; size: number }> {
-  await rollLog(path);
+interface OpenLog {
+  readonly file: Deno.FsFile;
+  readonly size: number;
+}
+
+async function openLog(path: string): Promise<OpenLog> {
+  // a log someone holds open without delete sharing cannot be renamed; it is
+  // rolled on a later pass instead of keeping the daemon from starting
+  await rollLog(path).catch(() => {});
   const file = await Deno.open(path, { create: true, append: true });
   return { file, size: (await file.stat()).size };
+}
+
+/** never leaves the log on a closed handle: a roll that fails keeps writing where it was */
+async function rollOpenLog(current: OpenLog, path: string): Promise<OpenLog> {
+  try {
+    await Deno.rename(path, `${path}.1`);
+  } catch {
+    return { file: current.file, size: 0 };
+  }
+  try {
+    const file = await Deno.open(path, { create: true, append: true });
+    current.file.close();
+    return { file, size: 0 };
+  } catch {
+    return { file: current.file, size: 0 };
+  }
 }
 
 async function copyInto(
@@ -308,10 +333,9 @@ export async function fileSupervisorDeps(
       while (offset < chunk.length) {
         offset += await log.file.write(chunk.subarray(offset));
       }
-      log.size += chunk.length;
+      log = { file: log.file, size: log.size + chunk.length };
       if (log.size > LOG_ROLL_BYTES) {
-        log.file.close();
-        log = await openLog(paths.logPath);
+        log = await rollOpenLog(log, paths.logPath);
       }
     }).catch(() => {});
     return writes;
@@ -320,7 +344,9 @@ export async function fileSupervisorDeps(
     flush: () => writes,
     async close() {
       await writes;
-      log.file.close();
+      try {
+        log.file.close();
+      } catch { /* already closed */ }
     },
     pid: Deno.pid,
     attachJob: primitives.attachJob,

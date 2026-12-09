@@ -2660,12 +2660,13 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   is not taken for the daemon. Sign-out and shutdown end the session's
   processes without a drain; serve's crash recovery covers the runs they cut
   off. SIGHUP reload does not exist on Windows: use `swamp serve reload
-  --server`. - **Dashboard.** The same bundle also runs with no serve, on
-  local repos: see [local dashboard](../surfaces/local-dashboard.md). Serve
-  never sends its `local` flag, so everything below is unchanged by it.
-  `--dashboard` serves the Vite SPA in `packages/dashboard` (overview,
-  behaviors, workflows, executions, approvals, data, vaults, extensions,
-  schedules, webhooks, workers and system views) from
+  --server`.
+- **Dashboard.** The same bundle also runs with no serve, on local repos: see
+  [local dashboard](../surfaces/local-dashboard.md). Serve never sends its
+  `local` flag, so everything below is unchanged by it.
+  `--dashboard` serves the Vite SPA in `packages/dashboard`
+  (overview, behaviors, workflows, executions, approvals, data, vaults,
+  extensions, schedules, webhooks, workers and system views) from
   `packages/dashboard/dist`. `scripts/compile.ts` embeds it only if pre-built
   before compile. The SPA uses the same WebSocket protocol and logs in through
   `/auth/info` plus the browser session routes. In token and OAuth modes,
@@ -2678,9 +2679,9 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   same-site port from using an ambient authenticated session. Cookie-backed
   status and health fetches send a same-origin-only `X-Swamp-Dashboard-Origin`
   header because browsers need not attach `Origin` to same-origin GETs; a
-  cross-origin page cannot set it without a CORS preflight, which serve does
-  not authorize. The cookie has no `Domain` attribute, so it is shared by tabs
-  on the same host but not subdomains.
+  cross-origin page cannot set it without a CORS preflight, which serve does not
+  authorize. The cookie has no `Domain` attribute, so it is shared by tabs on
+  the same host but not subdomains.
 
   A dashboard opened in another tab, including a deep link, restores the cookie
   session before rendering Login. Existing `sessionStorage` credentials are

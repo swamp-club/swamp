@@ -214,3 +214,32 @@ Deno.test("fileSupervisorDeps: a log that passes the limit while running is roll
   assertStringIncludes(current, "after the roll");
   assertEquals(current.length < 1000, true);
 });
+
+async function blockRoll(logPath: string): Promise<void> {
+  await Deno.mkdir(`${logPath}.1`);
+  await Deno.writeTextFile(join(`${logPath}.1`, "keep"), "");
+}
+
+Deno.test("fileSupervisorDeps: a roll that cannot rename the log keeps writing to it", async () => {
+  await using dir = await makeTempDaemonDir();
+  await blockRoll(join(dir.path, "serve.log"));
+  const { logPath, log, deps } = await setUp(dir.path);
+  await using _ = log;
+  deps.log("x".repeat(LOG_ROLL_BYTES));
+  deps.log("still written");
+  await deps.flush();
+  assertStringIncludes(await Deno.readTextFile(logPath), "still written");
+});
+
+Deno.test("fileSupervisorDeps: an oversized log that cannot be rolled does not keep the supervisor from starting", async () => {
+  await using dir = await makeTempDaemonDir();
+  const logPath = join(dir.path, "serve.log");
+  await Deno.writeTextFile(logPath, "");
+  await Deno.truncate(logPath, LOG_ROLL_BYTES + 1);
+  await blockRoll(logPath);
+  const { log, deps } = await setUp(dir.path);
+  await using _ = log;
+  deps.log("started");
+  await deps.flush();
+  assertEquals((await Deno.stat(logPath)).size > LOG_ROLL_BYTES, true);
+});

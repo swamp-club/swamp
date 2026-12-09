@@ -59,7 +59,10 @@ interface FakeSleep {
 
 /** a supervisor world whose children, requests and sleeps the test drives */
 function world(
-  options: { listening?: (pid: number, attempt: number) => boolean } = {},
+  options: {
+    listening?: (pid: number, attempt: number) => boolean;
+    firstRecord?: Promise<void>;
+  } = {},
 ) {
   const children: FakeChild[] = [];
   const stopsSent: number[] = [];
@@ -118,7 +121,9 @@ function world(
     kill: (pid) => killed.push(pid),
     writePidRecord: (record) => {
       records.push(record);
-      return Promise.resolve();
+      return records.length === 1 && options.firstRecord !== undefined
+        ? options.firstRecord
+        : Promise.resolve();
     },
     removePidRecord: () => {
       removed = true;
@@ -412,4 +417,16 @@ Deno.test("superviseDaemon: the log names the subcommand, never the arguments th
     w.children[0].exit(0);
     await done;
   }
+});
+
+Deno.test("superviseDaemon: a stop that arrives before the first spawn starts no child", async () => {
+  let release!: () => void;
+  const w = world({ firstRecord: new Promise((resolve) => release = resolve) });
+  const done = superviseDaemon(spec("always"), w.deps);
+  await waitFor(() => w.records.length === 1, "the supervisor's own record");
+  w.requests().stop("Stop requested");
+  release();
+  assertEquals(await done, 0);
+  assertEquals(w.children.length, 0);
+  assertEquals(w.lines.includes("Stopped before the daemon started"), true);
 });
