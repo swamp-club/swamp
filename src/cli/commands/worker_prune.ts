@@ -40,11 +40,6 @@ import {
   createModelDeleteDeps,
   modelDelete,
 } from "../../libswamp/models/delete.ts";
-import {
-  createWorkerListDeps,
-  workerTokenList,
-  type WorkerTokenListEvent,
-} from "../../libswamp/worker/list.ts";
 import { createWorkerModelRunDeps } from "../../libswamp/worker/run_deps.ts";
 import { modelMethodRun } from "../../libswamp/models/run.ts";
 import { parseDuration } from "../../libswamp/data/search.ts";
@@ -57,9 +52,7 @@ import {
 import {
   WORKER_MODEL_TYPE,
   WORKER_STATE_DATA_NAME,
-  WorkerStateSchema,
 } from "../../domain/models/worker/worker_model.ts";
-import type { DataRecord } from "../../domain/data/data_record.ts";
 import {
   renderWorkerPrunePreview,
   renderWorkerPruneResult,
@@ -71,6 +64,7 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkerPruneResponse } from "../../serve/protocol.ts";
+import { createWorkerPruneListing } from "../../serve/worker_prune_listing.ts";
 import {
   WorkerPrunePreviewReplySchema,
   WorkerPruneReplySchema,
@@ -175,8 +169,6 @@ export const workerPruneCommand = withRemoteOptions(
 
   const libCtx = libSwampContextForRepo(repoContext, { logger: cliCtx.logger });
 
-  const listDeps = createWorkerListDeps(repoContext.dataQueryService);
-
   const runDeps = await createWorkerModelRunDeps(repoDir, repoContext, {
     vaultsDir,
   });
@@ -190,46 +182,11 @@ export const workerPruneCommand = withRemoteOptions(
   );
 
   const pruneDeps: WorkerPruneDeps = {
-    listWorkers: async () => {
-      const records = await repoContext.dataQueryService.query(
-        `modelType == "${WORKER_MODEL_TYPE.normalized}" && name == "state-main"`,
-        { loadAttributes: true },
-      ) as DataRecord[];
-      return records.flatMap((r) => {
-        const parsed = WorkerStateSchema.safeParse(r.attributes);
-        if (!parsed.success) return [];
-        const s = parsed.data;
-        return [{
-          name: s.name,
-          definitionName: `worker-${s.name}`,
-          definitionId: r.modelId,
-          status: s.status,
-          tokenName: s.tokenName,
-          disconnectedAt: s.disconnectedAt,
-          lastSeenAt: s.lastSeenAt,
-        }];
-      });
-    },
-
-    listTokens: async () => {
-      const tokens: WorkerPruneDeps extends { listTokens(): Promise<infer R> }
-        ? R
-        : never = [];
-      await consumeStream(
-        workerTokenList(libCtx, listDeps),
-        withDefaults<WorkerTokenListEvent>({
-          completed: (event) => {
-            for (const t of event.data.tokens) {
-              tokens.push({
-                name: t.name,
-                bindings: t.bindings,
-              });
-            }
-          },
-        }),
-      );
-      return tokens;
-    },
+    ...createWorkerPruneListing(
+      repoContext.dataQueryService,
+      repoContext.unifiedDataRepo.namespace,
+      libCtx,
+    ),
 
     deleteWorker: (definitionId, definitionName) =>
       modelDelete(libCtx, deleteDeps, {

@@ -170,11 +170,10 @@ import {
 import {
   WORKER_MODEL_TYPE,
   WORKER_STATE_DATA_NAME,
-  WorkerStateSchema,
 } from "../../domain/models/worker/worker_model.ts";
 import { fleetMemberSuffix } from "../worker_gateway.ts";
-import type { DataRecord } from "../../domain/data/data_record.ts";
 import { DEFAULT_WORKER_GC_GRACE_PERIOD_MS } from "../worker_gc_service.ts";
+import { createWorkerPruneListing } from "../worker_prune_listing.ts";
 import {
   type DatastoreConfig,
   externalFilesystemDatastoreRoot,
@@ -3187,8 +3186,6 @@ export async function handleWorkerPrune(
           DEFAULT_WORKER_GC_GRACE_PERIOD_MS;
         const dryRun = payload?.dryRun ?? false;
 
-        const listDeps = createWorkerListDeps(ctx.repoContext.dataQueryService);
-
         const runDeps = await createWorkerModelRunDeps(
           ctx.repoDir,
           ctx.repoContext,
@@ -3204,51 +3201,11 @@ export async function handleWorkerPrune(
         );
 
         const pruneDeps: WorkerPruneDeps = {
-          listWorkers: async () => {
-            const records = await ctx.repoContext.dataQueryService.query(
-              `modelType == "${WORKER_MODEL_TYPE.normalized}" && name == "state-main"`,
-              { loadAttributes: true },
-            ) as DataRecord[];
-            return records.flatMap((r) => {
-              const parsed = WorkerStateSchema.safeParse(r.attributes);
-              if (!parsed.success) return [];
-              const s = parsed.data;
-              return [{
-                name: s.name,
-                definitionName: `worker-${s.name}`,
-                definitionId: r.modelId,
-                status: s.status,
-                tokenName: s.tokenName,
-                disconnectedAt: s.disconnectedAt,
-                lastSeenAt: s.lastSeenAt,
-              }];
-            });
-          },
-
-          listTokens: async () => {
-            const tokens: WorkerPruneDeps extends
-              { listTokens(): Promise<infer R> } ? R
-              : never = [];
-            await consumeStream(
-              workerTokenList(libCtx, listDeps),
-              withDefaults({
-                completed: (
-                  e: {
-                    data: {
-                      tokens: Array<
-                        { name: string; bindings: Array<{ machineId: string }> }
-                      >;
-                    };
-                  },
-                ) => {
-                  for (const t of e.data.tokens) {
-                    tokens.push({ name: t.name, bindings: t.bindings });
-                  }
-                },
-              }),
-            );
-            return tokens;
-          },
+          ...createWorkerPruneListing(
+            ctx.repoContext.dataQueryService,
+            ctx.repoContext.unifiedDataRepo.namespace,
+            libCtx,
+          ),
 
           deleteWorker: (definitionId, definitionName) =>
             modelDelete(libCtx, deleteDeps, {
