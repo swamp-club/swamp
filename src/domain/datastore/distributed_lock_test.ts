@@ -352,3 +352,17 @@ Deno.test("explainAncestorLockTimeout: keeps the timeout's fields and marked pat
   assertStringIncludes(explained.message, timeout.message);
   assertStringIncludes(explained.message, "4242");
 });
+
+Deno.test("withCoreLockErrors: retain reaches the extension's lock, and stays absent when the extension offers none (swamp-club#5567)", async () => {
+  const kept: number[] = [];
+  const lock = withCoreLockErrors(fakeLock({
+    retain: (ttlMs) => {
+      kept.push(ttlMs);
+      return Promise.resolve();
+    },
+  }));
+  assertEquals(typeof lock.retain, "function");
+  await lock.retain!(60_000);
+  assertEquals(kept, [60_000]);
+  assertEquals(withCoreLockErrors(fakeLock({})).retain, undefined);
+});

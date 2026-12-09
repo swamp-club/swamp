@@ -306,5 +306,9 @@ export function withCoreLockErrors(lock: DistributedLock): DistributedLock {
     withLock: <T>(fn: () => Promise<T>) => lock.withLock(fn).catch(rethrow),
     inspect: () => lock.inspect(),
     forceRelease: (expectedNonce: string) => lock.forceRelease(expectedNonce),
+    // optional: offered exactly when the extension's lock offers it
+    ...(typeof lock.retain === "function"
+      ? { retain: (ttlMs: number) => lock.retain!(ttlMs) }
+      : {}),
   };
 }
