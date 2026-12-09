@@ -353,29 +353,112 @@ async function realPackageJsonDir(dir: string): Promise<string> {
   try {
     return await Deno.realPath(dir);
   } catch (error) {
-    throw markErrorPaths(
-      new UserError(
-        `Cannot resolve the real path of ${dir} (${
-          error instanceof Error ? error.message : String(error)
-        }), so its installed packages cannot be checked against ` +
-          `package-lock.json or listed in the dependency audit. Check that ` +
-          `the directory exists and is readable, and try again.`,
-      ),
-      [dir],
-    );
+    throw cannotResolve(dir, error);
   }
+}
+
+/** the audit cannot be narrowed, so a path it cannot resolve refuses the push */
+function cannotResolve(path: string, error: unknown): UserError {
+  return markErrorPaths(
+    new UserError(
+      `Cannot resolve the real path of ${path} (${
+        error instanceof Error ? error.message : String(error)
+      }), so its installed packages cannot be checked against ` +
+        `package-lock.json or listed in the dependency audit. Check that ` +
+        `the path exists and is readable, and try again.`,
+    ),
+    [path],
+  );
 }
 
 function relativeForward(dir: string, path: string): string {
   return relative(dir, path).split(SEPARATOR).join("/");
 }
 
-async function installedPackagesOf(
+/** a module deno info read, at its real path and as node_modules names it */
+interface ProjectModulePath {
+  real: string;
+  spelled: string;
+}
+
+interface NodeModulesLink {
+  real: string;
+  spelled: string;
+}
+
+/**
+ * a node_modules entry that links outside node_modules (npm's file:, npm link,
+ * a linked node_modules) is named by deno info at its target; such modules are
+ * spelled back under node_modules so the lock check and the audit see them.
+ * Links inside node_modules (Deno's and pnpm's stores) keep their real path.
+ */
+async function nodeModulesLinks(
+  packageDir: string,
+): Promise<NodeModulesLink[]> {
+  const nodeModules = join(packageDir, "node_modules");
+  const realNodeModules = await realPathIfPresent(nodeModules);
+  if (realNodeModules === undefined) return [];
+  const links: NodeModulesLink[] = realNodeModules === nodeModules
+    ? []
+    : [{ real: realNodeModules, spelled: nodeModules }];
+  const entries = async (dir: string) => {
+    const found: Deno.DirEntry[] = [];
+    for await (const entry of Deno.readDir(dir)) found.push(entry);
+    return found;
+  };
+  const consider = async (spelled: string) => {
+    const real = await realPathIfPresent(spelled);
+    if (real !== undefined && !isSameOrUnder(real, realNodeModules)) {
+      links.push({ real, spelled });
+    }
+  };
+  for (const entry of await entries(nodeModules)) {
+    if (entry.name.startsWith(".")) continue;
+    const spelled = join(nodeModules, entry.name);
+    if (entry.name.startsWith("@") && entry.isDirectory) {
+      for (const scoped of await entries(spelled)) {
+        if (scoped.isSymlink) await consider(join(spelled, scoped.name));
+      }
+    } else if (entry.isSymlink) {
+      await consider(spelled);
+    }
+  }
+  return links.sort((a, b) => b.real.length - a.real.length);
+}
+
+function isSameOrUnder(path: string, root: string): boolean {
+  return path === root || path.startsWith(root + SEPARATOR);
+}
+
+/** undefined for a path that is not there or a dangling link */
+async function realPathIfPresent(path: string): Promise<string | undefined> {
+  try {
+    return await Deno.realPath(path);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return undefined;
+    throw cannotResolve(path, error);
+  }
+}
+
+function projectModulePaths(
   json: unknown,
+  links: readonly NodeModulesLink[],
+): ProjectModulePath[] {
+  return fileModulePaths(json).map((real) => {
+    const link = links.find((l) => isSameOrUnder(real, l.real));
+    return {
+      real,
+      spelled: link ? link.spelled + real.slice(link.real.length) : real,
+    };
+  });
+}
+
+async function installedPackagesOf(
+  paths: readonly ProjectModulePath[],
   packageDir: string,
 ): Promise<InstalledPackage[]> {
   const dirs = new Set<string>();
-  for (const path of fileModulePaths(json)) {
+  for (const { spelled: path } of paths) {
     const rel = relative(packageDir, path);
     if (rel.startsWith("..") || isAbsolute(rel)) continue;
     const pkg = installedPackageDir(path);
@@ -400,7 +483,9 @@ async function installedPackagesOf(
  */
 async function unauditedCodeOf(
   json: unknown,
-  packageProject: { dir: string; packageJson: unknown } | undefined,
+  packageProject:
+    | { dir: string; packageJson: unknown; paths: ProjectModulePath[] }
+    | undefined,
 ): Promise<UnauditedDependency[]> {
   const rootDir = denoInfoRootDir(json);
   const unaudited: UnauditedDependency[] = [];
@@ -418,14 +503,20 @@ async function unauditedCodeOf(
     unaudited.push({ kind: "url", origin: closure.origin, modules });
   }
   if (packageProject) {
-    const paths = fileModulePaths(json);
     for (const dep of nonRegistryDependencies(packageProject.packageJson)) {
       const prefix = join(packageProject.dir, "node_modules", dep.name) +
         SEPARATOR;
       const modules: Record<string, string> = {};
-      for (const path of paths.filter((p) => p.startsWith(prefix)).sort()) {
-        const sha = await fileSha256(path);
-        if (sha) modules[relativeForward(packageProject.dir, path)] = sha;
+      const under = packageProject.paths
+        .filter((p) => p.spelled.startsWith(prefix))
+        .sort((a, b) =>
+          a.spelled < b.spelled ? -1 : a.spelled > b.spelled ? 1 : 0
+        );
+      for (const path of under) {
+        const sha = await fileSha256(path.real);
+        if (sha) {
+          modules[relativeForward(packageProject.dir, path.spelled)] = sha;
+        }
       }
       if (Object.keys(modules).length > 0) {
         unaudited.push({ kind: dep.kind, origin: dep.spec, modules });
@@ -526,6 +617,9 @@ export class DenoInfoModuleGraphReader implements ModuleGraphReader {
     const realPackageDir = !project.denoConfigPath && project.packageJsonDir
       ? await realPackageJsonDir(project.packageJsonDir)
       : undefined;
+    const projectPaths = realPackageDir === undefined
+      ? []
+      : projectModulePaths(json, await nodeModulesLinks(realPackageDir));
     if (realPackageDir !== undefined && project.packageJsonDir) {
       // read as installed (--node-modules-dir=manual), a bare import names a
       // file in node_modules; name the package installed there instead
@@ -538,7 +632,7 @@ export class DenoInfoModuleGraphReader implements ModuleGraphReader {
       graph.bareImports = installed.resolutions;
       if (installed.stale.length > 0) graph.staleInstalls = installed.stale;
       graph.installedPackages = await installedPackagesOf(
-        json,
+        projectPaths,
         realPackageDir,
       );
     }
@@ -560,7 +654,7 @@ export class DenoInfoModuleGraphReader implements ModuleGraphReader {
     const unaudited = await unauditedCodeOf(
       json,
       realPackageDir !== undefined
-        ? { dir: realPackageDir, packageJson }
+        ? { dir: realPackageDir, packageJson, paths: projectPaths }
         : undefined,
     );
     if (unaudited.length > 0) graph.unaudited = unaudited;

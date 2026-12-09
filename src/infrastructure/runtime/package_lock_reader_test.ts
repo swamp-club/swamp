@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import { assertPathEquals } from "../persistence/path_test_helpers.ts";
 import {
@@ -82,7 +82,7 @@ Deno.test("readPackageLockValidity: a v3 lock that matches node_modules is valid
     const result = await readPackageLockValidity(dir, [
       { path: "node_modules/ms", version: "2.1.3" },
       { path: "node_modules/@scope/pkg", version: "1.0.0" },
-    ]);
+    ], false);
     assertEquals(result.valid, true);
     assertPathEquals(result.lockPath ?? "", join(dir, "package-lock.json"));
   });
@@ -97,7 +97,7 @@ Deno.test("readPackageLockValidity: a v2 lock that matches node_modules is valid
     });
     const result = await readPackageLockValidity(dir, [
       { path: "node_modules/ms", version: "2.1.3" },
-    ]);
+    ], false);
     assertEquals(result.valid, true);
   });
 });
@@ -115,7 +115,7 @@ Deno.test("readPackageLockValidity: two installed copies of one package each mat
     const result = await readPackageLockValidity(dir, [
       { path: "node_modules/a/node_modules/ms", version: "2.0.0" },
       { path: "node_modules/ms", version: "2.1.3" },
-    ]);
+    ], false);
     assertEquals(result.valid, true);
   });
 });
@@ -132,7 +132,7 @@ Deno.test("readPackageLockValidity: an installed version the lock does not say i
     const result = await readPackageLockValidity(dir, [
       { path: "node_modules/zz", version: "9.0.1" },
       { path: "node_modules/ms", version: "2.1.3" },
-    ]);
+    ], false);
     assertInvalid(
       result,
       dir,
@@ -150,7 +150,7 @@ Deno.test("readPackageLockValidity: a lock version that is not printable is not 
     );
     const result = await readPackageLockValidity(dir, [
       { path: "node_modules/ms", version: "2.1.3" },
-    ]);
+    ], false);
     assertInvalid(
       result,
       dir,
@@ -174,7 +174,7 @@ Deno.test("readPackageLockValidity: an installed package the lock does not list 
       const result = await readPackageLockValidity(dir, [
         { path: "node_modules/ms", version: "2.1.3" },
         { path, version: "1.0.0" },
-      ]);
+      ], false);
       assertInvalid(
         result,
         dir,
@@ -200,7 +200,7 @@ Deno.test("readPackageLockValidity: an installed path that leaves the package di
     for (const path of paths) {
       const result = await readPackageLockValidity(dir, [
         { path, version: "2.1.3" },
-      ]);
+      ], false);
       assertEquals(result.valid, false, path);
     }
   });
@@ -217,7 +217,7 @@ Deno.test("readPackageLockValidity: lockfileVersion 1 or none is no lock, with a
       await writeLock(dir, lock);
       const result = await readPackageLockValidity(dir, [
         { path: "node_modules/ms", version: "2.1.3" },
-      ]);
+      ], false);
       assertInvalid(
         result,
         dir,
@@ -233,7 +233,7 @@ Deno.test("readPackageLockValidity: no package-lock.json is no lock, with no war
   await withTempDir(async (dir) => {
     const result = await readPackageLockValidity(dir, [
       { path: "node_modules/ms", version: "2.1.3" },
-    ]);
+    ], false);
     assertEquals(result, { valid: false, lockPath: null });
   });
 });
@@ -241,7 +241,7 @@ Deno.test("readPackageLockValidity: no package-lock.json is no lock, with no war
 Deno.test("readPackageLockValidity: a package-lock.json that is not JSON is no lock, with a warning", async () => {
   await withTempDir(async (dir) => {
     await writeLock(dir, "{ not json");
-    const result = await readPackageLockValidity(dir, []);
+    const result = await readPackageLockValidity(dir, [], false);
     assertInvalid(
       result,
       dir,
@@ -254,7 +254,7 @@ Deno.test("readPackageLockValidity: a package-lock.json that is not JSON is no l
 Deno.test("readPackageLockValidity: a packages value that is not an object is no lock, with a warning", async () => {
   await withTempDir(async (dir) => {
     await writeLock(dir, { lockfileVersion: 3, packages: [] });
-    const result = await readPackageLockValidity(dir, []);
+    const result = await readPackageLockValidity(dir, [], false);
     assertInvalid(
       result,
       dir,
@@ -264,10 +264,22 @@ Deno.test("readPackageLockValidity: a packages value that is not an object is no
   });
 });
 
+Deno.test("readPackageLockValidity: no installed package found for a bundle that imports installed packages is no lock, with a warning", async () => {
+  await withTempDir(async (dir) => {
+    await writeLock(dir, v3Lock({ "node_modules/ms": { version: "2.1.3" } }));
+    const result = await readPackageLockValidity(dir, [], true);
+    assertEquals(result.valid, false);
+    assertStringIncludes(
+      result.valid ? "" : result.lockPath === null ? "" : result.reason,
+      "found none of them there",
+    );
+  });
+});
+
 Deno.test("readPackageLockValidity: a v3 lock with no installed packages to match is valid", async () => {
   await withTempDir(async (dir) => {
     await writeLock(dir, v3Lock({}));
-    const result = await readPackageLockValidity(dir, []);
+    const result = await readPackageLockValidity(dir, [], false);
     assertEquals(result.valid, true);
   });
 });

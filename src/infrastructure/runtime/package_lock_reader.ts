@@ -49,6 +49,7 @@ const NO_LOCK = "treated as no lock";
 export async function readPackageLockValidity(
   packageDir: string,
   installed: readonly InstalledPackage[],
+  importsInstalled: boolean,
 ): Promise<PackageLockValidity> {
   const lockPath = join(resolve(packageDir), "package-lock.json");
   const invalid = (reason: string): PackageLockValidity => ({
@@ -102,6 +103,15 @@ export async function readPackageLockValidity(
     return unreadable("it has no packages map");
   }
 
+  // an empty list for a bundle that reads node_modules means push could not
+  // see what it holds, never that every package matches
+  if (importsInstalled && installed.length === 0) {
+    return invalid(
+      `package-lock.json cannot be matched against node_modules: the ` +
+        `bundle imports installed packages, but push found none of them ` +
+        `there; ${NO_LOCK}`,
+    );
+  }
   const sorted = [...installed].sort((a, b) =>
     a.path < b.path ? -1 : a.path > b.path ? 1 : 0
   );

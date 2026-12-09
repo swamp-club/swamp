@@ -493,6 +493,161 @@ Deno.test("DenoInfoModuleGraphReader: a package.json project read through a syml
   );
 });
 
+/**
+ * a package.json project in a real directory whose node_modules links
+ * elsewhere; fn gets the project dir, or the test ends early where the
+ * platform refuses the symlink
+ */
+async function withLinkedNodeModules(
+  write: (outer: string, dir: string) => Promise<void>,
+  fn: (dir: string) => Promise<void>,
+): Promise<void> {
+  const outer = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "graph-reader-nm-link-" }),
+  );
+  try {
+    const dir = join(outer, "project");
+    await Deno.mkdir(dir);
+    try {
+      await write(outer, dir);
+    } catch (error) {
+      if (
+        Deno.build.os === "windows" &&
+        error instanceof Deno.errors.PermissionDenied
+      ) {
+        return;
+      }
+      throw error;
+    }
+    await fn(dir);
+  } finally {
+    await Deno.remove(outer, { recursive: true }).catch((error) => {
+      if (Deno.build.os !== "windows") throw error;
+    });
+  }
+}
+
+function readPackageProject(dir: string) {
+  return new DenoInfoModuleGraphReader(
+    Deno.execPath(),
+    undefined,
+    { readOnlyLock: true },
+  ).read(join(dir, "m.ts"), { packageJsonDir: dir });
+}
+
+async function sha256Tagged(text: string): Promise<string> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
+  );
+  return `sha256:${
+    Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("")
+  }`;
+}
+
+Deno.test("DenoInfoModuleGraphReader: a file: dependency npm installs as a node_modules symlink is listed as unaudited under its node_modules path", async () => {
+  let source = "";
+  await withLinkedNodeModules(
+    async (_outer, dir) => {
+      source = await writeInstalled(
+        join(dir, "vendor", "local-dep"),
+        "local-dep",
+        "1.0.0",
+      );
+      await Deno.mkdir(join(dir, "node_modules"));
+      await Deno.symlink(
+        join("..", "vendor", "local-dep"),
+        join(dir, "node_modules", "local-dep"),
+        { type: "dir" },
+      );
+      await Deno.writeTextFile(
+        join(dir, "package.json"),
+        '{"dependencies":{"local-dep":"file:./vendor/local-dep"}}\n',
+      );
+      await Deno.writeTextFile(
+        join(dir, "m.ts"),
+        'import { g } from "local-dep";\nexport { g };\n',
+      );
+    },
+    async (dir) => {
+      const graph = await readPackageProject(dir);
+      assertEquals(graph.unaudited, [{
+        kind: "package-json",
+        origin: "file:./vendor/local-dep",
+        modules: {
+          "node_modules/local-dep/index.js": await sha256Tagged(source),
+        },
+      }]);
+      assertEquals(graph.installedPackages, [{
+        path: "node_modules/local-dep",
+        version: "1.0.0",
+      }]);
+    },
+  );
+});
+
+Deno.test("DenoInfoModuleGraphReader: a node_modules that is a symlink still lists its installed packages", async () => {
+  await withLinkedNodeModules(
+    async (outer, dir) => {
+      await writeInstalled(
+        join(outer, "shared-node-modules", "foo"),
+        "foo",
+        "1.2.0",
+      );
+      await Deno.symlink(
+        join(outer, "shared-node-modules"),
+        join(dir, "node_modules"),
+        { type: "dir" },
+      );
+      await Deno.writeTextFile(
+        join(dir, "package.json"),
+        '{"dependencies":{"foo":"^1.0.0"}}\n',
+      );
+      await Deno.writeTextFile(
+        join(dir, "m.ts"),
+        'import { g } from "foo";\nexport { g };\n',
+      );
+    },
+    async (dir) => {
+      const graph = await readPackageProject(dir);
+      assertEquals(graph.installedPackages, [{
+        path: "node_modules/foo",
+        version: "1.2.0",
+      }]);
+    },
+  );
+});
+
+Deno.test("DenoInfoModuleGraphReader: a package linked in from outside the project (npm link) is listed as installed", async () => {
+  await withLinkedNodeModules(
+    async (outer, dir) => {
+      await writeInstalled(join(outer, "linked", "foo"), "foo", "1.2.0");
+      await Deno.mkdir(join(dir, "node_modules", "@scope"), {
+        recursive: true,
+      });
+      await Deno.symlink(
+        join(outer, "linked", "foo"),
+        join(dir, "node_modules", "@scope", "foo"),
+        { type: "dir" },
+      );
+      await Deno.writeTextFile(
+        join(dir, "package.json"),
+        '{"dependencies":{"@scope/foo":"^1.0.0"}}\n',
+      );
+      await Deno.writeTextFile(
+        join(dir, "m.ts"),
+        'import { g } from "@scope/foo";\nexport { g };\n',
+      );
+    },
+    async (dir) => {
+      const graph = await readPackageProject(dir);
+      assertEquals(graph.installedPackages, [{
+        path: "node_modules/@scope/foo",
+        version: "1.2.0",
+      }]);
+    },
+  );
+});
+
 // Deno itself refuses TypeScript under node_modules once a project config
 // or package.json is in play (ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING),
 // so the no-project case is the one swamp alone could break.

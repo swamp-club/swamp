@@ -1685,6 +1685,7 @@ async function resolveSourceModules(options: {
     const lock = await readPackageLockValidity(
       options.project.packageJsonDir,
       graph.installedPackages ?? [],
+      (graph.bareImports ?? []).some((b) => b.installedFile !== undefined),
     );
     graphDependencies.packageLock = lock.valid
       ? { valid: true }
