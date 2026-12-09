@@ -141,6 +141,55 @@ export function commandLineOf(pid: number): string[] | undefined {
   });
 }
 
+/** Linux only: the compiled binary may not read /proc, so through libc */
+export function workingDirectoryOf(pid: number): string | undefined {
+  if (Deno.build.os !== "linux") return undefined;
+  return withLibc((lib) => {
+    const buffer = new Uint8Array(PATH_MAXSIZE);
+    const length = Number(
+      lib.symbols.readlink(
+        cString(`/proc/${pid}/cwd`),
+        buffer,
+        BigInt(PATH_MAXSIZE),
+      ),
+    );
+    if (length <= 0 || length >= PATH_MAXSIZE) return undefined;
+    return stripDeletedSuffix(
+      new TextDecoder().decode(buffer.subarray(0, length)),
+    );
+  });
+}
+
+/**
+ * Linux only, as workingDirectoryOf. Another process's environment can hold
+ * secrets: only the named variables leave this function, the rest is dropped.
+ */
+export function environmentOf(
+  pid: number,
+  names: readonly string[],
+): Readonly<Record<string, string>> | undefined {
+  if (Deno.build.os !== "linux") return undefined;
+  return withLibc((lib) => {
+    const text = readProcFile(lib, `/proc/${pid}/environ`, PROC_FILE_MAXSIZE);
+    if (text === undefined) return undefined;
+    return pickEnvironment(text, names);
+  });
+}
+
+export function pickEnvironment(
+  environ: string,
+  names: readonly string[],
+): Record<string, string> {
+  const picked: Record<string, string> = {};
+  for (const entry of environ.split("\0")) {
+    const at = entry.indexOf("=");
+    if (at > 0 && names.includes(entry.slice(0, at))) {
+      picked[entry.slice(0, at)] = entry.slice(at + 1);
+    }
+  }
+  return picked;
+}
+
 export function parseProcCmdline(text: string): string[] {
   const args = text.split("\0");
   if (args.at(-1) === "") args.pop();

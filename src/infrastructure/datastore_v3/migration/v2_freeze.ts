@@ -19,8 +19,12 @@
 
 import { UserError } from "../../../domain/errors.ts";
 import type { V2Manifest } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
-import { join } from "@std/path";
+import { dirname, isAbsolute, join, resolve, SEPARATOR } from "@std/path";
 import { FileLock, readLockFileState } from "../../persistence/file_lock.ts";
+import {
+  environmentOf,
+  workingDirectoryOf,
+} from "../../runtime/process_ancestry.ts";
 
 export interface ProcessRow {
   readonly pid: number;
@@ -345,3 +349,201 @@ export async function holdV2GlobalLock(
   }
   return lock;
 }
+
+/** what a migration step's scan counts: this repo and its datastores */
+export interface SwampProcessScope {
+  /** this repo, canonical */
+  readonly repoDir: string;
+  /** identity keys of every datastore this run can write: v2's and v3's */
+  readonly datastoreKeys: ReadonlySet<string>;
+  /** this repo's v3 commits databases, canonical: its own supervisor's --db */
+  readonly ownCommitsDbs: ReadonlySet<string>;
+  /** the datastore keys another repo's config names; undefined if unreadable */
+  datastoreKeysOf(repoDir: string): Promise<readonly string[] | undefined>;
+}
+
+export interface ProcessProbe {
+  /** the process's working directory; undefined when it cannot be read */
+  cwdOf(pid: number): Promise<string | undefined>;
+  /** the process's environment; undefined when it cannot be read */
+  envOf(pid: number): Promise<Readonly<Record<string, string>> | undefined>;
+  realPath(path: string): Promise<string | undefined>;
+  isFile(path: string): Promise<boolean>;
+}
+
+const SUPERVISOR_ARG = "__swamp_v3_replication_supervisor";
+
+/**
+ * a flag's value, or null when ps's unquoted arguments make it ambiguous: a
+ * value with spaces reads as more words before the next flag
+ */
+function argValue(args: string, flag: string): string | undefined | null {
+  const match = args.match(
+    new RegExp(
+      `(?:^|\\s)${flag}(?:=|\\s+)(?:"([^"]*)"|'([^']*)'|(\\S+))(?:\\s+(\\S+))?`,
+    ),
+  );
+  if (match === null) return undefined;
+  if (match[3] !== undefined && match[4] !== undefined) {
+    if (!match[4].startsWith("-")) return null;
+  }
+  return match[1] ?? match[2] ?? match[3];
+}
+
+function keyParts(key: string): [string, string, string] {
+  const [kind, ...rest] = key.split("|");
+  return kind === "bucket"
+    ? ["bucket", rest[0] ?? "", rest.slice(1).join("|")]
+    : [kind, "", rest.join("|")];
+}
+
+/** the same datastore, or one nested inside the other, can share writes */
+function keysOverlap(a: string, b: string): boolean {
+  const [kindA, baseA, pathA] = keyParts(a);
+  const [kindB, baseB, pathB] = keyParts(b);
+  if (kindA !== kindB || baseA !== baseB) return false;
+  const sep = kindA === "bucket" ? "/" : SEPARATOR;
+  const within = (inner: string, outer: string) =>
+    outer === "" || inner === outer || inner.startsWith(outer + sep);
+  return within(pathA, pathB) || within(pathB, pathA);
+}
+
+async function repoRootOf(
+  dir: string,
+  probe: ProcessProbe,
+): Promise<string | undefined> {
+  for (let at = dir;;) {
+    if (await probe.isFile(join(at, ".swamp.yaml"))) return at;
+    const parent = dirname(at);
+    if (parent === at) return undefined;
+    at = parent;
+  }
+}
+
+/**
+ * keeps the processes that can write this repo's datastores; one that cannot
+ * be placed counts, so the scan stays closed where it cannot see
+ */
+export async function processesInScope(
+  rows: readonly ProcessRow[],
+  scope: SwampProcessScope,
+  probe: ProcessProbe = defaultProcessProbe,
+): Promise<ProcessRow[]> {
+  const kept: ProcessRow[] = [];
+  for (const row of rows) {
+    if (row.args.includes(SUPERVISOR_ARG)) {
+      const db = argValue(row.args, "--db");
+      const real = typeof db === "string"
+        ? await probe.realPath(db)
+        : undefined;
+      if (real !== undefined && scope.ownCommitsDbs.has(real)) continue;
+    }
+    // a datastore named outside its repo's config cannot be placed by it
+    if (/(?:^|\s)--datastore(?:=|\s)/.test(row.args)) {
+      kept.push(row);
+      continue;
+    }
+    const env = await probe.envOf(row.pid);
+    if (env === undefined || env.SWAMP_DATASTORE) {
+      kept.push(row);
+      continue;
+    }
+    const cwd = await probe.cwdOf(row.pid);
+    const named = argValue(row.args, "--repo-dir");
+    if (named === null) {
+      kept.push(row);
+      continue;
+    }
+    let dir: string | undefined = named ?? (env.SWAMP_REPO_DIR || cwd);
+    if (dir !== undefined && !isAbsolute(dir)) {
+      dir = cwd === undefined ? undefined : resolve(cwd, dir);
+    }
+    const real = dir === undefined ? undefined : await probe.realPath(dir);
+    const root = real === undefined ? undefined : await repoRootOf(real, probe);
+    if (root === undefined || root === scope.repoDir) {
+      kept.push(row);
+      continue;
+    }
+    const keys = await scope.datastoreKeysOf(root);
+    if (
+      keys === undefined ||
+      keys.some((key) =>
+        [...scope.datastoreKeys].some((own) => keysOverlap(own, key))
+      )
+    ) {
+      kept.push(row);
+    }
+  }
+  return kept;
+}
+
+/** the only variables of another process the scan reads */
+const SCOPE_ENV = ["SWAMP_REPO_DIR", "SWAMP_DATASTORE"] as const;
+
+const defaultProcessProbe: ProcessProbe = {
+  async cwdOf(pid) {
+    try {
+      if (Deno.build.os === "linux") return workingDirectoryOf(pid);
+      if (Deno.build.os !== "darwin") return undefined;
+      const { success, stdout } = await new Deno.Command("lsof", {
+        args: ["-a", "-p", String(pid), "-d", "cwd", "-Fn"],
+        stdout: "piped",
+        stderr: "null",
+        signal: AbortSignal.timeout(10_000),
+      }).output();
+      if (!success) return undefined;
+      const line = new TextDecoder().decode(stdout).split("\n").find((l) =>
+        l.startsWith("n")
+      );
+      return line?.slice(1);
+    } catch {
+      return undefined;
+    }
+  },
+  async envOf(pid) {
+    try {
+      if (Deno.build.os === "linux") return environmentOf(pid, SCOPE_ENV);
+      if (Deno.build.os !== "darwin") return undefined;
+      const { success, stdout } = await new Deno.Command("ps", {
+        args: ["eww", "-o", "command=", "-p", String(pid)],
+        stdout: "piped",
+        stderr: "null",
+        signal: AbortSignal.timeout(10_000),
+      }).output();
+      const text = new TextDecoder().decode(stdout);
+      // ps leaves the environment out where it may not show it
+      if (!success || !/\sPATH=/.test(text)) return undefined;
+      const env: Record<string, string> = {};
+      for (const name of SCOPE_ENV) {
+        const found = [
+          ...text.matchAll(new RegExp(`\\s${name}=(\\S*)(?:\\s+(\\S+))?`, "g")),
+        ];
+        // the command's own text can carry the name, and a value with a space
+        // reads as more words: neither can be told apart
+        if (found.length > 1) return undefined;
+        const next = found[0]?.[2];
+        if (next !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(next)) {
+          return undefined;
+        }
+        if (found.length === 1) env[name] = found[0][1];
+      }
+      return env;
+    } catch {
+      return undefined;
+    }
+  },
+  async realPath(path) {
+    try {
+      return await Deno.realPath(path);
+    } catch {
+      return undefined;
+    }
+  },
+  async isFile(path) {
+    try {
+      return (await Deno.stat(path)).isFile;
+    } catch {
+      return false;
+    }
+  },
+};

@@ -154,6 +154,12 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/bucket_switch.ts",
   "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/migration_runner.ts",
   "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/v2_freeze.ts",
+  // migrate-v3's scope for its process scan: this repo, its datastores and its
+  // own v3 commits database
+  "src/cli/migrate_v3_process_scope.ts -> src/infrastructure/datastore_v3/migration/migration_runner.ts",
+  "src/cli/migrate_v3_process_scope.ts -> src/infrastructure/datastore_v3/migration/v2_freeze.ts",
+  "src/cli/migrate_v3_process_scope.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
+  "src/cli/migrate_v3_process_scope.ts -> src/infrastructure/datastore_v3/v3_repo_context.ts",
   "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/v3_bucket_seed.ts",
   // setup reads a v2 bucket's control plane with the migration's read-only
   // reader and the freeze's heartbeat rule; it writes nothing v3

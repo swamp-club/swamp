@@ -20,6 +20,7 @@
 import { assert, assertEquals, assertNotEquals } from "@std/assert";
 import {
   commandLineOf,
+  environmentOf,
   executablePathOf,
   findAncestor,
   isSameExecutable,
@@ -29,9 +30,11 @@ import {
   parseProcStatExited,
   parseProcStatParentPid,
   parseProcStatStartTicks,
+  pickEnvironment,
   processStateOf,
   startTimeOf,
   stripDeletedSuffix,
+  workingDirectoryOf,
 } from "./process_ancestry.ts";
 
 const inspectable = Deno.build.os === "linux" || Deno.build.os === "darwin";
@@ -230,4 +233,35 @@ Deno.test({
   fn() {
     assertEquals(processStateOf(Deno.pid), undefined);
   },
+});
+
+Deno.test({
+  name:
+    "workingDirectoryOf and environmentOf: read a process's cwd and environment through libc (swamp-club#5595)",
+  ignore: Deno.build.os !== "linux",
+  fn: () => {
+    assertEquals(workingDirectoryOf(Deno.pid), Deno.realPathSync(Deno.cwd()));
+    // the environment the process started with: Deno itself prepends to PATH
+    const picked = environmentOf(Deno.pid, ["PATH"]);
+    assertEquals(Object.keys(picked ?? {}), ["PATH"]);
+    assert(picked?.PATH?.includes("/usr/bin"));
+  },
+});
+
+Deno.test("pickEnvironment: returns only the named variables, never the rest (swamp-club#5595)", () => {
+  const environ = [
+    "AWS_SECRET_ACCESS_KEY=s3cr3t",
+    "SWAMP_REPO_DIR=/srv/repo",
+    "TOKEN=a=b",
+    "SWAMP_DATASTORE=",
+    "NOEQUALS",
+    "",
+  ].join("\0");
+  const picked = pickEnvironment(environ, [
+    "SWAMP_REPO_DIR",
+    "SWAMP_DATASTORE",
+  ]);
+  assertEquals(picked, { SWAMP_REPO_DIR: "/srv/repo", SWAMP_DATASTORE: "" });
+  assertEquals(JSON.stringify(picked).includes("s3cr3t"), false);
+  assertEquals(pickEnvironment(environ, []), {});
 });

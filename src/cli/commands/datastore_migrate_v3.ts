@@ -58,6 +58,7 @@ import type { CustomDatastoreConfig } from "../../domain/datastore/datastore_con
 import { missingMigrationReadMembers } from "../../domain/datastore/datastore_sync_service.ts";
 import { resolveCustomProvider } from "../../infrastructure/persistence/datastore_global_lock.ts";
 import { ensureDir } from "@std/fs";
+import { scopedSwampScan } from "../migrate_v3_process_scope.ts";
 import { verifySwitchedMigration } from "../../infrastructure/datastore_v3/migration/migration_post_verify.ts";
 import {
   bucketCutOver,
@@ -70,7 +71,6 @@ import { loadedDatastoreExtension } from "../../infrastructure/persistence/datas
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import {
   describeProcesses,
-  scanForOtherSwampProcesses,
 } from "../../infrastructure/datastore_v3/migration/v2_freeze.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -433,6 +433,8 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
       const setup = prepared?.setup;
       let verdict: { ok: boolean; refusal: string[] } | undefined;
       let finishReverted = false;
+      // only processes that can write this repo's datastores stop a step
+      const scan = seams.scan ?? scopedSwampScan(repoDir, runId);
       const deps: MigrateV3Deps = {
         rehearse: async (signal) => {
           const bucket = prepared?.bucket;
@@ -503,9 +505,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                 },
                 writtenBy: `swamp ${VERSION}`,
                 acceptDroppedFloors: options.acceptDroppedFloors === true,
-                ...(seams.scan !== undefined
-                  ? { scanProcesses: seams.scan }
-                  : {}),
+                scanProcesses: scan,
               },
               {
                 context: {
@@ -557,7 +557,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
           }
           return await cutOverMigration(setup!, {
             signal,
-            ...(seams.scan !== undefined ? { scan: seams.scan } : {}),
+            scan,
             acceptDroppedFloors: options.acceptDroppedFloors === true,
             setAsideEmpty: options.setAsideEmpty === true,
           });
@@ -593,8 +593,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                 ? { inspectV3ForTesting: seams.inspectV3ForTesting }
                 : {}),
               refuseOtherProcesses: async () => {
-                const others =
-                  await (seams.scan ?? scanForOtherSwampProcesses)();
+                const others = await scan();
                 if (others.length > 0) {
                   throw new MigrationRefusedError(
                     `v2 changed after the freeze, and other swamp processes are running, which could still write v3; stop them, then run finish again. Nothing was reverted: ${
@@ -684,7 +683,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
             };
           }
           const report = await revertMigration(repoDir, runId, {
-            ...(seams.scan !== undefined ? { scan: seams.scan } : {}),
+            scan,
             ...(bucket !== undefined ? { bucket } : {}),
           });
           return {
