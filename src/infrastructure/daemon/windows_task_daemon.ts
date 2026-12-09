@@ -129,7 +129,6 @@ export class WindowsTaskDaemon {
       args: [...launch.args],
       env: { ...launch.env },
       workingDirectory: launch.workingDirectory,
-      logPath: files.log,
       restart: launch.restart,
       restartDelaySeconds: RESTART_DELAY_SECONDS,
       stopTimeoutSeconds: launch.stopTimeoutSeconds,
@@ -239,7 +238,9 @@ export class WindowsTaskDaemon {
     } catch { /* gone between the check and the kill */ }
     if (await this.waitForExit(record, WINDOWS_STOP_MARGIN_SECONDS)) return;
     throw new UserError(
-      `The ${this.name} daemon's supervisor (pid ${record.supervisorPid}) did not stop within ${stopTimeoutSeconds} s and could not be ended, so it is still running and its task ${task} is still registered.`,
+      `The ${this.name} daemon's supervisor (pid ${record.supervisorPid}) did not stop within ${
+        stopTimeoutSeconds + 2 * WINDOWS_STOP_MARGIN_SECONDS
+      } s and could not be ended, so it is still running and its task ${task} is still registered. End pid ${record.supervisorPid} in Task Manager, then run disable again.`,
     );
   }
 

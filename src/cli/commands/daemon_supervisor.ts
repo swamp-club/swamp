@@ -26,7 +26,6 @@ import {
 } from "../../infrastructure/process/windows_stop_request.ts";
 import {
   fileSupervisorDeps,
-  rollLog,
   superviseDaemon,
 } from "../../infrastructure/daemon/windows_daemon_supervisor.ts";
 import { windowsProcessStart } from "../../infrastructure/daemon/windows_process_probe.ts";
@@ -55,19 +54,17 @@ export const daemonSupervisorCommand = new Command()
       basename(dirname(specPath)),
     );
     await Deno.mkdir(files.dir, { recursive: true });
-    await rollLog(files.log);
-    using log = await Deno.open(files.log, { create: true, append: true });
     let spec: SupervisorSpec;
     try {
       spec = parseSupervisorSpec(await Deno.readTextFile(specPath), specPath);
     } catch (error) {
       // the task's console is hidden, so the log is the only place this shows
-      await log.write(
-        new TextEncoder().encode(
-          `${new Date().toISOString()} [supervisor] ${
-            error instanceof Error ? error.message : String(error)
-          }\n`,
-        ),
+      await Deno.writeTextFile(
+        files.log,
+        `${new Date().toISOString()} [supervisor] ${
+          error instanceof Error ? error.message : String(error)
+        }\n`,
+        { append: true, create: true },
       );
       throw error;
     }
@@ -76,7 +73,7 @@ export const daemonSupervisorCommand = new Command()
         pidRecordPath: files.pidRecord,
         stopRequestPath: files.stopRequest,
         restartRequestPath: files.restartRequest,
-        log,
+        logPath: files.log,
       },
       {
         parentPid: Deno.ppid,
@@ -102,7 +99,7 @@ export const daemonSupervisorCommand = new Command()
       );
       throw error;
     } finally {
-      await deps.flush();
+      await deps.close();
     }
     Deno.exit(code);
   });

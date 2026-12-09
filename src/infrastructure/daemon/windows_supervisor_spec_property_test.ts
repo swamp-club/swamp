@@ -36,7 +36,6 @@ const specArbitrary: fc.Arbitrary<SupervisorSpec> = fc.record({
     fc.string(),
   ),
   workingDirectory: nonEmpty,
-  logPath: nonEmpty,
   restart: fc.constantFrom("always" as const, "on-failure" as const),
   restartDelaySeconds: fc.integer({ min: 0, max: 3600 }),
   stopTimeoutSeconds: fc.integer({ min: 0, max: 86400 }),

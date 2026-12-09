@@ -37,7 +37,6 @@ const spec: SupervisorSpec = {
   args: ["serve", "--repo-dir", "C:\\Users\\a b\\repo", "--label", 'x="y"'],
   env: { SWAMP_HOME: "C:\\Users\\a b\\.swamp" },
   workingDirectory: "C:\\Users\\a b\\repo",
-  logPath: "C:\\Users\\a b\\AppData\\Local\\swamp\\daemons\\serve\\serve.log",
   restart: "always",
   restartDelaySeconds: 10,
   stopTimeoutSeconds: 60,

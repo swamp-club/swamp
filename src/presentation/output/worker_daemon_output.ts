@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { bold, dim, green, red } from "@std/fmt/colors";
+import { bold, dim, green, red, yellow } from "@std/fmt/colors";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import type { WorkerDaemonStatus } from "../../domain/worker/worker_daemon_scheduler.ts";
 import type { OutputMode } from "./output.ts";
@@ -114,6 +114,22 @@ export function renderWorkerDaemonStatus(
   }
 
   const label = serviceModeLabel(serviceMode);
+
+  if (!status.enabled && status.running) {
+    writeOutput(
+      `${dim(`Status (${label}):`)} ${
+        yellow("not configured")
+      }, but still running${
+        status.pid === undefined ? "" : ` as PID ${status.pid}`
+      }`,
+    );
+    writeOutput(
+      `${dim("Run")} ${bold("swamp worker daemon disable")} ${
+        dim("to stop it")
+      }`,
+    );
+    return;
+  }
 
   if (!status.enabled) {
     writeOutput(

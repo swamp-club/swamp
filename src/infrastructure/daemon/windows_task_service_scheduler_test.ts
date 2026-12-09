@@ -25,7 +25,6 @@ import type {
   HostServiceConfig,
   ServiceConfig,
 } from "../../domain/serve/service_config.ts";
-import { assertPathEquals } from "../persistence/path_test_helpers.ts";
 import {
   HOST_TASK,
   hostLaunch,
@@ -107,7 +106,6 @@ Deno.test("WindowsTaskServiceScheduler: enable writes the spec, registers the ta
   const spec = parseSupervisorSpec(await Deno.readTextFile(specPath), specPath);
   assertEquals(spec.args, serveLaunch(config).args);
   assertEquals(spec.env, config.env);
-  assertPathEquals(spec.logPath, join(windows.daemonDir("serve"), "serve.log"));
   assertEquals(windows.tasks.has(TASK), true);
   assertEquals(
     windows.runKey.get("swamp-serve"),

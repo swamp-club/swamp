@@ -78,13 +78,19 @@ export async function superviseDaemon(
   let wake = new AbortController();
 
   // a child still starting has no stop listener yet, so it is asked again
-  // before it is killed, and each child is asked only once
+  // before it is killed; the stop timeout runs from the first ask, so it
+  // ends inside the margin disable allows
   const deliverStop = async (running: RunningChild): Promise<void> => {
     const { pid } = running.child;
+    const timeoutMs = spec.stopTimeoutSeconds * 1000;
     for (let attempt = 0; attempt < STOP_REQUEST_ATTEMPTS; attempt++) {
       if (running.exited.signal.aborted) return;
       if (deps.requestStop(pid)) {
-        await deps.sleep(spec.stopTimeoutSeconds * 1000, running.exited.signal);
+        const waited = attempt * STOP_REQUEST_RETRY_MS;
+        await deps.sleep(
+          Math.max(0, timeoutMs - waited),
+          running.exited.signal,
+        );
         if (running.exited.signal.aborted) return;
         deps.log(
           `Pid ${pid} was still stopping after ${spec.stopTimeoutSeconds} s; ending it`,
@@ -224,7 +230,7 @@ async function drainOutput(
 export const LOG_ROLL_BYTES = 10 * 1024 * 1024;
 export const REQUEST_POLL_MS = 1000;
 
-/** keeps one previous log beside the current one, so the file cannot grow across restarts without bound */
+/** keeps one previous log beside the current one, so the file cannot grow without bound */
 export async function rollLog(path: string): Promise<void> {
   try {
     const { size } = await Deno.stat(path);
@@ -232,6 +238,14 @@ export async function rollLog(path: string): Promise<void> {
   } catch (error) {
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
+}
+
+async function openLog(
+  path: string,
+): Promise<{ file: Deno.FsFile; size: number }> {
+  await rollLog(path);
+  const file = await Deno.open(path, { create: true, append: true });
+  return { file, size: (await file.stat()).size };
 }
 
 async function copyInto(
@@ -254,7 +268,7 @@ export interface FileSupervisorPaths {
   readonly pidRecordPath: string;
   readonly stopRequestPath: string;
   readonly restartRequestPath: string;
-  readonly log: Deno.FsFile;
+  readonly logPath: string;
 }
 
 export interface FileSupervisorPrimitives {
@@ -275,13 +289,16 @@ export interface FileSupervisorPrimitives {
 export async function fileSupervisorDeps(
   paths: FileSupervisorPaths,
   primitives: FileSupervisorPrimitives,
-): Promise<SupervisorDeps & { flush(): Promise<void> }> {
+): Promise<
+  SupervisorDeps & { flush(): Promise<void>; close(): Promise<void> }
+> {
   // requests left by an earlier run are not meant for this one
   await takeFile(paths.stopRequestPath);
   await takeFile(paths.restartRequestPath);
   const parentStart = primitives.processStart(primitives.parentPid);
 
   const encoder = new TextEncoder();
+  let log = await openLog(paths.logPath);
   // both output streams and the supervisor's own lines share one append
   // handle; the chain is awaited through flush before the process exits
   let writes = Promise.resolve();
@@ -289,13 +306,22 @@ export async function fileSupervisorDeps(
     writes = writes.then(async () => {
       let offset = 0;
       while (offset < chunk.length) {
-        offset += await paths.log.write(chunk.subarray(offset));
+        offset += await log.file.write(chunk.subarray(offset));
+      }
+      log.size += chunk.length;
+      if (log.size > LOG_ROLL_BYTES) {
+        log.file.close();
+        log = await openLog(paths.logPath);
       }
     }).catch(() => {});
     return writes;
   };
   return {
     flush: () => writes,
+    async close() {
+      await writes;
+      log.file.close();
+    },
     pid: Deno.pid,
     attachJob: primitives.attachJob,
     processStart: primitives.processStart,

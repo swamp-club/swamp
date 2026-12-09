@@ -62,11 +62,11 @@ async function setUp(
     restartRequestPath: join(dir, "restart-requested"),
   };
   const logPath = join(dir, "serve.log");
-  const log = await Deno.open(logPath, { create: true, append: true });
   const deps = await fileSupervisorDeps(
-    { ...paths, log },
+    { ...paths, logPath },
     primitives(overrides),
   );
+  const log = { [Symbol.asyncDispose]: () => deps.close() };
   return { paths, logPath, log, deps };
 }
 
@@ -84,7 +84,7 @@ Deno.test("fileSupervisorDeps: requests left by an earlier run are removed befor
   await Deno.writeTextFile(join(dir.path, "stop-requested"), "");
   await Deno.writeTextFile(join(dir.path, "restart-requested"), "");
   const { log } = await setUp(dir.path);
-  using _ = log;
+  await using _ = log;
   assertEquals(await exists(join(dir.path, "stop-requested")), false);
   assertEquals(await exists(join(dir.path, "restart-requested")), false);
 });
@@ -92,7 +92,7 @@ Deno.test("fileSupervisorDeps: requests left by an earlier run are removed befor
 Deno.test("fileSupervisorDeps: a stop or restart request file is taken and passed on", async () => {
   await using dir = await makeTempDaemonDir();
   const { paths, log, deps } = await setUp(dir.path);
-  using _ = log;
+  await using _ = log;
   const { seen, requests } = recorder();
   const unwatch = deps.watch(requests);
   try {
@@ -117,7 +117,7 @@ Deno.test("fileSupervisorDeps: the task's console ending is taken as a stop", as
     processStart: (pid) =>
       pid === 3 ? (parentAlive ? "parent" : undefined) : `start-${pid}`,
   });
-  using _ = log;
+  await using _ = log;
   const { seen, requests } = recorder();
   const unwatch = deps.watch(requests);
   try {
@@ -141,7 +141,7 @@ Deno.test("fileSupervisorDeps: the session's stop event stops the supervisor, an
       return () => unlistened = true;
     },
   });
-  using _ = log;
+  await using _ = log;
   const { seen, requests } = recorder();
   const unwatch = deps.watch(requests);
   handler!();
@@ -153,7 +153,7 @@ Deno.test("fileSupervisorDeps: the session's stop event stops the supervisor, an
 Deno.test("fileSupervisorDeps: supervisor lines reach the log once flushed", async () => {
   await using dir = await makeTempDaemonDir();
   const { logPath, log, deps } = await setUp(dir.path);
-  using _ = log;
+  await using _ = log;
   deps.log("first");
   deps.log("second");
   await deps.flush();
@@ -165,7 +165,7 @@ Deno.test("fileSupervisorDeps: supervisor lines reach the log once flushed", asy
 Deno.test("fileSupervisorDeps: the pid record is written and removed", async () => {
   await using dir = await makeTempDaemonDir();
   const { paths, log, deps } = await setUp(dir.path);
-  using _ = log;
+  await using _ = log;
   await deps.writePidRecord({ supervisorPid: 7, childPid: 8 });
   assertEquals(
     JSON.parse(await Deno.readTextFile(paths.pidRecordPath)).childPid,
@@ -179,7 +179,7 @@ Deno.test("fileSupervisorDeps: the pid record is written and removed", async () 
 Deno.test("fileSupervisorDeps: sleep ends early when its signal aborts", async () => {
   await using dir = await makeTempDaemonDir();
   const { log, deps } = await setUp(dir.path);
-  using _ = log;
+  await using _ = log;
   const abort = new AbortController();
   const slept = deps.sleep(3_600_000, abort.signal);
   abort.abort();
@@ -200,4 +200,17 @@ Deno.test("rollLog: rolls a log past the limit, keeps a smaller one and ignores 
   assertEquals(await exists(big), false);
   assertEquals((await Deno.stat(`${big}.1`)).size, LOG_ROLL_BYTES + 1);
   assertEquals(await Deno.readTextFile(small), "kept");
+});
+
+Deno.test("fileSupervisorDeps: a log that passes the limit while running is rolled and reopened", async () => {
+  await using dir = await makeTempDaemonDir();
+  const { logPath, log, deps } = await setUp(dir.path);
+  await using _ = log;
+  deps.log("x".repeat(LOG_ROLL_BYTES));
+  deps.log("after the roll");
+  await deps.flush();
+  assertEquals((await Deno.stat(`${logPath}.1`)).size > LOG_ROLL_BYTES, true);
+  const current = await Deno.readTextFile(logPath);
+  assertStringIncludes(current, "after the roll");
+  assertEquals(current.length < 1000, true);
 });

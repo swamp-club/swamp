@@ -2633,39 +2633,39 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   ignores file modes on Windows and the profile is private to the user, while
   the forwarded arguments can carry secrets. The supervisor records itself in
   the pid record before it starts anything, appends the child's output to
-  `<daemon>.log` (rolled once past 10 MiB at start; its own lines name only
-  the subcommand, since the arguments can carry secrets, and a spec it cannot
-  read is logged there too), puts the child in a kill-on-close Job Object so
-  it cannot outlive the supervisor, and restarts it 10 s after a failure
-  (serve and serve host always, a worker only on a non-zero exit). A binary or
-  working directory it cannot start is logged and retried on the same delay.
-  Once the child exits the supervisor closes its job before it waits, at most
-  5 s, for the child's output, since a descendant such as Litestream holds the
-  pipes open. Stop and restart requests are files in that directory
-  (`stop-requested`, `restart-requested`), polled each second, because the
-  session-local stop event cannot be reached from another session such as an
-  SSH shell; a stop drains the child through its stop event, asked again for
-  up to 10 s while it starts before it is killed, and ended if it is still
-  stopping after the spec's stop timeout, and exits 0 so the task's
-  restart-on-failure never relaunches it. The supervisor also drains and exits
-  when its conhost goes, since `schtasks /End` ends only the conhost.
-  `disable` writes the stop request, waits the stop timeout plus 10 s (serve's
-  is 60 s, so enable warns, as on macOS, about a `--shutdown-drain-timeout`
-  over 45 s), then ends the task and kills the supervisor, whose job takes the
-  child with it. A restart (the update's restart-daemons) stops only the
-  child, which the supervisor starts again at once from the binary now on
-  disk; the supervisor itself moves to a new binary only at the next sign-in.
-  Status matches recorded process start times (`windows_process_probe.ts`), so
-  a reused pid is not taken for the daemon. Sign-out and shutdown end the
-  session's processes without a drain; serve's crash recovery covers the runs
-  they cut off. SIGHUP reload does not exist on Windows: use `swamp serve
-  reload --server`.
-- **Dashboard.** The same bundle also runs with no serve, on local repos: see
-  [local dashboard](../surfaces/local-dashboard.md). Serve never sends its
-  `local` flag, so everything below is unchanged by it.
-  `--dashboard` serves the Vite SPA in `packages/dashboard`
-  (overview, behaviors, workflows, executions, approvals, data, vaults,
-  extensions, schedules, webhooks, workers and system views) from
+  `<daemon>.log` (rolled to `<daemon>.log.1` whenever it passes 10 MiB; its
+  own lines name only the subcommand, since the arguments can carry secrets,
+  and a spec it cannot read is logged there too), puts the child in a
+  kill-on-close Job Object so it cannot outlive the supervisor, and restarts
+  it 10 s after a failure (serve and serve host always, a worker only on a
+  non-zero exit). A binary or working directory it cannot start is logged and
+  retried on the same delay. Once the child exits the supervisor closes its
+  job before it waits, at most 5 s, for the child's output, since a descendant
+  such as Litestream holds the pipes open. Stop and restart requests are files
+  in that directory (`stop-requested`, `restart-requested`), polled each
+  second, because the session-local stop event cannot be reached from another
+  session such as an SSH shell; a stop drains the child through its stop
+  event, asked again for up to 10 s while it starts before it is killed, and
+  ended if it is still stopping once the spec's stop timeout has passed since
+  the first ask, and exits 0 so the task's restart-on-failure never relaunches
+  it. The supervisor also drains and exits when its conhost goes, since
+  `schtasks /End` ends only the conhost. `disable` writes the stop request,
+  waits the stop timeout plus 10 s (serve's is 60 s, the same cap as launchd,
+  so enable warns, as on macOS, about a `--shutdown-drain-timeout` over 35 s),
+  then ends the task and kills the supervisor, whose job takes the child with
+  it. A restart (the update's restart-daemons) stops only the child, which the
+  supervisor starts again at once from the binary now on disk; the supervisor
+  itself moves to a new binary only at the next sign-in. Status matches
+  recorded process start times (`windows_process_probe.ts`), so a reused pid
+  is not taken for the daemon. Sign-out and shutdown end the session's
+  processes without a drain; serve's crash recovery covers the runs they cut
+  off. SIGHUP reload does not exist on Windows: use `swamp serve reload
+  --server`. - **Dashboard.** The same bundle also runs with no serve, on
+  local repos: see [local dashboard](../surfaces/local-dashboard.md). Serve
+  never sends its `local` flag, so everything below is unchanged by it.
+  `--dashboard` serves the Vite SPA in `packages/dashboard` (overview,
+  behaviors, workflows, executions, approvals, data, vaults, extensions,
+  schedules, webhooks, workers and system views) from
   `packages/dashboard/dist`. `scripts/compile.ts` embeds it only if pre-built
   before compile. The SPA uses the same WebSocket protocol and logs in through
   `/auth/info` plus the browser session routes. In token and OAuth modes,
@@ -2678,9 +2678,9 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   same-site port from using an ambient authenticated session. Cookie-backed
   status and health fetches send a same-origin-only `X-Swamp-Dashboard-Origin`
   header because browsers need not attach `Origin` to same-origin GETs; a
-  cross-origin page cannot set it without a CORS preflight, which serve does not
-  authorize. The cookie has no `Domain` attribute, so it is shared by tabs on
-  the same host but not subdomains.
+  cross-origin page cannot set it without a CORS preflight, which serve does
+  not authorize. The cookie has no `Domain` attribute, so it is shared by tabs
+  on the same host but not subdomains.
 
   A dashboard opened in another tab, including a deep link, restores the cookie
   session before rendering Login. Existing `sessionStorage` credentials are

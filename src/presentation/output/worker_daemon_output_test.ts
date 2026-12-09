@@ -200,3 +200,13 @@ Deno.test("renderWorkerDaemonStatus: log mode system service shows startup at bo
   const stripped = stripAnsiCode(output);
   assertStringIncludes(stripped, "Startup: at boot");
 });
+
+Deno.test("renderWorkerDaemonStatus: log mode reports a worker still running without its definition, and how to stop it", () => {
+  const status: WorkerDaemonStatus = { enabled: false, running: true, pid: 42 };
+  const stripped = stripAnsiCode(
+    captureLogs(() => renderWorkerDaemonStatus(status, "log", "user")),
+  );
+  assertStringIncludes(stripped, "not configured, but still running as PID 42");
+  assertStringIncludes(stripped, "swamp worker daemon disable");
+  assertFalse(stripped.includes("swamp worker daemon enable"));
+});

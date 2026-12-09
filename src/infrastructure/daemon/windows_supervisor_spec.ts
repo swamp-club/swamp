@@ -29,7 +29,6 @@ const SupervisorSpecSchema = z.object({
   args: z.array(z.string()),
   env: z.record(z.string(), z.string()),
   workingDirectory: z.string().min(1),
-  logPath: z.string().min(1),
   restart: z.enum(["always", "on-failure"]),
   restartDelaySeconds: z.number().int().min(0).max(3600),
   stopTimeoutSeconds: z.number().int().min(0).max(86400),

@@ -40,7 +40,6 @@ const spec = (restart: SupervisorSpec["restart"]): SupervisorSpec => ({
   args: ["serve"],
   env: {},
   workingDirectory: "repo",
-  logPath: "serve.log",
   restart,
   restartDelaySeconds: 10,
   stopTimeoutSeconds: 60,

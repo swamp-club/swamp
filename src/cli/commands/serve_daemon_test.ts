@@ -711,12 +711,15 @@ Deno.test("daemonStopTimeoutWarnings: no warning for a drain that fits, includin
   }
 });
 
-Deno.test("daemonStopTimeoutWarnings: warns on Windows for a drain disable would cut short", () => {
-  const [warning, ...rest] = daemonStopTimeoutWarnings(45_001, "windows");
+Deno.test("daemonStopTimeoutWarnings: warns on Windows for a drain the supervisor would cut short", () => {
+  const [warning, ...rest] = daemonStopTimeoutWarnings(35_001, "windows");
   assertEquals(rest, []);
-  assertStringIncludes(warning, "disable ends a stopping daemon after 70 s");
-  assertStringIncludes(warning, "45 s or less");
-  assertEquals(daemonStopTimeoutWarnings(45_000, "windows"), []);
+  assertStringIncludes(
+    warning,
+    "the Windows daemon supervisor ends a stopping daemon after 60 s",
+  );
+  assertStringIncludes(warning, "35 s or less");
+  assertEquals(daemonStopTimeoutWarnings(35_000, "windows"), []);
 });
 
 Deno.test("daemonStopTimeoutWarnings: never warns where launchd is not the service manager", () => {

@@ -56,10 +56,7 @@ import {
 } from "../../infrastructure/persistence/paths.ts";
 import { SHUTDOWN_AFTER_DRAIN_MAX_MS } from "../../serve/shutdown_deadline.ts";
 import { LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS } from "../../infrastructure/daemon/launchd_job.ts";
-import {
-  WINDOWS_SERVE_STOP_TIMEOUT_SECONDS,
-  WINDOWS_STOP_MARGIN_SECONDS,
-} from "../../infrastructure/daemon/windows_stop_timeouts.ts";
+import { WINDOWS_SERVE_STOP_TIMEOUT_SECONDS } from "../../infrastructure/daemon/windows_stop_timeouts.ts";
 import { DEFAULT_CONTINUATION_SWEEP_INTERVAL_MS } from "../../serve/continuation_sweep_service.ts";
 import {
   cleartextTeamRefusal,
@@ -480,12 +477,12 @@ const STOP_LIMITS: Partial<
     killer: "launchd kills",
   },
   windows: {
-    seconds: WINDOWS_SERVE_STOP_TIMEOUT_SECONDS + WINDOWS_STOP_MARGIN_SECONDS,
-    killer: "disable ends",
+    seconds: WINDOWS_SERVE_STOP_TIMEOUT_SECONDS,
+    killer: "the Windows daemon supervisor ends",
   },
 };
 
-/** A stop launchd or a Windows disable cuts short loses the runs still draining. */
+/** A stop launchd or the Windows supervisor cuts short loses the runs still draining. */
 export function daemonStopTimeoutWarnings(
   shutdownDrainTimeoutMs: number,
   os: typeof Deno.build.os,
