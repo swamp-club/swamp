@@ -152,8 +152,11 @@ export class WindowsTaskDaemon {
     // Task Scheduler expands %NAME% in a task's command, arguments and folder
     for (const path of [launch.binaryPath, files.spec]) {
       if (path.includes("%")) {
-        throw new UserError(
-          `Windows would read the % in ${path} as an environment variable when it starts the daemon. Install swamp, or set LOCALAPPDATA, to a path without %, then run enable again.`,
+        throw markErrorPaths(
+          new UserError(
+            `Windows would read the % in ${path} as an environment variable when it starts the daemon. Install swamp, or set LOCALAPPDATA, to a path without %, then run enable again.`,
+          ),
+          [path],
         );
       }
     }
