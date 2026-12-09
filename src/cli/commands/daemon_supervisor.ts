@@ -19,9 +19,11 @@
 
 import { Command } from "@cliffy/command";
 import { UserError } from "../../domain/errors.ts";
-import { sendGracefulStop } from "../../infrastructure/process/process_kill.ts";
 import { attachProcessJob } from "../../infrastructure/process/windows_job.ts";
-import { listenForStopRequests } from "../../infrastructure/process/windows_stop_request.ts";
+import {
+  listenForStopRequests,
+  requestStop,
+} from "../../infrastructure/process/windows_stop_request.ts";
 import {
   fileSupervisorDeps,
   rollLog,
@@ -73,12 +75,26 @@ export const daemonSupervisorCommand = new Command()
         attachJob: (pid) => attachProcessJob(pid),
         processStart: (pid) => windowsProcessStart(pid),
         listenForStop: (handler) => listenForStopRequests(handler),
-        sendStop: (pid) => {
-          sendGracefulStop(pid);
+        requestStop: (pid) => requestStop(pid),
+        kill: (pid) => {
+          try {
+            Deno.kill(pid, "SIGKILL");
+          } catch { /* already gone */ }
         },
       },
     );
-    const code = await superviseDaemon(spec, deps);
-    await deps.flush();
+    let code: number;
+    try {
+      code = await superviseDaemon(spec, deps);
+    } catch (error) {
+      deps.log(
+        `Supervisor failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      throw error;
+    } finally {
+      await deps.flush();
+    }
     Deno.exit(code);
   });

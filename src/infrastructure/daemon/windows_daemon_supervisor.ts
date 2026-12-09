@@ -28,8 +28,10 @@ import {
 
 export interface SupervisedChild {
   readonly pid: number;
-  /** settles with the exit code once the child and its output are done */
-  readonly exited: Promise<number>;
+  /** settles with the exit code as soon as the child itself exits */
+  readonly status: Promise<number>;
+  /** settles once its output is copied; a descendant holding the pipes delays it */
+  readonly output: Promise<void>;
 }
 
 export interface SupervisorRequests {
@@ -39,17 +41,30 @@ export interface SupervisorRequests {
 
 export interface SupervisorDeps {
   readonly pid: number;
+  /** throws when the binary or working directory cannot be used */
   spawn(spec: SupervisorSpec): SupervisedChild;
   attachJob(pid: number): ProcessJob | undefined;
   processStart(pid: number): string | undefined;
   /** stop and restart requests, from any session; returns the unsubscribe */
   watch(requests: SupervisorRequests): () => void;
-  sendStop(pid: number): void;
+  /** asks the child to drain; false until it is listening */
+  requestStop(pid: number): boolean;
+  kill(pid: number): void;
   writePidRecord(record: SupervisorPidRecord): Promise<void>;
   removePidRecord(): Promise<void>;
   /** resolves early when the signal aborts */
   sleep(ms: number, signal: AbortSignal): Promise<void>;
   log(message: string): void;
+}
+
+export const STOP_REQUEST_RETRY_MS = 250;
+export const STOP_REQUEST_ATTEMPTS = 40;
+export const OUTPUT_DRAIN_MS = 5000;
+
+interface RunningChild {
+  readonly child: SupervisedChild;
+  readonly exited: AbortController;
+  stopping?: Promise<void>;
 }
 
 /** runs the daemon's command until a stop request, restarting it as its policy says; returns the exit code */
@@ -58,30 +73,73 @@ export async function superviseDaemon(
   deps: SupervisorDeps,
 ): Promise<number> {
   const stopped = new AbortController();
-  let current: SupervisedChild | undefined;
+  let current: RunningChild | undefined;
   let restartRequested = false;
   let wake = new AbortController();
+
+  // a child still starting has no stop listener yet, so it is asked again
+  // before it is killed, and each child is asked only once
+  const deliverStop = async (running: RunningChild): Promise<void> => {
+    for (let attempt = 0; attempt < STOP_REQUEST_ATTEMPTS; attempt++) {
+      if (running.exited.signal.aborted) return;
+      if (deps.requestStop(running.child.pid)) return;
+      await deps.sleep(STOP_REQUEST_RETRY_MS, running.exited.signal);
+    }
+    if (running.exited.signal.aborted) return;
+    deps.log(
+      `Pid ${running.child.pid} did not take the stop request; ending it`,
+    );
+    deps.kill(running.child.pid);
+  };
+  const stopChild = (running: RunningChild | undefined) => {
+    if (running === undefined || running.stopping !== undefined) return;
+    running.stopping = deliverStop(running);
+  };
+
   const unwatch = deps.watch({
     stop(reason) {
       if (stopped.signal.aborted) return;
       deps.log(`${reason}; stopping the daemon`);
       stopped.abort();
-      if (current !== undefined) deps.sendStop(current.pid);
+      stopChild(current);
+      wake.abort();
     },
     restart() {
       if (stopped.signal.aborted) return;
       deps.log("Restart requested");
       restartRequested = true;
-      if (current !== undefined) deps.sendStop(current.pid);
+      if (current !== undefined) stopChild(current);
       else wake.abort();
     },
   });
+  const restartDelay = async (): Promise<void> => {
+    wake = new AbortController();
+    await deps.sleep(
+      spec.restartDelaySeconds * 1000,
+      AbortSignal.any([stopped.signal, wake.signal]),
+    );
+  };
   const supervisorStart = deps.processStart(deps.pid);
   try {
     while (true) {
       restartRequested = false;
-      const child = deps.spawn(spec);
-      current = child;
+      let child: SupervisedChild;
+      try {
+        child = deps.spawn(spec);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        deps.log(
+          `Could not start ${spec.binaryPath}: ${reason}; retrying in ${spec.restartDelaySeconds} s`,
+        );
+        await restartDelay();
+        if (stopped.signal.aborted) {
+          deps.log("Stopped while waiting to retry");
+          return 0;
+        }
+        continue;
+      }
+      const running: RunningChild = { child, exited: new AbortController() };
+      current = running;
       // the job kills the child, and anything it left, if this supervisor dies
       const job = deps.attachJob(child.pid);
       await deps.writePidRecord({
@@ -91,15 +149,19 @@ export async function superviseDaemon(
         childStart: deps.processStart(child.pid),
       });
       deps.log(`Started ${spec.args.join(" ")} as pid ${child.pid}`);
-      // a request that arrived before current was set never reached the child
-      if (stopped.signal.aborted || restartRequested) deps.sendStop(child.pid);
+      if (stopped.signal.aborted || restartRequested) stopChild(running);
 
-      const code = await child.exited;
+      const code = await child.status;
+      running.exited.abort();
+      // closing the job ends descendants that would hold the output pipes open
       job?.terminate();
+      await running.stopping;
+      await drainOutput(child, deps);
       current = undefined;
+      // a requested stop exits 0, so Task Scheduler never restarts the task
       if (stopped.signal.aborted) {
         deps.log(`Stopped with exit code ${code}`);
-        return code;
+        return 0;
       }
       if (restartRequested) {
         deps.log(`Exited with code ${code}; restarting as requested`);
@@ -112,19 +174,30 @@ export async function superviseDaemon(
       deps.log(
         `Exited with code ${code}; restarting in ${spec.restartDelaySeconds} s`,
       );
-      wake = new AbortController();
-      await deps.sleep(
-        spec.restartDelaySeconds * 1000,
-        AbortSignal.any([stopped.signal, wake.signal]),
-      );
+      await restartDelay();
       if (stopped.signal.aborted) {
         deps.log("Stopped while waiting to restart");
-        return code;
+        return 0;
       }
     }
   } finally {
     unwatch();
     await deps.removePidRecord();
+  }
+}
+
+async function drainOutput(
+  child: SupervisedChild,
+  deps: SupervisorDeps,
+): Promise<void> {
+  const waited = new AbortController();
+  const copied = await Promise.race([
+    child.output.then(() => true),
+    deps.sleep(OUTPUT_DRAIN_MS, waited.signal).then(() => false),
+  ]);
+  waited.abort();
+  if (!copied) {
+    deps.log(`Output of pid ${child.pid} is still open; not waiting for it`);
   }
 }
 
@@ -169,7 +242,8 @@ export interface FileSupervisorPrimitives {
   processStart(pid: number): string | undefined;
   /** the session-local fast path; undefined where it cannot listen */
   listenForStop(handler: () => void): (() => void) | undefined;
-  sendStop(pid: number): void;
+  requestStop(pid: number): boolean;
+  kill(pid: number): void;
   readonly parentPid: number;
 }
 
@@ -205,7 +279,8 @@ export async function fileSupervisorDeps(
     pid: Deno.pid,
     attachJob: primitives.attachJob,
     processStart: primitives.processStart,
-    sendStop: primitives.sendStop,
+    requestStop: primitives.requestStop,
+    kill: primitives.kill,
     watch(requests) {
       const unlisten = primitives.listenForStop(() =>
         requests.stop("Stop requested")
@@ -250,15 +325,13 @@ export async function fileSupervisorDeps(
         stdout: "piped",
         stderr: "piped",
       }).spawn();
-      const output = Promise.all([
-        copyInto(child.stdout, write),
-        copyInto(child.stderr, write),
-      ]).catch(() => {});
       return {
         pid: child.pid,
-        exited: Promise.all([child.status, output]).then(([status]) =>
-          status.code
-        ),
+        status: child.status.then((status) => status.code),
+        output: Promise.all([
+          copyInto(child.stdout, write),
+          copyInto(child.stderr, write),
+        ]).then(() => {}, () => {}),
       };
     },
     async writePidRecord(record) {

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WINDOWS_STOP_MARGIN_SECONDS } from "./windows_stop_timeouts.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import { requestStop } from "../process/windows_stop_request.ts";
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
@@ -41,7 +42,6 @@ import { RunKey, runTaskAtSignIn } from "./windows_run_key.ts";
 
 export const DAEMON_SUPERVISOR_COMMAND = "daemon-supervisor";
 export const RESTART_DELAY_SECONDS = 10;
-const STOP_MARGIN_SECONDS = 10;
 const STOP_POLL_MS = 250;
 
 export interface DaemonLaunch {
@@ -98,12 +98,22 @@ export class WindowsTaskDaemon {
     private readonly deps: WindowsTaskDaemonDeps,
   ) {}
 
+  private sid: Promise<string> | undefined;
+
+  private userSid(): Promise<string> {
+    this.sid ??= this.deps.userSid().catch((error) => {
+      this.sid = undefined;
+      throw error;
+    });
+    return this.sid;
+  }
+
   private get files(): DaemonFiles {
     return daemonFiles(this.deps.baseDir(), this.name);
   }
 
   private async taskName(): Promise<string> {
-    return `swamp-${this.name}-${await this.deps.userSid()}`;
+    return `swamp-${this.name}-${await this.userSid()}`;
   }
 
   /** the Run key belongs to this user alone, so its entry needs no SID */
@@ -127,7 +137,7 @@ export class WindowsTaskDaemon {
     };
     const xml = renderOnDemandTaskXml({
       description: this.description,
-      userSid: await this.deps.userSid(),
+      userSid: await this.userSid(),
       // headless conhost gives the supervisor and its child a console no one sees
       command: "conhost.exe",
       arguments: [
@@ -138,11 +148,18 @@ export class WindowsTaskDaemon {
       ],
       workingDirectory: files.dir,
     });
+    const task = await this.taskName();
     try {
       await Deno.mkdir(files.dir, { recursive: true });
       await atomicWriteTextFile(files.spec, renderSupervisorSpec(spec));
       await Deno.writeFile(files.taskXml, encodeUtf16le(xml));
+      await this.deps.schtasks.create(task, files.taskXml);
+      await Deno.remove(files.taskXml).catch(() => {});
+      await this.deps.runKey.set(this.runKeyEntry, runTaskAtSignIn(task));
+      await this.deps.schtasks.start(task);
     } catch (error) {
+      // a half-made daemon would read as enabled and keep forwarded secrets on disk
+      await this.rollBack(task);
       if (error instanceof Deno.errors.PermissionDenied) {
         throw markErrorPaths(
           new UserError(`Permission denied writing to ${files.dir}.`),
@@ -151,11 +168,17 @@ export class WindowsTaskDaemon {
       }
       throw error;
     }
-    const task = await this.taskName();
-    await this.deps.schtasks.create(task, files.taskXml);
-    await Deno.remove(files.taskXml).catch(() => {});
-    await this.deps.runKey.set(this.runKeyEntry, runTaskAtSignIn(task));
-    await this.deps.schtasks.start(task);
+  }
+
+  private async rollBack(task: string): Promise<void> {
+    const files = this.files;
+    await this.deps.runKey.delete(this.runKeyEntry).catch(() => {});
+    if (await this.deps.schtasks.exists(task).catch(() => false)) {
+      await this.deps.schtasks.delete(task).catch(() => {});
+    }
+    for (const path of [files.spec, files.taskXml]) {
+      await Deno.remove(path).catch(() => {});
+    }
   }
 
   async uninstall(): Promise<void> {
@@ -208,7 +231,10 @@ export class WindowsTaskDaemon {
     await Deno.writeTextFile(this.files.stopRequest, "");
     this.deps.requestStop(record.supervisorPid);
     if (
-      await this.waitForExit(record, stopTimeoutSeconds + STOP_MARGIN_SECONDS)
+      await this.waitForExit(
+        record,
+        stopTimeoutSeconds + WINDOWS_STOP_MARGIN_SECONDS,
+      )
     ) {
       return;
     }
@@ -216,7 +242,7 @@ export class WindowsTaskDaemon {
     try {
       this.deps.kill(record.supervisorPid);
     } catch { /* gone between the check and the kill */ }
-    if (await this.waitForExit(record, STOP_MARGIN_SECONDS)) return;
+    if (await this.waitForExit(record, WINDOWS_STOP_MARGIN_SECONDS)) return;
     throw new UserError(
       `The ${this.name} daemon's supervisor (pid ${record.supervisorPid}) did not stop within ${stopTimeoutSeconds} s and could not be ended, so it is still running and its task ${task} is still registered.`,
     );

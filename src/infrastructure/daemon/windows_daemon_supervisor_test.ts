@@ -21,6 +21,9 @@ import { assertEquals } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import type { ProcessJob } from "../process/windows_job.ts";
 import {
+  OUTPUT_DRAIN_MS,
+  STOP_REQUEST_ATTEMPTS,
+  STOP_REQUEST_RETRY_MS,
   superviseDaemon,
   type SupervisedChild,
   type SupervisorDeps,
@@ -46,28 +49,54 @@ const spec = (restart: SupervisorSpec["restart"]): SupervisorSpec => ({
 interface FakeChild {
   readonly pid: number;
   exit(code: number): void;
+  closeOutput(): void;
+}
+
+interface FakeSleep {
+  ms: number;
+  signal: AbortSignal;
+  wake: () => void;
 }
 
 /** a supervisor world whose children, requests and sleeps the test drives */
-function world() {
+function world(
+  options: { listening?: (pid: number, attempt: number) => boolean } = {},
+) {
   const children: FakeChild[] = [];
   const stopsSent: number[] = [];
-  const sleeps: { ms: number; signal: AbortSignal; wake: () => void }[] = [];
+  const killed: number[] = [];
+  const attempts = new Map<number, number>();
+  const sleeps: FakeSleep[] = [];
+  const drains: FakeSleep[] = [];
   const jobs: { pid: number; terminated: boolean }[] = [];
   const records: SupervisorPidRecord[] = [];
   const lines: string[] = [];
+  const spawnFailures: string[] = [];
   let requests: SupervisorRequests | undefined;
   let removed = false;
   let unwatched = false;
   let nextPid = 100;
+  let outputClosesWithExit = true;
   const deps: SupervisorDeps = {
     pid: 7,
     spawn(): SupervisedChild {
+      const failure = spawnFailures.shift();
+      if (failure !== undefined) throw new Error(failure);
       const pid = nextPid++;
       let exit!: (code: number) => void;
-      const exited = new Promise<number>((resolve) => exit = resolve);
-      children.push({ pid, exit });
-      return { pid, exited };
+      let closeOutput!: () => void;
+      const status = new Promise<number>((resolve) => exit = resolve);
+      const output = new Promise<void>((resolve) => closeOutput = resolve);
+      const withOutput = outputClosesWithExit;
+      children.push({
+        pid,
+        exit: (code) => {
+          exit(code);
+          if (withOutput) closeOutput();
+        },
+        closeOutput,
+      });
+      return { pid, status, output };
     },
     attachJob(pid): ProcessJob {
       const job = { pid, terminated: false };
@@ -79,7 +108,14 @@ function world() {
       requests = r;
       return () => unwatched = true;
     },
-    sendStop: (pid) => stopsSent.push(pid),
+    requestStop(pid) {
+      const attempt = (attempts.get(pid) ?? 0) + 1;
+      attempts.set(pid, attempt);
+      const reached = options.listening?.(pid, attempt) ?? true;
+      if (reached) stopsSent.push(pid);
+      return reached;
+    },
+    kill: (pid) => killed.push(pid),
     writePidRecord: (record) => {
       records.push(record);
       return Promise.resolve();
@@ -89,10 +125,12 @@ function world() {
       return Promise.resolve();
     },
     sleep(ms, signal) {
+      if (ms === STOP_REQUEST_RETRY_MS) return Promise.resolve();
       return new Promise((resolve) => {
+        if (signal.aborted) return resolve();
         const wake = () => resolve();
         signal.addEventListener("abort", wake, { once: true });
-        sleeps.push({ ms, signal, wake });
+        (ms === OUTPUT_DRAIN_MS ? drains : sleeps).push({ ms, signal, wake });
       });
     },
     log: (message) => lines.push(message),
@@ -101,17 +139,22 @@ function world() {
     deps,
     children,
     stopsSent,
+    killed,
+    attempts,
     sleeps,
+    drains,
     jobs,
     records,
     lines,
+    spawnFailures,
+    holdOutputOpen: () => outputClosesWithExit = false,
     requests: () => requests!,
     removed: () => removed,
     unwatched: () => unwatched,
   };
 }
 
-Deno.test("superviseDaemon: a stop request stops the child gracefully and ends with its exit code", async () => {
+Deno.test("superviseDaemon: a stop request stops the child gracefully and ends with 0", async () => {
   const w = world();
   const done = superviseDaemon(spec("always"), w.deps);
   await waitFor(() => w.records.length === 1, "records to reach 1");
@@ -145,14 +188,14 @@ Deno.test("superviseDaemon: a crash restarts the child after the restart delay",
   assertEquals(await done, 0);
 });
 
-Deno.test("superviseDaemon: serve's lost-lead exit 75 is restarted like any failure", async () => {
+Deno.test("superviseDaemon: serve's lost-lead exit 75 is restarted like any failure, and a stop then exits 0", async () => {
   const w = world();
   const done = superviseDaemon(spec("always"), w.deps);
   await waitFor(() => w.children.length === 1, "children to reach 1");
   w.children[0].exit(75);
   await waitFor(() => w.sleeps.length === 1, "sleeps to reach 1");
   w.requests().stop("Stop requested");
-  assertEquals(await done, 75);
+  assertEquals(await done, 0);
   assertEquals(w.children.length, 1);
 });
 
@@ -190,7 +233,7 @@ Deno.test("superviseDaemon: a stop during the restart delay ends the supervisor 
   w.children[0].exit(3);
   await waitFor(() => w.sleeps.length === 1, "sleeps to reach 1");
   w.requests().stop("The task's console ended");
-  assertEquals(await done, 3);
+  assertEquals(await done, 0);
   assertEquals(w.children.length, 1);
   assertEquals(w.stopsSent, []);
 });
@@ -235,4 +278,85 @@ Deno.test("superviseDaemon: each child is put in a job that is closed once it ex
   w.children[0].exit(0);
   await done;
   assertEquals(w.jobs[0].terminated, true);
+});
+
+Deno.test("superviseDaemon: a requested stop exits 0 whatever the child's code, so Task Scheduler does not restart the task", async () => {
+  const w = world();
+  const done = superviseDaemon(spec("always"), w.deps);
+  await waitFor(() => w.children.length === 1, "children to reach 1");
+  w.requests().stop("Stop requested");
+  w.children[0].exit(3);
+  assertEquals(await done, 0);
+  assertEquals(w.lines.includes("Stopped with exit code 3"), true);
+});
+
+Deno.test("superviseDaemon: a spawn that throws is logged and retried after the restart delay", async () => {
+  const w = world();
+  w.spawnFailures.push("The system cannot find the path specified.");
+  const done = superviseDaemon(spec("on-failure"), w.deps);
+  await waitFor(() => w.sleeps.length === 1, "sleeps to reach 1");
+  assertEquals(w.children.length, 0);
+  assertEquals(
+    w.lines[0],
+    "Could not start swamp.exe: The system cannot find the path specified.; retrying in 10 s",
+  );
+  w.sleeps[0].wake();
+  await waitFor(() => w.children.length === 1, "children to reach 1");
+  w.requests().stop("Stop requested");
+  w.children[0].exit(0);
+  assertEquals(await done, 0);
+});
+
+Deno.test("superviseDaemon: a stop while waiting to retry a failed spawn ends the supervisor", async () => {
+  const w = world();
+  w.spawnFailures.push("missing");
+  const done = superviseDaemon(spec("always"), w.deps);
+  await waitFor(() => w.sleeps.length === 1, "sleeps to reach 1");
+  w.requests().stop("Stop requested");
+  assertEquals(await done, 0);
+  assertEquals(w.children.length, 0);
+  assertEquals(w.removed(), true);
+});
+
+Deno.test("superviseDaemon: a child not yet listening is asked again, not killed", async () => {
+  const w = world({ listening: (_pid, attempt) => attempt >= 3 });
+  const done = superviseDaemon(spec("always"), w.deps);
+  await waitFor(() => w.children.length === 1, "children to reach 1");
+  w.requests().stop("Stop requested");
+  await waitFor(() => w.stopsSent.length === 1, "the stop to reach the child");
+  assertEquals(w.attempts.get(100), 3);
+  assertEquals(w.killed, []);
+  w.children[0].exit(0);
+  assertEquals(await done, 0);
+});
+
+Deno.test("superviseDaemon: a child that never listens is killed once the stop attempts run out", async () => {
+  const w = world({ listening: () => false });
+  const done = superviseDaemon(spec("always"), w.deps);
+  await waitFor(() => w.children.length === 1, "children to reach 1");
+  w.requests().stop("Stop requested");
+  await waitFor(() => w.killed.length === 1, "the child to be killed");
+  assertEquals(w.killed, [100]);
+  assertEquals(w.attempts.get(100), STOP_REQUEST_ATTEMPTS);
+  w.children[0].exit(1);
+  assertEquals(await done, 0);
+});
+
+Deno.test("superviseDaemon: the job is closed when the child exits, before its output is waited for", async () => {
+  const w = world();
+  w.holdOutputOpen();
+  const done = superviseDaemon(spec("always"), w.deps);
+  await waitFor(() => w.children.length === 1, "children to reach 1");
+  w.children[0].exit(1);
+  await waitFor(() => w.drains.length === 1, "the output wait to start");
+  assertEquals(w.jobs[0].terminated, true);
+  assertEquals(w.sleeps.length, 0);
+  w.drains[0].wake();
+  await waitFor(() => w.sleeps.length === 1, "the restart delay to start");
+  assertEquals(
+    w.lines.includes("Output of pid 100 is still open; not waiting for it"),
+    true,
+  );
+  w.requests().stop("Stop requested");
+  assertEquals(await done, 0);
 });

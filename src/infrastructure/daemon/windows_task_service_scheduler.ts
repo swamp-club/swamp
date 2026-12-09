@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { WINDOWS_SERVE_STOP_TIMEOUT_SECONDS } from "./windows_stop_timeouts.ts";
 import type {
   HostServiceConfig,
   ServiceConfig,
@@ -40,7 +41,6 @@ export interface WindowsTaskJob<C> {
 }
 
 // as long as launchd allows a stopping serve; the host carries its own
-const SERVE_STOP_TIMEOUT_SECONDS = 60;
 
 export function serveLaunch(config: ServiceConfig): DaemonLaunch {
   const args = [
@@ -60,7 +60,7 @@ export function serveLaunch(config: ServiceConfig): DaemonLaunch {
     env: config.env ?? {},
     workingDirectory: config.repoDir,
     restart: "always",
-    stopTimeoutSeconds: SERVE_STOP_TIMEOUT_SECONDS,
+    stopTimeoutSeconds: WINDOWS_SERVE_STOP_TIMEOUT_SECONDS,
   };
 }
 

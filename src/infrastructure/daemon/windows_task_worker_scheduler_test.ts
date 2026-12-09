@@ -99,3 +99,20 @@ Deno.test("WindowsTaskWorkerScheduler: restart leaves a worker with no stable ca
   });
   assertEquals(await scheduler.restart(), "restarted");
 });
+
+Deno.test("WindowsTaskWorkerScheduler: a running worker whose spec is gone is reported running, not enabled", async () => {
+  await using dir = await makeTempDaemonDir();
+  const windows = new FakeWindows(dir.path);
+  const scheduler = new WindowsTaskWorkerScheduler(
+    windows.deps(),
+    () => dir.path,
+  );
+  await scheduler.enable({ binaryPath: "swamp.exe", extraArgs: ["wss://o"] });
+  await Deno.remove(join(windows.daemonDir("worker"), "spec.json"));
+  assertEquals(await scheduler.status(), {
+    enabled: false,
+    running: true,
+    pid: windows.childPid,
+    logPath: join(windows.daemonDir("worker"), "worker.log"),
+  });
+});

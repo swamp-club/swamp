@@ -293,7 +293,7 @@ export function collectWorkerEnv(options: AnyOptions): Record<string, string> {
 export const workerDaemonEnableCommand = new Command()
   .name("enable")
   .description(
-    "Enable swamp worker as a system daemon (launchd/systemd). SWAMP_SERVE_EXTRA_HEADERS set in this shell is written into the service, as worker connect would read it; sudo drops it unless run as sudo -E or sudo --preserve-env=SWAMP_SERVE_EXTRA_HEADERS.",
+    "Enable swamp worker as a system daemon (launchd/systemd, or a per-user sign-in task on Windows). SWAMP_SERVE_EXTRA_HEADERS set in this shell is written into the service, as worker connect would read it; sudo drops it unless run as sudo -E or sudo --preserve-env=SWAMP_SERVE_EXTRA_HEADERS.",
   )
   .arguments("[url:string]")
   .option(

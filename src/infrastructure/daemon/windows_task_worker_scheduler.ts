@@ -73,9 +73,11 @@ export class WindowsTaskWorkerScheduler implements WorkerDaemonScheduler {
 
   async status(): Promise<WorkerDaemonStatus> {
     const state = await this.daemon.state();
-    if (!state.installed) return { enabled: false, running: false };
+    if (!state.installed && !state.registered && !state.running) {
+      return { enabled: false, running: false };
+    }
     return {
-      enabled: true,
+      enabled: state.installed,
       running: state.running,
       ...(state.childPid === undefined ? {} : { pid: state.childPid }),
       logPath: state.logPath,

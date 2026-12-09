@@ -1,0 +1,203 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals, assertStringIncludes } from "@std/assert";
+import { join } from "@std/path";
+import { waitFor } from "@swamp-club/swamp-testing";
+import {
+  fileSupervisorDeps,
+  type FileSupervisorPrimitives,
+  LOG_ROLL_BYTES,
+  rollLog,
+  type SupervisorRequests,
+} from "./windows_daemon_supervisor.ts";
+import { makeTempDaemonDir } from "./windows_task_daemon_test_helpers.ts";
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await Deno.stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function primitives(
+  overrides: Partial<FileSupervisorPrimitives> = {},
+): FileSupervisorPrimitives {
+  return {
+    attachJob: () => undefined,
+    processStart: (pid) => `start-${pid}`,
+    listenForStop: () => undefined,
+    requestStop: () => true,
+    kill: () => {},
+    parentPid: 3,
+    ...overrides,
+  };
+}
+
+async function setUp(
+  dir: string,
+  overrides?: Partial<FileSupervisorPrimitives>,
+) {
+  const paths = {
+    pidRecordPath: join(dir, "pid.json"),
+    stopRequestPath: join(dir, "stop-requested"),
+    restartRequestPath: join(dir, "restart-requested"),
+  };
+  const logPath = join(dir, "serve.log");
+  const log = await Deno.open(logPath, { create: true, append: true });
+  const deps = await fileSupervisorDeps(
+    { ...paths, log },
+    primitives(overrides),
+  );
+  return { paths, logPath, log, deps };
+}
+
+function recorder() {
+  const seen: string[] = [];
+  const requests: SupervisorRequests = {
+    stop: (reason) => seen.push(`stop: ${reason}`),
+    restart: () => seen.push("restart"),
+  };
+  return { seen, requests };
+}
+
+Deno.test("fileSupervisorDeps: requests left by an earlier run are removed before supervising", async () => {
+  await using dir = await makeTempDaemonDir();
+  await Deno.writeTextFile(join(dir.path, "stop-requested"), "");
+  await Deno.writeTextFile(join(dir.path, "restart-requested"), "");
+  const { log } = await setUp(dir.path);
+  using _ = log;
+  assertEquals(await exists(join(dir.path, "stop-requested")), false);
+  assertEquals(await exists(join(dir.path, "restart-requested")), false);
+});
+
+Deno.test("fileSupervisorDeps: a stop or restart request file is taken and passed on", async () => {
+  await using dir = await makeTempDaemonDir();
+  const { paths, log, deps } = await setUp(dir.path);
+  using _ = log;
+  const { seen, requests } = recorder();
+  const unwatch = deps.watch(requests);
+  try {
+    await Deno.writeTextFile(paths.restartRequestPath, "");
+    await waitFor(() => seen.includes("restart"), "the restart request");
+    await Deno.writeTextFile(paths.stopRequestPath, "");
+    await waitFor(
+      () => seen.includes("stop: Stop requested"),
+      "the stop request",
+    );
+    assertEquals(await exists(paths.stopRequestPath), false);
+    assertEquals(await exists(paths.restartRequestPath), false);
+  } finally {
+    unwatch();
+  }
+});
+
+Deno.test("fileSupervisorDeps: the task's console ending is taken as a stop", async () => {
+  await using dir = await makeTempDaemonDir();
+  let parentAlive = true;
+  const { log, deps } = await setUp(dir.path, {
+    processStart: (pid) =>
+      pid === 3 ? (parentAlive ? "parent" : undefined) : `start-${pid}`,
+  });
+  using _ = log;
+  const { seen, requests } = recorder();
+  const unwatch = deps.watch(requests);
+  try {
+    parentAlive = false;
+    await waitFor(
+      () => seen.includes("stop: The task's console ended"),
+      "the parent's exit to stop the supervisor",
+    );
+  } finally {
+    unwatch();
+  }
+});
+
+Deno.test("fileSupervisorDeps: the session's stop event stops the supervisor, and unwatching stops listening", async () => {
+  await using dir = await makeTempDaemonDir();
+  let handler: (() => void) | undefined;
+  let unlistened = false;
+  const { log, deps } = await setUp(dir.path, {
+    listenForStop: (h) => {
+      handler = h;
+      return () => unlistened = true;
+    },
+  });
+  using _ = log;
+  const { seen, requests } = recorder();
+  const unwatch = deps.watch(requests);
+  handler!();
+  unwatch();
+  assertEquals(seen, ["stop: Stop requested"]);
+  assertEquals(unlistened, true);
+});
+
+Deno.test("fileSupervisorDeps: supervisor lines reach the log once flushed", async () => {
+  await using dir = await makeTempDaemonDir();
+  const { logPath, log, deps } = await setUp(dir.path);
+  using _ = log;
+  deps.log("first");
+  deps.log("second");
+  await deps.flush();
+  const text = await Deno.readTextFile(logPath);
+  assertStringIncludes(text, "[supervisor] first\n");
+  assertEquals(text.indexOf("first") < text.indexOf("second"), true);
+});
+
+Deno.test("fileSupervisorDeps: the pid record is written and removed", async () => {
+  await using dir = await makeTempDaemonDir();
+  const { paths, log, deps } = await setUp(dir.path);
+  using _ = log;
+  await deps.writePidRecord({ supervisorPid: 7, childPid: 8 });
+  assertEquals(
+    JSON.parse(await Deno.readTextFile(paths.pidRecordPath)).childPid,
+    8,
+  );
+  await deps.removePidRecord();
+  await deps.removePidRecord();
+  assertEquals(await exists(paths.pidRecordPath), false);
+});
+
+Deno.test("fileSupervisorDeps: sleep ends early when its signal aborts", async () => {
+  await using dir = await makeTempDaemonDir();
+  const { log, deps } = await setUp(dir.path);
+  using _ = log;
+  const abort = new AbortController();
+  const slept = deps.sleep(3_600_000, abort.signal);
+  abort.abort();
+  await slept;
+  await deps.sleep(3_600_000, abort.signal);
+});
+
+Deno.test("rollLog: rolls a log past the limit, keeps a smaller one and ignores a missing one", async () => {
+  await using dir = await makeTempDaemonDir();
+  const big = join(dir.path, "big.log");
+  const small = join(dir.path, "small.log");
+  await Deno.writeTextFile(big, "");
+  await Deno.truncate(big, LOG_ROLL_BYTES + 1);
+  await Deno.writeTextFile(small, "kept");
+  await rollLog(big);
+  await rollLog(small);
+  await rollLog(join(dir.path, "missing.log"));
+  assertEquals(await exists(big), false);
+  assertEquals((await Deno.stat(`${big}.1`)).size, LOG_ROLL_BYTES + 1);
+  assertEquals(await Deno.readTextFile(small), "kept");
+});

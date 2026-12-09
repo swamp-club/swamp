@@ -37,6 +37,9 @@ export class FakeWindows {
   readonly runKey = new Map<string, string>();
   readonly processes = new Map<number, string>();
   supervisor: SupervisorBehavior = "honors-stop";
+  /** commands that answer as refused, such as "/Create" or "add" */
+  readonly refuse = new Set<string>();
+  sidLookups = 0;
   clock = 0;
   private nextPid = 500;
 
@@ -47,7 +50,10 @@ export class FakeWindows {
       Promise.resolve(this.answer(command, args));
     return {
       baseDir: () => this.baseDir,
-      userSid: () => Promise.resolve(TEST_SID),
+      userSid: () => {
+        this.sidLookups++;
+        return Promise.resolve(TEST_SID);
+      },
       schtasks: new Schtasks(run),
       runKey: new RunKey(run),
       processStart: (pid) => this.processes.get(pid),
@@ -93,6 +99,9 @@ export class FakeWindows {
     this.calls.push([command, ...args]);
     const ok = { success: true, stdout: "", stderr: "" };
     const missing = { success: false, stdout: "", stderr: "not found" };
+    if (this.refuse.has(args[0])) {
+      return { success: false, stdout: "", stderr: "ERROR: Access is denied." };
+    }
     if (command === "reg") {
       const name = args[args.indexOf("/v") + 1];
       if (args[0] === "query") return this.runKey.has(name) ? ok : missing;

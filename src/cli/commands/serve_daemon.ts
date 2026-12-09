@@ -60,7 +60,7 @@ type AnyOptions = any;
 const daemonEnableCommand = new Command()
   .name("enable")
   .description(
-    "Enable swamp serve as a system daemon (launchd/systemd). The service " +
+    "Enable swamp serve as a system daemon (launchd/systemd, or a per-user sign-in task on Windows). The service " +
       "receives the flags given here and serve.yaml; the env: forms in the " +
       "option help are read by swamp serve itself and are not carried from " +
       "this shell.",

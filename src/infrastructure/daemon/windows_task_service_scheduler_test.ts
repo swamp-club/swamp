@@ -244,3 +244,33 @@ Deno.test("WindowsTaskServiceScheduler: serve and serve host keep separate tasks
     true,
   );
 });
+
+Deno.test("WindowsTaskServiceScheduler: a refused task registration leaves nothing that reads as enabled", async () => {
+  await using dir = await makeTempDaemonDir();
+  const windows = new FakeWindows(dir.path);
+  windows.refuse.add("/Create");
+  const scheduler = new WindowsTaskServiceScheduler(SERVE_TASK, windows.deps());
+  await assertRejects(() => scheduler.enable(config), UserError, "denied");
+  assertFalse(await exists(join(windows.daemonDir("serve"), "spec.json")));
+  assertFalse(await exists(join(windows.daemonDir("serve"), "task.xml")));
+  assertEquals(await scheduler.status(), { enabled: false, running: false });
+});
+
+Deno.test("WindowsTaskServiceScheduler: a refused sign-in entry removes the task enable registered", async () => {
+  await using dir = await makeTempDaemonDir();
+  const windows = new FakeWindows(dir.path);
+  windows.refuse.add("add");
+  const scheduler = new WindowsTaskServiceScheduler(SERVE_TASK, windows.deps());
+  await assertRejects(() => scheduler.enable(config), UserError);
+  assertEquals(windows.tasks.size, 0);
+  assertFalse(await exists(join(windows.daemonDir("serve"), "spec.json")));
+  assertEquals(await scheduler.status(), { enabled: false, running: false });
+});
+
+Deno.test("WindowsTaskServiceScheduler: enable looks the user's SID up once", async () => {
+  await using dir = await makeTempDaemonDir();
+  const windows = new FakeWindows(dir.path);
+  const scheduler = new WindowsTaskServiceScheduler(SERVE_TASK, windows.deps());
+  await scheduler.enable(config);
+  assertEquals(windows.sidLookups, 1);
+});
