@@ -66,6 +66,13 @@ export class Semaphore {
     });
   }
 
+  /** a free permit is never held back from a waiter: release hands it on directly */
+  tryAcquire(): boolean {
+    if (this.available === 0) return false;
+    this.available--;
+    return true;
+  }
+
   release(): void {
     const next = this.waiters.shift();
     if (next) {

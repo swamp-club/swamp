@@ -407,7 +407,10 @@ it in `host.yaml` is the operator turning it on. The host logs one line for
 each workspace it lists and does not start, naming the wanted file to write.
 Under `--json` that line is a log record in the output stream. The `listening`
 and `workspaces` events carry a count and names, not each workspace's state;
-its status file and the 503 its address answers say whether it runs.
+its status file and the 503 its address answers say whether it runs. Status
+files are written at most 32 at a time, and the host raises its open-file soft
+limit at startup as plain serve does, warning when it cannot, so a registry of
+thousands of entries does not exhaust its descriptors.
 
 **Whose a workspace is** (step 21). Every workspace is one of two kinds, and
 `workspace.list` and `workspace.get` say which, in the optional field `owner`:

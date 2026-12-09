@@ -823,10 +823,9 @@ import {
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import { installUnhandledRejectionGuard } from "../../serve/unhandled_rejection_guard.ts";
 import {
-  checkOpenFileLimit,
   isProcessGone,
   processHostIdentity,
-  tryRaiseOpenFileLimit,
+  raiseOpenFileLimitAtStart,
 } from "../../infrastructure/runtime/process.ts";
 import {
   reapOrphanedWorkflowRuns,
@@ -2727,18 +2726,7 @@ export const serveCommand = new Command()
     }
     const rejectionGuard = installUnhandledRejectionGuard();
 
-    const raiseResult = tryRaiseOpenFileLimit();
-    if (raiseResult.raised) {
-      logger
-        .info`raised open-file limit from ${raiseResult.from} to ${raiseResult.to}`;
-    } else {
-      const fileLimitWarning = checkOpenFileLimit();
-      if (fileLimitWarning) {
-        logger
-          .warn`could not raise open-file limit automatically (${raiseResult.reason})`;
-        logger.warn(fileLimitWarning.message);
-      }
-    }
+    raiseOpenFileLimitAtStart(logger);
 
     bootTrace.phase("config");
     ctx.logger.info`Initializing repository at ${repoDir}`;
