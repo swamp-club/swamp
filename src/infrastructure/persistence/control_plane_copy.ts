@@ -79,6 +79,9 @@ export function leftBehindGroups(
   return [...counts].map(([prefix, count]) => ({ prefix, count }));
 }
 
+const REMOTE_SOURCE_HINT =
+  "To move without the plane, run setup with --skip-migration: it then stays on the current datastore";
+
 export class ControlPlaneCopyError extends UserError {
   constructor(message: string) {
     super(message, "datastore_control_plane_copy_failed");
@@ -130,7 +133,8 @@ export async function gatherControlPlane(
 export async function copyControlPlaneToStore(
   store: ControlPlaneStore,
   source: ReadonlyMap<string, Uint8Array>,
-  removeFrom: string,
+  /** the local directory the plane came from; undefined for a remote one */
+  removeFrom: string | undefined,
 ): Promise<{ readonly copied: number; readonly present: number }> {
   preflightTokenSecrets(source, removeFrom);
   const conflicts: string[] = [];
@@ -142,18 +146,26 @@ export async function copyControlPlaneToStore(
   }
   if (conflicts.includes(TOKEN_SECRETS_KEY)) {
     throw new ControlPlaneCopyError(
-      `The target already has another token secrets key, so this datastore's token secrets would be unreadable there. Nothing was copied. To join it, remove ${
-        join(removeFrom, "_control", "token-secrets")
-      }, run setup again, and mint those tokens again on the new datastore`,
+      `The target already has another token secrets key, so this datastore's token secrets would be unreadable there. Nothing was copied. ${
+        removeFrom === undefined
+          ? REMOTE_SOURCE_HINT
+          : `To join it, remove ${
+            join(removeFrom, "_control", "token-secrets")
+          }, run setup again, and mint those tokens again on the new datastore`
+      }`,
     );
   }
   if (conflicts.length > 0) {
     throw new ControlPlaneCopyError(
       `The target already holds ${conflicts.length} control-plane keys with other content: ${
         conflicts.join(", ")
-      }. Nothing was copied. Keep the target's: remove those files under ${
-        join(removeFrom, "_control")
-      } and run setup again`,
+      }. Nothing was copied. ${
+        removeFrom === undefined
+          ? REMOTE_SOURCE_HINT
+          : `Keep the target's: remove those files under ${
+            join(removeFrom, "_control")
+          } and run setup again`
+      }`,
     );
   }
   // the key first, so values never land beside another key
@@ -226,8 +238,8 @@ export async function clearControlPlaneMoved(dir: string): Promise<void> {
 /** values with no key beside them are unreadable beside any other key */
 export function preflightTokenSecrets(
   source: ReadonlyMap<string, Uint8Array>,
-  /** a directory holding the plane, or a description of where it lives */
-  removeFrom: string,
+  /** the local directory the plane came from; undefined for a remote one */
+  removeFrom: string | undefined,
 ): void {
   const hasValues = [...source.keys()].some((k) =>
     k.startsWith(TOKEN_SECRETS_PREFIX) && k !== TOKEN_SECRETS_KEY
@@ -235,7 +247,7 @@ export function preflightTokenSecrets(
   if (hasValues && !source.has(TOKEN_SECRETS_KEY)) {
     throw new ControlPlaneCopyError(
       `This datastore's token secrets have no key beside them (an external key encrypts them), so beside the target's key they would be unreadable. Nothing was copied.${
-        removeFrom.includes(" ")
+        removeFrom === undefined
           ? ""
           : ` Remove ${
             join(removeFrom, "_control", "token-secrets")

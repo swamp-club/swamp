@@ -1547,7 +1547,9 @@ export async function* datastoreSetupExtension(
                 await copyControlPlaneToStore(
                   store,
                   control!.source,
-                  swampPath(input.repoDir),
+                  input.outgoingCachePath === undefined
+                    ? swampPath(input.repoDir)
+                    : undefined,
                 );
                 controlCarried = true;
               } catch (error) {
@@ -2583,7 +2585,7 @@ async function outgoingControlPlane(
     if (isCarriedControlKey(key)) source.set(key, bytes);
   }
   try {
-    preflightTokenSecrets(source, "the current datastore's control plane");
+    preflightTokenSecrets(source, undefined);
   } catch (error) {
     return refusal(
       "datastore_control_plane_copy_failed",

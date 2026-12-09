@@ -294,3 +294,38 @@ Deno.test("writeControlPlaneToFilesystem: sets each local plane aside, writes wa
     }
   });
 });
+
+Deno.test("copyControlPlaneToStore: a local source names what to remove, even under a path with a space; a remote one gives the --skip-migration way out (swamp-club#5591)", async () => {
+  const parent = await Deno.makeTempDir({ prefix: "control copy " });
+  try {
+    const dir = join(parent, "Jane Doe repo");
+    await Deno.mkdir(join(dir, "_control", "token-secrets", "values"), {
+      recursive: true,
+    });
+    await Deno.writeTextFile(
+      join(dir, "_control", "token-secrets", "values", "t1"),
+      "secret",
+    );
+    const keyless = await sourceOf(dir);
+    await assertRejects(
+      async () => await copyControlPlaneToStore(memoryStore(), keyless, dir),
+      ControlPlaneCopyError,
+      `Remove ${join(dir, "_control", "token-secrets")}`,
+    );
+    const keyed = memoryStore();
+    keyed.held.set(
+      "token-secrets/encryption-key",
+      new TextEncoder().encode("theirs"),
+    );
+    const source = new Map([
+      ["token-secrets/encryption-key", new TextEncoder().encode("ours")],
+    ]);
+    await assertRejects(
+      async () => await copyControlPlaneToStore(keyed, source, undefined),
+      ControlPlaneCopyError,
+      "run setup with --skip-migration",
+    );
+  } finally {
+    await Deno.remove(parent, { recursive: true });
+  }
+});
