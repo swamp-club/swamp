@@ -1051,11 +1051,15 @@ independent parts, so a failure in one never skips the other:
   the reap, and is dropped from the catalog. Fire records and dashboard
   sessions are not bookkeeping: they keep their own fixed lifetimes.
 
-Both parts only list records in the repository's own namespace, and both commit
-their deletes to a remote datastore as sync-gate units — the worker prune as one
-unit, the bookkeeping reap in batches of 100 — so a poller pull cannot restore a
-deleted record before its push (see the sync gate in
-[datastores.md](datastores.md#markdirty-contract)).
+Both parts only list records in the repository's own namespace. So do
+`swamp worker prune` and the admin `worker.prune`: every prune path takes its
+worker and enrollment token listings from one helper
+(`src/serve/worker_prune_listing.ts`), so a record pulled from another
+namespace is never previewed, counted, used to choose a token's stale bindings
+or deleted. Both parts commit their deletes to a remote datastore as sync-gate
+units — the worker prune as one unit, the bookkeeping reap in batches of 100 —
+so a poller pull cannot restore a deleted record before its push (see the sync
+gate in [datastores.md](datastores.md#markdirty-contract)).
 
 ### Boot reconciliation
 
