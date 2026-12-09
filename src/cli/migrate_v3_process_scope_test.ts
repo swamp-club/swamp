@@ -110,6 +110,19 @@ Deno.test("migrationProcessScope: another repo's datastore is read as written, a
       undefined,
     );
     assertEquals(await keys(join(root, "missing")), undefined);
+    for (const path of ["~/shared", "$SHARED/data", "${SHARED}/data"]) {
+      assertEquals(
+        await keys(
+          await otherRepo(
+            root,
+            `env-${crypto.randomUUID()}`,
+            `datastore:\n  type: filesystem\n  path: "${path}"\n`,
+          ),
+        ),
+        undefined,
+        `${path} is expanded by the other process's own environment`,
+      );
+    }
   });
 });
 

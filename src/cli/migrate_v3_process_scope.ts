@@ -87,7 +87,8 @@ async function writtenKeysOf(
     }
     if (datastore.type === undefined || datastore.type === "filesystem") {
       const path = datastore.path ?? ".swamp";
-      if (typeof path !== "string") return undefined;
+      // swamp expands ~ and $VAR with that process's own environment
+      if (typeof path !== "string" || /[~$]/.test(path)) return undefined;
       return [`fs|${await canonical(resolve(repoDir, path))}`];
     }
     const config = (datastore.config ?? {}) as Record<string, unknown>;
@@ -135,18 +136,20 @@ export async function migrationProcessScope(
   };
 }
 
-/** the swamp processes that can write this repo's datastores */
-export async function scopedSwampScan(
+/**
+ * a scan of the swamp processes that can write this repo's datastores, its
+ * scope built once for the command
+ */
+export function scopedSwampScan(
   repoDir: string,
   runId: string,
-): Promise<ProcessRow[]> {
-  const rows = await scanForOtherSwampProcesses();
-  let scope: SwampProcessScope;
-  try {
-    scope = await migrationProcessScope(repoDir, runId);
-  } catch {
+): () => Promise<ProcessRow[]> {
+  let scope: Promise<SwampProcessScope | undefined> | undefined;
+  return async () => {
+    scope ??= migrationProcessScope(repoDir, runId).catch(() => undefined);
+    const rows = await scanForOtherSwampProcesses();
+    const built = await scope;
     // without a scope every swamp process counts, as before
-    return rows;
-  }
-  return await processesInScope(rows, scope);
+    return built === undefined ? rows : await processesInScope(rows, built);
+  };
 }

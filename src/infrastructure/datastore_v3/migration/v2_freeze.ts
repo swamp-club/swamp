@@ -19,7 +19,7 @@
 
 import { UserError } from "../../../domain/errors.ts";
 import type { V2Manifest } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
-import { dirname, isAbsolute, join, resolve } from "@std/path";
+import { dirname, isAbsolute, join, resolve, SEPARATOR } from "@std/path";
 import { FileLock, readLockFileState } from "../../persistence/file_lock.ts";
 
 export interface ProcessRow {
@@ -369,11 +369,39 @@ export interface ProcessProbe {
 
 const SUPERVISOR_ARG = "__swamp_v3_replication_supervisor";
 
-function argValue(args: string, flag: string): string | undefined {
+/**
+ * a flag's value, or null when ps's unquoted arguments make it ambiguous: a
+ * value with spaces reads as more words before the next flag
+ */
+function argValue(args: string, flag: string): string | undefined | null {
   const match = args.match(
-    new RegExp(`(?:^|\\s)${flag}(?:=|\\s+)("([^"]*)"|'([^']*)'|(\\S+))`),
+    new RegExp(
+      `(?:^|\\s)${flag}(?:=|\\s+)(?:"([^"]*)"|'([^']*)'|(\\S+))(?:\\s+(\\S+))?`,
+    ),
   );
-  return match === null ? undefined : match[2] ?? match[3] ?? match[4];
+  if (match === null) return undefined;
+  if (match[3] !== undefined && match[4] !== undefined) {
+    if (!match[4].startsWith("-")) return null;
+  }
+  return match[1] ?? match[2] ?? match[3];
+}
+
+function keyParts(key: string): [string, string, string] {
+  const [kind, ...rest] = key.split("|");
+  return kind === "bucket"
+    ? ["bucket", rest[0] ?? "", rest.slice(1).join("|")]
+    : [kind, "", rest.join("|")];
+}
+
+/** the same datastore, or one nested inside the other, can share writes */
+function keysOverlap(a: string, b: string): boolean {
+  const [kindA, baseA, pathA] = keyParts(a);
+  const [kindB, baseB, pathB] = keyParts(b);
+  if (kindA !== kindB || baseA !== baseB) return false;
+  const sep = kindA === "bucket" ? "/" : SEPARATOR;
+  const within = (inner: string, outer: string) =>
+    outer === "" || inner === outer || inner.startsWith(outer + sep);
+  return within(pathA, pathB) || within(pathB, pathA);
 }
 
 async function repoRootOf(
@@ -401,7 +429,9 @@ export async function processesInScope(
   for (const row of rows) {
     if (row.args.includes(SUPERVISOR_ARG)) {
       const db = argValue(row.args, "--db");
-      const real = db === undefined ? undefined : await probe.realPath(db);
+      const real = typeof db === "string"
+        ? await probe.realPath(db)
+        : undefined;
       if (real !== undefined && scope.ownCommitsDbs.has(real)) continue;
     }
     // a datastore named outside its repo's config cannot be placed by it
@@ -415,8 +445,12 @@ export async function processesInScope(
       continue;
     }
     const cwd = await probe.cwdOf(row.pid);
-    let dir: string | undefined = argValue(row.args, "--repo-dir") ??
-      env.SWAMP_REPO_DIR ?? cwd;
+    const named = argValue(row.args, "--repo-dir");
+    if (named === null) {
+      kept.push(row);
+      continue;
+    }
+    let dir: string | undefined = named ?? env.SWAMP_REPO_DIR ?? cwd;
     if (dir !== undefined && !isAbsolute(dir)) {
       dir = cwd === undefined ? undefined : resolve(cwd, dir);
     }
@@ -428,7 +462,10 @@ export async function processesInScope(
     }
     const keys = await scope.datastoreKeysOf(root);
     if (
-      keys === undefined || keys.some((key) => scope.datastoreKeys.has(key))
+      keys === undefined ||
+      keys.some((key) =>
+        [...scope.datastoreKeys].some((own) => keysOverlap(own, key))
+      )
     ) {
       kept.push(row);
     }
@@ -481,8 +518,10 @@ const defaultProcessProbe: ProcessProbe = {
       if (!success || !/\sPATH=/.test(text)) return undefined;
       const env: Record<string, string> = {};
       for (const name of ["SWAMP_REPO_DIR", "SWAMP_DATASTORE"]) {
-        const value = text.match(new RegExp(`\\s${name}=(\\S*)`))?.[1];
-        if (value !== undefined) env[name] = value;
+        const found = [...text.matchAll(new RegExp(`\\s${name}=(\\S*)`, "g"))];
+        // the command's own text can carry the name; then it cannot be told
+        if (found.length > 1) return undefined;
+        if (found.length === 1) env[name] = found[0][1];
       }
       return env;
     } catch {

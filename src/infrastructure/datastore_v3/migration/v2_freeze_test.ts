@@ -520,3 +520,37 @@ Deno.test("processesInScope: a relative --repo-dir is resolved from the process'
   );
   assertEquals(kept.map((r) => r.pid), [8]);
 });
+
+Deno.test("processesInScope: an argument value ps cut at a space is unplaced, and a datastore nested in this one's prefix or path overlaps (swamp-club#5595)", async () => {
+  const kept = await processesInScope(
+    [
+      // "--repo-dir /x/My Repo" lists as two words; the cut value names another repo
+      row(1, `swamp data put x --repo-dir ${at("other")} Repo`),
+      row(2, "swamp data put y"), // a repo whose bucket prefix nests in this one
+      row(3, "swamp data put z"), // a filesystem datastore inside this one's
+      row(4, "swamp data put w"), // a sibling prefix: does not overlap
+    ],
+    {
+      ...scopeFor({
+        [at("other")]: ["fs|/data/elsewhere"],
+        [at("nested")]: ["bucket|b|team/v2"],
+        [at("inner")]: [`fs|${join(resolve("/data"), "shared", "sub")}`],
+        [at("sibling")]: ["bucket|b|teams"],
+      }),
+      datastoreKeys: new Set([
+        "bucket|b|team",
+        `fs|${join(resolve("/data"), "shared")}`,
+      ]),
+    },
+    scopeProbe(
+      {
+        1: at("other"),
+        2: at("nested"),
+        3: at("inner"),
+        4: at("sibling"),
+      },
+      [at("other"), at("nested"), at("inner"), at("sibling")],
+    ),
+  );
+  assertEquals(kept.map((r) => r.pid), [1, 2, 3]);
+});

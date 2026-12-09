@@ -434,7 +434,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
       let verdict: { ok: boolean; refusal: string[] } | undefined;
       let finishReverted = false;
       // only processes that can write this repo's datastores stop a step
-      const scan = seams.scan ?? (() => scopedSwampScan(repoDir, runId));
+      const scan = seams.scan ?? scopedSwampScan(repoDir, runId);
       const deps: MigrateV3Deps = {
         rehearse: async (signal) => {
           const bucket = prepared?.bucket;
