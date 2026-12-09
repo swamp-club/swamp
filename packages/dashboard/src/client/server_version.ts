@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { formatShortDateTime } from "../lib/format.ts";
+
 /** What the dashboard shows of a serve's `server.version` reply. */
 export interface ServerVersion {
   /** Verbatim, as `swamp version --server` prints it. */
@@ -61,4 +63,19 @@ export function serverVersionFrom(reply: unknown): ServerVersion | null {
  */
 export function instanceStartedAt(uptimeMs: number, now: number): number {
   return Math.floor((now - uptimeMs) / MINUTE_MS) * MINUTE_MS;
+}
+
+/** The verbatim build, as `swamp version --server` prints it, and the start. */
+export function serverVersionTitle(
+  serverVersion: ServerVersion,
+  uptimeMs: number | null,
+  now: number = Date.now(),
+): string {
+  const build = serverVersion.gitSha === ""
+    ? `swamp ${serverVersion.version}`
+    : `swamp ${serverVersion.version} (${serverVersion.gitSha})`;
+  if (uptimeMs === null) return build;
+  return `${build}, started ${
+    formatShortDateTime(instanceStartedAt(uptimeMs, now))
+  }`;
 }

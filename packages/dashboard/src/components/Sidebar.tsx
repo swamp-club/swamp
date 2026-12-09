@@ -22,11 +22,7 @@ import type { HealthSnapshot } from "../client/useHealthStream.ts";
 import type { View } from "../types.ts";
 import { buildPath, isPlainLeftClick } from "../routes.ts";
 import { BEHAVIORS_LABEL } from "../lib/behavior_labels.ts";
-import {
-  formatCompactCount,
-  formatDuration,
-  formatShortDateTime,
-} from "../lib/format.ts";
+import { formatCompactCount, formatDuration } from "../lib/format.ts";
 import { Logo } from "./Logo.tsx";
 import { useBrandName } from "../theme/useCustomTheme.ts";
 import { NavIcon } from "./nav_icons.tsx";
@@ -45,8 +41,8 @@ import {
 import { PAGE_WORKSPACE } from "../client/workspace_path.ts";
 import { APPS_BASE } from "../apps/apps_routes.ts";
 import {
-  instanceStartedAt,
   type ServerVersion,
+  serverVersionTitle,
 } from "../client/server_version.ts";
 
 export type { View };
@@ -559,7 +555,10 @@ export function Sidebar({
         {serverVersion && (
           <div
             className="sidebar-health-text sidebar-health-meta sidebar-meta-line sidebar-version"
-            title={serverVersionTitle(serverVersion, health)}
+            title={serverVersionTitle(
+              serverVersion,
+              health?.uptimeMs ?? null,
+            )}
           >
             <span className="sidebar-meta-label">version:</span>{" "}
             {serverVersion.shortVersion}
@@ -652,18 +651,4 @@ export function Sidebar({
 
 function SectionLabel({ text }: { text: string }) {
   return <div className="sidebar-section-label">{text}</div>;
-}
-
-export function serverVersionTitle(
-  serverVersion: ServerVersion,
-  health: HealthSnapshot | null,
-  now: number = Date.now(),
-): string {
-  const build = serverVersion.gitSha === ""
-    ? `swamp ${serverVersion.version}`
-    : `swamp ${serverVersion.version} (${serverVersion.gitSha})`;
-  if (!health) return build;
-  return `${build}, started ${
-    formatShortDateTime(instanceStartedAt(health.uptimeMs, now))
-  }`;
 }

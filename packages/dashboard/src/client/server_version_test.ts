@@ -17,8 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
-import { instanceStartedAt, serverVersionFrom } from "./server_version.ts";
+import { assert, assertEquals } from "@std/assert";
+import {
+  instanceStartedAt,
+  serverVersionFrom,
+  serverVersionTitle,
+} from "./server_version.ts";
 
 Deno.test("serverVersionFrom: drops a -sha tail that repeats the SHA", () => {
   assertEquals(
@@ -81,4 +85,25 @@ Deno.test("instanceStartedAt: names the minute the instance started in", () => {
   // the same start read from a fresh snapshot and from one 5 s old
   assertEquals(instanceStartedAt(5_000, start + 5_000), minute);
   assertEquals(instanceStartedAt(65_000, start + 70_000), minute);
+});
+
+Deno.test("serverVersionTitle: adds when the instance started", () => {
+  const now = Date.UTC(2026, 11, 9, 15, 0);
+  const title = serverVersionTitle(
+    serverVersionFrom({
+      version: "20261207.185327.0-sha.acf28990",
+      gitSha: "acf28990",
+    })!,
+    3 * 3_600_000,
+    now,
+  );
+  assert(
+    title.startsWith(
+      "swamp 20261207.185327.0-sha.acf28990 (acf28990), started ",
+    ),
+  );
+  assertEquals(
+    serverVersionTitle(serverVersionFrom({ version: "1.2.3" })!, null, now),
+    "swamp 1.2.3",
+  );
 });

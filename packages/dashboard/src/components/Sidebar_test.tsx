@@ -22,11 +22,7 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryStorage } from "../client/memory_storage_test_helpers.ts";
-import {
-  serverVersionTitle,
-  Sidebar,
-  workspaceSwitcherKind,
-} from "./Sidebar.tsx";
+import { Sidebar, workspaceSwitcherKind } from "./Sidebar.tsx";
 import {
   type ServerVersion,
   serverVersionFrom,
@@ -202,19 +198,4 @@ Deno.test("Sidebar: the footer labels the instance id and uptime", () => {
 Deno.test("Sidebar: the footer shows no version line when serve gave none", () => {
   assert(!render({ serverVersion: null }).includes("sidebar-version"));
   assert(!render().includes("sidebar-version"));
-});
-
-Deno.test("serverVersionTitle: adds when the instance started", () => {
-  const now = Date.UTC(2026, 11, 9, 15, 0);
-  const health = { uptimeMs: 3 * 3_600_000 } as HealthSnapshot;
-  const title = serverVersionTitle(RELEASE, health, now);
-  assert(
-    title.startsWith(
-      "swamp 20261207.185327.0-sha.acf28990 (acf28990), started ",
-    ),
-  );
-  assertEquals(
-    serverVersionTitle(serverVersionFrom({ version: "1.2.3" })!, null, now),
-    "swamp 1.2.3",
-  );
 });
