@@ -3940,3 +3940,214 @@ Deno.test("CatalogStore.openReadSnapshot: an in-memory store has no snapshot", (
     store.close();
   }
 });
+
+const SMALL_DRAIN = 64 * 1024;
+
+function walSize(path: string): number {
+  try {
+    return Deno.statSync(`${path}-wal`).size;
+  } catch {
+    return 0;
+  }
+}
+
+let grownRows = 0;
+// grows the WAL by more than past bytes from where it stands
+function growWal(store: CatalogStore, path: string, past: number): void {
+  const start = walSize(path);
+  while (walSize(path) <= start + past) {
+    const n = grownRows++;
+    store.upsert(
+      makeRow({
+        data_name: `grown-${n}`,
+        id: `grown-${n}`,
+        tags: "x".repeat(2000),
+      }),
+    );
+  }
+}
+
+/** a promise's settlement after the microtasks queued behind it have run */
+async function settledYet(promise: Promise<unknown>): Promise<boolean> {
+  let settled = false;
+  promise.then(() => settled = true, () => settled = true);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  return settled;
+}
+
+Deno.test("CatalogStore.acquireReadSnapshot: past the drain threshold a new reader waits for the open snapshot, whose release truncates the WAL", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  try {
+    store.upsert(makeRow());
+    const first = await store.acquireReadSnapshot();
+    assert(first);
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const waiting = store.acquireReadSnapshot();
+    assertEquals(await settledYet(waiting), false);
+
+    first[Symbol.dispose]();
+    const second = await waiting;
+    assert(second);
+    assertEquals(walSize(tempDb.path), 0);
+    assertEquals([...second.iterate()].length, store.count());
+    second[Symbol.dispose]();
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: after a drain, growth below the threshold does not drain again", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  try {
+    const first = await store.acquireReadSnapshot();
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const waiting = store.acquireReadSnapshot();
+    first![Symbol.dispose]();
+    using _held = await waiting;
+    store.upsert(makeRow({ data_name: "small", id: "small" }));
+    const next = store.acquireReadSnapshot();
+    assertEquals(await settledYet(next), true);
+    (await next)![Symbol.dispose]();
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: with no snapshot open a large WAL does not make a reader wait", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  // another connection's reader keeps the WAL from restarting while it grows
+  const other = new DatabaseSync(tempDb.path, { readOnly: true });
+  try {
+    other.exec("BEGIN");
+    other.prepare("SELECT count(*) FROM catalog").get();
+    growWal(store, tempDb.path, SMALL_DRAIN * 2);
+    other.exec("ROLLBACK");
+    const reader = store.acquireReadSnapshot();
+    assertEquals(await settledYet(reader), true);
+    (await reader)![Symbol.dispose]();
+  } finally {
+    other.close();
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: a drain another connection keeps partial moves the baseline instead of draining again", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  const other = new DatabaseSync(tempDb.path, { readOnly: true });
+  try {
+    store.upsert(makeRow());
+    other.exec("BEGIN");
+    other.prepare("SELECT count(*) FROM catalog").get();
+    const first = await store.acquireReadSnapshot();
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const waiting = store.acquireReadSnapshot();
+    assertEquals(await settledYet(waiting), false);
+    first![Symbol.dispose]();
+    using _held = await waiting;
+    assert(walSize(tempDb.path) > SMALL_DRAIN, "the other reader kept it");
+
+    const next = store.acquireReadSnapshot();
+    assertEquals(await settledYet(next), true);
+    (await next)![Symbol.dispose]();
+  } finally {
+    other.exec("ROLLBACK");
+    other.close();
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: close() releases readers waiting on a drain with no snapshot", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  try {
+    await store.acquireReadSnapshot();
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const waiting = store.acquireReadSnapshot();
+    assertEquals(await settledYet(waiting), false);
+    store.close();
+    assertEquals(await waiting, undefined);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: vacuum() during a drain releases its readers onto the swapped file", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  try {
+    store.upsert(makeRow());
+    await store.acquireReadSnapshot();
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const waiting = store.acquireReadSnapshot();
+    assertEquals(await settledYet(waiting), false);
+    assertEquals(store.vacuum(), true);
+    using after = await waiting;
+    assert(after);
+    assertEquals([...after.iterate()].length, store.count());
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: a truncation outside a drain lowers the baseline, so the next growth drains at the threshold again", async () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  const other = new DatabaseSync(tempDb.path, { readOnly: true });
+  try {
+    store.upsert(makeRow());
+    other.exec("BEGIN");
+    other.prepare("SELECT count(*) FROM catalog").get();
+    const first = await store.acquireReadSnapshot();
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const partial = store.acquireReadSnapshot();
+    first![Symbol.dispose]();
+    (await partial)![Symbol.dispose]();
+    assert(walSize(tempDb.path) > SMALL_DRAIN, "the other reader kept it");
+
+    other.exec("ROLLBACK");
+    store.checkpoint();
+    assertEquals(walSize(tempDb.path), 0);
+
+    const held = await store.acquireReadSnapshot();
+    growWal(store, tempDb.path, SMALL_DRAIN);
+    const waiting = store.acquireReadSnapshot();
+    assertEquals(await settledYet(waiting), false);
+    held![Symbol.dispose]();
+    (await waiting)![Symbol.dispose]();
+  } finally {
+    other.close();
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.acquireReadSnapshot: a WAL an earlier run left does not make the first overlap drain", async () => {
+  using tempDb = makeTempDb();
+  const earlier = new CatalogStore(tempDb.path);
+  // another connection keeps the WAL file when the earlier store closes
+  const other = new DatabaseSync(tempDb.path, { readOnly: true });
+  try {
+    earlier.upsert(makeRow());
+    other.exec("BEGIN");
+    other.prepare("SELECT count(*) FROM catalog").get();
+    growWal(earlier, tempDb.path, SMALL_DRAIN * 2);
+    other.exec("ROLLBACK");
+  } finally {
+    earlier.close();
+  }
+  const store = new CatalogStore(tempDb.path, { walDrainBytes: SMALL_DRAIN });
+  try {
+    assert(walSize(tempDb.path) > SMALL_DRAIN * 2, "the WAL file is left");
+    using _held = await store.acquireReadSnapshot();
+    store.upsert(makeRow({ data_name: "after", id: "after" }));
+    const next = store.acquireReadSnapshot();
+    assertEquals(await settledYet(next), true);
+    (await next)![Symbol.dispose]();
+  } finally {
+    other.close();
+    store.close();
+  }
+});

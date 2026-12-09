@@ -892,6 +892,8 @@ const PINNED_CHECKPOINT_CALLS: readonly string[] = [
   "src/cli/commands/serve.ts: serveCommand",
   "src/cli/retention_teardown.ts: runRetentionAtCommandEnd",
   "src/libswamp/datastores/compact.ts: datastoreCompact",
+  // the last read snapshot out of a WAL drain checkpoints the catalog's WAL
+  "src/infrastructure/persistence/catalog_store.ts: CatalogStore",
   // a v3 root's checkpoint commits the partitions touched so far, then runs the
   // checkpoint option it was given; the managed lockfile's v3 publish commits
   // at its root's checkpoint

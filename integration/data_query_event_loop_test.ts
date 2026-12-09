@@ -26,6 +26,9 @@ import { CatalogStore } from "../src/infrastructure/persistence/catalog_store.ts
 import { FileSystemUnifiedDataRepository } from "../src/infrastructure/persistence/unified_data_repository.ts";
 import { DataQueryService } from "../src/domain/data/data_query_service.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import "../src/domain/models/models.ts";
+import { Data } from "../src/domain/data/data.ts";
+import { ModelType } from "../src/domain/models/model_type.ts";
 
 await initializeLogging({});
 
@@ -54,14 +57,16 @@ function writeVersion(dir: string, name: string, version: number): void {
   Deno.writeTextFileSync(join(nameDir, "latest"), String(version));
 }
 
-function withRepo(): {
+function withRepo(walDrainBytes?: number): {
   dir: string;
   catalog: CatalogStore;
   dataRepo: FileSystemUnifiedDataRepository;
   service: DataQueryService;
 } & Disposable {
   const dir = Deno.makeTempDirSync({ prefix: "swamp-query-event-loop-" });
-  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"), {
+    walDrainBytes,
+  });
   const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
   const service = new DataQueryService(catalog, dataRepo, { matchSliceMs: 0 });
   return {
@@ -126,5 +131,58 @@ Deno.test("data query: a broad stale read beside a rebuild walk returns one vers
   await waitFor(() => repo.catalog.isPopulated(), "the rebuild completes");
   const rebuilt = await repo.service.query('name != ""', { select });
   assert((rebuilt as string[]).includes("d-0@2"));
+  assertEquals(repo.catalog.snapshotConnections.open, 0);
+});
+
+const DRAIN = 64 * 1024;
+
+Deno.test("data query: writes landing while a broad query holds its snapshot drain the WAL before the next broad query opens one", async () => {
+  using repo = withRepo(DRAIN);
+  for (let n = 0; n < NAMES; n++) writeVersion(repo.dir, `d-${n}`, 1);
+  assertEquals((await repo.service.query("true")).length, NAMES);
+  repo.catalog.checkpoint();
+  const wal = join(repo.dir, ".swamp", "data", "_catalog.db-wal");
+  const walSize = () => {
+    try {
+      return Deno.statSync(wal).size;
+    } catch {
+      return 0;
+    }
+  };
+
+  // a broad query paused mid-walk holds this snapshot while the writes land
+  const held = await repo.catalog.acquireReadSnapshot();
+  assert(held);
+  const type = ModelType.create("test/drain-writes");
+  const body = new TextEncoder().encode(
+    JSON.stringify({ pad: "x".repeat(4000) }),
+  );
+  let written = 0;
+  while (written < 10 || walSize() <= DRAIN) {
+    await repo.dataRepo.save(
+      type,
+      "writer",
+      Data.create({
+        name: `w-${written++}`,
+        contentType: "application/json",
+        lifetime: "infinite",
+        garbageCollection: 10,
+        tags: { type: "resource", modelName: "writer" },
+        ownerDefinition: { ownerType: "manual", ownerRef: "test" },
+      }),
+      body,
+    );
+  }
+
+  let walAtRelease = -1;
+  const next = repo.service.query('name != ""', { select: "name" });
+  setTimeout(() => {
+    held[Symbol.dispose]();
+    walAtRelease = walSize();
+  }, 0);
+  const results = await next as string[];
+
+  assertEquals(walAtRelease, 0, "the held snapshot's release truncated it");
+  assertEquals(results.length, NAMES + written);
   assertEquals(repo.catalog.snapshotConnections.open, 0);
 });
