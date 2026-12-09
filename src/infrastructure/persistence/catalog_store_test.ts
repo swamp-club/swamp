@@ -3741,10 +3741,10 @@ Deno.test("CatalogStore.openReadSnapshot: writes committed after it opens are un
       const rows = snapshot.iterate();
       const first = rows.next();
       assert(!first.done);
-      // a new latest version, a replaced row and a removal, mid-walk
       store.upsertNewVersion(
         makeRow({ data_name: "flip", id: "flip-2", version: 2 }),
       );
+      // replaced, so its rowid moves past the rows still to be read
       store.upsert(makeRow({ data_name: "item-0", id: "id-0", size: 9 }));
       store.removeVersion(
         "",
@@ -3783,11 +3783,11 @@ Deno.test("CatalogStore.openReadSnapshot: a disposed snapshot's connection is po
     const second = store.openReadSnapshot();
     assert(second);
     assertEquals(store.snapshotConnections, { open: 1, idle: 0 });
-    // the pooled connection reads afresh, not the first snapshot's state
     store.upsert(makeRow({ data_name: "later", id: "later" }));
     assertEquals([...second.iterate()].length, 1);
     second[Symbol.dispose]();
     using third = store.openReadSnapshot();
+    // the pooled connection reads afresh, not the second snapshot's state
     assertEquals([...third!.iterate()].length, 2);
   } finally {
     store.close();
@@ -3820,21 +3820,58 @@ Deno.test("CatalogStore.openReadSnapshot: past the open cap it returns undefined
 Deno.test("CatalogStore.close: an open snapshot's next read throws CatalogSnapshotClosedError, and its dispose does not throw", () => {
   using tempDb = makeTempDb();
   const store = new CatalogStore(tempDb.path);
-  for (let i = 0; i < 3; i++) {
-    store.upsert(makeRow({ data_name: `item-${i}`, id: `id-${i}` }));
+  try {
+    for (let i = 0; i < 3; i++) {
+      store.upsert(makeRow({ data_name: `item-${i}`, id: `id-${i}` }));
+    }
+    const idle = store.openReadSnapshot();
+    idle![Symbol.dispose]();
+    const snapshot = store.openReadSnapshot();
+    assert(snapshot);
+    const rows = snapshot.iterate();
+    assert(!rows.next().done);
+    store.close();
+    assertEquals(store.snapshotConnections, { open: 0, idle: 0 });
+    assertThrows(() => rows.next(), CatalogSnapshotClosedError);
+    assertThrows(() => [...snapshot.iterate()], CatalogSnapshotClosedError);
+    snapshot[Symbol.dispose]();
+    assertEquals(store.openReadSnapshot(), undefined);
+  } finally {
+    store.close();
   }
-  const idle = store.openReadSnapshot();
-  idle![Symbol.dispose]();
-  const snapshot = store.openReadSnapshot();
-  assert(snapshot);
-  const rows = snapshot.iterate();
-  assert(!rows.next().done);
-  store.close();
-  assertEquals(store.snapshotConnections, { open: 0, idle: 0 });
-  assertThrows(() => rows.next(), CatalogSnapshotClosedError);
-  assertThrows(() => [...snapshot.iterate()], CatalogSnapshotClosedError);
-  snapshot[Symbol.dispose]();
-  assertEquals(store.openReadSnapshot(), undefined);
+});
+
+Deno.test("CatalogStore.checkpoint: with a snapshot open it checkpoints what it can instead of waiting on the snapshot's reader", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    store.upsert(makeRow({ data_name: "before", id: "before" }));
+    store.checkpoint();
+    const snapshot = store.openReadSnapshot();
+    assert(snapshot);
+    try {
+      for (let i = 0; i < 20; i++) {
+        store.upsert(makeRow({ data_name: `after-${i}`, id: `after-${i}` }));
+      }
+      const partial = store.checkpoint();
+      assertEquals(partial.mode, "passive");
+      assert(partial.walPagesTotal > 0);
+      assertLess(partial.walPagesCheckpointed, partial.walPagesTotal);
+      assertEquals([...snapshot.iterate()].map((row) => row.data_name), [
+        "before",
+      ]);
+    } finally {
+      snapshot[Symbol.dispose]();
+    }
+    assertEquals(store.checkpoint(), {
+      walPagesTotal: 0,
+      walPagesCheckpointed: 0,
+      mode: "truncate",
+    });
+    assertEquals(store.count(), 21);
+  } finally {
+    store.close();
+  }
 });
 
 Deno.test("CatalogStore.vacuum: closes open snapshots before the swap, which still succeeds", () => {

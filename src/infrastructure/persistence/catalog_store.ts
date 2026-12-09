@@ -142,6 +142,8 @@ export const ITERATE_PAGE_SIZE = 1000;
 export interface CatalogCheckpointStats {
   walPagesTotal: number;
   walPagesCheckpointed: number;
+  /** passive while a read snapshot is open: it copies back what it can */
+  mode: "truncate" | "passive";
 }
 
 /**
@@ -687,8 +689,9 @@ function closeQuietly(db: DatabaseSync | undefined): void {
   }
 }
 
-/** connections held open at once; past it a reader uses the main connection */
+/** past this many open snapshots a reader uses the main connection */
 export const MAX_OPEN_SNAPSHOTS = 8;
+/** released connections kept for reuse; the rest are closed */
 export const MAX_IDLE_SNAPSHOTS = 2;
 
 export class CatalogSnapshotClosedError extends Error {
@@ -2799,12 +2802,17 @@ export class CatalogStore {
   }
 
   checkpoint(): CatalogCheckpointStats {
+    // TRUNCATE busy-waits for every reader, and an open snapshot's reader is
+    // parked in this thread: it could never finish, so the wait would block the
+    // event loop for the whole busy_timeout. PASSIVE never waits.
+    const mode = this.#openSnapshots.size > 0 ? "passive" : "truncate";
     const row = this.db.prepare(
-      "PRAGMA wal_checkpoint(TRUNCATE)",
+      `PRAGMA wal_checkpoint(${mode.toUpperCase()})`,
     ).get() as { busy: number; log: number; checkpointed: number };
     return {
       walPagesTotal: row.log,
       walPagesCheckpointed: row.checkpointed,
+      mode,
     };
   }
 

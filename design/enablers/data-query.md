@@ -1112,7 +1112,10 @@ catalog (an ephemeral run catalog has no second connection to its database), a
 query reads the live connection without yielding, as before, and records
 `swamp.data.query.catalog_read: live` on its span. `close()` and `vacuum()`
 close every snapshot first; a query whose snapshot closed under it fails with
-`CatalogSnapshotClosedError`.
+`CatalogSnapshotClosedError`. While a snapshot is open, `checkpoint()` runs a PASSIVE
+checkpoint: TRUNCATE waits for every reader, and a snapshot's reader is parked
+in serve's own thread, so it would sleep out the busy timeout and block the
+event loop.
 
 `querySync`, which CEL data functions in expressions use, reads the live
 connection and never yields.

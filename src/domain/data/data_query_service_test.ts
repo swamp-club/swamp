@@ -5596,7 +5596,6 @@ function seedModelIdentities(catalog: CatalogStore): void {
   }));
 }
 
-/** applies spy to the live catalog and to every read snapshot it opens */
 function spyRowSources(
   catalog: CatalogStore,
   spy: (source: CatalogRowSource) => void,
@@ -8739,7 +8738,7 @@ function seedItems(catalog: CatalogStore, count: number): void {
   }
 }
 
-/** whether a timer set before the query fires before the query resolves */
+/** the order a timer set before the query and the query itself finish in */
 async function timerOrder(
   service: DataQueryService,
   predicate: string,
