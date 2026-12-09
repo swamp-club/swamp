@@ -158,7 +158,6 @@ Deno.test("data query: writes landing while a broad query holds its snapshot dra
       return results as string[];
     },
   );
-  // the writes a serve request makes while the broad query yields
   const second = (async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     const type = ModelType.create("test/drain-writes");

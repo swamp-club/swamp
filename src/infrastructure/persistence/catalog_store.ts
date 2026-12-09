@@ -817,12 +817,8 @@ export class CatalogStore {
     this.initializeWithRetry();
   }
 
-  /**
-   * a snapshot for a walk that may yield. Overlapping snapshots keep the WAL
-   * from ever restarting, so once it has grown walDrainBytes past the last
-   * drain, new readers wait for the open snapshots to finish and the last one
-   * checkpoints; the wait yields, it never blocks the event loop
-   */
+  // once the WAL is walDrainBytes past the last drain, new readers wait for the
+  // open snapshots; the last one out checkpoints. The wait yields.
   async acquireReadSnapshot(): Promise<CatalogReadSnapshot | undefined> {
     while (true) {
       if (this.#drain !== undefined) {
@@ -840,12 +836,8 @@ export class CatalogStore {
     }
   }
 
-  /**
-   * the store's own primitive behind acquireReadSnapshot, which callers use
-   * so no snapshot skips a drain. undefined for an in-memory or closed store,
-   * which has no second connection to its database, past MAX_OPEN_SNAPSHOTS,
-   * or when the snapshot cannot open: the caller then reads the live store
-   */
+  // callers use acquireReadSnapshot so none skips a drain; undefined
+  // (in-memory, closed, past MAX_OPEN_SNAPSHOTS, cannot open): read live
   openReadSnapshot(): CatalogReadSnapshot | undefined {
     if (this.closed || this.dbPath === ":memory:") return undefined;
     if (this.#openSnapshots.size >= MAX_OPEN_SNAPSHOTS) return undefined;
