@@ -41,6 +41,7 @@ import { withCapturedSpans } from "../src/infrastructure/tracing/span_test_helpe
 import {
   catalogV3Path,
   commitOf,
+  frozenTiming,
   readCatalog,
   type V3Env,
   withV3Env,
@@ -295,6 +296,7 @@ async function play(
     spellingFolding: folding,
     pathFacts: facts,
     bootIdentity: () => Promise.resolve("boot-1"),
+    ...frozenTiming(),
   });
   try {
     let seq = 0;
