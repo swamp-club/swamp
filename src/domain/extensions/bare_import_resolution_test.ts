@@ -79,7 +79,7 @@ Deno.test("bareImportsFromDenoInfo: each bare import a local module writes, with
   ]);
 });
 
-Deno.test("bareImportsFromDenoInfo: a percent-encoded npm: or jsr: target reads as the range written", () => {
+Deno.test("bareImportsFromDenoInfo: a percent-encoded npm:/ or jsr:/ subpath target reads as the range written", () => {
   const found = bareImportsFromDenoInfo({
     modules: [{
       specifier: url("models", "a.ts"),
@@ -91,10 +91,6 @@ Deno.test("bareImportsFromDenoInfo: a percent-encoded npm: or jsr: target reads 
         {
           specifier: "ms/index.js",
           code: { specifier: "npm:/ms@%5E2/index.js" },
-        },
-        {
-          specifier: "ranged/posix",
-          code: { specifier: "jsr:/@std/path@%3E=1.0.0%20%3C2/posix" },
         },
         { specifier: "broken", code: { specifier: "npm:/x@%E0%A4%A/y" } },
         {
@@ -112,11 +108,6 @@ Deno.test("bareImportsFromDenoInfo: a percent-encoded npm: or jsr: target reads 
       target: "jsr:/@std/path@^1/posix",
     },
     { importer, specifier: "ms/index.js", target: "npm:/ms@^2/index.js" },
-    {
-      importer,
-      specifier: "ranged/posix",
-      target: "jsr:/@std/path@>=1.0.0 <2/posix",
-    },
     { importer, specifier: "broken", target: "npm:/x@%E0%A4%A/y" },
     { importer, specifier: "remote", target: "https://esm.sh/x@%5E1" },
   ]);

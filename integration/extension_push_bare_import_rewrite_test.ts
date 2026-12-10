@@ -298,16 +298,23 @@ Deno.test("extension push: a range behind a lone subpath mapping ships pinned to
       }),
     );
 
-    const { archive } = await pushArchive(author, []);
+    const audited: DependencySpecifier[] = [];
+    const { archive } = await pushArchive(author, audited);
 
     const rel = (await archiveFiles(archive)).get("models/rel.ts") ?? "";
-    assertMatch(
-      rel,
-      /import ms from "npm:ms@\d+\.\d+\.\d+\/index\.js";/,
-    );
-    assertMatch(
-      rel,
-      /import \{ join \} from "jsr:@std\/path@\d+\.\d+\.\d+\/posix";/,
+    const msVersion = /import ms from "npm:ms@(\d+\.\d+\.\d+)\/index\.js";/
+      .exec(rel)?.[1];
+    const pathVersion =
+      /import \{ join \} from "jsr:@std\/path@(\d+\.\d+\.\d+)\/posix";/
+        .exec(rel)?.[1];
+    assert(msVersion !== undefined, rel);
+    assert(pathVersion !== undefined, rel);
+    // the audit checks the version the bundle holds, not one it resolves itself
+    assertEquals(
+      audited.map((s) =>
+        `${s.registry}:${s.name}@${s.version} ${s.bundled?.version}`
+      ).sort(),
+      [`jsr:@std/path@^1 ${pathVersion}`, `npm:ms@^2 ${msVersion}`],
     );
   });
 });

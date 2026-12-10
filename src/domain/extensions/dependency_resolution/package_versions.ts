@@ -20,6 +20,7 @@
 import {
   isPlainSemver,
   parseSpecifier,
+  specifierText,
   type UnauditedDependency,
 } from "@swamp-club/extension-scoring/dependency-audit";
 import { decodePackageSpecifier } from "./specifier.ts";
@@ -91,6 +92,13 @@ export function packageVersionsFromDenoInfo(json: unknown): PackageVersions {
         if (exact !== undefined) versions[specifier] = { specifier: exact };
       }
     }
+  }
+  // push records what a dependency shipped as by its root, which a subpath alone would not key
+  for (const [key, version] of Object.entries(versions)) {
+    const parsed = parseSpecifier(key);
+    if (!parsed) continue;
+    const root = specifierText(parsed);
+    if (!(root in versions)) versions[root] = version;
   }
   return versions;
 }

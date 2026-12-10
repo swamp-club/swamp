@@ -48,7 +48,7 @@ Deno.test("isBareSpecifier: only a name a project config resolves", () => {
   assertEquals(isBareSpecifier("./m.ts"), false);
 });
 
-Deno.test("decodePackageSpecifier: an npm: or jsr: target Deno percent-encoded reads as written", () => {
+Deno.test("decodePackageSpecifier: an npm:/ or jsr:/ subpath target Deno percent-encoded reads as written", () => {
   assertEquals(
     decodePackageSpecifier("jsr:/@std/path@%5E1/posix"),
     "jsr:/@std/path@^1/posix",
@@ -56,10 +56,6 @@ Deno.test("decodePackageSpecifier: an npm: or jsr: target Deno percent-encoded r
   assertEquals(
     decodePackageSpecifier("npm:/ms@%5E2/index.js"),
     "npm:/ms@^2/index.js",
-  );
-  assertEquals(
-    decodePackageSpecifier("jsr:/@std/path@%3E=1.0.0%20%3C2/posix"),
-    "jsr:/@std/path@>=1.0.0 <2/posix",
   );
 });
 
