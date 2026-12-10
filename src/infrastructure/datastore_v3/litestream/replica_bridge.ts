@@ -113,6 +113,38 @@ function ltxPosition(
 
 const SNAPSHOT_LEVEL = 9;
 
+function ltxRange(relPath: string): [bigint, bigint] | undefined {
+  const match = /^ltx\/\d+\/([0-9a-f]+)-([0-9a-f]+)\.ltx$/.exec(relPath);
+  if (match === null) return undefined;
+  return [BigInt(`0x${match[1]}`), BigInt(`0x${match[2]}`)];
+}
+
+/** true when every TXID a local file holds is in some shipped file */
+function shippedCoversLocal(
+  shipped: Iterable<string>,
+  local: Iterable<string>,
+): boolean {
+  const merged: [bigint, bigint][] = [];
+  const ranges = [...shipped].map(ltxRange).filter((r) => r !== undefined)
+    .sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
+  for (const [min, max] of ranges) {
+    const last = merged.at(-1);
+    if (last !== undefined && min <= last[1] + 1n) {
+      if (max > last[1]) last[1] = max;
+    } else {
+      merged.push([min, max]);
+    }
+  }
+  for (const rel of local) {
+    const range = ltxRange(rel);
+    if (range === undefined) continue;
+    if (!merged.some(([min, max]) => min <= range[0] && range[1] <= max)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * ships a local Litestream file replica through an extension's storage and
  * control plane, and brings it back before anything reads the replica; a file
@@ -194,9 +226,15 @@ export class ReplicaBridge {
   async #readRecord(key: string): Promise<FileRecord | undefined> {
     const bytes = await this.stores.controlPlane.get(key);
     if (bytes === null) return undefined;
-    const parsed = JSON.parse(decoder.decode(bytes)) as FileRecord;
+    let parsed: FileRecord;
+    try {
+      parsed = JSON.parse(decoder.decode(bytes)) as FileRecord;
+    } catch {
+      throw new ReplicaBridgeError(`The replica record ${key} is not readable`);
+    }
     // records are shared data: a chunk name reaches storage only as a hash
     if (
+      typeof parsed !== "object" || parsed === null ||
       parsed.v !== 1 || typeof parsed.sha256 !== "string" ||
       !SHA256_HEX.test(parsed.sha256) || !Number.isSafeInteger(parsed.size) ||
       parsed.size < 0 || !Array.isArray(parsed.chunks) ||
@@ -238,7 +276,11 @@ export class ReplicaBridge {
           await this.#shipFile(fence, index, stamps, file, signal);
         }
       } catch (error) {
-        if (signal.aborted) return;
+        // a TXID Litestream compacted out of level 0 may live only in an
+        // unshipped later file, so an abort is a deferral only without one
+        if (signal.aborted && shippedCoversLocal(index.keys(), present)) {
+          return;
+        }
         throw error;
       }
       await this.#dropCovered(fence, index, present, signal);

@@ -26,6 +26,7 @@ import {
   ensureReplicaIdentity,
   REPLICA_NAMESPACE,
   ReplicaBridge,
+  ReplicaBridgeError,
 } from "./replica_bridge.ts";
 
 const signal = () => AbortSignal.timeout(10_000);
@@ -464,7 +465,8 @@ Deno.test("ReplicaBridge: a snapshot too large for one sync's deadline ships ove
       },
     };
     const bridge = new ReplicaBridge(r, a);
-    const snapshot = "ltx/9/0000000000000001-0000000000000010.ltx";
+    // its TXID is also in a level-0 file, so deferring it loses nothing
+    const snapshot = "ltx/9/0000000000000001-0000000000000001.ltx";
     await writeReplicaFile(a, 1, snapshot, bytesOf(1000, 21));
     let syncs = 0;
     for (let txid = 1; txid <= 12; txid++) {
@@ -611,5 +613,59 @@ Deno.test("ReplicaBridge: a file whose record would exceed the 64 KiB control-pl
     );
     assertEquals(r.ops.filter((op) => op.startsWith("put ")), []);
     assertEquals(r.ops.filter((op) => op.startsWith("record ")), []);
+  });
+});
+
+Deno.test("ReplicaBridge: an abort among later levels is unconfirmed while an unshipped file holds TXIDs no shipped file does", async () => {
+  await withDirs(async (a) => {
+    const base = rig();
+    base.setChunkBytes(100);
+    let cut: AbortController | undefined;
+    const r: Rig = {
+      ...base,
+      storage: {
+        ...base.storage,
+        put: async (ns, sha, bytes, s) => {
+          s.throwIfAborted();
+          await base.storage.put(ns, sha, bytes, s);
+          cut?.abort(new Error("deadline"));
+        },
+      },
+    };
+    // after an outage, TXIDs 1-5 left level 0 for this unshipped level-1 file
+    await writeReplicaFile(
+      a,
+      1,
+      "ltx/1/0000000000000001-0000000000000005.ltx",
+      bytesOf(1000, 7),
+    );
+    await writeReplicaFile(
+      a,
+      1,
+      "ltx/0/0000000000000006-0000000000000006.ltx",
+      bytesOf(50, 6),
+    );
+    cut = new AbortController();
+    // the level-0 file lands, then the deadline cuts the level-1 upload
+    await assertRejects(() => new ReplicaBridge(r, a).ship(1, cut!.signal));
+    assertEquals(
+      (await r.controlPlane.list("replica/lineages/000000000001/")).length,
+      1,
+    );
+  });
+});
+
+Deno.test("ReplicaBridge: a record that is not JSON is unreadable, not a passing error", async () => {
+  await withDirs(async (a) => {
+    const r = rig();
+    await r.controlPlane.put(
+      "replica/lineages/000000000001/ltx/0/0000000000000001-0000000000000001.ltx",
+      new TextEncoder().encode("{not json"),
+    );
+    await assertRejects(
+      () => new ReplicaBridge(r, a).hydrate(1, signal()),
+      ReplicaBridgeError,
+      "not readable",
+    );
   });
 });
