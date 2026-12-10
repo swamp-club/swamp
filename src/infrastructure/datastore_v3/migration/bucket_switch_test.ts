@@ -23,10 +23,7 @@ import { join } from "@std/path";
 import fc from "fast-check";
 import { createInMemoryRemote } from "@swamp-club/swamp-testing";
 import type { DatastoreProvider } from "../../../domain/datastore/datastore_provider.ts";
-import {
-  LockTimeoutError,
-  MAX_RETAIN_TTL_MS,
-} from "../../../domain/datastore/distributed_lock.ts";
+import { MAX_RETAIN_TTL_MS } from "../../../domain/datastore/distributed_lock.ts";
 import { DATASTORE_FORMAT_MARKER_KEY } from "../../../domain/datastore/datastore_format.ts";
 import { FileLock } from "../../persistence/file_lock.ts";
 import { initializeV3BucketDatastore } from "../v3_bucket_setup.ts";
@@ -339,20 +336,12 @@ function lateWrite(world: World) {
   };
 }
 
-async function waiterTimesOut(world: World): Promise<boolean> {
-  const waiter = new FileLock(world.root, {
-    lockKey: ".datastore.lock",
-    maxWaitMs: 200,
-    retryIntervalMs: 20,
-  });
-  try {
-    await waiter.acquire();
-    await waiter.release();
-    return false;
-  } catch (error) {
-    if (error instanceof LockTimeoutError) return true;
-    throw error;
-  }
+async function v2LockHeld(world: World): Promise<boolean> {
+  const waiter = new FileLock(world.root, { lockKey: ".datastore.lock" });
+  // one attempt with no deadline, so a stalled event loop never reads as a held lock
+  if (!await waiter.tryAcquire()) return true;
+  await waiter.release();
+  return false;
 }
 
 /** v2 back exactly as frozen, the prefix seeded, the repository on v2, no lock left */
@@ -360,7 +349,7 @@ async function assertBackOnV2(world: World, label: string) {
   assertEquals(v2MarkerText(world), PRIOR, label);
   assertEquals((await v3Marker(world)).seed, SEED_ID, label);
   assertEquals(world.config.datastore, "v2", label);
-  assertEquals(await waiterTimesOut(world), false, label);
+  assertEquals(await v2LockHeld(world), false, label);
 }
 
 Deno.test("switchBucketRun: under the freeze it records each step's intent first, clears the seed, moves v2 with its lock kept for the run's nonce, then points the repository at v3 (swamp-club#5512)", async () => {
@@ -385,7 +374,7 @@ Deno.test("switchBucketRun: under the freeze it records each step's intent first
     assert(world.record.bucket.switch?.retainedUntil !== undefined);
     const kept = JSON.parse(await Deno.readTextFile(world.lockFile));
     assertEquals(kept.ttlMs, MAX_RETAIN_TTL_MS);
-    assert(await waiterTimesOut(world));
+    assert(await v2LockHeld(world));
   });
 });
 
@@ -437,7 +426,7 @@ Deno.test("switchBucketRun: a lock that cannot be kept says loudly that v2 is no
     assertEquals(world.record.bucket.switch?.retainedUntil, undefined);
     assertEquals(world.record.bucket.switch?.locks?.[0].retained, false);
     assertEquals(world.record.state, "bucket_switched");
-    assertEquals(await waiterTimesOut(world), false);
+    assertEquals(await v2LockHeld(world), false);
   }, { retain: "unsupported" });
 });
 
@@ -450,7 +439,7 @@ Deno.test("finishBucketRun: with no late write it records the finish and leaves 
       cursor: 4,
     });
     assertEquals(world.record.state, "finished");
-    assert(await waiterTimesOut(world));
+    assert(await v2LockHeld(world));
     assertEquals(v2MarkerJson(world).movedTo, "s3://team-bucket/v3");
     assertEquals(await finishBucketRun(world.deps), {
       kind: "finished",
@@ -489,7 +478,7 @@ Deno.test("finishBucketRun: a late write reverts only when a fresh restore prove
       assertEquals(v2MarkerJson(world).movedTo, "s3://team-bucket/v3", kind);
       assertEquals((await v3Marker(world)).seed, undefined, kind);
       assertEquals(world.config.datastore, "v3", kind);
-      assert(await waiterTimesOut(world), kind);
+      assert(await v2LockHeld(world), kind);
     });
   }
 });
@@ -516,7 +505,7 @@ Deno.test("revertSwitchedBucketRun: frees every recorded lock even when its reta
     const outcome = await switchBucketRun(freeze, world.deps);
     assertEquals(outcome.locks[0].retained, false);
     // the retain landed: the lock outlives the process although reported lost
-    assert(await waiterTimesOut(world));
+    assert(await v2LockHeld(world));
     await revertSwitchedBucketRun(world.deps);
     await assertBackOnV2(world, "lands_then_throws");
   }, { retain: "lands_then_throws" });

@@ -233,18 +233,11 @@ async function world(): Promise<World> {
         datastore: { config?: { prefix?: string }; format?: number };
       }).datastore,
     lockFree: async () => {
-      const lock = new FileLock(lockRoot, {
-        lockKey: ".datastore.lock",
-        maxWaitMs: 200,
-        retryIntervalMs: 20,
-      });
-      try {
-        await lock.acquire();
-        await lock.release();
-        return true;
-      } catch {
-        return false;
-      }
+      const lock = new FileLock(lockRoot, { lockKey: ".datastore.lock" });
+      // one attempt with no deadline, so a stalled event loop never reads as a held lock
+      if (!await lock.tryAcquire()) return false;
+      await lock.release();
+      return true;
     },
     [Symbol.asyncDispose]: async () => {
       await Deno.remove(root, { recursive: true }).catch(() => {});
