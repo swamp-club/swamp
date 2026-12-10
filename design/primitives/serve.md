@@ -2719,10 +2719,15 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   on the record at creation so every replica agrees). Each request that
   resolves the session from its own origin slides the window forward, writing
   at most once an hour (or a tenth of the window, if shorter) to a separate
-  `dashboard-sessions/seen/<id>` key and the session's capacity slot, never to
-  the record, so a slide racing a logout cannot bring the session back. An
-  open dashboard keeps its session alive: its socket closes every eight hours
-  and the reconnect slides the window. The cookie carries a `Max-Age` up to the
+  `dashboard-sessions/seen/<id>` key, never to the record, so a slide racing a
+  logout cannot bring the session back; a failed slide write is logged and the
+  request still proceeds. An open dashboard socket slides the window on a timer
+  (every 15 minutes, or a tenth of the window), so an idle window shorter than
+  the socket's eight-hour lifetime never signs out a dashboard in use. A
+  session's capacity slot is stamped with its absolute end; a session that went
+  unused frees its slot when it is next read, and a new session may take the
+  slot of one whose record shows it ended, never of one whose record is not
+  written yet. The cookie carries a `Max-Age` up to the
   30-day end, so a browser restart keeps the sign-in. Revoking a user on
   swamp-club ends the session at the next group refresh (4 hours by default),
   when the server token is revoked. During a rolling upgrade, a replica that

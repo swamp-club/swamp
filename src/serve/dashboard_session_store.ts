@@ -140,7 +140,7 @@ export class ControlPlaneDashboardSessionStore
       idleMs: this.#idleMs(),
     };
     await this.#evictOverflowForToken(identity.tokenName);
-    const slot = await this.#reserveSlot(session, this.#idleEnd(session, now));
+    const slot = await this.#reserveSlot(session);
     if (slot === null) throw new DashboardSessionCapacityError();
     const data = new TextEncoder().encode(JSON.stringify(session));
     try {
@@ -175,11 +175,13 @@ export class ControlPlaneDashboardSessionStore
       return null;
     }
     const now = this.#now();
-    if (
-      Date.parse(session.expiresAt) <= now ||
-      this.#idleEnd(session, await this.#lastSeen(session.id)) <= now
-    ) {
+    if (Date.parse(session.expiresAt) <= now) {
       await this.#deleteSession(session, false);
+      return null;
+    }
+    if (this.#idleEnd(session, await this.#lastSeen(session.id)) <= now) {
+      // its slot is stamped with the absolute end, so nothing else frees it
+      await this.#deleteSession(session);
       return null;
     }
     return session;
@@ -193,17 +195,6 @@ export class ControlPlaneDashboardSessionStore
     if (target - current < Math.min(MAX_TOUCH_INTERVAL_MS, idleMs / 10)) {
       return;
     }
-    const slot = await this.#ownedSlot(session);
-    if (slot === null) return;
-    // slot before seen key: a lost second write leaves the slot outliving the
-    // idle end, so slot reclaim can never remove a live session
-    await this.#store.put(
-      this.#slotKey(slot),
-      new TextEncoder().encode(JSON.stringify({
-        id: session.id,
-        expiresAt: new Date(target).toISOString(),
-      })),
-    );
     await this.#store.put(
       this.#seenKey(session.id),
       new TextEncoder().encode(
@@ -282,33 +273,10 @@ export class ControlPlaneDashboardSessionStore
     return Math.min(from + idleMs, Date.parse(session.expiresAt));
   }
 
-  async #ownedSlot(session: DashboardSession): Promise<number | null> {
-    const index = await this.#store.get(
-      this.#tokenIndexKey(session.tokenName, session.id),
-    );
-    if (index === null) return null;
-    try {
-      const { slot } = DashboardSessionTokenIndexSchema.parse(
-        JSON.parse(new TextDecoder().decode(index)),
-      );
-      const slotData = await this.#store.get(this.#slotKey(slot));
-      if (slotData === null) return null;
-      const slotRecord = DashboardSessionSlotSchema.parse(
-        JSON.parse(new TextDecoder().decode(slotData)),
-      );
-      return slotRecord.id === session.id ? slot : null;
-    } catch {
-      return null;
-    }
-  }
-
-  async #reserveSlot(
-    session: DashboardSession,
-    idleEnd: number,
-  ): Promise<number | null> {
+  async #reserveSlot(session: DashboardSession): Promise<number | null> {
     const encoded = new TextEncoder().encode(JSON.stringify({
       id: session.id,
-      expiresAt: new Date(idleEnd).toISOString(),
+      expiresAt: session.expiresAt,
     }));
     const start = Number.parseInt(session.id.slice(0, 8), 16) % this.#capacity;
     const probeCount = Math.min(this.#capacity, MAX_SLOT_PROBES);
@@ -318,7 +286,7 @@ export class ControlPlaneDashboardSessionStore
       if (this.#store.putIfAbsent) {
         if (await this.#store.putIfAbsent(key, encoded)) return slot;
         const existing = await this.#store.get(key);
-        if (existing === null || !this.#isExpiredSlot(existing)) continue;
+        if (existing === null || !await this.#isReclaimable(existing)) continue;
         await this.#reclaimExpiredSlot(slot, existing);
         if (await this.#store.putIfAbsent(key, encoded)) return slot;
       } else {
@@ -327,13 +295,24 @@ export class ControlPlaneDashboardSessionStore
           await this.#store.put(key, encoded);
           return slot;
         }
-        if (!this.#isExpiredSlot(existing)) continue;
+        if (!await this.#isReclaimable(existing)) continue;
         await this.#reclaimExpiredSlot(slot, existing);
         await this.#store.put(key, encoded);
         return slot;
       }
     }
     return null;
+  }
+
+  /** a slot is stamped with its session's absolute end, so idle ends are read live */
+  async #isReclaimable(data: Uint8Array): Promise<boolean> {
+    if (this.#isExpiredSlot(data)) return true;
+    const slot = DashboardSessionSlotSchema.parse(
+      JSON.parse(new TextDecoder().decode(data)),
+    );
+    // a missing record may be a create still in flight, so only an ended one counts
+    if (await this.#store.get(this.#key(slot.id)) === null) return false;
+    return await this.get(slot.id) === null;
   }
 
   #isExpiredSlot(data: Uint8Array): boolean {

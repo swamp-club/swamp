@@ -21,11 +21,16 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import {
   dashboardSessionLimited,
   handleDashboardSession,
+  keepDashboardSessionAlive,
   resolveDashboardSessionForOrigin,
   resolveUpgradeDashboardSession,
 } from "./dashboard_session_handler.ts";
 import { checkIpBurst, limitDashboardSessionGuesses } from "./rate_limiter.ts";
-import { ControlPlaneDashboardSessionStore } from "./dashboard_session_store.ts";
+import {
+  ControlPlaneDashboardSessionStore,
+  type DashboardSessionStore,
+} from "./dashboard_session_store.ts";
+import { waitFor } from "@swamp-club/swamp-testing";
 import {
   DashboardSessionCookie,
   PLAIN_DASHBOARD_SESSION_COOKIE as DASHBOARD_SESSION_COOKIE,
@@ -201,6 +206,67 @@ Deno.test("resolveDashboardSessionForOrigin: slides the session only for its own
   );
   now += 8 * 60 * 60 * 1000;
   assertEquals(await sessions.get(session.id), session);
+});
+
+Deno.test("resolveDashboardSessionForOrigin: a failed touch still resolves the session", async () => {
+  const sessions = createSessionStore();
+  const session = await sessions.create({
+    tokenName: "admin",
+    tokenCreatedAt: "2026-10-06T00:00:00.000Z",
+  }, ORIGIN);
+  const failing: DashboardSessionStore = {
+    create: (identity, origin) => sessions.create(identity, origin),
+    get: (id) => sessions.get(id),
+    delete: (id) => sessions.delete(id),
+    touch: () => Promise.reject(new Error("control plane write refused")),
+  };
+  assertEquals(
+    await resolveDashboardSessionForOrigin(session.id, ORIGIN, failing),
+    session,
+  );
+});
+
+Deno.test("keepDashboardSessionAlive: slides the session while the socket is open, and stops at close", async () => {
+  let now = Date.parse("2026-10-06T00:00:00.000Z");
+  const sessions = new ControlPlaneDashboardSessionStore(createControlPlane(), {
+    now: () => now,
+    idleMs: 60 * 60 * 1000,
+  });
+  const session = await sessions.create({
+    tokenName: "admin",
+    tokenCreatedAt: "2026-10-06T00:00:00.000Z",
+  }, ORIGIN);
+  const touched: string[] = [];
+  const observed: DashboardSessionStore = {
+    create: (identity, origin) => sessions.create(identity, origin),
+    get: (id) => sessions.get(id),
+    delete: (id) => sessions.delete(id),
+    touch: async (s) => {
+      await sessions.touch(s);
+      touched.push(s.id);
+    },
+  };
+  const socket = new EventTarget();
+  let tick: (() => void) | null = null;
+  let intervalMs = 0;
+  let stopped = false;
+  keepDashboardSessionAlive(socket, session, observed, (fn, ms) => {
+    tick = fn;
+    intervalMs = ms;
+    return () => {
+      stopped = true;
+    };
+  });
+  assertEquals(intervalMs, 6 * 60 * 1000);
+  // two hours of an open socket with no requests, ticking every six minutes
+  for (let i = 0; i < 20; i++) {
+    now += intervalMs;
+    tick!();
+    await waitFor(() => touched.length === i + 1, `touch ${i + 1}`);
+  }
+  assertEquals(await sessions.get(session.id), session);
+  socket.dispatchEvent(new Event("close"));
+  assertEquals(stopped, true);
 });
 
 Deno.test("handleDashboardSession: creates an HttpOnly secure cookie", async () => {

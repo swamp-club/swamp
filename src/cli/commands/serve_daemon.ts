@@ -236,8 +236,8 @@ const daemonEnableCommand = new Command()
   .option(
     "--dashboard-idle-timeout <duration:string>",
     "How long a dashboard sign-in may go unused before it ends. " +
-      "Accepts seconds (86400) or explicit units (24h, 7d), from 1h to 30d. Default: 24h " +
-      "(env: SWAMP_DASHBOARD_IDLE_TIMEOUT).",
+      "Accepts seconds (86400) or explicit units (24h, 7d), from 1h to 30d; a sign-in still ends 30 days after it began. " +
+      "Default: 24h. A change applies to sign-ins made after it (env: SWAMP_DASHBOARD_IDLE_TIMEOUT).",
   )
   .option(
     "--trust-proxy",

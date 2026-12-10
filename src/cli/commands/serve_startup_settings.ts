@@ -565,11 +565,19 @@ const MIN_DASHBOARD_IDLE_MS = 60 * 60 * 1000;
 
 export function parseDashboardIdleTimeout(raw: string | undefined): number {
   if (raw === undefined) return DASHBOARD_SESSION_IDLE_MS;
-  const ms = parseTimeout(raw, "--dashboard-idle-timeout");
+  const outOfRange = new UserError(
+    `--dashboard-idle-timeout must be between 1h and 30d; got ${raw}`,
+  );
+  let ms: number;
+  try {
+    ms = parseTimeout(raw, "--dashboard-idle-timeout");
+  } catch (error) {
+    // zero parses as a duration but is refused as not positive; name the range instead
+    if (/^\s*0+[a-z]*\s*$/i.test(raw)) throw outOfRange;
+    throw error;
+  }
   if (ms < MIN_DASHBOARD_IDLE_MS || ms > DASHBOARD_SESSION_MAX_MS) {
-    throw new UserError(
-      `--dashboard-idle-timeout must be between 1h and 30d; got ${raw}`,
-    );
+    throw outOfRange;
   }
   return ms;
 }

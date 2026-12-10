@@ -440,11 +440,13 @@ Deno.test("parseDashboardIdleTimeout: refuses values outside 1h to 30d", () => {
   for (const value of ["59m", "31d", "0"]) {
     assertThrows(() => parseDashboardIdleTimeout(value), UserError);
   }
-  assertThrows(
-    () => parseDashboardIdleTimeout("31d"),
-    UserError,
-    "--dashboard-idle-timeout must be between 1h and 30d",
-  );
+  for (const value of ["31d", "0", "0h"]) {
+    assertThrows(
+      () => parseDashboardIdleTimeout(value),
+      UserError,
+      "--dashboard-idle-timeout must be between 1h and 30d",
+    );
+  }
 });
 
 Deno.test("parseWebhookRoutesPoll: unset and off leave polling off", () => {

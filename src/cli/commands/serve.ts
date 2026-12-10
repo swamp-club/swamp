@@ -331,6 +331,7 @@ import { handleSignInCodeRedeem } from "../../serve/sign_in_code_redeem_handler.
 import {
   dashboardSessionLimited,
   handleDashboardSession,
+  keepDashboardSessionAlive,
   normalizeDashboardOrigin,
   resolveDashboardSessionForOrigin,
   resolveUpgradeDashboardSession,
@@ -8197,6 +8198,13 @@ export const serveCommand = new Command()
               resolveConnectionCompression(req.url),
             );
             socket.addEventListener("close", () => removeConnection(socket));
+            if (dashboardSession !== null) {
+              keepDashboardSessionAlive(
+                socket,
+                dashboardSession,
+                dashboardSessions,
+              );
+            }
             if (forwardCredential !== undefined) {
               rememberForwardCredential(socket, forwardCredential);
             }

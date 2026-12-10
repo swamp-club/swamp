@@ -241,7 +241,7 @@ Deno.test("ControlPlaneDashboardSessionStore: touches closer together than the t
   assertEquals(puts, before);
   clock.now += 31 * 60 * 1000;
   await store.touch(session);
-  assertEquals(puts, before + 2);
+  assertEquals(puts, before + 1);
 });
 
 Deno.test("ControlPlaneDashboardSessionStore: a short idle window still slides under the throttle", async () => {
@@ -271,7 +271,7 @@ Deno.test("ControlPlaneDashboardSessionStore: a delete landing inside a touch ne
   const interleaved: ControlPlaneStore = {
     ...controlPlane,
     put: async (key, data) => {
-      if (racing !== null && key.startsWith("dashboard-sessions/slots/")) {
+      if (racing !== null && key.startsWith("dashboard-sessions/seen/")) {
         const run = racing;
         racing = null;
         await run();
@@ -282,10 +282,52 @@ Deno.test("ControlPlaneDashboardSessionStore: a delete landing inside a touch ne
   const { clock, store } = clockedStore(interleaved);
   const session = await store.create(IDENTITY, "https://serve.test");
   clock.now += 30 * 60 * 1000;
-  racing = () => store.delete(session.id);
+  let raced = false;
+  racing = async () => {
+    raced = true;
+    await store.delete(session.id);
+  };
   await store.touch(session);
+  assertEquals(raced, true);
   assertEquals(await store.get(session.id), null);
   assertEquals(await controlPlane.list("dashboard-sessions/seen/"), []);
+  assertEquals(await controlPlane.list("dashboard-sessions/slots/"), []);
+});
+
+Deno.test("ControlPlaneDashboardSessionStore: a session that went unused frees its slot", async () => {
+  const controlPlane = createStore();
+  const clock = { now: START };
+  const store = new ControlPlaneDashboardSessionStore(controlPlane, {
+    now: () => clock.now,
+    idleMs: HOUR,
+    capacity: 1,
+  });
+  const idle = await store.create(IDENTITY, "https://serve.test");
+  clock.now += HOUR;
+  const next = await store.create(
+    { ...IDENTITY, tokenName: "another-operator" },
+    "https://serve.test",
+  );
+  assertEquals(await store.get(idle.id), null);
+  assertEquals(await store.get(next.id), next);
+});
+
+Deno.test("ControlPlaneDashboardSessionStore: a slot whose record is not written yet is never reclaimed", async () => {
+  const controlPlane = createStore();
+  const store = new ControlPlaneDashboardSessionStore(controlPlane, {
+    capacity: 1,
+  });
+  await controlPlane.put(
+    "dashboard-sessions/slots/0",
+    new TextEncoder().encode(JSON.stringify({
+      id: "b".repeat(64),
+      expiresAt: new Date(Date.now() + HOUR).toISOString(),
+    })),
+  );
+  await assertRejects(
+    () => store.create(IDENTITY, "https://serve.test"),
+    DashboardSessionCapacityError,
+  );
 });
 
 Deno.test("ControlPlaneDashboardSessionStore: delete removes the session's seen key", async () => {
