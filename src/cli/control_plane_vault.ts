@@ -18,6 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { ControlPlaneStore } from "../domain/datastore/control_plane_store.ts";
+import {
+  type DatastoreConfig,
+  isCustomDatastoreConfig,
+} from "../domain/datastore/datastore_config.ts";
 import type { DatastoreSyncService } from "../domain/datastore/datastore_sync_service.ts";
 import {
   controlPlaneVaultInitError,
@@ -27,6 +31,11 @@ import {
 import type { TokenSecretsKeyRef } from "../domain/vaults/token_secrets_key.ts";
 import { VaultService } from "../domain/vaults/vault_service.ts";
 import { localServeControlPlane } from "./repo_context.ts";
+import { openRootControlPlaneStore } from "./root_control_plane_store.ts";
+import {
+  importRootTokenSecrets,
+  readRootControlPlane,
+} from "../infrastructure/persistence/root_control_plane_import.ts";
 import {
   parseTokenSecretsKeyConfig,
   readServeConfigFile,
@@ -38,7 +47,8 @@ import { getLogger } from "@logtape/logtape";
 const logger = getLogger(["cli", "control-plane-vault"]);
 
 export interface ControlPlaneVaultCliOptions {
-  namespace?: string;
+  /** its namespace is bound, and the root's token secrets carried, before any key */
+  datastoreConfig?: DatastoreConfig;
   catalogInvalidate?: () => void;
 }
 
@@ -49,17 +59,32 @@ export async function initializeControlPlaneVaultForCli(
 ): Promise<ControlPlaneVaultInitResult & { store: ControlPlaneStore }> {
   const caps = syncService?.capabilities?.();
   const hasRemote = !!(caps?.controlPlane && syncService?.controlPlaneStore);
+  const datastoreConfig = options?.datastoreConfig;
+  const namespace = datastoreConfig && isCustomDatastoreConfig(datastoreConfig)
+    ? datastoreConfig.namespace
+    : undefined;
+
+  // opened before the namespace binds, as serve does, so no binding the
+  // repository's service holds can leak into the root's
+  let root: ControlPlaneStore | undefined;
+  if (hasRemote && namespace && datastoreConfig) {
+    try {
+      root = openRootControlPlaneStore(repoDir, datastoreConfig);
+    } catch (err) {
+      throw controlPlaneVaultInitError(err, true);
+    }
+  }
 
   // Bind the namespace before obtaining the control plane store: S3/GCS
   // extensions bind irrevocably on first use, and binding to root breaks later
   // pushes.
-  if (hasRemote && options?.namespace) {
+  if (hasRemote && namespace) {
     try {
-      await syncService!.pullChanged({ namespace: options.namespace });
+      await syncService!.pullChanged({ namespace });
     } catch (err) {
       throw controlPlaneVaultInitError(err, true);
     }
-    options.catalogInvalidate?.();
+    options?.catalogInvalidate?.();
   }
 
   let store: ControlPlaneStore;
@@ -71,6 +96,10 @@ export async function initializeControlPlaneVaultForCli(
     }
   } else {
     store = await localServeControlPlane(repoDir);
+  }
+
+  if (root !== undefined && namespace) {
+    await carryRootTokenSecrets(root, store, namespace);
   }
 
   // the key source comes only from serve.yaml, read quietly; an unreadable file
@@ -95,4 +124,28 @@ export async function initializeControlPlaneVaultForCli(
     migrate: false,
   });
   return { ...result, store };
+}
+
+/** an unreadable root fails closed rather than leaving the key to chance */
+async function carryRootTokenSecrets(
+  root: ControlPlaneStore,
+  store: ControlPlaneStore,
+  namespace: string,
+): Promise<void> {
+  try {
+    const { created } = await importRootTokenSecrets(
+      async () => {
+        const read = await readRootControlPlane(root, ["token-secrets/"]);
+        if (read.errors.length > 0) throw read.errors[0].error;
+        return read.records;
+      },
+      store,
+    );
+    if (created > 0) {
+      logger
+        .info`Carried ${created} token secret record(s) from the datastore root into namespace ${namespace}`;
+    }
+  } catch (err) {
+    throw controlPlaneVaultInitError(err, true);
+  }
 }

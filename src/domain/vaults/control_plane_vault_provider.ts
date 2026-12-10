@@ -66,6 +66,37 @@ export function hasCoLocatedTokenKey(
   }
 }
 
+/**
+ * a token secret record read under one co-located key and written under
+ * another; null when either record is not a co-located key or the secret does
+ * not decrypt under `from`
+ */
+export async function reencryptTokenSecretRecord(
+  data: Uint8Array,
+  from: Uint8Array,
+  to: Uint8Array,
+): Promise<Uint8Array | null> {
+  try {
+    const fromRecord = classifyTokenKeyRecord(from);
+    const toRecord = classifyTokenKeyRecord(to);
+    if (fromRecord.kind !== "legacy" || toRecord.kind !== "legacy") {
+      return null;
+    }
+    const blob: EncryptedBlob = JSON.parse(new TextDecoder().decode(data));
+    const plaintext = await aesGcmDecrypt(
+      blob,
+      await importAesKey(fromRecord.key),
+    );
+    const moved = await aesGcmEncrypt(
+      plaintext,
+      await importAesKey(toRecord.key),
+    );
+    return new TextEncoder().encode(JSON.stringify(moved));
+  } catch {
+    return null;
+  }
+}
+
 export interface ExternalTokenKey {
   readonly ref: TokenSecretsKeyRef;
   readonly key: Uint8Array;

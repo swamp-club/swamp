@@ -32,6 +32,7 @@ import {
   serializeTokenKeyMarker,
   tokenKeyFingerprint,
   type TokenKeyMarker,
+  tokenKeyRecordsCompatible,
   TokenSecretsKeyError,
 } from "./token_secrets_key.ts";
 
@@ -169,4 +170,51 @@ Deno.test("serializeTokenKeyMarker: an older swamp cannot import the marker as a
     // expected: AES keys are 16, 24 or 32 bytes
   }
   assertEquals(imported, false);
+});
+
+Deno.test("tokenKeyRecordsCompatible: markers for one external key match whenever they were written", () => {
+  const fingerprint = "a".repeat(64);
+  const first = serializeTokenKeyMarker({
+    vault: "v",
+    key: "k",
+    fingerprint,
+    migratedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const later = serializeTokenKeyMarker({
+    vault: "other",
+    key: "k2",
+    fingerprint,
+    migratedAt: "2026-06-01T00:00:00.000Z",
+  });
+  const otherKey = serializeTokenKeyMarker({
+    vault: "v",
+    key: "k",
+    fingerprint: "b".repeat(64),
+    migratedAt: "2026-01-01T00:00:00.000Z",
+  });
+  assert(tokenKeyRecordsCompatible(first, later));
+  assertEquals(tokenKeyRecordsCompatible(first, otherKey), false);
+});
+
+Deno.test("tokenKeyRecordsCompatible: co-located keys match only byte for byte, never a marker", () => {
+  const key = new Uint8Array(32).fill(1);
+  const other = new Uint8Array(32).fill(2);
+  const marker = serializeTokenKeyMarker({
+    vault: "v",
+    key: "k",
+    fingerprint: "a".repeat(64),
+    migratedAt: "2026-01-01T00:00:00.000Z",
+  });
+  assert(tokenKeyRecordsCompatible(key, new Uint8Array(key)));
+  assertEquals(tokenKeyRecordsCompatible(key, other), false);
+  assertEquals(tokenKeyRecordsCompatible(key, marker), false);
+});
+
+Deno.test("tokenKeyRecordsCompatible: an unrecognized record matches only its own bytes", () => {
+  const corrupt = new TextEncoder().encode("not a key");
+  assert(tokenKeyRecordsCompatible(corrupt, new Uint8Array(corrupt)));
+  assertEquals(
+    tokenKeyRecordsCompatible(corrupt, new Uint8Array(32).fill(1)),
+    false,
+  );
 });

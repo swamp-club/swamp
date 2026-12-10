@@ -57,7 +57,6 @@ import {
   readTlsFile,
   resolveServeStartupSettings,
   respondToBulkCancel,
-  ROOT_CONTROL_PLANE_IMPORT_PREFIXES,
   shouldWarnGroupRefreshIgnored,
   teamModeManagedConfigWarning,
   unclaimedHubWarning,
@@ -65,6 +64,7 @@ import {
   validateNoAuthApiRequest,
   validateWebSocketOrigin,
 } from "./serve.ts";
+import { ROOT_CONTROL_PLANE_IMPORT_PREFIXES } from "../../infrastructure/persistence/root_control_plane_import.ts";
 import {
   type ActiveRun,
   ActiveRunRegistry,

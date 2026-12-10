@@ -178,7 +178,7 @@ can hold a grant for its own tokens only.`,
     repoDir,
     syncService,
     {
-      namespace,
+      datastoreConfig,
       catalogInvalidate: () => repoContext.catalogStore.invalidate(),
     },
   );
