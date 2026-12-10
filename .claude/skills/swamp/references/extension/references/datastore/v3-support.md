@@ -76,7 +76,10 @@ Swamp keeps small records under `_control/`: token secrets, schedules, waits,
 leases, the writer lease's fence records and, on a bridged backend, the
 replica's manifest. `datastoreControlPlaneStore()` returns a writable store at
 the datastore-wide root. It binds no namespace and shares no state with a sync
-service. Building it is cheap: no request until the first call.
+service. Building it is cheap: no request until the first call. Scope it, and
+`storage()`, to exactly what one config names as a datastore (for example a
+tenant plus a namespace): setup refuses a control plane that already holds
+another datastore's records.
 
 | Method         | Guarantee                                                                                  |
 | -------------- | ------------------------------------------------------------------------------------------ |
@@ -106,7 +109,9 @@ datastore that will only ever be v3, with the same guarantees and this binding:
 - **After a `pullChanged` or `pushChanged` with `options.namespace` binds it:**
   it reads and writes that namespace's own records, apart from the
   datastore-wide ones.
-- **The datastore-wide store** never sees namespaced records.
+- **The datastore-wide store** never sees namespaced records. Keep bound records
+  out of the datastore-wide key space altogether (their own table, or a key
+  space swamp never writes): swamp itself writes keys such as `ns/…` there.
 - **It needs no `capabilities().controlPlane: true`.** Leave that capability as
   it was: turning it on changes how existing v2 users' datastores behave.
 
@@ -239,19 +244,20 @@ to an extension that isn't `@swamp/*`.
 
 ## Worked example: MongoDB
 
-For an extension on MongoDB (a replica set), per tenant:
+For an extension on MongoDB (a replica set), scoped like its v2 collections, per
+tenant and namespace (`t_<tenant>_r_<namespace>_v3_*`):
 
 - **Control plane:**
-  - a collection of `{_id: key, data: Binary, updatedAt}`;
+  - `_v3_control`, a collection of `{_id: key, data: Binary, updatedAt}`;
   - `putIfAbsent` is `insertOne`, with duplicate key `11000` meaning `false`;
   - `put` is `replaceOne` with `upsert: true`;
   - `list` is an anchored `_id` regex on the escaped prefix;
   - set `writeConcern: {w: "majority"}` and `readConcern: "majority"` on the
     collection;
-  - the sync service's bound store keeps a namespace's records under
-    `ns/<namespace>/` in the same collection.
+  - the sync service's bound store keeps a namespace's records in a collection
+    of their own, keyed `<namespace>/<key>`.
 - **Storage:**
-  - a collection of
+  - `_v3_storage`, a collection of
     `{_id: "<ns>/<sha256>", ns, sha, data: Binary, lastModified}` indexed on
     `{ns: 1, _id: 1}`;
   - `maxChunkBytes` is 15 MiB, so a chunk is one document and a put is atomic;
