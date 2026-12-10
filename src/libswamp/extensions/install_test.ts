@@ -2692,6 +2692,7 @@ Deno.test("extensionInstall: onlyNames installs only the named entries and leave
 
     const installed: string[] = [];
     const keepFlags: (boolean | undefined)[] = [];
+    const refuseFlags: (boolean | undefined)[] = [];
     const events = await collectEvents(
       extensionInstall(createLibSwampContext({}), {
         lockfilePath,
@@ -2703,6 +2704,7 @@ Deno.test("extensionInstall: onlyNames installs only the named entries and leave
         installExtensionFn: (ref, ctx) => {
           installed.push(ref.name);
           keepFlags.push(ctx.keepLockfileEntry);
+          refuseFlags.push(ctx.refuseUnlockedInstalls);
           return Promise.resolve(undefined);
         },
       }),
@@ -2710,6 +2712,7 @@ Deno.test("extensionInstall: onlyNames installs only the named entries and leave
 
     assertEquals(installed, ["@test/wanted"]);
     assertEquals(keepFlags, [true]);
+    assertEquals(refuseFlags, [true]);
     const completed = events.find((e) => e.kind === "completed");
     if (completed?.kind !== "completed") throw new Error("no completed event");
     assertEquals(completed.data.entries.map((e) => e.name), ["@test/wanted"]);

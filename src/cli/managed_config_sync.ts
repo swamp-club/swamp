@@ -528,7 +528,7 @@ export interface RestoreAbsentPinnedExtensionsDeps {
   install: (names: ReadonlySet<string>) => Promise<ExtensionInstallData>;
 }
 
-/** team entries with nothing on disk only: a partial tree or a drifted version may hold local edits */
+/** returns the names it tried, restored or not; team entries with nothing on disk only, as a partial tree may hold local edits */
 export async function restoreAbsentPinnedExtensions(
   deps: RestoreAbsentPinnedExtensionsDeps,
 ): Promise<string[]> {
@@ -567,6 +567,10 @@ export async function restoreAbsentPinnedExtensions(
       error instanceof Error ? error.message : String(error)
     }. ${remedy}`;
     return names;
+  }
+  const restored = data.entries.filter((e) => e.status !== "failed").length;
+  if (restored > 0) {
+    logger.info`Restored ${restored} pinned extension(s)`;
   }
   for (const entry of data.entries) {
     if (entry.status === "failed") {

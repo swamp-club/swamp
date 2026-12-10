@@ -15,6 +15,7 @@
 // GNU Affero General Public License for more details.
 //
 // You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import "../src/domain/models/models.ts";
 import { assert, assertEquals } from "@std/assert";
@@ -111,7 +112,6 @@ async function withPulledExtension(
   }
 }
 
-/** the empty second checkout as a serve boots it: open, catch up, restore */
 async function bootSecondCheckout(
   repos: RowRepos,
   datastorePath: string,

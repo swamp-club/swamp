@@ -2049,13 +2049,13 @@ pull and loading extensions, a managed-config serve reinstalls every team entry
 whose files are all absent (`restoreAbsentPinnedExtensions`,
 `src/cli/managed_config_sync.ts`). It uses `extensionInstall`'s restore mode, so
 it fetches the pinned version and checksum, opens no lockfile transaction,
-needs no writer lease and leaves the lockfile untouched. A follower therefore
-restores while the leader holds the lease. The restore runs before the boot
-workflow scan, so the extension's workflows are found from the first request. A
-failed restore is a warning and serve still boots. After boot, an auto-resolver
-install also rescans extension workflow dirs (`setAfterInstall`), so a workflow
-from an extension installed for one of its behavior types becomes findable
-without a reload.
+needs no writer lease and keeps the pinned entries as they are. A follower
+therefore restores while the leader holds the lease. The restore runs before the
+boot workflow scan, so the extension's workflows are found from the first
+request. A failed restore is a warning and serve still boots. After boot, an
+auto-resolver install also rescans extension workflow dirs (`setAfterInstall`),
+so a workflow from an extension installed for one of its behavior types becomes
+findable without a reload.
 
 **Rolling restart.** On SIGTERM an instance stops accepting triggers: `/ready`
 returns 503 `shutting_down`, webhook deliveries get 503 with `Retry-After: 5`,

@@ -235,7 +235,7 @@ export class ExtensionAutoResolver {
    */
   private installScheduler: <T>(fn: () => Promise<T>) => Promise<T> = (fn) =>
     fn();
-  /** runs outside the scheduler, which a workflow rescan would wait on */
+  /** awaited so the caller finds the workflows; outside the scheduler, which a rescan would wait on */
   private afterInstall: () => Promise<unknown> = () => Promise.resolve();
   /**
    * several types from one untrusted collective show the trust hint once, not

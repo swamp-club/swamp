@@ -13337,8 +13337,9 @@ definitions, vault configs and the extension lockfile live in the datastore's
 `config/` tier instead of the repo's top-level directories. Pulled extension
 sources do not: each checkout keeps its own in `.swamp/config/pulled-extensions`
 (swamp-club#2612), and a managed-config serve restores the ones the lockfile
-pins at boot (see the pod boot sequence below). This allows stateless pod deployments, with the datastore (e.g.
-S3) as the only source of truth for configuration.
+pins at boot (see the pod boot sequence below). This allows stateless pod
+deployments, with the datastore (e.g. S3) as the only source of truth for
+configuration.
 
 ### Where mutations write
 
@@ -13611,9 +13612,11 @@ loading extensions, serve restores every team lockfile entry whose files are
 all absent from its pulled root (`restoreAbsentPinnedExtensions` in
 `src/cli/managed_config_sync.ts`). It uses `extensionInstall`'s restore mode at
 the pinned version, channel and checksum, and opens no managed lockfile
-transaction. So it takes neither the global lock nor the writer lease, and it
-leaves the lockfile byte for byte, which lets every node of a team restore while
-another node writes. Truncated trees and version or content drift are left to
+transaction. So it takes neither the global lock nor the writer lease. It
+keeps every entry as it is and refuses a dependency the lockfile does not list,
+so the lockfile is rewritten only when the archive's file set differs from the
+pinned entry's. That lets every node of a team restore while another node
+writes. Truncated trees and version or content drift are left to
 the startup warning, so local edits on a persistent disk are never overwritten.
 A failed restore (registry unreachable, checksum mismatch) is a warning naming
 `swamp extension install --server`, and serve still boots.
@@ -13681,8 +13684,9 @@ attempt, and at debug level in between.
 The reload re-bundles from the pod's own pulled root. Extension sources are not
 pushed (they stay in each repo's pulled root until swamp-club#2612), so a peer's
 new extension still needs `extension install` on each pod, or a restart, which
-restores it at boot, before it can register. A peer's `rm` unregisters the removed extension's types on every pod
-at the next reload, and retires its catalog rows on pods that still have them
+restores it at boot, before it can register. A peer's `rm` unregisters the
+removed extension's types on every pod at the next reload, and retires its
+catalog rows on pods that still have them
 (swamp-club#2742; see [serve §High
 availability](../primitives/serve.md#high-availability)). Until swamp-club#2612,
 `--hot-reload` is therefore needed for extension registration as well as for

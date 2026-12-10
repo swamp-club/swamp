@@ -637,7 +637,7 @@ Two more optional fields appear whether or not enrichment ran
   needed)` and is left out of that footer, matching doctor, which reports it as
   advisory. Only resolving one of the extension's behavior types installs it: a
   workflow lookup and `type describe` never do. A managed-config serve
-  restores such entries at boot instead. The classification is
+  restores the team-pinned ones at boot instead. The classification is
   `findMissingPulledExtensions`
   (`src/infrastructure/persistence/installed_entries.ts`), the same one the
   startup warning and `doctor extensions` use.
@@ -3018,13 +3018,15 @@ Extensions with no lockfile entry have no pin and still resolve latest.
 **Restore mode.** `extensionInstall` takes `onlyNames`, which limits the pass to
 the named entries and leaves the rest out of the report, and
 `keepLockfileEntries`, which sets `InstallContext.keepLockfileEntry` on every
-install it runs. With that flag, `installExtension` skips the entry write when
-the existing entry already pins the same version, the downloaded archive's
-checksum and the same canonical file set. The lockfile then stays byte for byte,
-and `normalize()` is skipped too. Any other entry is written as usual, so keep
-mode never invents a pin. A kept entry counts as landed for the stage-and-swap
-settle, so a failure past the swap rolls back to no files and the same entry.
-A managed-config serve runs this at boot (see [Serve](serve.md)).
+install it runs, along with `refuseUnlockedInstalls`, so a dependency the
+lockfile does not list is refused rather than added. With that flag,
+`installExtension` skips the entry write when the existing entry pins the same
+version and canonical file set and either the downloaded archive's checksum or
+no checksum. The lockfile then stays byte for byte, and `normalize()` is skipped
+too. An entry whose file set differs is written as usual. A kept entry counts
+as landed for the stage-and-swap settle, so a failure past the swap rolls back
+to no files and the same entry. A managed-config serve runs this at boot (see
+[Serve](serve.md)).
 
 ### Concurrency Safety
 

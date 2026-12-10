@@ -116,7 +116,7 @@ export interface ExtensionInstallDeps {
   refreshFromDatastore?: boolean;
   /** only these entries are considered; the others are left out of the report */
   onlyNames?: ReadonlySet<string>;
-  /** sets InstallContext.keepLockfileEntry on every install it runs */
+  /** a restore: entries are kept as they are and no new entry is added */
   keepLockfileEntries?: boolean;
 }
 
@@ -250,6 +250,7 @@ export async function* extensionInstall(
           }
           if (deps.keepLockfileEntries) {
             installCtx.keepLockfileEntry = true;
+            installCtx.refuseUnlockedInstalls = true;
           }
           const ref = parseExtensionRef(`${name}@${version}`);
           const install = deps.installExtensionFn ?? installExtension;

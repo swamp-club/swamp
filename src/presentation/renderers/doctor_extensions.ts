@@ -75,7 +75,7 @@ function remedyLine(m: DoctorMissingExtension): string {
         m.removeToReinstall?.map(esc).join(", ") ?? esc(m.expectedPath)
       } and the auto-resolver reinstalls it on next use.`;
     case "nextUse":
-      return "The auto-resolver installs it the next time one of its behavior types is needed; a workflow lookup does not. A managed-config serve restores it at boot.";
+      return "The auto-resolver installs it the next time one of its behavior types is needed; a workflow lookup does not. A managed-config serve restores a team-pinned one at boot.";
   }
 }
 

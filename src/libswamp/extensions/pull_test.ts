@@ -4739,3 +4739,37 @@ Deno.test(
     });
   },
 );
+
+Deno.test(
+  "installExtension: keepLockfileEntry keeps an entry recorded before checksums",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, name);
+      const raw = JSON.parse(await Deno.readTextFile(lockfile.lockfilePath));
+      delete raw[name].checksum;
+      raw[name].serverUrl = "https://pinned.example.invalid";
+      const pinned = JSON.stringify(raw, null, 2) + "\n";
+      await Deno.writeTextFile(lockfile.lockfilePath, pinned);
+      await removeInstalledTrees(repoDir);
+
+      await installExtension(
+        { name, version: SKILL_VERSION },
+        {
+          ...skillInstallContext(
+            repoDir,
+            await LockfileRepository.create(lockfile.lockfilePath),
+            archives,
+          ),
+          keepLockfileEntry: true,
+        },
+      );
+
+      assertEquals(await Deno.readTextFile(lockfile.lockfilePath), pinned);
+      assertEquals(await exists(extRootOf(repoDir, name)), true);
+    });
+  },
+);

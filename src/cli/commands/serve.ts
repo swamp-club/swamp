@@ -3104,10 +3104,9 @@ export const serveCommand = new Command()
       dataPlane.writtenVersions(dispatchId, DISPATCH_WRITES_SETTLE_TIMEOUT_MS)
     );
 
-    // pull config/ and auto-definitions/ before loading extensions: loaders
-    // scan managed dirs, and model resolution needs definitions prior serve
-    // instances created. v3 has no sync service, having caught up when the repo
-    // opened, but still restores pulled sources here.
+    // pull config/ and auto-definitions/ before loading extensions: loaders scan
+    // managed dirs, and model resolution needs definitions prior serve instances
+    // created. v3 has no sync service but still restores pulled sources here.
     if (repoMarker?.datastore?.managedConfig) {
       await pullManagedConfigAtBoot({
         syncService,

@@ -2476,7 +2476,8 @@ export async function applyInstall(
     const keepEntry = ctx.keepLockfileEntry === true &&
       oldEntry !== null &&
       oldEntry.version === version &&
-      oldEntry.checksum === localChecksum &&
+      (oldEntry.checksum === undefined ||
+        oldEntry.checksum === localChecksum) &&
       sameFileSet(oldEntry.files ?? [], extractedFiles);
     if (!keepEntry) {
       await ctx.lockfileRepository.writeEntry(
