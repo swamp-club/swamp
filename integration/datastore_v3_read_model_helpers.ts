@@ -87,6 +87,21 @@ export class SmallChunkStorage implements DatastoreStorage {
   }
 }
 
+// Two runs a test compares must decide the same however long each one took.
+export function frozenTiming(): Pick<
+  SqliteReadModelOptions,
+  "clock" | "rebuildSteps"
+> {
+  const opened = new Date();
+  return {
+    clock: () => opened,
+    rebuildSteps: {
+      sweepCheckpointMs: Number.MAX_SAFE_INTEGER,
+      doneFlushMs: Number.MAX_SAFE_INTEGER,
+    },
+  };
+}
+
 export interface V3Env {
   readonly dir: string;
   readonly repoDir: string;
