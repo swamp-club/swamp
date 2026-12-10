@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { UserError } from "../domain/errors.ts";
+import { SERVE_NOT_LEADER_CODE } from "../domain/datastore_v3/serve_leader.ts";
 import type { ServerCredential } from "../domain/auth/server_credential.ts";
 import {
   loginHintFor,
@@ -87,7 +88,13 @@ export interface WorkspaceSignInDeps {
   readonly fetchJson: (url: string, init: RequestInit) => Promise<JsonReply>;
   readonly headers: Record<string, string>;
   readonly now: () => number;
+  readonly sleep?: (ms: number) => Promise<void>;
 }
+
+/** a team follower refuses the exchange before spending the code; a few tries reach the leader */
+const EXCHANGE_ATTEMPTS = 4;
+const EXCHANGE_BACKOFF_MS = 250;
+const EXCHANGE_BACKOFF_CAP_MS = 2_000;
 
 const inFlight = processRuntimeSlot(() =>
   new Map<string, Promise<string | undefined>>()
@@ -228,15 +235,36 @@ async function attemptSignIn(
   }
 
   const obtainedAt = deps.now();
-  const exchanged = await fetchQuietly(
-    deps,
-    `${address}${AUTH_EXCHANGE_PATH}`,
-    {
-      method: "POST",
-      headers: { ...deps.headers, "content-type": "application/json" },
-      body: JSON.stringify({ code }),
-    },
-  );
+  let exchanged: JsonReply | undefined;
+  for (let attempt = 0; attempt < EXCHANGE_ATTEMPTS; attempt++) {
+    if (attempt > 0) {
+      await (deps.sleep ?? sleep)(
+        Math.min(
+          EXCHANGE_BACKOFF_MS * 2 ** (attempt - 1),
+          EXCHANGE_BACKOFF_CAP_MS,
+        ),
+      );
+    }
+    exchanged = await fetchQuietly(
+      deps,
+      `${address}${AUTH_EXCHANGE_PATH}`,
+      {
+        method: "POST",
+        // a fresh connection lets a load balancer pick another serve node
+        headers: {
+          ...deps.headers,
+          "content-type": "application/json",
+          ...(attempt > 0 ? { "connection": "close" } : {}),
+        },
+        body: JSON.stringify({ code }),
+      },
+    );
+    if (
+      exchanged === undefined || exchanged.status !== 503 ||
+      !isRecord(exchanged.body) ||
+      exchanged.body.code !== SERVE_NOT_LEADER_CODE
+    ) break;
+  }
   if (exchanged === undefined) return undefined;
   const body = isRecord(exchanged.body) ? exchanged.body : {};
   if (exchanged.status === 401 && body.error === "code_refused") {
@@ -331,6 +359,10 @@ export async function hostSignInDigest(
     new Uint8Array(digest),
     (byte) => byte.toString(16).padStart(2, "0"),
   ).join("");
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function fetchQuietly(

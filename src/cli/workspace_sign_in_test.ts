@@ -654,3 +654,69 @@ Deno.test("localExpiry: a Date after the expiry gives no lifetime, and a wild on
     NOW + 3_600_000 + 24 * 60 * 60 * 1000,
   );
 });
+
+Deno.test("signInToWorkspace: an exchange a team follower refuses as serve_not_leader is tried again, on a fresh connection, until a node that leads answers", async () => {
+  await inOwnRuntime(async () => {
+    const { deps, recorded } = fakeDeps();
+    const notLeader = {
+      status: 503,
+      date: null,
+      body: { code: "serve_not_leader", message: "try again" },
+    };
+    const replies = [notLeader, notLeader];
+    const fetchJson = deps.fetchJson;
+    const slept: number[] = [];
+    const retrying: WorkspaceSignInDeps = {
+      ...deps,
+      fetchJson: (url, init) =>
+        url.endsWith("/auth/exchange") && replies.length > 0
+          ? (recorded.urls.push(url),
+            recorded.inits.push(init),
+            Promise.resolve(replies.shift()!))
+          : fetchJson(url, init),
+      sleep: (ms) => {
+        slept.push(ms);
+        return Promise.resolve();
+      },
+    };
+    assertEquals(await signInToWorkspace(WORKSPACE, retrying), "ws.secret");
+    const exchanges = recorded.urls.filter((u) => u.endsWith("/auth/exchange"));
+    assertEquals(exchanges.length, 3);
+    assertEquals(slept, [250, 500]);
+    const connection = (i: number) =>
+      new Headers(recorded.inits[i].headers).get("connection");
+    const exchangeInits = recorded.urls
+      .map((u, i) => [u, i] as const)
+      .filter(([u]) => u.endsWith("/auth/exchange"))
+      .map(([, i]) => connection(i));
+    assertEquals(exchangeInits, [null, "close", "close"]);
+  });
+});
+
+Deno.test("signInToWorkspace: an exchange refused serve_not_leader every time gives up after a few tries", async () => {
+  await inOwnRuntime(async () => {
+    const { deps, recorded } = fakeDeps({
+      exchange: {
+        status: 503,
+        date: null,
+        body: { code: "serve_not_leader", message: "try again" },
+      },
+    });
+    const slept: number[] = [];
+    assertEquals(
+      await signInToWorkspace(WORKSPACE, {
+        ...deps,
+        sleep: (ms) => {
+          slept.push(ms);
+          return Promise.resolve();
+        },
+      }),
+      undefined,
+    );
+    assertEquals(
+      recorded.urls.filter((u) => u.endsWith("/auth/exchange")).length,
+      4,
+    );
+    assertEquals(slept, [250, 500, 1000]);
+  });
+});

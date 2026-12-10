@@ -590,3 +590,39 @@ Deno.test("createServerLoginDeps: sends no pass-through headers when SWAMP_SERVE
     assertEquals(request.headers.get("tunnel-token"), null);
   }
 });
+
+Deno.test("createServerLoginDeps: a device-token poll a team node answers serve_not_leader is still pending, on a fresh connection, so the login polls again", async () => {
+  const seen: Request[] = [];
+  await withMockedFetch((request) => {
+    seen.push(request);
+    return Response.json(
+      { code: "serve_not_leader", message: "try again" },
+      { status: 503 },
+    );
+  }, async () => {
+    await assertRejects(
+      () =>
+        createServerLoginDeps().pollDeviceToken(
+          SERVE_URL,
+          "device-1",
+          new AbortController().signal,
+        ),
+      DeviceAuthPendingError,
+    );
+  });
+  assertEquals(seen[0].headers.get("connection"), "close");
+  await withMockedFetch(
+    () => new Response("upstream broke", { status: 503 }),
+    async () => {
+      await assertRejects(
+        () =>
+          createServerLoginDeps().pollDeviceToken(
+            SERVE_URL,
+            "device-1",
+            new AbortController().signal,
+          ),
+        UserError,
+      );
+    },
+  );
+});
