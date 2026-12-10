@@ -502,6 +502,17 @@ export interface DatastoreControlPlaneStore {
  * `assertWritableDatastoreControlPlaneStoreConformance` checks an
  * implementation.
  *
+ * What a v3 datastore relies on:
+ * - `put`, `putIfAbsent` and `delete` are durable before they resolve, and a
+ *   later `get` from any handle sees them. On a replicated store, acknowledge
+ *   only after a majority (MongoDB: `w: "majority"` with
+ *   `readConcern: "majority"`, or primary reads), or the writer lease's
+ *   fencing can fork after a failover. No suite can detect this.
+ * - A value can be up to 64 KiB, and a key up to 512 bytes of printable ASCII,
+ *   a relative path with no leading `/`.
+ * - `list(prefix)` matches the prefix's literal characters; a regex-based
+ *   store escapes it (keys contain `.`).
+ *
  * Failed writes swamp retries: see {@link DatastoreWriteErrorShape}.
  */
 export interface WritableDatastoreControlPlaneStore
@@ -606,8 +617,11 @@ export interface DatastoreProvider {
    * Swamp shows the thrown message to the user, so keep config values and
    * secrets out of it.
    *
-   * Optional for a datastore that never hosts v3; a v3 datastore requires
-   * it. Check an implementation with `assertReplicaTargetConformance`.
+   * Optional, and paired with `replicaPaths()`: declare both only when
+   * Litestream can write your store directly (S3, GCS). Declare neither and
+   * swamp ships the v3 replica through `storage()` and the control-plane store
+   * itself. Declaring one without the other is refused. Check an
+   * implementation with `assertReplicaTargetConformance`.
    */
   replicaTarget?(): V3ReplicaTarget;
 
@@ -619,8 +633,8 @@ export interface DatastoreProvider {
    * touches anything outside `<prefix>/_litestream/<fence>/`, and refuses a
    * fence that is not the 12-digit padded form.
    *
-   * Optional for a datastore that never hosts v3; a v3 datastore requires
-   * it. Check an implementation with `assertReplicaPathConformance`.
+   * Optional, and paired with `replicaTarget()`: see there. Check an
+   * implementation with `assertReplicaPathConformance`.
    */
   replicaPaths?(): ReplicaPathStore;
 
@@ -691,8 +705,10 @@ export type V3ReplicaTarget =
 /** What a {@link DatastoreStorage} supports. */
 export interface StorageCapabilities {
   /**
-   * The largest chunk the backend stores, in bytes. Swamp cuts chunks of
-   * `min(16 MiB, maxChunkBytes)`.
+   * The largest chunk `put` stores in one atomic write, in bytes. A put of
+   * exactly this many bytes must succeed whole; a larger one must reject,
+   * never be skipped. Swamp cuts chunks of `min(16 MiB, maxChunkBytes)`, and
+   * splits a bridged replica's files by it.
    */
   readonly maxChunkBytes: number;
   /**
@@ -720,6 +736,11 @@ export interface StoredChunk {
  * reads, so the storage need not hash anything. Every method must reject
  * when `signal` aborts. Failed writes swamp retries: see
  * {@link DatastoreWriteErrorShape}.
+ *
+ * `put` is durable before it resolves, as the control-plane store's writes
+ * are. The storage accepts any namespace swamp passes, including the reserved
+ * `_replica` that holds a bridged v3 replica's bytes, and never filters or
+ * special-cases one.
  */
 export interface DatastoreStorage {
   readonly contract: "storage/1";

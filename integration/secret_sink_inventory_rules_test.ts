@@ -444,6 +444,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/serve/sync_gate.ts: runGated": VALUE_FREE_STATUS,
   },
   "file-write": {
+    "src/infrastructure/datastore_v3/litestream/replica_bridge.ts: ReplicaBridge":
+      "writes Litestream replica files fetched from the extension's storage, byte for byte as Litestream wrote them from commits.db; no expression value reaches them",
     "src/infrastructure/persistence/control_plane_copy.ts: writeControlPlaneToFilesystem":
       "Writes the datastore's own control-plane records byte for byte; nothing is evaluated from an expression.",
     "src/infrastructure/persistence/control_plane_copy.ts: markControlPlaneMoved":
