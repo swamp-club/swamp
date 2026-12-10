@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertInstanceOf, assertRejects } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import type { DatastoreProvider } from "../src/domain/datastore/datastore_provider.ts";
 import { holdBucketFreeze } from "../src/infrastructure/datastore_v3/migration/bucket_freeze.ts";
@@ -164,7 +164,7 @@ Deno.test({
     }) as DatastoreProvider;
     const provider = guardV2Pushes(raw);
     try {
-      const pushing = flushTwoPhasePush(
+      const push = flushTwoPhasePush(
         provider,
         provider.createSyncService!(root, root),
         {
@@ -180,6 +180,8 @@ Deno.test({
         getSwampLogger(["test"]),
         () => {},
       );
+      // settled here: the push can refuse before the freeze's release returns
+      const pushing = push.then(() => undefined, (error: unknown) => error);
       // its marker check passed before the freeze existed
       await inPrepare;
       const freeze = await holdBucketFreeze({
@@ -196,7 +198,7 @@ Deno.test({
       });
       openGate();
       await freeze.release({ marker: "moved", movedTo: "s3://new/prefix" });
-      await assertRejects(() => pushing);
+      assertInstanceOf(await pushing, Error);
       assertEquals(prepared, 1);
       assertEquals(committed, 0);
     } finally {

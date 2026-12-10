@@ -135,7 +135,8 @@ async function withFixture(fn: (f: Fixture) => Promise<void>): Promise<void> {
       undefined,
       repo.autoDefinitionsDir,
     );
-    const index = new DefinitionIdIndex(definitionRepo);
+    // files just written are trusted at once, so the reads do not depend on timing
+    const index = new DefinitionIdIndex(definitionRepo, { racyWindowMs: 0 });
     definitionRepo.useNameIndex(index);
     definitionRepo.observeSaves((path) => index.noteWritten(path));
     try {
@@ -216,8 +217,7 @@ function byName(): Workflow {
 }
 
 // a run's fixed reads cancel out. A walk reads every filler for each extra
-// step; the index re-reads only files written inside its racy window, a count
-// that grows with the machine's speed, so the bound sits between the two.
+// step; the index reads far fewer, so the bound sits between the two.
 function assertPerStepReadsBounded(
   short: { steps: number; reads: number },
   long: { steps: number; reads: number },

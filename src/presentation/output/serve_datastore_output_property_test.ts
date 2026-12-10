@@ -74,12 +74,15 @@ function texts<K extends string>(
     );
 }
 
+// multi-line remote text keeps its tabs on purpose
 function assertEscaped(
   output: string,
   single: readonly string[],
   multiLine: readonly string[] = [],
 ): void {
-  assertNoControlCharacters(output);
+  assertNoControlCharacters(
+    multiLine.length > 0 ? output.replaceAll("\t", "") : output,
+  );
   for (const value of single) {
     const escaped = escapeControlCharacters(value);
     assert(

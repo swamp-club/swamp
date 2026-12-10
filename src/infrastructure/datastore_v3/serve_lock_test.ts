@@ -36,6 +36,7 @@ import {
   ServeLeaseLapsedError,
   ServeLock,
   type ServeLockClient,
+  type ServeLockTimers,
 } from "./serve_lock.ts";
 import { LockCatchUpBehindError } from "./serve_catch_up.ts";
 import {
@@ -758,21 +759,39 @@ Deno.test("ServeLock: a lease granted early in its window renews only at the int
   assertEquals(serve.calls.filter((c) => c.startsWith("renew")), []);
 });
 
+/** intervals fire only when the test says and timeouts never, so no stall lapses a lease */
+class ManualTimers implements ServeLockTimers {
+  readonly #intervals = new Set<() => void>();
+
+  setTimeout(): () => void {
+    return () => {};
+  }
+
+  setInterval(fn: () => void): () => void {
+    this.#intervals.add(fn);
+    return () => this.#intervals.delete(fn);
+  }
+
+  fireIntervals(): void {
+    for (const fn of [...this.#intervals]) fn();
+  }
+}
+
 Deno.test("ServeLock: a renewed fenced lease keeps its fence and floor", async () => {
   resetServeLeasesForTesting();
   const serve = new FakeServe();
   serve.fence = 5;
   serve.floor = [{ name: "vpc", highWater: 1 }];
-  // A fenced lease lapses if its first renewal misses the deadline: a TTL a
-  // loaded host's scheduler stall cannot outlast.
-  const subject = lock(serve, { root: ROOT, ttlMs: 1_500 });
+  const timers = new ManualTimers();
+  const subject = lock(serve, { root: ROOT, ttlMs: 1_500, timers });
   await subject.acquire();
   serve.fence = undefined;
   serve.floor = undefined;
-  await waitFor(
-    () => serve.calls.filter((call) => call.startsWith("renew")).length >= 2,
-    "two renewals",
-  );
+  // a tick while a renewal is in flight is skipped, so tick until two went
+  await waitFor(() => {
+    timers.fireIntervals();
+    return serve.calls.filter((call) => call.startsWith("renew")).length >= 2;
+  }, "two renewals");
   assertEquals(subject.lease?.fence, 5);
   assertEquals(subject.lease?.floor, [{ name: "vpc", highWater: 1 }]);
   await subject.release();

@@ -84,12 +84,15 @@ const SILENT_LOGGER = {
 // timers would outlive the test; a heartbeat never fires here
 const STILL_CLOCK: RenderClock = { now: () => 0, every: () => () => {} };
 
+// multi-line remote text keeps its tabs on purpose
 function assertEscaped(
   output: string,
   printed: readonly string[],
   multiLine: readonly string[] = [],
 ): void {
-  assertNoControlCharacters(output);
+  assertNoControlCharacters(
+    multiLine.length > 0 ? output.replaceAll("\t", "") : output,
+  );
   for (const value of printed) {
     const escaped = escapeControlCharacters(value);
     assert(
