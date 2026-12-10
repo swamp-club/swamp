@@ -103,6 +103,7 @@ function makeDeps(
     inspectV3BucketTarget: () => Promise.resolve({ kind: "new" }),
     createV3BucketDatastore: () => Promise.resolve(),
     currentDatastore: () => Promise.resolve({ engine: "v2" }),
+    holdEmptyV3: () => Promise.resolve(undefined),
     readOutgoingControlPlane: () =>
       Promise.resolve({
         entries: new Map(),
@@ -5076,4 +5077,321 @@ Deno.test("datastoreSetupExtension: a v2 repo already bound to a name reserved f
   const error = v3.at(-1);
   assertEquals(error?.kind, "error");
   assertEquals(calls.includes("createV3BucketDatastore"), false);
+});
+
+type SetupWarning = Extract<DatastoreSetupEvent, { kind: "warning" }>;
+
+function defaultWarnings(events: DatastoreSetupEvent[]): string[] {
+  return events
+    .filter((e): e is SetupWarning => e.kind === "warning")
+    .filter((e) => e.data.code === "format_2_default")
+    .map((e) => e.data.message);
+}
+
+function completedFormat(events: DatastoreSetupEvent[]): number | undefined {
+  const last = events.at(-1);
+  return last?.kind === "completed" ? last.data.format ?? 2 : undefined;
+}
+
+Deno.test("datastoreSetupFilesystem: with no --format, a repository with no data is set up as v3", async () => {
+  const { deps, calls } = recordingV3Deps();
+  const events = await collect<DatastoreSetupEvent>(
+    datastoreSetupFilesystem(
+      createLibSwampContext(),
+      deps,
+      makeFilesystemInput({ defaultV3: true }),
+    ),
+  );
+  assertEquals(completedFormat(events), 3);
+  assertEquals(defaultWarnings(events), []);
+  assertEquals(calls.includes("migrateData"), false);
+});
+
+Deno.test("datastoreSetupFilesystem: with no --format, a repository with data stays v2, moves its data and says how to reach v3", async () => {
+  const { deps, calls } = recordingV3Deps({
+    hasDatastoreRecords: () => Promise.resolve(true),
+  });
+  const events = await collect<DatastoreSetupEvent>(
+    datastoreSetupFilesystem(
+      createLibSwampContext(),
+      deps,
+      makeFilesystemInput({ defaultV3: true }),
+    ),
+  );
+  assertEquals(completedFormat(events), 2);
+  assertEquals(calls.includes("migrateData"), true);
+  const [warning] = defaultWarnings(events);
+  assertStringIncludes(warning, "swamp datastore migrate-v3");
+});
+
+Deno.test("datastoreSetupFilesystem: with no --format, a path that is not new and empty is joined as v2, and one that is v3 as v3", async () => {
+  const joined = await collect<DatastoreSetupEvent>(
+    datastoreSetupFilesystem(
+      createLibSwampContext(),
+      recordingV3Deps({
+        inspectV3Target: () =>
+          Promise.resolve({ kind: "refused", reason: "it is not empty" }),
+      }).deps,
+      makeFilesystemInput({ defaultV3: true }),
+    ),
+  );
+  assertEquals(completedFormat(joined), 2);
+  assertEquals(defaultWarnings(joined), []);
+  const v3 = await collect<DatastoreSetupEvent>(
+    datastoreSetupFilesystem(
+      createLibSwampContext(),
+      recordingV3Deps({ assertDatastoreFormat: () => Promise.resolve("v3") })
+        .deps,
+      makeFilesystemInput({ defaultV3: true }),
+    ),
+  );
+  assertEquals(completedFormat(v3), 3);
+});
+
+Deno.test("datastoreSetupFilesystem: an explicit --format 2, or a caller with no default, is v2 even in a repository with no data", async () => {
+  for (const input of [{ defaultV3: true, format: 2 as const }, {}]) {
+    const { deps, calls } = recordingV3Deps();
+    const events = await collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        deps,
+        makeFilesystemInput(input),
+      ),
+    );
+    assertEquals(completedFormat(events), 2, JSON.stringify(input));
+    assertEquals(calls.includes("migrateData"), true);
+    assertEquals(defaultWarnings(events), []);
+  }
+});
+
+Deno.test("datastoreSetupExtension: with no --format, a bucket that can take v3 and a repository with no data are set up as v3", async () => {
+  ensureTestExtensionType("test-ext-default-v3");
+  const { deps, calls } = recordingV3Deps();
+  const events = await collect<DatastoreSetupEvent>(
+    datastoreSetupExtension(
+      createLibSwampContext(),
+      deps,
+      makeExtensionInput({ type: "test-ext-default-v3", defaultV3: true }),
+    ),
+  );
+  assertEquals(completedFormat(events), 3);
+  assertEquals(calls.includes("createV3BucketDatastore"), true);
+  assertEquals(defaultWarnings(events), []);
+});
+
+Deno.test("datastoreSetupExtension: with no --format, an extension too old or unpinned for v3 is set up as v2 with a warning naming why", async () => {
+  ensureTestExtensionType("test-ext-default-old");
+  const { deps, calls } = recordingV3Deps({
+    assertV3ExtensionVersion: () =>
+      Promise.reject(
+        new UserError("@swamp/s3-datastore 2026.01.01.1 is too old for v3."),
+      ),
+  });
+  const events = await collect<DatastoreSetupEvent>(
+    datastoreSetupExtension(
+      createLibSwampContext(),
+      deps,
+      makeExtensionInput({ type: "test-ext-default-old", defaultV3: true }),
+    ),
+  );
+  assertEquals(completedFormat(events), 2);
+  assertEquals(calls.includes("createV3BucketDatastore"), false);
+  const [warning] = defaultWarnings(events);
+  assertStringIncludes(warning, "too old for v3");
+  assertStringIncludes(warning, "set up as format 2");
+});
+
+Deno.test("datastoreSetupExtension: with no --format, a type that cannot host v3, or a prefix already in use, stays v2 without a warning", async () => {
+  ensureTestExtensionType("test-ext-default-v2");
+  for (
+    const overrides of [
+      {
+        assertV3BucketHost: () => {
+          throw new UserError("cannot host v3");
+        },
+      },
+      {
+        inspectV3BucketTarget: () =>
+          Promise.resolve({ kind: "refused" as const, reason: "in use" }),
+      },
+    ]
+  ) {
+    const { deps } = recordingV3Deps(overrides);
+    const events = await collect<DatastoreSetupEvent>(
+      datastoreSetupExtension(
+        createLibSwampContext(),
+        deps,
+        makeExtensionInput({ type: "test-ext-default-v2", defaultV3: true }),
+      ),
+    );
+    assertEquals(completedFormat(events), 2);
+    assertEquals(defaultWarnings(events), []);
+  }
+});
+
+Deno.test("datastoreSetupExtension: with no --format, a repository with data stays v2 and says how to reach v3", async () => {
+  ensureTestExtensionType("test-ext-default-data");
+  const { deps } = recordingV3Deps({
+    hasDatastoreRecords: () => Promise.resolve(true),
+  });
+  const events = await collect<DatastoreSetupEvent>(
+    datastoreSetupExtension(
+      createLibSwampContext(),
+      deps,
+      makeExtensionInput({ type: "test-ext-default-data", defaultV3: true }),
+    ),
+  );
+  assertEquals(completedFormat(events), 2);
+  assertStringIncludes(
+    defaultWarnings(events)[0] ?? "",
+    "swamp datastore migrate-v3",
+  );
+});
+
+Deno.test("datastoreSetup: a repository on an empty v3 datastore, as repo init leaves one, moves to another under its writer lock with nothing to migrate", async () => {
+  ensureTestExtensionType("test-ext-from-empty-v3");
+  for (const empty of [true, false]) {
+    for (const kind of ["filesystem", "extension"] as const) {
+      const order: string[] = [];
+      const { deps, calls } = recordingV3Deps({
+        currentDatastore: () => Promise.resolve({ engine: "v3" }),
+        holdEmptyV3: () => {
+          order.push("held");
+          return Promise.resolve(
+            empty
+              ? () => {
+                order.push("released");
+                return Promise.resolve();
+              }
+              : undefined,
+          );
+        },
+        updateRepoConfig: () => {
+          order.push("switched");
+          return Promise.resolve();
+        },
+      });
+      const events = await collect<DatastoreSetupEvent>(
+        kind === "filesystem"
+          ? datastoreSetupFilesystem(
+            createLibSwampContext(),
+            deps,
+            makeFilesystemInput({ format: 2 }),
+          )
+          : datastoreSetupExtension(
+            createLibSwampContext(),
+            deps,
+            makeExtensionInput({ type: "test-ext-from-empty-v3" }),
+          ),
+      );
+      if (empty) {
+        assertEquals(events.at(-1)?.kind, "completed", kind);
+        assertEquals(calls.includes("migrateData"), false, kind);
+        // nothing may commit to the old datastore until setup has left it
+        assertEquals(order, ["held", "switched", "released"], kind);
+      } else {
+        const last = events.at(-1);
+        assertEquals(last?.kind, "error", kind);
+        assertStringIncludes(
+          last?.kind === "error" ? last.error.message : "",
+          "uses a v3 datastore",
+        );
+        assertEquals(order, ["held"], kind);
+      }
+    }
+  }
+});
+
+Deno.test("datastoreSetup: with no --format, a repository bound to a reserved namespace stays v2 rather than land on a v3 datastore that refuses it", async () => {
+  ensureTestExtensionType("test-ext-default-reserved");
+  const ext = recordingV3Deps();
+  const extEvents = await collect<DatastoreSetupEvent>(
+    datastoreSetupExtension(
+      createLibSwampContext(),
+      ext.deps,
+      makeExtensionInput({
+        type: "test-ext-default-reserved",
+        defaultV3: true,
+        namespace: "workflows",
+        namespaceAlreadyBound: true,
+      }),
+    ),
+  );
+  assertEquals(completedFormat(extEvents), 2);
+  assertEquals(ext.calls.includes("createV3BucketDatastore"), false);
+  const fs = recordingV3Deps({
+    currentDatastore: () =>
+      Promise.resolve({ engine: "v2", namespace: "workflows" }),
+  });
+  const fsEvents = await collect<DatastoreSetupEvent>(
+    datastoreSetupFilesystem(
+      createLibSwampContext(),
+      fs.deps,
+      makeFilesystemInput({ defaultV3: true }),
+    ),
+  );
+  assertEquals(completedFormat(fsEvents), 2);
+});
+
+Deno.test("datastoreSetup: with no --format, a current datastore holding control-plane records stays v2 so they are carried, and says how to reach v3", async () => {
+  const plane = () =>
+    Promise.resolve({
+      entries: new Map([["approvals/run-1", new TextEncoder().encode("{}")]]),
+      leftAtRoot: [],
+      heartbeats: new Map(),
+    });
+  const filesystem = await collect<DatastoreSetupEvent>(
+    datastoreSetupFilesystem(
+      createLibSwampContext(),
+      recordingV3Deps({ readOutgoingControlPlane: plane }).deps,
+      makeFilesystemInput({ defaultV3: true, outgoingCachePath: "/tmp/cache" }),
+    ),
+  );
+  assertStringIncludes(defaultWarnings(filesystem)[0] ?? "", "control-plane");
+  assertEquals(completedFormat(filesystem), 2);
+
+  ensureTestExtensionType("test-ext-default-plane");
+  const outside = await Deno.makeTempDir({ prefix: "swamp-default-plane-" });
+  try {
+    await Deno.mkdir(join(outside, "_control", "approvals"), {
+      recursive: true,
+    });
+    await Deno.writeTextFile(
+      join(outside, "_control", "approvals", "run-1"),
+      "{}",
+    );
+    const { deps, calls } = recordingV3Deps();
+    const extension = await collect<DatastoreSetupEvent>(
+      datastoreSetupExtension(
+        createLibSwampContext(),
+        deps,
+        makeExtensionInput({
+          type: "test-ext-default-plane",
+          defaultV3: true,
+          outgoingDatastorePath: outside,
+        }),
+      ),
+    );
+    assertStringIncludes(defaultWarnings(extension)[0] ?? "", "control-plane");
+    assertEquals(calls.includes("createV3BucketDatastore"), false);
+
+    // --skip-migration carries nothing in either format, so v3 stays the default
+    const skipped = await collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        recordingV3Deps({ readOutgoingControlPlane: plane }).deps,
+        makeFilesystemInput({
+          defaultV3: true,
+          outgoingCachePath: "/tmp/cache",
+          skipMigration: true,
+        }),
+      ),
+    );
+    assertEquals(
+      defaultWarnings(skipped).filter((w) => w.includes("control-plane")),
+      [],
+    );
+  } finally {
+    await Deno.remove(outside, { recursive: true });
+  }
 });

@@ -93,6 +93,21 @@ export function resolveToolFlag(toolOption: unknown): string[] | undefined {
   return result;
 }
 
+/**
+ * a new repository starts on v3 unless --format says otherwise; one bound to a
+ * serve with --server keeps v2, as setup --server does
+ */
+export function repoInitDatastoreFormat(
+  format: unknown,
+  server: unknown,
+): 2 | 3 {
+  if (format === undefined) return server ? 2 : 3;
+  if (format === 2 || format === 3) return format;
+  throw new UserError(
+    `--format must be 2 or 3, got ${String(format)}. Nothing was changed.`,
+  );
+}
+
 export async function repoInitAction(
   options: AnyOptions,
   pathArg?: string,
@@ -101,6 +116,10 @@ export async function repoInitAction(
   cliCtx.logger.debug`Initializing repository at: ${pathArg ?? "."}`;
 
   const tools = resolveToolFlag(options.tool);
+  const datastoreFormat = repoInitDatastoreFormat(
+    options.format,
+    options.server,
+  );
 
   const ctx = createLibSwampContext({ logger: cliCtx.logger });
   const deps = {
@@ -117,6 +136,7 @@ export async function repoInitAction(
       serverAddress: options.server as string | undefined,
       // --no-vault sets this false; it is absent otherwise.
       vault: options.vault !== false,
+      datastoreFormat,
     }),
     renderer.handlers(),
   );
@@ -143,6 +163,7 @@ export const repoInitCommand = new Command()
   )
   .example("Force reinitialize", "swamp repo init --force")
   .example("Initialize without the default vault", "swamp repo init --no-vault")
+  .example("Initialize on the format 2 datastore", "swamp repo init --format 2")
   .arguments("[path:string]")
   .option(
     "-f, --force",
@@ -155,6 +176,12 @@ export const repoInitCommand = new Command()
   .option(
     "--no-vault",
     "Skip creating the default vault. By default init creates a local_encryption vault named `default` and records it as `defaultVault` in .swamp.yaml",
+  )
+  .option(
+    "--format <format:integer>",
+    "Datastore format for a new repository: 3 (the default, a v3 commit log " +
+      "in .swamp/commits) or 2 (files). An existing repository keeps its " +
+      "datastore. With --server the default is 2",
   )
   .option(
     "--server <url:string>",

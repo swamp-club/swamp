@@ -257,6 +257,15 @@ class LogRepoInitRenderer implements Renderer<RepoInitEvent> {
             dim(`(tools: ${formatToolsList(data.tools)})`)
           }`,
         );
+        if (data.datastoreNotice) {
+          writeOutput(yellow(data.datastoreNotice));
+        }
+        if (data.datastoreFormat === 3) {
+          writeOutput(
+            "Datastore: format 3 (v3 commit log)" +
+              (data.datastorePath ? ` ${dim(`in ${data.datastorePath}`)}` : ""),
+          );
+        }
         if (data.vault) {
           writeOutput(
             data.vault.created

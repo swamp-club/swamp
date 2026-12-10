@@ -49,6 +49,7 @@ function makeInitData(
     prunableSettings: [],
     vault,
     tool: tools.length === 1 ? tools[0] : null,
+    datastoreFormat: 2 as const,
   };
 }
 
@@ -927,5 +928,38 @@ Deno.test(
       },
     });
     assertStringIncludes(added, "  Workspace: added as infra");
+  },
+);
+
+Deno.test(
+  "LogRepoInitRenderer: names the v3 datastore a new repository starts on, and says nothing for format 2",
+  () => {
+    const v3 = captureInitOutput([{
+      kind: "completed",
+      data: {
+        ...makeInitData(["claude"]),
+        datastoreFormat: 3,
+        datastorePath: ".swamp/commits",
+      },
+    }], "log");
+    assertStringIncludes(v3, "Datastore: format 3 (v3 commit log)");
+    assertStringIncludes(v3, ".swamp/commits");
+    const v2 = captureInitOutput([{
+      kind: "completed",
+      data: makeInitData(["claude"]),
+    }], "log");
+    assertEquals(v2.includes("Datastore: format"), false);
+  },
+);
+
+Deno.test(
+  "LogRepoInitRenderer: names no location for a v3 datastore this init did not create",
+  () => {
+    const out = captureInitOutput([{
+      kind: "completed",
+      data: { ...makeInitData(["claude"]), datastoreFormat: 3 },
+    }], "log");
+    assertStringIncludes(out, "Datastore: format 3 (v3 commit log)");
+    assertEquals(out.includes(".swamp/commits"), false);
   },
 );

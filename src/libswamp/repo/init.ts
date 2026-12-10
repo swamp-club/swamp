@@ -38,6 +38,16 @@ import { ToolSettingsPruner } from "../../domain/repo/tool_settings_pruner.ts";
 import { enrolledTools } from "../../domain/repo/primary_tool.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { atomicWriteTextFile } from "../../infrastructure/persistence/atomic_write.ts";
+import {
+  CATALOG_FILES,
+  getDatastoreDirectories,
+} from "../../domain/datastore/datastore_config.ts";
+import {
+  isCheckoutLocalKey,
+  REPO_LOCAL_STREAM_SUBDIRS,
+} from "../../infrastructure/datastore_v3/record_path_guard.ts";
+import { hasDatastoreRecords } from "../../infrastructure/persistence/datastore_records.ts";
+import { initializeV3Datastore } from "../../infrastructure/datastore_v3/v3_datastore.ts";
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import { createWorkspaceDeps } from "../workspace/deps.ts";
@@ -108,6 +118,11 @@ export interface RepoInitData {
   /** absent when the caller does not register workspaces */
   workspace?: RepoWorkspaceRegistration;
   tool: string | null;
+  datastoreFormat: 2 | 3;
+  /** where this init created the v3 log, relative to the repository */
+  datastorePath?: string;
+  /** why a v3 init kept format 2, when it did */
+  datastoreNotice?: string;
 }
 
 /**
@@ -172,7 +187,15 @@ export interface RepoInitInput {
    * has one; false skips it
    */
   vault?: boolean;
+  /**
+   * 3 starts a new repository on a v3 datastore kept in .swamp/commits; only a
+   * repository with no marker and no records gets one, so an existing
+   * repository and its datastore are never touched
+   */
+  datastoreFormat?: 2 | 3;
 }
+
+export const REPO_LOCAL_V3_PATH = ".swamp/commits";
 
 export interface RepoInitDeps {
   init: (
@@ -187,6 +210,10 @@ export interface RepoInitDeps {
   findPrunableSettings?: FindPrunableSettings;
   /** only the CLI wires this, so tests and SDK callers never write the user's list */
   registerWorkspace?: RegisterRepoWorkspace;
+  hasMarker?: (repoDir: string) => Promise<boolean>;
+  /** starts the repository on a v3 datastore; false when .swamp holds records */
+  startV3Datastore?: (repoDir: string) => Promise<boolean>;
+  datastoreFormatOf?: (repoDir: string) => Promise<2 | 3>;
 }
 
 export function createRepoInitDeps(version: string): RepoInitDeps {
@@ -206,7 +233,64 @@ export function createRepoInitDeps(version: string): RepoInitDeps {
           : undefined,
       }),
     findPrunableSettings,
+    hasMarker: async (repoDir) =>
+      (await new RepoMarkerRepository().read(RepoPath.create(repoDir))) !==
+        null,
+    startV3Datastore: (repoDir) => startV3Datastore(repoDir, version),
+    datastoreFormatOf: async (repoDir) =>
+      (await new RepoMarkerRepository().read(RepoPath.create(repoDir)))
+          ?.datastore?.format === 3
+        ? 3
+        : 2,
   };
+}
+
+async function startV3Datastore(
+  repoDir: string,
+  version: string,
+): Promise<boolean> {
+  const subdirs = getDatastoreDirectories({ type: "filesystem", path: "" })
+    .filter((
+      subdir,
+    ) => !(REPO_LOCAL_STREAM_SUBDIRS as readonly string[]).includes(subdir));
+  if (
+    await hasDatastoreRecords(
+      join(repoDir, ".swamp"),
+      subdirs,
+      CATALOG_FILES,
+      isCheckoutLocalKey,
+    )
+  ) {
+    return false;
+  }
+  const markers = new RepoMarkerRepository();
+  const repoPath = RepoPath.create(repoDir);
+  const marker = await markers.read(repoPath);
+  if (!marker) return false;
+  const logDir = join(repoDir, REPO_LOCAL_V3_PATH);
+  // only a log this init creates may be removed if starting it fails
+  const logExisted = await Deno.lstat(logDir).then(() => true, (error) => {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  });
+  try {
+    await initializeV3Datastore(logDir, version);
+    marker.datastore = {
+      type: "filesystem",
+      path: REPO_LOCAL_V3_PATH,
+      format: 3,
+    };
+    await markers.write(repoPath, marker);
+  } catch (error) {
+    // this init wrote the marker, so a retry would read it as an existing
+    // repository and stay on v2: taking it back lets the retry start v3
+    if (!logExisted) {
+      await Deno.remove(logDir, { recursive: true }).catch(() => {});
+    }
+    await Deno.remove(markers.getMarkerPath(repoPath)).catch(() => {});
+    throw error;
+  }
+  return true;
 }
 
 export async function* repoInit(
@@ -223,6 +307,11 @@ export async function* repoInit(
       ctx.logger.debug`Initializing repository at: ${input.path}`;
 
       const repoPath = RepoPath.create(input.path);
+      // decided before init writes its marker: an existing repository keeps
+      // the datastore it has
+      const startsOnV3 = input.datastoreFormat === 3 &&
+        deps.startV3Datastore !== undefined &&
+        !(await deps.hasMarker?.(repoPath.value) ?? true);
 
       let result: RepoInitResult;
       try {
@@ -243,6 +332,31 @@ export async function* repoInit(
       }
 
       ctx.logger.debug`Repository initialized: ${result.path}`;
+      let datastoreFormat: 2 | 3 = 2;
+      let datastoreNotice: string | undefined;
+      let createdV3 = false;
+      if (!startsOnV3) {
+        datastoreFormat = await deps.datastoreFormatOf?.(result.path) ?? 2;
+      } else {
+        try {
+          if (await deps.startV3Datastore!(result.path)) {
+            datastoreFormat = 3;
+            createdV3 = true;
+          } else {
+            datastoreNotice = "This directory's .swamp already holds " +
+              "records, so the repository stays on format 2. To move it to " +
+              "v3, run `swamp datastore migrate-v3`.";
+          }
+        } catch (error) {
+          yield {
+            kind: "error",
+            error: validationFailed(
+              error instanceof Error ? error.message : String(error),
+            ),
+          };
+          return;
+        }
+      }
 
       const data: RepoInitData = {
         path: result.path,
@@ -270,6 +384,9 @@ export async function* repoInit(
           }
           : {}),
         tool: legacyToolField(result.tools),
+        datastoreFormat,
+        ...(datastoreNotice ? { datastoreNotice } : {}),
+        ...(createdV3 ? { datastorePath: REPO_LOCAL_V3_PATH } : {}),
       };
 
       yield { kind: "completed", data };

@@ -3234,6 +3234,22 @@ export async function v3MarkerState(
   }
 }
 
+/**
+ * whether anything was committed to a v3 datastore: a commit, a compaction or a
+ * content chunk; read while holding its writer lock, so the answer stands
+ */
+export async function hasV3Commits(datastorePath: string): Promise<boolean> {
+  try {
+    for await (const _ of Deno.readDir(join(datastorePath, "_blobs"))) {
+      return true;
+    }
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  const facts = readCommitLogFacts(join(datastorePath, COMMITS_DB_FILE));
+  return (facts.partitionHeads ?? 0) > 0 || facts.compactionPoint > 0;
+}
+
 interface CommitLogFacts {
   readonly schemaVersion: number;
   readonly partitionHeads: number | undefined;

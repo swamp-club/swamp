@@ -84,6 +84,7 @@ import { readModelStateDir } from "../src/infrastructure/datastore_v3/record_pat
 import { READ_MODEL_STATE_FILE } from "../src/infrastructure/datastore_v3/sqlite_read_model.ts";
 import { runCli, runCliRejecting, UNSET_ENV } from "./usecase_sync_fixtures.ts";
 import { withV3RowRepos } from "./usecase_v3_fixtures.ts";
+import { acquireV3WriterLock } from "../src/infrastructure/datastore_v3/v3_writer_lock.ts";
 
 await initializeLogging({});
 
@@ -638,7 +639,7 @@ Deno.test("v3 opt-in: a query on a fresh checkout answers from the read model, n
   });
 });
 
-Deno.test("v3 opt-in: setup refuses to move a repo off its v3 datastore, to v2 or to another v3", async () => {
+Deno.test("v3 opt-in: a repo on an empty v3 datastore moves to v2 with nothing to migrate, and the v3 writer lock is free after", async () => {
   await withTempDir(async (dir) => {
     const repoDir = join(dir, "repo");
     await initRepo(repoDir);
@@ -646,6 +647,86 @@ Deno.test("v3 opt-in: setup refuses to move a repo off its v3 datastore, to v2 o
       errorOf(await setupV3(repoDir, join(dir, "first"))),
       undefined,
     );
+    const toV2 = await collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        createDatastoreSetupDeps(
+          repoDir,
+          resolveConfigTierPath,
+          resolveSetupConfigExpressions,
+        ),
+        {
+          datastorePath: join(dir, "v2"),
+          repoDir,
+          skipMigration: false,
+          format: 2,
+        },
+      ),
+    );
+    assertEquals(errorOf(toV2), undefined);
+    const yaml = await Deno.readTextFile(join(repoDir, ".swamp.yaml"));
+    assertStringIncludes(yaml, join(dir, "v2"));
+    assertEquals(yaml.includes("format: 3"), false);
+    const release = await acquireV3WriterLock(join(dir, "first"), {
+      maxWaitMs: 0,
+    });
+    await release();
+  });
+});
+
+Deno.test("v3 opt-in: moving off an empty v3 datastore refuses while .swamp/_control holds control-plane keys, and leaves them in place", async () => {
+  await withTempDir(async (dir) => {
+    const repoDir = join(dir, "repo");
+    await initRepo(repoDir);
+    assertEquals(
+      errorOf(await setupV3(repoDir, join(dir, "first"))),
+      undefined,
+    );
+    const token = join(repoDir, ".swamp", "_control", "tokens", "alice");
+    await Deno.mkdir(join(token, ".."), { recursive: true });
+    await Deno.writeTextFile(token, "{}");
+    const yaml = await Deno.readTextFile(join(repoDir, ".swamp.yaml"));
+    const toV2 = await collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        createDatastoreSetupDeps(
+          repoDir,
+          resolveConfigTierPath,
+          resolveSetupConfigExpressions,
+        ),
+        {
+          datastorePath: join(dir, "v2"),
+          repoDir,
+          skipMigration: false,
+          format: 2,
+        },
+      ),
+    );
+    const refusal = errorOf(toV2) ?? "";
+    assertStringIncludes(refusal, "tokens/alice");
+    assertStringIncludes(refusal, "migration");
+    assertEquals(await Deno.readTextFile(join(repoDir, ".swamp.yaml")), yaml);
+    assertEquals(await Deno.readTextFile(token), "{}");
+    // the refusal releases the writer lock it took
+    const release = await acquireV3WriterLock(join(dir, "first"), {
+      maxWaitMs: 0,
+    });
+    await release();
+  });
+});
+
+Deno.test("v3 opt-in: setup refuses to move a repo off a v3 datastore that holds data, to v2 or to another v3", async () => {
+  await withTempDir(async (dir) => {
+    const repoDir = join(dir, "repo");
+    await initRepo(repoDir);
+    assertEquals(
+      errorOf(await setupV3(repoDir, join(dir, "first"))),
+      undefined,
+    );
+    // a record makes the v3 datastore non-empty, so setup refuses to move off it
+    const record = join(repoDir, ".swamp", "data", "m", "item");
+    await Deno.mkdir(record, { recursive: true });
+    await Deno.writeTextFile(join(record, "1"), "{}");
     const yaml = await Deno.readTextFile(join(repoDir, ".swamp.yaml"));
 
     assertStringIncludes(

@@ -252,6 +252,14 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/libswamp/datastores/setup.ts -> src/infrastructure/datastore_v3/record_path_guard.ts",
   // swamp-club#3279: `datastore setup --format 3` creates the datastore.
   "src/libswamp/datastores/setup.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
+  // setup holds the writer lock of the empty v3 log it moves off
+  "src/libswamp/datastores/setup.ts -> src/infrastructure/datastore_v3/v3_writer_lock.ts",
+  // repo init starts a new repository on a v3 log in .swamp/commits
+  "src/libswamp/repo/init.ts -> src/infrastructure/datastore_v3/record_path_guard.ts",
+  "src/libswamp/repo/init.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
+  // a clone's missing repo-local v3 log is created on first open
+  "src/infrastructure/persistence/datastore_format_guard.ts -> src/infrastructure/datastore_v3/record_path_guard.ts",
+  "src/infrastructure/persistence/datastore_format_guard.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
   // swamp-club#3534: and on a bucket, after checking the provider can host
   // v3 here and the target is new and empty.
   "src/libswamp/datastores/setup.ts -> src/infrastructure/datastore_v3/v3_bucket_setup.ts",
