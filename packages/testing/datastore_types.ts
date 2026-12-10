@@ -654,6 +654,17 @@ export interface DatastoreProvider {
    * provider without it, so a v3 datastore requires it.
    */
   listNamespaces?(datastorePath: string): Promise<string[]>;
+
+  /**
+   * Whether the datastore this config names already holds v2 data. Optional.
+   * `datastore setup --format 3` refuses a datastore that does, as it would
+   * otherwise hide that data. Without it, setup reads the bucket layout's v2
+   * index keys (`.datastore-index.json`, `_index/_meta.json`) through the
+   * sync service's `fetchContent`; implement it when your v2 data is stored
+   * any other way. Scope it to exactly what the config names, as the v3 stores
+   * are.
+   */
+  holdsV2Data?(datastorePath: string): Promise<boolean>;
 }
 
 /**

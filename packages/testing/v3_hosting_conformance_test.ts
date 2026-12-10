@@ -454,3 +454,61 @@ Deno.test("assertV3HostingConformance: reports when the namespaced-push case tha
     );
   });
 });
+
+/** the bridged provider, answering holdsV2Data from the remote's v2 files */
+function withV2Probe(
+  dir: string,
+  answer?: (files: number) => boolean,
+): V3HostingConformanceOptions {
+  const remote = createInMemoryRemote({ controlPlane: true, storage: true });
+  const options = bridgedOptions(dir);
+  // the fixture and the probe share one remote
+  let caches = 0;
+  return {
+    ...withProvider(options, {
+      datastoreControlPlaneStore: () => remote.datastoreControlPlaneStore!(),
+      storage: () => remote.storage!(),
+      holdsV2Data: () =>
+        Promise.resolve(
+          (answer ?? ((n) => n > 0))(remote.files().size),
+        ),
+    }),
+    openSyncService: () => remote.connect(join(dir, `v2-cache-${caches++}`)),
+    openNamespacedSyncFixture: () => {
+      const cacheDir = join(dir, `v2-cache-${caches++}`);
+      return Promise.resolve({ service: remote.connect(cacheDir), cacheDir });
+    },
+  };
+}
+
+Deno.test("assertV3HostingConformance: holdsV2Data must be false on a fresh datastore and true after a v2 push", async () => {
+  await withDir(async (dir) => {
+    const result = await assertV3HostingConformance(withV2Probe(dir));
+    assertEquals(result.holdsV2DataSkipped, undefined);
+  });
+  await withDir(async (dir) => {
+    await assertRejects(
+      () => assertV3HostingConformance(withV2Probe(dir, () => false)),
+      Error,
+      "must be true once a v2 sync push",
+    );
+  });
+  await withDir(async (dir) => {
+    await assertRejects(
+      () => assertV3HostingConformance(withV2Probe(dir, () => true)),
+      Error,
+      "on a fresh datastore must be false",
+    );
+  });
+  await withDir(async (dir) => {
+    const {
+      openNamespacedSyncFixture: _f,
+      markNamespaceUpgradedFromSolo: _m,
+      ...without
+    } = withV2Probe(dir);
+    assertEquals(
+      (await assertV3HostingConformance(without)).holdsV2DataSkipped,
+      "no openNamespacedSyncFixture was given",
+    );
+  });
+});

@@ -19,6 +19,7 @@
 
 // deno-lint-ignore-file no-import-prefix
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1.0.19";
+import { dirname, join } from "jsr:@std/path@^1.1.4";
 import {
   assertWritableDatastoreControlPlaneStoreConformance,
   type NamespacedSyncFixture,
@@ -86,6 +87,12 @@ export interface V3HostingConformanceResult {
    * `markNamespaceUpgradedFromSolo`.
    */
   readonly namespacedPushSkipped?: string;
+  /**
+   * Why `holdsV2Data` was not checked after a v2 push; absent when it was, or
+   * when the provider does not declare it. The check needs
+   * `openNamespacedSyncFixture`.
+   */
+  readonly holdsV2DataSkipped?: string;
 }
 
 /** The storage namespace that holds a bridged replica's bytes. */
@@ -107,16 +114,19 @@ const V2_INDEX_KEY = ".datastore-index.json";
  *   `listNamespaces()`, and `replicaTarget()` with `replicaPaths()` or neither.
  *   Every missing member is reported at once.
  * - While the datastore is still fresh: `listNamespaces` gives `[]`, or only
- *   `namespace` when one is given, and a sync service's `fetchContent` gives
- *   `null` for the v2 index key setup reads. With `registerNamespace`, a
- *   registered namespace is listed and a second claim of it rejects; this
- *   registers a namespace of its own, so give the suite a scratch datastore.
+ *   `namespace` when one is given; `holdsV2Data`, when declared, gives
+ *   `false`; and a sync service's `fetchContent` gives `null` for the v2 index
+ *   key setup reads.
  * - The writable control-plane store passes
  *   `assertWritableDatastoreControlPlaneStoreConformance`, under `namespace`
  *   when one is given.
  * - `storage()` passes `assertStorageConformance` with nothing declared
  *   unsupported: setup lists the chunks, and chunk collection lists and
  *   deletes them in every namespace.
+ * - Last, with `registerNamespace`: a registered namespace is listed and a
+ *   second claim of it rejects, which leaves a namespace registered, so give
+ *   the suite a scratch datastore; and `holdsV2Data`, when declared, gives
+ *   `true` once a v2 push has written data (needs `openNamespacedSyncFixture`).
  * - **"replica target declared"** (Litestream writes the store directly): the
  *   replica target and paths pass `assertReplicaTargetConformance` and
  *   `assertReplicaPathConformance`, which need `bucket`, `writeObject`,
@@ -172,6 +182,13 @@ export async function assertV3HostingConformance(
       ? "listNamespaces on a fresh datastore lists none"
       : "listNamespaces on a fresh datastore lists only the namespace given",
   );
+  if (provider.holdsV2Data !== undefined) {
+    assertEquals(
+      await provider.holdsV2Data(options.datastorePath),
+      false,
+      "holdsV2Data on a fresh datastore must be false",
+    );
+  }
   const service = await options.openSyncService();
   assert(
     typeof service.fetchContent === "function",
@@ -184,31 +201,6 @@ export async function assertV3HostingConformance(
     null,
     "fetchContent of a key the datastore does not hold gives null",
   );
-  if (provider.registerNamespace) {
-    const namespace = `conformance-ns-${crypto.randomUUID().slice(0, 8)}`;
-    await provider.registerNamespace(
-      options.datastorePath,
-      namespace,
-      crypto.randomUUID(),
-    );
-    assert(
-      (await provider.listNamespaces!(options.datastorePath)).includes(
-        namespace,
-      ),
-      "listNamespaces lists a registered namespace",
-    );
-    await assertRejects(
-      () =>
-        provider.registerNamespace!(
-          options.datastorePath,
-          namespace,
-          crypto.randomUUID(),
-        ),
-      Error,
-      undefined,
-      "registerNamespace rejects a namespace already claimed",
-    );
-  }
 
   const openDatastoreStore = () =>
     provider
@@ -243,11 +235,39 @@ export async function assertV3HostingConformance(
       ? { setLastModified: options.setLastModified }
       : {}),
   });
+  // last: a registry kept in the control plane leaves a record behind
+  if (provider.registerNamespace) {
+    const namespace = `conformance-ns-${crypto.randomUUID().slice(0, 8)}`;
+    await provider.registerNamespace(
+      options.datastorePath,
+      namespace,
+      crypto.randomUUID(),
+    );
+    assert(
+      (await provider.listNamespaces!(options.datastorePath)).includes(
+        namespace,
+      ),
+      "listNamespaces lists a registered namespace",
+    );
+    await assertRejects(
+      () =>
+        provider.registerNamespace!(
+          options.datastorePath,
+          namespace,
+          crypto.randomUUID(),
+        ),
+      Error,
+      undefined,
+      "registerNamespace rejects a namespace already claimed",
+    );
+  }
+  const v2 = await assertHoldsV2DataAfterPush(options);
   if (!hasTarget) {
     await assertBridgeConformance(openStorage, openDatastoreStore);
     return {
       branch: "bridged: replica target not declared",
       ...skipped,
+      ...v2,
     };
   }
   const { bucket, writeObject, deleteObject, objectExists } = options;
@@ -274,7 +294,32 @@ export async function assertV3HostingConformance(
     deleteObject,
     objectExists,
   });
-  return { branch: "replica target declared", ...skipped };
+  return { branch: "replica target declared", ...skipped, ...v2 };
+}
+
+/** setup's v2 check: a provider that answers it must see what a v2 push wrote */
+async function assertHoldsV2DataAfterPush(
+  options: V3HostingConformanceOptions,
+): Promise<{ holdsV2DataSkipped?: string }> {
+  const holds = options.provider.holdsV2Data;
+  if (holds === undefined) return {};
+  if (options.openNamespacedSyncFixture === undefined) {
+    return { holdsV2DataSkipped: "no openNamespacedSyncFixture was given" };
+  }
+  const fixture = await options.openNamespacedSyncFixture();
+  const relPath = `data/conformance/v2-probe-${crypto.randomUUID()}`;
+  const path = join(fixture.cacheDir, ...relPath.split("/"));
+  await fixture.service.pullChanged();
+  await fixture.service.markDirty({ relPath });
+  await Deno.mkdir(dirname(path), { recursive: true });
+  await Deno.writeTextFile(path, "{}");
+  await fixture.service.pushChanged();
+  assertEquals(
+    await holds.call(options.provider, options.datastorePath),
+    true,
+    "holdsV2Data must be true once a v2 sync push has written data",
+  );
+  return {};
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
