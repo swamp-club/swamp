@@ -7,6 +7,8 @@ setup **team mode** in anything written for users.
 ## Contents
 
 - [Set up serve](#set-up-serve)
+- [Failover](#failover)
+- [Kubernetes](#kubernetes)
 - [Upgrade serve](#upgrade-serve)
 - [Set up a member's checkout](#set-up-a-members-checkout)
 - [Tokens](#tokens)
@@ -45,6 +47,56 @@ setup **team mode** in anything written for users.
    ```bash
    swamp serve --advertise-address https://node-a.internal:8443 --ca-cert certs/team-ca.pem
    ```
+
+## Failover
+
+The leader's writer lease lasts 15 s. Expect, and tell users:
+
+- **A clean stop** (SIGTERM, a planned restart): the leader drains, parks its
+  runs at a step boundary and releases the lease; a follower leads about 5 s
+  later and continues the parked runs under the same run ids.
+- **A crash** (SIGKILL): a follower leads about 25 s later (the lease plus a
+  clock-skew allowance).
+- **Members** see writes paused for about 15 to 40 s, refused with
+  `datastore_v3_offline_lease_required` (exit 75, safe to retry). Nothing
+  committed is lost.
+- **Find the leader:** it logs `This serve node leads the datastore`. Restart
+  followers first and the leader last; load balancers check `/ready`, which
+  turns `503` as soon as a node starts shutting down (`/health` stays `200`).
+- **Drain budget:** keep `--shutdown-drain-timeout` (default 30 s) below the
+  process manager's kill grace minus about 25 s.
+
+## Kubernetes
+
+Run the nodes as a StatefulSet with a headless Service, so each pod has a stable
+DNS name (`<pod>.<headless-svc>.<namespace>.svc.cluster.local`). The datastore
+must be S3 or GCS, since pods share no volume.
+
+- **Each pod's own address:** set `SWAMP_SERVE_ADVERTISE_ADDRESS` from the
+  downward API, e.g.
+  `https://$(POD_NAME).swamp-serve-peers.$(POD_NAMESPACE).svc.cluster.local:9090`.
+  It must be an https origin with no path; a node bound to `0.0.0.0` without one
+  cannot be forwarded to.
+- **One member address:** `SWAMP_SERVE_ADDRESS` (`--address`) is the
+  load-balanced URL the datastore was claimed for. Point a ClusterIP Service and
+  Ingress at all pods, with `/ready` as the readiness probe and
+  `trust-proxy: true`. The headless Service sets
+  `publishNotReadyAddresses: true`.
+- **TLS between pods:** the pod certificate covers each pod's DNS name (e.g.
+  `*.swamp-serve-peers.<namespace>.svc.cluster.local`); mount its CA and set
+  `SWAMP_CA_CERT` (`--ca-cert`). A node refuses to start when its own or the
+  leader's advertised address is plain http to a non-loopback host;
+  `--allow-cleartext-advertise` accepts that risk, e.g. under a service mesh
+  that encrypts pod traffic.
+- **Trusted hosts:** forwarding between pods needs no `--trusted-hosts` entry
+  when every pod advertises its address and `--address` is the members' URL.
+  List a host there only when members reach serve through another hostname.
+- **Rolling restarts:** the default update goes from the highest ordinal down
+  and may move the lead more than once, which is safe (see Failover). To restart
+  the leader last, use `updateStrategy: OnDelete` and delete followers' pods
+  first.
+
+The manual page "Run a v3 Team on Kubernetes" has an example manifest to adapt.
 
 ## Upgrade serve
 
