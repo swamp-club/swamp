@@ -79,4 +79,10 @@ export interface DatastoreProvider {
 
   /** an empty array means solo mode (no namespaces registered) */
   listNamespaces?(datastorePath: string): Promise<string[]>;
+
+  /**
+   * whether the datastore the config names holds v2 data; without it, setup
+   * reads the bucket layout's v2 index keys through fetchContent
+   */
+  holdsV2Data?(datastorePath: string): Promise<boolean>;
 }

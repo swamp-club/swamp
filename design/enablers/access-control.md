@@ -923,6 +923,29 @@ stored as `swamp/grant` behavior instances with state `active` or `revoked`.
 | `file:<filename>`  | Reconciled from a grants file: the bare filename for the repository `grants/` directory, `grants-dir/<filename>` for `--grants-dir` files, `grants-file` for the `--grants-file` file |
 | `extension:<name>` | Bundled with an extension                       |
 
+Only `method` grants are created or changed by a caller. The grant behavior's
+`create` refuses any other source and its `revoke` refuses a stored grant of
+any other source, naming the file, `--admins` or extension to change instead,
+locally, with `--server` and through serve. A commit forwarded to serve on a
+`swamp/grant` record may only add a version: removals, renames and the
+`grant.*` intents are refused (`grant-history-append-only`), and the new version
+is judged against the stored one by the same rule, which never lets the latest
+marker move back or a stored version be rewritten. Serve's own `data.delete`,
+`data.rename` and `model.delete` requests refuse a grant record the same way
+(`grantHistoryRefusal` in `src/serve/handlers/resource_resolution.ts`): a
+grant is revoked, never deleted. Serve's own grant-file
+reconcile and admin materialization write through their stores and are not
+affected. So a principal holding `admin` on `access:*` cannot lift a deny its
+operator put in a grants file or remove a configured admin. The rule binds
+callers of serve; whoever can write the datastore directly is the operator.
+A `method` grant has at most two versions, created and
+revoked, so data GC after a grant method run never removes one.
+
+Implementation: `managedGrantChangeRefusal` in
+`src/domain/access/grant_source.ts`, `src/domain/models/access/grant_model.ts`,
+`checkCommitBindings` in `src/domain/datastore_v3/commit_authorization.ts`,
+`src/serve/forwarded_data_content.ts`.
+
 ### Grant files
 
 Operators can declare grants in YAML files in the repository's `grants/`
@@ -1631,6 +1654,20 @@ action, resource) triple:
 8. **No match**: if an `admin` grant on `access:*` matches, the request proceeds
    (admin fallback). Otherwise it is denied by default.
 
+**Admin on `access:*` is root.** It is the grant `--admins` creates, and the
+admin fallback lets it run workflows, run any behavior including a
+`command/shell` behavior with a command it chooses, and read data and vaults.
+Explicit denies narrow it on the resources they name but cannot contain it: it
+can mint a token for any principal, reveal any token and create or revoke
+`method` grants, its own denies included. Only grants from grant files and
+`--admins` are out of its reach (see [Grant sources](#grant-sources)). Give it
+only to principals trusted with everything. `explain()` reports the fallback
+exactly when `decide()` finds no grant, as a decision on the admin grant marked
+`adminFallback` (`adminFallbackDecision` in
+`src/domain/access/access_decision_service.ts`, which serve's own fallback
+uses), so `swamp access check` and `swamp access can-i` show what serve
+enforces.
+
 **Deny-first**: a deny always beats an allow for the same subject, action and
 resource. There is no other priority or ordering.
 
@@ -1996,7 +2033,12 @@ changes.
    materialization and delegation records (swamp-club#4767). Versions are
    reserved with an exclusive directory create, so an event can never name a
    version a peer wrote. Anything else, including a local CLI write, is a
-   peer change. A peer change refreshes only the catalog rows of the types the
+   peer change, so a grant written by `swamp access grant create` without
+   `--server` reaches a running serve at its next poll in both
+   `--grant-reload` modes; one written with `--server`, or an
+   `access reload --server`, is in force when the command returns, and
+   `access reload` without `--server` reloads only the CLI's own snapshot.
+   A peer change refreshes only the catalog rows of the types the
    poller watches (`DataQueryService.refreshTypes`), never the whole data
    catalog; a refresh that fails falls back to invalidating the catalog. Serve
    holds a v3 datastore's writer lease for its whole life, so no other process
@@ -2798,9 +2840,12 @@ swamp access can-i --server wss://swamp.acme.internal:9090
 
 The command sends an `access.can-i` WebSocket request. The server resolves the
 caller's subjects and calls the decision service's `explain` method, which
-returns every matching grant (allow and deny), not only the first. It lists
-grants, so a request a root admin makes only through the `access:*` fallback
-shows no matching grant. It always
+returns every matching grant (allow and deny), not only the first. A request
+no grant decides that a root admin makes through the `access:*` fallback is
+reported as `ALLOW (admin fallback)` with the admin grant, and `adminFallback:
+true` on the decision in JSON; the listing without `--action` adds a line, and a
+top-level `adminFallback: true`, when the caller holds `admin` on `access:*`.
+It always
 uses the caller's own session memberships; to test grants for other
 memberships, use `swamp access check` with `--groups` and `--collectives`.
 

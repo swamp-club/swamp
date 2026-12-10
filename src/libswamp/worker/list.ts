@@ -21,6 +21,7 @@ import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
 import type { DataQueryService } from "../../domain/data/data_query_service.ts";
+import { ownNamespaceTerm } from "../../domain/data/namespace.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import {
   type Binding,
@@ -131,6 +132,26 @@ export function createWorkerListDeps(
   };
 }
 
+export interface WorkerTokenListDeps {
+  query: (predicate: string) => Promise<DataRecord[]>;
+  /** tokens are listed only for the namespace whose vault holds their secrets */
+  namespace: string;
+  now?: () => number;
+}
+
+export function createWorkerTokenListDeps(
+  dataQueryService: Pick<DataQueryService, "query">,
+  namespace: string,
+): WorkerTokenListDeps {
+  return {
+    namespace,
+    query: async (predicate) =>
+      await dataQueryService.query(predicate, {
+        loadAttributes: true,
+      }) as DataRecord[],
+  };
+}
+
 export function effectiveTokenState(
   state: TokenState,
   expiresAt: string,
@@ -147,7 +168,7 @@ export function effectiveTokenState(
 
 export async function* workerTokenList(
   _ctx: LibSwampContext,
-  deps: WorkerListDeps,
+  deps: WorkerTokenListDeps,
 ): AsyncGenerator<WorkerTokenListEvent> {
   yield* withGeneratorSpan(
     "swamp.worker.token.list",
@@ -157,7 +178,8 @@ export async function* workerTokenList(
       try {
         const records = await deps.query(
           `modelType == "${ENROLLMENT_TOKEN_MODEL_TYPE.normalized}" && ` +
-            `name == "${TOKEN_DATA_NAME}"`,
+            `name == "${TOKEN_DATA_NAME}" && ` +
+            ownNamespaceTerm(deps.namespace),
         );
         const nowMs = (deps.now ?? Date.now)();
         const tokens: WorkerTokenListItem[] = [];

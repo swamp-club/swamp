@@ -45,6 +45,7 @@ import {
   loadServeCaCerts,
   MAX_CANCEL_BODY_BYTES,
   parseContinuationSweepInterval,
+  parseDashboardIdleTimeout,
   parseDatastorePollInterval,
   parseMaxSignalWaitTimeout,
   parseShutdownDrainTimeout,
@@ -422,6 +423,28 @@ Deno.test("parseMaxSignalWaitTimeout: refuses zero and anything above one year",
     UserError,
     "--max-signal-wait-timeout (2y) is more than the one year",
   );
+});
+
+Deno.test("parseDashboardIdleTimeout: unset gives 24 hours", () => {
+  assertEquals(parseDashboardIdleTimeout(undefined), 24 * 60 * 60 * 1000);
+});
+
+Deno.test("parseDashboardIdleTimeout: accepts 1h to 30d in any unit", () => {
+  assertEquals(parseDashboardIdleTimeout("1h"), 60 * 60 * 1000);
+  assertEquals(parseDashboardIdleTimeout("3600"), 60 * 60 * 1000);
+  assertEquals(parseDashboardIdleTimeout("7d"), 7 * 24 * 60 * 60 * 1000);
+  assertEquals(parseDashboardIdleTimeout("30d"), 30 * 24 * 60 * 60 * 1000);
+});
+
+Deno.test("parseDashboardIdleTimeout: refuses values outside 1h to 30d", () => {
+  assertThrows(() => parseDashboardIdleTimeout("59m"), UserError);
+  for (const value of ["31d", "0", "0h"]) {
+    assertThrows(
+      () => parseDashboardIdleTimeout(value),
+      UserError,
+      "--dashboard-idle-timeout must be between 1h and 30d",
+    );
+  }
 });
 
 Deno.test("parseWebhookRoutesPoll: unset and off leave polling off", () => {

@@ -28,7 +28,10 @@ import {
 } from "../model.ts";
 import { type Action, ActionSchema } from "../../access/action.ts";
 import { type Effect, EffectSchema } from "../../access/effect.ts";
-import { GrantSourceSchema } from "../../access/grant_source.ts";
+import {
+  GrantSourceSchema,
+  managedGrantChangeRefusal,
+} from "../../access/grant_source.ts";
 import {
   parseResourceSelector,
   type ResourceSelector,
@@ -201,6 +204,13 @@ async function create(
     );
   }
 
+  const managed = managedGrantChangeRefusal(null, args);
+  if (managed) {
+    throw new Error(
+      `Grant '${context.definition.name}' cannot be created: ${managed}`,
+    );
+  }
+
   const { subject, resource, warnings } = checkGrantCreateInputs(args);
   const createdBy = parsePrincipal(args.createdBy);
   for (const finding of warnings) {
@@ -242,6 +252,10 @@ async function revoke(
   }
 
   const revoked: Grant = { ...grant, state: "revoked" };
+  const managed = managedGrantChangeRefusal(grant, revoked);
+  if (managed) {
+    throw new Error(`Grant ${grant.id} cannot be revoked: ${managed}`);
+  }
   const handle = await context.writeResource!(
     "grant",
     GRANT_DATA_NAME,

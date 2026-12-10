@@ -146,6 +146,23 @@ Deno.test("bucketWriteRefusal: reads the status from the provider error or its c
   assertEquals(bucketWriteRefusal(new Error("socket hang up")), undefined);
 });
 
+Deno.test("bucketWriteRefusal: reads the documented status field another publisher's datastore throws, at any depth of its cause", () => {
+  const withStatus = (status: number) =>
+    Object.assign(new Error("store refused the write"), { status });
+  assertEquals(bucketWriteRefusal(withStatus(429)), "rate_limited");
+  assertEquals(bucketWriteRefusal(withStatus(503)), "unavailable");
+  assertEquals(
+    bucketWriteRefusal(
+      new Error("publish failed", {
+        cause: new Error("transport", { cause: withStatus(503) }),
+      }),
+    ),
+    "unavailable",
+  );
+  assertEquals(bucketWriteRefusal(withStatus(500)), undefined);
+  assertEquals(bucketWriteRefusal({ status: "503" }), undefined);
+});
+
 Deno.test("retryingControlPlane: a 429 then success writes the record and logs the retry at debug in a CLI, at info in serve", async () => {
   for (const level of ["debug", "info"] as const) {
     if (level === "info") logBucketWriteRetriesAt("info");

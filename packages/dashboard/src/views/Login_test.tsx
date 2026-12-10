@@ -17,10 +17,22 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * the catalog also holds rows pulled from other namespaces; serve GC must never
- * list, fetch or delete those
- */
-export function ownNamespaceTerm(namespace: string): string {
-  return `ns == ${JSON.stringify(namespace)}`;
-}
+/** @jsxRuntime automatic */
+/** @jsxImportSource react */
+import { assertStringIncludes } from "@std/assert";
+import { renderToStaticMarkup } from "react-dom/server";
+import { OAuthLogin } from "./Login.tsx";
+
+Deno.test("OAuthLogin: says how long a sign-in lasts before it starts", () => {
+  const html = renderToStaticMarkup(
+    <OAuthLogin
+      onAuthenticated={() => Promise.resolve()}
+      providerHost="swamp-club.com"
+    />,
+  );
+  assertStringIncludes(
+    html,
+    "You stay signed in on this browser while you keep using it, for up to 30",
+  );
+  assertStringIncludes(html, "Log out to end it sooner.");
+});

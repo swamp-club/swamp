@@ -41,6 +41,23 @@ export type V3HostingCapabilities = Pick<
   | "replicaPaths"
 >;
 
+export const V3_HOSTING_MEMBERS: readonly string[] = [
+  "datastoreWideLease",
+  "datastoreControlPlaneStore()",
+  "storage()",
+  // not a capability check; setup refuses without it
+  "listNamespaces()",
+  "and replicaTarget() with replicaPaths() only where Litestream writes the store directly",
+];
+
+export const V3_REPLICA_PAIR_PROBLEM =
+  "a replica pair: declare both replicaTarget() and replicaPaths(), or neither";
+
+export function bridgesV3Replica(provider: V3HostingCapabilities): boolean {
+  return typeof provider.replicaTarget !== "function" &&
+    typeof provider.replicaPaths !== "function";
+}
+
 /** only the literal true declares datastoreWideLease */
 export function missingV3Capabilities(
   provider: V3HostingCapabilities,
@@ -51,11 +68,12 @@ export function missingV3Capabilities(
     missing.push("datastoreControlPlaneStore()");
   }
   if (typeof provider.storage !== "function") missing.push("storage()");
-  if (typeof provider.replicaTarget !== "function") {
-    missing.push("replicaTarget()");
-  }
-  if (typeof provider.replicaPaths !== "function") {
-    missing.push("replicaPaths()");
+  // a target with no paths could never be collected, and paths alone name no target
+  if (
+    (typeof provider.replicaTarget === "function") !==
+      (typeof provider.replicaPaths === "function")
+  ) {
+    missing.push(V3_REPLICA_PAIR_PROBLEM);
   }
   return missing;
 }
@@ -65,12 +83,17 @@ export class V3HostingUnsupportedError extends UserError {
   readonly missing: readonly string[];
 
   constructor(datastoreType: string, missing: readonly string[]) {
+    const remedy = datastoreType.startsWith("@swamp/")
+      ? `It needs ${V3_BUCKET_MIN_EXTENSION_VERSION} or later: run ` +
+        `\`swamp extension update ${datastoreType}\` to update it.`
+      : `Ask the extension's author for a release that hosts v3; ` +
+        `assertV3HostingConformance from @swamp-club/swamp-testing checks one.`;
     super(
       `The ${datastoreType} datastore cannot host a v3 datastore: its ` +
-        `extension does not declare ${missing.join(", ")}. v3 on S3 and GCS ` +
-        `needs @swamp/s3-datastore or @swamp/gcs-datastore ` +
-        `${V3_BUCKET_MIN_EXTENSION_VERSION} or later: run \`swamp extension ` +
-        `update ${datastoreType}\` to update it. Nothing was changed.`,
+        `extension does not declare ${missing.join(", ")}. A v3 datastore ` +
+        `needs ${
+          V3_HOSTING_MEMBERS.join(", ")
+        }. ${remedy} Nothing was changed.`,
       V3_HOSTING_UNSUPPORTED_CODE,
     );
     this.name = "V3HostingUnsupportedError";
@@ -93,7 +116,7 @@ export class V3BucketExtensionTooOldError extends UserError {
   ) {
     super(
       `The ${datastoreType} datastore cannot host a v3 datastore: ${where} ` +
-        `${version}, and v3 on S3 and GCS needs ` +
+        `${version}, and v3 needs ` +
         `${V3_BUCKET_MIN_EXTENSION_VERSION} or later. Run \`swamp extension ` +
         `update ${extensionName}\` to update it. Nothing was changed.`,
       V3_EXTENSION_TOO_OLD_CODE,

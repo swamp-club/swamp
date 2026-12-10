@@ -36,6 +36,7 @@ import {
   ITERATE_PAGE_SIZE,
   MAX_IDLE_SNAPSHOTS,
   MAX_OPEN_SNAPSHOTS,
+  PENDING_ROWS_SQL,
   type RenameForwardRow,
 } from "./catalog_store.ts";
 import { computeLatestFlags } from "../../domain/data/data_query_service.ts";
@@ -4148,6 +4149,109 @@ Deno.test("CatalogStore.acquireReadSnapshot: a WAL an earlier run left does not 
     (await next)![Symbol.dispose]();
   } finally {
     other.close();
+    store.close();
+  }
+});
+
+function rowNames(rows: Iterable<CatalogRow>): string[] {
+  return [...rows].map((row) => row.data_name);
+}
+
+Deno.test("CatalogStore iterators: every row once, in rowid order, across pages and the gaps removals leave", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    const count = ITERATE_PAGE_SIZE * 2 + 37;
+    for (let i = 0; i < count; i++) {
+      store.upsert(
+        makeRow({
+          data_name: `item-${i}`,
+          id: `id-${i}`,
+          model_id: i % 3 === 0 ? "model-third" : "model-001",
+        }),
+      );
+    }
+    for (let i = 0; i < count; i += 7) {
+      store.remove(
+        "",
+        "test-model",
+        i % 3 === 0 ? "model-third" : "model-001",
+        `item-${i}`,
+      );
+    }
+    const expected = Array.from({ length: count }, (_, i) => i)
+      .filter((i) => i % 7 !== 0)
+      .map((i) => `item-${i}`);
+    const thirds = expected.filter((name) => Number(name.slice(5)) % 3 === 0);
+
+    assertEquals(rowNames(store.iterate()), expected);
+    assertEquals(rowNames(store.iterateNamespace("")), expected);
+    assertEquals(
+      rowNames(store.iterateFiltered("model_id = ?", ["model-third"])),
+      thirds,
+    );
+    assertEquals(
+      Object.keys([...store.iterate()][0]).includes("__catalog_rowid"),
+      false,
+    );
+
+    using snapshot = store.openReadSnapshot();
+    assert(snapshot);
+    assertEquals(rowNames(snapshot.iterate()), expected);
+    assertEquals(
+      rowNames(snapshot.iterateFiltered("model_id = ?", ["model-third"])),
+      thirds,
+    );
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore.pendingRows: one behavior's pending rows, read through the partial pending index", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (let i = 0; i < 20; i++) {
+      store.upsert(makeRow({ data_name: `settled-${i}`, id: `s-${i}` }));
+    }
+    store.upsert(
+      makeRow({ data_name: "b", id: "p-b", is_pending: 1, pending_pid: 7 }),
+    );
+    store.upsert(
+      makeRow({ data_name: "a", id: "p-a", is_pending: 1, pending_pid: 7 }),
+    );
+    store.upsert(
+      makeRow({
+        data_name: "other",
+        id: "p-other",
+        model_id: "model-002",
+        is_pending: 1,
+      }),
+    );
+
+    assertEquals(
+      store.pendingRows("", "test-model", "model-001").map((row) =>
+        row.data_name
+      ),
+      ["a", "b"],
+    );
+    // names the partial index on purpose: without it this read scans the whole
+    // namespace once per behavior; a rename of the index updates this name
+    const db = new DatabaseSync(tempDb.path, { readOnly: true });
+    try {
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${PENDING_ROWS_SQL}`).all(
+        "",
+        "test-model",
+        "model-001",
+      ) as { detail: string }[];
+      assert(
+        plan.some((step) => step.detail.includes("idx_catalog_pending")),
+        JSON.stringify(plan),
+      );
+    } finally {
+      db.close();
+    }
+  } finally {
     store.close();
   }
 });

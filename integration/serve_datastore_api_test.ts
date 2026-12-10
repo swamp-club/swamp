@@ -429,7 +429,7 @@ Deno.test({
               kind: "put",
               intent,
               key: `${base}/raw`,
-              inline: btoa("{}"),
+              inline: btoa(JSON.stringify(grant({ actions: ["read"] }))),
             }],
             chunks: [],
           }),

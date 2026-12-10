@@ -81,7 +81,11 @@ means denied.
 | Resources  | `workflow:@acme/*`, `behavior:hello`, `data:*`, `vault:prod-*`, `workspace:data-*`, `access:*`               |
 | Conditions | CEL expressions via `--when 'tags.env == "staging"'`, including `client` and, for `approve`, `run`           |
 
-Admin on `access:*` implies all actions (superuser).
+Admin on `access:*` implies all actions (superuser): a request no grant decides
+is allowed for it (the admin fallback). Denies cannot contain it, since it can
+mint a token for any principal, reveal any token and revoke its own denies, so
+give it only to fully trusted principals; there is no narrower token-management
+right.
 
 On a host's root, `workspace:<name>` gates the hosted workspace requests:
 `write` to create, `read` to get, `admin` to suspend, resume and delete; `list`
@@ -306,6 +310,14 @@ swamp access reload [--server wss://...]
 ```
 
 `swamp access policy` is an alias for `swamp access grant`.
+
+Grants from grant files (`grants/`, `--grants-dir`, `--grants-file`), `--admins`
+and extensions are refused by `grant revoke` and `grant create`, even for an
+`access:*` admin: edit the file or `--admins` instead. A grant created or a
+reload run with `--server` is in force when the command returns; one created
+without it reaches a running serve at its next datastore poll (default 30 s) in
+either `--grant-reload` mode, and `access reload` without `--server` reloads
+only the CLI's own copy.
 
 ## Integrations
 
@@ -608,6 +620,15 @@ This happens on the next refresh cycle. Transient errors (network timeouts,
 server errors) do not trigger revocation — existing groups are preserved until
 the next successful refresh.
 
+### Dashboard sign-in length
+
+A dashboard sign-in lasts while it is used: it ends after going unused for
+`--dashboard-idle-timeout` (env `SWAMP_DASHBOARD_IDLE_TIMEOUT`, config
+`auth.dashboard-idle-timeout`; default `24h`, from `1h` to `30d`) and 30 days
+after sign-in at the latest. The cookie survives a browser restart; logout ends
+the sign-in. A changed timeout applies to sign-ins made after it. Each browser
+signs in separately.
+
 ### SSO setup
 
 SSO is configured in your swamp-club organization settings. The IdP group
@@ -634,6 +655,10 @@ the repo (its stored type and tags), as serve does. `--field key=value`
 overrides a resolved field to simulate a resource or tag that does not exist
 yet. Settings a server is started with, such as `--restricted-model-types`, are
 only reflected with `--server`.
+
+A request no grant decides, made by a principal holding `admin` on `access:*`,
+is reported as `ALLOW (admin fallback)` naming the admin grant
+(`adminFallback: true` in JSON), as serve enforces it.
 
 ## Token Management
 

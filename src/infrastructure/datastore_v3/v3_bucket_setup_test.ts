@@ -381,3 +381,20 @@ Deno.test("restoreV3SeedMarker: puts back the seed a switch cleared, keeping the
     "is missing",
   );
 });
+
+Deno.test("inspectV3BucketTarget: a provider that says it holds v2 data is refused as the bucket layout is, and its own answer replaces the key probe", async () => {
+  for (const holds of [true, false]) {
+    const { provider: p, fetched } = provider();
+    const state = await inspectV3BucketTarget(
+      { ...p, holdsV2Data: () => Promise.resolve(holds) },
+      "@test/store",
+      "/repo",
+      undefined,
+    );
+    assertEquals(
+      state,
+      holds ? { kind: "refused", reason: "it holds v2 data" } : { kind: "new" },
+    );
+    assertEquals(fetched, [], "no bucket key was probed");
+  }
+});

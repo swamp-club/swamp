@@ -91,6 +91,7 @@ without it the default file is optional.
 | `--tag-requires-explicit-grant` / `auth.tag-requires-explicit-grant` | `SWAMP_TAG_REQUIRES_EXPLICIT_GRANT` | `false` | Opt-in; changes on reload |
 | `--steps-require-explicit-grant` / `auth.steps-require-explicit-grant` | `SWAMP_STEPS_REQUIRE_EXPLICIT_GRANT` | `false` | Opt-in; changes on reload, at a run's next step |
 | `--group-refresh-interval` / `auth.group-refresh-interval` | `SWAMP_GROUP_REFRESH_INTERVAL` | 4 h | OAuth only; `0` disables |
+| `--dashboard-idle-timeout` / `auth.dashboard-idle-timeout` | `SWAMP_DASHBOARD_IDLE_TIMEOUT` | 24 h | How long a dashboard session may go unused; 1 h to 30 d. Stored on each session when it is created, so a change, including on reload, applies to sessions created after it |
 | `--grants-file`, `--grants-dir`, `--grant-reload` | `SWAMP_GRANTS_FILE`, `_DIR` | unset, unset, `manual` | Relative paths resolve against the repository, from any source; `auto` starts a `GrantsDirectoryPoller` (30 s); `manual` holds grant-file changes until `access reload`, while a grant or group behavior run through serve applies before it is answered; a source startup would refuse (invalid, unreadable or missing) keeps its stored grants. All three change on reload (see Reload) |
 | `--no-schedule` / `schedule` | — | `true` | Disables cron triggers. A reload turns scheduling on or off: off drains the scheduler (queued runs stay pending for replay, runs in flight finish), on builds a new one with the file's triggers. A reload that arrives before boot has replayed pending runs is reported as not applied, and the next reload applies it |
 | `--max-concurrent-scheduled-runs` / `max-concurrent-scheduled-runs` | `SWAMP_MAX_CONCURRENT_SCHEDULED_RUNS` | `1` | Scheduled runs in flight at once; a workflow never overlaps itself. Separate from `--max-concurrent-runs`. A reload applies it: a raised limit starts queued runs at once, a lowered one stops no run in flight |
@@ -259,7 +260,7 @@ Everything below shares the one listener, dispatched in table order
 | HTTP GET | `/api/v1/cluster/instances`, `/api/v1/serve/config` | admin (`authenticateAdmin`, `src/serve/admin_auth.ts`) | Heartbeat roster, redacted merged options |
 | HTTP GET | `/internal/runs?limit=&offset=` | admin; 404 unless `--enable-internal-api` | Full run-tracker history |
 | HTTP POST | `/auth/device`, `/auth/device/token` | none (IP burst limit) | OAuth device grant, mode `oauth` only (`src/serve/device_auth_handler.ts`) |
-| HTTP | `/auth/dashboard/session` | same-origin browser session (its own guess limit, not the IP burst) | Dashboard session status, manual-token exchange and logout. It sets or clears the host-only `HttpOnly`, `SameSite=Strict` cookie, which holds an opaque control-plane session id; TLS deployments also set `Secure`. Every serve names it `swamp-dashboard-session` with `Path=/`, except a workspace a serve host runs, which names it for its address path and scopes it there (`src/serve/dashboard_session_cookie.ts`). |
+| HTTP | `/auth/dashboard/session` | same-origin browser session (its own guess limit, not the IP burst) | Dashboard session status, manual-token exchange and logout. It sets or clears the host-only `HttpOnly`, `SameSite=Strict` cookie, which holds an opaque control-plane session id and a `Max-Age` running to the session's 30-day end; TLS deployments also set `Secure`. Every serve names it `swamp-dashboard-session` with `Path=/`, except a workspace a serve host runs, which names it for its address path and scopes it there (`src/serve/dashboard_session_cookie.ts`). |
 | HTTP POST | `/auth/dashboard/device`, `/auth/dashboard/device/token` | same-origin browser session (IP burst limit) | Browser OAuth device grant. Completion sets the dashboard session cookie and returns no server token; the CLI device-auth JSON contract remains unchanged. |
 | HTTP POST | `/auth/sign-in-code/redeem` | none: the code is the credential | A host's root only: a workspace redeems a sign-in code for who it was issued to (`src/serve/sign_in_code_redeem_handler.ts`; see [serve workspaces](../surfaces/serve-workspaces.md#sign-in)) |
 | HTTP POST | `/auth/exchange` | none (IP burst limit; refused codes counted per address) | A host's workspace given `--root-address` and a route to it that it trusts (see [serve workspaces](../surfaces/serve-workspaces.md#sign-in)), in mode `token` or `oauth`: trades a root's sign-in code for a server token of its own (`src/serve/auth_exchange_handler.ts`); any other serve answers 404 `exchange_not_offered` |
@@ -2712,7 +2713,25 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   Sessions are control-plane records shared by every serve replica in a
   namespace, so a load balancer may route a tab's requests to different
   instances. A record contains the origin plus the server-token name and mint
-  timestamp, never its bearer secret; it expires after eight hours, is deleted
+  timestamp, never its bearer secret, and is never rewritten: its `expiresAt`
+  is 30 days after creation. Within that, a session ends once it goes unused
+  for its idle window (`--dashboard-idle-timeout`, 24 hours by default, fixed
+  on the record at creation so every replica agrees). Each request that
+  resolves the session from its own origin slides the window forward, writing
+  at most once an hour (or a tenth of the window, if shorter) to a separate
+  `dashboard-sessions/seen/<id>` key, never to the record, so a slide racing a
+  logout cannot bring the session back; a failed slide write is logged and the
+  request still proceeds. An open dashboard socket slides the window on a timer
+  (every 15 minutes, or a tenth of the window), so an idle window shorter than
+  the socket's eight-hour lifetime never signs out a dashboard in use. A
+  session's capacity slot is stamped with its absolute end; a session that went
+  unused frees its slot when it is next read, and a new session may take the
+  slot of one whose record shows it ended, never of one whose record is not
+  written yet. The cookie carries a `Max-Age` up to the
+  30-day end, so a browser restart keeps the sign-in. Revoking a user on
+  swamp-club ends the session at the next group refresh (4 hours by default),
+  when the server token is revoked. During a rolling upgrade, a replica that
+  predates idle windows enforces only the 30-day end. A session is deleted
   on logout or a permanently failed token check, and the control plane admits
   at most 10,000 active records through fixed shared slots. A token may retain
   at most 100 sessions; creating another evicts its oldest session rather than

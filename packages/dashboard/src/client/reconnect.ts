@@ -22,7 +22,7 @@ export const BASE_DELAY_MS = 500;
 /** No retry waits longer than this. */
 export const MAX_DELAY_MS = 30_000;
 
-/** Serve closes a session after its 8-hour limit; reconnecting re-authenticates. */
+/** Serve closes a socket after 8 hours; reconnecting re-authenticates it. */
 export const SESSION_EXPIRED_CLOSE_CODE = 4002;
 /** Serve closes a session whose principal or token was revoked. */
 export const PRINCIPAL_REVOKED_CLOSE_CODE = 4003;

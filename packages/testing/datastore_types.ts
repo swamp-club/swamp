@@ -501,6 +501,19 @@ export interface DatastoreControlPlaneStore {
  * writing binds no namespace and never touches `<namespace>/_control/`.
  * `assertWritableDatastoreControlPlaneStoreConformance` checks an
  * implementation.
+ *
+ * What a v3 datastore relies on:
+ * - `put`, `putIfAbsent` and `delete` are durable before they resolve, and a
+ *   later `get` from any handle sees them. On a replicated store, acknowledge
+ *   only after a majority (MongoDB: `w: "majority"` with
+ *   `readConcern: "majority"`, or primary reads), or the writer lease's
+ *   fencing can fork after a failover. No suite can detect this.
+ * - A value can be up to 64 KiB, and a key up to 512 bytes of printable ASCII,
+ *   a relative path with no leading `/`.
+ * - `list(prefix)` matches the prefix's literal characters; a regex-based
+ *   store escapes it (keys contain `.`).
+ *
+ * Failed writes swamp retries: see {@link DatastoreWriteErrorShape}.
  */
 export interface WritableDatastoreControlPlaneStore
   extends DatastoreControlPlaneStore {
@@ -516,6 +529,23 @@ export interface WritableDatastoreControlPlaneStore
   delete(key: string): Promise<void>;
   /** The keys under `_control/<prefix>`, relative to `_control/`. */
   list(prefix: string): Promise<string[]>;
+}
+
+/**
+ * The shape of a write failure swamp retries, on this store and on
+ * {@link DatastoreStorage}. Swamp reads it from the thrown error or from any
+ * error in its `cause` chain, up to five deep, beside the AWS and Google SDK
+ * shapes. Any other failure is not retried.
+ */
+export interface DatastoreWriteErrorShape {
+  /**
+   * `429`: rate limited. `503`: unavailable; a `putIfAbsent` that failed this
+   * way may have landed, so swamp reads the key back before counting it as
+   * lost. A backend without HTTP statuses maps its transient failures to
+   * these two.
+   */
+  readonly status?: number;
+  readonly cause?: unknown;
 }
 
 /**
@@ -565,8 +595,10 @@ export interface DatastoreProvider {
   readonly datastoreWideLease?: boolean;
   /**
    * Return the `storage/1` chunk storage for a v3 datastore, scoped to the
-   * datastore root. Optional; swamp does not call it yet. Check an
-   * implementation with `assertStorageConformance`.
+   * datastore root. Optional for a datastore that never hosts v3; a v3
+   * datastore requires it, with `list` and `delete`. Check an implementation
+   * with `assertStorageConformance`, and the whole provider with
+   * `assertV3HostingConformance`.
    */
   storage?(): DatastoreStorage;
   /**
@@ -585,8 +617,11 @@ export interface DatastoreProvider {
    * Swamp shows the thrown message to the user, so keep config values and
    * secrets out of it.
    *
-   * Optional; swamp does not call it yet. Check an implementation with
-   * `assertReplicaTargetConformance`.
+   * Optional, and paired with `replicaPaths()`: declare both only when
+   * Litestream can write your store directly (S3, GCS). Declare neither and
+   * swamp ships the v3 replica through `storage()` and the control-plane store
+   * itself. Declaring one without the other is refused. Check an
+   * implementation with `assertReplicaTargetConformance`.
    */
   replicaTarget?(): V3ReplicaTarget;
 
@@ -598,12 +633,38 @@ export interface DatastoreProvider {
    * touches anything outside `<prefix>/_litestream/<fence>/`, and refuses a
    * fence that is not the 12-digit padded form.
    *
-   * Optional; swamp does not call it yet. Without it, a bucket replica keeps
-   * every old lineage's path and records, and chunk collection stays
-   * deferred while they are registered. Check an implementation with
-   * `assertReplicaPathConformance`.
+   * Optional, and paired with `replicaTarget()`: see there. Check an
+   * implementation with `assertReplicaPathConformance`.
    */
   replicaPaths?(): ReplicaPathStore;
+
+  /**
+   * Claims `namespace` for `repoId`; rejects when the slug is already
+   * claimed. Optional; a datastore that does not support namespaces omits it.
+   */
+  registerNamespace?(
+    datastorePath: string,
+    namespace: string,
+    repoId: string,
+  ): Promise<void>;
+
+  /**
+   * The namespaces registered on the datastore; an empty array means none
+   * (solo mode). Optional, but `datastore setup --format 3` refuses a
+   * provider without it, so a v3 datastore requires it.
+   */
+  listNamespaces?(datastorePath: string): Promise<string[]>;
+
+  /**
+   * Whether the datastore this config names already holds v2 data. Optional.
+   * `datastore setup --format 3` refuses a datastore that does, as it would
+   * otherwise hide that data. Without it, setup reads the bucket layout's v2
+   * index keys (`.datastore-index.json`, `_index/_meta.json`) through the
+   * sync service's `fetchContent`; implement it when your v2 data is stored
+   * any other way. Scope it to exactly what the config names, as the v3 stores
+   * are.
+   */
+  holdsV2Data?(datastorePath: string): Promise<boolean>;
 }
 
 /**
@@ -655,8 +716,13 @@ export type V3ReplicaTarget =
 /** What a {@link DatastoreStorage} supports. */
 export interface StorageCapabilities {
   /**
-   * The largest chunk the backend stores, in bytes. Swamp cuts chunks of
-   * `min(16 MiB, maxChunkBytes)`.
+   * The largest chunk `put` stores in one atomic write, in bytes. A put of
+   * exactly this many bytes must succeed whole; a larger one must reject,
+   * never be skipped. Swamp cuts chunks of `min(16 MiB, maxChunkBytes)`, and
+   * splits a bridged replica's files by it. A bridged v3 host (no
+   * `replicaTarget()`) must declare at least 4 MiB: a replica file's record
+   * names every chunk within a 64 KiB control-plane value, so item-limited
+   * stores (around 400 KB) are not supported yet.
    */
   readonly maxChunkBytes: number;
   /**
@@ -682,7 +748,13 @@ export interface StoredChunk {
  * unnamespaced datastore (solo, or a team datastore with no namespace).
  * `sha256` is 64 lowercase hex characters. Swamp verifies every chunk it
  * reads, so the storage need not hash anything. Every method must reject
- * when `signal` aborts.
+ * when `signal` aborts. Failed writes swamp retries: see
+ * {@link DatastoreWriteErrorShape}.
+ *
+ * `put` is durable before it resolves, as the control-plane store's writes
+ * are. The storage accepts any namespace swamp passes, including the reserved
+ * `_replica` that holds a bridged v3 replica's bytes, and never filters or
+ * special-cases one.
  */
 export interface DatastoreStorage {
   readonly contract: "storage/1";

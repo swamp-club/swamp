@@ -40,6 +40,9 @@ export const CONTROL_PLANE_NOT_CARRIED_PREFIXES: readonly string[] = [
   "quarantine-accepted/",
   "quarantine-discarded/",
   "quarantine-content/",
+  // a bridged v3 replica's identity and file records: the replica stays with
+  // the datastore whose storage() holds its bytes
+  "replica/",
 ];
 
 /** written by serve's import into the checkout it moved; the checkout's own */

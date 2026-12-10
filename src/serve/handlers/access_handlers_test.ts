@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { AccessCheckReplySchema } from "../reply_schemas.ts";
 import {
   assert,
   assertEquals,
@@ -1957,4 +1958,70 @@ Deno.test("handleAccessTokenReveal: read on access:token does not reveal a token
     MONITOR,
   );
   assertEquals(JSON.parse(socket.sent[0]).error.code, "unauthorized");
+});
+
+const ADMIN_ON_ACCESS = makeGrant({
+  actions: ["admin"],
+  resource: { kind: "access", pattern: "*" },
+});
+
+Deno.test("handleAccessCanI: a request no grant decides reports the admin fallback for an access:* admin", async () => {
+  const socket = createMockSocket();
+  const ctx = createPolicyCtx([ADMIN_ON_ACCESS], true);
+
+  await handleAccessCanI(
+    socket,
+    ctx,
+    "req-1",
+    { action: "run", resource: "workflow:@acme/deploy" },
+    RESUMER,
+  );
+
+  const payload = JSON.parse(socket.sent[0]).payload;
+  assertEquals(payload.decisions.length, 1);
+  assertEquals(payload.decisions[0].effect, "allow");
+  assertEquals(payload.decisions[0].grantId, ADMIN_ON_ACCESS.id);
+  assertEquals(payload.decisions[0].adminFallback, true);
+});
+
+Deno.test("handleAccessCanI: a listing carries adminFallback only for an access:* admin", async () => {
+  const admin = createMockSocket();
+  await handleAccessCanI(
+    admin,
+    createPolicyCtx([ADMIN_ON_ACCESS], true),
+    "req-1",
+    {},
+    RESUMER,
+  );
+  assertEquals(JSON.parse(admin.sent[0]).payload.adminFallback, true);
+
+  const plain = createMockSocket();
+  await handleAccessCanI(
+    plain,
+    createPolicyCtx([makeGrant()], true),
+    "req-2",
+    {},
+    RESUMER,
+  );
+  assertEquals("adminFallback" in JSON.parse(plain.sent[0]).payload, false);
+});
+
+Deno.test("handleAccessCheck: reports the admin fallback for a subject holding admin on access:*", async () => {
+  const socket = createMockSocket();
+  const ctx = createPolicyCtx([ADMIN_ON_ACCESS], true);
+
+  await handleAccessCheck(socket, ctx, "req-1", {
+    subject: "user:resumer",
+    action: "run",
+    resource: "workflow:@acme/deploy",
+  }, RESUMER);
+
+  const decisions = JSON.parse(socket.sent[0]).payload.decisions;
+  assertEquals(decisions.length, 1);
+  assertEquals(decisions[0].adminFallback, true);
+  assertEquals(
+    AccessCheckReplySchema.parse(JSON.parse(socket.sent[0]).payload)
+      .decisions[0].adminFallback,
+    true,
+  );
 });

@@ -302,10 +302,10 @@ const datastoreSetupExtensionCommand = withRemoteOptions(
     .option(
       "--format <format:integer>",
       "Datastore format: 3 (the default; 2 with --server) or 2. Format 3 " +
-        "is the v3 commit log, replicated " +
-        "to the bucket through Litestream. Format 3 needs " +
+        "is the v3 commit log, replicated through Litestream. Format 3 " +
+        "needs a datastore extension that hosts v3 (on S3 and GCS, " +
         "@swamp/s3-datastore or @swamp/gcs-datastore " +
-        `${V3_BUCKET_MIN_EXTENSION_VERSION} or later, installed and pinned in ` +
+        `${V3_BUCKET_MIN_EXTENSION_VERSION} or later), installed and pinned in ` +
         "the lockfile (run `swamp extension pull <type>` first, or " +
         "`swamp extension update <type>` if it is installed), a new, empty " +
         "bucket prefix and a " +

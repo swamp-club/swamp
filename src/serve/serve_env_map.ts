@@ -48,6 +48,7 @@ export const SERVE_ENV_MAP: Readonly<Record<string, string>> = {
   tokenGcInterval: "SWAMP_TOKEN_GC_INTERVAL",
   tokenGcGracePeriod: "SWAMP_TOKEN_GC_GRACE_PERIOD",
   groupRefreshInterval: "SWAMP_GROUP_REFRESH_INTERVAL",
+  dashboardIdleTimeout: "SWAMP_DASHBOARD_IDLE_TIMEOUT",
   maxConcurrentRuns: "SWAMP_MAX_CONCURRENT_RUNS",
   minWorkers: "SWAMP_MIN_WORKERS",
   maxConcurrentScheduledRuns: "SWAMP_MAX_CONCURRENT_SCHEDULED_RUNS",

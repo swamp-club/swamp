@@ -48,6 +48,10 @@ import {
 } from "../../serve/oauth_client_secret_source.ts";
 import { OAUTH_CLIENT_SECRET_ENV } from "../../domain/auth/auth_credentials.ts";
 import { SERVE_ENV_MAP } from "../../serve/serve_env_map.ts";
+import {
+  DASHBOARD_SESSION_IDLE_MS,
+  DASHBOARD_SESSION_MAX_MS,
+} from "../../serve/dashboard_session_store.ts";
 import { join, resolve } from "@std/path";
 import type { RepoMarkerData } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import {
@@ -232,6 +236,12 @@ export function collectServeExtraArgs(options: AnyOptions): string[] {
     args.push(
       "--group-refresh-interval",
       options.groupRefreshInterval as string,
+    );
+  }
+  if (options.dashboardIdleTimeout) {
+    args.push(
+      "--dashboard-idle-timeout",
+      options.dashboardIdleTimeout as string,
     );
   }
   if (options.trustProxy) {
@@ -551,6 +561,27 @@ export function parseWebhookRoutesPoll(
 
 const DEFAULT_GROUP_REFRESH_MS = 4 * 60 * 60 * 1000;
 
+const MIN_DASHBOARD_IDLE_MS = 60 * 60 * 1000;
+
+export function parseDashboardIdleTimeout(raw: string | undefined): number {
+  if (raw === undefined) return DASHBOARD_SESSION_IDLE_MS;
+  const outOfRange = new UserError(
+    `--dashboard-idle-timeout must be between 1h and 30d; got ${raw}`,
+  );
+  let ms: number;
+  try {
+    ms = parseTimeout(raw, "--dashboard-idle-timeout");
+  } catch (error) {
+    // zero parses as a duration but is refused as not positive; name the range instead
+    if (/^\s*0+[a-z]*\s*$/i.test(raw)) throw outOfRange;
+    throw error;
+  }
+  if (ms < MIN_DASHBOARD_IDLE_MS || ms > DASHBOARD_SESSION_MAX_MS) {
+    throw outOfRange;
+  }
+  return ms;
+}
+
 export function parseContinuationSweepInterval(
   raw: string | undefined,
 ): number {
@@ -641,6 +672,7 @@ export interface ServeStartupSettings {
   tokenGcSettings: TokenGcSettings;
   /** 0 when group refresh is off */
   groupRefreshMs: number;
+  dashboardIdleMs: number;
   dispatchEnvAllow?: readonly string[];
   reservedWorkerLabels: readonly string[];
   maxConcurrentRuns?: number;
@@ -773,6 +805,10 @@ export function resolveServeStartupSettings(
     );
   }
 
+  const dashboardIdleMs = parseDashboardIdleTimeout(
+    merged.dashboardIdleTimeout,
+  );
+
   const maxConcurrentRuns = merged.maxConcurrentRuns;
   if (
     maxConcurrentRuns !== undefined &&
@@ -868,6 +904,7 @@ export function resolveServeStartupSettings(
     maxSignalWaitTimeoutSeconds,
     tokenGcSettings,
     groupRefreshMs,
+    dashboardIdleMs,
     ...(dispatchEnvAllow !== undefined ? { dispatchEnvAllow } : {}),
     reservedWorkerLabels,
     maxConcurrentRuns,

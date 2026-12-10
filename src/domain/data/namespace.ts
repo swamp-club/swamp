@@ -150,6 +150,11 @@ export function isForeignToReader(
   return namespace !== "" || reader.readsSoloNamespace;
 }
 
+/** the catalog also holds rows pulled from other namespaces; own-record reads must carry this */
+export function ownNamespaceTerm(namespace: string): string {
+  return `ns == ${JSON.stringify(namespace)}`;
+}
+
 export interface NamespacedModelName {
   readonly namespace: string | undefined;
   readonly modelName: string;

@@ -24,10 +24,13 @@ import { generateOpaqueToken } from "../domain/remote/session_credential.ts";
 const SESSION_KEY_PREFIX = "dashboard-sessions/";
 const TOKEN_INDEX_PREFIX = `${SESSION_KEY_PREFIX}by-token/`;
 const SLOT_KEY_PREFIX = `${SESSION_KEY_PREFIX}slots/`;
+const SEEN_KEY_PREFIX = `${SESSION_KEY_PREFIX}seen/`;
 const SESSION_ID_PATTERN = /^[a-f0-9]{64}$/;
 const MAX_SLOT_PROBES = 64;
 
-export const DASHBOARD_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+export const DASHBOARD_SESSION_IDLE_MS = 24 * 60 * 60 * 1000;
+export const DASHBOARD_SESSION_MAX_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_TOUCH_INTERVAL_MS = 60 * 60 * 1000;
 export const MAX_DASHBOARD_SESSIONS = 10_000;
 export const MAX_DASHBOARD_SESSIONS_PER_TOKEN = 100;
 
@@ -38,6 +41,8 @@ const DashboardSessionSchema = z.object({
   origin: z.string().url(),
   createdAt: z.string().datetime(),
   expiresAt: z.string().datetime(),
+  // fixed at creation so every replica agrees whatever its own setting
+  idleMs: z.number().int().positive().optional(),
 });
 
 const DashboardSessionTokenIndexSchema = z.object({
@@ -49,10 +54,14 @@ const DashboardSessionSlotSchema = z.object({
   expiresAt: z.string().datetime(),
 });
 
+const DashboardSessionSeenSchema = z.object({
+  lastSeenAt: z.string().datetime(),
+});
+
 /**
  * holds a server-token reference and mint identity, never the bearer secret;
- * the server-token aggregate stays the authority for principal, policy
- * snapshot, expiry and revocation
+ * the server-token aggregate stays the authority for principal, policy,
+ * expiry and revocation. `expiresAt` is the absolute end; the record is never rewritten.
  */
 export type DashboardSession = z.infer<typeof DashboardSessionSchema>;
 
@@ -67,6 +76,8 @@ export interface DashboardSessionStore {
     origin: string,
   ): Promise<DashboardSession>;
   get(id: string): Promise<DashboardSession | null>;
+  /** slides the idle end forward; never past `expiresAt` */
+  touch(session: DashboardSession): Promise<void>;
   delete(id: string): Promise<void>;
 }
 
@@ -79,7 +90,9 @@ export class DashboardSessionCapacityError extends Error {
 
 export interface ControlPlaneDashboardSessionStoreOptions {
   readonly now?: () => number;
-  readonly ttlMs?: number;
+  /** read at each create, so a reloaded setting applies to new sessions */
+  readonly idleMs?: number | (() => number);
+  readonly maxMs?: number;
   readonly capacity?: number;
   readonly maxSessionsPerToken?: number;
 }
@@ -92,7 +105,8 @@ export class ControlPlaneDashboardSessionStore
   implements DashboardSessionStore {
   readonly #store: ControlPlaneStore;
   readonly #now: () => number;
-  readonly #ttlMs: number;
+  readonly #idleMs: () => number;
+  readonly #maxMs: number;
   readonly #capacity: number;
   readonly #maxSessionsPerToken: number;
 
@@ -102,7 +116,9 @@ export class ControlPlaneDashboardSessionStore
   ) {
     this.#store = store;
     this.#now = options?.now ?? Date.now;
-    this.#ttlMs = options?.ttlMs ?? DASHBOARD_SESSION_TTL_MS;
+    const idleMs = options?.idleMs ?? DASHBOARD_SESSION_IDLE_MS;
+    this.#idleMs = typeof idleMs === "function" ? idleMs : () => idleMs;
+    this.#maxMs = options?.maxMs ?? DASHBOARD_SESSION_MAX_MS;
     this.#capacity = options?.capacity ?? MAX_DASHBOARD_SESSIONS;
     this.#maxSessionsPerToken = options?.maxSessionsPerToken ??
       MAX_DASHBOARD_SESSIONS_PER_TOKEN;
@@ -119,7 +135,8 @@ export class ControlPlaneDashboardSessionStore
       tokenCreatedAt: identity.tokenCreatedAt,
       origin,
       createdAt: new Date(now).toISOString(),
-      expiresAt: new Date(now + this.#ttlMs).toISOString(),
+      expiresAt: new Date(now + this.#maxMs).toISOString(),
+      idleMs: this.#idleMs(),
     };
     await this.#evictOverflowForToken(identity.tokenName);
     const slot = await this.#reserveSlot(session);
@@ -156,11 +173,38 @@ export class ControlPlaneDashboardSessionStore
       await this.#store.delete(key);
       return null;
     }
-    if (Date.parse(session.expiresAt) <= this.#now()) {
+    const now = this.#now();
+    if (Date.parse(session.expiresAt) <= now) {
       await this.#deleteSession(session, false);
       return null;
     }
+    if (this.#idleEnd(session, await this.#lastSeen(session.id)) <= now) {
+      // its slot is stamped with the absolute end, so nothing else frees it
+      await this.#deleteSession(session);
+      return null;
+    }
     return session;
+  }
+
+  async touch(session: DashboardSession): Promise<void> {
+    const now = this.#now();
+    const target = this.#idleEnd(session, now);
+    const current = this.#idleEnd(session, await this.#lastSeen(session.id));
+    if (current <= now) return;
+    const idleMs = session.idleMs ?? DASHBOARD_SESSION_IDLE_MS;
+    if (target - current < Math.min(MAX_TOUCH_INTERVAL_MS, idleMs / 10)) {
+      return;
+    }
+    await this.#store.put(
+      this.#seenKey(session.id),
+      new TextEncoder().encode(
+        JSON.stringify({ lastSeenAt: new Date(now).toISOString() }),
+      ),
+    );
+    // a delete that raced this touch leaves keys that grant nothing; drop them
+    if (await this.#store.get(this.#key(session.id)) === null) {
+      await this.#store.delete(this.#seenKey(session.id));
+    }
   }
 
   async delete(id: string): Promise<void> {
@@ -204,6 +248,31 @@ export class ControlPlaneDashboardSessionStore
     return `${SESSION_KEY_PREFIX}${id}`;
   }
 
+  #seenKey(id: string): string {
+    return `${SEEN_KEY_PREFIX}${id}`;
+  }
+
+  /** a missing or malformed seen key counts from creation, which only shortens */
+  async #lastSeen(id: string): Promise<number | null> {
+    const raw = await this.#store.get(this.#seenKey(id));
+    if (raw === null) return null;
+    try {
+      const seen = DashboardSessionSeenSchema.parse(
+        JSON.parse(new TextDecoder().decode(raw)),
+      );
+      const at = Date.parse(seen.lastSeenAt);
+      return Number.isNaN(at) ? null : at;
+    } catch {
+      return null;
+    }
+  }
+
+  #idleEnd(session: DashboardSession, lastSeen: number | null): number {
+    const from = lastSeen ?? Date.parse(session.createdAt);
+    const idleMs = session.idleMs ?? DASHBOARD_SESSION_IDLE_MS;
+    return Math.min(from + idleMs, Date.parse(session.expiresAt));
+  }
+
   async #reserveSlot(session: DashboardSession): Promise<number | null> {
     const encoded = new TextEncoder().encode(JSON.stringify({
       id: session.id,
@@ -217,7 +286,7 @@ export class ControlPlaneDashboardSessionStore
       if (this.#store.putIfAbsent) {
         if (await this.#store.putIfAbsent(key, encoded)) return slot;
         const existing = await this.#store.get(key);
-        if (existing === null || !this.#isExpiredSlot(existing)) continue;
+        if (existing === null || !await this.#isReclaimable(existing)) continue;
         await this.#reclaimExpiredSlot(slot, existing);
         if (await this.#store.putIfAbsent(key, encoded)) return slot;
       } else {
@@ -226,13 +295,24 @@ export class ControlPlaneDashboardSessionStore
           await this.#store.put(key, encoded);
           return slot;
         }
-        if (!this.#isExpiredSlot(existing)) continue;
+        if (!await this.#isReclaimable(existing)) continue;
         await this.#reclaimExpiredSlot(slot, existing);
         await this.#store.put(key, encoded);
         return slot;
       }
     }
     return null;
+  }
+
+  /** a slot is stamped with its session's absolute end, so idle ends are read live */
+  async #isReclaimable(data: Uint8Array): Promise<boolean> {
+    if (this.#isExpiredSlot(data)) return true;
+    const slot = DashboardSessionSlotSchema.parse(
+      JSON.parse(new TextDecoder().decode(data)),
+    );
+    // a missing record may be a create still in flight, so only an ended one counts
+    if (await this.#store.get(this.#key(slot.id)) === null) return false;
+    return await this.get(slot.id) === null;
   }
 
   #isExpiredSlot(data: Uint8Array): boolean {
@@ -258,6 +338,7 @@ export class ControlPlaneDashboardSessionStore
       await this.#deleteSlotIfUnchanged(slot, data);
       return;
     }
+    await this.#store.delete(this.#seenKey(expiredSlot.id));
     const rawSession = await this.#store.get(this.#key(expiredSlot.id));
     if (rawSession !== null) {
       let session: DashboardSession;
@@ -293,6 +374,7 @@ export class ControlPlaneDashboardSessionStore
     releaseSlot = true,
   ): Promise<void> {
     await this.#store.delete(this.#key(session.id));
+    await this.#store.delete(this.#seenKey(session.id));
     const indexKey = this.#tokenIndexKey(session.tokenName, session.id);
     const index = await this.#store.get(indexKey);
     await this.#store.delete(indexKey);
@@ -307,10 +389,10 @@ export class ControlPlaneDashboardSessionStore
         JSON.parse(new TextDecoder().decode(slotData)),
       );
       if (slotRecord.id === session.id) {
-        await this.#store.delete(this.#slotKey(slot));
+        await this.#deleteSlotIfUnchanged(slot, slotData);
       }
     } catch {
-      // A malformed index can only retain a slot until its backing session TTL.
+      // A malformed index can only retain a slot until its session's absolute end.
     }
   }
 

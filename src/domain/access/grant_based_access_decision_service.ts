@@ -27,6 +27,7 @@ import type {
   AccessPrincipal,
   AccessResource,
 } from "./access_decision_service.ts";
+import { adminFallbackDecision } from "./access_decision_service.ts";
 import type { Action } from "./action.ts";
 import { clientConditionValue, integrationOfClient } from "./client.ts";
 import type { IntegrationLookup } from "./integration_directory.ts";
@@ -765,6 +766,17 @@ export class GrantBasedAccessDecisionService implements AccessDecisionService {
     ) {
       const builtin = serviceTriggerDefault(principal, action, resource);
       if (builtin) return [builtin];
+    }
+    // reported exactly when serve falls back: a pending deny does not stop it
+    if (
+      denyDecisions.length === 0 && allowDecisions.length === 0 &&
+      pendingAllows.length === 0 &&
+      this.decide(principal, action, resource) === null
+    ) {
+      const fallback = adminFallbackDecision(this, principal);
+      if (fallback) {
+        return [{ ...fallback, adminFallback: true }, ...pendingDenies];
+      }
     }
     return [
       ...denyDecisions,

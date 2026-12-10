@@ -958,6 +958,8 @@ function formatRefusal(detail: string): Error {
   );
 }
 
+const MAX_IN_MEMORY_CHUNK_BYTES = 16 * 1024 * 1024;
+
 /**
  * Creates an in-memory remote datastore. Connect one sync service per
  * simulated machine; they share the remote's content.
@@ -2603,7 +2605,10 @@ function createChunkStorage(mutate: (objectKey: string) => void):
     new Promise((resolve) => resolve(fn()));
   const storage: DatastoreStorage = {
     contract: "storage/1",
-    capabilities: () => ({ maxChunkBytes: 16 * 1024 * 1024, touch: true }),
+    capabilities: () => ({
+      maxChunkBytes: MAX_IN_MEMORY_CHUNK_BYTES,
+      touch: true,
+    }),
     has: (namespace, hashes, signal) =>
       settle(() => {
         signal.throwIfAborted();
@@ -2612,6 +2617,9 @@ function createChunkStorage(mutate: (objectKey: string) => void):
     put: (namespace, sha256, bytes, signal) =>
       settle(() => {
         signal.throwIfAborted();
+        if (bytes.byteLength > MAX_IN_MEMORY_CHUNK_BYTES) {
+          throw new Error("a chunk larger than maxChunkBytes is refused");
+        }
         mutate(objectKey(namespace, sha256));
         chunks.set(key(namespace, sha256), {
           bytes: bytes.slice(),

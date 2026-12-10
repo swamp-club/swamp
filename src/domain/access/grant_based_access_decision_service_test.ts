@@ -3208,3 +3208,87 @@ Deno.test("readAccessFingerprint: changes when remembered memberships change", (
   const after = service.readAccessFingerprint(makePrincipal("adam"), []);
   assertEquals(before === after, false);
 });
+
+const ADMIN_ON_ACCESS = makeGrant({
+  actions: ["admin"],
+  resource: { kind: "access", pattern: "*" },
+});
+
+Deno.test("explain: reports the admin fallback when no grant decides and the principal holds admin on access:*", () => {
+  const service = new GrantBasedAccessDecisionService(
+    new PolicySnapshot([ADMIN_ON_ACCESS], [], celEvaluator),
+  );
+  const decisions = service.explain(
+    makePrincipal("adam"),
+    "run",
+    makeResource(),
+  );
+  assertEquals(decisions.length, 1);
+  assertEquals(decisions[0].effect, "allow");
+  assertEquals(decisions[0].grantId, ADMIN_ON_ACCESS.id);
+  assertEquals(decisions[0].adminFallback, true);
+  assertEquals(
+    service.decide(makePrincipal("adam"), "run", makeResource()),
+    null,
+  );
+});
+
+Deno.test("explain: a deny beats the admin fallback", () => {
+  const deny = makeGrant({ effect: "deny", actions: ["run"] });
+  const service = new GrantBasedAccessDecisionService(
+    new PolicySnapshot([ADMIN_ON_ACCESS, deny], [], celEvaluator),
+  );
+  const decisions = service.explain(
+    makePrincipal("adam"),
+    "run",
+    makeResource(),
+  );
+  assertEquals(decisions.map((d) => [d.grantId, d.effect]), [[
+    deny.id,
+    "deny",
+  ]]);
+  assertEquals(decisions[0].adminFallback, undefined);
+});
+
+Deno.test("explain: a matching allow is reported as itself, not as the admin fallback", () => {
+  const allow = makeGrant({ actions: ["run"] });
+  const service = new GrantBasedAccessDecisionService(
+    new PolicySnapshot([ADMIN_ON_ACCESS, allow], [], celEvaluator),
+  );
+  const decisions = service.explain(
+    makePrincipal("adam"),
+    "run",
+    makeResource(),
+  );
+  assertEquals(decisions.map((d) => d.grantId), [allow.id]);
+  assertEquals(decisions[0].adminFallback, undefined);
+});
+
+Deno.test("explain: no admin fallback without admin on access:*", () => {
+  const narrow = makeGrant({
+    actions: ["admin"],
+    resource: { kind: "access", pattern: "swamp/app-approval" },
+  });
+  const service = new GrantBasedAccessDecisionService(
+    new PolicySnapshot([narrow], [], celEvaluator),
+  );
+  assertEquals(
+    service.explain(makePrincipal("adam"), "run", makeResource()),
+    [],
+  );
+});
+
+Deno.test("explain: a deny on admin access:* removes the fallback", () => {
+  const denyAdmin = makeGrant({
+    effect: "deny",
+    actions: ["admin"],
+    resource: { kind: "access", pattern: "*" },
+  });
+  const service = new GrantBasedAccessDecisionService(
+    new PolicySnapshot([ADMIN_ON_ACCESS, denyAdmin], [], celEvaluator),
+  );
+  assertEquals(
+    service.explain(makePrincipal("adam"), "run", makeResource()),
+    [],
+  );
+});

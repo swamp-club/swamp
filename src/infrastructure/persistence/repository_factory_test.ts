@@ -566,3 +566,53 @@ Deno.test("createRepositoryContext: a repository given its own catalog store syn
     catalogStore.close();
   }
 });
+
+Deno.test("writeCatalogExport: writes landing between pages neither drop a row nor leave the older copy of a replaced one", async () => {
+  const { store, cachePath, cleanup } = setupCatalogExportFixture();
+  let importDir: string | undefined;
+  let imported: CatalogStore | undefined;
+  try {
+    importDir = Deno.makeTempDirSync({ prefix: "swamp-export-import-" });
+    imported = new CatalogStore(join(importDir, "_catalog.db"));
+    const count = ITERATE_PAGE_SIZE + 10;
+    for (let i = 0; i < count; i++) {
+      store.upsert(makeRow({ data_name: `item-${i}`, id: `id-${i}` }));
+    }
+    // the export yields between pages, so in-process writes can land there
+    const iterateNamespace = store.iterateNamespace.bind(store);
+    store.iterateNamespace = function* (namespace) {
+      let read = 0;
+      for (const row of iterateNamespace(namespace)) {
+        yield row;
+        if (++read !== ITERATE_PAGE_SIZE) continue;
+        store.remove("test-ns", "test-model", "model-001", "item-3");
+        store.upsert(makeRow({ data_name: "item-1", id: "id-1", size: 9 }));
+      }
+    };
+
+    await writeCatalogExport(store, cachePath, "test-ns");
+    const exported = JSON.parse(
+      await Deno.readTextFile(
+        join(cachePath, "test-ns", ".catalog-export.json"),
+      ),
+    ) as CatalogRow[];
+
+    const names = new Set(exported.map((row) => row.data_name));
+    for (let i = 0; i < count; i++) {
+      assert(names.has(`item-${i}`), `item-${i} was exported`);
+    }
+    imported.bulkUpsertForeign("test-ns", exported);
+    const item1 = [...imported.iterateNamespace("test-ns")].filter((row) =>
+      row.data_name === "item-1"
+    );
+    assertEquals(item1.map((row) => row.size), [9]);
+  } finally {
+    imported?.close();
+    cleanup();
+    if (importDir !== undefined) {
+      try {
+        Deno.removeSync(importDir, { recursive: true });
+      } catch { /* Windows EBUSY */ }
+    }
+  }
+});

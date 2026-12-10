@@ -483,3 +483,74 @@ Deno.test("accessCanIRenderer log: a decision on the run says so in the headline
   } as AccessCanIResult);
   assertStringIncludes(withDeny[0], "(a deny depends on the run)");
 });
+
+Deno.test("accessCanIRenderer log: a specific check names the admin fallback", () => {
+  const output = captureRender("log", {
+    principal: "user:p",
+    decisions: [makeDecision({
+      grantId: "adm1n000-5678-abcd-ef01-234567890abc",
+      action: "admin",
+      resource: "access:*",
+      via: "user:p",
+      adminFallback: true,
+    })],
+    query: { action: "run", resource: "workflow:echo" },
+  });
+  assertEquals(output.length, 1);
+  assertStringIncludes(
+    output[0],
+    "ALLOW (admin fallback) — no grant decides run → workflow:echo",
+  );
+  assertStringIncludes(
+    output[0],
+    "user:p holds admin on access:* via grant adm1n000…",
+  );
+});
+
+Deno.test("accessCanIRenderer: a listing notes the admin fallback in log and json", () => {
+  const result: AccessCanIResult = {
+    principal: "user:p",
+    decisions: [
+      makeDecision({ action: "admin", resource: "access:*", via: "user:p" }),
+    ],
+    adminFallback: true,
+  };
+  const log = captureRender("log", result);
+  assertStringIncludes(
+    log.join("\n"),
+    "Admin on access:* allows every action that no grant above allows or denies.",
+  );
+  assertEquals(
+    JSON.parse(captureRender("json", result).join("\n")).adminFallback,
+    true,
+  );
+  const without = captureRender("json", {
+    ...result,
+    adminFallback: undefined,
+  });
+  assertEquals("adminFallback" in JSON.parse(without.join("\n")), false);
+});
+
+Deno.test("accessCanIRenderer log: an admin fallback still shows a pending deny and every matching grant", () => {
+  const output = captureRender("log", {
+    principal: "user:p",
+    decisions: [
+      makeDecision({
+        grantId: "adm1n000-5678-abcd-ef01-234567890abc",
+        via: "user:p",
+        adminFallback: true,
+      }),
+      makeDecision({
+        effect: "deny",
+        grantId: "pend1ng0-5678-abcd-ef01-234567890abc",
+        via: "user:p",
+        condition: 'run.initiatedBy == "user:p"',
+        dependsOn: ["run.initiatedBy"],
+      }),
+    ],
+    query: { action: "approve", resource: "workflow:echo" },
+  });
+  assertStringIncludes(output[0], "ALLOW (admin fallback)");
+  assertStringIncludes(output[0], "(a deny depends on the run)");
+  assertStringIncludes(output.join("\n"), "pend1ng0…");
+});

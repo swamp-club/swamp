@@ -188,6 +188,11 @@ async function holdsV2RootData(
   repoDir: string,
   signal: AbortSignal,
 ): Promise<boolean> {
+  // a backend whose v2 data is not the bucket layout says so itself
+  if (provider.holdsV2Data !== undefined) {
+    signal.throwIfAborted();
+    return await provider.holdsV2Data(provider.resolveDatastorePath(repoDir));
+  }
   const scratch = await Deno.makeTempDir({ prefix: "swamp-v3-setup-" });
   try {
     const service = provider.createSyncService?.(repoDir, scratch);
