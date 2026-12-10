@@ -4444,7 +4444,7 @@ export interface DetachedUploads {
 
 const PUSH_OVERRUN_HOLD_CAP_MS = 30_000;
 
-/** half the sync timeout, at most 30 s, so a push ends by 1.5x its timeout */
+/** a push past its deadline still ends by 1.5x its sync timeout */
 export function pushOverrunHoldMs(syncTimeoutMs: number): number {
   return Math.min(Math.floor(syncTimeoutMs / 2), PUSH_OVERRUN_HOLD_CAP_MS);
 }

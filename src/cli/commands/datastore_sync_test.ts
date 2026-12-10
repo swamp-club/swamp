@@ -120,8 +120,6 @@ Deno.test("publishesRecordedVersions: a sync, a confirmed push, or a script's pu
     );
   }
   assertEquals(publishesRecordedVersions("push", false, true), false);
-  // a script recovering from a crashed run runs a plain --push: it publishes
-  // under the behavior locks instead of being refused
   assertEquals(publishesRecordedVersions("push", false, false), true);
 });
 
@@ -129,13 +127,9 @@ Deno.test("pushConfirmed: a script's push that published what earlier runs left 
   const none = { published: 0, dropped: 0 };
   assertEquals(pushConfirmed(true, true, undefined), true);
   assertEquals(pushConfirmed(true, false, none), true);
-  // an interactive push without --yes stays a preview
   assertEquals(pushConfirmed(false, true, { published: 2, dropped: 0 }), false);
-  // a script's push with nothing left by earlier runs stays a preview
   assertEquals(pushConfirmed(false, false, undefined), false);
   assertEquals(pushConfirmed(false, false, none), false);
-  // a script's push that published, dropped or settled an earlier run's data
-  // completes, so its output is not a preview claiming nothing was uploaded
   assertEquals(pushConfirmed(false, false, { published: 3, dropped: 0 }), true);
   assertEquals(pushConfirmed(false, false, { published: 0, dropped: 1 }), true);
   assertEquals(
