@@ -3382,7 +3382,7 @@ export const serveCommand = new Command()
         }
         if (imported.tokenSecretsSkipped > 0) {
           logger.warn(
-            "Namespace {namespace} already holds token secrets, or an external-key marker, under a key that is not the datastore root's, so the root's {count} token secret(s) were not imported: they cannot be read under the namespace's key. A token created at the root before the namespace switch must be minted again in the namespace.",
+            "{count} token secret(s) at the datastore root were not imported into namespace {namespace}: the namespace or the root uses an external token key, which the import cannot re-encrypt with, or a secret did not decrypt under the root's key. Mint those tokens again in the namespace.",
             {
               namespace: serveNamespace,
               count: imported.tokenSecretsSkipped,

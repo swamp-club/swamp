@@ -153,15 +153,25 @@ Deno.test("root token secrets import: a token command before serve's first names
   });
 });
 
-Deno.test("root token secrets import: serve replaces a namespace key with no secrets beside it by the root's, so every old token reads", async () => {
+Deno.test("root token secrets import: serve keeps a stray namespace key and re-encrypts the root's token secrets under it, so every old token reads", async () => {
   await withBucket(async (bucket) => {
     await mintAtRoot(bucket.root);
     const stray = new ControlPlaneVaultProvider(bucket.namespaced);
     await stray.initialize();
+    const strayKey = await bucket.namespaced.get(
+      "token-secrets/encryption-key",
+    );
 
-    assertEquals(await serveBootImport(bucket), 3);
+    assertEquals(await serveBootImport(bucket), 2);
     assert(await bucket.namespaced.get(ROOT_IMPORT_SENTINEL) !== null);
+    assertEquals(
+      await bucket.namespaced.get("token-secrets/encryption-key"),
+      strayKey,
+    );
     await assertOldSecretsRead(bucket.namespaced);
+    for (const [name, value] of Object.entries(OLD_SECRETS)) {
+      assertEquals(await stray.get(name), value);
+    }
   });
 });
 
@@ -210,7 +220,7 @@ Deno.test("root token secrets import: a namespace that booted against an empty r
   });
 });
 
-Deno.test("root token secrets import: a namespace with its own tokens and no sentinel keeps them, leaving the root's behind", async () => {
+Deno.test("root token secrets import: a namespace with its own tokens and no sentinel keeps them, and serve imports the root's re-encrypted beside them", async () => {
   await withBucket(async (bucket) => {
     const own = new ControlPlaneVaultProvider(bucket.namespaced);
     await own.initialize();
@@ -223,35 +233,41 @@ Deno.test("root token secrets import: a namespace with its own tokens and no sen
       { datastoreConfig: bucket.config },
     );
     assertEquals(await provider.get("worker-token-own"), "own-secret");
+    assertEquals(
+      await bucket.namespaced.get("token-secrets/values/worker-token-wt"),
+      null,
+    );
 
     const read = await readRootControlPlane(bucket.root);
     const imported = await importRootControlPlane(
       read.records,
       bucket.namespaced,
     );
-    assertEquals(imported.tokenSecretsSkipped, 2);
+    assertEquals(imported.tokenSecretsSkipped, 0);
     assert(await bucket.namespaced.get(ROOT_IMPORT_SENTINEL) !== null);
     assertEquals(await provider.get("worker-token-own"), "own-secret");
+    await assertOldSecretsRead(bucket.namespaced);
   });
 });
 
-Deno.test("root token secrets import: a namespace an older serve booted against an empty root starts after another repository mints at the root", async () => {
+Deno.test("root token secrets import: a namespace an older serve booted against an empty root keeps its key after another repository mints at the root", async () => {
   await withBucket(async (bucket) => {
     const own = new ControlPlaneVaultProvider(bucket.namespaced);
     await own.initialize();
+    const ownKey = await bucket.namespaced.get("token-secrets/encryption-key");
     await mintAtRoot(bucket.root);
 
-    assertEquals(await serveBootImport(bucket), 3);
+    assertEquals(await serveBootImport(bucket), 2);
     const { provider } = await initializeControlPlaneVaultForCli(
       bucket.repoDir,
       bucket.syncService,
       { datastoreConfig: bucket.config },
     );
     await provider.put("worker-token-own", "own-secret");
-    assertEquals(await provider.get("worker-token-own"), "own-secret");
+    assertEquals(await own.get("worker-token-own"), "own-secret");
     assertEquals(
       await bucket.namespaced.get("token-secrets/encryption-key"),
-      await bucket.root.get("token-secrets/encryption-key"),
+      ownKey,
     );
   });
 });

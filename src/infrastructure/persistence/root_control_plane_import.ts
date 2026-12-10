@@ -18,10 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
-import {
-  classifyTokenKeyRecord,
-  tokenKeyRecordsCompatible,
-} from "../../domain/vaults/token_secrets_key.ts";
+import { reencryptTokenSecretRecord } from "../../domain/vaults/control_plane_vault_provider.ts";
+import { tokenKeyRecordsCompatible } from "../../domain/vaults/token_secrets_key.ts";
 
 /**
  * the writer lease and format marker are datastore-wide, one per datastore, so
@@ -70,7 +68,7 @@ export async function readRootControlPlane(
 
 export interface RootTokenSecretsImport {
   readonly created: number;
-  /** root token secrets left behind under a namespace key that cannot read them */
+  /** root token secrets that could not be re-encrypted under the namespace's key */
   readonly skipped: number;
 }
 
@@ -137,11 +135,12 @@ async function carryTokenSecrets(
   // go on only beside the root's key
   if (await createIfAbsent(namespaced, TOKEN_SECRETS_KEY, rootKey)) {
     created++;
-  } else if (!await holdsCompatibleKey(namespaced, rootKey)) {
-    if (values.length === 0) return NOTHING;
-    const replaced = await replaceEmptyCoLocatedKey(namespaced, rootKey);
-    if (replaced === undefined) return { created: 0, skipped: values.length };
-    created += replaced;
+  } else {
+    const held = await namespaced.get(TOKEN_SECRETS_KEY);
+    if (held === null) return { created: 0, skipped: values.length };
+    if (!tokenKeyRecordsCompatible(held, rootKey)) {
+      return await reencryptIntoNamespaceKey(values, rootKey, held, namespaced);
+    }
   }
   for (const [key, data] of values) {
     if (await createIfAbsent(namespaced, key, data)) created++;
@@ -149,36 +148,26 @@ async function carryTokenSecrets(
   return { created, skipped: 0 };
 }
 
-async function holdsCompatibleKey(
-  store: ControlPlaneStore,
-  rootKey: Uint8Array,
-): Promise<boolean> {
-  const held = await store.get(TOKEN_SECRETS_KEY);
-  return held !== null && tokenKeyRecordsCompatible(held, rootKey);
-}
-
 /**
- * a co-located key with no token secrets beside it encrypts nothing, so the
- * root's takes its place; an external-key marker is never replaced, so a host
- * without the serve.yaml block cannot fall back to a key in the datastore
+ * the namespace keeps its key, so instances already holding it stay right; a
+ * secret the namespace holds is its own and wins, and one under an external
+ * key cannot be read here, so it is skipped
  */
-async function replaceEmptyCoLocatedKey(
-  store: ControlPlaneStore,
+async function reencryptIntoNamespaceKey(
+  values: readonly (readonly [string, Uint8Array])[],
   rootKey: Uint8Array,
-): Promise<number | undefined> {
-  if (await holdsTokenSecretValues(store)) return undefined;
-  let held: ReturnType<typeof classifyTokenKeyRecord>;
-  try {
-    held = classifyTokenKeyRecord(await store.get(TOKEN_SECRETS_KEY));
-  } catch {
-    return undefined;
+  namespaceKey: Uint8Array,
+  namespaced: ControlPlaneStore,
+): Promise<RootTokenSecretsImport> {
+  let created = 0;
+  let skipped = 0;
+  for (const [key, data] of values) {
+    if (await namespaced.get(key) !== null) continue;
+    const moved = await reencryptTokenSecretRecord(data, rootKey, namespaceKey);
+    if (moved === null) skipped++;
+    else if (await createIfAbsent(namespaced, key, moved)) created++;
   }
-  if (held.kind !== "legacy") return undefined;
-  await store.delete(TOKEN_SECRETS_KEY);
-  // a key another writer made between the delete and this claim wins, and the
-  // root's secrets are imported only if it is the root's
-  if (await createIfAbsent(store, TOKEN_SECRETS_KEY, rootKey)) return 1;
-  return await holdsCompatibleKey(store, rootKey) ? 0 : undefined;
+  return { created, skipped };
 }
 
 async function createIfAbsent(

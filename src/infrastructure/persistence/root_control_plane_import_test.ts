@@ -18,6 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals } from "@std/assert";
+import {
+  aesGcmDecrypt,
+  aesGcmEncrypt,
+  importAesKey,
+} from "../../domain/crypto/aes_gcm.ts";
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import { serializeTokenKeyMarker } from "../../domain/vaults/token_secrets_key.ts";
 import {
@@ -68,6 +73,30 @@ function rootRecords(): Map<string, Uint8Array> {
     ["token-secrets/encryption-key", ROOT_KEY],
     ["token-secrets/values/server-token-st", bytes("st")],
     ["token-secrets/values/worker-token-wt", bytes("wt")],
+    ["pending-runs/r1", bytes("run")],
+  ]);
+}
+
+async function seal(key: Uint8Array, plaintext: string): Promise<Uint8Array> {
+  const blob = await aesGcmEncrypt(plaintext, await importAesKey(key));
+  return bytes(JSON.stringify(blob));
+}
+
+async function unseal(
+  key: Uint8Array,
+  data: Uint8Array | undefined,
+): Promise<string> {
+  return await aesGcmDecrypt(
+    JSON.parse(text(data ?? null) ?? "null"),
+    await importAesKey(key),
+  );
+}
+
+async function sealedRootRecords(): Promise<Map<string, Uint8Array>> {
+  return new Map([
+    ["token-secrets/encryption-key", ROOT_KEY],
+    ["token-secrets/values/server-token-st", await seal(ROOT_KEY, "st")],
+    ["token-secrets/values/worker-token-wt", await seal(ROOT_KEY, "wt")],
     ["pending-runs/r1", bytes("run")],
   ]);
 }
@@ -150,19 +179,29 @@ Deno.test("importRootTokenSecrets: an external-key marker written later for the 
   );
 });
 
-Deno.test("importRootTokenSecrets: an empty co-located key in the namespace gives way to the root's, whose secrets are carried", async () => {
+Deno.test("importRootTokenSecrets: a stray co-located key stays, and the root's secrets are re-encrypted under it", async () => {
   const namespaced = memoryStore({
     "token-secrets/encryption-key": OTHER_KEY,
   });
-  const { readRoot } = reader(rootRecords());
+  const { readRoot } = reader(await sealedRootRecords());
   assertEquals(await importRootTokenSecrets(readRoot, namespaced), {
-    created: 3,
+    created: 2,
     skipped: 0,
   });
-  assertEquals(namespaced.data.get("token-secrets/encryption-key"), ROOT_KEY);
+  assertEquals(namespaced.data.get("token-secrets/encryption-key"), OTHER_KEY);
   assertEquals(
-    text(namespaced.data.get("token-secrets/values/server-token-st")),
+    await unseal(
+      OTHER_KEY,
+      namespaced.data.get("token-secrets/values/server-token-st"),
+    ),
     "st",
+  );
+  assertEquals(
+    await unseal(
+      OTHER_KEY,
+      namespaced.data.get("token-secrets/values/worker-token-wt"),
+    ),
+    "wt",
   );
 });
 
@@ -183,22 +222,15 @@ Deno.test("importRootTokenSecrets: an external-key marker with no secrets is kep
   assertEquals(namespaced.data.size, 1);
 });
 
-Deno.test("importRootTokenSecrets: a key another writer claims while the empty key is replaced wins, and the root's secrets stay behind", async () => {
-  const racer = new Uint8Array(32).fill(3);
+Deno.test("importRootTokenSecrets: a root secret that does not decrypt under the root's key is skipped", async () => {
   const namespaced = memoryStore({
     "token-secrets/encryption-key": OTHER_KEY,
   });
-  const remove = namespaced.delete;
-  namespaced.delete = async (key) => {
-    await remove(key);
-    namespaced.data.set(key, racer);
-  };
   const { readRoot } = reader(rootRecords());
   assertEquals(await importRootTokenSecrets(readRoot, namespaced), {
     created: 0,
     skipped: 2,
   });
-  assertEquals(namespaced.data.get("token-secrets/encryption-key"), racer);
   assertEquals(namespaced.data.size, 1);
 });
 
@@ -273,33 +305,43 @@ Deno.test("importRootControlPlane: after a token command carried the key, import
   assertEquals(namespaced.data.get("token-secrets/encryption-key"), ROOT_KEY);
 });
 
-Deno.test("importRootControlPlane: a namespace with its own key and tokens keeps them and leaves the root's token secrets behind", async () => {
+Deno.test("importRootControlPlane: a namespace with its own key and tokens keeps them, and the root's other secrets are re-encrypted under its key", async () => {
   const namespaced = memoryStore({
     "token-secrets/encryption-key": OTHER_KEY,
-    "token-secrets/values/server-token-own": bytes("own"),
+    "token-secrets/values/server-token-st": await seal(OTHER_KEY, "own"),
   });
   assertEquals(
-    await importRootControlPlane(rootRecords(), namespaced),
-    { created: 1, tokenSecretsSkipped: 2 },
+    await importRootControlPlane(await sealedRootRecords(), namespaced),
+    { created: 2, tokenSecretsSkipped: 0 },
   );
   assertEquals(namespaced.data.get("token-secrets/encryption-key"), OTHER_KEY);
   assertEquals(
-    namespaced.data.has("token-secrets/values/server-token-st"),
-    false,
+    await unseal(
+      OTHER_KEY,
+      namespaced.data.get("token-secrets/values/server-token-st"),
+    ),
+    "own",
+  );
+  assertEquals(
+    await unseal(
+      OTHER_KEY,
+      namespaced.data.get("token-secrets/values/worker-token-wt"),
+    ),
+    "wt",
   );
   assertEquals(text(namespaced.data.get("pending-runs/r1")), "run");
   assert(namespaced.data.has(ROOT_IMPORT_SENTINEL));
 });
 
-Deno.test("importRootControlPlane: an empty co-located key takes the root's key and every record, then marks the namespace imported", async () => {
+Deno.test("importRootControlPlane: a stray co-located key keeps its place, takes the root's secrets re-encrypted, and the namespace is marked imported", async () => {
   const namespaced = memoryStore({
     "token-secrets/encryption-key": OTHER_KEY,
   });
   assertEquals(
-    await importRootControlPlane(rootRecords(), namespaced),
-    { created: 4, tokenSecretsSkipped: 0 },
+    await importRootControlPlane(await sealedRootRecords(), namespaced),
+    { created: 3, tokenSecretsSkipped: 0 },
   );
-  assertEquals(namespaced.data.get("token-secrets/encryption-key"), ROOT_KEY);
+  assertEquals(namespaced.data.get("token-secrets/encryption-key"), OTHER_KEY);
   assertEquals(text(namespaced.data.get("pending-runs/r1")), "run");
   assert(namespaced.data.has(ROOT_IMPORT_SENTINEL));
 });

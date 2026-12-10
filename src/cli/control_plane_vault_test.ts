@@ -538,7 +538,7 @@ Deno.test("initializeControlPlaneVaultForCli: an unreadable root fails closed wi
   }
 });
 
-Deno.test("initializeControlPlaneVaultForCli: an empty namespace key gives way to the root's, so the root's secrets read", async () => {
+Deno.test("initializeControlPlaneVaultForCli: a stray namespace key stays and the root's secrets read under it", async () => {
   const root = await rootWithSecret("server-token-st", "st");
   const type = registerRootType(root);
   try {

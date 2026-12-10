@@ -976,11 +976,12 @@ never move into a namespace: serve's own boot copy takes only the prefixes in
 `datastore-format`. That copy (`root_control_plane_import.ts`) runs once, and
 marks the namespace with `migration/root-import-complete` even when the root
 was empty, so a root another repository fills later is never imported. It
-moves the token secrets key before its values. A namespace with its own key
-and tokens keeps them and the root's token secrets stay behind, with a
-warning, as they do beside an external-key marker. A co-located key with no
-tokens beside it encrypts nothing, so the root's key replaces it and the
-root's tokens are imported; serve never refuses to start over the key. Token commands run the same
+moves the token secrets key before its values. A namespace already holding
+another co-located key keeps it, so instances that loaded it stay right, and
+the root's token secrets it does not hold are re-encrypted under it; serve never
+refuses to start over the key. Beside an external-key marker, or for a secret
+that does not decrypt under the root's key, the root's token secrets stay behind
+with a warning. Token commands run the same
 token step before they create a key, but only into a namespace with no token
 secrets that serve has not imported (swamp-club#5653). The S3 and GCS extensions must skip `_control/writer/`
 and `_control/lineage/` in their move before a bucket can be v3. The
