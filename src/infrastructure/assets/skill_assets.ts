@@ -204,6 +204,11 @@ const BUNDLED_SKILLS: SkillInfo[] = [
     name: "swamp",
   },
   {
+    relativePath:
+      "swamp/references/extension/references/datastore/v3-support.md",
+    name: "swamp",
+  },
+  {
     relativePath: "swamp/references/extension/references/model/api.md",
     name: "swamp",
   },
@@ -390,6 +395,10 @@ const BUNDLED_SKILLS: SkillInfo[] = [
   },
   {
     relativePath: "swamp/references/share/reference.md",
+    name: "swamp",
+  },
+  {
+    relativePath: "swamp/references/share/references/control-plane.md",
     name: "swamp",
   },
   {

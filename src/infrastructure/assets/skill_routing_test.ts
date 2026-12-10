@@ -19,7 +19,8 @@
 
 import { assertEquals } from "@std/assert";
 import { existsSync } from "@std/fs";
-import { join } from "@std/path";
+import { join, relative, SEPARATOR } from "@std/path";
+import { walk } from "@std/fs";
 import {
   dirname as posixDirname,
   join as posixJoin,
@@ -133,6 +134,25 @@ Deno.test("gateway routing: every BUNDLED_SKILLS file exists on disk", async () 
       `Bundled skill file missing from disk: ${skill.relativePath}`,
     );
   }
+});
+
+Deno.test("gateway routing: every file of a bundled skill is in BUNDLED_SKILLS, so repo init and upgrade install it", async () => {
+  const assets = new SkillAssets();
+  const listed = new Set(assets.listSkills().map((s) => s.relativePath));
+  const skillsDir = assets.getSkillsDir();
+  const skills = new Set([...listed].map((path) => path.split("/")[0]));
+  const missing: string[] = [];
+  for (const skill of skills) {
+    for await (
+      const entry of walk(join(skillsDir, skill), { includeDirs: false })
+    ) {
+      const path = relative(skillsDir, entry.path).split(SEPARATOR).join("/");
+      // evals are for the trigger and routing tests, never installed
+      if (path.split("/")[1] === "evals") continue;
+      if (!listed.has(path)) missing.push(path);
+    }
+  }
+  assertEquals(missing, [], "skill files missing from BUNDLED_SKILLS");
 });
 
 Deno.test("gateway routing: routing_evals.json covers every guide topic", async () => {
