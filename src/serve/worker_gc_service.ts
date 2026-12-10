@@ -27,7 +27,7 @@ import { WORKER_MODEL_TYPE } from "../domain/models/worker/worker_model.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import type { WorkerPruneResult } from "../libswamp/worker/prune.ts";
 import type { BookkeepingReapResult } from "./bookkeeping_gc.ts";
-import { ownNamespaceTerm } from "./namespace_predicate.ts";
+import { ownNamespaceTerm } from "../domain/data/namespace.ts";
 import { type SyncGate, withSyncGate } from "./sync_gate.ts";
 
 const logger = getSwampLogger(["serve", "worker-gc"]);

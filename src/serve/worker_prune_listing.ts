@@ -23,7 +23,7 @@ import { WorkerStateSchema } from "../domain/models/worker/worker_model.ts";
 import type { LibSwampContext } from "../libswamp/context.ts";
 import { consumeStream, withDefaults } from "../libswamp/stream.ts";
 import {
-  type WorkerListDeps,
+  createWorkerTokenListDeps,
   workerTokenList,
   type WorkerTokenListEvent,
 } from "../libswamp/worker/list.ts";
@@ -32,7 +32,6 @@ import type {
   PrunableWorker,
   WorkerPruneDeps,
 } from "../libswamp/worker/prune.ts";
-import { ownNamespaceTerm } from "./namespace_predicate.ts";
 import { workerGcListPredicate } from "./worker_gc_service.ts";
 
 /**
@@ -45,13 +44,7 @@ export function createWorkerPruneListing(
   namespace: string,
   libCtx: LibSwampContext,
 ): Pick<WorkerPruneDeps, "listWorkers" | "listTokens"> {
-  const tokenListDeps: WorkerListDeps = {
-    query: async (predicate) =>
-      await dataQueryService.query(
-        `${predicate} && ${ownNamespaceTerm(namespace)}`,
-        { loadAttributes: true },
-      ) as DataRecord[],
-  };
+  const tokenListDeps = createWorkerTokenListDeps(dataQueryService, namespace);
 
   return {
     listWorkers: async () => {

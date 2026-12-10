@@ -28,7 +28,7 @@ import { UserError } from "../../domain/errors.ts";
 import { consumeStream, withDefaults } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
-  createWorkerListDeps,
+  createWorkerTokenListDeps,
   workerTokenList,
   type WorkerTokenListData,
   type WorkerTokenListEvent,
@@ -91,7 +91,10 @@ export const workerTokenListCommand = withRemoteOptions(
   });
 
   const libCtx = createLibSwampContext({ logger: cliCtx.logger });
-  const deps = createWorkerListDeps(repoContext.dataQueryService);
+  const deps = createWorkerTokenListDeps(
+    repoContext.dataQueryService,
+    repoContext.unifiedDataRepo.namespace,
+  );
 
   await consumeStream(
     workerTokenList(libCtx, deps),

@@ -860,7 +860,9 @@ The outcome goes to serve's log; only `--server` returns it to the caller. If
 the rotation's reply is lost, rotating again would retire the original secret,
 so `swamp worker token reveal` reads the current credential back, locally or
 through `--server`; the rotate command names it when its reply does not arrive,
-and serve's own failure to read the new secret names it too. Serve sends the
+and serve's own failure to read the new secret names it too. Reveal reads only
+the repository's own namespace, so a token record pulled from another namespace
+never chooses which vault entry it prints. Serve sends the
 reply even when the request was cancelled, since the rotation has already
 landed. Rolling serve back to a release without rotation strands every worker
 still on the old token: that serve knows no predecessor, refuses the old secret
@@ -1056,7 +1058,11 @@ Both parts only list records in the repository's own namespace. So do
 worker and enrollment token listings from one helper
 (`src/serve/worker_prune_listing.ts`), so a record pulled from another
 namespace is never previewed, counted, used to choose a token's stale bindings
-or deleted. Both parts commit their deletes to a remote datastore as sync-gate
+or deleted. Its token listing is `createWorkerTokenListDeps` in
+`src/libswamp/worker/list.ts`, which `swamp worker token list` and the admin
+`worker.token.list` use too. Token listings are scoped because a token is usable
+only in the repository whose vault holds its secret, and each row names that
+vault entry; `swamp worker list` still shows every namespace's workers. Both parts commit their deletes to a remote datastore as sync-gate
 units — the worker prune as one unit, the bookkeeping reap in batches of 100 —
 so a poller pull cannot restore a deleted record before its push (see the sync
 gate in [datastores.md](datastores.md#markdirty-contract)).

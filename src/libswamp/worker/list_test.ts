@@ -21,13 +21,16 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import { collect } from "../testing.ts";
 import { createLibSwampContext } from "../context.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
+import { createTokenCatalog, LOCAL_NS } from "./token_catalog_test_helpers.ts";
 import {
+  createWorkerTokenListDeps,
   effectiveTokenState,
   workerList,
   type WorkerListDeps,
   type WorkerListEvent,
   type WorkerListOptions,
   workerTokenList,
+  type WorkerTokenListDeps,
   type WorkerTokenListEvent,
 } from "./list.ts";
 
@@ -107,9 +110,16 @@ function workerAttributes(
 
 const NOW = Date.parse("2026-06-09T12:00:00.000Z");
 
-function makeDeps(records: DataRecord[]): WorkerListDeps {
+function makeDeps(
+  records: DataRecord[],
+  predicates: string[] = [],
+): WorkerListDeps & WorkerTokenListDeps {
   return {
-    query: () => Promise.resolve(records),
+    namespace: LOCAL_NS,
+    query: (predicate) => {
+      predicates.push(predicate);
+      return Promise.resolve(records);
+    },
     now: () => NOW,
   };
 }
@@ -204,7 +214,8 @@ Deno.test("workerTokenList: skips malformed records and sorts by name", async ()
 });
 
 Deno.test("workerTokenList: yields error when the query fails", async () => {
-  const deps: WorkerListDeps = {
+  const deps: WorkerTokenListDeps = {
+    namespace: LOCAL_NS,
     query: () => Promise.reject(new Error("catalog unavailable")),
   };
   const events = await collect<WorkerTokenListEvent>(
@@ -547,4 +558,43 @@ Deno.test("workerList: a failed definition lookup lists the record", async () =>
     namedDefinitionId: () => Promise.reject(new Error("unreadable definition")),
   });
   assertEquals(workers.length, 1);
+});
+
+Deno.test("workerTokenList: the query holds to the repository's own namespace", async () => {
+  const predicates: string[] = [];
+  await collect<WorkerTokenListEvent>(
+    workerTokenList(createLibSwampContext(), makeDeps([], predicates)),
+  );
+  assertStringIncludes(predicates[0], ` && ns == "${LOCAL_NS}"`);
+});
+
+Deno.test("workerTokenList: a token pulled from another namespace is not listed", async () => {
+  await using catalog = await createTokenCatalog();
+  await catalog.saveLocalToken("t1", {
+    createdAt: "2026-12-01T00:00:00.000Z",
+    secretKey: "worker-token-t1",
+  });
+  catalog.plantForeignToken("t1", {
+    createdAt: "2026-12-02T00:00:00.000Z",
+    secretKey: "canary",
+  });
+  catalog.plantForeignToken("t2", {
+    createdAt: "2026-12-02T00:00:00.000Z",
+    secretKey: "worker-token-t2",
+  });
+  const events = await collect<WorkerTokenListEvent>(
+    workerTokenList(
+      createLibSwampContext(),
+      createWorkerTokenListDeps(catalog.queryService, LOCAL_NS),
+    ),
+  );
+  const completed = events.at(-1) as Extract<
+    WorkerTokenListEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(
+    completed.data.tokens.map((t) => [t.name, t.secretKey]),
+    [["t1", "worker-token-t1"]],
+  );
+  assertEquals(catalog.foreignFetches, []);
 });

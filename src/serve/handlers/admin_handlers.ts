@@ -96,6 +96,7 @@ import {
 } from "../../libswamp/vaults/migrate.ts";
 import {
   createWorkerListDeps,
+  createWorkerTokenListDeps,
   workerList,
   workerTokenList,
 } from "../../libswamp/worker/list.ts";
@@ -2865,8 +2866,9 @@ export async function handleWorkerTokenList(
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
-    const deps = createWorkerListDeps(
+    const deps = createWorkerTokenListDeps(
       ctx.repoContext.dataQueryService,
+      ctx.repoContext.unifiedDataRepo.namespace,
     );
 
     let result: Record<string, unknown> | undefined;
@@ -3098,6 +3100,7 @@ export async function handleWorkerTokenReveal(
     const libCtx = handlerLibSwampContext(ctx);
     const deps = createWorkerTokenRevealDeps(
       ctx.repoContext.dataQueryService,
+      ctx.repoContext.unifiedDataRepo.namespace,
       await VaultService.fromRepository(ctx.repoDir, {
         vaultsDir: ctx.vaultsDir,
       }),

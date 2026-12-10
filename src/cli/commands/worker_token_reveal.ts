@@ -128,6 +128,7 @@ rotation printed when its output was lost, rather than rotating again.`,
 
   const deps = createWorkerTokenRevealDeps(
     repoContext.dataQueryService,
+    repoContext.unifiedDataRepo.namespace,
     await VaultService.fromRepository(repoDir, { vaultsDir }),
   );
 

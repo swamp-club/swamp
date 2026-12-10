@@ -22,6 +22,7 @@ import type { SwampError } from "../errors.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
 import type { DataQueryService } from "../../domain/data/data_query_service.ts";
 import type { VaultService } from "../../domain/vaults/vault_service.ts";
+import { ownNamespaceTerm } from "../../domain/data/namespace.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import {
   ENROLLMENT_TOKEN_MODEL_TYPE,
@@ -50,14 +51,18 @@ export type WorkerTokenRevealEvent =
 
 export interface WorkerTokenRevealDeps {
   query: (predicate: string) => Promise<DataRecord[]>;
+  /** a pulled record of another namespace must never name the vault entry read */
+  namespace: string;
   readSecret: (vaultName: string, secretKey: string) => Promise<string>;
 }
 
 export function createWorkerTokenRevealDeps(
   dataQueryService: DataQueryService,
+  namespace: string,
   vaultService: VaultService,
 ): WorkerTokenRevealDeps {
   return {
+    namespace,
     query: async (predicate) =>
       await dataQueryService.query(predicate, {
         loadAttributes: true,
@@ -99,7 +104,8 @@ export async function* workerTokenReveal(
         records = await deps.query(
           `modelType == "${ENROLLMENT_TOKEN_MODEL_TYPE.normalized}" && ` +
             `name == "${TOKEN_DATA_NAME}" && ` +
-            `modelName == "${escapeCelString(name)}"`,
+            `modelName == "${escapeCelString(name)}" && ` +
+            ownNamespaceTerm(deps.namespace),
         );
       } catch (error) {
         yield {
