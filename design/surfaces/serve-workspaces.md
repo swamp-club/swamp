@@ -19,8 +19,8 @@ under a workspace segment (step 17) and the switcher listing the host's
 workspaces (step 18) are built.
 It describes how one address hosts several serves, which
 [promoting a local workspace](./workspace-promotion.md) to a server assumes.
-[Serve via a host](./serve-via-host.md) plans running plain `swamp serve` as a
-host with workspaces off.
+[Serve via a host](./serve-via-host.md) plans running a repo's `swamp serve` as
+a workspace of one persistent host per user, whose root is always `host-root`.
 
 ## Outcome
 
@@ -165,6 +165,16 @@ exclusive kernel lock on `.host-lock` there while it runs
 (`src/infrastructure/persistence/host_state_lock.ts`), which the kernel
 releases when the process dies, and a second host exits naming it. The file
 has no `.lock` suffix, so no workspace's own lock can be it.
+
+Planned ([serve via a host](./serve-via-host.md)): the state folder gains what
+a gated `swamp serve` needs to attach to the host. `<name>.owner-lock` is a
+kernel lock the terminal that started a workspace holds; the host stops an
+attached workspace once it can take that lock. `<name>.env.json` holds that
+terminal's environment for the workspace. `host.log` and `<name>.log` hold the
+host's and each workspace's log, rolled at a size cap. `host.record.json`, written
+once the host listens, gives its pid, version, capabilities and address.
+`stop-requested` asks the host to drain and exit, which `swamp serve host stop`
+writes.
 
 The host holds the listener and its TLS certificate. A request whose path
 starts with `/w/<name>/` goes to that workspace's serve with the prefix
@@ -331,9 +341,10 @@ unseen by its team. Every name in `SERVE_ENV_MAP`
 it, except `SWAMP_CA_CERT`, the operator's outbound trust. The host warns at
 startup for each one it holds back. `SWAMP_SERVE_CERT_FILE` and `SWAMP_SERVE_KEY_FILE` are set empty, which
 outranks a `tls:` block in the repo's `serve.yaml`: the host terminates TLS and
-polls `/ready` over plain loopback HTTP. Planned: a host started by
-`swamp serve --via-host` passes the operator's serve settings to its root only
-([serve via a host](./serve-via-host.md#settings)).
+polls `/ready` over plain loopback HTTP. Planned: a workspace a gated
+`swamp serve` attached gets its owner's environment from a file in the state
+folder in place of the host's, through the same rules and under its
+`.swamp/serve.env` ([serve via a host](./serve-via-host.md#environment)).
 
 The host is one trust domain, as plain serve is: whoever starts it is trusted
 by every workspace, as plain serve's operator is trusted by its repo. Every
@@ -359,9 +370,10 @@ caller. A child reports its auth mode as `authMode` on its `--json` listening
 line. A refused child is stopped as a requested stop, never restarted, and
 answers 503 with state `refused` until the host restarts or its folder is
 removed and added again. The root workspace is no exception, and its refusal
-names its `.swamp/serve.yaml` to set an auth mode in, or says to set `root:`.
+names its `.swamp/serve.yaml` to set an auth mode in, or, until `root:` is
+removed, says to set it.
 
-A host with no `root:` on loopback runs its root workspace with serve's
+On loopback, the root workspace `host-root` runs with serve's
 default auth, which is `none` today. Until an auth mode is set in that
 workspace's `serve.yaml`, anyone on the machine can create, resume and delete
 workspaces through the root, and a workspace it creates copies that mode, so
@@ -376,11 +388,7 @@ files and no orphan clean-up. Stopping the host stops its children through
 their drain paths first: SIGTERM, a kill after the grace, then their stdin
 closes.
 
-**The root workspace** is the repo `root:` names in `host.yaml`. An existing
-serve becomes a root by naming its repo there and keeping its settings in its
-`serve.yaml`. Its address does not change.
-
-With no `root:`, the root is an ordinary workspace named `host-root`
+**The root workspace** is an ordinary workspace named `host-root`
 (`src/serve/host/root_workspace.ts`). On its first start the host runs
 `swamp workspace create host-root` as a child, with the same config and data
 dirs it pins every child to, so the repo goes where that command puts one, in
@@ -398,12 +406,16 @@ removed, with its folder gone or moved aside, gets a new root workspace, and
 the host names any earlier folder it leaves on disk. Its auth is plain serve's:
 the host writes none, and the root reads its own `serve.yaml` only, since the
 host's serve settings never reach a child. Its folder is the root's, so like an
-explicit root it is never listed, has no address under `/w/`, and no workspace
-request can suspend or delete it. Naming a `root:` later leaves it an ordinary
-workspace the host never deletes, since it has no wanted file. The host logs
+any root it is never listed, has no address under `/w/`, and no workspace
+request can suspend or delete it. The host logs
 the root workspace's name and folder when it creates and when it starts it,
 and `--json` adds a `root_workspace` event and a `rootWorkspace` field on
 `listening`.
+
+Planned for removal: `host.yaml` still takes `root:`, naming a repo to be the
+root in place of `host-root`; that repo keeps its address, and refusals above
+that name `root:` apply until it goes. [Serve via a host](./serve-via-host.md#the-root)
+removes it: every user repo becomes a workspace at `/w/<name>`.
 
 **The registry is the list.** A workspace of the host is an entry in the
 workspace registry of the user the host runs as, `<config dir>/workspaces.json`
@@ -434,8 +446,8 @@ workspace on its own. It starts one only when the workspace's wanted file says
 `active`, which a resume writes. Reading a registry entry and creating a
 workspace both leave the workspace listed and stopped, and its address answers
 503 with its state. Registering a repo never starts one. The choice is kept in the wanted file, so a workspace someone
-resumed comes back after a host restart. The root is the one exception: naming
-it in `host.yaml` is the operator turning it on. The host logs one line for
+resumed comes back after a host restart. The root is the one exception: the
+host always starts it. The host logs one line for
 each workspace it lists and does not start, naming the wanted file to write.
 Under `--json` that line is a log record in the output stream. The `listening`
 and `workspaces` events carry a count and names, not each workspace's state;
@@ -613,7 +625,7 @@ the field that is wrong:
 | `listen.host`                        | `127.0.0.1`                   | Off loopback needs TLS, as for serve                                                     |
 | `listen.port`                        | `443` with TLS, `8080` without |                                                                                          |
 | `listen.cert-file`, `listen.key-file` | none                          | Given together; relative to the config dir                                               |
-| `root`                               | the root workspace `host-root` | The root workspace's repo; relative to the config dir, never inside the state folder nor containing it; a folder without `.swamp.yaml` is refused at startup. Unset, the host makes and uses its root workspace (see The root workspace), held to the same rules |
+| `root`                               | the root workspace `host-root` | Planned for removal ([serve via a host](./serve-via-host.md#the-root)). The root workspace's repo; relative to the config dir, never inside the state folder nor containing it; a folder without `.swamp.yaml` is refused at startup. Unset, the host makes and uses its root workspace (see The root workspace), held to the same rules |
 | `trust-proxy`                        | `false`                       | The host is behind a proxy, whose forwarding headers it passes on                        |
 | `trusted-proxy-hops`                 | `1`                           | With `trust-proxy`, how many proxies in front append to `X-Forwarded-For`; refused above 1 without it |
 | `allow-unauthenticated-behind-proxy` | `false`                       | Admits a child in auth mode `none` behind a proxy; only on a loopback listener with `trust-proxy` or a public `address` |
@@ -826,7 +838,10 @@ per workspace in the state folder, under its name:
   and, for one a create wrote, the new repo's `repoId`. A workspace without
   one is listed and not started, and its status file says
   `wanted: suspended`. Only `wanted` is required, so an operator can suspend or
-  resume a workspace by editing that one line while the host runs.
+  resume a workspace by editing that one line while the host runs. Planned:
+  an optional `start: attached`, written by a gated `swamp serve`, makes the
+  workspace run only while its owner lock is held
+  ([serve via a host](./serve-via-host.md#which-workspaces-need-an-owner)).
 - **Status**, `<name>.status.yaml`, written by the host: `state`
   (the observed state), `wanted`, `restarts` (spawns after an exit the host did
   not ask for, over the host's lifetime), `reason` and `updatedAt`. The reason
