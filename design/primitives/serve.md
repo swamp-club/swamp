@@ -1641,13 +1641,17 @@ admin-only `webhookSkippedRoutes` in health, and named as `skipped=` in a
 `webhook.routes.applied` audit event, which startup also writes when it skips
 one. A skipped route still reserves its path, so a route file on that path
 stays shadowed, and a poll or route-file reapply carries the skipped list
-forward without re-reading `serve.yaml`. On a reload, a live optional route
+forward without re-reading `serve.yaml`, except that it parses again each entry
+skipped on a `WebhookEnvironmentError` and keeps the result retryable until none
+is left, so with `webhook-routes-poll` on a boot-time vault outage clears on its
+own. On a reload, a live optional route
 that fails with `WebhookEnvironmentError` keeps its endpoint while its entry is
 unchanged, as route files do, but a missing key drops it. A required route
-keeps serving on its old secret, because its failed reload changes nothing. A
-route skipped on an outage at startup comes back on the next reload or restart:
-the routes poll re-reads only route files. `--webhook` flags have no optional
-form, and route files refuse the key.
+keeps serving on its old secret, because its failed reload changes nothing.
+Without the poll, a route skipped on an outage comes back on the next reload or
+restart. An entry skipped on an answer (a missing key) is not retried until a
+reload. `--webhook` flags have no optional form, and route files refuse the
+key.
 
 **Route files.** A route can also come from a reviewed change to the repo: each
 `*.yaml` or `*.yml` file at the top level of the webhook routes directory

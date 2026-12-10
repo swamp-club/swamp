@@ -27,7 +27,7 @@ export const MAX_FAILED_ROUTE_APPLIES = 3;
 export interface WebhookRoutesApplyResult {
   readonly changed: number;
   readonly errors: readonly string[];
-  /** a file failed on an outage, so the same snapshot is applied again */
+  /** a route failed on an outage, so the same snapshot is applied again */
   readonly retryable?: boolean;
 }
 
@@ -203,7 +203,7 @@ export class WebhookRoutesPoller {
     this.#failedSnapshot = undefined;
     this.#failures = 0;
     this.#lastError = result.retryable
-      ? "Some webhook route files failed on an outage; retrying on the next poll"
+      ? "Some webhook routes failed on an outage; retrying on the next poll"
       : null;
     this.#lastAppliedAt = this.#now().toISOString();
     if (result.changed > 0) {

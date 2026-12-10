@@ -94,9 +94,10 @@ function routeFile(route: string, workflow = "deploy", key = "k"): string {
 async function startServe(
   dir: string,
   configs: readonly WebhookConfigEntry[] = [],
+  options: { vaultDownAtStart?: boolean } = {},
 ) {
   const routesDir = join(dir, "webhook-routes");
-  const vaultState = { down: false };
+  const vaultState = { down: options.vaultDownAtStart ?? false };
   const vault = vaultFor(vaultState);
   const deps: WebhookRouteTableDeps = {
     source: "config",
@@ -350,7 +351,7 @@ Deno.test("webhook route files poll: a file deployed during a vault outage goes 
       assertEquals(serve.live(), []);
       assertEquals(
         (await serve.health.collect()).webhookRouteFiles?.poll?.lastError,
-        "Some webhook route files failed on an outage; retrying on the next poll",
+        "Some webhook routes failed on an outage; retrying on the next poll",
       );
 
       serve.vaultState.down = false;
@@ -389,6 +390,47 @@ Deno.test("webhook route files poll: a vault outage with serve.yaml routes still
         ["/hooks/op", "config"],
         ["/hooks/push", "push.yaml"],
       ]);
+    } finally {
+      await serve.poller.stop();
+      await serve.service.stop();
+    }
+  });
+});
+
+Deno.test("webhook route files poll: an optional serve.yaml route skipped on a vault outage at startup goes live once the vault answers", async () => {
+  await withTempDir(async (dir) => {
+    const serve = await startServe(dir, [{
+      route: "/hooks/new",
+      workflow: "deploy",
+      secret: "@vault=hooks:new",
+      optional: true,
+    }], { vaultDownAtStart: true });
+    await Deno.mkdir(serve.routesDir);
+    try {
+      assertEquals(serve.live(), []);
+      assertEquals(
+        serve.applier.status().skipped.map((s) => [s.route, s.outage]),
+        [["/hooks/new", true]],
+      );
+
+      await serve.pollTwice();
+      await serve.poller.pollNow();
+      assertEquals(serve.live(), []);
+      assertEquals(
+        (await serve.health.collect()).webhookRouteFiles?.poll?.lastError,
+        "Some webhook routes failed on an outage; retrying on the next poll",
+      );
+
+      serve.vaultState.down = false;
+      await serve.poller.pollNow();
+
+      assertEquals(serve.live(), [["/hooks/new", "config"]]);
+      assertEquals(serve.applier.status().skipped, []);
+      assertEquals(serve.poller.status().lastError, null);
+      assertEquals(
+        serve.events.map((e) => e.detail),
+        ["trigger=poll added=/hooks/new(config)"],
+      );
     } finally {
       await serve.poller.stop();
       await serve.service.stop();

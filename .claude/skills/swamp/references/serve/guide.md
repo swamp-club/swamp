@@ -263,8 +263,8 @@ webhooks:
   `webhook.routes.applied` audit event.
 - It still holds its path: a route file on the same path stays shadowed.
 - Add the secret, then `swamp serve reload`. A route skipped because the vault
-  could not answer also waits for a reload or restart; the routes poll does not
-  retry it.
+  could not answer is retried on every `webhook-routes-poll` tick until it
+  loads; without the poll it waits for a reload or restart.
 - On a reload, a live optional route keeps serving through a vault outage while
   its entry is unchanged, but is dropped once its key is gone.
 - `--webhook` flags and route files have no `optional`; route files are already
