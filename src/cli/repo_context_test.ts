@@ -64,6 +64,7 @@ import {
   MODEL_LOCK_MAX_BACKOFF_MS,
   MODEL_LOCK_RETRY_INTERVAL_MS,
   type PerModelLockScan,
+  pushOverrunHoldMs,
   reclaimModelLocks,
   requireInitializedRepo,
   requireInitializedRepoReadOnly,
@@ -7018,6 +7019,16 @@ Deno.test("localCacheComplete: only a lazy datastore whose sync may hydrate late
 });
 
 const DETACHED_MODELS = [{ modelType: "test/m", modelId: "m1" }];
+
+Deno.test("pushOverrunHoldMs: half the sync timeout, at most 30 s, so a push ends by 1.5x its timeout", () => {
+  assertEquals(pushOverrunHoldMs(10_000), 5_000);
+  assertEquals(pushOverrunHoldMs(1), 0);
+  assertEquals(pushOverrunHoldMs(300_000), 30_000);
+  assertEquals(pushOverrunHoldMs(21_600_000), 30_000);
+  for (const timeout of [1, 999, 10_000, 59_999, 60_000, 300_000]) {
+    assertEquals(pushOverrunHoldMs(timeout) <= timeout / 2, true, `${timeout}`);
+  }
+});
 
 Deno.test("detachedUploads: nothing tracked is not pending", () => {
   assertEquals(detachedUploads(1_000, DETACHED_MODELS).pending, false);

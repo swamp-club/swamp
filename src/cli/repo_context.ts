@@ -4442,6 +4442,17 @@ export interface DetachedUploads {
   settle(): Promise<"published" | "failed" | "running">;
 }
 
+const PUSH_OVERRUN_HOLD_CAP_MS = 30_000;
+
+/**
+ * how long a push past its deadline keeps its locks for the upload it started:
+ * half the sync timeout, at most 30 s, so the whole push ends by 1.5x the
+ * timeout and its own deadline and message are unchanged
+ */
+export function pushOverrunHoldMs(syncTimeoutMs: number): number {
+  return Math.min(Math.floor(syncTimeoutMs / 2), PUSH_OVERRUN_HOLD_CAP_MS);
+}
+
 export function detachedUploads(
   boundMs: number,
   models: ReadonlyArray<{ modelType: string; modelId: string }>,
@@ -4978,7 +4989,7 @@ export async function acquireModelLocks(
         ? flushTwoPhasePush
         : flushSinglePhasePush;
       const check: LockCheck = { started: false, reading: 0, state: "reading" };
-      const uploads = detachedUploads(syncTimeoutMs, unique);
+      const uploads = detachedUploads(pushOverrunHoldMs(syncTimeoutMs), unique);
       let flushRun: Promise<void> | undefined;
       pushLate = false;
 
