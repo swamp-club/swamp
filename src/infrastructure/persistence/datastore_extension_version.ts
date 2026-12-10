@@ -38,10 +38,8 @@ import { LockfileRepository } from "./lockfile_repository.ts";
 import { swampPath } from "./paths.ts";
 
 /**
- * the minimum dates are @swamp/* releases, so only those are judged; an unknown
- * version, one that isn't a published calendar version (local or mounted
- * source), or another publisher's extension passes, and the capability check
- * still runs for it
+ * the minimums are @swamp/* release dates, so another publisher's extension, an
+ * unknown version or a non-calendar one passes; the capability check still runs
  */
 export function assertV3BucketExtensionVersion(
   version: string | undefined,

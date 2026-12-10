@@ -35,6 +35,7 @@ import type {
 } from "../../domain/datastore/datastore_config.ts";
 import {
   V3_BUCKET_MIN_EXTENSION_VERSION,
+  V3_HOSTING_MEMBERS,
   V3BucketExtensionTooOldError,
   V3HostingUnsupportedError,
 } from "../../domain/datastore/v3_hosting.ts";
@@ -258,7 +259,7 @@ function customDatastore(
       resolveProvider: () => Promise.resolve(provider),
       resolveExtension: () =>
         options.extensionVersion === undefined ? undefined : {
-          name: "@test/bucket-ext",
+          name: "@swamp/bucket-ext",
           version: options.extensionVersion,
         },
       timeoutMs: 50,
@@ -388,7 +389,7 @@ Deno.test("ensureSupportedDatastoreFormat: a datastore whose extension cannot ho
   assertEquals(v2.reads(), 1);
 });
 
-Deno.test("ensureSupportedDatastoreFormat: a v3 extension datastore whose extension can no longer host v3 is refused naming the minimum version (swamp-club#3534)", async () => {
+Deno.test("ensureSupportedDatastoreFormat: a v3 extension datastore whose extension can no longer host v3 is refused naming what v3 needs (swamp-club#3534)", async () => {
   const downgraded = customDatastore([bytes(V3_MARKER)], {
     format: 3,
     capable: false,
@@ -402,7 +403,7 @@ Deno.test("ensureSupportedDatastoreFormat: a v3 extension datastore whose extens
       ),
     V3HostingUnsupportedError,
   );
-  assertStringIncludes(error.message, V3_BUCKET_MIN_EXTENSION_VERSION);
+  assertStringIncludes(error.message, V3_HOSTING_MEMBERS.join(", "));
 });
 
 Deno.test("ensureSupportedDatastoreFormat: a v3 extension datastore on an extension older than the minimum is refused naming the update (swamp-club#3567)", async () => {
@@ -430,7 +431,7 @@ Deno.test("ensureSupportedDatastoreFormat: a v3 extension datastore on an extens
     assertStringIncludes(error.message, V3_BUCKET_MIN_EXTENSION_VERSION);
     assertStringIncludes(
       error.message,
-      "swamp extension update @test/bucket-ext`",
+      "swamp extension update @swamp/bucket-ext`",
     );
   }
 });
