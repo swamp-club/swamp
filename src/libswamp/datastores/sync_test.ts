@@ -276,6 +276,26 @@ Deno.test("datastoreSync: push without confirm yields preview when previewPush a
   assertEquals(preview.data.summary.new, 12);
 });
 
+Deno.test("datastoreSync: a preview after publishing what earlier runs left carries the counts", async () => {
+  const deps = makeDeps({
+    previewPush: () =>
+      Promise.resolve({ total: 2, new: 2, changed: 0, deleted: 0 }),
+  });
+
+  const events = await collect<DatastoreSyncEvent>(
+    datastoreSync(createLibSwampContext(), deps, {
+      mode: "push",
+      recordedVersions: { published: 3, dropped: 1, runsSettled: 1 },
+    }),
+  );
+
+  const preview = events[0] as Extract<DatastoreSyncEvent, { kind: "preview" }>;
+  assertEquals(preview.kind, "preview");
+  assertEquals(preview.data.recordedVersionsPublished, 3);
+  assertEquals(preview.data.recordedVersionsDropped, 1);
+  assertEquals(preview.data.interruptedRunsPublished, 1);
+});
+
 Deno.test("datastoreSync: push with confirm skips preview and pushes", async () => {
   const deps = makeDeps({
     previewPush: () =>

@@ -97,23 +97,6 @@ export function publishesRecordedVersions(
 }
 
 /**
- * a script's push that published what earlier runs left completes as --yes
- * does, so its output reports what it wrote instead of a preview
- */
-export function pushConfirmed(
-  confirm: boolean,
-  interactive: boolean,
-  recorded:
-    | { published: number; dropped: number; runsSettled?: number }
-    | undefined,
-): boolean {
-  if (confirm) return true;
-  if (interactive || recorded === undefined) return false;
-  return recorded.published + recorded.dropped +
-      (recorded.runsSettled ?? 0) > 0;
-}
-
-/**
  * an interactive push without --yes may push at once when there is nothing to
  * preview, and would send the recorded versions without their check
  */
@@ -191,7 +174,9 @@ export const datastoreSyncCommand = new Command()
   )
   .option(
     "-y, --yes",
-    "Skip the push preview and upload immediately",
+    "Skip the push preview and upload immediately. Without it, a push from " +
+      "a script (stdin not a terminal) still publishes the data versions " +
+      "earlier runs left, under their behavior locks, then previews the rest",
   )
   .option(
     "--confirm",
@@ -286,10 +271,7 @@ export const datastoreSyncCommand = new Command()
     await consumeStream(
       datastoreSync(ctx, deps, {
         mode,
-        // only a push previews; --confirm also gates a sync's namespace move
-        confirm: mode === "push"
-          ? pushConfirmed(confirm, interactive, recordedVersions)
-          : confirm,
+        confirm,
         recordedVersions,
       }),
       renderer.handlers(),

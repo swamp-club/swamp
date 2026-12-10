@@ -54,7 +54,14 @@ export interface DatastoreSyncData {
   errors?: string[];
 }
 
-export interface DatastoreSyncPreviewData {
+/** a script's preview still publishes what earlier runs left, and says so */
+export interface DatastoreSyncPreviewData extends
+  Pick<
+    DatastoreSyncData,
+    | "recordedVersionsPublished"
+    | "recordedVersionsDropped"
+    | "interruptedRunsPublished"
+  > {
   mode: "push";
   summary: PushPreviewSummary;
 }
@@ -397,7 +404,10 @@ export async function* datastoreSync(
         if (!input.confirm && deps.previewPush) {
           const summary = await deps.previewPush();
           if (summary.total > 0) {
-            yield { kind: "preview", data: { mode: "push", summary } };
+            yield {
+              kind: "preview",
+              data: { mode: "push", summary, ...recordedVersionFields(input) },
+            };
             return;
           }
         }

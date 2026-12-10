@@ -78,8 +78,13 @@ class LogDatastoreSyncRenderer implements DatastoreSyncRenderer {
         this.clearTimer();
         this.previewOnly = true;
         const { summary } = e.data;
+        const published = writeRecordedVersions(e.data);
         const lines = [
-          bold("Push preview — no data uploaded:"),
+          bold(
+            published
+              ? "Push preview — nothing else uploaded:"
+              : "Push preview — no data uploaded:",
+          ),
           `  Total:   ${summary.total}`,
           `  New:     ${summary.new}`,
           `  Changed: ${summary.changed}`,
@@ -92,27 +97,7 @@ class LogDatastoreSyncRenderer implements DatastoreSyncRenderer {
       completed: (e) => {
         this.clearTimer();
         const data = e.data;
-        if (data.recordedVersionsPublished) {
-          writeOutput(
-            `Published ${data.recordedVersionsPublished} data version(s) ` +
-              "left over from earlier runs",
-          );
-        }
-        if (data.interruptedRunsPublished) {
-          writeOutput(
-            `Published what ${data.interruptedRunsPublished} interrupted ` +
-              "run(s) left on this checkout, under their behavior locks",
-          );
-        }
-        if (data.recordedVersionsDropped) {
-          writeOutput(
-            yellow(
-              `WARNING: dropped ${data.recordedVersionsDropped} data ` +
-                "version(s) left over from earlier runs: another run wrote " +
-                "the same version first, and this host now uses that run's copy",
-            ),
-          );
-        }
+        writeRecordedVersions(data);
         if (data.mode === "push") {
           writeOutput(
             data.filesPushed !== undefined
@@ -146,6 +131,41 @@ class LogDatastoreSyncRenderer implements DatastoreSyncRenderer {
       },
     };
   }
+}
+
+/** true when it reported data that earlier runs left and this run wrote */
+function writeRecordedVersions(
+  data: {
+    recordedVersionsPublished?: number;
+    recordedVersionsDropped?: number;
+    interruptedRunsPublished?: number;
+  },
+): boolean {
+  if (data.recordedVersionsPublished) {
+    writeOutput(
+      `Published ${data.recordedVersionsPublished} data version(s) ` +
+        "left over from earlier runs",
+    );
+  }
+  if (data.interruptedRunsPublished) {
+    writeOutput(
+      `Published what ${data.interruptedRunsPublished} interrupted ` +
+        "run(s) left on this checkout, under their behavior locks",
+    );
+  }
+  if (data.recordedVersionsDropped) {
+    writeOutput(
+      yellow(
+        `WARNING: dropped ${data.recordedVersionsDropped} data ` +
+          "version(s) left over from earlier runs: another run wrote " +
+          "the same version first, and this host now uses that run's copy",
+      ),
+    );
+  }
+  return Boolean(
+    data.recordedVersionsPublished || data.interruptedRunsPublished ||
+      data.recordedVersionsDropped,
+  );
 }
 
 class JsonDatastoreSyncRenderer implements DatastoreSyncRenderer {
