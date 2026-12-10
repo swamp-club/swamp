@@ -97,6 +97,8 @@ export interface V3HostingConformanceResult {
 
 /** The storage namespace that holds a bridged replica's bytes. */
 const REPLICA_NAMESPACE = "_replica";
+/** The smallest maxChunkBytes a bridged host may declare. */
+const MIN_BRIDGED_CHUNK_BYTES = 4 * 1024 * 1024;
 /** The largest control-plane value swamp writes. */
 const MAX_RECORD_BYTES = 64 * 1024;
 /** The longest control-plane key swamp writes. */
@@ -340,7 +342,16 @@ async function assertBridgeConformance(
 ): Promise<void> {
   const signal = () => AbortSignal.timeout(60_000);
   const storage = await openStorage();
-  const max = storage.capabilities().maxChunkBytes;
+  // swamp never cuts a chunk over 16 MiB, so a larger declared limit is
+  // checked there rather than allocated in full
+  const declared = storage.capabilities().maxChunkBytes;
+  // a record names every chunk of a file in at most 64 KiB, so smaller chunks
+  // cannot replicate a large database
+  assert(
+    declared >= MIN_BRIDGED_CHUNK_BYTES,
+    `a bridged host's maxChunkBytes must be at least ${MIN_BRIDGED_CHUNK_BYTES} (4 MiB); it declares ${declared}`,
+  );
+  const max = Math.min(declared, 16 * 1024 * 1024);
   const exact = new Uint8Array(max);
   crypto.getRandomValues(exact.subarray(0, Math.min(max, 65_536)));
   exact[max - 1] = 0x5a;
@@ -352,20 +363,22 @@ async function assertBridgeConformance(
       await sha256Hex(back) === exactSha,
     `a put of exactly maxChunkBytes (${max}) must store the chunk whole`,
   );
-  const over = new Uint8Array(max + 1);
-  over[max] = 0xa5;
-  const overSha = await sha256Hex(over);
-  await assertRejects(
-    () => storage.put(REPLICA_NAMESPACE, overSha, over, signal()),
-    Error,
-    undefined,
-    `a put over maxChunkBytes (${max} + 1) must reject, never skip silently`,
-  );
-  assertEquals(
-    await storage.get(REPLICA_NAMESPACE, overSha, signal()),
-    null,
-    "a refused over-size put stores nothing",
-  );
+  if (declared === max) {
+    const over = new Uint8Array(max + 1);
+    over[max] = 0xa5;
+    const overSha = await sha256Hex(over);
+    await assertRejects(
+      () => storage.put(REPLICA_NAMESPACE, overSha, over, signal()),
+      Error,
+      undefined,
+      `a put over maxChunkBytes (${max} + 1) must reject, never skip silently`,
+    );
+    assertEquals(
+      await storage.get(REPLICA_NAMESPACE, overSha, signal()),
+      null,
+      "a refused over-size put stores nothing",
+    );
+  }
   const other = `conformance-${crypto.randomUUID().slice(0, 8)}`;
   for await (const chunk of storage.list(other, signal())) {
     assert(

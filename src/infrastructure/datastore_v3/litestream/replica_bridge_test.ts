@@ -592,3 +592,24 @@ Deno.test("ReplicaBridge: a record naming a chunk that is not a hash is refused,
     assertEquals(r.ops.filter((op) => op.startsWith("delete ")), []);
   });
 });
+
+Deno.test("ReplicaBridge: a file whose record would exceed the 64 KiB control-plane limit is refused before any chunk is put", async () => {
+  await withDirs(async (a) => {
+    const r = rig();
+    r.setChunkBytes(64);
+    // about 19,000 chunks: a record naming them all is far over 64 KiB
+    await writeReplicaFile(
+      a,
+      1,
+      "ltx/9/0000000000000001-0000000000000002.ltx",
+      bytesOf(1_200_000, 50),
+    );
+    await assertRejects(
+      () => new ReplicaBridge(r, a).ship(1, signal()),
+      Error,
+      "too small to replicate a file of 1200000 bytes",
+    );
+    assertEquals(r.ops.filter((op) => op.startsWith("put ")), []);
+    assertEquals(r.ops.filter((op) => op.startsWith("record ")), []);
+  });
+});

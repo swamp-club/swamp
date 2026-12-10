@@ -958,6 +958,8 @@ function formatRefusal(detail: string): Error {
   );
 }
 
+const MAX_IN_MEMORY_CHUNK_BYTES = 16 * 1024 * 1024;
+
 /**
  * Creates an in-memory remote datastore. Connect one sync service per
  * simulated machine; they share the remote's content.
@@ -974,8 +976,6 @@ function formatRefusal(detail: string): Error {
  * await bob.pullChanged(); // bobCache/note now holds "hi"
  * ```
  */
-const MAX_IN_MEMORY_CHUNK_BYTES = 16 * 1024 * 1024;
-
 export function createInMemoryRemote(
   options?: InMemoryRemoteOptions,
 ): InMemoryRemote {

@@ -559,11 +559,13 @@ passes it as `namespace`. It resolves with the branch it ran:
   `deleteObject` and `objectExists`; without them it fails with "the replica
   target branch needs bucket, writeObject, deleteObject and objectExists".
 - **`"bridged: replica target not declared"`**: swamp ships the v3 replica
-  through `storage()` and the control-plane store. It checks that a chunk of
-  exactly `maxChunkBytes` stores whole and one byte more is refused, that the
-  reserved `_replica` namespace round-trips and stays out of other namespaces'
-  `list`, that a 64 KiB control-plane record and a 512-byte key round-trip, and
-  that `list(prefix)` matches literal characters.
+  through `storage()` and the control-plane store. It checks that
+  `maxChunkBytes` is at least 4 MiB (a replica file's record names every chunk
+  within a 64 KiB value, so item-limited stores are not supported yet), that a
+  chunk of exactly `maxChunkBytes` stores whole and one byte more is refused,
+  that the reserved `_replica` namespace round-trips and stays out of other
+  namespaces' `list`, that a 64 KiB control-plane record and a 512-byte key
+  round-trip, and that `list(prefix)` matches literal characters.
 
 The result's `namespacedPushSkipped` names why the namespaced-push case, which
 proves `datastoreWideLease`, did not run; run it at least once by passing

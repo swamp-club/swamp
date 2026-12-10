@@ -56,6 +56,9 @@ export class ReplicaBridgeError extends Error {
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
+/** the largest control-plane value the contract lets swamp write */
+const MAX_RECORD_BYTES = 64 * 1024;
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -195,7 +198,8 @@ export class ReplicaBridge {
     // records are shared data: a chunk name reaches storage only as a hash
     if (
       parsed.v !== 1 || typeof parsed.sha256 !== "string" ||
-      !SHA256_HEX.test(parsed.sha256) || !Array.isArray(parsed.chunks) ||
+      !SHA256_HEX.test(parsed.sha256) || !Number.isSafeInteger(parsed.size) ||
+      parsed.size < 0 || !Array.isArray(parsed.chunks) ||
       !parsed.chunks.every((c) => typeof c === "string" && SHA256_HEX.test(c))
     ) {
       throw new ReplicaBridgeError(`The replica record ${key} is not readable`);
@@ -287,6 +291,19 @@ export class ReplicaBridge {
       const part = bytes.subarray(at, at + size);
       parts.push({ sha: await sha256Hex(part), part });
       if (bytes.byteLength === 0) break;
+    }
+    // checked before any upload: the contract promises a control-plane value
+    // up to 64 KiB, and a record that names too many chunks would exceed it
+    const recordBytes = encoder.encode(JSON.stringify({
+      v: 1,
+      size: bytes.byteLength,
+      sha256: sha,
+      chunks: parts.map((p) => p.sha),
+    })).byteLength;
+    if (recordBytes > MAX_RECORD_BYTES) {
+      throw new ReplicaBridgeError(
+        `This backend's maxChunkBytes (${size}) is too small to replicate a file of ${bytes.byteLength} bytes: its record would name ${parts.length} chunks, over the ${MAX_RECORD_BYTES} bytes a control-plane value may hold`,
+      );
     }
     const stored = await this.stores.storage.has(
       REPLICA_NAMESPACE,
@@ -429,6 +446,14 @@ export class ReplicaBridge {
         parts.push(bytes);
       }
       if (dropped) continue;
+      const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
+      if (total !== record.size) {
+        throw new ReplicaBridgeError(
+          `The replica file ${rel} of lineage ${
+            padFence(fence)
+          } does not match its record`,
+        );
+      }
       const file = new Uint8Array(record.size);
       let at = 0;
       for (const part of parts) {

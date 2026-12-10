@@ -272,7 +272,21 @@ Deno.test("assertV3HostingConformance: the bridged branch refuses each rule a re
         "must reject, never skip silently",
         {
           storage: (s) => ({
-            capabilities: () => ({ ...s.capabilities(), maxChunkBytes: 1024 }),
+            capabilities: () => ({
+              ...s.capabilities(),
+              maxChunkBytes: 4 * 1024 * 1024,
+            }),
+          }),
+        },
+      ],
+      [
+        "must be at least 4194304",
+        {
+          storage: (s) => ({
+            capabilities: () => ({
+              ...s.capabilities(),
+              maxChunkBytes: 1024 * 1024,
+            }),
           }),
         },
       ],

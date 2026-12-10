@@ -719,7 +719,10 @@ export interface StorageCapabilities {
    * The largest chunk `put` stores in one atomic write, in bytes. A put of
    * exactly this many bytes must succeed whole; a larger one must reject,
    * never be skipped. Swamp cuts chunks of `min(16 MiB, maxChunkBytes)`, and
-   * splits a bridged replica's files by it.
+   * splits a bridged replica's files by it. A bridged v3 host (no
+   * `replicaTarget()`) must declare at least 4 MiB: a replica file's record
+   * names every chunk within a 64 KiB control-plane value, so item-limited
+   * stores (around 400 KB) are not supported yet.
    */
   readonly maxChunkBytes: number;
   /**
