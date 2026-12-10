@@ -27,7 +27,6 @@ import {
   promotionState,
 } from "./promotion_diff.ts";
 import { PromotionItem } from "./promotion_item.ts";
-import { arbStorableJson } from "./promotion_test_helpers.ts";
 
 const VALUES = [undefined, "a", "b", "c"] as const;
 type Value = typeof VALUES[number];
@@ -116,7 +115,7 @@ Deno.test("drawPromotionDiff property: a sent behavior the server saved under it
     fc.property(
       fc.uuid({ version: 4 }),
       fc.uuid({ version: 4 }),
-      fc.dictionary(fc.stringMatching(/^[a-z]{1,8}$/), arbStorableJson()),
+      fc.dictionary(fc.stringMatching(/^[a-z]{1,8}$/), fc.jsonValue()),
       (localId, serverId, globalArguments) => {
         const item = PromotionItem.behavior("command/shell", {
           id: localId,
