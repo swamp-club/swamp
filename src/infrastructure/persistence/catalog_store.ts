@@ -569,43 +569,50 @@ const NEXT_STEP_NAME = `SELECT step_name FROM catalog
   WHERE ${NAME_COLUMNS} AND step_name > ?
   ORDER BY step_name LIMIT 1`;
 
-function* iterateRowsOf(db: DatabaseSync): IterableIterator<CatalogRow> {
-  const stmt = db.prepare(
-    "SELECT * FROM catalog ORDER BY rowid LIMIT ? OFFSET ?",
-  );
-  let offset = 0;
-  while (true) {
-    const rows = stmt.all(
-      ITERATE_PAGE_SIZE,
-      offset,
-    ) as unknown as CatalogRow[];
-    if (rows.length === 0) break;
-    yield* rows;
-    if (rows.length < ITERATE_PAGE_SIZE) break;
-    offset += ITERATE_PAGE_SIZE;
-  }
-}
+// ordered as idx_catalog_pending is, so the planner reads that partial index;
+// without table statistics it otherwise scans the whole namespace
+export const PENDING_ROWS_SQL = `SELECT * FROM catalog
+  WHERE namespace = ? AND type_normalized = ? AND model_id = ? AND is_pending = 1
+  ORDER BY data_name, version`;
 
-function* iterateFilteredRowsOf(
+type KeyedRow = CatalogRow & { __catalog_rowid: number };
+
+// pages by rowid, not OFFSET, so every page costs the same and a removed row
+// never shifts the next one; a caller that rewrites rows while iterating would
+// meet them again, since INSERT OR REPLACE gives a row a new rowid
+function* iterateKeysetRowsOf(
   db: DatabaseSync,
   whereClause: string,
   params: readonly (string | number)[],
 ): IterableIterator<CatalogRow> {
-  let offset = 0;
+  const filter = whereClause ? `(${whereClause}) AND ` : "";
+  const stmt = db.prepare(
+    `SELECT rowid AS __catalog_rowid, * FROM catalog WHERE ${filter}rowid > ? ORDER BY rowid LIMIT ?`,
+  );
+  let after = -Number.MAX_SAFE_INTEGER;
   while (true) {
-    const stmt = db.prepare(
-      `SELECT * FROM catalog WHERE ${whereClause} ORDER BY rowid LIMIT ? OFFSET ?`,
-    );
-    const rows = stmt.all(
+    const page = stmt.all(
       ...params,
+      after,
       ITERATE_PAGE_SIZE,
-      offset,
-    ) as unknown as CatalogRow[];
-    if (rows.length === 0) break;
-    yield* rows;
-    if (rows.length < ITERATE_PAGE_SIZE) break;
-    offset += ITERATE_PAGE_SIZE;
+    ) as unknown as KeyedRow[];
+    if (page.length === 0) return;
+    after = page[page.length - 1].__catalog_rowid;
+    for (const { __catalog_rowid: _rowid, ...row } of page) yield row;
+    if (page.length < ITERATE_PAGE_SIZE) return;
   }
+}
+
+function iterateRowsOf(db: DatabaseSync): IterableIterator<CatalogRow> {
+  return iterateKeysetRowsOf(db, "", []);
+}
+
+function iterateFilteredRowsOf(
+  db: DatabaseSync,
+  whereClause: string,
+  params: readonly (string | number)[],
+): IterableIterator<CatalogRow> {
+  return iterateKeysetRowsOf(db, whereClause, params);
 }
 
 /**
@@ -1963,12 +1970,11 @@ export class CatalogStore {
     typeNormalized: string,
     modelId: string,
   ): CatalogRow[] {
-    return [
-      ...this.iterateFiltered(
-        "namespace = ? AND type_normalized = ? AND model_id = ? AND is_pending = 1",
-        [namespace, typeNormalized, modelId],
-      ),
-    ];
+    return this.db.prepare(PENDING_ROWS_SQL).all(
+      namespace,
+      typeNormalized,
+      modelId,
+    ) as unknown as CatalogRow[];
   }
 
   iterate(): IterableIterator<CatalogRow> {
@@ -1990,22 +1996,8 @@ export class CatalogStore {
     return iterateSortedRowsOf(this.db, whereClause, params, order);
   }
 
-  *iterateNamespace(namespace: string): IterableIterator<CatalogRow> {
-    const stmt = this.db.prepare(
-      "SELECT * FROM catalog WHERE namespace = ? ORDER BY rowid LIMIT ? OFFSET ?",
-    );
-    let offset = 0;
-    while (true) {
-      const rows = stmt.all(
-        namespace,
-        ITERATE_PAGE_SIZE,
-        offset,
-      ) as unknown as CatalogRow[];
-      if (rows.length === 0) break;
-      yield* rows;
-      if (rows.length < ITERATE_PAGE_SIZE) break;
-      offset += ITERATE_PAGE_SIZE;
-    }
+  iterateNamespace(namespace: string): IterableIterator<CatalogRow> {
+    return iterateKeysetRowsOf(this.db, "namespace = ?", [namespace]);
   }
 
   findLatestRow(
