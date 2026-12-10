@@ -271,6 +271,54 @@ async function archiveFiles(archive: Uint8Array): Promise<Map<string, string>> {
   }
 }
 
+Deno.test("extension push: a range behind a lone subpath mapping ships pinned to the version the bundle holds", async () => {
+  await withRepos(async (author) => {
+    await write(
+      join(author, "deno.json"),
+      JSON.stringify({
+        imports: {
+          "ms/": "npm:/ms@^2/",
+          "std-path/": "jsr:/@std/path@^1/",
+        },
+      }),
+    );
+    await write(
+      join(author, "extensions", "models", "rel.ts"),
+      'import ms from "ms/index.js";\n' +
+        'import { join } from "std-path/posix";\n' +
+        'export const out = { took: ms(2000), file: join("a", "b.ts") };\n',
+    );
+    await write(
+      join(author, "manifest.yaml"),
+      stringifyYaml({
+        manifestVersion: 1,
+        name: NAME,
+        version: VERSION,
+        models: ["rel.ts"],
+      }),
+    );
+
+    const audited: DependencySpecifier[] = [];
+    const { archive } = await pushArchive(author, audited);
+
+    const rel = (await archiveFiles(archive)).get("models/rel.ts") ?? "";
+    const msVersion = /import ms from "npm:ms@(\d+\.\d+\.\d+)\/index\.js";/
+      .exec(rel)?.[1];
+    const pathVersion =
+      /import \{ join \} from "jsr:@std\/path@(\d+\.\d+\.\d+)\/posix";/
+        .exec(rel)?.[1];
+    assert(msVersion !== undefined, rel);
+    assert(pathVersion !== undefined, rel);
+    // the audit checks the version the bundle holds, not one it resolves itself
+    assertEquals(
+      audited.map((s) =>
+        `${s.registry}:${s.name}@${s.version} ${s.bundled?.version}`
+      ).sort(),
+      [`jsr:@std/path@^1 ${pathVersion}`, `npm:ms@^2 ${msVersion}`],
+    );
+  });
+});
+
 Deno.test("extension push: ships each bare import as its import-map target, and the pulled source rebundles without deno.json (swamp-club#3637)", async () => {
   await withRepos(async (author, consumer) => {
     await write(

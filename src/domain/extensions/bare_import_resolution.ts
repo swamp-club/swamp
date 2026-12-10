@@ -32,7 +32,10 @@ import {
   SEPARATOR_PATTERN,
 } from "@std/path";
 import { format, satisfies, tryParse, tryParseRange } from "@std/semver";
-import { isBareSpecifier } from "./dependency_resolution/specifier.ts";
+import {
+  decodePackageSpecifier,
+  isBareSpecifier,
+} from "./dependency_resolution/specifier.ts";
 
 export interface ResolvedBareImport {
   importer: string;
@@ -169,7 +172,7 @@ export function bareImportsFromDenoInfo(json: unknown): ResolvedBareImport[] {
           ? { importer, specifier }
           : isInstalledPackageFile(resolved, rootDir)
           ? { importer, specifier, installedFile: fromFileUrl(resolved) }
-          : { importer, specifier, target: resolved },
+          : { importer, specifier, target: decodePackageSpecifier(resolved) },
       );
     }
   }

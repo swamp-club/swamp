@@ -14,7 +14,7 @@ ADD --checksum=sha256:922a09e6a7ac67f2095571894dc6382e94e1dd4cdd9674883ddf1a8e74
 
 FROM litestream-${TARGETARCH} AS litestream
 
-FROM denoland/deno:2.9.8
+FROM denoland/deno:2.9.9
 
 ARG SWAMP_VERSION="dev"
 ARG VCS_REF=""

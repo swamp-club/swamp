@@ -44,3 +44,15 @@ export function jsrDistTag(specifier: string): string | undefined {
   if (!version) return undefined;
   return tryParseRange(version) === undefined ? version : undefined;
 }
+
+// Deno percent-encodes the range in an npm:/ or jsr:/ subpath target; read it as written
+export function decodePackageSpecifier(specifier: string): string {
+  if (!specifier.startsWith("npm:") && !specifier.startsWith("jsr:")) {
+    return specifier;
+  }
+  try {
+    return decodeURIComponent(specifier);
+  } catch {
+    return specifier;
+  }
+}
