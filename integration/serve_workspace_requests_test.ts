@@ -942,7 +942,7 @@ async function canI(
     payload.decisions.every((d) => d.effect === "allow");
 }
 
-Deno.test("serve workspace requests: access can-i answers as the requests do for workspace grants, and lists no grant for a root admin's fallback", async () => {
+Deno.test("serve workspace requests: access can-i answers as the requests do for workspace grants, a root admin's fallback included", async () => {
   await withRoot(async (root) => {
     await seed(root, "data-x", "data-y", "ops-x");
     const grants = [
@@ -980,7 +980,7 @@ Deno.test("serve workspace requests: access can-i answers as the requests do for
         `${action} ${name} through the integration`,
       );
     }
-    assertEquals(await canI(ctx, ALICE, "admin", "ops-x"), false);
+    assertEquals(await canI(ctx, ALICE, "admin", "ops-x"), true);
     assertEquals(
       await admittedTo(ctx, "workspace.suspend", "ops-x", ALICE),
       true,

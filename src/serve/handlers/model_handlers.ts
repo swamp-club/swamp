@@ -233,6 +233,7 @@ import {
   authorizeResolved,
   type CanonicalResources,
   canonicalResources,
+  grantHistoryRefusal,
   modelAccessResource,
   recordedRunModel,
   resolveModelTarget,
@@ -2088,6 +2089,11 @@ export async function handleModelDelete(
       "model_delete_failed",
     )
   ) return;
+  const grantRefusal = grantHistoryRefusal(target);
+  if (grantRefusal) {
+    sendError(socket, requestId, "model_delete_failed", grantRefusal);
+    return;
+  }
   const model = targetArgument(target, payload.modelIdOrName);
 
   // the root pushes only once the success reply was sent

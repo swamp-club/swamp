@@ -1009,6 +1009,8 @@ export interface AccessCanIDecision {
    * `approve` or `signal` through `run`, `tag` through `write`.
    */
   impliedBy?: "run" | "write";
+  /** no grant decided the request; admin on access:* allows it */
+  adminFallback?: true;
 }
 
 export interface AccessCanIResponse {
@@ -1023,6 +1025,8 @@ export interface AccessCanIResponse {
   tagRequiresExplicitGrant?: boolean;
   /** For a concrete vault and read or write; absent otherwise. */
   runVaultAccess?: RunVaultAccessReport;
+  /** a listing: the principal holds admin on access:* */
+  adminFallback?: true;
 }
 
 export interface AccessReloadFileResult {

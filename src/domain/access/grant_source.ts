@@ -76,3 +76,34 @@ export const GRANTS_FILE_SOURCE_NAME = "grants-file";
 export function isGrantsDirSourceName(filename: string): boolean {
   return filename.startsWith(GRANTS_DIR_SOURCE_PREFIX);
 }
+
+function managedSourceHome(source: string): string {
+  if (isFileSource(source)) {
+    return `grants file ${parseFileSourceFilename(source)}`;
+  }
+  if (source === "config") return "serve's --admins";
+  if (source.startsWith("extension:")) {
+    return `extension ${source.slice("extension:".length)}`;
+  }
+  return `source ${source}`;
+}
+
+/**
+ * grants from a file, --admins or an extension are written only by serve's own
+ * reconcilers, which do not come through here: no caller creates one or changes
+ * a stored one, so a principal cannot lift a deny its operator put in a file
+ */
+export function managedGrantChangeRefusal(
+  stored: { readonly source: string } | null,
+  next: { readonly source: string },
+): string | undefined {
+  if (stored !== null && stored.source !== "method") {
+    return `it comes from ${managedSourceHome(stored.source)}; change it there`;
+  }
+  if (next.source !== "method") {
+    return `source ${next.source} is written only by serve, from ${
+      managedSourceHome(next.source)
+    }`;
+  }
+  return undefined;
+}

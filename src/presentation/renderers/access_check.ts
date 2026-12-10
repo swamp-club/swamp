@@ -289,16 +289,22 @@ class LogAccessCheckRenderer implements AccessCheckRenderer {
       escapeControlCharacters(firstDecision.grantId).slice(0, 8)
     }…`;
     const subject = formatSubject(firstDecision.subject);
+    const pendingDeny =
+      result.decisions.some((d) => d.effect === "deny" && d.dependsOn)
+        ? " (a deny depends on the run)"
+        : "";
     writeOutput(
-      `${effect} via ${via} (${subject} → ${
-        escapeControlCharacters(result.action)
-      } → ${checkedTarget(result)})${impliedMarker(firstDecision)}${
-        firstDecision.dependsOn
-          ? " (depends on the run)"
-          : result.decisions.some((d) => d.effect === "deny" && d.dependsOn)
-          ? " (a deny depends on the run)"
-          : ""
-      }${client}`,
+      firstDecision.adminFallback
+        ? `${effect} (admin fallback) — no grant decides ${
+          escapeControlCharacters(result.action)
+        } → ${
+          checkedTarget(result)
+        }; ${subject} holds admin on access:* via ${via}${pendingDeny}${client}`
+        : `${effect} via ${via} (${subject} → ${
+          escapeControlCharacters(result.action)
+        } → ${checkedTarget(result)})${impliedMarker(firstDecision)}${
+          firstDecision.dependsOn ? " (depends on the run)" : pendingDeny
+        }${client}`,
     );
 
     if (result.decisions.length > 1) {

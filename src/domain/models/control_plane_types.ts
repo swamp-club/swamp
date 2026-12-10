@@ -88,6 +88,10 @@ export function isPolicyReleaseModelType(type: string): boolean {
   return normalizeModelTypeName(type) === "swamp/policy-release";
 }
 
+export function isGrantModelType(type: string): boolean {
+  return normalizeModelTypeName(type) === "swamp/grant";
+}
+
 /** the records a policy snapshot is built from */
 export function isPolicyModelType(type: string): boolean {
   const normalized = normalizeModelTypeName(type);

@@ -24,6 +24,7 @@ import {
   GrantSourceSchema,
   isFileSource,
   isGrantsDirSourceName,
+  managedGrantChangeRefusal,
   parseFileSourceFilename,
   parseGrantSource,
 } from "./grant_source.ts";
@@ -139,4 +140,33 @@ Deno.test("grantsDirSourceName: never equals a repository grants/ file name", ()
     assertEquals(GRANTS_FILE_SOURCE_NAME === name, false);
     assertEquals(isGrantsDirSourceName(name), false);
   }
+});
+
+Deno.test("managedGrantChangeRefusal: only method grants may be created or changed by a caller", () => {
+  assertEquals(
+    managedGrantChangeRefusal(null, { source: "method" }),
+    undefined,
+  );
+  assertEquals(
+    managedGrantChangeRefusal({ source: "method" }, { source: "method" }),
+    undefined,
+  );
+  assertEquals(
+    managedGrantChangeRefusal({ source: "file:grants-file" }, {
+      source: "file:grants-file",
+    }),
+    "it comes from grants file grants-file; change it there",
+  );
+  assertEquals(
+    managedGrantChangeRefusal({ source: "config" }, { source: "method" }),
+    "it comes from serve's --admins; change it there",
+  );
+  assertEquals(
+    managedGrantChangeRefusal({ source: "method" }, { source: "config" }),
+    "source config is written only by serve, from serve's --admins",
+  );
+  assertEquals(
+    managedGrantChangeRefusal(null, { source: "extension:acme" }),
+    "source extension:acme is written only by serve, from extension acme",
+  );
 });

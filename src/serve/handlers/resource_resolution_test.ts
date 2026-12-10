@@ -24,6 +24,7 @@ import {
   authorizeReferenceAccess,
   CanonicalResources,
   canonicalResources,
+  grantHistoryRefusal,
   recordedRunModel,
   type ReferenceAccess,
   resolveModelTarget,
@@ -1914,4 +1915,38 @@ Deno.test("CanonicalResources.modelName: the owners of a named model are looked 
       assertEquals(walk.attributes["swamp.diagnostic.owner_lookups_reused"], 1);
     });
   });
+});
+
+Deno.test("grantHistoryRefusal: a grant record is never deleted or renamed through serve, whatever its spelling", () => {
+  const resource: AccessResource = {
+    kind: "access",
+    name: "swamp/grant",
+    fields: {},
+  };
+  for (const modelType of ["swamp/grant", "@swamp/grant"]) {
+    assertEquals(
+      grantHistoryRefusal({
+        status: "found",
+        resource,
+        id: "g",
+        name: "grant-file-x",
+        modelType,
+      }),
+      "A grant is never deleted or renamed; revoke it with swamp access grant revoke",
+    );
+  }
+  assertEquals(
+    grantHistoryRefusal({
+      status: "found",
+      resource,
+      id: "w",
+      name: "web",
+      modelType: "acme/web",
+    }),
+    undefined,
+  );
+  assertEquals(
+    grantHistoryRefusal({ status: "broken", resource, id: null, name: "x" }),
+    undefined,
+  );
 });

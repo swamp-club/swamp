@@ -35,6 +35,7 @@ import {
 } from "../../domain/access/access_resources.ts";
 import {
   isControlPlaneModelType,
+  isGrantModelType,
   normalizeModelTypeName,
 } from "../../domain/models/control_plane_types.ts";
 import type { AccessResource } from "../../domain/access/access_decision_service.ts";
@@ -138,6 +139,20 @@ async function resolveModel(
     name: result.definition.name,
     modelType: result.type.normalized,
   };
+}
+
+/**
+ * a grant only gains versions: deleting or renaming its record could drop a
+ * deny serve wrote from a grants file, which no revoke may lift
+ */
+export function grantHistoryRefusal(
+  resolution: ResourceResolution,
+): string | undefined {
+  return resolution.status === "found" &&
+      resolution.modelType !== undefined &&
+      isGrantModelType(resolution.modelType)
+    ? "A grant is never deleted or renamed; revoke it with swamp access grant revoke"
+    : undefined;
 }
 
 /**

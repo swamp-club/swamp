@@ -657,3 +657,16 @@ Deno.test("decide: a data:* ceiling answers a vault resource with an explicit de
   assertEquals(refused?.effect, "deny");
   assertEquals(refused?.grantId, INTEGRATION_CEILING_GRANT_ID);
 });
+
+Deno.test("explain: an integration is never reported the admin fallback, since its ceiling refuses admin on access:*", () => {
+  const s = service([ADMIN], active(ceiling(["read"])));
+  assertEquals(s.explain(ALICE, "read", DEPLOY), []);
+  assertEquals(
+    s.explain(
+      { ...ALICE, client: undefined, delegation: undefined },
+      "read",
+      DEPLOY,
+    )[0]?.adminFallback,
+    true,
+  );
+});
