@@ -169,8 +169,7 @@ function parseSetupFormat(
   value: unknown,
   type: string,
 ): 2 | 3 | undefined {
-  const format = readDatastoreFormatKey(type, value);
-  return format === 2 ? undefined : format;
+  return readDatastoreFormatKey(type, value);
 }
 
 const datastoreSetupFilesystemCommand = new Command()
@@ -200,8 +199,9 @@ const datastoreSetupFilesystemCommand = new Command()
   )
   .option(
     "--format <format:integer>",
-    "Datastore format: 2 (files, default) or 3 (v3 commit log; needs a new, " +
-      "empty path and a repository with no data; one writer at a time)",
+    "Datastore format: 3 (the default, a v3 commit log; one writer at a " +
+      "time) or 2 (files). With no --format, a repository that has data, or " +
+      "a path that is already a format 2 datastore, is set up as format 2",
   )
   .example(
     "Set up a v3 datastore",
@@ -247,6 +247,7 @@ const datastoreSetupFilesystemCommand = new Command()
         outgoingCachePath,
         outgoingDatastorePath,
         ...(format !== undefined ? { format } : {}),
+        defaultV3: true,
       }),
       renderer.handlers(),
     );
@@ -299,7 +300,8 @@ const datastoreSetupExtensionCommand = withRemoteOptions(
     )
     .option(
       "--format <format:integer>",
-      "Datastore format: 2 (the default) or 3, the v3 commit log, replicated " +
+      "Datastore format: 3 (the default without --server, which sets up 2) " +
+        "or 2. Format 3 is the v3 commit log, replicated " +
         "to the bucket through Litestream. Format 3 needs " +
         "@swamp/s3-datastore or @swamp/gcs-datastore " +
         `${V3_BUCKET_MIN_EXTENSION_VERSION} or later, installed and pinned in ` +
@@ -470,6 +472,7 @@ const datastoreSetupExtensionCommand = withRemoteOptions(
         ? { outgoingCachePath: currentConfig.cachePath }
         : {}),
       ...(format !== undefined ? { format } : {}),
+      defaultV3: true,
     }),
     renderer.handlers(),
   );
@@ -726,6 +729,7 @@ export const datastoreSetupCommand = new Command()
           skipMigration: false,
           outgoingCachePath,
           outgoingDatastorePath,
+          defaultV3: true,
         }),
         renderer.handlers(),
       );
@@ -775,6 +779,7 @@ export const datastoreSetupCommand = new Command()
             currentConfig,
             swampPath(resolvedRepoDir),
           ),
+          defaultV3: true,
         }),
         renderer.handlers(),
       );

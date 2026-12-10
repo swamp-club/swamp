@@ -257,6 +257,11 @@ class LogRepoInitRenderer implements Renderer<RepoInitEvent> {
             dim(`(tools: ${formatToolsList(data.tools)})`)
           }`,
         );
+        if (data.datastoreFormat === 3) {
+          writeOutput(
+            `Datastore: format 3 (v3 commit log) ${dim("in .swamp/commits")}`,
+          );
+        }
         if (data.vault) {
           writeOutput(
             data.vault.created

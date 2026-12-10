@@ -704,3 +704,42 @@ Deno.test("lostDatastoreFormatMarker: a missing or blank marker beside a regular
     undefined,
   );
 });
+
+Deno.test("ensureSupportedDatastoreFormat: a clone missing the v3 log kept in its own .swamp creates it, and a missing shared path is still refused", async () => {
+  await withTempDir(async (dir) => {
+    const repo = join(dir, "repo");
+    await Deno.mkdir(repo);
+    const local = join(repo, ".swamp", "commits");
+    assertEquals(
+      await ensureSupportedDatastoreFormat(repo, {
+        type: "filesystem",
+        path: local,
+        format: 3,
+      }),
+      "v3",
+    );
+    const marker = JSON.parse(
+      await Deno.readTextFile(join(local, DATASTORE_FORMAT_MARKER_FILE)),
+    );
+    assertEquals(marker.format, 3);
+
+    const shared = join(dir, "mounted", "commits");
+    await assertRejects(
+      () =>
+        ensureSupportedDatastoreFormat(repo, {
+          type: "filesystem",
+          path: shared,
+          format: 3,
+        }),
+      DatastoreFormatMismatchError,
+    );
+    let created = true;
+    try {
+      await Deno.stat(shared);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+      created = false;
+    }
+    assertEquals(created, false);
+  });
+});

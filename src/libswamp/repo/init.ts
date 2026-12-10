@@ -38,6 +38,16 @@ import { ToolSettingsPruner } from "../../domain/repo/tool_settings_pruner.ts";
 import { enrolledTools } from "../../domain/repo/primary_tool.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { atomicWriteTextFile } from "../../infrastructure/persistence/atomic_write.ts";
+import {
+  CATALOG_FILES,
+  getDatastoreDirectories,
+} from "../../domain/datastore/datastore_config.ts";
+import {
+  isCheckoutLocalKey,
+  REPO_LOCAL_STREAM_SUBDIRS,
+} from "../../infrastructure/datastore_v3/record_path_guard.ts";
+import { hasDatastoreRecords } from "../../infrastructure/persistence/datastore_records.ts";
+import { initializeV3Datastore } from "../../infrastructure/datastore_v3/v3_datastore.ts";
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import { createWorkspaceDeps } from "../workspace/deps.ts";
@@ -108,6 +118,8 @@ export interface RepoInitData {
   /** absent when the caller does not register workspaces */
   workspace?: RepoWorkspaceRegistration;
   tool: string | null;
+  /** 3 when init started the repository on a v3 datastore in .swamp/commits */
+  datastoreFormat: 2 | 3;
 }
 
 /**
@@ -172,7 +184,16 @@ export interface RepoInitInput {
    * has one; false skips it
    */
   vault?: boolean;
+  /**
+   * 3 starts a new repository on a v3 datastore kept in .swamp/commits; only a
+   * repository with no marker and no records gets one, so an existing
+   * repository and its datastore are never touched
+   */
+  datastoreFormat?: 2 | 3;
 }
+
+/** where a new repository keeps its v3 commit log, relative to the repository */
+export const REPO_LOCAL_V3_PATH = ".swamp/commits";
 
 export interface RepoInitDeps {
   init: (
@@ -187,6 +208,10 @@ export interface RepoInitDeps {
   findPrunableSettings?: FindPrunableSettings;
   /** only the CLI wires this, so tests and SDK callers never write the user's list */
   registerWorkspace?: RegisterRepoWorkspace;
+  /** whether the directory is already a swamp repository */
+  hasMarker?: (repoDir: string) => Promise<boolean>;
+  /** starts the repository on a v3 datastore; false when .swamp holds records */
+  startV3Datastore?: (repoDir: string) => Promise<boolean>;
 }
 
 export function createRepoInitDeps(version: string): RepoInitDeps {
@@ -206,7 +231,43 @@ export function createRepoInitDeps(version: string): RepoInitDeps {
           : undefined,
       }),
     findPrunableSettings,
+    hasMarker: async (repoDir) =>
+      (await new RepoMarkerRepository().read(RepoPath.create(repoDir))) !==
+        null,
+    startV3Datastore: (repoDir) => startV3Datastore(repoDir, version),
   };
+}
+
+async function startV3Datastore(
+  repoDir: string,
+  version: string,
+): Promise<boolean> {
+  const subdirs = getDatastoreDirectories({ type: "filesystem", path: "" })
+    .filter((
+      subdir,
+    ) => !(REPO_LOCAL_STREAM_SUBDIRS as readonly string[]).includes(subdir));
+  if (
+    await hasDatastoreRecords(
+      join(repoDir, ".swamp"),
+      subdirs,
+      CATALOG_FILES,
+      isCheckoutLocalKey,
+    )
+  ) {
+    return false;
+  }
+  await initializeV3Datastore(join(repoDir, REPO_LOCAL_V3_PATH), version);
+  const markers = new RepoMarkerRepository();
+  const repoPath = RepoPath.create(repoDir);
+  const marker = await markers.read(repoPath);
+  if (!marker) return false;
+  marker.datastore = {
+    type: "filesystem",
+    path: REPO_LOCAL_V3_PATH,
+    format: 3,
+  };
+  await markers.write(repoPath, marker);
+  return true;
 }
 
 export async function* repoInit(
@@ -223,6 +284,11 @@ export async function* repoInit(
       ctx.logger.debug`Initializing repository at: ${input.path}`;
 
       const repoPath = RepoPath.create(input.path);
+      // decided before init writes its marker: an existing repository keeps
+      // the datastore it has
+      const startsOnV3 = input.datastoreFormat === 3 &&
+        deps.startV3Datastore !== undefined &&
+        !(await deps.hasMarker?.(repoPath.value) ?? true);
 
       let result: RepoInitResult;
       try {
@@ -243,6 +309,20 @@ export async function* repoInit(
       }
 
       ctx.logger.debug`Repository initialized: ${result.path}`;
+      let datastoreFormat: 2 | 3 = 2;
+      if (startsOnV3) {
+        try {
+          if (await deps.startV3Datastore!(result.path)) datastoreFormat = 3;
+        } catch (error) {
+          yield {
+            kind: "error",
+            error: validationFailed(
+              error instanceof Error ? error.message : String(error),
+            ),
+          };
+          return;
+        }
+      }
 
       const data: RepoInitData = {
         path: result.path,
@@ -270,6 +350,7 @@ export async function* repoInit(
           }
           : {}),
         tool: legacyToolField(result.tools),
+        datastoreFormat,
       };
 
       yield { kind: "completed", data };

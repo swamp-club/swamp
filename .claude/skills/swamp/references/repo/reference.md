@@ -246,7 +246,12 @@ swamp repo webapp ./my-automation --json
 ## Datastores
 
 Runtime data (behavior data, workflow runs, outputs, audit logs) is stored in a
-configurable **datastore**. By default, this is the local `.swamp/` directory.
+configurable **datastore**. `swamp repo init` starts a new repository on a
+format 3 (v3) datastore whose commit log is `.swamp/commits` (recorded in
+`.swamp.yaml` as `path: .swamp/commits`, `format: 3`); a clone or new worktree
+creates its own copy there on first use. `swamp repo init --format 2` (and
+`--server <url>`) keeps the format 2 layout in `.swamp/`. An existing repository
+keeps its datastore: init `--force` and `repo upgrade` never change it.
 
 ### Checking Status
 
@@ -342,15 +347,20 @@ custom `path` where the newest versions must survive a power cut.
 
 ### Setting Up a v3 Filesystem Datastore
 
-`--format 3` creates a v3 datastore: every change is committed to a commit log
+Format 3 is the default: every change is committed to a commit log
 (`commits.db`) and each checkout keeps its records in its own `.swamp/`.
 
 ```bash
-swamp datastore setup filesystem --path /mnt/shared/swamp-v3 --format 3 --json
+swamp datastore setup filesystem --path /mnt/shared/swamp-v3 --json
 ```
 
-- The path must be new or an empty directory, and the repo must hold no data
-  yet: existing data is not migrated to v3.
+- With no `--format`, setup uses v3 when the path is new or empty and the repo
+  holds no data. A repo with data is set up as format 2, its data is moved, and
+  a `format_2_default` warning says to run `swamp datastore migrate-v3`; a path
+  that is already a format 2 datastore is joined as format 2. `--format 3` or
+  `--format 2` is used exactly as given (`--format 3` refuses a repo with data).
+- A repo still on the empty v3 datastore `repo init` made can move to another
+  datastore; one with v3 data cannot.
 - Teammates join by pulling the committed `.swamp.yaml`. A checkout whose
   `.swamp/` already holds records is refused at its first v3 command with
   `v3_checkout_holds_records`, and nothing is changed. Run
@@ -408,22 +418,25 @@ swamp datastore setup filesystem --path /mnt/shared/swamp-v3 --format 3 --json
 
 ### Setting Up a v3 Datastore on S3 or GCS
 
-`--format 3` on `datastore setup extension` creates a v3 datastore on a bucket.
-Each checkout keeps its own copy of the commit log, which Litestream replicates
-to the bucket; one machine writes at a time.
+`datastore setup extension` creates a v3 datastore on a bucket by default. Each
+checkout keeps its own copy of the commit log, which Litestream replicates to
+the bucket; one machine writes at a time.
 
 ```bash
 swamp extension pull @swamp/s3-datastore   # the latest release first
-swamp datastore setup extension @swamp/s3-datastore --format 3 \
+swamp datastore setup extension @swamp/s3-datastore \
   --config '{"bucket":"my-bucket","prefix":"swamp","region":"us-east-1"}' --json
 ```
 
 - Needs `@swamp/s3-datastore` or `@swamp/gcs-datastore` 2026.10.16.5 or later,
-  both installed and pinned in the lockfile; an older one is refused (setup, and
-  every command on a v3 bucket) with `swamp extension update <type>`.
-- The bucket prefix must be new and empty (no v2 data, namespaces, chunks or
-  control-plane records), and the repo must hold no data yet.
-- Not on Windows yet, and not through `--server`.
+  both installed and pinned in the lockfile. With no `--format`, an older or
+  unpinned one sets up format 2 with a `format_2_default` warning naming
+  `swamp extension update <type>`; `--format 3` refuses it.
+- v3 needs a new, empty bucket prefix (no v2 data, namespaces, chunks or
+  control-plane records) and a repo with no data. With no `--format`, a prefix
+  in use or a repo with data is set up as format 2 (with the migrate-v3 warning
+  for data); `--format 2` always sets up format 2.
+- Not on Windows yet, and not through `--server` (which sets up format 2).
 - Another machine joins by cloning the repo with its `.swamp.yaml`: its first
   command restores the commit log from the bucket.
 - `swamp datastore sync` is refused: v3 replicates as it commits.

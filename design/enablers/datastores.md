@@ -21,8 +21,12 @@ Filesystem is the one built-in backend. Others come from datastore extensions.
 
 ### Filesystem
 
-Stores runtime data at a local path. This is the default: with no datastore
-configured, runtime data lives in `{repoDir}/.swamp/`.
+Stores runtime data at a local path. With no datastore configured, runtime data
+lives in `{repoDir}/.swamp/` in format 2. `swamp repo init` instead configures a
+format 3 datastore at `.swamp/commits` (a relative `path`, so it moves with the
+checkout); `.swamp/` is not committed, so a clone or new worktree creates an
+empty log there on first use, and only a log inside its own `.swamp/` is created
+that way (swamp-club#5652).
 
 ```yaml
 # .swamp.yaml
@@ -765,10 +769,14 @@ datastores reads see what a write command last synced to the local cache; run
 ### Format Marker
 
 A datastore can carry a **format marker** naming the layout it is written in.
-Today's layout is format 2. A datastore without a marker is format 2.
-`swamp datastore setup filesystem --format 3` writes a format-3 marker when it
-creates a v3 datastore (swamp-club#3279, "v3 opt-in"), and the v3 migration
-will write one when it converts one (swamp-club#2865). This binary reads
+A datastore without a marker is format 2. New datastores default to format 3
+(swamp-club#5652): `swamp repo init` creates one, and `swamp datastore setup`
+with no `--format` creates one when the target is new and the repository holds
+no records, falling back to format 2 with a `format_2_default` warning when it
+has records or a bucket extension is too old or unpinned for v3; `--server`
+setups stay format 2. Setup writes the format-3 marker when it creates a v3
+datastore (swamp-club#3279), and `swamp datastore migrate-v3` writes one when it
+converts one (swamp-club#2865). This binary reads
 formats 2 and 3 on a filesystem datastore and format 2 on every other
 (swamp-club#3189).
 
@@ -4092,8 +4100,8 @@ init` (repo-local, as above), `datastore setup`
 the CLI's fallback repository in `src/cli/mod.ts`, serve
 (`src/cli/commands/serve.ts`), and the `vault create` and `vault edit`
 fallbacks when no repository is injected. Inside a v3 root their typed
-changes stage into it (swamp-club#3279, "v3 opt-in"); `repo init` and
-`datastore setup` run before any v3 datastore exists.
+changes stage into it (swamp-club#3279); `repo init` and `datastore setup` run
+before the v3 datastore they create exists.
 
 **The gate.** `integration/datastore_v3_run_staging_test.ts` runs the run
 repository on v3 in a commit-log root, solo and namespaced, and compares a

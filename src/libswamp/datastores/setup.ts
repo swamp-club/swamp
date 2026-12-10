@@ -159,6 +159,11 @@ export interface DatastoreSetupData {
 
 export type DatastoreSetupWarningData =
   | {
+    /** no --format was given and v3 could not be used, so the setup is v2 */
+    code: "format_2_default";
+    message: string;
+  }
+  | {
     code: "existing_namespaces";
     message: string;
     existingNamespaces: string[];
@@ -232,6 +237,8 @@ export interface DatastoreSetupFilesystemInput {
    * migrate
    */
   format?: 2 | 3;
+  /** with no format, v3 when it can be used here, else v2 with a warning */
+  defaultV3?: boolean;
 }
 
 export type V3BucketTarget =
@@ -360,6 +367,11 @@ export interface DatastoreSetupDeps {
       type?: string;
     }
   >;
+  /**
+   * a filesystem v3 datastore with no commits in a checkout with no records,
+   * as repo init leaves one; moving off it leaves nothing behind
+   */
+  currentV3IsEmpty: (repoDir: string) => Promise<boolean>;
   /** the current bucket datastore's control plane; writes nothing */
   readOutgoingControlPlane: (
     repoDir: string,
@@ -414,8 +426,12 @@ export async function* datastoreSetupFilesystem(
       }
 
       if ((await deps.currentDatastore(input.repoDir)).engine === "v3") {
-        yield MOVE_OFF_V3_REFUSAL;
-        return;
+        if (!(await deps.currentV3IsEmpty(input.repoDir))) {
+          yield MOVE_OFF_V3_REFUSAL;
+          return;
+        }
+        // an empty v3 datastore has nothing to move
+        input = { ...input, skipMigration: true };
       }
 
       let targetEngine: DatastoreEngine | void = undefined;
@@ -434,6 +450,24 @@ export async function* datastoreSetupFilesystem(
           (await deps.inspectV3Target(input.datastorePath)).kind === "empty";
         if (!resumable) {
           yield formatRefusal(err);
+          return;
+        }
+      }
+      if (input.format === undefined && input.defaultV3) {
+        const chosen = await defaultFilesystemFormat(
+          ctx,
+          deps,
+          input,
+          targetEngine === "v3",
+        );
+        if (chosen.warning) {
+          yield {
+            kind: "warning",
+            data: { code: "format_2_default", message: chosen.warning },
+          };
+        }
+        if (chosen.format === 3) {
+          yield* setupV3Filesystem(ctx, deps, { ...input, format: 3 });
           return;
         }
       }
@@ -756,6 +790,118 @@ export async function* datastoreSetupFilesystem(
  * current datastore holds records, since their files would sit in the checkout
  * with no commit behind them
  */
+const HAS_DATA_V2_DEFAULT =
+  "This repository has data, so the datastore is set up as format 2 and " +
+  "its data is moved there. To move it to v3 later, run `swamp datastore " +
+  "migrate-v3`.";
+
+interface DefaultFormat {
+  readonly format: 2 | 3;
+  readonly warning?: string;
+}
+
+async function anyHoldRecords(
+  deps: DatastoreSetupDeps,
+  dirs: readonly string[],
+): Promise<boolean> {
+  const subdirs = deps.getDatastoreDirectories({ type: "filesystem" })
+    .filter((subdir) =>
+      !(REPO_LOCAL_STREAM_SUBDIRS as readonly string[]).includes(subdir)
+    );
+  for (const dir of dirs) {
+    if (
+      await deps.hasDatastoreRecords(
+        dir,
+        subdirs,
+        CATALOG_FILES,
+        isCheckoutLocalKey,
+      )
+    ) return true;
+  }
+  return false;
+}
+
+/**
+ * a target that is a v3 datastore stays v3 and one that is not new and empty
+ * stays v2, as joining it does today; a repository with records keeps v2
+ */
+async function defaultFilesystemFormat(
+  ctx: LibSwampContext,
+  deps: DatastoreSetupDeps,
+  input: DatastoreSetupFilesystemInput,
+  targetIsV3: boolean,
+): Promise<DefaultFormat> {
+  if (targetIsV3) return { format: 3 };
+  if ((await deps.inspectV3Target(input.datastorePath)).kind === "refused") {
+    return { format: 2 };
+  }
+  const { namespace } = await deps.currentDatastore(input.repoDir);
+  const source = await resolveMigrationSource(ctx, deps, input);
+  // a current datastore that cannot be read may hold records
+  if (!input.skipMigration && "error" in source) {
+    return { format: 2, warning: HAS_DATA_V2_DEFAULT };
+  }
+  const dirs = [
+    swampPath(input.repoDir),
+    ...(namespace ? [swampPath(input.repoDir, namespace)] : []),
+    ...(!input.skipMigration && !("error" in source) ? [source.sourceDir] : []),
+  ];
+  return await anyHoldRecords(deps, dirs)
+    ? { format: 2, warning: HAS_DATA_V2_DEFAULT }
+    : { format: 3 };
+}
+
+/**
+ * a type that cannot host v3, or a prefix already in use, stays v2 as today;
+ * an extension too old or unpinned for v3, or a repository with records, keeps
+ * v2 with a warning saying why
+ */
+async function defaultExtensionFormat(
+  deps: DatastoreSetupDeps,
+  input: DatastoreSetupExtensionInput,
+  provider: DatastoreProvider,
+): Promise<DefaultFormat> {
+  try {
+    deps.assertV3BucketHost(provider, input.type);
+  } catch {
+    return { format: 2 };
+  }
+  try {
+    await deps.assertV3ExtensionVersion(input.type, input.repoDir);
+  } catch (error) {
+    return {
+      format: 2,
+      warning: `${
+        error instanceof Error ? error.message : String(error)
+      } The datastore is set up as format 2.`,
+    };
+  }
+  const target = await deps.inspectV3BucketTarget(
+    provider,
+    input.type,
+    input.repoDir,
+    input.namespace,
+  );
+  if (target.kind === "refused") return { format: 2 };
+  const dirs = [
+    swampPath(input.repoDir),
+    ...(input.namespace ? [swampPath(input.repoDir, input.namespace)] : []),
+    ...(!input.skipMigration && input.outgoingDatastorePath
+      ? [input.outgoingDatastorePath]
+      : []),
+    ...(!input.skipMigration && input.outgoingCachePath
+      ? [
+        input.namespace
+          ? join(input.outgoingCachePath, input.namespace)
+          : input.outgoingCachePath,
+      ]
+      : []),
+  ];
+  return await anyHoldRecords(deps, dirs)
+    ? { format: 2, warning: HAS_DATA_V2_DEFAULT }
+    : { format: 3 };
+}
+
 async function* setupV3Filesystem(
   ctx: LibSwampContext,
   deps: DatastoreSetupDeps,
@@ -1063,6 +1209,8 @@ export interface DatastoreSetupExtensionInput {
    * and a repository with no records
    */
   format?: 2 | 3;
+  /** with no format, v3 when it can be used here, else v2 with a warning */
+  defaultV3?: boolean;
 }
 
 export async function* datastoreSetupExtension(
@@ -1090,8 +1238,12 @@ export async function* datastoreSetupExtension(
       }
 
       if ((await deps.currentDatastore(input.repoDir)).engine === "v3") {
-        yield MOVE_OFF_V3_REFUSAL;
-        return;
+        if (!(await deps.currentV3IsEmpty(input.repoDir))) {
+          yield MOVE_OFF_V3_REFUSAL;
+          return;
+        }
+        // an empty v3 datastore has nothing to move
+        input = { ...input, skipMigration: true };
       }
 
       await datastoreTypeRegistry.ensureTypeLoaded(input.type);
@@ -1161,8 +1313,12 @@ export async function* datastoreSetupExtension(
         return;
       }
       // a bucket that is already v3 takes no v2 setup: v2's sync would write v2
-      // files beside it
-      if (targetEngine === "v3" && input.format !== 3) {
+      // files beside it; with no format it is set up as v3
+      const bucketIsV3 = targetEngine === "v3";
+      if (bucketIsV3 && input.format === undefined && input.defaultV3) {
+        input = { ...input, format: 3 };
+      }
+      if (bucketIsV3 && input.format !== 3) {
         yield {
           kind: "error",
           error: {
@@ -1281,6 +1437,19 @@ export async function* datastoreSetupExtension(
         }
       }
 
+      if (input.format === undefined && input.defaultV3) {
+        const chosen = await defaultExtensionFormat(deps, input, provider);
+        if (chosen.warning) {
+          yield {
+            kind: "warning",
+            data: { code: "format_2_default", message: chosen.warning },
+          };
+        }
+        if (chosen.format === 3) {
+          yield* setupV3Extension(ctx, deps, { ...input, format: 3 }, provider);
+          return;
+        }
+      }
       if (input.format === 3) {
         yield* setupV3Extension(ctx, deps, input, provider);
         return;
@@ -2201,6 +2370,32 @@ export function createDatastoreSetupDeps(
       }
     },
     invalidateCatalog: (repoDir: string) => removeCatalogDb(repoDir),
+    currentV3IsEmpty: async (repoDir: string) => {
+      const marker = await new RepoMarkerRepository().read(
+        RepoPath.create(repoDir),
+      );
+      const ds = marker?.datastore;
+      if (ds?.type !== "filesystem" || ds.format !== 3 || !ds.path) {
+        return false;
+      }
+      const path = resolve(repoDir, ds.path);
+      try {
+        if (!(await isFreshV3Skeleton(path))) return false;
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) return false;
+        throw error;
+      }
+      const subdirs = getDatastoreDirectories({ type: "filesystem", path: "" })
+        .filter((subdir) =>
+          !(REPO_LOCAL_STREAM_SUBDIRS as readonly string[]).includes(subdir)
+        );
+      return !(await hasDatastoreRecords(
+        swampPath(repoDir),
+        subdirs,
+        CATALOG_FILES,
+        isCheckoutLocalKey,
+      ));
+    },
     updateRepoConfig: async (
       dir: string,
       datastoreConfig: Record<string, unknown>,

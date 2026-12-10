@@ -506,6 +506,133 @@ Deno.test("repoInit: a credential-bearing serverAddress yields one error without
   }
 });
 
+async function initFormat(
+  datastoreFormat: 2 | 3 | undefined,
+  deps: Partial<RepoInitDeps>,
+): Promise<{ format: 2 | 3; started: number }> {
+  let started = 0;
+  const events = await collect<RepoInitEvent>(
+    repoInit(
+      createLibSwampContext(),
+      makeInitDeps({
+        startV3Datastore: () => {
+          started++;
+          return Promise.resolve(true);
+        },
+        ...deps,
+      }),
+      { path: "/repo", force: false, version: "1.0.0", datastoreFormat },
+    ),
+  );
+  const completed = events.at(-1) as Extract<
+    RepoInitEvent,
+    { kind: "completed" }
+  >;
+  return { format: completed.data.datastoreFormat, started };
+}
+
+Deno.test("repoInit: format 3 starts a new repository on v3, and only a new one", async () => {
+  const fresh = () => Promise.resolve(false);
+  const existing = () => Promise.resolve(true);
+  assertEquals(await initFormat(3, { hasMarker: fresh }), {
+    format: 3,
+    started: 1,
+  });
+  // an existing repository keeps the datastore it has, even under --force
+  assertEquals(await initFormat(3, { hasMarker: existing }), {
+    format: 2,
+    started: 0,
+  });
+  assertEquals(await initFormat(2, { hasMarker: fresh }), {
+    format: 2,
+    started: 0,
+  });
+  assertEquals(await initFormat(undefined, { hasMarker: fresh }), {
+    format: 2,
+    started: 0,
+  });
+  // a .swamp that already holds records keeps v2
+  assertEquals(
+    await initFormat(3, {
+      hasMarker: fresh,
+      startV3Datastore: () => Promise.resolve(false),
+    }),
+    { format: 2, started: 0 },
+  );
+});
+
+async function withRepoTempDir(fn: (dir: string) => Promise<void>) {
+  const tmpDir = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    await fn(join(tmpDir, "repo"));
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(tmpDir, { recursive: true });
+    }
+  }
+}
+
+Deno.test("createRepoInitDeps: format 3 records a v3 datastore in .swamp/commits and creates its log", async () => {
+  await withRepoTempDir(async (repoDir) => {
+    await collect<RepoInitEvent>(
+      repoInit(createLibSwampContext(), createRepoInitDeps("1.0.0"), {
+        path: repoDir,
+        force: false,
+        tools: [],
+        version: "1.0.0",
+        vault: false,
+        datastoreFormat: 3,
+      }),
+    );
+    const marker = await new RepoMarkerRepository().read(
+      RepoPath.create(repoDir),
+    );
+    assertEquals(marker?.datastore, {
+      type: "filesystem",
+      path: ".swamp/commits",
+      format: 3,
+    });
+    const marked = JSON.parse(
+      await Deno.readTextFile(
+        join(repoDir, ".swamp", "commits", "datastore-format.json"),
+      ),
+    );
+    assertEquals(marked.format, 3);
+  });
+});
+
+Deno.test("createRepoInitDeps: an existing format 2 repository is never moved to v3, even by init --force", async () => {
+  await withRepoTempDir(async (repoDir) => {
+    const init = (force: boolean, datastoreFormat?: 2 | 3) =>
+      collect<RepoInitEvent>(
+        repoInit(createLibSwampContext(), createRepoInitDeps("1.0.0"), {
+          path: repoDir,
+          force,
+          tools: [],
+          version: "1.0.0",
+          vault: false,
+          ...(datastoreFormat ? { datastoreFormat } : {}),
+        }),
+      );
+    await init(false, 2);
+    await init(true, 3);
+    const marker = await new RepoMarkerRepository().read(
+      RepoPath.create(repoDir),
+    );
+    assertEquals(marker?.datastore, undefined);
+    let commits = true;
+    try {
+      await Deno.stat(join(repoDir, ".swamp", "commits"));
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+      commits = false;
+    }
+    assertEquals(commits, false);
+  });
+});
+
 Deno.test("repoUpgrade: yields completed on successful upgrade", async () => {
   const deps = makeUpgradeDeps();
 

@@ -19,7 +19,11 @@
 
 import { assertEquals, assertThrows } from "@std/assert";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
-import { resolveToolFlag, ToolNameType } from "./repo_init.ts";
+import {
+  repoInitDatastoreFormat,
+  resolveToolFlag,
+  ToolNameType,
+} from "./repo_init.ts";
 import { UserError } from "../../domain/errors.ts";
 import { VALID_AI_TOOLS } from "../ai_tool_parser.ts";
 
@@ -108,4 +112,13 @@ Deno.test("resolveToolFlag rejects --tool none combined with other tools", () =>
     UserError,
     "Cannot combine --tool none",
   );
+});
+
+Deno.test("repoInitDatastoreFormat: a new repository starts on format 3 unless --format says otherwise or --server binds it to a serve", () => {
+  assertEquals(repoInitDatastoreFormat(undefined, undefined), 3);
+  assertEquals(repoInitDatastoreFormat(2, undefined), 2);
+  assertEquals(repoInitDatastoreFormat(3, undefined), 3);
+  assertEquals(repoInitDatastoreFormat(undefined, "https://serve.example"), 2);
+  assertEquals(repoInitDatastoreFormat(3, "https://serve.example"), 3);
+  assertThrows(() => repoInitDatastoreFormat(4, undefined), UserError);
 });

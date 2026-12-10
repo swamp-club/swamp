@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { getLogger } from "@logtape/logtape";
-import { isAbsolute, join, resolve } from "@std/path";
+import { isAbsolute, join, resolve, SEPARATOR } from "@std/path";
 import {
   type DatastoreConfig,
   isCustomDatastoreConfig,
@@ -59,6 +59,8 @@ import {
   loadedDatastoreExtension,
 } from "./datastore_extension_version.ts";
 import { resolveCustomProvider } from "./datastore_global_lock.ts";
+import { initializeV3Datastore } from "../datastore_v3/v3_datastore.ts";
+import { VERSION } from "../runtime/build_info.ts";
 
 /**
  * second, uncapped marker read after a first timeout or failure when the
@@ -131,6 +133,28 @@ async function lostMarkerOf(
   return await holdsV3CommitLog(datastorePath) ? lost : undefined;
 }
 
+/**
+ * .swamp is not committed, so a clone or a new worktree of a repository that
+ * keeps its v3 log there starts without one; a shared path that is missing may
+ * only be unmounted, so only a log inside the checkout is created
+ */
+async function createMissingRepoLocalV3(
+  repoDir: string,
+  datastorePath: string,
+): Promise<void> {
+  const swampDir = resolve(repoDir, ".swamp");
+  const target = resolve(repoDir, datastorePath);
+  if (!target.startsWith(swampDir + SEPARATOR)) return;
+  try {
+    for await (const _ of Deno.readDir(target)) return;
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) return;
+  }
+  await initializeV3Datastore(target, VERSION, {
+    adoptConcurrentMarker: { markerSeen: "absent" },
+  });
+}
+
 async function holdsV3CommitLog(datastorePath: string): Promise<boolean> {
   try {
     return (await Deno.lstat(join(datastorePath, V3_COMMIT_LOG_FILE))).isFile;
@@ -159,6 +183,9 @@ export async function ensureSupportedDatastoreFormat(
   const known = guarded.get(config);
   if (known !== undefined) return known;
   const custom = isCustomDatastoreConfig(config);
+  if (!custom && config.format === 3) {
+    await createMissingRepoLocalV3(repoDir, config.path);
+  }
   let read = await readDatastoreFormatMarker(repoDir, config, options);
   let provider: DatastoreProvider | undefined;
   if (
