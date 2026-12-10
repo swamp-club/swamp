@@ -39,6 +39,7 @@ import { isCustomDatastoreConfig } from "../domain/datastore/datastore_config.ts
 import { RepoPath } from "../domain/repo/repo_path.ts";
 import { RepoService } from "../domain/repo/repo_service.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
+import type { DefinitionNameIndex } from "../infrastructure/persistence/definition_id_index.ts";
 import type { DatastoreConfig } from "../domain/datastore/datastore_config.ts";
 import type { DatastoreSyncService } from "../domain/datastore/datastore_sync_service.ts";
 import type { WorkflowTelemetrySink } from "../libswamp/workflows/run.ts";
@@ -63,7 +64,7 @@ function stubRepoContext(): RepositoryContext {
     workflowRunRepo: {},
     catalogStore: {},
     unifiedDataRepo: { namespace: "test" },
-    definitionRepo: {},
+    definitionRepo: { attachedNameIndex: () => undefined },
     autoDefinitionsDir: "/tmp/auto-definitions",
     markDirty: () => {},
     eventBus: {},
@@ -119,6 +120,41 @@ Deno.test("createWorkflowRunDeps: createExecutionService produces a WorkflowExec
   assertInstanceOf(service, WorkflowExecutionService);
 });
 
+Deno.test("createWorkflowRunDeps: the execution service reads serve's definition name index", async () => {
+  const nameIndex: DefinitionNameIndex = {
+    findByName: () => Promise.resolve(null),
+  };
+  const context = stubRepoContext();
+  context.definitionRepo = {
+    attachedNameIndex: () => nameIndex,
+  } as unknown as RepositoryContext["definitionRepo"];
+  const handed: DefinitionNameIndex[] = [];
+  const original = WorkflowExecutionService.prototype.useDefinitionNameIndex;
+  WorkflowExecutionService.prototype.useDefinitionNameIndex = function (
+    index,
+  ) {
+    handed.push(index);
+    return original.call(this, index);
+  };
+  try {
+    const deps = await createWorkflowRunDeps(
+      "/tmp/repo",
+      context,
+      datastoreConfig,
+    );
+    deps.createExecutionService(
+      {} as never,
+      {} as never,
+      "/tmp/repo",
+      {} as never,
+    );
+  } finally {
+    WorkflowExecutionService.prototype.useDefinitionNameIndex = original;
+  }
+
+  assertEquals(handed, [nameIndex]);
+});
+
 function stubSyncService(): DatastoreSyncService & { pushCalledCount: number } {
   const svc = {
     pushCalledCount: 0,
@@ -142,7 +178,7 @@ function stubRepoContextWithRepos(): RepositoryContext {
     workflowRunRepo: {},
     catalogStore: { invalidate: () => {} },
     unifiedDataRepo: { namespace: "test" },
-    definitionRepo: {},
+    definitionRepo: { attachedNameIndex: () => undefined },
     autoDefinitionsDir: "/tmp/auto-definitions",
     markDirty: () => {},
     eventBus: {},

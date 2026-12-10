@@ -98,6 +98,9 @@ export function createDirectTypeResolver(
         () => {
           unchecked = true;
         },
+        // reads the definition index a workflow run attaches; without one,
+        // the walk
+        (n) => repoContext.definitionRepo.findByNameGlobalFromIndex(n),
       );
     };
     const autoDefRepo = new YamlDefinitionRepository(
@@ -106,6 +109,9 @@ export function createDirectTypeResolver(
       repoContext.autoDefinitionsDir,
       false,
       repoContext.markDirty,
+    );
+    autoDefRepo.observeSaves((path) =>
+      repoContext.definitionRepo.noteSaved(path)
     );
     const result = await resolveOrCreateDefinition(
       {

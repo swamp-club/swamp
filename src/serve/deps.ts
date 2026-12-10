@@ -283,6 +283,10 @@ export async function createWorkflowRunDeps(
       );
       service.signalWaits = repoContext.signalWaits ??
         SIGNAL_WAITS_NOT_CONFIGURED;
+      // serve's definition index, so steps by name and the auto-definition
+      // check do not walk every definition
+      const nameIndex = repoContext.definitionRepo.attachedNameIndex();
+      if (nameIndex) service.useDefinitionNameIndex(nameIndex);
       if (repoContext.commitLog !== undefined) {
         service.reportLock = stepLockHook;
       }

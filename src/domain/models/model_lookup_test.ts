@@ -24,6 +24,7 @@ import { z } from "zod";
 import {
   findDefinitionByIdGlobal,
   findDefinitionByIdOrName,
+  findDefinitionByIdOrNameIndexed,
   findDefinitionByIdOrNameRecovering,
   findDefinitionOfTypeByIdOrName,
   findDefinitionsByIdGlobal,
@@ -909,5 +910,85 @@ Deno.test("findDefinitionByIdOrNameRecovering: an unreachable datastore is repor
     );
     assertEquals(found, null);
     assertEquals(reported, 1);
+  });
+});
+
+Deno.test("findDefinitionByIdOrNameIndexed: with a name index attached, a name is read from the index without a walk", async () => {
+  await withTempDir(async (dir) => {
+    await writeDefinitionFile(
+      join(dir, ".swamp", "auto-definitions", "command", "shell", "x-1.yaml"),
+      crypto.randomUUID(),
+      "x-1",
+      "command/shell",
+    );
+    const { repo, calls } = indexedRepository(dir);
+
+    const found = await findDefinitionByIdOrNameIndexed(repo, "x-1");
+    const missing = await findDefinitionByIdOrNameIndexed(repo, "x-2");
+
+    assertEquals(found?.definition.name, "x-1");
+    assertEquals(missing, null);
+    assertEquals(calls, [
+      "findByNameGlobalFromIndex",
+      "findByNameGlobalFromIndex",
+    ]);
+  });
+});
+
+Deno.test("findDefinitionByIdOrNameIndexed: without a name index it walks, as findDefinitionByIdOrName does", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlDefinitionRepository(dir);
+    await repo.save(
+      ModelType.create("command/shell"),
+      Definition.create({ name: "plain", globalArguments: {} }),
+    );
+    const walked: string[] = [];
+    const findByNameGlobal = repo.findByNameGlobal.bind(repo);
+    repo.findByNameGlobal = (name) => {
+      walked.push(name);
+      return findByNameGlobal(name);
+    };
+
+    const found = await findDefinitionByIdOrNameIndexed(repo, "plain");
+
+    assertEquals(found?.definition.name, "plain");
+    assertEquals(walked, ["plain"]);
+  });
+});
+
+Deno.test("findDefinitionByIdOrNameRecovering: a given findByName answers both the first lookup and the one after recovery", async () => {
+  await withTempDir(async (dir) => {
+    const autoDir = join(dir, "auto-definitions");
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      autoDir,
+    );
+    const remote = new YamlDefinitionRepository(dir, undefined, autoDir, false);
+    const type = ModelType.create("command/shell");
+    const definition = Definition.create({
+      name: "item-1",
+      type: type.normalized,
+    });
+    const asked: string[] = [];
+
+    const found = await findDefinitionByIdOrNameRecovering(
+      repo,
+      "item-1",
+      async () => {
+        await remote.save(type, definition);
+        return "changed" as const;
+      },
+      type,
+      undefined,
+      (name) => {
+        asked.push(name);
+        return repo.findByNameGlobal(name);
+      },
+    );
+
+    assertEquals(found?.definition.id, definition.id);
+    assertEquals(asked, ["item-1", "item-1"]);
   });
 });

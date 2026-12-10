@@ -180,14 +180,34 @@ export async function findDefinitionByIdOrNameRecovering(
   recover: AutoDefinitionRecovery | undefined,
   type?: ModelType,
   onUnreachable?: () => void,
+  findByName?: (name: string) => Promise<DefinitionLookupResult | null>,
 ): Promise<DefinitionLookupResult | null> {
-  const found = await findDefinitionByIdOrName(definitionRepo, idOrName);
+  const found = await findDefinitionByIdOrName(
+    definitionRepo,
+    idOrName,
+    findByName,
+  );
   if (found || !recover) return found;
   const target = isUuid(idOrName) ? { type } : { type, name: idOrName };
   const outcome = await recover(target);
   if (outcome === "unreachable") onUnreachable?.();
   if (outcome !== "changed") return null;
-  return await findDefinitionByIdOrName(definitionRepo, idOrName);
+  return await findDefinitionByIdOrName(definitionRepo, idOrName, findByName);
+}
+
+/**
+ * reads the repository's name index when one is attached, accepting its
+ * staleness for a file rewritten in place; without one it walks
+ */
+export function findDefinitionByIdOrNameIndexed(
+  definitionRepo: DefinitionRepository,
+  idOrName: string,
+): Promise<DefinitionLookupResult | null> {
+  return findDefinitionByIdOrName(
+    definitionRepo,
+    idOrName,
+    (name) => findByNameFromIndex(definitionRepo, name),
+  );
 }
 
 export async function findDefinitionOfTypeByIdOrName(
