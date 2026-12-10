@@ -1487,6 +1487,48 @@ for (const twoPhaseSync of [true, false]) {
     }
   });
 
+  Deno.test(`acquireModelLocks: a push past its deadline holds its lock for half the sync timeout, not a second full timeout, then releases it (twoPhaseSync=${twoPhaseSync})`, async () => {
+    const held = holdUploads();
+    try {
+      await withMockedEnv(
+        { SWAMP_DATASTORE_SYNC_TIMEOUT_MS: "4000" },
+        () =>
+          withClones(twoPhaseSync, async (c) => {
+            held.state.armed = true;
+            const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}', {
+              dataIds: true,
+            });
+            try {
+              const warnings = await onWarnings(() => {}, async () => {
+                await assertRejects(() => a.flush(), SyncTimeoutError);
+              });
+              assert(
+                warnings.some((w) =>
+                  w.includes("passed its deadline; holding its locks up to 2s")
+                ),
+                `the hold is half the 4 s timeout: ${warnings}`,
+              );
+              assert(
+                warnings.some((w) =>
+                  w.includes("is still running 2s after its deadline")
+                ),
+                `the release follows the hold: ${warnings}`,
+              );
+            } finally {
+              await a.close();
+            }
+            assertEquals(
+              [...c.locks.entries.keys()].some((k) => k.includes(c.modelId)),
+              false,
+            );
+          }, { wrapA: held.wrap }),
+      );
+    } finally {
+      held.gate.resolve();
+      await Promise.all(held.state.inflight);
+    }
+  });
+
   for (const later of ["unlocked push", "datastore sync", "locked run"]) {
     Deno.test(`acquireModelLocks: a version whose push failed past its deadline is kept, and a later ${later} from that clone leaves the version another clone wrote under its number (twoPhaseSync=${twoPhaseSync})`, async () => {
       const held = holdUploads();

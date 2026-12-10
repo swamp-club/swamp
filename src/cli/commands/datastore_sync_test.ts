@@ -108,12 +108,18 @@ Deno.test("parseTimeoutFlag: rejects non-number inputs defensively", () => {
   );
 });
 
-Deno.test("publishesRecordedVersions: a sync or a confirmed push, never a preview", () => {
-  assertEquals(publishesRecordedVersions("sync", false), true);
-  assertEquals(publishesRecordedVersions("push", true), true);
-  assertEquals(publishesRecordedVersions("push", false), false);
-  assertEquals(publishesRecordedVersions("pull", true), false);
-  assertEquals(publishesRecordedVersions("hydrate", true), false);
+Deno.test("publishesRecordedVersions: a sync, a confirmed push, or a script's push, never an interactive preview", () => {
+  for (const interactive of [true, false]) {
+    assertEquals(publishesRecordedVersions("sync", false, interactive), true);
+    assertEquals(publishesRecordedVersions("push", true, interactive), true);
+    assertEquals(publishesRecordedVersions("pull", true, interactive), false);
+    assertEquals(
+      publishesRecordedVersions("hydrate", true, interactive),
+      false,
+    );
+  }
+  assertEquals(publishesRecordedVersions("push", false, true), false);
+  assertEquals(publishesRecordedVersions("push", false, false), true);
 });
 
 Deno.test("recordedVersionsPendingRefusal: a push without --yes refuses while versions are recorded", () => {

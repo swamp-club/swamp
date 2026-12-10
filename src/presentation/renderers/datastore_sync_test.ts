@@ -296,3 +296,41 @@ Deno.test("LogDatastoreSyncRenderer: names the interrupted runs it published", (
     true,
   );
 });
+
+Deno.test("datastore sync renderers: a preview after publishing what earlier runs left reports it, and that nothing else was uploaded", () => {
+  const data = {
+    mode: "push" as const,
+    summary: { total: 2, new: 2, changed: 0, deleted: 0 },
+    recordedVersionsPublished: 3,
+    interruptedRunsPublished: 1,
+  };
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  try {
+    createDatastoreSyncRenderer("log").handlers().preview({
+      kind: "preview",
+      data,
+    });
+    createDatastoreSyncRenderer("json").handlers().preview({
+      kind: "preview",
+      data,
+    });
+  } finally {
+    console.log = originalLog;
+  }
+  const out = logs.join("\n");
+  assertEquals(out.includes("Published 3 data version(s) left over"), true);
+  assertEquals(out.includes("Published what 1 interrupted run(s) left"), true);
+  assertEquals(out.includes("nothing else uploaded"), true);
+  assertEquals(out.includes("no data uploaded"), false);
+  const parsed = JSON.parse(logs[logs.length - 1]);
+  assertEquals(
+    [
+      parsed.pushed,
+      parsed.recordedVersionsPublished,
+      parsed.interruptedRunsPublished,
+    ],
+    [false, 3, 1],
+  );
+});

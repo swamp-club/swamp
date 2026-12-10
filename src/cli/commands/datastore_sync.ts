@@ -29,6 +29,7 @@ import { createDatastoreSyncRenderer } from "../../presentation/renderers/datast
 import {
   createContext,
   type GlobalOptions,
+  isStdinTty,
   resolveRepoDir,
 } from "../context.ts";
 import {
@@ -84,19 +85,20 @@ export function parseTimeoutFlag(raw: unknown): number {
 }
 
 /**
- * a push preview changes nothing, so only a sync or a confirmed push publishes
- * what earlier runs recorded
+ * only a person at a terminal reads a push without --yes as a preview; a
+ * script's push publishes, under the behavior locks as --yes does
  */
 export function publishesRecordedVersions(
   mode: "push" | "pull" | "sync" | "hydrate",
   confirm: boolean,
+  interactive: boolean,
 ): boolean {
-  return mode === "sync" || (mode === "push" && confirm);
+  return mode === "sync" || (mode === "push" && (confirm || !interactive));
 }
 
 /**
- * a push without --yes may push at once when there is nothing to preview, and
- * would send the recorded versions without their check
+ * an interactive push without --yes may push at once when there is nothing to
+ * preview, and would send the recorded versions without their check
  */
 export function recordedVersionsPendingRefusal(
   pending: { recordedVersions: number; abandonedRuns: number },
@@ -172,7 +174,9 @@ export const datastoreSyncCommand = new Command()
   )
   .option(
     "-y, --yes",
-    "Skip the push preview and upload immediately",
+    "Skip the push preview and upload immediately. Without it, a push from " +
+      "a script (stdin not a terminal) still publishes the data versions " +
+      "earlier runs left, under their behavior locks, then previews the rest",
   )
   .option(
     "--confirm",
@@ -210,15 +214,20 @@ export const datastoreSyncCommand = new Command()
     const repoDirOption = resolveRepoDir(options.repoDir);
     const engine = await peekRepoDatastoreEngine(repoDirOption);
     const confirm = !!(options.yes || options.confirm);
+    const interactive = isStdinTty();
 
-    if (mode === "push" && !confirm) {
+    if (mode === "push" && !confirm && interactive) {
       const pending = recordedVersionsPendingRefusal(
         await unpublishedOnCheckout(repoDirOption),
       );
       if (pending) throw pending;
     }
     // before the global lock, which the behavior locks this takes wait on
-    const recordedVersions = publishesRecordedVersions(mode, confirm)
+    const recordedVersions = publishesRecordedVersions(
+        mode,
+        confirm,
+        interactive,
+      )
       ? await publishRecordedVersionsBeforeSync({
         repoDir: repoDirOption,
         outputMode: cliCtx.outputMode,
@@ -260,7 +269,11 @@ export const datastoreSyncCommand = new Command()
       });
     const renderer = createDatastoreSyncRenderer(cliCtx.outputMode);
     await consumeStream(
-      datastoreSync(ctx, deps, { mode, confirm, recordedVersions }),
+      datastoreSync(ctx, deps, {
+        mode,
+        confirm,
+        recordedVersions,
+      }),
       renderer.handlers(),
     );
 
