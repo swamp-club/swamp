@@ -565,9 +565,12 @@ passes it as `namespace`. It resolves with the branch it ran:
   `list`, that a 64 KiB control-plane record and a 512-byte key round-trip, and
   that `list(prefix)` matches literal characters.
 
-It does not check that Litestream replicates. Durability (writes acknowledged
-only once a majority holds them, on a replicated store) cannot be checked by any
-suite; see `WritableDatastoreControlPlaneStore`.
+The result's `namespacedPushSkipped` names why the namespaced-push case, which
+proves `datastoreWideLease`, did not run; run it at least once by passing
+`openNamespacedSyncFixture` and `markNamespaceUpgradedFromSolo`. It does not
+check that Litestream replicates. Durability (writes acknowledged only once a
+majority holds them, on a replicated store) cannot be checked by any suite; see
+`WritableDatastoreControlPlaneStore`.
 
 ```typescript
 // a bridged datastore: no replicaTarget() or replicaPaths()

@@ -79,6 +79,13 @@ export type V3HostingBranch =
 /** What {@link assertV3HostingConformance} checked. */
 export interface V3HostingConformanceResult {
   readonly branch: V3HostingBranch;
+  /**
+   * Why the writable control-plane suite skipped its namespaced-push case,
+   * which proves `datastoreWideLease`; absent when it ran. A host runs it at
+   * least once, with `openNamespacedSyncFixture` and
+   * `markNamespaceUpgradedFromSolo`.
+   */
+  readonly namespacedPushSkipped?: string;
 }
 
 /** The storage namespace that holds a bridged replica's bytes. */
@@ -209,7 +216,7 @@ export async function assertV3HostingConformance(
   const openStorage = () => provider.storage!();
   const replicaTarget = () => provider.replicaTarget!();
 
-  await assertWritableDatastoreControlPlaneStoreConformance({
+  const writable = await assertWritableDatastoreControlPlaneStoreConformance({
     openDatastoreStore,
     openSyncService: options.openSyncService,
     ...(options.namespace !== undefined
@@ -225,6 +232,9 @@ export async function assertV3HostingConformance(
       ? { concurrency: options.concurrency }
       : {}),
   });
+  const skipped = writable.namespacedPushSkipped === undefined
+    ? {}
+    : { namespacedPushSkipped: writable.namespacedPushSkipped };
   await assertStorageConformance(openStorage, {
     ...(options.concurrency !== undefined
       ? { concurrency: options.concurrency }
@@ -235,7 +245,10 @@ export async function assertV3HostingConformance(
   });
   if (!hasTarget) {
     await assertBridgeConformance(openStorage, openDatastoreStore);
-    return { branch: "bridged: replica target not declared" };
+    return {
+      branch: "bridged: replica target not declared",
+      ...skipped,
+    };
   }
   const { bucket, writeObject, deleteObject, objectExists } = options;
   if (
@@ -261,7 +274,7 @@ export async function assertV3HostingConformance(
     deleteObject,
     objectExists,
   });
-  return { branch: "replica target declared" };
+  return { branch: "replica target declared", ...skipped };
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {

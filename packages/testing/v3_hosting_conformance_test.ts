@@ -438,3 +438,19 @@ Deno.test("assertV3HostingConformance: a backend that syncs only registered name
     await assertV3HostingConformance({ ...rest, namespace });
   });
 });
+
+Deno.test("assertV3HostingConformance: reports when the namespaced-push case that proves datastoreWideLease was skipped", async () => {
+  await withDir(async (dir) => {
+    const full = await assertV3HostingConformance(bridgedOptions(dir));
+    assertEquals(full.namespacedPushSkipped, undefined);
+    const {
+      openNamespacedSyncFixture: _f,
+      markNamespaceUpgradedFromSolo: _m,
+      ...without
+    } = bridgedOptions(dir);
+    assertEquals(
+      (await assertV3HostingConformance(without)).namespacedPushSkipped,
+      "no openNamespacedSyncFixture was given",
+    );
+  });
+});
