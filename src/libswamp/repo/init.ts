@@ -256,17 +256,29 @@ async function startV3Datastore(
   ) {
     return false;
   }
-  await initializeV3Datastore(join(repoDir, REPO_LOCAL_V3_PATH), version);
   const markers = new RepoMarkerRepository();
   const repoPath = RepoPath.create(repoDir);
   const marker = await markers.read(repoPath);
   if (!marker) return false;
-  marker.datastore = {
-    type: "filesystem",
-    path: REPO_LOCAL_V3_PATH,
-    format: 3,
-  };
-  await markers.write(repoPath, marker);
+  const logDir = join(repoDir, REPO_LOCAL_V3_PATH);
+  const logExisted = await Deno.lstat(logDir).then(() => true, () => false);
+  try {
+    await initializeV3Datastore(logDir, version);
+    marker.datastore = {
+      type: "filesystem",
+      path: REPO_LOCAL_V3_PATH,
+      format: 3,
+    };
+    await markers.write(repoPath, marker);
+  } catch (error) {
+    // this init wrote the marker, so a retry would read it as an existing
+    // repository and stay on v2: taking it back lets the retry start v3
+    if (!logExisted) {
+      await Deno.remove(logDir, { recursive: true }).catch(() => {});
+    }
+    await Deno.remove(markers.getMarkerPath(repoPath)).catch(() => {});
+    throw error;
+  }
   return true;
 }
 

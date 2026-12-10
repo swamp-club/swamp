@@ -29,6 +29,7 @@ import {
 import { ServeCommitMayLandError } from "./serve_upstream_errors.ts";
 import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
 import {
+  hasV3Commits,
   setV3DatastoreFaultsForTesting,
   type V3Datastore,
 } from "./v3_datastore.ts";
@@ -2917,4 +2918,14 @@ Deno.test({
       }
     });
   },
+});
+
+Deno.test("hasV3Commits: a new v3 datastore has none, and one holding a content chunk has", async () => {
+  await withTempDir(async (dir) => {
+    const datastorePath = join(dir, "datastore");
+    await initializeV3Datastore(datastorePath, "test");
+    assertEquals(await hasV3Commits(datastorePath), false);
+    await Deno.writeTextFile(join(datastorePath, "_blobs", "chunk"), "x");
+    assertEquals(await hasV3Commits(datastorePath), true);
+  });
 });

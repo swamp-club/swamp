@@ -80,7 +80,9 @@ import {
   REPO_LOCAL_STREAM_SUBDIRS,
 } from "../../infrastructure/datastore_v3/record_path_guard.ts";
 import { hasDatastoreRecords } from "../../infrastructure/persistence/datastore_records.ts";
+import { acquireV3WriterLock } from "../../infrastructure/datastore_v3/v3_writer_lock.ts";
 import {
+  hasV3Commits,
   initializeV3Datastore,
   isFreshV3Skeleton,
 } from "../../infrastructure/datastore_v3/v3_datastore.ts";
@@ -369,9 +371,10 @@ export interface DatastoreSetupDeps {
   >;
   /**
    * a filesystem v3 datastore with no commits in a checkout with no records,
-   * as repo init leaves one; moving off it leaves nothing behind
+   * as repo init leaves one, held under its writer lock so nothing commits
+   * before setup switches off it; undefined when it is not empty
    */
-  currentV3IsEmpty: (repoDir: string) => Promise<boolean>;
+  holdEmptyV3: (repoDir: string) => Promise<(() => Promise<void>) | undefined>;
   /** the current bucket datastore's control plane; writes nothing */
   readOutgoingControlPlane: (
     repoDir: string,
@@ -406,383 +409,394 @@ export async function* datastoreSetupFilesystem(
   deps: DatastoreSetupDeps,
   input: DatastoreSetupFilesystemInput,
 ): AsyncIterable<DatastoreSetupEvent> {
-  yield* withGeneratorSpan(
-    "swamp.datastore.setup",
-    { "datastore.type": "filesystem" },
-    (async function* () {
-      yield { kind: "validating" };
+  // the empty v3 datastore setup moves off stays locked until it has switched
+  const held: { release?: () => Promise<void> } = {};
+  try {
+    yield* withGeneratorSpan(
+      "swamp.datastore.setup",
+      { "datastore.type": "filesystem" },
+      (async function* () {
+        yield { kind: "validating" };
 
-      try {
-        await deps.requireUpgradedRepo(input.repoDir);
-      } catch (err) {
-        yield {
-          kind: "error",
-          error: {
-            code: "validation_failed",
-            message: err instanceof Error ? err.message : String(err),
-          },
-        };
-        return;
-      }
-
-      if ((await deps.currentDatastore(input.repoDir)).engine === "v3") {
-        if (!(await deps.currentV3IsEmpty(input.repoDir))) {
-          yield MOVE_OFF_V3_REFUSAL;
-          return;
-        }
-        // an empty v3 datastore has nothing to move
-        input = { ...input, skipMigration: true };
-      }
-
-      let targetEngine: DatastoreEngine | void = undefined;
-      try {
-        targetEngine = await deps.assertDatastoreFormat(input.repoDir, {
-          type: "filesystem",
-          path: input.datastorePath,
-        });
-      } catch (err) {
-        // a v3 setup that stopped before its marker reached disk leaves a
-        // skeleton with a lost marker: re-running with --format 3 completes it
-        // when it holds nothing else
-        const resumable = input.format === 3 &&
-          (err instanceof LostDatastoreFormatMarkerError ||
-            err instanceof InvalidDatastoreFormatMarkerError) &&
-          (await deps.inspectV3Target(input.datastorePath)).kind === "empty";
-        if (!resumable) {
-          yield formatRefusal(err);
-          return;
-        }
-      }
-      if (input.format === undefined && input.defaultV3) {
-        const chosen = await defaultFilesystemFormat(
-          ctx,
-          deps,
-          input,
-          targetEngine === "v3",
-        );
-        if (chosen.warning) {
-          yield {
-            kind: "warning",
-            data: { code: "format_2_default", message: chosen.warning },
-          };
-        }
-        if (chosen.format === 3) {
-          yield* setupV3Filesystem(ctx, deps, { ...input, format: 3 });
-          return;
-        }
-      }
-      // a v3 target takes no v2 setup: v2's migration would copy the repo's
-      // records into it, where a v3 checkout never reads them
-      if (targetEngine === "v3" && input.format !== 3) {
-        yield {
-          kind: "error",
-          error: {
-            code: "validation_failed",
-            message: `${input.datastorePath} is a v3 datastore. Set it up ` +
-              "with `swamp datastore setup filesystem --path <dir> --format 3`" +
-              " (a v3 datastore takes a repository with no records). Nothing " +
-              "was changed.",
-          },
-        };
-        return;
-      }
-
-      if (input.format === 3) {
-        yield* setupV3Filesystem(ctx, deps, input);
-        return;
-      }
-
-      await deps.ensureDir(input.datastorePath);
-      const health = await deps.verifyPath(input.datastorePath);
-      if (!health.healthy) {
-        yield {
-          kind: "error",
-          error: {
-            code: "validation_failed",
-            message: `Datastore path is not accessible: ${health.message}`,
-          },
-        };
-        return;
-      }
-
-      // a missing filesystem datastore stops setup: migrating from .swamp/
-      // instead would report success and leave the data behind
-      const source = await resolveMigrationSource(ctx, deps, input);
-      if (!input.skipMigration && "error" in source) {
-        yield { kind: "error", error: source.error };
-        return;
-      }
-      // a namespace set before setup with no data yet: nothing moves and the
-      // new datastore keeps the namespace
-      const freshNamespace = "error" in source
-        ? undefined
-        : source.freshNamespace;
-      const migrate = !input.skipMigration && !freshNamespace;
-      // from a bucket, its plane is authoritative and must come down with it;
-      // --skip-migration leaves it there, the way off an unreadable bucket
-      let outgoingPlane: ReadonlyMap<string, Uint8Array> | undefined;
-      let setAsidePlanes: readonly string[] = [];
-      if (input.outgoingCachePath !== undefined && input.skipMigration) {
-        yield await planeLeftOnBucket(deps, input.repoDir);
-      }
-      if (input.outgoingCachePath !== undefined && !input.skipMigration) {
-        const outgoing = await outgoingControlPlane(
-          deps,
-          input.repoDir,
-          input.outgoingCachePath,
-        );
-        if ("refusal" in outgoing) {
-          yield outgoing.refusal;
-          return;
-        }
-        if (outgoing.source.size > 0 && freshNamespace) {
-          yield {
-            kind: "error",
-            error: {
-              code: "datastore_control_plane_not_carried",
-              message:
-                `${outgoing.source.size} control-plane keys on the current datastore would be left behind: this setup copies nothing into a fresh namespace. Nothing was changed. ${LEAVE_PLANE_HINT}.`,
-            },
-          };
-          return;
-        }
-        // even an empty plane is authoritative: the stale local one is set aside
-        outgoingPlane = outgoing.source;
-      }
-      // Under --skip-migration an unreadable source is still the current
-      // datastore: nothing is read from it, but a switch away from it must
-      // still drop the catalog.
-      const sourceDir = "error" in source
-        ? source.currentPath
-        : source.sourceDir;
-      const fromOutgoingCache = !("error" in source) &&
-        source.fromOutgoingCache;
-      const ontoSource = await isSamePath(sourceDir, input.datastorePath);
-
-      if (migrate && !ontoSource) {
-        const nested = await migratedSubdirHolding(
-          sourceDir,
-          input.datastorePath,
-          deps.getDatastoreDirectories({ type: "filesystem" }),
-        );
-        if (nested) {
+        try {
+          await deps.requireUpgradedRepo(input.repoDir);
+        } catch (err) {
           yield {
             kind: "error",
             error: {
               code: "validation_failed",
-              message:
-                `Datastore path ${input.datastorePath} is inside ${nested}, ` +
-                `which setup moves from the current datastore. Choose a path ` +
-                `outside it.`,
+              message: err instanceof Error ? err.message : String(err),
             },
           };
           return;
         }
-      }
 
-      const repoId = freshNamespace
-        ? (await deps.currentDatastore(input.repoDir)).repoId
-        : undefined;
-      if (freshNamespace) {
-        const claimed = await readNamespaceManifest(
-          input.datastorePath,
-          freshNamespace,
-        );
-        if (claimed?.repoId && claimed.repoId !== repoId) {
-          yield {
-            kind: "error",
-            error: {
-              code: "validation_failed",
-              message: `Namespace "${freshNamespace}" is already registered ` +
-                `in ${input.datastorePath} by repo ${claimed.repoId}. ` +
-                `Nothing was changed.`,
-            },
-          };
-          return;
-        }
-      }
-
-      const dataRoot = freshNamespace
-        ? join(input.datastorePath, freshNamespace)
-        : input.datastorePath;
-      const directories = deps.getDatastoreDirectories({
-        type: "filesystem",
-        directories: input.directories,
-      });
-      for (const subdir of directories) {
-        await deps.ensureDir(`${dataRoot}/${subdir}`);
-      }
-
-      let filesCopied = 0;
-      let bytesCopied = 0;
-      let directoriesMigrated: string[] = [];
-      const errors: string[] = [];
-      let migrationSkips: readonly string[] = [];
-
-      if (migrate) {
-        yield { kind: "migrating" };
-
-        // an outgoing cache's config dir is the real config tier; the repo's
-        // own .swamp/config may hold instance-local state that must not move
-        if (!fromOutgoingCache) {
-          migrationSkips = inRepoConfigMigrationSkips(
-            await sourceConfigRole(deps, input.repoDir, sourceDir),
-          );
+        if ((await deps.currentDatastore(input.repoDir)).engine === "v3") {
+          held.release = await deps.holdEmptyV3(input.repoDir);
+          if (!held.release) {
+            yield MOVE_OFF_V3_REFUSAL;
+            return;
+          }
+          input = { ...input, skipMigration: true };
         }
 
-        // setup onto the migration source itself has nothing to move: copying
-        // would fail on every open file, and with no failures cleanup would
-        // delete the datastore
-        if (ontoSource) {
-          ctx.logger
-            .info`Datastore path ${input.datastorePath} is the current datastore; nothing to migrate`;
-        } else {
-          ctx.logger.debug`Migrating data to ${input.datastorePath}...`;
-          const config = {
-            type: "filesystem" as const,
+        let targetEngine: DatastoreEngine | void = undefined;
+        try {
+          targetEngine = await deps.assertDatastoreFormat(input.repoDir, {
+            type: "filesystem",
             path: input.datastorePath,
+          });
+        } catch (err) {
+          // a v3 setup that stopped before its marker reached disk leaves a
+          // skeleton with a lost marker: re-running with --format 3 completes it
+          // when it holds nothing else
+          const resumable = input.format === 3 &&
+            (err instanceof LostDatastoreFormatMarkerError ||
+              err instanceof InvalidDatastoreFormatMarkerError) &&
+            (await deps.inspectV3Target(input.datastorePath)).kind === "empty";
+          if (!resumable) {
+            yield formatRefusal(err);
+            return;
+          }
+        }
+        if (input.format === undefined && input.defaultV3) {
+          const chosen = await defaultFilesystemFormat(
+            ctx,
+            deps,
+            input,
+            targetEngine === "v3",
+          );
+          if (chosen.warning) {
+            yield {
+              kind: "warning",
+              data: { code: "format_2_default", message: chosen.warning },
+            };
+          }
+          if (chosen.format === 3) {
+            yield* setupV3Filesystem(ctx, deps, { ...input, format: 3 });
+            return;
+          }
+        }
+        // a v3 target takes no v2 setup: v2's migration would copy the repo's
+        // records into it, where a v3 checkout never reads them
+        if (targetEngine === "v3" && input.format !== 3) {
+          yield {
+            kind: "error",
+            error: {
+              code: "validation_failed",
+              message: `${input.datastorePath} is a v3 datastore. Set it up ` +
+                "with `swamp datastore setup filesystem --path <dir> --format 3`" +
+                " (a v3 datastore takes a repository with no records). Nothing " +
+                "was changed.",
+            },
           };
-          // The catalog is a local index: never copied, rebuilt below.
-          const copySkips = [...migrationSkips, ...CATALOG_FILES];
-          const result = await deps.migrateData(
-            sourceDir,
-            input.datastorePath,
-            config,
-            copySkips,
-          );
-          filesCopied = result.filesCopied;
-          bytesCopied = result.bytesCopied;
-          directoriesMigrated = result.directoriesMigrated;
-          for (const error of result.errors) errors.push(error);
+          return;
+        }
 
-          const verification = await deps.verifyMigration(
+        if (input.format === 3) {
+          yield* setupV3Filesystem(ctx, deps, input);
+          return;
+        }
+
+        await deps.ensureDir(input.datastorePath);
+        const health = await deps.verifyPath(input.datastorePath);
+        if (!health.healthy) {
+          yield {
+            kind: "error",
+            error: {
+              code: "validation_failed",
+              message: `Datastore path is not accessible: ${health.message}`,
+            },
+          };
+          return;
+        }
+
+        // a missing filesystem datastore stops setup: migrating from .swamp/
+        // instead would report success and leave the data behind
+        const source = await resolveMigrationSource(ctx, deps, input);
+        if (!input.skipMigration && "error" in source) {
+          yield { kind: "error", error: source.error };
+          return;
+        }
+        // a namespace set before setup with no data yet: nothing moves and the
+        // new datastore keeps the namespace
+        const freshNamespace = "error" in source
+          ? undefined
+          : source.freshNamespace;
+        const migrate = !input.skipMigration && !freshNamespace;
+        // from a bucket, its plane is authoritative and must come down with it;
+        // --skip-migration leaves it there, the way off an unreadable bucket
+        let outgoingPlane: ReadonlyMap<string, Uint8Array> | undefined;
+        let setAsidePlanes: readonly string[] = [];
+        if (input.outgoingCachePath !== undefined && input.skipMigration) {
+          yield await planeLeftOnBucket(deps, input.repoDir);
+        }
+        if (input.outgoingCachePath !== undefined && !input.skipMigration) {
+          const outgoing = await outgoingControlPlane(
+            deps,
+            input.repoDir,
+            input.outgoingCachePath,
+          );
+          if ("refusal" in outgoing) {
+            yield outgoing.refusal;
+            return;
+          }
+          if (outgoing.source.size > 0 && freshNamespace) {
+            yield {
+              kind: "error",
+              error: {
+                code: "datastore_control_plane_not_carried",
+                message:
+                  `${outgoing.source.size} control-plane keys on the current datastore would be left behind: this setup copies nothing into a fresh namespace. Nothing was changed. ${LEAVE_PLANE_HINT}.`,
+              },
+            };
+            return;
+          }
+          // even an empty plane is authoritative: the stale local one is set aside
+          outgoingPlane = outgoing.source;
+        }
+        // Under --skip-migration an unreadable source is still the current
+        // datastore: nothing is read from it, but a switch away from it must
+        // still drop the catalog.
+        const sourceDir = "error" in source
+          ? source.currentPath
+          : source.sourceDir;
+        const fromOutgoingCache = !("error" in source) &&
+          source.fromOutgoingCache;
+        const ontoSource = await isSamePath(sourceDir, input.datastorePath);
+
+        if (migrate && !ontoSource) {
+          const nested = await migratedSubdirHolding(
             sourceDir,
             input.datastorePath,
-            config,
-            copySkips,
+            deps.getDatastoreDirectories({ type: "filesystem" }),
           );
-          if (!verification.valid) {
+          if (nested) {
+            yield {
+              kind: "error",
+              error: {
+                code: "validation_failed",
+                message:
+                  `Datastore path ${input.datastorePath} is inside ${nested}, ` +
+                  `which setup moves from the current datastore. Choose a path ` +
+                  `outside it.`,
+              },
+            };
+            return;
+          }
+        }
+
+        const repoId = freshNamespace
+          ? (await deps.currentDatastore(input.repoDir)).repoId
+          : undefined;
+        if (freshNamespace) {
+          const claimed = await readNamespaceManifest(
+            input.datastorePath,
+            freshNamespace,
+          );
+          if (claimed?.repoId && claimed.repoId !== repoId) {
+            yield {
+              kind: "error",
+              error: {
+                code: "validation_failed",
+                message:
+                  `Namespace "${freshNamespace}" is already registered ` +
+                  `in ${input.datastorePath} by repo ${claimed.repoId}. ` +
+                  `Nothing was changed.`,
+              },
+            };
+            return;
+          }
+        }
+
+        const dataRoot = freshNamespace
+          ? join(input.datastorePath, freshNamespace)
+          : input.datastorePath;
+        const directories = deps.getDatastoreDirectories({
+          type: "filesystem",
+          directories: input.directories,
+        });
+        for (const subdir of directories) {
+          await deps.ensureDir(`${dataRoot}/${subdir}`);
+        }
+
+        let filesCopied = 0;
+        let bytesCopied = 0;
+        let directoriesMigrated: string[] = [];
+        const errors: string[] = [];
+        let migrationSkips: readonly string[] = [];
+
+        if (migrate) {
+          yield { kind: "migrating" };
+
+          // an outgoing cache's config dir is the real config tier; the repo's
+          // own .swamp/config may hold instance-local state that must not move
+          if (!fromOutgoingCache) {
+            migrationSkips = inRepoConfigMigrationSkips(
+              await sourceConfigRole(deps, input.repoDir, sourceDir),
+            );
+          }
+
+          // setup onto the migration source itself has nothing to move: copying
+          // would fail on every open file, and with no failures cleanup would
+          // delete the datastore
+          if (ontoSource) {
+            ctx.logger
+              .info`Datastore path ${input.datastorePath} is the current datastore; nothing to migrate`;
+          } else {
+            ctx.logger.debug`Migrating data to ${input.datastorePath}...`;
+            const config = {
+              type: "filesystem" as const,
+              path: input.datastorePath,
+            };
+            // The catalog is a local index: never copied, rebuilt below.
+            const copySkips = [...migrationSkips, ...CATALOG_FILES];
+            const result = await deps.migrateData(
+              sourceDir,
+              input.datastorePath,
+              config,
+              copySkips,
+            );
+            filesCopied = result.filesCopied;
+            bytesCopied = result.bytesCopied;
+            directoriesMigrated = result.directoriesMigrated;
+            for (const error of result.errors) errors.push(error);
+
+            const verification = await deps.verifyMigration(
+              sourceDir,
+              input.datastorePath,
+              config,
+              copySkips,
+            );
+            if (!verification.valid) {
+              errors.push(
+                `Migration verification: ${verification.destCount} of ${verification.sourceCount} source files arrived at the destination`,
+              );
+            }
+          }
+        }
+
+        if (errors.length === 0 && outgoingPlane !== undefined) {
+          const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+          const datastoreDir = freshNamespace
+            ? join(input.datastorePath, freshNamespace)
+            : input.datastorePath;
+          try {
+            const written = await writeControlPlaneToFilesystem(
+              outgoingPlane,
+              swampPath(input.repoDir),
+              datastoreDir,
+              stamp,
+            );
+            setAsidePlanes = written.setAside;
+          } catch (error) {
             errors.push(
-              `Migration verification: ${verification.destCount} of ${verification.sourceCount} source files arrived at the destination`,
+              `The current datastore's control plane was not brought down (${
+                error instanceof Error ? error.message : String(error)
+              }); the repository stays on it.`,
             );
           }
         }
-      }
 
-      if (errors.length === 0 && outgoingPlane !== undefined) {
-        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-        const datastoreDir = freshNamespace
-          ? join(input.datastorePath, freshNamespace)
-          : input.datastorePath;
-        try {
-          const written = await writeControlPlaneToFilesystem(
-            outgoingPlane,
-            swampPath(input.repoDir),
-            datastoreDir,
-            stamp,
-          );
-          setAsidePlanes = written.setAside;
-        } catch (error) {
-          errors.push(
-            `The current datastore's control plane was not brought down (${
-              error instanceof Error ? error.message : String(error)
-            }); the repository stays on it.`,
-          );
+        // persists before source cleanup, so a crash leaves orphaned source data
+        // (harmless) rather than a repo still pointing at the old datastore with
+        // its cache cleaned up
+        if (errors.length === 0) {
+          const collapsedPath = deps.collapseEnvVars(input.datastorePath);
+          await deps.updateRepoConfig(input.repoDir, {
+            type: "filesystem",
+            path: collapsedPath,
+            directories: input.directories ?? undefined,
+            ...(freshNamespace ? { namespace: freshNamespace } : {}),
+          });
+          // back on a filesystem datastore, serve writes its plane here again
+          await clearControlPlaneMoved(swampPath(input.repoDir));
+          if (freshNamespace && repoId) {
+            await writeNamespaceManifest(
+              input.datastorePath,
+              freshNamespace,
+              repoId,
+            );
+          }
+          if (setAsidePlanes.length > 0) {
+            yield {
+              kind: "warning",
+              data: {
+                code: "control_plane_set_aside",
+                message:
+                  `The bucket's control plane replaced the local one, which was set aside at ${
+                    setAsidePlanes.join(" and ")
+                  }; nothing in it was merged or deleted.`,
+                paths: [...setAsidePlanes],
+              },
+            };
+          }
         }
-      }
 
-      // persists before source cleanup, so a crash leaves orphaned source data
-      // (harmless) rather than a repo still pointing at the old datastore with
-      // its cache cleaned up
-      if (errors.length === 0) {
-        const collapsedPath = deps.collapseEnvVars(input.datastorePath);
-        await deps.updateRepoConfig(input.repoDir, {
-          type: "filesystem",
-          path: collapsedPath,
-          directories: input.directories ?? undefined,
-          ...(freshNamespace ? { namespace: freshNamespace } : {}),
-        });
-        // back on a filesystem datastore, serve writes its plane here again
-        await clearControlPlaneMoved(swampPath(input.repoDir));
-        if (freshNamespace && repoId) {
-          await writeNamespaceManifest(
-            input.datastorePath,
-            freshNamespace,
-            repoId,
-          );
+        // an external filesystem datastore is copied, never cleaned up: other
+        // repositories may share it
+        if (
+          migrate && errors.length === 0 &&
+          directoriesMigrated.length > 0
+        ) {
+          if (input.outgoingDatastorePath) {
+            ctx.logger
+              .info`Left the previous datastore's data in place at ${sourceDir}`;
+          } else {
+            await deps.cleanupSourceDirs(
+              sourceDir,
+              directoriesMigrated,
+              migrationSkips,
+            );
+          }
         }
-        if (setAsidePlanes.length > 0) {
-          yield {
-            kind: "warning",
-            data: {
-              code: "control_plane_set_aside",
-              message:
-                `The bucket's control plane replaced the local one, which was set aside at ${
-                  setAsidePlanes.join(" and ")
-                }; nothing in it was merged or deleted.`,
-              paths: [...setAsidePlanes],
-            },
-          };
-        }
-      }
 
-      // an external filesystem datastore is copied, never cleaned up: other
-      // repositories may share it
-      if (
-        migrate && errors.length === 0 &&
-        directoriesMigrated.length > 0
-      ) {
-        if (input.outgoingDatastorePath) {
-          ctx.logger
-            .info`Left the previous datastore's data in place at ${sourceDir}`;
-        } else {
-          await deps.cleanupSourceDirs(
-            sourceDir,
+        // the catalog indexes the old datastore; drop it so the next command
+        // rebuilds from the new one, since a kept catalog misses what the new
+        // datastore already held
+        if (errors.length === 0 && !ontoSource) {
+          await deps.invalidateCatalog(input.repoDir);
+        }
+
+        if (errors.length === 0) {
+          const warning = await emptyConfigTierWarning(
+            ctx,
+            deps,
+            input.repoDir,
+          );
+          if (warning) yield warning;
+        }
+
+        yield {
+          kind: "completed",
+          data: {
+            type: "filesystem",
+            path: input.datastorePath,
+            filesCopied,
+            filesPulled: 0,
+            bytesCopied,
             directoriesMigrated,
-            migrationSkips,
-          );
-        }
-      }
-
-      // the catalog indexes the old datastore; drop it so the next command
-      // rebuilds from the new one, since a kept catalog misses what the new
-      // datastore already held
-      if (errors.length === 0 && !ontoSource) {
-        await deps.invalidateCatalog(input.repoDir);
-      }
-
-      if (errors.length === 0) {
-        const warning = await emptyConfigTierWarning(ctx, deps, input.repoDir);
-        if (warning) yield warning;
-      }
-
-      yield {
-        kind: "completed",
-        data: {
-          type: "filesystem",
-          path: input.datastorePath,
-          filesCopied,
-          filesPulled: 0,
-          bytesCopied,
-          directoriesMigrated,
-          errors,
-          ...(errors.length > 0
-            ? {
-              retryHint:
-                "Re-run the same command to retry. Local data is preserved and the retry is safe.",
-            }
-            : {}),
-          ...(directoriesMigrated.length > 0
-            ? {
-              sourcePath: sourceDir,
-              destinationPath: input.datastorePath,
-              ...(input.outgoingDatastorePath ? { sourceKept: true } : {}),
-            }
-            : {}),
-        },
-      };
-    })(),
-  );
+            errors,
+            ...(errors.length > 0
+              ? {
+                retryHint:
+                  "Re-run the same command to retry. Local data is preserved and the retry is safe.",
+              }
+              : {}),
+            ...(directoriesMigrated.length > 0
+              ? {
+                sourcePath: sourceDir,
+                destinationPath: input.datastorePath,
+                ...(input.outgoingDatastorePath ? { sourceKept: true } : {}),
+              }
+              : {}),
+          },
+        };
+      })(),
+    );
+  } finally {
+    await held.release?.();
+  }
 }
 
 const HAS_DATA_V2_DEFAULT =
@@ -1224,403 +1238,556 @@ export async function* datastoreSetupExtension(
   deps: DatastoreSetupDeps,
   input: DatastoreSetupExtensionInput,
 ): AsyncIterable<DatastoreSetupEvent> {
-  yield* withGeneratorSpan(
-    "swamp.datastore.setup",
-    { "datastore.type": input.type },
-    (async function* () {
-      yield { kind: "validating" };
+  // the empty v3 datastore setup moves off stays locked until it has switched
+  const held: { release?: () => Promise<void> } = {};
+  try {
+    yield* withGeneratorSpan(
+      "swamp.datastore.setup",
+      { "datastore.type": input.type },
+      (async function* () {
+        yield { kind: "validating" };
 
-      try {
-        await deps.requireUpgradedRepo(input.repoDir);
-      } catch (err) {
-        yield {
-          kind: "error",
-          error: {
-            code: "validation_failed",
-            message: err instanceof Error ? err.message : String(err),
-          },
-        };
-        return;
-      }
-
-      if ((await deps.currentDatastore(input.repoDir)).engine === "v3") {
-        if (!(await deps.currentV3IsEmpty(input.repoDir))) {
-          yield MOVE_OFF_V3_REFUSAL;
-          return;
-        }
-        // an empty v3 datastore has nothing to move
-        input = { ...input, skipMigration: true };
-      }
-
-      await datastoreTypeRegistry.ensureTypeLoaded(input.type);
-      const typeInfo = datastoreTypeRegistry.get(input.type);
-      if (!typeInfo?.createProvider) {
-        yield {
-          kind: "error",
-          error: {
-            code: "validation_failed",
-            message:
-              `Datastore type "${input.type}" is not registered or has no provider. ` +
-              `Install it with: swamp extension pull ${input.type}`,
-          },
-        };
-        return;
-      }
-
-      let config: Record<string, unknown>;
-      try {
-        config = await deps.resolveConfigExpressions(
-          input.repoDir,
-          input.config,
-        );
-      } catch (err) {
-        yield {
-          kind: "error",
-          error: {
-            code: "validation_failed",
-            message: err instanceof Error ? err.message : String(err),
-          },
-        };
-        return;
-      }
-
-      if (typeInfo.configSchema) {
-        const result = typeInfo.configSchema.safeParse(config);
-        if (!result.success) {
+        try {
+          await deps.requireUpgradedRepo(input.repoDir);
+        } catch (err) {
           yield {
             kind: "error",
             error: {
               code: "validation_failed",
-              message:
-                `Invalid config for "${input.type}": ${result.error.message}`,
+              message: err instanceof Error ? err.message : String(err),
             },
           };
           return;
         }
-      }
 
-      const provider = typeInfo.createProvider(config);
-      const cachePath = provider.resolveCachePath?.(input.repoDir) ??
-        join(getSwampDataDir(), "repos", input.repoId ?? "unknown");
-
-      let targetEngine: DatastoreEngine | void;
-      try {
-        targetEngine = await deps.assertDatastoreFormat(input.repoDir, {
-          type: input.type,
-          config,
-          datastorePath: provider.resolveDatastorePath(input.repoDir),
-          cachePath,
-          ...(input.namespace ? { namespace: input.namespace } : {}),
-          // not persisted yet: its marker says what it is
-          override: true,
-        }, provider);
-      } catch (err) {
-        yield formatRefusal(err);
-        return;
-      }
-      // a bucket that is already v3 takes no v2 setup: v2's sync would write v2
-      // files beside it; with no format it is set up as v3
-      const bucketIsV3 = targetEngine === "v3";
-      if (bucketIsV3 && input.format === undefined && input.defaultV3) {
-        input = { ...input, format: 3 };
-      }
-      if (bucketIsV3 && input.format !== 3) {
-        yield {
-          kind: "error",
-          error: {
-            code: "validation_failed",
-            message: `This ${input.type} datastore is a v3 datastore. Set ` +
-              "it up with `swamp datastore setup extension " +
-              `${input.type} --config '...' --format 3\` (a v3 datastore ` +
-              "takes a repository with no records). Nothing was changed.",
-          },
-        };
-        return;
-      }
-
-      const verifier = provider.createVerifier();
-      const health = await verifier.verify();
-      if (!health.healthy) {
-        yield {
-          kind: "error",
-          error: {
-            code: "validation_failed",
-            message: `Datastore is not accessible: ${health.message}`,
-          },
-        };
-        return;
-      }
-
-      // warns about existing data at the remote prefix when no namespace is
-      // set, so foreign data is not silently absorbed
-      if (provider.listNamespaces) {
-        const datastorePath = provider.resolveDatastorePath(input.repoDir);
-        try {
-          const remoteNamespaces = await provider.listNamespaces(
-            datastorePath,
-          );
-          if (remoteNamespaces.length > 0 && !input.namespace) {
-            yield {
-              kind: "warning",
-              data: {
-                code: "existing_namespaces",
-                message:
-                  `This datastore contains existing namespaces: ${
-                    remoteNamespaces.join(", ")
-                  }. ` +
-                  `Re-run setup with --namespace <name> to scope this connection ` +
-                  `and avoid absorbing foreign data from other projects.`,
-                existingNamespaces: remoteNamespaces,
-              },
-            };
-          }
-        } catch (error) {
-          ctx.logger
-            .debug`Failed to list remote namespaces (non-fatal): ${
-            error instanceof Error ? error.message : String(error)
-          }`;
-        }
-      }
-
-      const errors: string[] = [];
-      let filesCopied = 0;
-      let filesPulled = 0;
-      let onlyTimeouts = true;
-
-      // Setup runs outside the flush coordinator, so it does not pick up
-      // per-config syncTimeoutMs. Resolution: CLI --timeout > env var > default.
-      const timeoutMs = (() => {
-        if (
-          input.syncTimeoutMsOverride != null && input.syncTimeoutMsOverride > 0
-        ) {
-          return input.syncTimeoutMsOverride;
-        }
-        const envValue = Deno.env.get(SYNC_TIMEOUT_ENV_VAR);
-        const parsedTimeout = envValue ? Number.parseInt(envValue, 10) : NaN;
-        return Number.isFinite(parsedTimeout) && parsedTimeout > 0
-          ? parsedTimeout
-          : DEFAULT_SYNC_TIMEOUT_MS;
-      })();
-
-      const syncService = provider.createSyncService?.(
-        input.repoDir,
-        cachePath,
-      );
-      const ns = input.namespace;
-
-      // a v2 binding to a name reserved later still works unless it is a layout
-      // directory; v3 refuses every reserved name
-      if (
-        ns && input.namespaceAlreadyBound &&
-        (namespaceCollidesWithLayout(ns, []) ||
-          (input.format === 3 && isReservedNamespaceName(ns)))
-      ) {
-        yield {
-          kind: "error",
-          error: {
-            code: "validation_failed",
-            message: layoutCollisionMessage(ns),
-          },
-        };
-        return;
-      }
-
-      if (ns) {
-        try {
-          if (input.namespaceAlreadyBound) restoreNamespace(ns);
-          else createNamespace(ns);
-        } catch (error) {
-          yield {
-            kind: "error",
-            error: {
-              code: "validation_failed",
-              message: `Invalid namespace: ${
-                error instanceof Error ? error.message : String(error)
-              }`,
-            },
-          };
-          return;
-        }
-      }
-
-      if (input.format === undefined && input.defaultV3) {
-        const chosen = await defaultExtensionFormat(deps, input, provider);
-        if (chosen.warning) {
-          yield {
-            kind: "warning",
-            data: { code: "format_2_default", message: chosen.warning },
-          };
-        }
-        if (chosen.format === 3) {
-          yield* setupV3Extension(ctx, deps, { ...input, format: 3 }, provider);
-          return;
-        }
-      }
-      if (input.format === 3) {
-        yield* setupV3Extension(ctx, deps, input, provider);
-        return;
-      }
-
-      let migrationResult:
-        | {
-          filesCopied: number;
-          bytesCopied: number;
-          directoriesMigrated: string[];
-        }
-        | undefined;
-      let migrationSkips: readonly string[] = [];
-      let cleanupKeeps: readonly string[] = [];
-      let controlCarried = false;
-      let keptConfigPaths: string[] = [];
-      // Config files left out of the copy because the cache already holds
-      // them. A cache left by an earlier failed setup can hold every one,
-      // so a copy of nothing still needs its push and cleanup.
-      let skippedConfigFiles = 0;
-      // a filesystem datastore outside the repo is the source, not .swamp/
-      const sourceDir = input.outgoingDatastorePath ??
-        swampPath(input.repoDir);
-      // a namespace set before setup with no data yet has nothing to copy into
-      // the cache; pull and namespace registration still run
-      let freshNamespace = false;
-      if (input.outgoingDatastorePath && !input.skipMigration) {
-        const fresh = await freshNamespaceStart(
-          deps,
-          input.repoDir,
-          input.outgoingDatastorePath,
-        );
-        if (fresh && "error" in fresh) {
-          yield { kind: "error", error: fresh.error };
-          return;
-        }
-        freshNamespace = fresh !== undefined;
-        const error = fresh
-          ? undefined
-          : await inaccessibleSourceError(input.outgoingDatastorePath);
-        if (error) {
-          yield { kind: "error", error };
-          return;
-        }
-      }
-
-      // a serve's plane: the repo's .swamp, and the datastore path for waits
-      // and retention
-      const controlTarget = controlPlaneTargetOf(
-        input.type,
-        input.namespace,
-        input.config,
-      );
-      // from a bucket, its own plane is the source; from a filesystem datastore,
-      // the local plane, unless it already moved and is stale
-      let control:
-        | {
-          source: ReadonlyMap<string, Uint8Array>;
-          leftBehind: readonly string[];
-          conflicts: readonly string[];
-        }
-        | undefined;
-      if (input.outgoingCachePath !== undefined) {
-        if (!input.skipMigration) {
-          const outgoing = await outgoingControlPlane(
-            deps,
-            input.repoDir,
-            input.outgoingCachePath,
-          );
-          if ("refusal" in outgoing) {
-            yield outgoing.refusal;
+        if ((await deps.currentDatastore(input.repoDir)).engine === "v3") {
+          held.release = await deps.holdEmptyV3(input.repoDir);
+          if (!held.release) {
+            yield MOVE_OFF_V3_REFUSAL;
             return;
           }
-          control = { ...outgoing, conflicts: [] };
-        } else {
-          yield await planeLeftOnBucket(deps, input.repoDir);
+          input = { ...input, skipMigration: true };
         }
-      } else if (
-        await controlPlaneMovedTo(swampPath(input.repoDir)) === undefined
-      ) {
-        control = await gatherControlPlane([
-          swampPath(input.repoDir),
-          sourceDir,
-        ]);
-      }
-      if (control !== undefined && control.conflicts.length > 0) {
-        yield {
-          kind: "error",
-          error: {
-            code: "datastore_control_plane_conflict",
-            message: `${
-              swampPath(input.repoDir)
-            }/_control and ${sourceDir}/_control hold ${control.conflicts.length} control-plane keys with different content (${
-              control.conflicts.join(", ")
-            }). Keep one copy of each, then run setup again. Nothing was changed.`,
-          },
-        };
-        return;
-      }
-      if (control !== undefined && control.source.size > 0) {
+
+        await datastoreTypeRegistry.ensureTypeLoaded(input.type);
+        const typeInfo = datastoreTypeRegistry.get(input.type);
+        if (!typeInfo?.createProvider) {
+          yield {
+            kind: "error",
+            error: {
+              code: "validation_failed",
+              message:
+                `Datastore type "${input.type}" is not registered or has no provider. ` +
+                `Install it with: swamp extension pull ${input.type}`,
+            },
+          };
+          return;
+        }
+
+        let config: Record<string, unknown>;
+        try {
+          config = await deps.resolveConfigExpressions(
+            input.repoDir,
+            input.config,
+          );
+        } catch (err) {
+          yield {
+            kind: "error",
+            error: {
+              code: "validation_failed",
+              message: err instanceof Error ? err.message : String(err),
+            },
+          };
+          return;
+        }
+
+        if (typeInfo.configSchema) {
+          const result = typeInfo.configSchema.safeParse(config);
+          if (!result.success) {
+            yield {
+              kind: "error",
+              error: {
+                code: "validation_failed",
+                message:
+                  `Invalid config for "${input.type}": ${result.error.message}`,
+              },
+            };
+            return;
+          }
+        }
+
+        const provider = typeInfo.createProvider(config);
+        const cachePath = provider.resolveCachePath?.(input.repoDir) ??
+          join(getSwampDataDir(), "repos", input.repoId ?? "unknown");
+
+        let targetEngine: DatastoreEngine | void;
+        try {
+          targetEngine = await deps.assertDatastoreFormat(input.repoDir, {
+            type: input.type,
+            config,
+            datastorePath: provider.resolveDatastorePath(input.repoDir),
+            cachePath,
+            ...(input.namespace ? { namespace: input.namespace } : {}),
+            // not persisted yet: its marker says what it is
+            override: true,
+          }, provider);
+        } catch (err) {
+          yield formatRefusal(err);
+          return;
+        }
+        // a bucket that is already v3 takes no v2 setup: v2's sync would write v2
+        // files beside it; with no format it is set up as v3
+        const bucketIsV3 = targetEngine === "v3";
+        if (bucketIsV3 && input.format === undefined && input.defaultV3) {
+          input = { ...input, format: 3 };
+        }
+        if (bucketIsV3 && input.format !== 3) {
+          yield {
+            kind: "error",
+            error: {
+              code: "validation_failed",
+              message: `This ${input.type} datastore is a v3 datastore. Set ` +
+                "it up with `swamp datastore setup extension " +
+                `${input.type} --config '...' --format 3\` (a v3 datastore ` +
+                "takes a repository with no records). Nothing was changed.",
+            },
+          };
+          return;
+        }
+
+        const verifier = provider.createVerifier();
+        const health = await verifier.verify();
+        if (!health.healthy) {
+          yield {
+            kind: "error",
+            error: {
+              code: "validation_failed",
+              message: `Datastore is not accessible: ${health.message}`,
+            },
+          };
+          return;
+        }
+
+        // warns about existing data at the remote prefix when no namespace is
+        // set, so foreign data is not silently absorbed
+        if (provider.listNamespaces) {
+          const datastorePath = provider.resolveDatastorePath(input.repoDir);
+          try {
+            const remoteNamespaces = await provider.listNamespaces(
+              datastorePath,
+            );
+            if (remoteNamespaces.length > 0 && !input.namespace) {
+              yield {
+                kind: "warning",
+                data: {
+                  code: "existing_namespaces",
+                  message:
+                    `This datastore contains existing namespaces: ${
+                      remoteNamespaces.join(", ")
+                    }. ` +
+                    `Re-run setup with --namespace <name> to scope this connection ` +
+                    `and avoid absorbing foreign data from other projects.`,
+                  existingNamespaces: remoteNamespaces,
+                },
+              };
+            }
+          } catch (error) {
+            ctx.logger
+              .debug`Failed to list remote namespaces (non-fatal): ${
+              error instanceof Error ? error.message : String(error)
+            }`;
+          }
+        }
+
+        const errors: string[] = [];
+        let filesCopied = 0;
+        let filesPulled = 0;
+        let onlyTimeouts = true;
+
+        // Setup runs outside the flush coordinator, so it does not pick up
+        // per-config syncTimeoutMs. Resolution: CLI --timeout > env var > default.
+        const timeoutMs = (() => {
+          if (
+            input.syncTimeoutMsOverride != null &&
+            input.syncTimeoutMsOverride > 0
+          ) {
+            return input.syncTimeoutMsOverride;
+          }
+          const envValue = Deno.env.get(SYNC_TIMEOUT_ENV_VAR);
+          const parsedTimeout = envValue ? Number.parseInt(envValue, 10) : NaN;
+          return Number.isFinite(parsedTimeout) && parsedTimeout > 0
+            ? parsedTimeout
+            : DEFAULT_SYNC_TIMEOUT_MS;
+        })();
+
+        const syncService = provider.createSyncService?.(
+          input.repoDir,
+          cachePath,
+        );
+        const ns = input.namespace;
+
+        // a v2 binding to a name reserved later still works unless it is a layout
+        // directory; v3 refuses every reserved name
         if (
-          input.skipMigration || freshNamespace ||
-          !syncService?.controlPlaneStore
+          ns && input.namespaceAlreadyBound &&
+          (namespaceCollidesWithLayout(ns, []) ||
+            (input.format === 3 && isReservedNamespaceName(ns)))
         ) {
           yield {
             kind: "error",
             error: {
-              code: "datastore_control_plane_not_carried",
-              message:
-                `${control.source.size} control-plane keys (tokens, approvals, waits and the rest) would be left behind: ${
-                  input.skipMigration
-                    ? "--skip-migration copies nothing"
-                    : syncService && !syncService.controlPlaneStore
-                    ? `${input.type} offers no control-plane store`
-                    : "this setup has nothing to push them with"
-                }. Nothing was changed. ${
-                  input.outgoingCachePath !== undefined
-                    ? LEAVE_PLANE_HINT
-                    : `${
-                      input.skipMigration
-                        ? "Run setup without --skip-migration to carry them, or remove"
-                        : "Remove"
-                    } ${
-                      join(swampPath(input.repoDir), "_control")
-                    } deliberately and re-create its tokens and approvals after setup`
-                }.`,
+              code: "validation_failed",
+              message: layoutCollisionMessage(ns),
             },
           };
           return;
         }
-        const pid = await liveServePid(input.repoDir);
-        if (pid !== undefined) {
+
+        if (ns) {
+          try {
+            if (input.namespaceAlreadyBound) restoreNamespace(ns);
+            else createNamespace(ns);
+          } catch (error) {
+            yield {
+              kind: "error",
+              error: {
+                code: "validation_failed",
+                message: `Invalid namespace: ${
+                  error instanceof Error ? error.message : String(error)
+                }`,
+              },
+            };
+            return;
+          }
+        }
+
+        if (input.format === undefined && input.defaultV3) {
+          const chosen = await defaultExtensionFormat(deps, input, provider);
+          if (chosen.warning) {
+            yield {
+              kind: "warning",
+              data: { code: "format_2_default", message: chosen.warning },
+            };
+          }
+          if (chosen.format === 3) {
+            yield* setupV3Extension(
+              ctx,
+              deps,
+              { ...input, format: 3 },
+              provider,
+            );
+            return;
+          }
+        }
+        if (input.format === 3) {
+          yield* setupV3Extension(ctx, deps, input, provider);
+          return;
+        }
+
+        let migrationResult:
+          | {
+            filesCopied: number;
+            bytesCopied: number;
+            directoriesMigrated: string[];
+          }
+          | undefined;
+        let migrationSkips: readonly string[] = [];
+        let cleanupKeeps: readonly string[] = [];
+        let controlCarried = false;
+        let keptConfigPaths: string[] = [];
+        // Config files left out of the copy because the cache already holds
+        // them. A cache left by an earlier failed setup can hold every one,
+        // so a copy of nothing still needs its push and cleanup.
+        let skippedConfigFiles = 0;
+        // a filesystem datastore outside the repo is the source, not .swamp/
+        const sourceDir = input.outgoingDatastorePath ??
+          swampPath(input.repoDir);
+        // a namespace set before setup with no data yet has nothing to copy into
+        // the cache; pull and namespace registration still run
+        let freshNamespace = false;
+        if (input.outgoingDatastorePath && !input.skipMigration) {
+          const fresh = await freshNamespaceStart(
+            deps,
+            input.repoDir,
+            input.outgoingDatastorePath,
+          );
+          if (fresh && "error" in fresh) {
+            yield { kind: "error", error: fresh.error };
+            return;
+          }
+          freshNamespace = fresh !== undefined;
+          const error = fresh
+            ? undefined
+            : await inaccessibleSourceError(input.outgoingDatastorePath);
+          if (error) {
+            yield { kind: "error", error };
+            return;
+          }
+        }
+
+        // a serve's plane: the repo's .swamp, and the datastore path for waits
+        // and retention
+        const controlTarget = controlPlaneTargetOf(
+          input.type,
+          input.namespace,
+          input.config,
+        );
+        // from a bucket, its own plane is the source; from a filesystem datastore,
+        // the local plane, unless it already moved and is stale
+        let control:
+          | {
+            source: ReadonlyMap<string, Uint8Array>;
+            leftBehind: readonly string[];
+            conflicts: readonly string[];
+          }
+          | undefined;
+        if (input.outgoingCachePath !== undefined) {
+          if (!input.skipMigration) {
+            const outgoing = await outgoingControlPlane(
+              deps,
+              input.repoDir,
+              input.outgoingCachePath,
+            );
+            if ("refusal" in outgoing) {
+              yield outgoing.refusal;
+              return;
+            }
+            control = { ...outgoing, conflicts: [] };
+          } else {
+            yield await planeLeftOnBucket(deps, input.repoDir);
+          }
+        } else if (
+          await controlPlaneMovedTo(swampPath(input.repoDir)) === undefined
+        ) {
+          control = await gatherControlPlane([
+            swampPath(input.repoDir),
+            sourceDir,
+          ]);
+        }
+        if (control !== undefined && control.conflicts.length > 0) {
           yield {
             kind: "error",
             error: {
-              code: "datastore_serve_running",
-              message:
-                `swamp serve is running for this repository (pid ${pid}, from ${
-                  swampPath(input.repoDir, "serve.pid")
-                }); stop it first, so nothing it writes after the copy is lost. Nothing was changed.`,
+              code: "datastore_control_plane_conflict",
+              message: `${
+                swampPath(input.repoDir)
+              }/_control and ${sourceDir}/_control hold ${control.conflicts.length} control-plane keys with different content (${
+                control.conflicts.join(", ")
+              }). Keep one copy of each, then run setup again. Nothing was changed.`,
             },
           };
           return;
         }
-      }
+        if (control !== undefined && control.source.size > 0) {
+          if (
+            input.skipMigration || freshNamespace ||
+            !syncService?.controlPlaneStore
+          ) {
+            yield {
+              kind: "error",
+              error: {
+                code: "datastore_control_plane_not_carried",
+                message:
+                  `${control.source.size} control-plane keys (tokens, approvals, waits and the rest) would be left behind: ${
+                    input.skipMigration
+                      ? "--skip-migration copies nothing"
+                      : syncService && !syncService.controlPlaneStore
+                      ? `${input.type} offers no control-plane store`
+                      : "this setup has nothing to push them with"
+                  }. Nothing was changed. ${
+                    input.outgoingCachePath !== undefined
+                      ? LEAVE_PLANE_HINT
+                      : `${
+                        input.skipMigration
+                          ? "Run setup without --skip-migration to carry them, or remove"
+                          : "Remove"
+                      } ${
+                        join(swampPath(input.repoDir), "_control")
+                      } deliberately and re-create its tokens and approvals after setup`
+                  }.`,
+              },
+            };
+            return;
+          }
+          const pid = await liveServePid(input.repoDir);
+          if (pid !== undefined) {
+            yield {
+              kind: "error",
+              error: {
+                code: "datastore_serve_running",
+                message:
+                  `swamp serve is running for this repository (pid ${pid}, from ${
+                    swampPath(input.repoDir, "serve.pid")
+                  }); stop it first, so nothing it writes after the copy is lost. Nothing was changed.`,
+              },
+            };
+            return;
+          }
+        }
 
-      if (!input.skipMigration && !freshNamespace && syncService) {
-        yield { kind: "migrating" };
+        if (!input.skipMigration && !freshNamespace && syncService) {
+          yield { kind: "migrating" };
 
-        // under managedConfig, instance-local state in .swamp/config (pulled
-        // extension sources, the lockfile) must never reach the cache: the push
-        // would upload it over the remote config tier
-        const role = await sourceConfigRole(deps, input.repoDir, sourceDir);
-        migrationSkips = inRepoConfigMigrationSkips(role);
-        cleanupKeeps = migrationSkips;
+          // under managedConfig, instance-local state in .swamp/config (pulled
+          // extension sources, the lockfile) must never reach the cache: the push
+          // would upload it over the remote config tier
+          const role = await sourceConfigRole(deps, input.repoDir, sourceDir);
+          migrationSkips = inRepoConfigMigrationSkips(role);
+          cleanupKeeps = migrationSkips;
 
-        const migrationDest = ns ? join(cachePath, ns) : cachePath;
+          const migrationDest = ns ? join(cachePath, ns) : cachePath;
 
-        // An in-repo tier may be joining a remote holding the team's config
-        // tier: pull it first so the push never overwrites it. Any failure
-        // stops setup.
-        if (role === "tier") {
-          await deps.ensureDir(migrationDest);
+          // An in-repo tier may be joining a remote holding the team's config
+          // tier: pull it first so the push never overwrites it. Any failure
+          // stops setup.
+          if (role === "tier") {
+            await deps.ensureDir(migrationDest);
+            try {
+              await runBoundedSync(
+                input.type,
+                "pull",
+                timeoutMs,
+                (signal) =>
+                  syncService.pullChanged({
+                    signal,
+                    namespace: ns,
+                    subdirs: ["config"],
+                    ...(input.hydrationStrategy === "lazy"
+                      ? { metadataOnly: true }
+                      : {}),
+                  }),
+              );
+            } catch (error) {
+              onlyTimeouts = false;
+              const { summary } = summarizeSyncError(
+                "pull",
+                input.type,
+                error,
+              );
+              errors.push(summary);
+            }
+            if (errors.length === 0) {
+              const merge = planConfigTierMerge(
+                await deps.listConfigTierConflicts(
+                  join(sourceDir, "config"),
+                  join(migrationDest, "config"),
+                ),
+              );
+              migrationSkips = [...migrationSkips, ...merge.copySkips];
+              cleanupKeeps = [...cleanupKeeps, ...merge.cleanupKeeps];
+              keptConfigPaths = merge.keptPaths;
+              skippedConfigFiles = merge.copySkips.length;
+            }
+          }
+
+          if (errors.length === 0) {
+            const config = { type: "filesystem" as const, path: migrationDest };
+            // The catalog is a local index: never copied, rebuilt below.
+            const result = await deps.migrateData(
+              sourceDir,
+              migrationDest,
+              config,
+              [...migrationSkips, ...CATALOG_FILES],
+            );
+            for (const error of result.errors) errors.push(error);
+            if (result.errors.length > 0) onlyTimeouts = false;
+            filesCopied = result.filesCopied;
+            migrationResult = result;
+
+            const controlKeys = [...(control?.source.keys() ?? [])];
+            let pushFailed = false;
+            // always pass namespace so the extension scopes the push to
+            // {namespace}/ on the remote
+            // a source holding only _control still pushes, which binds the plane's namespace
+            if (
+              result.filesCopied > 0 || skippedConfigFiles > 0 ||
+              controlKeys.length > 0
+            ) {
+              ctx.logger.debug`Pushing data to remote datastore...`;
+              try {
+                // the copy wrote into the cache behind the sync service; a clean
+                // cache would otherwise take the push fast path and upload none
+                // of it
+                await syncService.markDirty();
+                await runBoundedSync(
+                  input.type,
+                  "push",
+                  timeoutMs,
+                  (signal) =>
+                    syncService.pushChanged({
+                      signal,
+                      namespace: ns,
+                    }),
+                );
+                ctx.logger.debug`Push complete`;
+              } catch (error) {
+                pushFailed = true;
+                if (!(error instanceof SyncTimeoutError)) onlyTimeouts = false;
+                const { summary } = summarizeSyncError(
+                  "push",
+                  input.type,
+                  error,
+                );
+                errors.push(summary);
+              }
+            }
+            // the sync treats _control as its own and never uploads it, so it is
+            // copied into the plane the push bound; left uncopied, nothing
+            // switches, since no later sync would carry it
+            if (controlKeys.length > 0) {
+              const store = errors.length === 0
+                ? syncService.controlPlaneStore?.()
+                : undefined;
+              const failed = (reason: string) => {
+                onlyTimeouts = false;
+                errors.push(
+                  `The ${controlKeys.length} control-plane keys in ${
+                    join(swampPath(input.repoDir), "_control")
+                  } were not carried over: ${reason}`,
+                );
+              };
+              if (errors.length > 0) {
+                failed(
+                  pushFailed
+                    ? "the push did not finish"
+                    : "setup stopped at an earlier step",
+                );
+              } else if (store === undefined) {
+                failed(`${input.type} offers no control-plane store`);
+              } else {
+                try {
+                  await copyControlPlaneToStore(
+                    store,
+                    control!.source,
+                    input.outgoingCachePath === undefined
+                      ? swampPath(input.repoDir)
+                      : undefined,
+                  );
+                  controlCarried = true;
+                } catch (error) {
+                  failed(
+                    error instanceof Error ? error.message : String(error),
+                  );
+                }
+              }
+            }
+          }
+        }
+
+        // Hydration runs unconditionally with a sync service, independent of
+        // skip-migration: a contributor joining a populated remote needs it.
+        if (syncService && errors.length === 0) {
+          // ensures the cache directory exists before pull: the skip-migration
+          // path does not create it, and a sync service that does not ensureDir
+          // would ENOENT on the first write
+          await deps.ensureDir(cachePath);
+          yield { kind: "hydrating" };
+          ctx.logger.debug`Hydrating cache from remote datastore...`;
           try {
-            await runBoundedSync(
+            // always pass namespace so the pull is scoped to {namespace}/;
+            // without it the extension reads the root index and downloads all
+            // data, foreign namespaces included
+            const pulled = await runBoundedSync(
               input.type,
               "pull",
               timeoutMs,
@@ -1628,14 +1795,15 @@ export async function* datastoreSetupExtension(
                 syncService.pullChanged({
                   signal,
                   namespace: ns,
-                  subdirs: ["config"],
                   ...(input.hydrationStrategy === "lazy"
                     ? { metadataOnly: true }
                     : {}),
                 }),
             );
+            filesPulled = typeof pulled === "number" ? pulled : 0;
+            ctx.logger.debug`Hydration complete: ${filesPulled} file(s) pulled`;
           } catch (error) {
-            onlyTimeouts = false;
+            if (!(error instanceof SyncTimeoutError)) onlyTimeouts = false;
             const { summary } = summarizeSyncError(
               "pull",
               input.type,
@@ -1643,321 +1811,186 @@ export async function* datastoreSetupExtension(
             );
             errors.push(summary);
           }
-          if (errors.length === 0) {
-            const merge = planConfigTierMerge(
-              await deps.listConfigTierConflicts(
-                join(sourceDir, "config"),
-                join(migrationDest, "config"),
-              ),
+        }
+
+        // clean up only after both push and pull succeed, so a pull failure keeps
+        // .swamp/ intact for a retry; an external filesystem datastore is never
+        // cleaned up since other repositories may share it
+        if (
+          migrationResult &&
+          errors.length === 0 &&
+          (migrationResult.filesCopied > 0 || skippedConfigFiles > 0) &&
+          migrationResult.directoriesMigrated.length > 0
+        ) {
+          if (input.outgoingDatastorePath) {
+            ctx.logger
+              .info`Left the previous datastore's data in place at ${sourceDir}`;
+          } else {
+            await deps.cleanupSourceDirs(
+              sourceDir,
+              migrationResult.directoriesMigrated,
+              cleanupKeeps,
             );
-            migrationSkips = [...migrationSkips, ...merge.copySkips];
-            cleanupKeeps = [...cleanupKeeps, ...merge.cleanupKeeps];
-            keptConfigPaths = merge.keptPaths;
-            skippedConfigFiles = merge.copySkips.length;
           }
         }
 
-        if (errors.length === 0) {
-          const config = { type: "filesystem" as const, path: migrationDest };
-          // The catalog is a local index: never copied, rebuilt below.
-          const result = await deps.migrateData(
-            sourceDir,
-            migrationDest,
-            config,
-            [...migrationSkips, ...CATALOG_FILES],
-          );
-          for (const error of result.errors) errors.push(error);
-          if (result.errors.length > 0) onlyTimeouts = false;
-          filesCopied = result.filesCopied;
-          migrationResult = result;
-
-          const controlKeys = [...(control?.source.keys() ?? [])];
-          let pushFailed = false;
-          // always pass namespace so the extension scopes the push to
-          // {namespace}/ on the remote
-          // a source holding only _control still pushes, which binds the plane's namespace
-          if (
-            result.filesCopied > 0 || skippedConfigFiles > 0 ||
-            controlKeys.length > 0
-          ) {
-            ctx.logger.debug`Pushing data to remote datastore...`;
-            try {
-              // the copy wrote into the cache behind the sync service; a clean
-              // cache would otherwise take the push fast path and upload none
-              // of it
-              await syncService.markDirty();
-              await runBoundedSync(
-                input.type,
-                "push",
-                timeoutMs,
-                (signal) =>
-                  syncService.pushChanged({
-                    signal,
-                    namespace: ns,
-                  }),
-              );
-              ctx.logger.debug`Push complete`;
-            } catch (error) {
-              pushFailed = true;
-              if (!(error instanceof SyncTimeoutError)) onlyTimeouts = false;
-              const { summary } = summarizeSyncError(
-                "push",
-                input.type,
-                error,
-              );
-              errors.push(summary);
-            }
-          }
-          // the sync treats _control as its own and never uploads it, so it is
-          // copied into the plane the push bound; left uncopied, nothing
-          // switches, since no later sync would carry it
-          if (controlKeys.length > 0) {
-            const store = errors.length === 0
-              ? syncService.controlPlaneStore?.()
-              : undefined;
-            const failed = (reason: string) => {
-              onlyTimeouts = false;
-              errors.push(
-                `The ${controlKeys.length} control-plane keys in ${
-                  join(swampPath(input.repoDir), "_control")
-                } were not carried over: ${reason}`,
-              );
+        if (errors.length === 0 && migrationResult !== undefined) {
+          const leftBehind = control?.leftBehind ?? [];
+          if (leftBehind.length > 0) {
+            const groups = leftBehindGroups(leftBehind);
+            yield {
+              kind: "warning",
+              data: {
+                code: "control_plane_left_behind",
+                message:
+                  `${leftBehind.length} control-plane keys stay in ${
+                    join(swampPath(input.repoDir), "_control")
+                  } (${
+                    groups.map((g) => `${g.prefix} ${g.count}`).join(", ")
+                  }): records of the runs the old serve was running, which a ` +
+                  "new serve would never clean up.",
+                groups,
+              },
             };
-            if (errors.length > 0) {
-              failed(
-                pushFailed
-                  ? "the push did not finish"
-                  : "setup stopped at an earlier step",
-              );
-            } else if (store === undefined) {
-              failed(`${input.type} offers no control-plane store`);
-            } else {
-              try {
-                await copyControlPlaneToStore(
-                  store,
-                  control!.source,
-                  input.outgoingCachePath === undefined
-                    ? swampPath(input.repoDir)
-                    : undefined,
-                );
-                controlCarried = true;
-              } catch (error) {
-                failed(error instanceof Error ? error.message : String(error));
-              }
-            }
           }
         }
-      }
-
-      // Hydration runs unconditionally with a sync service, independent of
-      // skip-migration: a contributor joining a populated remote needs it.
-      if (syncService && errors.length === 0) {
-        // ensures the cache directory exists before pull: the skip-migration
-        // path does not create it, and a sync service that does not ensureDir
-        // would ENOENT on the first write
-        await deps.ensureDir(cachePath);
-        yield { kind: "hydrating" };
-        ctx.logger.debug`Hydrating cache from remote datastore...`;
-        try {
-          // always pass namespace so the pull is scoped to {namespace}/;
-          // without it the extension reads the root index and downloads all
-          // data, foreign namespaces included
-          const pulled = await runBoundedSync(
-            input.type,
-            "pull",
-            timeoutMs,
-            (signal) =>
-              syncService.pullChanged({
-                signal,
-                namespace: ns,
-                ...(input.hydrationStrategy === "lazy"
-                  ? { metadataOnly: true }
-                  : {}),
-              }),
-          );
-          filesPulled = typeof pulled === "number" ? pulled : 0;
-          ctx.logger.debug`Hydration complete: ${filesPulled} file(s) pulled`;
-        } catch (error) {
-          if (!(error instanceof SyncTimeoutError)) onlyTimeouts = false;
-          const { summary } = summarizeSyncError(
-            "pull",
-            input.type,
-            error,
-          );
-          errors.push(summary);
-        }
-      }
-
-      // clean up only after both push and pull succeed, so a pull failure keeps
-      // .swamp/ intact for a retry; an external filesystem datastore is never
-      // cleaned up since other repositories may share it
-      if (
-        migrationResult &&
-        errors.length === 0 &&
-        (migrationResult.filesCopied > 0 || skippedConfigFiles > 0) &&
-        migrationResult.directoriesMigrated.length > 0
-      ) {
-        if (input.outgoingDatastorePath) {
-          ctx.logger
-            .info`Left the previous datastore's data in place at ${sourceDir}`;
-        } else {
-          await deps.cleanupSourceDirs(
-            sourceDir,
-            migrationResult.directoriesMigrated,
-            cleanupKeeps,
-          );
-        }
-      }
-
-      if (errors.length === 0 && migrationResult !== undefined) {
-        const leftBehind = control?.leftBehind ?? [];
-        if (leftBehind.length > 0) {
-          const groups = leftBehindGroups(leftBehind);
+        if (errors.length === 0 && keptConfigPaths.length > 0) {
+          const localConfigPath = join(sourceDir, "config");
           yield {
             kind: "warning",
             data: {
-              code: "control_plane_left_behind",
+              code: "remote_config_tier_kept",
               message:
-                `${leftBehind.length} control-plane keys stay in ${
-                  join(swampPath(input.repoDir), "_control")
-                } (${
-                  groups.map((g) => `${g.prefix} ${g.count}`).join(", ")
-                }): records of the runs the old serve was running, which a ` +
-                "new serve would never clean up.",
-              groups,
+                `This datastore already has a config tier, so setup kept it ` +
+                `and did not upload these local config files, which differ ` +
+                `from it: ${keptConfigPaths.join(", ")}. The local copies ` +
+                `are still in ${localConfigPath} for you to reconcile.`,
+              keptPaths: keptConfigPaths,
+              localConfigPath,
             },
           };
         }
-      }
-      if (errors.length === 0 && keptConfigPaths.length > 0) {
-        const localConfigPath = join(sourceDir, "config");
-        yield {
-          kind: "warning",
-          data: {
-            code: "remote_config_tier_kept",
-            message:
-              `This datastore already has a config tier, so setup kept it ` +
-              `and did not upload these local config files, which differ ` +
-              `from it: ${keptConfigPaths.join(", ")}. The local copies ` +
-              `are still in ${localConfigPath} for you to reconcile.`,
-            keptPaths: keptConfigPaths,
-            localConfigPath,
-          },
-        };
-      }
 
-      // persist when data movement succeeded or only timeouts occurred: a
-      // timeout means the datastore is configured but the transfer was slow;
-      // hard failures still block. Setup owns the namespace key
-      if (errors.length === 0 || onlyTimeouts) {
-        const persistedConfig: Record<string, unknown> = {
-          type: input.type,
-          // the expressions, never what they resolved to: a vault secret must
-          // not reach .swamp.yaml
-          config: input.config,
-        };
-        if (input.hydrationStrategy) {
-          persistedConfig.hydrationStrategy = input.hydrationStrategy;
+        // persist when data movement succeeded or only timeouts occurred: a
+        // timeout means the datastore is configured but the transfer was slow;
+        // hard failures still block. Setup owns the namespace key
+        if (errors.length === 0 || onlyTimeouts) {
+          const persistedConfig: Record<string, unknown> = {
+            type: input.type,
+            // the expressions, never what they resolved to: a vault secret must
+            // not reach .swamp.yaml
+            config: input.config,
+          };
+          if (input.hydrationStrategy) {
+            persistedConfig.hydrationStrategy = input.hydrationStrategy;
+          }
+          if (ns) {
+            persistedConfig.namespace = ns;
+          }
+          await deps.updateRepoConfig(input.repoDir, persistedConfig);
+          await deps.invalidateCatalog(input.repoDir);
+          if (controlCarried) {
+            // the local plane is frozen from here: a later setup must not bring
+            // back what the new serve has since deleted
+            await markControlPlaneMoved(
+              swampPath(input.repoDir),
+              controlTarget,
+            );
+          }
         }
-        if (ns) {
-          persistedConfig.namespace = ns;
-        }
-        await deps.updateRepoConfig(input.repoDir, persistedConfig);
-        await deps.invalidateCatalog(input.repoDir);
-        if (controlCarried) {
-          // the local plane is frozen from here: a later setup must not bring
-          // back what the new serve has since deleted
-          await markControlPlaneMoved(swampPath(input.repoDir), controlTarget);
-        }
-      }
 
-      // Only after a complete transfer: a timeout-only commit may leave the
-      // tier partly hydrated, which proves nothing about the remote.
-      if (errors.length === 0) {
-        const hydrateFile = input.hydrationStrategy === "lazy"
-          ? syncService?.hydrateFile?.bind(syncService)
-          : undefined;
-        const warning = await emptyConfigTierWarning(
+        // Only after a complete transfer: a timeout-only commit may leave the
+        // tier partly hydrated, which proves nothing about the remote.
+        if (errors.length === 0) {
+          const hydrateFile = input.hydrationStrategy === "lazy"
+            ? syncService?.hydrateFile?.bind(syncService)
+            : undefined;
+          const warning = await emptyConfigTierWarning(
+            ctx,
+            deps,
+            input.repoDir,
+            hydrateFile
+              ? (tierPath) =>
+                hydrateSentinel(
+                  ctx,
+                  (relPath) =>
+                    runBoundedSync(
+                      input.type,
+                      "pull",
+                      timeoutMs,
+                      (signal) => hydrateFile(relPath, { signal }),
+                    ),
+                  cachePath,
+                  tierPath,
+                )
+              : undefined,
+          );
+          if (warning) yield warning;
+        }
+
+        if ((errors.length === 0 || onlyTimeouts) && ns && input.repoId) {
+          const datastorePath = provider.resolveDatastorePath(input.repoDir);
+          if (provider.registerNamespace) {
+            try {
+              await provider.registerNamespace(datastorePath, ns, input.repoId);
+              // materialise the manifest into the local cache so push's orphan
+              // detection sees a local counterpart and does not delete the remote
+              // copy
+              await writeNamespaceManifest(cachePath, ns, input.repoId);
+              ctx.logger.info`Registered namespace ${ns} in datastore`;
+            } catch (error) {
+              const msg = error instanceof Error
+                ? error.message
+                : String(error);
+              ctx.logger
+                .warn`Namespace registration failed: ${msg}`;
+            }
+          } else {
+            ctx.logger
+              .warn`Datastore backend does not support namespace registration — conflict detection is unavailable`;
+          }
+        }
+
+        const vaultWarning = await localDefaultVaultWarning(
           ctx,
           deps,
           input.repoDir,
-          hydrateFile
-            ? (tierPath) =>
-              hydrateSentinel(
-                ctx,
-                (relPath) =>
-                  runBoundedSync(
-                    input.type,
-                    "pull",
-                    timeoutMs,
-                    (signal) => hydrateFile(relPath, { signal }),
-                  ),
-                cachePath,
-                tierPath,
-              )
-            : undefined,
         );
-        if (warning) yield warning;
-      }
+        if (vaultWarning) yield vaultWarning;
 
-      if ((errors.length === 0 || onlyTimeouts) && ns && input.repoId) {
-        const datastorePath = provider.resolveDatastorePath(input.repoDir);
-        if (provider.registerNamespace) {
-          try {
-            await provider.registerNamespace(datastorePath, ns, input.repoId);
-            // materialise the manifest into the local cache so push's orphan
-            // detection sees a local counterpart and does not delete the remote
-            // copy
-            await writeNamespaceManifest(cachePath, ns, input.repoId);
-            ctx.logger.info`Registered namespace ${ns} in datastore`;
-          } catch (error) {
-            const msg = error instanceof Error ? error.message : String(error);
-            ctx.logger
-              .warn`Namespace registration failed: ${msg}`;
-          }
-        } else {
-          ctx.logger
-            .warn`Datastore backend does not support namespace registration — conflict detection is unavailable`;
-        }
-      }
+        const migratedDirs = migrationResult?.directoriesMigrated ?? [];
+        const migratedBytes = migrationResult?.bytesCopied ?? 0;
 
-      const vaultWarning = await localDefaultVaultWarning(
-        ctx,
-        deps,
-        input.repoDir,
-      );
-      if (vaultWarning) yield vaultWarning;
-
-      const migratedDirs = migrationResult?.directoriesMigrated ?? [];
-      const migratedBytes = migrationResult?.bytesCopied ?? 0;
-
-      yield {
-        kind: "completed",
-        data: {
-          type: input.type,
-          filesCopied,
-          filesPulled,
-          bytesCopied: migratedBytes,
-          directoriesMigrated: migratedDirs,
-          errors,
-          ...(ns ? { namespace: ns } : {}),
-          ...(errors.length > 0
-            ? {
-              retryHint:
-                "Re-run the same command to retry. Local data is preserved and the retry is safe.",
-            }
-            : {}),
-          ...(migratedDirs.length > 0
-            ? {
-              sourcePath: sourceDir,
-              destinationPath: cachePath,
-              ...(input.outgoingDatastorePath ? { sourceKept: true } : {}),
-            }
-            : {}),
-        },
-      };
-    })(),
-  );
+        yield {
+          kind: "completed",
+          data: {
+            type: input.type,
+            filesCopied,
+            filesPulled,
+            bytesCopied: migratedBytes,
+            directoriesMigrated: migratedDirs,
+            errors,
+            ...(ns ? { namespace: ns } : {}),
+            ...(errors.length > 0
+              ? {
+                retryHint:
+                  "Re-run the same command to retry. Local data is preserved and the retry is safe.",
+              }
+              : {}),
+            ...(migratedDirs.length > 0
+              ? {
+                sourcePath: sourceDir,
+                destinationPath: cachePath,
+                ...(input.outgoingDatastorePath ? { sourceKept: true } : {}),
+              }
+              : {}),
+          },
+        };
+      })(),
+    );
+  } finally {
+    await held.release?.();
+  }
 }
 
 /**
@@ -2376,31 +2409,44 @@ export function createDatastoreSetupDeps(
       }
     },
     invalidateCatalog: (repoDir: string) => removeCatalogDb(repoDir),
-    currentV3IsEmpty: async (repoDir: string) => {
+    holdEmptyV3: async (repoDir: string) => {
       const marker = await new RepoMarkerRepository().read(
         RepoPath.create(repoDir),
       );
       const ds = marker?.datastore;
       if (ds?.type !== "filesystem" || ds.format !== 3 || !ds.path) {
-        return false;
+        return undefined;
       }
       const path = resolve(repoDir, ds.path);
-      try {
-        if (!(await isFreshV3Skeleton(path))) return false;
-      } catch (error) {
-        if (error instanceof Deno.errors.NotFound) return false;
-        throw error;
-      }
       const subdirs = getDatastoreDirectories({ type: "filesystem", path: "" })
         .filter((subdir) =>
           !(REPO_LOCAL_STREAM_SUBDIRS as readonly string[]).includes(subdir)
         );
-      return !(await hasDatastoreRecords(
-        swampPath(repoDir),
-        subdirs,
-        CATALOG_FILES,
-        isCheckoutLocalKey,
-      ));
+      const noRecords = async () =>
+        !(await hasDatastoreRecords(
+          swampPath(repoDir),
+          subdirs,
+          CATALOG_FILES,
+          isCheckoutLocalKey,
+        ));
+      try {
+        if (!(await isFreshV3Skeleton(path)) || !(await noRecords())) {
+          return undefined;
+        }
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) return undefined;
+        throw error;
+      }
+      // the lock adds its own record, so the skeleton is checked before it;
+      // under it, a writer that ran in between shows as a commit
+      const release = await acquireV3WriterLock(path);
+      let empty = false;
+      try {
+        empty = !(await hasV3Commits(path)) && await noRecords();
+      } finally {
+        if (!empty) await release();
+      }
+      return empty ? () => release() : undefined;
     },
     updateRepoConfig: async (
       dir: string,

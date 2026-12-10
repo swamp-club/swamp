@@ -603,6 +603,40 @@ Deno.test("createRepoInitDeps: format 3 records a v3 datastore in .swamp/commits
   });
 });
 
+Deno.test("createRepoInitDeps: a v3 init that fails takes its marker back, so a retry starts v3 rather than stay on v2", async () => {
+  await withRepoTempDir(async (repoDir) => {
+    const init = () =>
+      collect<RepoInitEvent>(
+        repoInit(createLibSwampContext(), createRepoInitDeps("1.0.0"), {
+          path: repoDir,
+          force: false,
+          tools: [],
+          version: "1.0.0",
+          vault: false,
+          datastoreFormat: 3,
+        }),
+      );
+    // a file where the log goes makes the v3 step fail after the marker is
+    // written
+    await Deno.mkdir(join(repoDir, ".swamp"), { recursive: true });
+    const blocker = join(repoDir, ".swamp", "commits");
+    await Deno.writeTextFile(blocker, "not a directory");
+    assertEquals((await init()).at(-1)?.kind, "error");
+    assertEquals(
+      await new RepoMarkerRepository().read(RepoPath.create(repoDir)),
+      null,
+    );
+    assertEquals(await Deno.readTextFile(blocker), "not a directory");
+
+    await Deno.remove(blocker);
+    const retried = (await init()).at(-1) as Extract<
+      RepoInitEvent,
+      { kind: "completed" }
+    >;
+    assertEquals(retried.data.datastoreFormat, 3);
+  });
+});
+
 Deno.test("createRepoInitDeps: an existing format 2 repository is never moved to v3, even by init --force", async () => {
   await withRepoTempDir(async (repoDir) => {
     const init = (force: boolean, datastoreFormat?: 2 | 3) =>

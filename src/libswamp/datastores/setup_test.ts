@@ -103,7 +103,7 @@ function makeDeps(
     inspectV3BucketTarget: () => Promise.resolve({ kind: "new" }),
     createV3BucketDatastore: () => Promise.resolve(),
     currentDatastore: () => Promise.resolve({ engine: "v2" }),
-    currentV3IsEmpty: () => Promise.resolve(false),
+    holdEmptyV3: () => Promise.resolve(undefined),
     readOutgoingControlPlane: () =>
       Promise.resolve({
         entries: new Map(),
@@ -5248,47 +5248,55 @@ Deno.test("datastoreSetupExtension: with no --format, a repository with data sta
   );
 });
 
-Deno.test("datastoreSetup: a repository on an empty v3 datastore, as repo init leaves one, can move to another datastore with nothing to migrate", async () => {
+Deno.test("datastoreSetup: a repository on an empty v3 datastore, as repo init leaves one, moves to another under its writer lock with nothing to migrate", async () => {
   ensureTestExtensionType("test-ext-from-empty-v3");
   for (const empty of [true, false]) {
-    const fs = recordingV3Deps({
-      currentDatastore: () => Promise.resolve({ engine: "v3" }),
-      currentV3IsEmpty: () => Promise.resolve(empty),
-    });
-    const fsEvents = await collect<DatastoreSetupEvent>(
-      datastoreSetupFilesystem(
-        createLibSwampContext(),
-        fs.deps,
-        makeFilesystemInput({ format: 2 }),
-      ),
-    );
-    const ext = recordingV3Deps({
-      currentDatastore: () => Promise.resolve({ engine: "v3" }),
-      currentV3IsEmpty: () => Promise.resolve(empty),
-    });
-    const extEvents = await collect<DatastoreSetupEvent>(
-      datastoreSetupExtension(
-        createLibSwampContext(),
-        ext.deps,
-        makeExtensionInput({ type: "test-ext-from-empty-v3" }),
-      ),
-    );
-    for (
-      const [events, calls] of [[fsEvents, fs.calls], [
-        extEvents,
-        ext.calls,
-      ]] as const
-    ) {
+    for (const kind of ["filesystem", "extension"] as const) {
+      const order: string[] = [];
+      const { deps, calls } = recordingV3Deps({
+        currentDatastore: () => Promise.resolve({ engine: "v3" }),
+        holdEmptyV3: () => {
+          order.push("held");
+          return Promise.resolve(
+            empty
+              ? () => {
+                order.push("released");
+                return Promise.resolve();
+              }
+              : undefined,
+          );
+        },
+        updateRepoConfig: () => {
+          order.push("switched");
+          return Promise.resolve();
+        },
+      });
+      const events = await collect<DatastoreSetupEvent>(
+        kind === "filesystem"
+          ? datastoreSetupFilesystem(
+            createLibSwampContext(),
+            deps,
+            makeFilesystemInput({ format: 2 }),
+          )
+          : datastoreSetupExtension(
+            createLibSwampContext(),
+            deps,
+            makeExtensionInput({ type: "test-ext-from-empty-v3" }),
+          ),
+      );
       if (empty) {
-        assertEquals(events.at(-1)?.kind, "completed");
-        assertEquals(calls.includes("migrateData"), false);
+        assertEquals(events.at(-1)?.kind, "completed", kind);
+        assertEquals(calls.includes("migrateData"), false, kind);
+        // nothing may commit to the old datastore until setup has left it
+        assertEquals(order, ["held", "switched", "released"], kind);
       } else {
         const last = events.at(-1);
-        assertEquals(last?.kind, "error");
+        assertEquals(last?.kind, "error", kind);
         assertStringIncludes(
           last?.kind === "error" ? last.error.message : "",
           "uses a v3 datastore",
         );
+        assertEquals(order, ["held"], kind);
       }
     }
   }
