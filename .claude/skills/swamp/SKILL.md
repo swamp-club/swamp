@@ -71,7 +71,7 @@ Route to the right guide based on what the user needs.
 | Serve — auth, grants, access control, tokens, OAuth                                         | [references/serve/guide.md](references/serve/guide.md)                         |
 | Serve federation — hub, members, `serve hub join`, serve-hub app; serve.yaml version 2      | [references/serve/federation.md](references/serve/federation.md)               |
 | Serve workspaces — `serve host`, `host.yaml`, `serve workspace`: many repos, one address    | [references/serve/host.md](references/serve/host.md)                           |
-| Team mode — members' checkouts through serve, managedConfig, run control, limits            | [references/serve/team-mode.md](references/serve/team-mode.md)                 |
+| Team mode — members' checkouts through serve, Kubernetes, failover, run control, limits     | [references/serve/team-mode.md](references/serve/team-mode.md)                 |
 | Dashboard theme — white-label colours, logo, name, fonts for serve, dashboard and apps      | [references/serve/dashboard-theme.md](references/serve/dashboard-theme.md)     |
 | Troubleshooting — errors, health checks, diagnostics                                        | [references/troubleshooting/guide.md](references/troubleshooting/guide.md)     |
 

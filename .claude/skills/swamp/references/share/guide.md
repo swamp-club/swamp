@@ -5,7 +5,7 @@ collaborate. State machine with gates — do not advance until the current state
 **Verify** passes.
 
 ```
-assess → datastore (gate) → vaults (gate) → commit → joiner instructions
+assess → datastore (gate) → vaults (gate) → commit → team mode → joiner instructions
 ```
 
 ## CRITICAL Rules
@@ -70,7 +70,7 @@ Present as a checklist:
 `local_encryption`, say: "This repo is already shareable." A `local_encryption`
 vault that holds no secrets and is not `defaultVault` (for example the `default`
 vault after the user pointed `defaultVault` at a team vault) does not count.
-Offer to generate joiner instructions (skip to State 5).
+Offer team mode and joiner instructions (skip to State 5).
 
 **Verify:** Checklist is displayed and the user sees what needs to change.
 
@@ -92,13 +92,37 @@ If yes, ask for a namespace slug (lowercase alphanumeric + hyphens, e.g.
 assigns the namespace during setup in one step — no separate `namespace set` +
 `namespace migrate` needed.
 
-| Choice                      | Command                                                                                                             |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| AWS S3                      | `swamp datastore setup extension @swamp/s3-datastore [--namespace <slug>] --config '{"bucket":"…","region":"…"}'`   |
-| Google Cloud Storage        | `swamp datastore setup extension @swamp/gcs-datastore [--namespace <slug>] --config '{"bucket":"…"}'`               |
-| S3-compatible (MinIO, etc.) | Same as S3 but add `"endpoint":"http://…","forcePathStyle":true` to config                                          |
-| Shared filesystem           | `swamp datastore setup filesystem --path <path>`                                                                    |
-| Other                       | `swamp extension search <keyword> --label datastore` → then `swamp datastore setup extension <type> --config '{…}'` |
+**v3 or v2.** A new shared datastore on S3 or GCS is v3 (`--format 3`): the team
+then writes it through `swamp serve` (State 5, team mode). Check
+`swamp datastore status --json` first:
+
+- **The repo has no records:** set up v3. Pull or update the extension first
+  (`swamp extension pull <type>`): v3 needs `@swamp/s3-datastore` or
+  `@swamp/gcs-datastore` 2026.10.16.5 or later, and the latest is recommended.
+  The bucket prefix must be new and empty.
+- **The repo already has records:** set up v2 on the bucket, as before.
+  `--format 3` refuses a repo with records. Moving it to v3 afterwards with
+  `swamp datastore migrate-v3` is early access: mention it only when the user
+  asks, never as the default. Its steps are `rehearse`, `cutover --to-prefix`,
+  then `finish` (`revert` before `finish` undoes a cutover). It needs the
+  extension at 2026.12.08.2 or later, and 2026.12.08.4 or later is recommended
+  for namespaced prefixes.
+- **The user asks for v2:** use `--format 2` in place of `--format 3`.
+
+| Choice                      | Command                                                                                                                  |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| AWS S3                      | `swamp datastore setup extension @swamp/s3-datastore --format 3 --config '{"bucket":"…","prefix":"…","region":"…"}'`     |
+| Google Cloud Storage        | `swamp datastore setup extension @swamp/gcs-datastore --format 3 --config '{"bucket":"…","prefix":"…","projectId":"…"}'` |
+| S3-compatible (MinIO, etc.) | Same as S3 but add `"endpoint":"http://…","forcePathStyle":true` to config                                               |
+| Shared filesystem           | `swamp datastore setup filesystem --path <path>` (add `--format 3` for v3; one writer at a time)                         |
+| v2 (repo with records)      | The same commands with `--format 2`; add `--namespace <slug>` when other repos share the datastore                       |
+| Other                       | `swamp extension search <keyword> --label datastore` → then `swamp datastore setup extension <type> --config '{…}'`      |
+
+`setup extension` carries the repo's control plane (`.swamp/_control`: token
+secrets, schedules, waits and the like) to the new datastore, and refuses rather
+than leave it behind. See
+[references/control-plane.md](references/control-plane.md) for what moves and
+each refusal's way out.
 
 **Verify:** `swamp datastore status --json` shows the new type and
 `healthy: true`.
@@ -176,14 +200,37 @@ Offer to create the commit. Do not commit without asking.
 
 **Verify:** Changes are committed (or the user chose to skip).
 
-## State 5: joiner instructions
+## State 5: team mode
 
 **Gate:** State 4 passed (or skipped).
+
+**Skip:** If the datastore is v2, skip to State 6.
+
+**Action:** A v3 datastore takes one writer at a time, so a team writes it
+through `swamp serve`. Follow [../serve/team-mode.md](../serve/team-mode.md)
+"Set up serve" with the user:
+
+1. `swamp datastore config migrate` (team mode needs `managedConfig: true`).
+2. Stop serve if it runs, then `swamp datastore claim --address <serve URL>`.
+3. Start serve with `--address <serve URL>`. For several serve nodes, give each
+   its own `--advertise-address`.
+
+Ask for the serve URL members will use; for Kubernetes, see team-mode.md
+"Kubernetes".
+
+**Verify:** `swamp datastore status --json` reports the claim, and serve's
+`/ready` answers `200`.
+
+## State 6: joiner instructions
+
+**Gate:** State 5 passed (or skipped).
 
 **Action:** Generate copy-pasteable onboarding instructions tailored to the
 actual configuration. See
 [references/joiner-instructions.md](references/joiner-instructions.md) for the
-template.
+template. For a team-mode datastore, a member needs no storage credentials: they
+clone, then run `swamp auth server-login --server <serve URL>`; the cloned
+`.swamp.yaml` already names `serverAddress`.
 
 **Verify:** Instructions are shown to the user.
 
@@ -194,3 +241,5 @@ template.
   joiner instruction template
 - [references/troubleshooting.md](references/troubleshooting.md) — common
   failure modes and recovery
+- [references/control-plane.md](references/control-plane.md) — what the control
+  plane holds, what setup carries, and its refusals

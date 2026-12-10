@@ -317,6 +317,9 @@ the vault instance name, the second is the parsed config.
   [references/datastore/examples.md](references/datastore/examples.md)
 - **Testing**:
   [references/datastore/testing.md](references/datastore/testing.md)
+- **Add v3 support or the control plane** to an existing datastore extension,
+  step by step, and which backends can host v3:
+  [references/datastore/v3-support.md](references/datastore/v3-support.md)
 - **Troubleshooting**:
   [references/datastore/troubleshooting.md](references/datastore/troubleshooting.md)
 
