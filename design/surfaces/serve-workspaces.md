@@ -373,8 +373,8 @@ removed and added again. The root workspace is no exception, and its refusal
 names its `.swamp/serve.yaml` to set an auth mode in, or, until `root:` is
 removed, says to set it.
 
-On loopback, the root workspace `host-root` runs with serve's
-default auth, which is `none` today. Until an auth mode is set in that
+A host with no `root:` on loopback runs its root workspace `host-root` with
+serve's default auth, which is `none` today. Until an auth mode is set in that
 workspace's `serve.yaml`, anyone on the machine can create, resume and delete
 workspaces through the root, and a workspace it creates copies that mode, so
 anyone on the machine can run code as the host's user. Both of the host's
@@ -388,7 +388,8 @@ files and no orphan clean-up. Stopping the host stops its children through
 their drain paths first: SIGTERM, a kill after the grace, then their stdin
 closes.
 
-**The root workspace** is an ordinary workspace named `host-root`
+**The root workspace**, with no `root:` set, is an ordinary workspace named
+`host-root`
 (`src/serve/host/root_workspace.ts`). On its first start the host runs
 `swamp workspace create host-root` as a child, with the same config and data
 dirs it pins every child to, so the repo goes where that command puts one, in
