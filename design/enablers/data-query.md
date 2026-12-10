@@ -1095,13 +1095,12 @@ it reaches the limit. A page read is one synchronous call the walk cannot yield
 inside, so its cost is what bounds a stall: when SQLite can walk the rows in
 rowid order (a whole-catalog scan, or a filter on an index such as the
 namespace's), keyset pages cost the same wherever they fall, where
-`LIMIT/OFFSET` stepped past every earlier row and made each later page slower (a full walk of 92k rows took 626 ms with offsets, 285 ms by
-rowid, the worst page 10.5 ms against 4.3 ms). On the live connection, a write
-between pages can no longer make a walk skip a row; a row replaced in between
-(`INSERT OR REPLACE` gives it a new rowid) is read again later, which is why
-the namespace catalog export, applied in order on import, keeps the newer copy.
-No caller writes to the catalog while it iterates; one that did would meet its
-own rewritten rows again.
+`LIMIT/OFFSET` stepped past every earlier row and made each later page slower.
+On the live connection, a write between pages can no longer make a walk skip a
+row; a row replaced in between (`INSERT OR REPLACE` gives it a new rowid) is
+read again later, which is why the namespace catalog export, applied in order on
+import, keeps the newer copy. No caller writes to the catalog while it iterates;
+one that did would meet its own rewritten rows again.
 
 A query the predicate cannot narrow walks the whole catalog, so the async path
 (`query`, `queryPage`: serve's `data.query`, the CLI and libswamp) does not
