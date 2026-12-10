@@ -530,3 +530,27 @@ Deno.test("accessCanIRenderer: a listing notes the admin fallback in log and jso
   });
   assertEquals("adminFallback" in JSON.parse(without.join("\n")), false);
 });
+
+Deno.test("accessCanIRenderer log: an admin fallback still shows a pending deny and every matching grant", () => {
+  const output = captureRender("log", {
+    principal: "user:p",
+    decisions: [
+      makeDecision({
+        grantId: "adm1n000-5678-abcd-ef01-234567890abc",
+        via: "user:p",
+        adminFallback: true,
+      }),
+      makeDecision({
+        effect: "deny",
+        grantId: "pend1ng0-5678-abcd-ef01-234567890abc",
+        via: "user:p",
+        condition: 'run.initiatedBy == "user:p"',
+        dependsOn: ["run.initiatedBy"],
+      }),
+    ],
+    query: { action: "approve", resource: "workflow:echo" },
+  });
+  assertStringIncludes(output[0], "ALLOW (admin fallback)");
+  assertStringIncludes(output[0], "(a deny depends on the run)");
+  assertStringIncludes(output.join("\n"), "pend1ng0…");
+});

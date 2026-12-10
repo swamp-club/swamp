@@ -577,3 +577,25 @@ Deno.test("accessCheckRenderer json: marks the admin fallback on the decision", 
   assertEquals(parsed.effect, "allow");
   assertEquals(parsed.matchingGrants[0].adminFallback, true);
 });
+
+Deno.test("accessCheckRenderer log: an admin fallback still shows a pending deny, every matching grant and the approval note", () => {
+  const output = captureCheck("log", {
+    ...ADMIN_FALLBACK_RESULT,
+    action: "approve",
+    approveRequiresExplicitGrant: false,
+    decisions: [
+      ...ADMIN_FALLBACK_RESULT.decisions,
+      {
+        effect: "deny",
+        grantId: "pend1ng0-5678-abcd-ef01-234567890abc",
+        subject: { kind: "user", name: "adam" },
+        condition: 'run.initiatedBy == "user:adam"',
+        dependsOn: ["run.initiatedBy"],
+      },
+    ],
+  });
+  assertStringIncludes(output[0], "ALLOW (admin fallback)");
+  assertStringIncludes(output[0], "(a deny depends on the run)");
+  assertStringIncludes(output.join("\n"), "All matching grants:");
+  assertStringIncludes(output.join("\n"), "pend1ng0…");
+});

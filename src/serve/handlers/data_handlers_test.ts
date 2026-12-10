@@ -33,6 +33,7 @@ import {
   resolveRunGcInput,
 } from "./data_handlers.ts";
 import type { ConnectionContext } from "./shared.ts";
+import { handleModelDelete } from "./model_handlers.ts";
 import type { Grant } from "../../domain/models/access/grant_model.ts";
 import { GrantBasedAccessDecisionService } from "../../domain/access/grant_based_access_decision_service.ts";
 import { PolicySnapshot } from "../../domain/access/policy_snapshot.ts";
@@ -1006,6 +1007,95 @@ Deno.test("handleRunGc: an unknown workflow is refused and nothing is collected"
     assertEquals(
       await runs.listRunIds(),
       new Set([targetRun.runId, otherRun.runId]),
+    );
+  });
+});
+
+Deno.test("handleDataDelete, handleDataRename and handleModelDelete: refuse a grant record and leave it in place", async () => {
+  await withTempDir(async (dir) => {
+    const { ctx, dataRepo } = await createSyncFixture(dir);
+    const grantType = ModelType.create("swamp/grant");
+    const definition = Definition.create({
+      name: "grant-file-deny",
+      globalArguments: {},
+    });
+    await ctx.repoContext.definitionRepo.save(grantType, definition);
+    await dataRepo.save(
+      grantType,
+      definition.id,
+      Data.create({
+        name: "grant-main",
+        contentType: "application/json",
+        lifetime: "infinite",
+        garbageCollection: 10,
+        tags: { type: "resource" },
+        ownerDefinition: {
+          ownerType: "model-method",
+          ownerRef: "swamp/grant:create",
+        },
+      }),
+      new TextEncoder().encode("{}"),
+    );
+    const refusal =
+      "A grant is never deleted or renamed; revoke it with swamp access grant revoke";
+    const requests: [
+      string,
+      (socket: ReturnType<typeof createMockSocket>) => Promise<void>,
+    ][] = [
+      ["data_delete_failed", (socket) =>
+        handleDataDelete(
+          socket,
+          ctx,
+          "req",
+          { modelIdOrName: "grant-file-deny", dataName: "grant-main" },
+          new AbortController(),
+          null,
+        )],
+      ["data_rename_failed", (socket) =>
+        handleDataRename(
+          socket,
+          ctx,
+          "req",
+          {
+            modelIdOrName: "grant-file-deny",
+            oldName: "grant-main",
+            newName: "other",
+          },
+          new AbortController(),
+          null,
+        )],
+      ["model_delete_failed", (socket) =>
+        handleModelDelete(
+          socket,
+          ctx,
+          "req",
+          { modelIdOrName: "grant-file-deny" },
+          new AbortController(),
+          null,
+        )],
+    ];
+    for (const [code, send] of requests) {
+      const socket = createMockSocket();
+      await send(socket);
+      const response = JSON.parse(socket.sent[0]);
+      assertEquals(response.type, "error", code);
+      assertEquals(response.payload?.code ?? response.error?.code, code);
+      assertEquals(
+        response.payload?.message ?? response.error?.message,
+        refusal,
+      );
+    }
+    assertEquals(
+      (await dataRepo.findByName(grantType, definition.id, "grant-main"))
+        ?.name,
+      "grant-main",
+    );
+    assertEquals(
+      (await ctx.repoContext.definitionRepo.findByName(
+        grantType,
+        "grant-file-deny",
+      ))?.id,
+      definition.id,
     );
   });
 });

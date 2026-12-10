@@ -119,29 +119,20 @@ class LogAccessCanIRenderer implements AccessCanIRenderer {
     }
     const effect = escapeControlCharacters(first.effect.toUpperCase());
     const via = `grant ${escapeControlCharacters(first.grantId).slice(0, 8)}…`;
-    if (first.adminFallback) {
-      writeOutput(
-        `${effect} (admin fallback) — no grant decides ${action} → ${resource}; ${
-          escapeControlCharacters(first.via)
-        } holds admin on access:* via ${via}`,
-      );
-      const runLines = runVaultAccessLines(result.runVaultAccess);
-      if (runLines.length > 0) {
-        writeOutput("");
-        for (const line of runLines) writeOutput(line);
-      }
-      return;
-    }
+    const pendingDeny =
+      result.decisions.some((d) => d.effect === "deny" && d.dependsOn)
+        ? " (a deny depends on the run)"
+        : "";
     writeOutput(
-      `${effect} via ${via} (${
-        escapeControlCharacters(first.via)
-      } → ${action} → ${resource})${impliedMarker(first)}${
-        first.dependsOn
-          ? " (depends on the run)"
-          : result.decisions.some((d) => d.effect === "deny" && d.dependsOn)
-          ? " (a deny depends on the run)"
-          : ""
-      }`,
+      first.adminFallback
+        ? `${effect} (admin fallback) — no grant decides ${action} → ${resource}; ${
+          escapeControlCharacters(first.via)
+        } holds admin on access:* via ${via}${pendingDeny}`
+        : `${effect} via ${via} (${
+          escapeControlCharacters(first.via)
+        } → ${action} → ${resource})${impliedMarker(first)}${
+          first.dependsOn ? " (depends on the run)" : pendingDeny
+        }`,
     );
 
     if (result.decisions.length > 1) {
