@@ -263,6 +263,29 @@ function yieldToEventLoop(): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
+// a turn that comes back within this, or twice the timer's floor, found
+// nothing else queued; a coarse platform timer must not read as load
+const RESUME_IDLE_FLOOR_MS = 6;
+// a walk yields at most this long in a row, so it finishes on a busy server
+const MAX_SLICE_YIELD_MS = 100;
+// the shortest turn measured in this process: the platform timer's floor,
+// which it only approaches from above, so a walk starting under load knows idle
+let timerFloorMs = Infinity;
+
+// one turn per slice left a walk about 90% of the loop and requests queued
+// behind it, so the walk keeps yielding until a turn comes back fast
+async function yieldUntilDrained(): Promise<void> {
+  const started = performance.now();
+  while (true) {
+    const before = performance.now();
+    await yieldToEventLoop();
+    const back = performance.now() - before;
+    timerFloorMs = Math.min(timerFloorMs, back);
+    if (back <= Math.max(RESUME_IDLE_FLOOR_MS, 2 * timerFloorMs)) return;
+    if (performance.now() - started >= MAX_SLICE_YIELD_MS) return;
+  }
+}
+
 type NamedRow = Pick<
   CatalogRow,
   "namespace" | "type_normalized" | "model_id" | "data_name"
@@ -1605,7 +1628,7 @@ export class DataQueryService {
     while (!step.done) {
       if (step.value === ROWS_READ) snapshot?.[Symbol.dispose]();
       if (snapshot && performance.now() - sliceStart >= this.matchSliceMs) {
-        await yieldToEventLoop();
+        await yieldUntilDrained();
         sliceStart = performance.now();
       }
       step = steps.next();
