@@ -69,7 +69,7 @@ import {
   countingControlPlane,
 } from "../src/infrastructure/datastore_v3/counting_control_plane_test_helpers.ts";
 import type { V3ReplicaTarget } from "../src/domain/datastore/replica_target.ts";
-import { V3_BUCKET_MIN_EXTENSION_VERSION } from "../src/domain/datastore/v3_hosting.ts";
+import { V3_HOSTING_MEMBERS } from "../src/domain/datastore/v3_hosting.ts";
 import {
   V3_STORAGE_UNREACHABLE_CODE,
   WriterFencedError,
@@ -513,7 +513,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "v3 bucket: setup refuses an extension without the v3 capabilities, naming the minimum version, and writes nothing (swamp-club#3534)",
+    "v3 bucket: setup refuses an extension without the v3 capabilities, naming what v3 needs, and writes nothing (swamp-club#3534)",
   ignore: Deno.build.os === "windows",
   async fn() {
     await withRoot(async (root, bucket) => {
@@ -522,7 +522,7 @@ Deno.test({
       const before = await Deno.readTextFile(join(repoDir, ".swamp.yaml"));
       const message = errorOf(await setupBucket(repoDir, bucket)) ?? "";
       assertStringIncludes(message, "replicaPaths()");
-      assertStringIncludes(message, V3_BUCKET_MIN_EXTENSION_VERSION);
+      assertStringIncludes(message, V3_HOSTING_MEMBERS.join(", "));
       assertEquals(bucket.remote.controlPlaneRecords().size, 0);
       assertEquals(
         await Deno.readTextFile(join(repoDir, ".swamp.yaml")),

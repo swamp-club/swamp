@@ -432,8 +432,8 @@ Deno.test("writable datastore-wide control-plane store conformance", async () =>
 
 ### `assertStorageConformance`
 
-For a provider that implements `storage()`, the content storage of the coming v3
-datastore (swamp does not call it yet). Pass a function that opens the storage;
+For a provider that implements `storage()`, the content storage of a v3
+datastore, which hosting v3 requires. Pass a function that opens the storage;
 each handle must reach the same chunks.
 
 ```typescript
@@ -471,16 +471,16 @@ checked.
 
 ### `assertReplicaTargetConformance`
 
-For a provider that implements `replicaTarget()`, which says where the coming v3
-datastore's Litestream replica lives (swamp does not call it yet). It checks
-that the target is one swamp accepts: its type's fields only, so no credentials;
-a bucket; a `prefix` with no leading, trailing or repeated `/` and no `.` or
-`..` segment; an http or https `endpoint` with no userinfo, query or fragment.
-It checks the target names `bucket`, and that its `prefix` is the datastore
-root: a control-plane record the suite writes must exist at
-`<prefix>/_control/<key>` and a chunk at
-`<prefix>/_blobs/<namespace>/sha256/<xx>/<sha256>`. `objectExists` answers for a
-full key in the bucket, read with the test's own client.
+For a provider that implements `replicaTarget()`, which says where a v3
+datastore's Litestream replica lives; hosting v3 requires it. It checks that the
+target is one swamp accepts: its type's fields only, so no credentials; a
+bucket; a `prefix` with no leading, trailing or repeated `/` and no `.` or `..`
+segment; an http or https `endpoint` with no userinfo, query or fragment. It
+checks the target names `bucket`, and that its `prefix` is the datastore root: a
+control-plane record the suite writes must exist at `<prefix>/_control/<key>`
+and a chunk at `<prefix>/_blobs/<namespace>/sha256/<xx>/<sha256>`.
+`objectExists` answers for a full key in the bucket, read with the test's own
+client.
 
 ```typescript
 Deno.test("replica target conformance", async () => {
@@ -506,9 +506,9 @@ writes at the bucket root, so its matching prefix is `""`.
 ### `assertReplicaPathConformance`
 
 For a provider that implements `replicaPaths()`, which lists and removes the
-Litestream lineage paths under the replica target's `<prefix>/_litestream/`
-(swamp does not call it yet). The suite writes objects under two fences of its
-own, one under a directory whose name starts with the first fence, and one
+Litestream lineage paths under the replica target's `<prefix>/_litestream/`;
+hosting v3 requires it. The suite writes objects under two fences of its own,
+one under a directory whose name starts with the first fence, and one
 `storage/1` chunk. It checks that `list` returns both fences as names without a
 slash; that `removePath` deletes every object under exactly one fence and leaves
 the other fence, the look-alike and the chunk; that removing it again succeeds;
@@ -536,6 +536,51 @@ Deno.test("replica path conformance", async () => {
 conforming `replicaPaths()` over the objects under `_litestream/`, with
 `putReplicaObject` and `deleteReplicaObject` to write and delete one as
 Litestream would; its `removePath` deletes two objects per listing page.
+
+### `assertV3HostingConformance`
+
+Checks that a provider can host a v3 datastore: everything swamp requires of it
+together, on one fresh, scratch datastore. It checks that the provider declares
+`datastoreWideLease` as the literal `true`, `datastoreControlPlaneStore()`,
+`storage()`, `replicaTarget()`, `replicaPaths()` and `listNamespaces()`, naming
+every missing one at once. It then runs
+`assertWritableDatastoreControlPlaneStoreConformance`,
+`assertStorageConformance` with nothing declared unsupported (setup lists the
+chunks, and chunk collection lists and deletes them in every namespace),
+`assertReplicaTargetConformance` and `assertReplicaPathConformance`. It checks
+that `listNamespaces` lists none on a fresh datastore and, with
+`registerNamespace`, lists a registered namespace and refuses a second claim of
+it, and that the sync service's `fetchContent` gives `null` for a key the
+datastore does not hold. These namespace and `fetchContent` checks run first,
+while the datastore is fresh. A backend that only syncs registered namespaces
+registers one and passes it as `namespace`. It does not check that Litestream
+replicates to the target.
+
+```typescript
+Deno.test("v3 hosting conformance", async () => {
+  await assertV3HostingConformance({
+    provider,
+    datastorePath: provider.resolveDatastorePath(repoDir),
+    bucket: config.bucket,
+    openSyncService: () =>
+      provider.createSyncService!(repoDir, freshCacheDir()),
+    writeObject: (key, bytes) => putObject(config.bucket, key, bytes),
+    deleteObject: (key) => deleteObject(config.bucket, key),
+    objectExists: (key) => headObject(config.bucket, key),
+  });
+});
+```
+
+### Write failures swamp retries
+
+Swamp retries a failed `put`, `putIfAbsent` or `delete` on the control-plane
+store, and a failed `put`, `delete` or `touch` on `storage()`, when the error,
+or any error in its `cause` chain up to five deep, carries a numeric `status` of
+`429` (rate limited) or `503` (unavailable), beside the AWS and Google SDK
+shapes. A `putIfAbsent` that failed with `503` may have landed, so swamp reads
+the key back before counting it as lost. Any other failure is not retried. A
+backend without HTTP statuses maps its transient failures to these two. The
+shape is `DatastoreWriteErrorShape`.
 
 ### `assertSyncServiceRoundTripConformance`
 

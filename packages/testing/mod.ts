@@ -159,6 +159,7 @@ export type {
   DatastoreSyncOptions,
   DatastoreSyncService,
   DatastoreVerifier,
+  DatastoreWriteErrorShape,
   DistributedLock,
   LocalFileRecord,
   LocalSyncState,
@@ -323,3 +324,6 @@ export {
   type AppBridgeGrant,
   type AppBridgePort,
 } from "./app_bridge_conformance.ts";
+
+export { assertV3HostingConformance } from "./v3_hosting_conformance.ts";
+export type { V3HostingConformanceOptions } from "./v3_hosting_conformance.ts";
