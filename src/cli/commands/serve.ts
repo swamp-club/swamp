@@ -909,6 +909,11 @@ import {
   setV3ClosingDeadline,
 } from "../../infrastructure/datastore_v3/litestream/v3_replication.ts";
 import { followerHttpForward } from "../../serve/follower_requests.ts";
+import {
+  dataPlaneOnFollower,
+  forwardDeviceTokenPoll,
+  refuseExchangeOnFollower,
+} from "../../serve/follower_http_routes.ts";
 import { LeaderLink } from "../../serve/leader_link.ts";
 import {
   FollowerFeed,
@@ -8248,14 +8253,14 @@ export const serveCommand = new Command()
         // a follower passes the worker data plane on to the leader, which holds
         // the workers' session credentials and authenticates them
         if (
-          leaderLink !== undefined && isFollowing() &&
-          leaderLink.address() !== undefined && isDataPlaneRequest(req)
+          leaderLink !== undefined && isFollowing() && isDataPlaneRequest(req)
         ) {
-          // Not authenticated here: a refusal names no leader.
-          return await leaderLink.forward(req, {
-            clientIp: clientAddress(),
-            nameLeader: false,
-          });
+          const forwarded = await dataPlaneOnFollower(
+            req,
+            leaderLink,
+            clientAddress(),
+          );
+          if (forwarded !== undefined) return forwarded;
         }
         const dataPlaneResponse = await dataPlane.handle(
           req,
@@ -8861,6 +8866,12 @@ export const serveCommand = new Command()
             loginMint,
           );
         }
+        const deviceForwarded = forwardDeviceTokenPoll(
+          req,
+          connectionCtx,
+          clientAddress(),
+        );
+        if (deviceForwarded !== undefined) return await deviceForwarded;
         if (isDashboardSessionRequest && authConfig.mode !== "none") {
           const dashboardOrigin = validateDashboardSessionOrigin(
             req,
@@ -9044,6 +9055,10 @@ export const serveCommand = new Command()
               );
             }
           }
+          const exchangeRefusal = offered
+            ? refuseExchangeOnFollower(connectionCtx.followerGate)
+            : undefined;
+          if (exchangeRefusal !== undefined) return exchangeRefusal;
           const exchangeResponse = await handleAuthExchange(
             req,
             offered

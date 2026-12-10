@@ -26,6 +26,7 @@ import {
 import { openBrowser } from "../../infrastructure/process/browser.ts";
 import { FileServerCredentialRepository } from "../../infrastructure/persistence/server_credential_repository.ts";
 import { describeCauses, UserError } from "../../domain/errors.ts";
+import { SERVE_NOT_LEADER_CODE } from "../../domain/datastore_v3/serve_leader.ts";
 import { resolveExtraHeaders } from "../../domain/auth/extra_headers.ts";
 
 export interface ServerLoginData {
@@ -257,13 +258,21 @@ export function createServerLoginDeps(
         "/auth/device/token",
         extraHeaders,
         {
-          headers: { "content-type": "application/json" },
+          // a fresh connection lets a load balancer pick another serve node
+          headers: {
+            "content-type": "application/json",
+            "connection": "close",
+          },
           body: JSON.stringify({ deviceCode }),
           signal,
           ...clientOpts,
         },
       );
       if (resp.status === 202) {
+        throw new DeviceAuthPendingError();
+      }
+      // a team node with no leader to reach asks for the poll again
+      if (resp.status === 503 && await isServeNotLeader(resp)) {
         throw new DeviceAuthPendingError();
       }
       if (resp.status === 403 || resp.status === 410) {
@@ -298,6 +307,15 @@ export function createServerLoginDeps(
     saveCredential: (credential: ServerCredential) => repo.save(credential),
     normalizeServerUrl,
   };
+}
+
+async function isServeNotLeader(resp: Response): Promise<boolean> {
+  try {
+    const body = await resp.json() as { code?: unknown };
+    return body.code === SERVE_NOT_LEADER_CODE;
+  } catch {
+    return false;
+  }
 }
 
 function delay(ms: number, signal: AbortSignal): Promise<void> {
