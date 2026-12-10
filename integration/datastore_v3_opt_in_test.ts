@@ -84,6 +84,7 @@ import { readModelStateDir } from "../src/infrastructure/datastore_v3/record_pat
 import { READ_MODEL_STATE_FILE } from "../src/infrastructure/datastore_v3/sqlite_read_model.ts";
 import { runCli, runCliRejecting, UNSET_ENV } from "./usecase_sync_fixtures.ts";
 import { withV3RowRepos } from "./usecase_v3_fixtures.ts";
+import { acquireV3WriterLock } from "../src/infrastructure/datastore_v3/v3_writer_lock.ts";
 
 await initializeLogging({});
 
@@ -635,6 +636,41 @@ Deno.test("v3 opt-in: a query on a fresh checkout answers from the read model, n
     const names = (await reader.repoContext.dataQueryService.query("true"))
       .map((record) => (record as { name: string }).name);
     assertEquals(names, ["committed"]);
+  });
+});
+
+Deno.test("v3 opt-in: a repo on an empty v3 datastore moves to v2 with nothing to migrate, and the v3 writer lock is free after", async () => {
+  await withTempDir(async (dir) => {
+    const repoDir = join(dir, "repo");
+    await initRepo(repoDir);
+    assertEquals(
+      errorOf(await setupV3(repoDir, join(dir, "first"))),
+      undefined,
+    );
+    const toV2 = await collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        createDatastoreSetupDeps(
+          repoDir,
+          resolveConfigTierPath,
+          resolveSetupConfigExpressions,
+        ),
+        {
+          datastorePath: join(dir, "v2"),
+          repoDir,
+          skipMigration: false,
+          format: 2,
+        },
+      ),
+    );
+    assertEquals(errorOf(toV2), undefined);
+    const yaml = await Deno.readTextFile(join(repoDir, ".swamp.yaml"));
+    assertStringIncludes(yaml, join(dir, "v2"));
+    assertEquals(yaml.includes("format: 3"), false);
+    const release = await acquireV3WriterLock(join(dir, "first"), {
+      maxWaitMs: 0,
+    });
+    await release();
   });
 });
 

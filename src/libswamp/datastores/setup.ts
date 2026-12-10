@@ -239,7 +239,7 @@ export interface DatastoreSetupFilesystemInput {
    * migrate
    */
   format?: 2 | 3;
-  /** with no format, v3 when it can be used here, else v2 with a warning */
+  /** with no format, v3 when it can be used here, else v2 */
   defaultV3?: boolean;
 }
 
@@ -831,8 +831,8 @@ async function anyHoldRecords(
 }
 
 /**
- * a target that is a v3 datastore stays v3 and one that is not new and empty
- * stays v2, as joining it does today; a repository with records keeps v2
+ * a target that is already v3 stays v3; a target that is not new and empty, a
+ * reserved namespace or a repository with records is v2
  */
 async function defaultFilesystemFormat(
   ctx: LibSwampContext,
@@ -863,9 +863,9 @@ async function defaultFilesystemFormat(
 }
 
 /**
- * a type that cannot host v3, or a prefix already in use, stays v2 as today;
- * an extension too old or unpinned for v3, or a repository with records, keeps
- * v2 with a warning saying why
+ * a type that cannot host v3, a prefix in use or a reserved namespace is v2; an
+ * extension too old or unpinned for v3, or a repository with records, is v2
+ * with a warning saying why
  */
 async function defaultExtensionFormat(
   deps: DatastoreSetupDeps,
@@ -1229,7 +1229,7 @@ export interface DatastoreSetupExtensionInput {
    * and a repository with no records
    */
   format?: 2 | 3;
-  /** with no format, v3 when it can be used here, else v2 with a warning */
+  /** with no format, v3 when it can be used here, else v2 */
   defaultV3?: boolean;
 }
 
