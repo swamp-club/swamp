@@ -330,6 +330,14 @@ Deno.test("ControlPlaneDashboardSessionStore: a slot whose record is not written
   );
 });
 
+Deno.test("ControlPlaneDashboardSessionStore: touch never revives a session that already went unused", async () => {
+  const { clock, store } = clockedStore(createStore());
+  const session = await store.create(IDENTITY, "https://serve.test");
+  clock.now += HOUR;
+  await store.touch(session);
+  assertEquals(await store.get(session.id), null);
+});
+
 Deno.test("ControlPlaneDashboardSessionStore: delete removes the session's seen key", async () => {
   const controlPlane = createStore();
   const { clock, store } = clockedStore(controlPlane);

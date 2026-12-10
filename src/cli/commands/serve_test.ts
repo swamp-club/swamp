@@ -437,9 +437,7 @@ Deno.test("parseDashboardIdleTimeout: accepts 1h to 30d in any unit", () => {
 });
 
 Deno.test("parseDashboardIdleTimeout: refuses values outside 1h to 30d", () => {
-  for (const value of ["59m", "31d", "0"]) {
-    assertThrows(() => parseDashboardIdleTimeout(value), UserError);
-  }
+  assertThrows(() => parseDashboardIdleTimeout("59m"), UserError);
   for (const value of ["31d", "0", "0h"]) {
     assertThrows(
       () => parseDashboardIdleTimeout(value),

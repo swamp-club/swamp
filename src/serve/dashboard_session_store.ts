@@ -191,6 +191,7 @@ export class ControlPlaneDashboardSessionStore
     const now = this.#now();
     const target = this.#idleEnd(session, now);
     const current = this.#idleEnd(session, await this.#lastSeen(session.id));
+    if (current <= now) return;
     const idleMs = session.idleMs ?? DASHBOARD_SESSION_IDLE_MS;
     if (target - current < Math.min(MAX_TOUCH_INTERVAL_MS, idleMs / 10)) {
       return;
@@ -389,7 +390,7 @@ export class ControlPlaneDashboardSessionStore
         JSON.parse(new TextDecoder().decode(slotData)),
       );
       if (slotRecord.id === session.id) {
-        await this.#store.delete(this.#slotKey(slot));
+        await this.#deleteSlotIfUnchanged(slot, slotData);
       }
     } catch {
       // A malformed index can only retain a slot until its backing session TTL.
