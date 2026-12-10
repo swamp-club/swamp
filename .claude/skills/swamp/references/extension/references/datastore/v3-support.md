@@ -63,7 +63,12 @@ Swamp refuses a provider that declares one of `replicaTarget()` and
 `replicaPaths()` without the other: "declare both replicaTarget() and
 replicaPaths(), or neither".
 
-Use the types from `@swamp-club/swamp-testing` 0.6.0 or later, not local copies.
+Check the extension's local copies of swamp's types (for example
+`DatastoreSyncService`, `DatastoreSyncOptions`) against
+`@swamp-club/swamp-testing` 0.6.0 or later, and add what's missing
+(`fetchContent`, `controlPlaneStore`, `namespace` on the options). Import
+`@swamp-club/swamp-testing` only from test files: the extension packager follows
+type-only imports too, and would try to bundle the test library.
 
 ## Step 2: The control-plane store
 
@@ -102,7 +107,8 @@ datastore that will only ever be v3, with the same guarantees and this binding:
   it reads and writes that namespace's own records, apart from the
   datastore-wide ones.
 - **The datastore-wide store** never sees namespaced records.
-- **It needs no `capabilities().controlPlane: true`.**
+- **It needs no `capabilities().controlPlane: true`.** Leave that capability as
+  it was: turning it on changes how existing v2 users' datastores behave.
 
 `assertV3HostingConformance` checks this binding.
 
@@ -146,9 +152,14 @@ Every method rejects when its signal aborts. Rules:
 - **`listNamespaces(datastorePath)`:** the registered namespace slugs; `[]` when
   there are none. Setup refuses without it.
 - **`registerNamespace(datastorePath, namespace, repoId)`:** claims a slug; a
-  second claim by another `repoId` rejects.
+  second claim by another `repoId` rejects. Keep the registry outside
+  `_control/` (its own table or collection): `setup --format 3` refuses a
+  control plane that already holds records.
 - **`createSyncService(...).fetchContent(key)`:** `null` for a key the datastore
-  doesn't hold. Setup uses it to look for v2 data.
+  doesn't hold. Setup looks for v2 data by fetching `.datastore-index.json` and
+  `_index/_meta.json`. If the extension's v2 layout never writes those files,
+  setup can't see existing v2 data: tell the user to set v3 up on a fresh
+  namespace or prefix, never over v2 data.
 - **`datastoreWideLease: true`:** the literal `true`. It promises namespaced
   push and pull never move `_control/writer/` or `_control/lineage/`. Keep the
   datastore-wide control plane apart from anything the sync service moves.
@@ -210,16 +221,21 @@ Also run `assertControlPlaneStoreConformance` on the sync service's
 
 ## Step 7: End-to-end check
 
-In a scratch repository with no data, on macOS or Linux:
+In a new, empty directory outside the extension's repository (never run
+`swamp init` inside it), on macOS or Linux:
 
 ```bash
+swamp init
+swamp extension source add <path to the extension repo>
 swamp datastore setup extension <type> --format 3 --config '{…}' --json
 swamp datastore status --json        # format: 3, healthy
 ```
 
 Then run a behavior and read its data back from a fresh clone of the repository.
-A refusal naming missing members lists what to add. Swamp applies no version
-floor to an extension that isn't `@swamp/*`.
+Afterwards, update any of the extension's own tools that list its storage
+(maintenance or cleanup models), so they know the new tables or collections. A
+refusal naming missing members lists what to add. Swamp applies no version floor
+to an extension that isn't `@swamp/*`.
 
 ## Worked example: MongoDB
 
@@ -240,8 +256,8 @@ For an extension on MongoDB (a replica set), per tenant:
     `{ns: 1, _id: 1}`;
   - `maxChunkBytes` is 15 MiB, so a chunk is one document and a put is atomic;
   - reject document-too-large (`10334`), never skip it.
-- **Namespaces:** control-plane records `namespaces/<slug>`, created with
-  `insertOne`.
+- **Namespaces:** a separate collection of `{_id: slug, repoId}`, created with
+  `insertOne`; duplicate key means claimed.
 - **`fetchContent`:** read the path document, then its blob.
 - **Retryable errors:** map `NotWritablePrimary`, the `RetryableWriteError` and
   `TransientTransactionError` labels, `11600` and `11602` to `status: 503`, and
