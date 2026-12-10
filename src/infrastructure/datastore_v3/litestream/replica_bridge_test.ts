@@ -1,0 +1,343 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { join } from "@std/path";
+import { createInMemoryRemote } from "../../../../packages/testing/in_memory_remote.ts";
+import type { DatastoreStorage } from "../../../domain/datastore/datastore_storage.ts";
+import type { WritableDatastoreControlPlaneStore } from "../../../domain/datastore/control_plane_store.ts";
+import {
+  ensureReplicaIdentity,
+  REPLICA_NAMESPACE,
+  ReplicaBridge,
+} from "./replica_bridge.ts";
+
+const signal = () => AbortSignal.timeout(10_000);
+
+interface Rig {
+  readonly storage: DatastoreStorage;
+  readonly controlPlane: WritableDatastoreControlPlaneStore;
+  readonly ops: string[];
+  failPutAfter(count: number): void;
+  setChunkBytes(bytes: number): void;
+}
+
+function rig(): Rig {
+  const remote = createInMemoryRemote({ controlPlane: true, storage: true });
+  const inner = remote.storage!() as unknown as DatastoreStorage;
+  const cp = remote
+    .datastoreControlPlaneStore!() as unknown as WritableDatastoreControlPlaneStore;
+  const ops: string[] = [];
+  let failAfter: number | undefined;
+  let chunkBytes: number | undefined;
+  const storage: DatastoreStorage = {
+    contract: inner.contract,
+    capabilities: () => ({
+      ...inner.capabilities(),
+      ...(chunkBytes !== undefined ? { maxChunkBytes: chunkBytes } : {}),
+    }),
+    has: (ns, hashes, s) => inner.has(ns, hashes, s),
+    get: (ns, sha, s) => inner.get(ns, sha, s),
+    list: (ns, s) => inner.list(ns, s),
+    put: (ns, sha, bytes, s) => {
+      if (failAfter !== undefined && failAfter-- <= 0) {
+        return Promise.reject(new Error("storage refused the put"));
+      }
+      ops.push(`put ${ns}`);
+      return inner.put(ns, sha, bytes, s);
+    },
+    delete: (ns, sha, s) => {
+      ops.push(`delete ${ns}`);
+      return inner.delete(ns, sha, s);
+    },
+  };
+  const controlPlane: WritableDatastoreControlPlaneStore = {
+    get: (key, o) => cp.get(key, o),
+    list: (prefix) => cp.list(prefix),
+    putIfAbsent: (key, data) => cp.putIfAbsent(key, data),
+    put: (key, data) => {
+      ops.push(`record ${key}`);
+      return cp.put(key, data);
+    },
+    delete: (key) => {
+      ops.push(`unrecord ${key}`);
+      return cp.delete(key);
+    },
+  };
+  return {
+    storage,
+    controlPlane,
+    ops,
+    failPutAfter: (count) => failAfter = count,
+    setChunkBytes: (bytes) => chunkBytes = bytes,
+  };
+}
+
+async function withDirs(
+  fn: (a: string, b: string) => Promise<void>,
+): Promise<void> {
+  const a = await Deno.makeTempDir({ prefix: "swamp-bridge-a-" });
+  const b = await Deno.makeTempDir({ prefix: "swamp-bridge-b-" });
+  try {
+    await fn(a, b);
+  } finally {
+    for (const dir of [a, b]) {
+      if (Deno.build.os === "windows") {
+        await Deno.remove(dir, { recursive: true }).catch(() => {});
+      } else {
+        await Deno.remove(dir, { recursive: true });
+      }
+    }
+  }
+}
+
+async function writeReplicaFile(
+  root: string,
+  fence: number,
+  rel: string,
+  bytes: Uint8Array,
+): Promise<void> {
+  const path = join(
+    root,
+    "_litestream",
+    String(fence).padStart(12, "0"),
+    ...rel.split("/"),
+  );
+  await Deno.mkdir(join(path, ".."), { recursive: true });
+  await Deno.writeFile(path, bytes);
+}
+
+function readReplicaFile(root: string, fence: number, rel: string) {
+  return Deno.readFile(
+    join(
+      root,
+      "_litestream",
+      String(fence).padStart(12, "0"),
+      ...rel.split("/"),
+    ),
+  );
+}
+
+const bytesOf = (size: number, seed: number) =>
+  Uint8Array.from({ length: size }, (_, i) => (i * 31 + seed) % 251);
+
+Deno.test("ReplicaBridge: ships every chunk before the record that names it, and another machine hydrates the same bytes", async () => {
+  await withDirs(async (a, b) => {
+    const r = rig();
+    const file = bytesOf(5000, 1);
+    await writeReplicaFile(
+      a,
+      1,
+      "ltx/0/0000000000000001-0000000000000002.ltx",
+      file,
+    );
+    await new ReplicaBridge(r, a).ship(1, signal());
+    const record = r.ops.findIndex((op) => op.startsWith("record "));
+    assert(record > 0, `a record after its chunks: ${r.ops.join(", ")}`);
+    assert(
+      r.ops.slice(0, record).every((op) => op === `put ${REPLICA_NAMESPACE}`),
+    );
+    await new ReplicaBridge(r, b).hydrate(1, signal());
+    assertEquals(
+      await readReplicaFile(
+        b,
+        1,
+        "ltx/0/0000000000000001-0000000000000002.ltx",
+      ),
+      file,
+    );
+  });
+});
+
+Deno.test("ReplicaBridge: a file larger than the storage's chunk size is split, and joined on hydrate", async () => {
+  await withDirs(async (a, b) => {
+    const r = rig();
+    r.setChunkBytes(1000);
+    const file = bytesOf(4321, 2);
+    await writeReplicaFile(
+      a,
+      1,
+      "ltx/9/0000000000000001-0000000000000009.ltx",
+      file,
+    );
+    await new ReplicaBridge(r, a).ship(1, signal());
+    assertEquals(r.ops.filter((op) => op.startsWith("put ")).length, 5);
+    await new ReplicaBridge(r, b).hydrate(1, signal());
+    assertEquals(
+      await readReplicaFile(
+        b,
+        1,
+        "ltx/9/0000000000000001-0000000000000009.ltx",
+      ),
+      file,
+    );
+  });
+});
+
+Deno.test("ReplicaBridge: a failed upload leaves no record, and the next ship completes it", async () => {
+  await withDirs(async (a, b) => {
+    const r = rig();
+    r.setChunkBytes(1000);
+    await writeReplicaFile(
+      a,
+      1,
+      "ltx/0/0000000000000001-0000000000000001.ltx",
+      bytesOf(2500, 3),
+    );
+    r.failPutAfter(1);
+    const bridge = new ReplicaBridge(r, a);
+    await assertRejects(() => bridge.ship(1, signal()), Error, "refused");
+    assertEquals(r.ops.filter((op) => op.startsWith("record ")), []);
+    r.failPutAfter(Infinity);
+    await bridge.ship(1, signal());
+    await new ReplicaBridge(r, b).hydrate(1, signal());
+    assertEquals(
+      await readReplicaFile(
+        b,
+        1,
+        "ltx/0/0000000000000001-0000000000000001.ltx",
+      ),
+      bytesOf(2500, 3),
+    );
+  });
+});
+
+Deno.test("ReplicaBridge: hydrate refuses a chunk that does not match its hash", async () => {
+  await withDirs(async (a, b) => {
+    const r = rig();
+    await writeReplicaFile(
+      a,
+      1,
+      "ltx/0/0000000000000001-0000000000000001.ltx",
+      bytesOf(100, 4),
+    );
+    await new ReplicaBridge(r, a).ship(1, signal());
+    for await (const chunk of r.storage.list(REPLICA_NAMESPACE, signal())) {
+      await r.storage.put(
+        REPLICA_NAMESPACE,
+        chunk.sha256,
+        bytesOf(100, 9),
+        signal(),
+      );
+    }
+    await assertRejects(
+      () => new ReplicaBridge(r, b).hydrate(1, signal()),
+      Error,
+      "missing or damaged",
+    );
+  });
+});
+
+Deno.test("ReplicaBridge: a file Litestream compacted away goes only once a shipped snapshot covers it", async () => {
+  await withDirs(async (a) => {
+    const r = rig();
+    const bridge = new ReplicaBridge(r, a);
+    const old = "ltx/0/0000000000000001-0000000000000003.ltx";
+    await writeReplicaFile(a, 1, old, bytesOf(10, 5));
+    await bridge.ship(1, signal());
+    await Deno.remove(
+      join(
+        a,
+        "_litestream",
+        "000000000001",
+        "ltx",
+        "0",
+        "0000000000000001-0000000000000003.ltx",
+      ),
+    );
+    await bridge.ship(1, signal());
+    assertEquals(
+      r.ops.filter((op) => op.startsWith("unrecord ")),
+      [],
+      "no snapshot yet: kept",
+    );
+    // compacted away too, but newer than any snapshot: kept
+    const newer = "ltx/0/0000000000000005-0000000000000005.ltx";
+    await writeReplicaFile(a, 1, newer, bytesOf(10, 10));
+    await bridge.ship(1, signal());
+    await Deno.remove(
+      join(
+        a,
+        "_litestream",
+        "000000000001",
+        "ltx",
+        "0",
+        "0000000000000005-0000000000000005.ltx",
+      ),
+    );
+    await writeReplicaFile(
+      a,
+      1,
+      "ltx/9/0000000000000001-0000000000000004.ltx",
+      bytesOf(20, 6),
+    );
+    await bridge.ship(1, signal());
+    assertEquals(
+      r.ops.filter((op) => op.startsWith("unrecord ")),
+      [`unrecord replica/lineages/000000000001/${old}`],
+    );
+  });
+});
+
+Deno.test("ReplicaBridge: removing a lineage drops each record before its chunks, then the local copy", async () => {
+  await withDirs(async (a) => {
+    const r = rig();
+    const bridge = new ReplicaBridge(r, a);
+    await writeReplicaFile(
+      a,
+      1,
+      "ltx/0/0000000000000001-0000000000000001.ltx",
+      bytesOf(10, 7),
+    );
+    await writeReplicaFile(
+      a,
+      2,
+      "ltx/0/0000000000000002-0000000000000002.ltx",
+      bytesOf(10, 8),
+    );
+    await bridge.ship(1, signal());
+    await bridge.ship(2, signal());
+    const paths = bridge.pathStore();
+    assertEquals(await paths.list(signal()), ["000000000001", "000000000002"]);
+    r.ops.length = 0;
+    await paths.removePath("000000000001", signal());
+    assertEquals(r.ops, [
+      "unrecord replica/lineages/000000000001/ltx/0/0000000000000001-0000000000000001.ltx",
+      `delete ${REPLICA_NAMESPACE}`,
+    ]);
+    assertEquals(await paths.list(signal()), ["000000000002"]);
+    await assertRejects(() =>
+      Deno.stat(join(a, "_litestream", "000000000001"))
+    );
+    await assertRejects(
+      () => paths.removePath("1", signal()),
+      Error,
+      "12 digits",
+    );
+  });
+});
+
+Deno.test("ensureReplicaIdentity: processes that race to make the identity all read the one that won", async () => {
+  const r = rig();
+  const ids = await Promise.all(
+    Array.from({ length: 8 }, () => ensureReplicaIdentity(r.controlPlane)),
+  );
+  assertEquals(new Set(ids).size, 1);
+  assertEquals(await ensureReplicaIdentity(r.controlPlane), ids[0]);
+});

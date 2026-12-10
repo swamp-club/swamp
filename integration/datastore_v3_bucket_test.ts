@@ -171,6 +171,8 @@ function createBucket(
     readonly replicaPaths?: boolean;
     readonly namespaces?: () => string[];
     readonly replicaTarget?: V3ReplicaTarget;
+    /** no replicaTarget() or replicaPaths(): core ships the replica through storage() */
+    readonly bridged?: boolean;
     readonly mutationRateLimit?: InMemoryMutationRateLimit;
     /** every datastore-wide control-plane store the provider hands out */
     readonly wrapControlPlane?: (
@@ -181,9 +183,11 @@ function createBucket(
   const remote = createInMemoryRemote({
     controlPlane: true,
     storage: true,
-    replicaTarget: options.replicaTarget ??
-      { type: "s3", bucket: "team-bucket", prefix: "" },
-    replicaPaths: options.replicaPaths ?? true,
+    ...(options.bridged === true ? {} : {
+      replicaTarget: options.replicaTarget ??
+        { type: "s3", bucket: "team-bucket", prefix: "" },
+      replicaPaths: options.replicaPaths ?? true,
+    }),
     ...(options.mutationRateLimit !== undefined
       ? { mutationRateLimit: options.mutationRateLimit }
       : {}),
@@ -195,7 +199,9 @@ function createBucket(
       datastoreControlPlaneStore: () =>
         wrap(remote.datastoreControlPlaneStore!()),
       storage: () => remote.storage!(),
-      replicaTarget: () => remote.replicaTarget!(),
+      ...(remote.replicaTarget
+        ? { replicaTarget: () => remote.replicaTarget!() }
+        : {}),
       ...(remote.replicaPaths
         ? { replicaPaths: () => remote.replicaPaths!() }
         : {}),
@@ -1153,6 +1159,91 @@ Deno.test({
         assert(keys.some((key) => key.startsWith("_control/writer/")));
         assert(keys.some((key) => key.startsWith("_control/lineage/")));
       });
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 bucket: a datastore with no replica target replicates through its storage: write, clone, restore, take over, and the first restores (swamp-club#5635)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withRoot(async (root, bucket) => {
+      const first = join(root, "first");
+      await initRepo(first);
+      assertEquals(errorOf(await setupBucket(first, bucket)), undefined);
+      const second = join(root, "second");
+      await cloneRepo(first, second);
+      await withSidecar(root, async () => {
+        await writeIn(first, 2);
+        assertEquals(await restoredCommits(second), 2);
+        await writeIn(second, 1);
+        assertEquals(await restoredCommits(first), 3);
+      }, { providerReplica: true });
+      const keys = [...bucket.remote.controlPlaneRecords().keys()];
+      assert(
+        keys.some((key) => key.startsWith("_control/replica/lineages/")),
+        "the replica's files are recorded in the control plane",
+      );
+      assert(keys.includes("_control/replica/identity"));
+      const replicaChunks = [];
+      for await (
+        const chunk of bucket.remote.storage!().list(
+          "_replica",
+          AbortSignal.timeout(5_000),
+        )
+      ) {
+        replicaChunks.push(chunk);
+      }
+      assert(replicaChunks.length > 0, "the replica's bytes are in storage");
+      assertEquals(
+        [...bucket.remote.files().keys()].filter((key) =>
+          key.includes("_litestream/")
+        ),
+        [],
+        "nothing wrote to the bucket directly",
+      );
+    }, { bridged: true });
+  },
+});
+
+Deno.test({
+  name:
+    "v3 bucket: a write whose replica cannot be stored through the extension is unconfirmed, and its commits ship with the next write (swamp-club#5635)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    let refuse = false;
+    await withRoot(async (root, bucket) => {
+      const first = join(root, "first");
+      await initRepo(first);
+      assertEquals(errorOf(await setupBucket(first, bucket)), undefined);
+      const second = join(root, "second");
+      await cloneRepo(first, second);
+      await withSidecar(root, async () => {
+        await writeIn(first, 1);
+        refuse = true;
+        const error = await assertRejects(() => writeIn(first, 1));
+        assertStringIncludes(
+          String((error as Error).message),
+          "could not be stored through the datastore extension",
+        );
+        refuse = false;
+        await writeIn(first, 1);
+        assertEquals(await restoredCommits(second), 3);
+      }, { providerReplica: true });
+    }, {
+      bridged: true,
+      wrapControlPlane: (store) => ({
+        ...store,
+        get: (key, options) => store.get(key, options),
+        list: (prefix) => store.list(prefix),
+        putIfAbsent: (key, data) => store.putIfAbsent(key, data),
+        delete: (key) => store.delete(key),
+        put: (key, data) =>
+          refuse && key.startsWith("replica/lineages/")
+            ? Promise.reject(new Error("the store is unavailable"))
+            : store.put(key, data),
+      }),
     });
   },
 });
