@@ -145,6 +145,10 @@ export const SETTING_CATALOGUE = {
     "auth.group-refresh-interval",
     "group-refresh-interval",
   ),
+  dashboardIdleTimeout: applied(
+    "auth.dashboard-idle-timeout",
+    "dashboard-idle-timeout",
+  ),
   approveRequiresExplicitGrant: applied(
     "auth.approve-requires-explicit-grant",
     "approve-requires-explicit-grant",

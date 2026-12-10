@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import {
   dashboardSessionLimited,
   handleDashboardSession,
@@ -38,7 +38,7 @@ import {
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import type { ControlPlaneStore } from "../domain/datastore/control_plane_store.ts";
 
-function createSessionStore(): ControlPlaneDashboardSessionStore {
+function createControlPlane(): ControlPlaneStore {
   const records = new Map<string, Uint8Array>();
   const store: ControlPlaneStore = {
     put: (key, data) => {
@@ -55,7 +55,11 @@ function createSessionStore(): ControlPlaneDashboardSessionStore {
         [...records.keys()].filter((key) => key.startsWith(prefix)),
       ),
   };
-  return new ControlPlaneDashboardSessionStore(store);
+  return store;
+}
+
+function createSessionStore(): ControlPlaneDashboardSessionStore {
+  return new ControlPlaneDashboardSessionStore(createControlPlane());
 }
 
 function createDeps(cookie = DashboardSessionCookie.plain) {
@@ -166,6 +170,37 @@ Deno.test("resolveDashboardSessionForOrigin: requires the origin that establishe
     await resolveDashboardSessionForOrigin(session.id, null, sessions),
     null,
   );
+});
+
+Deno.test("resolveDashboardSessionForOrigin: slides the session only for its own origin", async () => {
+  let now = Date.parse("2026-10-06T00:00:00.000Z");
+  const sessions = new ControlPlaneDashboardSessionStore(createControlPlane(), {
+    now: () => now,
+    idleMs: 10 * 60 * 60 * 1000,
+  });
+  const session = await sessions.create({
+    tokenName: "admin",
+    tokenCreatedAt: "2026-10-06T00:00:00.000Z",
+  }, "http://localhost:9090");
+  now += 8 * 60 * 60 * 1000;
+  assertEquals(
+    await resolveDashboardSessionForOrigin(
+      session.id,
+      "http://localhost:3000",
+      sessions,
+    ),
+    null,
+  );
+  assertEquals(
+    await resolveDashboardSessionForOrigin(
+      session.id,
+      "http://localhost:9090",
+      sessions,
+    ),
+    session,
+  );
+  now += 8 * 60 * 60 * 1000;
+  assertEquals(await sessions.get(session.id), session);
 });
 
 Deno.test("handleDashboardSession: creates an HttpOnly secure cookie", async () => {
@@ -677,10 +712,14 @@ Deno.test("handleDashboardSession: a serve with no path sets and clears the cook
     const setCookie = created?.headers.get("set-cookie") ?? "";
     const id = SESSION_ID.exec(setCookie)?.[1] ?? "";
     const flags = secure ? "; Secure" : "";
+    const maxAge = /; Max-Age=(\d+)/.exec(setCookie)?.[1] ?? "";
     assertEquals(
       setCookie,
-      `swamp-dashboard-session=${id}; Path=/; HttpOnly; SameSite=Strict${flags}`,
+      `swamp-dashboard-session=${id}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${flags}`,
     );
+    // the session's 30-day end, less the moments the request took
+    assert(Number(maxAge) > 30 * 24 * 60 * 60 - 60);
+    assert(Number(maxAge) <= 30 * 24 * 60 * 60);
     const cleared = await handleDashboardSession(
       new Request("https://serve.test/auth/dashboard/session", {
         method: "DELETE",

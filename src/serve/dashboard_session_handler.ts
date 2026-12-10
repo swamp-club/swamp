@@ -64,6 +64,7 @@ export async function resolveDashboardSessionForOrigin(
   ) {
     return null;
   }
+  await sessions.touch(session);
   return session;
 }
 
@@ -156,7 +157,13 @@ async function sessionCreatedResponse(
   if (previousSessionId !== null) await deps.sessions.delete(previousSessionId);
   return new Response(null, {
     status: 204,
-    headers: { "set-cookie": deps.cookie.setHeader(session.id, deps.secure) },
+    headers: {
+      "set-cookie": deps.cookie.setHeader(
+        session.id,
+        deps.secure,
+        session.expiresAt,
+      ),
+    },
   });
 }
 

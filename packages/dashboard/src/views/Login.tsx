@@ -116,7 +116,16 @@ interface DeviceGrant {
 
 type OAuthState = "idle" | "starting" | "waiting" | "error";
 
-function OAuthLogin(
+function SessionLengthHint() {
+  return (
+    <p className="login-hint">
+      You stay signed in on this browser while you keep using it, for up to 30
+      days. Log out to end it sooner.
+    </p>
+  );
+}
+
+export function OAuthLogin(
   { onAuthenticated, providerHost }: {
     onAuthenticated: () => Promise<void>;
     providerHost: string;
@@ -201,6 +210,7 @@ function OAuthLogin(
               >
                 Login with {providerHost}
               </button>
+              <SessionLengthHint />
             </>
           )}
 
@@ -236,6 +246,7 @@ function OAuthLogin(
                   Open {providerHost} manually
                 </a>
               </p>
+              <SessionLengthHint />
             </>
           )}
 

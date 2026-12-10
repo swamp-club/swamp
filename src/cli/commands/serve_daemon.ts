@@ -234,6 +234,12 @@ const daemonEnableCommand = new Command()
       "Requires --auth-mode oauth (env: SWAMP_GROUP_REFRESH_INTERVAL).",
   )
   .option(
+    "--dashboard-idle-timeout <duration:string>",
+    "How long a dashboard sign-in may go unused before it ends. " +
+      "Accepts seconds (86400) or explicit units (24h, 7d), from 1h to 30d. Default: 24h " +
+      "(env: SWAMP_DASHBOARD_IDLE_TIMEOUT).",
+  )
+  .option(
     "--trust-proxy",
     "Trust the reverse proxy in front: the client IP for rate limiting and audit is the rightmost X-Forwarded-For entry after the trusted proxies, and X-Forwarded-Prefix sets the path prefix workers send their data plane under",
   )

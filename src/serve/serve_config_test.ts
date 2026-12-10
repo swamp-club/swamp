@@ -80,6 +80,7 @@ Deno.test("loadServeConfig: parses valid full config with all fields", () => {
         "allowed-users": ["alice"],
         "restricted-model-types": ["command/shell"],
         "group-refresh-interval": "2h",
+        "dashboard-idle-timeout": "7d",
       },
       tls: {
         "cert-file": "/etc/swamp/server.crt",
@@ -114,6 +115,7 @@ Deno.test("loadServeConfig: parses valid full config with all fields", () => {
     assertEquals(config!.host, "0.0.0.0");
     assertEquals(config!.auth?.mode, "token");
     assertEquals(config!.auth?.admins, ["user:admin-1"]);
+    assertEquals(config!.auth?.["dashboard-idle-timeout"], "7d");
     assertEquals(config!.tls?.["cert-file"], "/etc/swamp/server.crt");
     assertEquals(config!.webhooks?.length, 1);
     assertEquals(config!.webhooks?.[0].route, "/hooks/ci");

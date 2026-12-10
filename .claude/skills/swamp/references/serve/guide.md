@@ -608,6 +608,15 @@ This happens on the next refresh cycle. Transient errors (network timeouts,
 server errors) do not trigger revocation — existing groups are preserved until
 the next successful refresh.
 
+### Dashboard sign-in length
+
+A dashboard sign-in lasts while it is used: it ends after going unused for
+`--dashboard-idle-timeout` (env `SWAMP_DASHBOARD_IDLE_TIMEOUT`, config
+`auth.dashboard-idle-timeout`; default `24h`, from `1h` to `30d`) and 30 days
+after sign-in at the latest. The cookie survives a browser restart; logout ends
+the sign-in. A changed timeout applies to sign-ins made after it. Each browser
+signs in separately.
+
 ### SSO setup
 
 SSO is configured in your swamp-club organization settings. The IdP group
