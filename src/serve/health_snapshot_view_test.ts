@@ -554,3 +554,20 @@ Deno.test("healthSnapshotFor: route file status is deployment detail only an adm
   const view = await healthSnapshotFor(full, reader(false), RESOLVER);
   assertEquals("webhookRouteFiles" in view, false);
 });
+
+Deno.test("healthSnapshotFor: skipped optional webhook routes are deployment detail only an admin sees", async () => {
+  const webhookSkippedRoutes = [{
+    route: "/hooks/new",
+    workflow: "deploy",
+    message: "Skipped optional webhook route /hooks/new (workflow deploy): " +
+      "vault 'ops' key 'gh' does not exist",
+  }];
+  const full = { ...snapshot(), webhookSkippedRoutes };
+  assertEquals(
+    (await healthSnapshotFor(full, reader(true), RESOLVER))
+      .webhookSkippedRoutes,
+    webhookSkippedRoutes,
+  );
+  const view = await healthSnapshotFor(full, reader(false), RESOLVER);
+  assertEquals("webhookSkippedRoutes" in view, false);
+});

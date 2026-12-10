@@ -1642,6 +1642,29 @@ either:
   `config` (`webhooks[].config`, yaml only) is validated against the type's
   `configSchema`.
 
+**Optional routes.** Serve resolves the `webhooks[]` entries all-or-nothing: one
+secret or scheme that fails stops startup, and on a reload leaves every route
+as it was. An entry with `optional: true` is parsed on its own instead
+(`buildWebhookRouteTable` in `src/serve/webhook_reload.ts`), and a failure
+skips only that route. It is logged as `webhook_route_skipped` at startup,
+returned as a reload warning (the reload still succeeds), listed under the
+admin-only `webhookSkippedRoutes` in health, and named as `skipped=` in a
+`webhook.routes.applied` audit event, which startup also writes when it skips
+one. A skipped route still reserves its path, so a route file on that path
+stays shadowed, and a poll or route-file reapply carries the skipped list
+forward without re-reading `serve.yaml`, except that it parses again each entry
+skipped on a `WebhookEnvironmentError` and keeps the result retryable until none
+is left. The poller asks the applier for such entries (`retryPending`) before
+skipping an unchanged directory, so with `webhook-routes-poll` on, a vault
+outage at startup or during a reload clears on its own. On a reload, a live
+optional route that fails with `WebhookEnvironmentError` keeps its endpoint while its entry is
+unchanged, as route files do, but a missing key drops it. A required route
+keeps serving on its old secret, because its failed reload changes nothing.
+Without the poll, a route skipped on an outage comes back on the next reload or
+restart. An entry skipped on an answer (a missing key) is not retried until a
+reload. `--webhook` flags have no optional form, and route files refuse the
+key.
+
 **Route files.** A route can also come from a reviewed change to the repo: each
 `*.yaml` or `*.yml` file at the top level of the webhook routes directory
 (`--webhook-routes-dir`, default `webhook-routes/`) holds one mapping with the
@@ -1696,7 +1719,8 @@ path wins, and the file route is reported as shadowed.
 `buildWebhookRouteTable` (`src/serve/webhook_reload.ts`) builds the table at
 startup and on every reload, where refused files come back as reload errors and
 shadowed routes as warnings (the reload still succeeds and exits 0); at startup
-they log as `webhook_route_file_refused` and `webhook_route_shadowed`. Route
+they log as `webhook_route_file_refused` and `webhook_route_shadowed`, and a
+skipped optional route as `webhook_route_skipped`. Route
 files are read in flag mode too, where the flag routes stay fixed. Deleting a
 file removes its route on the next reload. `swamp serve check-config` fails on a
 refused route file and warns on a shadowed one; it does no vault lookup or

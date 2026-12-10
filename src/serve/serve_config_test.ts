@@ -671,6 +671,24 @@ Deno.test("validateWebhookEntries: names the index and file of a refused entry",
   );
 });
 
+Deno.test("validateWebhookEntries: optional must be true or false", () => {
+  for (const optional of ["yes", 1, null]) {
+    assertThrows(
+      () =>
+        validateWebhookEntries([
+          { route: "/hooks/a", workflow: "deploy", secret: "s", optional },
+        ], "/repo/serve.yaml"),
+      Error,
+      "Invalid webhook at index 0 in /repo/serve.yaml: optional must be true or false",
+    );
+  }
+  const entries = [
+    { route: "/hooks/a", workflow: "deploy", secret: "s", optional: true },
+    { route: "/hooks/b", workflow: "deploy", secret: "s", optional: false },
+  ];
+  assertEquals(validateWebhookEntries(entries, "/repo/serve.yaml"), entries);
+});
+
 Deno.test("loadServeConfig: empty file returns null", () => {
   withTempDir((dir) => {
     const swampDir = join(dir, ".swamp");

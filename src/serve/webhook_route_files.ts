@@ -445,8 +445,9 @@ export async function loadWebhookRouteFiles(
 }
 
 // YAML yields Date and Uint8Array beside plain data; key order never counts.
-// Route files are bounded in size and depth by the loader, so recursion is safe
-function sameValue(a: unknown, b: unknown): boolean {
+// Route files are bounded in size and depth by the loader, and serve.yaml is
+// the operator's own file, so recursion is safe
+export function sameValue(a: unknown, b: unknown): boolean {
   if (a instanceof Date || b instanceof Date) {
     return a instanceof Date && b instanceof Date &&
       Object.is(a.getTime(), b.getTime());
@@ -704,23 +705,30 @@ export async function keepLastGoodRouteFiles(
 
 type RouteOrigin = Pick<WebhookEndpoint, "route" | "source" | "file">;
 
+/** a reserved route is a skipped optional serve.yaml route, which keeps its path */
 export function mergeWebhookRoutes<T extends RouteOrigin>(
   operator: readonly T[],
   files: readonly T[],
+  reservedRoutes: readonly string[] = [],
 ): { endpoints: T[]; shadowed: ShadowedRouteFile[] } {
-  const operatorByRoute = new Map(operator.map((e) => [e.route, e]));
+  const claimedBy = new Map<string, "config" | "flag">(
+    reservedRoutes.map((route) => [route, "config"]),
+  );
+  for (const e of operator) {
+    claimedBy.set(e.route, e.source === "flag" ? "flag" : "config");
+  }
   const endpoints = [...operator];
   const shadowed: ShadowedRouteFile[] = [];
   for (const endpoint of files) {
-    const winner = operatorByRoute.get(endpoint.route);
-    if (winner === undefined) {
+    const by = claimedBy.get(endpoint.route);
+    if (by === undefined) {
       endpoints.push(endpoint);
       continue;
     }
     shadowed.push({
       file: endpoint.file ?? "",
       route: endpoint.route,
-      by: winner.source === "flag" ? "flag" : "config",
+      by,
     });
   }
   return { endpoints, shadowed };

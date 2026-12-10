@@ -6791,6 +6791,18 @@ export const serveCommand = new Command()
         });
       }
     }
+    for (const skipped of initialWebhookRoutes.skipped) {
+      if (isJson) {
+        writeServeJsonLine(JSON.stringify({
+          kind: "webhook_route_skipped",
+          route: skipped.route,
+          workflow: skipped.workflow,
+          message: skipped.message,
+        }));
+      } else {
+        logger.warn("{message}", { message: skipped.message });
+      }
+    }
     for (const refused of initialWebhookRoutes.refused) {
       if (isJson) {
         writeServeJsonLine(JSON.stringify({
@@ -6826,6 +6838,7 @@ export const serveCommand = new Command()
           instanceId: connectionCtx.instanceId,
         }, record),
     });
+    webhookRouteApplier.announceStartup();
     const webhookUpdater = webhookRouteApplier.update;
     connectionCtx.webhookUpdater = webhookUpdater;
 
@@ -6852,6 +6865,7 @@ export const serveCommand = new Command()
           return await snapshotWebhookRoutesDir(webhookRoutesDir);
         },
         apply: () => webhookRouteApplier.reapplyRouteFiles({ trigger: "poll" }),
+        pending: () => webhookRouteApplier.retryPending(),
       });
     const announceWebhookRoutesPoller = (
       poller: WebhookRoutesPoller,
@@ -6943,11 +6957,16 @@ export const serveCommand = new Command()
         return scheduler.enabled();
       },
       webhookProvider: webhookService,
-      webhookRouteFilesProvider: () => ({
-        directory: webhookRoutesDir,
-        poll: webhookRoutesPoller?.status() ?? null,
-        ...webhookRouteApplier.status(),
-      }),
+      webhookRouteFilesProvider: () => {
+        const { skipped: _skipped, ...routeFiles } = webhookRouteApplier
+          .status();
+        return {
+          directory: webhookRoutesDir,
+          poll: webhookRoutesPoller?.status() ?? null,
+          ...routeFiles,
+        };
+      },
+      webhookSkippedRoutesProvider: () => webhookRouteApplier.status().skipped,
       remoteOnly: merged.remoteOnly,
       // a follower relays each worker to its leader's pool
       workerRequirement: () =>

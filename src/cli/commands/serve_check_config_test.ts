@@ -256,3 +256,17 @@ Deno.test("checkConfigCommand: accepts builtin antigravity, and refuses a misspe
     "builtin must be one of claude, claude-code, codex, antigravity,",
   );
 });
+
+Deno.test("checkConfigCommand: a version 2 webhooks entry may be optional, and only as true or false", async () => {
+  const route = "webhooks:\n  - route: /hooks/a\n    workflow: deploy\n" +
+    '    secret: "@vault=hooks:a"\n';
+  const passed = await checkConfigJson(
+    `version: 2\n${route}    optional: true\n`,
+  );
+  assertEquals(passed.passed, true, JSON.stringify(passed));
+  await assertRejects(
+    () => checkConfigJson(`version: 2\n${route}    optional: "yes"\n`),
+    Error,
+    "optional must be true or false",
+  );
+});

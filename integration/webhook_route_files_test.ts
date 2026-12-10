@@ -31,7 +31,17 @@ import {
   type WebhookEndpoint,
   WebhookService,
 } from "../src/serve/webhook.ts";
-import { createWebhookUpdater } from "../src/serve/webhook_reload.ts";
+import {
+  buildWebhookRouteTable,
+  createWebhookRouteApplier,
+  createWebhookUpdater,
+  type WebhookRouteApplyRecord,
+  type WebhookRouteTableDeps,
+} from "../src/serve/webhook_reload.ts";
+import { createWebhookConfigParser } from "../src/serve/webhook_config_parser.ts";
+import { VaultService } from "../src/domain/vaults/vault_service.ts";
+import { VaultConfig } from "../src/domain/vaults/vault_config.ts";
+import { YamlVaultConfigRepository } from "../src/infrastructure/persistence/yaml_vault_config_repository.ts";
 import { loadWebhookRouteFiles } from "../src/serve/webhook_route_files.ts";
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
@@ -368,6 +378,110 @@ Deno.test("webhook route files: a reload keeps a broken file's last good route s
       const refused = await updater([]);
       assertEquals(refused.changed, 0);
       assertEquals(await isServed(service, "/hooks/push"), true);
+    } finally {
+      await service.stop();
+    }
+  });
+});
+
+Deno.test("webhook route files: an optional serve config route with a missing vault key is skipped, keeps its path, and goes live once the key exists", async () => {
+  await withTempDir(async (dir) => {
+    const routes = join(dir, "webhook-routes");
+    await Deno.mkdir(routes);
+    await new YamlVaultConfigRepository(dir).save(
+      VaultConfig.create(crypto.randomUUID(), "hooks", "local_encryption", {
+        auto_generate: true,
+        base_dir: join(dir, "vault-state"),
+      }),
+    );
+    const vaults = await VaultService.fromRepository(dir);
+    await vaults.put("hooks", "op", "secret-op");
+    await vaults.put("hooks", "file", "secret-file");
+    await Deno.writeTextFile(
+      join(routes, "new.yaml"),
+      routeFile("/hooks/new", "file"),
+    );
+
+    const deps: WebhookRouteTableDeps = {
+      source: "config",
+      parse: createWebhookConfigParser({
+        openVaults: () => VaultService.fromRepository(dir),
+        resolveType: () => Promise.resolve(false),
+        trustedCollectives: () => [],
+      }),
+      loadRouteFiles: () => loadWebhookRouteFiles(routes),
+    };
+    const config: WebhookConfigEntry[] = [
+      { route: "/hooks/op", workflow: "deploy", secret: "@vault=hooks:op" },
+      {
+        route: "/hooks/new",
+        workflow: "deploy",
+        secret: "@vault=hooks:new",
+        optional: true,
+      },
+    ];
+    const service = new WebhookService({
+      repoDir: dir,
+      syncGate: undefined,
+      repoContext: {} as RepositoryContext,
+      datastoreConfig: {} as DatastoreConfig,
+      endpoints: [],
+    });
+    try {
+      const initialTable = await buildWebhookRouteTable(deps, config);
+      service.updateEndpoints(initialTable.endpoints);
+      const records: WebhookRouteApplyRecord[] = [];
+      const applier = createWebhookRouteApplier({
+        ...deps,
+        service,
+        initialTable,
+        onApplied: (record) => records.push(record),
+      });
+      applier.announceStartup();
+
+      assertEquals(initialTable.skipped.map((s) => [s.route, s.outage]), [[
+        "/hooks/new",
+        undefined,
+      ]]);
+      assertStringIncludes(
+        initialTable.skipped[0].message,
+        "Secret 'new' not found",
+      );
+      assertEquals(initialTable.shadowed.map((s) => s.file), ["new.yaml"]);
+      assertEquals(await isServed(service, "/hooks/op"), true);
+      assertEquals(await isServed(service, "/hooks/new"), false);
+      assertEquals(records.map((r) => r.context.trigger), ["startup"]);
+
+      await applier.reapplyRouteFiles({ trigger: "poll" });
+      assertEquals(await isServed(service, "/hooks/new"), false);
+      assertEquals(applier.status().skipped.map((s) => s.route), [
+        "/hooks/new",
+      ]);
+
+      await vaults.put("hooks", "new", "secret-new");
+      const reloaded = await applier.update(config);
+
+      assertEquals(reloaded.errors, []);
+      assertEquals(applier.status().skipped, []);
+      assertEquals(
+        service.currentEndpoints().map((e) => [e.route, e.source, e.secret]),
+        [
+          ["/hooks/op", "config", "secret-op"],
+          ["/hooks/new", "config", "secret-new"],
+        ],
+      );
+
+      let required = "";
+      try {
+        await buildWebhookRouteTable(deps, [{
+          route: "/hooks/req",
+          workflow: "deploy",
+          secret: "@vault=hooks:absent",
+        }]);
+      } catch (error) {
+        required = (error as Error).message;
+      }
+      assertStringIncludes(required, "Secret 'absent' not found");
     } finally {
       await service.stop();
     }
