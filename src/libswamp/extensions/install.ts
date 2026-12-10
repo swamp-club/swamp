@@ -307,10 +307,9 @@ export async function* extensionInstall(
         }
       }
 
-      // a lockfile written on another OS reads the same but its paths differ
-      // from what this checkout writes: rewrite it once so the committed file
-      // stops changing between checkouts; the managed lockfile is not committed
-      // a restore never rewrites the lockfile, so it leaves the form alone too
+      // a lockfile from another OS has paths this checkout writes differently:
+      // rewrite it once so the committed file stops changing between checkouts;
+      // the managed lockfile is not committed, and a restore never rewrites it
       if (!isManagedLockfile(deps.lockfilePath) && !deps.keepLockfileEntries) {
         await lockfileRepository.normalize();
       }
