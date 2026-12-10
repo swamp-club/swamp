@@ -160,8 +160,7 @@ async function holdsCompatibleKey(
 /**
  * a co-located key with no token secrets beside it encrypts nothing, so the
  * root's takes its place; an external-key marker is never replaced, so a host
- * without the serve.yaml block cannot fall back to a key in the datastore.
- * Records created, or undefined when the namespace's key stays
+ * without the serve.yaml block cannot fall back to a key in the datastore
  */
 async function replaceEmptyCoLocatedKey(
   store: ControlPlaneStore,

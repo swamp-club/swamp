@@ -64,9 +64,6 @@ export async function initializeControlPlaneVaultForCli(
     ? datastoreConfig.namespace
     : undefined;
 
-  // Bind the namespace before obtaining the control plane store: S3/GCS
-  // extensions bind irrevocably on first use, and binding to root breaks later
-  // pushes.
   // opened before the namespace binds, as serve does, so no binding the
   // repository's service holds can leak into the root's
   let root: ControlPlaneStore | undefined;
@@ -78,6 +75,9 @@ export async function initializeControlPlaneVaultForCli(
     }
   }
 
+  // Bind the namespace before obtaining the control plane store: S3/GCS
+  // extensions bind irrevocably on first use, and binding to root breaks later
+  // pushes.
   if (hasRemote && namespace) {
     try {
       await syncService!.pullChanged({ namespace });
