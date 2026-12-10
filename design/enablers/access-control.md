@@ -930,7 +930,10 @@ locally, with `--server` and through serve. A commit forwarded to serve on a
 `swamp/grant` record may only add a version: removals, renames and the
 `grant.*` intents are refused (`grant-history-append-only`), and the new version
 is judged against the stored one by the same rule, which never lets the latest
-marker move back or a stored version be rewritten. Serve's own grant-file
+marker move back or a stored version be rewritten. Serve's own `data.delete`,
+`data.rename` and `model.delete` requests refuse a grant record the same way
+(`grantHistoryRefusal` in `src/serve/handlers/resource_resolution.ts`): a
+grant is revoked, never deleted. Serve's own grant-file
 reconcile and admin materialization write through their stores and are not
 affected. So a principal holding `admin` on `access:*` cannot lift a deny its
 operator put in a grants file or remove a configured admin. The rule binds

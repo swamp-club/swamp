@@ -116,6 +116,7 @@ import {
 import {
   authorizeResolved,
   canonicalResources,
+  grantHistoryRefusal,
   modelAccessResource,
   type RecordedOwner,
   resolveModelTarget,
@@ -1201,6 +1202,11 @@ export async function handleDataDelete(
       "data_delete_failed",
     )
   ) return;
+  const grantRefusal = grantHistoryRefusal(target);
+  if (grantRefusal) {
+    sendError(socket, requestId, "data_delete_failed", grantRefusal);
+    return;
+  }
   const model = targetArgument(target, payload.modelIdOrName);
 
   await runInRootUnitOfWork(
@@ -1292,6 +1298,11 @@ export async function handleDataRename(
       "data_rename_failed",
     )
   ) return;
+  const grantRefusal = grantHistoryRefusal(target);
+  if (grantRefusal) {
+    sendError(socket, requestId, "data_rename_failed", grantRefusal);
+    return;
+  }
   const model = targetArgument(target, payload.modelIdOrName);
 
   await runInRootUnitOfWork(
