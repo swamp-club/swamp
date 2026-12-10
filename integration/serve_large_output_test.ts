@@ -41,6 +41,7 @@ import {
 } from "../src/infrastructure/datastore_v3/serve_commit_sink.ts";
 import {
   clearServeUnreachableLatches,
+  MIN_SERVE_UPLOAD_BYTES_PER_SECOND,
   ServeDatastoreClient,
 } from "../src/infrastructure/datastore_v3/serve_datastore_client.ts";
 import {
@@ -58,10 +59,12 @@ import {
   writer,
 } from "./serve_datastore_api_harness.ts";
 
-const STORAGE_CALL_MS = 1_000;
+// a loaded host must not time out the small requests around the commit
+const FLAT_TIMEOUT_MS = 5_000;
+// each put outlasts the flat timeout, so no timer may end the commit at it
+const STORAGE_CALL_MS = FLAT_TIMEOUT_MS + 1_000;
 /** the chunks one commit request carries; a larger output puts the rest ahead */
 const INLINE_CHUNKS = Math.floor(MAX_INLINE_CARRIED_BYTES / CHUNK_BYTES);
-const FLAT_TIMEOUT_MS = 500;
 
 const NO_SYNC = {
   syncFile: () => Promise.resolve(),
@@ -204,7 +207,12 @@ for (const staged of [true, false]) {
           assertEquals(probe.puts, INLINE_CHUNKS);
           assert(probe.maxActive >= 2, `max puts at once: ${probe.maxActive}`);
           assert(
-            Math.max(...deadlines) > INLINE_CHUNKS * CHUNK_BYTES / 1024,
+            Math.max(...deadlines) >=
+              FLAT_TIMEOUT_MS +
+                Math.ceil(
+                  INLINE_CHUNKS * CHUNK_BYTES * 1000 /
+                    MIN_SERVE_UPLOAD_BYTES_PER_SECOND,
+                ),
             `deadlines: ${deadlines.join(", ")}`,
           );
           assertEquals(carriedBytesInFlightForTesting(), 0);
