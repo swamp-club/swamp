@@ -244,3 +244,35 @@ Deno.test("root token secrets import: a namespace with its own tokens and no sen
     assertEquals(await provider.get("worker-token-own"), "own-secret");
   });
 });
+
+Deno.test("root token secrets import: a co-tenant's root is left alone once the refused namespace is marked imported", async () => {
+  await withBucket(async (bucket) => {
+    const own = new ControlPlaneVaultProvider(bucket.namespaced);
+    await own.initialize();
+    const ownKey = await bucket.namespaced.get("token-secrets/encryption-key");
+    await mintAtRoot(bucket.root);
+    await assertRejects(
+      () => serveBootImport(bucket),
+      RootTokenSecretsConflictError,
+    );
+
+    await bucket.namespaced.put(
+      ROOT_IMPORT_SENTINEL,
+      new TextEncoder().encode("kept"),
+    );
+    assertEquals(await serveBootImport(bucket), 0);
+    const { provider } = await initializeControlPlaneVaultForCli(
+      bucket.repoDir,
+      bucket.syncService,
+      { datastoreConfig: bucket.config },
+    );
+    await provider.put("worker-token-own", "own-secret");
+    assertEquals(
+      await bucket.namespaced.get("token-secrets/encryption-key"),
+      ownKey,
+    );
+    assertEquals(await bucket.namespaced.list("token-secrets/values/"), [
+      "token-secrets/values/worker-token-own",
+    ]);
+  });
+});

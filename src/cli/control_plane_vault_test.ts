@@ -108,10 +108,16 @@ function namespacedConfig(
 }
 
 /** the store a never-bound sync service of this type reads as the root */
-function registerRootType(root: ControlPlaneStore): string {
+function registerRootType(
+  root: ControlPlaneStore,
+  onOpen: () => void = () => {},
+): string {
   const type = `root-import-test-${crypto.randomUUID()}`;
   const provider = {
-    createSyncService: () => ({ controlPlaneStore: () => root }),
+    createSyncService: () => {
+      onOpen();
+      return { controlPlaneStore: () => root };
+    },
   } as unknown as DatastoreProvider;
   datastoreTypeRegistry.register({
     type,
@@ -583,4 +589,25 @@ Deno.test("initializeControlPlaneVaultForCli: with an external key configured, c
       datastoreTypeRegistry.invalidateType(type);
     }
   });
+});
+
+Deno.test("initializeControlPlaneVaultForCli: opens the datastore root before binding the namespace", async () => {
+  const { syncService, calls } = createMockSyncService();
+  const type = registerRootType(
+    await rootWithSecret("worker-token-wt", "enroll-me"),
+    () => calls.push({ method: "openRoot" }),
+  );
+  try {
+    await initializeControlPlaneVaultForCli("/tmp/test-repo", syncService, {
+      datastoreConfig: namespacedConfig(type),
+    });
+    const order = calls.map((c) => c.method);
+    assertEquals(
+      order.indexOf("openRoot") < order.indexOf("pullChanged"),
+      true,
+    );
+    assertNotEquals(order.indexOf("openRoot"), -1);
+  } finally {
+    datastoreTypeRegistry.invalidateType(type);
+  }
 });

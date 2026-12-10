@@ -68,6 +68,17 @@ export async function initializeControlPlaneVaultForCli(
   // Bind the namespace before obtaining the control plane store: S3/GCS
   // extensions bind irrevocably on first use, and binding to root breaks later
   // pushes.
+  // opened before the namespace binds, as serve does, so no binding the
+  // repository's service holds can leak into the root's
+  let root: ControlPlaneStore | undefined;
+  if (hasRemote && namespace && datastoreConfig) {
+    try {
+      root = openRootControlPlaneStore(repoDir, datastoreConfig);
+    } catch (err) {
+      throw controlPlaneVaultInitError(err, true);
+    }
+  }
+
   if (hasRemote && namespace) {
     try {
       await syncService!.pullChanged({ namespace });
@@ -88,8 +99,8 @@ export async function initializeControlPlaneVaultForCli(
     store = await localServeControlPlane(repoDir);
   }
 
-  if (hasRemote && namespace && datastoreConfig) {
-    await carryRootTokenSecrets(repoDir, datastoreConfig, store, namespace);
+  if (root !== undefined && namespace) {
+    await carryRootTokenSecrets(root, store, namespace);
   }
 
   // the key source comes only from serve.yaml, read quietly; an unreadable file
@@ -118,14 +129,11 @@ export async function initializeControlPlaneVaultForCli(
 
 /** an unreadable root fails closed rather than leaving the key to chance */
 async function carryRootTokenSecrets(
-  repoDir: string,
-  datastoreConfig: DatastoreConfig,
+  root: ControlPlaneStore,
   store: ControlPlaneStore,
   namespace: string,
 ): Promise<void> {
   try {
-    const root = openRootControlPlaneStore(repoDir, datastoreConfig);
-    if (root === undefined) return;
     const { created } = await importRootTokenSecrets(
       async () => {
         const read = await readRootControlPlane(root, ["token-secrets/"]);

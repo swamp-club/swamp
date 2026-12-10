@@ -170,9 +170,16 @@ Deno.test("importRootTokenSecrets: refuses a stray key in a namespace with no to
   assertStringIncludes(error.message, "2 token secret(s)");
   assertStringIncludes(
     error.message,
-    "Delete _control/token-secrets/ under namespace team-a",
+    "delete _control/token-secrets/ under namespace team-a",
   );
-  assertStringIncludes(error.message, "the datastore root is left as it is");
+  assertStringIncludes(
+    error.message,
+    "the root's key and tokens are then imported into the namespace",
+  );
+  assertStringIncludes(
+    error.message,
+    `If the root belongs to another repository, keep the namespace's own key and leave the root alone: write any content to ${ROOT_IMPORT_SENTINEL} under namespace team-a`,
+  );
 });
 
 Deno.test("importRootTokenSecrets: another key is no conflict when the root holds no values", async () => {

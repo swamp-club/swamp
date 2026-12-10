@@ -184,7 +184,7 @@ export function classifyTokenKeyRecord(
 
 /**
  * whether secrets encrypted under one record decrypt under the other: two
- * markers for one external key differ only in when they were written
+ * markers match by fingerprint, whatever vault, key name or time they record
  */
 export function tokenKeyRecordsCompatible(
   a: Uint8Array,

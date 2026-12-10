@@ -43,7 +43,8 @@ export class RootTokenSecretsConflictError extends UserError {
   constructor(namespace: string, values: number) {
     super(
       `Namespace ${namespace} holds a token secrets key but no token secrets, and it is not the key the datastore root's ${values} token secret(s) were created with, so they cannot be read there. Nothing was imported.\n` +
-        `Delete _control/token-secrets/ under namespace ${namespace} in the datastore and rerun. No token is lost: the namespace holds none, and the datastore root is left as it is.`,
+        `If the datastore root holds this repository's tokens from before the namespace switch, delete _control/token-secrets/ under namespace ${namespace} in the datastore and rerun: the root's key and tokens are then imported into the namespace.\n` +
+        `If the root belongs to another repository, keep the namespace's own key and leave the root alone: write any content to ${ROOT_IMPORT_SENTINEL} under namespace ${namespace}'s _control in the datastore, which marks the root import done, and rerun.`,
       "datastore_root_token_secrets_conflict",
     );
     this.name = "RootTokenSecretsConflictError";
