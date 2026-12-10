@@ -215,20 +215,21 @@ function byName(): Workflow {
   );
 }
 
-// a run's fixed reads cancel out; a walk per step would add a read of every
-// definition sorting before the name for each extra step
+// a run's fixed reads cancel out. A walk reads every filler for each extra
+// step; the index re-reads only files written inside its racy window, a count
+// that grows with the machine's speed, so the bound sits between the two.
 function assertPerStepReadsBounded(
   short: { steps: number; reads: number },
   long: { steps: number; reads: number },
 ) {
   const perStep = (long.reads - short.reads) / (long.steps - short.steps);
   assert(
-    perStep <= 8,
+    perStep <= FILLERS / 2,
     `each extra step read ${perStep} definition files (${short.reads} for ${short.steps} steps, ${long.reads} for ${long.steps})`,
   );
 }
 
-Deno.test("workflow step lookups: steps by type read a few definition files each, for existing and new names", async () => {
+Deno.test("workflow step lookups: steps by type read far fewer definition files each than a walk, for existing and new names", async () => {
   await withFixture(async (f) => {
     const workflow = byType(f.type);
     const shortNames = [...f.autoNames.slice(-5), ...f.primaryNames.slice(-5)];
@@ -255,7 +256,7 @@ Deno.test("workflow step lookups: steps by type read a few definition files each
   });
 });
 
-Deno.test("workflow step lookups: steps by name over models/ and auto-definitions read a few definition files each", async () => {
+Deno.test("workflow step lookups: steps by name over models/ and auto-definitions read far fewer definition files each than a walk", async () => {
   await withFixture(async (f) => {
     const workflow = byName();
     const shortNames = [...f.autoNames.slice(-5), ...f.primaryNames.slice(-5)];

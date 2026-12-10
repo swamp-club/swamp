@@ -134,8 +134,13 @@ across every type is a `definition_lookup` with `lookup_method=global_index`
 (lab #4037). It sets `hit` and `source`, and runs under `prepare` for the first
 lookup and `lock_held` for the re-check under the creation lock. A hint from an
 earlier lookup of a definition under `models/` still answers before it, as the
-`name_hint_hits` counter. Every other lookup by name across every type, in serve
-or the CLI, walks every definition and opens no phase.
+`name_hint_hits` counter. Wherever a definition index is attached (serve, and
+the CLI's `workflow run` and `workflow resume`, lab #5611), a step's lookup by
+name, the direct-step access check, a `modelMethod` call in a guard or assert,
+and the check whether a step's definition is an auto-definition (lab #5637) are
+`global_index` lookups too; the auto-definition check's `source` is `auto` when
+no definition under `models/` has the name. Every other lookup by name across
+every type walks every definition and opens no phase.
 
 `bytes_read` counts the UTF-8 length of the text read, which can differ from the
 file's size on disk when it holds invalid byte sequences.
