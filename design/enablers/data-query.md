@@ -1092,9 +1092,10 @@ Iteration reads pages of 1000 rows with `stmt.all()`, each starting after the
 last rowid read (`rowid > ? ORDER BY rowid LIMIT ?`), so rows arrive in bounded
 batches. Content loads per row only when needed, and the query stops as soon as
 it reaches the limit. A page read is one synchronous call the walk cannot yield
-inside, so its cost is what bounds a stall: keyset pages cost the same wherever
-they fall, where `LIMIT/OFFSET` stepped past every earlier row and made each
-later page slower (a full walk of 92k rows took 626 ms with offsets, 285 ms by
+inside, so its cost is what bounds a stall: when SQLite can walk the rows in
+rowid order (a whole-catalog scan, or a filter on an index such as the
+namespace's), keyset pages cost the same wherever they fall, where
+`LIMIT/OFFSET` stepped past every earlier row and made each later page slower (a full walk of 92k rows took 626 ms with offsets, 285 ms by
 rowid, the worst page 10.5 ms against 4.3 ms). On the live connection, a write
 between pages can no longer make a walk skip a row; a row replaced in between
 (`INSERT OR REPLACE` gives it a new rowid) is read again later, which is why

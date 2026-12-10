@@ -569,9 +569,11 @@ Deno.test("createRepositoryContext: a repository given its own catalog store syn
 
 Deno.test("writeCatalogExport: writes landing between pages neither drop a row nor leave the older copy of a replaced one", async () => {
   const { store, cachePath, cleanup } = setupCatalogExportFixture();
-  const importDir = Deno.makeTempDirSync({ prefix: "swamp-export-import-" });
-  const imported = new CatalogStore(join(importDir, "_catalog.db"));
+  let importDir: string | undefined;
+  let imported: CatalogStore | undefined;
   try {
+    importDir = Deno.makeTempDirSync({ prefix: "swamp-export-import-" });
+    imported = new CatalogStore(join(importDir, "_catalog.db"));
     const count = ITERATE_PAGE_SIZE + 10;
     for (let i = 0; i < count; i++) {
       store.upsert(makeRow({ data_name: `item-${i}`, id: `id-${i}` }));
@@ -605,10 +607,12 @@ Deno.test("writeCatalogExport: writes landing between pages neither drop a row n
     );
     assertEquals(item1.map((row) => row.size), [9]);
   } finally {
-    imported.close();
+    imported?.close();
     cleanup();
-    try {
-      Deno.removeSync(importDir, { recursive: true });
-    } catch { /* Windows EBUSY */ }
+    if (importDir !== undefined) {
+      try {
+        Deno.removeSync(importDir, { recursive: true });
+      } catch { /* Windows EBUSY */ }
+    }
   }
 });
