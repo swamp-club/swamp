@@ -128,6 +128,18 @@ const arbRun = fc.record({
 });
 type Run = typeof arbRun extends fc.Arbitrary<infer T> ? T : never;
 
+// l/a reaches a/a through the link: canonical folding aliases on every run
+const ALIAS_THROUGH_LINK: Run = {
+  tree: [],
+  steps: [
+    { ops: [{ key: ["a", "a"], put: true, text: "p" }], catchUp: true },
+    { ops: [{ key: ["l", "a"], put: true, text: "q" }], catchUp: true },
+  ],
+  compact: false,
+  pageSize: 1,
+  pooled: false,
+};
+
 function dataPath(env: V3Env, segments: readonly string[]): string {
   return join(swampPath(env.repoDir), "data", ...segments);
 }
@@ -373,7 +385,7 @@ for (const folding of ["off", "canonical", "list"] as const) {
           if (seen.includes(`${ATTR}aliased_skipped`)) coverage.aliased++;
           if (seen.includes(`"outcome":"Path`)) coverage.refused++;
         }),
-        { numRuns: 100 },
+        { numRuns: 100, examples: [[ALIAS_THROUGH_LINK]] },
       );
       console.log(`path facts coverage: ${JSON.stringify(coverage)}`);
       assert(coverage.statsSaved > 0, JSON.stringify(coverage));
