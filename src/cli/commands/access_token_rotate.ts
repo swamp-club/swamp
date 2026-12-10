@@ -34,7 +34,6 @@ import {
   withServerTokenLock,
 } from "../../infrastructure/persistence/server_token_lock.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
-import { isCustomDatastoreConfig } from "../../domain/datastore/datastore_config.ts";
 import { findDefinitionOfTypeByIdOrName } from "../../domain/models/model_lookup.ts";
 import { consumeStream, withDefaults } from "../../libswamp/stream.ts";
 import {
@@ -143,15 +142,11 @@ export const accessTokenRotateCommand = withRemoteOptions(
 
   cliCtx.logger.debug`Rotating server token ${name}`;
 
-  const namespace = isCustomDatastoreConfig(datastoreConfig)
-    ? datastoreConfig.namespace
-    : undefined;
-
   await initializeControlPlaneVaultForCli(
     repoDir,
     syncService,
     {
-      namespace,
+      datastoreConfig,
       catalogInvalidate: () => repoContext.catalogStore.invalidate(),
     },
   );

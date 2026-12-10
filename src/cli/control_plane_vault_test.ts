@@ -31,8 +31,18 @@ import type {
   SyncCapabilities,
 } from "../domain/datastore/datastore_sync_service.ts";
 import type { ControlPlaneStore } from "../domain/datastore/control_plane_store.ts";
+import type { CustomDatastoreConfig } from "../domain/datastore/datastore_config.ts";
+import type { DatastoreProvider } from "../domain/datastore/datastore_provider.ts";
+import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
 import { UserError } from "../domain/errors.ts";
-import { TOKEN_SECRETS_VAULT_NAME } from "../domain/vaults/control_plane_vault_provider.ts";
+import {
+  ControlPlaneVaultProvider,
+  TOKEN_SECRETS_VAULT_NAME,
+} from "../domain/vaults/control_plane_vault_provider.ts";
+import {
+  ROOT_IMPORT_SENTINEL,
+  RootTokenSecretsConflictError,
+} from "../infrastructure/persistence/root_control_plane_import.ts";
 import { classifyTokenKeyRecord } from "../domain/vaults/token_secrets_key.ts";
 import { VaultConfig } from "../domain/vaults/vault_config.ts";
 import { VaultService } from "../domain/vaults/vault_service.ts";
@@ -82,6 +92,43 @@ function createMockStore(): ControlPlaneStore {
       );
     },
   };
+}
+
+/** a type not in the registry, so no datastore root is opened */
+function namespacedConfig(
+  type = "unregistered-test-datastore",
+): CustomDatastoreConfig {
+  return {
+    type,
+    config: {},
+    datastorePath: "/tmp/test-repo/datastore",
+    cachePath: "/tmp/test-repo/cache",
+    namespace: "my-namespace",
+  };
+}
+
+/** the store a never-bound sync service of this type reads as the root */
+function registerRootType(root: ControlPlaneStore): string {
+  const type = `root-import-test-${crypto.randomUUID()}`;
+  const provider = {
+    createSyncService: () => ({ controlPlaneStore: () => root }),
+  } as unknown as DatastoreProvider;
+  datastoreTypeRegistry.register({
+    type,
+    name: type,
+    description: type,
+    isBuiltIn: false,
+    createProvider: () => provider,
+  });
+  return type;
+}
+
+async function rootWithSecret(name: string, value: string) {
+  const root = createMockStore();
+  const vault = new ControlPlaneVaultProvider(root);
+  await vault.initialize();
+  await vault.put(name, value);
+  return root;
 }
 
 function createFailingStore(): ControlPlaneStore {
@@ -148,7 +195,7 @@ Deno.test("initializeControlPlaneVaultForCli: calls pullChanged with namespace b
     "/tmp/test-repo",
     syncService,
     {
-      namespace: "my-namespace",
+      datastoreConfig: namespacedConfig(),
       catalogInvalidate: () => {},
     },
   );
@@ -176,7 +223,7 @@ Deno.test("initializeControlPlaneVaultForCli: calls catalogInvalidate after pull
     "/tmp/test-repo",
     syncService,
     {
-      namespace: "my-namespace",
+      datastoreConfig: namespacedConfig(),
       catalogInvalidate: () => {
         invalidated = true;
       },
@@ -217,7 +264,7 @@ Deno.test("initializeControlPlaneVaultForCli: surfaces a pullChanged failure as 
       initializeControlPlaneVaultForCli(
         "/tmp/test-repo",
         syncService,
-        { namespace: "my-namespace" },
+        { datastoreConfig: namespacedConfig() },
       ),
     UserError,
   );
@@ -413,4 +460,100 @@ Deno.test("initializeControlPlaneVaultForCli: surfaces a corrupted local encrypt
     assertStringIncludes(error.message, "local control plane");
     assertStringIncludes(error.message, "Invalid key length");
   });
+});
+
+Deno.test("initializeControlPlaneVaultForCli: a namespace serve has not imported takes the root's key and secrets before any key is made", async () => {
+  const root = await rootWithSecret("worker-token-wt", "enroll-me");
+  const type = registerRootType(root);
+  try {
+    const { syncService } = createMockSyncService();
+    const { provider, store } = await initializeControlPlaneVaultForCli(
+      "/tmp/test-repo",
+      syncService,
+      { datastoreConfig: namespacedConfig(type) },
+    );
+    assertEquals(await provider.get("worker-token-wt"), "enroll-me");
+    assertEquals(
+      await store.get("token-secrets/encryption-key"),
+      await root.get("token-secrets/encryption-key"),
+    );
+    assertEquals(await store.get(ROOT_IMPORT_SENTINEL), null);
+  } finally {
+    datastoreTypeRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("initializeControlPlaneVaultForCli: never reads the root once serve has imported the namespace", async () => {
+  const root = await rootWithSecret("worker-token-wt", "enroll-me");
+  let rootLists = 0;
+  const list = root.list.bind(root);
+  root.list = (prefix) => {
+    rootLists++;
+    return list(prefix);
+  };
+  const type = registerRootType(root);
+  try {
+    const { syncService } = createMockSyncService();
+    await syncService.controlPlaneStore!().put(
+      ROOT_IMPORT_SENTINEL,
+      new TextEncoder().encode("done"),
+    );
+    await initializeControlPlaneVaultForCli(
+      "/tmp/test-repo",
+      syncService,
+      { datastoreConfig: namespacedConfig(type) },
+    );
+    assertEquals(rootLists, 0);
+  } finally {
+    datastoreTypeRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("initializeControlPlaneVaultForCli: an unreadable root fails closed without making a key", async () => {
+  const type = registerRootType(createFailingStore());
+  try {
+    const { syncService } = createMockSyncService();
+    const error = await assertRejects(
+      () =>
+        initializeControlPlaneVaultForCli(
+          "/tmp/test-repo",
+          syncService,
+          { datastoreConfig: namespacedConfig(type) },
+        ),
+      UserError,
+    );
+    assertStringIncludes(error.message, "remote datastore");
+    assertStringIncludes(error.message, "HTTP 403");
+    assertEquals(
+      await syncService.controlPlaneStore!().get(
+        "token-secrets/encryption-key",
+      ),
+      null,
+    );
+  } finally {
+    datastoreTypeRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("initializeControlPlaneVaultForCli: refuses a namespace key that cannot read the root's secrets", async () => {
+  const root = await rootWithSecret("server-token-st", "st");
+  const type = registerRootType(root);
+  try {
+    const { syncService } = createMockSyncService();
+    await syncService.controlPlaneStore!().put(
+      "token-secrets/encryption-key",
+      new Uint8Array(32).fill(7),
+    );
+    await assertRejects(
+      () =>
+        initializeControlPlaneVaultForCli(
+          "/tmp/test-repo",
+          syncService,
+          { datastoreConfig: namespacedConfig(type) },
+        ),
+      RootTokenSecretsConflictError,
+    );
+  } finally {
+    datastoreTypeRegistry.invalidateType(type);
+  }
 });

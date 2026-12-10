@@ -231,7 +231,7 @@ export const workerTokenCreateCommand = withRemoteOptions(
     repoDir,
     syncService,
     {
-      namespace,
+      datastoreConfig,
       catalogInvalidate: () => repoContext.catalogStore.invalidate(),
     },
   );

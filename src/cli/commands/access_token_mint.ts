@@ -178,7 +178,7 @@ export const accessTokenMintCommand = withRemoteOptions(
     repoDir,
     syncService,
     {
-      namespace,
+      datastoreConfig,
       catalogInvalidate: () => repoContext.catalogStore.invalidate(),
     },
   );

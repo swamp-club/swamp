@@ -973,7 +973,12 @@ The suite cannot create that state itself, so the extension's test supplies
 case is skipped without it. Datastore-wide records must
 never move into a namespace: serve's own boot copy takes only the prefixes in
 `ROOT_CONTROL_PLANE_IMPORT_PREFIXES`, which exclude `writer/` and
-`datastore-format`, and the S3 and GCS extensions must skip `_control/writer/`
+`datastore-format`. That copy (`root_control_plane_import.ts`) moves the token
+secrets key before its values and refuses to start when the namespace holds a
+different key while the root still holds values, since those values could not
+be read there; the token commands run the same token step before they create
+a key, until serve's `migration/root-import-complete` sentinel marks the
+namespace imported (swamp-club#5653). The S3 and GCS extensions must skip `_control/writer/`
 and `_control/lineage/` in their move before a bucket can be v3. The
 namespaced-push case checks a record under each.
 

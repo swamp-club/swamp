@@ -100,9 +100,7 @@ async function openLocalMember(
     repoDir,
     syncService,
     {
-      namespace: isCustomDatastoreConfig(datastoreConfig)
-        ? datastoreConfig.namespace
-        : undefined,
+      datastoreConfig,
       catalogInvalidate: () => repoContext.catalogStore.invalidate(),
     },
   );

@@ -25,7 +25,6 @@ import {
 } from "../context.ts";
 import { requireInitializedRepoUnlocked } from "../repo_context.ts";
 import { UserError } from "../../domain/errors.ts";
-import { isCustomDatastoreConfig } from "../../domain/datastore/datastore_config.ts";
 import { consumeStream, withDefaults } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
@@ -120,12 +119,8 @@ export const accessTokenRevealCommand = withRemoteOptions(
       outputMode: cliCtx.outputMode,
     });
 
-  const namespace = isCustomDatastoreConfig(datastoreConfig)
-    ? datastoreConfig.namespace
-    : undefined;
-
   await initializeControlPlaneVaultForCli(repoDir, syncService, {
-    namespace,
+    datastoreConfig,
     catalogInvalidate: () => repoContext.catalogStore.invalidate(),
   });
 

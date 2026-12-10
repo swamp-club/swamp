@@ -888,6 +888,13 @@ import {
   v3WriterLeaseHolder,
 } from "../../infrastructure/datastore_v3/v3_writer_lock.ts";
 import { importCheckoutControlPlane } from "../../infrastructure/persistence/checkout_control_plane_import.ts";
+import {
+  importRootControlPlane,
+  readRootControlPlane,
+  ROOT_IMPORT_SENTINEL,
+  type RootControlPlaneRead,
+} from "../../infrastructure/persistence/root_control_plane_import.ts";
+import { openRootControlPlaneStore } from "../root_control_plane_store.ts";
 import { v3EvaluationTrust } from "../../infrastructure/datastore_v3/trusted_evaluations.ts";
 import { pushChangedToRemote } from "../../serve/handlers/shared.ts";
 import {
@@ -1907,19 +1914,6 @@ export async function readTlsFile(
     );
   }
 }
-
-/**
- * the writer lease and format marker are datastore-wide, one per datastore, so
- * never copied into a namespace
- */
-export const ROOT_CONTROL_PLANE_IMPORT_PREFIXES: readonly string[] = [
-  "token-secrets/",
-  "pending-runs/",
-  "heartbeats/",
-  "active-runs/",
-  "fire-records/",
-  "claims/",
-];
 
 export function isUnreachableBindHost(host: string): boolean {
   const bare = host.replace(/^\[|\]$/g, "").toLowerCase();
@@ -3331,41 +3325,15 @@ export const serveCommand = new Command()
       : undefined;
     let runRecordsCurrentAtBoot = !isCustomDatastoreConfig(datastoreConfig) ||
       v3Location !== undefined;
-    const MIGRATION_SENTINEL = "migration/root-import-complete";
     if (hasRemoteControlPlane && syncService) {
-      // Read root records with a separate short-lived sync service:
-      // ensureBound() binds a namespace irrevocably, so the main service must
-      // not bind to root.
-      const rootRecords = new Map<string, Uint8Array>();
-      const rootReadErrors: Array<{ prefix: string; error: Error }> = [];
-      if (serveNamespace && isCustomDatastoreConfig(datastoreConfig)) {
-        const typeInfo = datastoreTypeRegistry.get(datastoreConfig.type);
-        const rootProvider = typeInfo?.createProvider
-          ? typeInfo.createProvider(datastoreConfig.config)
-          : undefined;
-        const rootSyncService = rootProvider && datastoreConfig.cachePath
-          ? rootProvider.createSyncService?.(
-            resolvedRepoDir,
-            datastoreConfig.cachePath,
-          )
-          : undefined;
-        if (rootSyncService?.controlPlaneStore) {
-          const rootStore = rootSyncService.controlPlaneStore();
-          for (const prefix of ROOT_CONTROL_PLANE_IMPORT_PREFIXES) {
-            try {
-              const keys = await rootStore.list(prefix);
-              for (const key of keys) {
-                const data = await rootStore.get(key);
-                if (data) rootRecords.set(key, new Uint8Array(data));
-              }
-            } catch (err) {
-              rootReadErrors.push({
-                prefix,
-                error: err instanceof Error ? err : new Error(String(err)),
-              });
-            }
-          }
-        }
+      let rootRecords: ReadonlyMap<string, Uint8Array> = new Map();
+      let rootReadErrors: RootControlPlaneRead["errors"] = [];
+      const rootStore = serveNamespace
+        ? openRootControlPlaneStore(resolvedRepoDir, datastoreConfig)
+        : undefined;
+      if (rootStore) {
+        ({ records: rootRecords, errors: rootReadErrors } =
+          await readRootControlPlane(rootStore));
       }
 
       // a managedConfig instance has no state but its datastore, so it retries
@@ -3384,7 +3352,7 @@ export const serveCommand = new Command()
 
       if (serveNamespace && rootReadErrors.length > 0) {
         const namespacedStore = syncService.controlPlaneStore!();
-        const sentinel = await namespacedStore.get(MIGRATION_SENTINEL);
+        const sentinel = await namespacedStore.get(ROOT_IMPORT_SENTINEL);
         if (sentinel) {
           for (const { prefix, error } of rootReadErrors) {
             logger.debug(
@@ -3404,27 +3372,16 @@ export const serveCommand = new Command()
       if (
         serveNamespace && rootRecords.size > 0 && rootReadErrors.length === 0
       ) {
-        const namespacedStore = syncService.controlPlaneStore!();
-        const sentinel = await namespacedStore.get(MIGRATION_SENTINEL);
-        if (!sentinel) {
-          let migrated = 0;
-          for (const [key, data] of rootRecords) {
-            const existing = await namespacedStore.get(key);
-            if (!existing) {
-              await namespacedStore.put(key, data);
-              migrated++;
-            }
-          }
-          await namespacedStore.put(
-            MIGRATION_SENTINEL,
-            new TextEncoder().encode(new Date().toISOString()),
+        const migrated = await importRootControlPlane(
+          rootRecords,
+          syncService.controlPlaneStore!(),
+          serveNamespace,
+        );
+        if (migrated > 0) {
+          logger.info(
+            "Migrated {count} control-plane record(s) from root to namespace {namespace}",
+            { count: migrated, namespace: serveNamespace },
           );
-          if (migrated > 0) {
-            logger.info(
-              "Migrated {count} control-plane record(s) from root to namespace {namespace}",
-              { count: migrated, namespace: serveNamespace },
-            );
-          }
         }
       }
 

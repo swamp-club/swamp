@@ -181,3 +181,26 @@ export function classifyTokenKeyRecord(
       "it is neither a key nor an external-key marker",
   );
 }
+
+/**
+ * whether secrets encrypted under one record decrypt under the other: two
+ * markers for one external key differ only in when they were written
+ */
+export function tokenKeyRecordsCompatible(
+  a: Uint8Array,
+  b: Uint8Array,
+): boolean {
+  if (a.length === b.length && a.every((byte, i) => byte === b[i])) {
+    return true;
+  }
+  let left: TokenKeyRecord;
+  let right: TokenKeyRecord;
+  try {
+    left = classifyTokenKeyRecord(a);
+    right = classifyTokenKeyRecord(b);
+  } catch {
+    return false;
+  }
+  return left.kind === "marker" && right.kind === "marker" &&
+    left.marker.fingerprint === right.marker.fingerprint;
+}

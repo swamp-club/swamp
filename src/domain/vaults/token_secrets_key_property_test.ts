@@ -23,6 +23,7 @@ import {
   classifyTokenKeyRecord,
   parseTokenSecretsKeyMaterial,
   serializeTokenKeyMarker,
+  tokenKeyRecordsCompatible,
 } from "./token_secrets_key.ts";
 
 const arbKey = fc.uint8Array({ minLength: 32, maxLength: 32 }).filter((k) =>
@@ -56,5 +57,28 @@ Deno.test("serializeTokenKeyMarker: markers round-trip and are never mistaken fo
         assertEquals(classifyTokenKeyRecord(bytes), { kind: "marker", marker });
       },
     ),
+  );
+});
+
+const arbRecord = fc.oneof(
+  fc.uint8Array({ minLength: 32, maxLength: 32 }),
+  fc.record({
+    vault: fc.string({ minLength: 1 }),
+    key: fc.string({ minLength: 1 }),
+    fingerprint: fc.constantFrom("a".repeat(64), "b".repeat(64)),
+    migratedAt: fc.date({ noInvalidDate: true }).map((d) => d.toISOString()),
+  }).map(serializeTokenKeyMarker),
+  fc.uint8Array({ maxLength: 64 }),
+);
+
+Deno.test("tokenKeyRecordsCompatible: reflexive and symmetric over keys, markers and corrupt records", () => {
+  fc.assert(
+    fc.property(arbRecord, arbRecord, (a, b) => {
+      assert(tokenKeyRecordsCompatible(a, new Uint8Array(a)));
+      assertEquals(
+        tokenKeyRecordsCompatible(a, b),
+        tokenKeyRecordsCompatible(b, a),
+      );
+    }),
   );
 });
