@@ -42,9 +42,8 @@ const TOKEN_SECRETS_KEY = "token-secrets/encryption-key";
 export class RootTokenSecretsConflictError extends UserError {
   constructor(namespace: string, values: number) {
     super(
-      `Namespace ${namespace} holds a different token secrets key from the datastore root, so the ${values} token secret(s) created before the namespace switch cannot be read there. Nothing was imported.\n` +
-        `To keep those tokens, delete _control/token-secrets/ under namespace ${namespace} in the datastore and rerun; tokens minted in the namespace since the switch must then be minted again. Do this too when another repository uses the datastore root without a namespace, since the root's tokens are its own.\n` +
-        `Only if no repository or serve uses the datastore root without a namespace can you keep the namespace's tokens instead: delete _control/token-secrets/ at the datastore root and mint the old tokens again. Deleting the root's copy breaks any repository or serve that still uses the root.`,
+      `Namespace ${namespace} holds a token secrets key but no token secrets, and it is not the key the datastore root's ${values} token secret(s) were created with, so they cannot be read there. Nothing was imported.\n` +
+        `Delete _control/token-secrets/ under namespace ${namespace} in the datastore and rerun. No token is lost: the namespace holds none, and the datastore root is left as it is.`,
       "datastore_root_token_secrets_conflict",
     );
     this.name = "RootTokenSecretsConflictError";
@@ -78,49 +77,72 @@ export async function readRootControlPlane(
   return { records, errors };
 }
 
-/**
- * carries the root's token secrets into a namespace serve has not yet imported,
- * key first, so a token command never creates a key beside values it cannot
- * read; never writes the sentinel, which marks the whole import
- */
-export async function importRootTokenSecrets(
-  rootRecords: ReadonlyMap<string, Uint8Array>,
-  namespaced: ControlPlaneStore,
-  namespace: string,
-): Promise<number> {
-  if (await namespaced.get(ROOT_IMPORT_SENTINEL) !== null) return 0;
-  return await carryTokenSecrets(rootRecords, namespaced, namespace);
+export interface RootTokenSecretsImport {
+  readonly created: number;
+  /** root token secrets left behind: the namespace has its own key and tokens */
+  readonly skipped: number;
 }
 
+const NOTHING: RootTokenSecretsImport = { created: 0, skipped: 0 };
+
+/**
+ * carries the root's token secrets, key first, into a namespace that holds no
+ * token secrets yet and serve has not imported, so a token command never
+ * creates a key beside values it cannot read; never writes the sentinel
+ */
+export async function importRootTokenSecrets(
+  readRoot: () => Promise<ReadonlyMap<string, Uint8Array>>,
+  namespaced: ControlPlaneStore,
+  namespace: string,
+): Promise<RootTokenSecretsImport> {
+  if (await namespaced.get(ROOT_IMPORT_SENTINEL) !== null) return NOTHING;
+  // once the namespace has tokens of its own, the root's are left to serve's
+  // one-time import, so a revoked or co-tenant secret is never copied again
+  if (await holdsTokenSecretValues(namespaced)) return NOTHING;
+  return await carryTokenSecrets(await readRoot(), namespaced, namespace);
+}
+
+/** written even for an empty root, so a root filled later is never imported */
 export async function importRootControlPlane(
   rootRecords: ReadonlyMap<string, Uint8Array>,
   namespaced: ControlPlaneStore,
   namespace: string,
-): Promise<number> {
-  if (await namespaced.get(ROOT_IMPORT_SENTINEL) !== null) return 0;
+): Promise<{ readonly created: number; readonly tokenSecretsSkipped: number }> {
+  if (await namespaced.get(ROOT_IMPORT_SENTINEL) !== null) {
+    return { created: 0, tokenSecretsSkipped: 0 };
+  }
   // a conflict throws before the sentinel, so a repaired datastore imports on
   // the next boot
-  let created = await carryTokenSecrets(rootRecords, namespaced, namespace);
-  const keyCarried = rootRecords.has(TOKEN_SECRETS_KEY);
+  const tokens = await carryTokenSecrets(rootRecords, namespaced, namespace);
+  let created = tokens.created;
+  const keyHandled = rootRecords.has(TOKEN_SECRETS_KEY);
   for (const [key, data] of rootRecords) {
-    if (keyCarried && key.startsWith(TOKEN_SECRETS_PREFIX)) continue;
+    if (keyHandled && key.startsWith(TOKEN_SECRETS_PREFIX)) continue;
     if (await createIfAbsent(namespaced, key, data)) created++;
   }
   await namespaced.put(
     ROOT_IMPORT_SENTINEL,
     new TextEncoder().encode(new Date().toISOString()),
   );
-  return created;
+  return { created, tokenSecretsSkipped: tokens.skipped };
+}
+
+async function holdsTokenSecretValues(
+  store: ControlPlaneStore,
+): Promise<boolean> {
+  return (await store.list(TOKEN_SECRETS_PREFIX)).some((key) =>
+    key !== TOKEN_SECRETS_KEY
+  );
 }
 
 async function carryTokenSecrets(
   rootRecords: ReadonlyMap<string, Uint8Array>,
   namespaced: ControlPlaneStore,
   namespace: string,
-): Promise<number> {
+): Promise<RootTokenSecretsImport> {
   const rootKey = rootRecords.get(TOKEN_SECRETS_KEY);
-  // values with no key beside them are left to serve's copy, as before
-  if (rootKey === undefined) return 0;
+  // values with no key beside them are left to serve's own copy loop
+  if (rootKey === undefined) return NOTHING;
   const values = [...rootRecords].filter(([key]) =>
     key.startsWith(TOKEN_SECRETS_PREFIX) && key !== TOKEN_SECRETS_KEY
   );
@@ -132,14 +154,19 @@ async function carryTokenSecrets(
   } else {
     const held = await namespaced.get(TOKEN_SECRETS_KEY);
     if (held === null || !tokenKeyRecordsCompatible(held, rootKey)) {
-      if (values.length === 0) return 0;
+      if (values.length === 0) return NOTHING;
+      // a namespace with tokens under its own key is established, not one a
+      // token command broke before serve's first boot
+      if (await holdsTokenSecretValues(namespaced)) {
+        return { created: 0, skipped: values.length };
+      }
       throw new RootTokenSecretsConflictError(namespace, values.length);
     }
   }
   for (const [key, data] of values) {
     if (await createIfAbsent(namespaced, key, data)) created++;
   }
-  return created;
+  return { created, skipped: 0 };
 }
 
 async function createIfAbsent(

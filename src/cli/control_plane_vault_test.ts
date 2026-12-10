@@ -557,3 +557,30 @@ Deno.test("initializeControlPlaneVaultForCli: refuses a namespace key that canno
     datastoreTypeRegistry.invalidateType(type);
   }
 });
+
+Deno.test("initializeControlPlaneVaultForCli: with an external key configured, carrying the root's co-located key leaves its migration to serve", async () => {
+  await withTempDir(async (repoDir) => {
+    await setUpExternalKey(repoDir);
+    const root = await rootWithSecret("server-token-st", "st");
+    const type = registerRootType(root);
+    try {
+      const { syncService } = createMockSyncService();
+      const error = await assertRejects(
+        () =>
+          initializeControlPlaneVaultForCli(repoDir, syncService, {
+            datastoreConfig: namespacedConfig(type),
+          }),
+        UserError,
+      );
+      assertStringIncludes(error.message, "Restart swamp serve");
+      assertEquals(
+        await syncService.controlPlaneStore!().get(
+          "token-secrets/encryption-key",
+        ),
+        await root.get("token-secrets/encryption-key"),
+      );
+    } finally {
+      datastoreTypeRegistry.invalidateType(type);
+    }
+  });
+});

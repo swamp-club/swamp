@@ -117,11 +117,12 @@ async function mintAtRoot(root: ControlPlaneStore): Promise<void> {
 async function serveBootImport(bucket: Bucket): Promise<number> {
   const read = await readRootControlPlane(bucket.root);
   assertEquals(read.errors, []);
-  return await importRootControlPlane(
+  const imported = await importRootControlPlane(
     read.records,
     bucket.namespaced,
     NAMESPACE,
   );
+  return imported.created;
 }
 
 async function assertOldSecretsRead(store: ControlPlaneStore): Promise<void> {
@@ -189,5 +190,57 @@ Deno.test("root token secrets import: token commands leave a namespace serve alr
     assertEquals(await bucket.namespaced.list("token-secrets/values/"), []);
     await provider.put("worker-token-new", "new-secret");
     assertEquals(await provider.get("worker-token-new"), "new-secret");
+  });
+});
+
+Deno.test("root token secrets import: a namespace that booted against an empty root keeps working after another repository mints at the root", async () => {
+  await withBucket(async (bucket) => {
+    assertEquals(await serveBootImport(bucket), 0);
+    assert(await bucket.namespaced.get(ROOT_IMPORT_SENTINEL) !== null);
+    const { provider } = await initializeControlPlaneVaultForCli(
+      bucket.repoDir,
+      bucket.syncService,
+      { datastoreConfig: bucket.config },
+    );
+    await provider.put("worker-token-own", "own-secret");
+
+    await mintAtRoot(bucket.root);
+
+    const again = await initializeControlPlaneVaultForCli(
+      bucket.repoDir,
+      bucket.syncService,
+      { datastoreConfig: bucket.config },
+    );
+    assertEquals(await again.provider.get("worker-token-own"), "own-secret");
+    assertEquals(await serveBootImport(bucket), 0);
+    assertEquals(await bucket.namespaced.list("token-secrets/values/"), [
+      "token-secrets/values/worker-token-own",
+    ]);
+  });
+});
+
+Deno.test("root token secrets import: a namespace with its own tokens and no sentinel keeps them, leaving the root's behind", async () => {
+  await withBucket(async (bucket) => {
+    const own = new ControlPlaneVaultProvider(bucket.namespaced);
+    await own.initialize();
+    await own.put("worker-token-own", "own-secret");
+    await mintAtRoot(bucket.root);
+
+    const { provider } = await initializeControlPlaneVaultForCli(
+      bucket.repoDir,
+      bucket.syncService,
+      { datastoreConfig: bucket.config },
+    );
+    assertEquals(await provider.get("worker-token-own"), "own-secret");
+
+    const read = await readRootControlPlane(bucket.root);
+    const imported = await importRootControlPlane(
+      read.records,
+      bucket.namespaced,
+      NAMESPACE,
+    );
+    assertEquals(imported.tokenSecretsSkipped, 2);
+    assert(await bucket.namespaced.get(ROOT_IMPORT_SENTINEL) !== null);
+    assertEquals(await provider.get("worker-token-own"), "own-secret");
   });
 });

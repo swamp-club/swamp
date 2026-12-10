@@ -35,7 +35,6 @@ import { openRootControlPlaneStore } from "./root_control_plane_store.ts";
 import {
   importRootTokenSecrets,
   readRootControlPlane,
-  ROOT_IMPORT_SENTINEL,
   RootTokenSecretsConflictError,
 } from "../infrastructure/persistence/root_control_plane_import.ts";
 import {
@@ -117,11 +116,7 @@ export async function initializeControlPlaneVaultForCli(
   return { ...result, store };
 }
 
-/**
- * a namespace serve has not imported yet takes the root's key before any token
- * command can create one beside values it cannot read; an unreadable root
- * fails closed rather than leaving that to chance
- */
+/** an unreadable root fails closed rather than leaving the key to chance */
 async function carryRootTokenSecrets(
   repoDir: string,
   datastoreConfig: DatastoreConfig,
@@ -129,19 +124,20 @@ async function carryRootTokenSecrets(
   namespace: string,
 ): Promise<void> {
   try {
-    if (await store.get(ROOT_IMPORT_SENTINEL) !== null) return;
     const root = openRootControlPlaneStore(repoDir, datastoreConfig);
     if (root === undefined) return;
-    const read = await readRootControlPlane(root, ["token-secrets/"]);
-    if (read.errors.length > 0) throw read.errors[0].error;
-    const carried = await importRootTokenSecrets(
-      read.records,
+    const { created } = await importRootTokenSecrets(
+      async () => {
+        const read = await readRootControlPlane(root, ["token-secrets/"]);
+        if (read.errors.length > 0) throw read.errors[0].error;
+        return read.records;
+      },
       store,
       namespace,
     );
-    if (carried > 0) {
+    if (created > 0) {
       logger
-        .info`Carried ${carried} token secret record(s) from the datastore root into namespace ${namespace}`;
+        .info`Carried ${created} token secret record(s) from the datastore root into namespace ${namespace}`;
     }
   } catch (err) {
     if (err instanceof RootTokenSecretsConflictError) throw err;

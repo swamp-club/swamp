@@ -3369,18 +3369,25 @@ export const serveCommand = new Command()
         }
       }
 
-      if (
-        serveNamespace && rootRecords.size > 0 && rootReadErrors.length === 0
-      ) {
-        const migrated = await importRootControlPlane(
+      if (serveNamespace && rootStore && rootReadErrors.length === 0) {
+        const imported = await importRootControlPlane(
           rootRecords,
           syncService.controlPlaneStore!(),
           serveNamespace,
         );
-        if (migrated > 0) {
+        if (imported.created > 0) {
           logger.info(
             "Migrated {count} control-plane record(s) from root to namespace {namespace}",
-            { count: migrated, namespace: serveNamespace },
+            { count: imported.created, namespace: serveNamespace },
+          );
+        }
+        if (imported.tokenSecretsSkipped > 0) {
+          logger.warn(
+            "Namespace {namespace} has its own token secrets key and tokens, so the datastore root's {count} token secret(s) were not imported: they cannot be read under the namespace's key. A token created at the root before the namespace switch must be minted again in the namespace.",
+            {
+              namespace: serveNamespace,
+              count: imported.tokenSecretsSkipped,
+            },
           );
         }
       }
