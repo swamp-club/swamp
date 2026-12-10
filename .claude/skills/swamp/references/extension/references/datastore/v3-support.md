@@ -1,9 +1,5 @@
 # Add v3 Support and the Control Plane to a Datastore Extension
 
-<!-- DRAFT (swamp-club#5654): written against the storage-bridge contract as
-     designed (swamp-club#5658, design section 6). Check every fact against the
-     merged bridge code and swamp-testing 0.6.0 before this ships. -->
-
 Follow these steps when a user asks to "add v3 support", "support the control
 plane" or "make my datastore host v3". Member signatures are in
 [api.md](api.md); suite options are in [testing.md](testing.md).
