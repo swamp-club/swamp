@@ -62,6 +62,7 @@ import {
   writePresence,
 } from "./replication_files.ts";
 import { parseSupervisorArgs } from "./replication_supervisor.ts";
+import { ReplicaBridgeError } from "./replica_bridge.ts";
 import {
   localProcess,
   setLocalProcessForTesting,
@@ -1823,5 +1824,73 @@ Deno.test({
         "a stopped check writes no verdict",
       );
     });
+  },
+});
+
+Deno.test({
+  name:
+    "SharedHandle: a full verify of a bridged replica breaks the lineage only for missing or damaged bytes, never for an error it may get past",
+  ignore: !UNIX,
+  async fn() {
+    for (
+      const [error, broken] of [
+        [new Error("storage answered 503 after its retries"), false],
+        [
+          new ReplicaBridgeError(
+            "the replica file x is missing or damaged in storage",
+          ),
+          true,
+        ],
+      ] as const
+    ) {
+      await withWorld(async (world, db) => {
+        let fullVerifies = 0;
+        const bridge = {
+          ship: () => Promise.resolve(),
+          missingChunks: () => Promise.resolve(undefined),
+          hydrateInto: () => {
+            fullVerifies++;
+            return Promise.reject(error);
+          },
+        };
+        world.syncAnswer = () =>
+          Promise.resolve({ status: "synced", txid: 7, replicated_txid: 7 });
+        const replicator = new LitestreamReplicator(world.deps());
+        const handle = await replicator.acquire({
+          ...world.request(db, 1),
+          bridge,
+        });
+        const paths = await replicationPathsFor(db, world.deps().privateRoot!);
+        await writeCopyState(paths, {
+          replicaRoot: "file:/replica",
+          lineageFence: handle.lineageFence,
+          txid: "0000000000000007",
+        });
+        await handle.sync(5_000);
+        const verdictWritten = () =>
+          Deno.stat(bridgeVerificationPath(paths)).then(
+            () => true,
+            () => false,
+          );
+        if (broken) {
+          await waitFor(verdictWritten, "the verdict to be written", {
+            timeoutMs: 5_000,
+          });
+        } else {
+          // a check that only failed to run records nothing, so it is due
+          // again and the next sync starts it once more
+          await waitFor(
+            async () => {
+              await handle.sync(5_000);
+              return fullVerifies >= 2;
+            },
+            "the full verify to run again",
+            { timeoutMs: 5_000 },
+          );
+        }
+        await handle.release();
+        assertEquals(await verdictWritten(), broken, error.message);
+      });
+    }
   },
 });

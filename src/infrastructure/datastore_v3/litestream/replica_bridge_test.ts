@@ -443,3 +443,97 @@ Deno.test("ReplicaBridge: a file dropped as covered while a check runs is not re
     assertEquals(await readReplicaFile(b, 1, keep), bytesOf(200, 14));
   });
 });
+
+Deno.test("ReplicaBridge: a snapshot too large for one sync's deadline ships over several, every sync confirming its level-0 files, and no chunk is put twice", async () => {
+  await withDirs(async (a, b) => {
+    const base = rig();
+    base.setChunkBytes(100);
+    let cut: AbortController | undefined;
+    let putsBeforeCut = 0;
+    const putHashes: string[] = [];
+    const r: Rig = {
+      ...base,
+      storage: {
+        ...base.storage,
+        put: async (ns, sha, bytes, s) => {
+          s.throwIfAborted();
+          await base.storage.put(ns, sha, bytes, s);
+          putHashes.push(sha);
+          // the deadline arrives after a few puts of each sync
+          if (--putsBeforeCut <= 0) cut?.abort(new Error("deadline"));
+        },
+      },
+    };
+    const bridge = new ReplicaBridge(r, a);
+    const snapshot = "ltx/9/0000000000000001-0000000000000010.ltx";
+    await writeReplicaFile(a, 1, snapshot, bytesOf(1000, 21));
+    let syncs = 0;
+    for (let txid = 1; txid <= 12; txid++) {
+      const l0 = `ltx/0/${String(txid).padStart(16, "0")}-${
+        String(txid).padStart(16, "0")
+      }.ltx`;
+      await writeReplicaFile(a, 1, l0, bytesOf(50, txid));
+      cut = new AbortController();
+      putsBeforeCut = 3;
+      // every sync confirms: its level-0 file lands though the snapshot does not
+      await bridge.ship(1, cut.signal);
+      syncs++;
+      assert(
+        (await r.controlPlane.list("replica/lineages/000000000001/ltx/0/"))
+          .length === txid,
+        `sync ${syncs} shipped its level-0 file`,
+      );
+      if (
+        await r.controlPlane.get(`replica/lineages/000000000001/${snapshot}`)
+      ) {
+        break;
+      }
+    }
+    assert(
+      await r.controlPlane.get(`replica/lineages/000000000001/${snapshot}`),
+      "the snapshot shipped within the syncs",
+    );
+    assertEquals(
+      putHashes.length,
+      new Set(putHashes).size,
+      "an interrupted upload resumes rather than putting chunks again",
+    );
+    await new ReplicaBridge(r, b).hydrate(1, signal());
+    assertEquals(await readReplicaFile(b, 1, snapshot), bytesOf(1000, 21));
+  });
+});
+
+Deno.test("ReplicaBridge: hydrate refuses a record whose name would leave the lineage, writing nothing", async () => {
+  await withDirs(async (a, b) => {
+    const r = rig();
+    await writeReplicaFile(
+      a,
+      1,
+      "ltx/0/0000000000000001-0000000000000001.ltx",
+      bytesOf(10, 30),
+    );
+    await new ReplicaBridge(r, a).ship(1, signal());
+    const record = (await r.controlPlane.get(
+      "replica/lineages/000000000001/ltx/0/0000000000000001-0000000000000001.ltx",
+    ))!;
+    for (
+      const planted of [
+        "ltx/..\\..\\..\\escaped.ltx",
+        "C:/escaped.ltx",
+        "ltx/./x.ltx",
+      ]
+    ) {
+      const key = `replica/lineages/000000000002/${planted}`;
+      await r.controlPlane.put(key, record);
+      await assertRejects(
+        () => new ReplicaBridge(r, b).hydrate(2, signal()),
+        Error,
+        "names no file",
+      );
+      await r.controlPlane.delete(key);
+    }
+    const written: string[] = [];
+    for await (const e of Deno.readDir(b)) written.push(e.name);
+    assertEquals(written, [], "nothing was written");
+  });
+});

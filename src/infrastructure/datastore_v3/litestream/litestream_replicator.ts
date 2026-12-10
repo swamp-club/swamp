@@ -76,6 +76,7 @@ import {
 } from "./replication_files.ts";
 import { VERIFY_DEADLINE_MS } from "./replica_verifier.ts";
 import { getSwampLogger } from "../../logging/logger.ts";
+import { ReplicaBridgeError } from "./replica_bridge.ts";
 import { replicaRootOf, type V3ReplicaSetting } from "./replica_setting.ts";
 import {
   type LocalProcess,
@@ -936,7 +937,10 @@ class SharedHandle {
       try {
         await this.bridge!.hydrateInto(this.lineageFence, scratch, signal);
       } catch (error) {
-        return messageOf(error);
+        // only missing or damaged bytes break the lineage; anything else is
+        // retried by a later check
+        if (error instanceof ReplicaBridgeError) return messageOf(error);
+        throw error;
       }
       const config = join(scratch, "restore.yml");
       await Deno.writeTextFile(

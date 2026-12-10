@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { dirname, join, relative, SEPARATOR } from "@std/path";
+import { dirname, isAbsolute, join, relative, SEPARATOR } from "@std/path";
 import type { WritableDatastoreControlPlaneStore } from "../../../domain/datastore/control_plane_store.ts";
 import type { DatastoreStorage } from "../../../domain/datastore/datastore_storage.ts";
 import {
@@ -177,51 +177,83 @@ export class ReplicaBridge {
     return this.#exclusive(() => this.#ship(fence, signal));
   }
 
+  /**
+   * level-0 files hold the TXIDs a sync confirms, so they must all land; later
+   * levels and snapshots copy what those hold, so a deadline reached among them
+   * is left to the next sync, which resumes from the chunks already stored
+   */
   async #ship(fence: number, signal: AbortSignal): Promise<void> {
     const dir = this.#fenceDir(fence);
     const index = await this.#shippedIndex(fence);
-    const present = new Set<string>();
-    for (const path of await walkFiles(dir)) {
-      signal.throwIfAborted();
-      const rel = toKeyPath(relative(dir, path));
-      present.add(rel);
-      let bytes: Uint8Array;
-      try {
-        bytes = await Deno.readFile(path);
-      } catch (error) {
-        // compacted away between the listing and the read
-        if (error instanceof Deno.errors.NotFound) continue;
-        throw error;
+    const files = (await walkFiles(dir)).map((path) => ({
+      path,
+      rel: toKeyPath(relative(dir, path)),
+    }));
+    const present = new Set(files.map((file) => file.rel));
+    const isLevelZero = (rel: string) => {
+      const position = ltxPosition(rel);
+      return position === undefined || position.level === 0;
+    };
+    for (const file of files.filter((f) => isLevelZero(f.rel))) {
+      await this.#shipFile(fence, index, file, signal);
+    }
+    try {
+      for (const file of files.filter((f) => !isLevelZero(f.rel))) {
+        await this.#shipFile(fence, index, file, signal);
       }
-      const sha = await sha256Hex(bytes);
-      if (index.get(rel) === sha) continue;
-      const chunks: string[] = [];
-      const size = this.#chunkBytes();
-      for (let at = 0; at < bytes.byteLength || at === 0; at += size) {
-        const part = bytes.subarray(at, at + size);
-        const chunkSha = await sha256Hex(part);
-        await this.stores.storage.put(
-          REPLICA_NAMESPACE,
-          chunkSha,
-          part,
-          signal,
-        );
-        chunks.push(chunkSha);
-        if (bytes.byteLength === 0) break;
-      }
-      const record: FileRecord = {
-        v: 1,
-        size: bytes.byteLength,
-        sha256: sha,
-        chunks,
-      };
-      await this.stores.controlPlane.put(
-        this.#prefix(fence) + rel,
-        encoder.encode(JSON.stringify(record)),
-      );
-      index.set(rel, sha);
+    } catch (error) {
+      if (signal.aborted) return;
+      throw error;
     }
     await this.#dropCovered(fence, index, present, signal);
+  }
+
+  /** chunks already stored are not put again, so an interrupted upload resumes */
+  async #shipFile(
+    fence: number,
+    index: Map<string, string>,
+    file: { readonly path: string; readonly rel: string },
+    signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted();
+    let bytes: Uint8Array;
+    try {
+      bytes = await Deno.readFile(file.path);
+    } catch (error) {
+      // compacted away between the listing and the read
+      if (error instanceof Deno.errors.NotFound) return;
+      throw error;
+    }
+    const sha = await sha256Hex(bytes);
+    if (index.get(file.rel) === sha) return;
+    const size = this.#chunkBytes();
+    const parts: { sha: string; part: Uint8Array }[] = [];
+    for (let at = 0; at < bytes.byteLength || at === 0; at += size) {
+      const part = bytes.subarray(at, at + size);
+      parts.push({ sha: await sha256Hex(part), part });
+      if (bytes.byteLength === 0) break;
+    }
+    const stored = await this.stores.storage.has(
+      REPLICA_NAMESPACE,
+      [...new Set(parts.map((p) => p.sha))],
+      signal,
+    );
+    for (const { sha: chunkSha, part } of parts) {
+      if (stored.has(chunkSha)) continue;
+      await this.stores.storage.put(REPLICA_NAMESPACE, chunkSha, part, signal);
+      stored.add(chunkSha);
+    }
+    const record: FileRecord = {
+      v: 1,
+      size: bytes.byteLength,
+      sha256: sha,
+      chunks: parts.map((p) => p.sha),
+    };
+    await this.stores.controlPlane.put(
+      this.#prefix(fence) + file.rel,
+      encoder.encode(JSON.stringify(record)),
+    );
+    index.set(file.rel, sha);
   }
 
   /**
@@ -294,12 +326,20 @@ export class ReplicaBridge {
     for (const key of await this.stores.controlPlane.list(prefix)) {
       signal.throwIfAborted();
       const rel = key.slice(prefix.length);
-      if (rel === "" || rel.split("/").some((s) => s === "" || s === "..")) {
+      // the records are shared data: a key never names a path outside the lineage
+      if (
+        rel === "" || rel.includes("\\") || /^[A-Za-z]:/.test(rel) ||
+        rel.split("/").some((s) => s === "" || s === "." || s === "..")
+      ) {
         throw new ReplicaBridgeError(`The replica record ${key} names no file`);
       }
       const record = await this.#readRecord(key);
       if (record === undefined) continue;
       const path = join(dir, ...rel.split("/"));
+      const inside = relative(dir, path);
+      if (inside.startsWith("..") || isAbsolute(inside)) {
+        throw new ReplicaBridgeError(`The replica record ${key} names no file`);
+      }
       try {
         const local = await Deno.readFile(path);
         if (

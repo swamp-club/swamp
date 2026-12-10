@@ -53,7 +53,6 @@ export const V3_HOSTING_MEMBERS: readonly string[] = [
 export const V3_REPLICA_PAIR_PROBLEM =
   "a replica pair: declare both replicaTarget() and replicaPaths(), or neither";
 
-/** neither replica member: core replicates through storage() */
 export function bridgesV3Replica(provider: V3HostingCapabilities): boolean {
   return typeof provider.replicaTarget !== "function" &&
     typeof provider.replicaPaths !== "function";
