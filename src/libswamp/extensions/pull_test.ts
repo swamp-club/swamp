@@ -21,12 +21,7 @@ import { FilesystemAppCatalog } from "../../infrastructure/persistence/filesyste
 import { ExtensionCatalogStore } from "../../infrastructure/persistence/extension_catalog_store.ts";
 import { ExtensionRepository } from "../../infrastructure/persistence/extension_repository.ts";
 import { RemoveExtensionService } from "./remove_extension_service.ts";
-import {
-  assertEquals,
-  assertNotEquals,
-  assertRejects,
-  assertThrows,
-} from "@std/assert";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type { Logger } from "@logtape/logtape";
 import { assertStringIncludes } from "@std/assert/string-includes";
 import { ensureDir, walk } from "@std/fs";
@@ -50,6 +45,7 @@ import {
   parseExtensionRef,
   type PreparedInstall,
   prepareInstall,
+  RestoreUnpinnedRefusedError,
   SkillPathOutsideRepoError,
   UnlockedDependencyRefusedError,
   UnlockedExtensionRefusedError,
@@ -4665,7 +4661,7 @@ Deno.test(
 );
 
 Deno.test(
-  "installExtension: keepLockfileEntry still writes an entry that pins another archive",
+  "installExtension: keepLockfileEntry refuses an archive the entry does not pin, writing nothing",
   async () => {
     await withSkillRepo(async (repoDir, lockfile) => {
       const name = uniqueExtName();
@@ -4673,27 +4669,102 @@ Deno.test(
         [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
       };
       await installArchive(repoDir, lockfile, archives, name);
-      await markLockfileEntry(lockfile, name, {
+      const pinned = await markLockfileEntry(lockfile, name, {
         checksum: "sha256:0000",
-        serverUrl: "https://pinned.example.invalid",
       });
       await removeInstalledTrees(repoDir);
 
       const restoreLockfile = await LockfileRepository.create(
         lockfile.lockfilePath,
       );
+      const error = await assertRejects(
+        () =>
+          installExtension(
+            { name, version: SKILL_VERSION },
+            {
+              ...skillInstallContext(repoDir, restoreLockfile, archives),
+              keepLockfileEntry: true,
+            },
+          ),
+        RestoreUnpinnedRefusedError,
+      );
+
+      assertEquals(error.extension, name);
+      assertEquals(await Deno.readTextFile(lockfile.lockfilePath), pinned);
+      assertEquals(await exists(extRootOf(repoDir, name)), false);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: keepLockfileEntry refuses an extension the lockfile does not list, writing nothing",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+      };
+      const before = await Deno.readTextFile(lockfile.lockfilePath).catch(
+        () => null,
+      );
+
+      await assertRejects(
+        () =>
+          installExtension(
+            { name, version: SKILL_VERSION },
+            {
+              ...skillInstallContext(repoDir, lockfile, archives),
+              keepLockfileEntry: true,
+            },
+          ),
+        RestoreUnpinnedRefusedError,
+      );
+
+      assertEquals(
+        await Deno.readTextFile(lockfile.lockfilePath).catch(() => null),
+        before,
+      );
+      assertEquals(await exists(extRootOf(repoDir, name)), false);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: keepLockfileEntry keeps an entry listing other files and warns",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive(swapSpec(name, V1_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, name);
+      const tree = await installedTree(repoDir);
+      const raw = JSON.parse(await Deno.readTextFile(lockfile.lockfilePath));
+      raw[name].files = [...raw[name].files, `${raw[name].files[0]}.gone`];
+      const pinned = JSON.stringify(raw, null, 2) + "\n";
+      await Deno.writeTextFile(lockfile.lockfilePath, pinned);
+      await removeInstalledTrees(repoDir);
+      const { logger, warnings } = warningRecorder();
+
       await installExtension(
         { name, version: SKILL_VERSION },
         {
-          ...skillInstallContext(repoDir, restoreLockfile, archives),
+          ...skillInstallContext(
+            repoDir,
+            await LockfileRepository.create(lockfile.lockfilePath),
+            archives,
+            { logger },
+          ),
           keepLockfileEntry: true,
         },
       );
 
-      const reread = await LockfileRepository.create(lockfile.lockfilePath);
-      const entry = reread.getEntry(name)!;
-      assertEquals(entry.checksum, await computeChecksum(archives[name]));
-      assertNotEquals(entry.serverUrl, "https://pinned.example.invalid");
+      assertEquals(await Deno.readTextFile(lockfile.lockfilePath), pinned);
+      assertEquals(await installedTree(repoDir), tree);
+      assertEquals(
+        warnings.filter((w) => w.includes("lists other files")).length,
+        1,
+      );
     });
   },
 );

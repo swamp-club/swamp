@@ -13613,11 +13613,11 @@ all absent from its pulled root (`restoreAbsentPinnedExtensions` in
 `src/cli/managed_config_sync.ts`). It uses `extensionInstall`'s restore mode at
 the pinned version, channel and checksum, and opens no managed lockfile
 transaction. So it takes neither the global lock nor the writer lease. It
-keeps every entry as it is and refuses a dependency the lockfile does not list,
-so the lockfile is rewritten only when the archive's file set differs from the
-pinned entry's. That lets every node of a team restore while another node
-writes. Truncated trees and version or content drift are left to
-the startup warning, so local edits on a persistent disk are never overwritten.
+never writes the lockfile: it refuses an extension the lockfile does not pin,
+and keeps an entry whose file list differs from the archive's, with a warning.
+That lets every node of a team restore while another node writes. Truncated
+trees and version or content drift are left to the startup warning, so local
+edits on a persistent disk are never overwritten.
 A failed restore (registry unreachable, checksum mismatch) is a warning naming
 `swamp extension install --server`, and serve still boots.
 

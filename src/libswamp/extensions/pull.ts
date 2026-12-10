@@ -269,10 +269,20 @@ export interface InstallContext {
    */
   refuseUnlockedInstalls?: boolean;
   /**
-   * an entry that already pins this archive and file set is left byte for
-   * byte, so a restore never rewrites a lockfile it does not publish
+   * a restore never writes a lockfile it does not publish: the entry pinning
+   * this version is kept as it is, and an extension without one is refused
    */
   keepLockfileEntry?: boolean;
+}
+
+export class RestoreUnpinnedRefusedError extends UserError {
+  readonly extension: string;
+  constructor(extension: string, version: string) {
+    super(
+      `Refused to restore ${extension}@${version}: the lockfile does not pin this archive, and a restore never writes the lockfile. Run 'swamp extension install --server <url>' to install it.`,
+    );
+    this.extension = extension;
+  }
 }
 
 export class UnlockedExtensionRefusedError extends UserError {
@@ -1986,6 +1996,13 @@ export async function applyInstall(
       throw new UnlockedDependencyRefusedError(ref.name, version, unlocked);
     }
   }
+  if (
+    ctx.keepLockfileEntry &&
+    (oldEntry === null || oldEntry.version !== version ||
+      (oldEntry.checksum !== undefined && oldEntry.checksum !== localChecksum))
+  ) {
+    throw new RestoreUnpinnedRefusedError(ref.name, version);
+  }
 
   // each extension owns a subtree under .swamp/pulled-extensions/<name>/, which
   // prevents cross-extension filename collisions; skills fan out to
@@ -2473,13 +2490,9 @@ export async function applyInstall(
         pruned.push(f);
       }
     }
-    const keepEntry = ctx.keepLockfileEntry === true &&
-      oldEntry !== null &&
-      oldEntry.version === version &&
-      (oldEntry.checksum === undefined ||
-        oldEntry.checksum === localChecksum) &&
-      sameFileSet(oldEntry.files ?? [], extractedFiles);
-    if (!keepEntry) {
+    const keptStaleFiles = ctx.keepLockfileEntry === true &&
+      !sameFileSet(oldEntry?.files ?? [], extractedFiles);
+    if (!ctx.keepLockfileEntry) {
       await ctx.lockfileRepository.writeEntry(
         ref.name,
         version,
@@ -2502,7 +2515,7 @@ export async function applyInstall(
         },
       );
     }
-    // a kept entry matches this archive: no write, but it counts as landed
+    // a kept entry pins this archive, checked before the swap, so it has landed
     lockfileWritten = true;
     const writtenEntry = ctx.lockfileRepository.getEntry(ref.name);
 
@@ -2525,6 +2538,10 @@ export async function applyInstall(
           .warn`Removed ${extraFiles.unkept.length} path(s) under ${extRootRel} that could not be carried into ${ref.name}@${version}, being a symlink or under a file it ships: ${
           extraFiles.unkept.join(", ")
         }`;
+      }
+      if (logger && keptStaleFiles) {
+        logger
+          .warn`Restored ${ref.name}@${version}, but its lockfile entry lists other files than the archive ships; the entry was left as it is. Run 'swamp extension install --server <url>' to rewrite it.`;
       }
       if (logger && extraFiles.carried.length > 0) {
         logger

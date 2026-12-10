@@ -3020,13 +3020,15 @@ the named entries and leaves the rest out of the report, and
 `keepLockfileEntries`, which sets `InstallContext.keepLockfileEntry` on every
 install it runs, along with `refuseUnlockedInstalls`, so a dependency the
 lockfile does not list is refused rather than added. With that flag,
-`installExtension` skips the entry write when the existing entry pins the same
-version and canonical file set and either the downloaded archive's checksum or
-no checksum. The lockfile then stays byte for byte, and `normalize()` is skipped
-too. An entry whose file set differs is written as usual. A kept entry counts
-as landed for the stage-and-swap settle, so a failure past the swap rolls back
-to no files and the same entry. A managed-config serve runs this at boot (see
-[Serve](serve.md)).
+`installExtension` never writes the lockfile, and `normalize()` is skipped too.
+Before anything is written it refuses (`RestoreUnpinnedRefusedError`) an
+extension whose entry is missing, pins another version, or records another
+checksum; an entry with no checksum is accepted. An entry whose canonical file
+set differs from the archive's is kept as it is, with a warning naming
+`extension install --server` as the way to rewrite it under the writer lease.
+The kept entry counts as landed for the stage-and-swap settle, so a failure past
+the swap rolls back to no files and the same entry. A managed-config serve runs
+this at boot (see [Serve](serve.md)).
 
 ### Concurrency Safety
 
