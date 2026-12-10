@@ -221,6 +221,12 @@ The suite says which branch it ran:
 - **"replica target declared"** also runs the replica-target and replica-path
   suites against the bucket.
 
+Run it at least once with `openNamespacedSyncFixture` and
+`markNamespaceUpgradedFromSolo`, and check the result's `namespacedPushSkipped`
+is absent: that case is the proof of `datastoreWideLease`, and without those
+options it's skipped and named there. For a backend whose namespaced push never
+moves control-plane records, `markNamespaceUpgradedFromSolo` can do nothing.
+
 Also run `assertControlPlaneStoreConformance` on the sync service's
 `controlPlaneStore()`.
 
