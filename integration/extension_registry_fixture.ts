@@ -26,7 +26,7 @@ export async function buildExtensionArchive(
   name: string,
   version: string,
   dependencies: readonly string[] = [],
-  /** the text of a workflow shipped as workflows/w.yaml */
+  /** shipped as workflows/w.yaml */
   workflow?: string,
 ): Promise<Uint8Array> {
   const dir = await Deno.makeTempDir({ prefix: "swamp_ext_arc_" });

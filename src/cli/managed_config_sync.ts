@@ -528,7 +528,8 @@ export interface RestoreAbsentPinnedExtensionsDeps {
   install: (names: ReadonlySet<string>) => Promise<ExtensionInstallData>;
 }
 
-/** returns the names it tried, restored or not; team entries with nothing on disk only, as a partial tree may hold local edits */
+// team entries with nothing on disk only, as a partial tree may hold local edits
+/** returns the names it tried, restored or not */
 export async function restoreAbsentPinnedExtensions(
   deps: RestoreAbsentPinnedExtensionsDeps,
 ): Promise<string[]> {

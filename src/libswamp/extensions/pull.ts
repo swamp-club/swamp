@@ -2502,7 +2502,7 @@ export async function applyInstall(
         },
       );
     }
-    // a kept entry already carries this archive's checksum, so it has landed
+    // a kept entry matches this archive: no write, but it counts as landed
     lockfileWritten = true;
     const writtenEntry = ctx.lockfileRepository.getEntry(ref.name);
 
