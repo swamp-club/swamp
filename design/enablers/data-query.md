@@ -1069,7 +1069,7 @@ in CEL.
 4. Detect whether the filter or the select expression references
    `attributes` or `content` (referencesAttributes / referencesContent)
 5. SELECT * from catalog with WHERE pushdown
-   (via paged LIMIT/OFFSET queries using stmt.all(), or keyset pages in
+   (via rowid keyset pages using stmt.all(), or keyset pages in
    the sort's order for a sorted query; content is never a column, so
    this is metadata only); an async query reads one snapshot of the
    catalog, see below
@@ -1088,9 +1088,19 @@ in CEL.
 9. Return results
 ```
 
-Iteration uses paged `stmt.all()` with `LIMIT/OFFSET`, so rows arrive in
-bounded batches. Content loads per row only when needed, and the query stops as
-soon as it reaches the limit.
+Iteration reads pages of 1000 rows with `stmt.all()`, each starting after the
+last rowid read (`rowid > ? ORDER BY rowid LIMIT ?`), so rows arrive in bounded
+batches. Content loads per row only when needed, and the query stops as soon as
+it reaches the limit. A page read is one synchronous call the walk cannot yield
+inside, so its cost is what bounds a stall: when SQLite can walk the rows in
+rowid order (a whole-catalog scan, or a filter on an index such as the
+namespace's), keyset pages cost the same wherever they fall, where
+`LIMIT/OFFSET` stepped past every earlier row and made each later page slower.
+On the live connection, a write between pages can no longer make a walk skip a
+row; a row replaced in between (`INSERT OR REPLACE` gives it a new rowid) is
+read again later, which is why the namespace catalog export, applied in order on
+import, keeps the newer copy. No caller writes to the catalog while it iterates;
+one that did would meet its own rewritten rows again.
 
 A query the predicate cannot narrow walks the whole catalog, so the async path
 (`query`, `queryPage`: serve's `data.query`, the CLI and libswamp) does not
