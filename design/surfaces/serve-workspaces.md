@@ -408,7 +408,7 @@ refusal names the folder and what to do: put it back, import it with
 removed, with its folder gone or moved aside, gets a new root workspace, and
 the host names any earlier folder it leaves on disk. Its auth is plain serve's:
 the host writes none, and the root reads its own `serve.yaml` only, since the
-host's serve settings never reach a child. Its folder is the root's, so like an
+host's serve settings never reach a child. Its folder is the root's, so like
 any root it is never listed, has no address under `/w/`, and no workspace
 request can suspend or delete it. Naming a `root:` later leaves it an ordinary
 workspace the host never deletes, since it has no wanted file. The host logs

@@ -198,7 +198,8 @@ A repo's settings come from files only: `host.yaml` for the listener and
   General options such as `--json`, `--log-level`, `--quiet` and `--repo-dir`
   pass.
 - **Serve variables are refused.** A name in `SERVE_ENV_MAP` set in the
-  invoking shell is refused, naming it (`src/serve/serve_env_map.ts`). `SWAMP_CA_CERT` is the exception, as the host already makes it.
+  invoking shell is refused, naming it (`src/serve/serve_env_map.ts`).
+  `SWAMP_CA_CERT` is the exception, as the host already makes it.
 - **Unsupported listener settings.** `--trusted-hosts` and `--reuse-port` are
   refused as unsupported under a host, since `host.yaml` has no such keys.
 - **Listener keys in `.swamp/serve.yaml` are refused**, naming `host.yaml`. The
@@ -221,7 +222,8 @@ The host runs the workspace's serve, as for any workspace. The foreground
 4. If the workspace already runs and has a live owner, or needs none, print
    its address and state and exit 0. An attached workspace whose owner lock can
    be taken has lost its owner, and this `swamp serve` keeps the lock and
-   becomes its owner. [A second serve](#a-second-swamp-serve) gives the check.
+   becomes its owner, carrying on from step 6. [A second serve](#a-second-swamp-serve)
+   gives the check.
 5. Take the owner lock ([Ownership](#ownership)).
 6. Complete a first-time OAuth approval in the terminal, if one is needed
    ([OAuth](#first-time-oauth-approval)).
@@ -301,7 +303,8 @@ The wanted file records how a workspace was started, in the optional field
 
 The `HostedWorkspace` aggregate gains the field, and its file store reads it
 (`src/domain/serve/hosted_workspace.ts`,
-`src/infrastructure/persistence/hosted_workspace_file_repository.ts`). That store reads a wanted file strictly, so a host from before the
+`src/infrastructure/persistence/hosted_workspace_file_repository.ts`).
+That store reads a wanted file strictly, so a host from before the
 field reads one that has it as unreadable; [Upgrades](#upgrades) keeps an
 attach from writing it to such a host.
 
@@ -324,6 +327,15 @@ owner. A lock still held after that means a live owner, so beside one a second
 `swamp serve` reports after 5 s. A `tryLock` that succeeds means the owner is
 gone and the host would stop the workspace at its next rescan, so this
 `swamp serve` keeps the lock and carries on as its owner.
+
+Taking over runs the rest of the attached start, steps 6 to 9: it writes its own
+environment file over the lost owner's and a new `start: attached` record with
+its own `changedAt`, so its Ctrl-C later suspends the workspace as any owner's
+does. A running workspace is not restarted by that record, as an `active`
+record rewritten for a running workspace never restarts it. The new
+environment file reaches the workspace's next start, as a changed
+`.swamp/serve.env` does; to apply it now, stop with Ctrl-C and run
+`swamp serve` again.
 
 ## Names and whose workspace
 
@@ -369,7 +381,11 @@ attached workspace's tools and workers see what they would under direct serve.
 - **It is removed** by the owner on a clean exit, by the host when it stops a
   workspace with no owner, and by the host at startup for any attached
   workspace whose lock it can take. A file with no attached wanted file beside
-  it is removed at the next rescan.
+  it is removed at a rescan only when the host can take that workspace's owner
+  lock, in the take, act, release order of [Ownership](#ownership). An owner
+  holds the lock from before it writes the file until after it writes the
+  wanted file, so the host never removes the file of an owner between the two
+  writes.
 
 This keeps the shell's secrets, cloud credentials included, in a file in the
 state folder for as long as the workspace runs, and after a killed terminal
@@ -432,8 +448,8 @@ The attach reads the host record's `version` and `capabilities`:
 
 `update.restart-daemons` restarts scheduler-run daemons only
 (`restartDaemonsAfterUpdate` in `src/infrastructure/update/daemon_restart.ts`).
-It gains a target for the detached host: a stop request with
-`stopReason: restart`, then a detached start. Owners wait through it, as
+It gains a target for the detached host: a stop request whose reason is
+`restart`, then a detached start. Owners wait through it, as
 [When the host dies](#when-the-host-dies) describes, and `.host-lock` settles
 the update and an owner both starting a host.
 
@@ -443,8 +459,10 @@ the update and an owner both starting a host.
   address, version, who started it, and each workspace's state and whether an
   owner holds it.
 - **`swamp serve host stop`** writes `stop-requested` in the state folder and
-  waits for the drain. The host watches its state folder already, so it sees
-  the file at once, writes `state: stopping` and `stopReason: stop` to its
+  waits for the drain. The file holds the reason, `stop` here and `restart`
+  from an upgrade or `update.restart-daemons`; a file with no readable reason
+  is a `stop`. The host watches its state folder already, so it sees the file
+  at once, writes `state: stopping` and the file's reason as `stopReason` to its
   record and drains every child. Stop refuses a host a daemon unit runs, and
   names `swamp serve host daemon disable`. The Windows supervisor's stop works
   the same way, with the file named in `daemonFiles`
@@ -543,7 +561,8 @@ Moving a repo from direct serve to the attached path:
 - **The v3 datastore claim.** The owner claim is keyed by address. Release it
   with `swamp datastore release` under the old address and claim it with
   `swamp datastore claim --address <host address>/w/<name>`, as
-  [Team mode: claiming a datastore](../enablers/datastores.md#team-mode-claiming-a-datastore-datastore-rework-phase-5) describes.
+  [Team mode: claiming a datastore](../enablers/datastores.md#team-mode-claiming-a-datastore-datastore-rework-phase-5)
+  describes.
 - **OAuth client.** A `host.yaml` `oauth-client` replaces the repo's own, as for
   any child, so delegation links made under the repo's client are no longer
   found and MCP clients register again. A repo whose `host.yaml` names none
@@ -565,6 +584,13 @@ Moving a repo from direct serve to the attached path:
 - Each refused flag, serve variable and `.swamp/serve.yaml` listener key.
 - An attach registers by the import rule, writes `start: attached`, and its
   workspace answers at `/w/<name>`.
+- A rescan between an owner's environment-file write and its wanted-file write
+  keeps the file, for a first attach and for a workspace last resumed without
+  an owner.
+- A takeover by a second `swamp serve` writes its own environment file and
+  record, does not restart the running workspace, and its Ctrl-C suspends it.
+- `stop-requested` with `restart` gives `stopReason: restart`, and owners wait
+  through it.
 - Releasing the owner lock stops the workspace and removes its environment
   file; a later owner's record is not stopped by an earlier owner's exit, and an
   owner attaching while the host acts on an ownerless workspace keeps its
