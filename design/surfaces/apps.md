@@ -93,7 +93,7 @@ extension of its own collective. It never reaches another collective's names.
 ## Serving
 
 `app.launch` returns `/app-files/<launch-token>/<file>`. The token is signed, not
-stored: an app name, an expiry 8 hours out (as a dashboard session), and a stamp
+stored: an app name, an expiry 8 hours out, and a stamp
 of the approval it was made under, with HMAC-SHA256 over them, in base64url.
 Under serve the key is `serve-app-launch-key` in the encrypted control-plane
 vault, so a token made on one instance opens on any other sharing the control

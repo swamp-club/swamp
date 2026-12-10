@@ -331,6 +331,7 @@ import { handleSignInCodeRedeem } from "../../serve/sign_in_code_redeem_handler.
 import {
   dashboardSessionLimited,
   handleDashboardSession,
+  keepDashboardSessionAlive,
   normalizeDashboardOrigin,
   resolveDashboardSessionForOrigin,
   resolveUpgradeDashboardSession,
@@ -975,6 +976,7 @@ export {
   buildServeDaemonEnv,
   collectServeExtraArgs,
   parseContinuationSweepInterval,
+  parseDashboardIdleTimeout,
   parseDatastorePollInterval,
   parseMaxSignalWaitTimeout,
   parseShutdownDrainTimeout,
@@ -2162,6 +2164,12 @@ export const serveCommand = new Command()
       "Accepts seconds (14400), explicit units (4h, 30m), or 0 to disable. Default: 4h. Requires --auth-mode oauth.",
   )
   .option(
+    "--dashboard-idle-timeout <duration:string>",
+    "How long a dashboard sign-in may go unused before it ends (env: SWAMP_DASHBOARD_IDLE_TIMEOUT). " +
+      "Accepts seconds (86400) or explicit units (24h, 7d), from 1h to 30d; a sign-in still ends 30 days after it began. " +
+      "Default: 24h. A change applies to sign-ins made after it.",
+  )
+  .option(
     "--trust-proxy",
     "Trust the reverse proxy in front: the client IP for rate limiting and audit is the rightmost X-Forwarded-For entry after the trusted proxies, and X-Forwarded-Prefix sets the path prefix workers send their data plane under (enable when behind a reverse proxy)",
   )
@@ -2520,6 +2528,7 @@ export const serveCommand = new Command()
       maxSignalWaitTimeoutSeconds,
       tokenGcSettings,
       groupRefreshMs,
+      dashboardIdleMs,
       dispatchEnvAllow,
       reservedWorkerLabels,
       maxConcurrentRuns,
@@ -2545,6 +2554,7 @@ export const serveCommand = new Command()
       tokenGcMs: tokenGcSettings.intervalMs,
       tokenGcGraceMs: tokenGcSettings.gracePeriodMs,
       groupRefreshMs: 0,
+      dashboardIdleMs,
     };
     let reconciliationLoopRunning = false;
     let rearmReconciliation = (): void => {};
@@ -7428,6 +7438,9 @@ export const serveCommand = new Command()
         tokenGcGracePeriod: ({ startup }) => {
           liveIntervals.tokenGcGraceMs = startup.tokenGcSettings.gracePeriodMs;
         },
+        dashboardIdleTimeout: ({ startup }) => {
+          liveIntervals.dashboardIdleMs = startup.dashboardIdleMs;
+        },
         groupRefreshInterval: ({ startup }) => {
           if (startup.groupRefreshMs > 0) {
             liveIntervals.groupRefreshMs = startup.groupRefreshMs;
@@ -7678,6 +7691,7 @@ export const serveCommand = new Command()
     const wsScheme = tlsEnabled ? "wss" : "ws";
     const dashboardSessions = new ControlPlaneDashboardSessionStore(
       controlPlaneStore,
+      { idleMs: () => liveIntervals.dashboardIdleMs },
     );
     const dashboardCookie = DashboardSessionCookie.forServe(
       ownerAddress,
@@ -8184,6 +8198,13 @@ export const serveCommand = new Command()
               resolveConnectionCompression(req.url),
             );
             socket.addEventListener("close", () => removeConnection(socket));
+            if (dashboardSession !== null) {
+              keepDashboardSessionAlive(
+                socket,
+                dashboardSession,
+                dashboardSessions,
+              );
+            }
             if (forwardCredential !== undefined) {
               rememberForwardCredential(socket, forwardCredential);
             }

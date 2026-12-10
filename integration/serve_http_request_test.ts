@@ -165,6 +165,7 @@ Deno.test({
         cookieName: DASHBOARD_SESSION_COOKIE,
         sessions: {
           create: () => Promise.reject(new Error("not used")),
+          touch: () => Promise.resolve(),
           get: (id) => Promise.resolve(id === session.id ? session : null),
           delete: () => Promise.resolve(),
         },
@@ -237,6 +238,7 @@ Deno.test({
           cookieName: DASHBOARD_SESSION_COOKIE,
           sessions: {
             create: () => Promise.reject(new Error("not used")),
+            touch: () => Promise.resolve(),
             get: (id) => {
               if (++lookups === READS) allArrived();
               return Promise.resolve(id === session.id ? session : null);

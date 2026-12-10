@@ -646,6 +646,7 @@ Deno.test("handleHttpRequest: the dashboard's session cookie from its own origin
       cookieName: DASHBOARD_SESSION_COOKIE,
       sessions: {
         create: () => Promise.reject(new Error("not used")),
+        touch: () => Promise.resolve(),
         get: (id) => Promise.resolve(id === session.id ? session : null),
         delete: () => Promise.resolve(),
       },

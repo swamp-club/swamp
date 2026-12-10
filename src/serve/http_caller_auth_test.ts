@@ -308,11 +308,14 @@ const DASHBOARD_ORIGIN = "https://serve.test";
 
 function sessionStore(): DashboardSessionStore & {
   sessions: Map<string, DashboardSession>;
+  touched: string[];
   add(tokenName?: string): DashboardSession;
 } {
   const sessions = new Map<string, DashboardSession>();
+  const touched: string[] = [];
   return {
     sessions,
+    touched,
     add(tokenName = "laptop") {
       const id = crypto.randomUUID().replaceAll("-", "").padEnd(64, "0");
       const session: DashboardSession = {
@@ -328,6 +331,10 @@ function sessionStore(): DashboardSessionStore & {
     },
     create: () => Promise.reject(new Error("not used")),
     get: (id) => Promise.resolve(sessions.get(id) ?? null),
+    touch: (session) => {
+      touched.push(session.id);
+      return Promise.resolve();
+    },
     delete: (id) => {
       sessions.delete(id);
       return Promise.resolve();
@@ -377,6 +384,7 @@ Deno.test("authenticateHttpCaller: a dashboard session from its own origin gives
   );
 
   assertEquals(auth.asked, [session]);
+  assertEquals(store.touched, [session.id]);
   assertEquals((caller as HttpCaller).principal, "user:adam");
   assertEquals((caller as HttpCaller).token?.name, "laptop");
 });
@@ -403,6 +411,7 @@ Deno.test("authenticateHttpCaller: a dashboard session is refused without an Ori
     assertEquals((await response.json()).code, "forbidden");
   }
   assertEquals(auth.asked, []);
+  assertEquals(store.touched, []);
 });
 
 Deno.test("authenticateHttpCaller: an unknown dashboard session is refused with 401", async () => {

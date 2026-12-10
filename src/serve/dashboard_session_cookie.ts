@@ -57,10 +57,18 @@ export class DashboardSessionCookie {
     );
   }
 
-  setHeader(value: string, secure: boolean): string {
+  /** with `expiresAt`, the cookie outlives a browser restart up to that time */
+  setHeader(value: string, secure: boolean, expiresAt?: string): string {
+    const maxAge = expiresAt === undefined
+      ? ""
+      : `; Max-Age=${
+        Math.max(0, Math.floor((Date.parse(expiresAt) - Date.now()) / 1000))
+      }`;
     return `${this.name}=${
       encodeURIComponent(value)
-    }; Path=${this.path}; HttpOnly; SameSite=Strict${secure ? "; Secure" : ""}`;
+    }; Path=${this.path}; HttpOnly; SameSite=Strict${maxAge}${
+      secure ? "; Secure" : ""
+    }`;
   }
 
   expireHeader(secure: boolean): string {

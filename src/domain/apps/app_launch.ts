@@ -24,7 +24,6 @@ import {
 import { timingSafeEqual } from "../crypto/timing_safe_equal.ts";
 import { AppNameSchema } from "./app_descriptor.ts";
 
-/** The same span as `DASHBOARD_SESSION_TTL_MS`. */
 export const APP_LAUNCH_TTL_MS = 8 * 60 * 60 * 1000;
 
 /** Where serve answers for a launch's files: `/app-files/<launch-token>/<file>`. */

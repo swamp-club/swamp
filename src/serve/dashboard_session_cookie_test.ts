@@ -17,7 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertNotEquals, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertNotEquals,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
 import {
   DashboardSessionCookie,
   PLAIN_DASHBOARD_SESSION_COOKIE,
@@ -127,5 +133,30 @@ Deno.test("DashboardSessionCookie.forAddress: neighbouring workspaces get differ
   assertNotEquals(
     DashboardSessionCookie.forAddress("https://h.test/w/data").name,
     DashboardSessionCookie.forAddress("https://h.test/w/data-2").name,
+  );
+});
+
+Deno.test("DashboardSessionCookie: a session's end gives the cookie a Max-Age before Secure", () => {
+  const cookie = DashboardSessionCookie.forAddress(
+    "https://serve.example.test/w/data",
+  );
+  const header = cookie.setHeader(
+    "id",
+    true,
+    new Date(Date.now() + 3_600_000).toISOString(),
+  );
+  const maxAge = Number(/; Max-Age=(\d+); Secure$/.exec(header)?.[1]);
+  assert(maxAge > 3_500 && maxAge <= 3_600, header);
+  assertStringIncludes(header, "; Path=/w/data; HttpOnly; SameSite=Strict;");
+});
+
+Deno.test("DashboardSessionCookie: an end already passed gives Max-Age=0", () => {
+  assertStringIncludes(
+    DashboardSessionCookie.plain.setHeader(
+      "id",
+      false,
+      "2020-01-01T00:00:00.000Z",
+    ),
+    "; Max-Age=0",
   );
 });

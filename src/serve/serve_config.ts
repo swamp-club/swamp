@@ -140,6 +140,7 @@ export interface ServeConfigFile {
     "restricted-model-types"?: string[];
     "restricted-commands"?: string[];
     "group-refresh-interval"?: string;
+    "dashboard-idle-timeout"?: string;
     "approve-requires-explicit-grant"?: boolean;
     "signal-requires-explicit-grant"?: boolean;
     "tag-requires-explicit-grant"?: boolean;
@@ -362,6 +363,7 @@ const KNOWN_AUTH_KEYS = new Set([
   "restricted-model-types",
   "restricted-commands",
   "group-refresh-interval",
+  "dashboard-idle-timeout",
   "approve-requires-explicit-grant",
   "signal-requires-explicit-grant",
   "tag-requires-explicit-grant",
@@ -1015,6 +1017,7 @@ function validateConfigValues(
       ["auth.oauth-client-name", authObj["oauth-client-name"]],
       ["auth.groups-field", authObj["groups-field"]],
       ["auth.group-refresh-interval", authObj["group-refresh-interval"]],
+      ["auth.dashboard-idle-timeout", authObj["dashboard-idle-timeout"]],
     ];
     for (const [name, value] of authStringFields) {
       if (value !== undefined && typeof value !== "string") {
@@ -1473,6 +1476,7 @@ export interface MergedServeOptions {
   restrictedModelTypes?: string;
   restrictedCommands?: string;
   groupRefreshInterval?: string;
+  dashboardIdleTimeout?: string;
   approveRequiresExplicitGrant: boolean;
   signalRequiresExplicitGrant: boolean;
   tagRequiresExplicitGrant: boolean;
@@ -1814,6 +1818,13 @@ export function mergeServeOptions(
     undefined,
   );
 
+  const dashboardIdleTimeout = resolveString(
+    "dashboard-idle-timeout",
+    cliOptions.dashboardIdleTimeout as string | undefined,
+    config?.auth?.["dashboard-idle-timeout"],
+    undefined,
+  );
+
   const trustProxy = resolveBoolean(
     "trust-proxy",
     cliOptions.trustProxy as boolean,
@@ -2122,6 +2133,7 @@ export function mergeServeOptions(
     restrictedModelTypes,
     restrictedCommands,
     groupRefreshInterval,
+    dashboardIdleTimeout,
     approveRequiresExplicitGrant,
     signalRequiresExplicitGrant,
     tagRequiresExplicitGrant,
