@@ -114,7 +114,7 @@ then writes it through `swamp serve` (State 5, team mode). Check
 | AWS S3                      | `swamp datastore setup extension @swamp/s3-datastore --format 3 --config '{"bucket":"…","prefix":"…","region":"…"}'`     |
 | Google Cloud Storage        | `swamp datastore setup extension @swamp/gcs-datastore --format 3 --config '{"bucket":"…","prefix":"…","projectId":"…"}'` |
 | S3-compatible (MinIO, etc.) | Same as S3 but add `"endpoint":"http://…","forcePathStyle":true` to config                                               |
-| Shared filesystem           | `swamp datastore setup filesystem --path <path>` (add `--format 3` for v3; one writer at a time)                         |
+| Shared filesystem           | `swamp datastore setup filesystem --path <path>` (v3 by default, one writer at a time; `--format 2` for v2)              |
 | v2 (repo with records)      | The same commands with `--format 2`; add `--namespace <slug>` when other repos share the datastore                       |
 | Other                       | `swamp extension search <keyword> --label datastore` → then `swamp datastore setup extension <type> --config '{…}'`      |
 
