@@ -2285,8 +2285,9 @@ Deno.test({
 });
 
 Deno.test("v3 bucket: opening a datastore whose extension cannot host v3 refuses before anything is written to it, naming what v3 needs (swamp-club#5658)", async () => {
+  // no sidecar runs here, so the system temp directory serves on every OS
   const root = await Deno.realPath(
-    await Deno.makeTempDir({ dir: "/tmp", prefix: "swamp-v3-unhosted-" }),
+    await Deno.makeTempDir({ prefix: "swamp-v3-unhosted-" }),
   );
   // a control plane and a lease, but no storage(): not a v3 host
   const remote = createInMemoryRemote({ controlPlane: true });
