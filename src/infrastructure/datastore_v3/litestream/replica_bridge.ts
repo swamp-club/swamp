@@ -288,11 +288,15 @@ export class ReplicaBridge {
       for (const rel of [...stamps.keys()]) {
         if (!present.has(rel)) stamps.delete(rel);
       }
-      await Deno.mkdir(this.localRoot, { recursive: true });
-      await Deno.writeTextFile(
-        this.#stampsPath(fence),
-        JSON.stringify(Object.fromEntries(stamps)),
-      );
+      // stamps only save rereads, so a failed write never hides the ship's own error
+      await Deno.mkdir(this.localRoot, { recursive: true })
+        .then(() =>
+          Deno.writeTextFile(
+            this.#stampsPath(fence),
+            JSON.stringify(Object.fromEntries(stamps)),
+          )
+        )
+        .catch(() => {});
     }
   }
 

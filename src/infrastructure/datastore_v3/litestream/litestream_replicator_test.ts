@@ -1894,3 +1894,45 @@ Deno.test({
     }
   },
 });
+
+Deno.test({
+  name:
+    "SharedHandle: a bridged replica whose record cannot be read is a broken lineage, not a check that failed to run",
+  ignore: !UNIX,
+  async fn() {
+    await withWorld(async (world, db) => {
+      const bridge = {
+        ship: () => Promise.resolve(),
+        missingChunks: () =>
+          Promise.reject(
+            new ReplicaBridgeError("The replica record x is not readable"),
+          ),
+        hydrateInto: () => Promise.resolve(),
+      };
+      world.syncAnswer = () =>
+        Promise.resolve({ status: "synced", txid: 7, replicated_txid: 7 });
+      const replicator = new LitestreamReplicator(world.deps());
+      const handle = await replicator.acquire({
+        ...world.request(db, 1),
+        bridge,
+      });
+      const paths = await replicationPathsFor(db, world.deps().privateRoot!);
+      await writeCopyState(paths, {
+        replicaRoot: "file:/replica",
+        lineageFence: handle.lineageFence,
+        txid: "0000000000000007",
+      });
+      await handle.sync(5_000);
+      await waitFor(
+        () =>
+          Deno.stat(bridgeVerificationPath(paths)).then(
+            () => true,
+            () => false,
+          ),
+        "the broken-lineage verdict to be written",
+        { timeoutMs: 5_000 },
+      );
+      await handle.release();
+    });
+  },
+});

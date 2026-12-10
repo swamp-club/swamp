@@ -652,6 +652,13 @@ Deno.test("ReplicaBridge: an abort among later levels is unconfirmed while an un
       (await r.controlPlane.list("replica/lineages/000000000001/")).length,
       1,
     );
+    // the next sync, uncut, ships the level-1 file and confirms
+    cut = undefined;
+    await new ReplicaBridge(r, a).ship(1, signal());
+    assertEquals(
+      (await r.controlPlane.list("replica/lineages/000000000001/")).length,
+      2,
+    );
   });
 });
 
@@ -666,6 +673,28 @@ Deno.test("ReplicaBridge: a record that is not JSON is unreadable, not a passing
       () => new ReplicaBridge(r, a).hydrate(1, signal()),
       ReplicaBridgeError,
       "not readable",
+    );
+  });
+});
+
+Deno.test("ReplicaBridge: a ship's own error is kept when saving its stamps fails too", async () => {
+  await withDirs(async (a) => {
+    const r = rig();
+    await writeReplicaFile(
+      a,
+      1,
+      "ltx/0/0000000000000001-0000000000000001.ltx",
+      bytesOf(50, 1),
+    );
+    // the stamps file cannot be written where a directory stands
+    await Deno.mkdir(join(a, "shipped-000000000001.json"), { recursive: true });
+    r.failPutAfter(0);
+    const error = await assertRejects(() =>
+      new ReplicaBridge(r, a).ship(1, signal())
+    );
+    assert(
+      !(error instanceof Deno.errors.IsADirectory),
+      `the put's error, not the stamp write's: ${error}`,
     );
   });
 });

@@ -898,7 +898,13 @@ class SharedHandle {
     ]);
     let problem: string | undefined;
     if (dueComplete) {
-      problem = await bridge.missingChunks(this.lineageFence, signal);
+      try {
+        problem = await bridge.missingChunks(this.lineageFence, signal);
+      } catch (error) {
+        // an unreadable record would refuse every sync of this lineage
+        if (!(error instanceof ReplicaBridgeError)) throw error;
+        problem = messageOf(error);
+      }
       signal.throwIfAborted();
       state.complete = now;
       await Deno.writeTextFile(statePath, JSON.stringify(state));
