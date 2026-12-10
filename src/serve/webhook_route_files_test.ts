@@ -149,6 +149,10 @@ Deno.test("loadWebhookRouteFiles: refuses unknown keys, bad fields and non-mappi
   await withTempDir(async (dir) => {
     await Deno.writeTextFile(join(dir, "extra.yaml"), VALID + "inputs: {}\n");
     await Deno.writeTextFile(
+      join(dir, "optional.yaml"),
+      VALID + "optional: true\n",
+    );
+    await Deno.writeTextFile(
       join(dir, "noworkflow.yaml"),
       'route: /hooks/a\nsecret: "@vault=v:k"\n',
     );
@@ -165,6 +169,7 @@ Deno.test("loadWebhookRouteFiles: refuses unknown keys, bad fields and non-mappi
     );
 
     assertStringIncludes(messages["extra.yaml"], "unknown key 'inputs'");
+    assertStringIncludes(messages["optional.yaml"], "unknown key 'optional'");
     assertStringIncludes(
       messages["noworkflow.yaml"],
       "Refused webhook route file noworkflow.yaml (route /hooks/a): workflow is required",
@@ -442,6 +447,20 @@ Deno.test("parseRouteFiles: a refusal about the file is not kept even with a liv
   assertEquals(result.refused.map((r) => r.message), [
     "Refused webhook route file a.yaml (route /hooks/a): Secret 'a' not found in vault 'v'",
   ]);
+});
+
+Deno.test("mergeWebhookRoutes: a reserved route shadows a file route on its path", () => {
+  const { endpoints, shadowed } = mergeWebhookRoutes(
+    [],
+    [
+      endpoint("/hooks/a", { source: "file", file: "a.yaml" }),
+      endpoint("/hooks/b", { source: "file", file: "b.yaml" }),
+    ],
+    ["/hooks/a"],
+  );
+
+  assertEquals(endpoints.map((e) => e.route), ["/hooks/b"]);
+  assertEquals(shadowed, [{ file: "a.yaml", route: "/hooks/a", by: "config" }]);
 });
 
 Deno.test("mergeWebhookRoutes: an operator route wins and the file route is shadowed", () => {

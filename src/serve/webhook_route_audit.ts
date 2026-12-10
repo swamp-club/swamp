@@ -43,6 +43,7 @@ export interface WebhookRoutesAppliedAudit {
     readonly sourceIp?: string;
   };
   readonly diff: WebhookEndpointDiff;
+  readonly skipped?: ReadonlyArray<{ readonly route: string }>;
   readonly refused: ReadonlyArray<
     { readonly file: string; readonly route?: string }
   >;
@@ -107,6 +108,10 @@ export function webhookRoutesAppliedDetail(
             : `file:${esc(r.file)}`
         ),
       ),
+    ],
+    [
+      "skipped",
+      list((audit.skipped ?? []).map((s) => `${esc(s.route)}(config)`)),
     ],
     [
       "directory",

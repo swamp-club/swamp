@@ -261,6 +261,8 @@ export interface WebhookEndpoint {
   readonly file?: string;
   /** the parsed route file this endpoint came from; never output */
   readonly routeFileEntry?: WebhookConfigEntry;
+  /** the optional serve.yaml entry this endpoint came from; never output */
+  readonly optionalEntry?: WebhookConfigEntry;
 }
 
 /** never holds a secret, so it can be logged and audited */

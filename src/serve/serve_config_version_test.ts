@@ -545,3 +545,10 @@ Deno.test("loadServeConfig: a non-string hub is refused without echoing it", () 
   );
   assertEquals(error.message.includes("4815162342"), false);
 });
+
+Deno.test("loadServeConfig: version 2 accepts optional on a webhooks entry", () => {
+  const config = load(v2({
+    webhooks: [{ route: "/a", workflow: "w", secret: "s", optional: true }],
+  }));
+  assertEquals(config?.webhooks?.[0].optional, true);
+});

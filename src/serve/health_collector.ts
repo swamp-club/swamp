@@ -134,6 +134,14 @@ export interface HealthSnapshotWebhookRouteFiles {
   readonly directoryError?: string;
 }
 
+/** names routes, vaults and keys: admins only */
+export interface HealthSnapshotSkippedWebhookRoute {
+  readonly route: string;
+  readonly workflow: string;
+  readonly message: string;
+  readonly outage?: boolean;
+}
+
 export interface HealthSnapshot {
   /** changes when the repo's dashboard themes change, so pages refetch them */
   readonly themeVersion?: string;
@@ -155,6 +163,8 @@ export interface HealthSnapshot {
   /** Present when serve was given a retention provider. */
   readonly retention?: HealthSnapshotRetention;
   readonly webhookRouteFiles?: HealthSnapshotWebhookRouteFiles;
+  /** optional serve.yaml webhook routes that did not load */
+  readonly webhookSkippedRoutes?: readonly HealthSnapshotSkippedWebhookRoute[];
 }
 
 export interface ScheduleProvider {
@@ -216,6 +226,9 @@ export interface HealthCollectorDeps {
   readonly retentionProvider?: RetentionHealthProvider | null;
   readonly webhookRouteFilesProvider?:
     | (() => HealthSnapshotWebhookRouteFiles)
+    | null;
+  readonly webhookSkippedRoutesProvider?:
+    | (() => readonly HealthSnapshotSkippedWebhookRoute[])
     | null;
   /**
    * How long, in milliseconds, one collected snapshot is served to every
@@ -387,6 +400,9 @@ export class HealthCollector {
       ...(retention ? { retention } : {}),
       ...(this.#deps.webhookRouteFilesProvider
         ? { webhookRouteFiles: this.#deps.webhookRouteFilesProvider() }
+        : {}),
+      ...(this.#deps.webhookSkippedRoutesProvider
+        ? { webhookSkippedRoutes: this.#deps.webhookSkippedRoutesProvider() }
         : {}),
     };
   }

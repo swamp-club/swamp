@@ -243,6 +243,33 @@ or `tag`: an older build drops such a grant whole, with every other action in
 it, so a deny on `write,tag` stops denying `write` there. Until every host is
 upgraded, keep `signal` and `tag` in grants of their own.
 
+## Optional Webhook Routes
+
+By default serve refuses to start, and a reload changes no route, when any
+`webhooks[]` secret in `.swamp/serve.yaml` cannot be read. Mark a route
+`optional: true` to have serve skip just that route instead:
+
+```yaml
+webhooks:
+  - route: /hooks/new-partner
+    workflow: partner-intake
+    secret: "@vault=webhooks:new-partner"
+    optional: true
+```
+
+- A skipped route is named in the startup log (`webhook_route_skipped` with
+  `--json`), as a reload warning (the reload still exits 0), under
+  `webhookSkippedRoutes` in admin health, and as `skipped=` in the
+  `webhook.routes.applied` audit event.
+- It still holds its path: a route file on the same path stays shadowed.
+- Add the secret, then `swamp serve reload`. A route skipped because the vault
+  could not answer also waits for a reload or restart; the routes poll does not
+  retry it.
+- On a reload, a live optional route keeps serving through a vault outage while
+  its entry is unchanged, but is dropped once its key is gone.
+- `--webhook` flags and route files have no `optional`; route files are already
+  refused one file at a time.
+
 ## Webhook Route Files
 
 A webhook route can come from a reviewed repo change instead of host config: one

@@ -642,6 +642,22 @@ Deno.test("HealthCollector: leaves route file status out without a provider", as
   assertEquals("webhookRouteFiles" in snapshot, false);
 });
 
+Deno.test("HealthCollector: reports skipped optional webhook routes from their provider", async () => {
+  const skipped = [{
+    route: "/hooks/new",
+    workflow: "deploy",
+    message:
+      "Skipped optional webhook route /hooks/new (workflow deploy): gone",
+    outage: true,
+  }];
+  const snapshot = await new HealthCollector(makeDeps({
+    webhookSkippedRoutesProvider: () => skipped,
+  })).collect();
+  assertEquals(snapshot.webhookSkippedRoutes, skipped);
+  const without = await new HealthCollector(makeDeps()).collect();
+  assertEquals("webhookSkippedRoutes" in without, false);
+});
+
 function workerSnapshot(
   name: string,
   status: WorkerSnapshot["status"],

@@ -103,6 +103,8 @@ export interface WebhookConfigEntry {
   readonly header?: string;
   readonly prefix?: string;
   readonly config?: Record<string, unknown>;
+  /** a route whose secret or scheme fails is skipped instead of failing serve */
+  readonly optional?: boolean;
 }
 
 export interface TriggerOverrideEntry {
@@ -1176,6 +1178,7 @@ const KNOWN_WEBHOOK_ENTRY_KEYS = new Set([
   "header",
   "prefix",
   "config",
+  "optional",
 ]);
 
 /** version 1 does not check webhook entry keys, so the default ignores them */
@@ -1287,6 +1290,12 @@ export function validateWebhookEntry(
     throw configError(
       path,
       `Invalid ${label}: config is only supported for webhook extension schemes`,
+    );
+  }
+  if (obj.optional !== undefined && typeof obj.optional !== "boolean") {
+    throw configError(
+      path,
+      `Invalid ${label}: optional must be true or false`,
     );
   }
 }

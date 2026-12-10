@@ -207,6 +207,7 @@ export async function healthSnapshotFor(
   const {
     retention: _retention,
     webhookRouteFiles: _webhookRouteFiles,
+    webhookSkippedRoutes: _webhookSkippedRoutes,
     ...shared
   } = snapshot;
   return {
