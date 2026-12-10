@@ -49,9 +49,8 @@ async function withServer(
     const serving = (async () => {
       for await (const conn of listener) {
         open.push(conn);
-        const buffer = new Uint8Array(4096);
-        const n = await conn.read(buffer).catch(() => null);
-        const reply = answer(new TextDecoder().decode(buffer.slice(0, n ?? 0)));
+        // a close with the body unread resets the client before it reads the answer
+        const reply = answer(await readRequest(conn));
         if (reply === undefined) continue;
         await conn.write(new TextEncoder().encode(reply)).catch(() => {});
         try {
@@ -75,6 +74,27 @@ async function withServer(
       await serving.catch(() => {});
     }
   });
+}
+
+async function readRequest(conn: Deno.Conn): Promise<string> {
+  const decoder = new TextDecoder();
+  const buffer = new Uint8Array(4096);
+  let received = new Uint8Array(0);
+  while (true) {
+    const n = await conn.read(buffer).catch(() => null);
+    if (n === null) break;
+    const next = new Uint8Array(received.length + n);
+    next.set(received);
+    next.set(buffer.subarray(0, n), received.length);
+    received = next;
+    const text = decoder.decode(received);
+    const headEnd = text.indexOf("\r\n\r\n");
+    if (headEnd < 0) continue;
+    const length = Number(/Content-Length: (\d+)/i.exec(text)?.[1] ?? 0);
+    const headBytes = new TextEncoder().encode(text.slice(0, headEnd + 4));
+    if (received.length >= headBytes.length + length) break;
+  }
+  return decoder.decode(received);
 }
 
 function json(status: number, body: unknown): string {
