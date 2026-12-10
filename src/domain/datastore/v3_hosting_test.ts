@@ -28,6 +28,7 @@ import {
   missingV3Capabilities,
   V3_BUCKET_MIN_EXTENSION_VERSION,
   V3_EXTENSION_TOO_OLD_CODE,
+  V3_HOSTING_MEMBERS,
   V3_HOSTING_UNSUPPORTED_CODE,
   V3BucketExtensionTooOldError,
   type V3HostingCapabilities,
@@ -109,4 +110,19 @@ Deno.test("V3BucketExtensionTooOldError: names the version, its source, the mini
     err.message,
     "swamp extension update @swamp/s3-datastore",
   );
+});
+
+Deno.test("assertV3Hosting: another publisher's datastore is told what v3 needs, never to install @swamp extensions", () => {
+  const { replicaPaths: _, ...withoutPaths } = CAPABLE;
+  const error = assertThrows(
+    () => assertV3Hosting(withoutPaths, "@acme/sftp-datastore"),
+    V3HostingUnsupportedError,
+  );
+  assertEquals(error.code, V3_HOSTING_UNSUPPORTED_CODE);
+  assertEquals(error.missing, ["replicaPaths()"]);
+  assertStringIncludes(error.message, "The @acme/sftp-datastore datastore");
+  assertStringIncludes(error.message, V3_HOSTING_MEMBERS.join(", "));
+  assertStringIncludes(error.message, "assertV3HostingConformance");
+  assertEquals(error.message.includes("@swamp/"), false, error.message);
+  assertEquals(error.message.includes(V3_BUCKET_MIN_EXTENSION_VERSION), false);
 });

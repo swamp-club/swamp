@@ -38,8 +38,10 @@ import { LockfileRepository } from "./lockfile_repository.ts";
 import { swampPath } from "./paths.ts";
 
 /**
- * an unknown version, or one that isn't a published calendar version (local or
- * mounted source), passes; the capability check still runs for it
+ * the minimum dates are @swamp/* releases, so only those are judged; an unknown
+ * version, one that isn't a published calendar version (local or mounted
+ * source), or another publisher's extension passes, and the capability check
+ * still runs for it
  */
 export function assertV3BucketExtensionVersion(
   version: string | undefined,
@@ -47,6 +49,7 @@ export function assertV3BucketExtensionVersion(
   where = "its extension is",
   extensionName: string = datastoreType,
 ): void {
+  if (!extensionName.startsWith("@swamp/")) return;
   if (version === undefined || !CalVer.isValid(version)) return;
   const minimum = CalVer.create(V3_BUCKET_MIN_EXTENSION_VERSION);
   if (CalVer.compare(CalVer.create(version), minimum) < 0) {
