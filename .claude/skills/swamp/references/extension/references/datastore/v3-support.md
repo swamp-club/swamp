@@ -48,16 +48,16 @@ Tell the user up front:
 Read the extension's provider (`createProvider`'s return value) and list what it
 has:
 
-| Member                                                 | Needed for                                |
-| ------------------------------------------------------ | ----------------------------------------- |
-| `createLock`, `createVerifier`, `resolveDatastorePath` | every datastore                           |
-| `createSyncService` with `fetchContent`                | v3 setup's check for v2 data              |
-| `controlPlaneStore()` with `putIfAbsent`               | v2 serve state, and workflow signal waits |
-| `datastoreControlPlaneStore()`, writable               | v3                                        |
-| `datastoreWideLease: true`                             | v3                                        |
-| `storage()` (`storage/1`)                              | v3                                        |
-| `listNamespaces()` (and `registerNamespace()`)         | v3 setup                                  |
-| `replicaTarget()` and `replicaPaths()`                 | only S3 or GCS, both or neither           |
+| Member                                                 | Needed for                                           |
+| ------------------------------------------------------ | ---------------------------------------------------- |
+| `createLock`, `createVerifier`, `resolveDatastorePath` | every datastore                                      |
+| `createSyncService` with `fetchContent`                | v3 setup's check for v2 data                         |
+| `controlPlaneStore()` with `putIfAbsent`               | v3 (namespace binding), v2 serve state, signal waits |
+| `datastoreControlPlaneStore()`, writable               | v3                                                   |
+| `datastoreWideLease: true`                             | v3                                                   |
+| `storage()` (`storage/1`)                              | v3                                                   |
+| `listNamespaces()` (and `registerNamespace()`)         | v3 setup                                             |
+| `replicaTarget()` and `replicaPaths()`                 | only S3 or GCS, both or neither                      |
 
 Swamp refuses a provider that declares one of `replicaTarget()` and
 `replicaPaths()` without the other: "declare both replicaTarget() and
@@ -93,8 +93,18 @@ Rules every backend meets:
 3. **Literal prefixes:** a store that lists with regular expressions escapes the
    prefix (keys contain `.`).
 
-The same guarantees apply to the sync service's `controlPlaneStore()`, which is
-scoped to the bound namespace.
+**The sync service's `controlPlaneStore()`** is required too, even for a
+datastore that will only ever be v3, with the same guarantees and this binding:
+
+- **Before the service is bound:** it reads and writes the datastore-wide
+  `_control/` records, the same ones `datastoreControlPlaneStore()` sees.
+- **After a `pullChanged` or `pushChanged` with `options.namespace` binds it:**
+  it reads and writes that namespace's own records, apart from the
+  datastore-wide ones.
+- **The datastore-wide store** never sees namespaced records.
+- **It needs no `capabilities().controlPlane: true`.**
+
+`assertV3HostingConformance` checks this binding.
 
 Sketches:
 
@@ -220,8 +230,10 @@ For an extension on MongoDB (a replica set), per tenant:
   - `putIfAbsent` is `insertOne`, with duplicate key `11000` meaning `false`;
   - `put` is `replaceOne` with `upsert: true`;
   - `list` is an anchored `_id` regex on the escaped prefix;
-  - every operation uses `writeConcern: {w: "majority"}` and
-    `readConcern: "majority"`.
+  - set `writeConcern: {w: "majority"}` and `readConcern: "majority"` on the
+    collection;
+  - the sync service's bound store keeps a namespace's records under
+    `ns/<namespace>/` in the same collection.
 - **Storage:**
   - a collection of
     `{_id: "<ns>/<sha256>", ns, sha, data: Binary, lastModified}` indexed on
@@ -230,6 +242,7 @@ For an extension on MongoDB (a replica set), per tenant:
   - reject document-too-large (`10334`), never skip it.
 - **Namespaces:** control-plane records `namespaces/<slug>`, created with
   `insertOne`.
+- **`fetchContent`:** read the path document, then its blob.
 - **Retryable errors:** map `NotWritablePrimary`, the `RetryableWriteError` and
   `TransientTransactionError` labels, `11600` and `11602` to `status: 503`, and
   throttling to `429`.
