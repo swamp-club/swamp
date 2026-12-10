@@ -2052,10 +2052,15 @@ it fetches the pinned version and checksum, opens no lockfile transaction,
 needs no writer lease and keeps the pinned entries as they are. A follower
 therefore restores while the leader holds the lease. The restore runs before the
 boot workflow scan, so the extension's workflows are found from the first
-request. A failed restore is a warning and serve still boots. After boot, an
-auto-resolver install also rescans extension workflow dirs (`setAfterInstall`),
-so a workflow from an extension installed for one of its behavior types becomes
-findable without a reload.
+request. Serve does not listen until the restore ends, so every registry request
+it makes shares one deadline (`PINNED_RESTORE_DEADLINE_MS`, 20 seconds): an
+unreachable or hanging registry delays boot by that much however many
+extensions are missing, rather than by a retry budget for each. A failed or
+timed-out restore is a warning and serve still boots. The registry is asked
+even for an archive already in the local cache, since its checksum answer is the
+access and yank check. After boot, an auto-resolver install also rescans
+extension workflow dirs (`setAfterInstall`), so a workflow from an extension
+installed for one of its behavior types becomes findable without a reload.
 
 **Rolling restart.** On SIGTERM an instance stops accepting triggers: `/ready`
 returns 503 `shutting_down`, webhook deliveries get 503 with `Retry-After: 5`,

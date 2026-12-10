@@ -583,43 +583,69 @@ export async function restoreAbsentPinnedExtensions(
   return names;
 }
 
+// boot waits for the restore before it listens, so an unreachable registry may
+// cost this much in all, never a retry budget per extension
+export const PINNED_RESTORE_DEADLINE_MS = 20_000;
+
 /** no lockfile transaction: it takes no global lock or writer lease and publishes nothing */
 export function createPinnedExtensionInstaller(
   repoDir: string,
   lockfilePath: string,
+  deadlineMs = PINNED_RESTORE_DEADLINE_MS,
 ): (names: ReadonlySet<string>) => Promise<ExtensionInstallData> {
   return async (names) => {
     const logger = getSwampLogger(["serve", "extension", "restore"]);
-    const deps = await createExtensionInstallDeps(repoDir, logger, {
-      lockfilePath,
-    });
-    let result: ExtensionInstallData | undefined;
-    await consumeStream(
-      extensionInstall(createLibSwampContext({ logger }), {
-        ...deps,
-        refreshFromDatastore: false,
-        onlyNames: names,
-        keepLockfileEntries: true,
-      }),
-      {
-        resolving: () => {},
-        installing: () => {},
-        migrating: () => {},
-        "orphans-pruned": () => {},
-        completed: (e) => {
-          result = e.data;
-        },
-        error: (e) => {
-          throw e.error;
-        },
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), deadlineMs);
+    try {
+      return await installPinned(repoDir, lockfilePath, names, deadline.signal);
+    } finally {
+      clearTimeout(timer);
+      if (deadline.signal.aborted) {
+        logger
+          .warn`Stopped restoring pinned extensions after ${deadlineMs} ms: the registry did not answer in time, so serve boots without them`;
+      }
+    }
+  };
+}
+
+async function installPinned(
+  repoDir: string,
+  lockfilePath: string,
+  names: ReadonlySet<string>,
+  signal: AbortSignal,
+): Promise<ExtensionInstallData> {
+  const logger = getSwampLogger(["serve", "extension", "restore"]);
+  const deps = await createExtensionInstallDeps(repoDir, logger, {
+    lockfilePath,
+    signal,
+  });
+  let result: ExtensionInstallData | undefined;
+  await consumeStream(
+    extensionInstall(createLibSwampContext({ logger }), {
+      ...deps,
+      refreshFromDatastore: false,
+      onlyNames: names,
+      keepLockfileEntries: true,
+    }),
+    {
+      resolving: () => {},
+      installing: () => {},
+      migrating: () => {},
+      "orphans-pruned": () => {},
+      completed: (e) => {
+        result = e.data;
       },
-    );
-    return result ?? {
-      entries: [],
-      installed: 0,
-      migrated: 0,
-      upToDate: 0,
-      failed: 0,
-    };
+      error: (e) => {
+        throw e.error;
+      },
+    },
+  );
+  return result ?? {
+    entries: [],
+    installed: 0,
+    migrated: 0,
+    upToDate: 0,
+    failed: 0,
   };
 }

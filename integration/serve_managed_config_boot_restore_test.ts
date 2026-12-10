@@ -256,3 +256,75 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name:
+    "serve boot restore: a registry that never answers costs one deadline for every missing extension, and serve boots without them",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const archives = new Map([[V1, await buildArchive()]]);
+    await withPulledExtension(archives, async (repos, datastorePath) => {
+      await bootSecondCheckout(repos, datastorePath);
+      const lockfilePath = swampPath(
+        repos.repoB,
+        "config",
+        "upstream_extensions.json",
+      );
+      const second = `${EXTENSION}-two`;
+      const entries = JSON.parse(await Deno.readTextFile(lockfilePath));
+      entries[second] = {
+        ...entries[EXTENSION],
+        files: entries[EXTENSION].files.map((f: string) =>
+          f.replace("boot-restore", "boot-restore-two")
+        ),
+      };
+      await Deno.writeTextFile(lockfilePath, JSON.stringify(entries, null, 2));
+
+      const signals: boolean[] = [];
+      const blackhole = (request: Request) =>
+        new Promise<Response>((_, reject) => {
+          signals.push(request.signal.aborted);
+          if (request.signal.aborted) {
+            reject(request.signal.reason);
+            return;
+          }
+          request.signal.addEventListener(
+            "abort",
+            () => reject(request.signal.reason),
+          );
+        });
+      const { result: tried } = await withMockedFetch(
+        blackhole,
+        () =>
+          restoreAbsentPinnedExtensions({
+            repoDir: repos.repoB,
+            lockfilePath,
+            localLockfilePath: undefined,
+            install: createPinnedExtensionInstaller(
+              repos.repoB,
+              lockfilePath,
+              50,
+            ),
+          }),
+      );
+
+      assertEquals([...tried].sort(), [EXTENSION, second].sort());
+      assert(signals.length > 0);
+      // a hung request ends only by the deadline, so it is the only one ever
+      // started before it
+      assert(signals.filter((s) => !s).length <= 1);
+      assertEquals(await exists(extensionRoot(repos.repoB)), false);
+    });
+  },
+});
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await Deno.lstat(path);
+    return true;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+}
