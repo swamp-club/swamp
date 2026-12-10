@@ -718,6 +718,22 @@ export class YamlDefinitionRepository implements DefinitionRepository {
     index: DefinitionNameIndex,
     name: string,
   ): Promise<{ definition: Definition; type: ModelType } | null> {
+    const found = await this.lookUpInIndex(index, name, async () => {
+      if (
+        this.secondaryBaseDir && this.unreadableContent &&
+        isFilenameSafeDefinitionName(name)
+      ) {
+        await this.throwIfUnreadableByName(this.secondaryBaseDir, name);
+      }
+    });
+    return found && { definition: found.definition, type: found.type };
+  }
+
+  private async lookUpInIndex(
+    index: DefinitionNameIndex,
+    name: string,
+    onMiss?: () => Promise<void>,
+  ): Promise<NamedDefinitionMatch | null> {
     const lookup = startDiagnosticPhase("definition_lookup", {
       "swamp.diagnostic.lookup_method": "global_index",
     });
@@ -740,12 +756,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           }
           return match;
         }
-        if (
-          this.secondaryBaseDir && this.unreadableContent &&
-          isFilenameSafeDefinitionName(name)
-        ) {
-          await this.throwIfUnreadableByName(this.secondaryBaseDir, name);
-        }
+        await onMiss?.();
         return null;
       });
       lookup.attributes({
@@ -757,7 +768,7 @@ export class YamlDefinitionRepository implements DefinitionRepository {
           : "auto",
       });
       lookup.end();
-      return found && { definition: found.definition, type: found.type };
+      return found;
     } catch (error) {
       lookup.fail(error);
       throw error;
@@ -778,22 +789,18 @@ export class YamlDefinitionRepository implements DefinitionRepository {
   }
 
   // the index answers primary definitions first, so an auto-definition as its
-  // first match means no primary definition has the name
+  // first match means no primary definition has the name; a models/ file
+  // rewritten in place to declare it is seen once its directory changes
   private async findByNamePrimaryFromIndex(
     name: string,
   ): Promise<{ definition: Definition; type: ModelType } | null> {
     if (!this.nameIndex) return await this.findByNamePrimary(name);
     const hinted = await this.readPrimaryHint(name);
     if (hinted) return hinted;
-    const match = await this.nameIndex.findByName(name);
-    if (!match?.primary) return null;
-    this.idToActualPath.set(match.definition.id as DefinitionId, match.path);
-    this.globalNameToActualPath.set(name, {
-      path: match.path,
-      pathSegments: match.segments,
-      primary: true,
-    });
-    return { definition: match.definition, type: match.type };
+    const match = await this.lookUpInIndex(this.nameIndex, name);
+    return match?.primary
+      ? { definition: match.definition, type: match.type }
+      : null;
   }
 
   private async findByNamePrimary(

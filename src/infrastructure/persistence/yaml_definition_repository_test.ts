@@ -4896,3 +4896,53 @@ Deno.test("YamlDefinitionRepository.isAutoDefinition: with a name index attached
     assert((viaIndex.filesRead ?? 0) <= 1);
   });
 });
+
+Deno.test("YamlDefinitionRepository.isAutoDefinition: inside a diagnostic area, a check through the name index is a definition_lookup phase, and a primary hint answers the next one without a phase", async () => {
+  await withTempDir(async (dir) => {
+    const primary = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, "models"),
+      false,
+    );
+    const auto = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, ".swamp", "auto-definitions"),
+      false,
+    );
+    const authored = createTestDefinition("authored");
+    const generated = createTestDefinition("generated");
+    await primary.save(testType, authored);
+    await auto.save(testType, generated);
+    const unsaved = createTestDefinition("unsaved");
+    const { repo } = indexedRepository(dir);
+
+    await withObservedSpans(async (spans) => {
+      await withDiagnosticArea("enrollment", async () => {
+        assertEquals(await repo.isAutoDefinition(authored, testType), false);
+        assertEquals(await repo.isAutoDefinition(generated, testType), true);
+        assertEquals(await repo.isAutoDefinition(unsaved, testType), true);
+        assertEquals(await repo.isAutoDefinition(authored, testType), false);
+      });
+      const lookups = diagnosticPhases(spans, "definition_lookup");
+      assertEquals(
+        lookups.map((p) => [
+          p.attributes["swamp.diagnostic.lookup_method"],
+          p.attributes["swamp.diagnostic.hit"],
+          p.attributes["swamp.diagnostic.source"],
+        ]),
+        [
+          ["global_index", true, "primary"],
+          ["global_index", true, "auto"],
+          ["global_index", false, "none"],
+        ],
+      );
+      const scans = diagnosticPhases(spans, "definition_scan");
+      assertEquals(scans.length, 3);
+      for (const [i, scan] of scans.entries()) {
+        assert(isChildOf(scan, lookups[i]));
+      }
+    });
+  });
+});
