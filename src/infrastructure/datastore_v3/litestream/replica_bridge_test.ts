@@ -387,7 +387,6 @@ Deno.test("ReplicaBridge: dropping a compacted file keeps the chunk the covering
   });
 });
 
-/** the rig, with one hook run once, the first time the storage answers has or get */
 function racingRig(): Rig & { onFirstRead(hook: () => Promise<void>): void } {
   const base = rig();
   let hook: (() => Promise<void>) | undefined;
@@ -535,5 +534,61 @@ Deno.test("ReplicaBridge: hydrate refuses a record whose name would leave the li
     const written: string[] = [];
     for await (const e of Deno.readDir(b)) written.push(e.name);
     assertEquals(written, [], "nothing was written");
+  });
+});
+
+Deno.test({
+  name:
+    "ReplicaBridge: a file shipped before is not read again by a later sync, in this process or the next",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await withDirs(async (a) => {
+      const r = rig();
+      const rel = "ltx/9/0000000000000001-0000000000000005.ltx";
+      await writeReplicaFile(a, 1, rel, bytesOf(400, 40));
+      await new ReplicaBridge(r, a).ship(1, signal());
+      const path = join(a, "_litestream", "000000000001", ...rel.split("/"));
+      const { mtime } = await Deno.stat(path);
+      await Deno.chmod(path, 0o000);
+      try {
+        await Deno.utime(path, mtime!, mtime!);
+        // a read would now fail: both ships skip it by its size and mtime
+        await new ReplicaBridge(r, a).ship(1, signal());
+      } finally {
+        await Deno.chmod(path, 0o644);
+      }
+    });
+  },
+});
+
+Deno.test("ReplicaBridge: a record naming a chunk that is not a hash is refused, and never reaches storage", async () => {
+  await withDirs(async (a, b) => {
+    const r = rig();
+    const key = "replica/lineages/000000000003/ltx/0/x.ltx";
+    await r.controlPlane.put(
+      key,
+      new TextEncoder().encode(JSON.stringify({
+        v: 1,
+        size: 1,
+        sha256: "0".repeat(64),
+        chunks: ["../_default/" + "a".repeat(64)],
+      })),
+    );
+    await assertRejects(
+      () => new ReplicaBridge(r, b).hydrate(3, signal()),
+      Error,
+      "not readable",
+    );
+    r.ops.length = 0;
+    await assertRejects(
+      () =>
+        new ReplicaBridge(r, a).pathStore().removePath(
+          "000000000003",
+          signal(),
+        ),
+      Error,
+      "not readable",
+    );
+    assertEquals(r.ops.filter((op) => op.startsWith("delete ")), []);
   });
 });

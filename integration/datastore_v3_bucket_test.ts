@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { CustomDatastoreConfig } from "../src/domain/datastore/datastore_config.ts";
+import { V3HostingUnsupportedError } from "../src/domain/datastore/v3_hosting.ts";
 import { logBucketWriteRetriesAt } from "../src/infrastructure/datastore_v3/bucket_write_retry.ts";
 import "../src/domain/models/models.ts";
 import { readModelStateDir } from "../src/infrastructure/datastore_v3/record_path_guard.ts";
@@ -2280,4 +2282,38 @@ Deno.test({
       assertEquals(errorOf(await setupBucket(repoDir, bucket)), undefined);
     });
   },
+});
+
+Deno.test("v3 bucket: opening a datastore whose extension cannot host v3 refuses before anything is written to it, naming what v3 needs (swamp-club#5658)", async () => {
+  const root = await Deno.realPath(
+    await Deno.makeTempDir({ dir: "/tmp", prefix: "swamp-v3-unhosted-" }),
+  );
+  // a control plane and a lease, but no storage(): not a v3 host
+  const remote = createInMemoryRemote({ controlPlane: true });
+  const type = registerTestDatastoreType(remote, { datastoreWideLease: true });
+  try {
+    const repoDir = join(root, "repo");
+    await initRepo(repoDir);
+    await assertRejects(
+      () =>
+        v3DatastoreConfigOf(repoDir, {
+          type: type.typeName,
+          config: {},
+          format: 3,
+        } as CustomDatastoreConfig),
+      V3HostingUnsupportedError,
+      "storage()",
+    );
+    assertEquals(
+      [...remote.controlPlaneRecords().keys()].filter((key) =>
+        key.includes("replica/")
+      ),
+      [],
+      "no replica identity was written",
+    );
+  } finally {
+    resetV3BucketBindingsForTesting();
+    type.dispose();
+    await Deno.remove(root, { recursive: true }).catch(() => {});
+  }
 });

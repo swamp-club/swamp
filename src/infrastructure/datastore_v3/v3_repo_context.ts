@@ -35,6 +35,7 @@ import {
   resolveLockTimeoutMs,
 } from "../../domain/datastore/datastore_config.ts";
 import {
+  assertV3BucketHost,
   bindV3BucketDatastore,
   boundV3BucketLocation,
   v3BucketBindingAt,
@@ -251,6 +252,8 @@ export async function v3DatastoreConfigOf(
   const bound = boundV3BucketLocation(config);
   if (bound !== undefined) return bound;
   const provider = await resolveCustomProvider(config);
+  // refused before anything is read or written in the user's datastore
+  assertV3BucketHost(provider, config.type);
   // the identity is read before the synchronous bind, which keys the copy by it
   const bridgeIdentity = bridgesV3Replica(provider)
     ? await ensureReplicaIdentity(

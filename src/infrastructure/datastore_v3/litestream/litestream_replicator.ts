@@ -110,7 +110,6 @@ export interface ReplicatorTimings {
   readonly probeMs: number;
   readonly pollMs: number;
   readonly verifyIntervalMs?: number;
-  /** a bridged replica's full re-download verify */
   readonly bridgeFullVerifyIntervalMs?: number;
 }
 
@@ -176,11 +175,9 @@ export interface ReplicaShipper {
     fence: number,
     signal: AbortSignal,
   ): Promise<string | undefined>;
-  /** the stored lineage, every byte checked, into a scratch local replica */
   hydrateInto(fence: number, root: string, signal: AbortSignal): Promise<void>;
 }
 
-/** a full re-download verify of a bridged replica, beside the cheap completeness check */
 export const BRIDGE_FULL_VERIFY_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const BRIDGE_COMPLETENESS_INTERVAL_MS = 15 * 60 * 1000;
 

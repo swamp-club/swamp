@@ -54,6 +54,8 @@ export class ReplicaBridgeError extends Error {
   }
 }
 
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -115,6 +117,33 @@ const SNAPSHOT_LEVEL = 9;
  */
 export class ReplicaBridge {
   readonly #shipped = new Map<number, Map<string, string>>();
+  /**
+   * size and mtime of each file as shipped: Litestream never rewrites an LTX
+   * file, so a match is skipped without reading or hashing it
+   */
+  readonly #stamps = new Map<number, Map<string, string>>();
+
+  #stampsPath(fence: number): string {
+    return join(this.localRoot, `shipped-${padFence(fence)}.json`);
+  }
+
+  async #stampsOf(fence: number): Promise<Map<string, string>> {
+    let stamps = this.#stamps.get(fence);
+    if (stamps !== undefined) return stamps;
+    stamps = new Map();
+    try {
+      const saved = JSON.parse(
+        await Deno.readTextFile(this.#stampsPath(fence)),
+      ) as Record<string, unknown>;
+      for (const [rel, stamp] of Object.entries(saved)) {
+        if (typeof stamp === "string") stamps.set(rel, stamp);
+      }
+    } catch {
+      // none saved: every file is read once
+    }
+    this.#stamps.set(fence, stamps);
+    return stamps;
+  }
   /** shipping and removal never overlap: a removal must not delete a chunk a ship just put */
   #serial: Promise<unknown> = Promise.resolve();
 
@@ -163,16 +192,17 @@ export class ReplicaBridge {
     const bytes = await this.stores.controlPlane.get(key);
     if (bytes === null) return undefined;
     const parsed = JSON.parse(decoder.decode(bytes)) as FileRecord;
+    // records are shared data: a chunk name reaches storage only as a hash
     if (
       parsed.v !== 1 || typeof parsed.sha256 !== "string" ||
-      !Array.isArray(parsed.chunks)
+      !SHA256_HEX.test(parsed.sha256) || !Array.isArray(parsed.chunks) ||
+      !parsed.chunks.every((c) => typeof c === "string" && SHA256_HEX.test(c))
     ) {
       throw new ReplicaBridgeError(`The replica record ${key} is not readable`);
     }
     return parsed;
   }
 
-  /** every local file of the lineage not yet shipped, oldest name first */
   ship(fence: number, signal: AbortSignal): Promise<void> {
     return this.#exclusive(() => this.#ship(fence, signal));
   }
@@ -194,28 +224,50 @@ export class ReplicaBridge {
       const position = ltxPosition(rel);
       return position === undefined || position.level === 0;
     };
-    for (const file of files.filter((f) => isLevelZero(f.rel))) {
-      await this.#shipFile(fence, index, file, signal);
-    }
+    const stamps = await this.#stampsOf(fence);
     try {
-      for (const file of files.filter((f) => !isLevelZero(f.rel))) {
-        await this.#shipFile(fence, index, file, signal);
+      for (const file of files.filter((f) => isLevelZero(f.rel))) {
+        await this.#shipFile(fence, index, stamps, file, signal);
       }
-    } catch (error) {
-      if (signal.aborted) return;
-      throw error;
+      try {
+        for (const file of files.filter((f) => !isLevelZero(f.rel))) {
+          await this.#shipFile(fence, index, stamps, file, signal);
+        }
+      } catch (error) {
+        if (signal.aborted) return;
+        throw error;
+      }
+      await this.#dropCovered(fence, index, present, signal);
+    } finally {
+      for (const rel of [...stamps.keys()]) {
+        if (!present.has(rel)) stamps.delete(rel);
+      }
+      await Deno.mkdir(this.localRoot, { recursive: true });
+      await Deno.writeTextFile(
+        this.#stampsPath(fence),
+        JSON.stringify(Object.fromEntries(stamps)),
+      );
     }
-    await this.#dropCovered(fence, index, present, signal);
   }
 
   /** chunks already stored are not put again, so an interrupted upload resumes */
   async #shipFile(
     fence: number,
     index: Map<string, string>,
+    stamps: Map<string, string>,
     file: { readonly path: string; readonly rel: string },
     signal: AbortSignal,
   ): Promise<void> {
     signal.throwIfAborted();
+    let info: Deno.FileInfo;
+    try {
+      info = await Deno.stat(file.path);
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return;
+      throw error;
+    }
+    const stamp = `${info.size}:${info.mtime?.getTime() ?? 0}`;
+    if (index.has(file.rel) && stamps.get(file.rel) === stamp) return;
     let bytes: Uint8Array;
     try {
       bytes = await Deno.readFile(file.path);
@@ -225,7 +277,10 @@ export class ReplicaBridge {
       throw error;
     }
     const sha = await sha256Hex(bytes);
-    if (index.get(file.rel) === sha) return;
+    if (index.get(file.rel) === sha) {
+      stamps.set(file.rel, stamp);
+      return;
+    }
     const size = this.#chunkBytes();
     const parts: { sha: string; part: Uint8Array }[] = [];
     for (let at = 0; at < bytes.byteLength || at === 0; at += size) {
@@ -254,6 +309,7 @@ export class ReplicaBridge {
       encoder.encode(JSON.stringify(record)),
     );
     index.set(file.rel, sha);
+    stamps.set(file.rel, stamp);
   }
 
   /**
@@ -319,7 +375,6 @@ export class ReplicaBridge {
     }
   }
 
-  /** brings the lineage's shipped files into the local replica, checking every byte */
   async hydrate(fence: number, signal: AbortSignal): Promise<void> {
     const dir = this.#fenceDir(fence);
     const prefix = this.#prefix(fence);
@@ -439,7 +494,6 @@ export class ReplicaBridge {
     }`;
   }
 
-  /** the whole lineage as stored, every byte checked, into another local replica */
   async hydrateInto(
     fence: number,
     root: string,
@@ -448,7 +502,6 @@ export class ReplicaBridge {
     await new ReplicaBridge(this.stores, root).hydrate(fence, signal);
   }
 
-  /** lineage collection and the restore watch, as a bucket provider's store */
   pathStore(): ReplicaPathStore {
     return {
       list: async (signal) => {
@@ -475,6 +528,8 @@ export class ReplicaBridge {
           )
         );
         this.#shipped.delete(Number(fence));
+        this.#stamps.delete(Number(fence));
+        await Deno.remove(this.#stampsPath(Number(fence))).catch(() => {});
         await Deno.remove(join(this.localRoot, "_litestream", fence), {
           recursive: true,
         }).catch((error) => {
