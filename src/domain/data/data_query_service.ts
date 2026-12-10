@@ -263,6 +263,29 @@ function yieldToEventLoop(): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
+// a turn back within the larger of this and twice the timer's floor found
+// nothing else queued; a coarse platform timer must not read as load
+const RESUME_IDLE_FLOOR_MS = 6;
+// a walk yields at most this long in a row, so it finishes on a busy server
+const DEFAULT_MATCH_YIELD_CAP_MS = 100;
+// the shortest turn measured in this process: the platform timer's floor,
+// which it only approaches from above, so a walk starting under load knows idle
+let timerFloorMs = Infinity;
+
+// yields until a turn comes back fast, so queued requests run before the next
+// slice
+async function yieldUntilDrained(capMs: number): Promise<void> {
+  const started = performance.now();
+  while (true) {
+    const before = performance.now();
+    await yieldToEventLoop();
+    const back = performance.now() - before;
+    timerFloorMs = Math.min(timerFloorMs, back);
+    if (back <= Math.max(RESUME_IDLE_FLOOR_MS, 2 * timerFloorMs)) return;
+    if (performance.now() - started >= capMs) return;
+  }
+}
+
 type NamedRow = Pick<
   CatalogRow,
   "namespace" | "type_normalized" | "model_id" | "data_name"
@@ -447,6 +470,8 @@ export interface DataQueryServiceOptions {
   localCacheComplete?: boolean;
   /** tests pass 0 to yield after every row */
   matchSliceMs?: number;
+  /** tests raise it so coarse timers cannot cut a drain short */
+  matchYieldCapMs?: number;
 }
 
 function nameKeyOf(row: NamedRow): string {
@@ -492,6 +517,7 @@ export class DataQueryService {
   private readonly localCacheComplete: boolean;
   private staleIdleUntil = 0;
   private readonly matchSliceMs: number;
+  private readonly matchYieldCapMs: number;
 
   constructor(
     private readonly catalogStore: CatalogStore,
@@ -502,6 +528,8 @@ export class DataQueryService {
     this.backfill = options?.backfill ?? true;
     this.localCacheComplete = options?.localCacheComplete ?? false;
     this.matchSliceMs = options?.matchSliceMs ?? DEFAULT_MATCH_SLICE_MS;
+    this.matchYieldCapMs = options?.matchYieldCapMs ??
+      DEFAULT_MATCH_YIELD_CAP_MS;
     this.queryEnv = createQueryEnvironment();
   }
 
@@ -1605,7 +1633,7 @@ export class DataQueryService {
     while (!step.done) {
       if (step.value === ROWS_READ) snapshot?.[Symbol.dispose]();
       if (snapshot && performance.now() - sliceStart >= this.matchSliceMs) {
-        await yieldToEventLoop();
+        await yieldUntilDrained(this.matchYieldCapMs);
         sliceStart = performance.now();
       }
       step = steps.next();

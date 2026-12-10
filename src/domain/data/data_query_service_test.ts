@@ -8990,3 +8990,115 @@ Deno.test("DataQueryService.query: a broad query arriving during a WAL drain wai
     assertEquals(typeof waited, "number");
   });
 });
+
+function occupyLoop(ms: number): void {
+  const until = performance.now() + ms;
+  while (performance.now() < until) {
+    // busy-wait
+  }
+}
+
+function recordRows(catalog: CatalogStore, events: string[]): void {
+  spyRowSources(catalog, (source) => {
+    const original = source.iterateFiltered.bind(source);
+    source.iterateFiltered = function* (where, params) {
+      for (const row of original(where, params)) {
+        events.push("row");
+        yield row;
+      }
+    };
+  });
+}
+
+// far longer than any platform's idle turn, so each one reads as other work
+const TASK_MS = 60;
+
+function queueTasks(count: number, events: string[]): Promise<void> {
+  return new Promise((resolve) => {
+    const run = (left: number) => {
+      if (left === 0) return resolve();
+      setTimeout(() => {
+        occupyLoop(TASK_MS);
+        events.push("task");
+        run(left - 1);
+      }, 0);
+    };
+    run(count);
+  });
+}
+
+function setupDrainTest(): ReturnType<typeof setupYieldingTest> {
+  const t = setupYieldingTest();
+  const service = new DataQueryService(
+    t.catalog,
+    new FileSystemUnifiedDataRepository(t.dir, undefined, t.catalog),
+    { matchSliceMs: 0, matchYieldCapMs: 10_000 },
+  );
+  return { ...t, service };
+}
+
+Deno.test("DataQueryService.query: between slices a broad query waits for queued work to run before it takes its next row", async () => {
+  using t = setupDrainTest();
+  seedItems(t.catalog, 5);
+  // an idle query measures the platform timer this test judges idle by
+  await t.service.query('name != ""', { select: "name" });
+  const events: string[] = [];
+  recordRows(t.catalog, events);
+
+  const tasks = queueTasks(3, events);
+  const results = await t.service.query('name != ""', { select: "name" });
+  await tasks;
+
+  assertEquals(results.length, 5);
+  assertEquals(events.slice(0, 5), ["row", "task", "task", "task", "row"]);
+});
+
+Deno.test("DataQueryService.query: a broad query that starts while queued work runs still lets it go first", async () => {
+  using t = setupDrainTest();
+  seedItems(t.catalog, 5);
+  await t.service.query('name != ""', { select: "name" });
+  const events: string[] = [];
+  recordRows(t.catalog, events);
+
+  let query: Promise<unknown[]> | undefined;
+  const tasks = new Promise<void>((resolve) => {
+    setTimeout(() => {
+      occupyLoop(TASK_MS);
+      events.push("task");
+      query = t.service.query('name != ""', { select: "name" });
+      queueTasks(2, events).then(resolve);
+    }, 0);
+  });
+  await tasks;
+  const results = await query!;
+
+  assertEquals(results.length, 5);
+  assertEquals(events.slice(0, 5), ["task", "row", "task", "task", "row"]);
+});
+
+Deno.test("DataQueryService.query: under queued work that never ends a broad query still finishes", async () => {
+  using t = setupYieldingTest();
+  seedItems(t.catalog, 3);
+  await t.service.query('name != ""', { select: "name" });
+  const events: string[] = [];
+  recordRows(t.catalog, events);
+
+  let done = false;
+  const endless = new Promise<void>((resolve) => {
+    const run = () =>
+      setTimeout(() => {
+        if (done) return resolve();
+        occupyLoop(TASK_MS);
+        events.push("task");
+        run();
+      }, 0);
+    run();
+  });
+  const results = await t.service.query('name != ""', { select: "name" });
+  done = true;
+  await endless;
+
+  assertEquals(results.length, 3);
+  assertEquals(events.filter((event) => event === "row").length, 3);
+  assert(events.filter((event) => event === "task").length > 0);
+});

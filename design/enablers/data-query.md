@@ -1102,6 +1102,20 @@ other serve requests run during a broad query; each yield costs a clamped timer
 turn, which is why the slice is not shorter. The snapshot is released when the
 rows are read, before hydration, which reads files only.
 
+A single turn between slices is not enough: the walk then holds about 90% of
+the loop, and with steady traffic beside it the other requests queue, as any
+queue near saturation does (a 1 s tail at about 80 requests a second). So after
+a slice the walk keeps yielding while its turns come back late, which means
+other work ran in them, and takes its next slice once a turn comes back fast or
+once it has yielded for 100 ms in a row. "Fast" is within twice the shortest
+turn the process has measured, never under 6 ms: the shortest turn is the
+platform timer's floor, so a coarse timer reads as idle, and a walk that starts
+under load judges by what earlier quiet moments measured. An idle server pays
+nothing extra. Under sustained load a broad query gets at least about a sixth of
+the loop, so it can take up to about six times longer and holds its snapshot
+that long; two broad walks running together count each other's slices as other
+work, so they share the loop unevenly while their combined throughput is kept.
+
 The snapshot is what makes yielding safe. Reading the live connection between
 yields could see a replaced row twice (`INSERT OR REPLACE` gives it a new
 rowid, so neither offset nor rowid paging is stable) or two latest versions of
