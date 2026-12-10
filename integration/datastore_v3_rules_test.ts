@@ -258,6 +258,7 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   "src/libswamp/repo/init.ts -> src/infrastructure/datastore_v3/record_path_guard.ts",
   "src/libswamp/repo/init.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
   // a clone's missing repo-local v3 log is created on first open
+  "src/infrastructure/persistence/datastore_format_guard.ts -> src/infrastructure/datastore_v3/record_path_guard.ts",
   "src/infrastructure/persistence/datastore_format_guard.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
   // swamp-club#3534: and on a bucket, after checking the provider can host
   // v3 here and the target is new and empty.

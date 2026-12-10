@@ -20,6 +20,7 @@
 import { getLogger } from "@logtape/logtape";
 import { isAbsolute, join, resolve, SEPARATOR } from "@std/path";
 import {
+  CATALOG_FILES,
   type DatastoreConfig,
   isCustomDatastoreConfig,
 } from "../../domain/datastore/datastore_config.ts";
@@ -60,6 +61,11 @@ import {
 } from "./datastore_extension_version.ts";
 import { resolveCustomProvider } from "./datastore_global_lock.ts";
 import { initializeV3Datastore } from "../datastore_v3/v3_datastore.ts";
+import { isCheckoutLocalKey } from "../datastore_v3/record_path_guard.ts";
+import {
+  checkoutRecordSubdirs,
+  hasDatastoreRecords,
+} from "./datastore_records.ts";
 import { VERSION } from "../runtime/build_info.ts";
 
 /**
@@ -149,6 +155,17 @@ async function createMissingRepoLocalV3(
     for await (const _ of Deno.readDir(target)) return;
   } catch (error) {
     if (!(error instanceof Deno.errors.NotFound)) return;
+  }
+  // records with no log behind them are a lost datastore, refused as missing
+  if (
+    await hasDatastoreRecords(
+      swampDir,
+      checkoutRecordSubdirs(),
+      CATALOG_FILES,
+      isCheckoutLocalKey,
+    )
+  ) {
+    return;
   }
   await initializeV3Datastore(target, VERSION, {
     adoptConcurrentMarker: { markerSeen: "absent" },

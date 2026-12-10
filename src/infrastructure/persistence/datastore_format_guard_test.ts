@@ -744,3 +744,30 @@ Deno.test("ensureSupportedDatastoreFormat: a clone missing the v3 log kept in it
     assertEquals(created, false);
   });
 });
+
+Deno.test("ensureSupportedDatastoreFormat: a checkout that holds records but lost its own v3 log is refused, never given a new empty one", async () => {
+  await withTempDir(async (dir) => {
+    const repo = join(dir, "repo");
+    const record = join(repo, ".swamp", "data", "some", "record.yaml");
+    await Deno.mkdir(join(record, ".."), { recursive: true });
+    await Deno.writeTextFile(record, "x: 1\n");
+    const local = join(repo, ".swamp", "commits");
+    await assertRejects(
+      () =>
+        ensureSupportedDatastoreFormat(repo, {
+          type: "filesystem",
+          path: local,
+          format: 3,
+        }),
+      DatastoreFormatMismatchError,
+    );
+    let created = true;
+    try {
+      await Deno.stat(local);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+      created = false;
+    }
+    assertEquals(created, false);
+  });
+});

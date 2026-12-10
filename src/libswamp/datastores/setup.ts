@@ -383,6 +383,28 @@ export interface DatastoreSetupDeps {
   ) => Promise<BucketControlPlane>;
 }
 
+/** the move off an empty v3 datastore carries no control plane, so it never drops one */
+async function localPlaneLeftBehind(
+  repoDir: string,
+): Promise<DatastoreSetupEvent | undefined> {
+  const dir = swampPath(repoDir);
+  const keys = (await sourceControlKeys(dir)).carried;
+  if (keys.length === 0) return undefined;
+  return {
+    kind: "error",
+    error: {
+      code: "datastore_control_plane_not_carried",
+      message: `${
+        join(dir, "_control")
+      } holds ${keys.length} control-plane keys (${
+        keys.slice(0, 10).join(", ")
+      }${
+        keys.length > 10 ? ", …" : ""
+      }) that moving off this v3 datastore would leave behind. Moving them comes with v3 datastore migration; until then this repository stays on its v3 datastore. Nothing was changed.`,
+    },
+  };
+}
+
 const MOVE_OFF_V3_REFUSAL: DatastoreSetupEvent = {
   kind: "error",
   error: {
@@ -435,6 +457,11 @@ export async function* datastoreSetupFilesystem(
           held.release = await deps.holdEmptyV3(input.repoDir);
           if (!held.release) {
             yield MOVE_OFF_V3_REFUSAL;
+            return;
+          }
+          const planeRefusal = await localPlaneLeftBehind(input.repoDir);
+          if (planeRefusal) {
+            yield planeRefusal;
             return;
           }
           input = { ...input, skipMigration: true };
@@ -1308,6 +1335,11 @@ export async function* datastoreSetupExtension(
           held.release = await deps.holdEmptyV3(input.repoDir);
           if (!held.release) {
             yield MOVE_OFF_V3_REFUSAL;
+            return;
+          }
+          const planeRefusal = await localPlaneLeftBehind(input.repoDir);
+          if (planeRefusal) {
+            yield planeRefusal;
             return;
           }
           input = { ...input, skipMigration: true };
