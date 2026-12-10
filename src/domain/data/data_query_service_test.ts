@@ -8991,15 +8991,13 @@ Deno.test("DataQueryService.query: a broad query arriving during a WAL drain wai
   });
 });
 
-/** runs on the event loop for ms, as a queued request's handler would */
 function occupyLoop(ms: number): void {
   const until = performance.now() + ms;
   while (performance.now() < until) {
-    // other work holding the loop
+    // busy-wait
   }
 }
 
-/** records each catalog row a query's walk takes, in event order */
 function recordRows(catalog: CatalogStore, events: string[]): void {
   spyRowSources(catalog, (source) => {
     const original = source.iterateFiltered.bind(source);
@@ -9012,13 +9010,15 @@ function recordRows(catalog: CatalogStore, events: string[]): void {
   });
 }
 
-/** queued tasks, each holding the loop longer than an idle turn */
+// far longer than any platform's idle turn, so each one reads as other work
+const TASK_MS = 60;
+
 function queueTasks(count: number, events: string[]): Promise<void> {
   return new Promise((resolve) => {
     const run = (left: number) => {
       if (left === 0) return resolve();
       setTimeout(() => {
-        occupyLoop(20);
+        occupyLoop(TASK_MS);
         events.push("task");
         run(left - 1);
       }, 0);
@@ -9027,8 +9027,18 @@ function queueTasks(count: number, events: string[]): Promise<void> {
   });
 }
 
+function setupDrainTest(): ReturnType<typeof setupYieldingTest> {
+  const t = setupYieldingTest();
+  const service = new DataQueryService(
+    t.catalog,
+    new FileSystemUnifiedDataRepository(t.dir, undefined, t.catalog),
+    { matchSliceMs: 0, matchYieldCapMs: 10_000 },
+  );
+  return { ...t, service };
+}
+
 Deno.test("DataQueryService.query: between slices a broad query waits for queued work to run before it takes its next row", async () => {
-  using t = setupYieldingTest();
+  using t = setupDrainTest();
   seedItems(t.catalog, 5);
   // an idle query measures the platform timer this test judges idle by
   await t.service.query('name != ""', { select: "name" });
@@ -9044,7 +9054,7 @@ Deno.test("DataQueryService.query: between slices a broad query waits for queued
 });
 
 Deno.test("DataQueryService.query: a broad query that starts while queued work runs still lets it go first", async () => {
-  using t = setupYieldingTest();
+  using t = setupDrainTest();
   seedItems(t.catalog, 5);
   await t.service.query('name != ""', { select: "name" });
   const events: string[] = [];
@@ -9053,7 +9063,7 @@ Deno.test("DataQueryService.query: a broad query that starts while queued work r
   let query: Promise<unknown[]> | undefined;
   const tasks = new Promise<void>((resolve) => {
     setTimeout(() => {
-      occupyLoop(20);
+      occupyLoop(TASK_MS);
       events.push("task");
       query = t.service.query('name != ""', { select: "name" });
       queueTasks(2, events).then(resolve);
@@ -9078,7 +9088,7 @@ Deno.test("DataQueryService.query: under queued work that never ends a broad que
     const run = () =>
       setTimeout(() => {
         if (done) return resolve();
-        occupyLoop(20);
+        occupyLoop(TASK_MS);
         events.push("task");
         run();
       }, 0);
