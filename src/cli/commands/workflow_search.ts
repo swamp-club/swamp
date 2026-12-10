@@ -48,6 +48,7 @@ import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
   emptyWorkflowQuery,
   parseWorkflowQuery,
+  queryNeedsDefinitionTypes,
   workflowQueryTextOf,
 } from "../../domain/workflows/workflow_query.ts";
 import {
@@ -180,11 +181,14 @@ export async function workflowSearchAction(
 
   const deps: WorkflowSearchDeps = {
     findAllWorkflows: () => repo.findAll(),
-    findDefinitions: () =>
-      readDefinitionTypeEntries(repoContext.definitionRepo),
     currentWorkspace: createCurrentWorkspaceLookup(repoDir),
     registeredWorkspaceNames: createRegisteredWorkspaceNamesLookup(),
   };
+  // the picker re-filters as the query is edited, so a uses: typed there needs the types
+  if (picker || queryNeedsDefinitionTypes(parseWorkflowQuery(query ?? ""))) {
+    deps.findDefinitions = () =>
+      readDefinitionTypeEntries(repoContext.definitionRepo);
+  }
 
   const fetchPreview = picker ? createWorkflowFetchPreview(repo) : undefined;
 

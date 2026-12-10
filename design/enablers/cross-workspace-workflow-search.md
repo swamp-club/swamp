@@ -123,8 +123,12 @@ definitions. `matchWorkflow` reads them from the item's optional
 steps already name, so a caller sees where each type came from.
 
 - **Never stored.** A workflow row depends on its own file alone; a type
-  through a definition depends on the definition's file, so it is resolved on
-  every search and kept out of `WorkflowSummary` and its stored form.
+  through a definition depends on the definition's file, so it is resolved at
+  search time and kept out of `WorkflowSummary` and its stored form.
+- **Only for `uses:`.** Resolving reads every definition, and over serve
+  authorizes each one, so the current repo and serve resolve only when
+  `queryNeedsDefinitionTypes` finds a `uses:` filter; the picker always
+  resolves, since it re-filters as the query is edited.
 - **As a run resolves.** An exact, case-sensitive name first, a primary
   definition shadowing an auto-definition of the same name; then an id, only
   when the reference is a UUID. A name several primary definitions share gives
