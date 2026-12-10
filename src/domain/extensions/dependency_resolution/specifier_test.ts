@@ -18,7 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { isBareSpecifier, jsrDistTag } from "./specifier.ts";
+import {
+  decodePackageSpecifier,
+  isBareSpecifier,
+  jsrDistTag,
+} from "./specifier.ts";
 
 Deno.test("jsrDistTag: the tag a jsr: specifier names in place of a version", () => {
   assertEquals(jsrDistTag("jsr:@std/assert@latest"), "latest");
@@ -42,4 +46,25 @@ Deno.test("isBareSpecifier: only a name a project config resolves", () => {
   assertEquals(isBareSpecifier("ms"), true);
   assertEquals(isBareSpecifier("jsr:@std/assert"), false);
   assertEquals(isBareSpecifier("./m.ts"), false);
+});
+
+Deno.test("decodePackageSpecifier: an npm: or jsr: target Deno percent-encoded reads as written", () => {
+  assertEquals(
+    decodePackageSpecifier("jsr:/@std/path@%5E1/posix"),
+    "jsr:/@std/path@^1/posix",
+  );
+  assertEquals(
+    decodePackageSpecifier("npm:/ms@%5E2/index.js"),
+    "npm:/ms@^2/index.js",
+  );
+  assertEquals(
+    decodePackageSpecifier("jsr:/@std/path@%3E=1.0.0%20%3C2/posix"),
+    "jsr:/@std/path@>=1.0.0 <2/posix",
+  );
+});
+
+Deno.test("decodePackageSpecifier: keeps a malformed escape and a remote URL", () => {
+  for (const specifier of ["npm:/x@%E0%A4%A/y", "https://esm.sh/x@%5E1"]) {
+    assertEquals(decodePackageSpecifier(specifier), specifier, specifier);
+  }
 });
