@@ -912,6 +912,7 @@ import { followerHttpForward } from "../../serve/follower_requests.ts";
 import {
   dataPlaneOnFollower,
   forwardDeviceTokenPoll,
+  forwardedDashboardOrigin,
   refuseExchangeOnFollower,
 } from "../../serve/follower_http_routes.ts";
 import { LeaderLink } from "../../serve/leader_link.ts";
@@ -8870,19 +8871,29 @@ export const serveCommand = new Command()
           req,
           connectionCtx,
           clientAddress(),
+          (request) =>
+            validateDashboardSessionOrigin(
+              request,
+              tlsEnabled,
+              trustProxy,
+              trustedHosts,
+            ),
         );
         if (deviceForwarded !== undefined) return await deviceForwarded;
         if (isDashboardSessionRequest && authConfig.mode !== "none") {
-          const dashboardOrigin = validateDashboardSessionOrigin(
-            req,
-            tlsEnabled,
-            trustProxy,
-            trustedHosts,
-          );
+          const vouchedOrigin = forwardedDashboardOrigin(req, fromTeamPeer);
+          const dashboardOrigin = vouchedOrigin ??
+            validateDashboardSessionOrigin(
+              req,
+              tlsEnabled,
+              trustProxy,
+              trustedHosts,
+            );
           const dashboardSessionResponse = await handleDashboardSession(req, {
             cookie: dashboardCookie,
             secure: dashboardOrigin.secure,
             originAllowed: (request) => {
+              if (vouchedOrigin !== undefined) return true;
               const allowed = validateDashboardSessionOrigin(
                 request,
                 tlsEnabled,

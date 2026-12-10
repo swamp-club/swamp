@@ -25,10 +25,21 @@ import {
 } from "./follower_requests.ts";
 import { type LeaderLink, notLeaderResponse } from "./leader_link.ts";
 
+const DASHBOARD_DEVICE_TOKEN_PATH = "/auth/dashboard/device/token";
+
 export const DEVICE_TOKEN_PATHS: ReadonlySet<string> = new Set([
   "/auth/device/token",
-  "/auth/dashboard/device/token",
+  DASHBOARD_DEVICE_TOKEN_PATH,
 ]);
+
+/** the browser origin a follower checked, for the leader that mints the cookie */
+export const DASHBOARD_ORIGIN_HEADER = "x-swamp-dashboard-origin";
+
+export interface DashboardOriginCheck {
+  readonly allowed: boolean;
+  readonly secure: boolean;
+  readonly reason?: string;
+}
 
 interface FollowerRouteContext {
   followerGate?: FollowerGate;
@@ -44,13 +55,46 @@ export function forwardDeviceTokenPoll(
   req: Request,
   ctx: FollowerRouteContext,
   clientIp: string,
+  dashboardOrigin: (req: Request) => DashboardOriginCheck,
 ): Promise<Response> | undefined {
   if (req.method !== "POST") return undefined;
-  if (!DEVICE_TOKEN_PATHS.has(new URL(req.url).pathname)) return undefined;
-  return followerHttpForward("auth.device.token", req, ctx, {
-    clientIp,
-    nameLeader: false,
-  });
+  const path = new URL(req.url).pathname;
+  if (!DEVICE_TOKEN_PATHS.has(path)) return undefined;
+  if (followerRefusal("auth.device.token", ctx.followerGate) === undefined) {
+    return undefined;
+  }
+  const headers = new Headers(req.headers);
+  headers.delete(DASHBOARD_ORIGIN_HEADER);
+  if (path === DASHBOARD_DEVICE_TOKEN_PATH) {
+    // the leader sees this node's host, not the browser's, so the origin is
+    // checked where the browser's request arrived
+    const origin = dashboardOrigin(req);
+    if (!origin.allowed) {
+      return Promise.resolve(
+        new Response(`Forbidden: ${origin.reason ?? "origin not allowed"}`, {
+          status: 403,
+        }),
+      );
+    }
+    headers.set(DASHBOARD_ORIGIN_HEADER, origin.secure ? "secure" : "plain");
+  }
+  return followerHttpForward(
+    "auth.device.token",
+    new Request(req, { headers }),
+    ctx,
+    { clientIp, nameLeader: false },
+  );
+}
+
+/** honoured only on a forward a team peer token vouches for */
+export function forwardedDashboardOrigin(
+  req: Request,
+  fromTeamPeer: boolean,
+): DashboardOriginCheck | undefined {
+  if (!fromTeamPeer) return undefined;
+  const value = req.headers.get(DASHBOARD_ORIGIN_HEADER);
+  if (value !== "secure" && value !== "plain") return undefined;
+  return { allowed: true, secure: value === "secure" };
 }
 
 /**

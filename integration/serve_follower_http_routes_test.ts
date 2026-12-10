@@ -21,8 +21,11 @@ import { assertEquals } from "@std/assert";
 import type { ServeLeader } from "../src/domain/datastore_v3/serve_leader.ts";
 import type { FollowerGate } from "../src/serve/follower_requests.ts";
 import {
+  DASHBOARD_ORIGIN_HEADER,
+  type DashboardOriginCheck,
   dataPlaneOnFollower,
   forwardDeviceTokenPoll,
+  forwardedDashboardOrigin,
   refuseExchangeOnFollower,
 } from "../src/serve/follower_http_routes.ts";
 import { LeaderLink } from "../src/serve/leader_link.ts";
@@ -36,7 +39,11 @@ async function withLeader(
     { port: 0, hostname: "127.0.0.1", onListen: () => {} },
     async (req) => {
       seen.push(
-        `${req.method} ${new URL(req.url).pathname} ${await req.text()}`,
+        `${req.method} ${new URL(req.url).pathname} ${await req.text()}${
+          req.headers.has(DASHBOARD_ORIGIN_HEADER)
+            ? ` origin=${req.headers.get(DASHBOARD_ORIGIN_HEADER)}`
+            : ""
+        }`,
       );
       return Response.json({ token: "minted" });
     },
@@ -62,6 +69,11 @@ function follower(leader: () => ServeLeader | undefined) {
   return { followerGate, leaderLink: new LeaderLink({ leader }) };
 }
 
+const ALLOWED: (req: Request) => DashboardOriginCheck = () => ({
+  allowed: true,
+  secure: false,
+});
+
 function post(path: string, body = '{"deviceCode":"d-1"}'): Request {
   return new Request(`http://follower.test${path}`, {
     method: "POST",
@@ -75,10 +87,19 @@ for (const path of ["/auth/device/token", "/auth/dashboard/device/token"]) {
     await withLeader(async (leader, seen) => {
       const ctx = follower(() => leader);
       try {
-        const reply = await forwardDeviceTokenPoll(post(path), ctx, "10.0.0.1");
+        const reply = await forwardDeviceTokenPoll(
+          post(path),
+          ctx,
+          "10.0.0.1",
+          ALLOWED,
+        );
         assertEquals(reply?.status, 200);
         assertEquals(await reply?.json(), { token: "minted" });
-        assertEquals(seen, [`POST ${path} {"deviceCode":"d-1"}`]);
+        assertEquals(seen, [
+          `POST ${path} {"deviceCode":"d-1"}${
+            path.includes("dashboard") ? " origin=plain" : ""
+          }`,
+        ]);
       } finally {
         ctx.leaderLink.close();
       }
@@ -93,6 +114,7 @@ Deno.test("follower routes: a device-flow poll with no leader to reach is a retr
       post("/auth/device/token"),
       ctx,
       "10.0.0.1",
+      ALLOWED,
     );
     assertEquals(reply?.status, 503);
     assertEquals((await reply?.json()).code, "serve_not_leader");
@@ -108,9 +130,14 @@ Deno.test("follower routes: a leader answers its own device-flow poll", () => {
     isStale: () => false,
   };
   assertEquals(
-    forwardDeviceTokenPoll(post("/auth/device/token"), {
-      followerGate: leaderGate,
-    }, "10.0.0.1"),
+    forwardDeviceTokenPoll(
+      post("/auth/device/token"),
+      {
+        followerGate: leaderGate,
+      },
+      "10.0.0.1",
+      ALLOWED,
+    ),
     undefined,
   );
 });
@@ -180,4 +207,53 @@ Deno.test("follower routes: a data-plane request on a follower that knows its le
       link.close();
     }
   });
+});
+
+Deno.test("follower routes: a dashboard poll on a follower is checked against the browser's origin there, and the leader is told the check passed", async () => {
+  await withLeader(async (leader, seen) => {
+    const ctx = follower(() => leader);
+    try {
+      const forged = post("/auth/dashboard/device/token");
+      forged.headers.set(DASHBOARD_ORIGIN_HEADER, "secure");
+      const refused = await forwardDeviceTokenPoll(
+        forged,
+        ctx,
+        "10.0.0.1",
+        () => ({ allowed: false, secure: false, reason: "origin mismatch" }),
+      );
+      assertEquals(refused?.status, 403);
+      await refused?.body?.cancel();
+      assertEquals(seen, []);
+      const reply = await forwardDeviceTokenPoll(
+        forged,
+        ctx,
+        "10.0.0.1",
+        () => ({ allowed: true, secure: false }),
+      );
+      assertEquals(reply?.status, 200);
+      await reply?.body?.cancel();
+      const cli = post("/auth/device/token");
+      cli.headers.set(DASHBOARD_ORIGIN_HEADER, "secure");
+      await (await forwardDeviceTokenPoll(cli, ctx, "10.0.0.1", ALLOWED))?.body
+        ?.cancel();
+      assertEquals(seen, [
+        'POST /auth/dashboard/device/token {"deviceCode":"d-1"} origin=plain',
+        'POST /auth/device/token {"deviceCode":"d-1"}',
+      ]);
+    } finally {
+      ctx.leaderLink.close();
+    }
+  });
+});
+
+Deno.test("follower routes: a leader takes a vouched dashboard origin only from a team peer", () => {
+  const req = post("/auth/dashboard/device/token");
+  req.headers.set(DASHBOARD_ORIGIN_HEADER, "secure");
+  assertEquals(forwardedDashboardOrigin(req, false), undefined);
+  assertEquals(forwardedDashboardOrigin(req, true), {
+    allowed: true,
+    secure: true,
+  });
+  req.headers.set(DASHBOARD_ORIGIN_HEADER, "https://evil.example");
+  assertEquals(forwardedDashboardOrigin(req, true), undefined);
 });
