@@ -258,7 +258,6 @@ Deno.test("keepDashboardSessionAlive: slides the session while the socket is ope
     };
   });
   assertEquals(intervalMs, 6 * 60 * 1000);
-  // two hours of an open socket with no requests, ticking every six minutes
   for (let i = 0; i < 20; i++) {
     now += intervalMs;
     tick!();

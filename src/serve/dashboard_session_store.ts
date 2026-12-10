@@ -60,9 +60,8 @@ const DashboardSessionSeenSchema = z.object({
 
 /**
  * holds a server-token reference and mint identity, never the bearer secret;
- * the server-token aggregate stays the authority for principal, policy
- * snapshot, expiry and revocation. `expiresAt` is the absolute end and the
- * record is never rewritten, so deleting it ends the session for good.
+ * the server-token aggregate stays the authority for principal, policy,
+ * expiry and revocation. `expiresAt` is the absolute end; the record is never rewritten.
  */
 export type DashboardSession = z.infer<typeof DashboardSessionSchema>;
 
@@ -393,7 +392,7 @@ export class ControlPlaneDashboardSessionStore
         await this.#deleteSlotIfUnchanged(slot, slotData);
       }
     } catch {
-      // A malformed index can only retain a slot until its backing session TTL.
+      // A malformed index can only retain a slot until its session's absolute end.
     }
   }
 
