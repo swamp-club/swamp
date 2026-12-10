@@ -1169,3 +1169,80 @@ Deno.test("checkCommitBindings: a commit to the policy release is refused whatev
     "serve-only-record",
   );
 });
+
+Deno.test("checkCommitBindings: a grant only gains versions, so removals, renames and grant intents are refused", async () => {
+  const type = ModelType.create("swamp/grant");
+  const grants = partitionOf({ kind: "model", type, id: MODEL_ID });
+  const model = { type: type.normalized, id: MODEL_ID };
+  const base = `data/${type.normalized}/${MODEL_ID}/grant-main`;
+  const saveIntent = createIntent({
+    kind: "data.save",
+    model,
+    name: "grant-main",
+    version: 2,
+  });
+  const appended = [
+    await putOp({
+      intent: saveIntent,
+      key: RecordKey.create(`${base}/2/raw`),
+      inline: base64("{}"),
+    }),
+    await putOp({
+      intent: saveIntent,
+      key: RecordKey.create(`${base}/latest`),
+      inline: base64("2"),
+    }),
+  ];
+  assertEquals(
+    (checkCommitBindings(grants, appended) as { reason?: string }).reason ===
+      "grant-history-append-only",
+    false,
+  );
+
+  const removals: Op[][] = [
+    [tombstoneOp({
+      intent: createIntent({
+        kind: "data.delete",
+        model,
+        name: "grant-main",
+        version: 2,
+      }),
+      key: RecordKey.create(`${base}/2/raw`),
+    })],
+    [
+      await putOp({
+        intent: createIntent({ kind: "data.gc", model, name: "grant-main" }),
+        key: RecordKey.create(`${base}/latest`),
+        inline: base64("1"),
+      }),
+    ],
+    [
+      await putOp({
+        intent: createIntent({
+          kind: "data.rename",
+          model,
+          name: "grant-main",
+          to: "other",
+        }),
+        key: RecordKey.create(
+          `data/${type.normalized}/${MODEL_ID}/other/1/raw`,
+        ),
+        inline: base64("{}"),
+      }),
+    ],
+    [
+      await putOp({
+        intent: createIntent({ kind: "grant.revoke", model }),
+        key: RecordKey.create(`${base}/3/raw`),
+        inline: base64("{}"),
+      }),
+    ],
+  ];
+  for (const ops of removals) {
+    assertRefused(
+      checkCommitBindings(grants, ops),
+      "grant-history-append-only",
+      0,
+    );
+  }
+});

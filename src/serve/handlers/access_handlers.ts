@@ -110,6 +110,7 @@ import type {
   AccessPrincipal,
   AccessResource,
 } from "../../domain/access/access_decision_service.ts";
+import { adminFallbackDecision } from "../../domain/access/access_decision_service.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import { TOKEN_SECRETS_VAULT_NAME } from "../../domain/vaults/control_plane_vault_provider.ts";
 import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
@@ -687,6 +688,7 @@ export async function handleAccessCanI(
             ...(d.condition ? { condition: d.condition } : {}),
             ...(d.impliedBy ? { impliedBy: d.impliedBy } : {}),
             ...(d.dependsOn ? { dependsOn: d.dependsOn } : {}),
+            ...(d.adminFallback ? { adminFallback: d.adminFallback } : {}),
           })),
           approveRequiresExplicitGrant: !service.runImpliesApprove,
           signalRequiresExplicitGrant: !service.runImpliesSignal,
@@ -733,6 +735,9 @@ export async function handleAccessCanI(
               ...(impliedBy ? { impliedBy } : {}),
             }))
           ),
+          ...(adminFallbackDecision(service, accessPrincipal)
+            ? { adminFallback: true }
+            : {}),
         },
       });
     }

@@ -47,6 +47,8 @@ export interface CanIDecision {
    * approve or signal through run, tag through write.
    */
   impliedBy?: "run" | "write";
+  /** no grant decided the request; the principal's admin on access:* allows it */
+  adminFallback?: true;
 }
 
 export interface AccessCanIResult {
@@ -59,6 +61,8 @@ export interface AccessCanIResult {
   signalRequiresExplicitGrant?: boolean;
   tagRequiresExplicitGrant?: boolean;
   runVaultAccess?: RunVaultAccessReport;
+  /** a listing: the principal holds admin on access:*, so no grant is the limit */
+  adminFallback?: true;
 }
 
 export interface AccessCanIRenderer {
@@ -115,6 +119,19 @@ class LogAccessCanIRenderer implements AccessCanIRenderer {
     }
     const effect = escapeControlCharacters(first.effect.toUpperCase());
     const via = `grant ${escapeControlCharacters(first.grantId).slice(0, 8)}…`;
+    if (first.adminFallback) {
+      writeOutput(
+        `${effect} (admin fallback) — no grant decides ${action} → ${resource}; ${
+          escapeControlCharacters(first.via)
+        } holds admin on access:* via ${via}`,
+      );
+      const runLines = runVaultAccessLines(result.runVaultAccess);
+      if (runLines.length > 0) {
+        writeOutput("");
+        for (const line of runLines) writeOutput(line);
+      }
+      return;
+    }
     writeOutput(
       `${effect} via ${via} (${
         escapeControlCharacters(first.via)
@@ -197,6 +214,11 @@ class LogAccessCanIRenderer implements AccessCanIRenderer {
         result.tagRequiresExplicitGrant,
       ),
     ].filter((note) => note !== null);
+    if (result.adminFallback) {
+      notes.push(
+        "Admin on access:* allows every action that no grant above allows or denies.",
+      );
+    }
     if (notes.length > 0) writeOutput("");
     for (const note of notes) writeOutput(note);
   }
@@ -253,6 +275,7 @@ class JsonAccessCanIRenderer implements AccessCanIRenderer {
             principal: result.principal,
             decisions: result.decisions,
             ...policyField(result),
+            ...(result.adminFallback ? { adminFallback: true } : {}),
           },
           null,
           2,

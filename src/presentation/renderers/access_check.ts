@@ -289,6 +289,21 @@ class LogAccessCheckRenderer implements AccessCheckRenderer {
       escapeControlCharacters(firstDecision.grantId).slice(0, 8)
     }…`;
     const subject = formatSubject(firstDecision.subject);
+    if (firstDecision.adminFallback) {
+      writeOutput(
+        `${effect} (admin fallback) — no grant decides ${
+          escapeControlCharacters(result.action)
+        } → ${
+          checkedTarget(result)
+        }; ${subject} holds admin on access:* via ${via}${client}`,
+      );
+      const runLines = runVaultAccessLines(result.runVaultAccess);
+      if (runLines.length > 0) {
+        writeOutput("");
+        for (const line of runLines) writeOutput(line);
+      }
+      return;
+    }
     writeOutput(
       `${effect} via ${via} (${subject} → ${
         escapeControlCharacters(result.action)

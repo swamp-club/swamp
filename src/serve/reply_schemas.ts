@@ -912,6 +912,7 @@ const accessDecision = {
   condition: optText,
   impliedBy: optText,
   dependsOn: texts.nullish(),
+  adminFallback: z.literal(true).optional(),
 };
 
 export const AccessCanIReplySchema = accepting<AccessCanIResponse>()(
@@ -922,6 +923,7 @@ export const AccessCanIReplySchema = accepting<AccessCanIResponse>()(
     ),
     ...accessPolicy,
     runVaultAccess,
+    adminFallback: z.literal(true).optional(),
   }),
 );
 

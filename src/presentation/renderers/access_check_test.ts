@@ -533,3 +533,47 @@ Deno.test("integrationRefusalReason: names each built-in refusal, and no grant",
   );
   assertEquals(integrationRefusalReason("a-real-grant"), undefined);
 });
+
+function captureCheck(mode: "log" | "json", result: AccessCheckResult) {
+  const renderer = createAccessCheckRenderer(mode);
+  const output: string[] = [];
+  const origLog = console.log;
+  console.log = (...args: unknown[]) => output.push(args.join(" "));
+  try {
+    renderer.render(result);
+  } finally {
+    console.log = origLog;
+  }
+  return output;
+}
+
+const ADMIN_FALLBACK_RESULT = makeResult({
+  decisions: [{
+    effect: "allow",
+    grantId: "adm1n000-5678-abcd-ef01-234567890abc",
+    subject: { kind: "user", name: "adam" },
+    adminFallback: true,
+  }],
+});
+
+Deno.test("accessCheckRenderer log: names the admin fallback instead of a matching grant", () => {
+  const output = captureCheck("log", ADMIN_FALLBACK_RESULT);
+  assertEquals(output.length, 1);
+  assertStringIncludes(output[0], "ALLOW (admin fallback)");
+  assertStringIncludes(
+    output[0],
+    "no grant decides run → workflow:@acme/deploy",
+  );
+  assertStringIncludes(
+    output[0],
+    "user:adam holds admin on access:* via grant adm1n000…",
+  );
+});
+
+Deno.test("accessCheckRenderer json: marks the admin fallback on the decision", () => {
+  const parsed = JSON.parse(
+    captureCheck("json", ADMIN_FALLBACK_RESULT).join("\n"),
+  );
+  assertEquals(parsed.effect, "allow");
+  assertEquals(parsed.matchingGrants[0].adminFallback, true);
+});

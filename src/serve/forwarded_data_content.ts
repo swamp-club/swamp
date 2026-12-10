@@ -34,6 +34,12 @@ import {
   sanitizeVaultKey,
   sensitiveVaultReferences,
 } from "../domain/models/data_writer.ts";
+import { isGrantModelType } from "../domain/models/control_plane_types.ts";
+import {
+  type Grant,
+  GrantSchema,
+} from "../domain/models/access/grant_model.ts";
+import { managedGrantChangeRefusal } from "../domain/access/grant_source.ts";
 import {
   isCallerVaultAuthorized,
   vaultAccessResource,
@@ -84,6 +90,13 @@ export async function checkDataPut(
 ): Promise<ContentRefusal | undefined> {
   const key = dataKeyOf(op.key.toString());
   if (key === undefined) return refused(op, "it is not a data record");
+  if (
+    context.deps.partition.identity.kind === "model" &&
+    isGrantModelType(context.deps.partition.identity.type)
+  ) {
+    const refusal = await grantVersionRefusal(context, op, key, commit);
+    if (refusal !== undefined) return refusal;
+  }
   switch (op.intent.kind) {
     case "data.save":
     case "data.append":
@@ -237,6 +250,76 @@ async function markerRefusal(
   return !removed && stored.kind === "present"
     ? undefined
     : refused(op, "its latest marker names a version that is not stored");
+}
+
+async function storedMarker(
+  context: ContentCheckContext,
+  key: DataKey,
+): Promise<number | undefined> {
+  const current = await context.prior(
+    context.deps.partition,
+    keyOf(key.base, key.name, "latest"),
+  );
+  return current.kind === "present" ? markerVersion(current.bytes) : undefined;
+}
+
+/**
+ * a grant only gains versions, so its stored latest version is what it is now:
+ * a new version is judged against it, and nothing may move the marker back
+ */
+async function grantVersionRefusal(
+  context: ContentCheckContext,
+  op: PutOp,
+  key: DataKey,
+  commit: readonly Op[],
+): Promise<ContentRefusal | undefined> {
+  const current = await storedMarker(context, key);
+  if (key.file === "latest") {
+    const bytes = await context.bytesOf(op);
+    if (!(bytes instanceof Uint8Array)) return bytes;
+    const version = markerVersion(bytes);
+    if (version === undefined) {
+      return refused(op, "its latest marker is not a version");
+    }
+    if (current !== undefined && version <= current) {
+      return refused(op, "a grant's latest marker only moves to a new version");
+    }
+    const raw = keyOf(key.base, key.name, `${version}/raw`);
+    const writesIt = commit.some((other) =>
+      other.kind === "put" && other.key.toString() === raw
+    );
+    return writesIt ? undefined : refused(
+      op,
+      "its latest marker names a version the commit does not write",
+    );
+  }
+  if (current !== undefined && key.version! <= current) {
+    return refused(op, "a stored grant version is never rewritten");
+  }
+  if (key.file !== "raw") return undefined;
+  const bytes = await context.bytesOf(op);
+  if (!(bytes instanceof Uint8Array)) return bytes;
+  const next = GrantSchema.safeParse(parseRecord(bytes));
+  if (!next.success) return refused(op, "its content is not a grant");
+  let stored: Grant | null = null;
+  if (current !== undefined) {
+    const prior = await context.prior(
+      context.deps.partition,
+      keyOf(key.base, key.name, `${current}/raw`),
+    );
+    if (prior.kind === "unreadable") {
+      return { message: `${key.base}/${key.name} cannot be read` };
+    }
+    if (prior.kind === "present") {
+      const parsed = GrantSchema.safeParse(parseRecord(prior.bytes));
+      if (!parsed.success) {
+        return refused(op, "its stored grant cannot be read");
+      }
+      stored = parsed.data;
+    }
+  }
+  const refusal = managedGrantChangeRefusal(stored, next.data);
+  return refusal === undefined ? undefined : refused(op, refusal);
 }
 
 function carried(metadata: DataMetadata): string {

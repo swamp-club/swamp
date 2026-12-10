@@ -161,3 +161,106 @@ Deno.test("checkDataPut: a rename's markers name only versions the rename writes
     await checkDataPut(context(stored), stray, [written, stray]) !== undefined,
   );
 });
+
+const GRANT_TYPE = ModelType.create("swamp/grant");
+const GRANT_BASE = `data/${GRANT_TYPE.normalized}/${ID}/grant-main`;
+
+function grantContext(stored: Record<string, string>): ContentCheckContext {
+  return {
+    ...context(stored),
+    deps: {
+      partition: partitionOf({ kind: "model", type: GRANT_TYPE, id: ID }),
+    } as ContentCheckContext["deps"],
+  };
+}
+
+function grantJson(source: string, state = "active"): string {
+  return JSON.stringify({
+    id: "6f1e2d3c-4b5a-4968-8776-655443322110",
+    subject: { kind: "user", name: "p" },
+    effect: "deny",
+    actions: ["run"],
+    resource: { kind: "workflow", pattern: "*" },
+    state,
+    source,
+    createdBy: { kind: "user", id: "system" },
+    createdAt: "2026-01-01T00:00:00Z",
+  });
+}
+
+async function grantSave(file: string, content: string): Promise<PutOp> {
+  return await putOp({
+    intent: createIntent({
+      kind: "data.save",
+      model: { type: GRANT_TYPE.normalized, id: ID },
+      name: "grant-main",
+      version: 2,
+    }),
+    key: RecordKey.create(`${GRANT_BASE}/${file}`),
+    inline: btoa(content),
+  });
+}
+
+function storedGrant(source: string): Record<string, string> {
+  return {
+    [`${GRANT_BASE}/latest`]: "1",
+    [`${GRANT_BASE}/1/raw`]: grantJson(source),
+  };
+}
+
+Deno.test("checkDataPut: a forwarded grant version may not change a grant serve wrote from a file, --admins or an extension", async () => {
+  for (const source of ["file:grants-file", "config", "extension:acme"]) {
+    const raw = await grantSave("2/raw", grantJson(source, "revoked"));
+    const refusal = await checkDataPut(
+      grantContext(storedGrant(source)),
+      raw,
+      [raw],
+    );
+    assert(refusal?.message.includes("change it there"), source);
+  }
+});
+
+Deno.test("checkDataPut: a forwarded grant version may revoke a method grant, but never plant a grant serve would own", async () => {
+  const revoke = await grantSave("2/raw", grantJson("method", "revoked"));
+  assertEquals(
+    await checkDataPut(grantContext(storedGrant("method")), revoke, [revoke]),
+    undefined,
+  );
+  const planted = await grantSave("2/raw", grantJson("config"));
+  assert(
+    (await checkDataPut(grantContext({}), planted, [planted]))?.message
+      .includes("written only by serve"),
+  );
+  const relabelled = await grantSave("2/raw", grantJson("method"));
+  assert(
+    (await checkDataPut(
+      grantContext(storedGrant("file:grants-file")),
+      relabelled,
+      [relabelled],
+    ))?.message.includes("change it there"),
+  );
+});
+
+Deno.test("checkDataPut: a forwarded grant save never rewrites a stored version or moves the marker back", async () => {
+  const stored = storedGrant("method");
+  const rewrite = await grantSave("1/raw", grantJson("method", "revoked"));
+  assert(
+    (await checkDataPut(grantContext(stored), rewrite, [rewrite]))?.message
+      .includes("never rewritten"),
+  );
+  const back = await grantSave("latest", "1");
+  assert(
+    (await checkDataPut(grantContext(stored), back, [back]))?.message
+      .includes("only moves to a new version"),
+  );
+  const ahead = await grantSave("latest", "2");
+  assert(
+    (await checkDataPut(grantContext(stored), ahead, [ahead]))?.message
+      .includes("does not write"),
+  );
+  const raw = await grantSave("2/raw", grantJson("method", "revoked"));
+  assertEquals(
+    await checkDataPut(grantContext(stored), ahead, [raw, ahead]),
+    undefined,
+  );
+});

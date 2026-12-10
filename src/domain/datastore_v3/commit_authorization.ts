@@ -36,6 +36,7 @@ import {
 import { controlPlaneRecordResource } from "../access/control_plane_records.ts";
 import {
   isControlPlaneModelType,
+  isGrantModelType,
   isPolicyReleaseModelType,
 } from "../models/control_plane_types.ts";
 import type { DefinitionLookupResult } from "../models/model_lookup.ts";
@@ -64,6 +65,7 @@ export type CommitRefusalReason =
   | KeyBindingRefusal
   | "lease-op"
   | "serve-only-record"
+  | "grant-history-append-only"
   | "intent-partition-mismatch"
   | "data-version-unpaired"
   | "definition-type-mismatch"
@@ -189,6 +191,25 @@ export function checkCommitBindings(
       0,
       "Only serve writes the policy release",
     );
+  }
+  // a grant is never deleted: a removal could drop a deny serve wrote from a
+  // file, and only a new version's content can be checked for that
+  if (
+    partition.identity.kind === "model" &&
+    isGrantModelType(partition.identity.type)
+  ) {
+    for (const [index, op] of ops.entries()) {
+      if (op.kind === "data-version") continue;
+      const appends = op.kind === "put" &&
+        (op.intent.kind === "data.save" || op.intent.kind === "data.append");
+      if (!appends) {
+        return refuse(
+          "grant-history-append-only",
+          index,
+          `Op ${index} would remove or rewrite grant history; a grant only gains versions`,
+        );
+      }
+    }
   }
   for (const [index, op] of ops.entries()) {
     if (op.kind === "lease") {

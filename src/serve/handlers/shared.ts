@@ -121,6 +121,7 @@ import type {
   AccessPrincipal,
   AccessResource,
 } from "../../domain/access/access_decision_service.ts";
+import { adminFallbackDecision } from "../../domain/access/access_decision_service.ts";
 import type { ResourceKind } from "../../domain/access/resource_selector.ts";
 import type { ScheduledExecutionService } from "../../libswamp/workflows/scheduled_execution.ts";
 import type { SwampError } from "../../libswamp/errors.ts";
@@ -1347,14 +1348,8 @@ function decideForCaller(
   }
 
   if (!decision) {
-    const adminDecision = service.decide(
-      accessPrincipal,
-      "admin",
-      { kind: "access", name: "*", fields: {} },
-    );
-    if (adminDecision && adminDecision.effect === "allow") {
-      return { kind: "allowed", decision: adminDecision };
-    }
+    const adminDecision = adminFallbackDecision(service, accessPrincipal);
+    if (adminDecision) return { kind: "allowed", decision: adminDecision };
   }
 
   const consentRequired = !every &&
