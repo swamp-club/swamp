@@ -665,6 +665,7 @@ export type { DataRecord } from "../domain/data/data_record.ts";
 
 export {
   createWorkerListDeps,
+  createWorkerTokenListDeps,
   effectiveTokenState,
   workerList,
   type WorkerListData,
@@ -674,6 +675,7 @@ export {
   type WorkerListOptions,
   workerTokenList,
   type WorkerTokenListData,
+  type WorkerTokenListDeps,
   type WorkerTokenListEvent,
   type WorkerTokenListItem,
 } from "./worker/list.ts";

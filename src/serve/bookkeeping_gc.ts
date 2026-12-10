@@ -50,7 +50,7 @@ import {
 } from "../domain/models/worker/step_lease_model.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import { runInRootUnitOfWork } from "../infrastructure/persistence/repo_unit_of_work.ts";
-import { ownNamespaceTerm } from "./namespace_predicate.ts";
+import { ownNamespaceTerm } from "../domain/data/namespace.ts";
 import { type SyncGate, withSyncGate } from "./sync_gate.ts";
 
 const logger = getSwampLogger(["serve", "bookkeeping-gc"]);
