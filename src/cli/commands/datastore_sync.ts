@@ -97,6 +97,23 @@ export function publishesRecordedVersions(
 }
 
 /**
+ * a script's push that published what earlier runs left completes as --yes
+ * does, so its output reports what it wrote instead of a preview
+ */
+export function pushConfirmed(
+  confirm: boolean,
+  interactive: boolean,
+  recorded:
+    | { published: number; dropped: number; runsSettled?: number }
+    | undefined,
+): boolean {
+  if (confirm) return true;
+  if (interactive || recorded === undefined) return false;
+  return recorded.published + recorded.dropped +
+      (recorded.runsSettled ?? 0) > 0;
+}
+
+/**
  * an interactive push without --yes may push at once when there is nothing to
  * preview, and would send the recorded versions without their check
  */
@@ -212,7 +229,7 @@ export const datastoreSyncCommand = new Command()
     const repoDirOption = resolveRepoDir(options.repoDir);
     const engine = await peekRepoDatastoreEngine(repoDirOption);
     const confirm = !!(options.yes || options.confirm);
-    const interactive = cliCtx.outputMode === "log" && isStdinTty();
+    const interactive = isStdinTty();
 
     if (mode === "push" && !confirm && interactive) {
       const pending = recordedVersionsPendingRefusal(
@@ -267,7 +284,14 @@ export const datastoreSyncCommand = new Command()
       });
     const renderer = createDatastoreSyncRenderer(cliCtx.outputMode);
     await consumeStream(
-      datastoreSync(ctx, deps, { mode, confirm, recordedVersions }),
+      datastoreSync(ctx, deps, {
+        mode,
+        // only a push previews; --confirm also gates a sync's namespace move
+        confirm: mode === "push"
+          ? pushConfirmed(confirm, interactive, recordedVersions)
+          : confirm,
+        recordedVersions,
+      }),
       renderer.handlers(),
     );
 
