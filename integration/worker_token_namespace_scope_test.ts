@@ -19,6 +19,7 @@
 
 import "../src/domain/models/models.ts";
 import { assertEquals } from "@std/assert";
+import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
@@ -39,6 +40,27 @@ import {
   handleWorkerTokenReveal,
 } from "../src/serve/handlers/admin_handlers.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
+import { createLibSwampContext } from "../src/libswamp/context.ts";
+import { collect } from "../src/libswamp/testing.ts";
+import {
+  datastoreNamespaceMigrate,
+  INFRASTRUCTURE_FILES,
+  type NamespaceMigrateEvent,
+} from "../src/libswamp/datastores/namespace_migrate.ts";
+import { DEFAULT_DATASTORE_SUBDIRS } from "../src/domain/datastore/datastore_config.ts";
+import {
+  compareFiles,
+  dirContents,
+  dirHasFiles,
+  findFileCollisions,
+  mergeDirInto,
+  removeCatalogFiles,
+} from "../src/infrastructure/persistence/directory_merge.ts";
+import {
+  listNamespaceManifests,
+  removeNamespaceManifest,
+  writeNamespaceManifest,
+} from "../src/infrastructure/persistence/namespace_manifest.ts";
 
 await initializeLogging({});
 
@@ -49,7 +71,8 @@ const TOKEN_PREDICATE =
 async function initRepo(
   repoDir: string,
   datastorePath: string,
-  namespace: string,
+  namespace: string | undefined,
+  format: 2 | 3 = 3,
 ): Promise<void> {
   await Deno.mkdir(repoDir, { recursive: true });
   const homeDir = join(repoDir, "test-home");
@@ -65,16 +88,23 @@ async function initRepo(
       "datastore:",
       "  type: filesystem",
       `  path: ${JSON.stringify(datastorePath)}`,
-      "  format: 3",
-      `  namespace: ${namespace}`,
+      `  format: ${format}`,
+      ...(namespace === undefined ? [] : [`  namespace: ${namespace}`]),
     ].join("\n") + "\n",
   );
 }
 
 async function writeToken(
   repoDir: string,
-  token: { createdAt: string; vaultName: string; secretKey: string },
-): Promise<void> {
+  token: {
+    createdAt: string;
+    vaultName: string;
+    secretKey: string;
+    modelId?: string;
+    state?: string;
+  },
+): Promise<string> {
+  const modelId = token.modelId ?? crypto.randomUUID();
   const { repoContext } = await requireInitializedRepoUnlocked({
     repoDir,
     outputMode: "json",
@@ -82,7 +112,7 @@ async function writeToken(
   await runInRootUnitOfWork(repoContext, { flush: undefined }, async () => {
     await repoContext.unifiedDataRepo.save(
       ENROLLMENT_TOKEN_MODEL_TYPE,
-      crypto.randomUUID(),
+      modelId,
       Data.create({
         name: "token-main",
         contentType: "application/json",
@@ -96,7 +126,7 @@ async function writeToken(
       }),
       new TextEncoder().encode(JSON.stringify({
         name: "t1",
-        state: "unused",
+        state: token.state ?? "unused",
         createdAt: token.createdAt,
         expiresAt: "2099-01-01T00:00:00.000Z",
         vaultName: token.vaultName,
@@ -106,6 +136,76 @@ async function writeToken(
       })),
     );
   });
+  return modelId;
+}
+
+async function isDir(path: string): Promise<boolean> {
+  try {
+    return (await Deno.stat(path)).isDirectory;
+  } catch {
+    return false;
+  }
+}
+
+/** swamp datastore namespace set, then namespace migrate --confirm, as the CLI wires them */
+async function setNamespaceAndMigrate(
+  repoDir: string,
+  datastorePath: string,
+  namespace: string,
+): Promise<void> {
+  const markerPath = join(repoDir, ".swamp.yaml");
+  const marker = await Deno.readTextFile(markerPath);
+  await Deno.writeTextFile(
+    markerPath,
+    marker.trimEnd() + `\n  namespace: ${namespace}\n`,
+  );
+  await writeNamespaceManifest(datastorePath, namespace, crypto.randomUUID());
+
+  const { repoContext } = await requireInitializedRepoUnlocked({
+    repoDir,
+    outputMode: "json",
+  });
+  const events = await collect<NamespaceMigrateEvent>(
+    datastoreNamespaceMigrate(createLibSwampContext({}), {
+      getDatastorePath: () => datastorePath,
+      getNamespace: () => namespace,
+      getDatastoreDirectories: () => DEFAULT_DATASTORE_SUBDIRS,
+      dirExists: isDir,
+      dirHasDataFiles: async (path) => {
+        if (!(await isDir(path))) return false;
+        for await (const entry of Deno.readDir(path)) {
+          if (!INFRASTRUCTURE_FILES.has(entry.name)) return true;
+        }
+        return false;
+      },
+      dirContents,
+      dirSize: async (path) => ({
+        fileCount: await dirHasFiles(path) ? 1 : 0,
+        totalBytes: 0,
+      }),
+      renameDir: (source, destination) => Deno.rename(source, destination),
+      mergeDirInto,
+      findFileCollisions,
+      compareFiles,
+      removeFile: (path) => Deno.remove(path),
+      ensureDir,
+      removeOrphanedCatalogFiles: (namespaceDataDir) =>
+        removeCatalogFiles(namespaceDataDir, join(repoDir, ".swamp", "data")),
+      invalidateCatalog: () =>
+        repoContext.catalogStore.invalidate({ rowsMoved: true }),
+      markDirtyBulk: () => Promise.resolve(),
+      removeNamespaceManifest: (ns) =>
+        removeNamespaceManifest(datastorePath, ns),
+      listLocalNamespaces: async () =>
+        (await listNamespaceManifests(datastorePath)).map((m) => m.namespace),
+      isExtensionDatastore: false,
+    }, { confirm: true, reverse: false }),
+  );
+  assertEquals(
+    events.at(-1)?.kind,
+    "completed",
+    JSON.stringify(events.at(-1)),
+  );
 }
 
 function memoryVault(
@@ -221,6 +321,96 @@ Deno.test("worker token reveal and list (admin handlers, v3): a newer team-b tok
   } finally {
     VaultService.unregisterGlobalProvider(vaultName);
     await closeV3Datastores();
+    await flushDatastoreSync();
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+});
+
+Deno.test("worker token reveal and list (admin handlers, v2): a token revoked after namespace migrate reads as revoked and lists once beside its stale solo row", async () => {
+  const dir = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-token-ns-v2-" }),
+  );
+  const vaultName = `tokens-${crypto.randomUUID().slice(0, 8)}`;
+  const reads: string[] = [];
+  VaultService.registerGlobalProvider(
+    vaultName,
+    "memory",
+    memoryVault(vaultName, { "worker-token-t1": "revoked-secret" }, reads),
+  );
+  try {
+    const datastorePath = join(dir, "datastore");
+    const repoDir = join(dir, "repo");
+    await initRepo(repoDir, datastorePath, undefined, 2);
+    const token = {
+      createdAt: "2026-12-01T00:00:00.000Z",
+      vaultName,
+      secretKey: "worker-token-t1",
+    };
+    const modelId = await writeToken(repoDir, token);
+    await setNamespaceAndMigrate(repoDir, datastorePath, "team-a");
+    // a revoke keeps createdAt, so only the namespace tells the rows apart
+    await writeToken(repoDir, { ...token, modelId, state: "revoked" });
+
+    const { repoContext } = await requireInitializedRepoUnlocked({
+      repoDir,
+      outputMode: "json",
+    });
+    // the precondition the fix guards: migrate leaves the solo row cached
+    const unscoped = await repoContext.dataQueryService.query(
+      TOKEN_PREDICATE,
+      { loadAttributes: true },
+    ) as DataRecord[];
+    assertEquals(
+      unscoped.map((r) => [r.namespace, r.attributes?.state]).sort(),
+      [["", "unused"], ["team-a", "revoked"]],
+    );
+
+    const ctx = {
+      repoDir,
+      repoContext,
+      datastoreConfig: { type: "filesystem" },
+      authConfig: { mode: "none" },
+    } as unknown as ConnectionContext;
+
+    const revealSocket = mockSocket();
+    await handleWorkerTokenReveal(
+      revealSocket,
+      ctx,
+      "req-reveal",
+      { name: "t1" },
+      new AbortController(),
+      null,
+    );
+    assertEquals(
+      JSON.parse(revealSocket.sent[0]).error?.code,
+      "token_revoked",
+      revealSocket.sent[0],
+    );
+    assertEquals(reads, []);
+
+    const listSocket = mockSocket();
+    await handleWorkerTokenList(
+      listSocket,
+      ctx,
+      "req-list",
+      new AbortController(),
+      null,
+    );
+    const listed = JSON.parse(listSocket.sent[0]);
+    assertEquals(listed.type, "worker.token.list", listSocket.sent[0]);
+    assertEquals(
+      listed.payload.data.tokens.map((t: { name: string; state: string }) => [
+        t.name,
+        t.state,
+      ]),
+      [["t1", "revoked"]],
+    );
+  } finally {
+    VaultService.unregisterGlobalProvider(vaultName);
     await flushDatastoreSync();
     if (Deno.build.os === "windows") {
       await Deno.remove(dir, { recursive: true }).catch(() => {});
