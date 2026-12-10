@@ -165,11 +165,12 @@ async function nudgeVaultMigration(repoDir: string): Promise<void> {
  * an extension datastore can host format 3 is checked once its provider is
  * built.
  */
-function parseSetupFormat(
+export function parseSetupFormat(
   value: unknown,
   type: string,
 ): 2 | 3 | undefined {
-  return readDatastoreFormatKey(type, value);
+  // an explicit 2 is kept for every type: with no format, setup picks v3
+  return value === 2 ? 2 : readDatastoreFormatKey(type, value);
 }
 
 const datastoreSetupFilesystemCommand = new Command()
@@ -300,8 +301,8 @@ const datastoreSetupExtensionCommand = withRemoteOptions(
     )
     .option(
       "--format <format:integer>",
-      "Datastore format: 3 (the default without --server, which sets up 2) " +
-        "or 2. Format 3 is the v3 commit log, replicated " +
+      "Datastore format: 3 (the default; 2 with --server) or 2. Format 3 " +
+        "is the v3 commit log, replicated " +
         "to the bucket through Litestream. Format 3 needs " +
         "@swamp/s3-datastore or @swamp/gcs-datastore " +
         `${V3_BUCKET_MIN_EXTENSION_VERSION} or later, installed and pinned in ` +

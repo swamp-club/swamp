@@ -118,8 +118,10 @@ export interface RepoInitData {
   /** absent when the caller does not register workspaces */
   workspace?: RepoWorkspaceRegistration;
   tool: string | null;
-  /** 3 when init started the repository on a v3 datastore in .swamp/commits */
+  /** the format of the datastore the repository is on after init */
   datastoreFormat: 2 | 3;
+  /** why a v3 init kept format 2, when it did */
+  datastoreNotice?: string;
 }
 
 /**
@@ -212,6 +214,8 @@ export interface RepoInitDeps {
   hasMarker?: (repoDir: string) => Promise<boolean>;
   /** starts the repository on a v3 datastore; false when .swamp holds records */
   startV3Datastore?: (repoDir: string) => Promise<boolean>;
+  /** the format of the datastore .swamp.yaml records */
+  datastoreFormatOf?: (repoDir: string) => Promise<2 | 3>;
 }
 
 export function createRepoInitDeps(version: string): RepoInitDeps {
@@ -235,6 +239,11 @@ export function createRepoInitDeps(version: string): RepoInitDeps {
       (await new RepoMarkerRepository().read(RepoPath.create(repoDir))) !==
         null,
     startV3Datastore: (repoDir) => startV3Datastore(repoDir, version),
+    datastoreFormatOf: async (repoDir) =>
+      (await new RepoMarkerRepository().read(RepoPath.create(repoDir)))
+          ?.datastore?.format === 3
+        ? 3
+        : 2,
   };
 }
 
@@ -322,9 +331,18 @@ export async function* repoInit(
 
       ctx.logger.debug`Repository initialized: ${result.path}`;
       let datastoreFormat: 2 | 3 = 2;
-      if (startsOnV3) {
+      let datastoreNotice: string | undefined;
+      if (!startsOnV3) {
+        datastoreFormat = await deps.datastoreFormatOf?.(result.path) ?? 2;
+      } else {
         try {
-          if (await deps.startV3Datastore!(result.path)) datastoreFormat = 3;
+          if (await deps.startV3Datastore!(result.path)) {
+            datastoreFormat = 3;
+          } else {
+            datastoreNotice = "This directory's .swamp already holds " +
+              "records, so the repository stays on format 2. To move it to " +
+              "v3, run `swamp datastore migrate-v3`.";
+          }
         } catch (error) {
           yield {
             kind: "error",
@@ -363,6 +381,7 @@ export async function* repoInit(
           : {}),
         tool: legacyToolField(result.tools),
         datastoreFormat,
+        ...(datastoreNotice ? { datastoreNotice } : {}),
       };
 
       yield { kind: "completed", data };

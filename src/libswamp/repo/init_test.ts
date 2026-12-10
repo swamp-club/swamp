@@ -561,6 +561,39 @@ Deno.test("repoInit: format 3 starts a new repository on v3, and only a new one"
   );
 });
 
+Deno.test("repoInit: reports the format the repository is on, and why a v3 init kept format 2", async () => {
+  const run = async (deps: Partial<RepoInitDeps>) => {
+    const events = await collect<RepoInitEvent>(
+      repoInit(createLibSwampContext(), makeInitDeps(deps), {
+        path: "/repo",
+        force: true,
+        version: "1.0.0",
+        datastoreFormat: 3,
+      }),
+    );
+    return (events.at(-1) as Extract<RepoInitEvent, { kind: "completed" }>)
+      .data;
+  };
+  const existingV3 = await run({
+    hasMarker: () => Promise.resolve(true),
+    startV3Datastore: () => Promise.resolve(true),
+    datastoreFormatOf: () => Promise.resolve(3),
+  });
+  assertEquals(
+    [existingV3.datastoreFormat, existingV3.datastoreNotice],
+    [3, undefined],
+  );
+  const holdsRecords = await run({
+    hasMarker: () => Promise.resolve(false),
+    startV3Datastore: () => Promise.resolve(false),
+  });
+  assertEquals(holdsRecords.datastoreFormat, 2);
+  assertStringIncludes(
+    holdsRecords.datastoreNotice ?? "",
+    "swamp datastore migrate-v3",
+  );
+});
+
 async function withRepoTempDir(fn: (dir: string) => Promise<void>) {
   const tmpDir = await Deno.makeTempDir({ prefix: "swamp_test_" });
   try {
