@@ -1,145 +1,164 @@
 # Add v3 Support and the Control Plane to a Datastore Extension
 
+<!-- DRAFT (swamp-club#5654): written against the storage-bridge contract as
+     designed (#5635 step 2, design section 6). Check every fact against the
+     merged bridge code and swamp-testing 0.6.0 before this ships. -->
+
 Follow these steps when a user asks to "add v3 support", "support the control
 plane" or "make my datastore host v3". Member signatures are in
 [api.md](api.md); suite options are in [testing.md](testing.md).
 
 ## Contents
 
-- [Step 0: Tell the user the limit first](#step-0-tell-the-user-the-limit-first)
+- [Step 0: Tell the user what to expect](#step-0-tell-the-user-what-to-expect)
 - [Step 1: Inventory](#step-1-inventory)
-- [Step 2: The control plane (every backend)](#step-2-the-control-plane-every-backend)
-- [Step 3: v3 hosting members](#step-3-v3-hosting-members)
-- [Step 4: Errors swamp retries](#step-4-errors-swamp-retries)
-- [Step 5: Conformance suites](#step-5-conformance-suites)
-- [Step 6: End-to-end check](#step-6-end-to-end-check)
+- [Step 2: The control-plane store](#step-2-the-control-plane-store)
+- [Step 3: Chunk storage](#step-3-chunk-storage)
+- [Step 4: Namespaces, the v2 probe and the lease flag](#step-4-namespaces-the-v2-probe-and-the-lease-flag)
+- [Step 5: Errors swamp retries](#step-5-errors-swamp-retries)
+- [Step 6: Conformance against a real store](#step-6-conformance-against-a-real-store)
+- [Step 7: End-to-end check](#step-7-end-to-end-check)
+- [Worked example: MongoDB](#worked-example-mongodb)
 
-## Step 0: Which backends can host v3
+## Step 0: Tell the user what to expect
 
-<!-- DRAFT (swamp-club#5654): pending the replication bridge contract, under
-     which core ships the commit-log replica through the extension's storage()
-     and replicaTarget() becomes optional. Rewrite this step and Step 3's
-     replicaTarget/replicaPaths items against that contract. -->
+Any backend that can meet Steps 2 and 3 can host v3. Swamp keeps the commit log
+in a local SQLite database and replicates it with Litestream:
 
-Today, a v3 datastore's chunks, control-plane records and Litestream replica sit
-under one prefix of an S3-compatible or GCS bucket, and replica credentials come
-from the AWS SDK default chain or Google Application Default Credentials. A GCS
-custom `apiEndpoint` can't be replicated, and v3 bucket datastores don't run on
-Windows. Tell the user these up front.
+- **S3 or GCS backends** can let Litestream write the bucket directly, by
+  declaring `replicaTarget()` and `replicaPaths()` together.
+- **Every other backend** (MongoDB, a database, an API) declares neither. Swamp
+  then ships the replica through the extension's own `storage()` and
+  control-plane store.
+
+Tell the user up front:
+
+- **Platform:** Litestream runs locally, so a v3 datastore runs on macOS and
+  Linux only.
+- **New datastores only:** an existing v2 datastore on a backend without
+  `replicaTarget()` can't be migrated to v3. Only new datastores set up with
+  `--format 3` can be v3.
+- **Latency:** the store's `put` latency becomes part of every write's
+  confirmation time.
+- **A real store:** the conformance suite runs against a live instance of the
+  backend, never a mock (for example a local container).
 
 ## Step 1: Inventory
 
-List what the extension already has, against these members:
+Read the extension's provider (`createProvider`'s return value) and list what it
+has:
 
-| Member                                                         | Needed for                                  |
-| -------------------------------------------------------------- | ------------------------------------------- |
-| `createLock`, `createVerifier`, `resolveDatastorePath`         | every datastore                             |
-| `createSyncService` with `fetchContent`, `controlPlaneStore()` | v2 sync; v3 setup's check for v2 data       |
-| `controlPlaneStore().putIfAbsent`                              | workflow signal waits on this datastore     |
-| `listNamespaces`, `registerNamespace`                          | namespaces; v3 setup needs `listNamespaces` |
-| `datastoreControlPlaneStore()` returning a writable store      | v3 hosting (and a cheap format-marker read) |
-| `datastoreWideLease: true`                                     | v3 hosting                                  |
-| `storage()` (`storage/1`)                                      | v3 hosting                                  |
-| `replicaTarget()`, `replicaPaths()`                            | v3 hosting                                  |
+| Member                                                 | Needed for                                |
+| ------------------------------------------------------ | ----------------------------------------- |
+| `createLock`, `createVerifier`, `resolveDatastorePath` | every datastore                           |
+| `createSyncService` with `fetchContent`                | v3 setup's check for v2 data              |
+| `controlPlaneStore()` with `putIfAbsent`               | v2 serve state, and workflow signal waits |
+| `datastoreControlPlaneStore()`, writable               | v3                                        |
+| `datastoreWideLease: true`                             | v3                                        |
+| `storage()` (`storage/1`)                              | v3                                        |
+| `listNamespaces()` (and `registerNamespace()`)         | v3 setup                                  |
+| `replicaTarget()` and `replicaPaths()`                 | only S3 or GCS, both or neither           |
 
-Swamp refuses to host v3 unless all five hosting members exist:
-`datastoreWideLease`, `datastoreControlPlaneStore()`, `storage()`,
-`replicaTarget()` and `replicaPaths()`. `datastore setup --format 3` also needs
-`listNamespaces` and the sync service's `fetchContent`.
+Swamp refuses a provider that declares one of `replicaTarget()` and
+`replicaPaths()` without the other: "declare both replicaTarget() and
+replicaPaths(), or neither".
 
-## Step 2: The control plane (every backend)
+Use the types from `@swamp-club/swamp-testing` 0.6.0 or later, not local copies.
 
-Swamp keeps serve and scheduler state (token secrets, schedules, waits, run
-continuations, approvals) as small records under `_control/`.
+## Step 2: The control-plane store
 
-1. **`controlPlaneStore()` on the sync service:** a `ControlPlaneStore` with
-   keys under `_control/`, below the bound namespace.
-   - `put` overwrites.
-   - `get` returns `null` only when the record is missing.
-   - `delete` of a missing key succeeds.
-   - `list(prefix)` returns full keys.
-   - `putIfAbsent` creates atomically: of concurrent creates of one key, exactly
-     one returns `true`, and the winner's bytes read back in full straight
-     after. Without `putIfAbsent`, swamp refuses workflows with
-     `wait_for_signal`.
-2. **`datastoreControlPlaneStore()`:** the same records at the datastore-wide
-   `_control/`, binding no namespace and sharing no state with any sync service.
-   Building it must be cheap: no sync service, no request until `get`, and `get`
-   is one request with no credentials preflight. `get` returns `null` only for a
-   missing record and rejects on every other failure, access denied included,
-   and when its signal aborts. For v3, return the writable form: `put`,
-   `putIfAbsent`, `delete` and `list`, all at the root.
+Swamp keeps small records under `_control/`: token secrets, schedules, waits,
+leases, the writer lease's fence records and, on a bridged backend, the
+replica's manifest. `datastoreControlPlaneStore()` returns a writable store at
+the datastore-wide root. It binds no namespace and shares no state with a sync
+service. Building it is cheap: no request until the first call.
 
-How to get the guarantees on a backend:
+| Method         | Guarantee                                                                                  |
+| -------------- | ------------------------------------------------------------------------------------------ |
+| `get`          | `null` only for a missing key; every other failure rejects; rejects when its signal aborts |
+| `put`          | overwrites                                                                                 |
+| `putIfAbsent`  | atomic create: of concurrent creates of one key, exactly one returns `true`                |
+| `delete`       | removing a missing key succeeds                                                            |
+| `list(prefix)` | every key starting with `prefix`, matched on its literal characters, keys returned in full |
 
-- **Create-only put:** a conditional write. Examples: S3 `If-None-Match: *`, GCS
-  `ifGenerationMatch=0`, a unique index on the key with insert (MongoDB:
-  `insertOne` on `_id = key`, treating a duplicate-key error as `false`), or a
-  SQL `INSERT … ON CONFLICT DO NOTHING` and checking the row count.
+Rules every backend meets:
+
+1. **Durable before it resolves:** `put`, `putIfAbsent` and `delete` are durable
+   when they resolve, and a later `get` from any handle sees them. On a
+   replicated store, acknowledge only after a majority has the write, and read
+   from the primary or with majority read concern. Otherwise the writer lease
+   can fork after a failover. No test can catch this, so build it in.
+2. **Sizes:** a value can be up to 64 KiB, and a key up to 512 bytes of
+   printable ASCII: a relative path with no leading `/`.
+3. **Literal prefixes:** a store that lists with regular expressions escapes the
+   prefix (keys contain `.`).
+
+The same guarantees apply to the sync service's `controlPlaneStore()`, which is
+scoped to the bound namespace.
+
+Sketches:
+
+- **Create-only:** a conditional write. S3 `If-None-Match: *`; GCS
+  `ifGenerationMatch=0`; insert on a unique key (a duplicate-key error means
+  `false`); SQL `INSERT … ON CONFLICT DO NOTHING` and check the row count.
 - **Overwrite:** an unconditional upsert.
-- **List by prefix:** a prefix listing, paging until done; for a database, a
-  range or prefix query on an indexed key.
-- **Read your own writes:** a second handle sees a write as soon as it returns.
-  Use the backend's strongly consistent read.
+- **List:** a prefix or range query on the indexed key, paged until done.
 
-## Step 3: v3 hosting members
+## Step 3: Chunk storage
 
-Every key lives under the datastore root `<prefix>`.
+`storage()` returns `contract: "storage/1"`. Chunks are immutable, keyed by a
+namespace and the SHA-256 of their bytes. Swamp verifies every chunk it reads.
 
-1. **`datastoreWideLease: true`:** the literal `true`. It promises that
-   namespaced push and pull never move `_control/writer/` or
-   `_control/lineage/`. Exclude both prefixes from any namespace move the sync
-   service does.
-2. **`storage()`:** returns `contract: "storage/1"`. Chunks are immutable, keyed
-   by namespace (`_default` when unnamespaced) and SHA-256, at
-   `<prefix>/_blobs/<namespace>/sha256/<first two hex>/<sha256>`.
-   - `put` replaces and sets `lastModified`; a reader never sees a partial
-     chunk.
-   - `get` returns `null` only when the chunk is missing; `has` returns the
-     present subset.
-   - `list` streams every chunk with `lastModified`; `delete` is idempotent.
-   - `touch` exists exactly when `capabilities().touch` is `true`.
-   - `capabilities().maxChunkBytes` caps the chunk size (swamp cuts
-     `min(16 MiB, maxChunkBytes)`).
-   - Every method rejects on an aborted signal.
-   - Implement `list` and `delete`: v3 setup lists chunks and chunk collection
-     deletes them.
-3. **`replicaTarget()`:**
-   `{type: "s3", bucket, prefix, region?, endpoint?,
-   forcePathStyle?}` or
-   `{type: "gcs", bucket, prefix}`.
-   - `prefix` is the datastore root `storage()` and
-     `datastoreControlPlaneStore()` write under, with no leading or trailing
-     slash.
-   - No credentials, no other fields.
-   - Throw, with a message free of config values and secrets, when Litestream
-     can't reach the backend.
-4. **`replicaPaths()`:** `list(signal)` returns the fence directories under
-   `<prefix>/_litestream/`. `removePath(fence, signal)` deletes everything under
-   exactly that fence, paging; it succeeds when nothing is there, and refuses
-   anything but 12 digits from `000000000001`, deleting nothing.
-5. **`listNamespaces(datastorePath)`:** registered namespace slugs, `[]` when
-   none. **`registerNamespace`** rejects a slug another `repoId` holds.
-6. **`createSyncService(...).fetchContent(key)`:** returns `null` for a key the
-   datastore doesn't hold. Setup uses it to look for v2 data.
+| Member             | Guarantee                                                                                        |
+| ------------------ | ------------------------------------------------------------------------------------------------ |
+| `capabilities()`   | `maxChunkBytes`, and `touch: true` exactly when `touch` is implemented                           |
+| `put`              | stores the chunk whole, replacing any, setting `lastModified` to now; durable before it resolves |
+| `get`              | the bytes, or `null` only when missing                                                           |
+| `has`              | the subset of the hashes stored                                                                  |
+| `touch` (optional) | refreshes `lastModified`; returns the hashes not found                                           |
+| `list`             | every chunk in a namespace, with `lastModified`                                                  |
+| `delete`           | removing a missing chunk succeeds                                                                |
 
-## Step 4: Errors swamp retries
+Every method rejects when its signal aborts. Rules:
 
-Swamp retries a failed chunk or control-plane write only when the error, or an
-error in its `cause` chain (up to five deep), says so:
+1. **Honest `maxChunkBytes`:** the largest chunk `put` stores in one atomic
+   write. A put of exactly that size succeeds whole; a larger put rejects and is
+   never skipped silently. Swamp splits bigger content by it.
+2. **Every namespace:** accept any namespace swamp passes, including the
+   reserved `_replica` (the bridged replica's files), and never filter or
+   special-case one. Namespaces are isolated: `list` of one never shows
+   another's chunks.
+3. **Implement `list` and `delete`:** v3 setup lists chunks, and collection
+   deletes them.
 
-- **a numeric `status`, `httpStatusCode` or `$metadata.httpStatusCode`:** `429`
-  means rate limited, `503` means unavailable;
-- **or the message:** `HTTP 429` or `HTTP 503`.
+## Step 4: Namespaces, the v2 probe and the lease flag
 
-Map the backend's transient failures (throttling, failover) to one of these. A
-`putIfAbsent` that fails with 503 may still have landed: swamp reads the key
-back and counts it as created when the bytes match.
+- **`listNamespaces(datastorePath)`:** the registered namespace slugs; `[]` when
+  there are none. Setup refuses without it.
+- **`registerNamespace(datastorePath, namespace, repoId)`:** claims a slug; a
+  second claim by another `repoId` rejects.
+- **`createSyncService(...).fetchContent(key)`:** `null` for a key the datastore
+  doesn't hold. Setup uses it to look for v2 data.
+- **`datastoreWideLease: true`:** the literal `true`. It promises namespaced
+  push and pull never move `_control/writer/` or `_control/lineage/`. Keep the
+  datastore-wide control plane apart from anything the sync service moves.
 
-## Step 5: Conformance suites
+## Step 5: Errors swamp retries
 
-From `@swamp-club/swamp-testing` (0.5.0 or later). Run them against a fresh,
-empty bucket prefix:
+Swamp retries a failed control-plane or storage write only when the thrown
+error, or one in its `cause` chain (up to five deep), says so:
+
+- **a numeric `status`** (or `httpStatusCode`, or `$metadata.httpStatusCode`) of
+  `429` (rate limited) or `503` (unavailable);
+- **or the message** contains `HTTP 429` or `HTTP 503`.
+
+Map the backend's transient failures to these. A `putIfAbsent` that fails with
+503 may have landed; swamp reads the key back before counting it as lost.
+
+## Step 6: Conformance against a real store
+
+Start a real instance of the backend (for example in a container) on a fresh
+database or prefix. Then:
 
 ```ts
 import {
@@ -147,45 +166,65 @@ import {
   assertV3HostingConformance,
 } from "@swamp-club/swamp-testing";
 
-Deno.test("control-plane store", async () => {
-  await assertControlPlaneStoreConformance(() =>
-    createSyncService().controlPlaneStore()
-  );
-});
-
 Deno.test("v3 hosting", async () => {
   await assertV3HostingConformance({
-    provider, // configured on the empty prefix
+    provider, // configured on the fresh store
     datastorePath: provider.resolveDatastorePath(repoDir),
-    bucket: config.bucket,
     openSyncService: async () =>
       provider.createSyncService!(repoDir, await Deno.makeTempDir()),
-    writeObject,
-    deleteObject,
-    objectExists, // the test's own bucket client
+    // plus the options testing.md lists for the replica-target branch
   });
 });
 ```
 
-`assertV3HostingConformance` checks that every hosting member is declared, and
-runs the writable control-plane, storage (with nothing unsupported), replica
-target and replica path suites. It also checks `listNamespaces`,
-`registerNamespace` and `fetchContent`. It doesn't run Litestream.
+The suite says which branch it ran:
 
-For the control plane alone (Step 2), run `assertControlPlaneStoreConformance`
-and, with `datastoreControlPlaneStore()`,
-`assertDatastoreControlPlaneStoreConformance`.
+- **"bridged: replica target not declared"** checks:
+  - an exact-`maxChunkBytes` put, and a rejected `maxChunkBytes + 1`;
+  - a `_replica` round trip and its isolation;
+  - 64 KiB values and 512-byte keys;
+  - literal prefix listing;
+  - plus the control-plane, storage, namespace and `fetchContent` checks.
+- **"replica target declared"** also runs the replica-target and replica-path
+  suites against the bucket.
 
-## Step 6: End-to-end check
+Also run `assertControlPlaneStoreConformance` on the sync service's
+`controlPlaneStore()`.
 
-In a scratch repository with no data, with the backend's credentials in the AWS
-or Google default chain:
+## Step 7: End-to-end check
+
+In a scratch repository with no data, on macOS or Linux:
 
 ```bash
 swamp datastore setup extension <type> --format 3 --config '{…}' --json
 swamp datastore status --json        # format: 3, healthy
 ```
 
-Then write and read a few records (run a behavior, `swamp data list`). A refusal
-naming missing members lists what to add. For an extension that isn't
-`@swamp/*`, swamp applies no version floor; the member check still runs.
+Then run a behavior and read its data back from a fresh clone of the repository.
+A refusal naming missing members lists what to add. Swamp applies no version
+floor to an extension that isn't `@swamp/*`.
+
+## Worked example: MongoDB
+
+For an extension on MongoDB (a replica set), per tenant:
+
+- **Control plane:**
+  - a collection of `{_id: key, data: Binary, updatedAt}`;
+  - `putIfAbsent` is `insertOne`, with duplicate key `11000` meaning `false`;
+  - `put` is `replaceOne` with `upsert: true`;
+  - `list` is an anchored `_id` regex on the escaped prefix;
+  - every operation uses `writeConcern: {w: "majority"}` and
+    `readConcern: "majority"`.
+- **Storage:**
+  - a collection of
+    `{_id: "<ns>/<sha256>", ns, sha, data: Binary, lastModified}` indexed on
+    `{ns: 1, _id: 1}`;
+  - `maxChunkBytes` is 15 MiB, so a chunk is one document and a put is atomic;
+  - reject document-too-large (`10334`), never skip it.
+- **Namespaces:** control-plane records `namespaces/<slug>`, created with
+  `insertOne`.
+- **Retryable errors:** map `NotWritablePrimary`, the `RetryableWriteError` and
+  `TransientTransactionError` labels, `11600` and `11602` to `status: 503`, and
+  throttling to `429`.
+- **No `replicaTarget()` or `replicaPaths()`:** swamp ships the replica through
+  `storage()` and the control plane.
