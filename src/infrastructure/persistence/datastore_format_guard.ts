@@ -136,7 +136,7 @@ async function lostMarkerOf(
 /**
  * .swamp is not committed, so a clone or a new worktree of a repository that
  * keeps its v3 log there starts without one; a shared path that is missing may
- * only be unmounted, so only a log inside the checkout is created
+ * only be unmounted, so only a missing or empty log inside the checkout is made
  */
 async function createMissingRepoLocalV3(
   repoDir: string,

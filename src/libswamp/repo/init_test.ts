@@ -538,7 +538,6 @@ Deno.test("repoInit: format 3 starts a new repository on v3, and only a new one"
     format: 3,
     started: 1,
   });
-  // an existing repository keeps the datastore it has, even under --force
   assertEquals(await initFormat(3, { hasMarker: existing }), {
     format: 2,
     started: 0,
@@ -551,7 +550,6 @@ Deno.test("repoInit: format 3 starts a new repository on v3, and only a new one"
     format: 2,
     started: 0,
   });
-  // a .swamp that already holds records keeps v2
   assertEquals(
     await initFormat(3, {
       hasMarker: fresh,

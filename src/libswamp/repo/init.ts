@@ -195,7 +195,6 @@ export interface RepoInitInput {
   datastoreFormat?: 2 | 3;
 }
 
-/** where a new repository keeps its v3 commit log, relative to the repository */
 export const REPO_LOCAL_V3_PATH = ".swamp/commits";
 
 export interface RepoInitDeps {
@@ -211,7 +210,6 @@ export interface RepoInitDeps {
   findPrunableSettings?: FindPrunableSettings;
   /** only the CLI wires this, so tests and SDK callers never write the user's list */
   registerWorkspace?: RegisterRepoWorkspace;
-  /** whether the directory is already a swamp repository */
   hasMarker?: (repoDir: string) => Promise<boolean>;
   /** starts the repository on a v3 datastore; false when .swamp holds records */
   startV3Datastore?: (repoDir: string) => Promise<boolean>;

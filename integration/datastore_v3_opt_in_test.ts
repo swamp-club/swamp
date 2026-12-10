@@ -682,7 +682,7 @@ Deno.test("v3 opt-in: setup refuses to move a repo off a v3 datastore that holds
       errorOf(await setupV3(repoDir, join(dir, "first"))),
       undefined,
     );
-    // an empty v3 datastore, as repo init leaves one, may be moved off
+    // a record makes the v3 datastore non-empty, so setup refuses to move off it
     const record = join(repoDir, ".swamp", "data", "m", "item");
     await Deno.mkdir(record, { recursive: true });
     await Deno.writeTextFile(join(record, "1"), "{}");
