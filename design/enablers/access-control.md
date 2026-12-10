@@ -938,8 +938,8 @@ reconcile and admin materialization write through their stores and are not
 affected. So a principal holding `admin` on `access:*` cannot lift a deny its
 operator put in a grants file or remove a configured admin. The rule binds
 callers of serve; whoever can write the datastore directly is the operator.
-Data GC of a grant's old versions in a forwarded commit is refused too, and a
-failed GC never fails the command that ran it.
+A `method` grant has at most two versions, created and
+revoked, so data GC after a grant method run never removes one.
 
 Implementation: `managedGrantChangeRefusal` in
 `src/domain/access/grant_source.ts`, `src/domain/models/access/grant_model.ts`,

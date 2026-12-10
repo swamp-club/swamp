@@ -264,3 +264,19 @@ Deno.test("checkDataPut: a forwarded grant save never rewrites a stored version 
     undefined,
   );
 });
+
+Deno.test("checkDataPut: a forwarded grant version is refused when the stored latest marker cannot be read", async () => {
+  const unreadable: ContentCheckContext = {
+    ...grantContext({}),
+    prior: (_partition, key): Promise<PriorRecord> =>
+      Promise.resolve(
+        key.endsWith("/latest") ? { kind: "unreadable" } : { kind: "absent" },
+      ),
+  };
+  const raw = await grantSave("2/raw", grantJson("method", "revoked"));
+  assert(
+    (await checkDataPut(unreadable, raw, [raw]))?.message.includes(
+      "cannot be read",
+    ),
+  );
+});

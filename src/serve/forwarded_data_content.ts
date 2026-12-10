@@ -255,11 +255,14 @@ async function markerRefusal(
 async function storedMarker(
   context: ContentCheckContext,
   key: DataKey,
-): Promise<number | undefined> {
+): Promise<number | undefined | ContentRefusal> {
   const current = await context.prior(
     context.deps.partition,
     keyOf(key.base, key.name, "latest"),
   );
+  if (current.kind === "unreadable") {
+    return { message: `${key.base}/${key.name}/latest cannot be read` };
+  }
   return current.kind === "present" ? markerVersion(current.bytes) : undefined;
 }
 
@@ -274,6 +277,7 @@ async function grantVersionRefusal(
   commit: readonly Op[],
 ): Promise<ContentRefusal | undefined> {
   const current = await storedMarker(context, key);
+  if (typeof current === "object") return current;
   if (key.file === "latest") {
     const bytes = await context.bytesOf(op);
     if (!(bytes instanceof Uint8Array)) return bytes;
