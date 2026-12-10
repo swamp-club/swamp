@@ -785,11 +785,6 @@ export async function* datastoreSetupFilesystem(
   );
 }
 
-/**
- * a new, empty v3 datastore with nothing migrated; setup refuses while the
- * current datastore holds records, since their files would sit in the checkout
- * with no commit behind them
- */
 const HAS_DATA_V2_DEFAULT =
   "This repository has data, so the datastore is set up as format 2 and " +
   "its data is moved there. To move it to v3 later, run `swamp datastore " +
@@ -836,6 +831,8 @@ async function defaultFilesystemFormat(
     return { format: 2 };
   }
   const { namespace } = await deps.currentDatastore(input.repoDir);
+  // v3 refuses a namespace it would write over a directory swamp keeps
+  if (namespace && isReservedNamespaceName(namespace)) return { format: 2 };
   const source = await resolveMigrationSource(ctx, deps, input);
   // a current datastore that cannot be read may hold records
   if (!input.skipMigration && "error" in source) {
@@ -861,6 +858,10 @@ async function defaultExtensionFormat(
   input: DatastoreSetupExtensionInput,
   provider: DatastoreProvider,
 ): Promise<DefaultFormat> {
+  // v3 refuses a namespace it would write over a directory swamp keeps
+  if (input.namespace && isReservedNamespaceName(input.namespace)) {
+    return { format: 2 };
+  }
   try {
     deps.assertV3BucketHost(provider, input.type);
   } catch {
@@ -902,6 +903,11 @@ async function defaultExtensionFormat(
     : { format: 3 };
 }
 
+/**
+ * a new, empty v3 datastore with nothing migrated; setup refuses while the
+ * current datastore holds records, since their files would sit in the checkout
+ * with no commit behind them
+ */
 async function* setupV3Filesystem(
   ctx: LibSwampContext,
   deps: DatastoreSetupDeps,

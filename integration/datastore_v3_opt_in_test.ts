@@ -638,7 +638,7 @@ Deno.test("v3 opt-in: a query on a fresh checkout answers from the read model, n
   });
 });
 
-Deno.test("v3 opt-in: setup refuses to move a repo off its v3 datastore, to v2 or to another v3", async () => {
+Deno.test("v3 opt-in: setup refuses to move a repo off a v3 datastore that holds data, to v2 or to another v3", async () => {
   await withTempDir(async (dir) => {
     const repoDir = join(dir, "repo");
     await initRepo(repoDir);
@@ -646,6 +646,10 @@ Deno.test("v3 opt-in: setup refuses to move a repo off its v3 datastore, to v2 o
       errorOf(await setupV3(repoDir, join(dir, "first"))),
       undefined,
     );
+    // an empty v3 datastore, as repo init leaves one, may be moved off
+    const record = join(repoDir, ".swamp", "data", "m", "item");
+    await Deno.mkdir(record, { recursive: true });
+    await Deno.writeTextFile(join(record, "1"), "{}");
     const yaml = await Deno.readTextFile(join(repoDir, ".swamp.yaml"));
 
     assertStringIncludes(

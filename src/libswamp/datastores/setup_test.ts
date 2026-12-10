@@ -5293,3 +5293,34 @@ Deno.test("datastoreSetup: a repository on an empty v3 datastore, as repo init l
     }
   }
 });
+
+Deno.test("datastoreSetup: with no --format, a repository bound to a reserved namespace stays v2 rather than land on a v3 datastore that refuses it", async () => {
+  ensureTestExtensionType("test-ext-default-reserved");
+  const ext = recordingV3Deps();
+  const extEvents = await collect<DatastoreSetupEvent>(
+    datastoreSetupExtension(
+      createLibSwampContext(),
+      ext.deps,
+      makeExtensionInput({
+        type: "test-ext-default-reserved",
+        defaultV3: true,
+        namespace: "workflows",
+        namespaceAlreadyBound: true,
+      }),
+    ),
+  );
+  assertEquals(completedFormat(extEvents), 2);
+  assertEquals(ext.calls.includes("createV3BucketDatastore"), false);
+  const fs = recordingV3Deps({
+    currentDatastore: () =>
+      Promise.resolve({ engine: "v2", namespace: "workflows" }),
+  });
+  const fsEvents = await collect<DatastoreSetupEvent>(
+    datastoreSetupFilesystem(
+      createLibSwampContext(),
+      fs.deps,
+      makeFilesystemInput({ defaultV3: true }),
+    ),
+  );
+  assertEquals(completedFormat(fsEvents), 2);
+});
