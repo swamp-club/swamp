@@ -63,15 +63,19 @@ import {
   readLitestreamStateOwner,
   readPresence,
   renderLitestreamConfig,
+  renderLitestreamRestoreConfig,
   type ReplicationPaths,
   replicationPathsFor,
   sameSupervisorOwner,
   type SupervisorOwner,
   verifyTempFiles,
   verifyTempPath,
+  writeBridgeVerification,
   writeLineage,
   writeLitestreamStateOwner,
 } from "./replication_files.ts";
+import { VERIFY_DEADLINE_MS } from "./replica_verifier.ts";
+import { getSwampLogger } from "../../logging/logger.ts";
 import { replicaRootOf, type V3ReplicaSetting } from "./replica_setting.ts";
 import {
   type LocalProcess,
@@ -86,8 +90,11 @@ import {
 import {
   restoreAndCheck,
   type RestoreAndCheckRequest,
+  V3RestoredDatabaseCorruptError,
 } from "./litestream_restorer.ts";
 import type { LitestreamReplicaType } from "./sidecar_env.ts";
+
+const logger = getSwampLogger(["datastore", "v3", "replication"]);
 
 export interface ReplicatorTimings {
   readonly idleMs: number;
@@ -102,6 +109,8 @@ export interface ReplicatorTimings {
   readonly probeMs: number;
   readonly pollMs: number;
   readonly verifyIntervalMs?: number;
+  /** a bridged replica's full re-download verify */
+  readonly bridgeFullVerifyIntervalMs?: number;
 }
 
 export const DEFAULT_REPLICATOR_TIMINGS: ReplicatorTimings = {
@@ -161,7 +170,18 @@ export interface ReplicationRequest {
 
 export interface ReplicaShipper {
   ship(fence: number, signal: AbortSignal): Promise<void>;
+  /** undefined when every chunk the lineage names is in storage */
+  missingChunks(
+    fence: number,
+    signal: AbortSignal,
+  ): Promise<string | undefined>;
+  /** the stored lineage, every byte checked, into a scratch local replica */
+  hydrateInto(fence: number, root: string, signal: AbortSignal): Promise<void>;
 }
+
+/** a full re-download verify of a bridged replica, beside the cheap completeness check */
+export const BRIDGE_FULL_VERIFY_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const BRIDGE_COMPLETENESS_INTERVAL_MS = 15 * 60 * 1000;
 
 export interface SyncOptions {
   beforeLeaseCheck?(txid: string): Promise<void>;
@@ -834,6 +854,120 @@ class SharedHandle {
     private readonly bridge?: ReplicaShipper,
   ) {}
 
+  #bridgeChecks: Promise<void> | undefined;
+
+  /**
+   * a leader never restores its own replica, so lost or damaged chunks in the
+   * extension's storage are found here; a failure is recorded as a broken
+   * lineage, which starts a new one
+   */
+  #startBridgeChecks(): void {
+    if (this.bridge === undefined || this.#bridgeChecks !== undefined) return;
+    this.#bridgeChecks = this.#runBridgeChecks().catch((error) => {
+      logger
+        .debug`Checking the bridged replica of ${this.paths.commitsDb} could not run; the next sync tries again: ${error}`;
+    }).finally(() => {
+      this.#bridgeChecks = undefined;
+    });
+  }
+
+  async #runBridgeChecks(): Promise<void> {
+    const bridge = this.bridge!;
+    const statePath = join(this.paths.privateDir, "bridge-checks.json");
+    let state: { complete?: number; full?: number } = {};
+    try {
+      state = JSON.parse(await Deno.readTextFile(statePath));
+    } catch {
+      // never checked
+    }
+    const now = this.deps.now();
+    const completenessEvery = this.deps.timings.verifyIntervalMs ??
+      BRIDGE_COMPLETENESS_INTERVAL_MS;
+    const dueComplete = now - (state.complete ?? 0) >= completenessEvery;
+    const dueFull = now - (state.full ?? 0) >=
+      (this.deps.timings.bridgeFullVerifyIntervalMs ??
+        BRIDGE_FULL_VERIFY_INTERVAL_MS);
+    if (!dueComplete && !dueFull) return;
+    const copy = await readCopyState(this.paths);
+    if (copy === undefined || copy.lineageFence !== this.lineageFence) return;
+    const signal = AbortSignal.timeout(VERIFY_DEADLINE_MS);
+    let problem: string | undefined;
+    if (dueComplete) {
+      problem = await bridge.missingChunks(this.lineageFence, signal);
+      state.complete = now;
+    }
+    if (problem === undefined && dueFull) {
+      problem = await this.#fullBridgeVerify(copy.txid, signal);
+      state.full = now;
+    }
+    await Deno.writeTextFile(statePath, JSON.stringify(state));
+    if (problem === undefined) return;
+    logger
+      .warn`The bridged replica of ${this.paths.commitsDb} failed its check, so its lineage is restarted: ${problem}`;
+    await writeBridgeVerification(this.paths, {
+      lineageFence: this.lineageFence,
+      txid: copy.txid,
+      checkedAt: new Date(now).toISOString(),
+      ok: false,
+      error: problem.slice(0, 400),
+    });
+  }
+
+  /** undefined when the stored lineage downloads whole and restores intact */
+  async #fullBridgeVerify(
+    txid: string,
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
+    const scratch = join(
+      this.paths.privateDir,
+      `bridge-verify-${crypto.randomUUID().slice(0, 8)}`,
+    );
+    try {
+      try {
+        await this.bridge!.hydrateInto(this.lineageFence, scratch, signal);
+      } catch (error) {
+        return messageOf(error);
+      }
+      const config = join(scratch, "restore.yml");
+      await Deno.writeTextFile(
+        config,
+        renderLitestreamRestoreConfig(
+          this.paths.commitsDb,
+          { type: "file", path: scratch },
+          litestreamReplicaPath(
+            { type: "file", path: scratch },
+            replicaPathFor(scratch, this.lineageFence),
+          ),
+        ),
+      );
+      const temp = verifyTempPath(this.paths);
+      try {
+        await (this.deps.replicaReader ?? hostReplicaReader).restore({
+          binary: await this.deps.resolveBinary(),
+          config,
+          source: this.paths.commitsDb,
+          temp,
+          txid,
+          lineageFence: this.lineageFence,
+          replicaType: "file",
+          signal,
+        });
+      } catch (error) {
+        if (error instanceof V3RestoredDatabaseCorruptError) {
+          return messageOf(error);
+        }
+        throw error;
+      } finally {
+        for (const file of verifyTempFiles(temp)) {
+          await Deno.remove(file).catch(() => {});
+        }
+      }
+      return undefined;
+    } finally {
+      await Deno.remove(scratch, { recursive: true }).catch(() => {});
+    }
+  }
+
   /** a failed upload is an unconfirmed sync, never a sidecar to replace */
   async #ship(deadlineMs: number, options: SyncOptions): Promise<void> {
     if (this.bridge === undefined) return;
@@ -894,6 +1028,7 @@ class SharedHandle {
       );
     }
     await this.#ship(deadlineMs - (this.deps.now() - startedAt), options);
+    this.#startBridgeChecks();
     return await this.#publishAndCheckLease(txid, options);
   }
 
@@ -1075,6 +1210,8 @@ class SharedHandle {
   }
 
   async release(): Promise<void> {
+    // a check in flight finishes before the process may exit
+    await this.#bridgeChecks;
     if (this.#released) return;
     this.#released = true;
     try {

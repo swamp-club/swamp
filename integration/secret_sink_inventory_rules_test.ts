@@ -444,6 +444,10 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
     "src/serve/sync_gate.ts: runGated": VALUE_FREE_STATUS,
   },
   "file-write": {
+    "src/infrastructure/datastore_v3/litestream/litestream_replicator.ts: SharedHandle":
+      "writes the bridged replica check's timestamps and a scratch Litestream restore config of local paths; no expression value reaches them",
+    "src/infrastructure/datastore_v3/litestream/replication_files.ts: writeBridgeVerification":
+      "writes a replica check verdict: a lineage fence, a TXID, a time and swamp's own error text; never a value derived from an expression",
     "src/infrastructure/datastore_v3/litestream/replica_bridge.ts: ReplicaBridge":
       "writes Litestream replica files fetched from the extension's storage, byte for byte as Litestream wrote them from commits.db; no expression value reaches them",
     "src/infrastructure/persistence/control_plane_copy.ts: writeControlPlaneToFilesystem":

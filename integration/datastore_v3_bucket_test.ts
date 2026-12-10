@@ -133,7 +133,11 @@ import { setV3RestoreWatchForTesting } from "../src/infrastructure/datastore_v3/
 import { CATCH_UP_UNREACHABLE_CODE } from "../src/domain/datastore_v3/read_model.ts";
 import { inspectV3KeptLineages } from "../src/infrastructure/datastore_v3/v3_content_inspection.ts";
 import { V3_REPLICA_ENV } from "../src/infrastructure/datastore_v3/litestream/replica_setting.ts";
-import { replicationPathsFor } from "../src/infrastructure/datastore_v3/litestream/replication_files.ts";
+import {
+  readEffectiveReplicaVerification,
+  replicationPathsFor,
+} from "../src/infrastructure/datastore_v3/litestream/replication_files.ts";
+import type { ReplicatorTimings } from "../src/infrastructure/datastore_v3/litestream/litestream_replicator.ts";
 import {
   localProcess,
   setLocalProcessForTesting,
@@ -925,7 +929,10 @@ type AsCommand = <T>(body: () => Promise<T>) => Promise<T>;
 async function withSidecar(
   root: string,
   fn: (asCommand: AsCommand) => Promise<void>,
-  options: { readonly providerReplica?: boolean } = {},
+  options: {
+    readonly providerReplica?: boolean;
+    readonly timings?: Partial<ReplicatorTimings>;
+  } = {},
 ): Promise<void> {
   const started = new Set<number>();
   const replicate = () =>
@@ -939,7 +946,7 @@ async function withSidecar(
         },
       },
       privateRoot: join(root, "priv"),
-      timings: TEST_TIMINGS,
+      timings: { ...TEST_TIMINGS, ...options.timings },
     }, { syncDeadlineMs: 10_000 });
   replicate();
   const asCommand: AsCommand = (body) =>
@@ -1247,6 +1254,67 @@ Deno.test({
     });
   },
 });
+
+async function bridgeVerdictOf(root: string, repoDir: string) {
+  await requireInitializedRepoReadOnly({ repoDir, outputMode: "json" });
+  const { datastoreConfig } = await resolveDatastoreForRepo(repoDir);
+  const location = await v3DatastoreConfigOf(repoDir, datastoreConfig);
+  await closeV3Datastores();
+  const paths = await replicationPathsFor(
+    v3CommitsDbPath(location.path, repoDir),
+    join(root, "priv"),
+  );
+  return await readEffectiveReplicaVerification(paths);
+}
+
+for (
+  const [damage, found] of [
+    ["deleted", "missing chunks in storage"],
+    ["corrupted", "missing or damaged in storage"],
+  ] as const
+) {
+  Deno.test({
+    name:
+      `v3 bucket: a bridged replica chunk ${damage} in the extension's storage is found by the writer's own check, and the lineage restarts so a clone restores every commit (swamp-club#5658)`,
+    ignore: SIDECAR_TESTS_IGNORED,
+    async fn() {
+      await withRoot(async (root, bucket) => {
+        const first = join(root, "first");
+        await initRepo(first);
+        assertEquals(errorOf(await setupBucket(first, bucket)), undefined);
+        const second = join(root, "second");
+        await cloneRepo(first, second);
+        await withSidecar(root, async () => {
+          await writeIn(first, 1);
+          const storage = bucket.remote.storage!();
+          const signal = AbortSignal.timeout(5_000);
+          for await (const chunk of storage.list("_replica", signal)) {
+            if (damage === "deleted") {
+              await storage.delete("_replica", chunk.sha256, signal);
+            } else {
+              await storage.put(
+                "_replica",
+                chunk.sha256,
+                new TextEncoder().encode("not these bytes"),
+                signal,
+              );
+            }
+            break;
+          }
+          await writeIn(first, 1);
+          const verdict = await bridgeVerdictOf(root, first);
+          assertEquals(verdict?.ok, false, JSON.stringify(verdict));
+          assertStringIncludes(verdict?.error ?? "", found);
+          await writeIn(first, 1);
+          assertEquals(await restoredCommits(second), 3);
+        }, {
+          providerReplica: true,
+          timings: { verifyIntervalMs: 0, bridgeFullVerifyIntervalMs: 0 },
+        });
+      }, { bridged: true });
+    },
+  });
+}
 
 Deno.test({
   name:

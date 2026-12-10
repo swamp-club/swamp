@@ -311,6 +311,53 @@ export class ReplicaBridge {
     }
   }
 
+  /**
+   * every chunk the lineage's records name is still in storage; undefined when
+   * complete, else what is missing
+   */
+  async missingChunks(
+    fence: number,
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
+    const prefix = this.#prefix(fence);
+    const named = new Map<string, string>();
+    for (const key of await this.stores.controlPlane.list(prefix)) {
+      const record = await this.#readRecord(key);
+      for (const chunk of record?.chunks ?? []) {
+        named.set(chunk, key.slice(prefix.length));
+      }
+    }
+    const hashes = [...named.keys()];
+    const missing: string[] = [];
+    for (let at = 0; at < hashes.length; at += 500) {
+      const batch = hashes.slice(at, at + 500);
+      const present = await this.stores.storage.has(
+        REPLICA_NAMESPACE,
+        batch,
+        signal,
+      );
+      for (const hash of batch) {
+        if (!present.has(hash)) missing.push(named.get(hash)!);
+      }
+    }
+    if (missing.length === 0) return undefined;
+    const files = [...new Set(missing)].sort();
+    return `${files.length} replica file(s) of lineage ${
+      padFence(fence)
+    } are missing chunks in storage: ${files.slice(0, 3).join(", ")}${
+      files.length > 3 ? ", …" : ""
+    }`;
+  }
+
+  /** the whole lineage as stored, every byte checked, into another local replica */
+  async hydrateInto(
+    fence: number,
+    root: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    await new ReplicaBridge(this.stores, root).hydrate(fence, signal);
+  }
+
   /** lineage collection and the restore watch, as a bucket provider's store */
   pathStore(): ReplicaPathStore {
     return {

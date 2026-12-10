@@ -95,9 +95,9 @@ import {
   ensurePrivateDir,
   ensureSharedDir,
   readCopyState,
+  readEffectiveReplicaVerification,
   readLineage,
   readPresence,
-  readReplicaVerification,
   type ReplicationPaths,
   replicationPathsFor,
   writeCopyState,
@@ -834,7 +834,7 @@ export async function v3ReplicaCheckOf(
   if (lineage === undefined) return undefined;
   return {
     lineageFence: lineage.lineageFence,
-    verdict: await readReplicaVerification(paths),
+    verdict: await readEffectiveReplicaVerification(paths),
   };
 }
 
@@ -847,7 +847,7 @@ export async function restartsBrokenLineage(
   paths: ReplicationPaths,
   previous: ReplicationLineage,
 ): Promise<boolean> {
-  const verdict = await readReplicaVerification(paths);
+  const verdict = await readEffectiveReplicaVerification(paths);
   if (!isLineageBroken(verdict, previous.lineageFence)) return false;
   const copyCheck = quickCheck(paths.commitsDb);
   if (copyCheck !== "ok") {
@@ -1407,7 +1407,7 @@ export async function recordV3LeaseFence(
       // Left for the writer, which restarts it from its copy.
       if (
         isLineageBroken(
-          await readReplicaVerification(paths),
+          await readEffectiveReplicaVerification(paths),
           previous!.lineageFence,
         )
       ) {
