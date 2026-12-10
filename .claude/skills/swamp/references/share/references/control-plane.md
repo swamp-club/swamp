@@ -42,7 +42,8 @@ and the datastore path's `_control`. They leave out only:
   count;
 - **a v3 datastore's own records:** `writer/`, `writer-queue/`,
   `writer.checkout.json`, `lineage/`, `ns/`, `leases/`, `command-lease-ttls/`,
-  `leader/` and the `quarantine*/` prefixes;
+  `leader/`, `replica/` (a bridged replica's manifest) and the `quarantine*/`
+  prefixes;
 - **files ending `.tmp`:** writes in progress;
 - **the datastore format marker:** the target keeps its own;
 - **`migration/imported-to-datastore`:** the mark serve's import leaves in a
