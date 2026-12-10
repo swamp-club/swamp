@@ -144,6 +144,23 @@ export type ServeLockClient =
   >
   & { close?(): void };
 
+/** each returns its cancel */
+export interface ServeLockTimers {
+  setTimeout(fn: () => void, ms: number): () => void;
+  setInterval(fn: () => void, ms: number): () => void;
+}
+
+const GLOBAL_TIMERS: ServeLockTimers = {
+  setTimeout: (fn, ms) => {
+    const id = setTimeout(fn, ms);
+    return () => clearTimeout(id);
+  },
+  setInterval: (fn, ms) => {
+    const id = setInterval(fn, ms);
+    return () => clearInterval(id);
+  },
+};
+
 export interface ServeLockOptions {
   readonly client: () => ServeLockClient;
   readonly lockKey: string;
@@ -202,6 +219,7 @@ export interface ServeLockOptions {
   readonly localLock?: () => DistributedLock;
   readonly now?: () => number;
   readonly monotonic?: () => number;
+  readonly timers?: ServeLockTimers;
   /**
    * undefined while online. Offline, the hold never asks serve: it takes the
    * checkout-local lock and adopts the recorded explicit lease until its end by
@@ -218,17 +236,18 @@ export class ServeLock implements DistributedLock {
   readonly #teamTtlMs: number | undefined;
   readonly #now: () => number;
   readonly #monotonic: () => number;
+  readonly #timers: ServeLockTimers;
   #client: ServeLockClient | undefined;
   #lease: LockLease | undefined;
   #acquiredAt: number | undefined;
-  #heartbeat: ReturnType<typeof setInterval> | undefined;
+  #heartbeat: (() => void) | undefined;
   /** one renewal ahead of the interval, for a lease granted late in its window */
-  #earlyRenewal: ReturnType<typeof setTimeout> | undefined;
+  #earlyRenewal: (() => void) | undefined;
   /** moves on every stop, so a renewal scheduled before it never runs */
   #heartbeatGeneration = 0;
   #renewing: Promise<void> | undefined;
   #hold: AbortController | undefined;
-  #deadline: ReturnType<typeof setTimeout> | undefined;
+  #deadline: (() => void) | undefined;
   /** the local deadline on the monotonic clock, while one is armed */
   #deadlineAt: number | undefined;
   #lost = false;
@@ -253,6 +272,7 @@ export class ServeLock implements DistributedLock {
       (options.ttlMs === undefined ? SERVE_LOCK_TEAM_TTL_MS : undefined);
     this.#now = options.now ?? Date.now;
     this.#monotonic = options.monotonic ?? (() => performance.now());
+    this.#timers = options.timers ?? GLOBAL_TIMERS;
   }
 
   get lease(): LockLease | undefined {
@@ -714,7 +734,7 @@ export class ServeLock implements DistributedLock {
       held = true;
       // The recorded end, less the skew allowed for: the work under the
       // lease is cancelled then, as a lapse online cancels it.
-      this.#deadline = setTimeout(() => {
+      this.#deadline = this.#timers.setTimeout(() => {
         this.#deadline = undefined;
         logger
           .warn`The model lease on ${this.#displayKey()} ran out while serve was unreachable`;
@@ -935,7 +955,7 @@ export class ServeLock implements DistributedLock {
 
   #startHeartbeat(): void {
     const interval = this.#renewIntervalMs();
-    this.#heartbeat = setInterval(() => this.#tick(), interval);
+    this.#heartbeat = this.#timers.setInterval(() => this.#tick(), interval);
     this.#scheduleEarlyRenewal();
   }
 
@@ -960,7 +980,7 @@ export class ServeLock implements DistributedLock {
     );
     if (delay === undefined) return;
     const generation = this.#heartbeatGeneration;
-    this.#earlyRenewal = setTimeout(() => {
+    this.#earlyRenewal = this.#timers.setTimeout(() => {
       this.#earlyRenewal = undefined;
       if (generation === this.#heartbeatGeneration) this.#tick();
     }, delay);
@@ -969,11 +989,11 @@ export class ServeLock implements DistributedLock {
   #stopHeartbeat(): void {
     this.#heartbeatGeneration++;
     if (this.#heartbeat !== undefined) {
-      clearInterval(this.#heartbeat);
+      this.#heartbeat();
       this.#heartbeat = undefined;
     }
     if (this.#earlyRenewal !== undefined) {
-      clearTimeout(this.#earlyRenewal);
+      this.#earlyRenewal();
       this.#earlyRenewal = undefined;
     }
   }
@@ -1042,7 +1062,7 @@ export class ServeLock implements DistributedLock {
     const margin = Math.min(MAX_DEADLINE_MARGIN_MS, Math.floor(ttlMs / 10));
     this.#deadlineAt = from + ttlMs - margin;
     const due = Math.max(0, this.#deadlineAt - this.#monotonic());
-    this.#deadline = setTimeout(() => {
+    this.#deadline = this.#timers.setTimeout(() => {
       this.#deadline = undefined;
       this.#deadlineAt = undefined;
       this.#stopHeartbeat();
@@ -1064,7 +1084,7 @@ export class ServeLock implements DistributedLock {
   #clearDeadline(): void {
     this.#deadlineAt = undefined;
     if (this.#deadline !== undefined) {
-      clearTimeout(this.#deadline);
+      this.#deadline();
       this.#deadline = undefined;
     }
   }

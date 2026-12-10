@@ -110,12 +110,15 @@ function cast<T>(value: unknown): T {
   return value as T;
 }
 
+// multi-line remote text keeps its tabs on purpose
 function assertEscaped(
   output: string,
   printed: readonly string[],
   printedAsText: readonly string[] = [],
 ): void {
-  assertNoControlCharacters(output);
+  assertNoControlCharacters(
+    printedAsText.length > 0 ? output.replaceAll("\t", "") : output,
+  );
   for (const value of printed) {
     const escaped = escapeControlCharacters(value);
     assert(
@@ -483,72 +486,104 @@ function delegationOf(d: DelegationFields): DelegationView {
   });
 }
 
-Deno.test("access delegation output: no server-supplied control character reaches the terminal, and every printed value is still there escaped", () => {
-  fc.assert(
-    fc.property(delegationArb, (d) => {
-      const view = delegationOf(d);
-      const single = [
-        d.id,
-        d.integrationId,
-        d.state,
-        `${d.username} <${d.email}>`,
-        `${d.display} (${d.platform}:${d.userId})`,
-        d.teamId,
-        d.workspace,
-        d.ceilingDigest,
-        d.createdAt,
-        d.consentedAt,
-        d.expiresAt,
-        d.endedAt,
-        d.endCause,
-        d.refusalReason,
-        d.linkId,
-        d.nextEndAttemptAt,
-        d.accessTokenExpiresAt,
-        d.since,
-        d.mergedInto,
-        d.retiredLinkId,
-      ];
-      assertEscaped(
-        captureRaw(() => renderDelegation(view, "log")),
-        single,
-        [d.lastEndError, d.retiredError],
-      );
-      assertEscaped(
-        captureRaw(() =>
-          renderDelegationEnded(
-            { delegation: view, alreadyEnded: false },
-            "log",
-          )
-        ),
-        [d.id],
-      );
-      assertEscaped(
-        captureRaw(() =>
-          renderDelegationEnded({ delegation: view, alreadyEnded: true }, "log")
-        ),
-        [d.id],
-      );
-      assertEscaped(
-        captureRaw(() =>
-          renderDelegationList({ delegations: [view], count: 1 }, "log")
-        ),
-        [
-          d.id,
-          d.integrationId,
-          d.state,
-          `${d.username} <${d.email}>`,
-          `${d.display} (${d.platform}:${d.userId})`,
-          d.expiresAt,
-        ],
-      );
-      assertEquals(
-        JSON.parse(captureRaw(() => renderDelegation(view, "json"))),
-        view,
-      );
-    }),
-    RUNS,
+function assertDelegationEscaped(d: DelegationFields): void {
+  const view = delegationOf(d);
+  const single = [
+    d.id,
+    d.integrationId,
+    d.state,
+    `${d.username} <${d.email}>`,
+    `${d.display} (${d.platform}:${d.userId})`,
+    d.teamId,
+    d.workspace,
+    d.ceilingDigest,
+    d.createdAt,
+    d.consentedAt,
+    d.expiresAt,
+    d.endedAt,
+    d.endCause,
+    d.refusalReason,
+    d.linkId,
+    d.nextEndAttemptAt,
+    d.accessTokenExpiresAt,
+    d.since,
+    d.mergedInto,
+    d.retiredLinkId,
+  ];
+  assertEscaped(
+    captureRaw(() => renderDelegation(view, "log")),
+    single,
+    [d.lastEndError, d.retiredError],
   );
+  assertEscaped(
+    captureRaw(() =>
+      renderDelegationEnded(
+        { delegation: view, alreadyEnded: false },
+        "log",
+      )
+    ),
+    [d.id],
+    [d.lastEndError, d.retiredError],
+  );
+  assertEscaped(
+    captureRaw(() =>
+      renderDelegationEnded({ delegation: view, alreadyEnded: true }, "log")
+    ),
+    [d.id],
+    [d.lastEndError, d.retiredError],
+  );
+  assertEscaped(
+    captureRaw(() =>
+      renderDelegationList({ delegations: [view], count: 1 }, "log")
+    ),
+    [
+      d.id,
+      d.integrationId,
+      d.state,
+      `${d.username} <${d.email}>`,
+      `${d.display} (${d.platform}:${d.userId})`,
+      d.expiresAt,
+    ],
+  );
+  assertEquals(
+    JSON.parse(captureRaw(() => renderDelegation(view, "json"))),
+    view,
+  );
+}
+
+Deno.test("access delegation output: no server-supplied control character reaches the terminal, and every printed value is still there escaped", () => {
+  fc.assert(fc.property(delegationArb, assertDelegationEscaped), RUNS);
+});
+
+Deno.test("access delegation output: a tab in a retired link's last error is printed as text, not refused as a control character", () => {
+  assertDelegationEscaped({
+    id: "id",
+    integrationId: "integrationId",
+    state: "state",
+    username: "username",
+    email: "email",
+    platform: "platform",
+    teamId: "teamId",
+    userId: "userId",
+    display: "display",
+    workspace: "workspace",
+    ceilingDigest: "ceilingDigest",
+    createdAt: "createdAt",
+    consentedAt: "consentedAt",
+    expiresAt: "expiresAt",
+    endedAt: "endedAt",
+    endCause: "endCause",
+    refusalReason: "refusalReason",
+    linkId: "linkId",
+    lastEndError: "lastEndError",
+    nextEndAttemptAt: "nextEndAttemptAt",
+    accessTokenExpiresAt: "accessTokenExpiresAt",
+    cause: "cause",
+    since: "since",
+    mergedInto: "mergedInto",
+    retiredLinkId: "retiredLinkId",
+    retiredError: "\t",
+  });
 });
 
 const integrationArb = fc.record({
