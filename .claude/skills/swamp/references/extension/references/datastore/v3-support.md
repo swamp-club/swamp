@@ -57,6 +57,7 @@ has:
 | `datastoreWideLease: true`                             | v3                                                   |
 | `storage()` (`storage/1`)                              | v3                                                   |
 | `listNamespaces()` (and `registerNamespace()`)         | v3 setup                                             |
+| `holdsV2Data()`                                        | v3 setup, when v2 data isn't bucket-style            |
 | `replicaTarget()` and `replicaPaths()`                 | only S3 or GCS, both or neither                      |
 
 Swamp refuses a provider that declares one of `replicaTarget()` and
@@ -161,10 +162,13 @@ Every method rejects when its signal aborts. Rules:
   `_control/` (its own table or collection): `setup --format 3` refuses a
   control plane that already holds records.
 - **`createSyncService(...).fetchContent(key)`:** `null` for a key the datastore
-  doesn't hold. Setup looks for v2 data by fetching `.datastore-index.json` and
-  `_index/_meta.json`. If the extension's v2 layout never writes those files,
-  setup can't see existing v2 data: tell the user to set v3 up on a fresh
-  namespace or prefix, never over v2 data.
+  doesn't hold. Without `holdsV2Data`, setup looks for v2 data by fetching
+  `.datastore-index.json` and `_index/_meta.json` through it.
+- **`holdsV2Data(datastorePath)`** (optional): whether the datastore this config
+  names already holds v2 data. `datastore setup --format 3` refuses one that
+  does ("it holds v2 data"), because v3 would hide that data. Implement it when
+  the extension's v2 data isn't stored under those index keys, and scope it to
+  exactly what the config names, as the v3 stores are.
 - **`datastoreWideLease: true`:** the literal `true`. It promises namespaced
   push and pull never move `_control/writer/` or `_control/lineage/`. Keep the
   datastore-wide control plane apart from anything the sync service moves.
@@ -226,6 +230,9 @@ Run it at least once with `openNamespacedSyncFixture` and
 is absent: that case is the proof of `datastoreWideLease`, and without those
 options it's skipped and named there. For a backend whose namespaced push never
 moves control-plane records, `markNamespaceUpgradedFromSolo` can do nothing.
+With `holdsV2Data` declared, the same fixture lets the suite check it gives
+`false` on the fresh datastore and `true` after a v2 push; without the fixture
+the result names `holdsV2DataSkipped`.
 
 Also run `assertControlPlaneStoreConformance` on the sync service's
 `controlPlaneStore()`.
@@ -271,6 +278,9 @@ tenant and namespace (`t_<tenant>_r_<namespace>_v3_*`):
 - **Namespaces:** a separate collection of `{_id: slug, repoId}`, created with
   `insertOne`; duplicate key means claimed.
 - **`fetchContent`:** read the path document, then its blob.
+- **`holdsV2Data`:** `true` when the v2 `_paths` collection for that tenant and
+  namespace has a live path (`deletedAt` null) or the blobs collection has any
+  document.
 - **Retryable errors:** map `NotWritablePrimary`, the `RetryableWriteError` and
   `TransientTransactionError` labels, `11600` and `11602` to `status: 503`, and
   throttling to `429`.
