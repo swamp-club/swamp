@@ -179,6 +179,7 @@ function createBucket(
     readonly replicaTarget?: V3ReplicaTarget;
     /** no replicaTarget() or replicaPaths(): core ships the replica through storage() */
     readonly bridged?: boolean;
+    readonly holdsV2Data?: () => Promise<boolean>;
     readonly mutationRateLimit?: InMemoryMutationRateLimit;
     /** every datastore-wide control-plane store the provider hands out */
     readonly wrapControlPlane?: (
@@ -215,6 +216,9 @@ function createBucket(
     {
       datastoreWideLease: true,
       listNamespaces: () => Promise.resolve(options.namespaces?.() ?? []),
+      ...(options.holdsV2Data !== undefined
+        ? { holdsV2Data: options.holdsV2Data }
+        : {}),
     },
   );
   return {
@@ -2317,4 +2321,94 @@ Deno.test("v3 bucket: opening a datastore whose extension cannot host v3 refuses
     type.dispose();
     await Deno.remove(root, { recursive: true }).catch(() => {});
   }
+});
+
+Deno.test({
+  name:
+    "v3 bucket: with no --format, a bridged extension gets v3 for a repository with no data, v2 with the migrate-v3 warning for one with data, and v2 when it holds v2 data (swamp-club#5652)",
+  ignore: SIDECAR_TESTS_IGNORED,
+  sanitizeResources: false,
+  sanitizeOps: false,
+  async fn() {
+    const cases: [
+      string,
+      Parameters<typeof createBucket>[0],
+      ((repoDir: string) => Promise<void>) | undefined,
+      2 | 3,
+      string | undefined,
+    ][] = [
+      ["no data", { bridged: true }, undefined, 3, undefined],
+      [
+        "records in the repo",
+        { bridged: true },
+        async (repoDir) => {
+          const record = swampPath(repoDir, "data", "some", "record.yaml");
+          await Deno.mkdir(dirname(record), { recursive: true });
+          await Deno.writeTextFile(record, "x: 1\n");
+        },
+        2,
+        "swamp datastore migrate-v3",
+      ],
+      [
+        "v2 data in the extension",
+        { bridged: true, holdsV2Data: () => Promise.resolve(true) },
+        undefined,
+        2,
+        undefined,
+      ],
+    ];
+    for (const [name, options, seed, format, warning] of cases) {
+      // a v2 setup pushes the repo's records, so withRoot's no-v2-sync check
+      // does not apply
+      const root = await Deno.realPath(
+        await Deno.makeTempDir({ dir: "/tmp", prefix: "swamp-v3-default-" }),
+      );
+      const bucket = createBucket(options);
+      try {
+        const repoDir = join(root, "repo");
+        await initRepo(repoDir);
+        await seed?.(repoDir);
+        const events = await setupBucket(repoDir, bucket, {
+          format: undefined,
+          defaultV3: true,
+        });
+        const last = events.at(-1);
+        assertEquals(
+          last?.kind,
+          "completed",
+          `${name}: ${JSON.stringify(last)}`,
+        );
+        assertEquals(
+          last?.kind === "completed" ? last.data.format ?? 2 : undefined,
+          format,
+          name,
+        );
+        const warnings = events
+          .filter((e) => e.kind === "warning")
+          .map((e) => e.kind === "warning" ? e.data.message : "");
+        if (warning === undefined) {
+          assertEquals(
+            warnings.filter((w) => w.includes("migrate-v3")),
+            [],
+            name,
+          );
+        } else {
+          assert(
+            warnings.some((w) => w.includes(warning)),
+            `${name}: ${warnings}`,
+          );
+        }
+        const marker = await bucket.remote.datastoreControlPlaneStore!().get(
+          "datastore-format",
+          { signal: AbortSignal.timeout(5_000) },
+        );
+        assertEquals(marker !== null, format === 3, `${name}: v3 marker`);
+      } finally {
+        await closeV3Datastores().catch(() => {});
+        resetV3BucketBindingsForTesting();
+        bucket.dispose();
+        await Deno.remove(root, { recursive: true }).catch(() => {});
+      }
+    }
+  },
 });

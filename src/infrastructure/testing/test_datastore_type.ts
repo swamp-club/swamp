@@ -55,6 +55,8 @@ export interface TestDatastoreTypeOptions {
    * default
    */
   listNamespaces?: () => Promise<string[]>;
+  /** absent by default, so v2 data is found through the bucket layout */
+  holdsV2Data?: () => Promise<boolean>;
 }
 
 export function registerTestDatastoreType(
@@ -134,6 +136,9 @@ export function registerTestDatastoreType(
         ? {
           listNamespaces: (_datastorePath: string) => options.listNamespaces!(),
         }
+        : {}),
+      ...(options.holdsV2Data
+        ? { holdsV2Data: (_datastorePath: string) => options.holdsV2Data!() }
         : {}),
     }),
   });

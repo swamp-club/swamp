@@ -436,6 +436,9 @@ swamp datastore setup extension @swamp/s3-datastore \
   control-plane records) and a repo with no data. With no `--format`, a prefix
   in use or a repo with data is set up as format 2 (with the migrate-v3 warning
   for data); `--format 2` always sets up format 2.
+- Another extension that hosts v3 without a bucket replica target (swamp ships
+  the replica through its storage) takes the same default. If it reports v2 data
+  (`holdsV2Data`), setup uses format 2.
 - Not on Windows yet, and not through `--server` (which sets up format 2).
 - Another machine joins by cloning the repo with its `.swamp.yaml`: its first
   command restores the commit log from the bucket.
