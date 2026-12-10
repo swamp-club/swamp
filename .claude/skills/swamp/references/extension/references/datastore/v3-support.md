@@ -145,7 +145,13 @@ Every method rejects when its signal aborts. Rules:
 
 1. **Honest `maxChunkBytes`:** the largest chunk `put` stores in one atomic
    write. A put of exactly that size succeeds whole; a larger put rejects and is
-   never skipped silently. Swamp splits bigger content by it.
+   never skipped silently. Swamp splits bigger content by it. A bridged host (no
+   `replicaTarget()`) declares at least 4 MiB (4194304): each replica file's
+   record lists its chunks within one 64 KiB control-plane value, so smaller
+   chunks can't cover a large database. Stores with small item limits (around
+   400 KB, like DynamoDB) can't be bridged yet. Swamp refuses to replicate a
+   file whose record would still pass 64 KiB, and leaves the write unconfirmed
+   with that reason.
 2. **Every namespace:** accept any namespace swamp passes, including the
    reserved `_replica` (the bridged replica's files), and never filter or
    special-case one. Namespaces are isolated: `list` of one never shows
@@ -217,7 +223,10 @@ deleteObject and objectExists".
 The suite says which branch it ran:
 
 - **"bridged: replica target not declared"** checks:
-  - an exact-`maxChunkBytes` put, and a rejected `maxChunkBytes + 1`;
+  - `maxChunkBytes` of at least 4 MiB ("a bridged host's maxChunkBytes must be
+    at least 4194304 (4 MiB); it declares N");
+  - an exact-size put at `min(maxChunkBytes, 16 MiB)`, and a rejected one byte
+    over when the declared value is at most 16 MiB;
   - a `_replica` round trip and its isolation;
   - 64 KiB values and 512-byte keys;
   - literal prefix listing;
