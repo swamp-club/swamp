@@ -82,7 +82,10 @@ function managedSourceHome(source: string): string {
     return `grants file ${parseFileSourceFilename(source)}`;
   }
   if (source === "config") return "serve's --admins";
-  return `extension ${source.slice("extension:".length)}`;
+  if (source.startsWith("extension:")) {
+    return `extension ${source.slice("extension:".length)}`;
+  }
+  return `source ${source}`;
 }
 
 /**

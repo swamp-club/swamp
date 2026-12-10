@@ -1246,3 +1246,23 @@ Deno.test("checkCommitBindings: a grant only gains versions, so removals, rename
     );
   }
 });
+
+Deno.test("checkCommitBindings: a grant method run's output and evaluated definition still land beside its new version", async () => {
+  const type = ModelType.create("swamp/grant");
+  const grants = partitionOf({ kind: "model", type, id: MODEL_ID });
+  const model = { type: type.normalized, id: MODEL_ID };
+  const ops: Op[] = [];
+  for (
+    const intent of [
+      createIntent({ kind: "output.save", model, outputId: "o" }),
+      createIntent({ kind: "evaluated-definition.save", model }),
+      createIntent({ kind: "output.delete", model, outputId: "o" }),
+    ]
+  ) {
+    const op = await opFor(intent);
+    assert(op, intent.kind);
+    ops.push(op);
+  }
+  const result = checkCommitBindings(grants, ops);
+  assert(result.ok, result.ok ? "" : result.reason);
+});

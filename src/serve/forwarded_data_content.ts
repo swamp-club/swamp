@@ -293,7 +293,8 @@ async function grantVersionRefusal(
       "its latest marker names a version the commit does not write",
     );
   }
-  if (current !== undefined && key.version! <= current) {
+  if (key.version === undefined) return refused(op, "it names no version");
+  if (current !== undefined && key.version <= current) {
     return refused(op, "a stored grant version is never rewritten");
   }
   if (key.file !== "raw") return undefined;

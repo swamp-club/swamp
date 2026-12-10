@@ -176,6 +176,14 @@ export const ADMIN_RESOURCE: AccessResource = {
   fields: {},
 };
 
+const GRANT_HISTORY_REMOVALS: ReadonlySet<string> = new Set([
+  "data.delete",
+  "data.gc",
+  "data.rename",
+  "grant.create",
+  "grant.revoke",
+]);
+
 export function checkCommitBindings(
   partition: PartitionKey,
   ops: readonly Op[],
@@ -199,10 +207,8 @@ export function checkCommitBindings(
     isGrantModelType(partition.identity.type)
   ) {
     for (const [index, op] of ops.entries()) {
-      if (op.kind === "data-version") continue;
-      const appends = op.kind === "put" &&
-        (op.intent.kind === "data.save" || op.intent.kind === "data.append");
-      if (!appends) {
+      if (op.kind === "data-version" || op.kind === "lease") continue;
+      if (GRANT_HISTORY_REMOVALS.has(op.intent.kind)) {
         return refuse(
           "grant-history-append-only",
           index,
