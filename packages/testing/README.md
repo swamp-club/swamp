@@ -551,8 +551,10 @@ chunks, and chunk collection lists and deletes them in every namespace),
 that `listNamespaces` lists none on a fresh datastore and, with
 `registerNamespace`, lists a registered namespace and refuses a second claim of
 it, and that the sync service's `fetchContent` gives `null` for a key the
-datastore does not hold. It does not check that Litestream replicates to the
-target.
+datastore does not hold. These namespace and `fetchContent` checks run first,
+while the datastore is fresh. A backend that only syncs registered namespaces
+registers one and passes it as `namespace`. It does not check that Litestream
+replicates to the target.
 
 ```typescript
 Deno.test("v3 hosting conformance", async () => {

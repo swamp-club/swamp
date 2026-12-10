@@ -47,6 +47,8 @@ export const V3_HOSTING_MEMBERS: readonly string[] = [
   "storage()",
   "replicaTarget()",
   "replicaPaths()",
+  // not a capability check; setup refuses without it
+  "listNamespaces()",
 ];
 
 /** only the literal true declares datastoreWideLease */

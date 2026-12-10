@@ -47,7 +47,17 @@ async function withDir(fn: (dir: string) => Promise<void>): Promise<void> {
 }
 
 /** A v3-capable provider over the in-memory remote, with namespaces kept in a set. */
-function hostingOptions(dir: string): V3HostingConformanceOptions {
+interface Fixture {
+  /** listNamespaces also names every namespace a sync service synced under. */
+  namespacesFromData?: boolean;
+  /** A sync service refuses any namespace not registered. */
+  registeredOnly?: boolean;
+}
+
+function hostingOptions(
+  dir: string,
+  fixture: Fixture = {},
+): V3HostingConformanceOptions & { claim(namespace: string): void } {
   const remote = createInMemoryRemote({
     controlPlane: true,
     storage: true,
@@ -56,8 +66,28 @@ function hostingOptions(dir: string): V3HostingConformanceOptions {
   });
   const claimed = new Map<string, string>();
   let caches = 0;
+  const synced = new Set<string>();
+  const watched = (service: DatastoreSyncService): DatastoreSyncService => {
+    const seen = (namespace: string | undefined) => {
+      if (namespace === undefined) return;
+      if (fixture.registeredOnly && !claimed.has(namespace)) {
+        throw new Error(`${namespace} is not registered`);
+      }
+      synced.add(namespace);
+    };
+    return Object.assign(Object.create(service), {
+      pullChanged: (options?: { namespace?: string }) => {
+        seen(options?.namespace);
+        return service.pullChanged(options);
+      },
+      pushChanged: (options?: { namespace?: string }) => {
+        seen(options?.namespace);
+        return service.pushChanged(options);
+      },
+    }) as DatastoreSyncService;
+  };
   const openSyncService = (): DatastoreSyncService =>
-    remote.connect(join(dir, `cache-${caches++}`));
+    watched(remote.connect(join(dir, `cache-${caches++}`)));
   const provider: DatastoreProvider = {
     createLock: () => {
       throw new Error("not used by the suite");
@@ -78,7 +108,13 @@ function hostingOptions(dir: string): V3HostingConformanceOptions {
       claimed.set(namespace, repoId);
       return Promise.resolve();
     },
-    listNamespaces: () => Promise.resolve([...claimed.keys()]),
+    listNamespaces: () =>
+      Promise.resolve([
+        ...new Set([
+          ...claimed.keys(),
+          ...(fixture.namespacesFromData ? synced : []),
+        ]),
+      ]),
   };
   return {
     provider,
@@ -87,13 +123,17 @@ function hostingOptions(dir: string): V3HostingConformanceOptions {
     openSyncService,
     openNamespacedSyncFixture: () => {
       const cacheDir = join(dir, `cache-${caches++}`);
-      return Promise.resolve({ service: remote.connect(cacheDir), cacheDir });
+      return Promise.resolve({
+        service: watched(remote.connect(cacheDir)),
+        cacheDir,
+      });
     },
     markNamespaceUpgradedFromSolo: () => Promise.resolve(),
     writeObject: (key, bytes) =>
       Promise.resolve(remote.putReplicaObject!(key, bytes)),
     deleteObject: (key) => Promise.resolve(remote.deleteReplicaObject!(key)),
     objectExists: (key) => remote.objectExists(key),
+    claim: (namespace) => claimed.set(namespace, "registered-before"),
   };
 }
 
@@ -239,5 +279,28 @@ Deno.test("assertV3HostingConformance: refuses a sync service whose fetchContent
       Error,
       "not found",
     );
+  });
+});
+
+Deno.test("assertV3HostingConformance: judges listNamespaces on the fresh datastore, before its own checks sync a namespace", async () => {
+  await withDir(async (dir) => {
+    await assertV3HostingConformance(
+      hostingOptions(dir, { namespacesFromData: true }),
+    );
+  });
+});
+
+Deno.test("assertV3HostingConformance: a backend that syncs only registered namespaces conforms when given one", async () => {
+  await withDir(async (dir) => {
+    const options = hostingOptions(dir, { registeredOnly: true });
+    const namespace = `registered-${crypto.randomUUID().slice(0, 8)}`;
+    options.claim(namespace);
+    // the namespaced-push case syncs a namespace of its own, so it is left out
+    const {
+      openNamespacedSyncFixture: _fixture,
+      markNamespaceUpgradedFromSolo: _mark,
+      ...rest
+    } = options;
+    await assertV3HostingConformance({ ...rest, namespace });
   });
 });

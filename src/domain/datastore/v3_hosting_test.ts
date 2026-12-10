@@ -122,6 +122,8 @@ Deno.test("assertV3Hosting: another publisher's datastore is told what v3 needs,
   assertEquals(error.missing, ["replicaPaths()"]);
   assertStringIncludes(error.message, "The @acme/sftp-datastore datastore");
   assertStringIncludes(error.message, V3_HOSTING_MEMBERS.join(", "));
+  // setup refuses without it, so the list an author works from names it
+  assertStringIncludes(error.message, "listNamespaces()");
   assertStringIncludes(error.message, "assertV3HostingConformance");
   assertEquals(error.message.includes("@swamp/"), false, error.message);
   assertEquals(error.message.includes(V3_BUCKET_MIN_EXTENSION_VERSION), false);

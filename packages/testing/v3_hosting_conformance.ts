@@ -45,6 +45,12 @@ export interface V3HostingConformanceOptions {
    * as the provider's `createSyncService` builds it.
    */
   openSyncService: () => DatastoreSyncService | Promise<DatastoreSyncService>;
+  /**
+   * The namespace the control-plane checks sync under, for a backend that only
+   * syncs registered namespaces: register it before the suite runs. Default:
+   * a fresh one per run.
+   */
+  namespace?: string;
   /** See `assertWritableDatastoreControlPlaneStoreConformance`. */
   openNamespacedSyncFixture?: () => Promise<NamespacedSyncFixture>;
   /** See `assertWritableDatastoreControlPlaneStoreConformance`. */
@@ -76,19 +82,19 @@ const V2_INDEX_KEY = ".datastore-index.json";
  *   literal `true`, `datastoreControlPlaneStore()`, `storage()`,
  *   `replicaTarget()`, `replicaPaths()` and `listNamespaces()`. Every missing
  *   member is reported at once.
+ * - While the datastore is still fresh: `listNamespaces` gives `[]`, or only
+ *   `namespace` when one is given, and a sync service's `fetchContent` gives
+ *   `null` for the v2 index key setup reads. With `registerNamespace`, a
+ *   registered namespace is listed and a second claim of it rejects; this
+ *   registers a namespace of its own, so give the suite a scratch datastore.
  * - The writable control-plane store passes
- *   `assertWritableDatastoreControlPlaneStoreConformance`.
+ *   `assertWritableDatastoreControlPlaneStoreConformance`, under `namespace`
+ *   when one is given.
  * - `storage()` passes `assertStorageConformance` with nothing declared
  *   unsupported: setup lists the chunks, and chunk collection lists and
  *   deletes them in every namespace.
  * - The replica target and paths pass `assertReplicaTargetConformance` and
  *   `assertReplicaPathConformance`.
- * - `listNamespaces` gives `[]` on a fresh datastore. With
- *   `registerNamespace`, a registered namespace is listed and a second claim
- *   of it rejects. It registers a namespace of its own, so give it a scratch
- *   datastore.
- * - A sync service's `fetchContent` gives `null` for a key the datastore does
- *   not hold, which setup's check for v2 data relies on.
  *
  * Not checked: that Litestream replicates to and restores from the target,
  * which needs the Litestream binary and the backend's credentials.
@@ -127,6 +133,52 @@ export async function assertV3HostingConformance(
       missing.join(", ")
     }`,
   );
+  // the datastore is fresh only until the part suites below write to it
+  assertEquals(
+    await provider.listNamespaces!(options.datastorePath),
+    options.namespace === undefined ? [] : [options.namespace],
+    options.namespace === undefined
+      ? "listNamespaces on a fresh datastore lists none"
+      : "listNamespaces on a fresh datastore lists only the namespace given",
+  );
+  const service = await options.openSyncService();
+  assert(
+    typeof service.fetchContent === "function",
+    "setup reads the bucket for v2 data through the sync service's fetchContent",
+  );
+  assertEquals(
+    await service.fetchContent(V2_INDEX_KEY, {
+      signal: new AbortController().signal,
+    }),
+    null,
+    "fetchContent of a key the datastore does not hold gives null",
+  );
+  if (provider.registerNamespace) {
+    const namespace = `conformance-ns-${crypto.randomUUID().slice(0, 8)}`;
+    await provider.registerNamespace(
+      options.datastorePath,
+      namespace,
+      crypto.randomUUID(),
+    );
+    assert(
+      (await provider.listNamespaces!(options.datastorePath)).includes(
+        namespace,
+      ),
+      "listNamespaces lists a registered namespace",
+    );
+    await assertRejects(
+      () =>
+        provider.registerNamespace!(
+          options.datastorePath,
+          namespace,
+          crypto.randomUUID(),
+        ),
+      Error,
+      undefined,
+      "registerNamespace rejects a namespace already claimed",
+    );
+  }
+
   const openDatastoreStore = () =>
     provider
       .datastoreControlPlaneStore!() as WritableDatastoreControlPlaneStore;
@@ -136,6 +188,9 @@ export async function assertV3HostingConformance(
   await assertWritableDatastoreControlPlaneStoreConformance({
     openDatastoreStore,
     openSyncService: options.openSyncService,
+    ...(options.namespace !== undefined
+      ? { namespace: options.namespace }
+      : {}),
     ...(options.openNamespacedSyncFixture
       ? { openNamespacedSyncFixture: options.openNamespacedSyncFixture }
       : {}),
@@ -169,48 +224,4 @@ export async function assertV3HostingConformance(
     deleteObject: options.deleteObject,
     objectExists: options.objectExists,
   });
-
-  assertEquals(
-    await provider.listNamespaces!(options.datastorePath),
-    [],
-    "listNamespaces on a fresh datastore lists none",
-  );
-  if (provider.registerNamespace) {
-    const namespace = `conformance-ns-${crypto.randomUUID().slice(0, 8)}`;
-    await provider.registerNamespace(
-      options.datastorePath,
-      namespace,
-      crypto.randomUUID(),
-    );
-    assert(
-      (await provider.listNamespaces!(options.datastorePath)).includes(
-        namespace,
-      ),
-      "listNamespaces lists a registered namespace",
-    );
-    await assertRejects(
-      () =>
-        provider.registerNamespace!(
-          options.datastorePath,
-          namespace,
-          crypto.randomUUID(),
-        ),
-      Error,
-      undefined,
-      "registerNamespace rejects a namespace already claimed",
-    );
-  }
-
-  const service = await options.openSyncService();
-  assert(
-    typeof service.fetchContent === "function",
-    "setup reads the bucket for v2 data through the sync service's fetchContent",
-  );
-  assertEquals(
-    await service.fetchContent(V2_INDEX_KEY, {
-      signal: new AbortController().signal,
-    }),
-    null,
-    "fetchContent of a key the datastore does not hold gives null",
-  );
 }
