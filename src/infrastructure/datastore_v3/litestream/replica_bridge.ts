@@ -115,6 +115,14 @@ const SNAPSHOT_LEVEL = 9;
  */
 export class ReplicaBridge {
   readonly #shipped = new Map<number, Map<string, string>>();
+  /** shipping and removal never overlap: a removal must not delete a chunk a ship just put */
+  #serial: Promise<unknown> = Promise.resolve();
+
+  #exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.#serial.then(fn, fn);
+    this.#serial = run.catch(() => {});
+    return run;
+  }
 
   constructor(
     private readonly stores: ReplicaBridgeStores,
@@ -165,7 +173,11 @@ export class ReplicaBridge {
   }
 
   /** every local file of the lineage not yet shipped, oldest name first */
-  async ship(fence: number, signal: AbortSignal): Promise<void> {
+  ship(fence: number, signal: AbortSignal): Promise<void> {
+    return this.#exclusive(() => this.#ship(fence, signal));
+  }
+
+  async #ship(fence: number, signal: AbortSignal): Promise<void> {
     const dir = this.#fenceDir(fence);
     const index = await this.#shippedIndex(fence);
     const present = new Set<string>();
@@ -232,21 +244,45 @@ export class ReplicaBridge {
       }
     }
     if (snapshot === undefined) return;
+    const covered: string[] = [];
     for (const rel of [...index.keys()]) {
       if (present.has(rel)) continue;
       const position = ltxPosition(rel);
       if (position === undefined || position.maxTxid > snapshot) continue;
-      signal.throwIfAborted();
-      await this.#removeRecord(this.#prefix(fence) + rel, signal);
-      index.delete(rel);
+      covered.push(rel);
     }
+    if (covered.length === 0) return;
+    await this.#removeRecords(
+      covered.map((rel) => this.#prefix(fence) + rel),
+      signal,
+    );
+    for (const rel of covered) index.delete(rel);
   }
 
-  /** the record goes first, so a chunk is never missing under a record */
-  async #removeRecord(key: string, signal: AbortSignal): Promise<void> {
-    const record = await this.#readRecord(key);
-    await this.stores.controlPlane.delete(key);
-    for (const chunk of record?.chunks ?? []) {
+  /**
+   * the records go first, so a chunk is never missing under a record; chunks
+   * are content-addressed, so one is deleted only when no remaining record of
+   * any lineage names it
+   */
+  async #removeRecords(keys: readonly string[], signal: AbortSignal) {
+    const candidates = new Set<string>();
+    for (const key of keys) {
+      signal.throwIfAborted();
+      for (const chunk of (await this.#readRecord(key))?.chunks ?? []) {
+        candidates.add(chunk);
+      }
+      await this.stores.controlPlane.delete(key);
+    }
+    if (candidates.size === 0) return;
+    const referenced = new Set<string>();
+    for (const key of await this.stores.controlPlane.list(RECORD_PREFIX)) {
+      for (const chunk of (await this.#readRecord(key))?.chunks ?? []) {
+        referenced.add(chunk);
+      }
+    }
+    for (const chunk of candidates) {
+      if (referenced.has(chunk)) continue;
+      signal.throwIfAborted();
       await this.stores.storage.delete(REPLICA_NAMESPACE, chunk, signal);
     }
   }
@@ -378,10 +414,12 @@ export class ReplicaBridge {
           );
         }
         const prefix = `${RECORD_PREFIX}${fence}/`;
-        for (const key of await this.stores.controlPlane.list(prefix)) {
-          signal.throwIfAborted();
-          await this.#removeRecord(key, signal);
-        }
+        await this.#exclusive(async () =>
+          await this.#removeRecords(
+            await this.stores.controlPlane.list(prefix),
+            signal,
+          )
+        );
         this.#shipped.delete(Number(fence));
         await Deno.remove(join(this.localRoot, "_litestream", fence), {
           recursive: true,

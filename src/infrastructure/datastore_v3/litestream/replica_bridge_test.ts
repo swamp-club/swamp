@@ -341,3 +341,48 @@ Deno.test("ensureReplicaIdentity: processes that race to make the identity all r
   assertEquals(new Set(ids).size, 1);
   assertEquals(await ensureReplicaIdentity(r.controlPlane), ids[0]);
 });
+
+Deno.test("ReplicaBridge: removing a lineage keeps a chunk another lineage's file still names", async () => {
+  await withDirs(async (a, b) => {
+    const r = rig();
+    const bridge = new ReplicaBridge(r, a);
+    const same = bytesOf(300, 11);
+    const rel = "ltx/0/0000000000000001-0000000000000001.ltx";
+    await writeReplicaFile(a, 1, rel, same);
+    await writeReplicaFile(a, 2, rel, same);
+    await bridge.ship(1, signal());
+    await bridge.ship(2, signal());
+    r.ops.length = 0;
+    await bridge.pathStore().removePath("000000000001", signal());
+    assertEquals(
+      r.ops.filter((op) => op.startsWith("delete ")),
+      [],
+      "the shared chunk is kept",
+    );
+    await new ReplicaBridge(r, b).hydrate(2, signal());
+    assertEquals(await readReplicaFile(b, 2, rel), same);
+  });
+});
+
+Deno.test("ReplicaBridge: dropping a compacted file keeps the chunk the covering snapshot shares with it", async () => {
+  await withDirs(async (a, b) => {
+    const r = rig();
+    const bridge = new ReplicaBridge(r, a);
+    const pages = bytesOf(500, 12);
+    const old = "ltx/0/0000000000000001-0000000000000003.ltx";
+    const snapshot = "ltx/9/0000000000000001-0000000000000004.ltx";
+    await writeReplicaFile(a, 1, old, pages);
+    await bridge.ship(1, signal());
+    await Deno.remove(
+      join(a, "_litestream", "000000000001", ...old.split("/")),
+    );
+    await writeReplicaFile(a, 1, snapshot, pages);
+    await bridge.ship(1, signal());
+    assert(
+      r.ops.includes(`unrecord replica/lineages/000000000001/${old}`),
+      "the covered file's record is dropped",
+    );
+    await new ReplicaBridge(r, b).hydrate(1, signal());
+    assertEquals(await readReplicaFile(b, 1, snapshot), pages);
+  });
+});
