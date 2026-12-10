@@ -18,8 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
-import { UserError } from "../../domain/errors.ts";
-import { tokenKeyRecordsCompatible } from "../../domain/vaults/token_secrets_key.ts";
+import {
+  classifyTokenKeyRecord,
+  tokenKeyRecordsCompatible,
+} from "../../domain/vaults/token_secrets_key.ts";
 
 /**
  * the writer lease and format marker are datastore-wide, one per datastore, so
@@ -38,18 +40,6 @@ export const ROOT_IMPORT_SENTINEL = "migration/root-import-complete";
 
 const TOKEN_SECRETS_PREFIX = "token-secrets/";
 const TOKEN_SECRETS_KEY = "token-secrets/encryption-key";
-
-export class RootTokenSecretsConflictError extends UserError {
-  constructor(namespace: string, values: number) {
-    super(
-      `Namespace ${namespace} holds a token secrets key but no token secrets, and it is not the key the datastore root's ${values} token secret(s) were created with, so they cannot be read there. Nothing was imported.\n` +
-        `If the datastore root holds this repository's tokens from before the namespace switch, delete _control/token-secrets/ under namespace ${namespace} in the datastore and rerun: the root's key and tokens are then imported into the namespace.\n` +
-        `If the root belongs to another repository, keep the namespace's own key and leave the root alone: write any content to ${ROOT_IMPORT_SENTINEL} under namespace ${namespace}'s _control in the datastore, which marks the root import done, and rerun.`,
-      "datastore_root_token_secrets_conflict",
-    );
-    this.name = "RootTokenSecretsConflictError";
-  }
-}
 
 export interface RootControlPlaneRead {
   readonly records: ReadonlyMap<string, Uint8Array>;
@@ -80,7 +70,7 @@ export async function readRootControlPlane(
 
 export interface RootTokenSecretsImport {
   readonly created: number;
-  /** root token secrets left behind: the namespace has its own key and tokens */
+  /** root token secrets left behind under a namespace key that cannot read them */
   readonly skipped: number;
 }
 
@@ -94,27 +84,23 @@ const NOTHING: RootTokenSecretsImport = { created: 0, skipped: 0 };
 export async function importRootTokenSecrets(
   readRoot: () => Promise<ReadonlyMap<string, Uint8Array>>,
   namespaced: ControlPlaneStore,
-  namespace: string,
 ): Promise<RootTokenSecretsImport> {
   if (await namespaced.get(ROOT_IMPORT_SENTINEL) !== null) return NOTHING;
   // once the namespace has tokens of its own, the root's are left to serve's
   // one-time import, so a revoked or co-tenant secret is never copied again
   if (await holdsTokenSecretValues(namespaced)) return NOTHING;
-  return await carryTokenSecrets(await readRoot(), namespaced, namespace);
+  return await carryTokenSecrets(await readRoot(), namespaced);
 }
 
 /** written even for an empty root, so a root filled later is never imported */
 export async function importRootControlPlane(
   rootRecords: ReadonlyMap<string, Uint8Array>,
   namespaced: ControlPlaneStore,
-  namespace: string,
 ): Promise<{ readonly created: number; readonly tokenSecretsSkipped: number }> {
   if (await namespaced.get(ROOT_IMPORT_SENTINEL) !== null) {
     return { created: 0, tokenSecretsSkipped: 0 };
   }
-  // a conflict throws before the sentinel, so a repaired datastore imports on
-  // the next boot
-  const tokens = await carryTokenSecrets(rootRecords, namespaced, namespace);
+  const tokens = await carryTokenSecrets(rootRecords, namespaced);
   let created = tokens.created;
   const keyHandled = rootRecords.has(TOKEN_SECRETS_KEY);
   for (const [key, data] of rootRecords) {
@@ -139,7 +125,6 @@ async function holdsTokenSecretValues(
 async function carryTokenSecrets(
   rootRecords: ReadonlyMap<string, Uint8Array>,
   namespaced: ControlPlaneStore,
-  namespace: string,
 ): Promise<RootTokenSecretsImport> {
   const rootKey = rootRecords.get(TOKEN_SECRETS_KEY);
   // values with no key beside them are left to serve's own copy loop
@@ -152,22 +137,49 @@ async function carryTokenSecrets(
   // go on only beside the root's key
   if (await createIfAbsent(namespaced, TOKEN_SECRETS_KEY, rootKey)) {
     created++;
-  } else {
-    const held = await namespaced.get(TOKEN_SECRETS_KEY);
-    if (held === null || !tokenKeyRecordsCompatible(held, rootKey)) {
-      if (values.length === 0) return NOTHING;
-      // a namespace with tokens under its own key is established, not one a
-      // token command broke before serve's first boot
-      if (await holdsTokenSecretValues(namespaced)) {
-        return { created: 0, skipped: values.length };
-      }
-      throw new RootTokenSecretsConflictError(namespace, values.length);
-    }
+  } else if (!await holdsCompatibleKey(namespaced, rootKey)) {
+    if (values.length === 0) return NOTHING;
+    const replaced = await replaceEmptyCoLocatedKey(namespaced, rootKey);
+    if (replaced === undefined) return { created: 0, skipped: values.length };
+    created += replaced;
   }
   for (const [key, data] of values) {
     if (await createIfAbsent(namespaced, key, data)) created++;
   }
   return { created, skipped: 0 };
+}
+
+async function holdsCompatibleKey(
+  store: ControlPlaneStore,
+  rootKey: Uint8Array,
+): Promise<boolean> {
+  const held = await store.get(TOKEN_SECRETS_KEY);
+  return held !== null && tokenKeyRecordsCompatible(held, rootKey);
+}
+
+/**
+ * a co-located key with no token secrets beside it encrypts nothing, so the
+ * root's takes its place; an external-key marker is never replaced, so a host
+ * without the serve.yaml block cannot fall back to a key in the datastore.
+ * Records created, or undefined when the namespace's key stays
+ */
+async function replaceEmptyCoLocatedKey(
+  store: ControlPlaneStore,
+  rootKey: Uint8Array,
+): Promise<number | undefined> {
+  if (await holdsTokenSecretValues(store)) return undefined;
+  let held: ReturnType<typeof classifyTokenKeyRecord>;
+  try {
+    held = classifyTokenKeyRecord(await store.get(TOKEN_SECRETS_KEY));
+  } catch {
+    return undefined;
+  }
+  if (held.kind !== "legacy") return undefined;
+  await store.delete(TOKEN_SECRETS_KEY);
+  // a key another writer made between the delete and this claim wins, and the
+  // root's secrets are imported only if it is the root's
+  if (await createIfAbsent(store, TOKEN_SECRETS_KEY, rootKey)) return 1;
+  return await holdsCompatibleKey(store, rootKey) ? 0 : undefined;
 }
 
 async function createIfAbsent(

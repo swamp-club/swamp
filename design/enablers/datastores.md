@@ -978,8 +978,9 @@ marks the namespace with `migration/root-import-complete` even when the root
 was empty, so a root another repository fills later is never imported. It
 moves the token secrets key before its values. A namespace with its own key
 and tokens keeps them and the root's token secrets stay behind, with a
-warning; a namespace holding another key and no tokens refuses to start, since
-the root's values could not be read beside it. Token commands run the same
+warning, as they do beside an external-key marker. A co-located key with no
+tokens beside it encrypts nothing, so the root's key replaces it and the
+root's tokens are imported; serve never refuses to start over the key. Token commands run the same
 token step before they create a key, but only into a namespace with no token
 secrets that serve has not imported (swamp-club#5653). The S3 and GCS extensions must skip `_control/writer/`
 and `_control/lineage/` in their move before a bucket can be v3. The

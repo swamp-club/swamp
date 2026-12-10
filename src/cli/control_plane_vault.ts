@@ -35,7 +35,6 @@ import { openRootControlPlaneStore } from "./root_control_plane_store.ts";
 import {
   importRootTokenSecrets,
   readRootControlPlane,
-  RootTokenSecretsConflictError,
 } from "../infrastructure/persistence/root_control_plane_import.ts";
 import {
   parseTokenSecretsKeyConfig,
@@ -141,14 +140,12 @@ async function carryRootTokenSecrets(
         return read.records;
       },
       store,
-      namespace,
     );
     if (created > 0) {
       logger
         .info`Carried ${created} token secret record(s) from the datastore root into namespace ${namespace}`;
     }
   } catch (err) {
-    if (err instanceof RootTokenSecretsConflictError) throw err;
     throw controlPlaneVaultInitError(err, true);
   }
 }

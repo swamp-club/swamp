@@ -3373,7 +3373,6 @@ export const serveCommand = new Command()
         const imported = await importRootControlPlane(
           rootRecords,
           syncService.controlPlaneStore!(),
-          serveNamespace,
         );
         if (imported.created > 0) {
           logger.info(
@@ -3383,7 +3382,7 @@ export const serveCommand = new Command()
         }
         if (imported.tokenSecretsSkipped > 0) {
           logger.warn(
-            "Namespace {namespace} has its own token secrets key and tokens, so the datastore root's {count} token secret(s) were not imported: they cannot be read under the namespace's key. A token created at the root before the namespace switch must be minted again in the namespace.",
+            "Namespace {namespace} already holds token secrets, or an external-key marker, under a key that is not the datastore root's, so the root's {count} token secret(s) were not imported: they cannot be read under the namespace's key. A token created at the root before the namespace switch must be minted again in the namespace.",
             {
               namespace: serveNamespace,
               count: imported.tokenSecretsSkipped,

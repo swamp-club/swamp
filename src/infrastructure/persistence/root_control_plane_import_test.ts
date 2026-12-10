@@ -17,12 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import {
-  assert,
-  assertEquals,
-  assertRejects,
-  assertStringIncludes,
-} from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import { serializeTokenKeyMarker } from "../../domain/vaults/token_secrets_key.ts";
 import {
@@ -30,7 +25,6 @@ import {
   importRootTokenSecrets,
   readRootControlPlane,
   ROOT_IMPORT_SENTINEL,
-  RootTokenSecretsConflictError,
 } from "./root_control_plane_import.ts";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
@@ -90,7 +84,7 @@ const reader = (records: Map<string, Uint8Array>) => {
 Deno.test("importRootTokenSecrets: carries the root key before its values and writes no sentinel", async () => {
   const namespaced = memoryStore();
   const { readRoot } = reader(rootRecords());
-  assertEquals(await importRootTokenSecrets(readRoot, namespaced, "team-a"), {
+  assertEquals(await importRootTokenSecrets(readRoot, namespaced), {
     created: 3,
     skipped: 0,
   });
@@ -110,7 +104,7 @@ Deno.test("importRootTokenSecrets: never reads the root for a namespace serve al
   });
   const { read, readRoot } = reader(rootRecords());
   assertEquals(
-    (await importRootTokenSecrets(readRoot, namespaced, "team-a")).created,
+    (await importRootTokenSecrets(readRoot, namespaced)).created,
     0,
   );
   assertEquals(read.calls, 0);
@@ -123,7 +117,7 @@ Deno.test("importRootTokenSecrets: never copies into a namespace that holds toke
     "token-secrets/values/server-token-st": bytes("rotated"),
   });
   const { read, readRoot } = reader(rootRecords());
-  assertEquals(await importRootTokenSecrets(readRoot, namespaced, "team-a"), {
+  assertEquals(await importRootTokenSecrets(readRoot, namespaced), {
     created: 0,
     skipped: 0,
   });
@@ -151,35 +145,61 @@ Deno.test("importRootTokenSecrets: an external-key marker written later for the 
   });
   const { readRoot } = reader(root);
   assertEquals(
-    (await importRootTokenSecrets(readRoot, namespaced, "team-a")).created,
+    (await importRootTokenSecrets(readRoot, namespaced)).created,
     1,
   );
 });
 
-Deno.test("importRootTokenSecrets: refuses a stray key in a namespace with no token secrets, copying nothing", async () => {
+Deno.test("importRootTokenSecrets: an empty co-located key in the namespace gives way to the root's, whose secrets are carried", async () => {
   const namespaced = memoryStore({
     "token-secrets/encryption-key": OTHER_KEY,
   });
   const { readRoot } = reader(rootRecords());
-  const error = await assertRejects(
-    () => importRootTokenSecrets(readRoot, namespaced, "team-a"),
-    RootTokenSecretsConflictError,
+  assertEquals(await importRootTokenSecrets(readRoot, namespaced), {
+    created: 3,
+    skipped: 0,
+  });
+  assertEquals(namespaced.data.get("token-secrets/encryption-key"), ROOT_KEY);
+  assertEquals(
+    text(namespaced.data.get("token-secrets/values/server-token-st")),
+    "st",
   );
+});
+
+Deno.test("importRootTokenSecrets: an external-key marker with no secrets is kept and the root's secrets left behind", async () => {
+  const marker = serializeTokenKeyMarker({
+    vault: "keys",
+    key: "token",
+    fingerprint: "d".repeat(64),
+    migratedAt: "2026-02-01T00:00:00.000Z",
+  });
+  const namespaced = memoryStore({ "token-secrets/encryption-key": marker });
+  const { readRoot } = reader(rootRecords());
+  assertEquals(await importRootTokenSecrets(readRoot, namespaced), {
+    created: 0,
+    skipped: 2,
+  });
+  assertEquals(namespaced.data.get("token-secrets/encryption-key"), marker);
   assertEquals(namespaced.data.size, 1);
-  assertEquals(error.code, "datastore_root_token_secrets_conflict");
-  assertStringIncludes(error.message, "2 token secret(s)");
-  assertStringIncludes(
-    error.message,
-    "delete _control/token-secrets/ under namespace team-a",
-  );
-  assertStringIncludes(
-    error.message,
-    "the root's key and tokens are then imported into the namespace",
-  );
-  assertStringIncludes(
-    error.message,
-    `If the root belongs to another repository, keep the namespace's own key and leave the root alone: write any content to ${ROOT_IMPORT_SENTINEL} under namespace team-a`,
-  );
+});
+
+Deno.test("importRootTokenSecrets: a key another writer claims while the empty key is replaced wins, and the root's secrets stay behind", async () => {
+  const racer = new Uint8Array(32).fill(3);
+  const namespaced = memoryStore({
+    "token-secrets/encryption-key": OTHER_KEY,
+  });
+  const remove = namespaced.delete;
+  namespaced.delete = async (key) => {
+    await remove(key);
+    namespaced.data.set(key, racer);
+  };
+  const { readRoot } = reader(rootRecords());
+  assertEquals(await importRootTokenSecrets(readRoot, namespaced), {
+    created: 0,
+    skipped: 2,
+  });
+  assertEquals(namespaced.data.get("token-secrets/encryption-key"), racer);
+  assertEquals(namespaced.data.size, 1);
 });
 
 Deno.test("importRootTokenSecrets: another key is no conflict when the root holds no values", async () => {
@@ -190,7 +210,7 @@ Deno.test("importRootTokenSecrets: another key is no conflict when the root hold
     new Map([["token-secrets/encryption-key", ROOT_KEY]]),
   );
   assertEquals(
-    (await importRootTokenSecrets(readRoot, namespaced, "team-a")).created,
+    (await importRootTokenSecrets(readRoot, namespaced)).created,
     0,
   );
   assertEquals(namespaced.data.get("token-secrets/encryption-key"), OTHER_KEY);
@@ -200,7 +220,7 @@ Deno.test("importRootTokenSecrets: works on a store without putIfAbsent", async 
   const namespaced = memoryStore({}, { atomic: false });
   const { readRoot } = reader(rootRecords());
   assertEquals(
-    (await importRootTokenSecrets(readRoot, namespaced, "team-a")).created,
+    (await importRootTokenSecrets(readRoot, namespaced)).created,
     3,
   );
   assertEquals(namespaced.data.get("token-secrets/encryption-key"), ROOT_KEY);
@@ -209,13 +229,13 @@ Deno.test("importRootTokenSecrets: works on a store without putIfAbsent", async 
 Deno.test("importRootControlPlane: imports every record once and writes the sentinel", async () => {
   const namespaced = memoryStore();
   assertEquals(
-    await importRootControlPlane(rootRecords(), namespaced, "team-a"),
+    await importRootControlPlane(rootRecords(), namespaced),
     { created: 4, tokenSecretsSkipped: 0 },
   );
   assert(namespaced.data.has(ROOT_IMPORT_SENTINEL));
   assertEquals(text(namespaced.data.get("pending-runs/r1")), "run");
   assertEquals(
-    (await importRootControlPlane(rootRecords(), namespaced, "team-a")).created,
+    (await importRootControlPlane(rootRecords(), namespaced)).created,
     0,
   );
 });
@@ -224,17 +244,17 @@ Deno.test("importRootControlPlane: an empty root still marks the namespace impor
   const namespaced = memoryStore({
     "token-secrets/encryption-key": OTHER_KEY,
   });
-  await importRootControlPlane(new Map(), namespaced, "team-a");
+  await importRootControlPlane(new Map(), namespaced);
   assert(namespaced.data.has(ROOT_IMPORT_SENTINEL));
 
   const { read, readRoot } = reader(rootRecords());
   assertEquals(
-    (await importRootTokenSecrets(readRoot, namespaced, "team-a")).created,
+    (await importRootTokenSecrets(readRoot, namespaced)).created,
     0,
   );
   assertEquals(read.calls, 0);
   assertEquals(
-    (await importRootControlPlane(rootRecords(), namespaced, "team-a")).created,
+    (await importRootControlPlane(rootRecords(), namespaced)).created,
     0,
   );
   assertEquals(namespaced.data.get("token-secrets/encryption-key"), OTHER_KEY);
@@ -245,10 +265,9 @@ Deno.test("importRootControlPlane: after a token command carried the key, import
   await importRootTokenSecrets(
     () => Promise.resolve(rootRecords()),
     namespaced,
-    "team-a",
   );
   assertEquals(
-    (await importRootControlPlane(rootRecords(), namespaced, "team-a")).created,
+    (await importRootControlPlane(rootRecords(), namespaced)).created,
     1,
   );
   assertEquals(namespaced.data.get("token-secrets/encryption-key"), ROOT_KEY);
@@ -260,7 +279,7 @@ Deno.test("importRootControlPlane: a namespace with its own key and tokens keeps
     "token-secrets/values/server-token-own": bytes("own"),
   });
   assertEquals(
-    await importRootControlPlane(rootRecords(), namespaced, "team-a"),
+    await importRootControlPlane(rootRecords(), namespaced),
     { created: 1, tokenSecretsSkipped: 2 },
   );
   assertEquals(namespaced.data.get("token-secrets/encryption-key"), OTHER_KEY);
@@ -272,30 +291,24 @@ Deno.test("importRootControlPlane: a namespace with its own key and tokens keeps
   assert(namespaced.data.has(ROOT_IMPORT_SENTINEL));
 });
 
-Deno.test("importRootControlPlane: a stray key refuses before the sentinel, so a repaired namespace imports later", async () => {
+Deno.test("importRootControlPlane: an empty co-located key takes the root's key and every record, then marks the namespace imported", async () => {
   const namespaced = memoryStore({
     "token-secrets/encryption-key": OTHER_KEY,
   });
-  await assertRejects(
-    () => importRootControlPlane(rootRecords(), namespaced, "team-a"),
-    RootTokenSecretsConflictError,
-  );
-  assertEquals(namespaced.data.has(ROOT_IMPORT_SENTINEL), false);
-  assertEquals(namespaced.data.has("pending-runs/r1"), false);
-
-  namespaced.data.delete("token-secrets/encryption-key");
   assertEquals(
-    (await importRootControlPlane(rootRecords(), namespaced, "team-a")).created,
-    4,
+    await importRootControlPlane(rootRecords(), namespaced),
+    { created: 4, tokenSecretsSkipped: 0 },
   );
   assertEquals(namespaced.data.get("token-secrets/encryption-key"), ROOT_KEY);
+  assertEquals(text(namespaced.data.get("pending-runs/r1")), "run");
+  assert(namespaced.data.has(ROOT_IMPORT_SENTINEL));
 });
 
 Deno.test("importRootControlPlane: root values with no key beside them are copied", async () => {
   const namespaced = memoryStore();
   const root = new Map([["token-secrets/values/server-token-st", bytes("st")]]);
   assertEquals(
-    (await importRootControlPlane(root, namespaced, "team-a")).created,
+    (await importRootControlPlane(root, namespaced)).created,
     1,
   );
   assertEquals(

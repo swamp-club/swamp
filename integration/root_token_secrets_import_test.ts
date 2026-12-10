@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { initializeControlPlaneVaultForCli } from "../src/cli/control_plane_vault.ts";
 import type { ControlPlaneStore } from "../src/domain/datastore/control_plane_store.ts";
@@ -32,7 +32,6 @@ import {
   importRootControlPlane,
   readRootControlPlane,
   ROOT_IMPORT_SENTINEL,
-  RootTokenSecretsConflictError,
 } from "../src/infrastructure/persistence/root_control_plane_import.ts";
 
 await initializeLogging({});
@@ -120,7 +119,6 @@ async function serveBootImport(bucket: Bucket): Promise<number> {
   const imported = await importRootControlPlane(
     read.records,
     bucket.namespaced,
-    NAMESPACE,
   );
   return imported.created;
 }
@@ -155,21 +153,14 @@ Deno.test("root token secrets import: a token command before serve's first names
   });
 });
 
-Deno.test("root token secrets import: serve refuses a namespace key that cannot read the root's secrets, and imports once it is removed", async () => {
+Deno.test("root token secrets import: serve replaces a namespace key with no secrets beside it by the root's, so every old token reads", async () => {
   await withBucket(async (bucket) => {
     await mintAtRoot(bucket.root);
     const stray = new ControlPlaneVaultProvider(bucket.namespaced);
     await stray.initialize();
 
-    await assertRejects(
-      () => serveBootImport(bucket),
-      RootTokenSecretsConflictError,
-    );
-    assertEquals(await bucket.namespaced.get(ROOT_IMPORT_SENTINEL), null);
-    assertEquals(await bucket.namespaced.list("token-secrets/values/"), []);
-
-    await bucket.namespaced.delete("token-secrets/encryption-key");
     assertEquals(await serveBootImport(bucket), 3);
+    assert(await bucket.namespaced.get(ROOT_IMPORT_SENTINEL) !== null);
     await assertOldSecretsRead(bucket.namespaced);
   });
 });
@@ -237,7 +228,6 @@ Deno.test("root token secrets import: a namespace with its own tokens and no sen
     const imported = await importRootControlPlane(
       read.records,
       bucket.namespaced,
-      NAMESPACE,
     );
     assertEquals(imported.tokenSecretsSkipped, 2);
     assert(await bucket.namespaced.get(ROOT_IMPORT_SENTINEL) !== null);
@@ -245,34 +235,23 @@ Deno.test("root token secrets import: a namespace with its own tokens and no sen
   });
 });
 
-Deno.test("root token secrets import: a co-tenant's root is left alone once the refused namespace is marked imported", async () => {
+Deno.test("root token secrets import: a namespace an older serve booted against an empty root starts after another repository mints at the root", async () => {
   await withBucket(async (bucket) => {
     const own = new ControlPlaneVaultProvider(bucket.namespaced);
     await own.initialize();
-    const ownKey = await bucket.namespaced.get("token-secrets/encryption-key");
     await mintAtRoot(bucket.root);
-    await assertRejects(
-      () => serveBootImport(bucket),
-      RootTokenSecretsConflictError,
-    );
 
-    await bucket.namespaced.put(
-      ROOT_IMPORT_SENTINEL,
-      new TextEncoder().encode("kept"),
-    );
-    assertEquals(await serveBootImport(bucket), 0);
+    assertEquals(await serveBootImport(bucket), 3);
     const { provider } = await initializeControlPlaneVaultForCli(
       bucket.repoDir,
       bucket.syncService,
       { datastoreConfig: bucket.config },
     );
     await provider.put("worker-token-own", "own-secret");
+    assertEquals(await provider.get("worker-token-own"), "own-secret");
     assertEquals(
       await bucket.namespaced.get("token-secrets/encryption-key"),
-      ownKey,
+      await bucket.root.get("token-secrets/encryption-key"),
     );
-    assertEquals(await bucket.namespaced.list("token-secrets/values/"), [
-      "token-secrets/values/worker-token-own",
-    ]);
   });
 });

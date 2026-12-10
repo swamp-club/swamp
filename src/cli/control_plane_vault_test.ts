@@ -39,10 +39,7 @@ import {
   ControlPlaneVaultProvider,
   TOKEN_SECRETS_VAULT_NAME,
 } from "../domain/vaults/control_plane_vault_provider.ts";
-import {
-  ROOT_IMPORT_SENTINEL,
-  RootTokenSecretsConflictError,
-} from "../infrastructure/persistence/root_control_plane_import.ts";
+import { ROOT_IMPORT_SENTINEL } from "../infrastructure/persistence/root_control_plane_import.ts";
 import { classifyTokenKeyRecord } from "../domain/vaults/token_secrets_key.ts";
 import { VaultConfig } from "../domain/vaults/vault_config.ts";
 import { VaultService } from "../domain/vaults/vault_service.ts";
@@ -541,7 +538,7 @@ Deno.test("initializeControlPlaneVaultForCli: an unreadable root fails closed wi
   }
 });
 
-Deno.test("initializeControlPlaneVaultForCli: refuses a namespace key that cannot read the root's secrets", async () => {
+Deno.test("initializeControlPlaneVaultForCli: an empty namespace key gives way to the root's, so the root's secrets read", async () => {
   const root = await rootWithSecret("server-token-st", "st");
   const type = registerRootType(root);
   try {
@@ -550,15 +547,12 @@ Deno.test("initializeControlPlaneVaultForCli: refuses a namespace key that canno
       "token-secrets/encryption-key",
       new Uint8Array(32).fill(7),
     );
-    await assertRejects(
-      () =>
-        initializeControlPlaneVaultForCli(
-          "/tmp/test-repo",
-          syncService,
-          { datastoreConfig: namespacedConfig(type) },
-        ),
-      RootTokenSecretsConflictError,
+    const { provider } = await initializeControlPlaneVaultForCli(
+      "/tmp/test-repo",
+      syncService,
+      { datastoreConfig: namespacedConfig(type) },
     );
+    assertEquals(await provider.get("server-token-st"), "st");
   } finally {
     datastoreTypeRegistry.invalidateType(type);
   }
