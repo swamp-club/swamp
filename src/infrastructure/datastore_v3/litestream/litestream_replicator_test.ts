@@ -50,6 +50,7 @@ import {
   resetForeignLitestreamState,
 } from "./litestream_replicator.ts";
 import {
+  bridgeVerificationPath,
   ensureSharedDir,
   isMarkedForReplacement,
   readLitestreamStateOwner,
@@ -1759,6 +1760,68 @@ Deno.test({
         owner: SERVE_OWNER,
       })).release();
       assertEquals(world.sidecars.length, 2, "both reuse the owned sidecar");
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "SharedHandle.release: stops a bridged replica's check in flight at once; it records nothing and stays due",
+  ignore: !UNIX,
+  async fn() {
+    await withWorld(async (world, db) => {
+      let begun!: () => void;
+      const fullVerifyStarted = new Promise<void>((r) => begun = r);
+      let aborted = false;
+      const bridge = {
+        ship: () => Promise.resolve(),
+        missingChunks: () => Promise.resolve(undefined),
+        hydrateInto: (_fence: number, _root: string, signal: AbortSignal) => {
+          begun();
+          return new Promise<void>((_, reject) =>
+            signal.addEventListener("abort", () => {
+              aborted = true;
+              reject(signal.reason);
+            })
+          );
+        },
+      };
+      world.syncAnswer = () =>
+        Promise.resolve({ status: "synced", txid: 7, replicated_txid: 7 });
+      const replicator = new LitestreamReplicator(world.deps());
+      const handle = await replicator.acquire({
+        ...world.request(db, 1),
+        bridge,
+      });
+      const paths = await replicationPathsFor(db, world.deps().privateRoot!);
+      await writeCopyState(paths, {
+        replicaRoot: "file:/replica",
+        lineageFence: handle.lineageFence,
+        txid: "0000000000000007",
+      });
+      await handle.sync(5_000);
+      await fullVerifyStarted;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const released = await Promise.race([
+        handle.release().then(() => true),
+        new Promise<boolean>((r) => timer = setTimeout(() => r(false), 5_000)),
+      ]);
+      clearTimeout(timer);
+      assert(released, "release returns while a full verify is in flight");
+      assert(aborted, "the full verify was stopped");
+      const state = JSON.parse(
+        await Deno.readTextFile(join(paths.privateDir, "bridge-checks.json")),
+      ) as { complete?: number; full?: number };
+      assert(state.complete !== undefined, "the finished check is recorded");
+      assertEquals(state.full, undefined, "the stopped check stays due");
+      assertEquals(
+        await Deno.stat(bridgeVerificationPath(paths)).then(
+          () => true,
+          () => false,
+        ),
+        false,
+        "a stopped check writes no verdict",
+      );
     });
   },
 });

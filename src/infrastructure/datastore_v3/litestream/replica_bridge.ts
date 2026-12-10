@@ -312,6 +312,7 @@ export class ReplicaBridge {
         if (!(error instanceof Deno.errors.NotFound)) throw error;
       }
       const parts: Uint8Array[] = [];
+      let dropped = false;
       for (const chunk of record.chunks) {
         const bytes = await this.stores.storage.get(
           REPLICA_NAMESPACE,
@@ -319,6 +320,11 @@ export class ReplicaBridge {
           signal,
         );
         if (bytes === null || await sha256Hex(bytes) !== chunk) {
+          // dropped as covered while this ran: its record went first
+          if (await this.#readRecord(key) === undefined) {
+            dropped = true;
+            break;
+          }
           throw new ReplicaBridgeError(
             `The replica file ${rel} of lineage ${
               padFence(fence)
@@ -327,6 +333,7 @@ export class ReplicaBridge {
         }
         parts.push(bytes);
       }
+      if (dropped) continue;
       const file = new Uint8Array(record.size);
       let at = 0;
       for (const part of parts) {
@@ -376,8 +383,15 @@ export class ReplicaBridge {
         if (!present.has(hash)) missing.push(named.get(hash)!);
       }
     }
-    if (missing.length === 0) return undefined;
-    const files = [...new Set(missing)].sort();
+    // a file dropped as covered while this ran is gone with its record, not missing
+    const stillRecorded: string[] = [];
+    for (const rel of new Set(missing)) {
+      if (await this.#readRecord(prefix + rel) !== undefined) {
+        stillRecorded.push(rel);
+      }
+    }
+    if (stillRecorded.length === 0) return undefined;
+    const files = stillRecorded.sort();
     return `${files.length} replica file(s) of lineage ${
       padFence(fence)
     } are missing chunks in storage: ${files.slice(0, 3).join(", ")}${

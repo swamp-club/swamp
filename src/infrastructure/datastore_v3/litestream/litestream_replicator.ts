@@ -855,6 +855,7 @@ class SharedHandle {
   ) {}
 
   #bridgeChecks: Promise<void> | undefined;
+  #bridgeChecksAbort: AbortController | undefined;
 
   /**
    * a leader never restores its own replica, so lost or damaged chunks in the
@@ -863,7 +864,9 @@ class SharedHandle {
    */
   #startBridgeChecks(): void {
     if (this.bridge === undefined || this.#bridgeChecks !== undefined) return;
-    this.#bridgeChecks = this.#runBridgeChecks().catch((error) => {
+    const abort = new AbortController();
+    this.#bridgeChecksAbort = abort;
+    this.#bridgeChecks = this.#runBridgeChecks(abort.signal).catch((error) => {
       logger
         .debug`Checking the bridged replica of ${this.paths.commitsDb} could not run; the next sync tries again: ${error}`;
     }).finally(() => {
@@ -871,7 +874,8 @@ class SharedHandle {
     });
   }
 
-  async #runBridgeChecks(): Promise<void> {
+  /** an aborted check records nothing and leaves its timestamp, so a later run does it */
+  async #runBridgeChecks(stop: AbortSignal): Promise<void> {
     const bridge = this.bridge!;
     const statePath = join(this.paths.privateDir, "bridge-checks.json");
     let state: { complete?: number; full?: number } = {};
@@ -890,17 +894,23 @@ class SharedHandle {
     if (!dueComplete && !dueFull) return;
     const copy = await readCopyState(this.paths);
     if (copy === undefined || copy.lineageFence !== this.lineageFence) return;
-    const signal = AbortSignal.timeout(VERIFY_DEADLINE_MS);
+    const signal = AbortSignal.any([
+      stop,
+      AbortSignal.timeout(VERIFY_DEADLINE_MS),
+    ]);
     let problem: string | undefined;
     if (dueComplete) {
       problem = await bridge.missingChunks(this.lineageFence, signal);
+      signal.throwIfAborted();
       state.complete = now;
+      await Deno.writeTextFile(statePath, JSON.stringify(state));
     }
     if (problem === undefined && dueFull) {
       problem = await this.#fullBridgeVerify(copy.txid, signal);
+      signal.throwIfAborted();
       state.full = now;
+      await Deno.writeTextFile(statePath, JSON.stringify(state));
     }
-    await Deno.writeTextFile(statePath, JSON.stringify(state));
     if (problem === undefined) return;
     logger
       .warn`The bridged replica of ${this.paths.commitsDb} failed its check, so its lineage is restarted: ${problem}`;
@@ -1210,7 +1220,9 @@ class SharedHandle {
   }
 
   async release(): Promise<void> {
-    // a check in flight finishes before the process may exit
+    // a check in flight is stopped, not waited out: a command must not wait
+    // on a full verify to exit
+    this.#bridgeChecksAbort?.abort();
     await this.#bridgeChecks;
     if (this.#released) return;
     this.#released = true;

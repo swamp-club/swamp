@@ -386,3 +386,60 @@ Deno.test("ReplicaBridge: dropping a compacted file keeps the chunk the covering
     assertEquals(await readReplicaFile(b, 1, snapshot), pages);
   });
 });
+
+/** the rig, with one hook run once, the first time the storage answers has or get */
+function racingRig(): Rig & { onFirstRead(hook: () => Promise<void>): void } {
+  const base = rig();
+  let hook: (() => Promise<void>) | undefined;
+  const once = async () => {
+    const run = hook;
+    hook = undefined;
+    await run?.();
+  };
+  return {
+    ...base,
+    storage: {
+      ...base.storage,
+      has: async (ns, hashes, s) => {
+        await once();
+        return await base.storage.has(ns, hashes, s);
+      },
+      get: async (ns, sha, s) => {
+        await once();
+        return await base.storage.get(ns, sha, s);
+      },
+    },
+    onFirstRead: (h) => hook = h,
+  };
+}
+
+Deno.test("ReplicaBridge: a file dropped as covered while a check runs is not reported missing, nor fails a hydrate", async () => {
+  await withDirs(async (a, b) => {
+    const r = racingRig();
+    const rel = "ltx/0/0000000000000001-0000000000000001.ltx";
+    const keep = "ltx/9/0000000000000001-0000000000000002.ltx";
+    await writeReplicaFile(a, 1, rel, bytesOf(200, 13));
+    await writeReplicaFile(a, 1, keep, bytesOf(200, 14));
+    const bridge = new ReplicaBridge(r, a);
+    await bridge.ship(1, signal());
+    // a concurrent drop: the record goes first, then its chunk
+    const drop = async () => {
+      const key = `replica/lineages/000000000001/${rel}`;
+      const record = JSON.parse(
+        new TextDecoder().decode((await r.controlPlane.get(key))!),
+      ) as { chunks: string[] };
+      await r.controlPlane.delete(key);
+      for (const chunk of record.chunks) {
+        await r.storage.delete(REPLICA_NAMESPACE, chunk, signal());
+      }
+    };
+    r.onFirstRead(drop);
+    assertEquals(await bridge.missingChunks(1, signal()), undefined);
+
+    await writeReplicaFile(a, 1, rel, bytesOf(200, 13));
+    await new ReplicaBridge(r, a).ship(1, signal());
+    r.onFirstRead(drop);
+    await new ReplicaBridge(r, b).hydrate(1, signal());
+    assertEquals(await readReplicaFile(b, 1, keep), bytesOf(200, 14));
+  });
+});
