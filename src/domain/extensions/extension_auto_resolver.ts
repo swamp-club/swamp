@@ -235,6 +235,8 @@ export class ExtensionAutoResolver {
    */
   private installScheduler: <T>(fn: () => Promise<T>) => Promise<T> = (fn) =>
     fn();
+  /** runs outside the scheduler, which a workflow rescan would wait on */
+  private afterInstall: () => Promise<unknown> = () => Promise.resolve();
   /**
    * several types from one untrusted collective show the trust hint once, not
    * once per type
@@ -249,6 +251,10 @@ export class ExtensionAutoResolver {
     scheduler: <T>(fn: () => Promise<T>) => Promise<T>,
   ): void {
     this.installScheduler = scheduler;
+  }
+
+  setAfterInstall(hook: () => Promise<unknown>): void {
+    this.afterInstall = hook;
   }
 
   updateAllowedCollectives(collectives: string[]): void {
@@ -403,8 +409,9 @@ export class ExtensionAutoResolver {
     // Set once the install lock is held, so a lock timeout from work inside
     // the locked section is not mistaken for another process installing.
     let lockHeld = false;
+    let resolved: boolean;
     try {
-      return await extensionInstaller.withInstallLock(() => {
+      resolved = await extensionInstaller.withInstallLock(() => {
         lockHeld = true;
         return this.installScheduler(() =>
           this.installAndLoadLocked(
@@ -439,6 +446,16 @@ export class ExtensionAutoResolver {
       }
       throw error;
     }
+    if (resolved) {
+      try {
+        await this.afterInstall();
+      } catch (error) {
+        // the type resolved; a failed follow-up must not fail the caller
+        const message = error instanceof Error ? error.message : String(error);
+        logger.warn`After installing ${extensionName}: ${message}`;
+      }
+    }
+    return resolved;
   }
 
   private async installAndLoadLocked(

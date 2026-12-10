@@ -26,15 +26,22 @@ export async function buildExtensionArchive(
   name: string,
   version: string,
   dependencies: readonly string[] = [],
+  /** the text of a workflow shipped as workflows/w.yaml */
+  workflow?: string,
 ): Promise<Uint8Array> {
   const dir = await Deno.makeTempDir({ prefix: "swamp_ext_arc_" });
   try {
     const extDir = join(dir, "extension");
     await ensureDir(join(extDir, "models"));
+    if (workflow !== undefined) {
+      await ensureDir(join(extDir, "workflows"));
+      await Deno.writeTextFile(join(extDir, "workflows", "w.yaml"), workflow);
+    }
     await Deno.writeTextFile(
       join(extDir, "manifest.yaml"),
       `manifestVersion: 1\nname: "${name}"\nversion: "${version}"\n` +
         `models:\n  - m.ts\n` +
+        (workflow !== undefined ? `workflows:\n  - w.yaml\n` : "") +
         (dependencies.length > 0
           ? `dependencies:\n${
             dependencies.map((dep) => `  - "${dep}"\n`).join("")

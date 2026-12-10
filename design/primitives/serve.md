@@ -2040,7 +2040,22 @@ skipped.
 The reload re-bundles from the instance's own pulled root. Extension sources are
 not pushed (each repo keeps them in its own pulled root until swamp-club#2612),
 so a peer's new extension registers only after `extension install` on each
-instance, followed by `swamp serve reload` or a restart (see Known limits).
+instance, followed by `swamp serve reload`, or after a restart (see Known
+limits).
+
+**Boot restore.** An instance that starts on an empty disk gets the config-tier
+lockfile from the boot config pull but none of the pulled sources. Between that
+pull and loading extensions, a managed-config serve reinstalls every team entry
+whose files are all absent (`restoreAbsentPinnedExtensions`,
+`src/cli/managed_config_sync.ts`). It uses `extensionInstall`'s restore mode, so
+it fetches the pinned version and checksum, opens no lockfile transaction,
+needs no writer lease and leaves the lockfile untouched. A follower therefore
+restores while the leader holds the lease. The restore runs before the boot
+workflow scan, so the extension's workflows are found from the first request. A
+failed restore is a warning and serve still boots. After boot, an auto-resolver
+install also rescans extension workflow dirs (`setAfterInstall`), so a workflow
+from an extension installed for one of its behavior types becomes findable
+without a reload.
 
 **Rolling restart.** On SIGTERM an instance stops accepting triggers: `/ready`
 returns 503 `shutting_down`, webhook deliveries get 503 with `Retry-After: 5`,
@@ -2800,7 +2815,8 @@ gone. After a crash, the reconciliation loop handles the dead instance once
 - The config poller reloads extension type registries when the config-tier
   lockfile changes, but only from the instance's own pulled root: sources stay
   in each repo (swamp-club#2612). Extension types a peer added need
-  `extension install` on each instance, then `swamp serve reload` or a restart
+  `extension install` on each instance, then `swamp serve reload`, or a restart,
+  which restores them at boot
   (`src/cli/commands/serve.ts`, `ConfigPoller` wiring). After a successful
   `--server` operation, state-modifying extension commands (`pull`, `install`,
   `rm`, `update`) warn that `swamp serve reload` is needed

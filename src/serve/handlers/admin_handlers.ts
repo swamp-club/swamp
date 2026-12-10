@@ -1189,8 +1189,13 @@ export async function handleExtensionInfo(
 async function reloadAfterExtensionChange(
   ctx: ConnectionContext,
 ): Promise<ExtensionChangeServeReload | undefined> {
-  if (!ctx.extensionChangeReloader) return undefined;
   const logger = getSwampLogger(["serve", "reload"]);
+  if (!ctx.extensionChangeReloader) {
+    // without hot-reload types keep their loaded code, but workflows and the
+    // schedule pick up the change: they are plain files, never stale code
+    await rescanWorkflowsAfterExtensionChange(ctx, logger);
+    return undefined;
+  }
   try {
     const result = await ctx.extensionChangeReloader();
     if (result.success) {
@@ -1215,6 +1220,20 @@ async function reloadAfterExtensionChange(
       reloadedCount: 0,
       errors: [sanitizeErrorForClient(error)],
     };
+  }
+}
+
+async function rescanWorkflowsAfterExtensionChange(
+  ctx: ConnectionContext,
+  logger: ReturnType<typeof getSwampLogger>,
+): Promise<void> {
+  if (!ctx.workflowReloader) return;
+  try {
+    const count = await ctx.workflowReloader();
+    logger
+      .info`Rescanned ${count} extension workflow dir(s) after an extension change`;
+  } catch (error) {
+    logger.warn`Workflow rescan after an extension change failed: ${error}`;
   }
 }
 

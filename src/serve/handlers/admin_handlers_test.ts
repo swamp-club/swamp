@@ -2174,3 +2174,87 @@ Deno.test("handleExtensionPull and handleExtensionInstall: admin on access:swamp
   );
   assertEquals(install.error?.code, "unauthorized");
 });
+
+Deno.test("handleExtensionInstall: without --hot-reload the extension workflows are rescanned and no serveReload is reported", async () => {
+  await withTempDir(async (dir) => {
+    const { repoDir, ctx, cleanup } = await createSyncRepo(dir, false);
+    try {
+      await writeLocalLockfile(repoDir, {});
+      let rescans = 0;
+      ctx.workflowReloader = () => {
+        rescans++;
+        return Promise.resolve(1);
+      };
+      const socket = createMockSocket();
+
+      await handleExtensionInstall(
+        socket,
+        ctx,
+        "req-install",
+        new AbortController(),
+        null,
+      );
+
+      const response = JSON.parse(socket.sent[0]);
+      assertEquals(response.type, "extension.install");
+      assertEquals(rescans, 1);
+      assertEquals("serveReload" in response.payload, false);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+Deno.test("handleExtensionRm: without --hot-reload a failed workflow rescan still answers with the removal", async () => {
+  await withTempDir(async (dir) => {
+    const { repoDir, ctx, cleanup } = await createSyncRepo(dir, false);
+    try {
+      await writeLocalLockfile(repoDir, TEST_EXT_ENTRY);
+      ctx.workflowReloader = () => Promise.reject(new Error("rescan failed"));
+      const socket = createMockSocket();
+
+      await handleExtensionRm(
+        socket,
+        ctx,
+        "req-rm",
+        { extensionName: "@test/ext" },
+        new AbortController(),
+        null,
+      );
+
+      const response = JSON.parse(socket.sent[0]);
+      assertEquals(response.type, "extension.rm");
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+Deno.test("handleExtensionInstall: a --hot-reload serve leaves the workflow rescan to its reloader", async () => {
+  await withTempDir(async (dir) => {
+    const { repoDir, ctx, cleanup } = await createSyncRepo(dir, false);
+    try {
+      await writeLocalLockfile(repoDir, {});
+      let rescans = 0;
+      ctx.workflowReloader = () => {
+        rescans++;
+        return Promise.resolve(1);
+      };
+      ctx.extensionChangeReloader = () =>
+        Promise.resolve({ success: true, reloadedCount: 0, errors: [] });
+      const socket = createMockSocket();
+
+      await handleExtensionInstall(
+        socket,
+        ctx,
+        "req-install",
+        new AbortController(),
+        null,
+      );
+
+      assertEquals(rescans, 0);
+    } finally {
+      cleanup();
+    }
+  });
+});

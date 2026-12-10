@@ -126,7 +126,7 @@ class LogExtensionListRenderer implements Renderer<EnrichedExtensionListEvent> {
           }
           if (ext.missing) {
             line += ext.installsOnNextUse
-              ? "  (absent on disk, installed on next use)"
+              ? "  (absent on disk, installed when one of its behavior types is next needed)"
               : ext.missing === "absent"
               ? "  (absent on disk)"
               : "  (truncated on disk)";

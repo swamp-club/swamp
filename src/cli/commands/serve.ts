@@ -144,7 +144,12 @@ import {
   runRecordCurrencyOver,
   runsLiveInDatastore,
 } from "../repo_context.ts";
-import { pullManagedConfigAtBoot } from "../managed_config_sync.ts";
+import {
+  createPinnedExtensionInstaller,
+  pullManagedConfigAtBoot,
+  restoreAbsentPinnedExtensions,
+} from "../managed_config_sync.ts";
+import { transitionalLocalLockfilePath } from "../../infrastructure/persistence/installed_entries.ts";
 import {
   createWorkflowId,
   createWorkflowRunId,
@@ -414,7 +419,7 @@ import {
 } from "../../serve/leader_commit_health.ts";
 import { executeWorkflowWithLocks } from "../../serve/deps.ts";
 import { DaemonTelemetryFlushService } from "../../serve/telemetry_flush.ts";
-import { runDetached } from "../../infrastructure/tracing/mod.ts";
+import { runDetached, withSpan } from "../../infrastructure/tracing/mod.ts";
 import { getActiveTelemetryContext } from "../telemetry_integration.ts";
 import { currentAuthGateSession } from "../auth_gate_session.ts";
 import {
@@ -3101,8 +3106,9 @@ export const serveCommand = new Command()
 
     // pull config/ and auto-definitions/ before loading extensions: loaders
     // scan managed dirs, and model resolution needs definitions prior serve
-    // instances created
-    if (repoMarker?.datastore?.managedConfig && syncService) {
+    // instances created. v3 has no sync service, having caught up when the repo
+    // opened, but still restores pulled sources here.
+    if (repoMarker?.datastore?.managedConfig) {
       await pullManagedConfigAtBoot({
         syncService,
         namespace: isCustomDatastoreConfig(datastoreConfig)
@@ -3112,6 +3118,26 @@ export const serveCommand = new Command()
         extensionWorkflowRepo: repoContext.extensionWorkflowRepo,
         repoDir: resolvedRepoDir,
         lockfilePath: extensionLockfilePath,
+        restoreMissingExtensions: async () => {
+          await withSpan(
+            "swamp.serve.extension_restore",
+            {},
+            () =>
+              restoreAbsentPinnedExtensions({
+                repoDir: resolvedRepoDir,
+                lockfilePath: extensionLockfilePath,
+                localLockfilePath: transitionalLocalLockfilePath(
+                  resolvedRepoDir,
+                  repoMarker,
+                  extensionLockfilePath,
+                ),
+                install: createPinnedExtensionInstaller(
+                  resolvedRepoDir,
+                  extensionLockfilePath,
+                ),
+              }),
+          );
+        },
       });
     }
     // The extension set the registries load below. The config poller reloads
@@ -3164,6 +3190,10 @@ export const serveCommand = new Command()
     // an auto-install takes its turn with that refresh and hot-reload, so a
     // run's refresh never rebundles a half-installed extension
     getAutoResolver()?.setInstallScheduler(withExtensionMutation);
+    // an auto-installed extension's workflows are found without a reload
+    if (reloadExtensionWorkflows) {
+      getAutoResolver()?.setAfterInstall(reloadExtensionWorkflows);
+    }
 
     if (authConfig.mode !== "none") {
       const findings = findIneffectiveRestrictions({

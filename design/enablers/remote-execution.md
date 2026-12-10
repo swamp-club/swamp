@@ -2557,8 +2557,11 @@ every run instead; see
    serve's extensions itself once the change is on disk (swamp-club#3594): the
    response carries a `serveReload` outcome, and the CLI reports it. In
    `--json` mode it prints its own `{ "serveReload": … }` document, with
-   `null` and the reload command when serve did not reload. A change made any
-   other way, such as a pull on the host without `--server`, needs a reload:
+   `null` and the reload command when serve did not reload. A serve without
+   `--hot-reload` still rescans extension workflow dirs and the schedule after
+   such a change, so a pulled extension's workflows are found at once, while its
+   behavior types keep the loaded code until a reload. A change made any other
+   way, such as a pull on the host without `--server`, needs a reload:
    - **Local**: `swamp serve reload` reads `.swamp/serve.pid`, checks the
      process start time recorded beside it, and sends SIGHUP
    - **Remote**: `swamp serve reload --server wss://host:port` sends a

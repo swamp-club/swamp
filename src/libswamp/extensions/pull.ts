@@ -50,6 +50,7 @@ import { pruneOrphanFiles } from "../../infrastructure/persistence/directory_cle
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
 import { pulledExtensionsLock } from "../../infrastructure/persistence/pulled_extensions_lock.ts";
 import {
+  canonicalLockfileEntry,
   canonicalLockfilePath,
   lockfileRelative,
   readPublishedChannel,
@@ -267,6 +268,11 @@ export interface InstallContext {
    * add to it
    */
   refuseUnlockedInstalls?: boolean;
+  /**
+   * an entry that already pins this archive and file set is left byte for
+   * byte, so a restore never rewrites a lockfile it does not publish
+   */
+  keepLockfileEntry?: boolean;
 }
 
 export class UnlockedExtensionRefusedError extends UserError {
@@ -2467,25 +2473,35 @@ export async function applyInstall(
         pruned.push(f);
       }
     }
-    await ctx.lockfileRepository.writeEntry(
-      ref.name,
-      version,
-      extractedFiles,
-      {
-        include: includeFiles,
-        checksum: localChecksum,
-        filesChecksum: filesChecksum ?? undefined,
-        serverUrl: resolveServerUrl(),
-        channel: ctx.channel,
-        // A restore cannot always look the channel up; the same version
-        // keeps the channel it was recorded with.
-        publishedChannel: prepared.publishedChannel ??
-          (oldEntry?.version === version
-            ? readPublishedChannel(oldEntry) ?? undefined
-            : undefined),
-        pulledAt: oldEntry?.version === version ? oldEntry.pulledAt : undefined,
-      },
-    );
+    const keepEntry = ctx.keepLockfileEntry === true &&
+      oldEntry !== null &&
+      oldEntry.version === version &&
+      oldEntry.checksum === localChecksum &&
+      sameFileSet(oldEntry.files ?? [], extractedFiles);
+    if (!keepEntry) {
+      await ctx.lockfileRepository.writeEntry(
+        ref.name,
+        version,
+        extractedFiles,
+        {
+          include: includeFiles,
+          checksum: localChecksum,
+          filesChecksum: filesChecksum ?? undefined,
+          serverUrl: resolveServerUrl(),
+          channel: ctx.channel,
+          // A restore cannot always look the channel up; the same version
+          // keeps the channel it was recorded with.
+          publishedChannel: prepared.publishedChannel ??
+            (oldEntry?.version === version
+              ? readPublishedChannel(oldEntry) ?? undefined
+              : undefined),
+          pulledAt: oldEntry?.version === version
+            ? oldEntry.pulledAt
+            : undefined,
+        },
+      );
+    }
+    // a kept entry already carries this archive's checksum, so it has landed
     lockfileWritten = true;
     const writtenEntry = ctx.lockfileRepository.getEntry(ref.name);
 
@@ -2678,6 +2694,18 @@ export async function applyInstall(
     });
     throw error;
   }
+}
+
+/** compared in the form writeEntry records, which drops bundle cache paths */
+function sameFileSet(
+  recorded: readonly string[],
+  extracted: readonly string[],
+): boolean {
+  const canonical = (files: readonly string[]) =>
+    new Set(canonicalLockfileEntry({ files: [...files] }).files);
+  const a = canonical(recorded);
+  const b = canonical(extracted);
+  return a.size === b.size && [...a].every((f) => b.has(f));
 }
 
 /** a path outside the repo is never read; such an entry is treated as present. */

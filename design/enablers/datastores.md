@@ -13333,9 +13333,11 @@ no answer is unreachable; no datastore extension is loaded (swamp-club#4281).
 ## Managed Config Deployment Architecture
 
 With `managedConfig: true` in `.swamp.yaml`, behavior definitions, workflow
-definitions, vault configs, the extension lockfile and pulled extension sources
-live in the datastore's `config/` tier instead of the repo's top-level
-directories. This allows stateless pod deployments, with the datastore (e.g.
+definitions, vault configs and the extension lockfile live in the datastore's
+`config/` tier instead of the repo's top-level directories. Pulled extension
+sources do not: each checkout keeps its own in `.swamp/config/pulled-extensions`
+(swamp-club#2612), and a managed-config serve restores the ones the lockfile
+pins at boot (see the pod boot sequence below). This allows stateless pod deployments, with the datastore (e.g.
 S3) as the only source of truth for configuration.
 
 ### Where mutations write
@@ -13582,8 +13584,8 @@ Recommended init container sequence for a stateless pod:
 2. **`swamp datastore setup extension`**: configure the datastore backend.
 3. **`swamp datastore sync --pull`**: hydrate the local cache from the remote,
    including `config/` (definitions and the lockfile). Pulled extension sources
-   are not loaded from the remote (swamp-club#2612); step 5 restores them into
-   the repo's pulled root.
+   are not loaded from the remote (swamp-club#2612). `swamp serve` restores
+   them itself at boot; step 5 covers a checkout that does not run serve.
 4. **`swamp datastore config migrate`**: idempotent. First boot copies local
    config into the datastore tier and pushes; later boots the datastore's
    sentinel, pulled before the check, skips the copy, and a re-run after a
@@ -13592,17 +13594,29 @@ Recommended init container sequence for a stateless pod:
    already-migrated datastore is configured too.
    On a first boot against an empty remote, step 2 warns that the config tier is
    empty (`empty_config_tier`); this step populates it.
-5. **`swamp extension install`**: restore pulled extensions whose source files
-   are missing from the repo's pulled root. It records into the config-tier
-   lockfile and pushes the lockfile; sources are not pushed.
+5. **`swamp extension install`** (checkouts that do not run serve): restore
+   pulled extensions whose source files are missing from the repo's pulled
+   root. It records into the config-tier lockfile and pushes the lockfile, so
+   it needs the writer lease and blocks while a serve holds it. Sources are not
+   pushed.
 
 The order matters: step 3 hydrates the lockfile that step 5 records into, so
 step 5 does not replace the team's entries. Each step auto-installs the
 datastore extension if it is missing. When the datastore extension's
 collective is not trusted (so it cannot auto-install), pull it explicitly
-with `swamp extension pull <datastore extension>` before step 2. Step 5 must
-run on every pod so pulled extension sources are complete: each pod restores
-its own sources.
+with `swamp extension pull <datastore extension>` before step 2.
+
+A pod that runs `swamp serve` needs no step 5. Between the boot config pull and
+loading extensions, serve restores every team lockfile entry whose files are
+all absent from its pulled root (`restoreAbsentPinnedExtensions` in
+`src/cli/managed_config_sync.ts`). It uses `extensionInstall`'s restore mode at
+the pinned version, channel and checksum, and opens no managed lockfile
+transaction. So it takes neither the global lock nor the writer lease, and it
+leaves the lockfile byte for byte, which lets every node of a team restore while
+another node writes. Truncated trees and version or content drift are left to
+the startup warning, so local edits on a persistent disk are never overwritten.
+A failed restore (registry unreachable, checksum mismatch) is a warning naming
+`swamp extension install --server`, and serve still boots.
 
 Secrets seeded on a pod reach methods in-process only, never their child
 processes; see
@@ -13617,9 +13631,10 @@ When a pod boots and logs "N pulled extension(s) have missing source files":
    swamp extension install --repo-dir /path/to/repo
    ```
    This restores the source files locally. Sources are not pushed to the
-   remote, so each pod restores its own (pod boot step 5). If serve is already
-   running on the pod, follow with `swamp serve reload` (requires
-   `--hot-reload`) or restart it so the restored types register.
+   remote, so each pod restores its own. A serve restores absent entries at
+   boot, so restarting it is usually enough. If serve is already running on the
+   pod, follow with `swamp serve reload` or restart it so the restored types
+   register.
 
 2. **Via the serve API (with `--hot-reload` enabled):**
    ```bash
@@ -13665,8 +13680,8 @@ attempt, and at debug level in between.
 
 The reload re-bundles from the pod's own pulled root. Extension sources are not
 pushed (they stay in each repo's pulled root until swamp-club#2612), so a peer's
-new extension still needs `extension install` on each pod before it can
-register. A peer's `rm` unregisters the removed extension's types on every pod
+new extension still needs `extension install` on each pod, or a restart, which
+restores it at boot, before it can register. A peer's `rm` unregisters the removed extension's types on every pod
 at the next reload, and retires its catalog rows on pods that still have them
 (swamp-club#2742; see [serve §High
 availability](../primitives/serve.md#high-availability)). Until swamp-club#2612,
