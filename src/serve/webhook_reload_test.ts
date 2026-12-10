@@ -1092,6 +1092,7 @@ Deno.test("createWebhookRouteApplier: a poll retries an optional route skipped o
     optionalEntry("/hooks/new"),
   ]);
   assertEquals(initialTable.retryable, true);
+  assertEquals(applier.retryPending(), true);
 
   const during = await applier.reapplyRouteFiles({ trigger: "poll" });
   assertEquals(during.retryable, true);
@@ -1106,6 +1107,7 @@ Deno.test("createWebhookRouteApplier: a poll retries an optional route skipped o
   const after = await applier.reapplyRouteFiles({ trigger: "poll" });
 
   assertEquals(after.retryable, undefined);
+  assertEquals(applier.retryPending(), false);
   assertEquals(routes(service), [["/hooks/op", "config"], [
     "/hooks/new",
     "config",

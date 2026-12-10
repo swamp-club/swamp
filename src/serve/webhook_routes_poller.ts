@@ -36,6 +36,8 @@ export interface WebhookRoutesPollerOptions {
   /** equal values mean the loader would read the same files */
   readonly snapshot: () => Promise<string>;
   readonly apply: () => Promise<WebhookRoutesApplyResult>;
+  /** work an apply outside the poll left, such as a reload's outage-skipped routes */
+  readonly pending?: () => boolean;
   readonly now?: () => Date;
 }
 
@@ -167,7 +169,8 @@ export class WebhookRoutesPoller {
     // a deploy caught mid-write differs from the last tick, so it waits a tick
     const settled = snapshot === this.#previous;
     this.#previous = snapshot;
-    if (!settled || snapshot === this.#applied) return;
+    if (!settled) return;
+    if (snapshot === this.#applied && !this.#options.pending?.()) return;
     if (
       snapshot === this.#failedSnapshot &&
       this.#failures >= MAX_FAILED_ROUTE_APPLIES

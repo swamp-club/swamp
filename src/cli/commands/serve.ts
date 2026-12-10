@@ -6894,6 +6894,7 @@ export const serveCommand = new Command()
           return await snapshotWebhookRoutesDir(webhookRoutesDir);
         },
         apply: () => webhookRouteApplier.reapplyRouteFiles({ trigger: "poll" }),
+        pending: () => webhookRouteApplier.retryPending(),
       });
     const announceWebhookRoutesPoller = (
       poller: WebhookRoutesPoller,

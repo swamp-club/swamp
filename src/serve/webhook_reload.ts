@@ -314,6 +314,8 @@ export interface WebhookRouteApplier {
   reapplyRouteFiles(context: WebhookApplyContext): Promise<WebhookReloadResult>;
   /** audits the initial table once when it skipped optional routes */
   announceStartup(): void;
+  /** optional routes skipped on an outage wait for a route-file apply to retry them */
+  retryPending(): boolean;
   status(): WebhookRouteFileStatus;
 }
 
@@ -459,6 +461,7 @@ export function createWebhookRouteApplier(
           : "success",
       });
     },
+    retryPending: () => retryEntries.length > 0,
     status: () => status,
   };
 }

@@ -1643,9 +1643,10 @@ one. A skipped route still reserves its path, so a route file on that path
 stays shadowed, and a poll or route-file reapply carries the skipped list
 forward without re-reading `serve.yaml`, except that it parses again each entry
 skipped on a `WebhookEnvironmentError` and keeps the result retryable until none
-is left, so with `webhook-routes-poll` on a boot-time vault outage clears on its
-own. On a reload, a live optional route
-that fails with `WebhookEnvironmentError` keeps its endpoint while its entry is
+is left. The poller asks the applier for such entries (`retryPending`) before
+skipping an unchanged directory, so with `webhook-routes-poll` on, a vault
+outage at startup or during a reload clears on its own. On a reload, a live
+optional route that fails with `WebhookEnvironmentError` keeps its endpoint while its entry is
 unchanged, as route files do, but a missing key drops it. A required route
 keeps serving on its old secret, because its failed reload changes nothing.
 Without the poll, a route skipped on an outage comes back on the next reload or
