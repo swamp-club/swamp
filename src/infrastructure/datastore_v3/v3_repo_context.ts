@@ -231,6 +231,11 @@ import {
 import { type ServeFeedWatch, watchServeFeed } from "./serve_feed_client.ts";
 import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 
+import { bridgesV3Replica } from "../../domain/datastore/v3_hosting.ts";
+import { ensureReplicaIdentity } from "./litestream/replica_bridge.ts";
+import { retryingControlPlane } from "./bucket_write_retry.ts";
+import { datastoreWriterLeaseStore } from "./datastore_writer_lease_store.ts";
+
 const logger = getSwampLogger(["datastore", "v3"]);
 
 export { setV3WriterBusyServeAddress, v3ReplicatesAt };
@@ -243,8 +248,18 @@ export async function v3DatastoreConfigOf(
   config: DatastoreConfig,
 ): Promise<V3DatastoreConfig> {
   if (!isCustomDatastoreConfig(config)) return config;
-  return boundV3BucketLocation(config) ??
-    bindV3BucketDatastore(repoDir, config, await resolveCustomProvider(config));
+  const bound = boundV3BucketLocation(config);
+  if (bound !== undefined) return bound;
+  const provider = await resolveCustomProvider(config);
+  // the identity is read before the synchronous bind, which keys the copy by it
+  const bridgeIdentity = bridgesV3Replica(provider)
+    ? await ensureReplicaIdentity(
+      retryingControlPlane(datastoreWriterLeaseStore(provider, config.type)),
+    )
+    : undefined;
+  return bindV3BucketDatastore(repoDir, config, provider, {
+    ...(bridgeIdentity !== undefined ? { bridgeIdentity } : {}),
+  });
 }
 
 export function v3BucketNamespacedStoreAt(

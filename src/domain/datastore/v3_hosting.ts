@@ -45,11 +45,19 @@ export const V3_HOSTING_MEMBERS: readonly string[] = [
   "datastoreWideLease",
   "datastoreControlPlaneStore()",
   "storage()",
-  "replicaTarget()",
-  "replicaPaths()",
   // not a capability check; setup refuses without it
   "listNamespaces()",
+  "and replicaTarget() with replicaPaths() only where Litestream writes the store directly",
 ];
+
+export const V3_REPLICA_PAIR_PROBLEM =
+  "a replica pair: declare both replicaTarget() and replicaPaths(), or neither";
+
+/** neither replica member: core replicates through storage() */
+export function bridgesV3Replica(provider: V3HostingCapabilities): boolean {
+  return typeof provider.replicaTarget !== "function" &&
+    typeof provider.replicaPaths !== "function";
+}
 
 /** only the literal true declares datastoreWideLease */
 export function missingV3Capabilities(
@@ -61,11 +69,12 @@ export function missingV3Capabilities(
     missing.push("datastoreControlPlaneStore()");
   }
   if (typeof provider.storage !== "function") missing.push("storage()");
-  if (typeof provider.replicaTarget !== "function") {
-    missing.push("replicaTarget()");
-  }
-  if (typeof provider.replicaPaths !== "function") {
-    missing.push("replicaPaths()");
+  // a target with no paths could never be collected, and paths alone name no target
+  if (
+    (typeof provider.replicaTarget === "function") !==
+      (typeof provider.replicaPaths === "function")
+  ) {
+    missing.push(V3_REPLICA_PAIR_PROBLEM);
   }
   return missing;
 }

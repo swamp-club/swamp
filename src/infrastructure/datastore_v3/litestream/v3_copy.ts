@@ -596,6 +596,13 @@ async function makeV3CopyCurrentNow(
               : signal === undefined
               ? cut
               : AbortSignal.any([cut, signal]);
+            await hydrateBridgedReplica(
+              copy.datastorePath,
+              replica,
+              decision.lineage.fence,
+              stop,
+              restoreDeadlineMs,
+            );
             return await restoreV3Copy({
               binary: await resolveV3LitestreamBinary(),
               replica,
@@ -1724,7 +1731,12 @@ export async function collectV3Lineages(
       .warn`Collecting the old replication lineages of the v3 datastore at ${copy.datastorePath} failed; the next new lineage tries again: ${error}`;
     return;
   }
-  if (replica.type === "file" || replicaPaths === undefined) return;
+  if (
+    (replica.type === "file" && replica.root === undefined) ||
+    replicaPaths === undefined
+  ) {
+    return;
+  }
   try {
     await collectUnrecordedPaths(copy, replicaPaths, current, collected);
   } catch (error) {
@@ -1777,7 +1789,8 @@ async function removeReplicaPath(
   fence: number,
   replicaPaths: ReplicaPathStore | undefined,
 ): Promise<boolean> {
-  if (replica.type !== "file") {
+  // a bridged replica's paths live in the extension's storage, not only here
+  if (replica.type !== "file" || replica.root !== undefined) {
     if (replicaPaths === undefined) return false;
     await replicaPaths.removePath(
       padFence(fence),
@@ -1814,6 +1827,35 @@ async function removeReplicaPath(
       if (attempt >= 3) throw error;
     }
   }
+}
+
+/** a bridged replica is brought into its local file replica before Litestream reads it */
+async function hydrateBridgedReplica(
+  datastorePath: string,
+  replica: V3ReplicaSetting,
+  fence: number,
+  signal: AbortSignal | undefined,
+  deadlineMs: number,
+): Promise<void> {
+  const bridge = v3BucketBindingAt(datastorePath)?.bridge;
+  if (
+    bridge === undefined || replica.type !== "file" ||
+    replica.path !== bridge.localRoot
+  ) {
+    return;
+  }
+  await withSpan(
+    "swamp.datastore.v3.replica_bridge.hydrate",
+    { "swamp.datastore.v3.lineage": fence },
+    () =>
+      bridge.hydrate(
+        fence,
+        AbortSignal.any([
+          AbortSignal.timeout(deadlineMs),
+          ...(signal !== undefined ? [signal] : []),
+        ]),
+      ),
+  );
 }
 
 function watchedReplicaPaths(

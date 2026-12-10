@@ -816,10 +816,10 @@ async function setAsideBucketCopy(
   provider: DatastoreProvider,
   datastoreType: string,
 ): Promise<void> {
-  const root = v3BucketLocalRoot(
-    repoDir,
-    replicaRootOf(assertV3BucketHost(provider, datastoreType)).value,
-  );
+  // migration needs a replica target; a bridged datastore is refused here
+  const direct = assertV3BucketHost(provider, datastoreType) ??
+    resolveV3ProviderReplica(provider, datastoreType);
+  const root = v3BucketLocalRoot(repoDir, replicaRootOf(direct).value);
   try {
     await Deno.stat(root);
   } catch (error) {

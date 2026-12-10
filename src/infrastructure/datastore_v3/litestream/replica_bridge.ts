@@ -1,0 +1,380 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { dirname, join, relative, SEPARATOR } from "@std/path";
+import type { WritableDatastoreControlPlaneStore } from "../../../domain/datastore/control_plane_store.ts";
+import type { DatastoreStorage } from "../../../domain/datastore/datastore_storage.ts";
+import {
+  FENCE_DIGITS,
+  replicaPathFenceProblem,
+  type ReplicaPathStore,
+} from "../../../domain/datastore/replica_path_store.ts";
+
+/** chunk GC never visits it: the replica's bytes are referenced by records, not commits */
+export const REPLICA_NAMESPACE = "_replica";
+
+const RECORD_PREFIX = "replica/lineages/";
+export const REPLICA_IDENTITY_KEY = "replica/identity";
+
+/** the bridge's own ceiling, under the storage's, so one file never needs more than a few puts */
+const MAX_BRIDGE_CHUNK_BYTES = 16 * 1024 * 1024;
+
+interface FileRecord {
+  readonly v: 1;
+  readonly size: number;
+  readonly sha256: string;
+  readonly chunks: readonly string[];
+}
+
+export interface ReplicaBridgeStores {
+  readonly storage: DatastoreStorage;
+  readonly controlPlane: WritableDatastoreControlPlaneStore;
+}
+
+export class ReplicaBridgeError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "ReplicaBridgeError";
+  }
+}
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    bytes as Uint8Array<ArrayBuffer>,
+  );
+  return Array.from(
+    new Uint8Array(digest),
+    (b) => b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+function padFence(fence: number): string {
+  return String(fence).padStart(FENCE_DIGITS, "0");
+}
+
+/** relative paths use "/" in records whatever the platform */
+function toKeyPath(path: string): string {
+  return path.split(SEPARATOR).join("/");
+}
+
+async function walkFiles(dir: string): Promise<string[]> {
+  const out: string[] = [];
+  const visit = async (current: string) => {
+    let entries: Deno.DirEntry[];
+    try {
+      entries = await Array.fromAsync(Deno.readDir(current));
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return;
+      throw error;
+    }
+    for (const entry of entries) {
+      const path = join(current, entry.name);
+      if (entry.isDirectory) await visit(path);
+      else if (entry.isFile && !entry.name.endsWith(".tmp")) out.push(path);
+    }
+  };
+  await visit(dir);
+  return out.sort();
+}
+
+/** `ltx/<level>/<min>-<max>.ltx`: the level and the highest TXID it holds */
+function ltxPosition(
+  relPath: string,
+): { level: number; maxTxid: bigint } | undefined {
+  const match = /^ltx\/(\d+)\/[0-9a-f]+-([0-9a-f]+)\.ltx$/.exec(relPath);
+  if (match === null) return undefined;
+  return { level: Number(match[1]), maxTxid: BigInt(`0x${match[2]}`) };
+}
+
+const SNAPSHOT_LEVEL = 9;
+
+/**
+ * ships a local Litestream file replica through an extension's storage and
+ * control plane, and brings it back before anything reads the replica; a file
+ * counts as shipped once its record is written, after every chunk it names
+ */
+export class ReplicaBridge {
+  readonly #shipped = new Map<number, Map<string, string>>();
+
+  constructor(
+    private readonly stores: ReplicaBridgeStores,
+    /** the local file replica's path: Litestream writes `_litestream/<fence>/` under it */
+    readonly localRoot: string,
+  ) {}
+
+  #fenceDir(fence: number): string {
+    return join(this.localRoot, "_litestream", padFence(fence));
+  }
+
+  #chunkBytes(): number {
+    const declared = this.stores.storage.capabilities().maxChunkBytes;
+    return Math.max(1, Math.min(declared, MAX_BRIDGE_CHUNK_BYTES));
+  }
+
+  async #shippedIndex(fence: number): Promise<Map<string, string>> {
+    let index = this.#shipped.get(fence);
+    if (index !== undefined) return index;
+    index = new Map();
+    for (
+      const key of await this.stores.controlPlane.list(this.#prefix(fence))
+    ) {
+      const record = await this.#readRecord(key);
+      if (record !== undefined) {
+        index.set(key.slice(this.#prefix(fence).length), record.sha256);
+      }
+    }
+    this.#shipped.set(fence, index);
+    return index;
+  }
+
+  #prefix(fence: number): string {
+    return `${RECORD_PREFIX}${padFence(fence)}/`;
+  }
+
+  async #readRecord(key: string): Promise<FileRecord | undefined> {
+    const bytes = await this.stores.controlPlane.get(key);
+    if (bytes === null) return undefined;
+    const parsed = JSON.parse(decoder.decode(bytes)) as FileRecord;
+    if (
+      parsed.v !== 1 || typeof parsed.sha256 !== "string" ||
+      !Array.isArray(parsed.chunks)
+    ) {
+      throw new ReplicaBridgeError(`The replica record ${key} is not readable`);
+    }
+    return parsed;
+  }
+
+  /** every local file of the lineage not yet shipped, oldest name first */
+  async ship(fence: number, signal: AbortSignal): Promise<void> {
+    const dir = this.#fenceDir(fence);
+    const index = await this.#shippedIndex(fence);
+    const present = new Set<string>();
+    for (const path of await walkFiles(dir)) {
+      signal.throwIfAborted();
+      const rel = toKeyPath(relative(dir, path));
+      present.add(rel);
+      let bytes: Uint8Array;
+      try {
+        bytes = await Deno.readFile(path);
+      } catch (error) {
+        // compacted away between the listing and the read
+        if (error instanceof Deno.errors.NotFound) continue;
+        throw error;
+      }
+      const sha = await sha256Hex(bytes);
+      if (index.get(rel) === sha) continue;
+      const chunks: string[] = [];
+      const size = this.#chunkBytes();
+      for (let at = 0; at < bytes.byteLength || at === 0; at += size) {
+        const part = bytes.subarray(at, at + size);
+        const chunkSha = await sha256Hex(part);
+        await this.stores.storage.put(
+          REPLICA_NAMESPACE,
+          chunkSha,
+          part,
+          signal,
+        );
+        chunks.push(chunkSha);
+        if (bytes.byteLength === 0) break;
+      }
+      const record: FileRecord = {
+        v: 1,
+        size: bytes.byteLength,
+        sha256: sha,
+        chunks,
+      };
+      await this.stores.controlPlane.put(
+        this.#prefix(fence) + rel,
+        encoder.encode(JSON.stringify(record)),
+      );
+      index.set(rel, sha);
+    }
+    await this.#dropCovered(fence, index, present, signal);
+  }
+
+  /**
+   * a file Litestream deleted locally goes only once a shipped snapshot covers
+   * its TXIDs, so a restore always finds a complete chain; anything else stays
+   */
+  async #dropCovered(
+    fence: number,
+    index: Map<string, string>,
+    present: ReadonlySet<string>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    let snapshot: bigint | undefined;
+    for (const rel of index.keys()) {
+      const position = ltxPosition(rel);
+      if (position?.level === SNAPSHOT_LEVEL && present.has(rel)) {
+        if (snapshot === undefined || position.maxTxid > snapshot) {
+          snapshot = position.maxTxid;
+        }
+      }
+    }
+    if (snapshot === undefined) return;
+    for (const rel of [...index.keys()]) {
+      if (present.has(rel)) continue;
+      const position = ltxPosition(rel);
+      if (position === undefined || position.maxTxid > snapshot) continue;
+      signal.throwIfAborted();
+      await this.#removeRecord(this.#prefix(fence) + rel, signal);
+      index.delete(rel);
+    }
+  }
+
+  /** the record goes first, so a chunk is never missing under a record */
+  async #removeRecord(key: string, signal: AbortSignal): Promise<void> {
+    const record = await this.#readRecord(key);
+    await this.stores.controlPlane.delete(key);
+    for (const chunk of record?.chunks ?? []) {
+      await this.stores.storage.delete(REPLICA_NAMESPACE, chunk, signal);
+    }
+  }
+
+  /** brings the lineage's shipped files into the local replica, checking every byte */
+  async hydrate(fence: number, signal: AbortSignal): Promise<void> {
+    const dir = this.#fenceDir(fence);
+    const prefix = this.#prefix(fence);
+    for (const key of await this.stores.controlPlane.list(prefix)) {
+      signal.throwIfAborted();
+      const rel = key.slice(prefix.length);
+      if (rel === "" || rel.split("/").some((s) => s === "" || s === "..")) {
+        throw new ReplicaBridgeError(`The replica record ${key} names no file`);
+      }
+      const record = await this.#readRecord(key);
+      if (record === undefined) continue;
+      const path = join(dir, ...rel.split("/"));
+      try {
+        const local = await Deno.readFile(path);
+        if (
+          local.byteLength === record.size &&
+          await sha256Hex(local) === record.sha256
+        ) {
+          continue;
+        }
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+      const parts: Uint8Array[] = [];
+      for (const chunk of record.chunks) {
+        const bytes = await this.stores.storage.get(
+          REPLICA_NAMESPACE,
+          chunk,
+          signal,
+        );
+        if (bytes === null || await sha256Hex(bytes) !== chunk) {
+          throw new ReplicaBridgeError(
+            `The replica file ${rel} of lineage ${
+              padFence(fence)
+            } is missing or damaged in storage`,
+          );
+        }
+        parts.push(bytes);
+      }
+      const file = new Uint8Array(record.size);
+      let at = 0;
+      for (const part of parts) {
+        file.set(part, at);
+        at += part.byteLength;
+      }
+      if (at !== record.size || await sha256Hex(file) !== record.sha256) {
+        throw new ReplicaBridgeError(
+          `The replica file ${rel} of lineage ${
+            padFence(fence)
+          } does not match its record`,
+        );
+      }
+      await Deno.mkdir(dirname(path), { recursive: true });
+      const temp = `${path}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+      await Deno.writeFile(temp, file);
+      await Deno.rename(temp, path);
+    }
+  }
+
+  /** lineage collection and the restore watch, as a bucket provider's store */
+  pathStore(): ReplicaPathStore {
+    return {
+      list: async (signal) => {
+        signal.throwIfAborted();
+        const fences = new Set<string>();
+        for (const key of await this.stores.controlPlane.list(RECORD_PREFIX)) {
+          const fence = key.slice(RECORD_PREFIX.length).split("/")[0];
+          if (fence !== undefined && fence !== "") fences.add(fence);
+        }
+        return [...fences].sort();
+      },
+      removePath: async (fence, signal) => {
+        const problem = replicaPathFenceProblem(fence);
+        if (problem !== undefined) {
+          throw new ReplicaBridgeError(
+            `Refused to remove a replica path: ${problem}`,
+          );
+        }
+        const prefix = `${RECORD_PREFIX}${fence}/`;
+        for (const key of await this.stores.controlPlane.list(prefix)) {
+          signal.throwIfAborted();
+          await this.#removeRecord(key, signal);
+        }
+        this.#shipped.delete(Number(fence));
+        await Deno.remove(join(this.localRoot, "_litestream", fence), {
+          recursive: true,
+        }).catch((error) => {
+          if (!(error instanceof Deno.errors.NotFound)) throw error;
+        });
+      },
+    };
+  }
+}
+
+/**
+ * the datastore's identity for its lineages, the same on every machine; made
+ * once, by whichever process first finds none
+ */
+export async function ensureReplicaIdentity(
+  controlPlane: WritableDatastoreControlPlaneStore,
+): Promise<string> {
+  const read = async () => {
+    const bytes = await controlPlane.get(REPLICA_IDENTITY_KEY);
+    if (bytes === null) return undefined;
+    const parsed = JSON.parse(decoder.decode(bytes)) as { id?: unknown };
+    if (typeof parsed.id !== "string" || parsed.id === "") {
+      throw new ReplicaBridgeError(
+        `_control/${REPLICA_IDENTITY_KEY} does not name an identity`,
+      );
+    }
+    return parsed.id;
+  };
+  const existing = await read();
+  if (existing !== undefined) return existing;
+  await controlPlane.putIfAbsent(
+    REPLICA_IDENTITY_KEY,
+    encoder.encode(JSON.stringify({ id: crypto.randomUUID() })),
+  );
+  const made = await read();
+  if (made === undefined) {
+    throw new ReplicaBridgeError(
+      `_control/${REPLICA_IDENTITY_KEY} was not readable after it was created`,
+    );
+  }
+  return made;
+}

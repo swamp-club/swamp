@@ -152,6 +152,15 @@ export interface ReplicationRequest {
   assertLeaseCurrent(): Promise<void>;
   /** a sidecar this request starts takes it; one found running keeps its own */
   readonly owner?: SupervisorOwner;
+  /**
+   * a file replica that core ships through the extension's storage: what the
+   * sidecar wrote counts as replicated only once shipped
+   */
+  readonly bridge?: ReplicaShipper;
+}
+
+export interface ReplicaShipper {
+  ship(fence: number, signal: AbortSignal): Promise<void>;
 }
 
 export interface SyncOptions {
@@ -326,6 +335,7 @@ export class LitestreamReplicator {
         this.deps,
         request.assertLeaseCurrent,
         request.replica.type,
+        request.bridge,
       );
     } catch (error) {
       // A failed acquire records no use: retrying must not keep an old
@@ -821,7 +831,31 @@ class SharedHandle {
     private readonly deps: ReplicatorDeps,
     private readonly assertLeaseCurrent: () => Promise<void>,
     private readonly replicaType: LitestreamReplicaType,
+    private readonly bridge?: ReplicaShipper,
   ) {}
+
+  /** a failed upload is an unconfirmed sync, never a sidecar to replace */
+  async #ship(deadlineMs: number, options: SyncOptions): Promise<void> {
+    if (this.bridge === undefined) return;
+    const signal = AbortSignal.any([
+      AbortSignal.timeout(Math.max(1, deadlineMs)),
+      ...(options.signal !== undefined ? [options.signal] : []),
+    ]);
+    try {
+      await withSpan(
+        "swamp.datastore.v3.replica_bridge.ship",
+        { "swamp.datastore.v3.lineage": this.lineageFence },
+        () => this.bridge!.ship(this.lineageFence, signal),
+      );
+    } catch (error) {
+      throw new V3ReplicationError(
+        `the replica could not be stored through the datastore extension: ${
+          messageOf(error)
+        }`,
+        { cause: error },
+      );
+    }
+  }
 
   view(releaseShared: () => Promise<void>): ReplicationHandle {
     let released = false;
@@ -859,6 +893,7 @@ class SharedHandle {
         `Litestream answered ${JSON.stringify(response)}`,
       );
     }
+    await this.#ship(deadlineMs - (this.deps.now() - startedAt), options);
     return await this.#publishAndCheckLease(txid, options);
   }
 
@@ -868,6 +903,8 @@ class SharedHandle {
     deadlineMs: number,
     options: SyncOptions = {},
   ): Promise<string> {
+    // what the gone sidecar wrote is checked as it is shipped
+    await this.#ship(deadlineMs, options);
     const reader = this.deps.replicaReader ?? hostReplicaReader;
     const signal = AbortSignal.any([
       AbortSignal.timeout(deadlineMs),
