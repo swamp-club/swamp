@@ -804,6 +804,44 @@ const HAS_DATA_V2_DEFAULT =
   "its data is moved there. To move it to v3 later, run `swamp datastore " +
   "migrate-v3`.";
 
+const PLANE_V2_DEFAULT =
+  "The current datastore holds control-plane records (server tokens, " +
+  "approvals, schedules or waits), so the datastore is set up as format 2 " +
+  "and they are carried there. To move it to v3 later, run `swamp datastore " +
+  "migrate-v3`.";
+
+/**
+ * only format 2 carries an outside datastore's plane; a plane that cannot be
+ * read counts as held, and the v2 path then refuses with its reason
+ */
+async function outgoingPlaneHeld(
+  deps: DatastoreSetupDeps,
+  input: {
+    readonly repoDir: string;
+    readonly skipMigration: boolean;
+    readonly outgoingCachePath?: string;
+    readonly outgoingDatastorePath?: string;
+  },
+): Promise<boolean> {
+  if (input.skipMigration) return false;
+  if (input.outgoingCachePath !== undefined) {
+    const outgoing = await outgoingControlPlane(
+      deps,
+      input.repoDir,
+      input.outgoingCachePath,
+    );
+    return "refusal" in outgoing || outgoing.source.size > 0;
+  }
+  if (
+    input.outgoingDatastorePath &&
+    await controlPlaneMovedTo(swampPath(input.repoDir)) === undefined
+  ) {
+    return (await sourceControlKeys(input.outgoingDatastorePath)).carried
+      .length > 0;
+  }
+  return false;
+}
+
 interface DefaultFormat {
   readonly format: 2 | 3;
   readonly warning?: string;
@@ -852,6 +890,9 @@ async function defaultFilesystemFormat(
   if (!input.skipMigration && "error" in source) {
     return { format: 2, warning: HAS_DATA_V2_DEFAULT };
   }
+  if (await outgoingPlaneHeld(deps, input)) {
+    return { format: 2, warning: PLANE_V2_DEFAULT };
+  }
   const dirs = [
     swampPath(input.repoDir),
     ...(namespace ? [swampPath(input.repoDir, namespace)] : []),
@@ -898,6 +939,9 @@ async function defaultExtensionFormat(
     input.namespace,
   );
   if (target.kind === "refused") return { format: 2 };
+  if (await outgoingPlaneHeld(deps, input)) {
+    return { format: 2, warning: PLANE_V2_DEFAULT };
+  }
   const dirs = [
     swampPath(input.repoDir),
     ...(input.namespace ? [swampPath(input.repoDir, input.namespace)] : []),

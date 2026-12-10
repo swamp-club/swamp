@@ -5332,3 +5332,66 @@ Deno.test("datastoreSetup: with no --format, a repository bound to a reserved na
   );
   assertEquals(completedFormat(fsEvents), 2);
 });
+
+Deno.test("datastoreSetup: with no --format, a current datastore holding control-plane records stays v2 so they are carried, and says how to reach v3", async () => {
+  const plane = () =>
+    Promise.resolve({
+      entries: new Map([["approvals/run-1", new TextEncoder().encode("{}")]]),
+      leftAtRoot: [],
+      heartbeats: new Map(),
+    });
+  const filesystem = await collect<DatastoreSetupEvent>(
+    datastoreSetupFilesystem(
+      createLibSwampContext(),
+      recordingV3Deps({ readOutgoingControlPlane: plane }).deps,
+      makeFilesystemInput({ defaultV3: true, outgoingCachePath: "/tmp/cache" }),
+    ),
+  );
+  assertStringIncludes(defaultWarnings(filesystem)[0] ?? "", "control-plane");
+  assertEquals(completedFormat(filesystem), 2);
+
+  ensureTestExtensionType("test-ext-default-plane");
+  const outside = await Deno.makeTempDir({ prefix: "swamp-default-plane-" });
+  try {
+    await Deno.mkdir(join(outside, "_control", "approvals"), {
+      recursive: true,
+    });
+    await Deno.writeTextFile(
+      join(outside, "_control", "approvals", "run-1"),
+      "{}",
+    );
+    const { deps, calls } = recordingV3Deps();
+    const extension = await collect<DatastoreSetupEvent>(
+      datastoreSetupExtension(
+        createLibSwampContext(),
+        deps,
+        makeExtensionInput({
+          type: "test-ext-default-plane",
+          defaultV3: true,
+          outgoingDatastorePath: outside,
+        }),
+      ),
+    );
+    assertStringIncludes(defaultWarnings(extension)[0] ?? "", "control-plane");
+    assertEquals(calls.includes("createV3BucketDatastore"), false);
+
+    // --skip-migration carries nothing in either format, so v3 stays the default
+    const skipped = await collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        recordingV3Deps({ readOutgoingControlPlane: plane }).deps,
+        makeFilesystemInput({
+          defaultV3: true,
+          outgoingCachePath: "/tmp/cache",
+          skipMigration: true,
+        }),
+      ),
+    );
+    assertEquals(
+      defaultWarnings(skipped).filter((w) => w.includes("control-plane")),
+      [],
+    );
+  } finally {
+    await Deno.remove(outside, { recursive: true });
+  }
+});
