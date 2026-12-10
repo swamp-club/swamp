@@ -117,7 +117,7 @@ Write in plain English:
 | [workspace](./surfaces/workspace.md)             | The workspace registry and `swamp workspace`      |
 | [serve-workspaces](./surfaces/serve-workspaces.md) | Partly built: one host, a serve per workspace   |
 | [workspace-promotion](./surfaces/workspace-promotion.md) | Partly built: sending a workspace to a host |
-| [serve-via-host](./surfaces/serve-via-host.md) | Planned: `swamp serve` runs its repo as a workspace of a per-user host whose root is `host-root` |
+| [serve-via-host](./surfaces/serve-via-host.md) | Planned: `swamp serve` runs its repo as a workspace of one persistent host per user, whose root is `host-root` |
 | [mcp](./surfaces/mcp.md)                         | Serve's `/mcp`: opt-in, serve tokens or OAuth sign-in, workflow tools |
 
 ## Reading order for a new engineer

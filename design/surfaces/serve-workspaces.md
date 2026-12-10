@@ -172,7 +172,9 @@ kernel lock the terminal that started a workspace holds; the host stops an
 attached workspace once it can take that lock. `<name>.env.json` holds that
 terminal's environment for the workspace. `host.log` and `<name>.log` hold the
 host's and each workspace's log, rolled at a size cap. `host.record.json`, written
-once the host listens, gives its pid, version, capabilities and address.
+as soon as the host holds `.host-lock` and kept current through `starting`,
+`listening`, `stopping` and `stopped`, gives its pid, version, capabilities,
+address and state.
 `stop-requested` asks the host to drain and exit, which `swamp serve host stop`
 writes.
 

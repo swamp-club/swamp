@@ -53,7 +53,8 @@ host and each repo has an address of its own that never moves.
 
 This drops a goal of the earlier plan: that existing deployments move under a
 host by upgrading swamp, without editing units, containers or scripts. A repo's
-address changes from `/` to `/w/<name>`, and its port from 9090 to 8080. That is
+address changes from `/` to `/w/<name>`, and its port from 9090 to 8080, or 443
+with TLS. That is
 a migration, and [Migration](#migration) says what moves.
 
 ## An experimental gate
@@ -117,11 +118,13 @@ rewrites the record as its state changes:
 | `capabilities` | What the host supports beyond version 1 of the state folder; `attached-start` to begin |
 | `address`      | The public address from `host.yaml`                                                     |
 | `startedBy`    | `detached`, `daemon` or `foreground`                                                    |
-| `state`        | `starting` until the listener is bound, then `listening`, then `stopping` once a drain starts |
-| `stopReason`   | With `stopping`: `stop` or `restart`                                                    |
+| `state`        | `starting` until the listener is bound, then `listening`, `stopping` once a drain starts, and `stopped` |
+| `stopReason`   | With `stopping` or `stopped`: `stop` or `restart`                                       |
 
-A clean exit removes it. A record whose `pid` is gone, or runs with another
-start time, is stale and read as no record. Since the record follows the lock
+A clean exit leaves the record in state `stopped` with its `stopReason`, so an
+owner that looks after the host has gone can still tell a stop from a crash; the
+next host replaces it. A record whose `pid` is gone, or runs with another start
+time, and that is not `stopped`, is stale and read as no record. Since the record follows the lock
 at once, a held `.host-lock` with no record for more than a moment means a host
 from before the record ([Upgrades](#upgrades)), never one still starting. The record is a hint for clients;
 `.host-lock` (`src/infrastructure/persistence/host_state_lock.ts`) stays what
@@ -155,7 +158,7 @@ console on Windows. The host's stdout and stderr go to its log file
 
 ### Simultaneous first starts
 
-Two terminals starting at once both find no record. Exclusive creation of
+Two terminals starting at once both find no live record. Exclusive creation of
 `host.yaml` (`src/serve/host/default_host_yaml.ts`) picks one file, and
 `.host-lock` picks one host: the other host exits with `host_state_locked`. Its
 launcher keeps waiting within the same 30 s, reads the winner's record and
@@ -164,14 +167,14 @@ among the winner's lines there.
 
 ### When the host dies
 
-An owner whose host's record goes stale while it was not in state `stopping`
+An owner whose host's record goes stale, not in state `stopping` or `stopped`,
 restarts the host once, as a detached start, and keeps its owner lock. The new
 host finds the workspace's wanted file and the held lock and starts it again
 ([Ownership](#ownership)). A second death within 10 minutes exits the owner
 non-zero with the end of the host's log. Several owners restarting at once are
 settled as simultaneous first starts are.
 
-A host whose record says `stopReason: restart` is not dead: the owner waits for
+A host whose record says `stopReason: restart`, stopping or stopped, is not dead: the owner waits for
 the new record and does not start one itself. One that says `stopReason: stop`
 was stopped on purpose, and the owner exits non-zero naming the stop, so a
 script waiting on `swamp serve` sees it stopped serving.
@@ -207,8 +210,10 @@ The host runs the workspace's serve, as for any workspace. The foreground
 2. Find or start the host ([The host's lifetime](#the-hosts-lifetime)) and
    check its version ([Upgrades](#upgrades)).
 3. Register the repo ([Names](#names-and-whose-workspace)).
-4. If the workspace already runs, print its address and state and exit 0
-   ([A second serve](#a-second-swamp-serve)).
+4. If the workspace already runs and has an owner, or needs none, print its
+   address and state and exit 0 ([A second serve](#a-second-swamp-serve)). An
+   attached workspace whose owner lock can be taken has lost its owner, and
+   this `swamp serve` keeps the lock and becomes its owner.
 5. Take the owner lock ([Ownership](#ownership)).
 6. Complete a first-time OAuth approval in the terminal, if one is needed
    ([OAuth](#first-time-oauth-approval)).
@@ -290,9 +295,12 @@ Ctrl-C, and the owner keeps showing why.
 
 ### A second `swamp serve`
 
-A gated `swamp serve` in a repo whose workspace already runs, attached or
-resumed, prints its address and state and exits 0. It takes no lock and cannot
-stop the workspace.
+A gated `swamp serve` in a repo whose workspace already runs, resumed or held
+by a live owner, prints its address and state and exits 0. It holds no lock and
+cannot stop the workspace. To tell a live owner from a lost one it tries the
+owner lock: a `tryLock` that fails means an owner holds it. One that succeeds
+means the owner is gone and the host would stop the workspace at its next
+rescan, so this `swamp serve` keeps the lock and carries on as its owner.
 
 ## Names and whose workspace
 
@@ -417,7 +425,9 @@ the update and an owner both starting a host.
 
 ## Port
 
-The attached path uses `host.yaml`'s default, 8080. Direct serve keeps 9090, so
+The attached path uses `host.yaml`'s default `listen.port`: 8080, or 443 with
+TLS (see the `host.yaml` table in [serve workspaces](./serve-workspaces.md#the-host)).
+Direct serve keeps 9090, so
 both modes run on one machine while this is gated.
 
 ## Windows
@@ -437,7 +447,7 @@ Windows has no SIGHUP, so `swamp serve reload` reaches a workspace with
 | How long does the host live?                 | Until stopped. `swamp serve` starts it detached when none runs and attaches when one does. It never installs a service. No idle exit.                                                                                                                                       |
 | What gates the work?                         | `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, no flag, read in one module with a fitness test, cleared for every process the host starts. Direct serve stays the default; making this the default is a breaking migration.                                                        |
 | Where do settings come from?                 | Files only. Serve and listener flags and serve variables are refused; general options pass. `--trusted-hosts` and `--reuse-port` are refused as unsupported. Listener keys in `.swamp/serve.yaml` are refused. Proxy and host-trust settings need a host restart.            |
-| Who runs the workspace's serve?              | The host. The foreground resumes it in-process as a root admin through the wanted file and follows the status file; no root credential, no root audit entry.                                                                                                                |
+| Who runs the workspace's serve?              | The host. The foreground resumes it with a root admin's effect, by writing the wanted file under the per-name lock, and follows the status file; no root credential, no root audit entry.                                                                                                                |
 | How is a terminal's ownership held?          | A kernel lock, `<name>.owner-lock`. The host stops an attached workspace whose lock it can take.                                                                                                                                                                            |
 | Which workspaces need an owner?              | Those whose wanted file says `start: attached`. Others run until suspended.                                                                                                                                                                                                 |
 | Which name and whose workspace?              | `swamp workspace import`'s rule. The repo stays the operator's own. The address shown is the real `/w/<name>` one.                                                                                                                                                          |
@@ -451,7 +461,7 @@ Windows has no SIGHUP, so `swamp serve reload` reaches a workspace with
 | A second `swamp serve` in a served repo?     | Prints the address and state and exits 0, taking no lock.                                                                                                                                                                                                                   |
 | Simultaneous first starts?                   | `.host-lock` and exclusive creation of `host.yaml` pick one host; the other launcher attaches.                                                                                                                                                                              |
 | Inspecting and stopping the host?            | `swamp serve host status` and `swamp serve host stop`, through a stop request file. Stop refuses a daemon-run host. As PID 1, a detached start is refused.                                                                                                                  |
-| Which port?                                  | `host.yaml`'s default, 8080. Direct serve keeps 9090.                                                                                                                                                                                                                       |
+| Which port?                                  | `host.yaml`'s default, 8080 or 443 with TLS. Direct serve keeps 9090.                                                                                                                                                                                                                       |
 
 ## Execution plan
 
@@ -497,7 +507,7 @@ Moving a repo from direct serve to the attached path:
 - **Address.** `/` becomes `/w/<name>`. Saved servers, worker connect URLs,
   checkouts and webhook senders are pointed at the new address by their owners.
   `swamp auth server-login` against the new address signs a client in again.
-- **Port.** 9090 becomes 8080, `host.yaml`'s default. Set `listen.port` in
+- **Port.** 9090 becomes 8080, or 443 with TLS, `host.yaml`'s default. Set `listen.port` in
   `host.yaml` to keep another.
 - **Stop the direct serve first.** Serve holds the datastore's writer lease for
   its whole life, so a workspace serve of a repo whose direct serve still runs
@@ -537,8 +547,11 @@ Moving a repo from direct serve to the attached path:
   and a link, an oversize file or one others can read is refused.
 - A host without `attached-start` in its record is refused.
 - The host record is written in state `starting` once the lock is held, moves
-  to `listening` once bound, reads stale after a crash, and is removed on a clean
-  exit; a held lock with no record is refused as an old host.
+  to `listening` once bound, reads stale after a crash, and is left `stopped`
+  with its reason on a clean exit; a held lock with no record is refused as an
+  old host; an owner whose host was stopped exits and does not restart it.
+- A second `swamp serve` exits 0 for a workspace with a live owner, and becomes
+  the owner of one whose owner is gone.
 - Two hosts started at once leave one record, the loser's `host_state_locked`
   exit does not fail its launcher, and both launchers attach to it.
 - A stop request drains every child, and a daemon-run host refuses it.
