@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 // deno-lint-ignore-file no-import-prefix
-import { assertRejects } from "jsr:@std/assert@1.0.19";
+import { assertEquals, assertRejects } from "jsr:@std/assert@1.0.19";
 import { join } from "jsr:@std/path@^1.1.4";
 import {
   assertV3HostingConformance,
@@ -29,6 +29,7 @@ import type {
   DatastoreProvider,
   DatastoreStorage,
   DatastoreSyncService,
+  WritableDatastoreControlPlaneStore,
 } from "./datastore_types.ts";
 
 const BUCKET = "in-memory";
@@ -179,9 +180,157 @@ function storageRejecting(
   });
 }
 
-Deno.test("assertV3HostingConformance: an in-memory provider with every member conforms", async () => {
+Deno.test("assertV3HostingConformance: an in-memory provider with every member conforms, on the replica target branch", async () => {
   await withDir(async (dir) => {
-    await assertV3HostingConformance(hostingOptions(dir));
+    assertEquals(
+      (await assertV3HostingConformance(hostingOptions(dir))).branch,
+      "replica target declared",
+    );
+  });
+});
+
+/** the in-memory provider with neither replica member: swamp bridges its replica */
+function bridgedOptions(dir: string): V3HostingConformanceOptions {
+  const options = withoutMember(
+    withoutMember(hostingOptions(dir), "replicaTarget"),
+    "replicaPaths",
+  );
+  const {
+    bucket: _b,
+    writeObject: _w,
+    deleteObject: _d,
+    objectExists: _o,
+    ...bridged
+  } = options;
+  return bridged;
+}
+
+Deno.test("assertV3HostingConformance: a provider with neither replica member conforms on the bridged branch, without bucket hooks", async () => {
+  await withDir(async (dir) => {
+    assertEquals(
+      (await assertV3HostingConformance(bridgedOptions(dir))).branch,
+      "bridged: replica target not declared",
+    );
+  });
+});
+
+Deno.test("assertV3HostingConformance: refuses a replica target without paths, or paths without a target", async () => {
+  await withDir(async (dir) => {
+    for (const member of ["replicaTarget", "replicaPaths"] as const) {
+      await assertRejects(
+        () =>
+          assertV3HostingConformance(
+            withoutMember(hostingOptions(dir), member),
+          ),
+        Error,
+        "declare both replicaTarget() and replicaPaths(), or neither",
+      );
+    }
+  });
+});
+
+Deno.test("assertV3HostingConformance: the replica target branch names the bucket hooks it needs", async () => {
+  await withDir(async (dir) => {
+    const { objectExists: _o, ...options } = hostingOptions(dir);
+    await assertRejects(
+      () => assertV3HostingConformance(options),
+      Error,
+      "the replica target branch needs bucket, writeObject, deleteObject and objectExists",
+    );
+  });
+});
+
+/** the bridged provider's storage or control plane, changed one way */
+function bridgedWith(
+  dir: string,
+  change: {
+    storage?: (storage: DatastoreStorage) => Partial<DatastoreStorage>;
+    store?: (
+      store: WritableDatastoreControlPlaneStore,
+    ) => Partial<WritableDatastoreControlPlaneStore>;
+  },
+): V3HostingConformanceOptions {
+  const options = bridgedOptions(dir);
+  const openStorage = options.provider.storage!;
+  const openStore = options.provider.datastoreControlPlaneStore!;
+  return withProvider(options, {
+    storage: () => {
+      const storage = openStorage();
+      return { ...storage, ...change.storage?.(storage) } as DatastoreStorage;
+    },
+    datastoreControlPlaneStore: () => {
+      const store = openStore() as WritableDatastoreControlPlaneStore;
+      return { ...store, ...change.store?.(store) };
+    },
+  });
+}
+
+Deno.test("assertV3HostingConformance: the bridged branch refuses each rule a replica shipped through storage relies on", async () => {
+  await withDir(async (dir) => {
+    const cases: [string, Parameters<typeof bridgedWith>[1]][] = [
+      [
+        "must reject, never skip silently",
+        {
+          storage: (s) => ({
+            capabilities: () => ({
+              ...s.capabilities(),
+              maxChunkBytes: 4 * 1024 * 1024,
+            }),
+          }),
+        },
+      ],
+      [
+        "must be at least 4194304",
+        {
+          storage: (s) => ({
+            capabilities: () => ({
+              ...s.capabilities(),
+              maxChunkBytes: 1024 * 1024,
+            }),
+          }),
+        },
+      ],
+      [
+        "accept and list the reserved _replica namespace",
+        {
+          storage: (s) => ({
+            capabilities: () => s.capabilities(),
+            list: (ns, signal) =>
+              ns === "_replica"
+                ? (async function* () {})()
+                : s.list(ns, signal),
+          }),
+        },
+      ],
+      [
+        "control-plane record must round-trip",
+        {
+          store: (cp) => ({
+            put: (key, data) =>
+              data.byteLength > 1000 ? Promise.resolve() : cp.put(key, data),
+          }),
+        },
+      ],
+      [
+        "literal characters",
+        {
+          store: (cp) => ({
+            // an unescaped regex: "." matches any character
+            list: async (prefix) =>
+              (await cp.list("")).filter((key) =>
+                new RegExp(`^${prefix}`).test(key)
+              ),
+          }),
+        },
+      ],
+    ];
+    for (const [message, change] of cases) {
+      await assertRejects(
+        () => assertV3HostingConformance(bridgedWith(dir, change)),
+        Error,
+        message,
+      );
+    }
   });
 });
 
@@ -190,7 +339,6 @@ Deno.test("assertV3HostingConformance: names every member hosting needs that the
     for (
       const member of [
         "listNamespaces",
-        "replicaPaths",
         "storage",
       ] as const
     ) {
@@ -302,5 +450,79 @@ Deno.test("assertV3HostingConformance: a backend that syncs only registered name
       ...rest
     } = options;
     await assertV3HostingConformance({ ...rest, namespace });
+  });
+});
+
+Deno.test("assertV3HostingConformance: reports when the namespaced-push case that proves datastoreWideLease was skipped", async () => {
+  await withDir(async (dir) => {
+    const full = await assertV3HostingConformance(bridgedOptions(dir));
+    assertEquals(full.namespacedPushSkipped, undefined);
+    const {
+      openNamespacedSyncFixture: _f,
+      markNamespaceUpgradedFromSolo: _m,
+      ...without
+    } = bridgedOptions(dir);
+    assertEquals(
+      (await assertV3HostingConformance(without)).namespacedPushSkipped,
+      "no openNamespacedSyncFixture was given",
+    );
+  });
+});
+
+/** the bridged provider, answering holdsV2Data from the remote's v2 files */
+function withV2Probe(
+  dir: string,
+  answer?: (files: number) => boolean,
+): V3HostingConformanceOptions {
+  const remote = createInMemoryRemote({ controlPlane: true, storage: true });
+  const options = bridgedOptions(dir);
+  // the fixture and the probe share one remote
+  let caches = 0;
+  return {
+    ...withProvider(options, {
+      datastoreControlPlaneStore: () => remote.datastoreControlPlaneStore!(),
+      storage: () => remote.storage!(),
+      holdsV2Data: () =>
+        Promise.resolve(
+          (answer ?? ((n) => n > 0))(remote.files().size),
+        ),
+    }),
+    openSyncService: () => remote.connect(join(dir, `v2-cache-${caches++}`)),
+    openNamespacedSyncFixture: () => {
+      const cacheDir = join(dir, `v2-cache-${caches++}`);
+      return Promise.resolve({ service: remote.connect(cacheDir), cacheDir });
+    },
+  };
+}
+
+Deno.test("assertV3HostingConformance: holdsV2Data must be false on a fresh datastore and true after a v2 push", async () => {
+  await withDir(async (dir) => {
+    const result = await assertV3HostingConformance(withV2Probe(dir));
+    assertEquals(result.holdsV2DataSkipped, undefined);
+  });
+  await withDir(async (dir) => {
+    await assertRejects(
+      () => assertV3HostingConformance(withV2Probe(dir, () => false)),
+      Error,
+      "must be true once a v2 sync push",
+    );
+  });
+  await withDir(async (dir) => {
+    await assertRejects(
+      () => assertV3HostingConformance(withV2Probe(dir, () => true)),
+      Error,
+      "on a fresh datastore must be false",
+    );
+  });
+  await withDir(async (dir) => {
+    const {
+      openNamespacedSyncFixture: _f,
+      markNamespaceUpgradedFromSolo: _m,
+      ...without
+    } = withV2Probe(dir);
+    assertEquals(
+      (await assertV3HostingConformance(without)).holdsV2DataSkipped,
+      "no openNamespacedSyncFixture was given",
+    );
   });
 });

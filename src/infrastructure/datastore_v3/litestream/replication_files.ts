@@ -462,6 +462,48 @@ export async function readReplicaVerification(
   }
 }
 
+/**
+ * a bridged replica's checks run in swamp, beside the sidecar's own, and keep
+ * their verdict apart so the sidecar's check of the local replica never hides it
+ */
+export function bridgeVerificationPath(
+  paths: Pick<ReplicationPaths, "verify">,
+): string {
+  return join(dirname(paths.verify), "replica-verify-bridge.json");
+}
+
+export async function writeBridgeVerification(
+  paths: Pick<ReplicationPaths, "verify">,
+  verification: ReplicaVerification,
+): Promise<void> {
+  await atomicWriteTextFile(
+    bridgeVerificationPath(paths),
+    JSON.stringify(verification),
+  );
+}
+
+/** the sidecar's verdict, unless the bridge found the same or a newer lineage broken */
+export async function readEffectiveReplicaVerification(
+  paths: Pick<ReplicationPaths, "verify">,
+): Promise<ReplicaVerification | undefined> {
+  const own = await readReplicaVerification(paths);
+  let bridged: ReplicaVerification | undefined;
+  try {
+    bridged = parseReplicaVerification(
+      JSON.parse(await Deno.readTextFile(bridgeVerificationPath(paths))),
+    );
+  } catch {
+    bridged = undefined;
+  }
+  if (
+    bridged !== undefined && !bridged.ok &&
+    (own === undefined || bridged.lineageFence >= own.lineageFence)
+  ) {
+    return bridged;
+  }
+  return own;
+}
+
 export async function writeReplicaVerification(
   paths: Pick<ReplicationPaths, "verify">,
   verification: ReplicaVerification,

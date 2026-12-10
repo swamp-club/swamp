@@ -540,34 +540,50 @@ Litestream would; its `removePath` deletes two objects per listing page.
 ### `assertV3HostingConformance`
 
 Checks that a provider can host a v3 datastore: everything swamp requires of it
-together, on one fresh, scratch datastore. It checks that the provider declares
-`datastoreWideLease` as the literal `true`, `datastoreControlPlaneStore()`,
-`storage()`, `replicaTarget()`, `replicaPaths()` and `listNamespaces()`, naming
-every missing one at once. It then runs
-`assertWritableDatastoreControlPlaneStoreConformance`,
-`assertStorageConformance` with nothing declared unsupported (setup lists the
-chunks, and chunk collection lists and deletes them in every namespace),
-`assertReplicaTargetConformance` and `assertReplicaPathConformance`. It checks
-that `listNamespaces` lists none on a fresh datastore and, with
-`registerNamespace`, lists a registered namespace and refuses a second claim of
-it, and that the sync service's `fetchContent` gives `null` for a key the
-datastore does not hold. These namespace and `fetchContent` checks run first,
-while the datastore is fresh. A backend that only syncs registered namespaces
-registers one and passes it as `namespace`. It does not check that Litestream
-replicates to the target.
+together, on one fresh, scratch datastore, against a real store, never a mock.
+It checks that the provider declares `datastoreWideLease` as the literal `true`,
+`datastoreControlPlaneStore()`, `storage()` and `listNamespaces()`, and either
+both `replicaTarget()` and `replicaPaths()` or neither, naming every missing one
+at once. While the datastore is fresh, it checks that `listNamespaces` lists
+none (or only `namespace` when given) and, with `registerNamespace`, lists a
+registered namespace and refuses a second claim of it, and that the sync
+service's `fetchContent` gives `null` for a key the datastore does not hold. It
+then runs `assertWritableDatastoreControlPlaneStoreConformance` (under
+`namespace` when given) and `assertStorageConformance` with nothing declared
+unsupported. A backend that only syncs registered namespaces registers one and
+passes it as `namespace`. It resolves with the branch it ran:
+
+- **`"replica target declared"`**: Litestream writes the store directly (S3,
+  GCS). It runs `assertReplicaTargetConformance` and
+  `assertReplicaPathConformance`, which need `bucket`, `writeObject`,
+  `deleteObject` and `objectExists`; without them it fails with "the replica
+  target branch needs bucket, writeObject, deleteObject and objectExists".
+- **`"bridged: replica target not declared"`**: swamp ships the v3 replica
+  through `storage()` and the control-plane store. It checks that
+  `maxChunkBytes` is at least 4 MiB (a replica file's record names every chunk
+  within a 64 KiB value, so item-limited stores are not supported yet), that a
+  chunk of exactly `maxChunkBytes` stores whole and one byte more is refused,
+  that the reserved `_replica` namespace round-trips and stays out of other
+  namespaces' `list`, that a 64 KiB control-plane record and a 512-byte key
+  round-trip, and that `list(prefix)` matches literal characters.
+
+The result's `namespacedPushSkipped` names why the namespaced-push case, which
+proves `datastoreWideLease`, did not run; run it at least once by passing
+`openNamespacedSyncFixture` and `markNamespaceUpgradedFromSolo`. It does not
+check that Litestream replicates. Durability (writes acknowledged only once a
+majority holds them, on a replicated store) cannot be checked by any suite; see
+`WritableDatastoreControlPlaneStore`.
 
 ```typescript
+// a bridged datastore: no replicaTarget() or replicaPaths()
 Deno.test("v3 hosting conformance", async () => {
-  await assertV3HostingConformance({
+  const result = await assertV3HostingConformance({
     provider,
     datastorePath: provider.resolveDatastorePath(repoDir),
-    bucket: config.bucket,
     openSyncService: () =>
       provider.createSyncService!(repoDir, freshCacheDir()),
-    writeObject: (key, bytes) => putObject(config.bucket, key, bytes),
-    deleteObject: (key) => deleteObject(config.bucket, key),
-    objectExists: (key) => headObject(config.bucket, key),
   });
+  assertEquals(result.branch, "bridged: replica target not declared");
 });
 ```
 

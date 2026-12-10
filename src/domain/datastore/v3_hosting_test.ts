@@ -25,11 +25,13 @@ import {
 } from "@std/assert";
 import {
   assertV3Hosting,
+  bridgesV3Replica,
   missingV3Capabilities,
   V3_BUCKET_MIN_EXTENSION_VERSION,
   V3_EXTENSION_TOO_OLD_CODE,
   V3_HOSTING_MEMBERS,
   V3_HOSTING_UNSUPPORTED_CODE,
+  V3_REPLICA_PAIR_PROBLEM,
   V3BucketExtensionTooOldError,
   type V3HostingCapabilities,
   V3HostingUnsupportedError,
@@ -57,11 +59,24 @@ Deno.test("missingV3Capabilities: names each missing capability, in a fixed orde
     "datastoreWideLease",
     "datastoreControlPlaneStore()",
     "storage()",
-    "replicaTarget()",
-    "replicaPaths()",
   ]);
+});
+
+Deno.test("missingV3Capabilities: the replica members come as a pair, or not at all, when core bridges the replica through storage()", () => {
+  const { replicaPaths: _p, replicaTarget: _t, ...bridged } = CAPABLE;
+  assertEquals(missingV3Capabilities(bridged), []);
+  assertEquals(bridgesV3Replica(bridged), true);
+  assertEquals(bridgesV3Replica(CAPABLE), false);
   const { replicaPaths: _, ...withoutPaths } = CAPABLE;
-  assertEquals(missingV3Capabilities(withoutPaths), ["replicaPaths()"]);
+  assertEquals(missingV3Capabilities(withoutPaths), [V3_REPLICA_PAIR_PROBLEM]);
+  const { replicaTarget: __, ...withoutTarget } = CAPABLE;
+  assertEquals(missingV3Capabilities(withoutTarget), [
+    V3_REPLICA_PAIR_PROBLEM,
+  ]);
+  assertStringIncludes(
+    V3_REPLICA_PAIR_PROBLEM,
+    "declare both replicaTarget() and replicaPaths(), or neither",
+  );
 });
 
 Deno.test("missingV3Capabilities: only the literal true declares datastoreWideLease", () => {
@@ -119,7 +134,7 @@ Deno.test("assertV3Hosting: another publisher's datastore is told what v3 needs,
     V3HostingUnsupportedError,
   );
   assertEquals(error.code, V3_HOSTING_UNSUPPORTED_CODE);
-  assertEquals(error.missing, ["replicaPaths()"]);
+  assertEquals(error.missing, [V3_REPLICA_PAIR_PROBLEM]);
   assertStringIncludes(error.message, "The @acme/sftp-datastore datastore");
   assertStringIncludes(error.message, V3_HOSTING_MEMBERS.join(", "));
   // setup refuses without it, so the list an author works from names it
