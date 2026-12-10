@@ -62,8 +62,9 @@ replicaPaths(), or neither".
 
 Check the extension's local copies of swamp's types (for example
 `DatastoreSyncService`, `DatastoreSyncOptions`) against
-`@swamp-club/swamp-testing` 0.6.0 or later, and add what's missing
-(`fetchContent`, `controlPlaneStore`, `namespace` on the options). Import
+`jsr:@swamp-club/swamp-testing@^0.20261210.89` (the first release with the
+bridged hosting checks) or later, and add what's missing (`fetchContent`,
+`controlPlaneStore`, `namespace` on the options). Import
 `@swamp-club/swamp-testing` only from test files: the extension packager follows
 type-only imports too, and would try to bundle the test library.
 
@@ -188,6 +189,10 @@ Map the backend's transient failures to these. A `putIfAbsent` that fails with
 503 may have landed; swamp reads the key back before counting it as lost.
 
 ## Step 6: Conformance against a real store
+
+Deno refuses a package published less than 24 hours ago by default. If the
+release you need is that new, pass `--min-dep-age 0` to the test command alone
+rather than changing `deno.json`.
 
 Start a real instance of the backend (for example in a container) on a fresh
 database or prefix. Then:
