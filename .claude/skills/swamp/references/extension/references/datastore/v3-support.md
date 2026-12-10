@@ -172,10 +172,17 @@ Deno.test("v3 hosting", async () => {
     datastorePath: provider.resolveDatastorePath(repoDir),
     openSyncService: async () =>
       provider.createSyncService!(repoDir, await Deno.makeTempDir()),
-    // plus the options testing.md lists for the replica-target branch
   });
 });
 ```
+
+The bridged branch needs only `provider`, `datastorePath` and `openSyncService`.
+Optional: `namespace`, `openNamespacedSyncFixture`,
+`markNamespaceUpgradedFromSolo`, `setLastModified` and `concurrency`. A provider
+that declares `replicaTarget()` also passes `bucket`, `writeObject`,
+`deleteObject` and `objectExists` (the test's own bucket client); without them
+that branch fails with "the replica target branch needs bucket, writeObject,
+deleteObject and objectExists".
 
 The suite says which branch it ran:
 
