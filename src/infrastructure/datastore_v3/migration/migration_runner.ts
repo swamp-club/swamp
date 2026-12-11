@@ -326,7 +326,6 @@ export interface CutoverReport {
   readonly followedLinks: readonly FollowedLink[];
   /** how the freeze's walk reused the rehearsal's hashes, and checked them */
   readonly fingerprintTrust?: V2FingerprintTrust;
-  /** whether v3 was built from the rehearsal's copy or in full, and why */
   readonly build?: {
     readonly mode: "incremental" | "full";
     readonly reason?: string;
@@ -548,8 +547,8 @@ async function buildAndVerify(
   staging: {
     /** a rehearsal binds its build, so a cut-over can extend it */
     readonly bind?: true;
-    /** a cut-over extends the rehearsal's build of this manifest when bound */
-    readonly extendFrom?: V2Manifest;
+    /** a cut-over extends the rehearsal's build of this manifest when bound; null when it has none */
+    readonly extendFrom?: V2Manifest | null;
   } = {},
 ) {
   let built: Awaited<ReturnType<typeof buildV3Target>> | undefined;
@@ -557,7 +556,12 @@ async function buildAndVerify(
   const buildStarted = performance.now();
   // read, then gone: any build changes the staging, which then binds nothing
   const bound = await takeStagingBinding(setup);
-  if (staging.extendFrom !== undefined) {
+  if (staging.extendFrom === null) {
+    build = {
+      mode: "full",
+      reason: "the rehearsal left no manifest to extend",
+    };
+  } else if (staging.extendFrom !== undefined) {
     const reason = await bindingMismatch(
       bound,
       setup,
@@ -706,20 +710,35 @@ async function takeStagingBinding(
   setup: MigrationSetup,
 ): Promise<StagingBinding | undefined> {
   const path = join(runDirOf(setup.repoDir, setup.runId), STAGING_BINDING_FILE);
-  let binding: StagingBinding | undefined;
+  let text: string;
   try {
-    binding = JSON.parse(await Deno.readTextFile(path)) as StagingBinding;
+    text = await Deno.readTextFile(path);
   } catch (error) {
-    if (!(error instanceof Deno.errors.NotFound)) binding = undefined;
-    else return undefined;
+    if (error instanceof Deno.errors.NotFound) return undefined;
+    throw error;
   }
-  await Deno.remove(path).catch((error) => {
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-  });
-  return binding;
+  await Deno.remove(path);
+  // a binding that does not parse to its shape binds nothing
+  try {
+    const binding = JSON.parse(text) as Partial<StagingBinding> | null;
+    const carry = binding?.carry;
+    const strings = [
+      binding?.runId,
+      binding?.source,
+      binding?.swampVersion,
+      binding?.stagingDir,
+      binding?.manifestSha256,
+      carry?.floors,
+    ];
+    return strings.every((s) => typeof s === "string") &&
+        Array.isArray(carry?.backwardsLatest) && Array.isArray(carry?.overLimit)
+      ? binding as StagingBinding
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
-/** why the staging cannot be extended, or undefined when it is the rehearsal's own build */
 async function bindingMismatch(
   bound: StagingBinding | undefined,
   setup: MigrationSetup,
@@ -1398,10 +1417,10 @@ export async function cutOverMigration(
         }`,
       );
     }
+    // the freeze's hashes are reused, under the same trust rule and spot-check
+    const sinceFreeze = { manifest: freeze, takenAtMs: walk.takenAtMs };
     // pending rows decide exclusions as at the freeze; the checkout's catalog
     // moved aside with data/
-    // the freeze's own hashes are reused, so an unchanged file costs a stat
-    const sinceFreeze = { manifest: freeze, takenAtMs: walk.takenAtMs };
     const relist = setup.layout === "checkout"
       ? await walkV2Datastore(asideDir, {
         catalogPath: join(asideDir, "data", "_catalog.db"),
@@ -1994,7 +2013,6 @@ export interface BucketBuilt {
   readonly freezePoint: V2BucketFreezePoint;
   readonly readReport: V2BucketReadReport;
   readonly damage: V2DamageReport;
-  /** whether v3 was built from the rehearsal's copy or in full, and why */
   readonly build?: {
     readonly mode: "incremental" | "full";
     readonly reason?: string;
@@ -2165,7 +2183,10 @@ export async function bucketCutOverToBuilt(
       setup.repoDir,
       setup.runId,
       REHEARSAL_MANIFEST,
-    ).catch(() => undefined);
+    ).catch((error) => {
+      if (error instanceof Deno.errors.NotFound) return null;
+      throw error;
+    });
     const { built, build } = await buildAndVerify(
       treeSetup,
       walk.manifest,
@@ -2173,7 +2194,7 @@ export async function bucketCutOverToBuilt(
       deps.verify ?? defaultMigrationVerify,
       false,
       signal,
-      rehearsal === undefined ? {} : { extendFrom: rehearsal },
+      { extendFrom: rehearsal },
     );
     await freeze.assertHeld("after the build");
     await writeJsonInRun(

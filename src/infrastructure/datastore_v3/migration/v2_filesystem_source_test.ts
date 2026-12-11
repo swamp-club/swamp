@@ -27,6 +27,9 @@ import { dirname, join } from "@std/path";
 import { v2StoreFixture } from "./v2_store_fixture.ts";
 import { V2Manifest } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import {
+  mountsFromMountinfo,
+  mountsFromMountTable,
+  mountTypeAt,
   V2SymlinkRefusedError,
   walkV2Datastore,
 } from "./v2_filesystem_source.ts";
@@ -239,7 +242,6 @@ Deno.test({
   },
 });
 
-/** a settled store and a second walk of it, with the filesystem type and spot-check given */
 async function secondWalk(
   options: {
     type?: string;
@@ -292,10 +294,13 @@ Deno.test({
   ignore: Deno.build.os === "windows",
   async fn() {
     for (
-      const [type, says] of [["nfs4", "nfs4 filesystem"], [
-        undefined,
-        "could not be read",
-      ]] as const
+      const [type, says] of [
+        ["nfs4", "nfs4 filesystem"],
+        ["macfuse", "macfuse filesystem"],
+        ["fuse.sshfs", "fuse.sshfs filesystem"],
+        ["fakeowner", "fakeowner filesystem"],
+        [undefined, "could not be read"],
+      ] as const
     ) {
       const { store, settled, second } = await secondWalk({ type });
       await using _ = store;
@@ -323,4 +328,34 @@ Deno.test({
       settled.manifest.get(tampered!)!.sha256,
     );
   },
+});
+
+Deno.test("mountsFromMountinfo, mountsFromMountTable, mountTypeAt: the deepest mount holding a path names its type, from Linux mountinfo with escaped spaces and from macOS mount output", () => {
+  const linux = mountsFromMountinfo(
+    [
+      "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+      "40 22 0:45 / /srv/team\\040data rw - nfs4 server:/export rw",
+      "41 22 0:46 / /home/u/remote rw - fuse.sshfs u@h:/ rw",
+      "",
+    ].join("\n"),
+  );
+  assertEquals(mountTypeAt("/srv/team data/.swamp", linux), "nfs4");
+  assertEquals(mountTypeAt("/srv/team data", linux), "nfs4");
+  assertEquals(mountTypeAt("/srv/team datax/.swamp", linux), "ext4");
+  assertEquals(mountTypeAt("/home/u/remote/repo", linux), "fuse.sshfs");
+  assertEquals(mountTypeAt("/home/u/repo", linux), "ext4");
+  const mac = mountsFromMountTable(
+    [
+      "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)",
+      "/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)",
+      "//u@nas/share on /Volumes/share (smbfs, nodev, nosuid, mounted by u)",
+    ].join("\n"),
+  );
+  assertEquals(
+    mountTypeAt("/System/Volumes/Data/Users/u/repo", mac),
+    "apfs",
+  );
+  assertEquals(mountTypeAt("/Volumes/share/repo", mac), "smbfs");
+  assertEquals(mountTypeAt("/Volumes/sharex", mac), "apfs");
+  assertEquals(mountTypeAt("relative", mac), undefined);
 });

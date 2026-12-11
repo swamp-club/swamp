@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { join, SEPARATOR } from "@std/path";
+import { join } from "@std/path";
 import { markErrorPaths, UserError } from "../../../domain/errors.ts";
 import { parse as parseYaml } from "@std/yaml";
 import { DatabaseSync } from "node:sqlite";
@@ -552,30 +552,38 @@ export async function walkV2Datastore(
         trustedAt.length,
         size,
       );
-      for (const index of picked) {
-        options.signal?.throwIfAborted();
-        const entry = entries[trustedAt[index]];
-        const info = classified[trustedAt[index]].info;
-        const full = join(root, entry.path);
-        const kind = entry.moved!.kind;
-        const sha = kind === "data_latest" || kind === "data_metadata"
-          ? await sha256Hex(await linkOrText(full, info))
-          : (await sha256Of(full)).sha256;
-        if (sha !== entry.sha256) {
-          // a stat that hid a change: none of them can be trusted here
-          const reread = await walkV2Datastore(root, {
-            ...options,
-            previous: undefined,
-          });
-          return {
-            ...reread,
-            trust: {
-              trusted: 0,
-              spotChecked: picked.length,
-              mismatch: entry.path,
-            },
-          };
+      let mismatch: V2ManifestEntry | undefined;
+      let nextPick = 0;
+      const check = async () => {
+        while (mismatch === undefined && nextPick < picked.length) {
+          options.signal?.throwIfAborted();
+          const at = trustedAt[picked[nextPick++]];
+          const entry = entries[at];
+          const full = join(root, entry.path);
+          const kind = entry.moved!.kind;
+          const sha = kind === "data_latest" || kind === "data_metadata"
+            ? await sha256Hex(await linkOrText(full, classified[at].info))
+            : (await sha256Of(full)).sha256;
+          if (sha !== entry.sha256) mismatch ??= entry;
         }
+      };
+      await Promise.all(Array.from({ length: HASH_CONCURRENCY }, check));
+      // set by the workers above, which narrowing does not follow
+      const found = mismatch as V2ManifestEntry | undefined;
+      if (found !== undefined) {
+        // a stat that hid a change: none of them can be trusted here
+        const reread = await walkV2Datastore(root, {
+          ...options,
+          previous: undefined,
+        });
+        return {
+          ...reread,
+          trust: {
+            trusted: 0,
+            spotChecked: picked.length,
+            mismatch: found.path,
+          },
+        };
       }
       trust = { trusted: trustedAt.length, spotChecked: picked.length };
     }
@@ -667,7 +675,7 @@ function pickAtRandom(count: number, size: number): number[] {
 
 /** network and FUSE filesystems cache attributes, so a stat there proves nothing */
 const UNTRUSTED_FILESYSTEMS =
-  /^(nfs|nfs4|cifs|smb|smb2|smb3|smbfs|afpfs|webdav|davfs|fuse|9p|ceph|glusterfs|lustre|sshfs|virtiofs|vboxsf|prl_fs|vmhgfs)/i;
+  /fuse|^(nfs|cifs|smb|afpfs|webdav|davfs|9p|ceph|glusterfs|lustre|sshfs|virtiofs|vboxsf|prl_fs|vmhgfs|fakeowner)/i;
 
 async function untrustedFilesystem(
   root: string,
@@ -687,47 +695,70 @@ async function untrustedFilesystem(
     : undefined;
 }
 
-/** the filesystem type of the mount holding a path, from the mount table */
+// the compiled binary's granular flags refuse any /proc read; a spawned
+// process may still read it
 export async function filesystemTypeOf(
   path: string,
 ): Promise<string | undefined> {
   const real = await Deno.realPath(path);
-  let mounts: { point: string; type: string }[];
-  if (Deno.build.os === "linux") {
-    mounts = (await Deno.readTextFile("/proc/self/mountinfo")).split("\n")
-      .flatMap((line) => {
-        const [left, right] = line.split(" - ");
-        const point = left?.split(" ")[4];
-        const type = right?.split(" ")[0];
-        return point && type
-          ? [{
-            point: point.replace(
-              /\\([0-7]{3})/g,
-              (_, o) => String.fromCharCode(parseInt(o, 8)),
-            ),
-            type,
-          }]
-          : [];
-      });
-  } else if (Deno.build.os === "darwin") {
-    const { success, stdout } = await new Deno.Command("/sbin/mount", {
+  const linux = Deno.build.os === "linux";
+  if (!linux && Deno.build.os !== "darwin") return undefined;
+  const { success, stdout } = await new Deno.Command(
+    linux ? "/bin/cat" : "/sbin/mount",
+    {
+      args: linux ? ["/proc/self/mountinfo"] : [],
       stdout: "piped",
       stderr: "null",
       signal: AbortSignal.timeout(10_000),
-    }).output();
-    if (!success) return undefined;
-    mounts = new TextDecoder().decode(stdout).split("\n").flatMap((line) => {
-      const match = / on (.+) \(([^,)]+)/.exec(line);
-      return match ? [{ point: match[1], type: match[2] }] : [];
-    });
-  } else {
-    return undefined;
-  }
-  let best: { point: string; type: string } | undefined;
+    },
+  ).output();
+  if (!success) return undefined;
+  const text = new TextDecoder().decode(stdout);
+  return mountTypeAt(
+    real,
+    linux ? mountsFromMountinfo(text) : mountsFromMountTable(text),
+  );
+}
+
+export interface MountEntry {
+  readonly point: string;
+  readonly type: string;
+}
+
+/** Linux's mountinfo: the fifth field is the mount point, the type follows " - " */
+export function mountsFromMountinfo(text: string): MountEntry[] {
+  return text.split("\n").flatMap((line) => {
+    const [left, right] = line.split(" - ");
+    const point = left?.split(" ")[4];
+    const type = right?.split(" ")[0];
+    return point && type
+      ? [{
+        point: point.replace(
+          /\\([0-7]{3})/g,
+          (_, octal) => String.fromCharCode(parseInt(octal, 8)),
+        ),
+        type,
+      }]
+      : [];
+  });
+}
+
+/** macOS's mount output: "<device> on <point> (<type>, <options>)" */
+export function mountsFromMountTable(text: string): MountEntry[] {
+  return text.split("\n").flatMap((line) => {
+    const match = / on (.+) \(([^,)]+)/.exec(line);
+    return match ? [{ point: match[1], type: match[2] }] : [];
+  });
+}
+
+/** the type of the deepest mount holding a path */
+export function mountTypeAt(
+  real: string,
+  mounts: readonly MountEntry[],
+): string | undefined {
+  let best: MountEntry | undefined;
   for (const mount of mounts) {
-    const prefix = mount.point.endsWith(SEPARATOR)
-      ? mount.point
-      : mount.point + SEPARATOR;
+    const prefix = mount.point.endsWith("/") ? mount.point : mount.point + "/";
     if (
       (real === mount.point || real.startsWith(prefix)) &&
       (best === undefined || mount.point.length > best.point.length)

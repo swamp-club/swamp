@@ -410,7 +410,6 @@ function overLimitSummary(
   };
 }
 
-/** the partitions a manifest's moved records land in */
 function partitionsOf(manifest: V2Manifest): number {
   const partitions = new Set<string>();
   for (const records of namesOf(manifest).values()) {
@@ -475,12 +474,6 @@ export interface ExtendV3TargetInput {
   readonly signal: AbortSignal;
 }
 
-/**
- * extends the rehearsal's staged build to the freeze manifest with exactly
- * what changed: new versions, removed versions, latest moves, and new or
- * rewritten records; anything it cannot apply exactly is a fallback, after
- * which the caller builds in full over a fresh staging
- */
 export async function extendV3Target(
   input: ExtendV3TargetInput,
 ): Promise<BuiltV3Target | V3DeltaFallback> {
@@ -581,6 +574,7 @@ export async function extendV3Target(
     }
     await log.flush();
   } catch (error) {
+    if (input.signal.aborted) throw error;
     // a change the log refused, as a reissued version number: build in full
     return {
       fallback: `the rehearsal's copy could not take the changes (${

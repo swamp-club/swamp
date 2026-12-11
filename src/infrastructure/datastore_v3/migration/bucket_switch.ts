@@ -843,7 +843,6 @@ export interface BucketCutOverReport {
   readonly locksKept: boolean;
   readonly warnings: readonly string[];
   readonly damage: V2DamageReport;
-  /** whether v3 was built from the rehearsal's copy or in full, and why */
   readonly build?: {
     readonly mode: "incremental" | "full";
     readonly reason?: string;

@@ -1270,7 +1270,6 @@ Deno.test("migration runner: the cut-over extends the rehearsal's staged build w
     const cut = await cutOverMigration(setup, { signal, scan: noOthers });
     assertEquals(cut.build, { mode: "incremental" });
     assertEquals(cut.changedSinceRehearsal > 0, true);
-    // the freeze walk says how it treated the rehearsal's hashes
     assertEquals(cut.fingerprintTrust !== undefined, true);
     if (Deno.build.os !== "windows") {
       assertEquals(cut.fingerprintTrust!.off, undefined);
@@ -1310,6 +1309,21 @@ Deno.test("migration runner: a version rewritten since the rehearsal, or a stage
     assertEquals(cut.build, {
       mode: "full",
       reason: "the staged copy is another run's",
+    });
+  });
+  await withRepo(async (_store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    // a binding that does not parse to its shape binds nothing
+    await Deno.writeTextFile(
+      join(runDirOf(setup.repoDir, "run-1"), "staging-binding.json"),
+      "null",
+    );
+    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    assertEquals(cut.build, {
+      mode: "full",
+      reason: "the rehearsal left no staged copy to extend",
     });
   });
 });
