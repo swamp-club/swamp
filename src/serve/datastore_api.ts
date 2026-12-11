@@ -2040,12 +2040,13 @@ class DatastoreApi {
     if (heldParam !== null && held === undefined) {
       return failure(400, "invalid_request", "held must be an integer");
     }
-    if (
-      !(await this.#mayRead(
-        await partitionReadAccessOf(partition, this.#resolver),
-      ))
-    ) {
-      return failure(404, "not_found", "No such partition");
+    const required = await partitionReadAccessOf(partition, this.#resolver);
+    if (!this.#mayRead(required)) {
+      return failure(
+        404,
+        "not_found",
+        partitionReadRefusal(required, (access) => this.#mayRead([access])),
+      );
     }
     // Only once the caller may read the partition, so the refusal tells
     // nothing of one it may not.
@@ -5391,4 +5392,26 @@ function methodNotAllowed(allow: string): Response {
     { code: "method_not_allowed", message: "Method not allowed" },
     { status: 405, headers: { allow } },
   );
+}
+
+/**
+ * a caller who may read part of a partition already knows it exists, so it is
+ * told which read it lacks; one who may read none of it learns nothing
+ */
+export function partitionReadRefusal(
+  required: readonly RequiredAccess[],
+  mayRead: (access: RequiredAccess) => boolean,
+): string {
+  const missing = required.filter((access) => !mayRead(access));
+  if (missing.length === 0 || missing.length === required.length) {
+    return "No such partition";
+  }
+  const named = missing.map((access) =>
+    `${access.action} on ${access.resource.kind}:${access.resource.name}`
+  );
+  return `Reading this partition also needs ${
+    named.join(" and ")
+  }; ask an admin for that grant (swamp access grant create --subject <you> --allow ${
+    missing[0].action
+  } --on ${missing[0].resource.kind}:${missing[0].resource.name})`;
 }
