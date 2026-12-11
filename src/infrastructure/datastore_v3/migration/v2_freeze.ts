@@ -57,7 +57,8 @@ const NOT_A_WRITER = /telemetry_sender/;
 
 /**
  * an agent's audit hook writes only the checkout's .swamp/audit, a repo-local
- * stream no datastore holds; a version or help lookup writes nothing
+ * stream no datastore holds; a version or help lookup writes nothing; a worker
+ * holds no repository or datastore and does everything through serve
  */
 function writesNoDatastore(row: ProcessRow): boolean {
   if (NOT_A_WRITER.test(row.args)) return true;
@@ -68,6 +69,7 @@ function writesNoDatastore(row: ProcessRow): boolean {
     return command.includes("--from-hook");
   }
   if (command[0] === "help") return true;
+  if (command[0] === "worker" && command[1] === "connect") return true;
   return command.length === 1 &&
     (command[0] === "--version" || command[0] === "version");
 }
@@ -344,19 +346,13 @@ export async function heldV2Locks(
 }
 
 export function describeProcesses(rows: readonly ProcessRow[]): string {
-  const listed = rows.map((row) =>
+  return rows.map((row) =>
     `pid ${row.pid}${row.uid !== undefined ? ` (uid ${row.uid})` : ""}: ${
       maskSecrets(row.args || row.exe || "?")
     }`
   )
     .join("; ");
-  // a worker runs in no repository, so it always counts
-  return rows.some((row) => WORKER_CONNECT.test(row.args ?? ""))
-    ? `${listed} (to migrate a served datastore: stop its workers and serve, migrate, then start serve and restart each worker with the same command and --cache-dir, which keeps its enrollment)`
-    : listed;
 }
-
-const WORKER_CONNECT = /(?:^|\s)worker\s+connect(?:\s|$)/;
 
 const SECRET_NAME = /token|secret|passw|credential|auth|api[-_]?key|[-_]key$/i;
 const MASK = "***";
