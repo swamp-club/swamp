@@ -1,5 +1,5 @@
 {
-  "minor": 11,
+  "minor": 12,
   "exports": {
     "sdk": [
       "APP_DEVICE_CAPABILITIES",
