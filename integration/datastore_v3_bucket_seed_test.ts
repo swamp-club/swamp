@@ -740,3 +740,39 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: no Litestream sidecar of the seed outlives it, so a revert or another cutover right after is not refused as another swamp",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await world.seed();
+      assert(world.liveSidecars().length === 0, "a seed sidecar still runs");
+    }, { idleMs: 60_000 });
+  },
+});
+
+Deno.test({
+  name:
+    "inspectPublishedV3: releasing a held writer stops the inspected copy's sidecar, so a finish or revert right after is not refused as another swamp",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      const result = await world.seed();
+      await world.clearSeed();
+      const held = await inspectPublishedV3(
+        world.target(),
+        result.cursor,
+        join(world.root, "count"),
+        { signal: AbortSignal.timeout(60_000), holdWriter: true },
+      );
+      assert(held.release !== undefined, "the writer lease was not kept");
+      await held.release();
+      assert(
+        world.liveSidecars().length === 0,
+        "the inspected copy's sidecar still runs",
+      );
+    }, { idleMs: 60_000 });
+  },
+});

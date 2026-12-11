@@ -577,3 +577,21 @@ Deno.test("processesInScope: an extension datastore keyed by its place overlaps 
   );
   assertEquals(kept.map((r) => r.pid), [1, 3]);
 });
+
+Deno.test("otherSwampProcesses: an agent's audit hook, a version check and help write no datastore and are not counted; a writer, and a command that only names audit record, still are (swamp-club#5705)", () => {
+  const table = `
+  200   100  1000 swamp datastore migrate-v3 revert
+  210     1  1000 /Users/u/.local/bin/swamp audit record --from-hook --tool claude
+  211     1  1000 deno run -A /src/swamp/main.ts audit record --from-hook
+  212     1  1000 swamp --version
+  213     1  1000 swamp version
+  214     1  1000 swamp help workflow
+  220     1  1000 swamp model method run alpha execute
+  221     1  1000 swamp workflow run audit record --from-hook
+  222     1  1000 swamp audit record
+  223     1  1000 swamp --version data list
+`;
+  const found = otherSwampProcesses(parseProcessTable(table), 200)
+    .map((row) => row.pid);
+  assertEquals(found, [220, 221, 222, 223]);
+});

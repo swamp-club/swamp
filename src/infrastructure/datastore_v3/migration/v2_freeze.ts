@@ -48,6 +48,23 @@ export class FreezeRefusedError extends UserError {
 const NOT_A_WRITER = /telemetry_sender/;
 
 /**
+ * an agent's audit hook writes only the checkout's .swamp/audit, a repo-local
+ * stream no datastore holds; a version or help lookup writes nothing
+ */
+function writesNoDatastore(row: ProcessRow): boolean {
+  if (NOT_A_WRITER.test(row.args)) return true;
+  const words = row.args.trim().split(/\s+/);
+  const main = words.findIndex((word) => /main\.ts"?$/.test(word));
+  const command = words.slice(main === -1 ? 1 : main + 1);
+  if (command[0] === "audit" && command[1] === "record") {
+    return command.includes("--from-hook");
+  }
+  if (command[0] === "help") return true;
+  return command.length === 1 &&
+    (command[0] === "--version" || command[0] === "version");
+}
+
+/**
  * by the executable, not the text of its arguments: a shell whose script
  * mentions swamp is not a writer, and the swamp it starts is its own row
  */
@@ -155,8 +172,7 @@ export function otherSwampProcesses(
     }
   }
   return rows.filter((row) =>
-    !mine.has(row.pid) && isSwampProcess(row) &&
-    !NOT_A_WRITER.test(row.args)
+    !mine.has(row.pid) && isSwampProcess(row) && !writesNoDatastore(row)
   );
 }
 

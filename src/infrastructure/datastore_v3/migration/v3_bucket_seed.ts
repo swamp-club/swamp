@@ -48,7 +48,11 @@ import {
 import { CLOCK_SKEW_MARGIN_MS, serveHeartbeatFresh } from "./bucket_freeze.ts";
 import { v3WriterFence } from "../v3_writer_lock.ts";
 import { v3ReplicaCheckOf } from "../litestream/v3_copy.ts";
+import { v3Replicator } from "../litestream/v3_replication.ts";
+import { getSwampLogger } from "../../logging/logger.ts";
 import { openGatedDatabase } from "../commits_db_gate.ts";
+
+const logger = getSwampLogger(["datastore", "v3", "migration", "seed"]);
 
 export type V3SeedStep =
   | "marker"
@@ -353,6 +357,7 @@ export async function seedV3BucketDatastore(
     }
   } finally {
     await closeV3Datastores({ skipCompaction: true });
+    await stopSidecarOf(copyPath);
   }
   const publishMs = performance.now() - publishStarted;
   // a freeze lost while the hold published must not end in a verified seed
@@ -762,9 +767,11 @@ export async function inspectPublishedV3(
   const dir = join(scratchDir, `count-${crypto.randomUUID()}`);
   await Deno.mkdir(dir, { recursive: true, mode: 0o700 });
   const started = performance.now();
+  let copyDb: string | undefined;
   const release = async () => {
     try {
       await closeV3Datastores();
+      if (copyDb !== undefined) await stopSidecarOf(copyDb);
     } finally {
       allowed?.[Symbol.dispose]();
       await Deno.remove(dir, { recursive: true }).catch(() => {});
@@ -775,6 +782,7 @@ export async function inspectPublishedV3(
     const location = await v3DatastoreConfigOf(dir, { ...target });
     await ensureV3CopyCurrent(dir, location, "read", { recheck: true, signal });
     const restoredPath = v3CommitsDbPath(location.path, dir);
+    copyDb = restoredPath;
     if (!await exists(restoredPath)) {
       return {
         restored: false,
@@ -812,6 +820,25 @@ export async function inspectPublishedV3(
     return { ...state, release };
   } finally {
     if (!kept) await release();
+  }
+}
+
+/**
+ * a copy the migration is done with stops its sidecar now, not when it idles
+ * out: until then the freeze's process scan refuses every cutover and revert
+ */
+async function stopSidecarOf(commitsDb: string): Promise<void> {
+  try {
+    const release = await v3Replicator().quiesce(commitsDb);
+    release();
+  } catch (error) {
+    logger.warn(
+      "The Litestream sidecar of {copy} did not stop; it stops when idle, and a cutover or revert is refused until then: {error}",
+      {
+        copy: commitsDb,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    );
   }
 }
 

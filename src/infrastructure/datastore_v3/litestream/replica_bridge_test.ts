@@ -551,9 +551,10 @@ Deno.test({
       await new ReplicaBridge(r, a).ship(1, signal());
       const path = join(a, "_litestream", "000000000001", ...rel.split("/"));
       const { mtime } = await Deno.stat(path);
+      // before the chmod: Deno 2.9.9 opens the file to set its times
+      await Deno.utime(path, mtime!, mtime!);
       await Deno.chmod(path, 0o000);
       try {
-        await Deno.utime(path, mtime!, mtime!);
         // a read would now fail: both ships skip it by its size and mtime
         await new ReplicaBridge(r, a).ship(1, signal());
       } finally {
