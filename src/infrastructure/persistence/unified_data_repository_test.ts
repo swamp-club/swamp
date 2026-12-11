@@ -5357,6 +5357,14 @@ Deno.test("findByName: a lagging marker is kept when the catalog's latest has no
   });
 });
 
+Deno.test("findByName: a lagging marker is kept when the catalog's latest has no content on disk", async () => {
+  await withLaggingMarker(async (repo) => {
+    await Deno.remove(repo.getContentPath(testType, "m1", "run", 2));
+    assertEquals((await repo.findByName(testType, "m1", "run"))?.version, 1);
+    assertEquals(repo.getLatestVersionSync(testType, "m1", "run"), 1);
+  });
+});
+
 Deno.test("findByName: a version directory above the marker with no catalog row is not read as latest", async () => {
   await withTempRepo(async (repo) => {
     await repo.save(

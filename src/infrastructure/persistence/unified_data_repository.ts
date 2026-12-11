@@ -4039,11 +4039,15 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       modelId,
       dataName,
     );
-    // a pull can leave the marker below a version the catalog promoted
-    return latest !== undefined && latest > marker &&
-        existsSync(this.getMetadataPath(type, modelId, dataName, latest))
-      ? latest
-      : marker;
+    if (latest === undefined || latest <= marker) return marker;
+    // a pull can leave the marker below a version the catalog promoted; only
+    // a version whose files are here may replace it, unless they hydrate later
+    const present = existsSync(
+      this.getMetadataPath(type, modelId, dataName, latest),
+    ) &&
+      (this.hydrateFile !== undefined ||
+        existsSync(this.getContentPath(type, modelId, dataName, latest)));
+    return present ? latest : marker;
   }
 
   private async getLatestVersion(

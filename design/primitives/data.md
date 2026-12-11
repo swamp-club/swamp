@@ -85,7 +85,7 @@ The suffix is also part of a sensitive field's generated vault key (below).
 current version number. Reads without a version use it (`getLatestVersion`,
 falling back to a symlink for older layouts, then a directory scan). When the
 catalog's `is_latest` row names a higher version whose metadata is on disk, the
-read takes that version instead on format 2 (`catalogLatestAbove`): a pull can leave the
+read takes that version instead (`catalogLatestAbove`, format 2 only): a pull can leave the
 marker behind a version the catalog holds, and a read that disagrees with
 `data query` would refuse every write that expects what the query shows. The
 next save moves the marker past it. Promoting a

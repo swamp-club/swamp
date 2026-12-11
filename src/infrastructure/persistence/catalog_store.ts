@@ -1788,14 +1788,13 @@ export class CatalogStore {
     dataName: string,
   ): number | undefined {
     const row = this.#prepareCached(
-      `SELECT version FROM catalog INDEXED BY idx_catalog_is_latest
+      `SELECT MAX(version) AS version FROM catalog INDEXED BY idx_catalog_is_latest
        WHERE namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ?
-         AND is_latest = 1 AND is_pending = 0
-       LIMIT 1`,
+         AND is_latest = 1 AND is_pending = 0`,
     ).get(namespace, typeNormalized, modelId, dataName) as
-      | { version: number }
+      | { version: number | null }
       | undefined;
-    return row?.version;
+    return row?.version ?? undefined;
   }
 
   /**
