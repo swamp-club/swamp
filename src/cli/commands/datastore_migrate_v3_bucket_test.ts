@@ -411,3 +411,33 @@ Deno.test("datastore migrate-v3: a bucket datastore under swamp's own namespace 
     assertEquals(finished.outcome, "finished");
   }, { prefix: "v2", namespace: "team" });
 });
+
+Deno.test("datastore migrate-v3: a bucket datastore whose directories list is an older default refuses, since that list kept some records in the checkout", async () => {
+  await withWorld(async (w) => {
+    const yaml = join(w.repoDir, ".swamp.yaml");
+    await Deno.writeTextFile(
+      yaml,
+      (await Deno.readTextFile(yaml)).trimEnd() +
+        "\n  directories:\n" +
+        [
+          "definitions-evaluated",
+          "workflows-evaluated",
+          "data",
+          "outputs",
+          "workflow-runs",
+          "secrets",
+          "bundles",
+          "vault-bundles",
+          "audit",
+          "telemetry",
+          "logs",
+          "files",
+        ].map((dir) => `    - ${dir}`).join("\n") + "\n",
+    );
+    await assertRejects(
+      () => migrateV3(w, ["rehearse"]),
+      Error,
+      "an older default that keeps auto-definitions",
+    );
+  }, { prefix: "v2" });
+});

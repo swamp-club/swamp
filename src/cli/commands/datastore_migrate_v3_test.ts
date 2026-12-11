@@ -17,7 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { runDirOf } from "../../infrastructure/datastore_v3/migration/migration_runner.ts";
 import { Command } from "@cliffy/command";
 import { exists, walk } from "@std/fs";
 import { dirname, join, relative } from "@std/path";
@@ -502,6 +503,22 @@ Deno.test("datastore migrate-v3: a filesystem datastore whose directories list i
     ]);
   await write([...shipped].reverse());
   await rehearse("first");
+  // elsewhere, an older list kept auto-definitions and config in the checkout
+  const writeAt = (path: string, directories: string[]) =>
+    new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+      swampVersion: "test",
+      initializedAt: new Date(0).toISOString(),
+      datastore: { type: "filesystem", path, directories },
+    } as never);
+  const elsewhere = join(store.repoDir, "elsewhere");
+  await Deno.mkdir(elsewhere);
+  await writeAt(elsewhere, shipped);
+  const refused = await assertRejects(
+    () => rehearse("elsewhere"),
+    Error,
+    "an older default that keeps auto-definitions",
+  );
+  assertStringIncludes(refused.message, "config");
   await write([...shipped, "my-own"]);
   await assertRejects(
     () => rehearse("custom"),
@@ -590,7 +607,7 @@ Deno.test("datastore migrate-v3: --to takes key=value pairs, refuses one without
   });
 });
 
-Deno.test("datastore migrate-v3: the cut-over names each subject that could run a model on v2 but cannot read its data on v3, with the grant that would keep it, and applies nothing", async () => {
+Deno.test("datastore migrate-v3: the cut-over names each subject that could run a model on v2 but cannot read its data on v3, with the grant that would keep it, applies nothing, and still succeeds when the list cannot be kept for finish", async () => {
   await using store = await v2StoreFixture([
     { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
   ]);
@@ -624,6 +641,11 @@ Deno.test("datastore migrate-v3: the cut-over names each subject that could run 
   const target = join(store.repoDir, "v3");
   const common = ["--repo-dir", store.repoDir, "--run", "grants"];
   await migrateV3(["rehearse", "--target", target, ...common]);
+  // a list that cannot be kept for finish must not fail a cut-over already made
+  await Deno.mkdir(
+    join(runDirOf(store.repoDir, "grants"), "grant-warnings.json"),
+    { recursive: true },
+  );
   const printed: string[] = [];
   const root = new Command()
     .throwErrors()

@@ -57,7 +57,10 @@ import {
 } from "../../infrastructure/datastore_v3/migration/migration_runner.ts";
 import type { CustomDatastoreConfig } from "../../domain/datastore/datastore_config.ts";
 import { missingMigrationReadMembers } from "../../domain/datastore/datastore_sync_service.ts";
-import { isDefaultDatastoreDirectories } from "../../domain/datastore/datastore_config.ts";
+import {
+  DEFAULT_DATASTORE_SUBDIRS,
+  isDefaultDatastoreDirectories,
+} from "../../domain/datastore/datastore_config.ts";
 import {
   type DataReadGap,
   dataReadGaps,
@@ -127,12 +130,27 @@ async function migrationSetup(
   // setup writes the default list out, so a list equal to one is no custom set
   const customDirs = !isDefaultDatastoreDirectories(config.directories) ||
     (config.exclude !== undefined && config.exclude.length > 0);
+  // an older default list kept some subdirs in the checkout, not the datastore,
+  // so it is safe only where the two are the same place
+  const refusePastDirs = () => {
+    if (isDefaultDatastoreDirectories(config.directories, { current: true })) {
+      return;
+    }
+    throw new UserError(
+      `This datastore's directories list is an older default that keeps ${
+        DEFAULT_DATASTORE_SUBDIRS.filter((dir) =>
+          !config.directories!.includes(dir)
+        ).join(", ")
+      } in the checkout's .swamp rather than the datastore, so migrate-v3 would not move them. Nothing was changed.`,
+    );
+  };
   if (isCustomDatastoreConfig(config)) {
     if (customDirs) {
       throw new UserError(
         "migrate-v3 does not move a datastore with directories or exclude set. Nothing was changed.",
       );
     }
+    refusePastDirs();
     const bucket = await bucketContext(repoDir, config);
     await refuseOtherNamespaces(bucket, config);
     return {
@@ -166,6 +184,10 @@ async function migrationSetup(
     );
   }
   const v2Root = resolve(repoDir, config.path);
+  const real = (path: string) => Deno.realPath(path).catch(() => path);
+  if ((await real(v2Root)) !== (await real(resolve(swampPath(repoDir))))) {
+    refusePastDirs();
+  }
   try {
     const marker = JSON.parse(
       await Deno.readTextFile(join(v2Root, DATASTORE_FORMAT_MARKER_FILE)),
@@ -352,10 +374,18 @@ async function keepGrantWarnings(
   gaps: DataReadGap[] | undefined,
 ): Promise<DataReadGap[]> {
   if (gaps === undefined) return await savedGrantWarnings(repoDir, runId);
-  await Deno.writeTextFile(
-    join(runDirOf(repoDir, runId), GRANT_WARNINGS_FILE),
-    JSON.stringify(gaps),
-  );
+  // the cut-over is already made: an advisory list that cannot be kept is not a failure
+  try {
+    await Deno.writeTextFile(
+      join(runDirOf(repoDir, runId), GRANT_WARNINGS_FILE),
+      JSON.stringify(gaps),
+    );
+  } catch (error) {
+    logger
+      .warn`Could not keep the data-read grant warnings for finish, which will not list them again: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+  }
   return gaps;
 }
 
