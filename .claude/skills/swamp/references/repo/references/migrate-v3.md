@@ -25,7 +25,12 @@ repository doesn't need this: `swamp datastore setup … --format 3` (or
   carries them.
 - **Other swamp processes** that can write this datastore make cutover, finish
   and revert refuse; ones on other repos or datastores don't.
-- **Disk:** the rehearsal builds a full v3 copy beside v2.
+- **Size and time:** they follow file count, about 4 KB of memory per file at
+  peak. Measured at 1M files (3.9 GB) on fast local disk: rehearse ~14 min,
+  cutover ~10 min with writes frozen ~8 min, v3 copy 790 MB plus 525 MB of
+  staging. Tell the user to rehearse first (it doesn't freeze writes) and to
+  plan the cutover for a quiet window; the freeze is longer on slow or remote
+  storage.
 - **Verify flags first:** `swamp help datastore migrate-v3 <step>`.
 
 ## Steps by backend
