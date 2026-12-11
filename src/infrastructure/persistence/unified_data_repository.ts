@@ -24,6 +24,7 @@ import { join, relative, resolve, SEPARATOR } from "@std/path";
 import { dirname as posixDirname } from "@std/path/posix";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import {
+  requiresUnitOfWork,
   signalChange,
   stageTyped,
   typedStagingActive,
@@ -2934,12 +2935,14 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       this.getDataNameDir(type, modelId, dataName),
       "latest",
     );
+    let marker = NaN;
     try {
-      const content = Deno.readTextFileSync(latestPath);
-      const version = parseInt(content.trim(), 10);
-      if (!isNaN(version)) return version;
+      marker = parseInt((Deno.readTextFileSync(latestPath)).trim(), 10);
     } catch {
       // Not a text file or not found
+    }
+    if (!isNaN(marker)) {
+      return this.catalogLatestAbove(type, modelId, dataName, marker);
     }
     try {
       const linkTarget = Deno.readLinkSync(latestPath);
@@ -4017,6 +4020,36 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     );
   }
 
+  private catalogLatestAbove(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    marker: number,
+  ): number {
+    // v2 only: a v3 checkout's catalog can be closed while its reads go on
+    if (
+      marker === NO_PROMOTED_VERSION ||
+      requiresUnitOfWork(this.markDirty)
+    ) {
+      return marker;
+    }
+    const latest = this.catalogStore.latestVersion(
+      this.namespace,
+      type.normalized,
+      modelId,
+      dataName,
+    );
+    if (latest === undefined || latest <= marker) return marker;
+    // a pull can leave the marker below a version the catalog promoted; only
+    // a version whose files are here may replace it, unless they hydrate later
+    const present = existsSync(
+      this.getMetadataPath(type, modelId, dataName, latest),
+    ) &&
+      (this.hydrateFile !== undefined ||
+        existsSync(this.getContentPath(type, modelId, dataName, latest)));
+    return present ? latest : marker;
+  }
+
   private async getLatestVersion(
     type: ModelType,
     modelId: string,
@@ -4026,12 +4059,14 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       this.getDataNameDir(type, modelId, dataName),
       "latest",
     );
+    let marker = NaN;
     try {
-      const content = await Deno.readTextFile(latestPath);
-      const version = parseInt(content.trim(), 10);
-      if (!isNaN(version)) return version;
+      marker = parseInt((await Deno.readTextFile(latestPath)).trim(), 10);
     } catch {
       // Not a text file or not found
+    }
+    if (!isNaN(marker)) {
+      return this.catalogLatestAbove(type, modelId, dataName, marker);
     }
     try {
       const linkTarget = await Deno.readLink(latestPath);

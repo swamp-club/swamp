@@ -1781,6 +1781,22 @@ export class CatalogStore {
     return new Set(rows.map((r) => r.version));
   }
 
+  latestVersion(
+    namespace: string,
+    typeNormalized: string,
+    modelId: string,
+    dataName: string,
+  ): number | undefined {
+    const row = this.#prepareCached(
+      `SELECT MAX(version) AS version FROM catalog INDEXED BY idx_catalog_is_latest
+       WHERE namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ?
+         AND is_latest = 1 AND is_pending = 0`,
+    ).get(namespace, typeNormalized, modelId, dataName) as
+      | { version: number | null }
+      | undefined;
+    return row?.version ?? undefined;
+  }
+
   /**
    * published (not pending) versions with latest flag, size and model name;
    * rows of other namespaces are never read; used by doctor datastores and the
