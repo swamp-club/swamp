@@ -75,6 +75,8 @@ export interface WorkspaceReconcilerOptions {
   readonly holdsOAuthSecret?: (folder: string) => boolean;
   /** where the host's config came from, named in refusals; host.yaml when absent */
   readonly configSource?: string;
+  /** removes a workspace's log files, with its status file */
+  readonly removeLog?: (name: string) => Promise<void>;
 }
 
 export interface CreatedWorkspaceRemoval {
@@ -214,6 +216,7 @@ export function createWorkspaceReconciler(
     created,
   } = options;
   const rename = options.rename ?? Deno.rename;
+  const removeLog = options.removeLog ?? (() => Promise.resolve());
   const known = new Map<string, Known>();
   const pending = new Set<Promise<void>>();
   // a scan listed before a removal finished still shows its folder
@@ -645,6 +648,8 @@ export function createWorkspaceReconciler(
         await statusWriter.forget(name);
         if (stale()) return;
         await removeHostedWorkspaceStatus(workspacesDir, name);
+        if (stale()) return;
+        await removeLog(name);
         // a wanted file written since, as by a resume after a new import, is kept
         const now = await repository.findByName(name);
         if (stale()) return;
@@ -706,6 +711,7 @@ export function createWorkspaceReconciler(
       return;
     }
     await removeHostedWorkspaceStatus(workspacesDir, name);
+    await removeLog(name);
     await repository.remove(name);
     statusWriter.setProblem(name, null);
     removalFailures.clear(name);

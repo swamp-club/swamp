@@ -19,6 +19,7 @@
 
 import { join, resolve } from "@std/path";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
+import { parseWorkspaceName } from "../../domain/workspace/workspace_name.ts";
 import {
   createDefaultHostYaml,
   type DefaultHostYaml,
@@ -27,6 +28,26 @@ import {
 export const HOST_CONFIG_FILE = "host.yaml";
 /** under the data dir */
 const HOST_STATE_DIR = "host";
+/** a subfolder, so log writes never wake the state folder's watch */
+export const HOST_LOGS_DIR = "logs";
+const WORKSPACE_LOGS_DIR = "workspaces";
+
+export function hostLogsDir(stateDir: string): string {
+  return join(stateDir, HOST_LOGS_DIR);
+}
+
+export function workspaceLogsDir(stateDir: string): string {
+  return join(stateDir, HOST_LOGS_DIR, WORKSPACE_LOGS_DIR);
+}
+
+export function workspaceLogFile(stateDir: string, name: string): string {
+  return join(workspaceLogsDir(stateDir), `${parseWorkspaceName(name)}.log`);
+}
+
+/** the folder whose workspace wrote the log of that name */
+export function workspaceLogOwnerFile(stateDir: string, name: string): string {
+  return join(workspaceLogsDir(stateDir), `${parseWorkspaceName(name)}.owner`);
+}
 
 /** where a host reads host.yaml and keeps its wanted, status and lock files */
 export interface HostLayout {

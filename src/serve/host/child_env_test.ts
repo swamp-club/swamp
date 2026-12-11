@@ -20,6 +20,7 @@
 import { assertEquals } from "@std/assert";
 import { resolve } from "@std/path";
 import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
+import { HOST_STARTED_BY_VARIABLE } from "../../domain/serve/host_record.ts";
 import { mergeServeOptions } from "../serve_config.ts";
 import { SERVE_ENV_MAP } from "../serve_env_map.ts";
 import {
@@ -82,6 +83,21 @@ Deno.test("hostChildEnv: drops the serve-via-host gate in any case, so no child 
     PATH: "/usr/bin",
     [SERVE_VIA_HOST_GATE_VARIABLE]: "1",
     [SERVE_VIA_HOST_GATE_VARIABLE.toLowerCase()]: "1",
+  }, PINNED);
+  assertEquals(env, {
+    PATH: "/usr/bin",
+    SWAMP_HOME: "/data/swamp",
+    SWAMP_CONFIG_DIR: "/config/swamp",
+    SWAMP_SERVE_CERT_FILE: "",
+    SWAMP_SERVE_KEY_FILE: "",
+  });
+});
+
+Deno.test("hostChildEnv: drops the host's started-by marker in any case, so no child passes for a daemon-run host", () => {
+  const env = hostChildEnv({
+    PATH: "/usr/bin",
+    [HOST_STARTED_BY_VARIABLE]: "daemon",
+    [HOST_STARTED_BY_VARIABLE.toLowerCase()]: "daemon",
   }, PINNED);
   assertEquals(env, {
     PATH: "/usr/bin",
@@ -204,6 +220,7 @@ Deno.test("isHostControlledEnvName: every name the host drops or pins, in any ca
       "SWAMP_OAUTH_CLIENT_SECRET",
       "SWAMP_OAUTH_CLIENT_SECRET_FILE",
       SERVE_VIA_HOST_GATE_VARIABLE.toLowerCase(),
+      HOST_STARTED_BY_VARIABLE.toLowerCase(),
       ...Object.values(SERVE_ENV_MAP).filter((name) =>
         name !== "SWAMP_CA_CERT"
       ),

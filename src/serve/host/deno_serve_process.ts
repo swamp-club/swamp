@@ -28,6 +28,7 @@ import { swampInvocation } from "../swamp_invocation.ts";
 import { CHILD_HOSTNAME, childHttpClient } from "./child_client.ts";
 import { parseChildLogLine } from "./child_log_line.ts";
 import {
+  type ChildOutputSink,
   type ServeChild,
   serveChildArgs,
   type ServeChildExit,
@@ -106,13 +107,18 @@ export async function readListening(
 }
 
 /** logs a child's log record at its own level; any other stdout line is dropped */
-export function relayChildLog(serve: string, line: string): void {
+export function relayChildLog(
+  serve: string,
+  line: string,
+  output?: ChildOutputSink,
+): void {
   const record = parseChildLogLine(line);
   if (record === null) return;
   relayLogger[record.level]("{serve}: {message}", {
     serve,
     message: record.message,
   });
+  output?.({ source: "record", level: record.level, message: record.message });
 }
 
 /** true once /ready answers 200; false when the signal aborts first */
@@ -194,7 +200,7 @@ export const DENO_SERVE_PROCESS_PORT: ServeProcessPort = {
     } catch (error) {
       return unstartedChild(error);
     }
-    return childOf(process, serveIdKey(spec.id));
+    return childOf(process, serveIdKey(spec.id), spec.openOutput?.());
   },
 };
 
@@ -204,6 +210,7 @@ export function childOf(
     "stdin" | "stdout" | "stderr" | "status" | "kill"
   >,
   serve: string,
+  output?: ChildOutputSink,
 ): ServeChild {
   const stdin = process.stdin.getWriter();
   let stdinClosed: Promise<void> | undefined;
@@ -220,6 +227,7 @@ export function childOf(
         if (value.trim() === "") continue;
         tail.push(value);
         childLogger.info("{serve}: {line}", { serve, line: value });
+        output?.({ source: "stderr", level: "info", message: value });
       }
     } catch {
       // Cancelled by release.
@@ -227,7 +235,7 @@ export function childOf(
   })();
 
   const stdoutLines = linesOf(process.stdout);
-  const onStdoutLine = (line: string) => relayChildLog(serve, line);
+  const onStdoutLine = (line: string) => relayChildLog(serve, line, output);
   const listening = (async () => {
     const listened = await readListening(stdoutLines, onStdoutLine);
     if (listened === null) throw new Error("serve exited before listening");

@@ -19,6 +19,11 @@
 
 import { dirname } from "@std/path";
 import type { ProcessJob } from "../process/windows_job.ts";
+import {
+  LOG_ROLL_BYTES,
+  openLog,
+  rollOpenLog,
+} from "../logging/rolling_log_file.ts";
 import { isRecordedProcess } from "./windows_process_probe.ts";
 import {
   parseSupervisorPidRecord,
@@ -232,50 +237,7 @@ async function drainOutput(
   }
 }
 
-export const LOG_ROLL_BYTES = 10 * 1024 * 1024;
 export const REQUEST_POLL_MS = 1000;
-
-/** keeps one previous log beside the current one, so the file cannot grow without bound */
-export async function rollLog(path: string): Promise<void> {
-  try {
-    const { size } = await Deno.stat(path);
-    if (size > LOG_ROLL_BYTES) await Deno.rename(path, `${path}.1`);
-  } catch (error) {
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-  }
-}
-
-interface OpenLog {
-  readonly file: Deno.FsFile;
-  readonly size: number;
-}
-
-async function openLog(path: string): Promise<OpenLog> {
-  // a log someone holds open without delete sharing cannot be renamed; it is
-  // rolled on a later pass instead of keeping the daemon from starting
-  await rollLog(path).catch(() => {});
-  const file = await Deno.open(path, { create: true, append: true });
-  return { file, size: (await file.stat()).size };
-}
-
-/** never leaves the log on a closed handle: a roll that fails keeps writing where it was */
-async function rollOpenLog(current: OpenLog, path: string): Promise<OpenLog> {
-  try {
-    await Deno.rename(path, `${path}.1`);
-  } catch (error) {
-    // NotFound: an earlier roll renamed the log but could not reopen it
-    if (!(error instanceof Deno.errors.NotFound)) {
-      return { file: current.file, size: 0 };
-    }
-  }
-  try {
-    const file = await Deno.open(path, { create: true, append: true });
-    current.file.close();
-    return { file, size: 0 };
-  } catch {
-    return current;
-  }
-}
 
 /** null when the spec is gone, undefined when it could not be checked this time */
 async function specStamp(path: string): Promise<string | null | undefined> {

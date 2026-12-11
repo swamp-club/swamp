@@ -35,6 +35,7 @@ import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_
 import type { HostServiceConfig } from "../../domain/serve/service_config.ts";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
+import { HOST_STARTED_BY_VARIABLE } from "../../domain/serve/host_record.ts";
 import {
   acquireHostStateLock,
   HOST_STATE_LOCK_FILE,
@@ -438,6 +439,21 @@ Deno.test("enableHostDaemon: the API key file reaches the service by absolute pa
     assert(isAbsolute(path));
     assertPathEquals(path, key);
     assertEquals(enabled.apiKeyFile, path);
+  });
+});
+
+Deno.test("enableHostDaemon: with the gate on, the service marks its host as started by the daemon; with it off, it does not", async () => {
+  await withFixture(async (f) => {
+    await f.enable({ hostRootOnly: true });
+    assertEquals(
+      f.scheduler.enabled!.env[HOST_STARTED_BY_VARIABLE],
+      "daemon",
+    );
+    await f.enable();
+    assertEquals(
+      f.scheduler.enabled!.env[HOST_STARTED_BY_VARIABLE],
+      undefined,
+    );
   });
 });
 

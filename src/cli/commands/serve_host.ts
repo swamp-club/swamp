@@ -49,6 +49,7 @@ import {
   SERVE_CONFIG_PATH,
 } from "../../serve/host/root_workspace.ts";
 import { type ServeHost, startServeHost } from "../../serve/host/serve_host.ts";
+import { startedByFromEnv } from "../../serve/host/host_record_writer.ts";
 import { childRootWorkspaceCreator } from "../../serve/root_workspace_process.ts";
 import {
   hostConfiguredParent,
@@ -152,6 +153,8 @@ export async function runServeHost(
         creator: childRootWorkspaceCreator({ env: childEnv, cwd: swampHome }),
       }),
     onWorkspaceChange: (change) => renderer.workspacesChanged(change),
+    serveViaHost: config.hostRootOnly,
+    startedBy: startedByFromEnv((name) => hostEnv[name]),
   });
   if (host.rootWorkspace !== null) {
     renderer.rootWorkspace({

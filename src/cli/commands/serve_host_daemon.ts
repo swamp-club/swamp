@@ -73,6 +73,7 @@ import {
   rootNoAuthRefusal,
 } from "../../serve/host/serve_host.ts";
 import { DEFAULT_STOP_GRACE_MS } from "../../serve/host/supervisor.ts";
+import { HOST_STARTED_BY_VARIABLE } from "../../domain/serve/host_record.ts";
 import {
   hostConfiguredParent,
   hostWorkspaceStore,
@@ -296,7 +297,10 @@ export async function enableHostDaemon(
   if (path !== null) serviceEnv.PATH = path;
   if (apiKeyFile !== null) serviceEnv[API_KEY_FILE_ENV] = apiKeyFile;
   // the installed host must refuse what enable refused
-  if (hostRootOnly) serviceEnv[SERVE_VIA_HOST_GATE_VARIABLE] = "1";
+  if (hostRootOnly) {
+    serviceEnv[SERVE_VIA_HOST_GATE_VARIABLE] = "1";
+    serviceEnv[HOST_STARTED_BY_VARIABLE] = "daemon";
+  }
 
   await requireLockableStateDir(config.stateDir);
   await input.scheduler.disable();

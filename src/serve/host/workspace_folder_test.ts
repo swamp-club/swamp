@@ -18,8 +18,13 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { join, resolve } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
-import { watchWorkspaces, type WorkspaceChange } from "./workspace_folder.ts";
+import {
+  wakesRescan,
+  watchWorkspaces,
+  type WorkspaceChange,
+} from "./workspace_folder.ts";
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const tempDir = await Deno.makeTempDir();
@@ -151,4 +156,38 @@ Deno.test("watchWorkspaces: a change whose handler throws is logged and reported
       await watcher.stop();
     }
   });
+});
+
+Deno.test("wakesRescan: an event wholly inside the ignored folder, or naming the folder itself, wakes nothing", () => {
+  const state = resolve("state");
+  const logs = join(state, "logs");
+  assertEquals(
+    wakesRescan({ paths: [join(logs, "workspaces", "a.log")] }, [logs]),
+    false,
+  );
+  assertEquals(wakesRescan({ paths: [logs] }, [logs]), false);
+  assertEquals(
+    wakesRescan({
+      paths: [join(logs, "workspaces", "a.log"), join(logs, "host.log")],
+    }, [logs]),
+    false,
+  );
+});
+
+Deno.test("wakesRescan: a wanted file, a sibling named like the folder, a pathless event, or no ignored folder still wakes a rescan", () => {
+  const state = resolve("state");
+  const logs = join(state, "logs");
+  assertEquals(
+    wakesRescan({ paths: [join(state, "a.wanted.yaml")] }, [logs]),
+    true,
+  );
+  assertEquals(wakesRescan({ paths: [join(state, "logs-x")] }, [logs]), true);
+  assertEquals(
+    wakesRescan({
+      paths: [join(logs, "workspaces", "a.log"), join(state, "a.wanted.yaml")],
+    }, [logs]),
+    true,
+  );
+  assertEquals(wakesRescan({ paths: [] }, [logs]), true);
+  assertEquals(wakesRescan({ paths: [join(logs, "a.log")] }, []), true);
 });

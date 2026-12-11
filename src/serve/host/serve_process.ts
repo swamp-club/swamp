@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { LogLevel } from "@logtape/logtape";
 import type { ServeId } from "../../domain/serve/managed_serve.ts";
 import type { ListenedServe } from "../listening_line.ts";
 import { OAUTH_CLIENT_SECRET_FILE_FLAG } from "../oauth_client_secret_source.ts";
@@ -41,7 +42,18 @@ export interface ServeChildSpec {
   readonly rootAddress?: string;
   /** the host's plain http listener, with rootAddress: passed as --root-listener */
   readonly rootListener?: string;
+  /** called once per spawn; where the child's stderr lines and log records are also written */
+  readonly openOutput?: () => ChildOutputSink;
 }
+
+/** a child's stderr line, or a log record it printed, as the host also logs it */
+export interface ChildOutputLine {
+  readonly source: "stderr" | "record";
+  readonly level: LogLevel;
+  readonly message: string;
+}
+
+export type ChildOutputSink = (line: ChildOutputLine) => void;
 
 /** what makes a serve a host's root, able to answer workspace requests */
 export interface HostWorkspacesHandle {

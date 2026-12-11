@@ -89,3 +89,69 @@ Deno.test("HOST_STATE_LOCK_FILE: no workspace's per-name lock can be the host's 
   // the root's services lock a workspace at .<name>.lock in the same folder
   assertEquals(HOST_STATE_LOCK_FILE.endsWith(".lock"), false);
 });
+
+Deno.test("acquireHostStateLock: with a retry, takes the lock once its holder lets go within the window", async () => {
+  await withTempDir(async (dir) => {
+    const holder = await acquireHostStateLock(dir);
+    let sleeps = 0;
+    const lock = await acquireHostStateLock(dir, {
+      retryMs: 200,
+      pollMs: 50,
+      sleep: () => {
+        if (++sleeps === 2) holder.release();
+        return Promise.resolve();
+      },
+    });
+    assertEquals(sleeps, 2);
+    lock.release();
+  });
+});
+
+Deno.test("acquireHostStateLock: with a retry, refuses as host_state_locked once the window passes", async () => {
+  await withTempDir(async (dir) => {
+    const holder = await acquireHostStateLock(dir);
+    try {
+      let sleeps = 0;
+      const error = await assertRejects(
+        () =>
+          acquireHostStateLock(dir, {
+            retryMs: 200,
+            pollMs: 50,
+            sleep: () => {
+              sleeps++;
+              return Promise.resolve();
+            },
+          }),
+        UserError,
+      );
+      assertEquals((error as UserError).code, "host_state_locked");
+      assertEquals(sleeps, 4);
+    } finally {
+      holder.release();
+    }
+    // the refused attempt closed its handle, so nothing keeps the lock from the next taker
+    (await acquireHostStateLock(dir)).release();
+  });
+});
+
+Deno.test("acquireHostStateLock: without a retry, tries once and never waits", async () => {
+  await withTempDir(async (dir) => {
+    const holder = await acquireHostStateLock(dir);
+    try {
+      let slept = false;
+      await assertRejects(
+        () =>
+          acquireHostStateLock(dir, {
+            sleep: () => {
+              slept = true;
+              return Promise.resolve();
+            },
+          }),
+        UserError,
+      );
+      assertEquals(slept, false);
+    } finally {
+      holder.release();
+    }
+  });
+});

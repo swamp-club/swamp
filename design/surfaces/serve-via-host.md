@@ -134,11 +134,16 @@ next host replaces it. A record whose `pid` is gone, or runs with another start
 time, is **stale** unless it is `stopped`: the host crashed, in whatever state
 it was. A launcher reads a stale or `stopped` record as no host.
 [When the host dies](#when-the-host-dies) says what an owner does with each.
+A start that fails before it listens, such as one whose port is taken, writes
+no stop: its record stays `starting` and reads stale once the process exits.
 
 Since the record follows the lock at once, a held `.host-lock` with no record
-for more than a moment means a host from before the record, never one still
-starting; [Upgrades](#upgrades) refuses it. The record is a hint for clients.
-`.host-lock` stays what decides that one host runs
+for more than a moment means a host that keeps none, from before the record or
+started without [the gate](#an-experimental-gate), never one still starting;
+[Upgrades](#upgrades) refuses it. A host without the gate also leaves alone a
+record an earlier gated host wrote, so a `stopped` record beside a held lock
+means the same; only the lock says whether a host runs. The record is a hint for
+clients. `.host-lock` stays what decides that one host runs
 (`src/infrastructure/persistence/host_state_lock.ts`).
 
 `startedBy` is `daemon` when the unit `swamp serve host daemon enable`
@@ -154,9 +159,11 @@ console on Windows. The host's stdout and stderr go to its log file
 The launcher and the attach find out whether a host runs by trying
 `.host-lock` and releasing it at once, since a kernel lock cannot be read
 without taking it. So that such a check never makes a starting host exit,
-however that host was started, the host retries its own `tryLock` for up to
-2 s before it exits with `host_state_locked`. Today it tries once
-(`src/infrastructure/persistence/host_state_lock.ts`).
+however that host was started, a host with the gate on retries its own
+`tryLock` for up to 2 s before it exits with `host_state_locked`
+(`HOST_LOCK_RETRY_MS` in `src/infrastructure/persistence/host_state_lock.ts`).
+A host without the gate, and a check such as `swamp serve host daemon
+enable`'s, tries once.
 
 - **A minimal environment.** The launcher gives the host `PATH`, `HOME` or
   `USERPROFILE`, `SWAMP_HOME`, `SWAMP_CONFIG_DIR`, the locale and temp-folder
@@ -180,8 +187,8 @@ Two terminals starting at once both find no live record. Exclusive creation of
 `host.yaml` already picks one file (`src/serve/host/default_host_yaml.ts`).
 `.host-lock` picks one host: the other host exits with `host_state_locked`. Its
 launcher keeps waiting within the same 30 s, reads the winner's record and
-attaches. Both hosts append to `host.log`, so the loser's one refusal line sits
-among the winner's lines there.
+attaches. Both hosts append to `logs/host.log`, so the loser's one refusal
+line sits among the winner's lines there.
 
 ### When the host dies
 
@@ -426,14 +433,35 @@ puts what it needs in `.swamp/serve.env`.
 
 ## Logs
 
-Logs go to files in the state folder, rolled at 10 MiB keeping one previous
-file, as the Windows daemon supervisor rolls its log (`rollLog` in
-`src/infrastructure/daemon/windows_daemon_supervisor.ts`):
+Logs go to files under `logs/` in the state folder, rolled at 10 MiB keeping
+one previous file, as the Windows daemon supervisor rolls its log
+(`src/infrastructure/logging/rolling_log_file.ts`). They sit in a subfolder
+because the host watches the state folder without recursing, and a log line
+there would wake a rescan; the watch also passes over an event naming only
+`logs/` (`wakesRescan` in `src/serve/host/workspace_folder.ts`), as macOS and
+Windows may report one.
 
-- `host.log`, the detached host's stdout and stderr.
-- `<name>.log`, one per workspace: the child's log records and stderr lines
-  that already go to the host's log, tagged with its serve, are also written
-  here.
+- `logs/host.log`, the detached host's stdout and stderr.
+- `logs/workspaces/<name>.log`, one per workspace, on POSIX readable only by the
+  host's user (Windows ignores the mode; the state folder's ACL is what guards
+  it): the child's log records and stderr lines that already go to the host's
+  log, tagged with its serve, are also written here, one JSON object a line with
+  its `time`, `source` (`record` or `stderr`, or `host` for its note of lines it
+  could not log), `level` and `message`. The root's stay in the host's log
+  alone. Every child of a workspace writes the one file across restarts. A
+  workspace that writes faster than the disk takes it loses lines past 1 MiB
+  queued, and one line says how many. The file and its previous one are removed
+  with the workspace's status file, when it is deleted or leaves the registry; a
+  suspended workspace keeps its log (`src/serve/host/workspace_logs.ts`).
+- `logs/workspaces/<name>.owner` holds the folder whose workspace wrote that
+  log. A child whose folder differs, or a log with no owner, starts the log
+  afresh before its first line, so a name reused for another repo, even while
+  the host was down, never reads the old one's output. A host starting with the
+  gate removes every log whose name has no wanted file, such as one a removal
+  by a host without the gate left.
+
+A workspace's log is under its own folder, so no workspace name can be the
+host's `host.log`.
 
 The owner follows its workspace's log and prints it, in log mode as serve
 prints its records and in `--json` mode as `status: "log"` lines beside the
@@ -525,7 +553,7 @@ Windows has no SIGHUP, so `swamp serve reload` reaches a workspace with
 | Which workspaces need an owner?              | Those whose wanted file says `start: attached`. Others run until suspended.                                                                                                                                                                                                 |
 | Which name and whose workspace?              | `swamp workspace import`'s rule. The repo stays the operator's own. The address shown is the real `/w/<name>` one.                                                                                                                                                          |
 | What environment does the workspace get?     | The invoking shell's, from a user-only file in the state folder, through `hostChildEnv`, under `.swamp/serve.env`. The host itself runs with a minimal environment.                                                                                                       |
-| Where do logs go?                            | `host.log` and `<name>.log` in the state folder, rolled at 10 MiB. The owner follows its workspace's log.                                                                                                                                                                   |
+| Where do logs go?                            | `logs/host.log` and `logs/workspaces/<name>.log` in the state folder, rolled at 10 MiB. The owner follows its workspace's log.                                                                                                                                              |
 | First-time OAuth approval?                   | In the foreground, before the host starts the workspace. The ready deadline is unchanged.                                                                                                                                                                                   |
 | When does the owner give up?                 | When the workspace is `failed`. It waits through backoff, and through exit 75 before ready until Ctrl-C.                                                                                                                                                                    |
 | How does the launcher know the host started? | The host record. Without one in 30 s, it prints the end of the host's log and exits non-zero.                                                                                                                                                                               |
@@ -566,7 +594,7 @@ issues are filed once this doc merges.
    environment file, the per-workspace log and the host record), which nothing
    calls yet; then the gated attach that uses them.
 3. **The detached start.** [Starting a detached host](#starting-a-detached-host),
-   `host.log`, [When the host dies](#when-the-host-dies),
+   `logs/host.log`, [When the host dies](#when-the-host-dies),
    [Simultaneous first starts](#simultaneous-first-starts), the restart on
    upgrade and the `update.restart-daemons` target, and
    [Inspecting and stopping the host](#inspecting-and-stopping-the-host). Done
@@ -649,7 +677,7 @@ Moving a repo from direct serve to the attached path:
 - Two hosts started at once leave one record, the loser's `host_state_locked`
   exit does not fail its launcher, and both launchers attach to it.
 - A stop request drains every child, and a daemon-run host refuses it.
-- `<name>.log` rolls at the cap.
+- `logs/workspaces/<name>.log` rolls at the cap.
 
 **In `swamp-uat`**, against the compiled binary:
 
@@ -691,6 +719,21 @@ From item 2 of this plan:
 - The host drops the variable from every child it starts, in any case, and a
   workspace's `.swamp/serve.env` that sets it is refused (`DROPPED_NAMES` in
   `src/serve/host/child_env.ts`).
+
+And behind the gate, read once by `swamp serve host` and passed to
+`startServeHost` as `serveViaHost`; a host started without it writes no record,
+retries no lock and keeps no workspace log:
+
+- The host record: `HostRecord` and its liveness rule in
+  `src/domain/serve/host_record.ts`, the file in
+  `src/infrastructure/persistence/host_record_file.ts`, written by
+  `startServeHost` through `src/serve/host/host_record_writer.ts`.
+  `capabilities` is empty until the rest of this item lands. `startedBy` is
+  `daemon` when `SWAMP_SERVE_HOST_STARTED_BY=daemon`, which a gated `daemon
+  enable` writes into the unit's environment beside the gate and the host
+  drops from every child; it is a hint, as the record is.
+- The host retries `.host-lock` for up to 2 s at its own start.
+- The per-workspace log, as [Logs](#logs) describes.
 
 ## Open questions
 
