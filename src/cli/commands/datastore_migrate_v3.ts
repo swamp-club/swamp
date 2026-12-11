@@ -136,12 +136,15 @@ async function migrationSetup(
     if (isDefaultDatastoreDirectories(config.directories, { current: true })) {
       return;
     }
-    throw new UserError(
-      `This datastore's directories list is an older default that keeps ${
-        DEFAULT_DATASTORE_SUBDIRS.filter((dir) =>
-          !config.directories!.includes(dir)
-        ).join(", ")
-      } in the checkout's .swamp rather than the datastore, so migrate-v3 would not move them. Nothing was changed.`,
+    throw markErrorPaths(
+      new UserError(
+        `This datastore's directories list is an older default that keeps ${
+          DEFAULT_DATASTORE_SUBDIRS.filter((dir) =>
+            !config.directories!.includes(dir)
+          ).join(", ")
+        } in the checkout's .swamp rather than the datastore, so migrate-v3 would not move them. Nothing was changed.`,
+      ),
+      [swampPath(repoDir)],
     );
   };
   if (isCustomDatastoreConfig(config)) {
