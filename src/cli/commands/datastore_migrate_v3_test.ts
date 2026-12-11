@@ -786,3 +786,61 @@ Deno.test("datastore migrate-v3: on the serve's own machine, a repo serverAddres
   }
   assertEquals(await datastoreFormat(store.repoDir), 3);
 });
+
+Deno.test("datastore migrate-v3: a run snapshot no run record names, as a run killed before its record leaves, is listed as left behind with its run id and the rehearsal passes", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+  ]);
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date(0).toISOString(),
+  });
+  const runId = crypto.randomUUID();
+  const snapshot = join(
+    store.datastoreRoot,
+    "workflows-evaluated",
+    "runs",
+    runId,
+    "evaluated-workflow.yaml",
+  );
+  await Deno.mkdir(dirname(snapshot), { recursive: true });
+  await Deno.writeTextFile(
+    snapshot,
+    `id: ${crypto.randomUUID()}\nname: wf\njobs: []\n`,
+  );
+  const printed: string[] = [];
+  const root = new Command()
+    .throwErrors()
+    .globalOption("--json", "JSON output")
+    .command(
+      "migrate-v3",
+      createDatastoreMigrateV3Command({ scan: noOtherSwamp }),
+    );
+  const originalLog = console.log;
+  console.log = (line: string) => printed.push(line);
+  try {
+    await root.parse([
+      "migrate-v3",
+      "rehearse",
+      "--target",
+      join(store.repoDir, "v3"),
+      "--repo-dir",
+      store.repoDir,
+      "--run",
+      "orphan",
+      "--json",
+    ]);
+  } finally {
+    console.log = originalLog;
+  }
+  const report = JSON.parse(printed.join("\n")) as {
+    excluded: { reason: string; path: string; detail?: string }[];
+  };
+  const orphan = report.excluded.filter((e) =>
+    e.reason === "orphan_run_snapshot"
+  );
+  assertEquals(orphan.map((e) => e.path), [
+    `workflows-evaluated/runs/${runId}/evaluated-workflow.yaml`,
+  ]);
+  assertStringIncludes(orphan[0].detail ?? "", runId);
+});

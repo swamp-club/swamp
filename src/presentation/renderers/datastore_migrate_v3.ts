@@ -64,6 +64,13 @@ const LEFT_BEHIND: readonly {
     paths: true,
   },
   {
+    reason: "orphan_run_snapshot",
+    level: "warn",
+    says:
+      "snapshots of runs that never wrote a run record (stopped before it) are not moved; v2 sweeps them",
+    paths: true,
+  },
+  {
     reason: "version_floor",
     level: "info",
     says: "version floors are carried as v3 high-water marks, not as files",
@@ -260,6 +267,13 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               } else {
                 logger
                   .info`From the bucket, under the freeze: ${read.trustedByVersion} cached files trusted by version, ${read.trustedByMd5} by MD5, ${read.fetched} fetched; ${read.controlPlaneFiles} control-plane files`;
+              }
+              if (read.rootIndexAbsent) {
+                logger
+                  .info`The prefix root has no v2 index, so it holds no v2 root data; only the namespace moves`;
+              }
+              for (const path of read.missingNotMoved.slice(0, 20)) {
+                logger.warn`Missing from the bucket, not moved: ${path}`;
               }
               if (read.droppedNoObject > 0 || read.droppedFromCache > 0) {
                 logger

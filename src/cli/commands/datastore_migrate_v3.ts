@@ -112,7 +112,9 @@ async function migrationSetup(
   runId: string,
   target: string | undefined,
   fullRead = false,
-): Promise<{ setup: MigrationSetup; bucket?: BucketContext }> {
+): Promise<
+  { setup: MigrationSetup; bucket?: BucketContext; rootIndexAbsent?: boolean }
+> {
   if (Deno.env.get("SWAMP_DATASTORE")) {
     throw new UserError(
       "SWAMP_DATASTORE is set, and it overrides .swamp.yaml, so the switch would not take effect. Unset it and run the command again.",
@@ -160,9 +162,10 @@ async function migrationSetup(
     }
     refusePastDirs();
     const bucket = await bucketContext(repoDir, config);
-    await refuseOtherNamespaces(bucket, config);
+    const { rootIndexAbsent } = await refuseOtherNamespaces(bucket, config);
     return {
       bucket,
+      ...(rootIndexAbsent ? { rootIndexAbsent } : {}),
       setup: {
         repoDir,
         v2Root: config.datastorePath,
@@ -417,7 +420,7 @@ async function refuseOtherNamespaces(
   bucket: BucketContext,
   config: CustomDatastoreConfig,
   migrationNonce?: string,
-): Promise<void> {
+): Promise<{ rootIndexAbsent: boolean }> {
   const others = (await bucket.listNamespaces(config.datastorePath))
     .filter((ns) => ns !== config.namespace).sort();
   if (others.length > 0) {
@@ -430,17 +433,22 @@ async function refuseOtherNamespaces(
       [config.datastorePath],
     );
   }
-  if (config.namespace) {
-    await refuseRootData(bucket, config.namespace, migrationNonce);
-  }
+  return {
+    rootIndexAbsent: config.namespace
+      ? await refuseRootData(bucket, config.namespace, migrationNonce)
+      : false,
+  };
 }
 
-/** the root's own v2 data would be left behind by a namespace's migration */
+/**
+ * the root's own v2 data would be left behind by a namespace's migration;
+ * true when the root has no index, so no v2 root data, said in the report
+ */
 async function refuseRootData(
   bucket: BucketContext,
   namespace: string,
   migrationNonce?: string,
-): Promise<void> {
+): Promise<boolean> {
   const own = migrationNonce === undefined ? {} : { migrationNonce };
   // a service of its own each: a read may bind a service to the namespace it names
   const scratch = await Deno.makeTempDir({ prefix: "swamp-migrate-root-" });
@@ -448,9 +456,21 @@ async function refuseRootData(
     const serviceAt = () =>
       bucket.provider.createSyncService!(bucket.repoDir, scratch);
     const rootKeys = new Set<string>();
-    const root = await serviceAt().readRemoteIndex!({ ...own });
+    let root: Awaited<
+      ReturnType<NonNullable<typeof bucket.service.readRemoteIndex>>
+    >;
+    try {
+      root = await serviceAt().readRemoteIndex!({ ...own });
+    } catch (error) {
+      // v2 reads root data only through a root index, which every root push
+      // publishes; a provider listing the namespace's objects there says absent
+      if ((error as { code?: unknown })?.code !== "index_absent") throw error;
+      const held = await serviceAt().readRemoteIndex!({ namespace, ...own });
+      for await (const _ of held.entries) break;
+      return true;
+    }
     for await (const entry of root.entries) rootKeys.add(entry.objectKey);
-    if (rootKeys.size === 0) return;
+    if (rootKeys.size === 0) return false;
     // a namespace whose data has not moved keeps root keys of its own
     const held = await serviceAt().readRemoteIndex!({ namespace, ...own });
     for await (const entry of held.entries) rootKeys.delete(entry.objectKey);
@@ -459,6 +479,7 @@ async function refuseRootData(
         `migrate-v3 moves namespace ${namespace}, but the bucket's root also holds ${rootKeys.size} v2 objects of its own, which it would leave behind. Nothing was changed.`,
       );
     }
+    return false;
   } finally {
     await Deno.remove(scratch, { recursive: true }).catch(() => {});
   }
@@ -647,6 +668,10 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                 fetched: bucketRead.fetched,
                 droppedNoObject: bucketRead.droppedNoObject.length,
                 droppedFromCache: bucketRead.droppedFromCache.length,
+                missingNotMoved: bucketRead.missingNotMoved,
+                ...(prepared?.rootIndexAbsent
+                  ? { rootIndexAbsent: true as const }
+                  : {}),
                 indexDisagreements: bucketRead.indexDisagreements.length,
                 controlPlaneFiles: bucketRead.controlPlaneFiles,
                 mode: bucketRead.mode,
@@ -712,8 +737,9 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                 },
                 to,
                 v3Provider,
-                recheckScope: (nonce) =>
-                  refuseOtherNamespaces(bucket, config, nonce),
+                recheckScope: async (nonce) => {
+                  await refuseOtherNamespaces(bucket, config, nonce);
+                },
                 ...(seams.seedForTesting !== undefined
                   ? { seedForTesting: seams.seedForTesting }
                   : {}),
