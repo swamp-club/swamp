@@ -56,7 +56,7 @@ function userClaudeConfigDir(): string | undefined {
   }
 }
 
-/** the same deps `audit record --from-hook` runs its gate with */
+// hook-mode deps (no live checks), with writes off so the diagnosis never caches a proof
 const diagnoseHookModeGate: DiagnoseHookGate = () =>
   diagnoseHookGate(
     createAuthGateDeps({ liveChecks: false, canWrite: false }),

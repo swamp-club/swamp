@@ -82,7 +82,6 @@ export type SpawnFn = (
   signal?: AbortSignal,
 ) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
 
-/** the cached sign-in proof as the hook-mode account gate sees it */
 export type HookGateProofState =
   | { kind: "no_credential" }
   | { kind: "missing" }
