@@ -138,7 +138,9 @@ async function withWorld(
               }),
           }),
           resolveDatastorePath: () => lockRoot,
-          resolveCachePath: (repoDir: string) => join(repoDir, ".bucket-cache"),
+          // as the pull below spells it: Windows expands an 8.3 temp path
+          resolveCachePath: (repoDir: string) =>
+            join(Deno.realPathSync(repoDir), ".bucket-cache"),
           createSyncService: (_repoDir: string, cachePath: string) =>
             remote.connect(cachePath),
           datastoreControlPlaneStore: () =>
