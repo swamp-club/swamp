@@ -30,6 +30,11 @@ import {
   userServiceStartLine,
 } from "./serve_daemon_output.ts";
 
+// a renderer prints the start line of the platform it runs on
+const START_AT_BOOT = Deno.build.os === "windows"
+  ? "starting at boot is not available on Windows yet"
+  : "loginctl enable-linger";
+
 function captureLogs(run: () => void): string {
   const logs: string[] = [];
   const originalLog = console.log;
@@ -89,7 +94,7 @@ Deno.test("renderDaemonEnabled: log mode user service says runs while logged in"
 Deno.test("renderDaemonEnabled: log mode user service shows boot hint", () => {
   const output = captureLogs(() => renderDaemonEnabled("log", "user"));
   const stripped = stripAnsiCode(output);
-  assertStringIncludes(stripped, "loginctl enable-linger");
+  assertStringIncludes(stripped, START_AT_BOOT);
 });
 
 Deno.test("renderDaemonEnabled: log mode system service says starts at boot", () => {
@@ -254,7 +259,7 @@ Deno.test("renderHostDaemonEnabled: log mode user service prints the PATH it pin
   assertStringIncludes(output, "/home/u/.local/bin:/usr/bin");
   assertFalse(output.includes("'s workspaces"));
   assertFalse(output.includes("API key:"));
-  assertStringIncludes(output, "loginctl enable-linger");
+  assertStringIncludes(output, START_AT_BOOT);
   assertFalse(output.includes("sudo"));
   assertFalse(output.includes("created with the defaults"));
   assertFalse(output.includes("⚠"));

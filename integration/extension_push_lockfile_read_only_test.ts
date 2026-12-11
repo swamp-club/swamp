@@ -682,7 +682,11 @@ Deno.test("loader lockfile: the stale-lock warning a first command raises at sta
           line.includes("is loaded without it")
         );
         assertEquals(stale.length, 1, stderr.join("\n"));
-        assertStringIncludes(stale[0], lockPath);
+        // the log quotes the path as resolved: escaped and long-named on Windows
+        assertStringIncludes(
+          stale[0],
+          JSON.stringify(await Deno.realPath(lockPath)),
+        );
         assertStringIncludes(stale[0], "deno install --entrypoint");
         assertEquals(
           stderr.some((line) => line.includes("a recurring startup warning")),
