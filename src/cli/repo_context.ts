@@ -3431,8 +3431,27 @@ async function discardRefusedVersions(
     logger
       .warn`This datastore's extension cannot clear the dirty marks the refused push left on ${kept}, so a later push from this checkout can delete or overwrite the versions the other run wrote there (swamp-club#4091). Updating the datastore extension fixes this once a release implements clearDirty.`;
   }
+  const clearMarks = async () => {
+    const clearDirty = syncService.clearDirty;
+    if (!clearDirty || !discarded) return;
+    const cleared: string[] = [];
+    for (const [nameDir, rels] of marked) {
+      if (failed.has(nameDir)) continue;
+      for (const rel of rels) cleared.push(rel);
+    }
+    if (cleared.length === 0) return;
+    try {
+      await clearDirty.call(syncService, cleared);
+    } catch (error) {
+      logger
+        .debug`Clearing the marks a refused push left failed: ${error}`;
+    }
+  };
   const fetchContent = syncService.fetchContent;
-  if (!fetchContent || (content.size === 0 && markers.size === 0)) return;
+  // nothing to restore, and a dropped mark never reaches the datastore; the
+  // next pull brings the cache up to date
+  if (!fetchContent) return await clearMarks();
+  if (content.size === 0 && markers.size === 0) return;
   const signal = AbortSignal.timeout(DISCARD_RESTORE_TIMEOUT_MS);
   const hasMetadata = (nameDir: string, version: number) =>
     exists(join(nameDir, String(version), "metadata.yaml"));
@@ -3535,20 +3554,7 @@ async function discardRefusedVersions(
     }
   }
 
-  const clearDirty = syncService.clearDirty;
-  if (!clearDirty || !discarded) return;
-  const cleared: string[] = [];
-  for (const [nameDir, rels] of marked) {
-    if (failed.has(nameDir)) continue;
-    for (const rel of rels) cleared.push(rel);
-  }
-  if (cleared.length === 0) return;
-  try {
-    await clearDirty.call(syncService, cleared);
-  } catch (error) {
-    logger
-      .debug`Clearing the marks a refused push left failed: ${error}`;
-  }
+  await clearMarks();
 }
 
 /**
