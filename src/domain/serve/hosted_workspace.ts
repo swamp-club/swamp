@@ -102,7 +102,9 @@ export class HostedWorkspace {
     }
     const start = record.start ?? null;
     if (start !== null && !HOSTED_WORKSPACE_STARTS.includes(start)) {
-      throw new UserError(`Invalid start "${start}". Use attached or none.`);
+      throw new UserError(
+        `Invalid start "${start}". Use attached, or leave start out.`,
+      );
     }
     return new HostedWorkspace(
       recordWithStart(

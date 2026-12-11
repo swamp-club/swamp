@@ -219,6 +219,8 @@ export async function startServeHost(
     ...options.lockRetry,
     ...(options.serveViaHost ? { retryMs: HOST_LOCK_RETRY_MS } : {}),
   });
+  // the owner locks a start holds until its first reconcile, let go on any failure
+  const startup: { owners: OwnerCheck | null } = { owners: null };
   try {
     // before anything slow, so a held lock without a record means a host that keeps none
     const record = options.serveViaHost
@@ -228,8 +230,9 @@ export async function startServeHost(
         startedBy: options.startedBy ?? "foreground",
       })
       : null;
-    return await startLocked(options, lock, record);
+    return await startLocked(options, lock, record, startup);
   } catch (error) {
+    startup.owners?.release();
     lock.release();
     throw error;
   }
@@ -239,6 +242,7 @@ async function startLocked(
   options: ServeHostOptions,
   lock: HostStateLock,
   record: HostRecordWriter | null,
+  startup: { owners: OwnerCheck | null },
 ): Promise<ServeHost> {
   const { config, processPort, childEnv } = options;
   const rescanMs = options.rescanMs ?? DEFAULT_RESCAN_MS;
@@ -312,6 +316,7 @@ async function startLocked(
   const startupOwners = attachedStart
     ? await checkAttached(namesNeedingOwner(reads))
     : null;
+  startup.owners = startupOwners?.check ?? null;
   const routerAbort = new AbortController();
   const router = createWorkspaceRouter({
     directory: hostDirectory(root, supervisor),
@@ -333,7 +338,6 @@ async function startLocked(
       onListen: () => {},
     }, (req, info) => router.handle(req, info));
   } catch (error) {
-    startupOwners?.check.release();
     routerAbort.abort();
     await supervisor.shutdown();
     const reason = error instanceof Error ? error.message : String(error);
@@ -468,7 +472,6 @@ async function startLocked(
       served: () => reconciler.served(),
     });
   } catch (error) {
-    startupOwners?.check.release();
     await stopAll(stack).catch(
       (cleanup) => {
         logger.error("Stopping the host after a failed start failed: {error}", {

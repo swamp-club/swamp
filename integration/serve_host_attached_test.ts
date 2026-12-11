@@ -159,7 +159,7 @@ interface Fixture {
   readonly dataDir: string;
   readonly stateDir: string;
   readonly pinned: { swampHome: string; configDir: string; cwd: string };
-  /** registers a repo under name and returns its folder */
+  /** registers it in the registry */
   repo(name: string): Promise<string>;
   attach(name: string, folder: string, changedAt: string): Promise<void>;
   writeEnv(name: string, env: Record<string, string>): Promise<void>;

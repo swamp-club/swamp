@@ -90,7 +90,7 @@ export function parseAttachedEnv(
   if (typeof json !== "object" || json === null || Array.isArray(json)) {
     return "it is not a JSON object of variable names to values";
   }
-  // no prototype, so a variable named __proto__ is kept like any other
+  // no prototype, so a variable named __proto__ cannot set one
   const env: Record<string, string> = Object.create(null);
   for (const [name, value] of Object.entries(json)) {
     if (name === "" || name.includes("=") || name.includes("\0")) {

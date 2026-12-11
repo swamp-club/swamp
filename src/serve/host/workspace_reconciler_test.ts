@@ -1663,7 +1663,6 @@ Deno.test("createWorkspaceReconciler: an attached workspace that loses its owner
   await waitFor(() => h.observed("mine") === "stopped", "stopped");
   assertEquals(await reasonOf(h, "mine"), "no owner");
 
-  // a new owner holds the lock but has not written its record yet
   h.owners.set("mine", "owned");
   await h.rescan();
   await h.rescan();
@@ -1766,4 +1765,36 @@ Deno.test("createWorkspaceReconciler: with the gate off an attached record is he
   await h.rescan();
   await waitFor(() => h.observed("mine") === "ready", "a plain resume runs");
   assertEquals(lastSpecEnv(h, "mine"), {});
+});
+
+Deno.test("createWorkspaceReconciler: one bad read of a live attached workspace's owner environment file does not stop it, the same bad read twice does", async () => {
+  await using h = await harness({ attachedStart: true });
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", attachedRecord(folder, "2026-12-01T00:00:00Z"));
+  h.owners.set("mine", "owned");
+  h.attachedEnvReads.set("mine", OWNER_ENV);
+  await h.begin();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+
+  const half: AttachedEnvRead = {
+    kind: "refused",
+    path: join(h.dir, "mine.env.json"),
+    reason: "it is not valid JSON",
+  };
+  h.attachedEnvReads.set("mine", half);
+  await h.rescan();
+  assertEquals(h.observed("mine"), "ready");
+  h.attachedEnvReads.set("mine", OWNER_ENV);
+  await h.rescan();
+  assertEquals(h.observed("mine"), "ready");
+
+  h.attachedEnvReads.set("mine", half);
+  await h.rescan();
+  await h.rescan();
+  await waitFor(
+    () => h.observed("mine") === "stopped",
+    "held on a settled refusal",
+  );
+  assert((await reasonOf(h, "mine")).includes("not valid JSON"));
+  assertEquals(h.port.of("mine").length, 1);
 });
