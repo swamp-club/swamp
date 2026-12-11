@@ -33,6 +33,13 @@ import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { v2StoreFixture } from "../../infrastructure/datastore_v3/migration/v2_store_fixture.ts";
 import { createDatastoreMigrateV3Command } from "./datastore_migrate_v3.ts";
+import { SERVED_DATASTORE_MOVE_CODE } from "../../domain/datastore/served_datastore_move.ts";
+import { UserError } from "../../domain/errors.ts";
+import {
+  resetMarkerServerAddress,
+  setMarkerServerAddress,
+} from "../remote_run.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { migrationProcessScope } from "../migrate_v3_process_scope.ts";
 import { processesInScope } from "../../infrastructure/datastore_v3/migration/v2_freeze.ts";
 
@@ -487,5 +494,38 @@ Deno.test("datastore migrate-v3: after a cutover, the scan ignores this repo's o
     assertEquals(kept.map((r) => r.pid), [900002]);
   } finally {
     await Deno.remove(unrelated, { recursive: true });
+  }
+});
+
+Deno.test("datastore migrate-v3: through a serve (--server, SWAMP_SERVE_URL or the repo's serverAddress) every step refuses before opening the repository (swamp-club#5707)", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-migrate-served-" });
+  try {
+    const refused = async (args: string[]) => {
+      const error = await assertRejects(
+        () => migrateV3([...args, "--repo-dir", dir]),
+        UserError,
+      );
+      assertEquals(error.code, SERVED_DATASTORE_MOVE_CODE);
+    };
+    for (const step of ["rehearse", "cutover", "revert", "verify", "finish"]) {
+      await refused([step, "--server", "https://swamp.example.com"]);
+    }
+    await withMockedEnv(
+      { SWAMP_SERVE_URL: "https://swamp.example.com" },
+      () => refused(["rehearse"]),
+    );
+    setMarkerServerAddress("https://swamp.example.com");
+    try {
+      await withMockedEnv(
+        { SWAMP_SERVE_URL: undefined, SWAMP_SERVER_URL: undefined },
+        () => refused(["cutover"]),
+      );
+    } finally {
+      resetMarkerServerAddress();
+    }
+    // nothing was opened or written
+    assertEquals(await Array.fromAsync(Deno.readDir(dir)), []);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
   }
 });

@@ -33,6 +33,11 @@ import {
   resolveRepoDir,
 } from "../context.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
+import { implicitServeUrl } from "../remote_run.ts";
+import {
+  SERVED_DATASTORE_MOVE_CODE,
+  SERVED_DATASTORE_MOVE_REFUSAL,
+} from "../../domain/datastore/served_datastore_move.ts";
 import { isCustomDatastoreConfig } from "../../domain/datastore/datastore_config.ts";
 import { DATASTORE_FORMAT_MARKER_FILE } from "../../domain/datastore/datastore_format.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
@@ -372,7 +377,9 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
     .option(
       "--repo-dir <dir:string>",
       "Repository directory (env: SWAMP_REPO_DIR)",
-    );
+    )
+    // accepted only to refuse it with the way out, not as an unknown option
+    .option("--server <url:string>", "Not supported", { hidden: true });
   if (action !== "revert" && action !== "verify" && action !== "finish") {
     command = command.option(
       "--target <dir:string>",
@@ -419,6 +426,14 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
         "migrate-v3",
         action,
       ]);
+      // a serve's datastore moves only where its repository is, with serve
+      // stopped; checked before anything opens the repository
+      if ((options.server as string | undefined) ?? implicitServeUrl()) {
+        throw new UserError(
+          SERVED_DATASTORE_MOVE_REFUSAL,
+          SERVED_DATASTORE_MOVE_CODE,
+        );
+      }
       const repoDir = resolve(resolveRepoDir(options.repoDir) ?? Deno.cwd());
       const runId = String(options.run);
       const prepared =

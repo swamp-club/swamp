@@ -250,6 +250,21 @@ export function sanitizeErrorForClient(error: unknown): string {
   return raw;
 }
 
+/**
+ * a refusal whose cause the client needs: each server path in it is replaced,
+ * not the whole message; anything still path-like is withheld as before
+ */
+export function describeErrorForClient(message: string): string {
+  const redacted = message
+    .replace(
+      /(^|[\s"'`(])\/(?:opt|home|var|tmp|etc|usr|root|Users|private|proc|sys|mnt|srv|run)\/[^\s"'`)]*/g,
+      "$1<server path>",
+    )
+    .replace(/[A-Z]:\\[^\s"'`)]*/gi, "<server path>")
+    .replace(/[^\s"'`(]*\/\.swamp\/[^\s"'`)]*/g, "<server path>");
+  return sanitizeErrorForClient(redacted);
+}
+
 // Exception class names (e.g. "LockTimeoutError") are safe to surface — they
 // carry no user data or paths, unlike the message which may contain either.
 export function exceptionTypeForClient(error: unknown): string | undefined {
