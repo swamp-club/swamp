@@ -341,11 +341,15 @@ const GRANT_WARNINGS_FILE = "grant-warnings.json";
 async function grantWarningsBeforeCutover(
   repoDir: string,
 ): Promise<DataReadGap[] | undefined> {
+  let catalog: { close(): void } | undefined;
   try {
     const { repoContext } = await requireInitializedRepoReadOnly({
       repoDir,
       outputMode: "json",
     });
+    // the catalog lives under .swamp/data, which the cut-over renames: on
+    // Windows an open handle there refuses the rename
+    catalog = repoContext.catalogStore;
     await modelRegistry.ensureLoaded();
     const grants: Grant[] = [];
     for (
@@ -372,6 +376,8 @@ async function grantWarningsBeforeCutover(
       error instanceof Error ? error.message : String(error)
     }. Check them with swamp access grant list.`;
     return undefined;
+  } finally {
+    catalog?.close();
   }
 }
 
