@@ -68,10 +68,11 @@ Set `platform:` to the newest minor whose API the app uses: `1` covers
 interaction and format modules `"1.4"`, `federation:read` `"1.6"`, the
 `microphone` capability and `useAudioRecorder` `"1.7"`, `files:read` and
 `useRepoFile` `"1.8"`, `clipboard:write` and `useCopyText` `"1.9"`, a `methods:`
-entry with no behavior `"1.10"`, `useAppLink` `"1.11"`. `swamp app init` writes
-the minor of the swamp running it and `swamp app build` warns when the line is
-missing; an older swamp than the app needs refuses it rather than failing at
-load.
+entry with no behavior `"1.10"`, `useAppLink` `"1.11"`, and requests held while
+the dashboard connects with the mock host's `connected` option `"1.12"`.
+`swamp app init` writes the minor of the swamp running it and `swamp app build`
+warns when the line is missing; an older swamp than the app needs refuses it
+rather than failing at load.
 
 | Capability        | Allows                                                                                                    |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |

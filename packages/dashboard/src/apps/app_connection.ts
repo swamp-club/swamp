@@ -75,6 +75,18 @@ export function appConnectionStart(
   return null;
 }
 
+/** How long a request an app sends before its socket opens waits for it. */
+export const APP_REQUEST_HOLD_MS = 30_000;
+
+/** Serve's per-socket request limit, so a flush never meets a refusal the app could not cause. */
+export const APP_REQUEST_HOLD_LIMIT = 100;
+
+interface HeldRequest {
+  readonly timer: number;
+  send(): void;
+  fail(code: string, message: string): void;
+}
+
 const disconnected = (id: string): WireFrame => ({
   type: "error",
   id,
@@ -88,8 +100,13 @@ export class AppConnection {
   readonly #routes = new Map<string, (frame: WireFrame) => void>();
   readonly #httpReads = new HttpReads();
   readonly #onConnection: (connected: boolean) => void;
+  /** In the order sent; flushed in that order when the socket opens. */
+  readonly #held = new Map<string, HeldRequest>();
   #socket: AppSocket | null = null;
   #closed = false;
+  #credentials: { token: string | null; authMode: AuthMode } | null = null;
+  #everStarted = false;
+  #waits = 0;
 
   constructor(
     deps: AppConnectionDeps,
@@ -105,6 +122,7 @@ export class AppConnection {
       fetchAuthInfo: deps.fetchAuthInfo,
       onOpen: (socket) => {
         this.#socket = socket;
+        this.#flush();
         this.#onConnection(true);
       },
       onMessage: (_socket, text) => this.#receive(text),
@@ -122,19 +140,44 @@ export class AppConnection {
   /** Connects, or reconnects with new credentials; null closes the socket. */
   start(options: { token: string | null; authMode: AuthMode } | null): void {
     if (this.#closed) return;
-    if (options === null) this.#connection.stop();
-    else this.#connection.start(options);
+    const previous = this.#credentials;
+    // cookie sessions all present an empty token, so a later session may be
+    // another viewer: what was held for this one must never run as them
+    if (options === null && this.#everStarted) {
+      this.#failHeld("disconnected", "Signed out before swamp connected");
+    } else if (
+      options !== null && previous !== null &&
+      (previous.token !== options.token ||
+        previous.authMode !== options.authMode)
+    ) {
+      this.#failHeld(
+        "disconnected",
+        "Signed in again before swamp connected",
+      );
+    }
+    this.#credentials = options;
+    if (options === null) {
+      this.#connection.stop();
+      return;
+    }
+    this.#everStarted = true;
+    this.#connection.start(options);
   }
 
   /** Sends a frame as is and hands back every frame addressed to its id. */
   sendFrame(frame: WireFrame, onFrame: (frame: WireFrame) => void): void {
     const socket = this.#socket;
     if (socket === null) {
-      onFrame({
-        type: "error",
-        id: frame.id,
-        error: { code: "disconnected", message: "Not connected" },
-      });
+      if (frame.type === "cancel") {
+        this.#drop(frame.id);
+        return;
+      }
+      this.#hold(
+        frame.id,
+        () => this.sendFrame(frame, onFrame),
+        (code, message) =>
+          onFrame({ type: "error", id: frame.id, error: { code, message } }),
+      );
       return;
     }
     if (frame.type === "cancel") this.#routes.delete(frame.id);
@@ -147,6 +190,7 @@ export class AppConnection {
     type: string,
     payload?: Record<string, unknown>,
   ): Promise<unknown> {
+    if (!this.connected) await this.#untilOpen();
     const outcome = await this.#httpReads.run(
       this.connected,
       (signal) =>
@@ -166,9 +210,79 @@ export class AppConnection {
 
   close(): void {
     this.#closed = true;
+    this.#failHeld("disconnected", "WebSocket closed");
     this.#connection.stop();
     this.#httpReads.abortAll();
     this.#routes.clear();
+  }
+
+  /** Before the first session, or while one connects; a signed-out viewer's requests are refused. */
+  #mayHold(): boolean {
+    return !this.#closed && (this.#credentials !== null || !this.#everStarted);
+  }
+
+  #hold(
+    key: string,
+    send: () => void,
+    fail: (code: string, message: string) => void,
+  ): void {
+    if (!this.#mayHold()) {
+      fail("disconnected", "Not connected");
+      return;
+    }
+    if (this.#held.size >= APP_REQUEST_HOLD_LIMIT) {
+      fail(
+        "too_many_requests",
+        `Too many requests waiting for swamp to connect (limit: ${APP_REQUEST_HOLD_LIMIT})`,
+      );
+      return;
+    }
+    const timer = this.#deps.setTimer(() => {
+      if (this.#held.get(key)?.timer !== timer) return;
+      this.#held.delete(key);
+      fail(
+        "disconnected",
+        `Not connected: swamp did not connect within ${
+          APP_REQUEST_HOLD_MS / 1000
+        } s`,
+      );
+    }, APP_REQUEST_HOLD_MS);
+    this.#held.set(key, { timer, send, fail });
+  }
+
+  #untilOpen(): Promise<void> {
+    return new Promise((resolve, reject) =>
+      this.#hold(
+        `http:${++this.#waits}`,
+        resolve,
+        (_code, message) => reject(new Error(message)),
+      )
+    );
+  }
+
+  #drop(key: string): void {
+    const held = this.#held.get(key);
+    if (held === undefined) return;
+    this.#deps.clearTimer(held.timer);
+    this.#held.delete(key);
+  }
+
+  #flush(): void {
+    const held = [...this.#held.values()];
+    this.#held.clear();
+    for (const request of held) {
+      this.#deps.clearTimer(request.timer);
+      request.send();
+    }
+  }
+
+  #failHeld(code: string, message: string): void {
+    const held = [...this.#held.values()];
+    this.#held.clear();
+    for (const request of held) {
+      this.#deps.clearTimer(request.timer);
+      request.fail(code, message);
+    }
   }
 
   #newId(): string {
@@ -217,11 +331,14 @@ export class AppConnection {
 
   /** The socket went: every request on it ends, as the dashboard's do. */
   #lost(): void {
+    // an attempt that never opened reports a close too; telling the broker
+    // would fail requests still held here, which would then run unseen
+    const wasOpen = this.#socket !== null;
     this.#socket = null;
     this.#httpReads.abortAll();
     const routes = [...this.#routes];
     this.#routes.clear();
     for (const [id, route] of routes) route(disconnected(id));
-    if (!this.#closed) this.#onConnection(false);
+    if (wasOpen && !this.#closed) this.#onConnection(false);
   }
 }

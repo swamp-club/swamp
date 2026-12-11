@@ -214,7 +214,15 @@ history entry, so back and forward do not step between an app's views.
   keys a viewer who may write sees. Serve also gives a request sent as `app:<n>`
   no definition, for a page older than this rule, so the prefix stays.
 - Sends `HTTP_REQUEST_TYPES` over the HTTP route.
-- Fails in-flight requests when the socket goes, since the bridge stays open.
+- Holds what an app sends before its socket opens, or while it reconnects
+  (`AppConnection`), and sends it in order once the socket opens. The port is
+  handed over at once, so the app has its theme and session while the dashboard
+  restores sign-in. A held request fails as `disconnected` after 30 s, and at
+  most 100 wait (serve's per-socket limit); the next is `too_many_requests`. A
+  sign-out or new credentials fail every held request at once: cookie sessions
+  all present an empty token, so the next session may be another viewer.
+- Fails in-flight requests when the socket goes, since the bridge stays open and
+  serve may already have acted on them.
 - Shares the dashboard's one health stream. A token gets 10.
 - Sends only the fields an app may choose on a run, so it cannot skip checks or
   claim locks, and tags the run with `swamp.app`.
@@ -575,6 +583,10 @@ Platform 1.11 adds `pageUrl` to `init` and `useSwamp()`, `appLink()`,
 `appLinkHref()`, `isPlainLeftClick()` and `useAppLink()` (see [Links](#links));
 `createMockHost` takes `pageUrl` and `path` and records accepted moves in
 `navigations`.
+
+Platform 1.12 holds an app's requests while its socket connects instead of
+refusing them, and `createMockHost` takes `connected: false` and returns
+`setConnected` to play a late connection. The mock holds without a time limit.
 
 ## The app platform
 

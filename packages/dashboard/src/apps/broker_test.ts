@@ -36,6 +36,8 @@ import {
   fakeTimers,
 } from "./audio_media_test_helpers.ts";
 import type { HostClipboard } from "./host_clipboard.ts";
+import { AppConnection } from "./app_connection.ts";
+import type { SocketHandlers } from "../client/connection.ts";
 
 interface Sent {
   frame: BridgeFrame;
@@ -165,6 +167,58 @@ appBridgeConformanceSuite({
       },
     });
     return app;
+  },
+  startDisconnected: (grant, replies) => {
+    const { app, host } = fakePair();
+    let socketHandlers: SocketHandlers | null = null;
+    let broker: AppBroker | null = null;
+    // as AppFrame wires it: the app's own socket, its state reaching the broker
+    const connection = new AppConnection({
+      ...fakeTimers(),
+      createSocket: (_protocols, handlers) => {
+        socketHandlers = handlers;
+        return {
+          send: (data) => {
+            const frame = JSON.parse(data) as BridgeFrame;
+            queueMicrotask(() =>
+              handlers.onMessage(JSON.stringify({
+                type: frame.type,
+                id: frame.id,
+                payload: replies[frame.type],
+              }))
+            );
+          },
+          close: () => {},
+        };
+      },
+      probe: () => Promise.resolve(200),
+      fetchAuthInfo: () => Promise.resolve(null),
+      readOverHttp: () => Promise.resolve({ kind: "route_missing" }),
+    }, (connected) => broker?.setConnected(connected));
+    broker = new AppBroker(host, {
+      app: {
+        name: "@acme/cost",
+        title: "Cost",
+        local: false,
+        capabilities: grant.capabilities,
+        run: grant.run,
+        methods: grant.methods ?? [],
+        files: grant.files ?? [],
+      },
+      theme: { mode: "light", tokens: {} },
+      connected: connection.connected,
+      path: "/",
+      host: {
+        sendFrame: (frame, onFrame) => connection.sendFrame(frame, onFrame),
+        isHttpRead: () => false,
+        request: (type, payload) => connection.request(type, payload),
+        subscribeHealth: () => () => {},
+        navigate: () => {},
+        close: () => connection.close(),
+      },
+    });
+    connection.start({ token: null, authMode: "none" });
+    return { port: app, connect: () => socketHandlers?.onOpen() };
   },
   startClipboard: (grant, { personAction }) => {
     const { broker: _broker, app, copied } = setupClipboard(
