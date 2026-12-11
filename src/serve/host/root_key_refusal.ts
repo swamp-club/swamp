@@ -20,13 +20,18 @@
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import { WorkspaceRegistry } from "../../domain/workspace/workspace_registry.ts";
 import type { HostedRegistryDeps } from "../../libswamp/workspace/hosted_registration.ts";
-import { readHostedRegistry } from "../../libswamp/workspace/hosted_roster.ts";
+import {
+  readHostedRegistry,
+  registryOfRead,
+} from "../../libswamp/workspace/hosted_roster.ts";
 import {
   importedWorkspaceName,
   realPathOrSelf,
 } from "../../libswamp/workspace/workspace_store.ts";
 import type { HostConfig } from "./host_config.ts";
 import { ROOT_WORKSPACE_NAME } from "./root_workspace.ts";
+
+export const ROOT_KEY_REMOVED = "root_key_removed";
 
 /** refuses a root: that host-root replaces, saying where that repo is served instead */
 export async function refuseRootKey(
@@ -40,9 +45,7 @@ export async function refuseRootKey(
   if (!config.hostRootOnly || root === null) return;
 
   const read = await readHostedRegistry(store);
-  const registry = read.kind === "read"
-    ? read.registry ?? WorkspaceRegistry.empty()
-    : WorkspaceRegistry.empty();
+  const registry = registryOfRead(read) ?? WorkspaceRegistry.empty();
   const real = await realPathOrSelf(root);
   const resolved = await Promise.all(
     registry.list().map(async (entry) => ({
@@ -55,32 +58,35 @@ export async function refuseRootKey(
 
   const opening =
     `${source} sets root: ${root}, but host-root is now the host's only root, at ${config.address}.`;
-  const resume = (name: string) =>
-    `resume it with swamp serve workspace resume ${name}, remove root: from ${source}, and point its clients at ${
+  // resume is a request to the running host, which starts only once root: is gone
+  const thenServe = (name: string) =>
+    `remove root: from ${source}, start the host, then run swamp serve workspace resume ${name} --server ${config.address} and point its clients at ${
       config.childAddress(name)
-    }`;
+    }.`;
   let advice: string;
   if (registered?.name === ROOT_WORKSPACE_NAME) {
     advice =
       `${root} is host-root's own folder, which already answers there: remove root: from ${source}.`;
   } else if (registered !== undefined) {
-    advice = `${root} is the workspace ${registered.name}: ${
-      resume(registered.name)
-    }.`;
+    advice = `${root} is already the workspace ${registered.name}: ${
+      thenServe(registered.name)
+    }`;
   } else {
     const name = importedWorkspaceName(registry, real);
-    advice =
+    advice = exists
+      ? ""
+      : `${root} does not exist: put the repo back there, or import it from where it is now instead. `;
+    advice +=
       `Register it with swamp workspace import "${root}" --name ${name}, ${
-        resume(name)
-      }.`;
-    if (!exists) {
-      advice +=
-        ` ${root} does not exist: put the repo back there, or import it from where it is now.`;
-    }
+        thenServe(name)
+      }`;
     if (read.kind === "unreadable") {
       advice +=
         ` The workspace registry could not be read (${read.reason}), so check swamp workspace list for it first.`;
     }
   }
-  throw markErrorPaths(new UserError(`${opening} ${advice}`), [root]);
+  throw markErrorPaths(
+    new UserError(`${opening} ${advice}`, ROOT_KEY_REMOVED),
+    [root],
+  );
 }

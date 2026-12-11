@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { join } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
 import {
@@ -25,7 +30,7 @@ import {
   type WorkspaceRegistryRepository,
 } from "../../domain/workspace/workspace_registry.ts";
 import { HostConfig } from "./host_config.ts";
-import { refuseRootKey } from "./root_key_refusal.ts";
+import { refuseRootKey, ROOT_KEY_REMOVED } from "./root_key_refusal.ts";
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const tempDir = await Deno.makeTempDir();
@@ -66,6 +71,15 @@ class MemoryRegistry implements WorkspaceRegistryRepository {
 
 const ADDRESS = "http://127.0.0.1:8080";
 
+function assertInOrder(message: string, parts: readonly string[]): void {
+  let from = 0;
+  for (const part of parts) {
+    const at = message.indexOf(part, from);
+    assert(at >= 0, `expected ${part} after position ${from} in: ${message}`);
+    from = at + part.length;
+  }
+}
+
 function config(
   dir: string,
   root: string | undefined,
@@ -85,6 +99,7 @@ async function refusal(
     () => refuseRootKey(cfg, { registry }),
     UserError,
   );
+  assertEquals(error.code, ROOT_KEY_REMOVED);
   return error.message;
 }
 
@@ -120,7 +135,16 @@ Deno.test("refuseRootKey: an unregistered repo gets the import command and its a
       message,
       `swamp workspace import "${root}" --name repo`,
     );
-    assertStringIncludes(message, "swamp serve workspace resume repo");
+    assertStringIncludes(
+      message,
+      `swamp serve workspace resume repo --server ${ADDRESS}`,
+    );
+    assertInOrder(message, [
+      "swamp workspace import",
+      "remove root: from host.yaml",
+      "start the host",
+      "swamp serve workspace resume",
+    ]);
     assertStringIncludes(message, `${ADDRESS}/w/repo`);
     assert(!message.includes("does not exist"));
   });
@@ -145,8 +169,16 @@ Deno.test("refuseRootKey: a registered repo is named and resumed, not imported",
     const registry = new MemoryRegistry();
     registry.add("infra", root);
     const message = await refusal(config(dir, root), registry);
-    assertStringIncludes(message, `${root} is the workspace infra`);
-    assertStringIncludes(message, "swamp serve workspace resume infra");
+    assertStringIncludes(message, `${root} is already the workspace infra`);
+    assertStringIncludes(
+      message,
+      `swamp serve workspace resume infra --server ${ADDRESS}`,
+    );
+    assertInOrder(message, [
+      "remove root: from host.yaml",
+      "start the host",
+      "swamp serve workspace resume",
+    ]);
     assertStringIncludes(message, `${ADDRESS}/w/infra`);
     assert(!message.includes("swamp workspace import"));
   });
@@ -210,6 +242,9 @@ Deno.test("refuseRootKey: a missing folder still refuses, and says it is missing
       message,
       `swamp workspace import "${root}" --name gone`,
     );
-    assertStringIncludes(message, `${root} does not exist`);
+    assertInOrder(message, [
+      `${root} does not exist`,
+      "swamp workspace import",
+    ]);
   });
 });

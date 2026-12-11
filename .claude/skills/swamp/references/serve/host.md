@@ -49,11 +49,13 @@ runs per state folder.
 
 `root:` is being removed. With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`,
 `swamp serve host` and `swamp serve host daemon enable` refuse a file that sets
-it, and `host-root` is the only root. Follow the refusal: import the repo with
-the `swamp workspace import` command it prints, resume it with
-`swamp serve workspace resume <name>`, delete `root:`, and point clients at
-`<address>/w/<name>`. A gated `daemon enable` writes the variable into the
-service's environment, which keeps it until `enable` runs again without it.
+it, and `host-root` is the only root. Follow the refusal in order: import the
+repo with the `swamp workspace import` command it prints, delete `root:`, start
+the host, then run `swamp serve workspace resume <name> --server <address>` and
+point clients at `<address>/w/<name>`. Resume needs the running host, so it
+always comes after the host starts. A gated `daemon enable` writes the variable
+into the service's environment, which keeps it until `enable` runs again without
+it.
 
 ## Secure the root
 

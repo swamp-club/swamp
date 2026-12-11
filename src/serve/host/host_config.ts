@@ -77,6 +77,7 @@ export interface HostConfigValueOrigin {
   readonly stateDir: string;
   /** what relative paths are taken from; absent, a relative path is refused */
   readonly baseDir?: string;
+  /** as HostConfigReading.hostRootOnly */
   readonly hostRootOnly?: boolean;
 }
 
