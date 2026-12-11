@@ -100,13 +100,13 @@ then writes it through `swamp serve` (State 5, team mode). Check
   (`swamp extension pull <type>`): v3 needs `@swamp/s3-datastore` or
   `@swamp/gcs-datastore` 2026.10.16.5 or later, and the latest is recommended.
   The bucket prefix must be new and empty.
-- **The repo already has records:** set up v2 on the bucket, as before.
-  `--format 3` refuses a repo with records. Moving it to v3 afterwards with
-  `swamp datastore migrate-v3` is early access: mention it only when the user
-  asks, never as the default. Its steps are `rehearse`, `cutover --to-prefix`,
-  then `finish` (`revert` before `finish` undoes a cutover). It needs the
-  extension at 2026.12.08.2 or later, and 2026.12.08.4 or later is recommended
-  for namespaced prefixes.
+- **The repo already has records:** `--format 3` refuses a repo with records, so
+  set up v2 on the bucket, then move it to v3 with `swamp datastore migrate-v3`:
+  `rehearse`, `cutover --to prefix=<new prefix>`, then `finish` (`revert` before
+  `finish` undoes a cutover). See
+  [../repo/references/migrate-v3.md](../repo/references/migrate-v3.md). Stay on
+  v2 only when the user asks for it. It needs the extension at 2026.12.08.2 or
+  later, and 2026.12.08.4 or later is recommended for namespaced prefixes.
 - **The user asks for v2:** use `--format 2` in place of `--format 3`.
 
 | Choice                      | Command                                                                                                                  |

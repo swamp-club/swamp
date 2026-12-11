@@ -1,8 +1,9 @@
 # Migrate a v2 Datastore to v3
 
-**Early access.** Tell the user it's early access before starting. A new, empty
-repository doesn't need this: `swamp datastore setup … --format 3` (or
-`repo init`, which defaults to v3) sets up v3 directly.
+A new, empty repository doesn't need this: `swamp datastore setup … --format 3`
+(or `repo init`, which defaults to v3) sets up v3 directly. For one with data,
+this is the normal route to v3. As good practice, have the user rehearse first
+and keep v2 until they've checked v3.
 
 ## Contents
 
