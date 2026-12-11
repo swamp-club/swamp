@@ -57,6 +57,7 @@ export const V2_EXCLUSION_REASONS = [
   "temp",
   "catalog",
   "catalog_writers",
+  "orphan_run_snapshot",
   "stream_directory",
   "always_local",
   "run_log",
@@ -466,6 +467,13 @@ const ROOT_EXCLUSIONS: Readonly<Record<string, V2RootEntry>> = {
     reason: "always_local",
     detail: "a Finder file",
   },
+  // a shared datastore's writer registry, which v2 keeps at its root
+  ".catalog-writers": {
+    kind: "excluded",
+    reason: "catalog_writers",
+    detail:
+      "the shared datastore's catalog writer registry, rebuilt from the data",
+  },
   ".catalog-export.json": {
     kind: "excluded",
     reason: "catalog",
@@ -622,4 +630,38 @@ export function classifyV2RootName(
     };
   }
   return undefined;
+}
+
+const RUN_SNAPSHOT =
+  /^workflows-evaluated\/runs\/([^/]+)\/evaluated-workflow\.yaml$/;
+const RUN_RECORD = /^workflow-runs\/[^/]+\/workflow-run-(.+)\.yaml$/;
+
+/**
+ * a run's snapshot is written before its record, so a run killed between the
+ * two leaves a snapshot no run names; v2 sweeps these, so they stay behind
+ */
+export function excludeOrphanRunSnapshots(
+  entries: readonly V2ManifestEntry[],
+): V2ManifestEntry[] {
+  const runs = new Set<string>();
+  for (const entry of entries) {
+    if (entry.moved?.kind !== "run_record") continue;
+    const id = RUN_RECORD.exec(entry.path)?.[1];
+    if (id !== undefined) runs.add(id);
+  }
+  return entries.map((entry) => {
+    if (entry.moved?.kind !== "run_snapshot") return entry;
+    const id = RUN_SNAPSHOT.exec(entry.path)?.[1];
+    if (id === undefined || runs.has(id)) return entry;
+    return {
+      path: entry.path,
+      excluded: {
+        reason: "orphan_run_snapshot",
+        detail:
+          `the snapshot of run ${id}, which no run record names; v2 sweeps these`,
+      },
+      fingerprint: entry.fingerprint,
+      ...(entry.sha256 !== undefined ? { sha256: entry.sha256 } : {}),
+    };
+  });
 }

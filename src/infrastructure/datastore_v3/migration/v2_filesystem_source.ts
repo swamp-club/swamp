@@ -35,6 +35,7 @@ import {
 import {
   classifyV2Path,
   classifyV2RootName,
+  excludeOrphanRunSnapshots,
   type V2DataCoordinates,
   type V2ExclusionReason,
   V2Manifest,
@@ -651,7 +652,7 @@ export async function walkV2Datastore(
     }
   }
   return {
-    manifest: V2Manifest.fromEntries(result),
+    manifest: V2Manifest.fromEntries(excludeOrphanRunSnapshots(result)),
     takenAtMs,
     filesRead,
     bytesRead,

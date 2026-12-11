@@ -55,6 +55,7 @@ import {
   startCheckFolder,
   startCheckWorkspaceLocation,
   startChooseHarness,
+  startCloseTask,
   type StartDeps,
   startHandOff,
   startHandOffTask,
@@ -71,6 +72,7 @@ import {
   startPickFolder,
   startPrepare,
   type StartPrepareEvent,
+  startReopenTask,
   startResume,
   startSaveSwampifyKickoff,
   startSaveTask,
@@ -80,6 +82,7 @@ import {
   type StartStatus,
   startStatus,
   type StartStatusEvent,
+  type StartTaskClosureEvent,
   startWorkspacePath,
   transcriptSignals,
 } from "./start.ts";
@@ -1224,6 +1227,7 @@ Deno.test("startListTasks: every task, newest first by when it was created", asy
       createdAt: "2026-10-03T09:00:00.000Z",
       launchedAt: null,
       briefFile: "tasks/2026-10-03-newest-task.md",
+      closedAt: null,
     });
   });
 });
@@ -1385,6 +1389,7 @@ Deno.test("startListWorkspaces: lists workspace repos newest first with their ta
         createdAt: "2026-03-01T00:00:00.000Z",
         launchedAt: null,
         briefFile: "tasks/2026-03-01-list-my-pods.md",
+        closedAt: null,
       }],
       enrolledTools: b.enrolledTools,
       createdAt: null,
@@ -3441,4 +3446,193 @@ Deno.test("createStartDeps: swamp's data and config folders follow SWAMP_HOME, s
   const unset = deps({ SWAMP_HOME: undefined, HOME: home });
   assertPathEquals(unset.dataDir, join(home, ".swamp"));
   assertPathEquals(unset.configDir, join(home, ".config", "swamp"));
+});
+
+async function registeredWorkspace(f: Fakes, name: string): Promise<string> {
+  const ws = startWorkspacePath(f.deps.dataDir, name);
+  await Deno.mkdir(ws, { recursive: true });
+  f.repos.add(ws);
+  f.tools.set(ws, []);
+  await f.deps.registry.update((r) =>
+    r.register({ name, path: ws, createdAt: "2026-10-11T00:00:00.000Z" })
+  );
+  return ws;
+}
+
+async function closure(
+  events: AsyncIterable<StartTaskClosureEvent>,
+): Promise<StartTaskClosureEvent> {
+  const all = await collect(events);
+  assertEquals(all.length, 1);
+  return all[0];
+}
+
+Deno.test("startCloseTask: finds the task by id across workspaces, and reopen clears the mark", async () => {
+  await withTempDir(async (dir) => {
+    const f = makeFakes(dir);
+    await registeredWorkspace(f, "misty-heron");
+    const ws = await registeredWorkspace(f, "quiet-otter");
+    const older = await newTask(f, ws, "list my pods");
+    const newer = await newTask(f, ws, "back up postgres");
+
+    const closed = await closure(
+      startCloseTask(ctx, f.deps, { taskId: newer }),
+    );
+    assertEquals(closed, {
+      kind: "completed",
+      data: {
+        taskId: newer,
+        workspace: "quiet-otter",
+        workspacePath: ws,
+        title: "back up postgres",
+        closedAt: "2026-10-03T10:00:00.000Z",
+      },
+    });
+    const tasks = await startListTasks(ctx, f.deps, { workspacePath: ws });
+    assertEquals(tasks.map((t) => [t.id, t.closedAt]), [
+      [older, null],
+      [newer, "2026-10-03T10:00:00.000Z"],
+    ]);
+
+    const reopened = await closure(
+      startReopenTask(ctx, f.deps, { taskId: newer }),
+    );
+    assert(reopened.kind === "completed");
+    assertEquals(reopened.data.closedAt, null);
+    assertEquals((await f.deps.sessions.load(ws, newer))?.closed, false);
+  });
+});
+
+Deno.test("startCloseTask: acts in the given workspace for the start server", async () => {
+  await withTempDir(async (dir) => {
+    const f = makeFakes(dir);
+    const ws = await registeredWorkspace(f, "quiet-otter");
+    const id = await newTask(f, ws, "list my pods");
+    const closed = await closure(
+      startCloseTask(ctx, f.deps, { taskId: id, workspacePath: ws }),
+    );
+    assert(closed.kind === "completed");
+    assertEquals(closed.data.workspace, "quiet-otter");
+    assertEquals((await f.deps.sessions.load(ws, id))?.closed, true);
+  });
+});
+
+Deno.test("startCloseTask: refuses an id that isn't a task id, and one no workspace holds", async () => {
+  await withTempDir(async (dir) => {
+    const f = makeFakes(dir);
+    await registeredWorkspace(f, "quiet-otter");
+    const bad = await closure(startCloseTask(ctx, f.deps, { taskId: "../x" }));
+    assert(bad.kind === "error");
+    assertEquals(bad.error.code, "invalid_task_id");
+    const missing = await closure(
+      startCloseTask(ctx, f.deps, { taskId: "no-such-task" }),
+    );
+    assert(missing.kind === "error");
+    assertEquals(missing.error.code, "task_missing");
+  });
+});
+
+Deno.test("startCloseTask: skips a registered workspace that is gone", async () => {
+  await withTempDir(async (dir) => {
+    const f = makeFakes(dir);
+    const gone = await registeredWorkspace(f, "gone");
+    f.repos.delete(gone);
+    const ws = await registeredWorkspace(f, "quiet-otter");
+    const id = await newTask(f, ws, "list my pods");
+    const closed = await closure(startCloseTask(ctx, f.deps, { taskId: id }));
+    assert(closed.kind === "completed");
+    assertEquals(closed.data.workspace, "quiet-otter");
+  });
+});
+
+Deno.test("startCloseTask: a task id in two workspaces needs --workspace", async () => {
+  await withTempDir(async (dir) => {
+    const f = makeFakes(dir);
+    const a = await registeredWorkspace(f, "misty-heron");
+    const b = await registeredWorkspace(f, "quiet-otter");
+    const id = await newTask(f, a, "list my pods");
+    const copy = (await f.deps.sessions.load(a, id))!.toData();
+    await f.deps.sessions.save(
+      StartSession.fromData({ ...copy, workspacePath: b }),
+    );
+    const ambiguous = await closure(
+      startCloseTask(ctx, f.deps, { taskId: id }),
+    );
+    assert(ambiguous.kind === "error");
+    assertEquals(ambiguous.error.code, "task_ambiguous");
+    const picked = await closure(
+      startCloseTask(ctx, f.deps, { taskId: id, workspaceName: "quiet-otter" }),
+    );
+    assert(picked.kind === "completed");
+    assertEquals((await f.deps.sessions.load(b, id))?.closed, true);
+    assertEquals((await f.deps.sessions.load(a, id))?.closed, false);
+  });
+});
+
+Deno.test("startCloseTask: converts an older workspace before closing its task", async () => {
+  await withTempDir(async (dir) => {
+    const f = makeFakes(dir);
+    const ws = await registeredWorkspace(f, "older");
+    await Deno.mkdir(join(ws, ".swamp", "start"), { recursive: true });
+    const legacy = StartSession.create(
+      "legacy-1",
+      ws,
+      new Date("2026-10-01T09:00:00.000Z"),
+    );
+    legacy.saveTask(StartTask.create("List my VPCs"));
+    const { briefFile: _none, ...data } = legacy.toData();
+    await Deno.writeTextFile(
+      join(ws, ".swamp", "start", "state.json"),
+      JSON.stringify({ schemaVersion: 1, session: data }),
+    );
+    const closed = await closure(
+      startCloseTask(ctx, f.deps, { taskId: "legacy-1" }),
+    );
+    assert(closed.kind === "completed");
+    assertEquals((await f.deps.sessions.load(ws, "legacy-1"))?.closed, true);
+  });
+});
+
+Deno.test("startResume: refuses a closed task, opening nothing", async () => {
+  await withTempDir(async (dir) => {
+    const f = makeFakes(dir);
+    const ws = await trustReady(f);
+    await collect(
+      startLaunch(ctx, f.deps, { workspacePath: ws, taskId: f.taskId! }),
+    );
+    await closure(
+      startCloseTask(ctx, f.deps, { taskId: f.taskId!, workspacePath: ws }),
+    );
+    const events = await collect(
+      startResume(ctx, f.deps, { workspacePath: ws, taskId: f.taskId! }),
+    );
+    const last = lastOf(events);
+    assert(last.kind === "error");
+    assertEquals(last.error.code, "task_closed");
+    assertEquals(f.opened.length, 1);
+  });
+});
+
+Deno.test("startOpenWorkspace: opens the newest open task, else the newest task", async () => {
+  await withTempDir(async (dir) => {
+    const f = makeFakes(dir);
+    const ws = await registeredWorkspace(f, "quiet-otter");
+    const older = await newTask(f, ws, "list my pods");
+    f.deps = { ...f.deps, now: () => new Date("2026-10-04T10:00:00.000Z") };
+    const newer = await newTask(f, ws, "back up postgres");
+    await closure(startCloseTask(ctx, f.deps, { taskId: newer }));
+    const open = async () =>
+      lastOf(
+        await collect(
+          startOpenWorkspace(ctx, f.deps, { workspaceName: "quiet-otter" }),
+        ),
+      );
+    const first = await open();
+    assert(first.kind === "completed");
+    assertEquals(first.data.taskId, older);
+    await closure(startCloseTask(ctx, f.deps, { taskId: older }));
+    const second = await open();
+    assert(second.kind === "completed");
+    assertEquals(second.data.taskId, newer);
+  });
 });

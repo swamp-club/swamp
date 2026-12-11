@@ -917,12 +917,33 @@ function unlaunchedStepLabel(step: TaskSummary["step"]): string {
  * 2026-09-01"), else "Not launched — writing" and the like.
  */
 export function taskStatusLabel(task: TaskSummary, now: Date): string {
+  if (task.closedAt) return closedLabel(task.closedAt, now);
   if (task.step === "launched") {
     const when = relativeTime(task.launchedAt, now);
     if (when === null) return "Launched";
     return when.isDate ? `Launched on ${when.text}` : `Launched ${when.text}`;
   }
   return `Not launched — ${unlaunchedStepLabel(task.step)}`;
+}
+
+/** "Closed 3 hours ago", or "Closed on 4 Oct" once it is a date. */
+export function closedLabel(
+  closedAt: string | null | undefined,
+  now: Date,
+): string {
+  const when = relativeTime(closedAt, now);
+  if (when === null) return "Closed";
+  return when.isDate ? `Closed on ${when.text}` : `Closed ${when.text}`;
+}
+
+/** The home list's two groups, each keeping the server's order. */
+export function splitClosedTasks(
+  tasks: readonly TaskSummary[],
+): { open: TaskSummary[]; closed: TaskSummary[] } {
+  return {
+    open: tasks.filter((t) => !t.closedAt),
+    closed: tasks.filter((t) => !!t.closedAt),
+  };
 }
 
 /**

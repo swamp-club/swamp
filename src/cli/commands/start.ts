@@ -25,11 +25,13 @@ import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
   createStartDeps,
   type SignedInState,
+  startCloseTask,
   startHandOffTask,
   startInspect,
   startLaunchTask,
   startListWorkspaces,
   startPrepare,
+  startReopenTask,
 } from "../../libswamp/start/start.ts";
 import { createCrossWorkspaceSearchDeps } from "../../libswamp/workspace/cross_workspace_search.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
@@ -281,6 +283,59 @@ async function inspectAction(options: AnyOptions, path: string[]) {
   });
   createStartRenderer(cliCtx.outputMode).inspection(data, options.workspace);
 }
+
+async function closureAction(
+  options: AnyOptions,
+  taskId: string,
+  action: "close" | "reopen",
+) {
+  const cliCtx = createContext(options as GlobalOptions, ["start", action]);
+  const ctx = createLibSwampContext({ logger: cliCtx.logger });
+  const deps = await buildDeps(false);
+  const input = {
+    taskId,
+    ...(options.workspace !== undefined
+      ? { workspaceName: options.workspace as string }
+      : {}),
+  };
+  await consumeStream(
+    action === "close"
+      ? startCloseTask(ctx, deps, input)
+      : startReopenTask(ctx, deps, input),
+    createStartRenderer(cliCtx.outputMode).closureHandlers(action),
+  );
+}
+
+const CLOSURE_WORKSPACE_OPTION_DESCRIPTION =
+  "Look for the task only in this workspace, e.g. when a copied workspace " +
+  "holds the same task id";
+
+export const startCloseCommand = new Command()
+  .description(
+    "Mark a task finished. It keeps its brief and history, is listed after " +
+      "open tasks, and can't be edited or launched until reopened",
+  )
+  .arguments("<task-id:string>")
+  .example(
+    "Close a task (`swamp start status` lists ids)",
+    "swamp start close 3f2c9a1e-0b6d-4c4e-9f1a-2d8e7b5c6a10",
+  )
+  .option("--workspace <name:string>", CLOSURE_WORKSPACE_OPTION_DESCRIPTION)
+  .action(async function (options: AnyOptions, taskId: string) {
+    await closureAction(options, taskId, "close");
+  });
+
+export const startReopenCommand = new Command()
+  .description("Reopen a closed task, returning it to where it was")
+  .arguments("<task-id:string>")
+  .example(
+    "Reopen a task",
+    "swamp start reopen 3f2c9a1e-0b6d-4c4e-9f1a-2d8e7b5c6a10",
+  )
+  .option("--workspace <name:string>", CLOSURE_WORKSPACE_OPTION_DESCRIPTION)
+  .action(async function (options: AnyOptions, taskId: string) {
+    await closureAction(options, taskId, "reopen");
+  });
 
 const WORKSPACE_OPTION_DESCRIPTION =
   "Open this registered workspace, wherever its folder is, instead of " +
@@ -597,4 +652,6 @@ export const startCommand = new Command()
   .action(async function (options: AnyOptions) {
     await runStart(options, ["start"]);
   })
-  .command("status", startStatusCommand);
+  .command("status", startStatusCommand)
+  .command("close", startCloseCommand)
+  .command("reopen", startReopenCommand);

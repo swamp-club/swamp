@@ -112,6 +112,10 @@ export interface MigrateV3BucketRead {
   readonly fetched: number;
   readonly droppedNoObject: number;
   readonly droppedFromCache: number;
+  /** indexed files gone from the bucket that the migration excludes anyway */
+  readonly missingNotMoved: readonly string[];
+  /** the prefix root has no v2 index, so it holds no v2 root data */
+  readonly rootIndexAbsent?: true;
   readonly indexDisagreements: number;
   readonly controlPlaneFiles: number;
   /** a rehearsal's read is advisory; it takes no lock */

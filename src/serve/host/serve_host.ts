@@ -77,6 +77,7 @@ import {
 } from "./workspace_reconciler.ts";
 import { RegistryProblemLog } from "./workspace_registration.ts";
 import { createWorkspaceRoster } from "./workspace_roster.ts";
+import { refuseRootKey } from "./root_key_refusal.ts";
 import { type RootWorkspace, SERVE_CONFIG_PATH } from "./root_workspace.ts";
 import {
   type HostedRegistryDeps,
@@ -199,12 +200,13 @@ async function startLocked(
   const { config, processPort, childEnv } = options;
   const rescanMs = options.rescanMs ?? DEFAULT_RESCAN_MS;
 
-  const tls = await checkHostConfig(config);
-  const rootWorkspace = config.root === null && options.rootWorkspace
+  const tls = await checkHostConfig(config, options.workspaceStore);
+  const namedRoot = config.hostRootOnly ? null : config.root;
+  const rootWorkspace = namedRoot === null && options.rootWorkspace
     ? await options.rootWorkspace()
     : null;
   if (rootWorkspace !== null) requireRootPlacement(config, rootWorkspace);
-  const root = config.root ?? rootWorkspace?.folder ?? null;
+  const root = namedRoot ?? rootWorkspace?.folder ?? null;
   const scan = await scanWorkspaces(config.stateDir);
   const repository = new HostedWorkspaceFileRepository(config.stateDir);
   const reads = await readWantedFiles(repository, scan);
@@ -417,7 +419,11 @@ export function rootNoAuthRefusal(
   // the root workspace has serve's default auth, which only its own serve.yaml changes
   return `${refusal}. The root workspace ${rootWorkspace.name} takes its auth from ${
     join(rootWorkspace.folder, SERVE_CONFIG_PATH)
-  }: set auth.mode there, or set root: in ${config.source} to a swamp repo of your own`;
+  }: set auth.mode there${
+    config.hostRootOnly
+      ? ""
+      : `, or set root: in ${config.source} to a swamp repo of your own`
+  }`;
 }
 
 export function noAuthAdmission(
@@ -490,8 +496,12 @@ function realPathSyncOrSelf(path: string): string {
 type HostTls = { cert: string; key: string } | Record<never, never>;
 
 /** refuses what a start refuses before it looks for a root workspace; resolves with the listener's TLS */
-export async function checkHostConfig(config: HostConfig): Promise<HostTls> {
+export async function checkHostConfig(
+  config: HostConfig,
+  store: Pick<HostedRegistryDeps, "registry">,
+): Promise<HostTls> {
   const tls = await readTls(config);
+  await refuseRootKey(config, store);
   if (config.root !== null) await requireRootRepo(config.root, config.source);
   if (config.oauthClient !== null) {
     // read only to refuse what each child would refuse; the value is dropped
@@ -511,7 +521,11 @@ export function requireRootPlacement(
   if (refusal === null) return;
   throw markErrorPaths(
     new UserError(
-      `The root workspace ${rootWorkspace.name} cannot be the host's root: ${refusal}. Set root: in ${config.source} to a swamp repo of your own.`,
+      `The root workspace ${rootWorkspace.name} cannot be the host's root: ${refusal}.${
+        config.hostRootOnly
+          ? ""
+          : ` Set root: in ${config.source} to a swamp repo of your own.`
+      }`,
     ),
     [rootWorkspace.folder],
   );
