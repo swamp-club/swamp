@@ -19,7 +19,15 @@
 
 import { UserError } from "../../../domain/errors.ts";
 import type { V2Manifest } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
-import { dirname, isAbsolute, join, resolve, SEPARATOR } from "@std/path";
+import {
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  SEPARATOR,
+} from "@std/path";
+import { V3_LOCAL_COPIES_DIR } from "../v3_datastore_binding.ts";
 import { FileLock, readLockFileState } from "../../persistence/file_lock.ts";
 import {
   environmentOf,
@@ -438,6 +446,28 @@ async function repoRootOf(
 }
 
 /**
+ * a migration's seed replicates to its run's target, which its repo's config
+ * does not name, so only a copy outside migrate-v3/ is placed by that config
+ */
+async function sidecarOfOtherDatastore(
+  db: string | undefined,
+  scope: SwampProcessScope,
+  probe: ProcessProbe,
+): Promise<boolean> {
+  if (db === undefined) return false;
+  const root = await repoRootOf(dirname(db), probe);
+  if (root === undefined || root === scope.repoDir) return false;
+  if (!relative(root, db).startsWith(join(".swamp", V3_LOCAL_COPIES_DIR))) {
+    return false;
+  }
+  const keys = await scope.datastoreKeysOf(root);
+  return keys !== undefined &&
+    !keys.some((key) =>
+      [...scope.datastoreKeys].some((own) => keysOverlap(own, key))
+    );
+}
+
+/**
  * keeps the processes that can write this repo's datastores; one that cannot
  * be placed counts, so the scan stays closed where it cannot see
  */
@@ -454,6 +484,9 @@ export async function processesInScope(
         ? await probe.realPath(db)
         : undefined;
       if (real !== undefined && scope.ownCommitsDbs.has(real)) continue;
+      // a sidecar writes only its copy's datastore, so its --db places it
+      if (!await sidecarOfOtherDatastore(real, scope, probe)) kept.push(row);
+      continue;
     }
     // a datastore named outside its repo's config cannot be placed by it
     if (/(?:^|\s)--datastore(?:=|\s)/.test(row.args)) {
