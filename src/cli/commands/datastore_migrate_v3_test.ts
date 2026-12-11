@@ -17,7 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { runDirOf } from "../../infrastructure/datastore_v3/migration/migration_runner.ts";
 import { Command } from "@cliffy/command";
 import { exists, walk } from "@std/fs";
 import { dirname, join, relative } from "@std/path";
@@ -115,6 +116,8 @@ async function withBucketRepo(
     namespace?: string;
     rootData?: boolean;
     noBucket?: boolean;
+    /** names its place itself, as an extension with no bucket does */
+    place?: boolean;
   } = {},
 ): Promise<void> {
   const typeName = `test-bucket-${crypto.randomUUID()}`;
@@ -175,6 +178,14 @@ async function withBucketRepo(
           datastoreControlPlaneStore: () =>
             remote.datastoreControlPlaneStore!(),
           listNamespaces: () => Promise.resolve(provider.namespaces ?? []),
+          ...(provider.place
+            ? {
+              migrationLocator: () => ({
+                id: "test:host/db/t/a",
+                display: "test://host/db/t/a",
+              }),
+            }
+            : {}),
         }) as never,
     });
     const markerPath = join(store.repoDir, ".swamp.yaml");
@@ -218,7 +229,7 @@ Deno.test("datastore migrate-v3: rehearse reads a bucket datastore through its p
     await assertRejects(
       () => migrateV3(["cutover", "--target", join(repoDir, "v3"), ...common]),
       Error,
-      "needs --to-prefix",
+      "needs --to",
     );
   });
 });
@@ -329,9 +340,26 @@ Deno.test("datastore migrate-v3: a bucket config that names no bucket refuses", 
           repoDir,
         ]),
       Error,
-      "config has no bucket set",
+      "declares no migrationLocator()",
     );
   }, { noBucket: true });
+});
+
+Deno.test("datastore migrate-v3: an extension that names its own place rehearses with no bucket, and the run records that place", async () => {
+  await withBucketRepo(async (repoDir) => {
+    const common = ["--repo-dir", repoDir, "--run", "place-run"];
+    await migrateV3(["rehearse", "--target", join(repoDir, "v3"), ...common]);
+    const run = JSON.parse(
+      await Deno.readTextFile(
+        join(repoDir, ".swamp", "migrate-v3", "place-run", "run.json"),
+      ),
+    );
+    assertEquals(run.source.identity.place, {
+      id: "test:host/db/t/a",
+      display: "test://host/db/t/a",
+    });
+    assertEquals(run.source.identity.locator, undefined);
+  }, { noBucket: true, place: true });
 });
 
 Deno.test("datastore migrate-v3: a namespace's migration refuses while the bucket root holds v2 data of its own", async () => {
@@ -438,7 +466,71 @@ Deno.test("datastore migrate-v3: finish refuses a run that switched no bucket da
         ...common,
       ]),
     Error,
-    "for a bucket datastore",
+    "for an extension datastore",
+  );
+});
+
+Deno.test("datastore migrate-v3: a filesystem datastore whose directories list is a default setup wrote rehearses, and a custom list still refuses", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+  ]);
+  const shipped = [
+    "definitions-evaluated",
+    "workflows-evaluated",
+    "data",
+    "outputs",
+    "workflow-runs",
+    "secrets",
+    "bundles",
+    "vault-bundles",
+    "audit",
+    "telemetry",
+    "logs",
+    "files",
+  ];
+  const write = (directories: string[]) =>
+    new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+      swampVersion: "test",
+      initializedAt: new Date(0).toISOString(),
+      datastore: {
+        type: "filesystem",
+        path: store.datastoreRoot,
+        directories,
+      },
+    } as never);
+  const rehearse = (run: string) =>
+    migrateV3([
+      "rehearse",
+      "--target",
+      join(store.repoDir, `v3-${run}`),
+      "--repo-dir",
+      store.repoDir,
+      "--run",
+      run,
+    ]);
+  await write([...shipped].reverse());
+  await rehearse("first");
+  // elsewhere, an older list kept auto-definitions and config in the checkout
+  const writeAt = (path: string, directories: string[]) =>
+    new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+      swampVersion: "test",
+      initializedAt: new Date(0).toISOString(),
+      datastore: { type: "filesystem", path, directories },
+    } as never);
+  const elsewhere = join(store.repoDir, "elsewhere");
+  await Deno.mkdir(elsewhere);
+  await writeAt(elsewhere, shipped);
+  const refused = await assertRejects(
+    () => rehearse("elsewhere"),
+    Error,
+    "an older default that keeps auto-definitions",
+  );
+  assertStringIncludes(refused.message, "config");
+  await write([...shipped, "my-own"]);
+  await assertRejects(
+    () => rehearse("custom"),
+    Error,
+    "directories or exclude",
   );
 });
 
@@ -495,6 +587,153 @@ Deno.test("datastore migrate-v3: after a cutover, the scan ignores this repo's o
   } finally {
     await Deno.remove(unrelated, { recursive: true });
   }
+});
+
+Deno.test("datastore migrate-v3: --to takes key=value pairs, refuses one without =, and refuses a key given twice with its alias", async () => {
+  await withBucketRepo(async (repoDir) => {
+    const common = ["--repo-dir", repoDir, "--run", "to-run"];
+    await migrateV3(["rehearse", "--target", join(repoDir, "v3"), ...common]);
+    await assertRejects(
+      () => migrateV3(["cutover", "--to", "novalue", ...common]),
+      Error,
+      "--to takes key=value",
+    );
+    await assertRejects(
+      () =>
+        migrateV3([
+          "cutover",
+          "--to",
+          "prefix=v3",
+          "--to-prefix",
+          "v4",
+          ...common,
+        ]),
+      Error,
+      "names prefix twice",
+    );
+  });
+});
+
+Deno.test("datastore migrate-v3: the cut-over names each subject that could run a model on v2 but cannot read its data on v3, with the grant that would keep it, applies nothing, and still succeeds when the list cannot be kept for finish", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+  ]);
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date(0).toISOString(),
+  });
+  const { accessGrantCommand } = await import("./access_grant.ts");
+  const grants = new Command()
+    .globalOption("--json", "JSON output")
+    .command("grant", accessGrantCommand);
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await grants.parse([
+      "grant",
+      "create",
+      "--subject",
+      "user:alice",
+      "--allow",
+      "run,read",
+      "--on",
+      "model:e1",
+      "--repo-dir",
+      store.repoDir,
+      "--json",
+    ]);
+  } finally {
+    console.log = originalLog;
+  }
+  const target = join(store.repoDir, "v3");
+  const common = ["--repo-dir", store.repoDir, "--run", "grants"];
+  await migrateV3(["rehearse", "--target", target, ...common]);
+  // a list that cannot be kept for finish must not fail a cut-over already made
+  await Deno.mkdir(
+    join(runDirOf(store.repoDir, "grants"), "grant-warnings.json"),
+    { recursive: true },
+  );
+  const printed: string[] = [];
+  const root = new Command()
+    .throwErrors()
+    .globalOption("--json", "JSON output")
+    .command(
+      "migrate-v3",
+      createDatastoreMigrateV3Command({ scan: noOtherSwamp }),
+    );
+  console.log = (line: string) => printed.push(line);
+  try {
+    await root.parse([
+      "migrate-v3",
+      "cutover",
+      "--target",
+      target,
+      ...common,
+      "--json",
+    ]);
+  } finally {
+    console.log = originalLog;
+  }
+  const cutover = JSON.parse(printed.join("\n")) as {
+    grantWarnings: { subject: string; pattern: string; command: string }[];
+  };
+  assertEquals(cutover.grantWarnings, [{
+    subject: "user:alice",
+    pattern: "e1",
+    command:
+      "swamp access grant create --subject user:alice --allow read --on data:e1",
+  }]);
+});
+
+Deno.test("datastore migrate-v3: revert of a run only rehearsed, or already reverted, says so as a state, not as a release limit", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+  ]);
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date(0).toISOString(),
+  });
+  const target = join(store.repoDir, "v3");
+  const common = ["--repo-dir", store.repoDir, "--run", "states"];
+  await migrateV3(["rehearse", "--target", target, ...common]);
+  await assertRejects(
+    () => migrateV3(["revert", ...common]),
+    Error,
+    "was only rehearsed, so there is nothing to revert",
+  );
+  await migrateV3(["cutover", "--target", target, ...common]);
+  await migrateV3(["revert", ...common]);
+  await assertRejects(
+    () => migrateV3(["revert", ...common]),
+    Error,
+    "is already reverted",
+  );
+});
+
+Deno.test("datastore migrate-v3: a --to key named like an Object member is read as a key, never as one already given", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+  ]);
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date(0).toISOString(),
+  });
+  const target = join(store.repoDir, "v3");
+  const common = ["--repo-dir", store.repoDir, "--run", "proto"];
+  await migrateV3(["rehearse", "--target", target, ...common]);
+  await assertRejects(
+    () =>
+      migrateV3([
+        "cutover",
+        "--target",
+        target,
+        "--to",
+        "constructor=x",
+        ...common,
+      ]),
+    Error,
+    "are for an extension datastore",
+  );
 });
 
 Deno.test("datastore migrate-v3: --server refuses every step before opening the repository (swamp-club#5707)", async () => {

@@ -383,28 +383,6 @@ export interface DatastoreSetupDeps {
   ) => Promise<BucketControlPlane>;
 }
 
-/** the move off an empty v3 datastore carries no control plane, so it never drops one */
-async function localPlaneLeftBehind(
-  repoDir: string,
-): Promise<DatastoreSetupEvent | undefined> {
-  const dir = swampPath(repoDir);
-  const keys = (await sourceControlKeys(dir)).carried;
-  if (keys.length === 0) return undefined;
-  return {
-    kind: "error",
-    error: {
-      code: "datastore_control_plane_not_carried",
-      message: `${
-        join(dir, "_control")
-      } holds ${keys.length} control-plane keys (${
-        keys.slice(0, 10).join(", ")
-      }${
-        keys.length > 10 ? ", …" : ""
-      }) that moving off this v3 datastore would leave behind. Moving them comes with v3 datastore migration; until then this repository stays on its v3 datastore. Nothing was changed.`,
-    },
-  };
-}
-
 const MOVE_OFF_V3_REFUSAL: DatastoreSetupEvent = {
   kind: "error",
   error: {
@@ -433,6 +411,8 @@ export async function* datastoreSetupFilesystem(
 ): AsyncIterable<DatastoreSetupEvent> {
   // the empty v3 datastore setup moves off stays locked until it has switched
   const held: { release?: () => Promise<void> } = {};
+  // moving off an empty v3: its .swamp/_control is carried, never dropped
+  let carryLocalPlane = false;
   try {
     yield* withGeneratorSpan(
       "swamp.datastore.setup",
@@ -459,12 +439,9 @@ export async function* datastoreSetupFilesystem(
             yield MOVE_OFF_V3_REFUSAL;
             return;
           }
-          const planeRefusal = await localPlaneLeftBehind(input.repoDir);
-          if (planeRefusal) {
-            yield planeRefusal;
-            return;
-          }
+          // nothing to migrate, but .swamp/_control still moves with the repo
           input = { ...input, skipMigration: true };
+          carryLocalPlane = true;
         }
 
         let targetEngine: DatastoreEngine | void = undefined;
@@ -703,6 +680,11 @@ export async function* datastoreSetupFilesystem(
           }
         }
 
+        if (carryLocalPlane && !fromOutgoingCache) {
+          const local = await gatherControlPlane([swampPath(input.repoDir)]);
+          if (local.source.size > 0) outgoingPlane = local.source;
+        }
+
         if (errors.length === 0 && outgoingPlane !== undefined) {
           const stamp = new Date().toISOString().replace(/[:.]/g, "-");
           const datastoreDir = freshNamespace
@@ -750,10 +732,13 @@ export async function* datastoreSetupFilesystem(
               kind: "warning",
               data: {
                 code: "control_plane_set_aside",
-                message:
-                  `The bucket's control plane replaced the local one, which was set aside at ${
-                    setAsidePlanes.join(" and ")
-                  }; nothing in it was merged or deleted.`,
+                message: `${
+                  carryLocalPlane
+                    ? "The local control plane was carried to the new datastore; its old copy"
+                    : "The bucket's control plane replaced the local one, which"
+                } was set aside at ${
+                  setAsidePlanes.join(" and ")
+                }; nothing in it was merged or deleted.`,
                 paths: [...setAsidePlanes],
               },
             };
@@ -1315,6 +1300,8 @@ export async function* datastoreSetupExtension(
 ): AsyncIterable<DatastoreSetupEvent> {
   // the empty v3 datastore setup moves off stays locked until it has switched
   const held: { release?: () => Promise<void> } = {};
+  // moving off an empty v3: its .swamp/_control is carried, never dropped
+  let carryLocalPlane = false;
   try {
     yield* withGeneratorSpan(
       "swamp.datastore.setup",
@@ -1341,12 +1328,9 @@ export async function* datastoreSetupExtension(
             yield MOVE_OFF_V3_REFUSAL;
             return;
           }
-          const planeRefusal = await localPlaneLeftBehind(input.repoDir);
-          if (planeRefusal) {
-            yield planeRefusal;
-            return;
-          }
+          // nothing to migrate, but .swamp/_control still moves with the repo
           input = { ...input, skipMigration: true };
+          carryLocalPlane = true;
         }
 
         await datastoreTypeRegistry.ensureTypeLoaded(input.type);
@@ -1661,7 +1645,7 @@ export async function* datastoreSetupExtension(
         }
         if (control !== undefined && control.source.size > 0) {
           if (
-            input.skipMigration || freshNamespace ||
+            (input.skipMigration && !carryLocalPlane) || freshNamespace ||
             !syncService?.controlPlaneStore
           ) {
             yield {
@@ -1706,7 +1690,11 @@ export async function* datastoreSetupExtension(
           }
         }
 
-        if (!input.skipMigration && !freshNamespace && syncService) {
+        // off an empty v3 nothing migrates, but its local plane is still carried
+        const planeOnly = carryLocalPlane && (control?.source.size ?? 0) > 0;
+        if (
+          (!input.skipMigration || planeOnly) && !freshNamespace && syncService
+        ) {
           yield { kind: "migrating" };
 
           // under managedConfig, instance-local state in .swamp/config (pulled
@@ -1721,7 +1709,7 @@ export async function* datastoreSetupExtension(
           // An in-repo tier may be joining a remote holding the team's config
           // tier: pull it first so the push never overwrites it. Any failure
           // stops setup.
-          if (role === "tier") {
+          if (role === "tier" && !planeOnly) {
             await deps.ensureDir(migrationDest);
             try {
               await runBoundedSync(
@@ -1764,12 +1752,19 @@ export async function* datastoreSetupExtension(
           if (errors.length === 0) {
             const config = { type: "filesystem" as const, path: migrationDest };
             // The catalog is a local index: never copied, rebuilt below.
-            const result = await deps.migrateData(
-              sourceDir,
-              migrationDest,
-              config,
-              [...migrationSkips, ...CATALOG_FILES],
-            );
+            const result = planeOnly
+              ? {
+                filesCopied: 0,
+                bytesCopied: 0,
+                directoriesMigrated: [],
+                errors: [],
+              }
+              : await deps.migrateData(
+                sourceDir,
+                migrationDest,
+                config,
+                [...migrationSkips, ...CATALOG_FILES],
+              );
             for (const error of result.errors) errors.push(error);
             if (result.errors.length > 0) onlyTimeouts = false;
             filesCopied = result.filesCopied;

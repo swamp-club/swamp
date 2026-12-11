@@ -17,6 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isCarriedControlKey } from "../../../domain/datastore/control_plane_carry.ts";
+import { FileSystemControlPlaneStore } from "../../persistence/fs_control_plane_store.ts";
+import { swampPath } from "../../persistence/paths.ts";
 import { basename, dirname, join, resolve, SEPARATOR } from "@std/path";
 import { planFloorCarry, refuseDroppedFloors } from "./version_floors.ts";
 import { exists } from "@std/fs";
@@ -41,7 +44,7 @@ import {
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { v3SharedCommitsDbPath } from "../v3_datastore.ts";
 import { readModelStateDir } from "../record_path_guard.ts";
-import { walkV2Datastore } from "./v2_filesystem_source.ts";
+import { type FollowedLink, walkV2Datastore } from "./v2_filesystem_source.ts";
 import {
   applyEmptySetAside,
   type EmptySetAsideRecord,
@@ -80,7 +83,10 @@ import {
   restoreMarker,
 } from "./bucket_freeze.ts";
 import type { DatastoreSyncService } from "../../../domain/datastore/datastore_sync_service.ts";
-import type { DatastoreProvider } from "../../../domain/datastore/datastore_provider.ts";
+import type {
+  DatastoreProvider,
+  MigrationLocator,
+} from "../../../domain/datastore/datastore_provider.ts";
 import { V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION } from "../../../domain/datastore/v3_hosting.ts";
 import {
   type BucketSwitchRecord,
@@ -126,6 +132,8 @@ export interface BucketSourceIdentity {
   readonly datastorePath: string;
   /** which bucket; a bucket extension's datastorePath is the checkout's, so it can't tell two apart */
   readonly locator?: BucketLocator;
+  /** where any extension's datastore is, from its provider; compared before locator */
+  readonly place?: MigrationLocator;
 }
 
 /** where a bucket is, from its provider config; never a credential */
@@ -288,6 +296,8 @@ export interface RehearsalReport {
   readonly buildMs: number;
   readonly verifyMs: number;
   readonly damage: V2DamageReport;
+  /** symbolic links followed as v2's reads would, never silently */
+  readonly followedLinks: readonly FollowedLink[];
 }
 
 export interface CutoverReport {
@@ -302,6 +312,7 @@ export interface CutoverReport {
   readonly freezeMs: number;
   readonly targetPath: string;
   readonly damage: V2DamageReport;
+  readonly followedLinks: readonly FollowedLink[];
 }
 
 export interface RevertReport {
@@ -527,9 +538,10 @@ async function buildAndVerify(
       signal,
     });
   });
-  // a bucket's control plane is the one read into its tree; the checkout's is a leftover
+  // the checkout's own plane moves too (a bucket keeps token secrets there);
+  // a key both hold with other bytes refuses: picking one could break tokens
   const control = await copyControlPlane(
-    setup.layout === "bucket" ? [join(setup.v2Root, CONTROL_PLANE_DIR)] : [
+    [
       ...new Set([
         join(setup.v2Root, CONTROL_PLANE_DIR),
         join(setup.repoDir, ".swamp", CONTROL_PLANE_DIR),
@@ -630,6 +642,7 @@ async function copyControlPlane(
     for await (const file of walkFiles(source)) {
       if (file.endsWith(".tmp")) continue;
       const key = file.slice(source.length + 1).split(SEPARATOR).join("/");
+      if (!isCarriedControlKey(key)) continue;
       if ((await Deno.lstat(file)).isSymlink) {
         throw markErrorPaths(
           new MigrationRefusedError(
@@ -643,10 +656,11 @@ async function copyControlPlane(
       const prior = written.get(key);
       if (prior !== undefined) {
         if (prior !== sha) {
-          throw new MigrationRefusedError(
-            `The control plane key ${key} differs between ${
-              sources.join(" and ")
-            }. Nothing was changed.`,
+          throw markErrorPaths(
+            new MigrationRefusedError(
+              `The control plane key ${key} has different bytes in the datastore and in this checkout (${file}), and swamp can't tell which is current. Move the stale copy aside and migrate again. Nothing was changed.`,
+            ),
+            [file],
           );
         }
         continue;
@@ -874,6 +888,7 @@ export async function rehearseMigration(
     buildMs,
     verifyMs,
     damage,
+    followedLinks: walk.followedLinks,
   };
 }
 
@@ -1313,6 +1328,7 @@ export async function cutOverMigration(
       freezeMs,
       targetPath: setup.targetPath,
       damage,
+      followedLinks: walk.followedLinks,
     };
   } catch (error) {
     if (done) throw error;
@@ -1497,7 +1513,7 @@ export async function revertMigration(
     run.state !== "setting_aside"
   ) {
     throw new MigrationRefusedError(
-      `Migration run ${runId} is ${run.state}; there is nothing to switch back.`,
+      nothingToRevert(runId, run.state),
     );
   }
   const stopped = await switchingRunOf(repoDir);
@@ -1707,6 +1723,7 @@ async function readBucketTree(
       : {}),
     ...(migrationNonce !== undefined ? { migrationNonce } : {}),
   });
+  await mergeCheckoutPlane(setup.repoDir, scratchDir);
   const treeSetup: MigrationSetup = {
     ...setup,
     v2Root: scratchDir,
@@ -1715,6 +1732,28 @@ async function readBucketTree(
     source: deps.source,
   };
   return { tree, treeSetup, scratchDir };
+}
+
+/**
+ * the checkout's own plane joins the bucket's in the tree, so the build and
+ * its manifest carry it; the freeze point, which a re-read compares with the
+ * bucket, was taken before and never holds it
+ */
+async function mergeCheckoutPlane(
+  repoDir: string,
+  scratchDir: string,
+): Promise<void> {
+  const local = new FileSystemControlPlaneStore(swampPath(repoDir));
+  const tree = new FileSystemControlPlaneStore(scratchDir);
+  for (const key of await local.list("")) {
+    if (key.endsWith(".tmp")) continue;
+    const bytes = await local.get(key);
+    // a key the bucket holds stays the bucket's; the build's copy refuses
+    // when the two differ
+    if (bytes !== null && await tree.get(key) === null) {
+      await tree.put(key, bytes);
+    }
+  }
 }
 
 export interface BucketRehearsalReport extends RehearsalReport {
@@ -2033,7 +2072,13 @@ const decodeBase64 = (text: string) =>
 const bytesEqual = (a: Uint8Array, b: Uint8Array) =>
   a.length === b.length && a.every((byte, i) => byte === b[i]);
 
+/**
+ * the floor is an @swamp/* release date, so another publisher's extension is
+ * not held to it: one that can't read through the marker refuses at the re-read
+ */
 function assertMigrationExtension(deps: BucketCutOverDeps): void {
+  const name = deps.extension.name ?? deps.source.identity.datastoreType;
+  if (!name.startsWith("@swamp/")) return;
   const version = deps.extension.version;
   if (version === undefined || !CalVer.isValid(version)) {
     throw new MigrationRefusedError(
@@ -2080,20 +2125,27 @@ export async function revertBucketRun(
     !isBucketSwitchState(run.state)
   ) {
     throw new MigrationRefusedError(
-      `Migration run ${run.runId} is ${run.state}; this release cannot revert it.`,
+      nothingToRevert(run.runId, run.state),
     );
   }
   const recorded = run.source!.identity;
-  if (recorded.locator === undefined || deps.identity.locator === undefined) {
+  const byPlace = recorded.place !== undefined &&
+    deps.identity.place !== undefined;
+  if (
+    !byPlace &&
+    (recorded.locator === undefined || deps.identity.locator === undefined)
+  ) {
     throw new MigrationRefusedError(
-      `Migration run ${run.runId} can't tell which bucket it froze: ${
-        recorded.locator === undefined ? "the run" : "this repository's config"
-      } names no bucket. Nothing was changed.`,
+      `Migration run ${run.runId} can't tell which datastore it froze: ${
+        recorded.locator === undefined && recorded.place === undefined
+          ? "the run"
+          : "this repository's config"
+      } names no place. Nothing was changed.`,
     );
   }
   if (
-    JSON.stringify(sortedIdentity(recorded)) !==
-      JSON.stringify(sortedIdentity(deps.identity))
+    JSON.stringify(sortedIdentity(recorded, byPlace)) !==
+      JSON.stringify(sortedIdentity(deps.identity, byPlace))
   ) {
     throw new MigrationRefusedError(
       `Migration run ${run.runId} froze ${
@@ -2170,7 +2222,15 @@ export async function revertBucketRun(
   return { runId: run.runId, restored: [], finishedCutover: true };
 }
 
-function sortedIdentity(identity: BucketSourceIdentity) {
+function sortedIdentity(identity: BucketSourceIdentity, byPlace: boolean) {
+  if (byPlace) {
+    return {
+      datastoreType: identity.datastoreType,
+      namespace: identity.namespace ?? null,
+      datastorePath: identity.datastorePath,
+      place: identity.place?.id ?? null,
+    };
+  }
   return {
     datastoreType: identity.datastoreType,
     namespace: identity.namespace ?? null,
@@ -2184,7 +2244,9 @@ function sortedIdentity(identity: BucketSourceIdentity) {
 
 function describeIdentity(identity: BucketSourceIdentity): string {
   return `${identity.datastoreType} ${
-    identity.locator === undefined
+    identity.place !== undefined
+      ? identity.place.display
+      : identity.locator === undefined
       ? identity.datastorePath
       : `${identity.locator.bucket}${
         identity.locator.prefix ? `/${identity.locator.prefix}` : ""
@@ -2198,4 +2260,15 @@ export async function readMigrationRun(
 ): Promise<MigrationRunRecord | undefined> {
   assertRunId(runId);
   return await readRun(repoDir, runId);
+}
+
+/** a run in a state revert has nothing to undo for, said as a state, not a limit */
+function nothingToRevert(runId: string, state: string): string {
+  if (state === "rehearsed") {
+    return `Migration run ${runId} was only rehearsed, so there is nothing to revert. Nothing was changed.`;
+  }
+  if (state === "reverted") {
+    return `Migration run ${runId} is already reverted. Nothing was changed.`;
+  }
+  return `Migration run ${runId} is ${state}, which revert does not undo. Nothing was changed.`;
 }

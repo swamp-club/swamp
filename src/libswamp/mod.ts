@@ -2212,6 +2212,7 @@ export {
   type MigrateIndexResult,
 } from "./datastores/migrate_index.ts";
 export {
+  bucketCutoverNextSteps,
   datastoreMigrateV3,
   type MigrateV3Action,
   type MigrateV3BucketRead,

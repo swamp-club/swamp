@@ -20,9 +20,11 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { join, resolve } from "@std/path";
 import {
+  DARWIN_LSOF,
   describeProcesses,
   FreezeRefusedError,
   listProcessRows,
+  maskSecrets,
   otherSwampProcesses,
   parseProcessTable,
   parseWindowsProcessList,
@@ -555,6 +557,29 @@ Deno.test("processesInScope: an argument value ps cut at a space is unplaced, an
   assertEquals(kept.map((r) => r.pid), [1, 2, 3]);
 });
 
+Deno.test("processesInScope: an extension datastore keyed by its place overlaps a place nested in it by /-segments on every OS, never a sibling", async () => {
+  const kept = await processesInScope(
+    [
+      row(1, "swamp data put x"), // the same tenant's namespace a
+      row(2, "swamp data put y"), // namespace b beside it
+      row(3, "swamp data put z"), // the whole tenant, which holds a
+    ],
+    {
+      ...scopeFor({
+        [at("same")]: ["place|mongodb:h/db/t/a"],
+        [at("beside")]: ["place|mongodb:h/db/t/b"],
+        [at("tenant")]: ["place|mongodb:h/db/t"],
+      }),
+      datastoreKeys: new Set(["place|mongodb:h/db/t/a"]),
+    },
+    scopeProbe(
+      { 1: at("same"), 2: at("beside"), 3: at("tenant") },
+      [at("same"), at("beside"), at("tenant")],
+    ),
+  );
+  assertEquals(kept.map((r) => r.pid), [1, 3]);
+});
+
 Deno.test("otherSwampProcesses: an agent's audit hook, a version check and help write no datastore and are not counted; a writer, and a command that only names audit record, still are (swamp-club#5705)", () => {
   const table = `
   200   100  1000 swamp datastore migrate-v3 revert
@@ -571,4 +596,156 @@ Deno.test("otherSwampProcesses: an agent's audit hook, a version check and help 
   const found = otherSwampProcesses(parseProcessTable(table), 200)
     .map((row) => row.pid);
   assertEquals(found, [220, 221, 222, 223]);
+});
+
+Deno.test("processesInScope: another repo's replication sidecar on another datastore does not count, placed by its --db; this repo's seed, a seed elsewhere, a twin's sidecar, an unplaced one and a writer here do", async () => {
+  const copy = (repo: string, ...rest: string[]) =>
+    join(repo, ".swamp", ...rest, "commits.db");
+  const sidecar = (pid: number, db: string) =>
+    row(pid, `swamp __swamp_v3_replication_supervisor --db ${db}`);
+  const kept = await processesInScope(
+    [
+      sidecar(20, copy(at("other"), "_datastore_v3_copies", "a1")),
+      sidecar(
+        21,
+        copy(
+          at("mine"),
+          "migrate-v3",
+          "main",
+          "seed",
+          "checkout",
+          ".swamp",
+          "_datastore_v3_copies",
+          "b2",
+        ),
+      ),
+      sidecar(
+        22,
+        copy(
+          at("other"),
+          "migrate-v3",
+          "main",
+          "seed",
+          "checkout",
+          ".swamp",
+          "_datastore_v3_copies",
+          "c3",
+        ),
+      ),
+      sidecar(23, copy(at("twin"), "_datastore_v3_copies", "d4")),
+      sidecar(24, join(resolve("/tmp"), "nowhere", "commits.db")),
+      sidecar(25, copy(at("broken"), "_datastore_v3_copies", "e5")),
+      row(26, "swamp model method run y"),
+    ],
+    scopeFor({
+      [at("other")]: ["bucket|bucket|elsewhere"],
+      [at("twin")]: ["bucket|bucket|v2"],
+      [at("broken")]: undefined,
+    }),
+    scopeProbe({ 26: at("mine") }, [
+      at("mine"),
+      at("other"),
+      at("twin"),
+      at("broken"),
+    ]),
+  );
+  assertEquals(kept.map((r) => r.pid), [21, 22, 23, 24, 25, 26]);
+});
+
+Deno.test("processesInScope: on an extension datastore, another repo's sidecar or serve on another place does not count, and one sharing this place does, by --db or by working directory", async () => {
+  const sidecar = (pid: number, repo: string) =>
+    row(
+      pid,
+      `swamp __swamp_v3_replication_supervisor --db ${
+        join(repo, ".swamp", "_datastore_v3_copies", "k", "commits.db")
+      }`,
+    );
+  const kept = await processesInScope(
+    [
+      sidecar(30, at("elsewhere")), // another tenant namespace's copy
+      row(31, "swamp serve --no-schedule"), // a serve on another place
+      sidecar(32, at("sharing")), // a copy of this very datastore
+      row(33, "swamp serve --no-schedule"), // a serve on this very datastore
+      row(34, "swamp serve --no-schedule"), // a serve on a type never loaded here
+    ],
+    {
+      ...scopeFor({
+        [at("elsewhere")]: ["place|mongodb:h/db/t/b"],
+        [at("sharing")]: ["place|mongodb:h/db/t/a"],
+        [at("othertype")]: ["type|@swamp/s3-datastore"],
+      }),
+      datastoreKeys: new Set(["place|mongodb:h/db/t/a"]),
+    },
+    scopeProbe(
+      { 31: at("elsewhere"), 33: at("sharing"), 34: at("othertype") },
+      [
+        at("elsewhere"),
+        at("sharing"),
+        at("othertype"),
+      ],
+    ),
+  );
+  assertEquals(kept.map((r) => r.pid), [32, 33]);
+});
+
+const SECRETS = [
+  "2d81e02c94eab73bb53cde60142f119ebba30784d1348db55d418494d1203402",
+  "340a94af30738e41c35de2729f52ee9d7379ddf3d35918cff58e96255684f5db",
+  "hunter2-pw",
+  "s3cr3t-value",
+  "key-material",
+];
+
+Deno.test("describeProcesses: a refusal naming other processes never shows a token, password, secret or key from their command lines", () => {
+  const described = describeProcesses([
+    {
+      pid: 1,
+      ppid: 0,
+      args: `swamp worker connect ws://h:1 --token w1.${
+        SECRETS[0]
+      } --server-token wop.${SECRETS[1]} --label pool=w`,
+    },
+    {
+      pid: 2,
+      ppid: 0,
+      args: `MONGO_PASSWORD=${SECRETS[2]} swamp serve --client-secret=${
+        SECRETS[3]
+      } --signing-key ${SECRETS[4]}`,
+    },
+    {
+      pid: 3,
+      ppid: 0,
+      args: `swamp data list --server mongodb://alice:${SECRETS[2]}@h/db`,
+    },
+  ]);
+  for (const secret of SECRETS) {
+    assertEquals(described.includes(secret), false, secret);
+  }
+  assertEquals(described.includes("swamp worker connect"), true);
+  assertEquals(described.includes("--label pool=w"), true);
+  assertEquals(
+    maskSecrets("swamp model method run e1 --input run=echo"),
+    "swamp model method run e1 --input run=echo",
+  );
+});
+
+Deno.test("processesInScope: the macOS working-directory probe names lsof by its full path, so a trimmed PATH still places processes", () => {
+  assertEquals(DARWIN_LSOF, "/usr/sbin/lsof");
+});
+
+Deno.test("describeProcesses: a running worker is named with how to migrate a served datastore, and other processes get no such note", () => {
+  const worker = describeProcesses([
+    { pid: 7, ppid: 1, args: "swamp worker connect ws://h:1 --token w1.x" },
+  ]);
+  assertEquals(
+    worker.includes(
+      "stop its workers and serve, migrate, then start serve and restart each worker with the same command and --cache-dir",
+    ),
+    true,
+  );
+  assertEquals(
+    describeProcesses([{ pid: 8, ppid: 1, args: "swamp data list" }])
+      .includes("restart each worker"),
+    false,
+  );
 });

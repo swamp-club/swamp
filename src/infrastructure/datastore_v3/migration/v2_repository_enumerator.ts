@@ -113,6 +113,14 @@ export function v2PendingVersions(catalogPath: string): Set<string> {
     throw error;
   }
   try {
+    // a catalog an older swamp wrote, never opened since, predates pending
+    // versions, so it holds none
+    const columns = db.prepare("PRAGMA table_info(catalog)").all() as {
+      name: string;
+    }[];
+    if (!columns.some((column) => column.name === "is_pending")) {
+      return new Set();
+    }
     const rows = db.prepare(
       "SELECT type_normalized, model_id, data_name, version FROM catalog WHERE is_pending = 1",
     ).all() as {

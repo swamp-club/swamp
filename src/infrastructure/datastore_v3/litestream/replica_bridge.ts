@@ -611,6 +611,26 @@ export class ReplicaBridge {
   }
 }
 
+/** the identity, or undefined when none was made yet; never makes one */
+export async function readReplicaIdentity(
+  controlPlane: Pick<WritableDatastoreControlPlaneStore, "get">,
+): Promise<string | undefined> {
+  const bytes = await controlPlane.get(REPLICA_IDENTITY_KEY);
+  if (bytes === null) return undefined;
+  let parsed: { id?: unknown };
+  try {
+    parsed = JSON.parse(decoder.decode(bytes)) as { id?: unknown };
+  } catch {
+    parsed = {};
+  }
+  if (typeof parsed?.id !== "string" || parsed.id === "") {
+    throw new ReplicaBridgeError(
+      `_control/${REPLICA_IDENTITY_KEY} does not name an identity`,
+    );
+  }
+  return parsed.id;
+}
+
 /**
  * the datastore's identity for its lineages, the same on every machine; made
  * once, by whichever process first finds none
@@ -618,17 +638,7 @@ export class ReplicaBridge {
 export async function ensureReplicaIdentity(
   controlPlane: WritableDatastoreControlPlaneStore,
 ): Promise<string> {
-  const read = async () => {
-    const bytes = await controlPlane.get(REPLICA_IDENTITY_KEY);
-    if (bytes === null) return undefined;
-    const parsed = JSON.parse(decoder.decode(bytes)) as { id?: unknown };
-    if (typeof parsed.id !== "string" || parsed.id === "") {
-      throw new ReplicaBridgeError(
-        `_control/${REPLICA_IDENTITY_KEY} does not name an identity`,
-      );
-    }
-    return parsed.id;
-  };
+  const read = () => readReplicaIdentity(controlPlane);
   const existing = await read();
   if (existing !== undefined) return existing;
   await controlPlane.putIfAbsent(

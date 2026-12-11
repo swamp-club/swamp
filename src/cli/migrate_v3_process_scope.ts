@@ -35,6 +35,9 @@ import {
 import { v3CommitsDbPath } from "../infrastructure/datastore_v3/v3_datastore.ts";
 import { v3DatastoreConfigOf } from "../infrastructure/datastore_v3/v3_repo_context.ts";
 import { resolveDatastoreConfig } from "./resolve_datastore.ts";
+import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
+import { resolveCustomProvider } from "../infrastructure/persistence/datastore_global_lock.ts";
+import { migrationLocatorOf } from "../infrastructure/datastore_v3/migration/migration_locator.ts";
 
 /** a path not created yet resolves through its nearest existing parent */
 async function canonical(path: string): Promise<string> {
@@ -58,6 +61,10 @@ function bucketKey(bucket: unknown, prefix: unknown): string | undefined {
   return `bucket|${bucket}|${(prefix ?? "").replace(/^\/+|\/+$/g, "")}`;
 }
 
+function placeKey(id: string): string {
+  return `place|${id}`;
+}
+
 async function configOf(repoDir: string): Promise<DatastoreConfig> {
   const marker = await new RepoMarkerRepository().read(
     RepoPath.create(repoDir),
@@ -71,7 +78,15 @@ async function keysOf(
 ): Promise<string[]> {
   if (isCustomDatastoreConfig(config)) {
     const key = bucketKey(config.config.bucket, config.config.prefix);
-    return key === undefined ? [] : [key];
+    // both forms: another checkout may name the same bucket only by its place
+    const place = migrationLocatorOf(
+      await resolveCustomProvider(config),
+      config.type,
+    );
+    return [
+      ...(key !== undefined ? [key] : []),
+      ...(place !== undefined ? [placeKey(place.id)] : []),
+    ];
   }
   return [`fs|${await canonical(resolve(repoDir, config.path))}`];
 }
@@ -103,7 +118,28 @@ async function writtenKeysOf(
       config.bucket ?? datastore.bucket,
       config.prefix ?? datastore.prefix,
     );
-    return key === undefined ? undefined : [key];
+    if (typeof datastore.type !== "string") {
+      return key !== undefined ? [key] : undefined;
+    }
+    // another backend is placed by its extension's locator; a type this
+    // process never loaded is not this repo's, so it can share no datastore
+    const typeInfo = datastoreTypeRegistry.get(datastore.type);
+    if (typeInfo?.createProvider === undefined) {
+      return key !== undefined ? [key] : [`type|${datastore.type}`];
+    }
+    let place: ReturnType<typeof migrationLocatorOf>;
+    try {
+      place = migrationLocatorOf(
+        typeInfo.createProvider(config),
+        String(datastore.type),
+      );
+    } catch {
+      place = undefined;
+    }
+    if (key !== undefined) {
+      return place === undefined ? [key] : [key, placeKey(place.id)];
+    }
+    return place === undefined ? undefined : [placeKey(place.id)];
   } catch {
     return undefined;
   }
@@ -119,10 +155,12 @@ export async function migrationProcessScope(
   const datastoreKeys = new Set(await keysOf(root, config));
   const run = await readMigrationRun(root, runId).catch(() => undefined);
   const source = run?.source?.identity;
-  const sourceKey = source === undefined
-    ? undefined
-    : bucketKey(source.locator?.bucket, source.locator?.prefix);
-  if (sourceKey !== undefined) datastoreKeys.add(sourceKey);
+  const sourceBucket = bucketKey(
+    source?.locator?.bucket,
+    source?.locator?.prefix,
+  );
+  if (sourceBucket !== undefined) datastoreKeys.add(sourceBucket);
+  if (source?.place !== undefined) datastoreKeys.add(placeKey(source.place.id));
   if (run?.source === undefined && run?.v2Root !== undefined) {
     datastoreKeys.add(`fs|${await canonical(run.v2Root)}`);
   }

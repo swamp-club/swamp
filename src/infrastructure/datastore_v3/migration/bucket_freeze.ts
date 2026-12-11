@@ -25,7 +25,10 @@ import {
   type LockInfo,
   lockStillNames,
 } from "../../../domain/datastore/distributed_lock.ts";
-import { missingV3Capabilities } from "../../../domain/datastore/v3_hosting.ts";
+import {
+  bridgesV3Replica,
+  missingV3Capabilities,
+} from "../../../domain/datastore/v3_hosting.ts";
 import { getSwampLogger } from "../../logging/logger.ts";
 import { hostnameOf, localProcess } from "../process_identity.ts";
 import { assertV3BucketExtensionVersion } from "../../persistence/datastore_extension_version.ts";
@@ -471,6 +474,16 @@ export async function clearMigrationMarker(
 
 function refuseExtension(deps: BucketFreezeDeps): void {
   const missing = missingV3Capabilities(deps.provider);
+  // without a bucket replica, nothing but a kept v2 lock stops an old binary
+  // writing v2 after the switch
+  if (
+    bridgesV3Replica(deps.provider) &&
+    typeof deps.provider.createLock(deps.datastorePath, {
+        lockKey: GLOBAL_LOCK_KEY,
+      }).retain !== "function"
+  ) {
+    missing.push("a lock that can be retained (retain())");
+  }
   if (missing.length > 0) {
     throw new FreezeRefusedError(
       `The ${deps.datastoreType} datastore extension can't be migrated: it lacks ${

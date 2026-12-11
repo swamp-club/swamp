@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { walk } from "@std/fs";
 import { dirname, join, relative } from "@std/path";
 import { parse } from "@std/yaml";
@@ -251,7 +256,16 @@ async function seedIdOf(w: World): Promise<string | undefined> {
     ?.seedAndSwitch?.seed?.seedId;
 }
 
-function cutOver(w: World, recheckScope = () => Promise.resolve()) {
+function cutOver(
+  w: World,
+  recheckScope: (nonce: string) => Promise<void> = () => Promise.resolve(),
+  to: BucketSwitchTarget = TO,
+  // cut-over logic is tested on every OS; hosting is tested apart
+  platform: { readonly os: string; readonly arch: string } = {
+    os: "linux",
+    arch: "x86_64",
+  },
+) {
   return bucketCutOver(
     w.setup,
     w.deps,
@@ -267,10 +281,11 @@ function cutOver(w: World, recheckScope = () => Promise.resolve()) {
         },
         service: w.deps.service,
       },
-      to: TO,
+      to,
       v3Provider: w.v3Provider,
       recheckScope,
       seedForTesting: w.seed,
+      platform,
     },
     { signal: signal() },
   );
@@ -471,4 +486,118 @@ Deno.test("bucketCutOver: a .swamp.yaml in the older form, bucket and prefix bes
   assertEquals(raw.datastore.prefix, "v3");
   assertEquals(raw.datastore.format, 3);
   assertEquals(raw.datastore.config, undefined);
+});
+
+Deno.test("bucketCutOver: the scope check under the freeze reads with the run's own nonce, which the migration marker carries", async () => {
+  await using w = await world();
+  await rehearse(w);
+  let seen: string | undefined;
+  let marked: string | undefined;
+  await cutOver(w, async (nonce) => {
+    seen = nonce;
+    marked = (await w.v2Marker() as { migrating?: { nonce?: string } })
+      ?.migrating?.nonce;
+  });
+  assertEquals(typeof seen, "string");
+  assertEquals(seen, marked);
+});
+
+Deno.test("bucketCutOver: a v2 datastore under swamp's own namespace is seeded and switched solo, and revert puts its namespace back in .swamp.yaml", async () => {
+  await using w = await world();
+  const yaml = join(w.setup.repoDir, ".swamp.yaml");
+  await Deno.writeTextFile(
+    yaml,
+    (await Deno.readTextFile(yaml)).trimEnd() + "\n  namespace: team\n",
+  );
+  const seeded: (string | undefined)[] = [];
+  const seed = w.seed;
+  w.seed = ((input: Parameters<typeof seed>[0]) => {
+    seeded.push((input.target as { namespace?: string }).namespace);
+    return seed(input);
+  }) as typeof seed;
+  await rehearse(w);
+  await cutOver(w);
+  assertEquals(seeded, [undefined]);
+  assertEquals(
+    (await w.repoConfig() as { namespace?: string }).namespace,
+    undefined,
+  );
+  await revertMigration(w.setup.repoDir, w.setup.runId, {
+    scan: () => Promise.resolve([]),
+    bucket: {
+      markerStore: w.deps.markerStore,
+      identity: w.deps.source.identity,
+      provider: w.deps.provider,
+      datastorePath: w.deps.datastorePath,
+      switchContext: {
+        source: w.source,
+        service: w.deps.service,
+        v3Provider: w.v3Provider,
+        discardV3Commits: true,
+        inspectV3ForTesting: () =>
+          Promise.resolve({
+            restored: true,
+            commitsPast: 0,
+            liveServes: [],
+            restoreMs: 1,
+          }),
+      },
+    },
+  });
+  assertEquals(
+    (await w.repoConfig() as { namespace?: string }).namespace,
+    "team",
+  );
+});
+
+Deno.test("bucketCutOver: .swamp.yaml takes each --to value as the extension seeded it, not as typed, and a new bucket alone takes its empty prefix", async () => {
+  {
+    await using w = await world();
+    (w.deps.provider as { migrationTargetConfig?: unknown })
+      .migrationTargetConfig = (to: Record<string, string>) => ({
+        ...w.source.config,
+        prefix: to.prefix.toLowerCase(),
+      });
+    await rehearse(w);
+    await cutOver(w, undefined, { prefix: "V3" });
+    assertEquals((await w.repoConfig()).config?.prefix, "v3");
+  }
+  {
+    await using w = await world();
+    await rehearse(w);
+    await cutOver(w, undefined, { bucket: "bucket-y" });
+    const config = (await w.repoConfig()).config as {
+      bucket?: string;
+      prefix?: string;
+    };
+    assertEquals(config.bucket, "bucket-y");
+    assertEquals(config.prefix, "");
+  }
+});
+
+Deno.test("bucketCutOver: a .swamp.yaml prefix written with slashes still names the datastore being migrated", async () => {
+  await using w = await world();
+  const yaml = join(w.setup.repoDir, ".swamp.yaml");
+  await Deno.writeTextFile(
+    yaml,
+    (await Deno.readTextFile(yaml)).replace("prefix: v2", "prefix: /v2/"),
+  );
+  await rehearse(w);
+  await cutOver(w);
+  assertEquals((await w.repoConfig()).config?.prefix, "v3");
+});
+
+Deno.test("bucketCutOver: where v3 cannot be hosted, the cut-over refuses before the freeze and v2 is left as it was", async () => {
+  await using w = await world();
+  await rehearse(w);
+  const marker = await w.v2Marker();
+  const refused = await assertRejects(
+    () => cutOver(w, undefined, TO, { os: "windows", arch: "x86_64" }),
+    Error,
+    "cannot host a v3 datastore here",
+  );
+  assertStringIncludes(refused.message, "Nothing was changed");
+  assertEquals(await w.v2Marker(), marker);
+  assertEquals(await w.lockFree(), true);
+  assertEquals((await w.repoConfig()).format, undefined);
 });

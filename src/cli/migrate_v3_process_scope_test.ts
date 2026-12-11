@@ -98,7 +98,7 @@ Deno.test("migrationProcessScope: another repo's datastore is read as written, a
           "datastore:\n  type: '@acme/store'\n  config:\n    region: x\n",
         ),
       ),
-      undefined,
+      ["type|@acme/store"],
     );
     assertEquals(
       await keys(
@@ -158,6 +158,92 @@ Deno.test("migrationProcessScope: a repo whose own datastore names no bucket bui
         Error,
         "no datastore key",
       );
+    } finally {
+      datastoreTypeRegistry.invalidateType(type);
+    }
+  });
+});
+
+Deno.test("migrationProcessScope: another repo on an extension datastore is placed by its extension's locator, the same place shared or not; a type this process has not loaded is placed apart by its type", async () => {
+  await withRepos(async (root, mine) => {
+    const type = `test-place-${crypto.randomUUID()}`;
+    datastoreTypeRegistry.register({
+      type,
+      name: "Placed",
+      description: "names its place itself",
+      isBuiltIn: false,
+      createProvider: (config) =>
+        ({
+          resolveDatastorePath: (repo: string) => join(repo, ".store"),
+          migrationLocator: () => ({
+            id: `test:h/db/t/${String(config.namespace)}`,
+            display: `test://h/db/t/${String(config.namespace)}`,
+          }),
+        }) as never,
+    });
+    try {
+      const scope = await migrationProcessScope(mine, "run");
+      const keysAt = async (name: string, namespace: string, at = type) =>
+        await scope.datastoreKeysOf(
+          await otherRepo(
+            root,
+            name,
+            `datastore:\n  type: '${at}'\n  config:\n    namespace: ${namespace}\n`,
+          ),
+        );
+      assertEquals(await keysAt("a", "a"), ["place|test:h/db/t/a"]);
+      assertEquals(await keysAt("also-a", "a"), ["place|test:h/db/t/a"]);
+      assertEquals(await keysAt("b", "b"), ["place|test:h/db/t/b"]);
+      // another type, which cannot be this repo's datastore, is placed apart
+      const unloaded = `@unloaded/${crypto.randomUUID()}`;
+      assertEquals(await keysAt("unloaded", "a", unloaded), [
+        `type|${unloaded}`,
+      ]);
+    } finally {
+      datastoreTypeRegistry.invalidateType(type);
+    }
+  });
+});
+
+Deno.test("migrationProcessScope: a bucket datastore is keyed by its bucket and by its place, so a checkout naming the bucket only through its provider still overlaps", async () => {
+  await withRepos(async (root, mine) => {
+    const type = `test-bucket-place-${crypto.randomUUID()}`;
+    datastoreTypeRegistry.register({
+      type,
+      name: "Bucket placed",
+      description: "a bucket named by config or by default",
+      isBuiltIn: false,
+      createProvider: (config) =>
+        ({
+          resolveDatastorePath: (repo: string) => join(repo, ".store"),
+          migrationLocator: () => ({
+            id: `test:/${String(config.bucket ?? "b")}/${
+              String(config.prefix)
+            }`,
+            display: `test://${String(config.bucket ?? "b")}/${
+              String(config.prefix)
+            }`,
+          }),
+        }) as never,
+    });
+    try {
+      await Deno.writeTextFile(
+        join(mine, ".swamp.yaml"),
+        `swampVersion: test\ndatastore:\n  type: '${type}'\n  config:\n    bucket: b\n    prefix: p\n`,
+      );
+      const scope = await migrationProcessScope(mine, "run");
+      assertEquals([...scope.datastoreKeys].sort(), [
+        "bucket|b|p",
+        "place|test:/b/p",
+      ]);
+      const other = await scope.datastoreKeysOf(
+        await otherRepo(
+          root,
+          "default-bucket",
+          `datastore:\n  type: '${type}'\n  config:\n    prefix: p\n`,
+        ),
+      );
+      assertEquals(other, ["place|test:/b/p"]);
     } finally {
       datastoreTypeRegistry.invalidateType(type);
     }

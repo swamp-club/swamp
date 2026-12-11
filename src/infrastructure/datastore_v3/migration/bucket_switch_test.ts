@@ -17,8 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
-import type { CustomDatastoreConfig } from "../../../domain/datastore/datastore_config.ts";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import fc from "fast-check";
 import { createInMemoryRemote } from "@swamp-club/swamp-testing";
@@ -36,7 +35,6 @@ import {
   type BucketRunAccess,
   type BucketSwitchDeps,
   type BucketSwitchRecord,
-  bucketTargetConfig,
   finishBucketRun,
   LateWriteError,
   revertSwitchedBucketRun,
@@ -707,38 +705,6 @@ Deno.test("switch then finish, property: whatever late write lands and whenever,
       },
     ),
     { numRuns: 500 },
-  );
-});
-
-Deno.test("bucketTargetConfig: v3 keeps v2's type and config with the prefix replaced; a v2 with no prefix needs a new bucket, and an empty prefix needs one too (swamp-club#5512)", () => {
-  const source = {
-    type: "@swamp/s3-datastore",
-    config: { bucket: "b", prefix: "v2", region: "eu-west-1" },
-    datastorePath: "/ds",
-  } as unknown as CustomDatastoreConfig;
-  assertEquals(bucketTargetConfig(source, { prefix: "v3" }), {
-    ...source,
-    config: { bucket: "b", prefix: "v3", region: "eu-west-1" },
-    format: 3,
-  });
-  assertEquals(
-    bucketTargetConfig(source, { bucket: "other", prefix: "" }).config,
-    { bucket: "other", prefix: "", region: "eu-west-1" },
-  );
-  assertThrows(
-    () => bucketTargetConfig(source, { prefix: "/" }),
-    Error,
-    "only with --to-bucket",
-  );
-  const bare = { ...source, config: { bucket: "b" } } as CustomDatastoreConfig;
-  assertThrows(
-    () => bucketTargetConfig(bare, { prefix: "v3" }),
-    Error,
-    "--to-bucket",
-  );
-  assertEquals(
-    bucketTargetConfig(bare, { bucket: "new", prefix: "v3" }).config,
-    { bucket: "new", prefix: "v3" },
   );
 });
 

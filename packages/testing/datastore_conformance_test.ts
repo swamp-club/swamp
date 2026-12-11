@@ -348,6 +348,7 @@ const ALL_ROUND_TRIP_CASES = [
   "mark-between-prepare-and-commit",
   "remark-between-prepare-and-commit",
   "bulk-between-prepare-and-commit",
+  "push-keeps-a-mark-made-while-it-runs",
   "vanish-during-walk",
   "clear-dirty",
   "repair-unpushed",
@@ -1001,6 +1002,30 @@ const BROKEN_IMPLEMENTATIONS: BrokenImplementation[] = [
           return await service.commitPush(manifest, options);
         },
       } as InMemorySyncService);
+    },
+  },
+  {
+    caseName: "push-keeps-a-mark-made-while-it-runs",
+    bug: "a mark made while a push runs is cleared with the push's own entries",
+    breakFixture: (fixture) => {
+      const { service } = fixture.first;
+      let pushing = 0;
+      return withFirst(fixture, {
+        ...service,
+        markDirty: async (options) => {
+          if (pushing === 0) await service.markDirty(options);
+        },
+        pushChanged: async (options) => {
+          pushing++;
+          try {
+            // the walk is slow enough that the caller's next marks land in it
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            return await service.pushChanged(options);
+          } finally {
+            pushing--;
+          }
+        },
+      });
     },
   },
   {

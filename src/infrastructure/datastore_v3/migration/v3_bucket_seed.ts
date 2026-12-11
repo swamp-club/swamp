@@ -17,6 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  locatorsOverlap,
+  type MigrationLocator,
+  migrationLocatorOf,
+} from "./migration_locator.ts";
 import { dirname, join, SEPARATOR } from "@std/path";
 import type { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
@@ -104,6 +109,11 @@ export interface V3SeedInput {
   readonly target: CustomDatastoreConfig;
   /** the v2 datastore being migrated, so a target inside it is refused */
   readonly source: CustomDatastoreConfig;
+  /** where each is, for a backend whose config names no bucket */
+  readonly places?: {
+    readonly source: MigrationLocator;
+    readonly target: MigrationLocator;
+  };
   readonly built: {
     readonly stagingDir: string;
     readonly commitsDbPath: string;
@@ -200,13 +210,14 @@ export async function seedV3BucketDatastore(
 ): Promise<V3SeedResult> {
   const { target, seedId, signal } = input;
   const namespace = namespaceOf(target);
-  refuseNestedTarget(input.source, target);
+  refuseNestedTarget(input.source, target, input.places);
   await Deno.mkdir(input.seedDir, { recursive: true, mode: 0o700 });
   const prior = await readV3SeedProgress(input.seedDir);
-  const configSha256 = digestOf({
-    bucket: target.config.bucket,
-    prefix: target.config.prefix,
-  });
+  const configSha256 = digestOf(
+    target.config.bucket === undefined && input.places !== undefined
+      ? { place: input.places.target.id }
+      : { bucket: target.config.bucket, prefix: target.config.prefix },
+  );
   if (prior !== undefined && prior.seedId !== seedId) {
     throw markErrorPaths(
       new V3SeedRefusedError(
@@ -279,6 +290,16 @@ export async function seedV3BucketDatastore(
     seedId,
   );
   if (state.kind === "refused") {
+    const reverted = state.seededBy === undefined
+      ? undefined
+      : await revertedSeedRun(input.seedDir, state.seededBy);
+    if (reverted !== undefined) {
+      const where = migrationLocatorOf(provider, target.type)?.display ??
+        "this target";
+      throw new V3SeedRefusedError(
+        `Migration run ${reverted} seeded ${where} and was reverted, so it still holds that run's v3 copy, which swamp never deletes itself. Cut over to another place (--to …), or delete the copy at ${where} deliberately and cut over again. Nothing was changed.`,
+      );
+    }
     throw new V3SeedRefusedError(
       `The v3 target cannot be seeded: ${state.reason}. Nothing was changed.`,
     );
@@ -404,6 +425,7 @@ function namespaceOf(config: CustomDatastoreConfig): string | undefined {
 function refuseNestedTarget(
   source: CustomDatastoreConfig,
   target: CustomDatastoreConfig,
+  places?: V3SeedInput["places"],
 ): void {
   const bucketOf = (c: CustomDatastoreConfig) => c.config.bucket;
   const prefixOf = (c: CustomDatastoreConfig) =>
@@ -412,6 +434,17 @@ function refuseNestedTarget(
       : "";
   const sourceBucket = bucketOf(source);
   const targetBucket = bucketOf(target);
+  if (
+    (typeof sourceBucket !== "string" || typeof targetBucket !== "string") &&
+    places !== undefined
+  ) {
+    if (locatorsOverlap(places.source, places.target)) {
+      throw new V3SeedRefusedError(
+        `The v3 target ${places.target.display} and the v2 datastore ${places.source.display} overlap, so v2 would read v3 back as its own; move v3 elsewhere. Nothing was changed.`,
+      );
+    }
+    return;
+  }
   if (typeof sourceBucket !== "string" || typeof targetBucket !== "string") {
     throw new V3SeedRefusedError(
       `The ${target.type} config names no bucket, so swamp cannot tell whether the v3 target lies inside the v2 datastore. Nothing was changed.`,
@@ -960,4 +993,28 @@ async function writeProgress(
   const temp = `${path}.${crypto.randomUUID()}.tmp`;
   await Deno.writeTextFile(temp, JSON.stringify(progress, null, 2) + "\n");
   await Deno.rename(temp, path);
+}
+
+/**
+ * the run in this repository whose seed id marked the target, when that run
+ * was reverted; runs live beside this one's under .swamp/migrate-v3
+ */
+async function revertedSeedRun(
+  seedDir: string,
+  seedId: string,
+): Promise<string | undefined> {
+  const runId = seedId.replace(/-[0-9a-f]{8}$/, "");
+  if (runId === seedId || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(runId)) {
+    return undefined;
+  }
+  try {
+    const run = JSON.parse(
+      await Deno.readTextFile(
+        join(dirname(dirname(seedDir)), runId, "run.json"),
+      ),
+    ) as { state?: unknown };
+    return run.state === "reverted" ? runId : undefined;
+  } catch {
+    return undefined;
+  }
 }

@@ -474,15 +474,38 @@ function describe(error: unknown): string {
 /** the longest location shown: one the switch writes is far shorter */
 const MAX_MOVED_TO_LENGTH = 512;
 
+/** web schemes a terminal may turn into a link are never shown */
+const UNSHOWN_MOVED_TO_SCHEMES = new Set([
+  "http",
+  "https",
+  "file",
+  "ftp",
+  "javascript",
+  "data",
+]);
+
 /**
- * `movedTo` when it is an S3 or GCS location as written, or undefined. Shown
- * for the reader to act on, so it is checked rather than cleaned: an altered
- * location would point somewhere else.
+ * `movedTo` as written, or undefined. Shown for the reader to act on, so it is
+ * checked rather than cleaned: an altered location would point somewhere else.
  */
 function movedToLocation(value: string): string | undefined {
   if (value.length > MAX_MOVED_TO_LENGTH) return undefined;
-  return /^(s3|gs):\/\/[a-z0-9][a-z0-9._-]{1,221}[a-z0-9](\/[A-Za-z0-9._~=+@,:/-]*)?$/
-      .test(value)
+  if (/^(s3|gs):/.test(value)) {
+    return /^(s3|gs):\/\/[a-z0-9][a-z0-9._-]{1,221}[a-z0-9](\/[A-Za-z0-9._~=+@,:/-]*)?$/
+        .test(value)
+      ? value
+      : undefined;
+  }
+  // another backend's place, as its extension names it: no spaces, no
+  // control, bidi or zero-width characters
+  const other = /^([a-z][a-z0-9+.-]{1,30}):\/\/[A-Za-z0-9._~=+@,:%/-]{1,400}$/
+    .exec(value);
+  return other !== null && !UNSHOWN_MOVED_TO_SCHEMES.has(other[1])
     ? value
     : undefined;
+}
+
+/** whether a reader would show this moved-to location rather than refuse it as unreadable */
+export function isShowableMovedTo(value: string): boolean {
+  return movedToLocation(value) !== undefined;
 }

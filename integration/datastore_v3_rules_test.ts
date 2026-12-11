@@ -152,10 +152,12 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // migrate-v3 builds a v3 datastore from a v2 one; it runs only when invoked
   "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/migration_post_verify.ts",
   "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/bucket_switch.ts",
+  "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/migration_locator.ts",
   "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/migration_runner.ts",
   "src/cli/commands/datastore_migrate_v3.ts -> src/infrastructure/datastore_v3/migration/v2_freeze.ts",
   // migrate-v3's scope for its process scan: this repo, its datastores and its
   // own v3 commits database
+  "src/cli/migrate_v3_process_scope.ts -> src/infrastructure/datastore_v3/migration/migration_locator.ts",
   "src/cli/migrate_v3_process_scope.ts -> src/infrastructure/datastore_v3/migration/migration_runner.ts",
   "src/cli/migrate_v3_process_scope.ts -> src/infrastructure/datastore_v3/migration/v2_freeze.ts",
   "src/cli/migrate_v3_process_scope.ts -> src/infrastructure/datastore_v3/v3_datastore.ts",
@@ -747,7 +749,7 @@ const PINNED_STORAGE_CALLS: readonly string[] = [
   // swamp-club#3534: setup checks a bucket holds no chunk, and the binding
   // gives a bucket v3 datastore its chunk storage.
   "src/infrastructure/datastore_v3/v3_bucket_setup.ts:110",
-  "src/infrastructure/datastore_v3/v3_datastore_binding.ts:329",
+  "src/infrastructure/datastore_v3/v3_datastore_binding.ts:341",
 ];
 
 Deno.test("datastore v3: no production code calls a provider's storage()", async () => {
@@ -1165,8 +1167,8 @@ Deno.test("datastore v3: only the replica target resolver calls replicaPaths()",
  * gives a bucket datastore its replica (swamp-club#3534).
  */
 const PINNED_REPLICA_TARGET_RESOLVER_USERS: readonly string[] = [
-  // names where a migrated v2 datastore moved, for its marker; never a replica
-  "src/infrastructure/datastore_v3/migration/bucket_switch.ts",
+  // a bucket datastore's place, for migrate-v3; never its replica
+  "src/infrastructure/datastore_v3/migration/migration_locator.ts",
   "src/infrastructure/datastore_v3/v3_datastore_binding.ts",
 ];
 

@@ -91,6 +91,33 @@ const LEFT_BEHIND: readonly {
 
 const DAMAGE_SHOWN = 20;
 
+/** v3 asks for read on a model's data where v2 asked only for the model */
+function logGrantWarnings(
+  logger: ReturnType<typeof getSwampLogger>,
+  warnings:
+    | readonly { subject: string; pattern: string; command: string }[]
+    | undefined,
+): void {
+  for (const warning of warnings ?? []) {
+    logger
+      .warn`On v3, ${warning.subject} needs read on data:${warning.pattern}, which v2 did not require; to keep their access: ${warning.command}`;
+  }
+}
+
+/** every link followed is named, so nothing came from outside the datastore silently */
+function logFollowedLinks(
+  logger: ReturnType<typeof getSwampLogger>,
+  links: readonly { path: string; target: string }[] | undefined,
+): void {
+  for (const link of (links ?? []).slice(0, 20)) {
+    logger
+      .info`Followed a symbolic link, as v2 reads it: ${link.path} -> ${link.target}`;
+  }
+  if ((links?.length ?? 0) > 20) {
+    logger.info`… and ${links!.length - 20} more symbolic links followed`;
+  }
+}
+
 /** report only: damage v2 already held, for the operator to weigh */
 function logDamage(
   logger: ReturnType<typeof getSwampLogger>,
@@ -241,6 +268,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             }
             logLeftBehind(logger, data.excluded);
             logDamage(logger, data.damage, data.runId);
+            logFollowedLinks(logger, data.followedLinks);
             for (const refusal of data.refusals.slice(0, 20)) {
               logger.warn`Cannot move: ${refusal}`;
             }
@@ -279,14 +307,14 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               logger.info`Writes were frozen for ${seconds(data.freezeMs)}s`;
               for (const warning of bucket.warnings) logger.warn`${warning}`;
               logDamage(logger, data.damage, data.runId);
+              logGrantWarnings(logger, data.grantWarnings);
               if (bucket.locksKept) {
                 logger
                   .info`v2 stays locked against older swamp binaries for 7 days; finish the migration well before then`;
               }
-              logger
-                .info`Next: swamp datastore migrate-v3 finish --run ${data.runId}, or migrate-v3 revert --run ${data.runId} to switch back`;
-              logger
-                .info`For a team, after finish: commit this .swamp.yaml, run swamp datastore claim --address <serve address> before starting v3 serves from it (with --trusted-hosts for that address), and have each member pull it; a member refused for v2 records in .swamp/ runs swamp doctor datastores --repair -y`;
+              const [next, ...team] = bucket.nextSteps;
+              if (next !== undefined) logger.info`Next: ${next}`;
+              for (const step of team) logger.info`${step}`;
               break;
             }
             logger
@@ -294,6 +322,8 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             logger.info`Writes were frozen for ${seconds(data.freezeMs)}s`;
             logLeftBehind(logger, data.excluded);
             logDamage(logger, data.damage, data.runId);
+            logFollowedLinks(logger, data.followedLinks);
+            logGrantWarnings(logger, data.grantWarnings);
             logger
               .info`To switch back: swamp datastore migrate-v3 revert --run ${data.runId}`;
             break;
@@ -334,6 +364,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             if (data.outcome === "finished") {
               logger
                 .info`Migration ${data.runId} is finished: v2 stays moved, and its objects stay until you delete them`;
+              logGrantWarnings(logger, data.grantWarnings);
             } else {
               for (const key of data.lateWrites.slice(0, 20)) {
                 logger.warn`Changed on v2 after the freeze: ${key}`;

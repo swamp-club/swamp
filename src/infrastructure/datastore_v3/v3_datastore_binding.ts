@@ -265,6 +265,18 @@ export function assertV3BucketHost(
         `replicates through Litestream, and ${lowerFirst(availability.reason)}`,
     );
   }
+  return v3BucketReplicaOf(provider, datastoreType);
+}
+
+/**
+ * where a v3 bucket datastore's replica lives, undefined when it is bridged;
+ * needs no Litestream, so finding a local copy works on every platform
+ */
+export function v3BucketReplicaOf(
+  provider: DatastoreProvider,
+  datastoreType: string,
+): V3ReplicaSetting | undefined {
+  assertV3Hosting(provider, datastoreType);
   if (bridgesV3Replica(provider)) return undefined;
   return resolveV3ProviderReplica(provider, datastoreType);
 }

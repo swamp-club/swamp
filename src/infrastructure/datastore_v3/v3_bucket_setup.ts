@@ -312,7 +312,12 @@ export type V3SeedTargetState =
   | { readonly kind: "new" }
   /** this seed's own marker: what the prefix holds is the seed's own work */
   | { readonly kind: "resume" }
-  | { readonly kind: "refused"; readonly reason: string };
+  | {
+    readonly kind: "refused";
+    readonly reason: string;
+    /** the seed id another migration run marked the target with */
+    readonly seededBy?: string;
+  };
 
 /**
  * a prefix another seed, or a plain setup, marked is refused: only the run
@@ -361,6 +366,7 @@ export async function inspectV3SeedTarget(
         reason: marker.seed === undefined
           ? "it is already a v3 datastore"
           : `another migration run (${marker.seed}) is seeding it`,
+        ...(marker.seed !== undefined ? { seededBy: marker.seed } : {}),
       };
     }
   }

@@ -209,6 +209,11 @@ export interface UnpushedFilesSummary {
 export interface DatastoreSyncService {
   pullChanged(options?: DatastoreSyncOptions): Promise<number | void>;
   pushChanged(options?: DatastoreSyncOptions): Promise<number | void>;
+  /**
+   * A mark made while a `pushChanged` runs must survive it and be pushed by
+   * the next push, even for a path that push already holds: swamp serve marks
+   * and pushes concurrently.
+   */
   markDirty(options?: DatastoreSyncOptions): Promise<void>;
   /**
    * Drop the per-path marks whose keys equal `relPaths`, as `markDirty`
@@ -665,6 +670,34 @@ export interface DatastoreProvider {
    * are.
    */
   holdsV2Data?(datastorePath: string): Promise<boolean>;
+
+  /**
+   * Where this datastore keeps its data, for `swamp datastore migrate-v3`: a
+   * stable `id` and a `display` form, neither holding a credential. `id` is
+   * `/`-separated segments from the widest place to the narrowest (for example
+   * `mongodb:<host>/<database>/<tenant>/<namespace>`), so a datastore nested
+   * inside another has an `id` the other's is a prefix of. Implement it, with
+   * `migrationTargetConfig`, to let a v2 datastore on your extension migrate
+   * to v3. Extensions that declare `replicaTarget()` (S3, GCS) need neither:
+   * swamp derives both from the bucket and prefix.
+   */
+  migrationLocator?(): MigrationLocator;
+
+  /**
+   * This provider's own config moved to another place in the same backend,
+   * where `migrate-v3` publishes the v3 datastore. `to` holds the user's
+   * `--to key=value` pairs; return the whole config with only those keys
+   * changed, and throw an `Error` naming the keys you accept for any other.
+   */
+  migrationTargetConfig?(
+    to: Readonly<Record<string, string>>,
+  ): Record<string, unknown>;
+}
+
+/** Where a datastore keeps its data; see `DatastoreProvider.migrationLocator`. */
+export interface MigrationLocator {
+  readonly id: string;
+  readonly display: string;
 }
 
 /**

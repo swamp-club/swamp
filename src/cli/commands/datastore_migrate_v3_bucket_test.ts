@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertRejects } from "@std/assert";
+import { DEFAULT_DATASTORE_SUBDIRS } from "../../domain/datastore/datastore_config.ts";
 import { Command } from "@cliffy/command";
 import { walk } from "@std/fs";
 import { dirname, join, relative } from "@std/path";
@@ -54,11 +55,13 @@ interface World {
   published: PublishedV3;
   seams: MigrateV3Seams;
   repoDatastore(): Promise<Record<string, unknown>>;
+  /** the swamp namespace of each target the seed was given */
+  seededNamespaces: (string | undefined)[];
 }
 
 async function withWorld(
   fn: (w: World) => Promise<void>,
-  options: { prefix?: string } = {},
+  options: { prefix?: string; namespace?: string } = {},
 ): Promise<void> {
   const typeName = `test-bucket-${crypto.randomUUID()}`;
   await using store = await v2StoreFixture([
@@ -94,12 +97,25 @@ async function withWorld(
     for await (const entry of walk(join(store.datastoreRoot, "data"))) {
       if (!entry.isFile || entry.name.startsWith("_catalog")) continue;
       const rel = relative(store.datastoreRoot, entry.path);
-      await Deno.mkdir(dirname(join(writerCache, rel)), { recursive: true });
-      await Deno.copyFile(entry.path, join(writerCache, rel));
+      const at = options.namespace === undefined
+        ? join(writerCache, rel)
+        : join(writerCache, options.namespace, rel);
+      await Deno.mkdir(dirname(at), { recursive: true });
+      await Deno.copyFile(entry.path, at);
     }
+    const ns = options.namespace === undefined
+      ? undefined
+      : { namespace: options.namespace };
+    // serve and a second command each write the catalog export beside the data
+    await Deno.writeTextFile(
+      options.namespace === undefined
+        ? join(writerCache, ".catalog-export.json")
+        : join(writerCache, options.namespace, ".catalog-export.json"),
+      "{}",
+    );
     const writer = v2.connect(writerCache);
-    await writer.markDirty();
-    await writer.pushChanged();
+    await writer.markDirty(ns);
+    await writer.pushChanged(ns);
     datastoreTypeRegistry.register({
       type: typeName,
       name: "Test bucket",
@@ -132,7 +148,10 @@ async function withWorld(
           storage: () => remote.storage!(),
           replicaTarget: () => remote.replicaTarget!(),
           replicaPaths: () => remote.replicaPaths!(),
-          listNamespaces: () => Promise.resolve([]),
+          listNamespaces: () =>
+            Promise.resolve(
+              options.namespace === undefined ? [] : [options.namespace],
+            ),
         } as never;
       },
     });
@@ -149,13 +168,17 @@ async function withWorld(
         ...(options.prefix !== undefined
           ? [`    prefix: ${options.prefix}`]
           : []),
+        ...(options.namespace !== undefined
+          ? [`  namespace: ${options.namespace}`]
+          : []),
       ].join("\n") + "\n",
     );
     const cacheDir = join(await Deno.realPath(repoDir), ".bucket-cache");
     await Deno.mkdir(cacheDir, { recursive: true });
-    await v2.connect(cacheDir).pullChanged();
+    await v2.connect(cacheDir).pullChanged(ns);
     const w = {} as World;
     Object.assign(w, {
+      seededNamespaces: [],
       repoDir,
       typeName,
       remotes,
@@ -172,11 +195,16 @@ async function withWorld(
         }).datastore,
       seams: {
         scan: () => Promise.resolve([]),
+        // cut-over logic is tested on every OS; hosting is tested apart
+        platformForTesting: { os: "linux", arch: "x86_64" },
         extensionForTesting: {
           name: typeName,
           version: V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION,
         },
         seedForTesting: (async (input) => {
+          w.seededNamespaces.push(
+            (input.target as { namespace?: string }).namespace,
+          );
           await initializeV3BucketDatastore(
             await resolveCustomProvider(input.target),
             input.target.type,
@@ -238,9 +266,16 @@ Deno.test("datastore migrate-v3: a bucket datastore cuts over to a sibling prefi
   await withWorld(async (w) => {
     await migrateV3(w, ["rehearse"]);
     const cutover = await migrateV3(w, ["cutover", "--to-prefix", "v3"]) as {
-      bucket: { movedTo: string; locksKept: boolean };
+      bucket: { movedTo: string; locksKept: boolean; nextSteps: string[] };
     };
     assertEquals(cutover.bucket.movedTo, "s3://test-bucket/v3");
+    // the team's steps reach JSON callers too, not only the log
+    assertEquals(cutover.bucket.nextSteps.length, 2);
+    assertEquals(cutover.bucket.nextSteps[0].includes("finish --run r1"), true);
+    assertEquals(
+      cutover.bucket.nextSteps[1].includes("swamp datastore claim"),
+      true,
+    );
     const switched = await w.repoDatastore();
     assertEquals((switched.config as { prefix?: string }).prefix, "v3");
     assertEquals(switched.format, 3);
@@ -313,5 +348,112 @@ Deno.test("datastore migrate-v3: a SWAMP_DATASTORE override refuses a bucket cut
       ((await w.repoDatastore()).config as { prefix?: string }).prefix,
       "v2",
     );
+  }, { prefix: "v2" });
+});
+
+Deno.test("datastore migrate-v3: a bucket repo's own .swamp/_control, where a minted token's secrets live, is carried into the v3 build byte for byte, and a key the bucket holds otherwise refuses", async () => {
+  await withWorld(async (w) => {
+    const local = join(w.repoDir, ".swamp", "_control", "token-secrets");
+    await Deno.mkdir(join(local, "values"), { recursive: true });
+    await Deno.writeTextFile(join(local, "encryption-key"), "the-key");
+    await Deno.writeTextFile(
+      join(local, "values", "server-token-caller"),
+      "the-value",
+    );
+    // a dead serve's active run stays behind, by the carry rule
+    const activeRun = join(w.repoDir, ".swamp", "_control", "active-runs");
+    await Deno.mkdir(activeRun, { recursive: true });
+    await Deno.writeTextFile(join(activeRun, "run-9"), "owned-by-old-serve");
+    await migrateV3(w, ["rehearse"]);
+    const staged = new Map<string, string>();
+    for await (
+      const entry of walk(join(w.repoDir, ".swamp", "migrate-v3", "r1"), {
+        includeDirs: false,
+      })
+    ) {
+      if (entry.path.includes("token-secrets")) {
+        staged.set(
+          relative(w.repoDir, entry.path).split(/[\\/]/).slice(-2).join("/"),
+          await Deno.readTextFile(entry.path),
+        );
+      }
+    }
+    assertEquals(staged.get("token-secrets/encryption-key"), "the-key");
+    assertEquals(staged.get("values/server-token-caller"), "the-value");
+    let activeStaged = false;
+    for await (
+      const entry of walk(join(w.repoDir, ".swamp", "migrate-v3", "r1"))
+    ) {
+      if (entry.path.includes("active-runs")) activeStaged = true;
+    }
+    assertEquals(activeStaged, false, "active-runs/ was carried");
+
+    w.v2.seedControlPlane(
+      "token-secrets/encryption-key",
+      new TextEncoder().encode("another-key"),
+    );
+    await assertRejects(
+      () => migrateV3(w, ["rehearse"]),
+      Error,
+      "token-secrets/encryption-key",
+    );
+  }, { prefix: "v2" });
+});
+
+Deno.test("datastore migrate-v3: a bucket datastore under swamp's own namespace cuts over solo to a sibling prefix and finishes, and .swamp.yaml keeps no namespace", async () => {
+  await withWorld(async (w) => {
+    await migrateV3(w, ["rehearse"]);
+    await migrateV3(w, ["cutover", "--to", "prefix=v3"]);
+    assertEquals(w.seededNamespaces, [undefined]);
+    const switched = await w.repoDatastore();
+    assertEquals(switched.namespace, undefined);
+    assertEquals((switched.config as { prefix?: string }).prefix, "v3");
+    const finished = await migrateV3(w, ["finish"]) as { outcome: string };
+    assertEquals(finished.outcome, "finished");
+  }, { prefix: "v2", namespace: "team" });
+});
+
+Deno.test("datastore migrate-v3: a bucket datastore whose directories list is an older default refuses, since that list kept some records in the checkout", async () => {
+  await withWorld(async (w) => {
+    const yaml = join(w.repoDir, ".swamp.yaml");
+    await Deno.writeTextFile(
+      yaml,
+      (await Deno.readTextFile(yaml)).trimEnd() +
+        "\n  directories:\n" +
+        [
+          "definitions-evaluated",
+          "workflows-evaluated",
+          "data",
+          "outputs",
+          "workflow-runs",
+          "secrets",
+          "bundles",
+          "vault-bundles",
+          "audit",
+          "telemetry",
+          "logs",
+          "files",
+        ].map((dir) => `    - ${dir}`).join("\n") + "\n",
+    );
+    await assertRejects(
+      () => migrateV3(w, ["rehearse"]),
+      Error,
+      "an older default that keeps auto-definitions",
+    );
+  }, { prefix: "v2" });
+});
+
+Deno.test("datastore migrate-v3: a bucket datastore whose older default list already holds every current subdir rehearses", async () => {
+  await withWorld(async (w) => {
+    const yaml = join(w.repoDir, ".swamp.yaml");
+    await Deno.writeTextFile(
+      yaml,
+      (await Deno.readTextFile(yaml)).trimEnd() +
+        "\n  directories:\n" +
+        [...DEFAULT_DATASTORE_SUBDIRS, "driver-bundles"].map((dir) =>
+          `    - ${dir}`
+        ).join("\n") + "\n",
+    );
+    await migrateV3(w, ["rehearse"]);
   }, { prefix: "v2" });
 });

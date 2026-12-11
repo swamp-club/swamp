@@ -19,7 +19,15 @@
 
 import { UserError } from "../../../domain/errors.ts";
 import type { V2Manifest } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
-import { dirname, isAbsolute, join, resolve, SEPARATOR } from "@std/path";
+import {
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  SEPARATOR,
+} from "@std/path";
+import { V3_LOCAL_COPIES_DIR } from "../v3_datastore_binding.ts";
 import { FileLock, readLockFileState } from "../../persistence/file_lock.ts";
 import {
   environmentOf,
@@ -336,12 +344,53 @@ export async function heldV2Locks(
 }
 
 export function describeProcesses(rows: readonly ProcessRow[]): string {
-  return rows.map((row) =>
+  const listed = rows.map((row) =>
     `pid ${row.pid}${row.uid !== undefined ? ` (uid ${row.uid})` : ""}: ${
-      row.args || row.exe || "?"
+      maskSecrets(row.args || row.exe || "?")
     }`
   )
     .join("; ");
+  // a worker runs in no repository, so it always counts
+  return rows.some((row) => WORKER_CONNECT.test(row.args ?? ""))
+    ? `${listed} (to migrate a served datastore: stop its workers and serve, migrate, then start serve and restart each worker with the same command and --cache-dir, which keeps its enrollment)`
+    : listed;
+}
+
+const WORKER_CONNECT = /(?:^|\s)worker\s+connect(?:\s|$)/;
+
+const SECRET_NAME = /token|secret|passw|credential|auth|api[-_]?key|[-_]key$/i;
+const MASK = "***";
+
+/**
+ * another process's command line, its secrets masked: a flag or NAME= whose
+ * name says it holds one, a swamp token, and a URL's password
+ */
+export function maskSecrets(commandLine: string): string {
+  const words = commandLine.split(/(\s+)/);
+  let maskNext = false;
+  return words.map((word) => {
+    if (/^\s+$/.test(word)) return word;
+    if (maskNext) {
+      maskNext = false;
+      if (!word.startsWith("-")) return MASK;
+    }
+    const flag = /^(--?[A-Za-z0-9][A-Za-z0-9_-]*)(=(.*))?$/.exec(word);
+    if (flag !== null && SECRET_NAME.test(flag[1])) {
+      if (flag[2] === undefined) {
+        maskNext = true;
+        return word;
+      }
+      return `${flag[1]}=${MASK}`;
+    }
+    const assignment = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(word);
+    if (assignment !== null && SECRET_NAME.test(assignment[1])) {
+      return `${assignment[1]}=${MASK}`;
+    }
+    return word
+      // a swamp token: <name>.<hex secret>
+      .replace(/\b([A-Za-z0-9_-]+)\.[0-9a-f]{32,}\b/g, `$1.${MASK}`)
+      .replace(/(\/\/[^/:@\s]+):[^@/\s]+@/g, `$1:${MASK}@`);
+  }).join("");
 }
 
 /** the v2 global lock, held with its heartbeat until released */
@@ -418,7 +467,8 @@ function keysOverlap(a: string, b: string): boolean {
   const [kindA, baseA, pathA] = keyParts(a);
   const [kindB, baseB, pathB] = keyParts(b);
   if (kindA !== kindB || baseA !== baseB) return false;
-  const sep = kindA === "bucket" ? "/" : SEPARATOR;
+  // only a filesystem key holds an OS path; every other kind is /-separated
+  const sep = kindA === "fs" ? SEPARATOR : "/";
   const within = (inner: string, outer: string) =>
     outer === "" || inner === outer || inner.startsWith(outer + sep);
   return within(pathA, pathB) || within(pathB, pathA);
@@ -434,6 +484,28 @@ async function repoRootOf(
     if (parent === at) return undefined;
     at = parent;
   }
+}
+
+/**
+ * a migration's seed replicates to its run's target, which its repo's config
+ * does not name, so only a copy outside migrate-v3/ is placed by that config
+ */
+async function sidecarOfOtherDatastore(
+  db: string | undefined,
+  scope: SwampProcessScope,
+  probe: ProcessProbe,
+): Promise<boolean> {
+  if (db === undefined) return false;
+  const root = await repoRootOf(dirname(db), probe);
+  if (root === undefined || root === scope.repoDir) return false;
+  if (!relative(root, db).startsWith(join(".swamp", V3_LOCAL_COPIES_DIR))) {
+    return false;
+  }
+  const keys = await scope.datastoreKeysOf(root);
+  return keys !== undefined &&
+    !keys.some((key) =>
+      [...scope.datastoreKeys].some((own) => keysOverlap(own, key))
+    );
 }
 
 /**
@@ -453,6 +525,9 @@ export async function processesInScope(
         ? await probe.realPath(db)
         : undefined;
       if (real !== undefined && scope.ownCommitsDbs.has(real)) continue;
+      // a sidecar writes only its copy's datastore, so its --db places it
+      if (!await sidecarOfOtherDatastore(real, scope, probe)) kept.push(row);
+      continue;
     }
     // a datastore named outside its repo's config cannot be placed by it
     if (/(?:^|\s)--datastore(?:=|\s)/.test(row.args)) {
@@ -493,6 +568,13 @@ export async function processesInScope(
   return kept;
 }
 
+/**
+ * by absolute path: launchd jobs, CI and trimmed environments often leave
+ * /usr/sbin off PATH, and an unread cwd counts every process
+ */
+export const DARWIN_LSOF = "/usr/sbin/lsof";
+const DARWIN_PS = "/bin/ps";
+
 /** the only variables of another process the scan reads */
 const SCOPE_ENV = ["SWAMP_REPO_DIR", "SWAMP_DATASTORE"] as const;
 
@@ -501,7 +583,7 @@ const defaultProcessProbe: ProcessProbe = {
     try {
       if (Deno.build.os === "linux") return workingDirectoryOf(pid);
       if (Deno.build.os !== "darwin") return undefined;
-      const { success, stdout } = await new Deno.Command("lsof", {
+      const { success, stdout } = await new Deno.Command(DARWIN_LSOF, {
         args: ["-a", "-p", String(pid), "-d", "cwd", "-Fn"],
         stdout: "piped",
         stderr: "null",
@@ -520,7 +602,7 @@ const defaultProcessProbe: ProcessProbe = {
     try {
       if (Deno.build.os === "linux") return environmentOf(pid, SCOPE_ENV);
       if (Deno.build.os !== "darwin") return undefined;
-      const { success, stdout } = await new Deno.Command("ps", {
+      const { success, stdout } = await new Deno.Command(DARWIN_PS, {
         args: ["eww", "-o", "command=", "-p", String(pid)],
         stdout: "piped",
         stderr: "null",

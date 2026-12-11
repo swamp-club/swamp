@@ -62,6 +62,13 @@ export interface MigrateV3RehearseData {
   readonly bucketRead?: MigrateV3BucketRead;
   /** damage v2 already held; reported, never refused on or repaired */
   readonly damage?: MigrateV3Damage;
+  /** symbolic links in v2 followed as its reads would, path to real target */
+  readonly followedLinks?: readonly MigrateV3FollowedLink[];
+}
+
+export interface MigrateV3FollowedLink {
+  readonly path: string;
+  readonly target: string;
 }
 
 export interface MigrateV3Damage {
@@ -126,6 +133,15 @@ export interface MigrateV3CutoverData {
   readonly bucket?: MigrateV3BucketSwitch;
   /** damage v2 already held; reported, never refused on or repaired */
   readonly damage?: MigrateV3Damage;
+  readonly followedLinks?: readonly MigrateV3FollowedLink[];
+  /** subjects v3 will refuse data reads that v2 allowed; never applied */
+  readonly grantWarnings?: readonly MigrateV3GrantWarning[];
+}
+
+export interface MigrateV3GrantWarning {
+  readonly subject: string;
+  readonly pattern: string;
+  readonly command: string;
 }
 
 export interface MigrateV3BucketSwitch {
@@ -138,6 +154,16 @@ export interface MigrateV3BucketSwitch {
   /** v2's locks are kept against old binaries until they lapse */
   readonly locksKept: boolean;
   readonly warnings: readonly string[];
+  /** what the operator and the team do next, in order */
+  readonly nextSteps: readonly string[];
+}
+
+/** the steps after a bucket cut-over, the same in log and JSON output */
+export function bucketCutoverNextSteps(runId: string): string[] {
+  return [
+    `swamp datastore migrate-v3 finish --run ${runId}, or migrate-v3 revert --run ${runId} to switch back`,
+    "For a team, after finish: commit this .swamp.yaml, run swamp datastore claim --address <serve address> before starting v3 serves from it (with --trusted-hosts for that address), and have each member pull it; a member refused for v2 records in .swamp/ runs swamp doctor datastores --repair -y",
+  ];
 }
 
 export interface MigrateV3FinishData {
@@ -149,6 +175,7 @@ export interface MigrateV3FinishData {
   readonly lateWrites: readonly string[];
   /** the fresh restore that counted v3's own commits, when one ran */
   readonly restoreMs?: number;
+  readonly grantWarnings?: readonly MigrateV3GrantWarning[];
 }
 
 export interface MigrateV3RevertData {

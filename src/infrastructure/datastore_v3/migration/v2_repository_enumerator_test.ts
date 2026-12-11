@@ -20,6 +20,7 @@
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import fc from "fast-check";
 import { CatalogStore } from "../../persistence/catalog_store.ts";
 import { swampPath } from "../../persistence/paths.ts";
@@ -122,4 +123,20 @@ Deno.test("v2NamesFromRepository: every version v2's writers left is listed with
     ),
     { numRuns: 25 },
   );
+});
+
+Deno.test("v2PendingVersions: a catalog an older swamp wrote, with no is_pending column, holds no pending versions rather than failing", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-v2-pending-" });
+  try {
+    const path = join(dir, "_catalog.db");
+    const db = new DatabaseSync(path);
+    db.exec(
+      "CREATE TABLE catalog (type_normalized TEXT, model_id TEXT, data_name TEXT, version INTEGER)",
+    );
+    db.exec("INSERT INTO catalog VALUES ('t', 'm', 'n', 1)");
+    db.close();
+    assertEquals(v2PendingVersions(path).size, 0);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
 });
