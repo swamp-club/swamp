@@ -721,7 +721,6 @@ Deno.test("describeProcesses: a refusal naming other processes never shows a tok
   for (const secret of SECRETS) {
     assertEquals(described.includes(secret), false, secret);
   }
-  // what names the process is kept
   assertEquals(described.includes("swamp worker connect"), true);
   assertEquals(described.includes("--label pool=w"), true);
   assertEquals(

@@ -539,7 +539,7 @@ async function buildAndVerify(
     });
   });
   // the checkout's own plane moves too (a bucket keeps token secrets there);
-  // a key both hold with other bytes refuses
+  // a key both hold with other bytes refuses: picking one could break tokens
   const control = await copyControlPlane(
     [
       ...new Set([
@@ -656,10 +656,11 @@ async function copyControlPlane(
       const prior = written.get(key);
       if (prior !== undefined) {
         if (prior !== sha) {
-          throw new MigrationRefusedError(
-            `The control plane key ${key} differs between ${
-              sources.join(" and ")
-            }. Nothing was changed.`,
+          throw markErrorPaths(
+            new MigrationRefusedError(
+              `The control plane key ${key} has different bytes in the datastore and in this checkout (${file}), and swamp can't tell which is current. Move the stale copy aside and migrate again. Nothing was changed.`,
+            ),
+            [file],
           );
         }
         continue;

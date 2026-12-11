@@ -51,7 +51,7 @@ export function migrationLocatorOf(
       throw new UserError(
         `The ${datastoreType} datastore could not say where it keeps its data: ${
           error instanceof Error ? error.message : String(error)
-        }`,
+        }. Nothing was changed.`,
       );
     }
     const { id, display } = (located ?? {}) as Partial<MigrationLocator>;
@@ -61,7 +61,7 @@ export function migrationLocatorOf(
       segmentsOf(id).some((segment) => segment === "")
     ) {
       throw new UserError(
-        `The ${datastoreType} datastore's migrationLocator() gave no usable place: it needs a non-empty display and an id of non-empty /-separated segments.`,
+        `The ${datastoreType} datastore's migrationLocator() gave no usable place: it needs a non-empty display and an id of non-empty /-separated segments. Update the extension. Nothing was changed.`,
       );
     }
     // a userinfo part or a query is where a connection string keeps secrets
@@ -147,12 +147,22 @@ export function migrationTargetConfig(
       .filter((key) =>
         JSON.stringify(before[key]) !== JSON.stringify(after[key])
       );
-    const stray = changed.filter((key) => !(key in to));
+    const stray = changed.filter((key) => !Object.hasOwn(to, key));
     if (stray.length > 0) {
       throw new UserError(
         `The ${source.type} datastore's migrationTargetConfig() changed ${
           stray.join(", ")
         }, which --to did not name; only the place may change. Nothing was changed.`,
+      );
+    }
+    const ignored = Object.keys(to).filter((key) =>
+      !changed.includes(key) && to[key] !== String(before[key] ?? "")
+    );
+    if (ignored.length > 0) {
+      throw new UserError(
+        `The ${source.type} datastore's migrationTargetConfig() did not apply --to ${
+          ignored.join(", ")
+        }, so v3 would not be where --to says. Nothing was changed.`,
       );
     }
     if (changed.length === 0) {
@@ -210,13 +220,13 @@ function bucketTargetConfig(
   if (to.bucket === undefined && sourcePrefix === "") {
     throw new UserError(
       `The ${source.type} datastore has no prefix, so every prefix in its ` +
-        "bucket lies inside it: name a new bucket with --to-bucket. Nothing " +
-        "was changed.",
+        "bucket lies inside it: name a new bucket with --to bucket=<name> " +
+        "(or --to-bucket). Nothing was changed.",
     );
   }
   if (trimSlashes(prefix) === "" && to.bucket === undefined) {
     throw new UserError(
-      "--to-prefix may be empty only with --to-bucket. Nothing was changed.",
+      "The prefix may be empty only with a new bucket: --to bucket=<name> (or --to-bucket). Nothing was changed.",
     );
   }
   return {

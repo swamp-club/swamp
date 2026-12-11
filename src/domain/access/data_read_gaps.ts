@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { Grant } from "../models/access/grant_model.ts";
+import { resourceSelectorMatches } from "./resource_selector.ts";
 
 /** a subject that may use a model on v2 but not read its data on v3 */
 export interface DataReadGap {
@@ -29,7 +30,7 @@ export interface DataReadGap {
 
 const covers = (grant: Grant, pattern: string) =>
   grant.resource.kind === "data" &&
-  (grant.resource.pattern === pattern || grant.resource.pattern === "*") &&
+  resourceSelectorMatches(grant.resource, pattern) &&
   grant.actions.some((action) => action === "read" || action === "admin");
 
 /**
@@ -37,9 +38,10 @@ const covers = (grant: Grant, pattern: string) =>
  * and its data; v2 asked only for the model, so these subjects lose reads
  */
 export function dataReadGaps(grants: readonly Grant[]): DataReadGap[] {
-  const allows = grants.filter((grant) =>
-    grant.state === "active" && grant.effect === "allow"
-  );
+  const active = grants.filter((grant) => grant.state === "active");
+  const allows = active.filter((grant) => grant.effect === "allow");
+  // a grant cannot lift a deny, so a denied read is no gap to close
+  const denies = active.filter((grant) => grant.effect === "deny");
   const gaps = new Map<string, DataReadGap>();
   for (const grant of allows) {
     if (grant.resource.kind !== "model") continue;
@@ -50,7 +52,7 @@ export function dataReadGaps(grants: readonly Grant[]): DataReadGap[] {
     }
     const subject = `${grant.subject.kind}:${grant.subject.name}`;
     const pattern = grant.resource.pattern;
-    const held = allows.some((other) =>
+    const held = [...allows, ...denies].some((other) =>
       `${other.subject.kind}:${other.subject.name}` === subject &&
       covers(other, pattern)
     );

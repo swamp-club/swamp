@@ -63,3 +63,17 @@ Deno.test("dataReadGaps: a subject who may run or read a model but not read its 
     }],
   );
 });
+
+Deno.test("dataReadGaps: a data grant by prefix covers the models it matches, and a denied data read is no gap a grant could close", () => {
+  assertEquals(
+    dataReadGaps([
+      grant("user:alice", ["run"], "model:prod-db"),
+      grant("user:alice", ["read"], "data:prod-*"),
+      grant("user:bob", ["run"], "model:prod-db"),
+      grant("user:bob", ["read"], "data:prod-db", { effect: "deny" }),
+      grant("user:carol", ["run"], "model:test-db"),
+      grant("user:carol", ["read"], "data:prod-*"),
+    ]).map((gap) => gap.subject),
+    ["user:carol"],
+  );
+});

@@ -113,7 +113,7 @@ Deno.test("migrationTargetConfig: a bucket keeps v2's type and config with the p
   assertThrows(
     () => migrationTargetConfig(source, { prefix: "/" }, provider),
     Error,
-    "only with --to-bucket",
+    "only with a new bucket: --to bucket=<name>",
   );
   assertThrows(
     () => migrationTargetConfig(source, { namespace: "b" }, provider),
@@ -243,5 +243,55 @@ Deno.test("migrationLocatorOf: a place with a userinfo part or a query, where a 
       Error,
       "can carry credentials",
     );
+  }
+});
+
+Deno.test("migrationTargetConfig: an extension may normalise a --to value, but one that leaves a --to key unapplied is refused, and a key named like an Object member is still a stray", () => {
+  const moving = (result: Record<string, unknown>) =>
+    bridged({ migrationTargetConfig: () => result });
+  assertEquals(
+    migrationTargetConfig(
+      mongoSource,
+      { namespace: "Team-B" },
+      moving({ ...mongoSource.config, namespace: "team-b" }),
+    ).config.namespace,
+    "team-b",
+  );
+  assertThrows(
+    () =>
+      migrationTargetConfig(
+        mongoSource,
+        { namespace: "b", tenantId: "t2" },
+        moving({ ...mongoSource.config, namespace: "b" }),
+      ),
+    Error,
+    "did not apply --to tenantId",
+  );
+  assertThrows(
+    () =>
+      migrationTargetConfig(
+        mongoSource,
+        { namespace: "b" },
+        moving({ ...mongoSource.config, namespace: "b", constructor: "x" }),
+      ),
+    Error,
+    "changed constructor, which --to did not name",
+  );
+});
+
+Deno.test("migrationLocatorOf: a bucket endpoint carrying a userinfo part or a query is refused, so no credential reaches the run or the process keys", () => {
+  for (
+    const endpoint of [
+      "http://key:secret@minio:9000",
+      "http://minio:9000/?token=abc",
+    ]
+  ) {
+    const refused = assertThrows(
+      () => migrationLocatorOf(s3("b", "p", endpoint), "t"),
+      Error,
+    );
+    assertEquals(refused.message.includes("abc"), false);
+    assertEquals(refused.message.includes("secret"), false);
+    assertEquals(/endpoint/.test(refused.message), true, refused.message);
   }
 });

@@ -350,7 +350,7 @@ export function describeProcesses(rows: readonly ProcessRow[]): string {
     }`
   )
     .join("; ");
-  // a worker runs in no repository, so it always counts; this is how to clear it
+  // a worker runs in no repository, so it always counts
   return rows.some((row) => WORKER_CONNECT.test(row.args ?? ""))
     ? `${listed} (to migrate a served datastore: stop its workers and serve, migrate, then start serve and restart each worker with the same command and --cache-dir, which keeps its enrollment)`
     : listed;

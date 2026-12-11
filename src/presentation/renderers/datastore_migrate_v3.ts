@@ -91,8 +91,6 @@ const LEFT_BEHIND: readonly {
 
 const DAMAGE_SHOWN = 20;
 
-/** report only: damage v2 already held, for the operator to weigh */
-/** every link followed is named, so nothing came from outside the datastore silently */
 /** v3 asks for read on a model's data where v2 asked only for the model */
 function logGrantWarnings(
   logger: ReturnType<typeof getSwampLogger>,
@@ -102,10 +100,11 @@ function logGrantWarnings(
 ): void {
   for (const warning of warnings ?? []) {
     logger
-      .warn`On v3, ${warning.subject} can no longer read data:${warning.pattern} without a grant v2 did not need; to keep their access: ${warning.command}`;
+      .warn`On v3, ${warning.subject} needs read on data:${warning.pattern}, which v2 did not require; to keep their access: ${warning.command}`;
   }
 }
 
+/** every link followed is named, so nothing came from outside the datastore silently */
 function logFollowedLinks(
   logger: ReturnType<typeof getSwampLogger>,
   links: readonly { path: string; target: string }[] | undefined,
@@ -119,6 +118,7 @@ function logFollowedLinks(
   }
 }
 
+/** report only: damage v2 already held, for the operator to weigh */
 function logDamage(
   logger: ReturnType<typeof getSwampLogger>,
   damage: MigrateV3Damage | undefined,

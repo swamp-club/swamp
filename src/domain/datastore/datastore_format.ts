@@ -474,11 +474,6 @@ function describe(error: unknown): string {
 /** the longest location shown: one the switch writes is far shorter */
 const MAX_MOVED_TO_LENGTH = 512;
 
-/**
- * `movedTo` when it is an S3 or GCS location as written, or undefined. Shown
- * for the reader to act on, so it is checked rather than cleaned: an altered
- * location would point somewhere else.
- */
 /** web schemes a terminal may turn into a link are never shown */
 const UNSHOWN_MOVED_TO_SCHEMES = new Set([
   "http",
@@ -489,6 +484,10 @@ const UNSHOWN_MOVED_TO_SCHEMES = new Set([
   "data",
 ]);
 
+/**
+ * `movedTo` as written, or undefined. Shown for the reader to act on, so it is
+ * checked rather than cleaned: an altered location would point somewhere else.
+ */
 function movedToLocation(value: string): string | undefined {
   if (value.length > MAX_MOVED_TO_LENGTH) return undefined;
   if (/^(s3|gs):/.test(value)) {

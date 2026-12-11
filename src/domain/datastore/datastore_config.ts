@@ -67,10 +67,7 @@ const FIRST_SHIPPED_SUBDIRS = [
   "files",
 ];
 
-/**
- * every default list setup has written into .swamp.yaml, so a config holding
- * one still means "the defaults" after the list changes
- */
+/** past and current default lists; a config holding one still means "the defaults" */
 const SHIPPED_DEFAULT_SUBDIR_LISTS: readonly (readonly string[])[] = [
   FIRST_SHIPPED_SUBDIRS,
   [
@@ -96,7 +93,7 @@ const SHIPPED_DEFAULT_SUBDIR_LISTS: readonly (readonly string[])[] = [
   DEFAULT_DATASTORE_SUBDIRS,
 ];
 
-/** absent, or equal as a set to a default list setup once wrote */
+/** absent, or equal as a set to a current or past default list */
 export function isDefaultDatastoreDirectories(
   directories: readonly string[] | undefined,
 ): boolean {

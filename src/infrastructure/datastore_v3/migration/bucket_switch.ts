@@ -575,7 +575,6 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** where a bucket run moves v2 to: the same type and credentials, another prefix */
 /** the --to pairs: a bucket's prefix and bucket, or another backend's own keys */
 export type BucketSwitchTarget = Readonly<Record<string, string>>;
 
@@ -607,7 +606,10 @@ export async function assertRepoNamesSource(
     raw === undefined || raw === null || fields === undefined ||
     raw.type !== source.type || fields.bucket !== config.bucket ||
     trim(fields.prefix) !== trim(config.prefix) ||
-    placeKeys.some((key) => fields[key] !== config[key])
+    placeKeys.some((key) =>
+      key !== "bucket" && key !== "prefix" && key in fields &&
+      JSON.stringify(fields[key]) !== JSON.stringify(config[key])
+    )
   ) {
     throw new UserError(
       ".swamp.yaml does not itself name the datastore being migrated (an override, or a config the resolver changed), so the switch could not point it at v3. Nothing was changed.",
@@ -615,10 +617,15 @@ export async function assertRepoNamesSource(
   }
 }
 
-/** points .swamp.yaml at the v3 prefix, keeping every other key and its form; returns what it replaced */
+/**
+ * points .swamp.yaml at v3, keeping every other key and its form; each --to key
+ * takes the value the extension seeded, not the raw flag; returns what it replaced
+ */
 async function switchRepoToBucket(
   repoDir: string,
   to: BucketSwitchTarget,
+  source: Readonly<Record<string, unknown>>,
+  seeded: Readonly<Record<string, unknown>>,
 ): Promise<unknown> {
   const repo = new RepoMarkerRepository();
   const path = RepoPath.create(repoDir);
@@ -636,7 +643,16 @@ async function switchRepoToBucket(
     );
   }
   const current = previous as unknown as Record<string, unknown>;
-  const located = { ...to };
+  // every key --to moved, and any the move implied (a new bucket's empty prefix)
+  const keys = new Set([
+    ...Object.keys(to),
+    ...Object.keys(seeded).filter((key) =>
+      JSON.stringify(seeded[key]) !== JSON.stringify(source[key])
+    ),
+  ]);
+  const located = Object.fromEntries(
+    [...keys].map((key) => [key, seeded[key]]),
+  );
   // swamp's own namespace stays with v2: the v3 log is built solo
   const { namespace: _namespace, ...kept } = current;
   // an older type keeps bucket and prefix beside type, not under config
@@ -761,7 +777,12 @@ function switchDepsOf(
       }),
     currentConfig: () => currentRepoDatastore(context.repoDir),
     switchConfig: async () => {
-      await switchRepoToBucket(context.repoDir, to);
+      await switchRepoToBucket(
+        context.repoDir,
+        to,
+        context.source.config,
+        target.config,
+      );
     },
     restoreConfig: (previous) =>
       restoreRepoDatastore(context.repoDir, previous),
@@ -853,8 +874,7 @@ export async function bucketCutOver(
     >;
     readonly to: BucketSwitchTarget;
     readonly v3Provider: DatastoreProvider;
-    /** the scope checks rehearse made, made again under the freeze */
-    /** runs under the freeze, so its reads pass the run's own marker by nonce */
+    /** rehearse's scope checks again, under the freeze: reads pass the run's marker by nonce */
     readonly recheckScope: (migrationNonce: string) => Promise<void>;
     /** stands in for the Litestream-backed seed */
     readonly seedForTesting?: typeof seedV3BucketDatastore;

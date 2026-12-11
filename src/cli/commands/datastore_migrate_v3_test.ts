@@ -332,7 +332,7 @@ Deno.test("datastore migrate-v3: a bucket config that names no bucket refuses", 
           repoDir,
         ]),
       Error,
-      "its config names no bucket, and its extension declares no migrationLocator()",
+      "declares no migrationLocator()",
     );
   }, { noBucket: true });
 });
@@ -500,7 +500,6 @@ Deno.test("datastore migrate-v3: a filesystem datastore whose directories list i
       "--run",
       run,
     ]);
-  // the first list setup ever wrote, in another order
   await write([...shipped].reverse());
   await rehearse("first");
   await write([...shipped, "my-own"]);

@@ -94,7 +94,7 @@ interface Listed {
   readonly root?: { reason: V2ExclusionReason; detail: string };
 }
 
-/** a v2 data name's latest marker: v2 itself once wrote it as a symlink */
+/** a data name's latest marker may be a symlink; it is not followed */
 function isV2LatestLink(path: string): boolean {
   return path.startsWith("data/") && path.endsWith("/latest");
 }
@@ -162,17 +162,16 @@ async function* list(
     const path = dir === "" ? entry.name : `${dir}/${entry.name}`;
     if (entry.isSymlink && !isV2LatestLink(path)) {
       const followed = await followLink(root, path, ancestors, links);
+      // a root itself may be a link, but v2's listings skip a linked entry
       if ("dir" in followed) {
-        yield* list(
-          root,
-          path,
-          signal,
-          links,
-          new Set([...ancestors, followed.dir]),
+        throw markErrorPaths(
+          new V2SymlinkRefusedError(
+            `${path} is a symbolic link to the directory ${followed.dir}, and v2 lists nothing through a linked directory, so what it holds can't be verified; replace the link with the directory itself, then migrate again. Nothing was changed.`,
+          ),
+          [join(root, path)],
         );
-      } else {
-        yield { path, info: followed.info };
       }
+      yield { path, info: followed.info };
       continue;
     }
     if (entry.isDirectory) {

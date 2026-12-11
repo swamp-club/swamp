@@ -254,6 +254,7 @@ async function seedIdOf(w: World): Promise<string | undefined> {
 function cutOver(
   w: World,
   recheckScope: (nonce: string) => Promise<void> = () => Promise.resolve(),
+  to: BucketSwitchTarget = TO,
 ) {
   return bucketCutOver(
     w.setup,
@@ -270,7 +271,7 @@ function cutOver(
         },
         service: w.deps.service,
       },
-      to: TO,
+      to,
       v3Provider: w.v3Provider,
       recheckScope,
       seedForTesting: w.seed,
@@ -536,4 +537,41 @@ Deno.test("bucketCutOver: a v2 datastore under swamp's own namespace is seeded a
     (await w.repoConfig() as { namespace?: string }).namespace,
     "team",
   );
+});
+
+Deno.test("bucketCutOver: .swamp.yaml takes each --to value as the extension seeded it, not as typed, and a new bucket alone takes its empty prefix", async () => {
+  {
+    await using w = await world();
+    (w.deps.provider as { migrationTargetConfig?: unknown })
+      .migrationTargetConfig = (to: Record<string, string>) => ({
+        ...w.source.config,
+        prefix: to.prefix.toLowerCase(),
+      });
+    await rehearse(w);
+    await cutOver(w, undefined, { prefix: "V3" });
+    assertEquals((await w.repoConfig()).config?.prefix, "v3");
+  }
+  {
+    await using w = await world();
+    await rehearse(w);
+    await cutOver(w, undefined, { bucket: "bucket-y" });
+    const config = (await w.repoConfig()).config as {
+      bucket?: string;
+      prefix?: string;
+    };
+    assertEquals(config.bucket, "bucket-y");
+    assertEquals(config.prefix, "");
+  }
+});
+
+Deno.test("bucketCutOver: a .swamp.yaml prefix written with slashes still names the datastore being migrated", async () => {
+  await using w = await world();
+  const yaml = join(w.setup.repoDir, ".swamp.yaml");
+  await Deno.writeTextFile(
+    yaml,
+    (await Deno.readTextFile(yaml)).replace("prefix: v2", "prefix: /v2/"),
+  );
+  await rehearse(w);
+  await cutOver(w);
+  assertEquals((await w.repoConfig()).config?.prefix, "v3");
 });

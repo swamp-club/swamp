@@ -71,7 +71,6 @@ import { modelRegistry } from "../../domain/models/model.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 
-const logger = getSwampLogger(["datastore", "migrate-v3"]);
 import {
   migrationLocatorOf,
   migrationTargetConfig,
@@ -91,6 +90,8 @@ import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import {
   describeProcesses,
 } from "../../infrastructure/datastore_v3/migration/v2_freeze.ts";
+
+const logger = getSwampLogger(["datastore", "migrate-v3"]);
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -242,7 +243,7 @@ async function bucketContext(
   const place = migrationLocatorOf(provider, config.type);
   if (locator === undefined && place === undefined) {
     throw new UserError(
-      `migrate-v3 can't tell where the ${config.type} datastore keeps its data: its config names no bucket, and its extension declares no migrationLocator(). Update the extension and run the command again. Nothing was changed.`,
+      `migrate-v3 can't tell where the ${config.type} datastore keeps its data: its config names no bucket (an S3 or GCS datastore needs one in .swamp.yaml), and its extension declares no migrationLocator() (another extension needs an update that does). Nothing was changed.`,
     );
   }
   const markerStore = store as BucketRevertDeps["markerStore"];
@@ -298,23 +299,18 @@ function migrationToOf(
   if (options.toBucket !== undefined) {
     put("bucket", String(options.toBucket), "--to-bucket with --to");
   }
-  if (Object.keys(to).length === 0) return undefined;
-  // with a bucket alone, v3 takes the new bucket's root
-  if (to.bucket !== undefined && to.prefix === undefined) to.prefix = "";
-  return to;
+  return Object.keys(to).length === 0 ? undefined : to;
 }
 
 const GRANT_WARNINGS_FILE = "grant-warnings.json";
 
 /**
- * read from v2's grants before the freeze, and kept in the run for finish;
- * never applied, and a repository whose grants cannot be read gets none
+ * read from v2's grants before the freeze and never applied; undefined when
+ * they could not be read, which is said rather than reported as no gaps
  */
 async function grantWarningsBeforeCutover(
   repoDir: string,
-  runId: string,
-): Promise<DataReadGap[]> {
-  let gaps: DataReadGap[] = [];
+): Promise<DataReadGap[] | undefined> {
   try {
     const { repoContext } = await requireInitializedRepoReadOnly({
       repoDir,
@@ -339,12 +335,23 @@ async function grantWarningsBeforeCutover(
         if (parsed.success) grants.push(parsed.data);
       }
     }
-    gaps = dataReadGaps(grants);
+    return dataReadGaps(grants);
   } catch (error) {
     logger
-      .debug`The grants could not be read for the data-read check: ${error}`;
+      .warn`Could not read the grants to check which subjects need a data read grant on v3, so none are listed: ${
+      error instanceof Error ? error.message : String(error)
+    }. Check them with swamp access grant list.`;
+    return undefined;
   }
-  await Deno.mkdir(runDirOf(repoDir, runId), { recursive: true });
+}
+
+/** kept for finish once the cut-over is made; an unread check keeps an earlier one */
+async function keepGrantWarnings(
+  repoDir: string,
+  runId: string,
+  gaps: DataReadGap[] | undefined,
+): Promise<DataReadGap[]> {
+  if (gaps === undefined) return await savedGrantWarnings(repoDir, runId);
   await Deno.writeTextFile(
     join(runDirOf(repoDir, runId), GRANT_WARNINGS_FILE),
     JSON.stringify(gaps),
@@ -599,18 +606,21 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
           return { ...report, targetPath: setup!.targetPath };
         },
         cutover: async (signal) => {
-          const grantWarnings = await grantWarningsBeforeCutover(
-            repoDir,
-            runId,
-          );
           const bucket = prepared?.bucket;
+          const to = migrationToOf(options);
           if (setup!.source !== undefined && bucket !== undefined) {
-            const to = migrationToOf(options);
             if (to === undefined) {
               throw new UserError(
                 "An extension datastore's cut-over needs --to: where v3 is published (for a bucket, --to prefix=<prefix>). Nothing was changed.",
               );
             }
+          } else if (to !== undefined) {
+            throw new UserError(
+              "--to, --to-prefix and --to-bucket are for an extension datastore; this repository's datastore is a filesystem one. Nothing was changed.",
+            );
+          }
+          const grantWarnings = await grantWarningsBeforeCutover(repoDir);
+          if (setup!.source !== undefined && bucket !== undefined && to) {
             const config = await customConfigOf(repoDir);
             const v3Provider = await resolveCustomProvider(
               migrationTargetConfig(config, to, bucket.provider),
@@ -678,22 +688,26 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                 nextSteps: bucketCutoverNextSteps(runId),
               },
               damage: report.damage,
-              grantWarnings,
+              grantWarnings: await keepGrantWarnings(
+                repoDir,
+                runId,
+                grantWarnings,
+              ),
             };
           }
-          if (migrationToOf(options) !== undefined) {
-            throw new UserError(
-              "--to, --to-prefix and --to-bucket are for an extension datastore; this repository's datastore is a filesystem one. Nothing was changed.",
-            );
-          }
+          const report = await cutOverMigration(setup!, {
+            signal,
+            scan,
+            acceptDroppedFloors: options.acceptDroppedFloors === true,
+            setAsideEmpty: options.setAsideEmpty === true,
+          });
           return {
-            ...await cutOverMigration(setup!, {
-              signal,
-              scan,
-              acceptDroppedFloors: options.acceptDroppedFloors === true,
-              setAsideEmpty: options.setAsideEmpty === true,
-            }),
-            grantWarnings,
+            ...report,
+            grantWarnings: await keepGrantWarnings(
+              repoDir,
+              runId,
+              grantWarnings,
+            ),
           };
         },
         finish: async (signal) => {
