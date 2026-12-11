@@ -24,6 +24,7 @@ import { join, relative, resolve, SEPARATOR } from "@std/path";
 import { dirname as posixDirname } from "@std/path/posix";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import {
+  requiresUnitOfWork,
   signalChange,
   stageTyped,
   typedStagingActive,
@@ -4019,22 +4020,26 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     );
   }
 
-  /**
-   * a pull can leave the marker below a version the catalog promoted, and a
-   * stale marker would refuse every write that expects what data query shows
-   */
   private catalogLatestAbove(
     type: ModelType,
     modelId: string,
     dataName: string,
     marker: number,
   ): number {
-    if (marker === NO_PROMOTED_VERSION) return marker;
-    const latest = this.catalogStore.versionKeys(this.namespace, {
-      typeNormalized: type.normalized,
+    // v2 only: a v3 checkout's catalog can be closed while its reads go on
+    if (
+      marker === NO_PROMOTED_VERSION ||
+      requiresUnitOfWork(this.markDirty)
+    ) {
+      return marker;
+    }
+    const latest = this.catalogStore.latestVersion(
+      this.namespace,
+      type.normalized,
       modelId,
       dataName,
-    }).find((row) => row.is_latest === 1)?.version;
+    );
+    // a pull can leave the marker below a version the catalog promoted
     return latest !== undefined && latest > marker &&
         existsSync(this.getMetadataPath(type, modelId, dataName, latest))
       ? latest

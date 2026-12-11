@@ -223,6 +223,12 @@ export async function removeSignalled(
  * destroys, such as the digest of the file it replaces; false on v2, so v2
  * reads nothing extra
  */
+export function requiresUnitOfWork(
+  markDirty: MarkDirtyHook | undefined,
+): boolean {
+  return markDirty !== undefined && unitOfWorkBinding.requiresUnit(markDirty);
+}
+
 export function typedStagingActive(
   markDirty: MarkDirtyHook | undefined,
 ): boolean {

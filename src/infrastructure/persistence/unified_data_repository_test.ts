@@ -57,6 +57,8 @@ import { findSpan, withObservedSpans } from "../tracing/span_test_helpers.ts";
 import type { AtomicWriteSync } from "./atomic_write.ts";
 import { SyncFailedError } from "./sync_directory.ts";
 import { runInUnitOfWork } from "./unit_of_work_scope.ts";
+import { unitOfWorkBinding } from "./unit_of_work_binding.ts";
+import type { MarkDirtyHook } from "../../domain/datastore/datastore_sync_service.ts";
 import { createCommitLogUnitOfWork } from "../datastore_v3/commit_log_unit_of_work.ts";
 import {
   contextHook,
@@ -5398,4 +5400,38 @@ Deno.test("save: a write over a lagging marker moves the marker to the new versi
     assertEquals(await Deno.readTextFile(join(nameDir, "latest")), "3");
     assertEquals((await repo.findByName(testType, "m1", "run"))?.version, 3);
   });
+});
+
+Deno.test("findByName: a v3 repository reads its marker without consulting the catalog, which may be closed", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
+  try {
+    const catalog = new CatalogStore(join(dir, "_catalog.db"));
+    const v2 = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+    for (const text of ["a", "b"]) {
+      await v2.save(testType, "m1", makeJsonData("run"), bytes(text));
+    }
+    await Deno.writeTextFile(
+      join(v2.getDataNameDir(testType, "m1", "run"), "latest"),
+      "1",
+    );
+    catalog.close();
+    const markDirty: MarkDirtyHook = () => Promise.resolve();
+    unitOfWorkBinding.requireUnit(markDirty);
+    const v3 = new FileSystemUnifiedDataRepository(
+      dir,
+      undefined,
+      catalog,
+      markDirty,
+    );
+    assertEquals(v3.getLatestVersionSync(testType, "m1", "run"), 1);
+    assertEquals((await v3.findByName(testType, "m1", "run"))?.version, 1);
+  } finally {
+    if (Deno.build.os === "windows") {
+      // Best-effort: EBUSY can fire when V8 hasn't GC'd native
+      // sqlite handles yet. Temp dir is ephemeral, OS reclaims.
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
 });
