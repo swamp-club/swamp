@@ -70,19 +70,32 @@ repository doesn't need this: `swamp datastore setup … --format 3` (or
 
 ## A served datastore
 
-<!-- PENDING: stop order and revert on a served datastore, from the rerun. -->
+On serve's machine:
 
-- Stop serve and its workers before `cutover`, which refuses and names them
-  (secrets masked); `rehearse` works while they run.
-- Start serve on v3 with the same flags: it leads without `datastore claim`. To
-  make serve the only writer: `swamp datastore claim --address <addr>`, then
-  serve with `--address <addr>`.
-- Workers restart with the same command, enrollment token and `--cache-dir` (it
-  holds the `machine-id`); no re-enrollment. Under token auth they need
-  `--server-token <minted token>`.
-- Members: one who keeps the v2 `.swamp.yaml` with `serverAddress` keeps working
-  through serve; one who pulls the v3 `.swamp.yaml` is in team mode and needs
-  the data read grants below.
+1. Stop the workers, then serve (SIGTERM and wait, or the daemon's stop).
+   `rehearse` may run while serve is up; `cutover` refuses and names them.
+2. `migrate-v3 rehearse --run <id>`
+3. `migrate-v3 cutover --run <id> --to <key>=<value>`
+4. `migrate-v3 finish --run <id>`
+5. Run each `grantWarnings` command the user wants (see below).
+6. Commit `.swamp.yaml`.
+7. Optional hardening: `swamp datastore claim --address <addr>`; then serve
+   needs `--address <addr>`, and direct checkout writes are refused.
+8. Start serve with its usual flags.
+
+- **Workers:** restart with exactly the same `swamp worker connect` command
+  (same enrollment `--token`, `--server-token`, `--cache-dir`); no
+  re-enrollment.
+- **Members:** unchanged v2 `.swamp.yaml` with `serverAddress` keeps working
+  through serve. A pulled v3 `.swamp.yaml` is team mode: local reads need the
+  data read grant, or use `--server`. A stale v2 clone with storage credentials
+  is refused with "…moved to <location>. Point this repository at it"; pulling
+  fixes it.
+- **Revert:** only between cutover and finish, with serve and workers stopped:
+  `migrate-v3 revert --run <id>` restores `.swamp.yaml` (including
+  `namespace:`), then start serve on v2; workers reconnect unchanged. After
+  finish it is refused. To migrate again, use a new `--run` and a new `--to`
+  target: the reverted one still holds that run's copy.
 
 ## Read grants after moving to v3
 
