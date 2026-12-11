@@ -22,6 +22,7 @@
 import { parseArgs } from "@std/cli/parse-args";
 import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
+import { extractZipEntry } from "../src/infrastructure/archive/zip_archive.ts";
 
 const TOOL_VERSIONS_PATH = join(
   import.meta.dirname ?? ".",
@@ -161,18 +162,9 @@ async function extractDenoFromZip(
   try {
     await Deno.writeFile(zipPath, zipBytes);
 
-    const command = new Deno.Command("unzip", {
-      args: ["-o", zipPath, "-d", tempDir],
-      stdout: "piped",
-      stderr: "piped",
-    });
-    const result = await command.output();
-    if (!result.success) {
-      const stderr = new TextDecoder().decode(result.stderr);
-      throw new Error(`unzip failed: ${stderr}`);
-    }
-
+    // swamp's own reader: Windows runners have no unzip
     const binaryPath = join(tempDir, binaryName);
+    await extractZipEntry(zipPath, binaryName, binaryPath);
     return await Deno.readFile(binaryPath);
   } finally {
     await Deno.remove(tempDir, { recursive: true });
