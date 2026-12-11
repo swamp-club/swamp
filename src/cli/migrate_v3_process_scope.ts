@@ -35,6 +35,7 @@ import {
 import { v3CommitsDbPath } from "../infrastructure/datastore_v3/v3_datastore.ts";
 import { v3DatastoreConfigOf } from "../infrastructure/datastore_v3/v3_repo_context.ts";
 import { resolveDatastoreConfig } from "./resolve_datastore.ts";
+import { datastoreTypeRegistry } from "../domain/datastore/datastore_type_registry.ts";
 import { resolveCustomProvider } from "../infrastructure/persistence/datastore_global_lock.ts";
 import { migrationLocatorOf } from "../infrastructure/datastore_v3/migration/migration_locator.ts";
 
@@ -115,7 +116,18 @@ async function writtenKeysOf(
       config.bucket ?? datastore.bucket,
       config.prefix ?? datastore.prefix,
     );
-    return key === undefined ? undefined : [key];
+    if (key !== undefined) return [key];
+    // another backend is placed only by its extension, when this process has
+    // loaded that type; an unknown type stays unplaced
+    const typeInfo = typeof datastore.type === "string"
+      ? datastoreTypeRegistry.get(datastore.type)
+      : undefined;
+    if (typeInfo?.createProvider === undefined) return undefined;
+    const place = migrationLocatorOf(
+      typeInfo.createProvider(config),
+      String(datastore.type),
+    );
+    return place === undefined ? undefined : [placeKey(place.id)];
   } catch {
     return undefined;
   }
