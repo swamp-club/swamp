@@ -40,7 +40,7 @@ export interface WorkspaceLogsOptions {
 export interface WorkspaceLogs {
   /** called as a child spawns: the sink drops every line once the workspace's log is removed */
   openOutput(name: string): ChildOutputSink;
-  /** closes the file, then deletes it and its previous file; a child spawned later starts afresh */
+  /** closes, then deletes the file and its previous one; a failed delete is logged, never thrown */
   remove(name: string): Promise<void>;
   /** waits for every queued line; nothing is written after */
   closeAll(): Promise<void>;
@@ -49,6 +49,8 @@ export interface WorkspaceLogs {
 interface Slot {
   generation: number;
   file: RollingLogFile | null;
+  /** a later generation's first open waits for it, so the removal cannot delete its new file */
+  removing: { readonly before: number; readonly done: Promise<void> } | null;
 }
 
 export function createWorkspaceLogs(
@@ -61,7 +63,7 @@ export function createWorkspaceLogs(
   const slotOf = (name: string): Slot => {
     let slot = slots.get(name);
     if (slot === undefined) {
-      slot = { generation: 0, file: null };
+      slot = { generation: 0, file: null, removing: null };
       slots.set(name, slot);
     }
     return slot;
@@ -70,12 +72,21 @@ export function createWorkspaceLogs(
   const lineOf = (line: ChildOutputLine | DroppedLine): string =>
     JSON.stringify({ time: now().toISOString(), ...line });
 
-  const fileOf = (name: string, slot: Slot): RollingLogFile => {
+  const fileOf = (
+    name: string,
+    slot: Slot,
+    generation: number,
+  ): RollingLogFile => {
     if (slot.file !== null) return slot.file;
     const path = workspaceLogFile(options.stateDir, name);
     slot.file = new RollingLogFile(path, {
       mode: LOG_FILE_MODE,
       dirMode: LOG_DIR_MODE,
+      // the file of an earlier generation is the one the removal closes, so it never waits on it
+      beforeOpen: () =>
+        slot.removing !== null && generation >= slot.removing.before
+          ? slot.removing.done
+          : Promise.resolve(),
       ...(options.capBytes !== undefined ? { capBytes: options.capBytes } : {}),
       ...(options.maxPendingBytes !== undefined
         ? { maxPendingBytes: options.maxPendingBytes }
@@ -107,7 +118,7 @@ export function createWorkspaceLogs(
       const generation = slot.generation;
       return (line) => {
         if (closed || slot.generation !== generation) return;
-        fileOf(name, slot).append(lineOf(line));
+        fileOf(name, slot, generation).append(lineOf(line));
       };
     },
     async remove(name) {
@@ -115,11 +126,27 @@ export function createWorkspaceLogs(
       slot.generation++;
       const file = slot.file;
       slot.file = null;
-      // closed first: Windows refuses to delete a file held open
-      await file?.close();
       const path = workspaceLogFile(options.stateDir, name);
-      await removeIfPresent(path);
-      await removeIfPresent(`${path}.1`);
+      const removing = (async () => {
+        // closed first: Windows refuses to delete a file held open
+        await file?.close();
+        try {
+          await removeIfPresent(path);
+          await removeIfPresent(`${path}.1`);
+        } catch (error) {
+          logger.warn(
+            "Removing the log of workspace {name} at {path} failed, and it is left: {error}",
+            { name, path, error },
+          );
+        }
+      })();
+      const entry = { before: slot.generation, done: removing };
+      slot.removing = entry;
+      try {
+        await removing;
+      } finally {
+        if (slot.removing === entry) slot.removing = null;
+      }
     },
     async closeAll() {
       closed = true;

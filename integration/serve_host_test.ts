@@ -914,7 +914,6 @@ async function readStatus(
   }
 }
 
-/** what the state folder holds; the host's own lock file is left out */
 /** a workspace's entries: the host's own lock and record are left out */
 async function stateEntries(h: HostDirs): Promise<string[]> {
   try {

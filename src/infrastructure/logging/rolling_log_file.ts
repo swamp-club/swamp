@@ -88,12 +88,18 @@ function appendOptions(options: LogFileOptions): Deno.OpenOptions {
 }
 
 export const DEFAULT_MAX_PENDING_LOG_BYTES = 1024 * 1024;
+/** after a failed open, lines are dropped this long before the next try */
+export const DEFAULT_OPEN_RETRY_MS = 5_000;
 
 export interface RollingLogFileOptions extends LogFileOptions {
   /** the mode of any folder made to hold the file */
   readonly dirMode?: number;
   /** past this many bytes waiting to be written, lines are dropped */
   readonly maxPendingBytes?: number;
+  readonly openRetryMs?: number;
+  readonly now?: () => number;
+  /** awaited before each open, such as for a removal of the same path to finish */
+  readonly beforeOpen?: () => Promise<void>;
   /** the line written once the queue drains after drops, without its newline */
   readonly droppedLine: (count: number) => string;
   /** called for the first failed open or write only */
@@ -105,10 +111,13 @@ export class RollingLogFile {
   private readonly encoder = new TextEncoder();
   private readonly capBytes: number;
   private readonly maxPendingBytes: number;
+  private readonly openRetryMs: number;
+  private readonly now: () => number;
   private log: OpenLog | null = null;
   private chain: Promise<void> = Promise.resolve();
   private pendingBytes = 0;
   private dropped = 0;
+  private openFailedAt: number | null = null;
   private failed = false;
   private closed = false;
 
@@ -119,30 +128,33 @@ export class RollingLogFile {
     this.capBytes = options.capBytes ?? LOG_ROLL_BYTES;
     this.maxPendingBytes = options.maxPendingBytes ??
       DEFAULT_MAX_PENDING_LOG_BYTES;
+    this.openRetryMs = options.openRetryMs ?? DEFAULT_OPEN_RETRY_MS;
+    this.now = options.now ?? (() => performance.now());
   }
 
   append(line: string): void {
-    if (this.closed) return;
+    if (this.closed || this.waitingToRetryOpen()) return;
     const bytes = this.encoder.encode(`${line}\n`);
     if (this.pendingBytes + bytes.length > this.maxPendingBytes) {
       this.dropped++;
+      // with nothing queued, no finished write would report the drop
+      if (this.pendingBytes === 0) this.enqueue(() => this.reportDropped());
       return;
     }
     this.pendingBytes += bytes.length;
-    this.chain = this.chain.then(async () => {
+    this.enqueue(async () => {
       try {
         await this.write(bytes);
       } finally {
         this.pendingBytes -= bytes.length;
       }
-      if (this.dropped > 0 && this.pendingBytes === 0) {
-        const count = this.dropped;
-        this.dropped = 0;
-        await this.write(
-          this.encoder.encode(`${this.options.droppedLine(count)}\n`),
-        );
-      }
-    }).catch((error) => this.reportOnce(error));
+      await this.reportDropped();
+    });
+  }
+
+  /** waits for the lines queued so far */
+  flush(): Promise<void> {
+    return this.chain;
   }
 
   /** waits for every queued line; later appends are ignored */
@@ -158,15 +170,41 @@ export class RollingLogFile {
     }
   }
 
+  private enqueue(step: () => Promise<void>): void {
+    this.chain = this.chain.then(step).catch((error) => this.reportOnce(error));
+  }
+
+  private waitingToRetryOpen(): boolean {
+    return this.log === null && this.openFailedAt !== null &&
+      this.now() - this.openFailedAt < this.openRetryMs;
+  }
+
+  private async reportDropped(): Promise<void> {
+    if (this.dropped === 0 || this.pendingBytes !== 0) return;
+    const count = this.dropped;
+    this.dropped = 0;
+    await this.write(
+      this.encoder.encode(`${this.options.droppedLine(count)}\n`),
+    );
+  }
+
   private async write(bytes: Uint8Array): Promise<void> {
     if (this.log === null) {
-      await Deno.mkdir(dirname(this.path), {
-        recursive: true,
-        ...(this.options.dirMode !== undefined
-          ? { mode: this.options.dirMode }
-          : {}),
-      });
-      this.log = await openLog(this.path, this.options);
+      if (this.waitingToRetryOpen()) return;
+      try {
+        await this.options.beforeOpen?.();
+        await Deno.mkdir(dirname(this.path), {
+          recursive: true,
+          ...(this.options.dirMode !== undefined
+            ? { mode: this.options.dirMode }
+            : {}),
+        });
+        this.log = await openLog(this.path, this.options);
+        this.openFailedAt = null;
+      } catch (error) {
+        this.openFailedAt = this.now();
+        throw error;
+      }
     }
     let offset = 0;
     while (offset < bytes.length) {

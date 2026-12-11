@@ -152,3 +152,61 @@ Deno.test("RollingLogFile: a failed open is reported once and later lines do not
     assertEquals(errors.length, 1);
   });
 });
+
+Deno.test("RollingLogFile: one line bigger than the pending bound is dropped and still counted", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "w.log");
+    const log = new RollingLogFile(path, { ...quiet, maxPendingBytes: 8 });
+    log.append("far too long for the bound");
+    await log.close();
+    assertEquals(await linesOf(path), ["dropped 1"]);
+  });
+});
+
+Deno.test("RollingLogFile: after a failed open, lines are dropped until the retry delay passes, then it opens", async () => {
+  await withTempDir(async (dir) => {
+    let now = 0;
+    let opens = 0;
+    let blocked = true;
+    const path = join(dir, "w.log");
+    const log = new RollingLogFile(path, {
+      ...quiet,
+      openRetryMs: 1_000,
+      now: () => now,
+      beforeOpen: () => {
+        opens++;
+        return blocked
+          ? Promise.reject(new Error("not yet"))
+          : Promise.resolve();
+      },
+    });
+    log.append("first");
+    await log.flush();
+    log.append("inside the delay");
+    await log.flush();
+    assertEquals(opens, 1);
+    blocked = false;
+    now = 1_000;
+    log.append("after the delay");
+    await log.close();
+    assertEquals(opens, 2);
+    assertEquals(await linesOf(path), ["after the delay"]);
+  });
+});
+
+Deno.test("RollingLogFile: waits for beforeOpen before it opens", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "w.log");
+    const gate = Promise.withResolvers<void>();
+    const log = new RollingLogFile(path, {
+      ...quiet,
+      beforeOpen: () => gate.promise,
+    });
+    log.append("held");
+    await Promise.resolve();
+    assertEquals(await Deno.lstat(path).then(() => true, () => false), false);
+    gate.resolve();
+    await log.close();
+    assertEquals(await linesOf(path), ["held"]);
+  });
+});

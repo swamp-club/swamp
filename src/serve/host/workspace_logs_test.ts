@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { join } from "@std/path";
 import { workspaceLogFile } from "./host_layout.ts";
 import { createWorkspaceLogs } from "./workspace_logs.ts";
 
@@ -157,5 +158,40 @@ Deno.test("WorkspaceLogs: nothing is written after closeAll", async () => {
     await logs.closeAll();
     output({ source: "stderr", level: "info", message: "after" });
     assertEquals(await exists(workspaceLogFile(dir, "edge")), false);
+  });
+});
+
+Deno.test("WorkspaceLogs: a child spawned while its log is being removed writes a new file the removal does not delete", async () => {
+  await withTempDir(async (dir) => {
+    const logs = createWorkspaceLogs({ stateDir: dir, now: () => NOW });
+    logs.openOutput("edge")({
+      source: "stderr",
+      level: "info",
+      message: "old",
+    });
+    const removing = logs.remove("edge");
+    logs.openOutput("edge")({
+      source: "stderr",
+      level: "info",
+      message: "new",
+    });
+    await removing;
+    await logs.closeAll();
+    const messages = (await recordsOf(workspaceLogFile(dir, "edge"))).map((
+      r,
+    ) => (r as { message: string }).message);
+    assertEquals(messages, ["new"]);
+  });
+});
+
+Deno.test("WorkspaceLogs: a log that cannot be deleted is left, and its removal still resolves", async () => {
+  await withTempDir(async (dir) => {
+    const logs = createWorkspaceLogs({ stateDir: dir });
+    const path = workspaceLogFile(dir, "edge");
+    // a non-empty folder where the previous file would be cannot be removed as a file
+    await Deno.mkdir(join(`${path}.1`, "held"), { recursive: true });
+    await logs.remove("edge");
+    assertEquals(await exists(`${path}.1`), true);
+    await logs.closeAll();
   });
 });
