@@ -73,6 +73,8 @@ export interface StartStatus {
     briefFile?: string;
     /** `swampify` for a Swampify task; its next stop is the Swampify page. */
     kind?: "task" | "swampify";
+    /** ISO time the task was closed; a closed task can only be reopened. */
+    closedAt?: string;
   };
   harness?: {
     id: string;
@@ -144,6 +146,8 @@ export interface TaskSummary {
   launchedAt: string | null;
   /** Its brief, relative to the workspace, once it has one. */
   briefFile?: string | null;
+  /** ISO time the task was closed; open tasks come first in the list. */
+  closedAt?: string | null;
 }
 
 /** The reply to `start.tasks.list`, newest first by creation. */

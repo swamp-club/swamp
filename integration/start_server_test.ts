@@ -2922,3 +2922,46 @@ Deno.test("startStartServer: a start.behaviors.search still checking sign-in whe
     );
   });
 });
+
+Deno.test("startStartServer: a closed task stays on home and refuses edits until reopened", async () => {
+  await withStartServer(async ({ handle }) => {
+    const client = await Client.open(handle.port);
+    try {
+      await client.request("start.workspace.choose", {
+        name: "first-workspace",
+      });
+      const saved = await client.request("start.task.save", {
+        text: "list my pods",
+      });
+      const id = saved.taskId!;
+      const closed = await client.request("start.task.close", { id });
+      assertEquals(closed.screen, "home");
+      assertEquals(closed.taskId, id);
+      assert(closed.task?.closedAt);
+      assert(closed.tasks?.[0].closedAt);
+
+      // Opening it again, though it never got past its agent step, keeps
+      // it on home rather than in its editor.
+      await client.request("start.tasks.show");
+      const opened = await client.request("start.task.open", { id });
+      assertEquals(opened.screen, "home");
+      const refused = await client.requestError("start.harness.choose", {
+        id: "claude",
+      });
+      assertEquals(refused.code, "task_closed");
+
+      const reopened = await client.request("start.task.reopen", { id });
+      assertEquals(reopened.task?.closedAt, undefined);
+      assertEquals(reopened.tasks?.[0].closedAt, null);
+      assertEquals(reopened.screen, "home");
+      const resumed = await client.request("start.task.open", { id });
+      assertEquals(resumed.screen, "agent");
+      const chosen = await client.request("start.harness.choose", {
+        id: "claude",
+      });
+      assertEquals(chosen.screen, "trust");
+    } finally {
+      await client.close();
+    }
+  });
+});
