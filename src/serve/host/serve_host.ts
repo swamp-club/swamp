@@ -261,6 +261,8 @@ async function startLocked(
   const workspaceLogs = options.serveViaHost
     ? createWorkspaceLogs({ stateDir: config.stateDir })
     : null;
+  // before any child writes, so no later workspace of a removed name finds its log
+  await workspaceLogs?.sweep(scan.wantedFiles);
   const supervisor = createServeSupervisor({
     ...options.supervisor,
     processPort,
@@ -314,7 +316,7 @@ async function startLocked(
     repoDir,
     // the root's output stays in the host's own log
     ...(id.kind === "workspace" && workspaceLogs !== null
-      ? { openOutput: () => workspaceLogs.openOutput(id.name) }
+      ? { openOutput: () => workspaceLogs.openOutput(id.name, repoDir) }
       : {}),
     address: id.kind === "root" ? config.address : config.childAddress(id.name),
     trustedHost: config.trustedHost,

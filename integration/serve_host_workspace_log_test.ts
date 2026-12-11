@@ -23,7 +23,10 @@ import { waitFor } from "@swamp-club/swamp-testing";
 import { serveIdKey } from "../src/domain/serve/managed_serve.ts";
 import { WorkspaceRegistryFileRepository } from "../src/infrastructure/persistence/workspace_registry_file_repository.ts";
 import { HostConfig } from "../src/serve/host/host_config.ts";
-import { workspaceLogFile } from "../src/serve/host/host_layout.ts";
+import {
+  workspaceLogFile,
+  workspaceLogOwnerFile,
+} from "../src/serve/host/host_layout.ts";
 import {
   type ServeHost,
   startServeHost,
@@ -97,6 +100,7 @@ interface EdgeHost {
 async function withEdgeHost(
   serveViaHost: boolean,
   fn: (edge: EdgeHost) => Promise<void>,
+  before: (stateDir: string) => Promise<void> = () => Promise.resolve(),
 ): Promise<void> {
   const dir = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "swamp-workspace-log-" }),
@@ -129,6 +133,7 @@ async function withEdgeHost(
       `wanted: active\nfolder: ${folder}\n`,
     );
 
+    await before(stateDir);
     const port = new OutputPort();
     const host = await startServeHost({
       config: HostConfig.fromValue(
@@ -179,7 +184,7 @@ Deno.test("workspace log: a workspace's output lands in logs/workspaces/<name>.l
           Deno.readDir(join(stateDir, "logs", "workspaces")),
         ))
           .map((e) => e.name),
-        ["edge.log"],
+        ["edge.log", "edge.owner"],
       );
 
       const late = port.outputs.get("workspace:edge")!;
@@ -206,4 +211,31 @@ Deno.test("workspace log: without the serve-via-host gate no workspace gets a lo
     }
     assertEquals(await exists(join(stateDir, "logs")), false);
   });
+});
+
+Deno.test("workspace log: a host start removes the log a removal left behind, so a later workspace of that name never reads it", async () => {
+  let stale = "";
+  let owner = "";
+  await withEdgeHost(
+    true,
+    async ({ host }) => {
+      try {
+        for (const path of [stale, `${stale}.1`, owner]) {
+          assertEquals(await exists(path), false, path);
+        }
+      } finally {
+        await host.shutdown();
+      }
+    },
+    async (stateDir) => {
+      stale = workspaceLogFile(stateDir, "gone");
+      owner = workspaceLogOwnerFile(stateDir, "gone");
+      await Deno.mkdir(join(stateDir, "logs", "workspaces"), {
+        recursive: true,
+      });
+      await Deno.writeTextFile(stale, "the removed workspace's output\n");
+      await Deno.writeTextFile(`${stale}.1`, "older\n");
+      await Deno.writeTextFile(owner, join(stateDir, "elsewhere"));
+    },
+  );
 });

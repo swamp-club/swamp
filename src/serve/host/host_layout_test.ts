@@ -26,6 +26,7 @@ import {
   type HostYamlCreator,
   locateHostYaml,
   workspaceLogFile,
+  workspaceLogOwnerFile,
 } from "./host_layout.ts";
 
 const CONFIG_DIR = resolve("config-dir");
@@ -124,6 +125,23 @@ Deno.test("workspaceLogFile: refuses a name that is not a workspace name", () =>
       workspaceLogFile(resolve("state"), name);
     } catch (error) {
       refused = error instanceof UserError;
+    }
+    assertEquals(refused, true, name);
+  }
+});
+
+Deno.test("workspaceLogOwnerFile: sits beside the log and refuses a name that is not a workspace name", () => {
+  const state = resolve("state");
+  assertPathEquals(
+    workspaceLogOwnerFile(state, "edge"),
+    join(state, "logs", "workspaces", "edge.owner"),
+  );
+  for (const name of ["../x", "Host", ""]) {
+    let refused = false;
+    try {
+      workspaceLogOwnerFile(state, name);
+    } catch {
+      refused = true;
     }
     assertEquals(refused, true, name);
   }

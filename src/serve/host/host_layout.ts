@@ -44,6 +44,11 @@ export function workspaceLogFile(stateDir: string, name: string): string {
   return join(workspaceLogsDir(stateDir), `${parseWorkspaceName(name)}.log`);
 }
 
+/** the folder whose workspace wrote the log of that name */
+export function workspaceLogOwnerFile(stateDir: string, name: string): string {
+  return join(workspaceLogsDir(stateDir), `${parseWorkspaceName(name)}.owner`);
+}
+
 /** where a host reads host.yaml and keeps its wanted, status and lock files */
 export interface HostLayout {
   /** the host.yaml read */

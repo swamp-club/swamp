@@ -453,6 +453,12 @@ Windows may report one.
   queued, and one line says how many. The file and its previous one are removed
   with the workspace's status file, when it is deleted or leaves the registry; a
   suspended workspace keeps its log (`src/serve/host/workspace_logs.ts`).
+- `logs/workspaces/<name>.owner` holds the folder whose workspace wrote that
+  log. A child whose folder differs, or a log with no owner, starts the log
+  afresh before its first line, so a name reused for another repo, even while
+  the host was down, never reads the old one's output. A host starting with the
+  gate removes every log whose name has no wanted file, such as one a removal
+  by a host without the gate left.
 
 A workspace's log is under its own folder, so no workspace name can be the
 host's `host.log`.
