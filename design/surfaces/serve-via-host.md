@@ -144,6 +144,13 @@ starts `swamp serve host` as a detached process: its own session on Unix, no
 console on Windows. The host's stdout and stderr go to its log file
 ([Logs](#logs)).
 
+The launcher and the attach find out whether a host runs by trying
+`.host-lock` and releasing it at once, since a kernel lock cannot be read
+without taking it. So that such a check never makes a starting host exit,
+however that host was started, the host retries its own `tryLock` for up to
+2 s before it exits with `host_state_locked`. Today it tries once
+(`src/infrastructure/persistence/host_state_lock.ts`).
+
 - **A minimal environment.** The launcher gives the host `PATH`, `HOME` or
   `USERPROFILE`, `SWAMP_HOME`, `SWAMP_CONFIG_DIR`, the locale and temp-folder
   variables, and the names Windows needs to start a process. It gives nothing
@@ -179,11 +186,19 @@ An owner reads its host's record by one rule, whatever the state it was in:
 - **`stopReason: restart`**, live, `stopped` or stale: someone is restarting
   the host. The owner waits up to 30 s for a new record, and treats a host that
   has not appeared by then as dead.
-- **Stale with no `stopReason`:** the host died. The owner restarts it once, as
-  a detached start, and keeps its owner lock. The new host finds the
-  workspace's wanted file and the held lock and starts it again
-  ([Ownership](#ownership)). A second death within 10 minutes exits the owner
-  non-zero with the end of the host's log.
+- **Stale with no `stopReason`:** the host died. What the owner does depends
+  on who started it, from the record's `startedBy`:
+  - `detached`: the owner restarts it once, as a detached start, and keeps its
+    owner lock. The new host finds the workspace's wanted file and the held lock
+    and starts it again ([Ownership](#ownership)). A second death within 10
+    minutes exits the owner non-zero with the end of the host's log.
+  - `daemon`: the service manager restarts it. The owner waits up to 30 s for a
+    new record, keeping its lock, and otherwise exits non-zero naming
+    `swamp serve host daemon status`. It never starts a host itself, which
+    would race the unit for `.host-lock` and run with the launcher's minimal
+    environment in place of the unit's.
+  - `foreground`: someone ran it in a terminal, and only they can start it
+    again. The owner exits non-zero naming `swamp serve host`.
 
 Several owners restarting at once are settled as simultaneous first starts
 are.
@@ -200,8 +215,10 @@ A repo's settings come from files only: `host.yaml` for the listener and
 - **Serve variables are refused.** A name in `SERVE_ENV_MAP` set in the
   invoking shell is refused, naming it (`src/serve/serve_env_map.ts`).
   `SWAMP_CA_CERT` is the exception, as the host already makes it.
-- **Unsupported listener settings.** `--trusted-hosts` and `--reuse-port` are
-  refused as unsupported under a host, since `host.yaml` has no such keys.
+- **Unsupported listener settings.** Among the refused flags,
+  `--trusted-hosts` and `--reuse-port`, and their variables, get a message of
+  their own: they are unsupported under a host, since `host.yaml` has no such
+  keys, rather than set in another file.
 - **Listener keys in `.swamp/serve.yaml` are refused**, naming `host.yaml`. The
   host starts every child with its own listener values, which would otherwise
   override them silently (see **Children** in
@@ -361,7 +378,8 @@ attached workspace's tools and workers see what they would under direct serve.
 
 - **The owner writes it** to `<name>.env.json` in the state folder, atomically,
   readable by the user only. It leaves out the gate variable, every
-  `SERVE_ENV_MAP` name (already refused) and the OAuth client secret. A relative
+  `SERVE_ENV_MAP` name but `SWAMP_CA_CERT` (the others are already refused)
+  and the OAuth client secret. A relative
   `SWAMP_CA_CERT` or `SWAMP_API_KEY_FILE` is resolved against the foreground's
   folder before it is written, since the host would resolve it against its own
   (`HOST_RELATIVE_PATH_NAMES` in `src/serve/host/child_env.ts`).
@@ -442,9 +460,12 @@ The attach reads the host record's `version` and `capabilities`:
   `listening`, as the launcher does.
 - **Same version:** attach.
 - **Another version, with the capability:** with no workspace but `host-root`
-  active and a host `startedBy: detached`, the attach restarts the host (a stop
-  request, then a detached start) and attaches to the new one. Otherwise it
-  attaches, warns and names `swamp serve host stop`.
+  active and a host `startedBy: detached`, the attach restarts the host with a
+  stop request and then a detached start, and attaches to the new one.
+  Otherwise it attaches, warns and names `swamp serve host stop`. A workspace
+  is active here when its wanted file says `active`, whatever its observed
+  state: one in `backoff` or `failed` is still wanted, and a restart would
+  change its crash count and backoff without its owner asking.
 
 `update.restart-daemons` restarts scheduler-run daemons only
 (`restartDaemonsAfterUpdate` in `src/infrastructure/update/daemon_restart.ts`).
@@ -501,7 +522,7 @@ Windows has no SIGHUP, so `swamp serve reload` reaches a workspace with
 | First-time OAuth approval?                   | In the foreground, before the host starts the workspace. The ready deadline is unchanged.                                                                                                                                                                                   |
 | When does the owner give up?                 | When the workspace is `failed`. It waits through backoff, and through exit 75 before ready until Ctrl-C.                                                                                                                                                                    |
 | How does the launcher know the host started? | The host record. Without one in 30 s, it prints the end of the host's log and exits non-zero.                                                                                                                                                                               |
-| What if the host dies?                       | The owner restarts it once and keeps its lock. A second death within 10 minutes exits non-zero.                                                                                                                                                                             |
+| What if the host dies?                       | The owner restarts a detached host once and keeps its lock; a second death within 10 minutes exits non-zero. It waits for a daemon unit's restart, and exits for a host run in a terminal.                                                                                                                                                                             |
 | What about an upgrade?                       | A host without `attached-start`, or with no record, is refused. Another version restarts an idle detached host, else attaches and warns. `update.restart-daemons` gains a target for the detached host.                                                                                         |
 | A second `swamp serve` in a served repo?     | Beside a live owner, or for a workspace that needs none, prints the address and state and exits 0. If the owner is gone, keeps the lock and becomes the owner.                                                                                                                                                                                                                   |
 | Simultaneous first starts?                   | `.host-lock` and exclusive creation of `host.yaml` pick one host; the other launcher attaches.                                                                                                                                                                              |
@@ -610,7 +631,10 @@ Moving a repo from direct serve to the attached path:
 - A root admin's resume of an attached workspace makes its owner exit 0 without
   writing, and the workspace keeps running.
 - An owner exits on a record with `stopReason: stop` in any state, waits on
-  `restart`, and restarts a stale host with no reason once.
+  `restart`, restarts a stale detached host once, waits for a daemon-run one
+  and exits for a foreground one.
+- A host started while a launcher or an attach checks `.host-lock` starts
+  anyway, after retrying its lock.
 - Two hosts started at once leave one record, the loser's `host_state_locked`
   exit does not fail its launcher, and both launchers attach to it.
 - A stop request drains every child, and a daemon-run host refuses it.
