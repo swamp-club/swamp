@@ -588,3 +588,20 @@ Deno.test("rehearseBucketMigration and bucketCutOverToBuilt: report v2's orphans
     await built.freeze.release();
   }
 });
+
+Deno.test("bucketCutOverToBuilt: another publisher's extension, of unknown version, is not held to swamp's own release floor", async () => {
+  await using w = await world();
+  await rehearseBucketMigration(w.setup, w.deps, {
+    signal: signal(),
+    verify: okVerify,
+  });
+  const built = await bucketCutOverToBuilt(w.setup, {
+    ...w.deps,
+    extension: { name: "@keeb/mongodb-datastore" },
+  }, { signal: signal() });
+  try {
+    assertEquals(w.markerOf()?.migrating?.nonce, built.freeze.nonce);
+  } finally {
+    await built.freeze.release();
+  }
+});

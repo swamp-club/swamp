@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { FileSystemControlPlaneStore } from "../../persistence/fs_control_plane_store.ts";
+import { swampPath } from "../../persistence/paths.ts";
 import { basename, dirname, join, resolve, SEPARATOR } from "@std/path";
 import { planFloorCarry, refuseDroppedFloors } from "./version_floors.ts";
 import { exists } from "@std/fs";
@@ -532,9 +534,10 @@ async function buildAndVerify(
       signal,
     });
   });
-  // a bucket's control plane is the one read into its tree; the checkout's is a leftover
+  // the checkout's own plane moves too (a bucket keeps token secrets there);
+  // a key both hold with other bytes refuses
   const control = await copyControlPlane(
-    setup.layout === "bucket" ? [join(setup.v2Root, CONTROL_PLANE_DIR)] : [
+    [
       ...new Set([
         join(setup.v2Root, CONTROL_PLANE_DIR),
         join(setup.repoDir, ".swamp", CONTROL_PLANE_DIR),
@@ -1712,6 +1715,7 @@ async function readBucketTree(
       : {}),
     ...(migrationNonce !== undefined ? { migrationNonce } : {}),
   });
+  await mergeCheckoutPlane(setup.repoDir, scratchDir);
   const treeSetup: MigrationSetup = {
     ...setup,
     v2Root: scratchDir,
@@ -1720,6 +1724,28 @@ async function readBucketTree(
     source: deps.source,
   };
   return { tree, treeSetup, scratchDir };
+}
+
+/**
+ * the checkout's own plane joins the bucket's in the tree, so the build and
+ * its manifest carry it; the freeze point, which a re-read compares with the
+ * bucket, was taken before and never holds it
+ */
+async function mergeCheckoutPlane(
+  repoDir: string,
+  scratchDir: string,
+): Promise<void> {
+  const local = new FileSystemControlPlaneStore(swampPath(repoDir));
+  const tree = new FileSystemControlPlaneStore(scratchDir);
+  for (const key of await local.list("")) {
+    if (key.endsWith(".tmp")) continue;
+    const bytes = await local.get(key);
+    // a key the bucket holds stays the bucket's; the build's copy refuses
+    // when the two differ
+    if (bytes !== null && await tree.get(key) === null) {
+      await tree.put(key, bytes);
+    }
+  }
 }
 
 export interface BucketRehearsalReport extends RehearsalReport {
@@ -2038,7 +2064,13 @@ const decodeBase64 = (text: string) =>
 const bytesEqual = (a: Uint8Array, b: Uint8Array) =>
   a.length === b.length && a.every((byte, i) => byte === b[i]);
 
+/**
+ * the floor is an @swamp/* release date, so another publisher's extension is
+ * not held to it: one that can't read through the marker refuses at the re-read
+ */
 function assertMigrationExtension(deps: BucketCutOverDeps): void {
+  const name = deps.extension.name ?? deps.source.identity.datastoreType;
+  if (!name.startsWith("@swamp/")) return;
   const version = deps.extension.version;
   if (version === undefined || !CalVer.isValid(version)) {
     throw new MigrationRefusedError(

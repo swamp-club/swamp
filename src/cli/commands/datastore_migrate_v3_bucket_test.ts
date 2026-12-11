@@ -315,3 +315,41 @@ Deno.test("datastore migrate-v3: a SWAMP_DATASTORE override refuses a bucket cut
     );
   }, { prefix: "v2" });
 });
+
+Deno.test("datastore migrate-v3: a bucket repo's own .swamp/_control, where a minted token's secrets live, is carried into the v3 build byte for byte, and a key the bucket holds otherwise refuses", async () => {
+  await withWorld(async (w) => {
+    const local = join(w.repoDir, ".swamp", "_control", "token-secrets");
+    await Deno.mkdir(join(local, "values"), { recursive: true });
+    await Deno.writeTextFile(join(local, "encryption-key"), "the-key");
+    await Deno.writeTextFile(
+      join(local, "values", "server-token-caller"),
+      "the-value",
+    );
+    await migrateV3(w, ["rehearse"]);
+    const staged = new Map<string, string>();
+    for await (
+      const entry of walk(join(w.repoDir, ".swamp", "migrate-v3", "r1"), {
+        includeDirs: false,
+      })
+    ) {
+      if (entry.path.includes("token-secrets")) {
+        staged.set(
+          relative(w.repoDir, entry.path).split(/[\\/]/).slice(-2).join("/"),
+          await Deno.readTextFile(entry.path),
+        );
+      }
+    }
+    assertEquals(staged.get("token-secrets/encryption-key"), "the-key");
+    assertEquals(staged.get("values/server-token-caller"), "the-value");
+
+    w.v2.seedControlPlane(
+      "token-secrets/encryption-key",
+      new TextEncoder().encode("another-key"),
+    );
+    await assertRejects(
+      () => migrateV3(w, ["rehearse"]),
+      Error,
+      "token-secrets/encryption-key",
+    );
+  }, { prefix: "v2" });
+});
