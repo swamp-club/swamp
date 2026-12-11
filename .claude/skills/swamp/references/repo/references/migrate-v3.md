@@ -25,12 +25,11 @@ repository doesn't need this: `swamp datastore setup … --format 3` (or
   carries them.
 - **Other swamp processes** that can write this datastore make cutover, finish
   and revert refuse; ones on other repos or datastores don't.
-- **Size and time:** they follow file count, about 4 KB of memory per file at
-  peak. Measured at 1M files (3.9 GB) on fast local disk: rehearse ~14 min,
-  cutover ~10 min with writes frozen ~8 min, v3 copy 790 MB plus 525 MB of
-  staging. Tell the user to rehearse first (it doesn't freeze writes) and to
-  plan the cutover for a quiet window; the freeze is longer on slow or remote
-  storage.
+- **Freeze:** `cutover` freezes writes for about 8 minutes per million files
+  (measured on fast local disk; longer on slow or remote storage). Tell the user
+  plainly, have them run cutover at a quiet time, and rehearse first to
+  estimate: rehearse doesn't freeze writes. Memory is about 4 KB per file at
+  peak; 1M files (3.9 GB) made a 790 MB v3 copy plus 525 MB of staging.
 - **Verify flags first:** `swamp help datastore migrate-v3 <step>`.
 
 ## Steps by backend
@@ -45,8 +44,7 @@ repository doesn't need this: `swamp datastore setup … --format 3` (or
   reads every bucket object instead of the checkout's cache.
 - `--to-prefix` and `--to-bucket` are aliases for `--to prefix=` and
   `--to bucket=`. A v2 at a bucket's root needs `bucket=`.
-- `@swamp/s3-datastore` and `@swamp/gcs-datastore` need 2026.12.08.2 or later
-  (2026.12.08.4 or later recommended).
+- `@swamp/s3-datastore` and `@swamp/gcs-datastore` need 2026.12.08.2 or later.
 - Only the `--to` values (as the extension normalises them) are written into
   `.swamp.yaml`; a `--to` key the extension ignores refuses. A namespaced v2 is
   seeded solo at its new place; the switch drops the datastore-level
