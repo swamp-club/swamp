@@ -46,6 +46,7 @@ import {
 import { FrameGuard, isDevLaunch, needsLaunch } from "./frame_guard.ts";
 import { readAppTheme, watchAppTheme } from "./theme.ts";
 import type { AppLaunchReply } from "./app_types.ts";
+import { appPageUrl } from "./apps_routes.ts";
 
 interface AppFrameProps {
   name: string;
@@ -147,6 +148,7 @@ export function AppFrame({ name, path, health, onNavigate }: AppFrameProps) {
           theme: readAppTheme(),
           connected: connection.connected,
           path: now.path,
+          pageUrl: appPageUrl(launch.name, location.origin),
           audio: { media: browserAudioMedia, timers: browserTimers },
           clipboard: frameClipboard({
             frame: () => frameRef.current,

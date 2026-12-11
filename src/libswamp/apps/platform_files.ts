@@ -44,6 +44,7 @@ export const SDK_FILES: Readonly<Record<string, readonly string[]>> = {
     "connect.ts",
     "data_changes.ts",
     "headers.ts",
+    "links.ts",
     "method_run_state.ts",
     "mock_host.ts",
     "mod.ts",

@@ -48,6 +48,29 @@ Deno.test("BridgeTransport: an older bridge fails with what to do", async () => 
   await assertRejects(() => transport.ready, Error, "Rebuild the app");
 });
 
+Deno.test("BridgeTransport: the session carries the page URL, absent from an older host", async () => {
+  const init = (extra: Record<string, unknown>) => {
+    const fake = port();
+    const transport = new BridgeTransport(fake);
+    fake.onmessage?.({
+      data: {
+        kind: "init",
+        bridge: 1,
+        app: {},
+        theme: {},
+        connected: true,
+        path: "/runs/1",
+        ...extra,
+      },
+    });
+    return transport.ready;
+  };
+  const given = await init({ pageUrl: "https://serve.example/apps/@a/b" });
+  assertEquals(given.pageUrl, "https://serve.example/apps/@a/b");
+  assertEquals(given.path, "/runs/1");
+  assertEquals((await init({})).pageUrl, undefined);
+});
+
 Deno.test("isAppMessage: refuses frames without a usable id", () => {
   assertEquals(isAppMessage({ kind: "frame", frame: { type: "x" } }), false);
   assertEquals(

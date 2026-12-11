@@ -23,6 +23,7 @@ import { APP_READY_MESSAGE } from "./bridge.ts";
 import { connectApp, createAppConnector } from "./connect.ts";
 import { createMockHost } from "./mock_host.ts";
 import { listRepoFiles, readRepoFile } from "./repo_files_client.ts";
+import { appLink } from "./links.ts";
 
 appBridgeConformanceSuite({
   name: "mock host",
@@ -60,6 +61,28 @@ Deno.test("connectApp: a SwampClient runs over the mock host", async () => {
   assertEquals(await client.request("workflow.run.search"), {
     data: { total: 7 },
   });
+});
+
+Deno.test("createMockHost: sends the page URL and path, and records accepted moves", async () => {
+  const host = createMockHost({
+    path: "/runs/1",
+    pageUrl: "https://serve.example/apps/@mock/app",
+  });
+  const { session, transport } = await connectApp({}, host.port);
+  assertEquals(session.path, "/runs/1");
+  assertEquals(session.pageUrl, "https://serve.example/apps/@mock/app");
+  const navigate = (path: string) => transport.post({ kind: "navigate", path });
+  const link = appLink({ pageUrl: session.pageUrl, navigate }, "/runs/2");
+  assertEquals(link.href, "https://serve.example/apps/@mock/app/runs/2");
+  navigate("/runs/2");
+  navigate("/../vaults");
+  await new Promise((resolve) => queueMicrotask(() => resolve(undefined)));
+  assertEquals(host.navigations, ["/runs/2"]);
+});
+
+Deno.test("createMockHost: without a page URL the session has none", async () => {
+  const { session } = await connectApp({}, createMockHost().port);
+  assertEquals(session.pageUrl, undefined);
 });
 
 Deno.test("connectApp: a refused request rejects with the host's reason", async () => {

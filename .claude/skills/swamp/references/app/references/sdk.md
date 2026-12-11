@@ -36,10 +36,25 @@ paths; run `bunx tsc --noEmit` to type-check. Import platform types with
 | `request(type, p?)`   | one typed request; same names and types as `useRequest`                                                                      |
 | `client`              | the `SwampClient`, for streams                                                                                               |
 | `path`, `navigate(p)` | the app's sub-path and a way to change it (deep links)                                                                       |
+| `pageUrl`             | the app's root page on the dashboard, absolute; null on a swamp older than platform 1.11                                     |
 | `theme`, `visible`    | light/dark plus tokens; whether the tab is showing                                                                           |
 
 Use `app.local` to disable write controls and say why, rather than letting the
 click fail.
+
+## Links
+
+```ts
+useAppLink(path); // { href, onClick }, spread on an <a>; platform "1.11"
+appLink({ pageUrl, navigate }, path); // the same, without React
+```
+
+`href` is the view's dashboard address, so hover, Copy link, Cmd-click and
+middle-click work. A plain left click is prevented and sent as `navigate`; any
+click with a modifier key, or a middle click, is left to the browser, which
+opens the dashboard on that view in a new tab. Without `pageUrl` (an older
+swamp) there is no `href` and a click still moves in place. A path outside the
+app, or with a query or fragment, gets no `href` and its click does nothing.
 
 ## Hooks
 

@@ -38,6 +38,7 @@ import {
   type ClipboardWrite,
   type HostMessage,
   isAppMessage,
+  isAppPath,
 } from "../../../app-sdk/bridge.ts";
 import { decideClipboardWrite } from "../../../app-sdk/clipboard.ts";
 import {
@@ -54,19 +55,6 @@ export const APP_RUN_TAG = "swamp.app";
 
 /** Keeps an app from flooding the browser's history. */
 export const MIN_NAVIGATION_GAP_MS = 250;
-
-/** A path inside the app; anything else could leave its route. */
-export function isAppPath(path: string): boolean {
-  if (path.length > 2000) return false;
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(path);
-  } catch {
-    return false;
-  }
-  return /^\/[^\\]*$/.test(decoded) && !decoded.startsWith("//") &&
-    !decoded.split("/").some((segment) => segment === "." || segment === "..");
-}
 
 /** The app's side of the dashboard, over the app's own socket to serve. */
 export interface BrokerHost {
@@ -87,6 +75,8 @@ export interface BrokerOptions {
   readonly theme: AppTheme;
   readonly connected: boolean;
   readonly path: string;
+  /** The app's root page on the dashboard, absolute. */
+  readonly pageUrl?: string;
   readonly host: BrokerHost;
   /** The dashboard's microphone; without it the host offers no recording. */
   readonly audio?: { readonly media: AudioMedia; readonly timers: Timers };
@@ -132,6 +122,7 @@ export class AppBroker {
       theme: options.theme,
       connected: options.connected,
       path: options.path,
+      ...(options.pageUrl === undefined ? {} : { pageUrl: options.pageUrl }),
       features: [
         ...(this.#recorder === null ? [] : [AUDIO_RECORD_FEATURE] as const),
         ...(options.clipboard === undefined

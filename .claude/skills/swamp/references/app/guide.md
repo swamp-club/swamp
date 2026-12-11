@@ -68,9 +68,10 @@ Set `platform:` to the newest minor whose API the app uses: `1` covers
 interaction and format modules `"1.4"`, `federation:read` `"1.6"`, the
 `microphone` capability and `useAudioRecorder` `"1.7"`, `files:read` and
 `useRepoFile` `"1.8"`, `clipboard:write` and `useCopyText` `"1.9"`, a `methods:`
-entry with no behavior `"1.10"`. `swamp app init` writes the minor of the swamp
-running it and `swamp app build` warns when the line is missing; an older swamp
-than the app needs refuses it rather than failing at load.
+entry with no behavior `"1.10"`, `useAppLink` `"1.11"`. `swamp app init` writes
+the minor of the swamp running it and `swamp app build` warns when the line is
+missing; an older swamp than the app needs refuses it rather than failing at
+load.
 
 | Capability        | Allows                                                                                                    |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
@@ -269,7 +270,8 @@ UI kit is types only, so test logic modules, not rendered kit components.
 - Keep `swampApp()` in `vite.config.ts` and do not set `base`; the app is served
   under a per-launch path.
 - Use `navigate(path)` and `path` from `useSwamp()` for deep links; there is no
-  router to install.
+  router to install. Put in-app links on `useAppLink(path)`, never a bare
+  `href`: the frame's own address opens a broken page in a new tab.
 
 ## Enable and ship
 

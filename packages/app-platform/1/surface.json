@@ -1,5 +1,5 @@
 {
-  "minor": 10,
+  "minor": 11,
   "exports": {
     "sdk": [
       "APP_DEVICE_CAPABILITIES",
@@ -20,6 +20,8 @@
       "AppDeviceCapability",
       "AppGrant",
       "AppInfo",
+      "AppLinkProps",
+      "AppLinkSource",
       "AppMessage",
       "AppMethodGrant",
       "AppReadCapability",
@@ -50,6 +52,7 @@
       "CLIPBOARD_MAX_CHARS",
       "CLIPBOARD_WRITE_FEATURE",
       "CascadedNestedRunData",
+      "ClickLike",
       "ClipboardChannel",
       "ClipboardDecision",
       "ClipboardWrite",
@@ -282,6 +285,8 @@
       "WorkflowTriggerGetPayload",
       "WorkflowTriggerGetResponse",
       "WorkflowTriggerGetResult",
+      "appLink",
+      "appLinkHref",
       "base64ToBlob",
       "blobToBase64",
       "checkRepoPath",
@@ -298,6 +303,7 @@
       "isAppCapability",
       "isAppDeviceCapability",
       "isAppMessage",
+      "isPlainLeftClick",
       "listRepoFiles",
       "matchesAnyPattern",
       "matchesPattern",
@@ -325,6 +331,7 @@
       "UseRequestResult",
       "UseWorkflowRun",
       "applyTheme",
+      "useAppLink",
       "useAudioRecorder",
       "useCopyText",
       "useDataChanges",
