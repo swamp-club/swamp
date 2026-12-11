@@ -183,7 +183,8 @@ Deno.test("workspace log: a workspace's output lands in logs/workspaces/<name>.l
         (await Array.fromAsync(
           Deno.readDir(join(stateDir, "logs", "workspaces")),
         ))
-          .map((e) => e.name),
+          .map((e) => e.name)
+          .sort(),
         ["edge.log", "edge.owner"],
       );
 
