@@ -23,6 +23,7 @@ import type { EventHandlers } from "../../libswamp/stream.ts";
 import type {
   StartInspection,
   StartPrepareEvent,
+  StartTaskClosureEvent,
   StartTaskSummary,
 } from "../../libswamp/start/start.ts";
 import type { OutputMode } from "../output/output.ts";
@@ -60,6 +61,9 @@ export interface StartRenderer {
    * says no workspace by that name
    */
   inspection(data: StartInspection, workspaceName?: string): void;
+  closureHandlers(
+    action: "close" | "reopen",
+  ): EventHandlers<StartTaskClosureEvent>;
 }
 
 class LogStartRenderer implements StartRenderer {
@@ -152,6 +156,27 @@ class LogStartRenderer implements StartRenderer {
     );
   }
 
+  closureHandlers(
+    action: "close" | "reopen",
+  ): EventHandlers<StartTaskClosureEvent> {
+    return {
+      completed: (e) => {
+        writeOutput(
+          `${green("✓")} ${action === "close" ? "Closed" : "Reopened"} ${
+            bold(
+              JSON.stringify(
+                escapeControlCharacters(e.data.title || e.data.taskId),
+              ),
+            )
+          } in ${bold(e.data.workspace)}.`,
+        );
+      },
+      error: (e) => {
+        throw new UserError(e.error.message, e.error.code);
+      },
+    };
+  }
+
   inspection(data: StartInspection, workspaceName?: string): void {
     if (data.signedIn === "signed_in") {
       writeOutput(
@@ -200,6 +225,7 @@ class LogStartRenderer implements StartRenderer {
         writeOutput(`    ${dim(w.path)}`);
         for (const task of w.tasks) {
           writeOutput(`    • ${task.title}`);
+          writeOutput(`      ${dim(task.id)}`);
           writeOutput(`      ${dim(taskDetail(task))}`);
         }
       }
@@ -258,7 +284,10 @@ export function taskDetail(task: StartTaskSummary): string {
     : task.step === "task"
     ? "not started"
     : `at the ${task.step} step`;
-  return `created ${formatCreated(task.createdAt)} · ${state}`;
+  const closed = task.closedAt === null
+    ? ""
+    : ` · closed ${formatCreated(task.closedAt)}`;
+  return `created ${formatCreated(task.createdAt)} · ${state}${closed}`;
 }
 
 function indentLines(text: string): string {
@@ -282,6 +311,16 @@ class JsonStartRenderer implements StartRenderer {
   paused(): void {}
   inspection(data: StartInspection): void {
     writeOutput(JSON.stringify(data, null, 2));
+  }
+  closureHandlers(): EventHandlers<StartTaskClosureEvent> {
+    return {
+      completed: (e) => {
+        writeOutput(JSON.stringify(e.data, null, 2));
+      },
+      error: (e) => {
+        throw new UserError(e.error.message, e.error.code);
+      },
+    };
   }
 }
 

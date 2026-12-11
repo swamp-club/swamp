@@ -77,6 +77,7 @@ import {
   allTasksLabel,
   type BackRequest,
   backRequest,
+  closedLabel,
   contentsLabel,
   contentsNames,
   createdLabel,
@@ -119,6 +120,7 @@ import {
   showExtrasOpen,
   showPastSessions,
   sortWorkspaces,
+  splitClosedTasks,
   splitHarnesses,
   splitTask,
   START_EXAMPLES,
@@ -3382,9 +3384,19 @@ function HomeScreen({ status, client, onStatus }: ScreenProps) {
   const launched = launchedLabel(status.launch?.at, now);
   const created = taskCreatedLabel(status.task?.createdAt, now);
   const tasks = status.tasks ?? [];
-  const isLaunched = status.launch !== undefined;
+  const { open: openTasks, closed: closedTasks } = splitClosedTasks(tasks);
+  const closedAt = status.task?.closedAt;
+  // A closed task offers only Reopen, so none of the launch controls show.
+  const isLaunched = status.launch !== undefined && !closedAt;
   const openTask = (id: string) =>
     void run(() => client.request<StartStatus>("start.task.open", { id }));
+  const setClosed = (id: string, close: boolean) =>
+    void run(() =>
+      client.request<StartStatus>(
+        close ? "start.task.close" : "start.task.reopen",
+        { id },
+      )
+    );
   const contents = contentsLabel(status.contents);
   const enrolled = status.enrolledTools ?? [];
 
@@ -3478,7 +3490,27 @@ function HomeScreen({ status, client, onStatus }: ScreenProps) {
             </div>
           )}
           {created && <div className="start-task-created">{created}</div>}
-          {isLaunched
+          {closedAt
+            ? (
+              <>
+                <p className="start-guidance">
+                  {closedLabel(closedAt, now)}. Reopen it to work on it again.
+                </p>
+                <ErrorBox message={actionError} />
+                <div className="start-actions start-actions-start">
+                  <button
+                    type="button"
+                    className="start-primary"
+                    disabled={busy || status.taskId === undefined}
+                    onClick={() =>
+                      status.taskId && setClosed(status.taskId, false)}
+                  >
+                    Reopen
+                  </button>
+                </div>
+              </>
+            )
+            : isLaunched
             ? (
               <div className="start-resume-meta">
                 {taskHarness && <AgentBadge id={taskHarness} size="md" />}
@@ -3630,11 +3662,23 @@ function HomeScreen({ status, client, onStatus }: ScreenProps) {
               </button>
             </div>
           )}
+          {!closedAt && status.taskId !== undefined && (
+            <div className="start-actions start-actions-start">
+              <button
+                type="button"
+                className="start-link"
+                disabled={busy || working}
+                onClick={() => status.taskId && setClosed(status.taskId, true)}
+              >
+                Close task
+              </button>
+            </div>
+          )}
         </section>
         <aside className="start-resume-aside" aria-label="This workspace">
           <div className="start-aside-head">
             <span className="start-aside-title">Tasks</span>
-            <span className="start-hint">{tasks.length}</span>
+            <span className="start-hint">{openTasks.length}</span>
           </div>
           <button
             type="button"
@@ -3647,7 +3691,7 @@ function HomeScreen({ status, client, onStatus }: ScreenProps) {
             New task in this workspace
           </button>
           <div className="start-task-rows" aria-label="Tasks in this workspace">
-            {tasks.map((t) => (
+            {openTasks.map((t) => (
               <TaskRow
                 key={t.id}
                 task={t}
@@ -3658,6 +3702,31 @@ function HomeScreen({ status, client, onStatus }: ScreenProps) {
               />
             ))}
           </div>
+          {closedTasks.length > 0 && (
+            <details
+              className="start-aside-section start-closed-tasks"
+              open={closedTasks.some((t) => t.id === status.taskId)}
+            >
+              <summary className="start-field-label">
+                Closed ({closedTasks.length})
+              </summary>
+              <div
+                className="start-task-rows"
+                aria-label="Closed tasks in this workspace"
+              >
+                {closedTasks.map((t) => (
+                  <TaskRow
+                    key={t.id}
+                    task={t}
+                    now={now}
+                    selected={t.id === status.taskId}
+                    disabled={busy || working}
+                    onOpen={() => openTask(t.id)}
+                  />
+                ))}
+              </div>
+            </details>
+          )}
           {contents && (
             <div className="start-aside-section">
               <div className="start-field-label">Built so far</div>

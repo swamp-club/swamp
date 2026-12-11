@@ -513,3 +513,34 @@ Deno.test("StartSessionFileRepository: a record written before session ids reads
     assertEquals((await repo.load(dir, session.id))?.launch, session.launch);
   });
 });
+
+Deno.test("StartSessionFileRepository: round-trips a closed task, and reads one without a close time as open", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new StartSessionFileRepository();
+    const closed = launchedTask(dir);
+    closed.close(new Date("2026-10-04T08:00:00.000Z"));
+    const open = launchedTask(dir);
+    await repo.save(closed);
+    await repo.save(open);
+    assertEquals(
+      (await repo.load(dir, closed.id))?.closedAt,
+      "2026-10-04T08:00:00.000Z",
+    );
+    assertEquals((await repo.load(dir, open.id))?.closed, false);
+    const raw = JSON.parse(await Deno.readTextFile(recordPath(dir, open.id)));
+    assertEquals("closedAt" in raw.task, false);
+  });
+});
+
+Deno.test("StartSessionFileRepository: a close time that isn't a date reads as open", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new StartSessionFileRepository();
+    const task = launchedTask(dir);
+    await repo.save(task);
+    const path = recordPath(dir, task.id);
+    const raw = JSON.parse(await Deno.readTextFile(path));
+    raw.task.closedAt = "yesterday";
+    await Deno.writeTextFile(path, JSON.stringify(raw));
+    assertEquals((await repo.load(dir, task.id))?.closed, false);
+  });
+});
