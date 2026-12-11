@@ -47,6 +47,14 @@ With no `root:`, the host makes an ordinary workspace named `host-root` on its
 first start and uses it as the root. State lives in `<data dir>/host/`; one host
 runs per state folder.
 
+`root:` is being removed. With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`,
+`swamp serve host` and `swamp serve host daemon enable` refuse a file that sets
+it, and `host-root` is the only root. Follow the refusal: import the repo with
+the `swamp workspace import` command it prints, resume it with
+`swamp serve workspace resume <name>`, delete `root:`, and point clients at
+`<address>/w/<name>`. A gated `daemon enable` writes the variable into the
+service's environment, which keeps it until `enable` runs again without it.
+
 ## Secure the root
 
 The host authenticates no one. The root and each workspace use their own

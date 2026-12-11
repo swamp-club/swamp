@@ -81,11 +81,18 @@ The root is always `host-root`, at `/`, as a host with no `root:` runs it today
 [The root workspace](./serve-workspaces.md#the-host)). Every user repo is a
 workspace at `/w/<name>`.
 
-- **`root:` is removed from `host.yaml`.** A file that still sets it is refused.
-  The refusal names the repo, says to register it with `swamp workspace import`
-  and to resume it, and gives the address it will have, `<address>/w/<name>`.
-  This changes `swamp serve host` itself, outside the gate, so it is
-  [item 1](#execution-plan) on its own.
+- **`root:` is removed from `host.yaml`.** With the gate on, a file that still
+  sets it is refused. The refusal names the repo, says to register it with
+  `swamp workspace import` and to resume it, and gives the address it will
+  have, `<address>/w/<name>`; a repo already registered is named and resumed,
+  and `host-root`'s own folder is told only to drop `root:`. No refusal offers
+  `root:` as a remedy. With the gate off, `root:` works as before. This is
+  [item 1](#execution-plan), on its own.
+- **A gated daemon stays gated.** `swamp serve host daemon enable` run with the
+  gate refuses the same file, and carries the gate into the service's
+  environment beside `SWAMP_HOME` and `SWAMP_CONFIG_DIR`, so the installed host
+  refuses it too. The service keeps the gate until `enable` runs again without
+  it. Its `--help`, like every other, is the same with the gate on and off.
 - **`host-root`'s own folder is refused.** A gated `swamp serve` run inside the
   root workspace's folder refuses and names the root's address. The root is the
   host's, and is configured through its own `serve.yaml` like any repo, but is
@@ -509,7 +516,7 @@ Windows has no SIGHUP, so `swamp serve reload` reaches a workspace with
 
 | Question                                     | Decision                                                                                                                                                                                                                                                                    |
 | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Who is the root?                             | Always `host-root`, at `/`. Every user repo is a workspace at `/w/<name>`. `root:` is removed from `host.yaml`; a file that still sets it is refused with how to serve that repo at `/w/<name>`. A gated `swamp serve` inside `host-root`'s folder is refused and names the root's address. |
+| Who is the root?                             | Always `host-root`, at `/`. Every user repo is a workspace at `/w/<name>`. Behind the gate, `root:` is removed from `host.yaml`; a file that still sets it is refused with how to serve that repo at `/w/<name>`. A gated `swamp serve` inside `host-root`'s folder is refused and names the root's address. |
 | How long does the host live?                 | Until stopped. `swamp serve` starts it detached when none runs and attaches when one does. It never installs a service. No idle exit.                                                                                                                                       |
 | What gates the work?                         | `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, no flag, read in one module with a fitness test, cleared for every process the host starts. Direct serve stays the default; making this the default is a breaking migration.                                                        |
 | Where do settings come from?                 | Files only. Serve and listener flags and serve variables are refused; general options pass. `--trusted-hosts` and `--reuse-port` are refused as unsupported. Listener keys in `.swamp/serve.yaml` are refused. Proxy and host-trust settings need a host restart.            |
@@ -534,20 +541,18 @@ Windows has no SIGHUP, so `swamp serve reload` reaches a workspace with
 Each item is one lab issue and one PR, and each leaves `main` working. The
 issues are filed once this doc merges.
 
-1. **Remove `root:` from `host.yaml`.** Outside the gate: it changes
-   `swamp serve host` itself. A `host.yaml` that sets `root:` is refused as
-   [The root](#the-root) describes (`src/serve/host/host_config.ts`,
-   `src/serve/host/serve_host.ts`), `host-root` is the only root, and
-   `swamp serve host daemon enable` refuses the same file. Every message that
-   tells the operator to set `root:` changes with it: the root workspace's
-   refusals in `src/serve/host/root_workspace.ts` and the root's no-auth and
-   placement refusals in `src/serve/host/serve_host.ts`. The created
-   `host.yaml`, `swamp serve host --help`,
-   [serve workspaces](./serve-workspaces.md#the-host) and the `swamp` skill's
-   serve host reference drop `root:`; the created file comes from
-   `src/serve/host/default_host_yaml.ts`. Done when a file with `root:` is
-   refused with the import command and the new address, and every host test runs
-   with `host-root` as its root.
+1. **Remove `root:` from `host.yaml`**, behind the gate (swamp-club#5695). A
+   `host.yaml` that sets `root:` is refused as [The root](#the-root) describes
+   (`src/serve/host/root_key_refusal.ts`), `host-root` is the only root, and
+   `swamp serve host daemon enable` refuses the same file and installs a gated
+   service. Every message that tells the operator to set `root:` drops it with
+   the gate on: the root workspace's refusals in
+   `src/serve/host/root_workspace.ts` and the root's no-auth and placement
+   refusals in `src/serve/host/serve_host.ts`. The created `host.yaml` and
+   `swamp serve host --help` keep `root:`, since help may not differ by gate.
+   Done when, with the gate on, a file with `root:` is refused by a start and by
+   `daemon enable` with the import command and the new address, and with it off
+   every host test passes unchanged.
 2. **Attach to a running `swamp serve host`**, behind the gate. The gate module
    and its fitness test, [Settings](#settings), [The attached start](#the-attached-start),
    [Ownership](#ownership), the `start` field, [Names](#names-and-whose-workspace),
@@ -590,16 +595,17 @@ Moving a repo from direct serve to the attached path:
   keeps registering its own.
 - **The registry entry.** Attach leaves the repo registered. `swamp workspace
   remove` takes the entry away and leaves the folder.
-- **A host that set `root:`.** After item 1 it refuses to start. Import that
-  repo, resume it, and point its clients at `<address>/w/<name>`; `host-root`
-  takes `/`.
+- **A host that set `root:`.** After item 1 it refuses to start with the gate
+  on. Import that repo, resume it, and point its clients at
+  `<address>/w/<name>`; `host-root` takes `/`.
 
 ## Acceptance tests
 
 **In this repo** (`integration/`, in-process, a second swamp process through
 `startProcessHost` where one is needed; no CLI subprocess):
 
-- A host with `root:` is refused, naming the import command and the address.
+- A gated host with `root:` is refused, naming the import command and the
+  address.
 - The gate fitness rule: one module reads the variable, and the host's child
   environment never carries it.
 - Each refused flag, serve variable and `.swamp/serve.yaml` listener key.
@@ -649,7 +655,7 @@ Moving a repo from direct serve to the attached path:
 - Every refusal's message and exit code.
 - An upgrade restarts an idle detached host.
 - `swamp serve host status` and `swamp serve host stop`.
-- A `host.yaml` with `root:` is refused.
+- With the gate on, a `host.yaml` with `root:` is refused.
 
 ## Built
 
@@ -660,7 +666,16 @@ Two items of the earlier plan shipped and carry over:
 - A host can start from an in-memory `HostConfig` (`HostConfig.fromValue`), not
   only from `host.yaml` (swamp-club#5342).
 
-From item 2 of this plan, with nothing behind it yet:
+From item 1 of this plan, behind the gate:
+
+- `swamp serve host` and `swamp serve host daemon enable` refuse a `host.yaml`
+  that sets `root:` (`refuseRootKey` in `src/serve/host/root_key_refusal.ts`),
+  and `host-root` is the only root. The name the refusal prints is the one
+  import gives (`importedWorkspaceName` in
+  `src/libswamp/workspace/workspace_store.ts`). A gated `daemon enable` writes
+  the gate into the service's environment.
+
+From item 2 of this plan:
 
 - [The gate](#an-experimental-gate) is read by `isServeViaHostEnabled` in
   `src/domain/serve/serve_via_host_gate.ts`, and

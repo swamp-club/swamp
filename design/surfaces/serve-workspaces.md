@@ -372,8 +372,8 @@ caller. A child reports its auth mode as `authMode` on its `--json` listening
 line. A refused child is stopped as a requested stop, never restarted, and
 answers 503 with state `refused` until the host restarts or its folder is
 removed and added again. The root workspace is no exception, and its refusal
-names its `.swamp/serve.yaml` to set an auth mode in, or, until `root:` is
-removed, says to set it.
+names its `.swamp/serve.yaml` to set an auth mode in, or, with the gate
+`SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1` off, says to set `root:`.
 
 A host with no `root:` on loopback runs its root workspace `host-root` with
 serve's default auth, which is `none` today. Until an auth mode is set in that
@@ -404,11 +404,11 @@ does not start when the entry's folder is gone or holds another repo, when
 `host-root` is registered with no record of its own, or when a folder is
 already where a new one would go, as `swamp workspace remove` leaves one. Each
 refusal names the folder and what to do: put it back, import it with
-`--name host-root`, move it aside, or set `root:`. A record whose entry was
-removed, with its folder gone or moved aside, gets a new root workspace, and
-the host names any earlier folder it leaves on disk. Its auth is plain serve's:
-the host writes none, and the root reads its own `serve.yaml` only, since the
-host's serve settings never reach a child. Its folder is the root's, so like
+`--name host-root`, move it aside, or, with the gate off, set `root:`. A record
+whose entry was removed, with its folder gone or moved aside, gets a new root
+workspace, and the host names any earlier folder it leaves on disk. Its auth is
+plain serve's: the host writes none, and the root reads its own `serve.yaml`
+only, since the host's serve settings never reach a child. Its folder is the root's, so like
 any root it is never listed, has no address under `/w/`, and no workspace
 request can suspend or delete it. Naming a `root:` later leaves it an ordinary
 workspace the host never deletes, since it has no wanted file. The host logs
@@ -418,8 +418,12 @@ and `--json` adds a `root_workspace` event and a `rootWorkspace` field on
 
 Planned for removal: `host.yaml` still takes `root:`, naming a repo to be the
 root in place of `host-root`; that repo keeps its address, and refusals above
-that name `root:` apply until it goes. [Serve via a host](./serve-via-host.md#the-root)
-removes it: every user repo becomes a workspace at `/w/<name>`.
+that name `root:` apply until it goes. With
+`SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, `swamp serve host` and
+`swamp serve host daemon enable` already refuse a file that sets it, naming the `swamp workspace import` and resume commands and the
+repo's address at `/w/<name>`, and `host-root` is the only root.
+[Serve via a host](./serve-via-host.md#the-root) removes it: every user repo
+becomes a workspace at `/w/<name>`.
 
 **The registry is the list.** A workspace of the host is an entry in the
 workspace registry of the user the host runs as, `<config dir>/workspaces.json`
@@ -629,7 +633,7 @@ the field that is wrong:
 | `listen.host`                        | `127.0.0.1`                   | Off loopback needs TLS, as for serve                                                     |
 | `listen.port`                        | `443` with TLS, `8080` without |                                                                                          |
 | `listen.cert-file`, `listen.key-file` | none                          | Given together; relative to the config dir                                               |
-| `root`                               | the root workspace `host-root` | Planned for removal ([serve via a host](./serve-via-host.md#the-root)). The root workspace's repo; relative to the config dir, never inside the state folder nor containing it; a folder without `.swamp.yaml` is refused at startup. Unset, the host makes and uses its root workspace (see The root workspace), held to the same rules |
+| `root`                               | the root workspace `host-root` | Planned for removal ([serve via a host](./serve-via-host.md#the-root)); refused with `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`. The root workspace's repo; relative to the config dir, never inside the state folder nor containing it; a folder without `.swamp.yaml` is refused at startup. Unset, the host makes and uses its root workspace (see The root workspace), held to the same rules |
 | `trust-proxy`                        | `false`                       | The host is behind a proxy, whose forwarding headers it passes on                        |
 | `trusted-proxy-hops`                 | `1`                           | With `trust-proxy`, how many proxies in front append to `X-Forwarded-For`; refused above 1 without it |
 | `allow-unauthenticated-behind-proxy` | `false`                       | Admits a child in auth mode `none` behind a proxy; only on a loopback listener with `trust-proxy` or a public `address` |

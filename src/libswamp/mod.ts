@@ -2480,6 +2480,7 @@ export {
   type WorkspaceRemoveEvent,
 } from "./workspace/remove.ts";
 export {
+  importedWorkspaceName,
   MAX_WORKSPACE_PARENT_LENGTH,
   newWorkspaceLocation,
   realPathOrSelf,

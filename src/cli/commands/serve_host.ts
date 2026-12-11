@@ -21,6 +21,7 @@ import { Command } from "@cliffy/command";
 import type { Logger } from "@logtape/logtape";
 import { join, resolve } from "@std/path";
 import { createContext, type GlobalOptions } from "../context.ts";
+import { isServeViaHostEnabled } from "../../domain/serve/serve_via_host_gate.ts";
 import {
   getSwampConfigDir,
   getSwampDataDir,
@@ -94,7 +95,9 @@ export const serveHostCommand = new Command()
       file: layout.configFile,
       state: layout.stateDir,
     });
-    const config = HostConfig.parse(text, layout);
+    const config = HostConfig.parse(text, layout, {
+      hostRootOnly: isServeViaHostEnabled((name) => Deno.env.get(name)),
+    });
     await runServeHost(config, { renderer, logger: ctx.logger });
   });
 
@@ -141,6 +144,7 @@ export async function runServeHost(
         stateDir: config.stateDir,
         store: workspaceStore,
         configSource: config.source,
+        hostRootOnly: config.hostRootOnly,
         location: rootWorkspaceLocation({
           dataDir: swampHome,
           configuredParent,

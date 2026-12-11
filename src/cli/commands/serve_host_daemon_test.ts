@@ -31,6 +31,7 @@ import {
   relative,
   resolve,
 } from "@std/path";
+import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
 import type { HostServiceConfig } from "../../domain/serve/service_config.ts";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
@@ -606,5 +607,43 @@ Deno.test("enableHostDaemon: on macOS says how long launchd lets a drain run", a
     const { warnings } = await f.enable({ os: "darwin" });
     assertStringIncludes(warnings.at(-1)!, "launchd kills the host 60 s");
     assertEquals(f.scheduler.enabled!.stopTimeoutSeconds, 60);
+  });
+});
+
+Deno.test("enableHostDaemon: with the gate on, refuses a host.yaml that sets root: with the import command and the new address", async () => {
+  await withFixture(async (f) => {
+    const root = await f.repo("infra");
+    await f.writeHostYaml(
+      `address: http://127.0.0.1:8080\nroot: ${yamlPath(root)}\n`,
+    );
+    const message = await refused(f, f.enable({ hostRootOnly: true }));
+    assertStringIncludes(
+      message,
+      `swamp workspace import "${root}" --name infra`,
+    );
+    assertStringIncludes(message, "swamp serve workspace resume infra");
+    assertStringIncludes(message, "http://127.0.0.1:8080/w/infra");
+    assertEquals(f.scheduler.events, []);
+  });
+});
+
+Deno.test("enableHostDaemon: with the gate on, the service carries the gate so the installed host refuses root: too", async () => {
+  await withFixture(async (f) => {
+    await f.enable({ hostRootOnly: true });
+    assertEquals(f.scheduler.enabled?.env[SERVE_VIA_HOST_GATE_VARIABLE], "1");
+  });
+});
+
+Deno.test("enableHostDaemon: with the gate off, root: is served and the service carries no gate", async () => {
+  await withFixture(async (f) => {
+    const root = await f.repo("infra", "token");
+    await f.writeHostYaml(
+      `address: http://127.0.0.1:8080\nroot: ${yamlPath(root)}\n`,
+    );
+    assertEquals((await f.enable()).warnings, []);
+    assertEquals(
+      f.scheduler.enabled?.env[SERVE_VIA_HOST_GATE_VARIABLE],
+      undefined,
+    );
   });
 });
