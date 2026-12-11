@@ -1,257 +1,669 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-02 @ e0ddeea8c
+last-verified: 2026-12-10 @ 713af8b51
 ---
 
 # Serve via a host
 
-**Status:** Planned. Nothing here is built. This doc covers stage 1 of running
-every serve under a [serve host](./serve-workspaces.md#the-host):
-`swamp serve --via-host`, behind an experimental gate, proven to behave as plain
-`swamp serve` does. [Execution plan](#execution-plan) lists the work.
+**Status:** Planned. Nothing here is built except the two pieces in
+[Built](#built). Behind `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, `swamp serve`
+runs its repo as a workspace of the user's
+[serve host](./serve-workspaces.md#the-host), whose root is always the hidden
+workspace `host-root`. [Execution plan](#execution-plan) lists the work.
 
 ## Outcome
 
-The command people already run starts a host whose root is the current repo:
+One persistent host runs per user. Its root is `host-root`, at `/`. Every user
+repo is a workspace at `/w/<name>`.
 
 ```
-SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1 swamp serve --via-host --auth-mode token
+SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1 swamp serve
 ```
 
-It takes plain serve's flags and environment, listens at the same address,
-prints the same output and exits with the same codes. Nobody who does not set
-the gate and the flag sees any change.
+run in a repo makes sure the host is running, registers the repo as a
+workspace, starts it and stays in the foreground, printing the workspace's log
+and its address, `<host address>/w/<name>`. Ctrl-C stops that workspace only.
+The host stays up for the next repo, and for every other workspace it runs.
 
-The goal beyond this doc is that every serve runs under a host, and that
-existing deployments get there by upgrading swamp, without editing their units,
-containers or scripts. Later stages are planned on their own once stage 1 is
-done. Each of them changes what deployments run without their owners editing
-anything, which is only safe once the swap is shown to be invisible. Stage 1
-finds the differences while trying the host still costs only one flag.
+`swamp serve host` and `swamp serve host daemon` stay the way to run a host
+under a service manager or as a container's entrypoint. A gated `swamp serve`
+attaches to such a host the same way it attaches to one it started.
+
+Nobody who does not set the gate sees any change. Direct serve stays the
+default.
+
+## Why the root is never a user repo
+
+An earlier plan (swamp-club#5339) started a host whose root was the current
+repo, and `host.yaml` allows the same today through `root:`. Either way the
+host belongs to one user repo:
+
+- **The address is that repo's.** The host's address, state folder, sign-in
+  and OAuth client go with whichever repo is the root. Stopping repo A's serve
+  and starting repo B's puts a different root at the same address, so saved
+  servers in `servers.json`, dashboard cookies and the datastore owner claim,
+  which are all keyed by the address (see
+  [Addresses](./serve-workspaces.md#addresses)), collide.
+- **Nothing outlives the root.** A workspace runs only as long as the host, and
+  the host only as long as the repo whose serve happens to be the root.
+
+With `host-root` as the root of every host, the address `/` belongs to the
+host and each repo has an address of its own that never moves.
+
+This drops a goal of the earlier plan: that existing deployments move under a
+host by upgrading swamp, without editing units, containers or scripts. A repo's
+address changes from `/` to `/w/<name>`, and its port from 9090 to 8080, or 443
+with TLS. That is
+a migration, and [Migration](#migration) says what moves.
 
 ## An experimental gate
 
-`--via-host` is registered only when `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`. Any
-other value, or none, leaves it out of the command tree and the help schema. One
-function reads the variable, and a fitness test holds both rules, as
-[workspace promotion's gate](./workspace-promotion.md#an-experimental-gate)
-does. Every merge ships, and nobody reaches a half-built mode.
+`SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1` turns the attached path on. Any other
+value, or none, leaves `swamp serve` as direct serve. There is no CLI flag.
 
-## Why a plan
+- One module reads the variable, and a fitness test holds that no other file
+  reads it, as for
+  [workspace promotion's gate](./workspace-promotion.md#an-experimental-gate)
+  (`src/domain/promotion/promotion_gate.ts`).
+- The host clears it from every process it starts, so a workspace's serve, a
+  method's tool and a worker never see it and never take the attached path
+  themselves.
+- Every merge ships, and nobody reaches a half-built mode.
 
-Today's host is not a stand-in for a serve. Moving a deployment onto
-`swamp serve host` by hand is a migration:
+Making the attached path the default later is a breaking migration of its own,
+planned when this one is done.
 
-- **Config is rewritten.** Every serve flag and `SWAMP_SERVE_*` variable moves
-  into `serve.yaml`, and the listener settings move into `host.yaml`. The host
-  passes its children no serve flags and holds back every name in
-  `SERVE_ENV_MAP` except `SWAMP_CA_CERT`. `src/serve/serve_env_map.ts` defines
-  the map and `src/serve/host/child_env.ts` applies it.
-- **Behavior changes.** The root takes the `workspace.*` requests, lists every
-  repo in the user's registry, and loses any route under `/w/`.
-- **The service changes.** The `swamp-serve` unit becomes `swamp-serve-host`,
-  and one host runs per `SWAMP_HOME`.
+## The root
 
-The breaks are mostly silent. Take a unit running
-`swamp serve --auth-mode token --grants-file grants.yaml` and move it under
-today's host. Its root starts with no flags. The auth mode has no environment
-variable, so the root falls back to `none`. On a loopback host it then runs
-unauthenticated. Behind a proxy the host refuses it and answers 503.
-`SWAMP_STEPS_REQUIRE_EXPLICIT_GRANT`, `SWAMP_MAX_CONCURRENT_RUNS` and
-`SWAMP_REMOTE_ONLY` are held back too. Authorization loosens, run limits go and
-remote-only mode switches off, with no error.
+The root is always `host-root`, at `/`, as a host with no `root:` runs it today
+(`src/serve/host/root_workspace.ts`, see
+[The root workspace](./serve-workspaces.md#the-host)). Every user repo is a
+workspace at `/w/<name>`.
 
-The hold-back is right for what it was built for. One team's environment must
-not override another team's `serve.yaml`. Stage 1 keeps it for workspaces and
-makes an exception for the root, which is the operator's own repo.
+- **`root:` is removed from `host.yaml`.** A file that still sets it is refused.
+  The refusal names the repo, says to register it with `swamp workspace import`
+  and to resume it, and gives the address it will have, `<address>/w/<name>`.
+  This changes `swamp serve host` itself, outside the gate, so it is
+  [item 1](#execution-plan) on its own.
+- **`host-root`'s own folder is refused.** A gated `swamp serve` run inside the
+  root workspace's folder refuses and names the root's address. The root is the
+  host's, and is configured through its own `serve.yaml` like any repo, but is
+  never served by attaching.
+- Everything else about the root stays as built: it takes the `workspace.*`
+  requests, it is never listed and has no address under `/w/`, and no
+  workspace request can suspend or delete it.
 
-## A host with workspaces off
+## The host's lifetime
 
-Stage 1 adds a host mode that behaves like one plain serve. A host started by
-`swamp serve --via-host` always runs in it. It has no `host.yaml` key.
+The host runs until it is stopped. A gated `swamp serve` attaches when a host
+runs, and starts one as a detached background process when none does. It never
+installs a systemd, launchd or Windows service: `swamp serve host daemon
+enable` stays an explicit step. There is no idle exit, so a workspace started
+with `swamp workspace resume` keeps running after the last terminal closes.
 
-- **No lifecycle.** The root starts without `--host-workspaces-dir` and
-  `--host-address`, so it takes no `workspace.*` requests.
-- **No registry.** The host reads no workspace registry and runs no reconciler
-  or roster.
-- **`/w/` goes to the root.** Every path is forwarded to the root unchanged, so
-  the repo's own routes under `/w/`, such as a webhook route, keep working.
-- **State in the repo.** The state folder and its lock live in
-  `<root>/.swamp/host/`, as a `HostLayout` rooted there
-  (`src/serve/host/host_layout.ts`). Several of these hosts can run under one
-  user, each at its own address.
-- **Plain serve's auth rule.** Off loopback, a listener needs TLS and an auth
-  mode other than `none`. On loopback, any auth mode is allowed, behind a proxy
-  or not. That is `assertOffLoopbackSecurity`
-  (`src/cli/commands/serve_startup_settings.ts`). The host's stricter rule,
-  `noAuthRefusal` in `src/serve/host/host_config.ts`, guards a root that can
-  create workspaces and run code in them. This mode cannot.
-- **Serve's output.** The host prints serve's banner and listening line in log
-  mode, and serve's listening line in `--json` mode. See [Output](#output).
+### The host record
 
-### One exit rule
+As soon as it holds `.host-lock`, before it creates `host-root` or binds its
+listener, the host writes `host.record.json` to its state folder, atomically as
+it writes status files, and rewrites it as its state changes. The host already
+takes the lock first (`startServeHost` in `src/serve/host/serve_host.ts`), and
+the state folder's files are laid out in `src/serve/host/host_layout.ts`.
 
-With workspaces off, when the root exits, the host stops and exits with the
-root's exit code and the root's message. This holds at any point, before or
-after the root is ready, and for any code. Direct serve has no supervisor, so a
-deployment sees the exit it sees today.
+| Field          | Holds                                                                                   |
+| -------------- | --------------------------------------------------------------------------------------- |
+| `pid`          | The host's process id                                                                   |
+| `processStart` | The process's start time, so a reused pid is not taken for the host                     |
+| `version`      | The swamp version the host runs                                                         |
+| `capabilities` | What the host supports beyond version 1 of the state folder; `attached-start` to begin |
+| `address`      | The public address from `host.yaml`                                                     |
+| `startedBy`    | `detached`, `daemon` or `foreground`                                                    |
+| `state`        | `starting` until the listener is bound, then `listening`, `stopping` once a drain starts, and `stopped` |
+| `stopReason`   | With `stopping` or `stopped`: `stop` or `restart`                                       |
 
-Today's supervisor does something different, by design, for workspaces
-(`src/domain/serve/managed_serve.ts`):
+A clean exit leaves the record in state `stopped` with its `stopReason`, so an
+owner that looks after the host has gone can still tell a stop from a crash; the
+next host replaces it. A record whose `pid` is gone, or runs with another start
+time, is **stale** unless it is `stopped`: the host crashed, in whatever state
+it was. A launcher reads a stale or `stopped` record as no host.
+[When the host dies](#when-the-host-dies) says what an owner does with each.
 
-| Root exit          | Today's host                                                      | Workspaces off               |
-| ------------------ | ----------------------------------------------------------------- | ---------------------------- |
-| A crash            | Backs off and restarts; `failed` after 5 crashes in 10 minutes    | Exits, same code             |
-| 75 before ready    | Backs off and retries, never giving up                            | Exits 75                     |
-| 75 after ready     | Restarts after the restart delay                                  | Exits 75                     |
-| A bad `serve.yaml` | Crashes on each start, as above, answering 503 while it backs off | Exits, same code and message |
+Since the record follows the lock at once, a held `.host-lock` with no record
+for more than a moment means a host from before the record, never one still
+starting; [Upgrades](#upgrades) refuses it. The record is a hint for clients.
+`.host-lock` stays what decides that one host runs
+(`src/infrastructure/persistence/host_state_lock.ts`).
 
-Serve exits 75 when it loses the lead, so its supervisor restarts it as a
-follower (`src/cli/commands/serve.ts`). Orchestrators that restart on 75 keep
-working because the host passes it through.
+`startedBy` is `daemon` when the unit `swamp serve host daemon enable`
+installed started the host. The unit marks its host, so the host knows.
+
+### Starting a detached host
+
+When no live record is found and `.host-lock` can be taken, the launcher
+starts `swamp serve host` as a detached process: its own session on Unix, no
+console on Windows. The host's stdout and stderr go to its log file
+([Logs](#logs)).
+
+The launcher and the attach find out whether a host runs by trying
+`.host-lock` and releasing it at once, since a kernel lock cannot be read
+without taking it. So that such a check never makes a starting host exit,
+however that host was started, the host retries its own `tryLock` for up to
+2 s before it exits with `host_state_locked`. Today it tries once
+(`src/infrastructure/persistence/host_state_lock.ts`).
+
+- **A minimal environment.** The launcher gives the host `PATH`, `HOME` or
+  `USERPROFILE`, `SWAMP_HOME`, `SWAMP_CONFIG_DIR`, the locale and temp-folder
+  variables, and the names Windows needs to start a process. It gives nothing
+  else, so no shell's cloud credentials reach other workspaces through the
+  host. A workspace gets its own owner's environment ([Environment](#environment)).
+- **Waiting for the record.** The launcher waits for a live record in state
+  `listening`. If the host exits first, or none appears within 30 s, it prints
+  the last lines of the host's log and exits non-zero, as when the port is
+  taken. A host that exits with `host_state_locked` is the exception: another
+  host won the lock, and the launcher keeps waiting for that one's record
+  ([Simultaneous first starts](#simultaneous-first-starts)).
+- **PID 1.** A gated `swamp serve` running as PID 1 refuses to start a
+  detached host, since nothing would reap it, and names `swamp serve host` as
+  the container's entrypoint. Swamp already knows when it is PID 1
+  (`src/infrastructure/process/init_process.ts`).
+
+### Simultaneous first starts
+
+Two terminals starting at once both find no live record. Exclusive creation of
+`host.yaml` already picks one file (`src/serve/host/default_host_yaml.ts`).
+`.host-lock` picks one host: the other host exits with `host_state_locked`. Its
+launcher keeps waiting within the same 30 s, reads the winner's record and
+attaches. Both hosts append to `host.log`, so the loser's one refusal line sits
+among the winner's lines there.
+
+### When the host dies
+
+An owner reads its host's record by one rule, whatever the state it was in:
+
+- **`stopReason: stop`**, live, `stopped` or stale: the host was stopped on
+  purpose. The owner exits non-zero naming the stop, so a script waiting on
+  `swamp serve` sees it stopped serving, and never starts a host itself.
+- **`stopReason: restart`**, live, `stopped` or stale: someone is restarting
+  the host. The owner waits up to 30 s for a new record, and treats a host that
+  has not appeared by then as dead.
+- **Stale with no `stopReason`:** the host died. What the owner does depends
+  on who started it, from the record's `startedBy`:
+  - `detached`: the owner restarts it once, as a detached start, and keeps its
+    owner lock. The new host finds the workspace's wanted file and the held lock
+    and starts it again ([Ownership](#ownership)). A second death within 10
+    minutes exits the owner non-zero with the end of the host's log.
+  - `daemon`: the service manager restarts it. The owner waits up to 30 s for a
+    new record, keeping its lock, and otherwise exits non-zero naming
+    `swamp serve host daemon status`. It never starts a host itself, which
+    would race the unit for `.host-lock` and run with the launcher's minimal
+    environment in place of the unit's.
+  - `foreground`: someone ran it in a terminal, and only they can start it
+    again. The owner exits non-zero naming `swamp serve host`.
+
+Several owners restarting at once are settled as simultaneous first starts
+are.
 
 ## Settings
 
-Plain serve's settings split between the host and its root:
+A repo's settings come from files only: `host.yaml` for the listener and
+`<repo>/.swamp/serve.yaml` for the repo.
 
-- **The listener goes to the host.** `--host`, `--port`, `--cert-file`,
-  `--key-file`, `--address`, `--trust-proxy`, `--trusted-proxy-hops` and
-  `--trusted-hosts` become the host's listener, from wherever the operator set
-  them: a flag, an environment variable or `serve.yaml`.
-- **Everything else goes to the root.** Every other serve flag and every
-  `SERVE_ENV_MAP` variable reaches the root child as the operator set it.
-- **The root never gets the listener.** The host still starts the root with
-  `--host 127.0.0.1`, `--port 0`, its own `--address` and `--trusted-hosts`, and
-  `--trust-proxy` with one hop, whatever the operator set: the host hands it
-  the one caller address it resolved. It sets `SWAMP_SERVE_CERT_FILE`
-  and `SWAMP_SERVE_KEY_FILE` empty (`src/serve/host/serve_process.ts`,
-  `src/serve/host/child_env.ts`). The host terminates TLS and polls `/ready`
-  over plain loopback HTTP.
-- **Workspaces receive none.** A workspace child keeps today's rule.
+- **Serve and listener flags are refused.** Every option of plain `swamp serve`
+  is refused on the attached path, naming the file the setting belongs in.
+  General options such as `--json`, `--log-level`, `--quiet` and `--repo-dir`
+  pass.
+- **Serve variables are refused.** A name in `SERVE_ENV_MAP` set in the
+  invoking shell is refused, naming it (`src/serve/serve_env_map.ts`).
+  `SWAMP_CA_CERT` is the exception, as the host already makes it.
+- **Unsupported listener settings.** Among the refused flags,
+  `--trusted-hosts` and `--reuse-port`, and their variables, get a message of
+  their own: they are unsupported under a host, since `host.yaml` has no such
+  keys, rather than set in another file.
+- **Listener keys in `.swamp/serve.yaml` are refused**, naming `host.yaml`. The
+  host starts every child with its own listener values, which would otherwise
+  override them silently (see **Children** in
+  [The host](./serve-workspaces.md#the-host)).
+- **Reload.** `swamp serve reload` reloads the workspace's serve as it reloads
+  any. Proxy and host-trust settings are the host's and stop applying on a
+  workspace reload; changing them needs a host restart.
 
-The exception covers the root of a host started by `swamp serve`, which in stage
-1 always has workspaces off. A host with workspaces on keeps today's rule for
-its root until a later stage plans otherwise.
+## The attached start
 
-The host's listener cannot yet say everything serve's can. It takes one trusted
-host, and has no `--reuse-port`. Each gap is added to the listener, or is
-reported as a blocker that names its fix.
+The host runs the workspace's serve, as for any workspace. The foreground
+`swamp serve` never runs a serve itself. In order:
 
-`ServeLaunchPlan` is the value that holds this split. It is computed from the
-flags, the environment and `serve.yaml`, with no I/O, and gives the host's
-`HostConfig` plus the root's arguments and environment. Nothing else decides
-what the root receives.
+1. Refuse what [Settings](#settings) refuses, and `host-root`'s folder.
+2. Find or start the host ([The host's lifetime](#the-hosts-lifetime)) and
+   check its version ([Upgrades](#upgrades)).
+3. Register the repo ([Names](#names-and-whose-workspace)).
+4. If the workspace already runs and has a live owner, or needs none, print
+   its address and state and exit 0. An attached workspace whose owner lock can
+   be taken has lost its owner, and this `swamp serve` keeps the lock and
+   becomes its owner, carrying on from step 6. [A second serve](#a-second-swamp-serve)
+   gives the check.
+5. Take the owner lock ([Ownership](#ownership)).
+6. Complete a first-time OAuth approval in the terminal, if one is needed
+   ([OAuth](#first-time-oauth-approval)).
+7. Write the environment file ([Environment](#environment)).
+8. Resume the workspace: write its wanted file with `wanted: active`, its
+   folder, `start: attached` and a new `changedAt`.
+9. Follow its status file and its log file until it is `ready`, print its
+   address, and keep following both until Ctrl-C or until it gives up
+   ([When the owner gives up](#when-the-owner-gives-up)).
 
-## Output
+The resume is in-process: the foreground writes the wanted file as a root admin
+would through `workspace.resume`, under the host's per-name lock. It needs no
+root credential and writes nothing to the root's audit log. This is the right
+an operator already has to edit the wanted line while the host runs (see
+[Lifecycle](./serve-workspaces.md#lifecycle)). The boundary is the OS user who
+owns the state folder, who already controls the host; no network caller reaches
+this path.
 
-Plain serve in `--json` mode keeps its root logger at `fatal` with no console
-sink, so stdout holds only its own events
-(`src/infrastructure/logging/logger.ts`). Today's host passes `--json-log-lines`
-to every child and relays their log records as `status: "log"` lines
-(`src/serve/host/child_log_line.ts`). With workspaces off, the host prints what
-plain serve prints, in both modes. The exact contract is settled in
-[item 10](#execution-plan).
+**Ctrl-C** writes `wanted: suspended` with `start: attached`, waits for the
+status file to say `stopped`, removes the environment file, releases the lock
+and exits 0. A second Ctrl-C releases the lock and exits at once, and the host
+stops the workspace as for a killed terminal.
+
+**Someone else's record.** The owner writes the wanted file only while it still
+holds the record it wrote, `start: attached` with its own `changedAt`. A root
+admin's resume or suspend over HTTP, or an edit, replaces that record. The
+owner then says who changed the workspace's state, releases the lock and exits
+0 without writing, so its Ctrl-C can never undo an admin's resume. A resumed
+workspace keeps running without an owner, and a suspended one stays stopped.
+
+### Ownership
+
+A terminal owns its workspace through a kernel lock, `<name>.owner-lock` in the
+state folder, taken as `.host-lock` is (`tryLock` on an open file). The kernel
+releases it when the owner dies however it dies.
+
+The host checks each attached workspace's lock at every rescan:
+
+1. The host's `tryLock` succeeds, so no owner holds it.
+2. Still holding the lock, it tells the supervisor to stop the workspace's serve
+   and keep it stopped, without waiting for the drain, and removes the
+   workspace's environment file. The status file says `stopped`, with the
+   reason `no owner`. The host writes no wanted file; the root and the owner
+   stay its only writers.
+3. It releases the lock.
+
+The order to keep the workspace stopped lasts until the wanted file changes:
+a newer `start: attached` record while the lock is held, or a resume that
+writes no `start`, starts it again; rereading the record it stopped under does
+nothing.
+
+A new owner takes the lock before it writes its environment file and its
+wanted file, so it can write neither while the host acts on the old owner's
+absence, and the host can never stop a workspace for, or remove the file of,
+an owner that came after. The new owner's `start: attached` record is a
+changed `active` record, which starts the serve again once the old one has
+drained. The host holds the lock only while it issues the stop and removes one
+file, and an owner whose `tryLock` fails retries it for up to 5 s before it
+reports that another process holds the workspace.
+
+So a killed terminal leaves nothing running, and a stale attachment cannot stop
+a later one: a dead owner holds no lock, and the later owner's record is newer.
+
+A restarted host leaves running, or starts, an attached workspace whose owner
+still holds the lock, and keeps stopped one whose lock it can take.
+
+### Which workspaces need an owner
+
+The wanted file records how a workspace was started, in the optional field
+`start`:
+
+- `attached`: a gated `swamp serve` started it, and it runs only while an owner
+  holds its lock.
+- Absent: `swamp workspace resume`, a `workspace.resume` request or an edit
+  started it, and it runs until suspended, as today. A root admin's resume of an
+  attached workspace writes no `start`, so it keeps running without an owner.
+
+The `HostedWorkspace` aggregate gains the field, and its file store reads it
+(`src/domain/serve/hosted_workspace.ts`,
+`src/infrastructure/persistence/hosted_workspace_file_repository.ts`).
+That store reads a wanted file strictly, so a host from before the
+field reads one that has it as unreadable; [Upgrades](#upgrades) keeps an
+attach from writing it to such a host.
+
+### When the owner gives up
+
+The owner follows the host's restart policy (`src/domain/serve/managed_serve.ts`).
+It waits through `backoff`, showing the reason from the status file, and exits
+non-zero once the workspace is `failed`. An exit 75 before ready, as from a busy
+writer lease or an unreachable auth server, is retried by the host until
+Ctrl-C, and the owner keeps showing why.
+
+### A second `swamp serve`
+
+A gated `swamp serve` in a repo whose workspace already runs, resumed or held
+by a live owner, prints its address and state and exits 0. It holds no lock and
+cannot stop the workspace. To tell a live owner from a lost one it tries the
+owner lock, retrying a failed `tryLock` for up to 5 s as an owner does, since
+the host holds the lock for a moment while it acts on a workspace with no
+owner. A lock still held after that means a live owner, so beside one a second
+`swamp serve` reports after 5 s. A `tryLock` that succeeds means the owner is
+gone and the host would stop the workspace at its next rescan, so this
+`swamp serve` keeps the lock and carries on as its owner.
+
+Taking over runs the rest of the attached start, steps 6 to 9: it writes its own
+environment file over the lost owner's and a new `start: attached` record with
+its own `changedAt`, so its Ctrl-C later suspends the workspace as any owner's
+does. A running workspace is not restarted by that record, as an `active`
+record rewritten for a running workspace never restarts it. The new
+environment file reaches the workspace's next start, as a changed
+`.swamp/serve.env` does; to apply it now, stop with Ctrl-C and run
+`swamp serve` again.
+
+## Names and whose workspace
+
+The name is the one `swamp workspace import` gives (`importWorkspace` in
+`src/libswamp/workspace/workspace_store.ts`): a repo already registered keeps
+its name, a new one is named from its folder, a clash gets a numeric suffix,
+and an explicit name that is taken is refused. One registration per real
+folder.
+
+The repo stays the operator's own, by the rules in
+[Whose a workspace is](./serve-workspaces.md#the-host): no workspace command
+deletes it, and only root admins may suspend or resume it over HTTP. The
+registry entry stays after Ctrl-C, so the next `swamp serve` gets the same name
+and address. `swamp workspace remove` removes the entry and never the folder.
+
+The address shown is the real `<host address>/w/<name>`.
+
+## Environment
+
+The workspace gets the invoking shell's environment. The host's own environment
+is minimal ([Starting a detached host](#starting-a-detached-host)), so an
+attached workspace's tools and workers see what they would under direct serve.
+
+- **The owner writes it** to `<name>.env.json` in the state folder, atomically,
+  readable by the user only. It leaves out the gate variable, every
+  `SERVE_ENV_MAP` name but `SWAMP_CA_CERT` (the others are already refused)
+  and the OAuth client secret. A relative
+  `SWAMP_CA_CERT` or `SWAMP_API_KEY_FILE` is resolved against the foreground's
+  folder before it is written, since the host would resolve it against its own
+  (`HOST_RELATIVE_PATH_NAMES` in `src/serve/host/child_env.ts`).
+- **The host reads it** at each start of that workspace, in place of its own
+  environment, and passes it through `hostChildEnv`: `SWAMP_REPO_DIR` and
+  `SWAMP_DATASTORE` are dropped, `SWAMP_HOME` and `SWAMP_CONFIG_DIR` pinned, and
+  the TLS file variables blanked, so a shell's `SWAMP_DATASTORE` never points
+  the workspace at another datastore. `.swamp/serve.env` is laid over it as for
+  any workspace (`withWorkspaceEnv`).
+- **The host refuses** a file that is a link, outside the state folder by its
+  real path, larger than 256 KiB, or readable by others, `icacls` on Windows
+  included. These are the checks it applies to `.swamp/serve.env`, in
+  `src/serve/host/workspace_env_file.ts`, with a larger cap: `.swamp/serve.env`
+  holds a few names and is capped at 64 KiB (`MAX_WORKSPACE_ENV_BYTES`), while
+  this file holds a whole shell environment. The workspace stays stopped with
+  the cause in its status, never a value.
+- **It is removed** by the owner on a clean exit, by the host when it stops a
+  workspace with no owner, and by the host at startup for any attached
+  workspace whose lock it can take. A file with no attached wanted file beside
+  it is removed at a rescan only when the host can take that workspace's owner
+  lock, in the take, act, release order of [Ownership](#ownership). An owner
+  holds the lock from before it writes the file until after it writes the
+  wanted file, so the host never removes the file of an owner between the two
+  writes.
+
+This keeps the shell's secrets, cloud credentials included, in a file in the
+state folder for as long as the workspace runs, and after a killed terminal
+until the host's next rescan, or its next start if it is down. Like
+`.swamp/serve.env`, the file separates configuration, not trust: every
+workspace's code runs as the same user and can read it.
+
+A workspace started without an owner gets the host's environment, as today.
+Under a detached host that is the launcher's minimal environment, so a
+workspace resumed with `swamp workspace resume` there sees far fewer variables
+than under a `swamp serve host` started from a shell or by a daemon unit. It
+puts what it needs in `.swamp/serve.env`.
+
+## Logs
+
+Logs go to files in the state folder, rolled at 10 MiB keeping one previous
+file, as the Windows daemon supervisor rolls its log (`rollLog` in
+`src/infrastructure/daemon/windows_daemon_supervisor.ts`):
+
+- `host.log`, the detached host's stdout and stderr.
+- `<name>.log`, one per workspace: the child's log records and stderr lines
+  that already go to the host's log, tagged with its serve, are also written
+  here.
+
+The owner follows its workspace's log and prints it, in log mode as serve
+prints its records and in `--json` mode as `status: "log"` lines beside the
+owner's own events.
+
+## First-time OAuth approval
+
+A workspace in `oauth` mode looks up its admins' and allowed users' names on
+first start, and registers its OAuth client when `host.yaml` names none. Without
+a collective API key, each needs a person (see
+[A hosted workspace](./serve-workspaces.md#a-hosted-workspace)).
+
+The foreground does both in its own terminal, before it asks the host to start
+the workspace, with the code serve's startup uses, and stores the results where
+that startup reads them (`oauth-resolved-admins` in the workspace's vault for
+names). The serve then waits on nothing, and the host's 120 s ready deadline is
+unchanged. This is "the approval happens where the operator is" from
+swamp-club#5618, for this path.
+
+## Upgrades
+
+The attach reads the host record's `version` and `capabilities`:
+
+- **No `attached-start` capability**, or a running host with no record at
+  all, is a host too old to read a `start` field. The attach is refused and
+  says how to stop that host: its own terminal, `swamp serve host daemon
+  disable`, or `swamp serve host stop` once it supports the stop request. No
+  record means `.host-lock` is held and still no record exists after 2 s.
+- **A host still starting** has already written its record, in state
+  `starting`, so it is never taken for an old one. The attach waits for
+  `listening`, as the launcher does.
+- **Same version:** attach.
+- **Another version, with the capability:** with no workspace but `host-root`
+  active and a host `startedBy: detached`, the attach restarts the host with a
+  stop request and then a detached start, and attaches to the new one.
+  Otherwise it attaches, warns and names `swamp serve host stop`. A workspace
+  is active here when its wanted file says `active`, whatever its observed
+  state: one in `backoff` or `failed` is still wanted, and a restart would
+  change its crash count and backoff without its owner asking.
+
+`update.restart-daemons` restarts scheduler-run daemons only
+(`restartDaemonsAfterUpdate` in `src/infrastructure/update/daemon_restart.ts`).
+It gains a target for the detached host: a stop request whose reason is
+`restart`, then a detached start. Owners wait through it, as
+[When the host dies](#when-the-host-dies) describes, and `.host-lock` settles
+the update and an owner both starting a host.
+
+## Inspecting and stopping the host
+
+- **`swamp serve host status`** reads the record and the status files: the
+  address, version, who started it, and each workspace's state and whether an
+  owner holds it.
+- **`swamp serve host stop`** writes `stop-requested` in the state folder and
+  waits for the drain. The file holds the reason, `stop` here and `restart`
+  from an upgrade or `update.restart-daemons`; a file with no readable reason
+  is a `stop`. The host watches its state folder already, so it sees the file
+  at once, writes `state: stopping` and the file's reason as `stopReason` to its
+  record and drains every child. Stop refuses a host a daemon unit runs, and
+  names `swamp serve host daemon disable`. The Windows supervisor's stop works
+  the same way, with the file named in `daemonFiles`
+  (`src/infrastructure/daemon/windows_supervisor_spec.ts`).
+
+## Port
+
+The attached path uses `host.yaml`'s default `listen.port`: 8080, or 443 with
+TLS (see the `host.yaml` table in [serve workspaces](./serve-workspaces.md#the-host)).
+Direct serve keeps 9090, so
+both modes run on one machine while this is gated.
 
 ## Windows
 
-Stage 1 supports Windows. Deno's SIGTERM ends a Windows child outright, so the
-host already stops a child there by closing its stdin, which
-`--exit-on-stdin-close` turns into a drain
-(`src/serve/host/deno_serve_process.ts`). On Windows the host does not listen
-for SIGTERM (`src/cli/commands/serve_host.ts`). Windows has no SIGHUP, so
-`swamp serve reload` reaches a serve there only with `--server`, and the parity
-suite checks it that way. The parity test runs on Linux, macOS and Windows.
-`swamp serve host daemon` keeps a host running on Windows as a per-user task
-started at sign-in (see **Daemon units** in [serve](../primitives/serve.md)); a
-system-wide Windows service is not built yet.
-
-## Proving parity
-
-- **A settings guarantee.** For any flags, environment and `serve.yaml`, the
-  host's listener equals the listener direct serve computes, and every other
-  field of the root child's effective config equals direct serve's. The root's
-  own listener fields are the fixed values in [Settings](#settings) and are not
-  compared. This is a property test over `ServeLaunchPlan`.
-- **A parity suite.** The same serve client checks run against a direct serve
-  and a `--via-host` serve, in this repo and in `swamp-uat`. Every difference is
-  fixed, or becomes a named blocker with its fix.
+The attached path supports Windows. `tryLock` is a kernel lock there too, so the
+owner lock works as `.host-lock` does. A killed terminal ends the owner and the
+kernel releases its lock. The stop request is a file on every platform, so
+`swamp serve host stop` needs no signal. The detached host has no console.
+Windows has no SIGHUP, so `swamp serve reload` reaches a workspace with
+`--server`, as for any serve there.
 
 ## Decisions
 
-| Decision                                                   | Choice                                                                           | Why                                                                                                                                                                           |
-| ---------------------------------------------------------- | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Who inherits the operator's flags and `SWAMP_SERVE_*` env? | The root only. Workspace children keep receiving none.                           | The root is the operator's own repo, so no other team's `serve.yaml` is overridden. This narrows a rule in [serve workspaces](./serve-workspaces.md#the-host), which says so. |
-| Where does a host with workspaces off keep its state?      | `<root>/.swamp/host/`                                                            | One host per `SWAMP_HOME` would stop a user who runs several serves from moving each one without changing addresses.                                                          |
-| Which auth `none` rule applies with workspaces off?        | Plain serve's: refused off loopback, allowed on loopback, behind a proxy or not. | The host's stricter rule guards against creating workspaces and running code in them, which this mode cannot do.                                                              |
-| When the root exits 75, does the outer process exit 75?    | Yes, by [one exit rule](#one-exit-rule).                                         | It matches direct serve, so orchestrators that restart on 75 keep working.                                                                                                    |
-| What gates the work?                                       | `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, read in one place, with a fitness test.   | The same pattern as `SWAMP_EXPERIMENTAL_PROMOTION`.                                                                                                                           |
+| Question                                     | Decision                                                                                                                                                                                                                                                                    |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Who is the root?                             | Always `host-root`, at `/`. Every user repo is a workspace at `/w/<name>`. `root:` is removed from `host.yaml`; a file that still sets it is refused with how to serve that repo at `/w/<name>`. A gated `swamp serve` inside `host-root`'s folder is refused and names the root's address. |
+| How long does the host live?                 | Until stopped. `swamp serve` starts it detached when none runs and attaches when one does. It never installs a service. No idle exit.                                                                                                                                       |
+| What gates the work?                         | `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, no flag, read in one module with a fitness test, cleared for every process the host starts. Direct serve stays the default; making this the default is a breaking migration.                                                        |
+| Where do settings come from?                 | Files only. Serve and listener flags and serve variables are refused; general options pass. `--trusted-hosts` and `--reuse-port` are refused as unsupported. Listener keys in `.swamp/serve.yaml` are refused. Proxy and host-trust settings need a host restart.            |
+| Who runs the workspace's serve?              | The host. The foreground resumes it with a root admin's effect, by writing the wanted file under the per-name lock, and follows the status file; no root credential, no root audit entry.                                                                                                                |
+| How is a terminal's ownership held?          | A kernel lock, `<name>.owner-lock`. The host stops an attached workspace whose lock it can take.                                                                                                                                                                            |
+| Which workspaces need an owner?              | Those whose wanted file says `start: attached`. Others run until suspended.                                                                                                                                                                                                 |
+| Which name and whose workspace?              | `swamp workspace import`'s rule. The repo stays the operator's own. The address shown is the real `/w/<name>` one.                                                                                                                                                          |
+| What environment does the workspace get?     | The invoking shell's, from a user-only file in the state folder, through `hostChildEnv`, under `.swamp/serve.env`. The host itself runs with a minimal environment.                                                                                                       |
+| Where do logs go?                            | `host.log` and `<name>.log` in the state folder, rolled at 10 MiB. The owner follows its workspace's log.                                                                                                                                                                   |
+| First-time OAuth approval?                   | In the foreground, before the host starts the workspace. The ready deadline is unchanged.                                                                                                                                                                                   |
+| When does the owner give up?                 | When the workspace is `failed`. It waits through backoff, and through exit 75 before ready until Ctrl-C.                                                                                                                                                                    |
+| How does the launcher know the host started? | The host record. Without one in 30 s, it prints the end of the host's log and exits non-zero.                                                                                                                                                                               |
+| What if the host dies?                       | The owner restarts a detached host once and keeps its lock; a second death within 10 minutes exits non-zero. It waits for a daemon unit's restart, and exits for a host run in a terminal.                                                                                                                                                                             |
+| What about an upgrade?                       | A host without `attached-start`, or with no record, is refused. Another version restarts an idle detached host, else attaches and warns. `update.restart-daemons` gains a target for the detached host.                                                                                         |
+| A second `swamp serve` in a served repo?     | Beside a live owner, or for a workspace that needs none, prints the address and state and exits 0. If the owner is gone, keeps the lock and becomes the owner.                                                                                                                                                                                                                   |
+| Simultaneous first starts?                   | `.host-lock` and exclusive creation of `host.yaml` pick one host; the other launcher attaches.                                                                                                                                                                              |
+| Inspecting and stopping the host?            | `swamp serve host status` and `swamp serve host stop`, through a stop request file. Stop refuses a daemon-run host. As PID 1, a detached start is refused.                                                                                                                  |
+| Which port?                                  | `host.yaml`'s default, 8080 or 443 with TLS. Direct serve keeps 9090.                                                                                                                                                                                                                       |
 
 ## Execution plan
 
-Each item is one lab issue and one PR. Each leaves `main` working. Early items
-add internal pieces nothing calls yet, and the flag lands late, behind the gate.
-Items 1, 2 and 3 can start at once. After 3, the host track (4, then 5, 6, 9
-and 10) and the settings track (7, then 8) run side by side and meet at 11.
+Each item is one lab issue and one PR, and each leaves `main` working. The
+issues are filed once this doc merges.
 
-1. **This doc** (swamp-club#5339).
-2. **`host.yaml` gets a `version` key** (swamp-club#5341). Optional, read as 1
-   when absent. A later version is refused with a message to upgrade swamp
-   (`src/serve/host/host_config.ts`). Done when every existing `host.yaml` still
-   parses and a version 2 file is refused.
-3. **`HostConfig` from a value** (swamp-club#5342). A refactor of
-   `host_config.ts` and `serve_host.ts` so a host can start from an in-memory
-   config, not only from `host.yaml`. No behavior change. Done when the existing
-   host tests pass unchanged.
-4. **A host with workspaces off.** An internal option with no `host.yaml` key,
-   as [A host with workspaces off](#a-host-with-workspaces-off) describes,
-   except `/w/` routing, exits and output. Nothing can start it yet. Done when
-   several such hosts run under one user, each with its own lock, and none lists
-   a registry entry. After 3.
-5. **`/w/` goes to the root.** `workspace_router.ts` forwards every path to the
-   root unchanged in this mode. Done when a webhook route under `/w/` answers
-   through a workspaces-off host. After 4.
-6. **One exit rule.** The host exits with the root's code and message, as
-   [One exit rule](#one-exit-rule) describes (`supervisor.ts`). Done when a bad
-   `serve.yaml` gives the same message and exit code both ways, and a root exit
-   75 is passed through before and after ready. After 4.
-7. **`ServeLaunchPlan`.** The value object in [Settings](#settings). Each
-   listener gap is added to the listener or reported as a blocker. Nothing calls
-   it yet. Done when the settings-guarantee property test passes. After 3.
-8. **The root can receive the operator's settings.** `hostChildEnv` and
-   `serveChildArgs` gain a root-only way to pass serve flags and `SERVE_ENV_MAP`
-   variables (`child_env.ts`, `serve_process.ts`). Only the plan from item 7
-   sets it. A fitness rule checks that no workspace child receives them.
-   After 7.
-9. **Plain serve's auth rule with workspaces off.** Done when the same auth
-   configurations start, or are refused, both ways. After 4.
-10. **Serve's output with workspaces off.** Serve's banner and listening line in
-    log mode, its listening line in `--json` mode, and its filtering of log
-    records. Done when the log and JSON output contracts match both ways.
-    After 4.
-11. **`swamp serve --via-host`**, behind the gate. It wires items 4 to 10
-    together through the plan from item 7. A gate fitness test, like
-    `integration/workspace_promotion_gate_rules_test.ts`, checks the flag is
-    absent with the gate off. The `swamp` skill's serve host reference and
-    [serve](../primitives/serve.md) gain the flag here. After 4 to 10.
-12. **An in-repo parity test.** Start a direct serve and a `--via-host` serve
-    with `startProcessHost`, each in its own `ProcessRuntime`, and run the same
-    client checks against both: WebSocket requests, `/api/v1/request`, SSE, the
-    worker data plane, webhooks (one under `/w/`), MCP, `/ready`, the dashboard
-    cookie and `serve reload`. It runs on Linux, macOS and Windows. Done when
-    every difference is fixed or recorded as a named blocker here. After 11.
-13. **`swamp-uat` runs the serve journeys both ways**, against the compiled
-    binary, checking output and exit codes. After 11 is released.
-14. **`host.yaml` out of preview.** Remove the preview wording from
-    `swamp serve host --help` and the design docs, and state the compatibility
-    policy for `host.yaml` version 1 and the state folder. After 12 and 13 pass,
-    with the format unchanged since.
+1. **Remove `root:` from `host.yaml`.** Outside the gate: it changes
+   `swamp serve host` itself. A `host.yaml` that sets `root:` is refused as
+   [The root](#the-root) describes (`src/serve/host/host_config.ts`,
+   `src/serve/host/serve_host.ts`), `host-root` is the only root, and
+   `swamp serve host daemon enable` refuses the same file. Every message that
+   tells the operator to set `root:` changes with it: the root workspace's
+   refusals in `src/serve/host/root_workspace.ts` and the root's no-auth and
+   placement refusals in `src/serve/host/serve_host.ts`. The created
+   `host.yaml`, `swamp serve host --help`,
+   [serve workspaces](./serve-workspaces.md#the-host) and the `swamp` skill's
+   serve host reference drop `root:`; the created file comes from
+   `src/serve/host/default_host_yaml.ts`. Done when a file with `root:` is
+   refused with the import command and the new address, and every host test runs
+   with `host-root` as its root.
+2. **Attach to a running `swamp serve host`**, behind the gate. The gate module
+   and its fitness test, [Settings](#settings), [The attached start](#the-attached-start),
+   [Ownership](#ownership), the `start` field, [Names](#names-and-whose-workspace),
+   [Environment](#environment), the per-workspace log, the host record and the
+   version check in [Upgrades](#upgrades), and the foreground OAuth approval.
+   Without a running host it refuses and names `swamp serve host`. Done when
+   the in-repo acceptance tests for these pass. After 1.
 
-Stage 1 is done when the parity suite passes in both repos, every known
-difference is fixed or a named blocker, and `host.yaml` is versioned and out of
-preview.
+   Item 2 may be filed as two issues when one PR would be too large to review:
+   first the host's side (the owner lock check, the `start` field, the
+   environment file, the per-workspace log and the host record), which nothing
+   calls yet; then the gated attach that uses them.
+3. **The detached start.** [Starting a detached host](#starting-a-detached-host),
+   `host.log`, [When the host dies](#when-the-host-dies),
+   [Simultaneous first starts](#simultaneous-first-starts), the restart on
+   upgrade and the `update.restart-daemons` target, and
+   [Inspecting and stopping the host](#inspecting-and-stopping-the-host). Done
+   when the remaining acceptance tests pass. After 2.
+
+## Migration
+
+Moving a repo from direct serve to the attached path:
+
+- **Address.** `/` becomes `/w/<name>`. Saved servers, worker connect URLs,
+  checkouts and webhook senders are pointed at the new address by their owners.
+  `swamp auth server-login` against the new address signs a client in again.
+- **Port.** 9090 becomes 8080, or 443 with TLS, `host.yaml`'s default. Set `listen.port` in
+  `host.yaml` to keep another.
+- **Stop the direct serve first.** Serve holds the datastore's writer lease for
+  its whole life, so a workspace serve of a repo whose direct serve still runs
+  retries exit 75 until it stops.
+- **The v3 datastore claim.** The owner claim is keyed by address. Release it
+  with `swamp datastore release` under the old address and claim it with
+  `swamp datastore claim --address <host address>/w/<name>`, as
+  [Team mode: claiming a datastore](../enablers/datastores.md#team-mode-claiming-a-datastore-datastore-rework-phase-5)
+  describes.
+- **OAuth client.** A `host.yaml` `oauth-client` replaces the repo's own, as for
+  any child, so delegation links made under the repo's client are no longer
+  found and MCP clients register again. A repo whose `host.yaml` names none
+  keeps registering its own.
+- **The registry entry.** Attach leaves the repo registered. `swamp workspace
+  remove` takes the entry away and leaves the folder.
+- **A host that set `root:`.** After item 1 it refuses to start. Import that
+  repo, resume it, and point its clients at `<address>/w/<name>`; `host-root`
+  takes `/`.
+
+## Acceptance tests
+
+**In this repo** (`integration/`, in-process, a second swamp process through
+`startProcessHost` where one is needed; no CLI subprocess):
+
+- A host with `root:` is refused, naming the import command and the address.
+- The gate fitness rule: one module reads the variable, and the host's child
+  environment never carries it.
+- Each refused flag, serve variable and `.swamp/serve.yaml` listener key.
+- An attach registers by the import rule, writes `start: attached`, and its
+  workspace answers at `/w/<name>`.
+- A rescan between an owner's environment-file write and its wanted-file write
+  keeps the file, for a first attach and for a workspace last resumed without
+  an owner.
+- A takeover by a second `swamp serve` writes its own environment file and
+  record, does not restart the running workspace, and its Ctrl-C suspends it.
+- `stop-requested` with `restart` gives `stopReason: restart`, and owners wait
+  through it.
+- Releasing the owner lock stops the workspace and removes its environment
+  file; a later owner's record is not stopped by an earlier owner's exit, and an
+  owner attaching while the host acts on an ownerless workspace keeps its
+  environment file and is started once the old serve drains.
+- A restarted host keeps running an owned workspace and keeps stopped one with
+  no owner.
+- The environment file goes through `hostChildEnv`, under `.swamp/serve.env`,
+  and a link, an oversize file or one others can read is refused.
+- A host without `attached-start` in its record is refused.
+- The host record is written in state `starting` once the lock is held, moves
+  to `listening` once bound, reads stale after a crash, and is left `stopped`
+  with its reason on a clean exit; a held lock with no record is refused as an
+  old host; an owner whose host was stopped exits and does not restart it.
+- A second `swamp serve` exits 0 for a workspace with a live owner, also while
+  the host is acting on an ownerless one, and becomes the owner of one whose
+  owner is gone.
+- A root admin's resume of an attached workspace makes its owner exit 0 without
+  writing, and the workspace keeps running.
+- An owner exits on a record with `stopReason: stop` in any state, waits on
+  `restart`, restarts a stale detached host once, waits for a daemon-run one
+  and exits for a foreground one.
+- A host started while a launcher or an attach checks `.host-lock` starts
+  anyway, after retrying its lock.
+- Two hosts started at once leave one record, the loser's `host_state_locked`
+  exit does not fail its launcher, and both launchers attach to it.
+- A stop request drains every child, and a daemon-run host refuses it.
+- `<name>.log` rolls at the cap.
+
+**In `swamp-uat`**, against the compiled binary:
+
+- A gated `swamp serve` starts a host, prints the address, and Ctrl-C stops the
+  workspace and leaves the host.
+- A second `swamp serve` prints the state and exits 0.
+- A killed terminal leaves the workspace stopped.
+- Every refusal's message and exit code.
+- An upgrade restarts an idle detached host.
+- `swamp serve host status` and `swamp serve host stop`.
+- A `host.yaml` with `root:` is refused.
+
+## Built
+
+Two items of the earlier plan shipped and carry over:
+
+- `host.yaml` takes an optional `version` key and refuses a newer one
+  (swamp-club#5341).
+- A host can start from an in-memory `HostConfig` (`HostConfig.fromValue`), not
+  only from `host.yaml` (swamp-club#5342).
 
 ## Open questions
 
-- Should a workspaces-off host get its own `host.yaml` key once stage 1 is done,
-  or stay reachable only through `swamp serve`?
+- Should `swamp serve host status` show each owner's pid and terminal, or only
+  whether one holds the workspace?
+- When the attached path becomes the default, does a repo's direct-serve
+  `serve.yaml` listener block move to `host.yaml` automatically, or stay a
+  refusal?
