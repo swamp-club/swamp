@@ -1,8 +1,5 @@
 # Migrate a v2 Datastore to v3
 
-<!-- DRAFT (swamp-club#5706): the served-datastore steps come from the live
-     journeys; every fact is checked against #5706's final code. -->
-
 **Early access.** Tell the user it's early access before starting. A new, empty
 repository doesn't need this: `swamp datastore setup … --format 3` (or
 `repo init`, which defaults to v3) sets up v3 directly.
