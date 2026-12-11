@@ -209,6 +209,11 @@ export interface UnpushedFilesSummary {
 export interface DatastoreSyncService {
   pullChanged(options?: DatastoreSyncOptions): Promise<number | void>;
   pushChanged(options?: DatastoreSyncOptions): Promise<number | void>;
+  /**
+   * A mark made while a `pushChanged` runs must survive it and be pushed by
+   * the next push, even for a path that push already holds: swamp serve marks
+   * and pushes concurrently.
+   */
   markDirty(options?: DatastoreSyncOptions): Promise<void>;
   /**
    * Drop the per-path marks whose keys equal `relPaths`, as `markDirty`

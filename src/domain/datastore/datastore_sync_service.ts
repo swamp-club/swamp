@@ -136,7 +136,8 @@ export interface DatastoreSyncService {
   /**
    * called before and after each cache write; an absent file means delete, no
    * relPath means bulk (full walk) and overrides per-path marks, and a restart
-   * loses an in-memory set so the first push walks fully
+   * loses an in-memory set so the first push walks fully; a mark made while a
+   * push runs survives it, even of a path that push already holds
    */
   markDirty(options?: DatastoreSyncOptions): Promise<void>;
 

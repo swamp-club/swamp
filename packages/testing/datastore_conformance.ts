@@ -1466,6 +1466,38 @@ const ROUND_TRIP_CASES: readonly RoundTripCase[] = [
     },
   },
   {
+    // a write marked while a push runs must reach the remote by the next push:
+    // a push that forgets every entry it ran with drops that mark
+    name: "push-keeps-a-mark-made-while-it-runs",
+    run: async ({ first, second }) => {
+      for (let round = 0; round < 12; round++) {
+        const again = `${ROOT}/remark-${round}/raw`;
+        const fresh = `${ROOT}/mark-during-${round}/raw`;
+        await markAndWrite(first, again, sampleBytes(`remark-${round}-a`));
+        const pushing = first.service.pushChanged();
+        const later = sampleBytes(`remark-${round}-b`);
+        const added = sampleBytes(`mark-during-${round}`);
+        await markAndWrite(first, again, later);
+        await markAndWrite(first, fresh, added);
+        await pushing;
+        await first.service.pushChanged();
+        assertCount(await second.service.pullChanged(), "second pullChanged()");
+        await assertHasBytes(
+          second,
+          fresh,
+          added,
+          `round ${round}: a path first marked while a push ran must be pushed by the next one (markDirty)`,
+        );
+        await assertHasBytes(
+          second,
+          again,
+          later,
+          `round ${round}: a path marked again while a push ran must be pushed by the next one (markDirty)`,
+        );
+      }
+    },
+  },
+  {
     name: "vanish-during-walk",
     // Windows hosts without Developer Mode cannot create symlinks, and
     // Windows is not fully supported yet.
