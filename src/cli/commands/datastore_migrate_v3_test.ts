@@ -702,3 +702,29 @@ Deno.test("datastore migrate-v3: revert of a run only rehearsed, or already reve
     "is already reverted",
   );
 });
+
+Deno.test("datastore migrate-v3: a --to key named like an Object member is read as a key, never as one already given", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+  ]);
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date(0).toISOString(),
+  });
+  const target = join(store.repoDir, "v3");
+  const common = ["--repo-dir", store.repoDir, "--run", "proto"];
+  await migrateV3(["rehearse", "--target", target, ...common]);
+  await assertRejects(
+    () =>
+      migrateV3([
+        "cutover",
+        "--target",
+        target,
+        "--to",
+        "constructor=x",
+        ...common,
+      ]),
+    Error,
+    "are for an extension datastore",
+  );
+});

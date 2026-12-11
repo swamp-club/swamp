@@ -93,20 +93,13 @@ const SHIPPED_DEFAULT_SUBDIR_LISTS: readonly (readonly string[])[] = [
   DEFAULT_DATASTORE_SUBDIRS,
 ];
 
-/**
- * absent, or equal as a set to a current or past default list; a past list
- * leaves some default subdirs in the checkout, so `current` accepts only today's
- */
+/** absent, or equal as a set to a current or past default list */
 export function isDefaultDatastoreDirectories(
   directories: readonly string[] | undefined,
-  options: { readonly current?: boolean } = {},
 ): boolean {
   if (directories === undefined) return true;
   const given = new Set(directories);
-  const lists = options.current
-    ? [DEFAULT_DATASTORE_SUBDIRS]
-    : SHIPPED_DEFAULT_SUBDIR_LISTS;
-  return lists.some((list) =>
+  return SHIPPED_DEFAULT_SUBDIR_LISTS.some((list) =>
     list.length === given.size && list.every((dir) => given.has(dir))
   );
 }

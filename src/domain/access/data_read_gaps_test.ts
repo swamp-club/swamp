@@ -77,3 +77,10 @@ Deno.test("dataReadGaps: a data grant by prefix covers the models it matches, an
     ["user:carol"],
   );
 });
+
+Deno.test("dataReadGaps: a pattern a shell would expand is quoted in the command, and a plain one is not", () => {
+  assertEquals(
+    dataReadGaps([grant("user:alice", ["run"], "model:prod-*")])[0].command,
+    "swamp access grant create --subject user:alice --allow read --on 'data:prod-*'",
+  );
+});

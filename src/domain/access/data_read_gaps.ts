@@ -60,8 +60,9 @@ export function dataReadGaps(grants: readonly Grant[]): DataReadGap[] {
     gaps.set(`${subject}\0${pattern}`, {
       subject,
       pattern,
-      command:
-        `swamp access grant create --subject ${subject} --allow read --on data:${pattern}`,
+      command: `swamp access grant create --subject ${
+        shellWord(subject)
+      } --allow read --on ${shellWord(`data:${pattern}`)}`,
     });
   }
   return [...gaps.values()].sort((a, b) =>
@@ -69,4 +70,11 @@ export function dataReadGaps(grants: readonly Grant[]): DataReadGap[] {
       ? (a.pattern < b.pattern ? -1 : 1)
       : (a.subject < b.subject ? -1 : 1)
   );
+}
+
+/** quoted only when a shell would read it otherwise, as a glob in a pattern */
+function shellWord(word: string): string {
+  return /^[A-Za-z0-9._:\/@=+-]+$/.test(word)
+    ? word
+    : `'${word.replaceAll("'", `'\\''`)}'`;
 }

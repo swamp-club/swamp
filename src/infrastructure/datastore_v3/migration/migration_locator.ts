@@ -75,7 +75,7 @@ export function migrationLocatorOf(
       throw new UserError(
         `The ${datastoreType} datastore's migrationLocator() display, ${
           JSON.stringify(display.slice(0, 80))
-        }, is not a location v2 readers can show: it needs the form <scheme>://<place>, with no spaces and a scheme other than http, https or file. Update the extension. Nothing was changed.`,
+        }, is not a location v2 readers can show: it needs the form <scheme>://<place>, with no spaces and a scheme a terminal won't open as a link (not http, https, file, ftp, javascript or data). Update the extension. Nothing was changed.`,
       );
     }
     return { id, display };

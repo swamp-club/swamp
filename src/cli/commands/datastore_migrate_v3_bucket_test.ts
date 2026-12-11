@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertRejects } from "@std/assert";
+import { DEFAULT_DATASTORE_SUBDIRS } from "../../domain/datastore/datastore_config.ts";
 import { Command } from "@cliffy/command";
 import { walk } from "@std/fs";
 import { dirname, join, relative } from "@std/path";
@@ -439,5 +440,20 @@ Deno.test("datastore migrate-v3: a bucket datastore whose directories list is an
       Error,
       "an older default that keeps auto-definitions",
     );
+  }, { prefix: "v2" });
+});
+
+Deno.test("datastore migrate-v3: a bucket datastore whose older default list already holds every current subdir rehearses", async () => {
+  await withWorld(async (w) => {
+    const yaml = join(w.repoDir, ".swamp.yaml");
+    await Deno.writeTextFile(
+      yaml,
+      (await Deno.readTextFile(yaml)).trimEnd() +
+        "\n  directories:\n" +
+        [...DEFAULT_DATASTORE_SUBDIRS, "driver-bundles"].map((dir) =>
+          `    - ${dir}`
+        ).join("\n") + "\n",
+    );
+    await migrateV3(w, ["rehearse"]);
   }, { prefix: "v2" });
 });

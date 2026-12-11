@@ -133,15 +133,16 @@ async function migrationSetup(
   // an older default list kept some subdirs in the checkout, not the datastore,
   // so it is safe only where the two are the same place
   const refusePastDirs = () => {
-    if (isDefaultDatastoreDirectories(config.directories, { current: true })) {
-      return;
-    }
+    const missing = config.directories === undefined
+      ? []
+      : DEFAULT_DATASTORE_SUBDIRS.filter((dir) =>
+        !config.directories!.includes(dir)
+      );
+    if (missing.length === 0) return;
     throw markErrorPaths(
       new UserError(
         `This datastore's directories list is an older default that keeps ${
-          DEFAULT_DATASTORE_SUBDIRS.filter((dir) =>
-            !config.directories!.includes(dir)
-          ).join(", ")
+          missing.join(", ")
         } in the checkout's .swamp rather than the datastore, so migrate-v3 would not move them. Nothing was changed.`,
       ),
       [swampPath(repoDir)],
@@ -297,9 +298,9 @@ async function bucketContext(
 function migrationToOf(
   options: AnyOptions,
 ): Record<string, string> | undefined {
-  const to: Record<string, string> = {};
+  const to: Record<string, string> = Object.create(null);
   const put = (key: string, value: string, given: string) => {
-    if (key === "" || key in to) {
+    if (key === "" || Object.hasOwn(to, key)) {
       throw new UserError(
         `${given} ${
           key === "" ? "names no key" : `names ${key} twice`
