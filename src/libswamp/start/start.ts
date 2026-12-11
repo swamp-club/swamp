@@ -2132,7 +2132,7 @@ async function findTaskWorkspace(
     : entries.filter((e) => e.name === wanted);
   if (wanted !== undefined && candidates.length === 0) {
     throw new UserError(
-      `No workspace named ${wanted}.`,
+      `No workspace named "${wanted}". \`swamp start status\` lists them.`,
       "workspace_missing",
     );
   }

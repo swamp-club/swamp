@@ -120,7 +120,10 @@ newest task. A closed task refuses edits, launches and resumes
 `swamp start close <task-id>` and `swamp start reopen <task-id>` find the task
 across registered workspaces (`--workspace` picks one when a copied
 workspace holds the same id), converting an older workspace first as opening
-it would; `swamp start status` prints each task's id.
+it would; `swamp start status` prints each task's id. Like every other task
+change, close and reopen load, change and save the record with no version
+check, so a close that lands while a launch of the same task is under way
+can be lost to the launch's save.
 
 Workspaces are registered centrally in `<config dir>/workspaces.json`
 (`WorkspaceRegistry`, `src/domain/workspace/`), beside `auth.json`. The
