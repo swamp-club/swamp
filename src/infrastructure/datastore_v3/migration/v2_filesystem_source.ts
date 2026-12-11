@@ -149,6 +149,7 @@ async function* list(
   signal: AbortSignal | undefined,
   links: FollowedLink[],
   ancestors: ReadonlySet<string>,
+  linkedDirs: FollowedLink[],
 ): AsyncGenerator<Listed> {
   let entries: Deno.DirEntry[];
   try {
@@ -162,21 +163,25 @@ async function* list(
     const path = dir === "" ? entry.name : `${dir}/${entry.name}`;
     if (entry.isSymlink && !isV2LatestLink(path)) {
       const followed = await followLink(root, path, ancestors, links);
-      // a root itself may be a link, but v2's listings skip a linked entry
+      // a root itself may be a link, but v2's listings skip a linked entry;
+      // every one is gathered, so the refusal names them all at once
       if ("dir" in followed) {
-        throw markErrorPaths(
-          new V2SymlinkRefusedError(
-            `${path} is a symbolic link to the directory ${followed.dir}, and v2 lists nothing through a linked directory, so what it holds can't be verified; replace the link with the directory itself, then migrate again. Nothing was changed.`,
-          ),
-          [join(root, path)],
-        );
+        linkedDirs.push({ path, target: followed.dir });
+        continue;
       }
       yield { path, info: followed.info };
       continue;
     }
     if (entry.isDirectory) {
       const real = await Deno.realPath(join(root, path));
-      yield* list(root, path, signal, links, new Set([...ancestors, real]));
+      yield* list(
+        root,
+        path,
+        signal,
+        links,
+        new Set([...ancestors, real]),
+        linkedDirs,
+      );
       continue;
     }
     yield { path, info: await Deno.lstat(join(root, path)) };
@@ -328,6 +333,7 @@ export async function walkV2Datastore(
   // every name at the root is accounted for: walked, left in place with its
   // reason, or refused
   const links: FollowedLink[] = [];
+  const linkedDirs: FollowedLink[] = [];
   const top = new Set([await Deno.realPath(root).catch(() => root)]);
   for (const name of rootNames) {
     const entry = classifyV2RootName(name, walked);
@@ -342,6 +348,7 @@ export async function walkV2Datastore(
             options.signal,
             links,
             new Set([...top, followed.dir]),
+            linkedDirs,
           )
         ) {
           listed.push(item);
@@ -359,6 +366,7 @@ export async function walkV2Datastore(
           options.signal,
           links,
           new Set([...top, real]),
+          linkedDirs,
         )
       ) {
         listed.push(item);
@@ -375,6 +383,17 @@ export async function walkV2Datastore(
           detail: "a name at the datastore root that no rule covers",
         },
     });
+  }
+  if (linkedDirs.length > 0) {
+    const sorted = linkedDirs.sort((a, b) => a.path < b.path ? -1 : 1);
+    throw markErrorPaths(
+      new V2SymlinkRefusedError(
+        `v2 lists nothing through a linked directory, so what these hold can't be verified; replace each link with the directory itself, then migrate again. Nothing was changed. ${sorted.length} linked ${
+          sorted.length === 1 ? "directory" : "directories"
+        }: ${sorted.map((l) => `${l.path} -> ${l.target}`).join("; ")}`,
+      ),
+      sorted.map((l) => join(root, l.path)),
+    );
   }
 
   const versions = new Map<string, Set<"raw" | "metadata.yaml">>();

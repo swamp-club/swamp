@@ -208,10 +208,9 @@ Deno.test({
     assertStringIncludes(refused.message, modelDir);
     assertStringIncludes(
       refused.message,
-      "replace the link with the directory",
+      "replace each link with the directory",
     );
-    await Deno.remove(join(root, modelDir));
-    await Deno.rename(outside, join(root, modelDir));
+    // every linked directory is named in one refusal, not one per run
     const records = join(root, "auto-definitions", "test");
     await Deno.mkdir(join(records, "fixture"), { recursive: true });
     await Deno.writeTextFile(join(records, "fixture", "def.yaml"), "name: d\n");
@@ -219,11 +218,14 @@ Deno.test({
     await Deno.symlink(join(store.repoDir, "outside-records"), records, {
       type: "dir",
     });
-    assertStringIncludes(
-      (await assertRejects(() => walkV2Datastore(root), V2SymlinkRefusedError))
-        .message,
-      "auto-definitions/test",
-    );
+    const both = (await assertRejects(() =>
+      walkV2Datastore(root), V2SymlinkRefusedError))
+      .message;
+    assertStringIncludes(both, "2 linked directories");
+    assertStringIncludes(both, modelDir);
+    assertStringIncludes(both, "auto-definitions/test");
+    await Deno.remove(join(root, modelDir));
+    await Deno.rename(outside, join(root, modelDir));
     // a root itself linked elsewhere is read through, as v2 reads it
     await Deno.remove(records);
     await Deno.rename(join(store.repoDir, "outside-records"), records);
