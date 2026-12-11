@@ -384,8 +384,11 @@ async function prepareScratch(
         `${scratchDir} is not empty; the tree is built in a fresh directory`,
       );
     }
-    // Windows reports no mode.
-    if (info.mode !== null && (info.mode & 0o077) !== 0) {
+    // Windows reports 0o777 for every directory: its access is in ACLs, not mode bits
+    if (
+      Deno.build.os !== "windows" && info.mode !== null &&
+      (info.mode & 0o077) !== 0
+    ) {
       throw new V2BucketReadRefusedError(
         "scratch_mode",
         `${scratchDir} is readable by others; the tree can hold control-plane secrets, so it must be 0700`,
