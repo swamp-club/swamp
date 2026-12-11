@@ -33,7 +33,10 @@ import "../../domain/models/models.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { v2StoreFixture } from "../../infrastructure/datastore_v3/migration/v2_store_fixture.ts";
-import { createDatastoreMigrateV3Command } from "./datastore_migrate_v3.ts";
+import {
+  createDatastoreMigrateV3Command,
+  grantWarningsBeforeCutover,
+} from "./datastore_migrate_v3.ts";
 import { SERVED_DATASTORE_MOVE_CODE } from "../../domain/datastore/served_datastore_move.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
@@ -616,75 +619,82 @@ Deno.test("datastore migrate-v3: --to takes key=value pairs, refuses one without
   });
 });
 
-Deno.test("datastore migrate-v3: the cut-over names each subject that could run a model on v2 but cannot read its data on v3, with the grant that would keep it, applies nothing, and still succeeds when the list cannot be kept for finish", async () => {
-  await using store = await v2StoreFixture([
-    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
-  ]);
-  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
-    swampVersion: "test",
-    initializedAt: new Date(0).toISOString(),
-  });
-  const { accessGrantCommand } = await import("./access_grant.ts");
-  const grants = new Command()
-    .globalOption("--json", "JSON output")
-    .command("grant", accessGrantCommand);
-  const originalLog = console.log;
-  console.log = () => {};
-  try {
-    await grants.parse([
-      "grant",
-      "create",
-      "--subject",
-      "user:alice",
-      "--allow",
-      "run,read",
-      "--on",
-      "model:e1",
-      "--repo-dir",
-      store.repoDir,
-      "--json",
+Deno.test({
+  name:
+    "datastore migrate-v3: the cut-over names each subject that could run a model on v2 but cannot read its data on v3, with the grant that would keep it, applies nothing, and still succeeds when the list cannot be kept for finish",
+  // access grant create, run in this process, keeps the catalog open as a CLI
+  // process would until it exits; Windows then refuses the cut-over's rename
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await using store = await v2StoreFixture([
+      { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
     ]);
-  } finally {
-    console.log = originalLog;
-  }
-  const target = join(store.repoDir, "v3");
-  const common = ["--repo-dir", store.repoDir, "--run", "grants"];
-  await migrateV3(["rehearse", "--target", target, ...common]);
-  // a list that cannot be kept for finish must not fail a cut-over already made
-  await Deno.mkdir(
-    join(runDirOf(store.repoDir, "grants"), "grant-warnings.json"),
-    { recursive: true },
-  );
-  const printed: string[] = [];
-  const root = new Command()
-    .throwErrors()
-    .globalOption("--json", "JSON output")
-    .command(
-      "migrate-v3",
-      createDatastoreMigrateV3Command({ scan: noOtherSwamp }),
+    await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+      swampVersion: "test",
+      initializedAt: new Date(0).toISOString(),
+    });
+    const { accessGrantCommand } = await import("./access_grant.ts");
+    const grants = new Command()
+      .globalOption("--json", "JSON output")
+      .command("grant", accessGrantCommand);
+    const originalLog = console.log;
+    console.log = () => {};
+    try {
+      await grants.parse([
+        "grant",
+        "create",
+        "--subject",
+        "user:alice",
+        "--allow",
+        "run,read",
+        "--on",
+        "model:e1",
+        "--repo-dir",
+        store.repoDir,
+        "--json",
+      ]);
+    } finally {
+      console.log = originalLog;
+    }
+    const target = join(store.repoDir, "v3");
+    const common = ["--repo-dir", store.repoDir, "--run", "grants"];
+    await migrateV3(["rehearse", "--target", target, ...common]);
+    // a list that cannot be kept for finish must not fail a cut-over already made
+    await Deno.mkdir(
+      join(runDirOf(store.repoDir, "grants"), "grant-warnings.json"),
+      { recursive: true },
     );
-  console.log = (line: string) => printed.push(line);
-  try {
-    await root.parse([
-      "migrate-v3",
-      "cutover",
-      "--target",
-      target,
-      ...common,
-      "--json",
-    ]);
-  } finally {
-    console.log = originalLog;
-  }
-  const cutover = JSON.parse(printed.join("\n")) as {
-    grantWarnings: { subject: string; pattern: string; command: string }[];
-  };
-  assertEquals(cutover.grantWarnings, [{
-    subject: "user:alice",
-    pattern: "e1",
-    command:
-      "swamp access grant create --subject user:alice --allow read --on data:e1",
-  }]);
+    const printed: string[] = [];
+    const root = new Command()
+      .throwErrors()
+      .globalOption("--json", "JSON output")
+      .command(
+        "migrate-v3",
+        createDatastoreMigrateV3Command({ scan: noOtherSwamp }),
+      );
+    console.log = (line: string) => printed.push(line);
+    try {
+      await root.parse([
+        "migrate-v3",
+        "cutover",
+        "--target",
+        target,
+        ...common,
+        "--json",
+      ]);
+    } finally {
+      console.log = originalLog;
+    }
+    const cutover = JSON.parse(printed.join("\n")) as {
+      grantWarnings: { subject: string; pattern: string; command: string }[];
+    };
+    assertEquals(cutover.grantWarnings, [{
+      subject: "user:alice",
+      pattern: "e1",
+      command:
+        "swamp access grant create --subject user:alice --allow read --on data:e1",
+    }]);
+  },
 });
 
 Deno.test("datastore migrate-v3: revert of a run only rehearsed, or already reverted, says so as a state, not as a release limit", async () => {
@@ -843,4 +853,25 @@ Deno.test("datastore migrate-v3: a run snapshot no run record names, as a run ki
     `workflows-evaluated/runs/${runId}/evaluated-workflow.yaml`,
   ]);
   assertStringIncludes(orphan[0].detail ?? "", runId);
+});
+
+Deno.test("grantWarningsBeforeCutover: closes the catalog it opened, when the grants read and when the read throws, since the cut-over then renames the directory holding it", async () => {
+  for (const fails of [false, true]) {
+    let closed = 0;
+    const openRepo = (() =>
+      Promise.resolve({
+        repoContext: {
+          catalogStore: { close: () => closed++ },
+          dataQueryService: {
+            query: () =>
+              fails
+                ? Promise.reject(new Error("catalog unreadable"))
+                : Promise.resolve([]),
+          },
+        },
+      })) as never;
+    const gaps = await grantWarningsBeforeCutover("/repo", openRepo);
+    assertEquals(gaps, fails ? undefined : []);
+    assertEquals(closed, 1, fails ? "after a failed read" : "after a read");
+  }
 });

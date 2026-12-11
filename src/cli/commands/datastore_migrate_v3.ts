@@ -341,14 +341,20 @@ const GRANT_WARNINGS_FILE = "grant-warnings.json";
  * read from v2's grants before the freeze and never applied; undefined when
  * they could not be read, which is said rather than reported as no gaps
  */
-async function grantWarningsBeforeCutover(
+export async function grantWarningsBeforeCutover(
   repoDir: string,
+  openRepo: typeof requireInitializedRepoReadOnly =
+    requireInitializedRepoReadOnly,
 ): Promise<DataReadGap[] | undefined> {
+  let catalog: { close(): void } | undefined;
   try {
-    const { repoContext } = await requireInitializedRepoReadOnly({
+    const { repoContext } = await openRepo({
       repoDir,
       outputMode: "json",
     });
+    // the catalog lives under .swamp/data, which the cut-over renames: on
+    // Windows an open handle there refuses the rename
+    catalog = repoContext.catalogStore;
     await modelRegistry.ensureLoaded();
     const grants: Grant[] = [];
     for (
@@ -375,6 +381,8 @@ async function grantWarningsBeforeCutover(
       error instanceof Error ? error.message : String(error)
     }. Check them with swamp access grant list.`;
     return undefined;
+  } finally {
+    catalog?.close();
   }
 }
 

@@ -237,3 +237,19 @@ Deno.test({
     assert(walk.manifest.moved().some((e) => e.path === raw));
   },
 });
+
+Deno.test("walkV2Datastore: the catalog writer registry a shared datastore keeps at its root is excluded as catalog_writers, not unrecognised", async () => {
+  await using store = await v2StoreFixture(saves);
+  // as a datastore set up with `datastore setup filesystem` holds it
+  await Deno.mkdir(join(store.datastoreRoot, ".catalog-writers", "w1"), {
+    recursive: true,
+  });
+  await Deno.writeTextFile(
+    join(store.datastoreRoot, ".catalog-writers", "w1", "writer.json"),
+    "{}",
+  );
+  const { manifest } = await walkV2Datastore(store.datastoreRoot);
+  const counts = manifest.counts();
+  assertEquals(counts.excluded.unrecognised, 0);
+  assert(counts.excluded.catalog_writers >= 1);
+});

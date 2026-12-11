@@ -53,8 +53,12 @@ repository doesn't need this: `swamp datastore setup … --format 3` (or
 
 - `cutover` freezes v2 under a lock that outlives the command; v2 readers are
   told "This datastore was migrated to v3 and moved to …".
-- `finish` refuses with "v2 changed after the freeze" when something wrote v2
-  after the freeze: revert, then migrate again with a new `--run`.
+- A write to v2 after the freeze stops `finish`. If v3 holds no commits of its
+  own, `finish` switches back to v2 itself ("…so it was switched back and v2 is
+  live again"): don't delete v2, and migrate again later with a new `--run`. If
+  v3 has its own commits, a v3 serve is running, or v3 can't be read back,
+  nothing changes: the user carries the late v2 changes into v3, or reverts and
+  re-enters the v3 commits.
 - `revert` before `finish` restores v2. With commits already in v3 it needs
   `--discard-v3-commits`; those commits stay in v3.
 - A bucket or extension cutover needs macOS or Linux (Litestream); on Windows it
@@ -81,8 +85,9 @@ repository doesn't need this: `swamp datastore setup … --format 3` (or
 
 On serve's machine:
 
-1. Stop the workers, then serve (SIGTERM and wait, or the daemon's stop).
-   `rehearse` may run while serve is up; `cutover` refuses and names them.
+1. Stop serve (SIGTERM and wait, or the daemon's stop). Workers may stay
+   connected: they don't block a migration. `rehearse` may run while serve is
+   up; `cutover` refuses and names it.
 2. `migrate-v3 rehearse --run <id>`
 3. `migrate-v3 cutover --run <id> --to <key>=<value>`
 4. `migrate-v3 finish --run <id>`
@@ -92,15 +97,16 @@ On serve's machine:
    needs `--address <addr>`, and direct checkout writes are refused.
 8. Start serve with its usual flags.
 
-- **Workers:** restart with exactly the same `swamp worker connect` command
-  (same enrollment `--token`, `--server-token`, `--cache-dir`); no
-  re-enrollment.
+- **Workers:** may stay connected; they don't block a migration and reconnect
+  once serve is back. If the user stopped them, restart them with exactly the
+  same `swamp worker connect` command (same enrollment `--token`,
+  `--server-token`, `--cache-dir`); no re-enrollment.
 - **Members:** unchanged v2 `.swamp.yaml` with `serverAddress` keeps working
   through serve. A pulled v3 `.swamp.yaml` is team mode: local reads need the
   data read grant, or use `--server`. A stale v2 clone with storage credentials
   is refused with "…moved to <location>. Point this repository at it"; pulling
   fixes it.
-- **Revert:** only between cutover and finish, with serve and workers stopped:
+- **Revert:** only between cutover and finish, with serve stopped:
   `migrate-v3 revert --run <id>` restores `.swamp.yaml` (including
   `namespace:`), then start serve on v2; workers reconnect unchanged. After
   finish it is refused. To migrate again, use a new `--run` and a new `--to`

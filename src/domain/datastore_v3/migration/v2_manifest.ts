@@ -467,6 +467,13 @@ const ROOT_EXCLUSIONS: Readonly<Record<string, V2RootEntry>> = {
     reason: "always_local",
     detail: "a Finder file",
   },
+  // a shared datastore's writer registry, which v2 keeps at its root
+  ".catalog-writers": {
+    kind: "excluded",
+    reason: "catalog_writers",
+    detail:
+      "the shared datastore's catalog writer registry, rebuilt from the data",
+  },
   ".catalog-export.json": {
     kind: "excluded",
     reason: "catalog",
