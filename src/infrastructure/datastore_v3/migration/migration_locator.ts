@@ -64,6 +64,12 @@ export function migrationLocatorOf(
         `The ${datastoreType} datastore's migrationLocator() gave no usable place: it needs a non-empty display and an id of non-empty /-separated segments.`,
       );
     }
+    // a userinfo part or a query is where a connection string keeps secrets
+    if (/[@?]/.test(id) || /[@?]/.test(display)) {
+      throw new UserError(
+        `The ${datastoreType} datastore's migrationLocator() names a place with "@" or "?", which can carry credentials or connection options; it must name only where the data lives. Update the extension. Nothing was changed.`,
+      );
+    }
     // v2 readers are told this place when they find the datastore moved
     if (!isShowableMovedTo(display)) {
       throw new UserError(

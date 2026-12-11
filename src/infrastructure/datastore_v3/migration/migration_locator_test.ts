@@ -229,3 +229,19 @@ Deno.test("migrationLocatorOf: a display v2 readers could not show, with spaces 
     );
   }
 });
+
+Deno.test("migrationLocatorOf: a place with a userinfo part or a query, where a connection string keeps credentials, is refused", () => {
+  for (
+    const place of [
+      { id: "m:h/db", display: "mongodb://swamp:pw@h/db" },
+      { id: "m:h/db", display: "mongodb://h/db?authSource=admin" },
+      { id: "m:user:pw@h/db", display: "mongodb://h/db" },
+    ]
+  ) {
+    assertThrows(
+      () => migrationLocatorOf(bridged({ migrationLocator: () => place }), "t"),
+      Error,
+      "can carry credentials",
+    );
+  }
+});
