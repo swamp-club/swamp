@@ -637,16 +637,18 @@ async function switchRepoToBucket(
   }
   const current = previous as unknown as Record<string, unknown>;
   const located = { ...to };
+  // swamp's own namespace stays with v2: the v3 log is built solo
+  const { namespace: _namespace, ...kept } = current;
   // an older type keeps bucket and prefix beside type, not under config
-  const nested = typeof current.config === "object" && current.config !== null;
+  const nested = typeof kept.config === "object" && kept.config !== null;
   marker.datastore = (nested
     ? {
-      ...current,
-      config: { ...(current.config as Record<string, unknown>), ...located },
+      ...kept,
+      config: { ...(kept.config as Record<string, unknown>), ...located },
       format: V3_DATASTORE_FORMAT,
     }
     : {
-      ...current,
+      ...kept,
       ...located,
       format: V3_DATASTORE_FORMAT,
     }) as unknown as typeof marker.datastore;

@@ -54,11 +54,13 @@ interface World {
   published: PublishedV3;
   seams: MigrateV3Seams;
   repoDatastore(): Promise<Record<string, unknown>>;
+  /** the swamp namespace of each target the seed was given */
+  seededNamespaces: (string | undefined)[];
 }
 
 async function withWorld(
   fn: (w: World) => Promise<void>,
-  options: { prefix?: string } = {},
+  options: { prefix?: string; namespace?: string } = {},
 ): Promise<void> {
   const typeName = `test-bucket-${crypto.randomUUID()}`;
   await using store = await v2StoreFixture([
@@ -94,12 +96,18 @@ async function withWorld(
     for await (const entry of walk(join(store.datastoreRoot, "data"))) {
       if (!entry.isFile || entry.name.startsWith("_catalog")) continue;
       const rel = relative(store.datastoreRoot, entry.path);
-      await Deno.mkdir(dirname(join(writerCache, rel)), { recursive: true });
-      await Deno.copyFile(entry.path, join(writerCache, rel));
+      const at = options.namespace === undefined
+        ? join(writerCache, rel)
+        : join(writerCache, options.namespace, rel);
+      await Deno.mkdir(dirname(at), { recursive: true });
+      await Deno.copyFile(entry.path, at);
     }
+    const ns = options.namespace === undefined
+      ? undefined
+      : { namespace: options.namespace };
     const writer = v2.connect(writerCache);
-    await writer.markDirty();
-    await writer.pushChanged();
+    await writer.markDirty(ns);
+    await writer.pushChanged(ns);
     datastoreTypeRegistry.register({
       type: typeName,
       name: "Test bucket",
@@ -132,7 +140,10 @@ async function withWorld(
           storage: () => remote.storage!(),
           replicaTarget: () => remote.replicaTarget!(),
           replicaPaths: () => remote.replicaPaths!(),
-          listNamespaces: () => Promise.resolve([]),
+          listNamespaces: () =>
+            Promise.resolve(
+              options.namespace === undefined ? [] : [options.namespace],
+            ),
         } as never;
       },
     });
@@ -149,13 +160,17 @@ async function withWorld(
         ...(options.prefix !== undefined
           ? [`    prefix: ${options.prefix}`]
           : []),
+        ...(options.namespace !== undefined
+          ? [`  namespace: ${options.namespace}`]
+          : []),
       ].join("\n") + "\n",
     );
     const cacheDir = join(await Deno.realPath(repoDir), ".bucket-cache");
     await Deno.mkdir(cacheDir, { recursive: true });
-    await v2.connect(cacheDir).pullChanged();
+    await v2.connect(cacheDir).pullChanged(ns);
     const w = {} as World;
     Object.assign(w, {
+      seededNamespaces: [],
       repoDir,
       typeName,
       remotes,
@@ -177,6 +192,9 @@ async function withWorld(
           version: V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION,
         },
         seedForTesting: (async (input) => {
+          w.seededNamespaces.push(
+            (input.target as { namespace?: string }).namespace,
+          );
           await initializeV3BucketDatastore(
             await resolveCustomProvider(input.target),
             input.target.type,
@@ -352,4 +370,17 @@ Deno.test("datastore migrate-v3: a bucket repo's own .swamp/_control, where a mi
       "token-secrets/encryption-key",
     );
   }, { prefix: "v2" });
+});
+
+Deno.test("datastore migrate-v3: a bucket datastore under swamp's own namespace cuts over solo to a sibling prefix and finishes, and .swamp.yaml keeps no namespace", async () => {
+  await withWorld(async (w) => {
+    await migrateV3(w, ["rehearse"]);
+    await migrateV3(w, ["cutover", "--to", "prefix=v3"]);
+    assertEquals(w.seededNamespaces, [undefined]);
+    const switched = await w.repoDatastore();
+    assertEquals(switched.namespace, undefined);
+    assertEquals((switched.config as { prefix?: string }).prefix, "v3");
+    const finished = await migrateV3(w, ["finish"]) as { outcome: string };
+    assertEquals(finished.outcome, "finished");
+  }, { prefix: "v2", namespace: "team" });
 });

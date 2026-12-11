@@ -183,3 +183,28 @@ Deno.test("migrationTargetConfig: an extension moves its own config, and may cha
     "declares no migrationTargetConfig()",
   );
 });
+
+Deno.test("migrationTargetConfig: swamp's own namespace stays with v2, for a bucket and for an extension, while the extension's own config keys move with --to", () => {
+  const namespaced = (config: CustomDatastoreConfig) =>
+    ({ ...config, namespace: "team" }) as CustomDatastoreConfig;
+  const bucket = {
+    type: "@swamp/s3-datastore",
+    config: { bucket: "b", prefix: "v2" },
+    datastorePath: "/ds",
+  } as unknown as CustomDatastoreConfig;
+  const toBucket = migrationTargetConfig(
+    namespaced(bucket),
+    { prefix: "v3" },
+    s3("b", "v2"),
+  );
+  assertEquals((toBucket as { namespace?: string }).namespace, undefined);
+  const toMongo = migrationTargetConfig(
+    namespaced(mongoSource),
+    { namespace: "b" },
+    bridged({
+      migrationTargetConfig: () => ({ ...mongoSource.config, namespace: "b" }),
+    }),
+  );
+  assertEquals((toMongo as { namespace?: string }).namespace, undefined);
+  assertEquals((toMongo.config as { namespace?: string }).namespace, "b");
+});

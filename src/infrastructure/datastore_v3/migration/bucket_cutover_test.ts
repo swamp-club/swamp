@@ -489,3 +489,51 @@ Deno.test("bucketCutOver: the scope check under the freeze reads with the run's 
   assertEquals(typeof seen, "string");
   assertEquals(seen, marked);
 });
+
+Deno.test("bucketCutOver: a v2 datastore under swamp's own namespace is seeded and switched solo, and revert puts its namespace back in .swamp.yaml", async () => {
+  await using w = await world();
+  const yaml = join(w.setup.repoDir, ".swamp.yaml");
+  await Deno.writeTextFile(
+    yaml,
+    (await Deno.readTextFile(yaml)).trimEnd() + "\n  namespace: team\n",
+  );
+  const seeded: (string | undefined)[] = [];
+  const seed = w.seed;
+  w.seed = ((input: Parameters<typeof seed>[0]) => {
+    seeded.push((input.target as { namespace?: string }).namespace);
+    return seed(input);
+  }) as typeof seed;
+  await rehearse(w);
+  await cutOver(w);
+  assertEquals(seeded, [undefined]);
+  assertEquals(
+    (await w.repoConfig() as { namespace?: string }).namespace,
+    undefined,
+  );
+  await revertMigration(w.setup.repoDir, w.setup.runId, {
+    scan: () => Promise.resolve([]),
+    bucket: {
+      markerStore: w.deps.markerStore,
+      identity: w.deps.source.identity,
+      provider: w.deps.provider,
+      datastorePath: w.deps.datastorePath,
+      switchContext: {
+        source: w.source,
+        service: w.deps.service,
+        v3Provider: w.v3Provider,
+        discardV3Commits: true,
+        inspectV3ForTesting: () =>
+          Promise.resolve({
+            restored: true,
+            commitsPast: 0,
+            liveServes: [],
+            restoreMs: 1,
+          }),
+      },
+    },
+  });
+  assertEquals(
+    (await w.repoConfig() as { namespace?: string }).namespace,
+    "team",
+  );
+});

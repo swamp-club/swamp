@@ -147,7 +147,7 @@ export function migrationTargetConfig(
         } names the datastore being migrated; v3 needs a place of its own. Nothing was changed.`,
       );
     }
-    return { ...source, config: after, format: V3_DATASTORE_FORMAT };
+    return { ...soloOf(source), config: after, format: V3_DATASTORE_FORMAT };
   }
   if (!bucketBacked(provider)) {
     throw new UserError(
@@ -155,6 +155,17 @@ export function migrationTargetConfig(
     );
   }
   return bucketTargetConfig(source, to);
+}
+
+/**
+ * v3 goes to a place of its own and its log is built solo, so swamp's own
+ * namespace stays behind; the provider's config keys are only what --to moves
+ */
+function soloOf(source: CustomDatastoreConfig): CustomDatastoreConfig {
+  const { namespace: _namespace, ...rest } = source as
+    & CustomDatastoreConfig
+    & { namespace?: string };
+  return rest as CustomDatastoreConfig;
 }
 
 function describeTo(to: Readonly<Record<string, string>>): string {
@@ -194,7 +205,7 @@ function bucketTargetConfig(
     );
   }
   return {
-    ...source,
+    ...soloOf(source),
     config: {
       ...config,
       ...(to.bucket !== undefined ? { bucket: to.bucket } : {}),
