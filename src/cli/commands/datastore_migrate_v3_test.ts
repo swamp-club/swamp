@@ -497,35 +497,52 @@ Deno.test("datastore migrate-v3: after a cutover, the scan ignores this repo's o
   }
 });
 
-Deno.test("datastore migrate-v3: through a serve (--server, SWAMP_SERVE_URL or the repo's serverAddress) every step refuses before opening the repository (swamp-club#5707)", async () => {
+Deno.test("datastore migrate-v3: --server refuses every step before opening the repository (swamp-club#5707)", async () => {
   const dir = await Deno.makeTempDir({ prefix: "swamp-migrate-served-" });
   try {
-    const refused = async (args: string[]) => {
+    for (const step of ["rehearse", "cutover", "revert", "verify", "finish"]) {
       const error = await assertRejects(
-        () => migrateV3([...args, "--repo-dir", dir]),
+        () =>
+          migrateV3([
+            step,
+            "--server",
+            "https://swamp.example.com",
+            "--repo-dir",
+            dir,
+          ]),
         UserError,
       );
       assertEquals(error.code, SERVED_DATASTORE_MOVE_CODE);
-    };
-    for (const step of ["rehearse", "cutover", "revert", "verify", "finish"]) {
-      await refused([step, "--server", "https://swamp.example.com"]);
-    }
-    await withMockedEnv(
-      { SWAMP_SERVE_URL: "https://swamp.example.com" },
-      () => refused(["rehearse"]),
-    );
-    setMarkerServerAddress("https://swamp.example.com");
-    try {
-      await withMockedEnv(
-        { SWAMP_SERVE_URL: undefined, SWAMP_SERVER_URL: undefined },
-        () => refused(["cutover"]),
-      );
-    } finally {
-      resetMarkerServerAddress();
     }
     // nothing was opened or written
     assertEquals(await Array.fromAsync(Deno.readDir(dir)), []);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
+});
+
+Deno.test("datastore migrate-v3: on the serve's own machine, a repo serverAddress and SWAMP_SERVE_URL do not refuse, and the migration runs (swamp-club#5707)", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 100, keep: 10 },
+  ]);
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date(0).toISOString(),
+    serverAddress: "https://swamp.example.com",
+  });
+  const target = join(store.repoDir, "v3");
+  const common = ["--repo-dir", store.repoDir];
+  setMarkerServerAddress("https://swamp.example.com");
+  try {
+    await withMockedEnv(
+      { SWAMP_SERVE_URL: "https://swamp.example.com" },
+      async () => {
+        await migrateV3(["rehearse", "--target", target, ...common]);
+        await migrateV3(["cutover", "--target", target, ...common]);
+      },
+    );
+  } finally {
+    resetMarkerServerAddress();
+  }
+  assertEquals(await datastoreFormat(store.repoDir), 3);
 });

@@ -33,7 +33,6 @@ import {
   resolveRepoDir,
 } from "../context.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
-import { implicitServeUrl } from "../remote_run.ts";
 import {
   SERVED_DATASTORE_MOVE_CODE,
   SERVED_DATASTORE_MOVE_REFUSAL,
@@ -427,8 +426,9 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
         action,
       ]);
       // a serve's datastore moves only where its repository is, with serve
-      // stopped; checked before anything opens the repository
-      if ((options.server as string | undefined) ?? implicitServeUrl()) {
+      // stopped; a serverAddress or SWAMP_SERVE_URL is no refusal, since the
+      // serve's own checkout carries it too
+      if (options.server !== undefined) {
         throw new UserError(
           SERVED_DATASTORE_MOVE_REFUSAL,
           SERVED_DATASTORE_MOVE_CODE,
