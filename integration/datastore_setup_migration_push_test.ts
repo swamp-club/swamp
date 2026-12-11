@@ -114,6 +114,7 @@ async function runSetup(
     outgoingCachePath?: string;
     skipMigration?: boolean;
     namespace?: string;
+    format?: 2 | 3;
   } = {},
 ): Promise<Extract<DatastoreSetupEvent, { kind: "completed" }>> {
   const events = await collect<DatastoreSetupEvent>(
@@ -850,6 +851,62 @@ Deno.test("datastoreSetupFilesystem: an outside datastore path that already hold
       );
     } finally {
       one.dispose();
+    }
+  });
+});
+
+Deno.test("datastoreSetupExtension: moving off an empty v3 datastore carries .swamp/_control into the bucket's plane, byte for byte, and switches", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const repoDir = join(dir, "repo");
+      const homeDir = join(dir, "home");
+      await Deno.mkdir(repoDir, { recursive: true });
+      await new RepoService(VERSION, {
+        homeDir,
+        configDir: join(homeDir, ".config", "swamp"),
+      }).init(RepoPath.create(repoDir), { tools: [] });
+      const v3 = await collect<DatastoreSetupEvent>(
+        datastoreSetupFilesystem(
+          createLibSwampContext(),
+          createDatastoreSetupDeps(
+            repoDir,
+            () => Promise.resolve(undefined),
+            (_repoDir, value) => Promise.resolve(value),
+          ),
+          {
+            datastorePath: join(dir, "v3"),
+            repoDir,
+            skipMigration: false,
+            format: 3,
+          },
+        ),
+      );
+      assertEquals(v3.at(-1)?.kind, "completed", JSON.stringify(v3.at(-1)));
+      const plane = {
+        "tokens/alice": '{"principal":"alice"}',
+        "approvals/run-1.json": '{"approved":true}',
+      };
+      for (const [key, value] of Object.entries(plane)) {
+        await writeFile(join(repoDir, ".swamp", "_control", key), value);
+      }
+
+      const completed = await runSetup(repoDir, typeName, { format: 2 });
+
+      assertEquals(completed.data.errors, []);
+      const records = remote.controlPlaneRecords();
+      for (const [key, value] of Object.entries(plane)) {
+        const found = [...records].find(([k]) => k.endsWith(key));
+        assert(found !== undefined, `${key} was not carried`);
+        assertEquals(new TextDecoder().decode(found[1]), value);
+      }
+      assertStringIncludes(
+        await Deno.readTextFile(join(repoDir, ".swamp.yaml")),
+        typeName,
+      );
+    } finally {
+      dispose();
     }
   });
 });

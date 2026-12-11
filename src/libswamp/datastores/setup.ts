@@ -1640,7 +1640,7 @@ export async function* datastoreSetupExtension(
         }
         if (control !== undefined && control.source.size > 0) {
           if (
-            input.skipMigration || freshNamespace ||
+            (input.skipMigration && !carryLocalPlane) || freshNamespace ||
             !syncService?.controlPlaneStore
           ) {
             yield {
@@ -1649,9 +1649,7 @@ export async function* datastoreSetupExtension(
                 code: "datastore_control_plane_not_carried",
                 message:
                   `${control.source.size} control-plane keys (tokens, approvals, waits and the rest) would be left behind: ${
-                    carryLocalPlane
-                      ? "moving off a v3 datastore does not carry them to an extension datastore yet"
-                      : input.skipMigration
+                    input.skipMigration
                       ? "--skip-migration copies nothing"
                       : syncService && !syncService.controlPlaneStore
                       ? `${input.type} offers no control-plane store`
@@ -1687,7 +1685,11 @@ export async function* datastoreSetupExtension(
           }
         }
 
-        if (!input.skipMigration && !freshNamespace && syncService) {
+        // off an empty v3 nothing migrates, but its local plane is still carried
+        const planeOnly = carryLocalPlane && (control?.source.size ?? 0) > 0;
+        if (
+          (!input.skipMigration || planeOnly) && !freshNamespace && syncService
+        ) {
           yield { kind: "migrating" };
 
           // under managedConfig, instance-local state in .swamp/config (pulled
@@ -1702,7 +1704,7 @@ export async function* datastoreSetupExtension(
           // An in-repo tier may be joining a remote holding the team's config
           // tier: pull it first so the push never overwrites it. Any failure
           // stops setup.
-          if (role === "tier") {
+          if (role === "tier" && !planeOnly) {
             await deps.ensureDir(migrationDest);
             try {
               await runBoundedSync(
@@ -1745,12 +1747,19 @@ export async function* datastoreSetupExtension(
           if (errors.length === 0) {
             const config = { type: "filesystem" as const, path: migrationDest };
             // The catalog is a local index: never copied, rebuilt below.
-            const result = await deps.migrateData(
-              sourceDir,
-              migrationDest,
-              config,
-              [...migrationSkips, ...CATALOG_FILES],
-            );
+            const result = planeOnly
+              ? {
+                filesCopied: 0,
+                bytesCopied: 0,
+                directoriesMigrated: [],
+                errors: [],
+              }
+              : await deps.migrateData(
+                sourceDir,
+                migrationDest,
+                config,
+                [...migrationSkips, ...CATALOG_FILES],
+              );
             for (const error of result.errors) errors.push(error);
             if (result.errors.length > 0) onlyTimeouts = false;
             filesCopied = result.filesCopied;
