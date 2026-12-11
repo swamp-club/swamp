@@ -83,7 +83,12 @@ The suffix is also part of a sensitive field's generated vault key (below).
 
 **`latest`.** Each name directory holds a plain-text `latest` file with the
 current version number. Reads without a version use it (`getLatestVersion`,
-falling back to a symlink for older layouts, then a directory scan). Promoting a
+falling back to a symlink for older layouts, then a directory scan). When the
+catalog's `is_latest` row names a higher version whose metadata is on disk, the
+read takes that version instead (`catalogLatestAbove`): a pull can leave the
+marker behind a version the catalog holds, and a read that disagrees with
+`data query` would refuse every write that expects what the query shows. The
+next save moves the marker past it. Promoting a
 version (`save`, `finalizeVersion`, deferred advance) only moves the marker
 forward (`advanceLatestMarker`), so parallel writers that finish out of order
 leave it on the highest version; delete, rename and GC set it explicitly. The

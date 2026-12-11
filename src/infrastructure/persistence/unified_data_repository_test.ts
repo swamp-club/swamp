@@ -5312,3 +5312,90 @@ Deno.test("checksumOf: hashes a view at an offset and a multi-slice buffer as th
   assertEquals(await checksumOf(view), await hex(view));
   assertEquals(await checksumOf(new Uint8Array()), await hex(new Uint8Array()));
 });
+
+async function withLaggingMarker(
+  fn: (repo: FileSystemUnifiedDataRepository, nameDir: string) => Promise<void>,
+): Promise<void> {
+  await withTempRepo(async (repo) => {
+    for (const stage of ["implement", "verify"]) {
+      await repo.save(
+        testType,
+        "m1",
+        makeJsonData("run"),
+        new TextEncoder().encode(`{"stage":"${stage}"}`),
+      );
+    }
+    const nameDir = repo.getDataNameDir(testType, "m1", "run");
+    await Deno.writeTextFile(join(nameDir, "latest"), "1");
+    await fn(repo, nameDir);
+  });
+}
+
+Deno.test("findByName: a latest marker below the catalog's latest reads the version data query shows", async () => {
+  await withLaggingMarker(async (repo) => {
+    assertEquals((await repo.findByName(testType, "m1", "run"))?.version, 2);
+    assertEquals(repo.findByNameSync(testType, "m1", "run")?.version, 2);
+    assertEquals(repo.getLatestVersionSync(testType, "m1", "run"), 2);
+    assertEquals(
+      new TextDecoder().decode(
+        await repo.getContent(testType, "m1", "run") ?? undefined,
+      ),
+      '{"stage":"verify"}',
+    );
+  });
+});
+
+Deno.test("findByName: a lagging marker is kept when the catalog's latest has no metadata on disk", async () => {
+  await withLaggingMarker(async (repo) => {
+    await Deno.remove(
+      join(repo.getPath(testType, "m1", "run", 2), "metadata.yaml"),
+    );
+    assertEquals((await repo.findByName(testType, "m1", "run"))?.version, 1);
+    assertEquals(repo.getLatestVersionSync(testType, "m1", "run"), 1);
+  });
+});
+
+Deno.test("findByName: a version directory above the marker with no catalog row is not read as latest", async () => {
+  await withTempRepo(async (repo) => {
+    await repo.save(
+      testType,
+      "m1",
+      makeJsonData("run"),
+      new TextEncoder().encode('{"stage":"implement"}'),
+    );
+    // A save that crashed before publishing: files on disk, no marker, no row.
+    const crashed = repo.getPath(testType, "m1", "run", 2);
+    await Deno.mkdir(crashed);
+    for (const file of ["metadata.yaml", "raw"]) {
+      await Deno.copyFile(
+        join(repo.getPath(testType, "m1", "run", 1), file),
+        join(crashed, file),
+      );
+    }
+    assertEquals((await repo.findByName(testType, "m1", "run"))?.version, 1);
+    assertEquals(repo.getLatestVersionSync(testType, "m1", "run"), 1);
+  });
+});
+
+Deno.test("findByName: a deferred version above the marker is not read as latest before it is promoted", async () => {
+  await withStepRepo(async (repo) => {
+    await repo.save(testType, "m1", stepData("s1"), bytes("a"));
+    await repo.saveDeferred(testType, "m1", stepData("s1"), bytes("b"));
+    assertEquals((await repo.findByName(testType, "m1", "out"))?.version, 1);
+    assertEquals(repo.getLatestVersionSync(testType, "m1", "out"), 1);
+  });
+});
+
+Deno.test("save: a write over a lagging marker moves the marker to the new version", async () => {
+  await withLaggingMarker(async (repo, nameDir) => {
+    const { version } = await repo.save(
+      testType,
+      "m1",
+      makeJsonData("run"),
+      new TextEncoder().encode('{"stage":"done"}'),
+    );
+    assertEquals(version, 3);
+    assertEquals(await Deno.readTextFile(join(nameDir, "latest")), "3");
+    assertEquals((await repo.findByName(testType, "m1", "run"))?.version, 3);
+  });
+});

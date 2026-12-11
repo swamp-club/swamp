@@ -2934,12 +2934,14 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       this.getDataNameDir(type, modelId, dataName),
       "latest",
     );
+    let marker = NaN;
     try {
-      const content = Deno.readTextFileSync(latestPath);
-      const version = parseInt(content.trim(), 10);
-      if (!isNaN(version)) return version;
+      marker = parseInt((Deno.readTextFileSync(latestPath)).trim(), 10);
     } catch {
       // Not a text file or not found
+    }
+    if (!isNaN(marker)) {
+      return this.catalogLatestAbove(type, modelId, dataName, marker);
     }
     try {
       const linkTarget = Deno.readLinkSync(latestPath);
@@ -4017,6 +4019,28 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     );
   }
 
+  /**
+   * a pull can leave the marker below a version the catalog promoted, and a
+   * stale marker would refuse every write that expects what data query shows
+   */
+  private catalogLatestAbove(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    marker: number,
+  ): number {
+    if (marker === NO_PROMOTED_VERSION) return marker;
+    const latest = this.catalogStore.versionKeys(this.namespace, {
+      typeNormalized: type.normalized,
+      modelId,
+      dataName,
+    }).find((row) => row.is_latest === 1)?.version;
+    return latest !== undefined && latest > marker &&
+        existsSync(this.getMetadataPath(type, modelId, dataName, latest))
+      ? latest
+      : marker;
+  }
+
   private async getLatestVersion(
     type: ModelType,
     modelId: string,
@@ -4026,12 +4050,14 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       this.getDataNameDir(type, modelId, dataName),
       "latest",
     );
+    let marker = NaN;
     try {
-      const content = await Deno.readTextFile(latestPath);
-      const version = parseInt(content.trim(), 10);
-      if (!isNaN(version)) return version;
+      marker = parseInt((await Deno.readTextFile(latestPath)).trim(), 10);
     } catch {
       // Not a text file or not found
+    }
+    if (!isNaN(marker)) {
+      return this.catalogLatestAbove(type, modelId, dataName, marker);
     }
     try {
       const linkTarget = await Deno.readLink(latestPath);
