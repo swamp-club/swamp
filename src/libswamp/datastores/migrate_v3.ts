@@ -134,6 +134,14 @@ export interface MigrateV3CutoverData {
   /** damage v2 already held; reported, never refused on or repaired */
   readonly damage?: MigrateV3Damage;
   readonly followedLinks?: readonly MigrateV3FollowedLink[];
+  /** subjects v3 will refuse data reads that v2 allowed; never applied */
+  readonly grantWarnings?: readonly MigrateV3GrantWarning[];
+}
+
+export interface MigrateV3GrantWarning {
+  readonly subject: string;
+  readonly pattern: string;
+  readonly command: string;
 }
 
 export interface MigrateV3BucketSwitch {
@@ -167,6 +175,7 @@ export interface MigrateV3FinishData {
   readonly lateWrites: readonly string[];
   /** the fresh restore that counted v3's own commits, when one ran */
   readonly restoreMs?: number;
+  readonly grantWarnings?: readonly MigrateV3GrantWarning[];
 }
 
 export interface MigrateV3RevertData {

@@ -93,6 +93,19 @@ const DAMAGE_SHOWN = 20;
 
 /** report only: damage v2 already held, for the operator to weigh */
 /** every link followed is named, so nothing came from outside the datastore silently */
+/** v3 asks for read on a model's data where v2 asked only for the model */
+function logGrantWarnings(
+  logger: ReturnType<typeof getSwampLogger>,
+  warnings:
+    | readonly { subject: string; pattern: string; command: string }[]
+    | undefined,
+): void {
+  for (const warning of warnings ?? []) {
+    logger
+      .warn`On v3, ${warning.subject} can no longer read data:${warning.pattern} without a grant v2 did not need; to keep their access: ${warning.command}`;
+  }
+}
+
 function logFollowedLinks(
   logger: ReturnType<typeof getSwampLogger>,
   links: readonly { path: string; target: string }[] | undefined,
@@ -294,6 +307,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               logger.info`Writes were frozen for ${seconds(data.freezeMs)}s`;
               for (const warning of bucket.warnings) logger.warn`${warning}`;
               logDamage(logger, data.damage, data.runId);
+              logGrantWarnings(logger, data.grantWarnings);
               if (bucket.locksKept) {
                 logger
                   .info`v2 stays locked against older swamp binaries for 7 days; finish the migration well before then`;
@@ -309,6 +323,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             logLeftBehind(logger, data.excluded);
             logDamage(logger, data.damage, data.runId);
             logFollowedLinks(logger, data.followedLinks);
+            logGrantWarnings(logger, data.grantWarnings);
             logger
               .info`To switch back: swamp datastore migrate-v3 revert --run ${data.runId}`;
             break;
@@ -349,6 +364,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             if (data.outcome === "finished") {
               logger
                 .info`Migration ${data.runId} is finished: v2 stays moved, and its objects stay until you delete them`;
+              logGrantWarnings(logger, data.grantWarnings);
             } else {
               for (const key of data.lateWrites.slice(0, 20)) {
                 logger.warn`Changed on v2 after the freeze: ${key}`;

@@ -59,6 +59,20 @@ import type { CustomDatastoreConfig } from "../../domain/datastore/datastore_con
 import { missingMigrationReadMembers } from "../../domain/datastore/datastore_sync_service.ts";
 import { isDefaultDatastoreDirectories } from "../../domain/datastore/datastore_config.ts";
 import {
+  type DataReadGap,
+  dataReadGaps,
+} from "../../domain/access/data_read_gaps.ts";
+import {
+  type Grant,
+  GRANT_MODEL_TYPE,
+  GrantSchema,
+} from "../../domain/models/access/grant_model.ts";
+import { modelRegistry } from "../../domain/models/model.ts";
+import { requireInitializedRepoReadOnly } from "../repo_context.ts";
+import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
+
+const logger = getSwampLogger(["datastore", "migrate-v3"]);
+import {
   migrationLocatorOf,
   migrationTargetConfig,
 } from "../../infrastructure/datastore_v3/migration/migration_locator.ts";
@@ -288,6 +302,69 @@ function migrationToOf(
   // with a bucket alone, v3 takes the new bucket's root
   if (to.bucket !== undefined && to.prefix === undefined) to.prefix = "";
   return to;
+}
+
+const GRANT_WARNINGS_FILE = "grant-warnings.json";
+
+/**
+ * read from v2's grants before the freeze, and kept in the run for finish;
+ * never applied, and a repository whose grants cannot be read gets none
+ */
+async function grantWarningsBeforeCutover(
+  repoDir: string,
+  runId: string,
+): Promise<DataReadGap[]> {
+  let gaps: DataReadGap[] = [];
+  try {
+    const { repoContext } = await requireInitializedRepoReadOnly({
+      repoDir,
+      outputMode: "json",
+    });
+    await modelRegistry.ensureLoaded();
+    const grants: Grant[] = [];
+    for (
+      const type of [
+        GRANT_MODEL_TYPE.normalized,
+        `@${GRANT_MODEL_TYPE.normalized}`,
+      ]
+    ) {
+      const records = await repoContext.dataQueryService.query(
+        `modelType == "${type}"`,
+        { loadAttributes: true },
+      );
+      for (const record of records) {
+        const parsed = GrantSchema.safeParse(
+          (record as { attributes?: unknown }).attributes,
+        );
+        if (parsed.success) grants.push(parsed.data);
+      }
+    }
+    gaps = dataReadGaps(grants);
+  } catch (error) {
+    logger
+      .debug`The grants could not be read for the data-read check: ${error}`;
+  }
+  await Deno.mkdir(runDirOf(repoDir, runId), { recursive: true });
+  await Deno.writeTextFile(
+    join(runDirOf(repoDir, runId), GRANT_WARNINGS_FILE),
+    JSON.stringify(gaps),
+  );
+  return gaps;
+}
+
+async function savedGrantWarnings(
+  repoDir: string,
+  runId: string,
+): Promise<DataReadGap[]> {
+  try {
+    return JSON.parse(
+      await Deno.readTextFile(
+        join(runDirOf(repoDir, runId), GRANT_WARNINGS_FILE),
+      ),
+    ) as DataReadGap[];
+  } catch {
+    return [];
+  }
 }
 
 /** the freeze and the moved marker cover the whole datastore, so one namespace at most */
@@ -522,6 +599,10 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
           return { ...report, targetPath: setup!.targetPath };
         },
         cutover: async (signal) => {
+          const grantWarnings = await grantWarningsBeforeCutover(
+            repoDir,
+            runId,
+          );
           const bucket = prepared?.bucket;
           if (setup!.source !== undefined && bucket !== undefined) {
             const to = migrationToOf(options);
@@ -597,6 +678,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                 nextSteps: bucketCutoverNextSteps(runId),
               },
               damage: report.damage,
+              grantWarnings,
             };
           }
           if (migrationToOf(options) !== undefined) {
@@ -604,12 +686,15 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
               "--to, --to-prefix and --to-bucket are for an extension datastore; this repository's datastore is a filesystem one. Nothing was changed.",
             );
           }
-          return await cutOverMigration(setup!, {
-            signal,
-            scan,
-            acceptDroppedFloors: options.acceptDroppedFloors === true,
-            setAsideEmpty: options.setAsideEmpty === true,
-          });
+          return {
+            ...await cutOverMigration(setup!, {
+              signal,
+              scan,
+              acceptDroppedFloors: options.acceptDroppedFloors === true,
+              setAsideEmpty: options.setAsideEmpty === true,
+            }),
+            grantWarnings,
+          };
         },
         finish: async (signal) => {
           const run = await readMigrationRun(repoDir, runId);
@@ -665,6 +750,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
               outcome: "finished" as const,
               cursor: outcome.cursor,
               lateWrites: [],
+              grantWarnings: await savedGrantWarnings(repoDir, runId),
             }
             : {
               runId,

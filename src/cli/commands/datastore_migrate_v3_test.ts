@@ -590,3 +590,69 @@ Deno.test("datastore migrate-v3: --to takes key=value pairs, refuses one without
     );
   });
 });
+
+Deno.test("datastore migrate-v3: the cut-over names each subject that could run a model on v2 but cannot read its data on v3, with the grant that would keep it, and applies nothing", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+  ]);
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date(0).toISOString(),
+  });
+  const { accessGrantCommand } = await import("./access_grant.ts");
+  const grants = new Command()
+    .globalOption("--json", "JSON output")
+    .command("grant", accessGrantCommand);
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await grants.parse([
+      "grant",
+      "create",
+      "--subject",
+      "user:alice",
+      "--allow",
+      "run,read",
+      "--on",
+      "model:e1",
+      "--repo-dir",
+      store.repoDir,
+      "--json",
+    ]);
+  } finally {
+    console.log = originalLog;
+  }
+  const target = join(store.repoDir, "v3");
+  const common = ["--repo-dir", store.repoDir, "--run", "grants"];
+  await migrateV3(["rehearse", "--target", target, ...common]);
+  const printed: string[] = [];
+  const root = new Command()
+    .throwErrors()
+    .globalOption("--json", "JSON output")
+    .command(
+      "migrate-v3",
+      createDatastoreMigrateV3Command({ scan: noOtherSwamp }),
+    );
+  console.log = (line: string) => printed.push(line);
+  try {
+    await root.parse([
+      "migrate-v3",
+      "cutover",
+      "--target",
+      target,
+      ...common,
+      "--json",
+    ]);
+  } finally {
+    console.log = originalLog;
+  }
+  const cutover = JSON.parse(printed.join("\n")) as {
+    grantWarnings: { subject: string; pattern: string; command: string }[];
+  };
+  assertEquals(cutover.grantWarnings, [{
+    subject: "user:alice",
+    pattern: "e1",
+    command:
+      "swamp access grant create --subject user:alice --allow read --on data:e1",
+  }]);
+});
