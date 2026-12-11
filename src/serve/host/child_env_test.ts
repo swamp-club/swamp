@@ -19,6 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import { resolve } from "@std/path";
+import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
 import { mergeServeOptions } from "../serve_config.ts";
 import { SERVE_ENV_MAP } from "../serve_env_map.ts";
 import {
@@ -66,6 +67,21 @@ Deno.test("hostChildEnv: drops what would point every workspace at one repo, dat
     swamp_datastore: "s3://one-for-all",
     SWAMP_HOME: "/wrong",
     SWAMP_CONFIG_DIR: "/wrong",
+  }, PINNED);
+  assertEquals(env, {
+    PATH: "/usr/bin",
+    SWAMP_HOME: "/data/swamp",
+    SWAMP_CONFIG_DIR: "/config/swamp",
+    SWAMP_SERVE_CERT_FILE: "",
+    SWAMP_SERVE_KEY_FILE: "",
+  });
+});
+
+Deno.test("hostChildEnv: drops the serve-via-host gate in any case, so no child takes the attached path", () => {
+  const env = hostChildEnv({
+    PATH: "/usr/bin",
+    [SERVE_VIA_HOST_GATE_VARIABLE]: "1",
+    [SERVE_VIA_HOST_GATE_VARIABLE.toLowerCase()]: "1",
   }, PINNED);
   assertEquals(env, {
     PATH: "/usr/bin",
@@ -187,6 +203,7 @@ Deno.test("isHostControlledEnvName: every name the host drops or pins, in any ca
       "SWAMP_SERVE_KEY_FILE",
       "SWAMP_OAUTH_CLIENT_SECRET",
       "SWAMP_OAUTH_CLIENT_SECRET_FILE",
+      SERVE_VIA_HOST_GATE_VARIABLE.toLowerCase(),
       ...Object.values(SERVE_ENV_MAP).filter((name) =>
         name !== "SWAMP_CA_CERT"
       ),
