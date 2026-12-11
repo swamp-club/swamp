@@ -86,7 +86,8 @@ Deno.test("walkV2Datastore: an incomplete version and metadata the schema refuse
 Deno.test("walkV2Datastore: a second walk reuses a large unchanged file's hash, re-reads small and changed ones, and its delta names what changed", async () => {
   await using store = await v2StoreFixture(saves);
   const first = await walkV2Datastore(store.datastoreRoot);
-  const old = Date.now() - 60_000;
+  // a Date: Deno.utime reads a number as seconds, and so distant a time panics Deno on Windows
+  const old = new Date(Date.now() - 60_000);
   for (const entry of first.manifest.entries()) {
     await Deno.utime(join(store.datastoreRoot, entry.path), old, old)
       .catch(() => {});
