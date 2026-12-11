@@ -33,7 +33,11 @@ import {
   ALWAYS_LOCAL_SUBDIRS,
   DEFAULT_DATASTORE_SUBDIRS,
 } from "../../../domain/datastore/datastore_config.ts";
-import { classifyV2RootName } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
+import {
+  classifyV2Path,
+  classifyV2RootName,
+  REFUSING_EXCLUSIONS,
+} from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import { CONTROL_PLANE_NOT_CARRIED_PREFIXES } from "../../../domain/datastore/control_plane_carry.ts";
 import { FileSystemControlPlaneStore } from "../../persistence/fs_control_plane_store.ts";
 import { pendingPublishDir } from "../../persistence/pending_publish_store.ts";
@@ -122,6 +126,8 @@ export interface V2BucketReadReport {
   readonly droppedNoObject: readonly string[];
   /** cache files the remote index no longer lists */
   readonly droppedFromCache: readonly string[];
+  /** indexed, cached and gone from the bucket, but never moved, so not refused */
+  readonly missingNotMoved: readonly string[];
   /** entries whose bytes do not hash to the index's sha256 */
   readonly indexDisagreements: readonly string[];
   /** cached files that were neither proven nor edited: replaced by a fetch */
@@ -217,9 +223,10 @@ export async function readV2BucketTree(
     : namespace === undefined
     ? cache.cacheRoot
     : join(cache.cacheRoot, namespace);
-  const droppedFromCache = cacheDir !== undefined && state
-    ? await classifyCacheFiles(service, state, cacheDir, entries, namespace)
-    : [];
+  const { dropped: droppedFromCache, missingNotMoved } =
+    cacheDir !== undefined && state
+      ? await classifyCacheFiles(service, state, cacheDir, entries, namespace)
+      : { dropped: [], missingNotMoved: [] };
 
   const counts: Counts = {
     version: 0,
@@ -258,6 +265,7 @@ export async function readV2BucketTree(
       bytesFetched: counts.bytes,
       droppedNoObject,
       droppedFromCache,
+      missingNotMoved,
       indexDisagreements: counts.disagreements.sort(),
       replacedUnproven: counts.replaced.sort(),
       controlPlaneFiles: Object.keys(controlPlane).length,
@@ -635,9 +643,10 @@ async function classifyCacheFiles(
   cacheRoot: string,
   entries: ReadonlyMap<string, RemoteIndexEntry>,
   namespace: string | undefined,
-): Promise<string[]> {
+): Promise<{ dropped: string[]; missingNotMoved: string[] }> {
   const peerDeleted = new Set(state.peerDeleted);
   const dropped: string[] = [];
+  const missingNotMoved: string[] = [];
   const unpushed: string[] = [];
   const lost: string[] = [];
   const symlinks: string[] = [];
@@ -651,7 +660,9 @@ async function classifyCacheFiles(
     }
     const entry = entries.get(rel);
     if (entry !== undefined) {
-      if (entry.object === undefined) lost.push(rel);
+      if (entry.object === undefined) {
+        (notMoved(rel) ? missingNotMoved : lost).push(rel);
+      }
       continue;
     }
     if (peerDeleted.has(rel) || recordMatches(state, rel, info)) {
@@ -681,7 +692,18 @@ async function classifyCacheFiles(
       unpushed.sort(),
     );
   }
-  return dropped.sort();
+  return { dropped: dropped.sort(), missingNotMoved: missingNotMoved.sort() };
+}
+
+/** a path the manifest leaves behind without refusing, as a catalog export */
+function notMoved(rel: string): boolean {
+  const parts = rel.split("/");
+  const root = classifyV2RootName(parts[0], DEFAULT_DATASTORE_SUBDIRS);
+  if (root?.kind === "excluded") return !REFUSING_EXCLUSIONS.has(root.reason);
+  if (root?.kind !== "walked" || parts.length === 1) return false;
+  const classified = classifyV2Path(rel);
+  return "excluded" in classified &&
+    !REFUSING_EXCLUSIONS.has(classified.excluded.reason);
 }
 
 /** files and symlinks under the cache root, namespace directories left out */
