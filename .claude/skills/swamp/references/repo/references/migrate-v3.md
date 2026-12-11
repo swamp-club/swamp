@@ -47,7 +47,8 @@ repository doesn't need this: `swamp datastore setup … --format 3` (or
   `--to bucket=`. A v2 at a bucket's root needs `bucket=`.
 - `@swamp/s3-datastore` and `@swamp/gcs-datastore` need 2026.12.08.2 or later
   (2026.12.08.4 or later recommended).
-- Only the `--to` values are written into `.swamp.yaml`. A namespaced v2 is
+- Only the `--to` values (as the extension normalises them) are written into
+  `.swamp.yaml`; a `--to` key the extension ignores refuses. A namespaced v2 is
   seeded solo at its new place; the switch drops the datastore-level
   `namespace:`, and revert restores it.
 
@@ -59,6 +60,8 @@ repository doesn't need this: `swamp datastore setup … --format 3` (or
   after the freeze: revert, then migrate again with a new `--run`.
 - `revert` before `finish` restores v2. With commits already in v3 it needs
   `--discard-v3-commits`; those commits stay in v3.
+- A bucket or extension cutover needs macOS or Linux (Litestream); on Windows it
+  refuses before freezing. Revert works everywhere.
 - A bridged extension (no `replicaTarget()`) whose lock lacks `retain()` is
   refused before anything is locked; S3 and GCS only warn.
 
@@ -70,8 +73,12 @@ repository doesn't need this: `swamp datastore setup … --format 3` (or
   under the same rule as `datastore setup`: everything except `active-runs/`,
   v3's own records, `.tmp` files and the format marker. See
   [../../share/references/control-plane.md](../../share/references/control-plane.md).
-- Symbolic links in a filesystem datastore are followed as v2 reads them and
-  listed; a loop, or a link to anything else, refuses and names it.
+- Symbolic links in a filesystem datastore: links to files are followed; a
+  top-level folder that is itself a link (`.swamp/data` elsewhere) is read
+  through; a linked directory inside the tree refuses (all listed at once): the
+  user replaces each with the directory itself, then migrates again.
+- A `_control` key whose bytes differ between the datastore and the checkout
+  copy refuses: move the stale copy aside and migrate again.
 
 ## A served datastore
 
@@ -107,8 +114,10 @@ On serve's machine:
 
 On v3, reading a model's data from a member's checkout needs
 `--allow read --on data:<name>` as well as run or read on the model; v2 did not.
-`cutover` and `finish` warn (`grantWarnings` in JSON: `subject`, `pattern`,
-`command`) with the exact
+`cutover` and `finish` warn ("On v3, <subject> needs read on data:<pattern>,
+which v2 did not require; to keep their access: <command>"; `grantWarnings` in
+JSON: `subject`, `pattern`, `command`; a prefix data grant counts as covering,
+and a denied read isn't listed) with the exact
 `swamp access grant create --subject <s> --allow read --on data:<name>` for each
 subject affected; nothing is applied. Tell the user to run the ones they want,
 as an admin, after the cutover. A member without it sees "Reading this partition
