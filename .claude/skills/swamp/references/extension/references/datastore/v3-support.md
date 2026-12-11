@@ -14,6 +14,7 @@ plane" or "make my datastore host v3". Member signatures are in
 - [Step 5: Errors swamp retries](#step-5-errors-swamp-retries)
 - [Step 6: Conformance against a real store](#step-6-conformance-against-a-real-store)
 - [Step 7: End-to-end check](#step-7-end-to-end-check)
+- [Step 8: Migration (optional)](#step-8-migration-optional)
 - [Worked example: MongoDB](#worked-example-mongodb)
 
 ## Step 0: Tell the user what to expect
@@ -264,6 +265,32 @@ Afterwards, update any of the extension's own tools that list its storage
 (maintenance or cleanup models), so they know the new tables or collections. A
 refusal naming missing members lists what to add. Swamp applies no version floor
 to an extension that isn't `@swamp/*`.
+
+## Step 8: Migration (optional)
+
+So users can move an existing v2 datastore on the backend with
+`swamp datastore migrate-v3`. S3 and GCS extensions with `replicaTarget()` need
+only `retain`; swamp derives the rest.
+
+- **`migrationLocator(): { id, display }`:** the place, credential-free.
+  - `id`: `/`-separated segments, widest first (a nested place's id has the
+    outer one's as prefix).
+  - `display`: what v2 readers see after the move, `<scheme>://<place>`.
+    - The scheme is lowercase, 2–31 characters of `[a-z0-9+.-]`, starts with a
+      letter, and isn't http, https, file, ftp, javascript or data.
+    - The place is 1–400 characters of `A-Z a-z 0-9 . _ ~ = + , : % / -`.
+  - Never use `@`, `?`, spaces or control characters in either; swamp refuses
+    them at rehearse.
+- **`migrationTargetConfig(to)`:** the whole config with only `to`'s keys (the
+  user's `--to key=value`) changed. Throw an `Error` naming the accepted keys
+  for any other.
+- **`retain(ttlMs)` on the lock `createLock()` returns:** keeps the held lock
+  past the process (at most 7 days) until finish or revert. Required for a
+  bridged backend; prove it with `assertLockRetainConformance`.
+
+MongoDB: `display` is
+`mongodb://<host:port[,host:port]>/<database>/<tenant>/<namespace>`, and `--to`
+takes `namespace=` (and optionally `tenantId=`, `database=`).
 
 ## Worked example: MongoDB
 
