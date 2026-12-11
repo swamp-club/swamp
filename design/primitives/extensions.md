@@ -3026,9 +3026,16 @@ extension whose entry is missing, pins another version, or records another
 checksum; an entry with no checksum is accepted. An entry whose canonical file
 set differs from the archive's is kept as it is, with a warning naming
 `extension install --server` as the way to rewrite it under the writer lease.
-The kept entry counts as landed for the stage-and-swap settle, so a failure past
-the swap rolls back to no files and the same entry. A managed-config serve runs
-this at boot (see [Serve](serve.md)).
+The kept entry counts as landed for the stage-and-swap settle, so the settle
+direction follows the step that failed. A failure before the lockfile-write
+point (writing skills, say) rolls back to no files, as does any failure for an
+entry with no checksum. A failure after it (a dependency install) rolls forward
+and keeps the restored files, which match the pinned entry. The entry is left as
+it was either way. A restore opens no managed lockfile transaction, so a
+dependency with a lockfile entry counts as installed and restoring its parent
+never reinstalls it: a partly present dependency, which may hold local edits, is
+left to the startup warning. A managed-config serve runs this at boot (see
+[Serve](serve.md)).
 
 ### Concurrency Safety
 

@@ -13619,10 +13619,10 @@ That lets every node of a team restore while another node writes. Truncated
 trees and version or content drift are left to the startup warning, so local
 edits on a persistent disk are never overwritten.
 A failed restore (registry unreachable, checksum mismatch) is a warning naming
-`swamp extension install --server`, and serve still boots. A registry call left
-unanswered for 20 seconds ends the restore, so an outage delays boot by about
-that much whatever the number of missing extensions, while a slow registry that
-keeps answering is waited for.
+`swamp extension install --server`, and serve still boots. A registry lookup or
+checksum call left unanswered for 20 seconds ends the restore, so an outage
+delays boot by about that much whatever the number of missing extensions, while
+a slow registry that keeps answering, or a long download, is waited for.
 
 Secrets seeded on a pod reach methods in-process only, never their child
 processes; see

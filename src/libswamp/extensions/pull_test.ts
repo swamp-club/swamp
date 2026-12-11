@@ -4844,3 +4844,42 @@ Deno.test(
     });
   },
 );
+
+Deno.test(
+  "installExtension: keepLockfileEntry restores a parent and leaves its partly present dependency as it is",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const dep = uniqueExtName();
+      const archives = {
+        [name]: await buildSkillArchive(swapSpec(name, V1_FILES, [dep])),
+        [dep]: await buildSkillArchive(swapSpec(dep, V2_FILES)),
+      };
+      await installArchive(repoDir, lockfile, archives, name);
+      const pinned = await Deno.readTextFile(lockfile.lockfilePath);
+      const depRoot = extRootOf(repoDir, dep);
+      await Deno.remove(join(depRoot, "models", "new_only.ts"));
+      await Deno.writeTextFile(join(depRoot, "models", "a.ts"), "// edited\n");
+      const depTree = await installedTree(depRoot);
+      await Deno.remove(extRootOf(repoDir, name), { recursive: true });
+
+      await installExtension(
+        { name, version: SKILL_VERSION },
+        {
+          ...skillInstallContext(
+            repoDir,
+            await LockfileRepository.create(lockfile.lockfilePath),
+            archives,
+            { force: true },
+          ),
+          keepLockfileEntry: true,
+          refuseUnlockedInstalls: true,
+        },
+      );
+
+      assertEquals(await exists(extRootOf(repoDir, name)), true);
+      assertEquals(await installedTree(depRoot), depTree);
+      assertEquals(await Deno.readTextFile(lockfile.lockfilePath), pinned);
+    });
+  },
+);

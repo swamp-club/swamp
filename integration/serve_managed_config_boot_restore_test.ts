@@ -376,6 +376,56 @@ Deno.test({
   },
 });
 
+Deno.test({
+  name:
+    "serve boot restore: a download that takes longer than the stall limit is waited for",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const archives = new Map([[V1, await buildArchive()]]);
+    await withPulledExtension(archives, async (repos, datastorePath) => {
+      const { lockfilePath } = await bootSecondCheckout(repos, datastorePath);
+      const registry = registryHandler({
+        name: EXTENSION,
+        archives,
+        latest: { version: V1 },
+        registry: REGISTRY,
+        archiveHost: ARCHIVE_HOST,
+      });
+      const slowArchive = async (request: Request) => {
+        if (request.url.startsWith(ARCHIVE_HOST)) {
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, 600);
+            request.signal.addEventListener("abort", () => {
+              clearTimeout(timer);
+              reject(request.signal.reason);
+            });
+          });
+        }
+        return await registry(request);
+      };
+
+      const { result: tried } = await withMockedFetch(
+        slowArchive,
+        () =>
+          restoreAbsentPinnedExtensions({
+            repoDir: repos.repoB,
+            lockfilePath,
+            localLockfilePath: undefined,
+            install: createPinnedExtensionInstaller(
+              repos.repoB,
+              lockfilePath,
+              300,
+            ),
+          }),
+      );
+
+      assertEquals(tried, [EXTENSION]);
+      assert(await exists(extensionRoot(repos.repoB)));
+    });
+  },
+});
+
 async function exists(path: string): Promise<boolean> {
   try {
     await Deno.lstat(path);

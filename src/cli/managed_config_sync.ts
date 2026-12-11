@@ -583,8 +583,8 @@ export async function restoreAbsentPinnedExtensions(
   return names;
 }
 
-// boot waits for the restore before it listens: a registry request unanswered
-// for this long ends it, while a registry that answers slowly never does
+// boot waits for the restore before it listens: a lookup or checksum unanswered
+// for this long ends it; a download, which may run long, has its own timeout
 export const PINNED_RESTORE_REQUEST_MS = 20_000;
 
 /** no lockfile transaction: it takes no global lock or writer lease and publishes nothing */
@@ -640,7 +640,6 @@ async function installPinned(
       ...ctx,
       getExtension: (n) => timed(() => ctx.getExtension(n)),
       getChecksum: (n, v, ch) => timed(() => ctx.getChecksum(n, v, ch)),
-      downloadArchive: (n, v, ch) => timed(() => ctx.downloadArchive(n, v, ch)),
     };
   };
   let result: ExtensionInstallData | undefined;
