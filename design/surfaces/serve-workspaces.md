@@ -170,8 +170,7 @@ Planned ([serve via a host](./serve-via-host.md)): the state folder gains what
 a gated `swamp serve` needs to attach to the host. `<name>.owner-lock` is a
 kernel lock the terminal that started a workspace holds; the host stops an
 attached workspace once it can take that lock. `<name>.env.json` holds that
-terminal's environment for the workspace. `logs/host.log` holds the host's
-log.
+terminal's environment for the workspace. `logs/host.log` holds the host's log.
 
 Built ahead of the attach, which nothing calls yet, and kept only by a host
 started with `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`: `host.record.json`, written

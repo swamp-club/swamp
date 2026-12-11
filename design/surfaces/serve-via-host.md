@@ -138,9 +138,12 @@ A start that fails before it listens, such as one whose port is taken, writes
 no stop: its record stays `starting` and reads stale once the process exits.
 
 Since the record follows the lock at once, a held `.host-lock` with no record
-for more than a moment means a host from before the record, never one still
-starting; [Upgrades](#upgrades) refuses it. The record is a hint for clients.
-`.host-lock` stays what decides that one host runs
+for more than a moment means a host that keeps none, from before the record or
+started without [the gate](#an-experimental-gate), never one still starting;
+[Upgrades](#upgrades) refuses it. A host without the gate also leaves alone a
+record an earlier gated host wrote, so a `stopped` record beside a held lock
+means the same; only the lock says whether a host runs. The record is a hint for
+clients. `.host-lock` stays what decides that one host runs
 (`src/infrastructure/persistence/host_state_lock.ts`).
 
 `startedBy` is `daemon` when the unit `swamp serve host daemon enable`
@@ -184,8 +187,8 @@ Two terminals starting at once both find no live record. Exclusive creation of
 `host.yaml` already picks one file (`src/serve/host/default_host_yaml.ts`).
 `.host-lock` picks one host: the other host exits with `host_state_locked`. Its
 launcher keeps waiting within the same 30 s, reads the winner's record and
-attaches. Both hosts append to `logs/host.log`, so the loser's one refusal line sits
-among the winner's lines there.
+attaches. Both hosts append to `logs/host.log`, so the loser's one refusal
+line sits among the winner's lines there.
 
 ### When the host dies
 
@@ -439,16 +442,17 @@ there would wake a rescan; the watch also passes over an event naming only
 Windows may report one.
 
 - `logs/host.log`, the detached host's stdout and stderr.
-- `logs/workspaces/<name>.log`, one per workspace, readable only by the host's
-  user: the child's log records and stderr lines that already go to the host's
-  log, tagged with its serve, are also written here, one JSON object a line
-  with its `time`, `source` (`record` or `stderr`, or `host` for its note of lines it could not log), `level` and `message`. The
-  root's stay in the host's log alone. Every child of a workspace writes the
-  one file across restarts. A workspace that writes faster than the disk takes
-  it loses lines past 1 MiB queued, and one line says how many. The file and
-  its previous one are removed with the workspace's status file, when it is
-  deleted or leaves the registry; a suspended workspace keeps its log
-  (`src/serve/host/workspace_logs.ts`).
+- `logs/workspaces/<name>.log`, one per workspace, on POSIX readable only by the
+  host's user (Windows ignores the mode; the state folder's ACL is what guards
+  it): the child's log records and stderr lines that already go to the host's
+  log, tagged with its serve, are also written here, one JSON object a line with
+  its `time`, `source` (`record` or `stderr`, or `host` for its note of lines it
+  could not log), `level` and `message`. The root's stay in the host's log
+  alone. Every child of a workspace writes the one file across restarts. A
+  workspace that writes faster than the disk takes it loses lines past 1 MiB
+  queued, and one line says how many. The file and its previous one are removed
+  with the workspace's status file, when it is deleted or leaves the registry; a
+  suspended workspace keeps its log (`src/serve/host/workspace_logs.ts`).
 
 A workspace's log is under its own folder, so no workspace name can be the
 host's `host.log`.
