@@ -733,3 +733,20 @@ Deno.test("describeProcesses: a refusal naming other processes never shows a tok
 Deno.test("processesInScope: the macOS working-directory probe names lsof by its full path, so a trimmed PATH still places processes", () => {
   assertEquals(DARWIN_LSOF, "/usr/sbin/lsof");
 });
+
+Deno.test("describeProcesses: a running worker is named with how to migrate a served datastore, and other processes get no such note", () => {
+  const worker = describeProcesses([
+    { pid: 7, ppid: 1, args: "swamp worker connect ws://h:1 --token w1.x" },
+  ]);
+  assertEquals(
+    worker.includes(
+      "stop its workers and serve, migrate, then start serve and restart each worker with the same command and --cache-dir",
+    ),
+    true,
+  );
+  assertEquals(
+    describeProcesses([{ pid: 8, ppid: 1, args: "swamp data list" }])
+      .includes("restart each worker"),
+    false,
+  );
+});

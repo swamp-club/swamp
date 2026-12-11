@@ -344,13 +344,19 @@ export async function heldV2Locks(
 }
 
 export function describeProcesses(rows: readonly ProcessRow[]): string {
-  return rows.map((row) =>
+  const listed = rows.map((row) =>
     `pid ${row.pid}${row.uid !== undefined ? ` (uid ${row.uid})` : ""}: ${
       maskSecrets(row.args || row.exe || "?")
     }`
   )
     .join("; ");
+  // a worker runs in no repository, so it always counts; this is how to clear it
+  return rows.some((row) => WORKER_CONNECT.test(row.args ?? ""))
+    ? `${listed} (to migrate a served datastore: stop its workers and serve, migrate, then start serve and restart each worker with the same command and --cache-dir, which keeps its enrollment)`
+    : listed;
 }
+
+const WORKER_CONNECT = /(?:^|\s)worker\s+connect(?:\s|$)/;
 
 const SECRET_NAME = /token|secret|passw|credential|auth|api[-_]?key|[-_]key$/i;
 const MASK = "***";
