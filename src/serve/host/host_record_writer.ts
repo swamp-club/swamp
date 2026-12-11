@@ -19,6 +19,7 @@
 
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import {
+  ATTACHED_START_CAPABILITY,
   HOST_STARTED_BY_VARIABLE,
   HostRecord,
   type HostStartedBy,
@@ -66,7 +67,7 @@ export async function beginHostRecord(options: {
     pid: Deno.pid,
     ...(processStart !== undefined ? { processStart } : {}),
     version: VERSION,
-    capabilities: [],
+    capabilities: [ATTACHED_START_CAPABILITY],
     address: options.address,
     startedBy: options.startedBy,
   });

@@ -112,3 +112,28 @@ Deno.test("HostedWorkspace: every wanted state maps to a serve state and back", 
     assertEquals(hostedWantedOf(workspace.toServeWanted()), wanted);
   }
 });
+
+Deno.test("HostedWorkspace: after any resume or suspend the record has no start", () => {
+  fc.assert(
+    fc.property(
+      fc.array(fc.tuple(arbCommand, arbDate), { minLength: 1, maxLength: 20 }),
+      (commands) => {
+        let workspace = HostedWorkspace.fromRecord({
+          name: "edge-dns",
+          creator: null,
+          wanted: "active",
+          changedAt: null,
+          start: "attached",
+        });
+        let changedByOther = false;
+        for (const [command, at] of commands) {
+          const next = apply(workspace, command, at);
+          if (next === "refused") continue;
+          changedByOther ||= command !== "markDeleted";
+          workspace = next;
+          assertEquals(workspace.start, changedByOther ? null : "attached");
+        }
+      },
+    ),
+  );
+});

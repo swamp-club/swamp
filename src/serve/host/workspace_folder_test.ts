@@ -191,3 +191,20 @@ Deno.test("wakesRescan: a wanted file, a sibling named like the folder, a pathle
   assertEquals(wakesRescan({ paths: [] }, [logs]), true);
   assertEquals(wakesRescan({ paths: [join(logs, "a.log")] }, []), true);
 });
+
+Deno.test("wakesRescan: an owner lock opened or closed wakes nothing, beside a file that does it still wakes", () => {
+  const state = join("srv", "host");
+  const logs = join(state, "logs");
+  for (const ignored of [[logs], []]) {
+    assertEquals(
+      wakesRescan({ paths: [join(state, "edge.owner-lock")] }, ignored),
+      false,
+    );
+    assertEquals(
+      wakesRescan({
+        paths: [join(state, "edge.owner-lock"), join(state, "edge.env.json")],
+      }, ignored),
+      true,
+    );
+  }
+});

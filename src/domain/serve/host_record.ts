@@ -32,6 +32,9 @@ export const HOST_STATES = [
 ] as const;
 export type HostState = typeof HOST_STATES[number];
 
+/** the host runs a workspace only while its owner holds the owner lock, with the owner's environment file */
+export const ATTACHED_START_CAPABILITY = "attached-start";
+
 export const HOST_STOP_REASONS = ["stop", "restart"] as const;
 export type HostStopReason = typeof HOST_STOP_REASONS[number];
 

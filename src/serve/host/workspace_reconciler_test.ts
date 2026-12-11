@@ -54,6 +54,8 @@ import type { HostedWorkspaceFolder } from "../../libswamp/workspace/hosted_rost
 import type { WorkspaceFolders } from "./workspace_roster.ts";
 import { WorkspaceEnv } from "./workspace_env.ts";
 import type { WorkspaceEnvRead } from "./workspace_env_file.ts";
+import type { AttachedEnvRead } from "./attached_env_file.ts";
+import type { Ownership } from "./workspace_owners.ts";
 
 const CREATOR = "user:sub-alice";
 
@@ -147,6 +149,10 @@ interface Harness extends AsyncDisposable {
   readonly removedLogs: string[];
   /** each workspace's environment file as the host would read it */
   readonly envReads: Map<string, WorkspaceEnvRead>;
+  /** each attached workspace's owner as the host found it; owned when absent */
+  readonly owners: Map<string, Ownership>;
+  /** each attached workspace's owner environment file as the host would read it */
+  readonly attachedEnvReads: Map<string, AttachedEnvRead>;
   onUnregister: (name: string) => Promise<void>;
   foldersOf(scan: WorkspaceScan, reads: WantedReads): WorkspaceFolders;
   begin(): Promise<readonly string[]>;
@@ -168,6 +174,7 @@ async function harness(
   options: {
     rename?: (from: string, to: string) => Promise<void>;
     holdsOAuthSecret?: (folder: string) => boolean;
+    attachedStart?: boolean;
   } = {},
 ): Promise<Harness> {
   const root = await Deno.realPath(await Deno.makeTempDir());
@@ -196,19 +203,24 @@ async function harness(
   const unregistered: string[] = [];
   const removedLogs: string[] = [];
   const envReads = new Map<string, WorkspaceEnvRead>();
+  const owners = new Map<string, Ownership>();
+  const attachedEnvReads = new Map<string, AttachedEnvRead>();
+  const attached = () => ({ owners, envReads: attachedEnvReads });
   const hooks = {
     onUnregister: (_name: string): Promise<void> => Promise.resolve(),
   };
   const reconciler = createWorkspaceReconciler({
     workspacesDir: dir,
     supervisor,
-    specOf: (name, folder, env) => ({
+    specOf: (name, folder, env, base) => ({
       id: workspaceServe(name),
       repoDir: folder,
       address: `http://127.0.0.1/w/${name}`,
       trustedHost: "127.0.0.1",
-      env: env.entries(),
+      env: { ...base, ...env.entries() },
     }),
+    attachedStart: options.attachedStart,
+    attachedChildEnv: (env) => ({ ...env, PINNED: "yes" }),
     repository,
     statusWriter,
     rename: options.rename,
@@ -275,7 +287,13 @@ async function harness(
   };
   const reconcileScan = async (scan: WorkspaceScan) => {
     const reads = await readWantedFiles(repository, scan);
-    reconciler.reconcile(scan, reads, foldersOf(scan, reads), envReads);
+    reconciler.reconcile(
+      scan,
+      reads,
+      foldersOf(scan, reads),
+      envReads,
+      attached(),
+    );
   };
   return {
     dir,
@@ -292,6 +310,8 @@ async function harness(
     unregistered,
     removedLogs,
     envReads,
+    owners,
+    attachedEnvReads,
     get onUnregister() {
       return hooks.onUnregister;
     },
@@ -303,7 +323,13 @@ async function harness(
     async begin() {
       const scan = await scanWorkspaces(dir);
       const reads = await readWantedFiles(repository, scan);
-      return reconciler.begin(scan, reads, foldersOf(scan, reads), envReads);
+      return reconciler.begin(
+        scan,
+        reads,
+        foldersOf(scan, reads),
+        envReads,
+        attached(),
+      );
     },
     async rescan() {
       await reconcileScan(await scanWorkspaces(dir));
@@ -1594,4 +1620,201 @@ Deno.test("createWorkspaceReconciler: a registered repo leaving the registry los
   await h.rescan();
   await h.reconciler.drain();
   assertEquals(h.removedLogs, ["mine"]);
+});
+
+const attachedRecord = (folder: string, changedAt: string) =>
+  `wanted: active\nfolder: ${folder}\nstart: attached\nchangedAt: ${changedAt}\n`;
+
+const OWNER_ENV: AttachedEnvRead = {
+  kind: "found",
+  env: { AWS_PROFILE: "ops" },
+};
+
+Deno.test("createWorkspaceReconciler: an attached workspace with an owner starts with the owner's environment under its serve.env", async () => {
+  await using h = await harness({ attachedStart: true });
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", attachedRecord(folder, "2026-12-01T00:00:00Z"));
+  h.owners.set("mine", "owned");
+  h.attachedEnvReads.set("mine", {
+    kind: "found",
+    env: { AWS_PROFILE: "ops", TEAM: "shell" },
+  });
+  h.envReads.set("mine", envFound("TEAM=repo"));
+  await h.begin();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+  assertEquals(lastSpecEnv(h, "mine"), {
+    AWS_PROFILE: "ops",
+    TEAM: "repo",
+    PINNED: "yes",
+  });
+});
+
+Deno.test("createWorkspaceReconciler: an attached workspace that loses its owner is stopped with reason no owner, and rereading that record keeps it stopped", async () => {
+  await using h = await harness({ attachedStart: true });
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", attachedRecord(folder, "2026-12-01T00:00:00Z"));
+  h.owners.set("mine", "owned");
+  h.attachedEnvReads.set("mine", OWNER_ENV);
+  await h.begin();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+
+  h.owners.set("mine", "ownerless");
+  await h.rescan();
+  await waitFor(() => h.observed("mine") === "stopped", "stopped");
+  assertEquals(await reasonOf(h, "mine"), "no owner");
+
+  h.owners.set("mine", "owned");
+  await h.rescan();
+  await h.rescan();
+  assertEquals(h.observed("mine"), "stopped");
+  assertEquals(h.port.of("mine").length, 1);
+});
+
+Deno.test("createWorkspaceReconciler: a newer attached record from a new owner starts a workspace held for want of an owner", async () => {
+  await using h = await harness({ attachedStart: true });
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", attachedRecord(folder, "2026-12-01T00:00:00Z"));
+  h.owners.set("mine", "ownerless");
+  h.attachedEnvReads.set("mine", OWNER_ENV);
+  await h.begin();
+  assertEquals(h.port.of("mine").length, 0, "never started without an owner");
+
+  h.owners.set("mine", "owned");
+  h.attachedEnvReads.set("mine", { kind: "found", env: { TEAM: "second" } });
+  await want(h.dir, "mine", attachedRecord(folder, "2026-12-02T00:00:00Z"));
+  await h.rescan();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+  assertEquals(lastSpecEnv(h, "mine"), { TEAM: "second", PINNED: "yes" });
+});
+
+Deno.test("createWorkspaceReconciler: a resume that writes no start runs a workspace held for want of an owner, with the host's environment", async () => {
+  await using h = await harness({ attachedStart: true });
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", attachedRecord(folder, "2026-12-01T00:00:00Z"));
+  h.owners.set("mine", "ownerless");
+  h.attachedEnvReads.set("mine", OWNER_ENV);
+  await h.begin();
+
+  await want(
+    h.dir,
+    "mine",
+    `wanted: active\nfolder: ${folder}\nchangedAt: 2026-12-02T00:00:00Z\n`,
+  );
+  await h.rescan();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+  assertEquals(lastSpecEnv(h, "mine"), {});
+});
+
+Deno.test("createWorkspaceReconciler: an attached workspace whose record cannot be read is still stopped once its owner is gone", async () => {
+  await using h = await harness({ attachedStart: true });
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", attachedRecord(folder, "2026-12-01T00:00:00Z"));
+  h.owners.set("mine", "owned");
+  h.attachedEnvReads.set("mine", OWNER_ENV);
+  await h.begin();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+
+  await want(h.dir, "mine", "wanted: [half written");
+  const scan = await scanWorkspaces(h.dir);
+  const reads = await readWantedFiles(h.repository, scan);
+  assertEquals(h.reconciler.needingOwner(reads), ["mine"]);
+  h.owners.set("mine", "ownerless");
+  await h.rescan();
+  await waitFor(() => h.observed("mine") === "stopped", "stopped");
+});
+
+Deno.test("createWorkspaceReconciler: an attached workspace whose owner's environment file is missing or refused is held, naming the file and never a value", async () => {
+  await using h = await harness({ attachedStart: true });
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", attachedRecord(folder, "2026-12-01T00:00:00Z"));
+  h.owners.set("mine", "owned");
+  await h.begin();
+  assertEquals(h.port.of("mine").length, 0);
+  const missing = await reasonOf(h, "mine");
+  assert(missing.includes(join(h.dir, "mine.env.json")), missing);
+  assert(missing.includes("missing"), missing);
+
+  const path = join(h.dir, "mine.env.json");
+  h.attachedEnvReads.set("mine", {
+    kind: "refused",
+    path,
+    reason: "it is larger than 262144 bytes",
+  });
+  await h.rescan();
+  const refused = await reasonOf(h, "mine");
+  assert(refused.includes("262144 bytes"), refused);
+
+  h.attachedEnvReads.set("mine", OWNER_ENV);
+  await h.rescan();
+  await waitFor(() => h.observed("mine") === "ready", "started once written");
+});
+
+Deno.test("createWorkspaceReconciler: with the gate off an attached record is held, its owner and environment file never consulted", async () => {
+  await using h = await harness();
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", attachedRecord(folder, "2026-12-01T00:00:00Z"));
+  h.owners.set("mine", "owned");
+  h.attachedEnvReads.set("mine", OWNER_ENV);
+  await h.begin();
+  assertEquals(h.port.of("mine").length, 0);
+  const reason = await reasonOf(h, "mine");
+  assert(reason.includes("start: attached"), reason);
+  assert(reason.includes("swamp workspace resume mine"), reason);
+
+  await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);
+  await h.rescan();
+  await waitFor(() => h.observed("mine") === "ready", "a plain resume runs");
+  assertEquals(lastSpecEnv(h, "mine"), {});
+});
+
+Deno.test("createWorkspaceReconciler: one bad read of a live attached workspace's owner environment file does not stop it, the same bad read twice does", async () => {
+  await using h = await harness({ attachedStart: true });
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", attachedRecord(folder, "2026-12-01T00:00:00Z"));
+  h.owners.set("mine", "owned");
+  h.attachedEnvReads.set("mine", OWNER_ENV);
+  await h.begin();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+
+  const half: AttachedEnvRead = {
+    kind: "refused",
+    path: join(h.dir, "mine.env.json"),
+    reason: "it is not valid JSON",
+  };
+  h.attachedEnvReads.set("mine", half);
+  await h.rescan();
+  assertEquals(h.observed("mine"), "ready");
+  h.attachedEnvReads.set("mine", OWNER_ENV);
+  await h.rescan();
+  assertEquals(h.observed("mine"), "ready");
+
+  h.attachedEnvReads.set("mine", half);
+  await h.rescan();
+  await h.rescan();
+  await waitFor(
+    () => h.observed("mine") === "stopped",
+    "held on a settled refusal",
+  );
+  assert((await reasonOf(h, "mine")).includes("not valid JSON"));
+  assertEquals(h.port.of("mine").length, 1);
+});
+
+Deno.test("createWorkspaceReconciler: an attached workspace whose wanted file is gone keeps its record and still needs an owner", async () => {
+  await using h = await harness({ attachedStart: true });
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", attachedRecord(folder, "2026-12-01T00:00:00Z"));
+  h.owners.set("mine", "owned");
+  h.attachedEnvReads.set("mine", OWNER_ENV);
+  await h.begin();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+
+  await Deno.remove(join(h.dir, "mine.wanted.yaml"));
+  const scan = await scanWorkspaces(h.dir);
+  assertEquals(
+    h.reconciler.needingOwner(await readWantedFiles(h.repository, scan)),
+    ["mine"],
+  );
+  await h.rescan();
+  await h.rescan();
+  assertEquals(h.observed("mine"), "ready");
 });

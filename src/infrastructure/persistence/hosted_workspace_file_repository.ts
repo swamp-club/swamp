@@ -21,6 +21,7 @@ import { isAbsolute, join } from "@std/path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
 import {
+  HOSTED_WORKSPACE_STARTS,
   HOSTED_WORKSPACE_WANTED,
   HostedWorkspace,
   type HostedWorkspaceRead,
@@ -45,6 +46,7 @@ const WantedFileSchema = z.object({
   folder: z.string().min(1).refine(isAbsolute, "must be an absolute path")
     .optional(),
   repoId: z.string().min(1).optional(),
+  start: z.enum(HOSTED_WORKSPACE_STARTS).optional(),
 }).strict();
 
 /** the per-name lock every create and change holds; hidden, so no scan or list sees it */
@@ -143,12 +145,13 @@ export class HostedWorkspaceFileRepository
         changedAt: parsed.data.changedAt ?? null,
         folder: parsed.data.folder ?? null,
         repoId: parsed.data.repoId ?? null,
+        start: parsed.data.start ?? null,
       }),
     };
   }
 
   async save(workspace: HostedWorkspace): Promise<void> {
-    const { creator, wanted, changedAt, folder, repoId } = workspace
+    const { creator, wanted, changedAt, folder, repoId, start } = workspace
       .toRecord();
     await atomicWriteTextFile(
       join(this.workspacesDir, wantedFileName(workspace.name)),
@@ -158,6 +161,7 @@ export class HostedWorkspaceFileRepository
         changedAt,
         ...(folder ? { folder } : {}),
         ...(repoId ? { repoId } : {}),
+        ...(start ? { start } : {}),
       }),
     );
   }

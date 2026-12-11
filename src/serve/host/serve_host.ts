@@ -50,7 +50,20 @@ import {
   checkFileNotBroadlyReadable,
   type SecurityCheckResult,
 } from "../../infrastructure/security/file_security_check.ts";
-import { withWorkspaceEnv } from "./child_env.ts";
+import {
+  hostChildEnv,
+  type PinnedSwampDirs,
+  withWorkspaceEnv,
+} from "./child_env.ts";
+import {
+  type AttachedEnvRead,
+  readAttachedEnvFile,
+} from "./attached_env_file.ts";
+import {
+  checkOwners,
+  namesNeedingOwner,
+  type OwnerCheck,
+} from "./workspace_owners.ts";
 import { WorkspaceEnv } from "./workspace_env.ts";
 import {
   cachedPrivacyCheck,
@@ -79,6 +92,7 @@ import {
   type WorkspaceWatcher,
 } from "./workspace_folder.ts";
 import {
+  type AttachedReads,
   type CreatedWorkspaceRemoval,
   createWorkspaceReconciler,
   readWantedFiles,
@@ -121,8 +135,10 @@ export interface ServeHostOptions {
     ServeSupervisorOptions,
     "clock" | "policy" | "readyTimeoutMs" | "stopGraceMs"
   >;
-  /** the experimental serve-via-host gate: the host record, the lock retry and workspace logs */
+  /** the experimental serve-via-host gate: the host record, the lock retry, workspace logs and attached workspaces */
   readonly serveViaHost?: boolean;
+  /** what an attached workspace's environment file is pinned to; the SWAMP_HOME and SWAMP_CONFIG_DIR of childEnv when absent */
+  readonly pinnedDirs?: PinnedSwampDirs;
   /** foreground when absent */
   readonly startedBy?: HostStartedBy;
   /** for tests: the wait between tries of .host-lock; a timer when absent */
@@ -203,6 +219,8 @@ export async function startServeHost(
     ...options.lockRetry,
     ...(options.serveViaHost ? { retryMs: HOST_LOCK_RETRY_MS } : {}),
   });
+  // the owner locks a start holds until its first reconcile, let go on any failure
+  const startup: { owners: OwnerCheck | null } = { owners: null };
   try {
     // before anything slow, so a held lock without a record means a host that keeps none
     const record = options.serveViaHost
@@ -212,8 +230,9 @@ export async function startServeHost(
         startedBy: options.startedBy ?? "foreground",
       })
       : null;
-    return await startLocked(options, lock, record);
+    return await startLocked(options, lock, record, startup);
   } catch (error) {
+    startup.owners?.release();
     lock.release();
     throw error;
   }
@@ -223,6 +242,7 @@ async function startLocked(
   options: ServeHostOptions,
   lock: HostStateLock,
   record: HostRecordWriter | null,
+  startup: { owners: OwnerCheck | null },
 ): Promise<ServeHost> {
   const { config, processPort, childEnv } = options;
   const rescanMs = options.rescanMs ?? DEFAULT_RESCAN_MS;
@@ -254,6 +274,29 @@ async function startLocked(
   };
   const envReads = await readWorkspaceEnvFiles(folders, envFileDeps);
   if (root !== null) await warnIgnoredRootEnvFile(root);
+  const attachedStart = options.serveViaHost === true;
+  const pinnedDirs = options.pinnedDirs ?? {
+    swampHome: childEnv.SWAMP_HOME ?? "",
+    configDir: childEnv.SWAMP_CONFIG_DIR ?? "",
+    cwd: Deno.cwd(),
+  };
+  // takes the owner locks it can; the caller acts, then finishes or releases
+  const checkAttached = async (
+    needingOwner: readonly string[],
+  ): Promise<{ reads: AttachedReads; check: OwnerCheck }> => {
+    const attachedEnvReads = new Map<string, AttachedEnvRead>();
+    for (const name of needingOwner) {
+      attachedEnvReads.set(
+        name,
+        await readAttachedEnvFile(config.stateDir, name, envFileDeps),
+      );
+    }
+    const check = await checkOwners(config.stateDir, needingOwner);
+    return {
+      reads: { owners: check.owners, envReads: attachedEnvReads },
+      check,
+    };
+  };
 
   const statusWriter = createStatusWriter({
     workspacesDir: config.stateDir,
@@ -269,6 +312,11 @@ async function startLocked(
     admit: noAuthAdmission(config, rootWorkspace),
     onStatus: (status) => statusWriter.report(status),
   });
+  // before the bind, since nothing may await between the bind and the adds below
+  const startupOwners = attachedStart
+    ? await checkAttached(namesNeedingOwner(reads))
+    : null;
+  startup.owners = startupOwners?.check ?? null;
   const routerAbort = new AbortController();
   const router = createWorkspaceRouter({
     directory: hostDirectory(root, supervisor),
@@ -311,6 +359,7 @@ async function startLocked(
     id: ServeId,
     repoDir: string,
     env: WorkspaceEnv = WorkspaceEnv.EMPTY,
+    base: Readonly<Record<string, string>> | null = null,
   ): ServeChildSpec => ({
     id,
     repoDir,
@@ -320,7 +369,9 @@ async function startLocked(
       : {}),
     address: id.kind === "root" ? config.address : config.childAddress(id.name),
     trustedHost: config.trustedHost,
-    env: env.isEmpty() ? childEnv : withWorkspaceEnv(childEnv, env.entries()),
+    env: env.isEmpty()
+      ? base ?? childEnv
+      : withWorkspaceEnv(base ?? childEnv, env.entries()),
     oauthClient: config.oauthClient,
     ...(id.kind === "root"
       ? {
@@ -353,9 +404,12 @@ async function startLocked(
       secretFile !== null && isWithin(realPathSyncOrSelf(folder), secretFile),
     configSource: config.source,
     supervisor,
-    specOf: (name, folder, env) => specOf(workspaceServe(name), folder, env),
+    specOf: (name, folder, env, base) =>
+      specOf(workspaceServe(name), folder, env, base),
     repository,
     statusWriter,
+    attachedStart,
+    attachedChildEnv: (env) => hostChildEnv(env, pinnedDirs),
     ...(workspaceLogs !== null
       ? { removeLog: (name: string) => workspaceLogs.remove(name) }
       : {}),
@@ -376,7 +430,13 @@ async function startLocked(
     // no await between the bind and these adds, so no request sees a
     // scanned workspace before the supervisor knows it
     if (root !== null) supervisor.add(specOf(ROOT_SERVE, root));
-    started = reconciler.begin(scan, reads, folders, envReads);
+    started = reconciler.begin(
+      scan,
+      reads,
+      folders,
+      envReads,
+      startupOwners?.reads,
+    );
     stack.watcher = watchWorkspaces({
       dir: config.stateDir,
       // changes are reported against what the host announced it started
@@ -387,12 +447,27 @@ async function startLocked(
       onRescan: async (rescan) => {
         const rescanReads = await readWantedFiles(repository, rescan);
         const rescanFolders = await roster.read(rescanReads);
-        reconciler.reconcile(
-          rescan,
-          rescanReads,
+        const rescanEnvReads = await readWorkspaceEnvFiles(
           rescanFolders,
-          await readWorkspaceEnvFiles(rescanFolders, envFileDeps),
+          envFileDeps,
         );
+        const owners = attachedStart
+          ? await checkAttached(reconciler.needingOwner(rescanReads))
+          : null;
+        // the host holds each lock it took only while it stops that workspace and removes its file
+        try {
+          reconciler.reconcile(
+            rescan,
+            rescanReads,
+            rescanFolders,
+            rescanEnvReads,
+            owners?.reads,
+          );
+        } catch (error) {
+          owners?.check.release();
+          throw error;
+        }
+        await owners?.check.finish();
       },
       served: () => reconciler.served(),
     });
@@ -406,6 +481,7 @@ async function startLocked(
     );
     throw error;
   }
+  await startupOwners?.check.finish();
   await record?.listening();
 
   let stopping: Promise<void> | undefined;

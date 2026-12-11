@@ -47,6 +47,13 @@ import {
 import { createdOwnership } from "../../libswamp/workspace/hosted_roster.ts";
 import { WorkspaceEnv } from "./workspace_env.ts";
 import type { WorkspaceEnvRead } from "./workspace_env_file.ts";
+import { attachedEnvFile, type AttachedEnvRead } from "./attached_env_file.ts";
+import {
+  namesNeedingOwner,
+  NO_OWNER_REASON,
+  type Ownership,
+} from "./workspace_owners.ts";
+import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
 
 const logger = getSwampLogger(["serve", "host", "workspaces"]);
 
@@ -55,16 +62,24 @@ export type WantedReads = ReadonlyMap<string, WantedRead>;
 /** each listed workspace's own environment file; a name with none is absent */
 export type WorkspaceEnvReads = ReadonlyMap<string, WorkspaceEnvRead>;
 
+/** what a gated host learned at this scan of the workspaces that need an owner */
+export interface AttachedReads {
+  readonly owners: ReadonlyMap<string, Ownership>;
+  readonly envReads: ReadonlyMap<string, AttachedEnvRead>;
+}
+
 export interface WorkspaceReconcilerOptions {
   readonly workspacesDir: string;
   readonly supervisor: Pick<
     ServeSupervisor,
     "add" | "setWanted" | "resume" | "setSpec" | "lookup" | "whenStopped"
   >;
+  /** base is the child environment in place of the host's, for an attached workspace; null for the host's */
   readonly specOf: (
     name: string,
     folder: string,
     env: WorkspaceEnv,
+    base: Readonly<Record<string, string>> | null,
   ) => ServeChildSpec;
   readonly repository: HostedWorkspaceRepository;
   readonly statusWriter: Pick<StatusWriter, "setProblem" | "forget" | "track">;
@@ -77,6 +92,12 @@ export interface WorkspaceReconcilerOptions {
   readonly configSource?: string;
   /** removes a workspace's log files, with its status file */
   readonly removeLog?: (name: string) => Promise<void>;
+  /** the serve-via-host gate: off, a workspace that needs an owner is held */
+  readonly attachedStart?: boolean;
+  /** an owner's environment as a child gets it */
+  readonly attachedChildEnv?: (
+    env: Readonly<Record<string, string>>,
+  ) => Record<string, string>;
 }
 
 export interface CreatedWorkspaceRemoval {
@@ -99,13 +120,17 @@ export interface WorkspaceReconciler {
     reads: WantedReads,
     folders: WorkspaceFolders,
     envReads: WorkspaceEnvReads,
+    attached?: AttachedReads,
   ): readonly string[];
   reconcile(
     scan: WorkspaceScan,
     reads: WantedReads,
     folders: WorkspaceFolders,
     envReads: WorkspaceEnvReads,
+    attached?: AttachedReads,
   ): void;
+  /** the names whose record, as read or as kept across an unreadable read, needs an owner */
+  needingOwner(reads: WantedReads): string[];
   /** the workspaces last reconciled that the host serves: none being removed or wanted deleted */
   served(): readonly string[];
   /** waits for every removal, including one waiting for its serve to stop */
@@ -122,6 +147,13 @@ interface Known {
   specFolder: string | null;
   /** the environment file's values the supervisor's spec carries */
   specEnv: WorkspaceEnv;
+  /** the owner's environment the spec carries in place of the host's; null for the host's */
+  specBase: Readonly<Record<string, string>> | null;
+  /** the record the host stopped it under for want of an owner, kept stopped until the record changes */
+  ownerless: HostedWorkspace | null;
+  /** the owner's environment file as last read, as a key, and the read last acted on */
+  attachedEnvSeen: string | null;
+  attachedEnvSettled: AttachedEnvRead;
   /** the last environment file read, as a key, and the read last acted on */
   envSeen: string | null;
   envSettled: WorkspaceEnvRead;
@@ -216,6 +248,9 @@ export function createWorkspaceReconciler(
     created,
   } = options;
   const rename = options.rename ?? Deno.rename;
+  const attachedStart = options.attachedStart === true;
+  const attachedChildEnv = options.attachedChildEnv ??
+    ((env: Readonly<Record<string, string>>) => ({ ...env }));
   const removeLog = options.removeLog ?? (() => Promise.resolve());
   const known = new Map<string, Known>();
   const pending = new Set<Promise<void>>();
@@ -240,6 +275,10 @@ export function createWorkspaceReconciler(
         listedFrom: null,
         specFolder: null,
         specEnv: WorkspaceEnv.EMPTY,
+        specBase: null,
+        ownerless: null,
+        attachedEnvSeen: null,
+        attachedEnvSettled: { kind: "none" },
         envSeen: null,
         envSettled: { kind: "none" },
         record: null,
@@ -264,6 +303,7 @@ export function createWorkspaceReconciler(
     reads: WantedReads,
     folders: WorkspaceFolders,
     envReads: WorkspaceEnvReads,
+    attached: AttachedReads | undefined,
   ) => {
     applied = folders.workspaces;
     registered = folders.registered;
@@ -286,6 +326,7 @@ export function createWorkspaceReconciler(
         folders.wantedMatches.get(name),
         read,
         envReads.get(name) ?? { kind: "none" },
+        attached,
       );
     }
   };
@@ -301,6 +342,7 @@ export function createWorkspaceReconciler(
     readMatches: boolean | undefined,
     read: HostedWorkspaceRead,
     latestEnvRead: WorkspaceEnvRead,
+    attached: AttachedReads | undefined,
   ) => {
     const entry = knownOf(name);
     if (listing !== null) entry.operator = listing.owner === "operator";
@@ -371,14 +413,29 @@ export function createWorkspaceReconciler(
       }
       entry.problem = problem;
     }
-    const envRead = settleEnvRead(
+    const live = isLive(supervisor.lookup(workspaceServe(name)));
+    const envRead = settleEnvRead(entry, latestEnvRead, live);
+    // rereading the record it stopped under keeps it stopped, even once an owner holds the lock again
+    if (entry.ownerless !== null && !sameRecord(record, entry.ownerless)) {
+      entry.ownerless = null;
+    }
+    const needsOwner = attachedStart && record?.needsOwner() === true;
+    if (needsOwner && attached?.owners.get(name) === "ownerless") {
+      entry.ownerless = record;
+    }
+    const attachedEnvRead = settleAttachedEnvRead(
       entry,
-      latestEnvRead,
-      isLive(supervisor.lookup(workspaceServe(name))),
+      needsOwner
+        ? attached?.envReads.get(name) ?? { kind: "none" }
+        : { kind: "none" },
+      live,
     );
     const held = listing === null
       ? null
-      : heldReason(name, listing, record, recordMatches, envRead);
+      : heldReason(name, listing, record, recordMatches, envRead, {
+        ownerless: entry.ownerless !== null,
+        envRead: attachedEnvRead,
+      });
     if (held !== entry.held && held !== null) {
       logger.warn("Workspace {name} is not started: {reason}", {
         name,
@@ -430,9 +487,16 @@ export function createWorkspaceReconciler(
       : envRead.kind === "none"
       ? WorkspaceEnv.EMPTY
       : entry.specEnv;
+    // a workspace started without an owner runs with the host's environment
+    const base = !needsOwner
+      ? null
+      : attachedEnvRead.kind === "found"
+      ? attachedChildEnv(attachedEnvRead.env)
+      : entry.specBase;
     if (
       status !== undefined &&
-      (entry.specFolder !== listing.folder || !env.equals(entry.specEnv))
+      (entry.specFolder !== listing.folder || !env.equals(entry.specEnv) ||
+        !sameEnvMap(base, entry.specBase))
     ) {
       if (
         entry.specFolder === listing.folder && held === null &&
@@ -444,9 +508,10 @@ export function createWorkspaceReconciler(
         );
       }
       // a live serve keeps its folder and environment; its next start runs with these
-      supervisor.setSpec(specOf(name, listing.folder, env));
+      supervisor.setSpec(specOf(name, listing.folder, env, base));
       entry.specFolder = listing.folder;
       entry.specEnv = env;
+      entry.specBase = base;
     }
     const wanted = held === null ? serveWantedOfRecord(record) : "suspended";
     if (status === undefined || !hadFolder || status.wanted === "deleted") {
@@ -455,9 +520,10 @@ export function createWorkspaceReconciler(
       entry.standDown = null;
       statusWriter.track(name);
       if (status === undefined) {
-        supervisor.add(specOf(name, listing.folder, env), wanted);
+        supervisor.add(specOf(name, listing.folder, env, base), wanted);
         entry.specFolder = listing.folder;
         entry.specEnv = env;
+        entry.specBase = base;
       } else if (wanted === "running") {
         // resume, not wanted running: a re-added folder also clears failed
         supervisor.resume(id);
@@ -577,13 +643,33 @@ export function createWorkspaceReconciler(
     return entry.envSettled;
   };
 
+  // as settleEnvRead: a live serve acts only on a read of the owner's file seen on two rescans running
+  const settleAttachedEnvRead = (
+    entry: Known,
+    read: AttachedEnvRead,
+    live: boolean,
+  ): AttachedEnvRead => {
+    const key = attachedEnvReadKey(read);
+    const repeated = key === entry.attachedEnvSeen;
+    entry.attachedEnvSeen = key;
+    if (!live || repeated) entry.attachedEnvSettled = read;
+    return entry.attachedEnvSettled;
+  };
+
   const heldReason = (
     name: string,
     listing: HostedWorkspaceFolder,
     record: HostedWorkspace | null,
     recordMatches: boolean,
     envRead: WorkspaceEnvRead,
+    owner: { readonly ownerless: boolean; readonly envRead: AttachedEnvRead },
   ): string | null => {
+    if (record?.needsOwner() === true) {
+      if (!attachedStart) {
+        return `Its wanted file says start: attached, which a host runs only with ${SERVE_VIA_HOST_GATE_VARIABLE}=1, so it is not started. Run swamp workspace resume ${name} on the host to run it without an owner`;
+      }
+      if (owner.ownerless) return NO_OWNER_REASON;
+    }
     if (record?.wanted === "deleted" && listing.owner === "operator") {
       return `Its wanted file says deleted, but no request created ${listing.folder}, so nothing was removed. Run swamp workspace remove ${name} on the host to stop listing it`;
     }
@@ -605,6 +691,16 @@ export function createWorkspaceReconciler(
     }
     if (envRead.kind === "refused") {
       return `Its environment file ${envRead.path} is refused: ${envRead.reason}, so it is not started. Fix or remove the file to start it`;
+    }
+    if (attachedStart && record?.needsOwner() === true) {
+      if (owner.envRead.kind === "none") {
+        return `Its owner's environment file ${
+          attachedEnvFile(workspacesDir, name)
+        } is missing, so it is not started. Attach it again, or run swamp workspace resume ${name} on the host to run it without an owner`;
+      }
+      if (owner.envRead.kind === "refused") {
+        return `Its owner's environment file ${owner.envRead.path} is refused: ${owner.envRead.reason}, so it is not started. Attach it again to write a new one, or run swamp workspace resume ${name} on the host to run it without an owner`;
+      }
     }
     return null;
   };
@@ -872,13 +968,26 @@ export function createWorkspaceReconciler(
     });
 
   return {
-    begin(scan, reads, folders, envReads) {
-      apply(scan, reads, folders, envReads);
+    begin(scan, reads, folders, envReads, attached) {
+      apply(scan, reads, folders, envReads, attached);
       return served();
     },
 
-    reconcile(scan, reads, folders, envReads) {
-      apply(scan, reads, folders, envReads);
+    reconcile(scan, reads, folders, envReads, attached) {
+      apply(scan, reads, folders, envReads, attached);
+    },
+
+    needingOwner(reads) {
+      const names = new Set(
+        namesNeedingOwner(reads, (name) => known.get(name)?.record ?? null),
+      );
+      // a listed folder keeps its record across a wanted file that is gone
+      for (const [name, entry] of known) {
+        if (!reads.has(name) && entry.record?.needsOwner() === true) {
+          names.add(name);
+        }
+      }
+      return [...names].sort();
     },
 
     served,
@@ -905,6 +1014,33 @@ function envReadKey(read: WorkspaceEnvRead): string {
     case "refused":
       return `refused:${JSON.stringify([read.path, read.reason])}`;
   }
+}
+
+function attachedEnvReadKey(read: AttachedEnvRead): string {
+  switch (read.kind) {
+    case "none":
+      return "none";
+    case "found":
+      return `found:${
+        JSON.stringify(
+          Object.entries(read.env).sort(([a], [b]) =>
+            a < b ? -1 : a > b ? 1 : 0
+          ),
+        )
+      }`;
+    case "refused":
+      return `refused:${JSON.stringify([read.path, read.reason])}`;
+  }
+}
+
+function sameEnvMap(
+  a: Readonly<Record<string, string>> | null,
+  b: Readonly<Record<string, string>> | null,
+): boolean {
+  if (a === null || b === null) return a === b;
+  const names = Object.keys(a);
+  return names.length === Object.keys(b).length &&
+    names.every((name) => Object.hasOwn(b, name) && b[name] === a[name]);
 }
 
 function sameRecord(
