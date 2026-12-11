@@ -299,13 +299,15 @@ Deno.test("attached workspace: it runs with its owner's environment through host
   assertEquals("HOST_ONLY" in env, false, "the host's own environment is not");
 
   await terminal.release("edge");
+  await waitFor(async () => {
+    const status = await f.status("edge");
+    return status.state === "stopped" && status.reason === "no owner";
+  }, "stopped for want of an owner");
+  assert(port.of("edge")[0].terminated);
   await waitFor(
-    async () => (await f.status("edge")).reason === "no owner",
-    "stopped for want of an owner",
+    async () => !(await exists(attachedEnvFile(f.stateDir, "edge"))),
+    "its environment file removed",
   );
-  await waitFor(() => port.of("edge")[0].terminated, "the serve stopped");
-  assertEquals((await f.status("edge")).state, "stopped");
-  assertEquals(await exists(attachedEnvFile(f.stateDir, "edge")), false);
   await rescanned(f);
   assertEquals(port.of("edge").length, 1, "kept stopped");
 });
@@ -441,14 +443,20 @@ Deno.test("attached workspace: a restarted host runs an owned workspace again an
   await waitFor(() => first.port.of("kept").length === 1, "kept started");
   assertEquals(first.port.of("gone").length, 0);
   assertEquals(await exists(attachedEnvFile(f.stateDir, "gone")), false);
-  assertEquals((await f.status("gone")).reason, "no owner");
+  await waitFor(
+    async () => (await f.status("gone")).reason === "no owner",
+    "gone held for want of an owner",
+  );
   await first.host.shutdown();
 
   const second = await f.start();
   await waitFor(() => second.port.of("kept").length === 1, "kept again");
   await rescanned(f);
   assertEquals(second.port.of("gone").length, 0);
-  assertEquals((await f.status("gone")).reason, "no owner");
+  await waitFor(
+    async () => (await f.status("gone")).reason === "no owner",
+    "gone still held after the restart",
+  );
 });
 
 Deno.test("attached workspace: a start that cannot listen releases the owner locks it took", async () => {

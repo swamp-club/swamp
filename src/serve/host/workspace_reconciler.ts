@@ -978,10 +978,16 @@ export function createWorkspaceReconciler(
     },
 
     needingOwner(reads) {
-      return namesNeedingOwner(
-        reads,
-        (name) => known.get(name)?.record ?? null,
+      const names = new Set(
+        namesNeedingOwner(reads, (name) => known.get(name)?.record ?? null),
       );
+      // a listed folder keeps its record across a wanted file that is gone
+      for (const [name, entry] of known) {
+        if (!reads.has(name) && entry.record?.needsOwner() === true) {
+          names.add(name);
+        }
+      }
+      return [...names].sort();
     },
 
     served,
@@ -1015,7 +1021,13 @@ function attachedEnvReadKey(read: AttachedEnvRead): string {
     case "none":
       return "none";
     case "found":
-      return `found:${JSON.stringify(Object.entries(read.env).sort())}`;
+      return `found:${
+        JSON.stringify(
+          Object.entries(read.env).sort(([a], [b]) =>
+            a < b ? -1 : a > b ? 1 : 0
+          ),
+        )
+      }`;
     case "refused":
       return `refused:${JSON.stringify([read.path, read.reason])}`;
   }

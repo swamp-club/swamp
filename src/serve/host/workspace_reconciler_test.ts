@@ -1798,3 +1798,23 @@ Deno.test("createWorkspaceReconciler: one bad read of a live attached workspace'
   assert((await reasonOf(h, "mine")).includes("not valid JSON"));
   assertEquals(h.port.of("mine").length, 1);
 });
+
+Deno.test("createWorkspaceReconciler: an attached workspace whose wanted file is gone keeps its record and still needs an owner", async () => {
+  await using h = await harness({ attachedStart: true });
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", attachedRecord(folder, "2026-12-01T00:00:00Z"));
+  h.owners.set("mine", "owned");
+  h.attachedEnvReads.set("mine", OWNER_ENV);
+  await h.begin();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+
+  await Deno.remove(join(h.dir, "mine.wanted.yaml"));
+  const scan = await scanWorkspaces(h.dir);
+  assertEquals(
+    h.reconciler.needingOwner(await readWantedFiles(h.repository, scan)),
+    ["mine"],
+  );
+  await h.rescan();
+  await h.rescan();
+  assertEquals(h.observed("mine"), "ready");
+});
