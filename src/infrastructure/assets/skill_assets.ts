@@ -151,6 +151,10 @@ const BUNDLED_SKILLS: SkillInfo[] = [
     name: "swamp",
   },
   {
+    relativePath: "swamp/references/repo/references/migrate-v3.md",
+    name: "swamp",
+  },
+  {
     relativePath: "swamp/references/repo/references/namespaces.md",
     name: "swamp",
   },

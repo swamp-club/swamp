@@ -60,7 +60,7 @@ Route to the right guide based on what the user needs.
 | Combine data from several behaviors (join, group by team, look up, match) for a step        | [references/data/references/joins.md](references/data/references/joins.md)     |
 | Vaults — create, store/read secrets, expressions                                            | [references/vault/guide.md](references/vault/guide.md)                         |
 | Reports — run, configure, view, filter                                                      | [references/report/guide.md](references/report/guide.md)                       |
-| Repository — init, upgrade, datastores, sources                                             | [references/repo/guide.md](references/repo/guide.md)                           |
+| Repository — init, upgrade, datastores, migrate to v3, sources                              | [references/repo/guide.md](references/repo/guide.md)                           |
 | Extensions — create behaviors/vaults/datastores/reports/webhooks, smoke test, quality score | [references/extension/guide.md](references/extension/guide.md)                 |
 | Publishing — push extensions to registry, deprecate                                         | [references/extension-publish/guide.md](references/extension-publish/guide.md) |
 | Swamp apps — React apps, charts, capabilities, approval                                     | [references/app/guide.md](references/app/guide.md)                             |
