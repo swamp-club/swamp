@@ -66,6 +66,8 @@ export interface World {
   readonly typeName: string;
   /** SIGKILLs every Litestream sidecar started so far, as a crash would */
   killSidecars(): void;
+  /** the Litestream sidecars started so far that are still running */
+  liveSidecars(): number[];
   readonly built: { stagingDir: string; commitsDbPath: string };
   readonly records: readonly {
     partition: string;
@@ -88,6 +90,8 @@ export async function withWorld(
   fn: (world: World) => Promise<void>,
   options: {
     readonly empty?: boolean;
+    /** how long an unused sidecar lives; past a command, so only a stop ends it */
+    readonly idleMs?: number;
     /** every datastore-wide control-plane store the provider hands out */
     readonly wrapControlPlane?: (
       store: WritableDatastoreControlPlaneStore,
@@ -129,7 +133,9 @@ export async function withWorld(
       },
     },
     privateRoot: join(root, "priv"),
-    timings: TEST_TIMINGS,
+    timings: options.idleMs === undefined
+      ? TEST_TIMINGS
+      : { ...TEST_TIMINGS, idleMs: options.idleMs },
   }, { syncDeadlineMs: 10_000 });
   await using store = await v2StoreFixture(
     options.empty ? [] : [
@@ -171,6 +177,8 @@ export async function withWorld(
           }
         }
       },
+      liveSidecars: () =>
+        [...started].filter((pid) => hostLitestreamProcesses.isAlive(pid)),
       built,
       records,
       source: () => config("v2"),
