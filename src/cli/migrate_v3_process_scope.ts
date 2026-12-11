@@ -35,6 +35,8 @@ import {
 import { v3CommitsDbPath } from "../infrastructure/datastore_v3/v3_datastore.ts";
 import { v3DatastoreConfigOf } from "../infrastructure/datastore_v3/v3_repo_context.ts";
 import { resolveDatastoreConfig } from "./resolve_datastore.ts";
+import { resolveCustomProvider } from "../infrastructure/persistence/datastore_global_lock.ts";
+import { migrationLocatorOf } from "../infrastructure/datastore_v3/migration/migration_locator.ts";
 
 /** a path not created yet resolves through its nearest existing parent */
 async function canonical(path: string): Promise<string> {
@@ -58,6 +60,10 @@ function bucketKey(bucket: unknown, prefix: unknown): string | undefined {
   return `bucket|${bucket}|${(prefix ?? "").replace(/^\/+|\/+$/g, "")}`;
 }
 
+function placeKey(id: string): string {
+  return `place|${id}`;
+}
+
 async function configOf(repoDir: string): Promise<DatastoreConfig> {
   const marker = await new RepoMarkerRepository().read(
     RepoPath.create(repoDir),
@@ -71,7 +77,13 @@ async function keysOf(
 ): Promise<string[]> {
   if (isCustomDatastoreConfig(config)) {
     const key = bucketKey(config.config.bucket, config.config.prefix);
-    return key === undefined ? [] : [key];
+    if (key !== undefined) return [key];
+    // another extension's place comes only from its provider
+    const place = migrationLocatorOf(
+      await resolveCustomProvider(config),
+      config.type,
+    );
+    return place === undefined ? [] : [placeKey(place.id)];
   }
   return [`fs|${await canonical(resolve(repoDir, config.path))}`];
 }
@@ -121,7 +133,8 @@ export async function migrationProcessScope(
   const source = run?.source?.identity;
   const sourceKey = source === undefined
     ? undefined
-    : bucketKey(source.locator?.bucket, source.locator?.prefix);
+    : bucketKey(source.locator?.bucket, source.locator?.prefix) ??
+      (source.place !== undefined ? placeKey(source.place.id) : undefined);
   if (sourceKey !== undefined) datastoreKeys.add(sourceKey);
   if (run?.source === undefined && run?.v2Root !== undefined) {
     datastoreKeys.add(`fs|${await canonical(run.v2Root)}`);

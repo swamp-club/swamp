@@ -80,6 +80,7 @@ import {
   sendRequest,
 } from "./serve_request_harness.ts";
 import { DatabaseSync } from "node:sqlite";
+import { WAIT_REGISTRATION_PREFIX } from "../src/domain/workflows/signal_wait_records.ts";
 import { readModelStateDir } from "../src/infrastructure/datastore_v3/record_path_guard.ts";
 import { READ_MODEL_STATE_FILE } from "../src/infrastructure/datastore_v3/sqlite_read_model.ts";
 import { runCli, runCliRejecting, UNSET_ENV } from "./usecase_sync_fixtures.ts";
@@ -674,7 +675,7 @@ Deno.test("v3 opt-in: a repo on an empty v3 datastore moves to v2 with nothing t
   });
 });
 
-Deno.test("v3 opt-in: moving off an empty v3 datastore refuses while .swamp/_control holds control-plane keys, and leaves them in place", async () => {
+Deno.test("v3 opt-in: moving off an empty v3 datastore carries .swamp/_control to the new filesystem datastore, never dropping it", async () => {
   await withTempDir(async (dir) => {
     const repoDir = join(dir, "repo");
     await initRepo(repoDir);
@@ -685,7 +686,11 @@ Deno.test("v3 opt-in: moving off an empty v3 datastore refuses while .swamp/_con
     const token = join(repoDir, ".swamp", "_control", "tokens", "alice");
     await Deno.mkdir(join(token, ".."), { recursive: true });
     await Deno.writeTextFile(token, "{}");
-    const yaml = await Deno.readTextFile(join(repoDir, ".swamp.yaml"));
+    // a wait lives beside a v2 filesystem datastore's data, not in the repo
+    const waitKey = `${WAIT_REGISTRATION_PREFIX}run-1`;
+    const wait = join(repoDir, ".swamp", "_control", ...waitKey.split("/"));
+    await Deno.mkdir(join(wait, ".."), { recursive: true });
+    await Deno.writeTextFile(wait, "{}");
     const toV2 = await collect<DatastoreSetupEvent>(
       datastoreSetupFilesystem(
         createLibSwampContext(),
@@ -702,12 +707,14 @@ Deno.test("v3 opt-in: moving off an empty v3 datastore refuses while .swamp/_con
         },
       ),
     );
-    const refusal = errorOf(toV2) ?? "";
-    assertStringIncludes(refusal, "tokens/alice");
-    assertStringIncludes(refusal, "migration");
-    assertEquals(await Deno.readTextFile(join(repoDir, ".swamp.yaml")), yaml);
+    assertEquals(errorOf(toV2), undefined);
     assertEquals(await Deno.readTextFile(token), "{}");
-    // the refusal releases the writer lock it took
+    assertEquals(
+      await Deno.readTextFile(
+        join(dir, "v2", "_control", ...waitKey.split("/")),
+      ),
+      "{}",
+    );
     const release = await acquireV3WriterLock(join(dir, "first"), {
       maxWaitMs: 0,
     });

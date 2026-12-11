@@ -85,4 +85,20 @@ export interface DatastoreProvider {
    * reads the bucket layout's v2 index keys through fetchContent
    */
   holdsV2Data?(datastorePath: string): Promise<boolean>;
+
+  /**
+   * a credential-free place for migrate-v3: `id` is `/`-separated segments,
+   * widest first, so a datastore nested in another has an id it prefixes
+   */
+  migrationLocator?(): MigrationLocator;
+
+  /** this config moved to `to`'s place; only `to`'s keys may change */
+  migrationTargetConfig?(
+    to: Readonly<Record<string, string>>,
+  ): Record<string, unknown>;
+}
+
+export interface MigrationLocator {
+  readonly id: string;
+  readonly display: string;
 }

@@ -764,3 +764,35 @@ Deno.test("BucketFreeze.release: a provider loaded as an extension keeps its loc
     }
   });
 });
+
+Deno.test("holdBucketFreeze: a bridged datastore whose lock can't be retained refuses before any lock, and one whose lock can is frozen", async () => {
+  await withBucket(async (deps) => {
+    const { replicaTarget: _t, replicaPaths: _p, ...bridged } = deps.provider as
+      & DatastoreProvider
+      & Record<string, unknown>;
+    const noRetain = {
+      ...bridged,
+      createLock: (path: string, options?: Record<string, unknown>) => {
+        const { retain: _r, ...lock } = deps.provider.createLock(
+          path,
+          options,
+        ) as unknown as Record<string, unknown>;
+        return lock;
+      },
+    } as unknown as DatastoreProvider;
+    await assertRejects(
+      () => holdBucketFreeze({ ...deps, provider: noRetain }),
+      FreezeRefusedError,
+      "a lock that can be retained",
+    );
+    assertEquals(await exists(lockFile(deps.root)), false);
+    assertEquals(deps.markerStore.records.has(MARKER), false);
+
+    await using freeze = await holdBucketFreeze({
+      ...deps,
+      provider: bridged as unknown as DatastoreProvider,
+    });
+    assertEquals(deps.markerStore.records.has(MARKER), true);
+    await freeze.release();
+  });
+});

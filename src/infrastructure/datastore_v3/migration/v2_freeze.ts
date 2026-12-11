@@ -402,7 +402,8 @@ function keysOverlap(a: string, b: string): boolean {
   const [kindA, baseA, pathA] = keyParts(a);
   const [kindB, baseB, pathB] = keyParts(b);
   if (kindA !== kindB || baseA !== baseB) return false;
-  const sep = kindA === "bucket" ? "/" : SEPARATOR;
+  // only a filesystem key holds an OS path; every other kind is /-separated
+  const sep = kindA === "fs" ? SEPARATOR : "/";
   const within = (inner: string, outer: string) =>
     outer === "" || inner === outer || inner.startsWith(outer + sep);
   return within(pathA, pathB) || within(pathB, pathA);

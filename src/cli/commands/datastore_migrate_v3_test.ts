@@ -108,6 +108,8 @@ async function withBucketRepo(
     namespace?: string;
     rootData?: boolean;
     noBucket?: boolean;
+    /** names its place itself, as an extension with no bucket does */
+    place?: boolean;
   } = {},
 ): Promise<void> {
   const typeName = `test-bucket-${crypto.randomUUID()}`;
@@ -168,6 +170,14 @@ async function withBucketRepo(
           datastoreControlPlaneStore: () =>
             remote.datastoreControlPlaneStore!(),
           listNamespaces: () => Promise.resolve(provider.namespaces ?? []),
+          ...(provider.place
+            ? {
+              migrationLocator: () => ({
+                id: "test:host/db/t/a",
+                display: "test://host/db a",
+              }),
+            }
+            : {}),
         }) as never,
     });
     const markerPath = join(store.repoDir, ".swamp.yaml");
@@ -211,7 +221,7 @@ Deno.test("datastore migrate-v3: rehearse reads a bucket datastore through its p
     await assertRejects(
       () => migrateV3(["cutover", "--target", join(repoDir, "v3"), ...common]),
       Error,
-      "needs --to-prefix",
+      "needs --to",
     );
   });
 });
@@ -322,9 +332,26 @@ Deno.test("datastore migrate-v3: a bucket config that names no bucket refuses", 
           repoDir,
         ]),
       Error,
-      "config has no bucket set",
+      "its config names no bucket, and its extension declares no migrationLocator()",
     );
   }, { noBucket: true });
+});
+
+Deno.test("datastore migrate-v3: an extension that names its own place rehearses with no bucket, and the run records that place", async () => {
+  await withBucketRepo(async (repoDir) => {
+    const common = ["--repo-dir", repoDir, "--run", "place-run"];
+    await migrateV3(["rehearse", "--target", join(repoDir, "v3"), ...common]);
+    const run = JSON.parse(
+      await Deno.readTextFile(
+        join(repoDir, ".swamp", "migrate-v3", "place-run", "run.json"),
+      ),
+    );
+    assertEquals(run.source.identity.place, {
+      id: "test:host/db/t/a",
+      display: "test://host/db a",
+    });
+    assertEquals(run.source.identity.locator, undefined);
+  }, { noBucket: true, place: true });
 });
 
 Deno.test("datastore migrate-v3: a namespace's migration refuses while the bucket root holds v2 data of its own", async () => {
@@ -431,7 +458,56 @@ Deno.test("datastore migrate-v3: finish refuses a run that switched no bucket da
         ...common,
       ]),
     Error,
-    "for a bucket datastore",
+    "for an extension datastore",
+  );
+});
+
+Deno.test("datastore migrate-v3: a filesystem datastore whose directories list is a default setup wrote rehearses, and a custom list still refuses", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+  ]);
+  const shipped = [
+    "definitions-evaluated",
+    "workflows-evaluated",
+    "data",
+    "outputs",
+    "workflow-runs",
+    "secrets",
+    "bundles",
+    "vault-bundles",
+    "audit",
+    "telemetry",
+    "logs",
+    "files",
+  ];
+  const write = (directories: string[]) =>
+    new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+      swampVersion: "test",
+      initializedAt: new Date(0).toISOString(),
+      datastore: {
+        type: "filesystem",
+        path: store.datastoreRoot,
+        directories,
+      },
+    } as never);
+  const rehearse = (run: string) =>
+    migrateV3([
+      "rehearse",
+      "--target",
+      join(store.repoDir, `v3-${run}`),
+      "--repo-dir",
+      store.repoDir,
+      "--run",
+      run,
+    ]);
+  // the first list setup ever wrote, in another order
+  await write([...shipped].reverse());
+  await rehearse("first");
+  await write([...shipped, "my-own"]);
+  await assertRejects(
+    () => rehearse("custom"),
+    Error,
+    "directories or exclude",
   );
 });
 

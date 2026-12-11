@@ -1,0 +1,185 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals, assertThrows } from "@std/assert";
+import type { CustomDatastoreConfig } from "../../../domain/datastore/datastore_config.ts";
+import type { DatastoreProvider } from "../../../domain/datastore/datastore_provider.ts";
+import {
+  locatorsOverlap,
+  migrationLocatorOf,
+  migrationTargetConfig,
+} from "./migration_locator.ts";
+
+const s3 = (bucket: string, prefix: string, endpoint?: string) =>
+  ({
+    replicaTarget: () => ({
+      type: "s3",
+      bucket,
+      prefix,
+      ...(endpoint !== undefined ? { endpoint } : {}),
+    }),
+    replicaPaths: () => ({}),
+  }) as unknown as DatastoreProvider;
+
+const bridged = (members: Partial<DatastoreProvider>) =>
+  members as unknown as DatastoreProvider;
+
+const mongoSource = {
+  type: "@keeb/mongodb-datastore",
+  config: {
+    uri: "mongodb://h",
+    username: "swamp",
+    tenantId: "t",
+    namespace: "a",
+  },
+  datastorePath: "/ds",
+} as unknown as CustomDatastoreConfig;
+
+Deno.test("migrationLocatorOf: a bucket's place comes from its replica target, shown as v2 readers name it, with the endpoint as one segment", () => {
+  assertEquals(
+    migrationLocatorOf(s3("b", "team/v2", "http://minio:9000"), "t"),
+    {
+      id: "s3:http%3A%2F%2Fminio%3A9000/b/team/v2",
+      display: "s3://b/team/v2",
+    },
+  );
+  assertEquals(migrationLocatorOf(s3("b", ""), "t")?.display, "s3://b");
+});
+
+Deno.test("migrationLocatorOf: an extension's own place is used, a malformed one refused, and none is undefined", () => {
+  const place = { id: "mongodb:h/db/t/a", display: "mongodb://h/db" };
+  assertEquals(
+    migrationLocatorOf(bridged({ migrationLocator: () => place }), "t"),
+    place,
+  );
+  for (const bad of [{ id: "a//b", display: "x" }, { id: "a", display: "" }]) {
+    assertThrows(
+      () => migrationLocatorOf(bridged({ migrationLocator: () => bad }), "t"),
+      Error,
+      "no usable place",
+    );
+  }
+  assertEquals(migrationLocatorOf(bridged({}), "t"), undefined);
+});
+
+Deno.test("locatorsOverlap: the same place or one nested in the other overlaps; siblings and a shared name prefix do not", () => {
+  const at = (id: string) => ({ id, display: id });
+  assertEquals(locatorsOverlap(at("s3:/b/v2"), at("s3:/b/v2")), true);
+  assertEquals(locatorsOverlap(at("s3:/b"), at("s3:/b/v3")), true);
+  assertEquals(locatorsOverlap(at("s3:/b/v3/x"), at("s3:/b/v3")), true);
+  assertEquals(locatorsOverlap(at("s3:/b/v2"), at("s3:/b/v3")), false);
+  assertEquals(locatorsOverlap(at("s3:/b/v2"), at("s3:/b/v20")), false);
+  assertEquals(locatorsOverlap(at("m:h/db/t/a"), at("m:h/db/t/b")), false);
+});
+
+Deno.test("migrationTargetConfig: a bucket keeps v2's type and config with the prefix replaced; a v2 with no prefix needs a new bucket, an empty prefix needs one too, and another key is refused (swamp-club#5512)", () => {
+  const source = {
+    type: "@swamp/s3-datastore",
+    config: { bucket: "b", prefix: "v2", region: "eu-west-1" },
+    datastorePath: "/ds",
+  } as unknown as CustomDatastoreConfig;
+  const provider = s3("b", "v2");
+  assertEquals(migrationTargetConfig(source, { prefix: "v3" }, provider), {
+    ...source,
+    config: { bucket: "b", prefix: "v3", region: "eu-west-1" },
+    format: 3,
+  });
+  assertEquals(
+    migrationTargetConfig(source, { bucket: "other", prefix: "" }, provider)
+      .config,
+    { bucket: "other", prefix: "", region: "eu-west-1" },
+  );
+  assertThrows(
+    () => migrationTargetConfig(source, { prefix: "/" }, provider),
+    Error,
+    "only with --to-bucket",
+  );
+  assertThrows(
+    () => migrationTargetConfig(source, { namespace: "b" }, provider),
+    Error,
+    "bucket and prefix only",
+  );
+  const bare = { ...source, config: { bucket: "b" } } as CustomDatastoreConfig;
+  assertThrows(
+    () => migrationTargetConfig(bare, { prefix: "v3" }, provider),
+    Error,
+    "--to-bucket",
+  );
+  assertEquals(
+    migrationTargetConfig(bare, { bucket: "new", prefix: "v3" }, provider)
+      .config,
+    { bucket: "new", prefix: "v3" },
+  );
+});
+
+Deno.test("migrationTargetConfig: an extension moves its own config, and may change only the keys --to named, never to the same place", () => {
+  const moving = (result: Record<string, unknown>) =>
+    bridged({ migrationTargetConfig: () => result });
+  assertEquals(
+    migrationTargetConfig(
+      mongoSource,
+      { namespace: "b" },
+      moving({ ...mongoSource.config, namespace: "b" }),
+    ),
+    {
+      ...mongoSource,
+      config: { ...mongoSource.config, namespace: "b" },
+      format: 3,
+    },
+  );
+  assertThrows(
+    () =>
+      migrationTargetConfig(
+        mongoSource,
+        { namespace: "b" },
+        moving({ ...mongoSource.config, namespace: "b", username: "root" }),
+      ),
+    Error,
+    "changed username, which --to did not name",
+  );
+  assertThrows(
+    () =>
+      migrationTargetConfig(
+        mongoSource,
+        { namespace: "a" },
+        moving({ ...mongoSource.config }),
+      ),
+    Error,
+    "names the datastore being migrated",
+  );
+  assertThrows(
+    () =>
+      migrationTargetConfig(
+        mongoSource,
+        { shard: "x" },
+        bridged({
+          migrationTargetConfig: () => {
+            throw new Error("accepts namespace, tenantId, database");
+          },
+        }),
+      ),
+    Error,
+    "accepts namespace, tenantId, database",
+  );
+  assertThrows(
+    () => migrationTargetConfig(mongoSource, { namespace: "b" }, bridged({})),
+    Error,
+    "declares no migrationTargetConfig()",
+  );
+});

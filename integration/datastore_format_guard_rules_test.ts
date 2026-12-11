@@ -124,6 +124,8 @@ const GUARDED_PINNED = [
   // the bucket migration's freeze: its caller resolved the v2 datastore behind
   // the guard, and the freeze's own marker refuses v2 clients
   "src/infrastructure/datastore_v3/migration/bucket_freeze.ts:refuseHeldModelLocks",
+  // whether a bridged datastore's lock can be kept; the freeze opens it next
+  "src/infrastructure/datastore_v3/migration/bucket_freeze.ts:refuseExtension",
   "src/infrastructure/datastore_v3/migration/bucket_freeze.ts:takeLock",
   // frees only the v2 locks a switch recorded under its own nonces
   "src/infrastructure/datastore_v3/migration/bucket_switch.ts:releaseRecorded",
@@ -178,6 +180,8 @@ const GUARDED_PINNED = [
   // takes no lock and writes no datastore state; every read it makes runs the
   // strict format read first, and the freeze checks the marker before it writes
   "src/cli/commands/datastore_migrate_v3.ts:bucketContext (x3)",
+  // an extension's place, for the scan; migrate-v3 resolved this config already
+  "src/cli/migrate_v3_process_scope.ts:keysOf",
   // resolves the v3 target's provider for the seed and switch, which the
   // freeze guards; it opens nothing of its own
   "src/cli/commands/datastore_migrate_v3.ts:migrateCommand (x3)",

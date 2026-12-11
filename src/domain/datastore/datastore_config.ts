@@ -52,6 +52,61 @@ export const DEFAULT_DATASTORE_SUBDIRS = [
   "files",
 ] as const;
 
+const FIRST_SHIPPED_SUBDIRS = [
+  "definitions-evaluated",
+  "workflows-evaluated",
+  "data",
+  "outputs",
+  "workflow-runs",
+  "secrets",
+  "bundles",
+  "vault-bundles",
+  "audit",
+  "telemetry",
+  "logs",
+  "files",
+];
+
+/**
+ * every default list setup has written into .swamp.yaml, so a config holding
+ * one still means "the defaults" after the list changes
+ */
+const SHIPPED_DEFAULT_SUBDIR_LISTS: readonly (readonly string[])[] = [
+  FIRST_SHIPPED_SUBDIRS,
+  [
+    ...FIRST_SHIPPED_SUBDIRS,
+    "driver-bundles",
+    "datastore-bundles",
+    "report-bundles",
+  ],
+  [...FIRST_SHIPPED_SUBDIRS, "driver-bundles", "report-bundles"],
+  [
+    ...FIRST_SHIPPED_SUBDIRS,
+    "driver-bundles",
+    "report-bundles",
+    "auto-definitions",
+  ],
+  [
+    ...FIRST_SHIPPED_SUBDIRS,
+    "driver-bundles",
+    "report-bundles",
+    "auto-definitions",
+    "config",
+  ],
+  DEFAULT_DATASTORE_SUBDIRS,
+];
+
+/** absent, or equal as a set to a default list setup once wrote */
+export function isDefaultDatastoreDirectories(
+  directories: readonly string[] | undefined,
+): boolean {
+  if (directories === undefined) return true;
+  const given = new Set(directories);
+  return SHIPPED_DEFAULT_SUBDIR_LISTS.some((list) =>
+    list.length === given.size && list.every((dir) => given.has(dir))
+  );
+}
+
 /** where waiters for a per-behavior lock queue on a v3 filesystem datastore */
 export const LOCK_QUEUES_DIR = "lock-queues";
 

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { CustomDatastoreConfig } from "../src/domain/datastore/datastore_config.ts";
 import {
   assert,
   assertEquals,
@@ -222,6 +223,48 @@ Deno.test({
       );
       assertStringIncludes(refused.message, "run-0001");
       assertEquals(await bucketState(world), before);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: with no bucket in either config, a target whose place overlaps v2's is refused before any write, and with no place at all it is refused too",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      const at = (id: string) => ({ id, display: id });
+      const unbucketed = (config: CustomDatastoreConfig) => ({
+        ...config,
+        config: { namespace: "x" },
+      });
+      for (
+        const [source, target] of [
+          ["mongodb:h/db/t/a", "mongodb:h/db/t/a"],
+          ["mongodb:h/db/t", "mongodb:h/db/t/a"],
+        ] as const
+      ) {
+        const refused = await assertRejects(
+          () =>
+            world.seed({
+              source: unbucketed(world.source()),
+              target: unbucketed(world.target("v3")),
+              places: { source: at(source), target: at(target) },
+            }),
+          V3SeedRefusedError,
+        );
+        assertStringIncludes(refused.message, "overlap");
+      }
+      await assertRejects(
+        () =>
+          world.seed({
+            source: unbucketed(world.source()),
+            target: unbucketed(world.target("v3")),
+          }),
+        V3SeedRefusedError,
+        "names no bucket",
+      );
+      assertEquals(await bucketState(world), { control: [], chunks: [] });
     });
   },
 });

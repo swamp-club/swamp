@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { locatorsOverlap, type MigrationLocator } from "./migration_locator.ts";
 import { dirname, join, SEPARATOR } from "@std/path";
 import type { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
@@ -100,6 +101,11 @@ export interface V3SeedInput {
   readonly target: CustomDatastoreConfig;
   /** the v2 datastore being migrated, so a target inside it is refused */
   readonly source: CustomDatastoreConfig;
+  /** where each is, for a backend whose config names no bucket */
+  readonly places?: {
+    readonly source: MigrationLocator;
+    readonly target: MigrationLocator;
+  };
   readonly built: {
     readonly stagingDir: string;
     readonly commitsDbPath: string;
@@ -196,13 +202,14 @@ export async function seedV3BucketDatastore(
 ): Promise<V3SeedResult> {
   const { target, seedId, signal } = input;
   const namespace = namespaceOf(target);
-  refuseNestedTarget(input.source, target);
+  refuseNestedTarget(input.source, target, input.places);
   await Deno.mkdir(input.seedDir, { recursive: true, mode: 0o700 });
   const prior = await readV3SeedProgress(input.seedDir);
-  const configSha256 = digestOf({
-    bucket: target.config.bucket,
-    prefix: target.config.prefix,
-  });
+  const configSha256 = digestOf(
+    target.config.bucket === undefined && input.places !== undefined
+      ? { place: input.places.target.id }
+      : { bucket: target.config.bucket, prefix: target.config.prefix },
+  );
   if (prior !== undefined && prior.seedId !== seedId) {
     throw markErrorPaths(
       new V3SeedRefusedError(
@@ -399,6 +406,7 @@ function namespaceOf(config: CustomDatastoreConfig): string | undefined {
 function refuseNestedTarget(
   source: CustomDatastoreConfig,
   target: CustomDatastoreConfig,
+  places?: V3SeedInput["places"],
 ): void {
   const bucketOf = (c: CustomDatastoreConfig) => c.config.bucket;
   const prefixOf = (c: CustomDatastoreConfig) =>
@@ -407,6 +415,17 @@ function refuseNestedTarget(
       : "";
   const sourceBucket = bucketOf(source);
   const targetBucket = bucketOf(target);
+  if (
+    (typeof sourceBucket !== "string" || typeof targetBucket !== "string") &&
+    places !== undefined
+  ) {
+    if (locatorsOverlap(places.source, places.target)) {
+      throw new V3SeedRefusedError(
+        `The v3 target ${places.target.display} and the v2 datastore ${places.source.display} overlap, so v2 would read v3 back as its own; move v3 elsewhere. Nothing was changed.`,
+      );
+    }
+    return;
+  }
   if (typeof sourceBucket !== "string" || typeof targetBucket !== "string") {
     throw new V3SeedRefusedError(
       `The ${target.type} config names no bucket, so swamp cannot tell whether the v3 target lies inside the v2 datastore. Nothing was changed.`,

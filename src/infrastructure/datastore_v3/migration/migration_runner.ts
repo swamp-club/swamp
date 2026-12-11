@@ -80,7 +80,10 @@ import {
   restoreMarker,
 } from "./bucket_freeze.ts";
 import type { DatastoreSyncService } from "../../../domain/datastore/datastore_sync_service.ts";
-import type { DatastoreProvider } from "../../../domain/datastore/datastore_provider.ts";
+import type {
+  DatastoreProvider,
+  MigrationLocator,
+} from "../../../domain/datastore/datastore_provider.ts";
 import { V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION } from "../../../domain/datastore/v3_hosting.ts";
 import {
   type BucketSwitchRecord,
@@ -126,6 +129,8 @@ export interface BucketSourceIdentity {
   readonly datastorePath: string;
   /** which bucket; a bucket extension's datastorePath is the checkout's, so it can't tell two apart */
   readonly locator?: BucketLocator;
+  /** where any extension's datastore is, from its provider; compared before locator */
+  readonly place?: MigrationLocator;
 }
 
 /** where a bucket is, from its provider config; never a credential */
@@ -2084,16 +2089,23 @@ export async function revertBucketRun(
     );
   }
   const recorded = run.source!.identity;
-  if (recorded.locator === undefined || deps.identity.locator === undefined) {
+  const byPlace = recorded.place !== undefined &&
+    deps.identity.place !== undefined;
+  if (
+    !byPlace &&
+    (recorded.locator === undefined || deps.identity.locator === undefined)
+  ) {
     throw new MigrationRefusedError(
-      `Migration run ${run.runId} can't tell which bucket it froze: ${
-        recorded.locator === undefined ? "the run" : "this repository's config"
-      } names no bucket. Nothing was changed.`,
+      `Migration run ${run.runId} can't tell which datastore it froze: ${
+        recorded.locator === undefined && recorded.place === undefined
+          ? "the run"
+          : "this repository's config"
+      } names no place. Nothing was changed.`,
     );
   }
   if (
-    JSON.stringify(sortedIdentity(recorded)) !==
-      JSON.stringify(sortedIdentity(deps.identity))
+    JSON.stringify(sortedIdentity(recorded, byPlace)) !==
+      JSON.stringify(sortedIdentity(deps.identity, byPlace))
   ) {
     throw new MigrationRefusedError(
       `Migration run ${run.runId} froze ${
@@ -2170,7 +2182,15 @@ export async function revertBucketRun(
   return { runId: run.runId, restored: [], finishedCutover: true };
 }
 
-function sortedIdentity(identity: BucketSourceIdentity) {
+function sortedIdentity(identity: BucketSourceIdentity, byPlace: boolean) {
+  if (byPlace) {
+    return {
+      datastoreType: identity.datastoreType,
+      namespace: identity.namespace ?? null,
+      datastorePath: identity.datastorePath,
+      place: identity.place?.id ?? null,
+    };
+  }
   return {
     datastoreType: identity.datastoreType,
     namespace: identity.namespace ?? null,
@@ -2184,7 +2204,9 @@ function sortedIdentity(identity: BucketSourceIdentity) {
 
 function describeIdentity(identity: BucketSourceIdentity): string {
   return `${identity.datastoreType} ${
-    identity.locator === undefined
+    identity.place !== undefined
+      ? identity.place.display
+      : identity.locator === undefined
       ? identity.datastorePath
       : `${identity.locator.bucket}${
         identity.locator.prefix ? `/${identity.locator.prefix}` : ""

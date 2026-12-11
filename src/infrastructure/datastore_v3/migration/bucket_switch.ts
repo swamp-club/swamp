@@ -26,8 +26,16 @@ import { RepoMarkerRepository } from "../../persistence/repo_marker_repository.t
 import { replicaRootOf } from "../litestream/replica_setting.ts";
 import {
   assertV3BucketHost,
+  v3BridgedReplicaRoot,
   v3BucketLocalRoot,
 } from "../v3_datastore_binding.ts";
+import { datastoreWriterLeaseStore } from "../datastore_writer_lease_store.ts";
+import { readReplicaIdentity } from "../litestream/replica_bridge.ts";
+import {
+  type MigrationLocator,
+  migrationLocatorOf,
+  migrationTargetConfig,
+} from "./migration_locator.ts";
 import {
   type BucketCutOverDeps,
   bucketCutOverToBuilt,
@@ -51,7 +59,6 @@ import { stagedCommitsDbPath } from "./v3_target_builder.ts";
 import { MAX_RETAIN_TTL_MS } from "../../../domain/datastore/distributed_lock.ts";
 import { markErrorPaths, UserError } from "../../../domain/errors.ts";
 import { getSwampLogger } from "../../logging/logger.ts";
-import { resolveV3ProviderReplica } from "../litestream/replica_target_resolver.ts";
 import { clearV3SeedMarker, restoreV3SeedMarker } from "../v3_bucket_setup.ts";
 import {
   type BucketFreeze,
@@ -206,17 +213,15 @@ export function movedToOf(
   provider: DatastoreProvider,
   datastoreType: string,
 ): string {
-  const target = resolveV3ProviderReplica(provider, datastoreType);
-  if (target.type === "file") {
+  const located = migrationLocatorOf(provider, datastoreType);
+  if (located === undefined) {
     throw new UserError(
-      `The ${datastoreType} datastore keeps its data in a directory, not a ` +
-        "bucket, so v2 readers could not be told where it moved. Nothing " +
-        "was changed.",
+      `The ${datastoreType} datastore can't say where it keeps its data ` +
+        "(no migrationLocator()), so v2 readers could not be told where it " +
+        "moved. Nothing was changed.",
     );
   }
-  const scheme = target.type === "s3" ? "s3" : "gs";
-  const prefix = target.path.replace(/^\/+|\/+$/g, "");
-  return `${scheme}://${target.bucket}${prefix === "" ? "" : `/${prefix}`}`;
+  return located.display;
 }
 
 /**
@@ -571,43 +576,8 @@ function messageOf(error: unknown): string {
 }
 
 /** where a bucket run moves v2 to: the same type and credentials, another prefix */
-export interface BucketSwitchTarget {
-  /** absent keeps v2's bucket; needed when v2 has no prefix to stand beside */
-  readonly bucket?: string;
-  readonly prefix: string;
-}
-
-/** the v3 config a bucket run switches to: v2's own with bucket and prefix replaced */
-export function bucketTargetConfig(
-  source: CustomDatastoreConfig,
-  to: BucketSwitchTarget,
-): CustomDatastoreConfig {
-  const config = source.config as Record<string, unknown>;
-  const sourcePrefix = typeof config.prefix === "string"
-    ? config.prefix.replace(/^\/+|\/+$/g, "")
-    : "";
-  if (to.bucket === undefined && sourcePrefix === "") {
-    throw new UserError(
-      `The ${source.type} datastore has no prefix, so every prefix in its ` +
-        "bucket lies inside it: name a new bucket with --to-bucket. Nothing " +
-        "was changed.",
-    );
-  }
-  if (to.prefix.replace(/^\/+|\/+$/g, "") === "" && to.bucket === undefined) {
-    throw new UserError(
-      "--to-prefix may be empty only with --to-bucket. Nothing was changed.",
-    );
-  }
-  return {
-    ...source,
-    config: {
-      ...config,
-      ...(to.bucket !== undefined ? { bucket: to.bucket } : {}),
-      prefix: to.prefix,
-    },
-    format: V3_DATASTORE_FORMAT,
-  };
-}
+/** the --to pairs: a bucket's prefix and bucket, or another backend's own keys */
+export type BucketSwitchTarget = Readonly<Record<string, string>>;
 
 /**
  * refuses unless .swamp.yaml itself names the datastore the run froze, with no
@@ -616,6 +586,7 @@ export function bucketTargetConfig(
 export async function assertRepoNamesSource(
   repoDir: string,
   source: CustomDatastoreConfig,
+  placeKeys: readonly string[] = [],
 ): Promise<void> {
   if (Deno.env.get("SWAMP_DATASTORE")) {
     throw new UserError(
@@ -635,7 +606,8 @@ export async function assertRepoNamesSource(
   if (
     raw === undefined || raw === null || fields === undefined ||
     raw.type !== source.type || fields.bucket !== config.bucket ||
-    trim(fields.prefix) !== trim(config.prefix)
+    trim(fields.prefix) !== trim(config.prefix) ||
+    placeKeys.some((key) => fields[key] !== config[key])
   ) {
     throw new UserError(
       ".swamp.yaml does not itself name the datastore being migrated (an override, or a config the resolver changed), so the switch could not point it at v3. Nothing was changed.",
@@ -664,10 +636,7 @@ async function switchRepoToBucket(
     );
   }
   const current = previous as unknown as Record<string, unknown>;
-  const located = {
-    ...(to.bucket !== undefined ? { bucket: to.bucket } : {}),
-    prefix: to.prefix,
-  };
+  const located = { ...to };
   // an older type keeps bucket and prefix beside type, not under config
   const nested = typeof current.config === "object" && current.config !== null;
   marker.datastore = (nested
@@ -773,7 +742,7 @@ function switchDepsOf(
   frozen: V2BucketFreezePoint,
   nonce: string,
 ): BucketSwitchDeps {
-  const target = bucketTargetConfig(context.source, to);
+  const target = migrationTargetConfig(context.source, to, context.v2.provider);
   const runDir = runDirOf(context.repoDir, context.runId);
   return {
     run: runAccessOf(context.repoDir, context.runId),
@@ -816,10 +785,19 @@ async function setAsideBucketCopy(
   provider: DatastoreProvider,
   datastoreType: string,
 ): Promise<void> {
-  // migration needs a replica target; a bridged datastore is refused here
-  const direct = assertV3BucketHost(provider, datastoreType) ??
-    resolveV3ProviderReplica(provider, datastoreType);
-  const root = v3BucketLocalRoot(repoDir, replicaRootOf(direct).value);
+  const direct = assertV3BucketHost(provider, datastoreType);
+  let replicaRoot: string;
+  if (direct !== undefined) {
+    replicaRoot = replicaRootOf(direct).value;
+  } else {
+    // read, never minted: a target that never named itself has no local copy
+    const identity = await readReplicaIdentity(
+      datastoreWriterLeaseStore(provider, datastoreType),
+    );
+    if (identity === undefined) return;
+    replicaRoot = v3BridgedReplicaRoot(datastoreType, identity);
+  }
+  const root = v3BucketLocalRoot(repoDir, replicaRoot);
   try {
     await Deno.stat(root);
   } catch (error) {
@@ -842,6 +820,26 @@ export interface BucketCutOverReport {
   readonly damage: V2DamageReport;
 }
 
+/** both places, or none: a bucket's nesting is read from its config */
+function placesOf(
+  v2Provider: DatastoreProvider,
+  v3Provider: DatastoreProvider,
+  source: CustomDatastoreConfig,
+  target: CustomDatastoreConfig,
+): { places?: { source: MigrationLocator; target: MigrationLocator } } {
+  if (
+    typeof source.config.bucket === "string" &&
+    typeof target.config.bucket === "string"
+  ) {
+    return {};
+  }
+  const from = migrationLocatorOf(v2Provider, source.type);
+  const to = migrationLocatorOf(v3Provider, target.type);
+  return from !== undefined && to !== undefined
+    ? { places: { source: from, target: to } }
+    : {};
+}
+
 /** fails before the switch with v2 reopened, and after it with the switch rolled back */
 export async function bucketCutOver(
   setup: MigrationSetup,
@@ -860,8 +858,16 @@ export async function bucketCutOver(
   },
   options: { readonly signal: AbortSignal },
 ): Promise<BucketCutOverReport> {
-  const target = bucketTargetConfig(input.context.source, input.to);
-  await assertRepoNamesSource(setup.repoDir, input.context.source);
+  const target = migrationTargetConfig(
+    input.context.source,
+    input.to,
+    input.context.v2.provider,
+  );
+  await assertRepoNamesSource(
+    setup.repoDir,
+    input.context.source,
+    Object.keys(input.to),
+  );
   const seedDir = join(runDirOf(setup.repoDir, setup.runId), "seed");
   // a retry resumes its own seed; two clones' runs never share one
   const seedId = (await readV3SeedProgress(seedDir))?.seedId ??
@@ -896,6 +902,12 @@ export async function bucketCutOver(
       seedDir,
       target,
       source: input.context.source,
+      ...placesOf(
+        input.context.v2.provider,
+        input.v3Provider,
+        input.context.source,
+        target,
+      ),
       built: {
         stagingDir: built.stagingDir,
         commitsDbPath: stagedCommitsDbPath(built.stagingDir),

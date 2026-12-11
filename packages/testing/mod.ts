@@ -165,6 +165,7 @@ export type {
   LocalSyncState,
   LockInfo,
   LockOptions,
+  MigrationLocator,
   RemoteIndexEntry,
   RemoteIndexOptions,
   RemoteIndexSnapshot,

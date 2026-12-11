@@ -56,6 +56,11 @@ import {
 } from "../../infrastructure/datastore_v3/migration/migration_runner.ts";
 import type { CustomDatastoreConfig } from "../../domain/datastore/datastore_config.ts";
 import { missingMigrationReadMembers } from "../../domain/datastore/datastore_sync_service.ts";
+import { isDefaultDatastoreDirectories } from "../../domain/datastore/datastore_config.ts";
+import {
+  migrationLocatorOf,
+  migrationTargetConfig,
+} from "../../infrastructure/datastore_v3/migration/migration_locator.ts";
 import { resolveCustomProvider } from "../../infrastructure/persistence/datastore_global_lock.ts";
 import { ensureDir } from "@std/fs";
 import { scopedSwampScan } from "../migrate_v3_process_scope.ts";
@@ -63,7 +68,6 @@ import { verifySwitchedMigration } from "../../infrastructure/datastore_v3/migra
 import {
   bucketCutOver,
   type BucketSwitchDeps,
-  bucketTargetConfig,
   finishMigration,
 } from "../../infrastructure/datastore_v3/migration/bucket_switch.ts";
 import type { seedV3BucketDatastore } from "../../infrastructure/datastore_v3/migration/v3_bucket_seed.ts";
@@ -104,8 +108,11 @@ async function migrationSetup(
   if (config.format === 3) {
     throw new UserError("This repository's datastore is already v3.");
   }
+  // setup writes the default list out, so a list equal to one is no custom set
+  const customDirs = !isDefaultDatastoreDirectories(config.directories) ||
+    (config.exclude !== undefined && config.exclude.length > 0);
   if (isCustomDatastoreConfig(config)) {
-    if (config.directories || config.exclude) {
+    if (customDirs) {
       throw new UserError(
         "migrate-v3 does not move a datastore with directories or exclude set. Nothing was changed.",
       );
@@ -137,7 +144,7 @@ async function migrationSetup(
       "--full-read reads a bucket datastore in full; this repository's datastore is a filesystem one. Nothing was changed.",
     );
   }
-  if (config.namespace || config.directories || config.exclude) {
+  if (config.namespace || customDirs) {
     throw new UserError(
       "migrate-v3 does not move a datastore with a namespace, directories or exclude set.",
     );
@@ -217,9 +224,10 @@ async function bucketContext(
     );
   }
   const locator = bucketLocatorOf(config.config);
-  if (locator === undefined) {
+  const place = migrationLocatorOf(provider, config.type);
+  if (locator === undefined && place === undefined) {
     throw new UserError(
-      `The ${config.type} datastore config has no bucket set, and migrate-v3 needs it to know which bucket a run froze. Set it and run the command again. Nothing was changed.`,
+      `migrate-v3 can't tell where the ${config.type} datastore keeps its data: its config names no bucket, and its extension declares no migrationLocator(). Update the extension and run the command again. Nothing was changed.`,
     );
   }
   const markerStore = store as BucketRevertDeps["markerStore"];
@@ -230,7 +238,8 @@ async function bucketContext(
       datastoreType: config.type,
       ...(config.namespace ? { namespace: config.namespace } : {}),
       datastorePath: config.datastorePath,
-      locator,
+      ...(locator !== undefined ? { locator } : {}),
+      ...(place !== undefined ? { place } : {}),
     },
     cacheRoot,
     listNamespaces: (path) => provider.listNamespaces!(path),
@@ -238,6 +247,46 @@ async function bucketContext(
     repoDir,
     datastorePath: config.datastorePath,
   };
+}
+
+/**
+ * the --to pairs with --to-prefix and --to-bucket folded in; undefined when
+ * none was given
+ */
+function migrationToOf(
+  options: AnyOptions,
+): Record<string, string> | undefined {
+  const to: Record<string, string> = {};
+  const put = (key: string, value: string, given: string) => {
+    if (key === "" || key in to) {
+      throw new UserError(
+        `${given} ${
+          key === "" ? "names no key" : `names ${key} twice`
+        }. Nothing was changed.`,
+      );
+    }
+    to[key] = value;
+  };
+  for (const pair of (options.to ?? []) as unknown[]) {
+    const text = String(pair);
+    const at = text.indexOf("=");
+    if (at < 0) {
+      throw new UserError(
+        `--to takes key=value, not ${text}. Nothing was changed.`,
+      );
+    }
+    put(text.slice(0, at), text.slice(at + 1), "--to");
+  }
+  if (options.toPrefix !== undefined) {
+    put("prefix", String(options.toPrefix), "--to-prefix with --to");
+  }
+  if (options.toBucket !== undefined) {
+    put("bucket", String(options.toBucket), "--to-bucket with --to");
+  }
+  if (Object.keys(to).length === 0) return undefined;
+  // with a bucket alone, v3 takes the new bucket's root
+  if (to.bucket !== undefined && to.prefix === undefined) to.prefix = "";
+  return to;
 }
 
 /** the freeze and the moved marker cover the whole datastore, so one namespace at most */
@@ -399,11 +448,15 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
       "--set-aside-empty",
       "Under the freeze, move v2 records whose every file is 0 bytes (writes that never finished) into the run's torn-aside folder; revert puts them back",
     ).option(
+      "--to <key=value:string>",
+      "Where an extension datastore's v3 is published, as the extension names it: for S3 or GCS prefix=<prefix> (and bucket=<name> for a new bucket), for MongoDB namespace=<name>. Repeat for more keys",
+      { collect: true },
+    ).option(
       "--to-prefix <prefix:string>",
-      "For a bucket datastore: the prefix the v3 datastore is published to, beside v2's own (required, unless --to-bucket publishes to a new bucket's root)",
+      "For a bucket datastore: the prefix the v3 datastore is published to, beside v2's own (the same as --to prefix=<prefix>)",
     ).option(
       "--to-bucket <name:string>",
-      "For a bucket datastore: publish v3 to this bucket instead of v2's own (required when v2 has no prefix)",
+      "For a bucket datastore: publish v3 to this bucket instead of v2's own (the same as --to bucket=<name>; required when v2 has no prefix)",
     );
   }
   return command
@@ -465,25 +518,15 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
         cutover: async (signal) => {
           const bucket = prepared?.bucket;
           if (setup!.source !== undefined && bucket !== undefined) {
-            if (
-              options.toPrefix === undefined && options.toBucket === undefined
-            ) {
+            const to = migrationToOf(options);
+            if (to === undefined) {
               throw new UserError(
-                "A bucket datastore's cut-over needs --to-prefix: the prefix v3 is published to. Nothing was changed.",
+                "An extension datastore's cut-over needs --to: where v3 is published (for a bucket, --to prefix=<prefix>). Nothing was changed.",
               );
             }
             const config = await customConfigOf(repoDir);
-            const to = {
-              // with --to-bucket alone, v3 takes the new bucket's root
-              prefix: options.toPrefix === undefined
-                ? ""
-                : String(options.toPrefix),
-              ...(options.toBucket !== undefined
-                ? { bucket: String(options.toBucket) }
-                : {}),
-            };
             const v3Provider = await resolveCustomProvider(
-              bucketTargetConfig(config, to),
+              migrationTargetConfig(config, to, bucket.provider),
             );
             const extension = seams.extensionForTesting ??
               loadedDatastoreExtension(repoDir, config.type);
@@ -548,11 +591,9 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
               damage: report.damage,
             };
           }
-          if (
-            options.toPrefix !== undefined || options.toBucket !== undefined
-          ) {
+          if (migrationToOf(options) !== undefined) {
             throw new UserError(
-              "--to-prefix and --to-bucket are for a bucket datastore; this repository's datastore is a filesystem one. Nothing was changed.",
+              "--to, --to-prefix and --to-bucket are for an extension datastore; this repository's datastore is a filesystem one. Nothing was changed.",
             );
           }
           return await cutOverMigration(setup!, {
@@ -603,7 +644,9 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                 }
               },
             },
-            await resolveCustomProvider(bucketTargetConfig(source, to)),
+            await resolveCustomProvider(
+              migrationTargetConfig(source, to, current.provider),
+            ),
           );
           if (outcome.kind === "reverted") {
             finishReverted = true;
@@ -675,7 +718,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                       ? { inspectV3ForTesting: seams.inspectV3ForTesting }
                       : {}),
                     v3Provider: await resolveCustomProvider(
-                      bucketTargetConfig(config, slice.to),
+                      migrationTargetConfig(config, slice.to, current.provider),
                     ),
                   },
                 }

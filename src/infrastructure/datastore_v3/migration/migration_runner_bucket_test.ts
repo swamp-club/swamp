@@ -374,7 +374,7 @@ Deno.test("revertMigration: a config that names no bucket refuses", async () => 
         bucket: revertDeps(w, { locator: undefined }),
       }),
     Error,
-    "names no bucket",
+    "names no place",
   );
 });
 

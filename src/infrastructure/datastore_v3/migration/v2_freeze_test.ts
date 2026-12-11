@@ -554,3 +554,26 @@ Deno.test("processesInScope: an argument value ps cut at a space is unplaced, an
   );
   assertEquals(kept.map((r) => r.pid), [1, 2, 3]);
 });
+
+Deno.test("processesInScope: an extension datastore keyed by its place overlaps a place nested in it by /-segments on every OS, never a sibling", async () => {
+  const kept = await processesInScope(
+    [
+      row(1, "swamp data put x"), // the same tenant's namespace a
+      row(2, "swamp data put y"), // namespace b beside it
+      row(3, "swamp data put z"), // the whole tenant, which holds a
+    ],
+    {
+      ...scopeFor({
+        [at("same")]: ["place|mongodb:h/db/t/a"],
+        [at("beside")]: ["place|mongodb:h/db/t/b"],
+        [at("tenant")]: ["place|mongodb:h/db/t"],
+      }),
+      datastoreKeys: new Set(["place|mongodb:h/db/t/a"]),
+    },
+    scopeProbe(
+      { 1: at("same"), 2: at("beside"), 3: at("tenant") },
+      [at("same"), at("beside"), at("tenant")],
+    ),
+  );
+  assertEquals(kept.map((r) => r.pid), [1, 3]);
+});
