@@ -733,19 +733,18 @@ Deno.test("processesInScope: the macOS working-directory probe names lsof by its
   assertEquals(DARWIN_LSOF, "/usr/sbin/lsof");
 });
 
-Deno.test("describeProcesses: a running worker is named with how to migrate a served datastore, and other processes get no such note", () => {
-  const worker = describeProcesses([
-    { pid: 7, ppid: 1, args: "swamp worker connect ws://h:1 --token w1.x" },
-  ]);
-  assertEquals(
-    worker.includes(
-      "stop its workers and serve, migrate, then start serve and restart each worker with the same command and --cache-dir",
-    ),
-    true,
-  );
-  assertEquals(
-    describeProcesses([{ pid: 8, ppid: 1, args: "swamp data list" }])
-      .includes("restart each worker"),
-    false,
-  );
+Deno.test("otherSwampProcesses: a connected worker, from the CLI, a source checkout or a daemon, writes no datastore and is not counted; a writer, and a command that only names worker connect, still are", () => {
+  const table = `
+  200   100  1000 swamp datastore migrate-v3 cutover
+  230     1  1000 swamp worker connect wss://orch:4000 --token w1.abc --cache-dir /var/lib/swamp-worker
+  231     1  1000 deno run -A /src/swamp/main.ts worker connect wss://orch:4000
+  232     1     0 /usr/local/bin/swamp worker connect --token-file /etc/swamp/worker.token
+  240     1  1000 swamp model method run alpha execute
+  241     1  1000 swamp workflow run worker connect
+  242     1  1000 swamp worker verify wss://orch:4000
+  243     1  1000 swamp serve --repo-dir /srv/repo
+`;
+  const found = otherSwampProcesses(parseProcessTable(table), 200)
+    .map((row) => row.pid);
+  assertEquals(found, [240, 241, 242, 243]);
 });
