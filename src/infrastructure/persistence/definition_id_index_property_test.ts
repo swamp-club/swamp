@@ -283,6 +283,17 @@ async function assertMatchesScan(
                 ),
                 name,
               );
+              const named = all.filter((f) => f.definition.name === name);
+              // The second answers from what the first left behind.
+              for (let lookup = 0; lookup < 2; lookup++) {
+                const owners = await view.findAllByName(name);
+                assertEquals(describe(owners), describe(named), name);
+                assertEquals(
+                  owners.map((o) => o.primary),
+                  named.map((f) => !("auto" in f && f.auto)),
+                  name,
+                );
+              }
             }
           }
         } finally {

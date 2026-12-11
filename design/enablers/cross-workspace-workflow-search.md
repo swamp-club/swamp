@@ -125,10 +125,16 @@ steps already name, so a caller sees where each type came from.
 - **Never stored.** A workflow row depends on its own file alone; a type
   through a definition depends on the definition's file, so it is resolved at
   search time and kept out of `WorkflowSummary` and its stored form.
-- **Only for `uses:`.** Resolving reads every definition, and over serve
-  authorizes each one, so the current repo and serve resolve only when
+- **Only for `uses:`.** The current repo and serve resolve only when
   `queryNeedsDefinitionTypes` finds a `uses:` filter; the picker always
   resolves, since it re-filters as the query is edited.
+- **Only what steps reference, over serve.** `findDefinitions` is handed the
+  definition names and ids the workflows' steps record. Serve resolves those
+  through its definition index, which answers an unchanged file from what it
+  kept, and authorizes only them; the lookup reads nothing else, so the answer
+  is the one every definition would give. The local CLI reads every
+  definition. A definition rewritten in place to declare another name is found
+  once its directory changes, as serve's other name lookups find it.
 - **As a run resolves.** An exact, case-sensitive name first, a primary
   definition shadowing an auto-definition of the same name; then an id, only
   when the reference is a UUID. A name several primary definitions share gives

@@ -4497,3 +4497,157 @@ Deno.test("handleWorkflowCreate: a create carries no run retention, so a member 
     );
   });
 });
+
+Deno.test("handleWorkflowSearch: with the definition index, a uses: search reads and authorizes only the definitions steps reference, and answers as a scan of every definition does", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
+  try {
+    const primary = join(dir, "models");
+    const repo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      primary,
+      join(dir, ".swamp", "auto-definitions"),
+    );
+    const autoRepo = new YamlDefinitionRepository(
+      dir,
+      undefined,
+      join(dir, ".swamp", "auto-definitions"),
+      false,
+    );
+    const shell = ModelType.create("command/shell");
+    const rds = ModelType.create("@swamp/aws/rds");
+    const s3 = ModelType.create("@swamp/aws/s3");
+    const byId = crypto.randomUUID();
+    const upperId = crypto.randomUUID().toUpperCase();
+    await repo.save(shell, Definition.create({ name: "shared" }));
+    await repo.save(rds, Definition.create({ name: "shared" }));
+    await repo.save(shell, Definition.create({ name: "shadowed" }));
+    await autoRepo.save(s3, Definition.create({ name: "shadowed" }));
+    await autoRepo.save(rds, Definition.create({ name: "auto-only" }));
+    await repo.save(s3, definitionOf(byId, "by-id"));
+    await repo.save(rds, definitionOf(upperId, "upper"));
+    await repo.save(shell, Definition.create({ name: "secret-db" }));
+    for (let i = 0; i < 20; i++) {
+      await repo.save(s3, Definition.create({ name: `unreferenced-${i}` }));
+    }
+    const references = [
+      "shared",
+      "shadowed",
+      "auto-only",
+      byId,
+      upperId.toLowerCase(),
+      "secret-db",
+      "missing",
+    ];
+    const callsDefinition = (i: number) => ({
+      jobs: [{
+        name: "main",
+        steps: [{
+          name: "s",
+          task: {
+            type: "model_method",
+            modelIdOrName: references[i],
+            methodName: "get",
+          },
+        }],
+      }],
+    });
+    const modelGrant = (pattern: string): Grant => ({
+      ...readGrant(`model-${pattern}`, pattern),
+      resource: { kind: "model", pattern },
+    });
+
+    const search = async (grants: Grant[], indexed: boolean) => {
+      const ctx = makeSearchCtx(
+        grants,
+        1,
+        references.length,
+        [],
+        callsDefinition,
+      );
+      const work = { scans: 0, reads: [] as string[], decided: [] as string[] };
+      (ctx.repoContext as unknown as Record<string, unknown>).definitionRepo = {
+        findAllGlobal: () => repo.findAllGlobal(),
+        findAllIncludingAutoGlobal: () => {
+          work.scans++;
+          return repo.findAllIncludingAutoGlobal();
+        },
+      };
+      if (indexed) {
+        const index = new DefinitionIdIndex({
+          definitionRoots: () => repo.definitionRoots(),
+          readDefinitionFile: (path, segments, isSymlink) => {
+            work.reads.push(path);
+            return repo.readDefinitionFile(path, segments, isSymlink);
+          },
+        }, { now: () => Date.now() + 60_000 });
+        // the listing a serve's first request makes, read once
+        await index.begin();
+        work.reads.length = 0;
+        ctx.definitionIndex = index;
+      }
+      const service = ctx.policySnapshotLoader!.decisionService;
+      const decide = service.decide.bind(service);
+      service.decide = (...args: Parameters<typeof service.decide>) => {
+        if (args[2].kind === "model") work.decided.push(args[2].name);
+        return decide(...args);
+      };
+      const { socket, frames } = makeSearchSocket();
+      await handleWorkflowSearch(
+        socket,
+        ctx,
+        "req-indexed",
+        new AbortController(),
+        searchPrincipal,
+        { query: "uses:@swamp" },
+      );
+      return {
+        frame: frames[0],
+        work,
+        typesByWorkflow: Object.fromEntries(
+          names(frames[0], "name").map((
+            name,
+            i,
+          ) => [name, names(frames[0], "typesFromDefinitions")[i]]),
+        ),
+      };
+    };
+
+    for (
+      const [wide, grants] of [
+        [true, [readGrant("wf", "*"), modelGrant("*")]],
+        [false, [readGrant("wf", "*"), modelGrant("s*")]],
+      ] satisfies [boolean, Grant[]][]
+    ) {
+      const scanned = await search(grants, false);
+      const indexed = await search(grants, true);
+      assert(scanned.work.scans > 0);
+      assertEquals(indexed.work.scans, 0);
+      assertEquals(
+        indexed.work.reads.filter((path) => path.includes("unreferenced")),
+        [],
+      );
+      assertEquals(
+        indexed.work.decided.filter((name) => name.startsWith("unreferenced")),
+        [],
+      );
+      assert(
+        scanned.work.decided.some((name) => name.startsWith("unreferenced")),
+      );
+
+      // a run calls an id as written, so the upper-case id is not reached
+      const { "wf-4": upper, ...rest } = scanned.typesByWorkflow;
+      assertEquals(upper, wide ? ["@swamp/aws/rds"] : undefined);
+      assertEquals(indexed.typesByWorkflow, rest);
+    }
+
+    const all = await search([readGrant("wf", "*"), modelGrant("*")], true);
+    assertEquals(all.typesByWorkflow, {
+      "wf-0": ["@swamp/aws/rds", "command/shell"],
+      "wf-2": ["@swamp/aws/rds"],
+      "wf-3": ["@swamp/aws/s3"],
+    });
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});

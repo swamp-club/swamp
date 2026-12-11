@@ -28,6 +28,7 @@ import {
 import type {
   DefinitionOwner,
   DefinitionOwnerIndex,
+  DefinitionOwnerMatch,
   DefinitionOwnerView,
 } from "../../domain/definitions/repositories.ts";
 import type { ModelType } from "../../domain/models/model_type.ts";
@@ -357,7 +358,12 @@ export class DefinitionIdIndex
     // the check is the owner_index phase so definition files it reads are
     // counted apart from the request's other work
     await this.#check("owner_index", {}, "fresh", signal);
-    return { findAllById: (id) => this.#findAllById(id, signal) };
+    return {
+      findAllById: (id) => this.#findAllById(id, signal),
+      // a miss by name does not verify: a kept file is named after the name
+      // it declares
+      findAllByName: (name) => this.#ownersOf({ name }, signal),
+    };
   }
 
   /**
@@ -1084,21 +1090,28 @@ export class DefinitionIdIndex
   async #findAllById(
     id: DefinitionId,
     signal: AbortSignal | undefined,
-  ): Promise<DefinitionOwner[]> {
-    const found = await this.#ownersOf(id, signal);
+  ): Promise<DefinitionOwnerMatch[]> {
+    const found = await this.#ownersOf({ id }, signal);
     if (found.length > 0 || !this.#hasUnverified()) return found;
     await this.#verify("miss", signal);
-    return await this.#ownersOf(id, signal);
+    return await this.#ownersOf({ id }, signal);
   }
 
   // the stat is taken before the read, so a write during the read leaves a
   // stat the next lookup sees has moved
   async #ownersOf(
-    id: DefinitionId,
+    key: { id: string; name?: undefined } | { id?: undefined; name: string },
     signal: AbortSignal | undefined,
-  ): Promise<DefinitionOwner[]> {
-    const found: DefinitionOwner[] = [];
-    for (const { path, dir } of this.#inScanOrder(this.#pathsById.get(id))) {
+  ): Promise<DefinitionOwnerMatch[]> {
+    const indexed = key.id !== undefined
+      ? this.#pathsById.get(key.id)
+      : this.#pathsByName.get(key.name);
+    const declares = (definition: Pick<Definition, "id" | "name">) =>
+      key.id !== undefined
+        ? definition.id === key.id
+        : definition.name === key.name;
+    const found: DefinitionOwnerMatch[] = [];
+    for (const { path, dir } of this.#inScanOrder(indexed)) {
       signal?.throwIfAborted();
       const file = dir?.files.get(basename(path));
       const statAt = this.#now();
@@ -1106,17 +1119,18 @@ export class DefinitionIdIndex
       // Gone since it was listed (the view lasts the whole request): it owns
       // nothing, and is no broken definition to warn about.
       if (!dir || !file || live === null) {
-        this.#forget(file ?? { id, name: undefined }, path);
+        this.#forget(file ?? { id: key.id, name: key.name }, path);
         continue;
       }
       const settled = this.#settled(live.fingerprint, statAt) ?? undefined;
       // Whether it is a symlink now, not when listed: a file swapped for a
       // symlink since must still have its target contained in the repo.
       if (
-        !live.isSymlink && file.owner?.definition.id === id &&
-        revealsRewrites(settled) && this.#trusted(file.fingerprint, settled)
+        !live.isSymlink && file.owner !== undefined &&
+        declares(file.owner.definition) && revealsRewrites(settled) &&
+        this.#trusted(file.fingerprint, settled)
       ) {
-        found.push(copyOf(file.owner));
+        found.push({ ...copyOf(file.owner), primary: dir.root === 0 });
         continue;
       }
       const generation = file.generation;
@@ -1125,8 +1139,8 @@ export class DefinitionIdIndex
         [...dir.segments],
         live.isSymlink,
       );
-      if (read?.definition.id === id) {
-        found.push(ownerOf(read));
+      if (read && declares(read.definition)) {
+        found.push({ ...ownerOf(read), primary: dir.root === 0 });
         // the name moves with the kept stat, or a listing trusting that stat
         // would index the file under a name it no longer declares; a symlink's
         // own stat says nothing of its target, so none is kept
