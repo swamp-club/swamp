@@ -117,12 +117,13 @@ async function writtenKeysOf(
       config.prefix ?? datastore.prefix,
     );
     if (key !== undefined) return [key];
-    // another backend is placed only by its extension, when this process has
-    // loaded that type; an unknown type stays unplaced
-    const typeInfo = typeof datastore.type === "string"
-      ? datastoreTypeRegistry.get(datastore.type)
-      : undefined;
-    if (typeInfo?.createProvider === undefined) return undefined;
+    if (typeof datastore.type !== "string") return undefined;
+    // another backend is placed by its extension's locator; a type this
+    // process never loaded is not this repo's, so it can share no datastore
+    const typeInfo = datastoreTypeRegistry.get(datastore.type);
+    if (typeInfo?.createProvider === undefined) {
+      return [`type|${datastore.type}`];
+    }
     const place = migrationLocatorOf(
       typeInfo.createProvider(config),
       String(datastore.type),

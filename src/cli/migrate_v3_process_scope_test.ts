@@ -98,7 +98,7 @@ Deno.test("migrationProcessScope: another repo's datastore is read as written, a
           "datastore:\n  type: '@acme/store'\n  config:\n    region: x\n",
         ),
       ),
-      undefined,
+      ["type|@acme/store"],
     );
     assertEquals(
       await keys(
@@ -164,7 +164,7 @@ Deno.test("migrationProcessScope: a repo whose own datastore names no bucket bui
   });
 });
 
-Deno.test("migrationProcessScope: another repo on an extension datastore is placed by its extension's locator, the same place shared or not; a type this process has not loaded stays unknown", async () => {
+Deno.test("migrationProcessScope: another repo on an extension datastore is placed by its extension's locator, the same place shared or not; a type this process has not loaded is placed apart by its type", async () => {
   await withRepos(async (root, mine) => {
     const type = `test-place-${crypto.randomUUID()}`;
     datastoreTypeRegistry.register({
@@ -194,10 +194,11 @@ Deno.test("migrationProcessScope: another repo on an extension datastore is plac
       assertEquals(await keysAt("a", "a"), ["place|test:h/db/t/a"]);
       assertEquals(await keysAt("also-a", "a"), ["place|test:h/db/t/a"]);
       assertEquals(await keysAt("b", "b"), ["place|test:h/db/t/b"]);
-      assertEquals(
-        await keysAt("unloaded", "a", `@unloaded/${crypto.randomUUID()}`),
-        undefined,
-      );
+      // another type, which cannot be this repo's datastore, is placed apart
+      const unloaded = `@unloaded/${crypto.randomUUID()}`;
+      assertEquals(await keysAt("unloaded", "a", unloaded), [
+        `type|${unloaded}`,
+      ]);
     } finally {
       datastoreTypeRegistry.invalidateType(type);
     }

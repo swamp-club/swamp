@@ -665,18 +665,24 @@ Deno.test("processesInScope: on an extension datastore, another repo's sidecar o
       row(31, "swamp serve --no-schedule"), // a serve on another place
       sidecar(32, at("sharing")), // a copy of this very datastore
       row(33, "swamp serve --no-schedule"), // a serve on this very datastore
+      row(34, "swamp serve --no-schedule"), // a serve on a type never loaded here
     ],
     {
       ...scopeFor({
         [at("elsewhere")]: ["place|mongodb:h/db/t/b"],
         [at("sharing")]: ["place|mongodb:h/db/t/a"],
+        [at("othertype")]: ["type|@swamp/s3-datastore"],
       }),
       datastoreKeys: new Set(["place|mongodb:h/db/t/a"]),
     },
-    scopeProbe({ 31: at("elsewhere"), 33: at("sharing") }, [
-      at("elsewhere"),
-      at("sharing"),
-    ]),
+    scopeProbe(
+      { 31: at("elsewhere"), 33: at("sharing"), 34: at("othertype") },
+      [
+        at("elsewhere"),
+        at("sharing"),
+        at("othertype"),
+      ],
+    ),
   );
   assertEquals(kept.map((r) => r.pid), [32, 33]);
 });
