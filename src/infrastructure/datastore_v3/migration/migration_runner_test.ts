@@ -41,6 +41,11 @@ import {
   runDirOf,
 } from "./migration_runner.ts";
 import { walkV2Datastore } from "./v2_filesystem_source.ts";
+import {
+  FreezeRefusedError,
+  otherSwampProcesses,
+  parseProcessTable,
+} from "./v2_freeze.ts";
 import { ModelType } from "../../../domain/models/model_type.ts";
 import { ModelChanges } from "../../../domain/datastore_v3/repository_changes.ts";
 import { v3SharedCommitsDbPath } from "../v3_datastore.ts";
@@ -1207,5 +1212,37 @@ Deno.test("migration runner: a held lock on a model the set-aside would touch re
       "models the set-aside would touch",
     );
     assertEquals(await filesOf(store.datastoreRoot), before);
+  });
+});
+
+Deno.test("migration runner: revert goes ahead past an agent's audit hook, and a writer in the same repo still refuses it (swamp-club#5705)", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    await cutOverMigration(setup, { signal, scan: noOthers });
+    // the real filter over a process table, this process as pid 200
+    const scanOf = (rows: string) => () =>
+      Promise.resolve(otherSwampProcesses(
+        parseProcessTable(
+          `  200   100  1000 swamp datastore migrate-v3 revert\n${rows}`,
+        ),
+        200,
+      ));
+    await assertRejects(
+      () =>
+        revertMigration(store.repoDir, "run-1", {
+          scan: scanOf(
+            "  210     1  1000 swamp audit record --from-hook\n" +
+              "  220     1  1000 swamp model method run alpha execute\n",
+          ),
+        }),
+      FreezeRefusedError,
+      "Other swamp processes are running",
+    );
+    const reverted = await revertMigration(store.repoDir, "run-1", {
+      scan: scanOf("  210     1  1000 swamp audit record --from-hook\n"),
+    });
+    assertEquals(reverted.restored.length > 0, true);
   });
 });
