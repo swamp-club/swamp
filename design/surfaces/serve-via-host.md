@@ -6,7 +6,7 @@ last-verified: 2026-12-10 @ 713af8b51
 
 # Serve via a host
 
-**Status:** Planned. Nothing here is built except the two pieces in
+**Status:** Planned. Nothing here is built except the pieces in
 [Built](#built). Behind `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, `swamp serve`
 runs its repo as a workspace of the user's
 [serve host](./serve-workspaces.md#the-host), whose root is always the hidden
@@ -659,6 +659,18 @@ Two items of the earlier plan shipped and carry over:
   (swamp-club#5341).
 - A host can start from an in-memory `HostConfig` (`HostConfig.fromValue`), not
   only from `host.yaml` (swamp-club#5342).
+
+From item 2 of this plan, with nothing behind it yet:
+
+- [The gate](#an-experimental-gate) is read by `isServeViaHostEnabled` in
+  `src/domain/serve/serve_via_host_gate.ts`, and
+  `integration/serve_via_host_gate_rules_test.ts` holds that no other
+  production file names the variable, that the module imports nothing outside
+  the domain layer, and that the help schema is the same with the gate on and
+  off.
+- The host drops the variable from every child it starts, in any case, and a
+  workspace's `.swamp/serve.env` that sets it is refused (`DROPPED_NAMES` in
+  `src/serve/host/child_env.ts`).
 
 ## Open questions
 

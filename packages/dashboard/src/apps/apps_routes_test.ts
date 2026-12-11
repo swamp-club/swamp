@@ -20,6 +20,7 @@
 import { assertEquals } from "@std/assert";
 import {
   appPagePath,
+  appPageUrl,
   appsSegments,
   dashboardReturnPath,
   isAppsPath,
@@ -57,6 +58,17 @@ Deno.test("resolveAppPage: the longest app name wins, the rest is the app's path
     path: "/x%20y",
   });
   assertEquals(resolveAppPage(["@acme", "other"], names), null);
+});
+
+Deno.test("appPageUrl: the absolute root page under serve and a local workspace", () => {
+  assertEquals(
+    appPageUrl("@acme/cost", "https://serve.example", "/apps"),
+    "https://serve.example/apps/@acme/cost",
+  );
+  assertEquals(
+    appPageUrl("@acme/cost", "http://127.0.0.1:9000", "/apps/w/my%20ws"),
+    "http://127.0.0.1:9000/apps/w/my%20ws/@acme/cost",
+  );
 });
 
 Deno.test("appPagePath: builds the page URL, with the app's path after it", () => {

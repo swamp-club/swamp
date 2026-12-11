@@ -28,7 +28,6 @@ import {
   APP_RUN_TAG,
   AppBroker,
   type BrokerHost,
-  isAppPath,
   MIN_NAVIGATION_GAP_MS,
 } from "./broker.ts";
 import {
@@ -37,6 +36,8 @@ import {
   fakeTimers,
 } from "./audio_media_test_helpers.ts";
 import type { HostClipboard } from "./host_clipboard.ts";
+import { AppConnection } from "./app_connection.ts";
+import type { SocketHandlers } from "../client/connection.ts";
 
 interface Sent {
   frame: BridgeFrame;
@@ -166,6 +167,58 @@ appBridgeConformanceSuite({
       },
     });
     return app;
+  },
+  startDisconnected: (grant, replies) => {
+    const { app, host } = fakePair();
+    let socketHandlers: SocketHandlers | null = null;
+    let broker: AppBroker | null = null;
+    // as AppFrame wires it: the app's own socket, its state reaching the broker
+    const connection = new AppConnection({
+      ...fakeTimers(),
+      createSocket: (_protocols, handlers) => {
+        socketHandlers = handlers;
+        return {
+          send: (data) => {
+            const frame = JSON.parse(data) as BridgeFrame;
+            queueMicrotask(() =>
+              handlers.onMessage(JSON.stringify({
+                type: frame.type,
+                id: frame.id,
+                payload: replies[frame.type],
+              }))
+            );
+          },
+          close: () => {},
+        };
+      },
+      probe: () => Promise.resolve(200),
+      fetchAuthInfo: () => Promise.resolve(null),
+      readOverHttp: () => Promise.resolve({ kind: "route_missing" }),
+    }, (connected) => broker?.setConnected(connected));
+    broker = new AppBroker(host, {
+      app: {
+        name: "@acme/cost",
+        title: "Cost",
+        local: false,
+        capabilities: grant.capabilities,
+        run: grant.run,
+        methods: grant.methods ?? [],
+        files: grant.files ?? [],
+      },
+      theme: { mode: "light", tokens: {} },
+      connected: connection.connected,
+      path: "/",
+      host: {
+        sendFrame: (frame, onFrame) => connection.sendFrame(frame, onFrame),
+        isHttpRead: () => false,
+        request: (type, payload) => connection.request(type, payload),
+        subscribeHealth: () => () => {},
+        navigate: () => {},
+        close: () => connection.close(),
+      },
+    });
+    connection.start({ token: null, authMode: "none" });
+    return { port: app, connect: () => socketHandlers?.onOpen() };
   },
   startClipboard: (grant, { personAction }) => {
     const { broker: _broker, app, copied } = setupClipboard(
@@ -421,22 +474,42 @@ Deno.test("AppBroker: a run carries only what an app may choose", async () => {
   });
 });
 
-Deno.test("isAppPath: only a path inside the app", () => {
-  assertEquals(isAppPath("/reports/monthly"), true);
-  for (
-    const path of [
-      "x",
-      "/../vaults",
-      "//evil.example",
-      "/a\\b",
-      "/%2e%2e/vaults",
-      "/%2E%2E/%2e%2e/vaults",
-      "/%5cevil",
-      "/%zz",
-    ]
-  ) {
-    assertEquals(isAppPath(path), false, path);
-  }
+Deno.test("AppBroker: init carries the page URL only when the dashboard gives one", async () => {
+  const initOf = async (pageUrl?: string) => {
+    const { app, host } = fakePair();
+    const received: HostMessage[] = [];
+    app.onmessage = (event) => received.push(event.data as HostMessage);
+    new AppBroker(host, {
+      app: {
+        name: "@acme/cost",
+        title: "Cost",
+        local: false,
+        capabilities: [],
+        run: [],
+        methods: [],
+      },
+      theme: { mode: "light", tokens: {} },
+      connected: true,
+      path: "/runs/1",
+      ...(pageUrl === undefined ? {} : { pageUrl }),
+      host: {
+        sendFrame: () => {},
+        isHttpRead: () => false,
+        request: () => Promise.resolve({}),
+        subscribeHealth: () => () => {},
+        navigate: () => {},
+        close: () => {},
+      },
+    });
+    await drain();
+    const init = received[0];
+    assert(init?.kind === "init");
+    return init;
+  };
+  const given = await initOf("https://serve.example/apps/@acme/cost");
+  assertEquals(given.pageUrl, "https://serve.example/apps/@acme/cost");
+  assertEquals(given.path, "/runs/1");
+  assertEquals("pageUrl" in await initOf(), false);
 });
 
 Deno.test("AppBroker: navigation is checked and rate limited", async () => {

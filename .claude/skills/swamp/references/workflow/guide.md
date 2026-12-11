@@ -135,12 +135,12 @@ phrase alone.
 `uses:` reads steps one level deep and skips a reference written as an
 expression; such a result has `dynamicReferences: true`, so check it with
 `swamp workflow get`. A step that calls a behavior by name or id also matches
-`uses:<its type>`; the result lists those types in `typesFromDefinitions`. Over
-`--server`, only behaviors you may read are followed. Across workspaces, a
-workspace whose behaviors could not be read is listed in `scanned` with
+`uses:<its type>`; with a `uses:` filter, the result lists those types in
+`typesFromDefinitions`, and without one it leaves them out. Over `--server`,
+only behaviors you may read are followed. Across workspaces, a workspace whose
+behaviors could not be read is listed in `scanned` with
 `unresolvedDefinitionTypes`, and matched only the types its steps name. `type:`
-is plain text here. Results carry `tags`, `references`, `typesFromDefinitions`
-and `dynamicReferences`.
+is plain text here. Results carry `tags`, `references` and `dynamicReferences`.
 
 To check whether another registered workspace already has a workflow for the
 task, or which workflows anywhere call a behavior, search with

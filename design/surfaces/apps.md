@@ -170,6 +170,33 @@ Apps use `SwampClient` from `packages/client` on a `BridgeTransport`.
 `useSwamp()` adds React state. A window connects once, because a second request
 would make the host close the first port and StrictMode mounts twice.
 
+### Links
+
+`init` carries `path`, the part of the address after the app's name, and
+`pageUrl`, the app's root page on the dashboard as an absolute URL
+(`/apps/<name>`, or `/apps/w/<workspace>/<name>` on the local dashboard). The
+sandbox stops an app reading its parent's address, and its own frame's address
+(`/app-files/<token>/…`) loads the files without a bridge, so a link carrying
+it opens a page that cannot start.
+
+`pageUrl` is a full URL because a dev launch runs on its own loopback origin,
+where a bare path would resolve against the dev server. It tells a built app
+nothing new: a built frame loads from the dashboard's origin, under the
+workspace's `/w/<workspace>/` prefix on the local dashboard.
+
+`appLink()` and `useAppLink()` give a link `href` (the page URL plus the path)
+and `onClick`. A plain left click is prevented and sent as `navigate`. A click
+with a modifier key, or a middle click (which fires `auxclick`, not `click`),
+is the browser's: `allow-popups-to-escape-sandbox` opens the dashboard page in a
+new top-level tab, where the dashboard starts the app on that path. Opening the
+tab from a bridge message instead would not be a user gesture, so popup
+blockers would stop it, and hover and Copy link would still show the wrong
+address. A link refuses a path with a query or fragment, which the dashboard
+drops on reload. A plain click on such an `href` that no handler prevents loads
+the dashboard inside the frame, opaque-origin and refused by serve, and the
+frame guard disconnects it as a page the app left. Moves still replace the
+history entry, so back and forward do not step between an app's views.
+
 `AppBroker` (`packages/dashboard/src/apps/broker.ts`):
 
 - Refuses a frame no capability allows.
@@ -187,7 +214,15 @@ would make the host close the first port and StrictMode mounts twice.
   keys a viewer who may write sees. Serve also gives a request sent as `app:<n>`
   no definition, for a page older than this rule, so the prefix stays.
 - Sends `HTTP_REQUEST_TYPES` over the HTTP route.
-- Fails in-flight requests when the socket goes, since the bridge stays open.
+- Holds what an app sends before its socket opens, or while it reconnects
+  (`AppConnection`), and sends it in order once the socket opens. The port is
+  handed over at once, so the app has its theme and session while the dashboard
+  restores sign-in. A held request fails as `disconnected` after 30 s, and at
+  most 100 wait (serve's per-socket limit); the next is `too_many_requests`. A
+  sign-out or new credentials fail every held request at once: cookie sessions
+  all present an empty token, so the next session may be another viewer.
+- Fails in-flight requests when the socket goes, since the bridge stays open and
+  serve may already have acted on them.
 - Shares the dashboard's one health stream. A token gets 10.
 - Sends only the fields an app may choose on a run, so it cannot skip checks or
   claim locks, and tags the run with `swamp.app`.
@@ -544,6 +579,15 @@ Platform 1.10 adds a `methods:` entry with no behavior, granting its methods on
 every behavior of its type, and `methodRunTypes()`; serve's `expectedType`
 accepts a set of types.
 
+Platform 1.11 adds `pageUrl` to `init` and `useSwamp()`, `appLink()`,
+`appLinkHref()`, `isPlainLeftClick()` and `useAppLink()` (see [Links](#links));
+`createMockHost` takes `pageUrl` and `path` and records accepted moves in
+`navigations`.
+
+Platform 1.12 holds an app's requests while its socket connects instead of
+refusing them, and `createMockHost` takes `connected: false` and returns
+`setConnected` to play a late connection. The mock holds without a time limit.
+
 ## The app platform
 
 Swamp serves what apps share, so it moves with the server instead of being frozen
@@ -659,6 +703,8 @@ each app's audited dependencies.
 | The exposed set is exactly this list, and each type exists in client and serve | `integration/app_capability_rules_test.ts` |
 | Dev differs from production only as pinned | `packages/app-sdk/headers_test.ts` |
 | The mock host and the broker behave alike | `packages/testing/app_bridge_conformance.ts` |
+| A link's href is the dashboard address; only a plain left click is the app's | `packages/app-sdk/links_test.ts` |
+| `init` carries the page URL in both address forms, and only when given | `packages/dashboard/src/apps/broker_test.ts`, `apps_routes_test.ts`, `packages/app-sdk/bridge_transport_test.ts` |
 | A type-wide entry pins its types, and a named entry decides alone | `packages/app-sdk/capabilities_test.ts`, `integration/app_method_type_pin_test.ts` |
 | The route keeps its security rules | `src/serve/app_assets_test.ts` |
 | `Origin: null` is refused | `src/serve/origin_test.ts` |

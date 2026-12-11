@@ -535,13 +535,100 @@ Deno.test("handleWorkflowSearch: uses:<type> reaches a definition's type only wh
 
   const narrow = [readGrant("wf", "*"), modelGrant("open-*")];
   assertEquals(names(await search("uses:@swamp/aws/rds", narrow), "name"), []);
-  const all = await search("", narrow);
-  assertEquals(names(all, "typesFromDefinitions"), [[], ["command/shell"]]);
-  assertEquals(names(await search("uses:command", narrow), "name"), ["wf-1"]);
+  const narrowed = await search("uses:command", narrow);
+  assertEquals(names(narrowed, "name"), ["wf-1"]);
+  assertEquals(names(narrowed, "typesFromDefinitions"), [["command/shell"]]);
 
   const wide = [readGrant("wf", "*"), modelGrant("*")];
   assertEquals(names(await search("uses:@swamp/aws/rds", wide), "name"), [
     "wf-0",
+  ]);
+});
+
+Deno.test("handleWorkflowSearch: only a uses: query reads definitions and authorizes them", async () => {
+  const definitions = [{
+    definition: Definition.create({ name: "open-db" }),
+    type: ModelType.create("command/shell"),
+  }];
+  const callsDefinition = () => ({
+    jobs: [{
+      name: "main",
+      steps: [{
+        name: "s",
+        task: {
+          type: "model_method",
+          modelIdOrName: "open-db",
+          methodName: "get",
+        },
+      }],
+    }],
+  });
+  const grants: Grant[] = [readGrant("wf", "*"), {
+    ...readGrant("model-all", "*"),
+    resource: { kind: "model", pattern: "*" },
+  }];
+  const search = async (payload: Record<string, unknown>) => {
+    const ctx = makeSearchCtx(grants, 1, 2, [0], callsDefinition, definitions);
+    const work = { definitionReads: 0, modelDecisions: 0 };
+    const repo = ctx.repoContext.definitionRepo as unknown as Record<
+      "findAllGlobal" | "findAllIncludingAutoGlobal",
+      () => Promise<unknown>
+    >;
+    for (
+      const method of ["findAllGlobal", "findAllIncludingAutoGlobal"] as const
+    ) {
+      const read = repo[method];
+      repo[method] = () => {
+        work.definitionReads++;
+        return read();
+      };
+    }
+    const service = ctx.policySnapshotLoader!.decisionService;
+    for (const method of ["decide", "explain"] as const) {
+      const decide = service[method].bind(service) as (
+        ...args: Parameters<typeof service.decide>
+      ) => unknown;
+      (service as unknown as Record<string, unknown>)[method] = (
+        ...args: Parameters<typeof service.decide>
+      ) => {
+        if (args[2].kind === "model") work.modelDecisions++;
+        return decide(...args);
+      };
+    }
+    const { socket, frames } = makeSearchSocket();
+    await handleWorkflowSearch(
+      socket,
+      ctx,
+      "req-work",
+      new AbortController(),
+      searchPrincipal,
+      payload,
+    );
+    return { frame: frames[0], work };
+  };
+
+  for (
+    const payload of [
+      {},
+      { query: "wf-1" },
+      { query: "tag:team=platform" },
+      { hasGuidance: true },
+    ]
+  ) {
+    const { frame, work } = await search(payload);
+    assertEquals(work, { definitionReads: 0, modelDecisions: 0 });
+    for (const types of names(frame, "typesFromDefinitions")) {
+      assertEquals(types, undefined);
+    }
+  }
+
+  const { frame, work } = await search({ query: "uses:command" });
+  assertEquals(work.definitionReads > 0, true);
+  assertEquals(work.modelDecisions > 0, true);
+  assertEquals(names(frame, "name"), ["wf-0", "wf-1"]);
+  assertEquals(names(frame, "typesFromDefinitions"), [
+    ["command/shell"],
+    ["command/shell"],
   ]);
 });
 
@@ -2774,14 +2861,14 @@ Deno.test("handleWorkflowSearch: traces the search, its definitions load, author
     ]);
     const search = assertChildren(spans, "swamp.workflow.search", [
       "swamp.workflow.definitions.load",
-      "swamp.workflow.search.definition_types",
     ]);
     assertEquals(search.attributes["search.results"], 5);
     const load = findSpan(spans, "swamp.workflow.definitions.load");
     assertEquals(load.attributes["workflows.count"], 5);
-    const types = findSpan(spans, "swamp.workflow.search.definition_types");
-    assertEquals(types.attributes["definitions.count"], 0);
-    assertEquals(types.attributes["definition_types.considered"], 0);
+    assertEquals(
+      spans.some((s) => s.name === "swamp.workflow.search.definition_types"),
+      false,
+    );
 
     const authorize = findSpan(spans, "swamp.serve.authorize");
     assertEquals(authorize.attributes["workflow_search.considered"], 5);

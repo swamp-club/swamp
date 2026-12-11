@@ -276,11 +276,22 @@ to one component.
 `navigate(path)`, which updates the dashboard's address bar so a view can be
 bookmarked and shared. Switch views on `path`; there is no router to install.
 
+Make each link to a view with `useAppLink(path)` (platform `"1.11"`): its `href`
+is the view's dashboard address, so Cmd-click and middle-click open it in a new
+dashboard tab, and its `onClick` moves in place on a plain click. A bare `href`
+would carry the frame's own address, which opens a broken page.
+
 ```tsx
-const { path, navigate } = useSwamp();
+const { path } = useSwamp();
 const runId = path.startsWith("/runs/") ? path.slice(6) : null;
-<Button onClick={() => navigate(`/runs/${id}`)}>Open</Button>;
+
+function RunLink({ id }: { id: string }) {
+  const link = useAppLink(`/runs/${encodeURIComponent(id)}`);
+  return <a {...link}>Open</a>;
+}
 ```
+
+Keep `navigate(path)` for moves that are not links, such as after a form saves.
 
 ## Large result sets
 

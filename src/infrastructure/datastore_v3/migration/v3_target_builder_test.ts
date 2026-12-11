@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { join } from "@std/path";
+import { join, SEPARATOR } from "@std/path";
 import {
   V2_RECORD_STEP_KINDS,
   type V2RecordStep,
@@ -312,7 +312,7 @@ Deno.test("buildV3Target: a name whose latest marker names an older version is r
   });
   assertEquals(healthy.backwardsLatest, []);
   const marker = (await latestMarkers(store.datastoreRoot)).find((p) =>
-    p.includes("/vpc/")
+    p.includes(`${SEPARATOR}vpc${SEPARATOR}`)
   )!;
   await Deno.remove(marker, { recursive: true });
   await Deno.writeTextFile(marker, "1");

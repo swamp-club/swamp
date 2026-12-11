@@ -23,6 +23,12 @@ import { APP_READY_MESSAGE } from "./bridge.ts";
 import { connectApp, createAppConnector } from "./connect.ts";
 import { createMockHost } from "./mock_host.ts";
 import { listRepoFiles, readRepoFile } from "./repo_files_client.ts";
+import { appLink } from "./links.ts";
+
+/** Delivery is on microtasks, so this runs everything already sent. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+}
 
 appBridgeConformanceSuite({
   name: "mock host",
@@ -41,6 +47,14 @@ appBridgeConformanceSuite({
       app: { capabilities: grant.capabilities, run: grant.run },
       audio: {},
     }).port,
+  startDisconnected: (grant, responses) => {
+    const host = createMockHost({
+      app: { capabilities: grant.capabilities, run: grant.run },
+      connected: false,
+      responses,
+    });
+    return { port: host.port, connect: () => host.setConnected(true) };
+  },
   startClipboard: (grant, { personAction }) => {
     const host = createMockHost({
       app: { capabilities: grant.capabilities, run: grant.run },
@@ -60,6 +74,91 @@ Deno.test("connectApp: a SwampClient runs over the mock host", async () => {
   assertEquals(await client.request("workflow.run.search"), {
     data: { total: 7 },
   });
+});
+
+Deno.test("createMockHost: sends the page URL and path, and records accepted moves", async () => {
+  const host = createMockHost({
+    path: "/runs/1",
+    pageUrl: "https://serve.example/apps/@mock/app",
+  });
+  const { session, transport } = await connectApp({}, host.port);
+  assertEquals(session.path, "/runs/1");
+  assertEquals(session.pageUrl, "https://serve.example/apps/@mock/app");
+  const navigate = (path: string) => transport.post({ kind: "navigate", path });
+  const link = appLink({ pageUrl: session.pageUrl, navigate }, "/runs/2");
+  assertEquals(link.href, "https://serve.example/apps/@mock/app/runs/2");
+  navigate("/runs/2");
+  navigate("/../vaults");
+  await new Promise((resolve) => queueMicrotask(() => resolve(undefined)));
+  assertEquals(host.navigations, ["/runs/2"]);
+});
+
+Deno.test("createMockHost: without a page URL the session has none", async () => {
+  const { session } = await connectApp({}, createMockHost().port);
+  assertEquals(session.pageUrl, undefined);
+});
+
+Deno.test("createMockHost: an app reading at start waits for a late connection", async () => {
+  const host = createMockHost({
+    app: { capabilities: ["catalog:read"] },
+    connected: false,
+    responses: { "workflow.search": { data: { workflows: [] } } },
+  });
+  const states: boolean[] = [];
+  const { client, session } = await connectApp(
+    { onConnection: (up) => states.push(up) },
+    host.port,
+  );
+  assertEquals(session.connected, false);
+  let answered = false;
+  const reply = client.request("workflow.search").then((value) => {
+    answered = true;
+    return value;
+  });
+  await settle();
+  assertEquals(answered, false);
+  host.setConnected(true);
+  assertEquals(await reply, { data: { workflows: [] } });
+  assertEquals(states, [true]);
+});
+
+Deno.test("createMockHost: a refused request is refused even before it connects", async () => {
+  const host = createMockHost({ connected: false });
+  const { client } = await connectApp({}, host.port);
+  let message = "";
+  await client.request("data.query").catch((error: Error) => {
+    message = error.message;
+  });
+  assertEquals(message, "This app has no capability that allows data.query.");
+});
+
+Deno.test("createMockHost: dropping the connection ends an open stream", async () => {
+  const host = createMockHost({
+    app: { run: ["nightly"] },
+    streams: {
+      "workflow.run": async function* () {
+        yield { kind: "started", runId: "r1", workflowName: "nightly" };
+        await settle();
+        host.setConnected(false);
+        await settle();
+        yield { kind: "job_started", jobId: "build" };
+      },
+    },
+  });
+  const { client } = await connectApp({}, host.port);
+  const kinds: string[] = [];
+  let failure = "";
+  try {
+    for await (
+      const event of client.workflowRunStream({ workflowIdOrName: "nightly" })
+    ) {
+      kinds.push(event.kind);
+    }
+  } catch (error) {
+    failure = (error as Error).message;
+  }
+  assertEquals(kinds, ["started"]);
+  assertEquals(failure, "WebSocket closed");
 });
 
 Deno.test("connectApp: a refused request rejects with the host's reason", async () => {

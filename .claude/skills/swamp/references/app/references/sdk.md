@@ -32,14 +32,29 @@ paths; run `bunx tsc --noEmit` to type-check. Import platform types with
 | Field                 | Meaning                                                                                                                      |
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `app`                 | `name`, `title`, `capabilities`, `run`, `methods`, `local` (true on the local dashboard, where runs and methods are refused) |
-| `connected`           | the dashboard's socket is up; requests wait or fail while it is down                                                         |
+| `connected`           | the dashboard's socket is up; requests sent while it is down wait for it (up to 30 s from platform 1.12), then fail          |
 | `request(type, p?)`   | one typed request; same names and types as `useRequest`                                                                      |
 | `client`              | the `SwampClient`, for streams                                                                                               |
 | `path`, `navigate(p)` | the app's sub-path and a way to change it (deep links)                                                                       |
+| `pageUrl`             | the app's root page on the dashboard, absolute; null on a swamp older than platform 1.11                                     |
 | `theme`, `visible`    | light/dark plus tokens; whether the tab is showing                                                                           |
 
 Use `app.local` to disable write controls and say why, rather than letting the
 click fail.
+
+## Links
+
+```ts
+useAppLink(path); // { href, onClick }, spread on an <a>; platform "1.11"
+appLink({ pageUrl, navigate }, path); // the same, without React
+```
+
+`href` is the view's dashboard address, so hover, Copy link, Cmd-click and
+middle-click work. A plain left click is prevented and sent as `navigate`; any
+click with a modifier key, or a middle click, is left to the browser, which
+opens the dashboard on that view in a new tab. Without `pageUrl` (an older
+swamp) there is no `href` and a click still moves in place. A path outside the
+app, or with a query or fragment, gets no `href` and its click does nothing.
 
 ## Hooks
 
@@ -241,6 +256,23 @@ false` refuses every copy as `no_action`; `outcome: "failed"`
 plays a browser that refuses the write. Without `clipboard` it plays a dashboard
 that cannot copy.
 
+`connected: false` plays a dashboard whose socket has not opened: requests wait
+until `host.setConnected(true)` answers them in order, and `setConnected(false)`
+ends open streams with `disconnected`. Unlike the dashboard, the mock never
+fails a waiting request after 30 s.
+
+```ts
+const host = createMockHost({
+  app: { capabilities: ["catalog:read"] },
+  connected: false,
+  responses: { "workflow.search": { data: { workflows: [] } } },
+});
+const { client } = await connectApp({}, host.port);
+const reply = client.request("workflow.search"); // waits
+host.setConnected(true);
+await reply;
+```
+
 Render tests of kit components are not supported (the kit is types only under
 `bun test`); test logic modules and reducers (`runReducer`, `methodRunReducer`)
 instead. To see the UI, run `swamp app dev`, or pass a mock host's port to
@@ -256,6 +288,7 @@ instead. To see the UI, run `swamp app dev`, or pass a mock host's port to
 | `file_too_large`                                | over 2 MiB: a read is refused, never cut                                     |
 | `unauthorized` on `file.*`                      | under serve the viewer lacks `read` on `access:swamp/repo-files`             |
 | `too_many_requests`                             | more than 100 requests in flight from the app (serve's per-connection limit) |
+| `disconnected` "Not connected: … within 30 s"   | the dashboard's socket did not open within 30 s of the request               |
 | `not_available_locally`                         | a run, method run or stream the local dashboard does not serve               |
 | `method_type_mismatch`                          | the behavior's type is not one pinned under `methods:`                       |
 | `data_feed_unavailable`                         | no change feed (non-v3 datastore); `useDataChanges` polls                    |
