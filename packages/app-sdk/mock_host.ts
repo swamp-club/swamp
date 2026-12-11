@@ -30,6 +30,7 @@ import {
   type BridgeFeature,
   CLIPBOARD_WRITE_FEATURE,
   isAppMessage,
+  isAppPath,
 } from "./bridge.ts";
 import { decideClipboardWrite } from "./clipboard.ts";
 import {
@@ -166,6 +167,10 @@ export interface MockHostOptions {
   /** Offers copying, as a dashboard does; leave unset to play an older host. */
   readonly clipboard?: MockClipboard;
   readonly theme?: AppTheme;
+  /** The app's path at start; `/` by default. */
+  readonly path?: string;
+  /** The app's root page on the dashboard; leave unset to play a host older than platform 1.11. */
+  readonly pageUrl?: string;
   /** Answers file.read and file.list with serve's rules, for an app given `files:read` and `files:`. */
   readonly files?: MockFiles;
   /** Replies by request type: a payload, or a function of the request. */
@@ -239,6 +244,8 @@ export function createMockHost(options: MockHostOptions = {}): {
   sendHealth(snapshot: unknown): void;
   /** Each text the mock host copied, oldest first. */
   readonly copied: readonly string[];
+  /** Each path the app moved to and the broker would accept, oldest first. */
+  readonly navigations: readonly string[];
 } {
   const [appPort, hostPort] = pair();
   const app: AppInfo = {
@@ -291,9 +298,14 @@ export function createMockHost(options: MockHostOptions = {}): {
   const recording = new Set<string>();
   const finishing = new Set<string>();
   const copied: string[] = [];
+  const navigations: string[] = [];
   hostPort.onmessage = (event) => {
     const message = event.data;
     if (!isAppMessage(message)) return;
+    if (message.kind === "navigate") {
+      if (isAppPath(message.path)) navigations.push(message.path);
+      return;
+    }
     if (message.kind === "clipboard-write") {
       const clipboard = options.clipboard;
       if (clipboard === undefined) return;
@@ -468,7 +480,8 @@ export function createMockHost(options: MockHostOptions = {}): {
     app,
     theme: options.theme ?? DEFAULT_THEME,
     connected: true,
-    path: "/",
+    path: options.path ?? "/",
+    ...(options.pageUrl === undefined ? {} : { pageUrl: options.pageUrl }),
     features: [
       ...(options.audio === undefined ? [] : [AUDIO_RECORD_FEATURE] as const),
       ...(options.clipboard === undefined
@@ -483,5 +496,6 @@ export function createMockHost(options: MockHostOptions = {}): {
     sendHealth: (snapshot) =>
       post({ kind: "health", snapshot: healthForGrant(app, snapshot) }),
     copied,
+    navigations,
   };
 }

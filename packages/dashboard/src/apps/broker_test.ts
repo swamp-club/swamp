@@ -28,7 +28,6 @@ import {
   APP_RUN_TAG,
   AppBroker,
   type BrokerHost,
-  isAppPath,
   MIN_NAVIGATION_GAP_MS,
 } from "./broker.ts";
 import {
@@ -421,22 +420,42 @@ Deno.test("AppBroker: a run carries only what an app may choose", async () => {
   });
 });
 
-Deno.test("isAppPath: only a path inside the app", () => {
-  assertEquals(isAppPath("/reports/monthly"), true);
-  for (
-    const path of [
-      "x",
-      "/../vaults",
-      "//evil.example",
-      "/a\\b",
-      "/%2e%2e/vaults",
-      "/%2E%2E/%2e%2e/vaults",
-      "/%5cevil",
-      "/%zz",
-    ]
-  ) {
-    assertEquals(isAppPath(path), false, path);
-  }
+Deno.test("AppBroker: init carries the page URL only when the dashboard gives one", async () => {
+  const initOf = async (pageUrl?: string) => {
+    const { app, host } = fakePair();
+    const received: HostMessage[] = [];
+    app.onmessage = (event) => received.push(event.data as HostMessage);
+    new AppBroker(host, {
+      app: {
+        name: "@acme/cost",
+        title: "Cost",
+        local: false,
+        capabilities: [],
+        run: [],
+        methods: [],
+      },
+      theme: { mode: "light", tokens: {} },
+      connected: true,
+      path: "/runs/1",
+      ...(pageUrl === undefined ? {} : { pageUrl }),
+      host: {
+        sendFrame: () => {},
+        isHttpRead: () => false,
+        request: () => Promise.resolve({}),
+        subscribeHealth: () => () => {},
+        navigate: () => {},
+        close: () => {},
+      },
+    });
+    await drain();
+    const init = received[0];
+    assert(init?.kind === "init");
+    return init;
+  };
+  const given = await initOf("https://serve.example/apps/@acme/cost");
+  assertEquals(given.pageUrl, "https://serve.example/apps/@acme/cost");
+  assertEquals(given.path, "/runs/1");
+  assertEquals("pageUrl" in await initOf(), false);
 });
 
 Deno.test("AppBroker: navigation is checked and rate limited", async () => {

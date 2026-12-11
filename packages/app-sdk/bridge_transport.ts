@@ -52,6 +52,8 @@ export interface BridgeSession {
   readonly theme: AppTheme;
   readonly connected: boolean;
   readonly path: string;
+  /** The app's root page on the dashboard; absent from older hosts. */
+  readonly pageUrl?: string;
   readonly features: readonly BridgeFeature[];
 }
 
@@ -125,6 +127,9 @@ export class BridgeTransport implements SwampTransport, SwampConnection {
           theme: message.theme,
           connected: message.connected,
           path: message.path,
+          ...(typeof message.pageUrl === "string"
+            ? { pageUrl: message.pageUrl }
+            : {}),
           features: message.features ?? [],
         });
         return;

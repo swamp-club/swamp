@@ -78,6 +78,7 @@ import {
   type RepoTextFile,
 } from "./repo_files_client.ts";
 import type { FileListEntry } from "../client/protocol.ts";
+import { appLink, type AppLinkProps } from "./links.ts";
 import { connectApp } from "./connect.ts";
 
 interface SwampAppValue {
@@ -87,6 +88,8 @@ interface SwampAppValue {
   readonly theme: AppTheme;
   readonly visible: boolean;
   readonly path: string;
+  /** The app's root page on the dashboard; null from hosts older than platform 1.11. */
+  readonly pageUrl: string | null;
   readonly health: unknown;
   /** Sends one read the app's capabilities allow, typed by its name. */
   request<K extends AppRequestType>(
@@ -143,6 +146,7 @@ export function SwampAppProvider(
       client: SwampClient;
       transport: BridgeTransport;
       app: AppInfo;
+      pageUrl: string | null;
       recordsAudio: boolean;
       copiesText: boolean;
     } | null
@@ -190,6 +194,7 @@ export function SwampAppProvider(
         client,
         transport,
         app: session.app,
+        pageUrl: session.pageUrl ?? null,
         recordsAudio: session.features.includes(AUDIO_RECORD_FEATURE),
         copiesText: session.features.includes(CLIPBOARD_WRITE_FEATURE),
       });
@@ -261,6 +266,7 @@ export function SwampAppProvider(
         theme,
         visible,
         path,
+        pageUrl: state.pageUrl,
         health,
         request,
         navigate,
@@ -280,6 +286,16 @@ export function useSwamp(): SwampAppValue {
     throw new Error("useSwamp must be used within SwampAppProvider");
   }
   return value;
+}
+
+/** Spread on an `<a>`: a plain click moves in place, Cmd-click or middle-click opens the view in a new dashboard tab. */
+export function useAppLink(path: string): AppLinkProps {
+  const { pageUrl, navigate } = useSwamp();
+  return useMemo(() => appLink({ pageUrl, navigate }, path), [
+    pageUrl,
+    navigate,
+    path,
+  ]);
 }
 
 export function useTheme(): AppTheme {
