@@ -124,11 +124,8 @@ export async function runServeHost(
   // the children are pinned to the same two folders, so the root writes the same registry
   const swampHome = resolve(getSwampDataDir());
   const configDir = resolve(getSwampConfigDir());
-  const childEnv = hostChildEnv(hostEnv, {
-    swampHome,
-    configDir,
-    cwd: Deno.cwd(),
-  });
+  const pinnedDirs = { swampHome, configDir, cwd: Deno.cwd() };
+  const childEnv = hostChildEnv(hostEnv, pinnedDirs);
   const workspaceStore = hostWorkspaceStore({
     dataDir: swampHome,
     configDir,
@@ -154,6 +151,7 @@ export async function runServeHost(
       }),
     onWorkspaceChange: (change) => renderer.workspacesChanged(change),
     serveViaHost: config.hostRootOnly,
+    pinnedDirs,
     startedBy: startedByFromEnv((name) => hostEnv[name]),
   });
   if (host.rootWorkspace !== null) {

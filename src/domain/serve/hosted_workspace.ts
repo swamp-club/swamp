@@ -29,6 +29,11 @@ export const HOSTED_WORKSPACE_WANTED = [
 
 export type HostedWorkspaceWanted = typeof HOSTED_WORKSPACE_WANTED[number];
 
+export const HOSTED_WORKSPACE_STARTS = ["attached"] as const;
+
+/** attached: a serve that runs only while its owner holds the owner lock */
+export type HostedWorkspaceStart = typeof HOSTED_WORKSPACE_STARTS[number];
+
 export interface HostedWorkspaceRecord {
   readonly name: string;
   /** null for a workspace no request created */
@@ -40,6 +45,8 @@ export interface HostedWorkspaceRecord {
   readonly folder?: string | null;
   /** the repoId of the repo create made; absent or null for any other */
   readonly repoId?: string | null;
+  /** how it was started; absent or null for a start that needs no owner */
+  readonly start?: HostedWorkspaceStart | null;
 }
 
 /** the file says active where the supervisor says running; this is the one mapping */
@@ -93,13 +100,20 @@ export class HostedWorkspace {
         `Invalid wanted state "${record.wanted}". Use active, suspended or deleted.`,
       );
     }
+    const start = record.start ?? null;
+    if (start !== null && !HOSTED_WORKSPACE_STARTS.includes(start)) {
+      throw new UserError(`Invalid start "${start}". Use attached or none.`);
+    }
     return new HostedWorkspace(
-      recordWithRepoId(
-        recordWithFolder(
-          { ...record, name: parseWorkspaceName(record.name) },
-          record.folder ?? null,
+      recordWithStart(
+        recordWithRepoId(
+          recordWithFolder(
+            { ...record, name: parseWorkspaceName(record.name) },
+            record.folder ?? null,
+          ),
+          record.repoId ?? null,
         ),
-        record.repoId ?? null,
+        start,
       ),
     );
   }
@@ -128,6 +142,15 @@ export class HostedWorkspace {
     return this.record.repoId ?? null;
   }
 
+  get start(): HostedWorkspaceStart | null {
+    return this.record.start ?? null;
+  }
+
+  /** wanted active by an attached start, so it runs only while an owner holds its lock */
+  needsOwner(): boolean {
+    return this.record.wanted === "active" && this.start === "attached";
+  }
+
   toRecord(): HostedWorkspaceRecord {
     return { ...this.record };
   }
@@ -142,7 +165,8 @@ export class HostedWorkspace {
     return a.name === b.name && a.creator === b.creator &&
       a.wanted === b.wanted && a.changedAt === b.changedAt &&
       (a.folder ?? null) === (b.folder ?? null) &&
-      (a.repoId ?? null) === (b.repoId ?? null);
+      (a.repoId ?? null) === (b.repoId ?? null) &&
+      (a.start ?? null) === (b.start ?? null);
   }
 
   withFolder(folder: string | null): HostedWorkspace {
@@ -178,12 +202,15 @@ export class HostedWorkspace {
         }.`,
       );
     }
-    // a new changedAt even for the same state: a changed active record is what takes a workspace out of failed
-    return new HostedWorkspace({
-      ...this.record,
-      wanted,
-      changedAt: at.toISOString(),
-    });
+    // a new changedAt even for the same state: a changed active record is what takes a workspace out of failed;
+    // no start, since only an owner's attach writes one and a resume or suspend by anyone else ends the ownership
+    return new HostedWorkspace(
+      recordWithStart({
+        ...this.record,
+        wanted,
+        changedAt: at.toISOString(),
+      }, null),
+    );
   }
 }
 
@@ -208,6 +235,14 @@ function recordWithRepoId(
   }
   const { repoId: _dropped, ...rest } = record;
   return repoId === null ? rest : { ...rest, repoId };
+}
+
+function recordWithStart(
+  record: HostedWorkspaceRecord,
+  start: HostedWorkspaceStart | null,
+): HostedWorkspaceRecord {
+  const { start: _dropped, ...rest } = record;
+  return start === null ? rest : { ...rest, start };
 }
 
 export type HostedWorkspaceRead =

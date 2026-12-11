@@ -728,12 +728,28 @@ retries no lock and keeps no workspace log:
   `src/domain/serve/host_record.ts`, the file in
   `src/infrastructure/persistence/host_record_file.ts`, written by
   `startServeHost` through `src/serve/host/host_record_writer.ts`.
-  `capabilities` is empty until the rest of this item lands. `startedBy` is
+  `capabilities` holds `attached-start` (`ATTACHED_START_CAPABILITY`). `startedBy` is
   `daemon` when `SWAMP_SERVE_HOST_STARTED_BY=daemon`, which a gated `daemon
   enable` writes into the unit's environment beside the gate and the host
   drops from every child; it is a hint, as the record is.
 - The host retries `.host-lock` for up to 2 s at its own start.
 - The per-workspace log, as [Logs](#logs) describes.
+- [Ownership](#ownership) and [Environment](#environment), the host's side,
+  which nothing writes for yet: the owner lock in
+  `src/infrastructure/persistence/workspace_owner_lock.ts`, tried at startup
+  and at every rescan by `checkOwners` in `src/serve/host/workspace_owners.ts`
+  for each workspace that needs an owner and each `<name>.env.json`; the keep-
+  stopped order and the owner's environment in
+  `src/serve/host/workspace_reconciler.ts`; the file's checks in
+  `src/serve/host/attached_env_file.ts`, sharing `readPrivateFile` with
+  `.swamp/serve.env`. A record that needs an owner whose environment file is
+  missing or refused is held, naming the file.
+
+Ungated, since the root and `swamp workspace` write wanted files without the
+gate: the `start` field is read by `HostedWorkspace` and its file store, and a
+resume or suspend through either writes none. A host without the gate holds a
+record with `start: attached` stopped, naming the gate and
+`swamp workspace resume`, and reads no owner lock and no environment file.
 
 ## Open questions
 

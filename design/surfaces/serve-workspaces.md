@@ -145,7 +145,8 @@ reverse proxy. The dashboard is the exception; see [Dashboard](#dashboard).
 `swamp serve host` is listed as a preview feature. It reads
 `<config dir>/host.yaml` and keeps a **state folder** at `<data dir>/host/` of small files, one wanted file, one
 status file and one lock per workspace, and no repo
-(`src/serve/host/host_layout.ts`). Its workspaces are the registry's entries,
+(`src/serve/host/host_layout.ts`). An attached workspace also has an owner
+lock and an environment file there ([Ownership](./serve-via-host.md#ownership)). Its workspaces are the registry's entries,
 and a workspace a request creates goes in the workspace location, beside the
 user's own.
 

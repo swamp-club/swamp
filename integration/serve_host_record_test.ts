@@ -35,7 +35,10 @@ import {
   probeHostProcess,
   readHostRecord,
 } from "../src/infrastructure/persistence/host_record_file.ts";
-import { HostRecord } from "../src/domain/serve/host_record.ts";
+import {
+  ATTACHED_START_CAPABILITY,
+  HostRecord,
+} from "../src/domain/serve/host_record.ts";
 import type { HostRecordRead } from "../src/infrastructure/persistence/host_record_file.ts";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
 
@@ -119,7 +122,7 @@ Deno.test("host record: written in state starting once the lock is held, listeni
   assertEquals(starting.fields.version, VERSION);
   assertEquals(starting.fields.address, ADDRESS);
   assertEquals(starting.fields.startedBy, "foreground");
-  assertEquals(starting.fields.capabilities, []);
+  assertEquals(starting.fields.capabilities, [ATTACHED_START_CAPABILITY]);
 
   const running = await startHost(h, { startedBy: "daemon" });
   let shutDown = false;

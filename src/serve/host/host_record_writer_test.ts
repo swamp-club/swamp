@@ -21,6 +21,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { errorPaths, UserError } from "../../domain/errors.ts";
 import {
+  ATTACHED_START_CAPABILITY,
   HOST_STARTED_BY_VARIABLE,
   type HostRecord,
 } from "../../domain/serve/host_record.ts";
@@ -65,6 +66,9 @@ Deno.test("beginHostRecord: writes starting with this process's pid, then listen
   ]);
   assertEquals(written[0].fields.pid, Deno.pid);
   assertEquals(written[0].fields.startedBy, "daemon");
+  for (const record of written) {
+    assertEquals(record.fields.capabilities, [ATTACHED_START_CAPABILITY]);
+  }
 });
 
 Deno.test("beginHostRecord: a failed first write fails the start with a UserError naming the record", async () => {
