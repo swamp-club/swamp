@@ -293,6 +293,7 @@ function migrationToOf(
 async function refuseOtherNamespaces(
   bucket: BucketContext,
   config: CustomDatastoreConfig,
+  migrationNonce?: string,
 ): Promise<void> {
   const others = (await bucket.listNamespaces(config.datastorePath))
     .filter((ns) => ns !== config.namespace).sort();
@@ -306,26 +307,30 @@ async function refuseOtherNamespaces(
       [config.datastorePath],
     );
   }
-  if (config.namespace) await refuseRootData(bucket, config.namespace);
+  if (config.namespace) {
+    await refuseRootData(bucket, config.namespace, migrationNonce);
+  }
 }
 
 /** the root's own v2 data would be left behind by a namespace's migration */
 async function refuseRootData(
   bucket: BucketContext,
   namespace: string,
+  migrationNonce?: string,
 ): Promise<void> {
+  const own = migrationNonce === undefined ? {} : { migrationNonce };
   // a service of its own each: a read may bind a service to the namespace it names
   const scratch = await Deno.makeTempDir({ prefix: "swamp-migrate-root-" });
   try {
     const serviceAt = () =>
       bucket.provider.createSyncService!(bucket.repoDir, scratch);
     const rootKeys = new Set<string>();
-    const root = await serviceAt().readRemoteIndex!({});
+    const root = await serviceAt().readRemoteIndex!({ ...own });
     for await (const entry of root.entries) rootKeys.add(entry.objectKey);
     if (rootKeys.size === 0) return;
     // a namespace whose data has not moved keeps root keys of its own
-    const own = await serviceAt().readRemoteIndex!({ namespace });
-    for await (const entry of own.entries) rootKeys.delete(entry.objectKey);
+    const held = await serviceAt().readRemoteIndex!({ namespace, ...own });
+    for await (const entry of held.entries) rootKeys.delete(entry.objectKey);
     if (rootKeys.size > 0) {
       throw new UserError(
         `migrate-v3 moves namespace ${namespace}, but the bucket's root also holds ${rootKeys.size} v2 objects of its own, which it would leave behind. Nothing was changed.`,
@@ -564,7 +569,8 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                 },
                 to,
                 v3Provider,
-                recheckScope: () => refuseOtherNamespaces(bucket, config),
+                recheckScope: (nonce) =>
+                  refuseOtherNamespaces(bucket, config, nonce),
                 ...(seams.seedForTesting !== undefined
                   ? { seedForTesting: seams.seedForTesting }
                   : {}),

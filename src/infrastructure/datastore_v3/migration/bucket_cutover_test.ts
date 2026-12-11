@@ -251,7 +251,10 @@ async function seedIdOf(w: World): Promise<string | undefined> {
     ?.seedAndSwitch?.seed?.seedId;
 }
 
-function cutOver(w: World, recheckScope = () => Promise.resolve()) {
+function cutOver(
+  w: World,
+  recheckScope: (nonce: string) => Promise<void> = () => Promise.resolve(),
+) {
   return bucketCutOver(
     w.setup,
     w.deps,
@@ -471,4 +474,18 @@ Deno.test("bucketCutOver: a .swamp.yaml in the older form, bucket and prefix bes
   assertEquals(raw.datastore.prefix, "v3");
   assertEquals(raw.datastore.format, 3);
   assertEquals(raw.datastore.config, undefined);
+});
+
+Deno.test("bucketCutOver: the scope check under the freeze reads with the run's own nonce, which the migration marker carries", async () => {
+  await using w = await world();
+  await rehearse(w);
+  let seen: string | undefined;
+  let marked: string | undefined;
+  await cutOver(w, async (nonce) => {
+    seen = nonce;
+    marked = (await w.v2Marker() as { migrating?: { nonce?: string } })
+      ?.migrating?.nonce;
+  });
+  assertEquals(typeof seen, "string");
+  assertEquals(seen, marked);
 });

@@ -852,7 +852,8 @@ export async function bucketCutOver(
     readonly to: BucketSwitchTarget;
     readonly v3Provider: DatastoreProvider;
     /** the scope checks rehearse made, made again under the freeze */
-    readonly recheckScope: () => Promise<void>;
+    /** runs under the freeze, so its reads pass the run's own marker by nonce */
+    readonly recheckScope: (migrationNonce: string) => Promise<void>;
     /** stands in for the Litestream-backed seed */
     readonly seedForTesting?: typeof seedV3BucketDatastore;
   },
@@ -892,7 +893,7 @@ export async function bucketCutOver(
   );
   let seeded: Awaited<ReturnType<typeof seedV3BucketDatastore>>;
   try {
-    await input.recheckScope();
+    await input.recheckScope(built.freeze.nonce);
     await built.freeze.assertHeld("after the scope was checked again");
     await access.save({
       state: "seeding",
