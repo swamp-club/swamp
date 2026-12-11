@@ -298,10 +298,9 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
                 logger
                   .info`v2 stays locked against older swamp binaries for 7 days; finish the migration well before then`;
               }
-              logger
-                .info`Next: swamp datastore migrate-v3 finish --run ${data.runId}, or migrate-v3 revert --run ${data.runId} to switch back`;
-              logger
-                .info`For a team, after finish: commit this .swamp.yaml, run swamp datastore claim --address <serve address> before starting v3 serves from it (with --trusted-hosts for that address), and have each member pull it; a member refused for v2 records in .swamp/ runs swamp doctor datastores --repair -y`;
+              const [next, ...team] = bucket.nextSteps;
+              if (next !== undefined) logger.info`Next: ${next}`;
+              for (const step of team) logger.info`${step}`;
               break;
             }
             logger

@@ -146,6 +146,16 @@ export interface MigrateV3BucketSwitch {
   /** v2's locks are kept against old binaries until they lapse */
   readonly locksKept: boolean;
   readonly warnings: readonly string[];
+  /** what the operator and the team do next, in order */
+  readonly nextSteps: readonly string[];
+}
+
+/** the steps after a bucket cut-over, the same in log and JSON output */
+export function bucketCutoverNextSteps(runId: string): string[] {
+  return [
+    `swamp datastore migrate-v3 finish --run ${runId}, or migrate-v3 revert --run ${runId} to switch back`,
+    "For a team, after finish: commit this .swamp.yaml, run swamp datastore claim --address <serve address> before starting v3 serves from it (with --trusted-hosts for that address), and have each member pull it; a member refused for v2 records in .swamp/ runs swamp doctor datastores --repair -y",
+  ];
 }
 
 export interface MigrateV3FinishData {

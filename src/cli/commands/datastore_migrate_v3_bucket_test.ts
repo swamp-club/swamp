@@ -263,9 +263,16 @@ Deno.test("datastore migrate-v3: a bucket datastore cuts over to a sibling prefi
   await withWorld(async (w) => {
     await migrateV3(w, ["rehearse"]);
     const cutover = await migrateV3(w, ["cutover", "--to-prefix", "v3"]) as {
-      bucket: { movedTo: string; locksKept: boolean };
+      bucket: { movedTo: string; locksKept: boolean; nextSteps: string[] };
     };
     assertEquals(cutover.bucket.movedTo, "s3://test-bucket/v3");
+    // the team's steps reach JSON callers too, not only the log
+    assertEquals(cutover.bucket.nextSteps.length, 2);
+    assertEquals(cutover.bucket.nextSteps[0].includes("finish --run r1"), true);
+    assertEquals(
+      cutover.bucket.nextSteps[1].includes("swamp datastore claim"),
+      true,
+    );
     const switched = await w.repoDatastore();
     assertEquals((switched.config as { prefix?: string }).prefix, "v3");
     assertEquals(switched.format, 3);

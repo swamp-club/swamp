@@ -22,6 +22,7 @@ import { join, resolve } from "@std/path";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import {
+  bucketCutoverNextSteps,
   datastoreMigrateV3,
   type MigrateV3Action,
   type MigrateV3Deps,
@@ -593,6 +594,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                 cursor: report.cursor,
                 locksKept: report.locksKept,
                 warnings: report.warnings,
+                nextSteps: bucketCutoverNextSteps(runId),
               },
               damage: report.damage,
             };
