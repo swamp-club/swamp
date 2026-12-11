@@ -649,3 +649,33 @@ Deno.test("processesInScope: another repo's replication sidecar on another datas
   );
   assertEquals(kept.map((r) => r.pid), [21, 22, 23, 24, 25, 26]);
 });
+
+Deno.test("processesInScope: on an extension datastore, another repo's sidecar or serve on another place does not count, and one sharing this place does, by --db or by working directory", async () => {
+  const sidecar = (pid: number, repo: string) =>
+    row(
+      pid,
+      `swamp __swamp_v3_replication_supervisor --db ${
+        join(repo, ".swamp", "_datastore_v3_copies", "k", "commits.db")
+      }`,
+    );
+  const kept = await processesInScope(
+    [
+      sidecar(30, at("elsewhere")), // another tenant namespace's copy
+      row(31, "swamp serve --no-schedule"), // a serve on another place
+      sidecar(32, at("sharing")), // a copy of this very datastore
+      row(33, "swamp serve --no-schedule"), // a serve on this very datastore
+    ],
+    {
+      ...scopeFor({
+        [at("elsewhere")]: ["place|mongodb:h/db/t/b"],
+        [at("sharing")]: ["place|mongodb:h/db/t/a"],
+      }),
+      datastoreKeys: new Set(["place|mongodb:h/db/t/a"]),
+    },
+    scopeProbe({ 31: at("elsewhere"), 33: at("sharing") }, [
+      at("elsewhere"),
+      at("sharing"),
+    ]),
+  );
+  assertEquals(kept.map((r) => r.pid), [32, 33]);
+});
