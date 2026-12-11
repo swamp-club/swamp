@@ -153,11 +153,14 @@ export function createWorkspaceLogs(
       slot.openedSinceRemove = true;
       if (slot.folder !== folder) {
         // a workspace now served from another folder starts afresh; its earlier lines stop here
-        if (slot.folder !== null && slot.file !== null) {
+        // bumped even before the old child's first line, so no sink of the old folder writes on
+        if (slot.folder !== null) {
           slot.generation++;
-          const done = slot.file.close();
-          slot.file = null;
-          slot.removing = { before: slot.generation, done };
+          if (slot.file !== null) {
+            const done = slot.file.close();
+            slot.file = null;
+            slot.removing = { before: slot.generation, done };
+          }
         }
         slot.folder = folder;
       }

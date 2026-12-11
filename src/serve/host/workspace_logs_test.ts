@@ -318,3 +318,21 @@ Deno.test("WorkspaceLogs: remove deletes the owner file too", async () => {
     assertEquals(await exists(workspaceLogOwnerFile(dir, "edge")), false);
   });
 });
+
+Deno.test("WorkspaceLogs: a folder change before the old child wrote anything still drops that child's late lines", async () => {
+  await withTempDir(async (dir) => {
+    const logs = createWorkspaceLogs({ stateDir: dir });
+    const old = logs.openOutput("edge", OTHER_FOLDER);
+    const fresh = logs.openOutput("edge", FOLDER);
+    old(line("late, from the old folder"));
+    fresh(line("from the new folder"));
+    await logs.closeAll();
+    assertEquals(await messagesOf(workspaceLogFile(dir, "edge")), [
+      "from the new folder",
+    ]);
+    assertEquals(
+      await Deno.readTextFile(workspaceLogOwnerFile(dir, "edge")),
+      FOLDER,
+    );
+  });
+});
