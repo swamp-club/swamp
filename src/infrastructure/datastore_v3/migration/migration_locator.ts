@@ -24,6 +24,7 @@ import type {
   MigrationLocator,
 } from "../../../domain/datastore/datastore_provider.ts";
 import { UserError } from "../../../domain/errors.ts";
+import { isShowableMovedTo } from "../../../domain/datastore/datastore_format.ts";
 import { resolveV3ProviderReplica } from "../litestream/replica_target_resolver.ts";
 
 export type { MigrationLocator };
@@ -61,6 +62,14 @@ export function migrationLocatorOf(
     ) {
       throw new UserError(
         `The ${datastoreType} datastore's migrationLocator() gave no usable place: it needs a non-empty display and an id of non-empty /-separated segments.`,
+      );
+    }
+    // v2 readers are told this place when they find the datastore moved
+    if (!isShowableMovedTo(display)) {
+      throw new UserError(
+        `The ${datastoreType} datastore's migrationLocator() display, ${
+          JSON.stringify(display.slice(0, 80))
+        }, is not a location v2 readers can show: it needs the form <scheme>://<place>, with no spaces and a scheme other than http, https or file. Update the extension. Nothing was changed.`,
       );
     }
     return { id, display };

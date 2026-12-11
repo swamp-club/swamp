@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isCarriedControlKey } from "../../datastore/control_plane_carry.ts";
 import { markErrorPaths } from "../../errors.ts";
 import {
   ALWAYS_LOCAL_SUBDIRS,
@@ -155,9 +156,15 @@ export function classifyV2Path(path: string): V2Classification {
     if (segments[1] === "ns") {
       return excluded("unrecognised", "a v3 control plane inside v2's");
     }
-    return segments.length >= 2
-      ? moved("control_plane")
-      : excluded("unrecognised");
+    if (segments.length < 2) return excluded("unrecognised");
+    // the one carry rule every move of a plane uses
+    if (!isCarriedControlKey(segments.slice(1).join("/"))) {
+      return excluded(
+        "always_local",
+        "a control-plane record that stays with the old datastore: a dead serve's active runs or a datastore's own bookkeeping",
+      );
+    }
+    return moved("control_plane");
   }
   if (isRepoLocalStreamSubdir(top)) return excluded("stream_directory");
   if ((ALWAYS_LOCAL_SUBDIRS as readonly string[]).includes(top)) {

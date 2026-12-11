@@ -343,6 +343,10 @@ Deno.test("datastore migrate-v3: a bucket repo's own .swamp/_control, where a mi
       join(local, "values", "server-token-caller"),
       "the-value",
     );
+    // a dead serve's active run stays behind, by the carry rule
+    const activeRun = join(w.repoDir, ".swamp", "_control", "active-runs");
+    await Deno.mkdir(activeRun, { recursive: true });
+    await Deno.writeTextFile(join(activeRun, "run-9"), "owned-by-old-serve");
     await migrateV3(w, ["rehearse"]);
     const staged = new Map<string, string>();
     for await (
@@ -359,6 +363,13 @@ Deno.test("datastore migrate-v3: a bucket repo's own .swamp/_control, where a mi
     }
     assertEquals(staged.get("token-secrets/encryption-key"), "the-key");
     assertEquals(staged.get("values/server-token-caller"), "the-value");
+    let activeStaged = false;
+    for await (
+      const entry of walk(join(w.repoDir, ".swamp", "migrate-v3", "r1"))
+    ) {
+      if (entry.path.includes("active-runs")) activeStaged = true;
+    }
+    assertEquals(activeStaged, false, "active-runs/ was carried");
 
     w.v2.seedControlPlane(
       "token-secrets/encryption-key",

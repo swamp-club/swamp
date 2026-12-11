@@ -238,3 +238,25 @@ Deno.test("classifyV2RootName: names a production store holds are walked or left
   assertEquals(classifyV2RootName("constructor", walked), undefined);
   assertEquals(classifyV2RootName("something-new", walked), undefined);
 });
+
+Deno.test("classifyV2Path: a control-plane key the carry rule keeps behind, a dead serve's active runs or a datastore's own records, is left in place; tokens and approvals move", () => {
+  for (
+    const path of [
+      "_control/active-runs/run-1",
+      "_control/writer/lease",
+      "_control/replica/identity",
+      "_control/datastore-format",
+    ]
+  ) {
+    assertEquals("excluded" in classifyV2Path(path), true, path);
+  }
+  for (
+    const path of [
+      "_control/token-secrets/encryption-key",
+      "_control/approvals/run-1.json",
+      "_control/waits/w-1",
+    ]
+  ) {
+    assertEquals("moved" in classifyV2Path(path), true, path);
+  }
+});

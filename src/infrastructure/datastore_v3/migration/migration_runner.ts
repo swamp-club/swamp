@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isCarriedControlKey } from "../../../domain/datastore/control_plane_carry.ts";
 import { FileSystemControlPlaneStore } from "../../persistence/fs_control_plane_store.ts";
 import { swampPath } from "../../persistence/paths.ts";
 import { basename, dirname, join, resolve, SEPARATOR } from "@std/path";
@@ -638,6 +639,7 @@ async function copyControlPlane(
     for await (const file of walkFiles(source)) {
       if (file.endsWith(".tmp")) continue;
       const key = file.slice(source.length + 1).split(SEPARATOR).join("/");
+      if (!isCarriedControlKey(key)) continue;
       if ((await Deno.lstat(file)).isSymlink) {
         throw markErrorPaths(
           new MigrationRefusedError(

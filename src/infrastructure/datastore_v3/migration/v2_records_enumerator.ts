@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isCarriedControlKey } from "../../../domain/datastore/control_plane_carry.ts";
 import { createHash } from "node:crypto";
 import { walk } from "@std/fs";
 import { parse as parseYaml } from "@std/yaml";
@@ -310,6 +311,8 @@ async function* recordsOf(
         };
         continue;
       }
+      // what the carry rule keeps behind is not v2's to move
+      if (!isCarriedControlKey(key)) continue;
       const bytes = await controlStore.get(key);
       const sha256 = bytes === null
         ? undefined

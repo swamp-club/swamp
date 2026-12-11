@@ -63,12 +63,17 @@ Deno.test("migrationLocatorOf: a bucket's place comes from its replica target, s
 });
 
 Deno.test("migrationLocatorOf: an extension's own place is used, a malformed one refused, and none is undefined", () => {
-  const place = { id: "mongodb:h/db/t/a", display: "mongodb://h/db" };
+  const place = { id: "mongodb:h/db/t/a", display: "mongodb://h/db/t/a" };
   assertEquals(
     migrationLocatorOf(bridged({ migrationLocator: () => place }), "t"),
     place,
   );
-  for (const bad of [{ id: "a//b", display: "x" }, { id: "a", display: "" }]) {
+  for (
+    const bad of [
+      { id: "a//b", display: "x://y" },
+      { id: "a", display: "" },
+    ]
+  ) {
     assertThrows(
       () => migrationLocatorOf(bridged({ migrationLocator: () => bad }), "t"),
       Error,
@@ -207,4 +212,20 @@ Deno.test("migrationTargetConfig: swamp's own namespace stays with v2, for a buc
   );
   assertEquals((toMongo as { namespace?: string }).namespace, undefined);
   assertEquals((toMongo.config as { namespace?: string }).namespace, "b");
+});
+
+Deno.test("migrationLocatorOf: a display v2 readers could not show, with spaces or a web scheme, is refused before anything moves", () => {
+  for (
+    const display of ["mongodb://h/db tenant a", "https://h/db", "plain words"]
+  ) {
+    assertThrows(
+      () =>
+        migrationLocatorOf(
+          bridged({ migrationLocator: () => ({ id: "m:h/db", display }) }),
+          "t",
+        ),
+      Error,
+      "not a location v2 readers can show",
+    );
+  }
 });

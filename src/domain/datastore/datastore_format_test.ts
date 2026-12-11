@@ -525,13 +525,15 @@ Deno.test("parseDatastoreFormatMarker: keeps a well-typed movedTo and migrating,
   );
 });
 
-Deno.test("assertSupportedDatastoreFormat: a movedTo that is not an S3 or GCS location as written shows as unreadable, never altered, and still refuses (swamp-club#5512)", () => {
+Deno.test("assertSupportedDatastoreFormat: a movedTo with spaces, a web scheme or hidden characters shows as unreadable, never altered, and still refuses; an S3, GCS or other backend location is shown (swamp-club#5512)", () => {
   for (
     const movedTo of [
       "s3://bucket/‮exe.v3",
       "s3://bu​cket/p",
       "s3://bucket/p Run: rm -rf ~",
       "https://evil.example/x",
+      "mongodb://h/swamp tenant a",
+      "file:///etc/passwd",
       "s3://bucket/a b",
       `s3://bucket/${"p".repeat(600)}`,
       "",
@@ -549,7 +551,13 @@ Deno.test("assertSupportedDatastoreFormat: a movedTo that is not an S3 or GCS lo
     assertStringIncludes(error.message, "moved (location unreadable)");
     assertEquals(error.message.includes(movedTo || "\u0000"), false);
   }
-  for (const movedTo of ["s3://my-bucket/swamp-v3", "gs://b.example/p/q"]) {
+  for (
+    const movedTo of [
+      "s3://my-bucket/swamp-v3",
+      "gs://b.example/p/q",
+      "mongodb://db1:27017,db2:27017/swamp/acme/team-v3",
+    ]
+  ) {
     const error = assertThrows(
       () =>
         assertSupportedDatastoreFormat(present({

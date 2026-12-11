@@ -174,7 +174,7 @@ async function withBucketRepo(
             ? {
               migrationLocator: () => ({
                 id: "test:host/db/t/a",
-                display: "test://host/db a",
+                display: "test://host/db/t/a",
               }),
             }
             : {}),
@@ -348,7 +348,7 @@ Deno.test("datastore migrate-v3: an extension that names its own place rehearses
     );
     assertEquals(run.source.identity.place, {
       id: "test:host/db/t/a",
-      display: "test://host/db a",
+      display: "test://host/db/t/a",
     });
     assertEquals(run.source.identity.locator, undefined);
   }, { noBucket: true, place: true });
