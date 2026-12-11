@@ -28,6 +28,7 @@ import {
   assertV3BucketHost,
   v3BridgedReplicaRoot,
   v3BucketLocalRoot,
+  v3BucketReplicaOf,
 } from "../v3_datastore_binding.ts";
 import { datastoreWriterLeaseStore } from "../datastore_writer_lease_store.ts";
 import { readReplicaIdentity } from "../litestream/replica_bridge.ts";
@@ -808,7 +809,8 @@ async function setAsideBucketCopy(
   provider: DatastoreProvider,
   datastoreType: string,
 ): Promise<void> {
-  const direct = assertV3BucketHost(provider, datastoreType);
+  // revert and rollback run here, so it must work where v3 cannot be hosted
+  const direct = v3BucketReplicaOf(provider, datastoreType);
   let replicaRoot: string;
   if (direct !== undefined) {
     replicaRoot = replicaRootOf(direct).value;
@@ -878,6 +880,8 @@ export async function bucketCutOver(
     readonly recheckScope: (migrationNonce: string) => Promise<void>;
     /** stands in for the Litestream-backed seed */
     readonly seedForTesting?: typeof seedV3BucketDatastore;
+    /** the platform v3 must be hostable on; this machine's by default */
+    readonly platform?: { readonly os: string; readonly arch: string };
   },
   options: { readonly signal: AbortSignal },
 ): Promise<BucketCutOverReport> {
@@ -886,6 +890,16 @@ export async function bucketCutOver(
     input.to,
     input.context.v2.provider,
   );
+  // before the freeze: a v3 that cannot be hosted here would leave v2 frozen
+  try {
+    assertV3BucketHost(input.v3Provider, target.type, input.platform);
+  } catch (error) {
+    throw new UserError(
+      `${
+        error instanceof Error ? error.message : String(error)
+      }. Cut over from a machine that can host v3. Nothing was changed.`,
+    );
+  }
   await assertRepoNamesSource(
     setup.repoDir,
     input.context.source,

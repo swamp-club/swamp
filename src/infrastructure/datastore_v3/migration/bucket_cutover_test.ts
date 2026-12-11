@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { walk } from "@std/fs";
 import { dirname, join, relative } from "@std/path";
 import { parse } from "@std/yaml";
@@ -255,6 +260,7 @@ function cutOver(
   w: World,
   recheckScope: (nonce: string) => Promise<void> = () => Promise.resolve(),
   to: BucketSwitchTarget = TO,
+  platform?: { readonly os: string; readonly arch: string },
 ) {
   return bucketCutOver(
     w.setup,
@@ -275,6 +281,7 @@ function cutOver(
       v3Provider: w.v3Provider,
       recheckScope,
       seedForTesting: w.seed,
+      ...(platform !== undefined ? { platform } : {}),
     },
     { signal: signal() },
   );
@@ -574,4 +581,19 @@ Deno.test("bucketCutOver: a .swamp.yaml prefix written with slashes still names 
   await rehearse(w);
   await cutOver(w);
   assertEquals((await w.repoConfig()).config?.prefix, "v3");
+});
+
+Deno.test("bucketCutOver: where v3 cannot be hosted, the cut-over refuses before the freeze and v2 is left as it was", async () => {
+  await using w = await world();
+  await rehearse(w);
+  const marker = await w.v2Marker();
+  const refused = await assertRejects(
+    () => cutOver(w, undefined, TO, { os: "windows", arch: "x86_64" }),
+    Error,
+    "cannot host a v3 datastore here",
+  );
+  assertStringIncludes(refused.message, "Nothing was changed");
+  assertEquals(await w.v2Marker(), marker);
+  assertEquals(await w.lockFree(), true);
+  assertEquals((await w.repoConfig()).format, undefined);
 });
