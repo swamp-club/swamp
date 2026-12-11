@@ -19,6 +19,7 @@
 
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import {
+  HOST_STARTED_BY_VARIABLE,
   HostRecord,
   type HostStartedBy,
   type HostStopReason,
@@ -32,9 +33,6 @@ import {
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 
 const logger = getSwampLogger(["serve", "host", "record"]);
-
-/** set by the unit swamp serve host daemon enable installs; advisory, like the record */
-export const HOST_STARTED_BY_VARIABLE = "SWAMP_SERVE_HOST_STARTED_BY";
 
 export function startedByFromEnv(
   env: (name: string) => string | undefined,

@@ -123,7 +123,7 @@ export interface ServeHostOptions {
   >;
   /** foreground when absent */
   readonly startedBy?: HostStartedBy;
-  /** the wait between tries of .host-lock; a timer when absent */
+  /** for tests: the wait between tries of .host-lock; a timer when absent */
   readonly lockRetry?: Pick<HostStateLockOptions, "sleep">;
 }
 

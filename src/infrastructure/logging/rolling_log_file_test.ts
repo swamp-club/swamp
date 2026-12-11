@@ -210,3 +210,30 @@ Deno.test("RollingLogFile: waits for beforeOpen before it opens", async () => {
     assertEquals(await linesOf(path), ["held"]);
   });
 });
+
+Deno.test("RollingLogFile: lines queued behind a failed open are counted, and the count survives a note that cannot be written yet", async () => {
+  await withTempDir(async (dir) => {
+    let now = 0;
+    let blocked = true;
+    const errors: unknown[] = [];
+    const path = join(dir, "w.log");
+    const log = new RollingLogFile(path, {
+      ...quiet,
+      openRetryMs: 1_000,
+      now: () => now,
+      onError: (error) => errors.push(error),
+      beforeOpen: () =>
+        blocked ? Promise.reject(new Error("not yet")) : Promise.resolve(),
+    });
+    log.append("a");
+    log.append("b");
+    log.append("c");
+    await log.flush();
+    assertEquals(errors.length, 1);
+    blocked = false;
+    now = 1_000;
+    log.append("d");
+    await log.close();
+    assertEquals(await linesOf(path), ["d", "dropped 3"]);
+  });
+});

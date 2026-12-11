@@ -20,7 +20,7 @@
 import { assertEquals } from "@std/assert";
 import { resolve } from "@std/path";
 import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
-import { HOST_STARTED_BY_VARIABLE } from "./host_record_writer.ts";
+import { HOST_STARTED_BY_VARIABLE } from "../../domain/serve/host_record.ts";
 import { mergeServeOptions } from "../serve_config.ts";
 import { SERVE_ENV_MAP } from "../serve_env_map.ts";
 import {

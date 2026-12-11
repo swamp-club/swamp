@@ -441,7 +441,7 @@ Windows may report one.
 - `logs/workspaces/<name>.log`, one per workspace, readable only by the host's
   user: the child's log records and stderr lines that already go to the host's
   log, tagged with its serve, are also written here, one JSON object a line
-  with its `time`, `source` (`record` or `stderr`), `level` and `message`. The
+  with its `time`, `source` (`record` or `stderr`, or `host` for its note of lines it could not log), `level` and `message`. The
   root's stay in the host's log alone. Every child of a workspace writes the
   one file across restarts. A workspace that writes faster than the disk takes
   it loses lines past 1 MiB queued, and one line says how many. The file and

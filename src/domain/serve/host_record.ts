@@ -21,6 +21,8 @@ import { z } from "zod";
 
 export const HOST_STARTED_BY = ["detached", "daemon", "foreground"] as const;
 export type HostStartedBy = typeof HOST_STARTED_BY[number];
+/** set by the unit swamp serve host daemon enable installs; advisory, like the record */
+export const HOST_STARTED_BY_VARIABLE = "SWAMP_SERVE_HOST_STARTED_BY";
 
 export const HOST_STATES = [
   "starting",

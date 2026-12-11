@@ -35,7 +35,7 @@ import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_
 import type { HostServiceConfig } from "../../domain/serve/service_config.ts";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
-import { HOST_STARTED_BY_VARIABLE } from "../../serve/host/host_record_writer.ts";
+import { HOST_STARTED_BY_VARIABLE } from "../../domain/serve/host_record.ts";
 import {
   acquireHostStateLock,
   HOST_STATE_LOCK_FILE,

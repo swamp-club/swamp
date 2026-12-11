@@ -21,7 +21,7 @@ import { isAbsolute, resolve } from "@std/path";
 import { API_KEY_FILE_ENV } from "../../infrastructure/persistence/api_key_source.ts";
 import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
 import { SERVE_ENV_MAP } from "../serve_env_map.ts";
-import { HOST_STARTED_BY_VARIABLE } from "./host_record_writer.ts";
+import { HOST_STARTED_BY_VARIABLE } from "../../domain/serve/host_record.ts";
 
 // the host terminates TLS and checks readiness over plain http on loopback;
 // an empty value outranks a serve.yaml tls: block

@@ -73,7 +73,7 @@ import {
   rootNoAuthRefusal,
 } from "../../serve/host/serve_host.ts";
 import { DEFAULT_STOP_GRACE_MS } from "../../serve/host/supervisor.ts";
-import { HOST_STARTED_BY_VARIABLE } from "../../serve/host/host_record_writer.ts";
+import { HOST_STARTED_BY_VARIABLE } from "../../domain/serve/host_record.ts";
 import {
   hostConfiguredParent,
   hostWorkspaceStore,

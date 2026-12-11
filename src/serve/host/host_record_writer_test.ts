@@ -20,10 +20,12 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { errorPaths, UserError } from "../../domain/errors.ts";
-import type { HostRecord } from "../../domain/serve/host_record.ts";
+import {
+  HOST_STARTED_BY_VARIABLE,
+  type HostRecord,
+} from "../../domain/serve/host_record.ts";
 import {
   beginHostRecord,
-  HOST_STARTED_BY_VARIABLE,
   type HostRecordWrite,
   startedByFromEnv,
 } from "./host_record_writer.ts";

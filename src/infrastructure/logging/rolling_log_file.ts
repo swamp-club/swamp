@@ -50,7 +50,7 @@ export async function openLog(
   options: LogFileOptions = {},
 ): Promise<OpenLog> {
   // a log someone holds open without delete sharing cannot be renamed; it is
-  // rolled on a later pass instead of keeping the daemon from starting
+  // rolled on a later pass rather than refusing to open
   await rollLog(path, options.capBytes).catch(() => {});
   const file = await Deno.open(path, appendOptions(options));
   return { file, size: (await file.stat()).size };
@@ -102,9 +102,11 @@ export interface RollingLogFileOptions extends LogFileOptions {
   readonly beforeOpen?: () => Promise<void>;
   /** the line written once the queue drains after drops, without its newline */
   readonly droppedLine: (count: number) => string;
-  /** called for the first failed open or write only */
+  /** called for the first failure, and again for the first after the file next opens */
   readonly onError: (error: unknown) => void;
 }
+
+class LogOpenDeferred extends Error {}
 
 /** appends lines in order, opening on the first and rolling at the cap */
 export class RollingLogFile {
@@ -191,14 +193,20 @@ export class RollingLogFile {
     if (this.dropped === 0 || this.pendingBytes !== 0) return;
     const count = this.dropped;
     this.dropped = 0;
-    await this.write(
-      this.encoder.encode(`${this.options.droppedLine(count)}\n`),
-    );
+    try {
+      await this.write(
+        this.encoder.encode(`${this.options.droppedLine(count)}\n`),
+      );
+    } catch (error) {
+      this.dropped += count;
+      throw error;
+    }
   }
 
   private async write(bytes: Uint8Array): Promise<void> {
     if (this.log === null) {
-      if (this.waitingToRetryOpen()) return;
+      // thrown, so the caller counts the line it was given as dropped
+      if (this.waitingToRetryOpen()) throw new LogOpenDeferred();
       try {
         await this.options.beforeOpen?.();
         await Deno.mkdir(dirname(this.path), {
@@ -209,6 +217,7 @@ export class RollingLogFile {
         });
         this.log = await openLog(this.path, this.options);
         this.openFailedAt = null;
+        this.failed = false;
       } catch (error) {
         this.openFailedAt = this.now();
         throw error;
@@ -225,7 +234,7 @@ export class RollingLogFile {
   }
 
   private reportOnce(error: unknown): void {
-    if (this.failed) return;
+    if (this.failed || error instanceof LogOpenDeferred) return;
     this.failed = true;
     this.options.onError(error);
   }
