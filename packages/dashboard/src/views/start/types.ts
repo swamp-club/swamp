@@ -150,7 +150,7 @@ export interface TaskSummary {
   closedAt?: string | null;
 }
 
-/** The reply to `start.tasks.list`, newest first by creation. */
+/** The reply to `start.tasks.list`: open tasks first, each group newest first. */
 export interface TaskList {
   tasks: TaskSummary[];
 }

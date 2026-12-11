@@ -2940,8 +2940,7 @@ Deno.test("startStartServer: a closed task stays on home and refuses edits until
       assert(closed.task?.closedAt);
       assert(closed.tasks?.[0].closedAt);
 
-      // Opening it again, though it never got past its agent step, keeps
-      // it on home rather than in its editor.
+      // Still at its agent step, yet it opens on home, not its editor.
       await client.request("start.tasks.show");
       const opened = await client.request("start.task.open", { id });
       assertEquals(opened.screen, "home");

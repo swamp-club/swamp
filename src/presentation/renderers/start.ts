@@ -163,7 +163,11 @@ class LogStartRenderer implements StartRenderer {
       completed: (e) => {
         writeOutput(
           `${green("✓")} ${action === "close" ? "Closed" : "Reopened"} ${
-            bold(JSON.stringify(escapeControlCharacters(e.data.title)))
+            bold(
+              JSON.stringify(
+                escapeControlCharacters(e.data.title || e.data.taskId),
+              ),
+            )
           } in ${bold(e.data.workspace)}.`,
         );
       },

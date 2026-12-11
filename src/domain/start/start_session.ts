@@ -72,10 +72,6 @@ export class StartTransitionError extends UserError {
   }
 }
 
-/**
- * sign-in is deliberately not part of the aggregate: it is checked live on
- * every status read and before every launch
- */
 export class StartClosedError extends UserError {
   constructor(command: string) {
     super(
@@ -85,6 +81,10 @@ export class StartClosedError extends UserError {
   }
 }
 
+/**
+ * sign-in is deliberately not part of the aggregate: it is checked live on
+ * every status read and before every launch
+ */
 export class StartSession {
   private constructor(private data: StartSessionData) {}
 
@@ -187,7 +187,6 @@ export class StartSession {
     return this.data.closedAt !== undefined;
   }
 
-  /** closing a closed task keeps the time it was first closed */
   close(now: Date): void {
     if (this.closed) return;
     this.data = { ...this.data, closedAt: now.toISOString() };
