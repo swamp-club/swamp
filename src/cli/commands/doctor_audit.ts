@@ -22,11 +22,15 @@ import { auditDoctor } from "../../domain/audit/doctor/doctor_service.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import { resolveClaudeUserConfigDir } from "../../libswamp/audit/install.ts";
 import {
+  type DiagnoseHookGate,
   NoToolConfiguredError,
   type SpawnFn,
 } from "../../domain/audit/doctor/check.ts";
+import { processOwnsConfigDir } from "../../infrastructure/persistence/config_dir_ownership.ts";
+import { createAuthGateDeps, diagnoseHookGate } from "../auth_gate.ts";
 
 import {
+  getSwampConfigDir,
   homeDirectory,
   SWAMP_SUBDIRS,
   swampPath,
@@ -51,6 +55,14 @@ function userClaudeConfigDir(): string | undefined {
     return undefined;
   }
 }
+
+/** the same deps `audit record --from-hook` runs its gate with */
+const diagnoseHookModeGate: DiagnoseHookGate = () =>
+  diagnoseHookGate(
+    createAuthGateDeps({ liveChecks: false, canWrite: false }),
+    getSwampConfigDir(),
+    processOwnsConfigDir(),
+  );
 
 function userHomeDir(): string | undefined {
   try {
@@ -222,6 +234,7 @@ export const doctorAuditCommand = withRemoteOptions(
         homeDir: userHomeDir(),
         claudeConfigDir: userClaudeConfigDir(),
         findGitRoot: getGitRootSync,
+        diagnoseHookGate: diagnoseHookModeGate,
       }),
       renderer.handlers(),
     );

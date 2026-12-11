@@ -82,6 +82,28 @@ export type SpawnFn = (
   signal?: AbortSignal,
 ) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
 
+/** the cached sign-in proof as the hook-mode account gate sees it */
+export type HookGateProofState =
+  | { kind: "no_credential" }
+  | { kind: "missing" }
+  | { kind: "expired" }
+  | { kind: "invalid"; reason: string };
+
+/**
+ * whether `audit record --from-hook` passes the account gate, which in hook
+ * mode never calls swamp-club and so passes only on a locally valid proof
+ */
+export type HookGateDiagnosis =
+  | { kind: "pass" }
+  | {
+    kind: "blocked";
+    proof: HookGateProofState;
+    configDir: string;
+    configDirOwned: boolean;
+  };
+
+export type DiagnoseHookGate = () => Promise<HookGateDiagnosis>;
+
 /** Context passed to every preflight check. */
 export interface CheckContext {
   /** Absolute path to the swamp-initialized repository. */
@@ -100,6 +122,8 @@ export interface CheckContext {
   claudeConfigDir?: string;
   /** the git root Claude Code reads project settings from, or null outside git */
   findGitRoot?: (dir: string) => string | null;
+  /** absent: a missing smoke-test row cannot be told apart from drift */
+  diagnoseHookGate?: DiagnoseHookGate;
 }
 
 /** A single preflight check. */

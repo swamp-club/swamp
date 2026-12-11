@@ -18,6 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { UserError } from "../domain/errors.ts";
+import type {
+  HookGateDiagnosis,
+  HookGateProofState,
+} from "../domain/audit/doctor/check.ts";
 import { AuthGateBlockedError } from "../domain/auth/auth_gate_blocked_error.ts";
 import {
   type AuthMode,
@@ -410,6 +414,47 @@ export async function runAuthGate(
       )
       : undefined,
   };
+}
+
+/**
+ * what `audit record --from-hook` would decide, with the same runAuthGate; pass
+ * deps built for hook mode (liveChecks and canWrite false) so it never writes
+ */
+export async function diagnoseHookGate(
+  deps: AuthGateDeps,
+  configDir: string,
+  configDirOwned: boolean,
+): Promise<HookGateDiagnosis> {
+  const outcome = await runAuthGate(deps);
+  if (outcome.kind === "pass") return { kind: "pass" };
+  return {
+    kind: "blocked",
+    proof: await hookProofState(deps),
+    configDir,
+    configDirOwned,
+  };
+}
+
+async function hookProofState(deps: AuthGateDeps): Promise<HookGateProofState> {
+  const credential = await deps.loadCredential();
+  if (!credential) return { kind: "no_credential" };
+  const { verdict } = await assessProofs(
+    await deps.verificationRepo.loadCandidates(),
+    credential.apiKey,
+    deps.now(),
+    deps.trustedKeys,
+  );
+  switch (verdict.kind) {
+    case "missing":
+      return { kind: "missing" };
+    case "expired":
+      return { kind: "expired" };
+    case "invalid":
+      return { kind: "invalid", reason: verdict.reason };
+    case "valid":
+      // offline, a valid proof always passes; reached only if the policy changes
+      return { kind: "invalid", reason: "the gate blocked a valid proof" };
+  }
 }
 
 function liveProof(response?: WhoamiResponse): GateHandoff | undefined {
