@@ -833,6 +833,7 @@ async function outgoingPlaneHeld(
     readonly skipMigration: boolean;
     readonly outgoingCachePath?: string;
     readonly outgoingDatastorePath?: string;
+    readonly ownHeartbeatId?: string;
   },
 ): Promise<boolean> {
   if (input.skipMigration) return false;
@@ -841,6 +842,7 @@ async function outgoingPlaneHeld(
       deps,
       input.repoDir,
       input.outgoingCachePath,
+      input.ownHeartbeatId,
     );
     return "refusal" in outgoing || outgoing.source.size > 0;
   }
@@ -1275,6 +1277,8 @@ export interface DatastoreSetupExtensionInput {
   namespaceAlreadyBound?: boolean;
   syncTimeoutMsOverride?: number;
   outgoingDatastorePath?: string;
+  /** the serve asking, whose own fresh heartbeat does not refuse the move */
+  ownHeartbeatId?: string;
   /**
    * the current extension datastore's local cache, which a v3 setup checks for
    * records, as it checks the checkout
@@ -1607,6 +1611,7 @@ export async function* datastoreSetupExtension(
               deps,
               input.repoDir,
               input.outgoingCachePath,
+              input.ownHeartbeatId,
             );
             if ("refusal" in outgoing) {
               yield outgoing.refusal;
@@ -2877,6 +2882,8 @@ async function outgoingControlPlane(
   deps: DatastoreSetupDeps,
   repoDir: string,
   cachePath: string,
+  /** the serve asking, whose own heartbeat is no other serve's */
+  ownHeartbeatId?: string,
 ): Promise<
   | { readonly source: Map<string, Uint8Array>; readonly leftBehind: string[] }
   | { readonly refusal: DatastoreSetupEvent }
@@ -2903,7 +2910,8 @@ async function outgoingControlPlane(
   // the freeze's own margin: another host's clock may run behind this one
   const live = [...plane.heartbeats].filter(([, bytes]) =>
     serveHeartbeatFresh(bytes, now - CLOCK_SKEW_MARGIN_MS) !== false
-  ).map(([key]) => key.slice("heartbeats/".length));
+  ).map(([key]) => key.slice("heartbeats/".length))
+    .filter((id) => id !== ownHeartbeatId);
   if (live.length > 0) {
     return refusal(
       "datastore_serve_running",

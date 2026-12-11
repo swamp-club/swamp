@@ -48,6 +48,7 @@ import {
   createDatastoreSetupDeps,
   type DatastoreSetupDeps,
   datastoreSetupExtension,
+  type DatastoreSetupExtensionInput,
 } from "../../libswamp/datastores/setup.ts";
 import {
   createDatastoreStatusDeps,
@@ -260,8 +261,10 @@ import {
   authorizeOrReject,
   authorizeVaultOrReject,
   type ConnectionContext,
+  describeErrorForClient,
   handlerLibSwampContext,
   isAllowed,
+  LibSwampStreamError,
   pushChangedToRemote,
   sanitizeErrorForClient,
   send,
@@ -1788,38 +1791,21 @@ export async function handleDatastoreSetupExtension(
       repoDir,
       ctx.repoContext.catalogStore,
     );
-    // a filesystem datastore outside the repo is what setup moves from; an
-    // unresolvable one leaves setup on .swamp/
-    const outgoingDatastorePath = await resolveDatastoreConfig(
-      marker,
-      undefined,
-      repoDir,
-    ).then(
-      (config) => externalFilesystemDatastoreRoot(config, swampPath(repoDir)),
-      () => undefined,
-    );
-
-    const MAX_TIMEOUT_SECONDS = 21600;
-    const syncTimeoutMsOverride = payload.timeout != null
-      ? Math.min(payload.timeout, MAX_TIMEOUT_SECONDS) * 1000
-      : undefined;
+    const current = await resolveDatastoreConfig(marker, undefined, repoDir)
+      .catch(() => undefined);
 
     let result: Record<string, unknown> | undefined;
     await consumeStream(
-      datastoreSetupExtension(libCtx, deps, {
-        type: payload.type,
-        config: payload.config,
-        repoDir,
-        repoId: marker?.repoId,
-        skipMigration: payload.skipMigration ?? false,
-        hydrationStrategy: payload.hydrationStrategy as
-          | "full"
-          | "lazy"
-          | undefined,
-        namespace: payload.namespace,
-        syncTimeoutMsOverride,
-        outgoingDatastorePath,
-      }),
+      datastoreSetupExtension(
+        libCtx,
+        deps,
+        serveSetupExtensionInput(payload, {
+          repoDir,
+          repoId: marker?.repoId,
+          current,
+          instanceId: ctx.instanceId,
+        }),
+      ),
       {
         validating: () => {},
         migrating: () => {},
@@ -1829,7 +1815,7 @@ export async function handleDatastoreSetupExtension(
           result = e.data as unknown as Record<string, unknown>;
         },
         error: (e) => {
-          throw new Error(e.error.message);
+          throw new LibSwampStreamError(e.error);
         },
       },
     );
@@ -1850,7 +1836,11 @@ export async function handleDatastoreSetupExtension(
       : typeof error === "object" && error !== null && "message" in error
       ? (error as { message: string }).message
       : error;
-    const message = sanitizeErrorForClient(raw);
+    // setup's own refusals are written for the user: name the cause, not a
+    // server path
+    const message = error instanceof LibSwampStreamError
+      ? describeErrorForClient(error.message)
+      : sanitizeErrorForClient(raw);
     sendError(
       socket,
       requestId,
@@ -1858,6 +1848,57 @@ export async function handleDatastoreSetupExtension(
       message,
     );
   }
+}
+
+/**
+ * what serve's setup moves from: an outside filesystem datastore, or an
+ * extension datastore's cache, whose control plane the move carries; this
+ * serve's own heartbeat is no other serve's
+ */
+export function serveSetupExtensionInput(
+  payload: DatastoreSetupExtensionPayload,
+  serve: {
+    readonly repoDir: string;
+    readonly repoId?: string;
+    readonly current?: DatastoreConfig;
+    readonly instanceId?: string;
+  },
+): DatastoreSetupExtensionInput {
+  const MAX_TIMEOUT_SECONDS = 21600;
+  const current = serve.current;
+  return {
+    type: payload.type,
+    config: payload.config,
+    repoDir: serve.repoDir,
+    repoId: serve.repoId,
+    skipMigration: payload.skipMigration ?? false,
+    hydrationStrategy: payload.hydrationStrategy as
+      | "full"
+      | "lazy"
+      | undefined,
+    namespace: payload.namespace,
+    ...(payload.timeout != null
+      ? {
+        syncTimeoutMsOverride: Math.min(payload.timeout, MAX_TIMEOUT_SECONDS) *
+          1000,
+      }
+      : {}),
+    // an unresolvable current datastore leaves setup on .swamp/
+    ...(current !== undefined
+      ? {
+        outgoingDatastorePath: externalFilesystemDatastoreRoot(
+          current,
+          swampPath(serve.repoDir),
+        ),
+      }
+      : {}),
+    ...(current !== undefined && isCustomDatastoreConfig(current)
+      ? { outgoingCachePath: current.cachePath }
+      : {}),
+    ...(serve.instanceId !== undefined
+      ? { ownHeartbeatId: serve.instanceId }
+      : {}),
+  };
 }
 
 export async function handleVaultMigrate(

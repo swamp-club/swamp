@@ -78,6 +78,7 @@ import {
   handleWorkerTokenList,
   redactServeOptions,
   serveDatastoreSetupDeps,
+  serveSetupExtensionInput,
 } from "./admin_handlers.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import { UserError } from "../../domain/errors.ts";
@@ -2257,4 +2258,29 @@ Deno.test("handleExtensionInstall: a --hot-reload serve leaves the workflow resc
       cleanup();
     }
   });
+});
+
+Deno.test("serveSetupExtensionInput: an extension datastore's cache is what setup moves from, so its control plane is carried, with this serve's own heartbeat set aside (swamp-club#5707)", () => {
+  const payload = { type: "@swamp/s3-datastore", config: { bucket: "b" } };
+  const fromBucket = serveSetupExtensionInput(payload, {
+    repoDir: "/repo",
+    repoId: "r",
+    current: {
+      type: "@swamp/s3-datastore",
+      config: { bucket: "old" },
+      datastorePath: "/remote",
+      cachePath: "/cache/r",
+    } as CustomDatastoreConfig,
+    instanceId: "self",
+  });
+  assertEquals(fromBucket.outgoingCachePath, "/cache/r");
+  assertEquals(fromBucket.ownHeartbeatId, "self");
+  const fromFilesystem = serveSetupExtensionInput(payload, {
+    repoDir: "/repo",
+    current: { type: "filesystem", path: "/repo/.swamp" },
+  });
+  assertEquals(fromFilesystem.outgoingCachePath, undefined);
+  const unresolved = serveSetupExtensionInput(payload, { repoDir: "/repo" });
+  assertEquals(unresolved.outgoingCachePath, undefined);
+  assertEquals(unresolved.outgoingDatastorePath, undefined);
 });

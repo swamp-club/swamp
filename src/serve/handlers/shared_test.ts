@@ -69,6 +69,7 @@ import {
   connectionActorIdentity,
   type ConnectionContext,
   decideSubjectAccess,
+  describeErrorForClient,
   emitRunCancelAudit,
   emitSystemAuditEvent,
   filterByResources,
@@ -3342,4 +3343,28 @@ Deno.test("decideSubjectAccess: a minted token is judged with the memberships it
     await decideSubjectAccess(ctx, subjectOn(), "approve", deployWorkflow),
     false,
   );
+});
+
+Deno.test("describeErrorForClient: a server path in a refusal is replaced, and the cause is kept (swamp-club#5707)", () => {
+  assertEquals(
+    describeErrorForClient(
+      "/private/tmp/x/home/.swamp/repos/823d holds records. A v3 datastore starts empty.",
+    ),
+    "<server path> holds records. A v3 datastore starts empty.",
+  );
+  assertEquals(
+    describeErrorForClient(
+      "The plane at /Users/a/b/_control could not be read (timeout).",
+    ),
+    "The plane at <server path> could not be read (timeout).",
+  );
+  assertEquals(
+    describeErrorForClient("C:\\Users\\a\\repo holds records."),
+    "<server path> holds records.",
+  );
+  assertEquals(
+    describeErrorForClient("repo/.swamp/data holds records."),
+    "<server path> holds records.",
+  );
+  assertEquals(describeErrorForClient("no paths here"), "no paths here");
 });
