@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { join, relative, SEPARATOR } from "@std/path";
 import type { BundleIndexResult } from "../../domain/extensions/kind_adapter.ts";
 import { ExtensionLoader } from "../../domain/extensions/extension_loader.ts";
@@ -130,6 +131,7 @@ export function createExtensionTreeIndexer(options: {
             options.repository,
             prober,
             createDenoInfoModuleGraphReader,
+            VERSION,
           );
           loaders.set(kindDir, loader);
         }

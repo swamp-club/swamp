@@ -160,6 +160,32 @@ Deno.test("computePackageCacheHash: a declared license joins the hash", async ()
   }
 });
 
+// the pinned value is the hash before minSwampVersion existed; a manifest
+// without it must keep every package cached before it
+Deno.test("computePackageCacheHash: minSwampVersion joins the hash only when declared", async () => {
+  const tmp = await Deno.makeTempDir();
+  try {
+    const input = await makeHashInput(tmp);
+    const omitted = await computePackageCacheHash(input);
+    assertEquals(
+      omitted,
+      "f98ad53d69b8806b6a3ed87acd0400396bdc07ce32715a7d5dffe8cbff0a1eb7",
+    );
+    const declared = await computePackageCacheHash({
+      ...input,
+      manifest: { ...input.manifest, minSwampVersion: "20261211.120000.0" },
+    });
+    const later = await computePackageCacheHash({
+      ...input,
+      manifest: { ...input.manifest, minSwampVersion: "20261212.120000.0" },
+    });
+    assertNotEquals(declared, omitted);
+    assertNotEquals(declared, later);
+  } finally {
+    await Deno.remove(tmp, { recursive: true });
+  }
+});
+
 Deno.test("computePackageCacheHash: file content change invalidates hash", async () => {
   const tmp = await Deno.makeTempDir();
   try {

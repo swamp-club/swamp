@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { getLogger } from "@logtape/logtape";
 import {
   basename as pathBasename,
@@ -877,6 +878,7 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "vaults":
         return new ExtensionLoader(
@@ -887,6 +889,7 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "datastores":
         return new ExtensionLoader(
@@ -897,6 +900,7 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "reports":
         return new ExtensionLoader(
@@ -907,6 +911,7 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "webhooks":
         return new ExtensionLoader(
@@ -917,6 +922,7 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
     }
   }

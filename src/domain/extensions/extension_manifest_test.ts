@@ -791,3 +791,39 @@ Deno.test("extensionDependencyName: returns a bare name unchanged", () => {
     "@swamp/typesafe-ai",
   );
 });
+
+Deno.test("parseExtensionManifest: minSwampVersion is optional and accepts a release version", () => {
+  const base = {
+    manifestVersion: 1,
+    name: "@myuser/min-ext",
+    version: "2026.12.11.1",
+    models: ["model.ts"],
+  };
+  const without = parseExtensionManifest(JSON.stringify(base));
+  assertEquals("minSwampVersion" in without, false);
+  assertEquals(
+    parseExtensionManifest(
+      'manifestVersion: 1\nname: "@myuser/min-ext"\nversion: "2026.12.11.1"\nminSwampVersion: 20261211.120000.0\nmodels:\n  - model.ts\n',
+    ).minSwampVersion,
+    "20261211.120000.0",
+  );
+  for (
+    const minSwampVersion of [
+      "20261211.120000.0-sha.abc12345",
+      "2026.12.11.1",
+      "",
+      "latest",
+      20261211,
+      null,
+      true,
+      [],
+    ]
+  ) {
+    assertThrows(
+      () =>
+        parseExtensionManifest(JSON.stringify({ ...base, minSwampVersion })),
+      Error,
+      "minSwampVersion",
+    );
+  }
+});
