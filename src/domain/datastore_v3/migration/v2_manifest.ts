@@ -466,6 +466,11 @@ const ROOT_EXCLUSIONS: Readonly<Record<string, V2RootEntry>> = {
     reason: "always_local",
     detail: "a Finder file",
   },
+  ".catalog-export.json": {
+    kind: "excluded",
+    reason: "catalog",
+    detail: "a catalog export, rebuilt from the data",
+  },
   "datastore-format.json": {
     kind: "excluded",
     reason: "catalog",

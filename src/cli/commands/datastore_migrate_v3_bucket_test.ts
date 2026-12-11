@@ -105,6 +105,13 @@ async function withWorld(
     const ns = options.namespace === undefined
       ? undefined
       : { namespace: options.namespace };
+    // serve and a second command each write the catalog export beside the data
+    await Deno.writeTextFile(
+      options.namespace === undefined
+        ? join(writerCache, ".catalog-export.json")
+        : join(writerCache, options.namespace, ".catalog-export.json"),
+      "{}",
+    );
     const writer = v2.connect(writerCache);
     await writer.markDirty(ns);
     await writer.pushChanged(ns);
