@@ -20,6 +20,7 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { join, resolve } from "@std/path";
 import {
+  DARWIN_LSOF,
   describeProcesses,
   FreezeRefusedError,
   listProcessRows,
@@ -727,4 +728,8 @@ Deno.test("describeProcesses: a refusal naming other processes never shows a tok
     maskSecrets("swamp model method run e1 --input run=echo"),
     "swamp model method run e1 --input run=echo",
   );
+});
+
+Deno.test("processesInScope: the macOS working-directory probe names lsof by its full path, so a trimmed PATH still places processes", () => {
+  assertEquals(DARWIN_LSOF, "/usr/sbin/lsof");
 });

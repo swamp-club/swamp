@@ -562,6 +562,13 @@ export async function processesInScope(
   return kept;
 }
 
+/**
+ * by absolute path: launchd jobs, CI and trimmed environments often leave
+ * /usr/sbin off PATH, and an unread cwd counts every process
+ */
+export const DARWIN_LSOF = "/usr/sbin/lsof";
+const DARWIN_PS = "/bin/ps";
+
 /** the only variables of another process the scan reads */
 const SCOPE_ENV = ["SWAMP_REPO_DIR", "SWAMP_DATASTORE"] as const;
 
@@ -570,7 +577,7 @@ const defaultProcessProbe: ProcessProbe = {
     try {
       if (Deno.build.os === "linux") return workingDirectoryOf(pid);
       if (Deno.build.os !== "darwin") return undefined;
-      const { success, stdout } = await new Deno.Command("lsof", {
+      const { success, stdout } = await new Deno.Command(DARWIN_LSOF, {
         args: ["-a", "-p", String(pid), "-d", "cwd", "-Fn"],
         stdout: "piped",
         stderr: "null",
@@ -589,7 +596,7 @@ const defaultProcessProbe: ProcessProbe = {
     try {
       if (Deno.build.os === "linux") return environmentOf(pid, SCOPE_ENV);
       if (Deno.build.os !== "darwin") return undefined;
-      const { success, stdout } = await new Deno.Command("ps", {
+      const { success, stdout } = await new Deno.Command(DARWIN_PS, {
         args: ["eww", "-o", "command=", "-p", String(pid)],
         stdout: "piped",
         stderr: "null",
