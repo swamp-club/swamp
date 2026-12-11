@@ -633,8 +633,11 @@ Two more optional fields appear whether or not enrichment ran
   its files do. Log mode shows `(absent on disk)` or `(truncated on disk)` on
   the row and a footer naming `swamp extension install`. An absent entry the
   auto-resolver reinstalls on next use also carries `installsOnNextUse: true`,
-  shows `(absent on disk, installed on next use)` and is left out of that
-  footer, matching doctor, which reports it as advisory. The classification is
+  shows `(absent on disk, installed when one of its behavior types is next
+  needed)` and is left out of that footer, matching doctor, which reports it as
+  advisory. Only resolving one of the extension's behavior types installs it: a
+  workflow lookup and `type describe` never do. A managed-config serve
+  restores the team-pinned ones at boot instead. The classification is
   `findMissingPulledExtensions`
   (`src/infrastructure/persistence/installed_entries.ts`), the same one the
   startup warning and `doctor extensions` use.
@@ -3013,6 +3016,28 @@ current layout, install compares:
 `doctor extensions --repair` restores the pinned version for the same reason:
 re-pulling the latest would rewrite the entry and silently drop the pin.
 Extensions with no lockfile entry have no pin and still resolve latest.
+
+**Restore mode.** `extensionInstall` takes `onlyNames`, which limits the pass to
+the named entries and leaves the rest out of the report, and
+`keepLockfileEntries`, which sets `InstallContext.keepLockfileEntry` on every
+install it runs, along with `refuseUnlockedInstalls`, so a dependency the
+lockfile does not list is refused rather than added. With that flag,
+`installExtension` never writes the lockfile, and `normalize()` is skipped too.
+Before anything is written it refuses (`RestoreUnpinnedRefusedError`) an
+extension whose entry is missing, pins another version, or records another
+checksum; an entry with no checksum is accepted. An entry whose canonical file
+set differs from the archive's is kept as it is, with a warning naming
+`extension install --server` as the way to rewrite it under the writer lease.
+The kept entry counts as landed for the stage-and-swap settle, so the settle
+direction follows the step that failed. A failure before the lockfile-write
+point (writing skills, say) rolls back to no files, as does any failure for an
+entry with no checksum. A failure after it (a dependency install) rolls forward
+and keeps the restored files, which match the pinned entry. The entry is left as
+it was either way. A restore opens no managed lockfile transaction, so a
+dependency with a lockfile entry counts as installed and restoring its parent
+never reinstalls it: a partly present dependency, which may hold local edits, is
+left to the startup warning. A managed-config serve runs this at boot (see
+[Serve](serve.md)).
 
 ### Concurrency Safety
 

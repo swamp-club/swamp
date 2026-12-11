@@ -75,7 +75,7 @@ function remedyLine(m: DoctorMissingExtension): string {
         m.removeToReinstall?.map(esc).join(", ") ?? esc(m.expectedPath)
       } and the auto-resolver reinstalls it on next use.`;
     case "nextUse":
-      return "The auto-resolver installs it the next time one of its types is needed.";
+      return "The auto-resolver installs it the next time one of its behavior types is needed; a workflow lookup does not. A managed-config serve restores a team-pinned one at boot.";
   }
 }
 
@@ -115,7 +115,7 @@ function renderMissingExtensionsLog(
     const lines = [
       `\n${dim("•")} ${
         bold(
-          `${advisory.length} pinned extension(s) not on disk, installed on next use (advisory, not failures):`,
+          `${advisory.length} pinned extension(s) not on disk, installed when one of their behavior types is next needed (advisory, not failures):`,
         )
       }`,
     ];

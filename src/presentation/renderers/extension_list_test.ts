@@ -486,7 +486,9 @@ Deno.test("LogExtensionListRenderer - an entry installed on next use gets no ins
   }
   const row = lines.find((l) => l.includes("(pulled 2026-01-01)")) ?? "";
   assertEquals(
-    row.includes("(absent on disk, installed on next use)"),
+    row.includes(
+      "(absent on disk, installed when one of its behavior types is next needed)",
+    ),
     true,
     row,
   );

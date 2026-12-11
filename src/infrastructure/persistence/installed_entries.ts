@@ -205,7 +205,7 @@ export interface MissingPulledExtension {
   missingFiles: string[];
   missingFileCount: number;
   autoResolved: boolean;
-  /** the auto-resolver reinstalls it the next time one of its types is needed */
+  /** reinstalled when one of its behavior types is next resolved; a workflow lookup never resolves one */
   installsOnNextUse: boolean;
 }
 

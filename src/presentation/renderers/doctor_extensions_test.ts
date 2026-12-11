@@ -612,7 +612,7 @@ Deno.test("doctor_extensions log renderer: a missing pinned extension renders as
   assertStringIncludes(out, "Run 'swamp extension install' to restore it.");
   assertStringIncludes(
     out,
-    "1 pinned extension(s) not on disk, installed on next use (advisory, not failures):",
+    "1 pinned extension(s) not on disk, installed when one of their behavior types is next needed (advisory, not failures):",
   );
   assertStringIncludes(out, "@example/later");
   assertStringIncludes(

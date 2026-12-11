@@ -50,6 +50,7 @@ import { pruneOrphanFiles } from "../../infrastructure/persistence/directory_cle
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
 import { pulledExtensionsLock } from "../../infrastructure/persistence/pulled_extensions_lock.ts";
 import {
+  canonicalLockfileEntry,
   canonicalLockfilePath,
   lockfileRelative,
   readPublishedChannel,
@@ -267,6 +268,21 @@ export interface InstallContext {
    * add to it
    */
   refuseUnlockedInstalls?: boolean;
+  /**
+   * a restore never writes a lockfile it does not publish: the entry pinning
+   * this version is kept as it is, and an extension without one is refused
+   */
+  keepLockfileEntry?: boolean;
+}
+
+export class RestoreUnpinnedRefusedError extends UserError {
+  readonly extension: string;
+  constructor(extension: string, version: string) {
+    super(
+      `Refused to restore ${extension}@${version}: the lockfile does not pin this archive, and a restore never writes the lockfile. Run 'swamp extension install --server <url>' to install it.`,
+    );
+    this.extension = extension;
+  }
 }
 
 export class UnlockedExtensionRefusedError extends UserError {
@@ -1980,6 +1996,13 @@ export async function applyInstall(
       throw new UnlockedDependencyRefusedError(ref.name, version, unlocked);
     }
   }
+  if (
+    ctx.keepLockfileEntry &&
+    (oldEntry === null || oldEntry.version !== version ||
+      (oldEntry.checksum !== undefined && oldEntry.checksum !== localChecksum))
+  ) {
+    throw new RestoreUnpinnedRefusedError(ref.name, version);
+  }
 
   // each extension owns a subtree under .swamp/pulled-extensions/<name>/, which
   // prevents cross-extension filename collisions; skills fan out to
@@ -2467,25 +2490,32 @@ export async function applyInstall(
         pruned.push(f);
       }
     }
-    await ctx.lockfileRepository.writeEntry(
-      ref.name,
-      version,
-      extractedFiles,
-      {
-        include: includeFiles,
-        checksum: localChecksum,
-        filesChecksum: filesChecksum ?? undefined,
-        serverUrl: resolveServerUrl(),
-        channel: ctx.channel,
-        // A restore cannot always look the channel up; the same version
-        // keeps the channel it was recorded with.
-        publishedChannel: prepared.publishedChannel ??
-          (oldEntry?.version === version
-            ? readPublishedChannel(oldEntry) ?? undefined
-            : undefined),
-        pulledAt: oldEntry?.version === version ? oldEntry.pulledAt : undefined,
-      },
-    );
+    const keptStaleFiles = ctx.keepLockfileEntry === true &&
+      !sameFileSet(oldEntry?.files ?? [], extractedFiles);
+    if (!ctx.keepLockfileEntry) {
+      await ctx.lockfileRepository.writeEntry(
+        ref.name,
+        version,
+        extractedFiles,
+        {
+          include: includeFiles,
+          checksum: localChecksum,
+          filesChecksum: filesChecksum ?? undefined,
+          serverUrl: resolveServerUrl(),
+          channel: ctx.channel,
+          // A restore cannot always look the channel up; the same version
+          // keeps the channel it was recorded with.
+          publishedChannel: prepared.publishedChannel ??
+            (oldEntry?.version === version
+              ? readPublishedChannel(oldEntry) ?? undefined
+              : undefined),
+          pulledAt: oldEntry?.version === version
+            ? oldEntry.pulledAt
+            : undefined,
+        },
+      );
+    }
+    // a kept entry pins this archive, checked before the swap, so it has landed
     lockfileWritten = true;
     const writtenEntry = ctx.lockfileRepository.getEntry(ref.name);
 
@@ -2508,6 +2538,10 @@ export async function applyInstall(
           .warn`Removed ${extraFiles.unkept.length} path(s) under ${extRootRel} that could not be carried into ${ref.name}@${version}, being a symlink or under a file it ships: ${
           extraFiles.unkept.join(", ")
         }`;
+      }
+      if (logger && keptStaleFiles) {
+        logger
+          .warn`Restored ${ref.name}@${version}, but its lockfile entry lists other files than the archive ships; the entry was left as it is. Run 'swamp extension install --server <url>' to rewrite it.`;
       }
       if (logger && extraFiles.carried.length > 0) {
         logger
@@ -2678,6 +2712,18 @@ export async function applyInstall(
     });
     throw error;
   }
+}
+
+/** compared in the form writeEntry records, which drops bundle cache paths */
+function sameFileSet(
+  recorded: readonly string[],
+  extracted: readonly string[],
+): boolean {
+  const canonical = (files: readonly string[]) =>
+    new Set(canonicalLockfileEntry({ files: [...files] }).files);
+  const a = canonical(recorded);
+  const b = canonical(extracted);
+  return a.size === b.size && [...a].every((f) => b.has(f));
 }
 
 /** a path outside the repo is never read; such an entry is treated as present. */

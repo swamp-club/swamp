@@ -62,6 +62,17 @@ import {
 } from "../infrastructure/persistence/push_paths.ts";
 import { datastoreBlockEngine } from "../infrastructure/persistence/datastore_format_guard.ts";
 import { createV3LockfileSync } from "../infrastructure/datastore_v3/v3_lockfile_sync.ts";
+import {
+  findMissingPulledExtensions,
+  readInstalledEntries,
+} from "../infrastructure/persistence/installed_entries.ts";
+import {
+  extensionInstall,
+  type ExtensionInstallData,
+} from "../libswamp/extensions/install.ts";
+import { consumeStream } from "../libswamp/stream.ts";
+import { createLibSwampContext } from "../libswamp/context.ts";
+import { createExtensionInstallDeps } from "./create_extension_install_deps.ts";
 
 /**
  * the local write is kept; the message names the retry, which is swamp
@@ -468,7 +479,8 @@ function lazyLockfileTransaction(
 }
 
 export interface PullManagedConfigAtBootDeps {
-  syncService: Pick<DatastoreSyncService, "pullChanged">;
+  /** absent on v3, which caught up when the repo opened */
+  syncService: Pick<DatastoreSyncService, "pullChanged"> | undefined;
   namespace?: string;
   catalogInvalidate: () => void;
   extensionWorkflowRepo:
@@ -477,6 +489,7 @@ export interface PullManagedConfigAtBootDeps {
   repoDir: string;
   lockfilePath: string;
   pulledExtensionsRoot?: string;
+  restoreMissingExtensions?: () => Promise<void>;
 }
 
 /**
@@ -487,11 +500,17 @@ export interface PullManagedConfigAtBootDeps {
 export async function pullManagedConfigAtBoot(
   deps: PullManagedConfigAtBootDeps,
 ): Promise<void> {
-  await deps.syncService.pullChanged({
-    subdirs: ["config", "auto-definitions"],
-    namespace: deps.namespace,
-  });
-  deps.catalogInvalidate();
+  if (deps.syncService) {
+    await deps.syncService.pullChanged({
+      subdirs: ["config", "auto-definitions"],
+      namespace: deps.namespace,
+    });
+    deps.catalogInvalidate();
+  }
+  if (deps.restoreMissingExtensions) {
+    await deps.restoreMissingExtensions();
+    deps.catalogInvalidate();
+  }
   if (deps.extensionWorkflowRepo) {
     await refreshExtensionWorkflowDirs(
       deps.extensionWorkflowRepo,
@@ -500,4 +519,155 @@ export async function pullManagedConfigAtBoot(
       deps.pulledExtensionsRoot,
     );
   }
+}
+
+export interface RestoreAbsentPinnedExtensionsDeps {
+  repoDir: string;
+  lockfilePath: string;
+  localLockfilePath: string | undefined;
+  install: (names: ReadonlySet<string>) => Promise<ExtensionInstallData>;
+}
+
+// team entries with nothing on disk only, as a partial tree may hold local edits
+/** returns the names it tried, restored or not */
+export async function restoreAbsentPinnedExtensions(
+  deps: RestoreAbsentPinnedExtensionsDeps,
+): Promise<string[]> {
+  const logger = getSwampLogger(["serve", "extension", "restore"]);
+  let names: string[];
+  try {
+    const installed = await readInstalledEntries(
+      deps.lockfilePath,
+      deps.localLockfilePath,
+    );
+    const missing = await findMissingPulledExtensions(
+      deps.repoDir,
+      installed,
+      deps.localLockfilePath,
+    );
+    names = missing
+      .filter((m) => m.state === "absent" && !m.autoResolved)
+      .map((m) => m.name);
+  } catch (error) {
+    logger.warn`Cannot check pulled extensions to restore: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+    return [];
+  }
+  if (names.length === 0) return [];
+
+  logger.info`Restoring ${names.length} pinned extension(s) missing on disk: ${
+    names.join(", ")
+  }`;
+  const remedy = "Run 'swamp extension install --server <url>' to retry.";
+  let data: ExtensionInstallData;
+  try {
+    data = await deps.install(new Set(names));
+  } catch (error) {
+    logger.warn`Could not restore pinned extensions ${names.join(", ")}: ${
+      error instanceof Error ? error.message : String(error)
+    }. ${remedy}`;
+    return names;
+  }
+  const restored = data.entries.filter((e) => e.status !== "failed").length;
+  if (restored > 0) {
+    logger.info`Restored ${restored} pinned extension(s)`;
+  }
+  for (const entry of data.entries) {
+    if (entry.status === "failed") {
+      logger.warn`Could not restore ${entry.name}@${entry.version}: ${
+        entry.error ?? "unknown error"
+      }. ${remedy}`;
+    }
+  }
+  return names;
+}
+
+// boot waits for the restore before it listens: a lookup or checksum unanswered
+// for this long ends it; a download, which may run long, has its own timeout
+export const PINNED_RESTORE_REQUEST_MS = 20_000;
+
+/** no lockfile transaction: it takes no global lock or writer lease and publishes nothing */
+export function createPinnedExtensionInstaller(
+  repoDir: string,
+  lockfilePath: string,
+  requestMs = PINNED_RESTORE_REQUEST_MS,
+): (names: ReadonlySet<string>) => Promise<ExtensionInstallData> {
+  return async (names) => {
+    const logger = getSwampLogger(["serve", "extension", "restore"]);
+    const stalled = new AbortController();
+    const timed = async <T>(request: () => Promise<T>): Promise<T> => {
+      const timer = setTimeout(() => stalled.abort(), requestMs);
+      try {
+        return await request();
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    try {
+      return await installPinned(
+        repoDir,
+        lockfilePath,
+        names,
+        stalled.signal,
+        timed,
+      );
+    } finally {
+      if (stalled.signal.aborted) {
+        logger
+          .warn`Stopped restoring pinned extensions: a registry request went unanswered for ${requestMs} ms, so serve boots without the rest`;
+      }
+    }
+  };
+}
+
+async function installPinned(
+  repoDir: string,
+  lockfilePath: string,
+  names: ReadonlySet<string>,
+  signal: AbortSignal,
+  timed: <T>(request: () => Promise<T>) => Promise<T>,
+): Promise<ExtensionInstallData> {
+  const logger = getSwampLogger(["serve", "extension", "restore"]);
+  const deps = await createExtensionInstallDeps(repoDir, logger, {
+    lockfilePath,
+    signal,
+  });
+  const createInstallContext = deps.createInstallContext;
+  deps.createInstallContext = async (name, version) => {
+    const ctx = await createInstallContext(name, version);
+    return {
+      ...ctx,
+      getExtension: (n) => timed(() => ctx.getExtension(n)),
+      getChecksum: (n, v, ch) => timed(() => ctx.getChecksum(n, v, ch)),
+    };
+  };
+  let result: ExtensionInstallData | undefined;
+  await consumeStream(
+    extensionInstall(createLibSwampContext({ logger }), {
+      ...deps,
+      refreshFromDatastore: false,
+      onlyNames: names,
+      keepLockfileEntries: true,
+    }),
+    {
+      resolving: () => {},
+      installing: () => {},
+      migrating: () => {},
+      "orphans-pruned": () => {},
+      completed: (e) => {
+        result = e.data;
+      },
+      error: (e) => {
+        throw e.error;
+      },
+    },
+  );
+  return result ?? {
+    entries: [],
+    installed: 0,
+    migrated: 0,
+    upToDate: 0,
+    failed: 0,
+  };
 }

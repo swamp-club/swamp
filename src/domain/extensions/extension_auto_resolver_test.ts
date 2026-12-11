@@ -2194,3 +2194,62 @@ Deno.test("ExtensionAutoResolver.resolve: an install that records nothing locall
     false,
   );
 });
+
+Deno.test("ExtensionAutoResolver.setAfterInstall: runs the hook after a successful install, outside the lock and the scheduler", async () => {
+  const installer = createMockInstaller();
+  const resolver = new ExtensionAutoResolver({
+    allowedCollectives: ["swamp"],
+    extensionLookup: createMockLookup(AWS_LOOKUP),
+    extensionInstaller: installer,
+    output: createMockOutput(),
+  });
+  resolver.setInstallScheduler(async <T>(fn: () => Promise<T>) => {
+    installer.events.push("turn");
+    try {
+      return await fn();
+    } finally {
+      installer.events.push("end turn");
+    }
+  });
+  resolver.setAfterInstall(() => {
+    installer.events.push("after install");
+    return Promise.resolve();
+  });
+
+  assertEquals(await resolver.resolve("@swamp/aws/ec2/instance"), true);
+  assertEquals(installer.events.slice(-3), [
+    "end turn",
+    "unlock",
+    "after install",
+  ]);
+});
+
+Deno.test("ExtensionAutoResolver.setAfterInstall: a failed install never runs the hook", async () => {
+  const installer = createMockInstaller(false);
+  const resolver = new ExtensionAutoResolver({
+    allowedCollectives: ["swamp"],
+    extensionLookup: createMockLookup(AWS_LOOKUP),
+    extensionInstaller: installer,
+    output: createMockOutput(),
+  });
+  let hookRuns = 0;
+  resolver.setAfterInstall(() => {
+    hookRuns++;
+    return Promise.resolve();
+  });
+
+  assertEquals(await resolver.resolve("@swamp/aws/ec2/instance"), false);
+  assertEquals(hookRuns, 0);
+});
+
+Deno.test("ExtensionAutoResolver.setAfterInstall: a hook that throws leaves the type resolved", async () => {
+  const resolver = new ExtensionAutoResolver({
+    allowedCollectives: ["swamp"],
+    extensionLookup: createMockLookup(AWS_LOOKUP),
+    extensionInstaller: createMockInstaller(),
+    output: createMockOutput(),
+  });
+  resolver.setAfterInstall(() => Promise.reject(new Error("rescan failed")));
+
+  assertEquals(await resolver.resolve("@swamp/aws/ec2/instance"), true);
+});

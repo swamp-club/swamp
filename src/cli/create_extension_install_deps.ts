@@ -35,6 +35,8 @@ export async function createExtensionInstallDeps(
   logger: Logger,
   options?: {
     lockfilePath?: string;
+    /** aborts every registry request the installs make */
+    signal?: AbortSignal;
   },
 ): Promise<ExtensionInstallDeps> {
   // Absolutize up front. Downstream code joins `repoDir` with relative
@@ -76,9 +78,11 @@ export async function createExtensionInstallDeps(
     repoDir: absoluteRepoDir,
     skillsDirsRelative,
     createInstallContext: async (_name, _version) => ({
-      getExtension: (n) => client.getExtension(n, apiKey),
-      downloadArchive: (n, v, ch) => client.downloadArchive(n, v, apiKey, ch),
-      getChecksum: (n, v, ch) => client.getChecksum(n, v, apiKey, ch),
+      getExtension: (n) => client.getExtension(n, apiKey, options?.signal),
+      downloadArchive: (n, v, ch) =>
+        client.downloadArchive(n, v, apiKey, ch, options?.signal),
+      getChecksum: (n, v, ch) =>
+        client.getChecksum(n, v, apiKey, ch, options?.signal),
       archiveCache,
       logger,
       lockfileRepository: await LockfileRepository.create(lockfilePath),

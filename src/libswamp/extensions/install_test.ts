@@ -2669,3 +2669,71 @@ Deno.test("extensionInstall: a parent whose nested entry only this checkout's ow
     await Deno.remove(tmpDir, { recursive: true }).catch(() => {});
   }
 });
+
+Deno.test("extensionInstall: onlyNames installs only the named entries and leaves the rest out of the report", async () => {
+  const tmpDir = await Deno.makeTempDir({ prefix: "swamp_test_" });
+  try {
+    const lockfilePath = join(tmpDir, "upstream_extensions.json");
+    await Deno.writeTextFile(
+      lockfilePath,
+      JSON.stringify({
+        "@test/wanted": {
+          version: "1.0.0",
+          pulledAt: "2026-01-01T00:00:00Z",
+          files: [".swamp/pulled-extensions/@test/wanted/models/a.ts"],
+        },
+        "@test/other": {
+          version: "1.0.0",
+          pulledAt: "2026-01-01T00:00:00Z",
+          files: [".swamp/pulled-extensions/@test/other/models/b.ts"],
+        },
+      }),
+    );
+
+    const installed: string[] = [];
+    const keepFlags: (boolean | undefined)[] = [];
+    const refuseFlags: (boolean | undefined)[] = [];
+    const events = await collectEvents(
+      extensionInstall(createLibSwampContext({}), {
+        lockfilePath,
+        repoDir: tmpDir,
+        onlyNames: new Set(["@test/wanted"]),
+        keepLockfileEntries: true,
+        createInstallContext: () =>
+          makeStubInstallContext(tmpDir, lockfilePath),
+        installExtensionFn: (ref, ctx) => {
+          installed.push(ref.name);
+          keepFlags.push(ctx.keepLockfileEntry);
+          refuseFlags.push(ctx.refuseUnlockedInstalls);
+          return Promise.resolve(undefined);
+        },
+      }),
+    );
+
+    assertEquals(installed, ["@test/wanted"]);
+    assertEquals(keepFlags, [true]);
+    assertEquals(refuseFlags, [true]);
+    const completed = events.find((e) => e.kind === "completed");
+    if (completed?.kind !== "completed") throw new Error("no completed event");
+    assertEquals(completed.data.entries.map((e) => e.name), ["@test/wanted"]);
+    assertEquals(completed.data.installed, 1);
+    assertEquals(completed.data.upToDate, 0);
+  } finally {
+    await Deno.remove(tmpDir, { recursive: true });
+  }
+});
+
+Deno.test("extensionInstall: keepLockfileEntries leaves a lockfile written on Windows as it is", async () => {
+  await withWindowsLockfile(async (tmpDir, lockfilePath, written) => {
+    await collectEvents(
+      extensionInstall(createLibSwampContext({}), {
+        lockfilePath,
+        repoDir: tmpDir,
+        keepLockfileEntries: true,
+        createInstallContext: () =>
+          Promise.reject(new Error("should not be called for up-to-date")),
+      }),
+    );
+    assertEquals(await Deno.readTextFile(lockfilePath), written);
+  });
+});

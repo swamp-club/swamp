@@ -114,6 +114,10 @@ export interface ExtensionInstallDeps {
    * made against the datastore's lockfile
    */
   refreshFromDatastore?: boolean;
+  /** only these entries are considered; the others are left out of the report */
+  onlyNames?: ReadonlySet<string>;
+  /** a restore: entries are kept as they are and no new entry is added */
+  keepLockfileEntries?: boolean;
 }
 
 /**
@@ -156,6 +160,7 @@ export async function* extensionInstall(
       ];
 
       for (const [name, entry] of Object.entries(upstream)) {
+        if (deps.onlyNames && !deps.onlyNames.has(name)) continue;
         const version = entry.version;
         const originalFiles = entry.files ?? [];
 
@@ -243,6 +248,10 @@ export async function* extensionInstall(
           if (entry.channel) {
             installCtx.channel = entry.channel;
           }
+          if (deps.keepLockfileEntries) {
+            installCtx.keepLockfileEntry = true;
+            installCtx.refuseUnlockedInstalls = true;
+          }
           const ref = parseExtensionRef(`${name}@${version}`);
           const install = deps.installExtensionFn ?? installExtension;
           let result: InstallResult | undefined;
@@ -298,10 +307,10 @@ export async function* extensionInstall(
         }
       }
 
-      // a lockfile written on another OS reads the same but its paths differ
-      // from what this checkout writes: rewrite it once so the committed file
-      // stops changing between checkouts; the managed lockfile is not committed
-      if (!isManagedLockfile(deps.lockfilePath)) {
+      // a lockfile from another OS has paths this checkout writes differently:
+      // rewrite it once so the committed file stops changing between checkouts;
+      // the managed lockfile is not committed, and a restore never rewrites it
+      if (!isManagedLockfile(deps.lockfilePath) && !deps.keepLockfileEntries) {
         await lockfileRepository.normalize();
       }
 

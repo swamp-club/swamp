@@ -248,10 +248,13 @@ The fix is in each entry's `remedy`: `install` means run
 `removeToReinstall` so the auto-resolver reinstalls it (pulling would pin it in
 the team lockfile). Entries with `installsOnNextUse: true` (`remedy: nextUse`)
 are advisory: the auto-resolver installs them when a command needs one of their
-types. A fresh clone without a managed config has every pinned extension absent,
-so run `swamp extension install` before `doctor extensions` in CI.
+behavior types. A workflow lookup does not install them, and a managed-config
+`swamp serve` restores the team-pinned ones at boot. A fresh clone without a
+managed config has every pinned extension absent, so run
+`swamp extension install` before `doctor extensions` in CI.
 `swamp extension list` marks the same entries `(absent on disk)`,
-`(truncated on disk)` or `(absent on disk, installed on next use)`.
+`(truncated on disk)` or
+`(absent on disk, installed when one of its behavior types is next needed)`.
 
 For the deeper "extension not in type search" walkthrough (stderr inspection,
 source registration, `deno.json` discovery), see
