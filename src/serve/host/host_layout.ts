@@ -30,8 +30,6 @@ export const HOST_CONFIG_FILE = "host.yaml";
 const HOST_STATE_DIR = "host";
 /** a subfolder, so log writes never wake the state folder's watch */
 export const HOST_LOGS_DIR = "logs";
-/** the host's own log, kept apart from workspace logs so no workspace name can be it */
-export const HOST_LOG_FILE = "host.log";
 const WORKSPACE_LOGS_DIR = "workspaces";
 
 export function hostLogsDir(stateDir: string): string {

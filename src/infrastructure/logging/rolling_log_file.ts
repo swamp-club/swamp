@@ -133,7 +133,12 @@ export class RollingLogFile {
   }
 
   append(line: string): void {
-    if (this.closed || this.waitingToRetryOpen()) return;
+    if (this.closed) return;
+    if (this.waitingToRetryOpen()) {
+      // counted, so the note written once the file opens says these went too
+      this.dropped++;
+      return;
+    }
     const bytes = this.encoder.encode(`${line}\n`);
     if (this.pendingBytes + bytes.length > this.maxPendingBytes) {
       this.dropped++;
@@ -145,6 +150,9 @@ export class RollingLogFile {
     this.enqueue(async () => {
       try {
         await this.write(bytes);
+      } catch (error) {
+        this.dropped++;
+        throw error;
       } finally {
         this.pendingBytes -= bytes.length;
       }

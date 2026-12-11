@@ -29,6 +29,7 @@ import { readHostRecord } from "../src/infrastructure/persistence/host_record_fi
 import { HostConfig } from "../src/serve/host/host_config.ts";
 import {
   type ServeHost,
+  type ServeHostOptions,
   startServeHost,
 } from "../src/serve/host/serve_host.ts";
 import type { ServeProcessPort } from "../src/serve/host/serve_process.ts";
@@ -68,8 +69,12 @@ function checker(stateDir: string) {
       handle.postMessage("lock");
       await waitFor(() => messages.includes("locked"), "the checker's lock");
     },
-    release() {
+    async release() {
       handle.postMessage("release");
+      await waitFor(
+        () => messages.includes("released"),
+        "the checker's release",
+      );
     },
     async [Symbol.asyncDispose]() {
       handle.postMessage("release");
@@ -112,6 +117,7 @@ async function withDirs(
 
 function startHost(
   dirs: { configDir: string; dataDir: string; stateDir: string },
+  lockRetry?: ServeHostOptions["lockRetry"],
 ): Promise<ServeHost> {
   return startServeHost({
     config: HostConfig.fromValue(
@@ -122,6 +128,7 @@ function startHost(
     childEnv: { PATH: "/usr/bin" },
     workspaceStore: hostWorkspaceStore(dirs),
     configuredParent: hostConfiguredParent(dirs.configDir),
+    ...(lockRetry !== undefined ? { lockRetry } : {}),
   });
 }
 
@@ -129,18 +136,14 @@ Deno.test("host lock: a host started while another process checks .host-lock sta
   await withDirs(async (dirs) => {
     await using check = checker(dirs.stateDir);
     await check.lock();
-    let settled = false;
-    const starting = startHost(dirs).finally(() => settled = true);
-    // a few polls, so the start has found the lock taken at least once
-    let polls = 0;
-    await waitFor(() => ++polls >= 4, "the host's first lock attempt");
-    assertEquals(
-      settled,
-      false,
-      "still retrying while the check holds the lock",
-    );
-    check.release();
-    const host = await starting;
+    // a wait between tries comes only after a try found the lock taken
+    let waits = 0;
+    const host = await startHost(dirs, {
+      sleep: async () => {
+        if (++waits === 1) await check.release();
+      },
+    });
+    assertEquals(waits, 1);
     try {
       const read = await readHostRecord(dirs.stateDir);
       assertEquals(read.kind === "found" && read.record.state, "listening");

@@ -36,6 +36,7 @@ import {
   acquireHostStateLock,
   HOST_LOCK_RETRY_MS,
   type HostStateLock,
+  type HostStateLockOptions,
 } from "../../infrastructure/persistence/host_state_lock.ts";
 import type { HostStartedBy } from "../../domain/serve/host_record.ts";
 import {
@@ -122,6 +123,8 @@ export interface ServeHostOptions {
   >;
   /** foreground when absent */
   readonly startedBy?: HostStartedBy;
+  /** the wait between tries of .host-lock; a timer when absent */
+  readonly lockRetry?: Pick<HostStateLockOptions, "sleep">;
 }
 
 export interface ServeHost {
@@ -195,6 +198,7 @@ export async function startServeHost(
 
   // before any wanted file is read or status written, and released on every failed start
   const lock = await acquireHostStateLock(config.stateDir, {
+    ...options.lockRetry,
     retryMs: HOST_LOCK_RETRY_MS,
   });
   try {

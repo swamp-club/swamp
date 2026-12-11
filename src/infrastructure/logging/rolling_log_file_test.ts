@@ -190,7 +190,7 @@ Deno.test("RollingLogFile: after a failed open, lines are dropped until the retr
     log.append("after the delay");
     await log.close();
     assertEquals(opens, 2);
-    assertEquals(await linesOf(path), ["after the delay"]);
+    assertEquals(await linesOf(path), ["after the delay", "dropped 2"]);
   });
 });
 

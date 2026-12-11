@@ -51,6 +51,8 @@ interface Slot {
   file: RollingLogFile | null;
   /** a later generation's first open waits for it, so the removal cannot delete its new file */
   removing: { readonly before: number; readonly done: Promise<void> } | null;
+  /** a child opened output after the last removal began, so the slot is still in use */
+  openedSinceRemove: boolean;
 }
 
 export function createWorkspaceLogs(
@@ -63,7 +65,12 @@ export function createWorkspaceLogs(
   const slotOf = (name: string): Slot => {
     let slot = slots.get(name);
     if (slot === undefined) {
-      slot = { generation: 0, file: null, removing: null };
+      slot = {
+        generation: 0,
+        file: null,
+        removing: null,
+        openedSinceRemove: false,
+      };
       slots.set(name, slot);
     }
     return slot;
@@ -115,6 +122,7 @@ export function createWorkspaceLogs(
   return {
     openOutput(name) {
       const slot = slotOf(name);
+      slot.openedSinceRemove = true;
       const generation = slot.generation;
       return (line) => {
         if (closed || slot.generation !== generation) return;
@@ -124,6 +132,7 @@ export function createWorkspaceLogs(
     async remove(name) {
       const slot = slotOf(name);
       slot.generation++;
+      slot.openedSinceRemove = false;
       const file = slot.file;
       slot.file = null;
       const path = workspaceLogFile(options.stateDir, name);
@@ -145,7 +154,13 @@ export function createWorkspaceLogs(
       try {
         await removing;
       } finally {
-        if (slot.removing === entry) slot.removing = null;
+        if (slot.removing === entry) {
+          slot.removing = null;
+          // sinks still holding this slot see its generation moved on, so dropping it is safe
+          if (!slot.openedSinceRemove && slots.get(name) === slot) {
+            slots.delete(name);
+          }
+        }
       }
     },
     async closeAll() {
