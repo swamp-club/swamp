@@ -448,8 +448,8 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
       "--set-aside-empty",
       "Under the freeze, move v2 records whose every file is 0 bytes (writes that never finished) into the run's torn-aside folder; revert puts them back",
     ).option(
-      "--to <key=value:string>",
-      "Where an extension datastore's v3 is published, as the extension names it: for S3 or GCS prefix=<prefix> (and bucket=<name> for a new bucket), for MongoDB namespace=<name>. Repeat for more keys",
+      "--to <pair:string>",
+      "Where an extension datastore's v3 is published, as key=value pairs the extension names: for S3 or GCS prefix=<prefix> (and bucket=<name> for a new bucket), for MongoDB namespace=<name>. Repeat for more keys",
       { collect: true },
     ).option(
       "--to-prefix <prefix:string>",

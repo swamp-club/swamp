@@ -565,3 +565,28 @@ Deno.test("datastore migrate-v3: after a cutover, the scan ignores this repo's o
     await Deno.remove(unrelated, { recursive: true });
   }
 });
+
+Deno.test("datastore migrate-v3: --to takes key=value pairs, refuses one without =, and refuses a key given twice with its alias", async () => {
+  await withBucketRepo(async (repoDir) => {
+    const common = ["--repo-dir", repoDir, "--run", "to-run"];
+    await migrateV3(["rehearse", "--target", join(repoDir, "v3"), ...common]);
+    await assertRejects(
+      () => migrateV3(["cutover", "--to", "novalue", ...common]),
+      Error,
+      "--to takes key=value",
+    );
+    await assertRejects(
+      () =>
+        migrateV3([
+          "cutover",
+          "--to",
+          "prefix=v3",
+          "--to-prefix",
+          "v4",
+          ...common,
+        ]),
+      Error,
+      "names prefix twice",
+    );
+  });
+});
