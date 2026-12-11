@@ -77,6 +77,10 @@ import {
 } from "../prompt_helpers.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { V3_BUCKET_MIN_EXTENSION_VERSION } from "../../domain/datastore/v3_hosting.ts";
+import {
+  SERVED_DATASTORE_MOVE_CODE,
+  SERVED_DATASTORE_MOVE_REFUSAL,
+} from "../../domain/datastore/served_datastore_move.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -322,8 +326,8 @@ const datastoreSetupExtensionCommand = withRemoteOptions(
   const server = resolveServeUrl(options.server as string | undefined);
   if (server && format === 3) {
     throw new UserError(
-      "--format 3 cannot be set up through --server yet: run the setup in " +
-        "the repository, without --server. Nothing was changed.",
+      SERVED_DATASTORE_MOVE_REFUSAL,
+      SERVED_DATASTORE_MOVE_CODE,
     );
   }
   if (server) {

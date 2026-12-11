@@ -84,3 +84,29 @@ Deno.test("parseSetupFormat: an explicit --format is kept for every datastore ty
   }
   assertThrows(() => parseSetupFormat(4, "filesystem"), UserError);
 });
+
+Deno.test("datastore setup extension: --format 3 through --server refuses before contacting the server, pointing at migrate-v3 where the repository is (swamp-club#5707)", async () => {
+  await initializeLogging({});
+  const { datastoreSetupCommand } = await import("./datastore_setup.ts");
+  const { assertRejects } = await import("@std/assert");
+  const { SERVED_DATASTORE_MOVE_CODE } = await import(
+    "../../domain/datastore/served_datastore_move.ts"
+  );
+  const extension = datastoreSetupCommand.getCommand("extension")!;
+  const error = await assertRejects(
+    () =>
+      extension.parse([
+        "@swamp/s3-datastore",
+        "--format",
+        "3",
+        "--config",
+        '{"bucket":"b"}',
+        // nothing listens here: a request would fail with a connection error
+        "--server",
+        "http://127.0.0.1:9",
+      ]),
+    UserError,
+  );
+  assertEquals(error.code, SERVED_DATASTORE_MOVE_CODE);
+  assertStringIncludes(error.message, "swamp datastore migrate-v3");
+});

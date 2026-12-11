@@ -5395,3 +5395,38 @@ Deno.test("datastoreSetup: with no --format, a current datastore holding control
     await Deno.remove(outside, { recursive: true });
   }
 });
+
+Deno.test("datastoreSetupExtension: a move off a bucket refuses while another serve beats its heartbeat there; only the asking serve's own heartbeat is set aside (swamp-club#5707)", async () => {
+  ensureTestExtensionType("test-ext-v2-own-heartbeat");
+  const beat = new TextEncoder().encode(
+    JSON.stringify({ heartbeatAt: new Date().toISOString() }),
+  );
+  const run = async (ids: string[], ownHeartbeatId?: string) => {
+    const deps = makeDeps({
+      readOutgoingControlPlane: () =>
+        Promise.resolve({
+          entries: new Map(),
+          leftAtRoot: [],
+          heartbeats: new Map(ids.map((id) => [`heartbeats/${id}`, beat])),
+        }),
+    });
+    const events = await collect<DatastoreSetupEvent>(
+      datastoreSetupExtension(
+        createLibSwampContext(),
+        deps,
+        makeExtensionInput({
+          type: "test-ext-v2-own-heartbeat",
+          outgoingCachePath: "/tmp/cache",
+          ...(ownHeartbeatId ? { ownHeartbeatId } : {}),
+        }),
+      ),
+    );
+    const error = events.find((e) => e.kind === "error") as
+      | { error: { code: string } }
+      | undefined;
+    return error?.error.code;
+  };
+  assertEquals(await run(["self"]), "datastore_serve_running");
+  assertEquals(await run(["self"], "self") !== "datastore_serve_running", true);
+  assertEquals(await run(["self", "other"], "self"), "datastore_serve_running");
+});
