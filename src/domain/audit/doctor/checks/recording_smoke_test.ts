@@ -22,7 +22,12 @@ import { ensureDir } from "@std/fs";
 import { join } from "@std/path";
 import type { AiTool } from "../../../repo/repo_service.ts";
 import { todaysAuditFilePath } from "../../audit_path.ts";
-import type { CheckContext, SpawnFn } from "../check.ts";
+import type {
+  CheckContext,
+  HookGateDiagnosis,
+  HookGateProofState,
+  SpawnFn,
+} from "../check.ts";
 import { recordingSmokeTestCheck } from "./recording_smoke.ts";
 
 async function withTempAuditDir<T>(
@@ -205,3 +210,106 @@ Deno.test(
     }
   },
 );
+
+function blocked(
+  proof: HookGateProofState,
+  configDirOwned = true,
+): HookGateDiagnosis {
+  return { kind: "blocked", proof, configDir: "/cfg/swamp", configDirOwned };
+}
+
+async function runWithGate(
+  diagnoseHookGate: CheckContext["diagnoseHookGate"],
+) {
+  return await withTempAuditDir(async (auditDir) =>
+    await recordingSmokeTestCheck.run({
+      ...makeCtx(auditDir, "claude", makeFakeSpawnThatDropsRow()),
+      diagnoseHookGate,
+    })
+  );
+}
+
+const GATE_CASES: Array<{
+  name: string;
+  diagnosis: HookGateDiagnosis;
+  hint: string;
+}> = [
+  {
+    name: "no credential",
+    diagnosis: blocked({ kind: "no_credential" }),
+    hint: "swamp auth login",
+  },
+  {
+    name: "a missing proof",
+    diagnosis: blocked({ kind: "missing" }),
+    hint: "not writable",
+  },
+  {
+    name: "an expired proof",
+    diagnosis: blocked({ kind: "expired" }),
+    hint: "expired",
+  },
+  {
+    name: "an invalid proof",
+    diagnosis: blocked({ kind: "invalid", reason: "no pinned key for kid" }),
+    hint: "no pinned key for kid",
+  },
+  {
+    name: "a config dir owned by another user",
+    diagnosis: blocked({ kind: "missing" }, false),
+    hint: "owned by another user",
+  },
+];
+
+for (const { name, diagnosis, hint } of GATE_CASES) {
+  Deno.test(`recordingSmokeTest: a hook gate blocked by ${name} is reported as the cause`, async () => {
+    const result = await runWithGate(() => Promise.resolve(diagnosis));
+    assertEquals(result.status, "fail");
+    assertStringIncludes(result.message, "account check blocks audit hooks");
+    assertStringIncludes(result.hint ?? "", hint);
+    assertEquals(result.hint?.includes("hook_input.ts"), false);
+    assertEquals(result.details?.configDir, "/cfg/swamp");
+    assertEquals(
+      result.details?.configDirOwned,
+      diagnosis.kind === "blocked" && diagnosis.configDirOwned,
+    );
+  });
+}
+
+Deno.test("recordingSmokeTest: a missing-proof hint does not claim a save failed", async () => {
+  const result = await runWithGate(() =>
+    Promise.resolve(blocked({ kind: "missing" }))
+  );
+  assertEquals(result.details?.hookGate, "missing");
+  assertEquals(/fail/i.test(result.hint ?? ""), false);
+});
+
+Deno.test("recordingSmokeTest: a passing hook gate keeps the normalizer drift hint", async () => {
+  const result = await runWithGate(() => Promise.resolve({ kind: "pass" }));
+  assertEquals(result.status, "fail");
+  assertStringIncludes(result.hint ?? "", "hook_input.ts");
+});
+
+Deno.test("recordingSmokeTest: a hook gate check that throws is named and does not crash the check", async () => {
+  const result = await runWithGate(() =>
+    Promise.reject(new Error("auth.json unreadable"))
+  );
+  assertEquals(result.status, "fail");
+  assertStringIncludes(result.hint ?? "", "auth.json unreadable");
+  assertStringIncludes(result.hint ?? "", "hook_input.ts");
+});
+
+Deno.test("recordingSmokeTest: the hook gate is not consulted when the row lands", async () => {
+  await withTempAuditDir(async (auditDir) => {
+    let consulted = false;
+    const result = await recordingSmokeTestCheck.run({
+      ...makeCtx(auditDir, "claude", makeFakeSpawnThatWritesRow(auditDir)),
+      diagnoseHookGate: () => {
+        consulted = true;
+        return Promise.resolve(blocked({ kind: "missing" }));
+      },
+    });
+    assertEquals(result.status, "pass");
+    assertEquals(consulted, false);
+  });
+});
