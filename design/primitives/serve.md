@@ -2052,11 +2052,14 @@ it fetches the pinned version and checksum, opens no lockfile transaction,
 needs no writer lease and keeps the pinned entries as they are. A follower
 therefore restores while the leader holds the lease. The restore runs before the
 boot workflow scan, so the extension's workflows are found from the first
-request. Serve does not listen until the restore ends, so every registry request
-it makes shares one deadline (`PINNED_RESTORE_DEADLINE_MS`, 20 seconds): an
-unreachable or hanging registry delays boot by that much however many
-extensions are missing, rather than by a retry budget for each. A failed or
-timed-out restore is a warning and serve still boots. The registry is asked
+request. Serve does not listen until the restore ends, so a registry call (a
+lookup, a checksum or a download, retries included) unanswered for
+`PINNED_RESTORE_REQUEST_MS` (20 seconds) ends the whole restore: the remaining
+extensions fail at once rather than each spending its own retry budget, so an
+unreachable or hanging registry delays boot by about that much however many
+extensions are missing. Only stalls count, so a registry that answers slowly is
+waited for however long the restore takes in all. A failed or stopped restore is
+a warning and serve still boots. The registry is asked
 even for an archive already in the local cache, since its checksum answer is the
 access and yank check. After boot, an auto-resolver install also rescans
 extension workflow dirs (`setAfterInstall`), so a workflow from an extension

@@ -259,7 +259,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "serve boot restore: a registry that never answers costs one deadline for every missing extension, and serve boots without them",
+    "serve boot restore: a registry that never answers ends the restore after one stalled request, however many extensions are missing",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
@@ -315,6 +315,63 @@ Deno.test({
       // started before it
       assert(signals.filter((s) => !s).length <= 1);
       assertEquals(await exists(extensionRoot(repos.repoB)), false);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "serve boot restore: a registry that answers every request slowly is waited for, however long the restore takes in all",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const archive = await buildArchive();
+    const archives = new Map([[V1, archive]]);
+    await withPulledExtension(archives, async (repos, datastorePath) => {
+      const { lockfilePath } = await bootSecondCheckout(repos, datastorePath);
+      const registry = registryHandler({
+        name: EXTENSION,
+        archives,
+        latest: { version: V1 },
+        registry: REGISTRY,
+        archiveHost: ARCHIVE_HOST,
+      });
+      let answered = 0;
+      const slow = async (request: Request) => {
+        await new Promise<void>((resolve, reject) => {
+          if (request.signal.aborted) {
+            reject(request.signal.reason);
+            return;
+          }
+          const timer = setTimeout(resolve, 300);
+          request.signal.addEventListener("abort", () => {
+            clearTimeout(timer);
+            reject(request.signal.reason);
+          });
+        });
+        answered++;
+        return await registry(request);
+      };
+
+      const { result: tried } = await withMockedFetch(
+        slow,
+        () =>
+          restoreAbsentPinnedExtensions({
+            repoDir: repos.repoB,
+            lockfilePath,
+            localLockfilePath: undefined,
+            install: createPinnedExtensionInstaller(
+              repos.repoB,
+              lockfilePath,
+              1_000,
+            ),
+          }),
+      );
+
+      assertEquals(tried, [EXTENSION]);
+      // more than the per-request limit in all: a total budget would have cut it
+      assert(answered >= 3);
+      assert(await exists(extensionRoot(repos.repoB)));
     });
   },
 });

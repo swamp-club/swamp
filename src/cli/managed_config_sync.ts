@@ -583,27 +583,39 @@ export async function restoreAbsentPinnedExtensions(
   return names;
 }
 
-// boot waits for the restore before it listens, so an unreachable registry may
-// cost this much in all, never a retry budget per extension
-export const PINNED_RESTORE_DEADLINE_MS = 20_000;
+// boot waits for the restore before it listens: a registry request unanswered
+// for this long ends it, while a registry that answers slowly never does
+export const PINNED_RESTORE_REQUEST_MS = 20_000;
 
 /** no lockfile transaction: it takes no global lock or writer lease and publishes nothing */
 export function createPinnedExtensionInstaller(
   repoDir: string,
   lockfilePath: string,
-  deadlineMs = PINNED_RESTORE_DEADLINE_MS,
+  requestMs = PINNED_RESTORE_REQUEST_MS,
 ): (names: ReadonlySet<string>) => Promise<ExtensionInstallData> {
   return async (names) => {
     const logger = getSwampLogger(["serve", "extension", "restore"]);
-    const deadline = new AbortController();
-    const timer = setTimeout(() => deadline.abort(), deadlineMs);
+    const stalled = new AbortController();
+    const timed = async <T>(request: () => Promise<T>): Promise<T> => {
+      const timer = setTimeout(() => stalled.abort(), requestMs);
+      try {
+        return await request();
+      } finally {
+        clearTimeout(timer);
+      }
+    };
     try {
-      return await installPinned(repoDir, lockfilePath, names, deadline.signal);
+      return await installPinned(
+        repoDir,
+        lockfilePath,
+        names,
+        stalled.signal,
+        timed,
+      );
     } finally {
-      clearTimeout(timer);
-      if (deadline.signal.aborted) {
+      if (stalled.signal.aborted) {
         logger
-          .warn`Stopped restoring pinned extensions after ${deadlineMs} ms: the registry did not answer in time, so serve boots without them`;
+          .warn`Stopped restoring pinned extensions: a registry request went unanswered for ${requestMs} ms, so serve boots without the rest`;
       }
     }
   };
@@ -614,12 +626,23 @@ async function installPinned(
   lockfilePath: string,
   names: ReadonlySet<string>,
   signal: AbortSignal,
+  timed: <T>(request: () => Promise<T>) => Promise<T>,
 ): Promise<ExtensionInstallData> {
   const logger = getSwampLogger(["serve", "extension", "restore"]);
   const deps = await createExtensionInstallDeps(repoDir, logger, {
     lockfilePath,
     signal,
   });
+  const createInstallContext = deps.createInstallContext;
+  deps.createInstallContext = async (name, version) => {
+    const ctx = await createInstallContext(name, version);
+    return {
+      ...ctx,
+      getExtension: (n) => timed(() => ctx.getExtension(n)),
+      getChecksum: (n, v, ch) => timed(() => ctx.getChecksum(n, v, ch)),
+      downloadArchive: (n, v, ch) => timed(() => ctx.downloadArchive(n, v, ch)),
+    };
+  };
   let result: ExtensionInstallData | undefined;
   await consumeStream(
     extensionInstall(createLibSwampContext({ logger }), {
