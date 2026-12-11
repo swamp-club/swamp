@@ -78,13 +78,19 @@ function writesNoDatastore(row: ProcessRow): boolean {
  * by the executable, not the text of its arguments: a shell whose script
  * mentions swamp is not a writer, and the swamp it starts is its own row
  */
-function isSwampProcess(row: ProcessRow): boolean {
+function executableName(row: ProcessRow): string {
   const argv0 = row.exe ?? row.args.split(/\s+/)[0] ?? "";
-  let name = argv0.slice(
+  const name = argv0.slice(
     Math.max(argv0.lastIndexOf("/"), argv0.lastIndexOf("\\")) + 1,
   );
   // a Windows executable name carries .exe and is matched without case
-  if (row.exe !== undefined) name = name.toLowerCase().replace(/\.exe$/, "");
+  return row.exe !== undefined
+    ? name.toLowerCase().replace(/\.exe$/, "")
+    : name;
+}
+
+function isSwampProcess(row: ProcessRow): boolean {
+  const name = executableName(row);
   if (name.startsWith("swamp")) return true;
   return name === "deno" && /[\s"\\/]main\.ts"?(\s|$)/.test(row.args);
 }
@@ -202,8 +208,8 @@ export async function scanForOtherSwampProcesses(
 const SWAMP_PACKAGE = "@swamp/cli";
 
 /**
- * a `deno … main.ts` counts as swamp unless its main.ts is found and is not
- * swamp's; one whose main.ts or deno.json cannot be read counts
+ * a `deno … main.ts` counts as swamp unless its main.ts is found beside no
+ * deno.json or one naming another package; an unread one counts as swamp
  */
 export async function withoutOtherDenoPrograms(
   rows: readonly ProcessRow[],
@@ -220,6 +226,8 @@ async function isOtherDenoProgram(
   row: ProcessRow,
   probe: ProcessProbe,
 ): Promise<boolean> {
+  // a compiled swamp is swamp whatever main.ts its arguments name
+  if (executableName(row) !== "deno") return false;
   const main = row.args.match(
     /"([^"]*main\.ts)"|(?:^|\s)(\S*main\.ts)(?=\s|$)/,
   );
@@ -233,7 +241,9 @@ async function isOtherDenoProgram(
   }
   // swamp's main.ts always sits beside its deno.json, named for the package
   if (!(await probe.isFile(path))) return false;
-  const config = join(dirname(path), "deno.json");
+  const real = await probe.realPath(path);
+  if (real === undefined) return false;
+  const config = join(dirname(real), "deno.json");
   if (!(await probe.isFile(config))) return true;
   const text = await probe.readText?.(config);
   if (text === undefined) return false;

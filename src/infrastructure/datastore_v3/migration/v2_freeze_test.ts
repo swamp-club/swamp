@@ -767,7 +767,13 @@ Deno.test("withoutOtherDenoPrograms: a deno main.ts counts as swamp only beside 
     [join(locked, "main.ts")]: "",
     [join(locked, "deno.json")]: undefined,
   };
-  const cwds: Record<number, string> = { 31: other, 32: bare, 34: swamp };
+  const cwds: Record<number, string> = {
+    31: other,
+    32: bare,
+    34: swamp,
+    39: other,
+    40: bare,
+  };
   const probe = {
     cwdOf: (pid: number) => Promise.resolve(cwds[pid]),
     envOf: () => Promise.resolve({}),
@@ -785,6 +791,9 @@ Deno.test("withoutOtherDenoPrograms: a deno main.ts counts as swamp only beside 
     row(36, `deno run -A ${join(at("gone"), "main.ts")}`),
     row(37, `deno run -A ${join(locked, "main.ts")}`),
     row(38, "/usr/local/bin/swamp workflow run nightly"),
+    // a compiled swamp naming a main.ts beside another package's deno.json
+    row(39, "/usr/local/bin/swamp model run gen --input entry=main.ts"),
+    row(40, "swamp extension fmt main.ts"),
   ], probe);
-  assertEquals(kept.map((r) => r.pid), [30, 34, 35, 36, 37, 38]);
+  assertEquals(kept.map((r) => r.pid), [30, 34, 35, 36, 37, 38, 39, 40]);
 });
