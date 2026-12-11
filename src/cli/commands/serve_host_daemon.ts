@@ -293,14 +293,14 @@ export async function enableHostDaemon(
   }
 
   const path = system ? null : servicePath(input.shellPath);
-  const serviceEnv: Record<string, string> = {
-    ...env,
-    [HOST_STARTED_BY_VARIABLE]: "daemon",
-  };
+  const serviceEnv: Record<string, string> = { ...env };
   if (path !== null) serviceEnv.PATH = path;
   if (apiKeyFile !== null) serviceEnv[API_KEY_FILE_ENV] = apiKeyFile;
   // the installed host must refuse what enable refused
-  if (hostRootOnly) serviceEnv[SERVE_VIA_HOST_GATE_VARIABLE] = "1";
+  if (hostRootOnly) {
+    serviceEnv[SERVE_VIA_HOST_GATE_VARIABLE] = "1";
+    serviceEnv[HOST_STARTED_BY_VARIABLE] = "daemon";
+  }
 
   await requireLockableStateDir(config.stateDir);
   await input.scheduler.disable();

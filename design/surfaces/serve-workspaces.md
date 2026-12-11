@@ -173,7 +173,8 @@ attached workspace once it can take that lock. `<name>.env.json` holds that
 terminal's environment for the workspace. `logs/host.log` holds the host's
 log.
 
-Built ahead of the attach, which nothing calls yet: `host.record.json`, written
+Built ahead of the attach, which nothing calls yet, and kept only by a host
+started with `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`: `host.record.json`, written
 as soon as the host holds `.host-lock` and kept current through `starting`,
 `listening`, `stopping` and `stopped`, gives its pid, version, capabilities,
 address and state, and `logs/workspaces/<name>.log` holds each workspace's

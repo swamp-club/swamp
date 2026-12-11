@@ -153,6 +153,7 @@ export async function runServeHost(
         creator: childRootWorkspaceCreator({ env: childEnv, cwd: swampHome }),
       }),
     onWorkspaceChange: (change) => renderer.workspacesChanged(change),
+    serveViaHost: config.hostRootOnly,
     startedBy: startedByFromEnv((name) => hostEnv[name]),
   });
   if (host.rootWorkspace !== null) {

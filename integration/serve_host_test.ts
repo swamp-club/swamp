@@ -53,7 +53,6 @@ import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { HOST_STATE_LOCK_FILE } from "../src/infrastructure/persistence/host_state_lock.ts";
-import { HOST_RECORD_FILE } from "../src/infrastructure/persistence/host_record_file.ts";
 import { deletingFolderName } from "../src/infrastructure/persistence/hosted_workspace_folder_scan.ts";
 import { locateHostConfig } from "../src/cli/commands/serve_host.ts";
 import {
@@ -914,13 +913,11 @@ async function readStatus(
   }
 }
 
-/** a workspace's entries: the host's own lock and record are left out */
+/** what the state folder holds; the host's own lock file is left out */
 async function stateEntries(h: HostDirs): Promise<string[]> {
   try {
     return (await Array.fromAsync(Deno.readDir(h.stateDir)))
-      .map((e) => e.name).filter((name) =>
-        name !== HOST_STATE_LOCK_FILE && name !== HOST_RECORD_FILE
-      )
+      .map((e) => e.name).filter((name) => name !== HOST_STATE_LOCK_FILE)
       .sort();
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return [];
@@ -1742,11 +1739,11 @@ Deno.test("serve host: reads the config dir's host.yaml, keeps its state under t
     (await entriesOf(stateDir)).filter((name) =>
       !name.endsWith(".status.yaml")
     ),
-    [".host-lock", "host.record.json", "mine.wanted.yaml", "stray"],
+    [".host-lock", "mine.wanted.yaml", "stray"],
   );
 });
 
-Deno.test("serve host: an operator's wanted file is left byte for byte, the lock, the host record and status files the only new entries", async () => {
+Deno.test("serve host: an operator's wanted file is left byte for byte, the lock and status files the only new entries", async () => {
   await using h = await hostDirs();
   await makeWorkspace(h, "edge-dns");
   const wanted = join(h.stateDir, "edge-dns.wanted.yaml");
@@ -1770,7 +1767,6 @@ Deno.test("serve host: an operator's wanted file is left byte for byte, the lock
     ".host-lock",
     "edge-dns.status.yaml",
     "edge-dns.wanted.yaml",
-    "host.record.json",
   ]);
 });
 

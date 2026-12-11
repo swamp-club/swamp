@@ -223,7 +223,6 @@ Deno.test("enableHostDaemon: a user service gets the swamp dirs and the shell's 
       env: {
         SWAMP_HOME: resolve(f.home),
         SWAMP_CONFIG_DIR: resolve(f.configDir),
-        [HOST_STARTED_BY_VARIABLE]: "daemon",
         PATH: bin,
       },
       stopTimeoutSeconds: 180,
@@ -243,7 +242,6 @@ Deno.test("enableHostDaemon: a system-wide service keeps the system's PATH and n
     assertEquals(Object.keys(f.scheduler.enabled!.env).sort(), [
       "SWAMP_CONFIG_DIR",
       "SWAMP_HOME",
-      HOST_STARTED_BY_VARIABLE,
     ]);
     assertEquals(enabled.path, null);
     assertEquals(enabled.user, "root");
@@ -444,12 +442,17 @@ Deno.test("enableHostDaemon: the API key file reaches the service by absolute pa
   });
 });
 
-Deno.test("enableHostDaemon: the service marks its host as started by the daemon", async () => {
+Deno.test("enableHostDaemon: with the gate on, the service marks its host as started by the daemon; with it off, it does not", async () => {
   await withFixture(async (f) => {
-    await f.enable();
+    await f.enable({ hostRootOnly: true });
     assertEquals(
       f.scheduler.enabled!.env[HOST_STARTED_BY_VARIABLE],
       "daemon",
+    );
+    await f.enable();
+    assertEquals(
+      f.scheduler.enabled!.env[HOST_STARTED_BY_VARIABLE],
+      undefined,
     );
   });
 });

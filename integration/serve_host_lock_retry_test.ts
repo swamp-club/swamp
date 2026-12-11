@@ -118,6 +118,7 @@ async function withDirs(
 function startHost(
   dirs: { configDir: string; dataDir: string; stateDir: string },
   lockRetry?: ServeHostOptions["lockRetry"],
+  serveViaHost = true,
 ): Promise<ServeHost> {
   return startServeHost({
     config: HostConfig.fromValue(
@@ -128,6 +129,7 @@ function startHost(
     childEnv: { PATH: "/usr/bin" },
     workspaceStore: hostWorkspaceStore(dirs),
     configuredParent: hostConfiguredParent(dirs.configDir),
+    serveViaHost,
     ...(lockRetry !== undefined ? { lockRetry } : {}),
   });
 }
@@ -160,5 +162,25 @@ Deno.test("host lock: a lock held past the retry window is refused as host_state
     const error = await assertRejects(() => startHost(dirs), UserError);
     assertEquals((error as UserError).code, "host_state_locked");
     assertEquals((await readHostRecord(dirs.stateDir)).kind, "absent");
+  });
+});
+
+Deno.test("host lock: without the serve-via-host gate a held lock is refused at the first try", async () => {
+  await withDirs(async (dirs) => {
+    await using check = checker(dirs.stateDir);
+    await check.lock();
+    let waits = 0;
+    const error = await assertRejects(
+      () =>
+        startHost(dirs, {
+          sleep: () => {
+            waits++;
+            return Promise.resolve();
+          },
+        }, false),
+      UserError,
+    );
+    assertEquals((error as UserError).code, "host_state_locked");
+    assertEquals(waits, 0);
   });
 });

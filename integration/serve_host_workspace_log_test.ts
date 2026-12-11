@@ -24,7 +24,10 @@ import { serveIdKey } from "../src/domain/serve/managed_serve.ts";
 import { WorkspaceRegistryFileRepository } from "../src/infrastructure/persistence/workspace_registry_file_repository.ts";
 import { HostConfig } from "../src/serve/host/host_config.ts";
 import { workspaceLogFile } from "../src/serve/host/host_layout.ts";
-import { startServeHost } from "../src/serve/host/serve_host.ts";
+import {
+  type ServeHost,
+  startServeHost,
+} from "../src/serve/host/serve_host.ts";
 import type {
   ChildOutputSink,
   ServeChild,
@@ -83,7 +86,18 @@ async function exists(path: string): Promise<boolean> {
   return await Deno.lstat(path).then(() => true, () => false);
 }
 
-Deno.test("workspace log: a workspace's output lands in logs/workspaces/<name>.log, private, the root's never does, and the log goes when the workspace leaves the registry", async () => {
+interface EdgeHost {
+  readonly stateDir: string;
+  readonly registry: WorkspaceRegistryFileRepository;
+  readonly port: OutputPort;
+  readonly host: ServeHost;
+}
+
+/** a host with a root and one registered workspace, edge, whose child prints one line */
+async function withEdgeHost(
+  serveViaHost: boolean,
+  fn: (edge: EdgeHost) => Promise<void>,
+): Promise<void> {
   const dir = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "swamp-workspace-log-" }),
   );
@@ -126,7 +140,20 @@ Deno.test("workspace log: a workspace's output lands in logs/workspaces/<name>.l
       workspaceStore: hostWorkspaceStore({ dataDir, configDir }),
       configuredParent: hostConfiguredParent(configDir),
       rescanMs: 50,
+      serveViaHost,
     });
+    await fn({ stateDir, registry, port, host });
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+Deno.test("workspace log: a workspace's output lands in logs/workspaces/<name>.log, private, the root's never does, and the log goes when the workspace leaves the registry", async () => {
+  await withEdgeHost(true, async ({ stateDir, registry, port, host }) => {
     const log = workspaceLogFile(stateDir, "edge");
     try {
       await waitFor(
@@ -163,11 +190,20 @@ Deno.test("workspace log: a workspace's output lands in logs/workspaces/<name>.l
       await host.shutdown();
     }
     assertEquals(await exists(log), false);
-  } finally {
-    if (Deno.build.os === "windows") {
-      await Deno.remove(dir, { recursive: true }).catch(() => {});
-    } else {
-      await Deno.remove(dir, { recursive: true });
+  });
+});
+
+Deno.test("workspace log: without the serve-via-host gate no workspace gets a log", async () => {
+  await withEdgeHost(false, async ({ stateDir, port, host }) => {
+    try {
+      await waitFor(
+        () => port.specs.some((spec) => spec.id.kind === "workspace"),
+        "the workspace's serve to start",
+      );
+      for (const spec of port.specs) assertEquals(spec.openOutput, undefined);
+    } finally {
+      await host.shutdown();
     }
-  }
+    assertEquals(await exists(join(stateDir, "logs")), false);
+  });
 });

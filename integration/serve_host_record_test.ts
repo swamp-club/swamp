@@ -92,6 +92,7 @@ function startHost(
       configDir: h.configDir,
     }),
     configuredParent: hostConfiguredParent(h.configDir),
+    serveViaHost: true,
     ...extra,
   });
 }
@@ -172,4 +173,15 @@ Deno.test("host record: a record a crashed host left, whatever its state, reads 
     assertEquals(crashed.record.judge(reused), "stale");
   }
   assertEquals(left.judge(gone), "stopped");
+});
+
+Deno.test("host record: without the serve-via-host gate the host writes none", async () => {
+  await using h = await hostDirs();
+  const host = await startHost(h, { serveViaHost: false });
+  try {
+    assertEquals((await readHostRecord(h.stateDir)).kind, "absent");
+  } finally {
+    await host.shutdown();
+  }
+  assertEquals((await readHostRecord(h.stateDir)).kind, "absent");
 });

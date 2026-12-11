@@ -121,6 +121,8 @@ export interface ServeHostOptions {
     ServeSupervisorOptions,
     "clock" | "policy" | "readyTimeoutMs" | "stopGraceMs"
   >;
+  /** the experimental serve-via-host gate: the host record, the lock retry and workspace logs */
+  readonly serveViaHost?: boolean;
   /** foreground when absent */
   readonly startedBy?: HostStartedBy;
   /** for tests: the wait between tries of .host-lock; a timer when absent */
@@ -199,15 +201,17 @@ export async function startServeHost(
   // before any wanted file is read or status written, and released on every failed start
   const lock = await acquireHostStateLock(config.stateDir, {
     ...options.lockRetry,
-    retryMs: HOST_LOCK_RETRY_MS,
+    ...(options.serveViaHost ? { retryMs: HOST_LOCK_RETRY_MS } : {}),
   });
   try {
-    // before anything slow, so a held lock without a record means a host from before records
-    const record = await beginHostRecord({
-      stateDir: config.stateDir,
-      address: config.address,
-      startedBy: options.startedBy ?? "foreground",
-    });
+    // before anything slow, so a held lock without a record means a host that keeps none
+    const record = options.serveViaHost
+      ? await beginHostRecord({
+        stateDir: config.stateDir,
+        address: config.address,
+        startedBy: options.startedBy ?? "foreground",
+      })
+      : null;
     return await startLocked(options, lock, record);
   } catch (error) {
     lock.release();
@@ -218,7 +222,7 @@ export async function startServeHost(
 async function startLocked(
   options: ServeHostOptions,
   lock: HostStateLock,
-  record: HostRecordWriter,
+  record: HostRecordWriter | null,
 ): Promise<ServeHost> {
   const { config, processPort, childEnv } = options;
   const rescanMs = options.rescanMs ?? DEFAULT_RESCAN_MS;
@@ -254,7 +258,9 @@ async function startLocked(
   const statusWriter = createStatusWriter({
     workspacesDir: config.stateDir,
   });
-  const workspaceLogs = createWorkspaceLogs({ stateDir: config.stateDir });
+  const workspaceLogs = options.serveViaHost
+    ? createWorkspaceLogs({ stateDir: config.stateDir })
+    : null;
   const supervisor = createServeSupervisor({
     ...options.supervisor,
     processPort,
@@ -307,7 +313,7 @@ async function startLocked(
     id,
     repoDir,
     // the root's output stays in the host's own log
-    ...(id.kind === "workspace"
+    ...(id.kind === "workspace" && workspaceLogs !== null
       ? { openOutput: () => workspaceLogs.openOutput(id.name) }
       : {}),
     address: id.kind === "root" ? config.address : config.childAddress(id.name),
@@ -348,7 +354,9 @@ async function startLocked(
     specOf: (name, folder, env) => specOf(workspaceServe(name), folder, env),
     repository,
     statusWriter,
-    removeLog: (name) => workspaceLogs.remove(name),
+    ...(workspaceLogs !== null
+      ? { removeLog: (name: string) => workspaceLogs.remove(name) }
+      : {}),
   });
   const stack: HostStack = {
     lock,
@@ -396,7 +404,7 @@ async function startLocked(
     );
     throw error;
   }
-  await record.listening();
+  await record?.listening();
 
   let stopping: Promise<void> | undefined;
   return {
@@ -418,12 +426,12 @@ async function startLocked(
 
 interface HostStack {
   readonly lock: HostStateLock;
-  readonly record: HostRecordWriter;
+  readonly record: HostRecordWriter | null;
   watcher: WorkspaceWatcher | null;
   readonly supervisor: ServeSupervisor;
   readonly reconciler: WorkspaceReconciler;
   readonly statusWriter: StatusWriter;
-  readonly workspaceLogs: WorkspaceLogs;
+  readonly workspaceLogs: WorkspaceLogs | null;
   readonly routerAbort: AbortController;
   readonly server: Deno.HttpServer<Deno.NetAddr>;
 }
@@ -431,20 +439,21 @@ interface HostStack {
 // the listener closes last, so a request during the drain is answered, not
 // refused; status files are marked stopped once no serve can report again
 async function stopAll(stack: HostStack): Promise<void> {
-  const listened = stack.record.listened;
+  const record = stack.record;
+  const listened = record?.listened ?? false;
   try {
-    if (listened) await stack.record.stopping("stop");
+    if (listened) await record?.stopping("stop");
     await stack.watcher?.stop();
     await stack.supervisor.shutdown();
     await stack.reconciler.drain();
     stack.statusWriter.markShutDown();
     await stack.statusWriter.drain();
-    await stack.workspaceLogs.closeAll();
+    await stack.workspaceLogs?.closeAll();
     stack.routerAbort.abort();
     await stack.server.shutdown();
   } finally {
     try {
-      if (listened) await stack.record.stopped("stop");
+      if (listened) await record?.stopped("stop");
     } finally {
       stack.lock.release();
     }

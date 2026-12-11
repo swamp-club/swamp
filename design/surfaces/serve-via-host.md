@@ -156,10 +156,11 @@ console on Windows. The host's stdout and stderr go to its log file
 The launcher and the attach find out whether a host runs by trying
 `.host-lock` and releasing it at once, since a kernel lock cannot be read
 without taking it. So that such a check never makes a starting host exit,
-however that host was started, the host retries its own `tryLock` for up to
-2 s before it exits with `host_state_locked`
+however that host was started, a host with the gate on retries its own
+`tryLock` for up to 2 s before it exits with `host_state_locked`
 (`HOST_LOCK_RETRY_MS` in `src/infrastructure/persistence/host_state_lock.ts`).
-A check, such as `swamp serve host daemon enable`'s, tries once.
+A host without the gate, and a check such as `swamp serve host daemon
+enable`'s, tries once.
 
 - **A minimal environment.** The launcher gives the host `PATH`, `HOME` or
   `USERPROFILE`, `SWAMP_HOME`, `SWAMP_CONFIG_DIR`, the locale and temp-folder
@@ -708,14 +709,19 @@ From item 2 of this plan:
 - The host drops the variable from every child it starts, in any case, and a
   workspace's `.swamp/serve.env` that sets it is refused (`DROPPED_NAMES` in
   `src/serve/host/child_env.ts`).
+
+And behind the gate, read once by `swamp serve host` and passed to
+`startServeHost` as `serveViaHost`; a host started without it writes no record,
+retries no lock and keeps no workspace log:
+
 - The host record: `HostRecord` and its liveness rule in
   `src/domain/serve/host_record.ts`, the file in
   `src/infrastructure/persistence/host_record_file.ts`, written by
   `startServeHost` through `src/serve/host/host_record_writer.ts`.
   `capabilities` is empty until the rest of this item lands. `startedBy` is
-  `daemon` when `SWAMP_SERVE_HOST_STARTED_BY=daemon`, which the unit `daemon
-  enable` installs sets and the host drops from every child; it is a hint, as
-  the record is.
+  `daemon` when `SWAMP_SERVE_HOST_STARTED_BY=daemon`, which a gated `daemon
+  enable` writes into the unit's environment beside the gate and the host
+  drops from every child; it is a hint, as the record is.
 - The host retries `.host-lock` for up to 2 s at its own start.
 - The per-workspace log, as [Logs](#logs) describes.
 

@@ -153,9 +153,8 @@ any registered workspace. On macOS a drain past 60 s is cut short. Under cron or
   address.
 - A repo another `swamp serve` already runs stays in `backoff`. Stop the other
   serve, or suspend the workspace.
-- `get` describes a state without its cause. The cause is in the host's log, in
-  `<name>.status.yaml` in the state folder, and in the workspace's own log,
-  `logs/workspaces/<name>.log` there, one JSON line per record or stderr line.
+- `get` describes a state without its cause. The cause is in the host's log and
+  in `<name>.status.yaml` in the state folder.
 - SIGHUP to a host that is not on a terminal reloads every ready serve. It does
   not reread `host.yaml`.
 - swamp-club does not accept workspace entries in a consented ceiling yet, so no
