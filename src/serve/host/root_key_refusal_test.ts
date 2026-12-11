@@ -84,9 +84,14 @@ function config(
   dir: string,
   root: string | undefined,
   hostRootOnly = true,
+  trustProxy = false,
 ): HostConfig {
   return HostConfig.fromValue(
-    { address: ADDRESS, ...(root === undefined ? {} : { root }) },
+    {
+      address: ADDRESS,
+      ...(root === undefined ? {} : { root }),
+      ...(trustProxy ? { "trust-proxy": true } : {}),
+    },
     { source: "host.yaml", stateDir: join(dir, "state"), hostRootOnly },
   );
 }
@@ -129,7 +134,7 @@ Deno.test("refuseRootKey: an unregistered repo gets the import command and its a
     assertStringIncludes(message, `host.yaml sets root: ${root}`);
     assertStringIncludes(
       message,
-      `host-root is now the host's only root, at ${ADDRESS}`,
+      `host-root is now the host's only root and answers at ${ADDRESS}`,
     );
     assertStringIncludes(
       message,
@@ -140,13 +145,18 @@ Deno.test("refuseRootKey: an unregistered repo gets the import command and its a
       `swamp serve workspace resume repo --server ${ADDRESS}`,
     );
     assertInOrder(message, [
-      "swamp workspace import",
-      "remove root: from host.yaml",
-      "start the host",
-      "swamp serve workspace resume",
+      "1. Register it: swamp workspace import",
+      "2. Remove root: from host.yaml",
+      "3. Start the host",
+      `4. Set auth.mode in that file to what ${
+        join(root, ".swamp", "serve.yaml")
+      } sets, then restart the host`,
+      "5. Resume the workspace: swamp serve workspace resume repo",
+      `6. Point its clients at ${ADDRESS}/w/repo`,
+      `A client still set to ${ADDRESS} reaches host-root, not this repo`,
     ]);
-    assertStringIncludes(message, `${ADDRESS}/w/repo`);
     assert(!message.includes("does not exist"));
+    assert(!message.includes("503"));
   });
 });
 
@@ -169,15 +179,16 @@ Deno.test("refuseRootKey: a registered repo is named and resumed, not imported",
     const registry = new MemoryRegistry();
     registry.add("infra", root);
     const message = await refusal(config(dir, root), registry);
-    assertStringIncludes(message, `${root} is already the workspace infra`);
     assertStringIncludes(
       message,
       `swamp serve workspace resume infra --server ${ADDRESS}`,
     );
     assertInOrder(message, [
-      "remove root: from host.yaml",
-      "start the host",
-      "swamp serve workspace resume",
+      "1. It is already registered as the workspace infra.",
+      "2. Remove root: from host.yaml",
+      "3. Start the host",
+      "4. Set auth.mode",
+      "5. Resume the workspace",
     ]);
     assertStringIncludes(message, `${ADDRESS}/w/infra`);
     assert(!message.includes("swamp workspace import"));
@@ -245,6 +256,22 @@ Deno.test("refuseRootKey: a missing folder still refuses, and says it is missing
     assertInOrder(message, [
       `${root} does not exist`,
       "swamp workspace import",
+    ]);
+  });
+});
+
+Deno.test("refuseRootKey: behind a proxy, says the host refuses host-root until its auth is set", async () => {
+  await withTempDir(async (dir) => {
+    const root = join(dir, "repo");
+    await Deno.mkdir(root);
+    const message = await refusal(
+      config(dir, root, true, true),
+      new MemoryRegistry(),
+    );
+    assertInOrder(message, [
+      "4. Set auth.mode",
+      "Until then this host refuses to run host-root, and every request through it answers 503.",
+      "5. Resume the workspace",
     ]);
   });
 });

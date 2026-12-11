@@ -596,8 +596,13 @@ Moving a repo from direct serve to the attached path:
 - **The registry entry.** Attach leaves the repo registered. `swamp workspace
   remove` takes the entry away and leaves the folder.
 - **A host that set `root:`.** After item 1 it refuses to start with the gate
-  on. Import that repo, resume it, and point its clients at
-  `<address>/w/<name>`; `host-root` takes `/`.
+  on, and its refusal lists the steps. Import that repo, remove `root:`, start
+  the host, set `host-root`'s `auth.mode` to what the repo's `serve.yaml` set
+  and restart, resume the workspace, and point its clients at
+  `<address>/w/<name>`. `host-root` takes `/`: it starts in auth mode `none`
+  and decides who manages the host, so until its auth is set anyone on the
+  machine can, and a host behind a proxy refuses it. A client still set to the
+  bare address reaches `host-root` without an error.
 
 ## Acceptance tests
 
