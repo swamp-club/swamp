@@ -595,3 +595,57 @@ Deno.test("otherSwampProcesses: an agent's audit hook, a version check and help 
     .map((row) => row.pid);
   assertEquals(found, [220, 221, 222, 223]);
 });
+
+Deno.test("processesInScope: another repo's replication sidecar on another datastore does not count, placed by its --db; this repo's seed, a seed elsewhere, a twin's sidecar, an unplaced one and a writer here do", async () => {
+  const copy = (repo: string, ...rest: string[]) =>
+    join(repo, ".swamp", ...rest, "commits.db");
+  const sidecar = (pid: number, db: string) =>
+    row(pid, `swamp __swamp_v3_replication_supervisor --db ${db}`);
+  const kept = await processesInScope(
+    [
+      sidecar(20, copy(at("other"), "_datastore_v3_copies", "a1")),
+      sidecar(
+        21,
+        copy(
+          at("mine"),
+          "migrate-v3",
+          "main",
+          "seed",
+          "checkout",
+          ".swamp",
+          "_datastore_v3_copies",
+          "b2",
+        ),
+      ),
+      sidecar(
+        22,
+        copy(
+          at("other"),
+          "migrate-v3",
+          "main",
+          "seed",
+          "checkout",
+          ".swamp",
+          "_datastore_v3_copies",
+          "c3",
+        ),
+      ),
+      sidecar(23, copy(at("twin"), "_datastore_v3_copies", "d4")),
+      sidecar(24, join(resolve("/tmp"), "nowhere", "commits.db")),
+      sidecar(25, copy(at("broken"), "_datastore_v3_copies", "e5")),
+      row(26, "swamp model method run y"),
+    ],
+    scopeFor({
+      [at("other")]: ["bucket|bucket|elsewhere"],
+      [at("twin")]: ["bucket|bucket|v2"],
+      [at("broken")]: undefined,
+    }),
+    scopeProbe({ 26: at("mine") }, [
+      at("mine"),
+      at("other"),
+      at("twin"),
+      at("broken"),
+    ]),
+  );
+  assertEquals(kept.map((r) => r.pid), [21, 22, 23, 24, 25, 26]);
+});
