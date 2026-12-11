@@ -57,7 +57,10 @@ import { createDatastoreSyncDeps } from "../src/libswamp/datastores/sync.ts";
 import { collect } from "../src/libswamp/testing.ts";
 import { readDatastoreFormatMarker } from "../src/infrastructure/persistence/datastore_format_marker_reader.ts";
 import { plantV3WriterLease } from "../src/infrastructure/datastore_v3/v3_writer_lock_test_helpers.ts";
-import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
+import {
+  assertPathEquals,
+  withMockedEnv,
+} from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import {
@@ -665,9 +668,12 @@ Deno.test("v3 opt-in: a repo on an empty v3 datastore moves to v2 with nothing t
       ),
     );
     assertEquals(errorOf(toV2), undefined);
-    const yaml = await Deno.readTextFile(join(repoDir, ".swamp.yaml"));
-    assertStringIncludes(yaml, join(dir, "v2"));
-    assertEquals(yaml.includes("format: 3"), false);
+    // parsed: YAML escapes a Windows path's backslashes
+    const marker = parseYaml(
+      await Deno.readTextFile(join(repoDir, ".swamp.yaml")),
+    ) as { datastore?: { path?: string; format?: number } };
+    assertPathEquals(marker.datastore?.path ?? "", join(dir, "v2"));
+    assertEquals(marker.datastore?.format, undefined);
     const release = await acquireV3WriterLock(join(dir, "first"), {
       maxWaitMs: 0,
     });

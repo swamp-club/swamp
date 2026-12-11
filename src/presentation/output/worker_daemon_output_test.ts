@@ -27,6 +27,11 @@ import {
   renderWorkerDaemonStatus,
 } from "./worker_daemon_output.ts";
 
+// a renderer prints the start line of the platform it runs on
+const START_AT_BOOT = Deno.build.os === "windows"
+  ? "starting at boot is not available on Windows yet"
+  : "loginctl enable-linger";
+
 function captureLogs(run: () => void): string {
   const logs: string[] = [];
   const originalLog = console.log;
@@ -80,7 +85,7 @@ Deno.test("renderWorkerDaemonEnabled: log mode user service says runs while logg
   assertStringIncludes(stripped, "Worker daemon enabled");
   assertStringIncludes(stripped, "user service");
   assertStringIncludes(stripped, "runs while you are logged in");
-  assertStringIncludes(stripped, "loginctl enable-linger");
+  assertStringIncludes(stripped, START_AT_BOOT);
 });
 
 Deno.test("renderWorkerDaemonEnabled: log mode system service says starts at boot", () => {
