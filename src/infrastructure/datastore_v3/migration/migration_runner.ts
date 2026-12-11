@@ -44,7 +44,7 @@ import {
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { v3SharedCommitsDbPath } from "../v3_datastore.ts";
 import { readModelStateDir } from "../record_path_guard.ts";
-import { walkV2Datastore } from "./v2_filesystem_source.ts";
+import { type FollowedLink, walkV2Datastore } from "./v2_filesystem_source.ts";
 import {
   applyEmptySetAside,
   type EmptySetAsideRecord,
@@ -296,6 +296,8 @@ export interface RehearsalReport {
   readonly buildMs: number;
   readonly verifyMs: number;
   readonly damage: V2DamageReport;
+  /** symbolic links followed as v2's reads would, never silently */
+  readonly followedLinks: readonly FollowedLink[];
 }
 
 export interface CutoverReport {
@@ -310,6 +312,7 @@ export interface CutoverReport {
   readonly freezeMs: number;
   readonly targetPath: string;
   readonly damage: V2DamageReport;
+  readonly followedLinks: readonly FollowedLink[];
 }
 
 export interface RevertReport {
@@ -884,6 +887,7 @@ export async function rehearseMigration(
     buildMs,
     verifyMs,
     damage,
+    followedLinks: walk.followedLinks,
   };
 }
 
@@ -1323,6 +1327,7 @@ export async function cutOverMigration(
       freezeMs,
       targetPath: setup.targetPath,
       damage,
+      followedLinks: walk.followedLinks,
     };
   } catch (error) {
     if (done) throw error;

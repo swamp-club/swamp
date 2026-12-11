@@ -92,6 +92,20 @@ const LEFT_BEHIND: readonly {
 const DAMAGE_SHOWN = 20;
 
 /** report only: damage v2 already held, for the operator to weigh */
+/** every link followed is named, so nothing came from outside the datastore silently */
+function logFollowedLinks(
+  logger: ReturnType<typeof getSwampLogger>,
+  links: readonly { path: string; target: string }[] | undefined,
+): void {
+  for (const link of (links ?? []).slice(0, 20)) {
+    logger
+      .info`Followed a symbolic link, as v2 reads it: ${link.path} -> ${link.target}`;
+  }
+  if ((links?.length ?? 0) > 20) {
+    logger.info`… and ${links!.length - 20} more symbolic links followed`;
+  }
+}
+
 function logDamage(
   logger: ReturnType<typeof getSwampLogger>,
   damage: MigrateV3Damage | undefined,
@@ -241,6 +255,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             }
             logLeftBehind(logger, data.excluded);
             logDamage(logger, data.damage, data.runId);
+            logFollowedLinks(logger, data.followedLinks);
             for (const refusal of data.refusals.slice(0, 20)) {
               logger.warn`Cannot move: ${refusal}`;
             }
@@ -294,6 +309,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             logger.info`Writes were frozen for ${seconds(data.freezeMs)}s`;
             logLeftBehind(logger, data.excluded);
             logDamage(logger, data.damage, data.runId);
+            logFollowedLinks(logger, data.followedLinks);
             logger
               .info`To switch back: swamp datastore migrate-v3 revert --run ${data.runId}`;
             break;

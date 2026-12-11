@@ -17,10 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
-import { join } from "@std/path";
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { dirname, join } from "@std/path";
 import { v2StoreFixture } from "./v2_store_fixture.ts";
-import { walkV2Datastore } from "./v2_filesystem_source.ts";
+import {
+  V2SymlinkRefusedError,
+  walkV2Datastore,
+} from "./v2_filesystem_source.ts";
 
 const saves = [
   { kind: "save" as const, model: 0, name: 0, bytes: 10, keep: 10 },
@@ -95,4 +98,94 @@ Deno.test("walkV2Datastore: a second walk reuses a large unchanged file's hash, 
     delta.added.join(),
   );
   assertEquals(delta.removed, []);
+});
+
+/** the manifest's hash of each moved path, which must be what v2 reads */
+async function movedHashes(root: string): Promise<Map<string, string>> {
+  const { manifest } = await walkV2Datastore(root);
+  return new Map(
+    manifest.moved().map((entry) => [entry.path, entry.sha256!] as const),
+  );
+}
+
+async function readsAs(path: string): Promise<string> {
+  const bytes = new Uint8Array(
+    await crypto.subtle.digest(
+      "SHA-256",
+      await Deno.readFile(path),
+    ),
+  );
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+Deno.test({
+  name:
+    "walkV2Datastore: a file, a directory and a metadata.yaml that are symbolic links are followed as v2 reads them, byte for byte, and every link followed is listed",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await using store = await v2StoreFixture(saves);
+    const root = store.datastoreRoot;
+    const before = await movedHashes(root);
+    const outside = join(store.repoDir, "outside");
+    await Deno.mkdir(outside, { recursive: true });
+    const raw = [...before.keys()].find((p) => p.endsWith("/raw"))!;
+    const meta = [...before.keys()].find((p) =>
+      p.endsWith("/metadata.yaml") && !p.startsWith(dirname(raw))
+    )!;
+    // A: a raw file
+    await Deno.rename(join(root, raw), join(outside, "raw"));
+    await Deno.symlink(join(outside, "raw"), join(root, raw), { type: "file" });
+    // C: a metadata.yaml
+    await Deno.rename(join(root, meta), join(outside, "metadata.yaml"));
+    await Deno.symlink(join(outside, "metadata.yaml"), join(root, meta), {
+      type: "file",
+    });
+    // B: a whole model directory
+    const modelDir = dirname(dirname(dirname(raw)));
+    await Deno.rename(join(root, modelDir), join(outside, "model"));
+    await Deno.symlink(join(outside, "model"), join(root, modelDir), {
+      type: "dir",
+    });
+    const walk = await walkV2Datastore(root);
+    const after = new Map(
+      walk.manifest.moved().map((e) => [e.path, e.sha256!] as const),
+    );
+    assertEquals(after, before);
+    for (const [path, sha] of after) {
+      assertEquals(await readsAs(join(root, path)), sha, path);
+    }
+    assertEquals(
+      walk.manifest.entries().filter((e) =>
+        e.excluded?.reason === "legacy_metadata"
+      ),
+      [],
+    );
+    const followed = walk.followedLinks.map((l) => l.path);
+    assert(followed.includes(modelDir), JSON.stringify(followed));
+    assert(followed.includes(meta), JSON.stringify(followed));
+  },
+});
+
+Deno.test({
+  name:
+    "walkV2Datastore: a directory symbolic link that loops back, or one to nothing, refuses naming it as a symbolic link",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    await using store = await v2StoreFixture(saves);
+    const root = store.datastoreRoot;
+    const loop = join(root, "data", "loop");
+    await Deno.symlink(join(root, "data"), loop, { type: "dir" });
+    await assertRejects(
+      () => walkV2Datastore(root),
+      V2SymlinkRefusedError,
+      "data/loop is a symbolic link that loops back",
+    );
+    await Deno.remove(loop);
+    await Deno.symlink(join(store.repoDir, "gone"), loop, { type: "dir" });
+    await assertRejects(
+      () => walkV2Datastore(root),
+      V2SymlinkRefusedError,
+      "data/loop is a symbolic link to nothing swamp can read",
+    );
+  },
 });

@@ -62,6 +62,13 @@ export interface MigrateV3RehearseData {
   readonly bucketRead?: MigrateV3BucketRead;
   /** damage v2 already held; reported, never refused on or repaired */
   readonly damage?: MigrateV3Damage;
+  /** symbolic links in v2 followed as its reads would, path to real target */
+  readonly followedLinks?: readonly MigrateV3FollowedLink[];
+}
+
+export interface MigrateV3FollowedLink {
+  readonly path: string;
+  readonly target: string;
 }
 
 export interface MigrateV3Damage {
@@ -126,6 +133,7 @@ export interface MigrateV3CutoverData {
   readonly bucket?: MigrateV3BucketSwitch;
   /** damage v2 already held; reported, never refused on or repaired */
   readonly damage?: MigrateV3Damage;
+  readonly followedLinks?: readonly MigrateV3FollowedLink[];
 }
 
 export interface MigrateV3BucketSwitch {
