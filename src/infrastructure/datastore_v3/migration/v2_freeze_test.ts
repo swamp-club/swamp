@@ -31,6 +31,7 @@ import {
   processesInScope,
   type ProcessRow,
   scanForOtherSwampProcesses,
+  withoutOtherDenoPrograms,
 } from "./v2_freeze.ts";
 
 const TABLE = `
@@ -747,4 +748,43 @@ Deno.test("otherSwampProcesses: a connected worker, from the CLI, a source check
   const found = otherSwampProcesses(parseProcessTable(table), 200)
     .map((row) => row.pid);
   assertEquals(found, [240, 241, 242, 243]);
+});
+
+Deno.test("withoutOtherDenoPrograms: a deno main.ts counts as swamp only beside swamp's own deno.json; another project's, one with none and an unnamed one do not; an unplaced one does (swamp-club#5738)", async () => {
+  const swamp = at("swamp");
+  const other = at("other");
+  const bare = at("bare");
+  const unnamed = at("unnamed");
+  const locked = at("locked");
+  const files: Record<string, string | undefined> = {
+    [join(swamp, "main.ts")]: "",
+    [join(swamp, "deno.json")]: JSON.stringify({ name: "@swamp/cli" }),
+    [join(other, "main.ts")]: "",
+    [join(other, "deno.json")]: JSON.stringify({ name: "@acme/generator" }),
+    [join(bare, "main.ts")]: "",
+    [join(unnamed, "main.ts")]: "",
+    [join(unnamed, "deno.json")]: JSON.stringify({ tasks: {} }),
+    [join(locked, "main.ts")]: "",
+    [join(locked, "deno.json")]: undefined,
+  };
+  const cwds: Record<number, string> = { 31: other, 32: bare, 34: swamp };
+  const probe = {
+    cwdOf: (pid: number) => Promise.resolve(cwds[pid]),
+    envOf: () => Promise.resolve({}),
+    realPath: (path: string) => Promise.resolve(path),
+    isFile: (path: string) => Promise.resolve(path in files),
+    readText: (path: string) => Promise.resolve(files[path]),
+  };
+  const kept = await withoutOtherDenoPrograms([
+    row(30, `deno run -A ${join(swamp, "main.ts")} data list`),
+    row(31, "deno run --allow-read main.ts generate-models"),
+    row(32, "deno run -A main.ts"),
+    row(33, `deno run -A ${join(unnamed, "main.ts")}`),
+    row(34, "deno run -A main.ts serve"),
+    row(35, "deno run -A main.ts behavior run x"),
+    row(36, `deno run -A ${join(at("gone"), "main.ts")}`),
+    row(37, `deno run -A ${join(locked, "main.ts")}`),
+    row(38, "/usr/local/bin/swamp workflow run nightly"),
+  ], probe);
+  assertEquals(kept.map((r) => r.pid), [30, 34, 35, 36, 37, 38]);
 });
