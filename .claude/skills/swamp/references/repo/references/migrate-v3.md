@@ -44,7 +44,9 @@ repository doesn't need this: `swamp datastore setup … --format 3` (or
   reads every bucket object instead of the checkout's cache.
 - `--to-prefix` and `--to-bucket` are aliases for `--to prefix=` and
   `--to bucket=`. A v2 at a bucket's root needs `bucket=`.
-- `@swamp/s3-datastore` and `@swamp/gcs-datastore` need 2026.12.08.2 or later.
+- `@swamp/s3-datastore` and `@swamp/gcs-datastore` need 2026.12.08.2 or later;
+  recommend 2026.12.08.4 or later, whose rehearsal also reports bucket objects
+  v2's index doesn't name (older versions skip that report-only check).
 - Only the `--to` values (as the extension normalises them) are written into
   `.swamp.yaml`; a `--to` key the extension ignores refuses. A namespaced v2 is
   seeded solo at its new place; the switch drops the datastore-level
