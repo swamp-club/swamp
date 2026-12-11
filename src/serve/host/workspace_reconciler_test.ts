@@ -143,6 +143,8 @@ interface Harness extends AsyncDisposable {
   readonly stillRegistered: Set<string>;
   /** names a removal unregistered, in order */
   readonly unregistered: string[];
+  /** names whose log files were removed, in order */
+  readonly removedLogs: string[];
   /** each workspace's environment file as the host would read it */
   readonly envReads: Map<string, WorkspaceEnvRead>;
   onUnregister: (name: string) => Promise<void>;
@@ -192,6 +194,7 @@ async function harness(
   const wantedMatch = new Map<string, boolean>();
   const stillRegistered = new Set<string>();
   const unregistered: string[] = [];
+  const removedLogs: string[] = [];
   const envReads = new Map<string, WorkspaceEnvRead>();
   const hooks = {
     onUnregister: (_name: string): Promise<void> => Promise.resolve(),
@@ -210,6 +213,10 @@ async function harness(
     statusWriter,
     rename: options.rename,
     holdsOAuthSecret: options.holdsOAuthSecret,
+    removeLog: (name) => {
+      removedLogs.push(name);
+      return Promise.resolve();
+    },
     created: {
       async registeredFolder(name) {
         const entry = registered.get(name);
@@ -283,6 +290,7 @@ async function harness(
     wantedMatch,
     stillRegistered,
     unregistered,
+    removedLogs,
     envReads,
     get onUnregister() {
       return hooks.onUnregister;
@@ -1555,4 +1563,35 @@ Deno.test("createWorkspaceReconciler: a file refused while suspended keeps a res
   await h.rescan();
   assertEquals(h.port.of("mine").length, 1);
   assert((await reasonOf(h, "mine")).includes("insecure permissions"));
+});
+
+Deno.test("createWorkspaceReconciler: a deleted workspace's log goes with its status file, and a suspended one keeps its log", async () => {
+  await using h = await harness();
+  await own(h, "edge-dns");
+  await own(h, "kept");
+  await wantOwn(h, "edge-dns", "active");
+  await wantOwn(h, "kept", "active");
+  await h.begin();
+  await waitFor(() => h.observed("edge-dns") === "ready", "ready");
+  await waitFor(() => h.observed("kept") === "ready", "ready");
+
+  await wantOwn(h, "kept", "suspended");
+  await wantOwn(h, "edge-dns", "deleted");
+  await h.rescan();
+  await waitFor(() => h.observed("kept") === "stopped", "suspended");
+  await h.reconciler.drain();
+  assertEquals(h.removedLogs, ["edge-dns"]);
+});
+
+Deno.test("createWorkspaceReconciler: a registered repo leaving the registry loses its log with its files", async () => {
+  await using h = await harness();
+  const folder = await operatorRepo(h, "mine");
+  await want(h.dir, "mine", `wanted: active\nfolder: ${folder}\n`);
+  await h.begin();
+  await waitFor(() => h.observed("mine") === "ready", "started");
+
+  h.registered.delete("mine");
+  await h.rescan();
+  await h.reconciler.drain();
+  assertEquals(h.removedLogs, ["mine"]);
 });

@@ -17,6 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  SEPARATOR,
+} from "@std/path";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import {
   scanWorkspaces,
@@ -44,6 +53,8 @@ export interface WorkspaceWatcherOptions {
   readonly served: (scan: WorkspaceScan) => readonly string[];
   readonly rescanMs?: number;
   readonly debounceMs?: number;
+  /** a subfolder whose changes, and its own, never wake a rescan */
+  readonly ignoredDir?: string;
 }
 
 export interface WorkspaceWatcher {
@@ -111,9 +122,13 @@ export function watchWorkspaces(
       { seconds: rescanMs / 1000, error },
     );
   }
+  const ignored = options.ignoredDir === undefined
+    ? []
+    : spellingsOf(options.ignoredDir);
   const watching = fsWatcher === null ? Promise.resolve() : (async () => {
     try {
-      for await (const _event of fsWatcher) {
+      for await (const event of fsWatcher) {
+        if (!wakesRescan(event, ignored)) continue;
         clearTimeout(debounce);
         debounce = setTimeout(rescan, debounceMs);
       }
@@ -145,4 +160,32 @@ export function watchWorkspaces(
       return stopping;
     },
   };
+}
+
+/** an event with no paths wakes a rescan, since it cannot be placed */
+export function wakesRescan(
+  event: Pick<Deno.FsEvent, "paths">,
+  ignoredDirs: readonly string[],
+): boolean {
+  if (event.paths.length === 0 || ignoredDirs.length === 0) return true;
+  return !event.paths.every((path) =>
+    ignoredDirs.some((dir) => isWithinOrSame(resolve(path), dir))
+  );
+}
+
+function isWithinOrSame(path: string, dir: string): boolean {
+  const rel = relative(dir, path);
+  return rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${SEPARATOR}`) && !isAbsolute(rel));
+}
+
+// a watcher may report the folder by its real path, as macOS does under /private
+function spellingsOf(dir: string): string[] {
+  const resolved = resolve(dir);
+  try {
+    const real = join(Deno.realPathSync(dirname(resolved)), basename(resolved));
+    return real === resolved ? [resolved] : [resolved, real];
+  } catch {
+    return [resolved];
+  }
 }

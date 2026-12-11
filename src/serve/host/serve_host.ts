@@ -34,8 +34,16 @@ import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
 import { validateEndEntityCert } from "../../infrastructure/runtime/tls_cert_validation.ts";
 import {
   acquireHostStateLock,
+  HOST_LOCK_RETRY_MS,
   type HostStateLock,
 } from "../../infrastructure/persistence/host_state_lock.ts";
+import type { HostStartedBy } from "../../domain/serve/host_record.ts";
+import {
+  beginHostRecord,
+  type HostRecordWriter,
+} from "./host_record_writer.ts";
+import { hostLogsDir } from "./host_layout.ts";
+import { createWorkspaceLogs, type WorkspaceLogs } from "./workspace_logs.ts";
 import { type HostConfig, isWithin } from "./host_config.ts";
 import {
   checkFileNotBroadlyReadable,
@@ -112,6 +120,8 @@ export interface ServeHostOptions {
     ServeSupervisorOptions,
     "clock" | "policy" | "readyTimeoutMs" | "stopGraceMs"
   >;
+  /** foreground when absent */
+  readonly startedBy?: HostStartedBy;
 }
 
 export interface ServeHost {
@@ -184,9 +194,17 @@ export async function startServeHost(
   const { config } = options;
 
   // before any wanted file is read or status written, and released on every failed start
-  const lock = await acquireHostStateLock(config.stateDir);
+  const lock = await acquireHostStateLock(config.stateDir, {
+    retryMs: HOST_LOCK_RETRY_MS,
+  });
   try {
-    return await startLocked(options, lock);
+    // before anything slow, so a held lock without a record means a host from before records
+    const record = await beginHostRecord({
+      stateDir: config.stateDir,
+      address: config.address,
+      startedBy: options.startedBy ?? "foreground",
+    });
+    return await startLocked(options, lock, record);
   } catch (error) {
     lock.release();
     throw error;
@@ -196,6 +214,7 @@ export async function startServeHost(
 async function startLocked(
   options: ServeHostOptions,
   lock: HostStateLock,
+  record: HostRecordWriter,
 ): Promise<ServeHost> {
   const { config, processPort, childEnv } = options;
   const rescanMs = options.rescanMs ?? DEFAULT_RESCAN_MS;
@@ -231,6 +250,7 @@ async function startLocked(
   const statusWriter = createStatusWriter({
     workspacesDir: config.stateDir,
   });
+  const workspaceLogs = createWorkspaceLogs({ stateDir: config.stateDir });
   const supervisor = createServeSupervisor({
     ...options.supervisor,
     processPort,
@@ -282,6 +302,10 @@ async function startLocked(
   ): ServeChildSpec => ({
     id,
     repoDir,
+    // the root's output stays in the host's own log
+    ...(id.kind === "workspace"
+      ? { openOutput: () => workspaceLogs.openOutput(id.name) }
+      : {}),
     address: id.kind === "root" ? config.address : config.childAddress(id.name),
     trustedHost: config.trustedHost,
     env: env.isEmpty() ? childEnv : withWorkspaceEnv(childEnv, env.entries()),
@@ -320,13 +344,16 @@ async function startLocked(
     specOf: (name, folder, env) => specOf(workspaceServe(name), folder, env),
     repository,
     statusWriter,
+    removeLog: (name) => workspaceLogs.remove(name),
   });
   const stack: HostStack = {
     lock,
+    record,
     watcher: null,
     supervisor,
     reconciler,
     statusWriter,
+    workspaceLogs,
     routerAbort,
     server,
   };
@@ -341,6 +368,7 @@ async function startLocked(
       // changes are reported against what the host announced it started
       initial: started,
       rescanMs,
+      ignoredDir: hostLogsDir(config.stateDir),
       onChange: (change) => options.onWorkspaceChange?.(change),
       onRescan: async (rescan) => {
         const rescanReads = await readWantedFiles(repository, rescan);
@@ -364,6 +392,7 @@ async function startLocked(
     );
     throw error;
   }
+  await record.listening();
 
   let stopping: Promise<void> | undefined;
   return {
@@ -385,10 +414,12 @@ async function startLocked(
 
 interface HostStack {
   readonly lock: HostStateLock;
+  readonly record: HostRecordWriter;
   watcher: WorkspaceWatcher | null;
   readonly supervisor: ServeSupervisor;
   readonly reconciler: WorkspaceReconciler;
   readonly statusWriter: StatusWriter;
+  readonly workspaceLogs: WorkspaceLogs;
   readonly routerAbort: AbortController;
   readonly server: Deno.HttpServer<Deno.NetAddr>;
 }
@@ -396,16 +427,23 @@ interface HostStack {
 // the listener closes last, so a request during the drain is answered, not
 // refused; status files are marked stopped once no serve can report again
 async function stopAll(stack: HostStack): Promise<void> {
+  const listened = stack.record.listened;
   try {
+    if (listened) await stack.record.stopping("stop");
     await stack.watcher?.stop();
     await stack.supervisor.shutdown();
     await stack.reconciler.drain();
     stack.statusWriter.markShutDown();
     await stack.statusWriter.drain();
+    await stack.workspaceLogs.closeAll();
     stack.routerAbort.abort();
     await stack.server.shutdown();
   } finally {
-    stack.lock.release();
+    try {
+      if (listened) await stack.record.stopped("stop");
+    } finally {
+      stack.lock.release();
+    }
   }
 }
 

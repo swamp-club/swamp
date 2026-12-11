@@ -35,6 +35,7 @@ import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_
 import type { HostServiceConfig } from "../../domain/serve/service_config.ts";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
+import { HOST_STARTED_BY_VARIABLE } from "../../serve/host/host_record_writer.ts";
 import {
   acquireHostStateLock,
   HOST_STATE_LOCK_FILE,
@@ -222,6 +223,7 @@ Deno.test("enableHostDaemon: a user service gets the swamp dirs and the shell's 
       env: {
         SWAMP_HOME: resolve(f.home),
         SWAMP_CONFIG_DIR: resolve(f.configDir),
+        [HOST_STARTED_BY_VARIABLE]: "daemon",
         PATH: bin,
       },
       stopTimeoutSeconds: 180,
@@ -241,6 +243,7 @@ Deno.test("enableHostDaemon: a system-wide service keeps the system's PATH and n
     assertEquals(Object.keys(f.scheduler.enabled!.env).sort(), [
       "SWAMP_CONFIG_DIR",
       "SWAMP_HOME",
+      HOST_STARTED_BY_VARIABLE,
     ]);
     assertEquals(enabled.path, null);
     assertEquals(enabled.user, "root");
@@ -438,6 +441,16 @@ Deno.test("enableHostDaemon: the API key file reaches the service by absolute pa
     assert(isAbsolute(path));
     assertPathEquals(path, key);
     assertEquals(enabled.apiKeyFile, path);
+  });
+});
+
+Deno.test("enableHostDaemon: the service marks its host as started by the daemon", async () => {
+  await withFixture(async (f) => {
+    await f.enable();
+    assertEquals(
+      f.scheduler.enabled!.env[HOST_STARTED_BY_VARIABLE],
+      "daemon",
+    );
   });
 });
 

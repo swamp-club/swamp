@@ -1,0 +1,175 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { join } from "@std/path";
+import { UserError } from "../src/domain/errors.ts";
+import { HostConfig } from "../src/serve/host/host_config.ts";
+import {
+  type ServeHost,
+  type ServeHostOptions,
+  startServeHost,
+} from "../src/serve/host/serve_host.ts";
+import type { ServeProcessPort } from "../src/serve/host/serve_process.ts";
+import {
+  hostConfiguredParent,
+  hostWorkspaceStore,
+} from "../src/serve/host/workspace_registration.ts";
+import {
+  probeHostProcess,
+  readHostRecord,
+} from "../src/infrastructure/persistence/host_record_file.ts";
+import { HostRecord } from "../src/domain/serve/host_record.ts";
+import type { HostRecordRead } from "../src/infrastructure/persistence/host_record_file.ts";
+import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
+
+interface HostDirs extends AsyncDisposable {
+  readonly configDir: string;
+  readonly dataDir: string;
+  readonly stateDir: string;
+}
+
+async function hostDirs(): Promise<HostDirs> {
+  const dir = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-host-record-" }),
+  );
+  const configDir = join(dir, "config");
+  const dataDir = join(dir, "data");
+  await Deno.mkdir(configDir);
+  return {
+    configDir,
+    dataDir,
+    stateDir: join(dataDir, "host"),
+    async [Symbol.asyncDispose]() {
+      if (Deno.build.os === "windows") {
+        await Deno.remove(dir, { recursive: true }).catch(() => {});
+      } else {
+        await Deno.remove(dir, { recursive: true });
+      }
+    },
+  };
+}
+
+// a host with no workspace and no root starts no child
+const NO_CHILDREN: ServeProcessPort = {
+  spawn() {
+    throw new Error("no child is expected");
+  },
+};
+
+const ADDRESS = "http://127.0.0.1:8080";
+
+function startHost(
+  h: HostDirs,
+  extra: Partial<ServeHostOptions> = {},
+  port = 0,
+): Promise<ServeHost> {
+  return startServeHost({
+    config: HostConfig.fromValue(
+      { address: ADDRESS, listen: { port } },
+      { source: "the test's host settings", stateDir: h.stateDir },
+    ),
+    processPort: NO_CHILDREN,
+    childEnv: { PATH: "/usr/bin" },
+    workspaceStore: hostWorkspaceStore({
+      dataDir: h.dataDir,
+      configDir: h.configDir,
+    }),
+    configuredParent: hostConfiguredParent(h.configDir),
+    ...extra,
+  });
+}
+
+function recordOf(read: HostRecordRead): HostRecord {
+  assert(read.kind === "found", `no record: ${JSON.stringify(read)}`);
+  return read.record;
+}
+
+Deno.test("host record: written in state starting once the lock is held, listening once bound, stopped with its reason on a clean exit", async () => {
+  await using h = await hostDirs();
+  let duringStart: HostRecordRead | null = null;
+  const host = await startHost(h, {
+    // runs after the first write and before the bind
+    rootWorkspace: async () => {
+      duringStart = await readHostRecord(h.stateDir);
+      throw new UserError("stop here");
+    },
+  }).catch((error) => error);
+  assert(host instanceof UserError);
+  const starting = recordOf(duringStart!);
+  assertEquals(starting.state, "starting");
+  assertEquals(starting.fields.pid, Deno.pid);
+  assertEquals(starting.fields.version, VERSION);
+  assertEquals(starting.fields.address, ADDRESS);
+  assertEquals(starting.fields.startedBy, "foreground");
+  assertEquals(starting.fields.capabilities, []);
+
+  const running = await startHost(h, { startedBy: "daemon" });
+  let shutDown = false;
+  try {
+    const listening = recordOf(await readHostRecord(h.stateDir));
+    assertEquals(listening.state, "listening");
+    assertEquals(listening.fields.startedBy, "daemon");
+    assertEquals(listening.judge(probeHostProcess), "live");
+    await running.shutdown();
+    shutDown = true;
+  } finally {
+    if (!shutDown) await running.shutdown();
+  }
+  const stopped = recordOf(await readHostRecord(h.stateDir));
+  assertEquals(stopped.state, "stopped");
+  assertEquals(stopped.stopReason, "stop");
+  assertEquals(stopped.judge(probeHostProcess), "stopped");
+});
+
+Deno.test("host record: a start whose listener cannot bind leaves the record starting, written by this process", async () => {
+  await using h = await hostDirs();
+  using taken = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  await assertRejects(
+    () => startHost(h, {}, taken.addr.port),
+    UserError,
+    "cannot listen",
+  );
+  const record = recordOf(await readHostRecord(h.stateDir));
+  assertEquals(record.state, "starting");
+  assertEquals(record.stopReason, undefined);
+});
+
+Deno.test("host record: a record a crashed host left, whatever its state, reads stale; one left stopped reads stopped", async () => {
+  await using h = await hostDirs();
+  const host = await startHost(h);
+  await host.shutdown();
+  const left = recordOf(await readHostRecord(h.stateDir));
+  // a crash leaves the record as it was; the process it names is gone or reused
+  const gone = () => ({ present: false });
+  const reused = () => ({ present: true, startTime: "another start" });
+  const crashed = HostRecord.parse(
+    JSON.stringify({
+      ...left.fields,
+      state: "listening",
+      stopReason: undefined,
+    }),
+  );
+  assert(crashed.kind === "parsed");
+  assertEquals(crashed.record.judge(gone), "stale");
+  if (crashed.record.fields.processStart !== undefined) {
+    assertEquals(crashed.record.judge(reused), "stale");
+  }
+  assertEquals(left.judge(gone), "stopped");
+});

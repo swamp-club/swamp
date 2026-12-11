@@ -547,6 +547,10 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Writes the host's root workspace record: a fixed workspace name, the " +
       "folder swamp workspace create made and that repo's repoId; no " +
       "expression or secret reaches it.",
+    "src/infrastructure/persistence/host_record_file.ts: writeHostRecord":
+      "Writes the serve host's own pid, process start time, swamp version, " +
+      "capabilities, public address from host.yaml, how it was started and " +
+      "its state; no expression or secret reaches it.",
     "src/infrastructure/persistence/hosted_workspace_status_file.ts: writeHostedWorkspaceStatus":
       "Writes a hosted workspace's observed state, restart count and a " +
       "reason: a wanted-file or admission message, or the last lines of the " +

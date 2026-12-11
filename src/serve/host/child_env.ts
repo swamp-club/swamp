@@ -21,6 +21,7 @@ import { isAbsolute, resolve } from "@std/path";
 import { API_KEY_FILE_ENV } from "../../infrastructure/persistence/api_key_source.ts";
 import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
 import { SERVE_ENV_MAP } from "../serve_env_map.ts";
+import { HOST_STARTED_BY_VARIABLE } from "./host_record_writer.ts";
 
 // the host terminates TLS and checks readiness over plain http on loopback;
 // an empty value outranks a serve.yaml tls: block
@@ -42,13 +43,15 @@ const SERVE_SETTING_NAMES: readonly string[] = [
 const HOST_RELATIVE_PATH_NAMES = [API_KEY_FILE_ENV, "SWAMP_CA_CERT"];
 
 // the first four would point every workspace at one repo, datastore or swamp home;
-// the gate takes effect only at the serve the user started, never in a child
+// the gate takes effect only at the serve the user started, never in a child;
+// the host's own marker would let a workspace's serve pass for a daemon-run host
 const DROPPED_NAMES: ReadonlySet<string> = new Set([
   "SWAMP_REPO_DIR",
   "SWAMP_DATASTORE",
   "SWAMP_HOME",
   "SWAMP_CONFIG_DIR",
   SERVE_VIA_HOST_GATE_VARIABLE,
+  HOST_STARTED_BY_VARIABLE,
   ...CHILD_TLS_OFF_NAMES,
   ...SERVE_SETTING_NAMES,
 ]);

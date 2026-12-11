@@ -73,6 +73,7 @@ import {
   rootNoAuthRefusal,
 } from "../../serve/host/serve_host.ts";
 import { DEFAULT_STOP_GRACE_MS } from "../../serve/host/supervisor.ts";
+import { HOST_STARTED_BY_VARIABLE } from "../../serve/host/host_record_writer.ts";
 import {
   hostConfiguredParent,
   hostWorkspaceStore,
@@ -292,7 +293,10 @@ export async function enableHostDaemon(
   }
 
   const path = system ? null : servicePath(input.shellPath);
-  const serviceEnv: Record<string, string> = { ...env };
+  const serviceEnv: Record<string, string> = {
+    ...env,
+    [HOST_STARTED_BY_VARIABLE]: "daemon",
+  };
   if (path !== null) serviceEnv.PATH = path;
   if (apiKeyFile !== null) serviceEnv[API_KEY_FILE_ENV] = apiKeyFile;
   // the installed host must refuse what enable refused

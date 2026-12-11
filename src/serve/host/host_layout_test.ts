@@ -21,7 +21,12 @@ import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join, resolve } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
 import { assertPathEquals } from "../../infrastructure/persistence/path_test_helpers.ts";
-import { type HostYamlCreator, locateHostYaml } from "./host_layout.ts";
+import {
+  hostLogsDir,
+  type HostYamlCreator,
+  locateHostYaml,
+  workspaceLogFile,
+} from "./host_layout.ts";
 
 const CONFIG_DIR = resolve("config-dir");
 const DATA_DIR = resolve("data-dir");
@@ -101,4 +106,25 @@ Deno.test("locateHostYaml: an unreadable host.yaml is refused naming it, and not
     UserError,
   );
   assertStringIncludes(error.message, `Cannot read ${FILE}`);
+});
+
+Deno.test("workspaceLogFile: under logs/workspaces, so no workspace name can be the host's logs/host.log", () => {
+  const state = resolve("state");
+  assertPathEquals(
+    workspaceLogFile(state, "host"),
+    join(state, "logs", "workspaces", "host.log"),
+  );
+  assertPathEquals(hostLogsDir(state), join(state, "logs"));
+});
+
+Deno.test("workspaceLogFile: refuses a name that is not a workspace name", () => {
+  for (const name of ["../x", "Host", ""]) {
+    let refused = false;
+    try {
+      workspaceLogFile(resolve("state"), name);
+    } catch (error) {
+      refused = error instanceof UserError;
+    }
+    assertEquals(refused, true, name);
+  }
 });
