@@ -207,6 +207,45 @@ Deno.test({
 
 Deno.test({
   name:
+    "seedV3BucketDatastore: a target a reverted run of this repository seeded is refused naming that run, the target and both ways out",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      const runs = join(world.root, "migrate-v3");
+      await assertRejects(
+        () =>
+          world.seed({
+            seedId: "first-1a2b3c4d",
+            seedDir: join(runs, "first", "seed"),
+            stopAfterForTesting: "chunks",
+          }),
+        V3SeedStoppedForTesting,
+      );
+      await Deno.writeTextFile(
+        join(runs, "first", "run.json"),
+        JSON.stringify({ runId: "first", state: "reverted" }),
+      );
+      const refused = await assertRejects(
+        () =>
+          world.seed({
+            seedId: "second-5e6f7a8b",
+            seedDir: join(runs, "second", "seed"),
+          }),
+        V3SeedRefusedError,
+      );
+      assertStringIncludes(
+        refused.message,
+        "Migration run first seeded",
+      );
+      assertStringIncludes(refused.message, "and was reverted");
+      assertStringIncludes(refused.message, "Cut over to another place");
+      assertStringIncludes(refused.message, "deliberately");
+    });
+  },
+});
+
+Deno.test({
+  name:
     "seedV3BucketDatastore: another seed id refuses a prefix a stopped seed marked, and changes nothing (swamp-club#5507)",
   ignore: SIDECAR_TESTS_IGNORED,
   async fn() {

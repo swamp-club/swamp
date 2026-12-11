@@ -1512,7 +1512,7 @@ export async function revertMigration(
     run.state !== "setting_aside"
   ) {
     throw new MigrationRefusedError(
-      `Migration run ${runId} is ${run.state}; there is nothing to switch back.`,
+      nothingToRevert(runId, run.state),
     );
   }
   const stopped = await switchingRunOf(repoDir);
@@ -2124,7 +2124,7 @@ export async function revertBucketRun(
     !isBucketSwitchState(run.state)
   ) {
     throw new MigrationRefusedError(
-      `Migration run ${run.runId} is ${run.state}; this release cannot revert it.`,
+      nothingToRevert(run.runId, run.state),
     );
   }
   const recorded = run.source!.identity;
@@ -2259,4 +2259,15 @@ export async function readMigrationRun(
 ): Promise<MigrationRunRecord | undefined> {
   assertRunId(runId);
   return await readRun(repoDir, runId);
+}
+
+/** a run in a state revert has nothing to undo for, said as a state, not a limit */
+function nothingToRevert(runId: string, state: string): string {
+  if (state === "rehearsed") {
+    return `Migration run ${runId} was only rehearsed, so there is nothing to revert. Nothing was changed.`;
+  }
+  if (state === "reverted") {
+    return `Migration run ${runId} is already reverted. Nothing was changed.`;
+  }
+  return `Migration run ${runId} is ${state}, which revert does not undo. Nothing was changed.`;
 }

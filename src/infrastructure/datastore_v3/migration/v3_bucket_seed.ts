@@ -17,7 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { locatorsOverlap, type MigrationLocator } from "./migration_locator.ts";
+import {
+  locatorsOverlap,
+  type MigrationLocator,
+  migrationLocatorOf,
+} from "./migration_locator.ts";
 import { dirname, join, SEPARATOR } from "@std/path";
 import type { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
@@ -286,6 +290,16 @@ export async function seedV3BucketDatastore(
     seedId,
   );
   if (state.kind === "refused") {
+    const reverted = state.seededBy === undefined
+      ? undefined
+      : await revertedSeedRun(input.seedDir, state.seededBy);
+    if (reverted !== undefined) {
+      const where = migrationLocatorOf(provider, target.type)?.display ??
+        "this target";
+      throw new V3SeedRefusedError(
+        `Migration run ${reverted} seeded ${where} and was reverted, so it still holds that run's v3 copy, which swamp never deletes itself. Cut over to another place (--to …), or delete the copy at ${where} deliberately and cut over again. Nothing was changed.`,
+      );
+    }
     throw new V3SeedRefusedError(
       `The v3 target cannot be seeded: ${state.reason}. Nothing was changed.`,
     );
@@ -979,4 +993,28 @@ async function writeProgress(
   const temp = `${path}.${crypto.randomUUID()}.tmp`;
   await Deno.writeTextFile(temp, JSON.stringify(progress, null, 2) + "\n");
   await Deno.rename(temp, path);
+}
+
+/**
+ * the run in this repository whose seed id marked the target, when that run
+ * was reverted; runs live beside this one's under .swamp/migrate-v3
+ */
+async function revertedSeedRun(
+  seedDir: string,
+  seedId: string,
+): Promise<string | undefined> {
+  const runId = seedId.replace(/-[0-9a-f]{8}$/, "");
+  if (runId === seedId || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(runId)) {
+    return undefined;
+  }
+  try {
+    const run = JSON.parse(
+      await Deno.readTextFile(
+        join(dirname(dirname(seedDir)), runId, "run.json"),
+      ),
+    ) as { state?: unknown };
+    return run.state === "reverted" ? runId : undefined;
+  } catch {
+    return undefined;
+  }
 }

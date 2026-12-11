@@ -656,3 +656,28 @@ Deno.test("datastore migrate-v3: the cut-over names each subject that could run 
       "swamp access grant create --subject user:alice --allow read --on data:e1",
   }]);
 });
+
+Deno.test("datastore migrate-v3: revert of a run only rehearsed, or already reverted, says so as a state, not as a release limit", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+  ]);
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date(0).toISOString(),
+  });
+  const target = join(store.repoDir, "v3");
+  const common = ["--repo-dir", store.repoDir, "--run", "states"];
+  await migrateV3(["rehearse", "--target", target, ...common]);
+  await assertRejects(
+    () => migrateV3(["revert", ...common]),
+    Error,
+    "was only rehearsed, so there is nothing to revert",
+  );
+  await migrateV3(["cutover", "--target", target, ...common]);
+  await migrateV3(["revert", ...common]);
+  await assertRejects(
+    () => migrateV3(["revert", ...common]),
+    Error,
+    "is already reverted",
+  );
+});
