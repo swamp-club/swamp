@@ -67,7 +67,14 @@ import { syncDirectoryStrict } from "../../persistence/sync_directory.ts";
 import { verifyMigration } from "./migration_verify.ts";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
 import { FileSystemStorage } from "../../persistence/fs_datastore_storage.ts";
-import { buildV3Target } from "./v3_target_builder.ts";
+import {
+  buildV3Target,
+  extendV3Target,
+  stagedCommitsDbPath,
+  type V3BuildCarry,
+} from "./v3_target_builder.ts";
+import { createHash } from "node:crypto";
+import { VERSION } from "../../runtime/build_info.ts";
 import {
   V2_DAMAGE_FILE,
   type V2DamageReport,
@@ -319,6 +326,11 @@ export interface CutoverReport {
   readonly followedLinks: readonly FollowedLink[];
   /** how the freeze's walk reused the rehearsal's hashes, and checked them */
   readonly fingerprintTrust?: V2FingerprintTrust;
+  /** whether v3 was built from the rehearsal's copy or in full, and why */
+  readonly build?: {
+    readonly mode: "incremental" | "full";
+    readonly reason?: string;
+  };
 }
 
 export interface RevertReport {
@@ -533,17 +545,59 @@ async function buildAndVerify(
   verify: MigrationVerify,
   materialise: boolean,
   signal: AbortSignal,
+  staging: {
+    /** a rehearsal binds its build, so a cut-over can extend it */
+    readonly bind?: true;
+    /** a cut-over extends the rehearsal's build of this manifest when bound */
+    readonly extendFrom?: V2Manifest;
+  } = {},
 ) {
   let built: Awaited<ReturnType<typeof buildV3Target>> | undefined;
+  let build: { mode: "incremental" | "full"; reason?: string } | undefined;
   const buildStarted = performance.now();
-  await rebuildStaging(stagingDir, async () => {
-    built = await buildV3Target({
-      v2Root: setup.v2Root,
-      manifest,
+  // read, then gone: any build changes the staging, which then binds nothing
+  const bound = await takeStagingBinding(setup);
+  if (staging.extendFrom !== undefined) {
+    const reason = await bindingMismatch(
+      bound,
+      setup,
       stagingDir,
-      signal,
+      staging.extendFrom,
+    );
+    if (reason === undefined) {
+      const extended = await extendV3Target({
+        v2Root: setup.v2Root,
+        stagingDir,
+        rehearsal: staging.extendFrom,
+        freeze: manifest,
+        carry: bound!.carry,
+        signal,
+      });
+      if ("fallback" in extended) {
+        build = { mode: "full", reason: extended.fallback };
+      } else {
+        built = extended;
+        build = { mode: "incremental" };
+      }
+    } else {
+      build = { mode: "full", reason };
+    }
+  }
+  if (built === undefined) {
+    await rebuildStaging(stagingDir, async () => {
+      built = await buildV3Target({
+        v2Root: setup.v2Root,
+        manifest,
+        stagingDir,
+        signal,
+      });
     });
-  });
+  }
+  // the rehearsal's control plane copy is replaced, never extended
+  await Deno.remove(join(stagingDir, CONTROL_PLANE_DIR), { recursive: true })
+    .catch((error) => {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    });
   // the checkout's own plane moves too (a bucket keeps token secrets there);
   // a key both hold with other bytes refuses: picking one could break tokens
   const control = await copyControlPlane(
@@ -588,12 +642,108 @@ async function buildAndVerify(
       mismatches,
     );
   }
+  if (staging.bind) {
+    await writeStagingBinding(setup, stagingDir, manifest, built!.carry);
+  }
   return {
     built: built!,
     control,
     buildMs,
     verifyMs: performance.now() - verifyStarted,
+    ...(build !== undefined ? { build } : {}),
   };
+}
+
+/** what a rehearsal's staged build was made from: all must match to extend it */
+interface StagingBinding {
+  readonly runId: string;
+  readonly source: string;
+  readonly swampVersion: string;
+  readonly stagingDir: string;
+  readonly manifestSha256: string;
+  readonly carry: V3BuildCarry;
+}
+
+const STAGING_BINDING_FILE = "staging-binding.json";
+
+/** the datastore a run reads: a bucket by its identity, a directory by its real path */
+async function sourceOf(setup: MigrationSetup): Promise<string> {
+  if (setup.source !== undefined) {
+    return `bucket:${JSON.stringify(setup.source.identity)}`;
+  }
+  return `fs:${await Deno.realPath(setup.v2Root).catch(() => setup.v2Root)}`;
+}
+
+function manifestSha256(manifest: V2Manifest): string {
+  const hash = createHash("sha256");
+  for (const entry of manifest.entries()) hash.update(JSON.stringify(entry));
+  return hash.digest("hex");
+}
+
+async function writeStagingBinding(
+  setup: MigrationSetup,
+  stagingDir: string,
+  manifest: V2Manifest,
+  carry: V3BuildCarry,
+): Promise<void> {
+  const binding: StagingBinding = {
+    runId: setup.runId,
+    source: await sourceOf(setup),
+    swampVersion: VERSION,
+    stagingDir,
+    manifestSha256: manifestSha256(manifest),
+    carry,
+  };
+  await writeJsonInRun(
+    setup.repoDir,
+    setup.runId,
+    STAGING_BINDING_FILE,
+    binding,
+  );
+}
+
+async function takeStagingBinding(
+  setup: MigrationSetup,
+): Promise<StagingBinding | undefined> {
+  const path = join(runDirOf(setup.repoDir, setup.runId), STAGING_BINDING_FILE);
+  let binding: StagingBinding | undefined;
+  try {
+    binding = JSON.parse(await Deno.readTextFile(path)) as StagingBinding;
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) binding = undefined;
+    else return undefined;
+  }
+  await Deno.remove(path).catch((error) => {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  });
+  return binding;
+}
+
+/** why the staging cannot be extended, or undefined when it is the rehearsal's own build */
+async function bindingMismatch(
+  bound: StagingBinding | undefined,
+  setup: MigrationSetup,
+  stagingDir: string,
+  rehearsal: V2Manifest,
+): Promise<string | undefined> {
+  if (bound === undefined) return "the rehearsal left no staged copy to extend";
+  if (bound.runId !== setup.runId) return "the staged copy is another run's";
+  if (bound.source !== await sourceOf(setup)) {
+    return "the staged copy was built from another datastore";
+  }
+  if (bound.swampVersion !== VERSION) {
+    return "the staged copy was built by another swamp release";
+  }
+  if (bound.stagingDir !== stagingDir) {
+    return "the staged copy is somewhere else";
+  }
+  if (!(await exists(stagedCommitsDbPath(stagingDir)))) {
+    return "the staged copy is gone";
+  }
+  if (bound.manifestSha256 !== manifestSha256(rehearsal)) {
+    return "the staged copy was not built from this run's rehearsal";
+  }
+  return undefined;
 }
 
 async function assertTargetFree(targetPath: string) {
@@ -873,6 +1023,7 @@ export async function rehearseMigration(
     options.verify ?? defaultMigrationVerify,
     true,
     options.signal,
+    { bind: true },
   );
   const damage = v2DamageReport(built);
   await writeJsonInRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE, damage);
@@ -1177,13 +1328,14 @@ export async function cutOverMigration(
     );
     await writeManifest(setup.repoDir, setup.runId, FREEZE_MANIFEST, freeze);
     const delta = rehearsal.delta(freeze);
-    const { built: builtTarget, control } = await buildAndVerify(
+    const { built: builtTarget, control, build } = await buildAndVerify(
       setup,
       freeze,
       stagingDir,
       options.verify ?? defaultMigrationVerify,
       false,
       options.signal,
+      { extendFrom: rehearsal },
     );
     const damage = v2DamageReport(builtTarget);
     await writeJsonInRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE, damage);
@@ -1339,6 +1491,7 @@ export async function cutOverMigration(
       damage,
       followedLinks: walk.followedLinks,
       ...(walk.trust !== undefined ? { fingerprintTrust: walk.trust } : {}),
+      ...(build !== undefined ? { build } : {}),
     };
   } catch (error) {
     if (done) throw error;
@@ -1841,6 +1994,11 @@ export interface BucketBuilt {
   readonly freezePoint: V2BucketFreezePoint;
   readonly readReport: V2BucketReadReport;
   readonly damage: V2DamageReport;
+  /** whether v3 was built from the rehearsal's copy or in full, and why */
+  readonly build?: {
+    readonly mode: "incremental" | "full";
+    readonly reason?: string;
+  };
 }
 
 function modelLockKeyOf(
@@ -2003,13 +2161,19 @@ export async function bucketCutOverToBuilt(
       deps.acceptDroppedFloors === true,
     );
     const stagingDir = stagingDirOf(setup.targetPath);
-    const { built } = await buildAndVerify(
+    const rehearsal = await readManifest(
+      setup.repoDir,
+      setup.runId,
+      REHEARSAL_MANIFEST,
+    ).catch(() => undefined);
+    const { built, build } = await buildAndVerify(
       treeSetup,
       walk.manifest,
       stagingDir,
       deps.verify ?? defaultMigrationVerify,
       false,
       signal,
+      rehearsal === undefined ? {} : { extendFrom: rehearsal },
     );
     await freeze.assertHeld("after the build");
     await writeJsonInRun(
@@ -2029,6 +2193,7 @@ export async function bucketCutOverToBuilt(
       freezePoint: tree.freezePoint,
       readReport: tree.report,
       damage,
+      ...(build !== undefined ? { build } : {}),
     };
   } catch (error) {
     // nothing was switched: reopen v2 and return the run to rehearsed; a

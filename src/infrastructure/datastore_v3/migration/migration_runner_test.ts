@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { exists, walk } from "@std/fs";
 import { join } from "@std/path";
@@ -1244,5 +1244,72 @@ Deno.test("migration runner: revert goes ahead past an agent's audit hook, and a
       scan: scanOf("  210     1  1000 swamp audit record --from-hook\n"),
     });
     assertEquals(reverted.restored.length > 0, true);
+  });
+});
+
+Deno.test("migration runner: the cut-over extends the rehearsal's staged build with what changed (new versions, a removed version, new records) and verifies it in full", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    // settled files: one written just before the rehearsal is rightly re-read
+    const old = new Date(Date.now() - 60_000);
+    for (
+      const entry of (await walkV2Datastore(store.datastoreRoot)).manifest
+        .entries()
+    ) {
+      await Deno.utime(join(store.datastoreRoot, entry.path), old, old);
+    }
+    const rehearsal = await rehearseMigration(setup, { signal });
+    assertEquals(rehearsal.refusals, []);
+    await store.apply([
+      { kind: "save", model: 1, name: 1, bytes: 60, keep: 10 },
+      { kind: "save", model: 2, name: 3, bytes: 7, keep: 10 },
+      { kind: "delete_version", model: 0, name: 0, back: 1 },
+      { kind: "output", model: 1 },
+    ]);
+    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    assertEquals(cut.build, { mode: "incremental" });
+    assertEquals(cut.changedSinceRehearsal > 0, true);
+    // the freeze walk says how it treated the rehearsal's hashes
+    assertEquals(cut.fingerprintTrust !== undefined, true);
+    if (Deno.build.os !== "windows") {
+      assertEquals(cut.fingerprintTrust!.off, undefined);
+      assertEquals(cut.fingerprintTrust!.trusted > 0, true);
+    }
+  });
+});
+
+Deno.test("migration runner: a version rewritten since the rehearsal, or a staged build bound to another run, is built in full, saying why", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    // a valid edit of a version v2 already held, which v3 cannot reissue
+    const metadata = (await walkV2Datastore(store.datastoreRoot)).manifest
+      .moved().find((e) => e.moved!.kind === "data_metadata")!;
+    const at = join(store.datastoreRoot, metadata.path);
+    await Deno.writeTextFile(at, (await Deno.readTextFile(at)) + "# edited\n");
+    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    assertEquals(cut.build?.mode, "full");
+    assertStringIncludes(
+      cut.build?.reason ?? "",
+      "changed since the rehearsal",
+    );
+  });
+  await withRepo(async (_store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, { signal });
+    const path = join(runDirOf(setup.repoDir, "run-1"), "staging-binding.json");
+    const binding = JSON.parse(await Deno.readTextFile(path));
+    await Deno.writeTextFile(
+      path,
+      JSON.stringify({ ...binding, runId: "another" }),
+    );
+    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    assertEquals(cut.build, {
+      mode: "full",
+      reason: "the staged copy is another run's",
+    });
   });
 });

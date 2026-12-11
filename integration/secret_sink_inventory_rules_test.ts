@@ -287,6 +287,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Caches summaries of authored definitions (id, name, type, description, tags, method names) and file stats; never an argument value or a value derived from an expression.",
   },
   "spawn": {
+    "src/infrastructure/datastore_v3/migration/v2_filesystem_source.ts: filesystemTypeOf":
+      "Runs mount with no arguments to read the mount table's filesystem types; nothing is passed in.",
     "src/infrastructure/datastore_v3/migration/disk_space.ts: defaultRun":
       "Runs df with fixed arguments on a directory path to read free space; nothing else is passed in.",
     "src/infrastructure/datastore_v3/migration/v2_freeze.ts: defaultRun":

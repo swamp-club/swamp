@@ -742,6 +742,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                 nextSteps: bucketCutoverNextSteps(runId),
               },
               damage: report.damage,
+              ...(report.build !== undefined ? { build: report.build } : {}),
               grantWarnings: await keepGrantWarnings(
                 repoDir,
                 runId,

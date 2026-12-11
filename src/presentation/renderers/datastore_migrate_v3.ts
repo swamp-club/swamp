@@ -329,6 +329,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               logger
                 .info`Switched to v3 at ${bucket.movedTo}: ${bucket.commits} commits seeded, through commit ${bucket.cursor}`;
               logger.info`Writes were frozen for ${seconds(data.freezeMs)}s`;
+              logFreezeShortcuts(logger, undefined, data.build);
               for (const warning of bucket.warnings) logger.warn`${warning}`;
               logDamage(logger, data.damage, data.runId);
               logGrantWarnings(logger, data.grantWarnings);

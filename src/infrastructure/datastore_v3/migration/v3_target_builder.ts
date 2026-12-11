@@ -62,6 +62,17 @@ export interface BuiltV3Target {
   readonly backwardsLatest: readonly BackwardsLatest[];
   /** versions v3's first retention pass will trim, by each name's integer limit */
   readonly overDeclaredLimit: OverDeclaredLimitSummary;
+  /** what a later build needs to extend this one: kept with the staged copy */
+  readonly carry: V3BuildCarry;
+}
+
+/** a build's own record of what it computed beyond the log, to extend it later */
+export interface V3BuildCarry {
+  /** the floor plan it carried, as JSON: a changed plan cannot be extended */
+  readonly floors: string;
+  readonly backwardsLatest: readonly BackwardsLatest[];
+  /** every name over its limit, not only those shown */
+  readonly overLimit: readonly OverDeclaredLimit[];
 }
 
 /** names over their declared garbageCollection count; durations are not counted */
@@ -282,8 +293,8 @@ export async function buildV3Target(
 ): Promise<BuiltV3Target> {
   await initializeV3Datastore(input.stagingDir, "swamp datastore migrate-v3");
   const commitsDbPath = stagedCommitsDbPath(input.stagingDir);
-  const store = SqliteCommitStore.open(commitsDbPath);
-  const chunkStore = new ChunkStore(new FileSystemStorage(input.stagingDir));
+  const log = openStagedLog(input.stagingDir, input.signal);
+  const { add, flush } = log;
   const byModel = new Map<string, NameRecords[]>();
   for (const records of namesOf(input.manifest).values()) {
     const model = `${records.type}\0${records.modelId}`;
@@ -305,29 +316,7 @@ export async function buildV3Target(
     list.push(entry);
     others.set(partition, list);
   }
-  const unitFor = () =>
-    createCommitLogUnitOfWork(() => Promise.resolve(), {
-      sink: store,
-      chunkStore,
-      namespace: SOLO_NAMESPACE,
-      writer: { host: hostname(), pid: Deno.pid, instance: "migrate-v3" },
-      signal: input.signal,
-      clock: () => new Date(),
-    });
-  // one partition's changes, committed whenever the next group would pass
-  // the limit; a group (a version, or a record) never splits across commits
-  let pending: TypedChange[] = [];
-  const flush = async () => {
-    if (pending.length === 0) return;
-    const unit = unitFor();
-    await unit.stageOps(pending);
-    await unit.commit();
-    pending = [];
-  };
-  const add = async (group: readonly TypedChange[]) => {
-    if (pending.length + group.length > OPS_PER_COMMIT) await flush();
-    for (const change of group) pending.push(change);
-  };
+  let floors: Awaited<ReturnType<typeof planFloorCarry>> | undefined;
   let versions = 0;
   let records = 0;
   let floorsCarried = 0;
@@ -353,7 +342,7 @@ export async function buildV3Target(
     }
     // a placeholder version at the floor, recorded and removed in one commit,
     // leaves the name's high-water mark there and the number never reissued
-    const floors = await planFloorCarry(input.v2Root, input.manifest);
+    floors = await planFloorCarry(input.v2Root, input.manifest);
     for (const floor of floors.carried) {
       input.signal.throwIfAborted();
       const changes = new ModelChanges(
@@ -391,27 +380,235 @@ export async function buildV3Target(
       records += entries.length;
     }
   } finally {
-    await store.close();
+    await log.close();
   }
   return {
     stagingDir: input.stagingDir,
     commitsDbPath,
     chunkDir: join(input.stagingDir, "_blobs"),
-    partitions: new Set([
-      ...[...byModel.values()].map((names) =>
-        new ModelChanges(ModelType.create(names[0].type), names[0].modelId)
-          .partition.toString()
-      ),
-      ...others.keys(),
-    ]).size,
+    partitions: partitionsOf(input.manifest),
     versions,
     records,
     floorsCarried,
     backwardsLatest,
-    overDeclaredLimit: {
-      total: overLimit.reduce((n, o) => n + o.trimmed, 0),
-      names: overLimit.sort((a, b) => b.trimmed - a.trimmed)
-        .slice(0, OVER_LIMIT_SHOWN),
+    overDeclaredLimit: overLimitSummary(overLimit),
+    carry: {
+      floors: JSON.stringify(floors!.carried),
+      backwardsLatest,
+      overLimit,
+    },
+  };
+}
+
+function overLimitSummary(
+  overLimit: readonly OverDeclaredLimit[],
+): OverDeclaredLimitSummary {
+  return {
+    total: overLimit.reduce((n, o) => n + o.trimmed, 0),
+    names: [...overLimit].sort((a, b) => b.trimmed - a.trimmed)
+      .slice(0, OVER_LIMIT_SHOWN),
+  };
+}
+
+/** the partitions a manifest's moved records land in */
+function partitionsOf(manifest: V2Manifest): number {
+  const partitions = new Set<string>();
+  for (const records of namesOf(manifest).values()) {
+    partitions.add(
+      new ModelChanges(ModelType.create(records.type), records.modelId)
+        .partition.toString(),
+    );
+  }
+  for (const entry of manifest.moved()) {
+    const kind = entry.moved!.kind;
+    if (kind.startsWith("data_") || kind === "control_plane") continue;
+    if (entry.moved!.partition !== undefined) {
+      partitions.add(entry.moved!.partition);
+    }
+  }
+  return partitions.size;
+}
+
+/**
+ * the staged log a build commits to: one partition's changes per commit until
+ * the next group would pass the limit; a group never splits across commits
+ */
+function openStagedLog(stagingDir: string, signal: AbortSignal) {
+  const store = SqliteCommitStore.open(stagedCommitsDbPath(stagingDir));
+  const chunkStore = new ChunkStore(new FileSystemStorage(stagingDir));
+  const unitFor = () =>
+    createCommitLogUnitOfWork(() => Promise.resolve(), {
+      sink: store,
+      chunkStore,
+      namespace: SOLO_NAMESPACE,
+      writer: { host: hostname(), pid: Deno.pid, instance: "migrate-v3" },
+      signal,
+      clock: () => new Date(),
+    });
+  let pending: TypedChange[] = [];
+  const flush = async () => {
+    if (pending.length === 0) return;
+    const unit = unitFor();
+    await unit.stageOps(pending);
+    await unit.commit();
+    pending = [];
+  };
+  const add = async (group: readonly TypedChange[]) => {
+    if (pending.length + group.length > OPS_PER_COMMIT) await flush();
+    for (const change of group) pending.push(change);
+  };
+  return { add, flush, close: () => store.close() };
+}
+
+/** why the rehearsal's copy could not be extended: then v3 is built in full */
+export interface V3DeltaFallback {
+  readonly fallback: string;
+}
+
+export interface ExtendV3TargetInput {
+  readonly v2Root: string;
+  /** holds the rehearsal's build of `rehearsal`, bound to it by the caller */
+  readonly stagingDir: string;
+  readonly rehearsal: V2Manifest;
+  readonly freeze: V2Manifest;
+  readonly carry: V3BuildCarry;
+  readonly signal: AbortSignal;
+}
+
+/**
+ * extends the rehearsal's staged build to the freeze manifest with exactly
+ * what changed: new versions, removed versions, latest moves, and new or
+ * rewritten records; anything it cannot apply exactly is a fallback, after
+ * which the caller builds in full over a fresh staging
+ */
+export async function extendV3Target(
+  input: ExtendV3TargetInput,
+): Promise<BuiltV3Target | V3DeltaFallback> {
+  const floors = await planFloorCarry(input.v2Root, input.freeze);
+  if (JSON.stringify(floors.carried) !== input.carry.floors) {
+    return { fallback: "a version floor changed since the rehearsal" };
+  }
+  const delta = input.rehearsal.delta(input.freeze);
+  const touchedNames = new Set<string>();
+  const records: V2ManifestEntry[] = [];
+  for (const path of [...delta.added, ...delta.changed, ...delta.removed]) {
+    const before = input.rehearsal.get(path);
+    const after = input.freeze.get(path);
+    const was = before?.moved;
+    const is = after?.moved;
+    if (was === undefined && is === undefined) continue;
+    // a new stat over the same bytes, as a fresh bucket read gives, changes nothing
+    if (
+      was !== undefined && is !== undefined &&
+      before!.sha256 === after!.sha256 && was.partition === is.partition
+    ) {
+      continue;
+    }
+    const kind = (is ?? was)!.kind;
+    if (kind === "control_plane") continue;
+    const data = (after ?? before)!.data;
+    if (kind.startsWith("data_") && data !== undefined) {
+      touchedNames.add(`${data.type}\0${data.modelId}\0${data.name}`);
+      continue;
+    }
+    if (is === undefined) {
+      return { fallback: `${path} was removed since the rehearsal` };
+    }
+    if (was !== undefined && was.partition !== is.partition) {
+      return { fallback: `${path} moved to another partition` };
+    }
+    records.push(after!);
+  }
+  const before = namesOf(input.rehearsal);
+  const after = namesOf(input.freeze);
+  const log = openStagedLog(input.stagingDir, input.signal);
+  const backwards = input.carry.backwardsLatest.filter((b) =>
+    !touchedNames.has(`${b.type}\0${b.modelId}\0${b.name}`)
+  );
+  const overLimit = input.carry.overLimit.filter((o) =>
+    !touchedNames.has(`${o.type}\0${o.modelId}\0${o.name}`)
+  );
+  try {
+    for (const id of [...touchedNames].sort()) {
+      input.signal.throwIfAborted();
+      const was = before.get(id);
+      const is = after.get(id);
+      if (is === undefined || (was?.latest !== undefined && !is.latest)) {
+        return { fallback: `a data name lost versions or its latest marker` };
+      }
+      const changes = new ModelChanges(ModelType.create(is.type), is.modelId);
+      for (const [version, files] of was?.versions ?? []) {
+        const now = is.versions.get(version);
+        if (now === undefined) {
+          await log.add(changes.removeVersion("data.delete", is.name, version));
+        } else if (
+          now.raw?.sha256 !== files.raw?.sha256 ||
+          now.metadata?.sha256 !== files.metadata?.sha256
+        ) {
+          return {
+            fallback:
+              `${is.type}/${is.modelId}/${is.name} version ${version} changed since the rehearsal`,
+          };
+        }
+      }
+      const added: NameRecords = {
+        ...is,
+        versions: new Map(
+          [...is.versions].filter(([version]) =>
+            !(was?.versions.has(version) ?? false)
+          ),
+        ),
+      };
+      const built = await changesForName(input.v2Root, added, changes);
+      for (const group of built.groups) await log.add(group);
+      // the name's report figures, read across all of its versions
+      const whole = await changesForName(input.v2Root, is, changes);
+      if (whole.backwards !== undefined) backwards.push(whole.backwards);
+      if (whole.overLimit !== undefined) overLimit.push(whole.overLimit);
+      await log.flush();
+    }
+    for (const entry of records) {
+      input.signal.throwIfAborted();
+      const bytes = await Deno.readFile(join(input.v2Root, entry.path));
+      const kind = entry.moved!.kind as Parameters<typeof v2RecordTarget>[0];
+      await log.add([
+        changeForTarget(
+          v2RecordTarget(kind, entry.path, bytes),
+          entry.path,
+          bytes,
+        ),
+      ]);
+    }
+    await log.flush();
+  } catch (error) {
+    // a change the log refused, as a reissued version number: build in full
+    return {
+      fallback: `the rehearsal's copy could not take the changes (${
+        error instanceof Error ? error.message : String(error)
+      })`,
+    };
+  } finally {
+    await log.close();
+  }
+  let versions = 0;
+  for (const records of after.values()) versions += records.versions.size;
+  return {
+    stagingDir: input.stagingDir,
+    commitsDbPath: stagedCommitsDbPath(input.stagingDir),
+    chunkDir: join(input.stagingDir, "_blobs"),
+    partitions: partitionsOf(input.freeze),
+    versions,
+    records:
+      input.freeze.moved().filter((e) =>
+        !e.moved!.kind.startsWith("data_") && e.moved!.kind !== "control_plane"
+      ).length,
+    floorsCarried: floors.carried.length,
+    backwardsLatest: backwards,
+    overDeclaredLimit: overLimitSummary(overLimit),
+    carry: {
+      floors: input.carry.floors,
+      backwardsLatest: backwards,
+      overLimit,
     },
   };
 }
