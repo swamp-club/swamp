@@ -237,3 +237,34 @@ Deno.test("RollingLogFile: lines queued behind a failed open are counted, and th
     assertEquals(await linesOf(path), ["d", "dropped 3"]);
   });
 });
+
+Deno.test("RollingLogFile: a batch that crosses the cap rolls after the line that crosses it, as line by line", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "w.log");
+    const log = new RollingLogFile(path, { ...quiet, capBytes: 10 });
+    for (const line of ["1111", "2222", "3333", "4444", "5555"]) {
+      log.append(line);
+    }
+    await log.close();
+    assertEquals(await linesOf(`${path}.1`), ["1111", "2222", "3333"]);
+    assertEquals(await linesOf(path), ["4444", "5555"]);
+  });
+});
+
+Deno.test("RollingLogFile: lines appended while a write is under way follow it, in order", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "w.log");
+    const gate = Promise.withResolvers<void>();
+    const log = new RollingLogFile(path, {
+      ...quiet,
+      beforeOpen: () => gate.promise,
+    });
+    log.append("1");
+    await Promise.resolve();
+    for (const line of ["2", "3", "4"]) log.append(line);
+    gate.resolve();
+    log.append("5");
+    await log.close();
+    assertEquals(await linesOf(path), ["1", "2", "3", "4", "5"]);
+  });
+});

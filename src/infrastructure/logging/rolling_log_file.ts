@@ -122,6 +122,8 @@ export class RollingLogFile {
   private openFailedAt: number | null = null;
   private failed = false;
   private closed = false;
+  private queued: Uint8Array[] = [];
+  private draining = false;
 
   constructor(
     private readonly path: string,
@@ -144,22 +146,13 @@ export class RollingLogFile {
     const bytes = this.encoder.encode(`${line}\n`);
     if (this.pendingBytes + bytes.length > this.maxPendingBytes) {
       this.dropped++;
-      // with nothing queued, no finished write would report the drop
-      if (this.pendingBytes === 0) this.enqueue(() => this.reportDropped());
+      // with nothing queued, no drain would follow to report the drop
+      if (this.pendingBytes === 0) this.scheduleDrain();
       return;
     }
     this.pendingBytes += bytes.length;
-    this.enqueue(async () => {
-      try {
-        await this.write(bytes);
-      } catch (error) {
-        this.dropped++;
-        throw error;
-      } finally {
-        this.pendingBytes -= bytes.length;
-      }
-      await this.reportDropped();
-    });
+    this.queued.push(bytes);
+    this.scheduleDrain();
   }
 
   /** waits for the lines queued so far */
@@ -180,8 +173,34 @@ export class RollingLogFile {
     }
   }
 
-  private enqueue(step: () => Promise<void>): void {
-    this.chain = this.chain.then(step).catch((error) => this.reportOnce(error));
+  private scheduleDrain(): void {
+    if (this.draining) return;
+    this.draining = true;
+    this.chain = this.chain.then(() => this.drain());
+  }
+
+  /** one write for everything queued, so a burst costs a write per read, not per line */
+  private async drain(): Promise<void> {
+    try {
+      do {
+        while (this.queued.length > 0) {
+          const batch = this.queued;
+          this.queued = [];
+          try {
+            await this.writeLines(batch);
+          } catch (error) {
+            this.reportOnce(error);
+          }
+        }
+        try {
+          await this.reportDropped();
+        } catch (error) {
+          this.reportOnce(error);
+        }
+      } while (this.queued.length > 0);
+    } finally {
+      this.draining = false;
+    }
   }
 
   private waitingToRetryOpen(): boolean {
@@ -194,40 +213,82 @@ export class RollingLogFile {
     const count = this.dropped;
     this.dropped = 0;
     try {
-      await this.write(
-        this.encoder.encode(`${this.options.droppedLine(count)}\n`),
+      const note = this.encoder.encode(
+        `${this.options.droppedLine(count)}\n`,
       );
+      await this.writeChunk([note], note.length);
     } catch (error) {
       this.dropped += count;
       throw error;
     }
   }
 
-  private async write(bytes: Uint8Array): Promise<void> {
-    if (this.log === null) {
-      // thrown, so the caller counts the line it was given as dropped
-      if (this.waitingToRetryOpen()) throw new LogOpenDeferred();
-      try {
-        await this.options.beforeOpen?.();
-        await Deno.mkdir(dirname(this.path), {
-          recursive: true,
-          ...(this.options.dirMode !== undefined
-            ? { mode: this.options.dirMode }
-            : {}),
-        });
-        this.log = await openLog(this.path, this.options);
-        this.openFailedAt = null;
-        this.failed = false;
-      } catch (error) {
-        this.openFailedAt = this.now();
-        throw error;
+  /** writes the lines in as few writes as the cap allows; a failure counts the unwritten ones dropped */
+  private async writeLines(lines: Uint8Array[]): Promise<void> {
+    let written = 0;
+    try {
+      const log = await this.opened();
+      let size = log.size;
+      while (written < lines.length) {
+        let end = written;
+        let length = 0;
+        // the line that crosses the cap ends the chunk, so rolls fall where they did line by line
+        while (end < lines.length) {
+          length += lines[end].length;
+          end++;
+          if (size + length > this.capBytes) break;
+        }
+        await this.writeChunk(lines.slice(written, end), length);
+        for (let i = written; i < end; i++) {
+          this.pendingBytes -= lines[i].length;
+        }
+        written = end;
+        size = this.log?.size ?? 0;
       }
+    } catch (error) {
+      for (let i = written; i < lines.length; i++) {
+        this.pendingBytes -= lines[i].length;
+      }
+      this.dropped += lines.length - written;
+      throw error;
+    }
+  }
+
+  private async opened(): Promise<OpenLog> {
+    if (this.log !== null) return this.log;
+    // thrown, so the caller counts the lines it was given as dropped
+    if (this.waitingToRetryOpen()) throw new LogOpenDeferred();
+    try {
+      await this.options.beforeOpen?.();
+      await Deno.mkdir(dirname(this.path), {
+        recursive: true,
+        ...(this.options.dirMode !== undefined
+          ? { mode: this.options.dirMode }
+          : {}),
+      });
+      this.log = await openLog(this.path, this.options);
+      this.openFailedAt = null;
+      this.failed = false;
+      return this.log;
+    } catch (error) {
+      this.openFailedAt = this.now();
+      throw error;
+    }
+  }
+
+  private async writeChunk(lines: Uint8Array[], length: number): Promise<void> {
+    const log = await this.opened();
+    const bytes = new Uint8Array(length);
+    let at = 0;
+    for (const line of lines) {
+      bytes.set(line, at);
+      at += line.length;
     }
     let offset = 0;
     while (offset < bytes.length) {
-      offset += await this.log.file.write(bytes.subarray(offset));
+      offset += await log.file.write(bytes.subarray(offset));
     }
-    this.log = { file: this.log.file, size: this.log.size + bytes.length };
+    this.log = { file: log.file, size: log.size + bytes.length };
     if (this.log.size > this.capBytes) {
       this.log = await rollOpenLog(this.log, this.path, this.options);
     }
