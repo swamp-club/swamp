@@ -95,7 +95,8 @@ On serve's machine:
   `migrate-v3 revert --run <id>` restores `.swamp.yaml` (including
   `namespace:`), then start serve on v2; workers reconnect unchanged. After
   finish it is refused. To migrate again, use a new `--run` and a new `--to`
-  target: the reverted one still holds that run's copy.
+  target: the reverted one still holds that run's copy, which swamp never
+  deletes; the user may delete it deliberately to reuse the place.
 
 ## Read grants after moving to v3
 
