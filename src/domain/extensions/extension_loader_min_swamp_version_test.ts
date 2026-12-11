@@ -48,7 +48,7 @@ interface PulledFixture {
   type: string;
 }
 
-/** a pulled @test/ext with one model whose bundle is already built */
+// the bundle is prebuilt so loading needs no deno subprocess
 async function pulledExtension(
   dir: string,
   minSwampVersion: string | undefined,
@@ -128,7 +128,9 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   try {
     await fn(dir);
   } finally {
-    await Deno.remove(dir, { recursive: true }).catch(() => {});
+    await Deno.remove(dir, { recursive: true }).catch((error) => {
+      if (Deno.build.os !== "windows") throw error;
+    });
   }
 }
 
@@ -332,6 +334,55 @@ Deno.test("loadSingleType: a refused pulled extension attaching to a type is ski
       });
       assertEquals(loaded.has("@test/base"), true);
       assertEquals(imported, []);
+    } finally {
+      catalog.close();
+    }
+  });
+});
+
+Deno.test("loadSingleType: one loader rereads the installed manifest, so an update that drops the minimum loads", async () => {
+  await withTempDir(async (dir) => {
+    const fx = await pulledExtension(dir, MINIMUM);
+    const loaded = new Set<string>();
+    const catalog = new ExtensionCatalogStore(join(dir, "catalog.db"));
+    try {
+      const loader = new ExtensionLoader(
+        stubDenoRuntime,
+        stubAdapter(loaded, new Set()),
+        dir,
+        undefined,
+        new ExtensionRepository({
+          catalog,
+          lockfileRepository: new LockfileRepository(
+            join(dir, "lockfile.json"),
+          ),
+          repoRoot: dir,
+        }),
+        undefined,
+        undefined,
+        RELEASE_BELOW,
+      );
+      const entry = { bundlePath: fx.bundlePath, sourcePath: fx.sourcePath };
+      await assertRejects(
+        () => loader.loadSingleType(fx.type, entry),
+        UserError,
+      );
+
+      const manifestPath = join(
+        dir,
+        ".swamp",
+        "pulled-extensions",
+        "@test",
+        "ext",
+        "manifest.yaml",
+      );
+      const manifest = await Deno.readTextFile(manifestPath);
+      await Deno.writeTextFile(
+        manifestPath,
+        manifest.replace(/^minSwampVersion:.*\n/m, ""),
+      );
+      await loader.loadSingleType(fx.type, entry);
+      assertEquals(loaded.has(fx.type), true);
     } finally {
       catalog.close();
     }

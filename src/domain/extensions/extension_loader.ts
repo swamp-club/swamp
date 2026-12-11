@@ -334,6 +334,7 @@ function installedManifestPath(
 
 async function readInstalledMinimum(
   manifestPath: string,
+  logger: ReturnType<typeof getLogger>,
 ): Promise<{ version: string; minSwampVersion?: string } | undefined> {
   try {
     const manifest = parseExtensionManifest(
@@ -345,7 +346,9 @@ async function readInstalledMinimum(
         ? { minSwampVersion: manifest.minSwampVersion }
         : {}),
     };
-  } catch {
+  } catch (error) {
+    logger
+      .debug`No minSwampVersion check for ${manifestPath}: the installed manifest cannot be read: ${error}`;
     return undefined;
   }
 }
@@ -360,10 +363,6 @@ export class ExtensionLoader {
   private readonly adapter: KindAdapter;
   /** absent, no pulled extension is checked against its minSwampVersion */
   private readonly runningSwampVersion: string | undefined;
-  private readonly installedMinimums = new Map<
-    string,
-    Promise<{ version: string; minSwampVersion?: string } | undefined>
-  >();
   private readonly logger;
   /**
    * when set, indexing probes a bundle in isolation and registers its type
@@ -420,9 +419,8 @@ export class ExtensionLoader {
   }
 
   /**
-   * throws swamp_too_old for code of a pulled extension whose installed
-   * manifest needs a newer swamp; a missing or unreadable manifest is not
-   * refused
+   * read on every call, so a long-lived loader sees a pull or update; a
+   * missing or unreadable manifest is not refused
    */
   private async assertPulledSourceSupported(sourcePath: string): Promise<void> {
     const running = this.runningSwampVersion;
@@ -431,12 +429,7 @@ export class ExtensionLoader {
     if (name === undefined) return;
     const manifestPath = installedManifestPath(sourcePath, name);
     if (manifestPath === undefined) return;
-    let pending = this.installedMinimums.get(manifestPath);
-    if (!pending) {
-      pending = readInstalledMinimum(manifestPath);
-      this.installedMinimums.set(manifestPath, pending);
-    }
-    const installed = await pending;
+    const installed = await readInstalledMinimum(manifestPath, this.logger);
     if (!installed) return;
     checkSwampSupports({
       extensionName: name,

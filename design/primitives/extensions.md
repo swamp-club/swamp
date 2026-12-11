@@ -150,6 +150,10 @@ swamp:
   run of one of its types fails with `swamp_too_old`. Indexing still records its
   types, so the refusal names the extension rather than reporting an unknown
   type or a broken bundle, and commands that never load it print nothing.
+  The installed manifest is read at each such load, so a long-lived process
+  sees a later pull or update. Indexing in-process, without a bundle prober,
+  still imports the bundle to learn its type name, so its top-level code runs;
+  none of its methods do.
 - An extension that attaches to another type and is refused leaves that type as
   if the extension were not installed.
 

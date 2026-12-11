@@ -160,8 +160,8 @@ Deno.test("computePackageCacheHash: a declared license joins the hash", async ()
   }
 });
 
-// the pinned value is the hash before minSwampVersion existed; a manifest
-// without it must keep every package cached before it
+// pinned: a manifest without minSwampVersion keeps its hash, so cached
+// packages stay valid
 Deno.test("computePackageCacheHash: minSwampVersion joins the hash only when declared", async () => {
   const tmp = await Deno.makeTempDir();
   try {
