@@ -485,6 +485,8 @@ export interface MigrateV3Seams {
     cursor: number,
   ) => ReturnType<BucketSwitchDeps["inspectV3"]>;
   readonly extensionForTesting?: { name: string; version: string };
+  /** the platform v3 must be hostable on, for tests of cut-over logic on any OS */
+  readonly platformForTesting?: { readonly os: string; readonly arch: string };
 }
 
 function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
@@ -665,6 +667,9 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                   refuseOtherNamespaces(bucket, config, nonce),
                 ...(seams.seedForTesting !== undefined
                   ? { seedForTesting: seams.seedForTesting }
+                  : {}),
+                ...(seams.platformForTesting !== undefined
+                  ? { platform: seams.platformForTesting }
                   : {}),
               },
               { signal },

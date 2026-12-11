@@ -260,7 +260,11 @@ function cutOver(
   w: World,
   recheckScope: (nonce: string) => Promise<void> = () => Promise.resolve(),
   to: BucketSwitchTarget = TO,
-  platform?: { readonly os: string; readonly arch: string },
+  // cut-over logic is tested on every OS; hosting is tested apart
+  platform: { readonly os: string; readonly arch: string } = {
+    os: "linux",
+    arch: "x86_64",
+  },
 ) {
   return bucketCutOver(
     w.setup,
@@ -281,7 +285,7 @@ function cutOver(
       v3Provider: w.v3Provider,
       recheckScope,
       seedForTesting: w.seed,
-      ...(platform !== undefined ? { platform } : {}),
+      platform,
     },
     { signal: signal() },
   );

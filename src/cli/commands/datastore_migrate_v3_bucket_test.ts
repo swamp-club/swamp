@@ -194,6 +194,8 @@ async function withWorld(
         }).datastore,
       seams: {
         scan: () => Promise.resolve([]),
+        // cut-over logic is tested on every OS; hosting is tested apart
+        platformForTesting: { os: "linux", arch: "x86_64" },
         extensionForTesting: {
           name: typeName,
           version: V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION,
