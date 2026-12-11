@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { join } from "@std/path";
+import { join, SEPARATOR } from "@std/path";
 import { markErrorPaths, UserError } from "../../../domain/errors.ts";
 import { parse as parseYaml } from "@std/yaml";
 import { DatabaseSync } from "node:sqlite";
@@ -42,8 +42,6 @@ import {
   type V2MovedKind,
 } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 
-/** small files are always re-read: hashing them costs less than trusting a stat */
-const ALWAYS_REHASH_BYTES = 64 * 1024;
 /** coarse-timestamp filesystems (FAT, SMB) can hide a same-size rewrite this long */
 const MTIME_GRANULARITY_MS = 2_000;
 const HASH_CONCURRENCY = 16;
@@ -64,6 +62,20 @@ export interface WalkV2Options {
    */
   readonly directories?: readonly string[];
   readonly signal?: AbortSignal;
+  /** the filesystem type at a path; stands in for the mount table in tests */
+  readonly filesystemTypeOf?: (path: string) => Promise<string | undefined>;
+  /** stands in for the spot-check's random choice in tests */
+  readonly spotCheckPick?: (trusted: number, size: number) => number[];
+}
+
+/** whether a previous walk's hashes were reused, and how that was checked */
+export interface V2FingerprintTrust {
+  /** why no hash was reused, when none was */
+  readonly off?: string;
+  readonly trusted: number;
+  readonly spotChecked: number;
+  /** a spot-checked file whose bytes differed: every file was then re-read */
+  readonly mismatch?: string;
 }
 
 export interface V2Walk {
@@ -73,6 +85,8 @@ export interface V2Walk {
   readonly bytesRead: number;
   /** each symbolic link the walk followed, as v2's own reads would */
   readonly followedLinks: readonly FollowedLink[];
+  /** present when the walk had a previous one to reuse hashes from */
+  readonly trust?: V2FingerprintTrust;
 }
 
 export interface FollowedLink {
@@ -318,7 +332,13 @@ export async function walkV2Datastore(
   options: WalkV2Options = {},
 ): Promise<V2Walk> {
   const takenAtMs = Date.now();
-  const previous = options.previous;
+  const trustOff = options.previous === undefined
+    ? undefined
+    : await untrustedFilesystem(
+      root,
+      options.filesystemTypeOf ?? filesystemTypeOf,
+    );
+  const previous = trustOff === undefined ? options.previous : undefined;
   const pending = pendingVersions(options.catalogPath);
   const listed: Listed[] = [];
   const walked = options.directories ?? DEFAULT_DATASTORE_SUBDIRS;
@@ -411,6 +431,7 @@ export async function walkV2Datastore(
 
   let filesRead = 0;
   let bytesRead = 0;
+  const trustedAt: number[] = [];
   const entries: V2ManifestEntry[] = new Array(classified.length);
   const legacyNames = new Map<string, string>();
   let next = 0;
@@ -448,9 +469,10 @@ export async function walkV2Datastore(
         }
       }
       const before = previous?.manifest.get(path);
+      // a stat proves nothing without the inode and the change time
       const trusted = before?.sha256 !== undefined &&
         before.moved !== undefined &&
-        info.size > ALWAYS_REHASH_BYTES &&
+        fingerprint.ino !== undefined && fingerprint.ctimeMs !== undefined &&
         JSON.stringify(before.fingerprint) === JSON.stringify(fingerprint) &&
         previous !== undefined &&
         Math.abs(fingerprint.mtimeMs - previous.takenAtMs) >
@@ -460,6 +482,7 @@ export async function walkV2Datastore(
       if (trusted) {
         contentPartition = before!.moved!.partition;
         sha256 = before!.sha256!;
+        trustedAt.push(at);
       } else {
         const full = join(root, path);
         if (
@@ -512,6 +535,51 @@ export async function walkV2Datastore(
     }
   };
   await Promise.all(Array.from({ length: HASH_CONCURRENCY }, work));
+
+  let trust: V2FingerprintTrust | undefined;
+  if (options.previous !== undefined) {
+    if (trustOff !== undefined) {
+      trust = { off: trustOff, trusted: 0, spotChecked: 0 };
+    } else {
+      const size = Math.min(
+        trustedAt.length,
+        Math.max(
+          Math.ceil(trustedAt.length * SPOT_CHECK_SHARE),
+          SPOT_CHECK_MIN,
+        ),
+      );
+      const picked = (options.spotCheckPick ?? pickAtRandom)(
+        trustedAt.length,
+        size,
+      );
+      for (const index of picked) {
+        options.signal?.throwIfAborted();
+        const entry = entries[trustedAt[index]];
+        const info = classified[trustedAt[index]].info;
+        const full = join(root, entry.path);
+        const kind = entry.moved!.kind;
+        const sha = kind === "data_latest" || kind === "data_metadata"
+          ? await sha256Hex(await linkOrText(full, info))
+          : (await sha256Of(full)).sha256;
+        if (sha !== entry.sha256) {
+          // a stat that hid a change: none of them can be trusted here
+          const reread = await walkV2Datastore(root, {
+            ...options,
+            previous: undefined,
+          });
+          return {
+            ...reread,
+            trust: {
+              trusted: 0,
+              spotChecked: picked.length,
+              mismatch: entry.path,
+            },
+          };
+        }
+      }
+      trust = { trusted: trustedAt.length, spotChecked: picked.length };
+    }
+  }
 
   // a version whose metadata the schema refuses is excluded whole, raw too
   const result = entries.map((entry) => {
@@ -580,5 +648,92 @@ export async function walkV2Datastore(
     filesRead,
     bytesRead,
     followedLinks: links.sort((a, b) => a.path < b.path ? -1 : 1),
+    ...(trust !== undefined ? { trust } : {}),
   };
+}
+
+/** a share of the trusted files, re-read to check their stats told the truth */
+const SPOT_CHECK_SHARE = 0.01;
+const SPOT_CHECK_MIN = 1_000;
+
+function pickAtRandom(count: number, size: number): number[] {
+  const order = Array.from({ length: count }, (_, i) => i);
+  for (let i = count - 1; i > 0; i--) {
+    const j = crypto.getRandomValues(new Uint32Array(1))[0] % (i + 1);
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  return order.slice(0, size);
+}
+
+/** network and FUSE filesystems cache attributes, so a stat there proves nothing */
+const UNTRUSTED_FILESYSTEMS =
+  /^(nfs|nfs4|cifs|smb|smb2|smb3|smbfs|afpfs|webdav|davfs|fuse|9p|ceph|glusterfs|lustre|sshfs|virtiofs|vboxsf|prl_fs|vmhgfs)/i;
+
+async function untrustedFilesystem(
+  root: string,
+  typeOf: (path: string) => Promise<string | undefined>,
+): Promise<string | undefined> {
+  let type: string | undefined;
+  try {
+    type = await typeOf(root);
+  } catch {
+    type = undefined;
+  }
+  if (type === undefined) {
+    return "the datastore's filesystem type could not be read, so every file is re-read";
+  }
+  return UNTRUSTED_FILESYSTEMS.test(type)
+    ? `the datastore is on a ${type} filesystem, whose file times can be cached, so every file is re-read`
+    : undefined;
+}
+
+/** the filesystem type of the mount holding a path, from the mount table */
+export async function filesystemTypeOf(
+  path: string,
+): Promise<string | undefined> {
+  const real = await Deno.realPath(path);
+  let mounts: { point: string; type: string }[];
+  if (Deno.build.os === "linux") {
+    mounts = (await Deno.readTextFile("/proc/self/mountinfo")).split("\n")
+      .flatMap((line) => {
+        const [left, right] = line.split(" - ");
+        const point = left?.split(" ")[4];
+        const type = right?.split(" ")[0];
+        return point && type
+          ? [{
+            point: point.replace(
+              /\\([0-7]{3})/g,
+              (_, o) => String.fromCharCode(parseInt(o, 8)),
+            ),
+            type,
+          }]
+          : [];
+      });
+  } else if (Deno.build.os === "darwin") {
+    const { success, stdout } = await new Deno.Command("/sbin/mount", {
+      stdout: "piped",
+      stderr: "null",
+      signal: AbortSignal.timeout(10_000),
+    }).output();
+    if (!success) return undefined;
+    mounts = new TextDecoder().decode(stdout).split("\n").flatMap((line) => {
+      const match = / on (.+) \(([^,)]+)/.exec(line);
+      return match ? [{ point: match[1], type: match[2] }] : [];
+    });
+  } else {
+    return undefined;
+  }
+  let best: { point: string; type: string } | undefined;
+  for (const mount of mounts) {
+    const prefix = mount.point.endsWith(SEPARATOR)
+      ? mount.point
+      : mount.point + SEPARATOR;
+    if (
+      (real === mount.point || real.startsWith(prefix)) &&
+      (best === undefined || mount.point.length > best.point.length)
+    ) {
+      best = mount;
+    }
+  }
+  return best?.type;
 }

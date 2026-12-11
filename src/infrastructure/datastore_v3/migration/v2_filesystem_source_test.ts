@@ -25,6 +25,7 @@ import {
 } from "@std/assert";
 import { dirname, join } from "@std/path";
 import { v2StoreFixture } from "./v2_store_fixture.ts";
+import { V2Manifest } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import {
   V2SymlinkRefusedError,
   walkV2Datastore,
@@ -83,7 +84,7 @@ Deno.test("walkV2Datastore: an incomplete version and metadata the schema refuse
   assertEquals(manifest.refusals().length, 3);
 });
 
-Deno.test("walkV2Datastore: a second walk reuses a large unchanged file's hash, re-reads small and changed ones, and its delta names what changed", async () => {
+Deno.test("walkV2Datastore: a second walk reuses an unchanged file's hash, re-reads changed ones, and its delta names what changed", async () => {
   await using store = await v2StoreFixture(saves);
   const first = await walkV2Datastore(store.datastoreRoot);
   // a Date: Deno.utime reads a number as seconds, and so distant a time panics Deno on Windows
@@ -235,5 +236,91 @@ Deno.test({
     await Deno.symlink(data, join(root, "data"), { type: "dir" });
     const walk = await walkV2Datastore(root);
     assert(walk.manifest.moved().some((e) => e.path === raw));
+  },
+});
+
+/** a settled store and a second walk of it, with the filesystem type and spot-check given */
+async function secondWalk(
+  options: {
+    type?: string;
+    tamper?: boolean;
+  },
+) {
+  const store = await v2StoreFixture(saves);
+  const first = await walkV2Datastore(store.datastoreRoot);
+  const old = new Date(Date.now() - 60_000);
+  for (const entry of first.manifest.entries()) {
+    await Deno.utime(join(store.datastoreRoot, entry.path), old, old);
+  }
+  const settled = await walkV2Datastore(store.datastoreRoot);
+  let previous = settled.manifest;
+  let tampered: string | undefined;
+  if (options.tamper) {
+    // a stat that lies: the previous hash no longer matches the bytes
+    const entries = [...previous.entries()];
+    const at = entries.findIndex((e) => e.moved?.kind === "data_raw");
+    tampered = entries[at].path;
+    entries[at] = { ...entries[at], sha256: "0".repeat(64) };
+    previous = V2Manifest.fromEntries(entries);
+  }
+  const second = await walkV2Datastore(store.datastoreRoot, {
+    previous: { manifest: previous, takenAtMs: settled.takenAtMs },
+    filesystemTypeOf: () => Promise.resolve(options.type),
+    spotCheckPick: (count) => Array.from({ length: count }, (_, i) => i),
+  });
+  return { store, settled, second, tampered };
+}
+
+Deno.test({
+  name:
+    "walkV2Datastore: on a local filesystem an unchanged file of any size keeps its hash, and every trusted file the spot-check picks is re-read",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    const { store, settled, second } = await secondWalk({ type: "apfs" });
+    await using _ = store;
+    const moved = settled.manifest.moved().length;
+    assertEquals(second.trust?.off, undefined);
+    assertEquals(second.trust?.trusted, moved);
+    assertEquals(second.trust?.spotChecked, moved);
+    assertEquals(second.filesRead, 0);
+  },
+});
+
+Deno.test({
+  name:
+    "walkV2Datastore: on a network filesystem, or one whose type cannot be read, no hash is reused, and the walk says why",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    for (
+      const [type, says] of [["nfs4", "nfs4 filesystem"], [
+        undefined,
+        "could not be read",
+      ]] as const
+    ) {
+      const { store, settled, second } = await secondWalk({ type });
+      await using _ = store;
+      assertStringIncludes(second.trust?.off ?? "", says);
+      assertEquals(second.trust?.trusted, 0);
+      assertEquals(second.filesRead, settled.filesRead);
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "walkV2Datastore: a spot-checked file whose bytes differ from its trusted hash makes the walk re-read every file, naming it",
+  ignore: Deno.build.os === "windows",
+  async fn() {
+    const { store, settled, second, tampered } = await secondWalk({
+      type: "apfs",
+      tamper: true,
+    });
+    await using _ = store;
+    assertEquals(second.trust?.mismatch, tampered);
+    assertEquals(second.filesRead, settled.filesRead);
+    assertEquals(
+      second.manifest.get(tampered!)!.sha256,
+      settled.manifest.get(tampered!)!.sha256,
+    );
   },
 });

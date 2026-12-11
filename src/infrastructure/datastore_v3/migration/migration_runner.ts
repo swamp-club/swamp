@@ -44,7 +44,11 @@ import {
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { v3SharedCommitsDbPath } from "../v3_datastore.ts";
 import { readModelStateDir } from "../record_path_guard.ts";
-import { type FollowedLink, walkV2Datastore } from "./v2_filesystem_source.ts";
+import {
+  type FollowedLink,
+  type V2FingerprintTrust,
+  walkV2Datastore,
+} from "./v2_filesystem_source.ts";
 import {
   applyEmptySetAside,
   type EmptySetAsideRecord,
@@ -313,6 +317,8 @@ export interface CutoverReport {
   readonly targetPath: string;
   readonly damage: V2DamageReport;
   readonly followedLinks: readonly FollowedLink[];
+  /** how the freeze's walk reused the rehearsal's hashes, and checked them */
+  readonly fingerprintTrust?: V2FingerprintTrust;
 }
 
 export interface RevertReport {
@@ -1242,13 +1248,16 @@ export async function cutOverMigration(
     }
     // pending rows decide exclusions as at the freeze; the checkout's catalog
     // moved aside with data/
+    // the freeze's own hashes are reused, so an unchanged file costs a stat
+    const sinceFreeze = { manifest: freeze, takenAtMs: walk.takenAtMs };
     const relist = setup.layout === "checkout"
       ? await walkV2Datastore(asideDir, {
         catalogPath: join(asideDir, "data", "_catalog.db"),
         directories: DEFAULT_DATASTORE_SUBDIRS,
+        previous: sinceFreeze,
         signal: options.signal,
       })
-      : await listV2(setup, { signal: options.signal });
+      : await listV2(setup, { previous: sinceFreeze, signal: options.signal });
     // with the checkout layout the control plane is copied, not moved aside, so
     // it is re-listed where it stays
     const here = setup.layout === "checkout"
@@ -1329,6 +1338,7 @@ export async function cutOverMigration(
       targetPath: setup.targetPath,
       damage,
       followedLinks: walk.followedLinks,
+      ...(walk.trust !== undefined ? { fingerprintTrust: walk.trust } : {}),
     };
   } catch (error) {
     if (done) throw error;
