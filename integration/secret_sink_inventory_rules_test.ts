@@ -288,7 +288,7 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
   },
   "spawn": {
     "src/infrastructure/datastore_v3/migration/v2_filesystem_source.ts: filesystemTypeOf":
-      "Runs mount with no arguments to read the mount table's filesystem types; nothing is passed in.",
+      "Runs /sbin/mount with no arguments on macOS, or /bin/cat on Linux's fixed /proc/self/mountinfo, to read the mount table's filesystem types; nothing else is passed in.",
     "src/infrastructure/datastore_v3/migration/disk_space.ts: defaultRun":
       "Runs df with fixed arguments on a directory path to read free space; nothing else is passed in.",
     "src/infrastructure/datastore_v3/migration/v2_freeze.ts: defaultRun":

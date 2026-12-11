@@ -889,6 +889,7 @@ async function listV2(
     readonly v2Root?: string;
     readonly catalogPath?: string;
     readonly previous?: { manifest: V2Manifest; takenAtMs: number };
+    readonly filesystemTypeOf?: (path: string) => Promise<string | undefined>;
     readonly signal: AbortSignal;
   },
 ) {
@@ -897,6 +898,7 @@ async function listV2(
       join(setup.repoDir, ".swamp", "data", "_catalog.db"),
     directories: DEFAULT_DATASTORE_SUBDIRS,
     ...(options.previous !== undefined ? { previous: options.previous } : {}),
+    ...trustDetector(options),
     signal: options.signal,
   });
   if (setup.layout === "checkout" || setup.layout === "bucket") return walk;
@@ -956,6 +958,8 @@ export async function rehearseMigration(
     readonly verify?: MigrationVerify;
     readonly signal: AbortSignal;
     readonly freeBytes?: (path: string) => Promise<number | undefined>;
+    /** the filesystem type a walk reads to decide whether to trust stats; tests stand in */
+    readonly filesystemTypeOf?: (path: string) => Promise<string | undefined>;
   },
 ): Promise<RehearsalReport> {
   assertRunId(setup.runId);
@@ -973,7 +977,8 @@ export async function rehearseMigration(
     );
   }
   const stagingDir = stagingDirOf(setup.targetPath);
-  const previous = prior?.rehearsal !== undefined
+  // a bucket's tree is fetched afresh each read, so no stat of it can match
+  const previous = prior?.rehearsal !== undefined && setup.layout !== "bucket"
     ? {
       manifest: await readManifest(
         setup.repoDir,
@@ -986,6 +991,7 @@ export async function rehearseMigration(
   const walkStarted = performance.now();
   const walk = await listV2(setup, {
     ...(previous !== undefined ? { previous } : {}),
+    ...trustDetector(options),
     signal: options.signal,
   });
   const walkMs = performance.now() - walkStarted;
@@ -1225,6 +1231,8 @@ export async function cutOverMigration(
     readonly acceptDroppedFloors?: boolean;
     /** move v2's files that are all 0 bytes aside under the freeze */
     readonly setAsideEmpty?: boolean;
+    /** the filesystem type a walk reads to decide whether to trust stats; tests stand in */
+    readonly filesystemTypeOf?: (path: string) => Promise<string | undefined>;
   },
 ): Promise<CutoverReport> {
   assertRunId(setup.runId);
@@ -1313,6 +1321,7 @@ export async function cutOverMigration(
     }
     const walk = await listV2(setup, {
       previous: { manifest: rehearsal, takenAtMs: run.rehearsal!.takenAtMs },
+      ...trustDetector(options),
       signal: options.signal,
     });
     const freeze = walk.manifest;
@@ -1426,9 +1435,14 @@ export async function cutOverMigration(
         catalogPath: join(asideDir, "data", "_catalog.db"),
         directories: DEFAULT_DATASTORE_SUBDIRS,
         previous: sinceFreeze,
+        ...trustDetector(options),
         signal: options.signal,
       })
-      : await listV2(setup, { previous: sinceFreeze, signal: options.signal });
+      : await listV2(setup, {
+        previous: sinceFreeze,
+        ...trustDetector(options),
+        signal: options.signal,
+      });
     // with the checkout layout the control plane is copied, not moved aside, so
     // it is re-listed where it stays
     const here = setup.layout === "checkout"
@@ -2467,4 +2481,14 @@ function nothingToRevert(runId: string, state: string): string {
     return `Migration run ${runId} is already reverted. Nothing was changed.`;
   }
   return `Migration run ${runId} is ${state}, which revert does not undo. Nothing was changed.`;
+}
+
+function trustDetector(
+  options: {
+    readonly filesystemTypeOf?: (path: string) => Promise<string | undefined>;
+  },
+): { filesystemTypeOf?: (path: string) => Promise<string | undefined> } {
+  return options.filesystemTypeOf !== undefined
+    ? { filesystemTypeOf: options.filesystemTypeOf }
+    : {};
 }

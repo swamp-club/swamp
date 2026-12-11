@@ -100,6 +100,7 @@ Deno.test("walkV2Datastore: a second walk reuses an unchanged file's hash, re-re
   await store.apply([{ kind: "save", model: 2, name: 1, bytes: 9, keep: 10 }]);
   const second = await walkV2Datastore(store.datastoreRoot, {
     previous: { manifest: settled.manifest, takenAtMs: settled.takenAtMs },
+    filesystemTypeOf: () => Promise.resolve("apfs"),
   });
   assert(second.filesRead < settled.filesRead + 4, `${second.filesRead}`);
   const delta = settled.manifest.delta(second.manifest);

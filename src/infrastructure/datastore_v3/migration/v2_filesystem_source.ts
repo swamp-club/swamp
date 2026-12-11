@@ -555,6 +555,7 @@ export async function walkV2Datastore(
       );
       let mismatch: V2ManifestEntry | undefined;
       let nextPick = 0;
+      let checked = 0;
       const check = async () => {
         while (mismatch === undefined && nextPick < picked.length) {
           options.signal?.throwIfAborted();
@@ -565,6 +566,7 @@ export async function walkV2Datastore(
           const sha = kind === "data_latest" || kind === "data_metadata"
             ? await sha256Hex(await linkOrText(full, classified[at].info))
             : (await sha256Of(full)).sha256;
+          checked++;
           if (sha !== entry.sha256) mismatch ??= entry;
         }
       };
@@ -581,7 +583,7 @@ export async function walkV2Datastore(
           ...reread,
           trust: {
             trusted: 0,
-            spotChecked: picked.length,
+            spotChecked: checked,
             mismatch: found.path,
           },
         };

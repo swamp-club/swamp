@@ -52,6 +52,9 @@ import { v3SharedCommitsDbPath } from "../v3_datastore.ts";
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { readModelStateDir } from "../record_path_guard.ts";
 
+/** a local filesystem, so the walk trusts stats without reading the mount table */
+const localFilesystem = () => Promise.resolve("apfs");
+
 const noOthers = () => Promise.resolve([]);
 
 const CONTROL_KEYS: Record<string, string> = {
@@ -149,7 +152,10 @@ Deno.test("migration runner: rehearse, cut over, revert and cut over again", asy
   await withRepo(async (store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const first = setupFor("run-1", "v3-a");
-    const rehearsal = await rehearseMigration(first, { signal });
+    const rehearsal = await rehearseMigration(first, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     assertEquals(rehearsal.refusals, []);
     assertEquals(rehearsal.versions, 3);
 
@@ -160,7 +166,11 @@ Deno.test("migration runner: rehearse, cut over, revert and cut over again", asy
       bytes: 60,
       keep: 10,
     }]);
-    const cut = await cutOverMigration(first, { signal, scan: noOthers });
+    const cut = await cutOverMigration(first, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     assertEquals(cut.versions, 4);
     assertEquals(cut.changedSinceRehearsal > 0, true);
     assertEquals(
@@ -219,8 +229,15 @@ Deno.test("migration runner: rehearse, cut over, revert and cut over again", asy
     );
 
     const second = setupFor("run-2", "v3-b");
-    await rehearseMigration(second, { signal });
-    const again = await cutOverMigration(second, { signal, scan: noOthers });
+    await rehearseMigration(second, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
+    const again = await cutOverMigration(second, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     assertEquals(again.versions, 4);
     assertEquals(
       await controlPlaneOf(second.targetPath, true),
@@ -233,13 +250,17 @@ Deno.test("migration runner: a v2 write during the cut-over rolls back to v2", a
   await withRepo(async (store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     const before = await datastoreBlock(store.repoDir);
     let calls = 0;
     let lateScan = 0;
     await assertRejects(
       () =>
         cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
           signal,
           scan: async () => {
             // the second scan runs after the switch: a writer that slipped in
@@ -261,7 +282,10 @@ Deno.test("migration runner: a v2 write during the cut-over rolls back to v2", a
     assertEquals(await datastoreBlock(store.repoDir), before);
     assertEquals(await exists(join(store.datastoreRoot, "data")), true);
     assertEquals(await exists(setup.targetPath), false);
-    const rehearsed = await rehearseMigration(setup, { signal })
+    const rehearsed = await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    })
       .catch((error) => error);
     assertEquals(rehearsed instanceof Error, false, String(rehearsed));
   });
@@ -271,10 +295,14 @@ Deno.test("migration runner: a verifier mismatch refuses before anything changes
   await withRepo(async (store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     await assertRejects(
       () =>
         cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
           signal,
           scan: noOthers,
           verify: () =>
@@ -304,8 +332,15 @@ Deno.test({
       await Deno.chmod(join(source, "parked", "run-1.json"), 0o400);
       const signal = AbortSignal.timeout(120_000);
       const setup = setupFor("run-modes", "v3-modes");
-      await rehearseMigration(setup, { signal });
-      await cutOverMigration(setup, { signal, scan: noOthers });
+      await rehearseMigration(setup, {
+        filesystemTypeOf: localFilesystem,
+        signal,
+      });
+      await cutOverMigration(setup, {
+        filesystemTypeOf: localFilesystem,
+        signal,
+        scan: noOthers,
+      });
 
       // serve on v3 reads the solo namespace's keys under ns/_
       const target = join(setup.targetPath, "_control", "ns", "_");
@@ -352,12 +387,16 @@ Deno.test({
 Deno.test("migration runner: a signal after the switch rolls back to v2 before the cut-over ends", async () => {
   await withRepo(async (store, setupFor) => {
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal: AbortSignal.timeout(120_000) });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal: AbortSignal.timeout(120_000),
+    });
     const before = await datastoreBlock(store.repoDir);
     const abort = new AbortController();
     let scans = 0;
     await assertRejects(() =>
       cutOverMigration(setup, {
+        filesystemTypeOf: localFilesystem,
         signal: abort.signal,
         scan: () => {
           // the second scan runs after the target is installed and the
@@ -378,7 +417,10 @@ Deno.test("migration runner: a move aside that fails part-way rolls back with ev
   await withRepo(async (store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     const before = await datastoreBlock(store.repoDir);
     const output = (await Array.fromAsync(
       walk(join(store.datastoreRoot, "outputs"), { includeDirs: false }),
@@ -389,7 +431,11 @@ Deno.test("migration runner: a move aside that fails part-way rolls back with ev
     const blocker = join(runDirOf(store.repoDir, "run-1"), "v2", relative);
     await Deno.mkdir(join(blocker, "x"), { recursive: true });
     await assertRejects(() =>
-      cutOverMigration(setup, { signal, scan: noOthers })
+      cutOverMigration(setup, {
+        filesystemTypeOf: localFilesystem,
+        signal,
+        scan: noOthers,
+      })
     );
     assertEquals(await datastoreBlock(store.repoDir), before);
     assertEquals(await exists(join(store.datastoreRoot, "data")), true);
@@ -411,11 +457,18 @@ Deno.test("migration runner: a revert re-run after a partial revert finishes wit
   await withRepo(async (store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     const v2Before = (await walkV2Datastore(store.datastoreRoot)).manifest
       .moved().filter((e) => e.moved!.kind !== "control_plane")
       .map((e) => `${e.path}=${e.sha256}`).sort();
-    await cutOverMigration(setup, { signal, scan: noOthers });
+    await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     // a revert that died after bringing data/ back
     await Deno.remove(join(store.datastoreRoot, "data"), { recursive: true })
       .catch(() => {});
@@ -435,20 +488,24 @@ Deno.test("migration runner: a run id that is a path, a changed target and a sym
   await withRepo(async (store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     await assertRejects(
-      () => rehearseMigration(setupFor("../escape", "v3"), { signal }),
+      () =>
+        rehearseMigration(setupFor("../escape", "v3"), {
+          filesystemTypeOf: localFilesystem,
+          signal,
+        }),
       MigrationRefusedError,
       "run id",
     );
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     await assertRejects(
       () =>
         cutOverMigration(
           { ...setup, targetPath: join(store.repoDir, "other") },
-          {
-            signal,
-            scan: noOthers,
-          },
+          { filesystemTypeOf: localFilesystem, signal, scan: noOthers },
         ),
       MigrationRefusedError,
       "was rehearsed for",
@@ -460,7 +517,12 @@ Deno.test("migration runner: a run id that is a path, a changed target and a sym
         { type: "file" },
       );
       await assertRejects(
-        () => cutOverMigration(setup, { signal, scan: noOthers }),
+        () =>
+          cutOverMigration(setup, {
+            filesystemTypeOf: localFilesystem,
+            signal,
+            scan: noOthers,
+          }),
         MigrationRefusedError,
       );
       assertEquals(await exists(setup.targetPath), false);
@@ -504,9 +566,16 @@ Deno.test("migration runner: a version v2's catalog marks pending stays out of t
     } finally {
       db.close();
     }
-    const rehearsal = await rehearseMigration(setup, { signal });
+    const rehearsal = await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     assertEquals(rehearsal.counts.excluded.pending_version > 0, true);
-    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    const cut = await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     assertEquals(cut.counts.excluded.pending_version > 0, true);
     assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
   });
@@ -517,7 +586,10 @@ for (const step of ["installed", "moved", "switched"] as const) {
     await withRepo(async (store, setupFor) => {
       const signal = AbortSignal.timeout(120_000);
       const setup = setupFor("run-1", "v3");
-      await rehearseMigration(setup, { signal });
+      await rehearseMigration(setup, {
+        filesystemTypeOf: localFilesystem,
+        signal,
+      });
       const fingerprint = async () =>
         (await walkV2Datastore(store.datastoreRoot)).manifest.moved()
           .map((e) => `${e.path}=${e.sha256}`).sort();
@@ -526,6 +598,7 @@ for (const step of ["installed", "moved", "switched"] as const) {
       await assertRejects(
         () =>
           cutOverMigration(setup, {
+            filesystemTypeOf: localFilesystem,
             signal,
             scan: noOthers,
             stopAfterForTesting: step,
@@ -545,7 +618,11 @@ for (const step of ["installed", "moved", "switched"] as const) {
       assertEquals(await fingerprint(), v2Before);
       assertEquals(await datastoreBlock(store.repoDir), configBefore);
       assertEquals(await exists(setup.targetPath), false);
-      const again = await cutOverMigration(setup, { signal, scan: noOthers });
+      const again = await cutOverMigration(setup, {
+        filesystemTypeOf: localFilesystem,
+        signal,
+        scan: noOthers,
+      });
       assertEquals(again.versions > 0, true);
       assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
     });
@@ -558,6 +635,7 @@ Deno.test("migration runner: a rehearsal refuses when the target's disk is short
     await assertRejects(
       () =>
         rehearseMigration(setup, {
+          filesystemTypeOf: localFilesystem,
           signal: AbortSignal.timeout(120_000),
           freeBytes: () => Promise.resolve(1024),
         }),
@@ -580,9 +658,16 @@ Deno.test("migration runner: a version floor in a model with no data left is car
     );
     await Deno.mkdir(empty, { recursive: true });
     await Deno.writeTextFile(join(empty, "gone..version-floor"), "9\n");
-    const rehearsal = await rehearseMigration(setup, { signal });
+    const rehearsal = await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     assertEquals(rehearsal.droppedFloors, []);
-    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    const cut = await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     assertEquals(cut.versions > 0, true);
     assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
   });
@@ -592,11 +677,15 @@ Deno.test("migration runner: a repeat rehearsal frees its old staging copy befor
   await withRepo(async (_store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     const staging = `${setup.targetPath}.migrate-v3-staging`;
     assertEquals(await exists(staging), true);
     let stagingAtCheck: boolean | undefined;
     await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
       signal,
       freeBytes: async () => {
         stagingAtCheck = await exists(staging);
@@ -611,11 +700,15 @@ Deno.test("migration runner: a cut-over that dies after marking v3 is reverted a
   await withRepo(async (store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     const configBefore = await datastoreBlock(store.repoDir);
     await assertRejects(
       () =>
         cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
           signal,
           scan: noOthers,
           stopAfterForTesting: "marked",
@@ -646,11 +739,15 @@ Deno.test("migration runner: a switch that cannot be recorded rolls back to v2",
   await withRepo(async (store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     const configBefore = await datastoreBlock(store.repoDir);
     await assertRejects(
       () =>
         cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
           signal,
           scan: noOthers,
           failRecordingSwitchForTesting: true,
@@ -674,10 +771,14 @@ Deno.test("migration runner: after a cut-over dies, cut-over and rehearse of any
   await withRepo(async (_store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     await assertRejects(
       () =>
         cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
           signal,
           scan: noOthers,
           stopAfterForTesting: "moved",
@@ -685,17 +786,27 @@ Deno.test("migration runner: after a cut-over dies, cut-over and rehearse of any
       CutoverStoppedForTesting,
     );
     await assertRejects(
-      () => cutOverMigration(setup, { signal, scan: noOthers }),
+      () =>
+        cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
+          signal,
+          scan: noOthers,
+        }),
       MigrationRefusedError,
       "migrate-v3 revert --run run-1",
     );
     await assertRejects(
-      () => rehearseMigration(setup, { signal }),
+      () =>
+        rehearseMigration(setup, { filesystemTypeOf: localFilesystem, signal }),
       MigrationRefusedError,
       "migrate-v3 revert --run run-1",
     );
     await assertRejects(
-      () => rehearseMigration(setupFor("run-2", "v3-other"), { signal }),
+      () =>
+        rehearseMigration(setupFor("run-2", "v3-other"), {
+          filesystemTypeOf: localFilesystem,
+          signal,
+        }),
       MigrationRefusedError,
       "migrate-v3 revert --run run-1",
     );
@@ -706,12 +817,19 @@ Deno.test("migration runner: while one run's cut-over is stopped part-way, anoth
   await withRepo(async (store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const other = setupFor("run-2", "v3-b");
-    await rehearseMigration(other, { signal });
+    await rehearseMigration(other, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     const setup = setupFor("run-1", "v3-a");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     await assertRejects(
       () =>
         cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
           signal,
           scan: noOthers,
           stopAfterForTesting: "installed",
@@ -719,7 +837,12 @@ Deno.test("migration runner: while one run's cut-over is stopped part-way, anoth
       CutoverStoppedForTesting,
     );
     await assertRejects(
-      () => cutOverMigration(other, { signal, scan: noOthers }),
+      () =>
+        cutOverMigration(other, {
+          filesystemTypeOf: localFilesystem,
+          signal,
+          scan: noOthers,
+        }),
       MigrationRefusedError,
       "migrate-v3 revert --run run-1",
     );
@@ -732,7 +855,12 @@ Deno.test("migration runner: while one run's cut-over is stopped part-way, anoth
       '{"v":1,"st',
     );
     await assertRejects(
-      () => cutOverMigration(other, { signal, scan: noOthers }),
+      () =>
+        cutOverMigration(other, {
+          filesystemTypeOf: localFilesystem,
+          signal,
+          scan: noOthers,
+        }),
       MigrationRefusedError,
       "migrate-v3 revert --run run-1",
     );
@@ -743,7 +871,10 @@ Deno.test("migration runner: a read model built in the checkout during a cut-ove
   await withRepo(async (store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     let scans = 0;
     // the scan just before the guard: a v3 command started its read model
     const lateReadModel = async () => {
@@ -754,11 +885,20 @@ Deno.test("migration runner: a read model built in the checkout during a cut-ove
       return [];
     };
     await assertRejects(
-      () => cutOverMigration(setup, { signal, scan: lateReadModel }),
+      () =>
+        cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
+          signal,
+          scan: lateReadModel,
+        }),
       MigrationRefusedError,
       "rolled back",
     );
-    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    const cut = await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     assertEquals(cut.versions > 0, true);
     assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
   });
@@ -789,9 +929,16 @@ Deno.test("migration runner: a production store's leftovers (an empty latest, a 
       recursive: true,
     });
     const setup = setupFor("run-1", "v3");
-    const rehearsal = await rehearseMigration(setup, { signal });
+    const rehearsal = await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     assertEquals(rehearsal.refusals, []);
-    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    const cut = await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     assertEquals(cut.versions > 0, true);
     assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
     assertEquals(await exists(join(root, "serve.pid")), true);
@@ -835,11 +982,15 @@ Deno.test("migration runner: with an external datastore, serve's control plane i
       v2Root: external,
       layout: "external" as const,
     };
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     let scans = 0;
     await assertRejects(
       () =>
         cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
           signal,
           scan: async () => {
             if (++scans === 2) {
@@ -857,7 +1008,11 @@ Deno.test("migration runner: with an external datastore, serve's control plane i
     await new FileSystemControlPlaneStore(store.datastoreRoot).delete(
       "parked/late.json",
     );
-    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    const cut = await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     assertEquals(cut.controlPlaneFiles, Object.keys(CONTROL_KEYS).length + 1);
     assertEquals(
       await controlPlaneOf(setup.targetPath, true),
@@ -873,7 +1028,11 @@ Deno.test("migration runner: a staging directory holding files a migration never
     await Deno.mkdir(staging, { recursive: true });
     await Deno.writeTextFile(join(staging, "mine.txt"), "keep me");
     await assertRejects(
-      () => rehearseMigration(setup, { signal: AbortSignal.timeout(120_000) }),
+      () =>
+        rehearseMigration(setup, {
+          filesystemTypeOf: localFilesystem,
+          signal: AbortSignal.timeout(120_000),
+        }),
       MigrationRefusedError,
       "not removed",
     );
@@ -889,8 +1048,15 @@ Deno.test("migration runner: a revert leaves v2's own excluded files where they 
       walk(join(store.datastoreRoot, "workflow-runs"), { includeDirs: false }),
     )).filter((e) => e.name.startsWith(".runs-index")).map((e) => e.path);
     assertEquals(indexes.length > 0, true);
-    await rehearseMigration(setup, { signal });
-    await cutOverMigration(setup, { signal, scan: noOthers });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
+    await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     await revertMigration(store.repoDir, "run-1", { scan: noOthers });
     for (const path of indexes) assertEquals(await exists(path), true, path);
   });
@@ -908,14 +1074,22 @@ Deno.test("migration runner: a torn write (a name whose only version is empty fi
     await Deno.writeTextFile(join(torn, "1", "metadata.yaml"), "");
     await Deno.writeTextFile(join(torn, "latest"), "");
     const setup = setupFor("run-1", "v3");
-    const rehearsal = await rehearseMigration(setup, { signal });
+    const rehearsal = await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     assertEquals(
       rehearsal.refusals.filter((r) => r.includes("torn-log")).length,
       3,
       rehearsal.refusals.join("\n"),
     );
     await assertRejects(
-      () => cutOverMigration(setup, { signal, scan: noOthers }),
+      () =>
+        cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
+          signal,
+          scan: noOthers,
+        }),
       MigrationRefusedError,
       "cannot be moved",
     );
@@ -937,7 +1111,10 @@ Deno.test("migration runner: a torn newest version refuses its name's latest too
     );
     await Deno.writeTextFile(join(nameDir, "latest"), "");
     const setup = setupFor("run-1", "v3");
-    const rehearsal = await rehearseMigration(setup, { signal });
+    const rehearsal = await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     assertEquals(
       rehearsal.refusals.some((r) => r.startsWith(marker.path)),
       true,
@@ -967,9 +1144,17 @@ Deno.test("migration runner: a v2 lock past its ttl is stale, as v2 treats it, a
       lockOf(new Date(Date.now() + 3_600_000)),
     );
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     await assertRejects(
-      () => cutOverMigration(setup, { signal, scan: noOthers }),
+      () =>
+        cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
+          signal,
+          scan: noOthers,
+        }),
       Error,
       "locks are held",
     );
@@ -977,7 +1162,11 @@ Deno.test("migration runner: a v2 lock past its ttl is stale, as v2 treats it, a
       join(modelDir, ".lock"),
       lockOf(new Date("2026-11-06T00:03:27.657Z")),
     );
-    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    const cut = await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     assertEquals(cut.versions > 0, true);
   });
 });
@@ -1044,14 +1233,23 @@ Deno.test("migration runner: --set-aside-empty moves empty files aside under the
     const marker = await tearStore(store.datastoreRoot);
     const before = await filesOf(store.datastoreRoot);
     const setup = setupFor("run-1", "v3");
-    const rehearsal = await rehearseMigration(setup, { signal });
+    const rehearsal = await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     assertEquals(rehearsal.emptySetAside.length, 3);
     await assertRejects(
-      () => cutOverMigration(setup, { signal, scan: noOthers }),
+      () =>
+        cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
+          signal,
+          scan: noOthers,
+        }),
       MigrationRefusedError,
       "--set-aside-empty",
     );
     const cut = await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
       signal,
       scan: noOthers,
       setAsideEmpty: true,
@@ -1072,10 +1270,14 @@ Deno.test("migration runner: a cut-over that dies right after the set-aside is p
     await tearStore(store.datastoreRoot);
     const before = await filesOf(store.datastoreRoot);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     await assertRejects(
       () =>
         cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
           signal,
           scan: noOthers,
           setAsideEmpty: true,
@@ -1092,7 +1294,11 @@ Deno.test("migration runner: a cut-over that dies right after the set-aside is p
       "setting_aside",
     );
     await assertRejects(
-      () => rehearseMigration(setupFor("run-2", "v3b"), { signal }),
+      () =>
+        rehearseMigration(setupFor("run-2", "v3b"), {
+          filesystemTypeOf: localFilesystem,
+          signal,
+        }),
       MigrationRefusedError,
       "revert",
     );
@@ -1102,6 +1308,7 @@ Deno.test("migration runner: a cut-over that dies right after the set-aside is p
     assertEquals(report.finishedCutover, true);
     assertEquals(await filesOf(store.datastoreRoot), before);
     const cut = await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
       signal,
       scan: noOthers,
       setAsideEmpty: true,
@@ -1115,7 +1322,10 @@ Deno.test("migration runner: --set-aside-empty refuses, changing nothing, when a
     const signal = AbortSignal.timeout(120_000);
     await tearStore(store.datastoreRoot);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     await Deno.writeTextFile(
       join(store.datastoreRoot, "auto-definitions/test/fixture/oauth-1.yaml"),
       "id: written-since\n",
@@ -1124,6 +1334,7 @@ Deno.test("migration runner: --set-aside-empty refuses, changing nothing, when a
     await assertRejects(
       () =>
         cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
           signal,
           scan: noOthers,
           setAsideEmpty: true,
@@ -1149,8 +1360,12 @@ Deno.test("migration runner: versions set aside as empty still hold their number
     );
     const before = await filesOf(store.datastoreRoot);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
       signal,
       scan: noOthers,
       setAsideEmpty: true,
@@ -1185,7 +1400,10 @@ Deno.test("migration runner: a held lock on a model the set-aside would touch re
     const signal = AbortSignal.timeout(120_000);
     await tearStore(store.datastoreRoot);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     await Deno.writeTextFile(
       join(
         store.datastoreRoot,
@@ -1204,6 +1422,7 @@ Deno.test("migration runner: a held lock on a model the set-aside would touch re
     await assertRejects(
       () =>
         cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
           signal,
           scan: noOthers,
           setAsideEmpty: true,
@@ -1219,8 +1438,15 @@ Deno.test("migration runner: revert goes ahead past an agent's audit hook, and a
   await withRepo(async (store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
-    await cutOverMigration(setup, { signal, scan: noOthers });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
+    await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     // the real filter over a process table, this process as pid 200
     const scanOf = (rows: string) => () =>
       Promise.resolve(otherSwampProcesses(
@@ -1259,7 +1485,10 @@ Deno.test("migration runner: the cut-over extends the rehearsal's staged build w
     ) {
       await Deno.utime(join(store.datastoreRoot, entry.path), old, old);
     }
-    const rehearsal = await rehearseMigration(setup, { signal });
+    const rehearsal = await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     assertEquals(rehearsal.refusals, []);
     await store.apply([
       { kind: "save", model: 1, name: 1, bytes: 60, keep: 10 },
@@ -1267,7 +1496,11 @@ Deno.test("migration runner: the cut-over extends the rehearsal's staged build w
       { kind: "delete_version", model: 0, name: 0, back: 1 },
       { kind: "output", model: 1 },
     ]);
-    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    const cut = await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     assertEquals(cut.build, { mode: "incremental" });
     assertEquals(cut.changedSinceRehearsal > 0, true);
     assertEquals(cut.fingerprintTrust !== undefined, true);
@@ -1282,13 +1515,20 @@ Deno.test("migration runner: a version rewritten since the rehearsal, or a stage
   await withRepo(async (store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     // a valid edit of a version v2 already held, which v3 cannot reissue
     const metadata = (await walkV2Datastore(store.datastoreRoot)).manifest
       .moved().find((e) => e.moved!.kind === "data_metadata")!;
     const at = join(store.datastoreRoot, metadata.path);
     await Deno.writeTextFile(at, (await Deno.readTextFile(at)) + "# edited\n");
-    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    const cut = await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     assertEquals(cut.build?.mode, "full");
     assertStringIncludes(
       cut.build?.reason ?? "",
@@ -1298,14 +1538,21 @@ Deno.test("migration runner: a version rewritten since the rehearsal, or a stage
   await withRepo(async (_store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     const path = join(runDirOf(setup.repoDir, "run-1"), "staging-binding.json");
     const binding = JSON.parse(await Deno.readTextFile(path));
     await Deno.writeTextFile(
       path,
       JSON.stringify({ ...binding, runId: "another" }),
     );
-    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    const cut = await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     assertEquals(cut.build, {
       mode: "full",
       reason: "the staged copy is another run's",
@@ -1314,16 +1561,65 @@ Deno.test("migration runner: a version rewritten since the rehearsal, or a stage
   await withRepo(async (_store, setupFor) => {
     const signal = AbortSignal.timeout(120_000);
     const setup = setupFor("run-1", "v3");
-    await rehearseMigration(setup, { signal });
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
     // a binding that does not parse to its shape binds nothing
     await Deno.writeTextFile(
       join(runDirOf(setup.repoDir, "run-1"), "staging-binding.json"),
       "null",
     );
-    const cut = await cutOverMigration(setup, { signal, scan: noOthers });
+    const cut = await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
     assertEquals(cut.build, {
       mode: "full",
       reason: "the rehearsal left no staged copy to extend",
     });
+  });
+});
+
+Deno.test("migration runner: a record removed since the rehearsal, or a data name deleted, builds in full, naming why", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
+    const output = (await walkV2Datastore(store.datastoreRoot)).manifest
+      .moved().find((e) => e.moved!.kind === "output")!;
+    await Deno.remove(join(store.datastoreRoot, output.path));
+    const cut = await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
+    assertEquals(cut.build, {
+      mode: "full",
+      reason: `${output.path} was removed since the rehearsal`,
+    });
+  });
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
+    await store.apply([{ kind: "delete_name", model: 1, name: 1 }]);
+    const cut = await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
+    assertEquals(cut.build?.mode, "full");
+    assertStringIncludes(
+      cut.build?.reason ?? "",
+      "lost versions or its latest",
+    );
   });
 });
