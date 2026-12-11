@@ -252,7 +252,7 @@ export function sanitizeErrorForClient(error: unknown): string {
 
 /**
  * a refusal whose cause the client needs: each server path in it is replaced,
- * not the whole message; anything still path-like is withheld as before
+ * not the whole message
  */
 export function describeErrorForClient(message: string): string {
   const redacted = message

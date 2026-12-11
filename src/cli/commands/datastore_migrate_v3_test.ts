@@ -514,7 +514,6 @@ Deno.test("datastore migrate-v3: --server refuses every step before opening the 
       );
       assertEquals(error.code, SERVED_DATASTORE_MOVE_CODE);
     }
-    // nothing was opened or written
     assertEquals(await Array.fromAsync(Deno.readDir(dir)), []);
   } finally {
     await Deno.remove(dir, { recursive: true });
