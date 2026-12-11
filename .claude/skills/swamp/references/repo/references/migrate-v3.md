@@ -14,6 +14,7 @@ repository doesn't need this: `swamp datastore setup … --format 3` (or
 - [Freeze, late writes and revert](#freeze-late-writes-and-revert)
 - [What moves](#what-moves)
 - [A served datastore](#a-served-datastore)
+- [Read grants after moving to v3](#read-grants-after-moving-to-v3)
 
 ## Before starting
 
@@ -69,6 +70,28 @@ repository doesn't need this: `swamp datastore setup … --format 3` (or
 
 ## A served datastore
 
-<!-- PENDING: the proven sequence from the live served journeys: stopping
-     serve, the cutover and finish flags, claim, starting serve on v3, and
-     what members and workers do. -->
+<!-- PENDING: stop order and revert on a served datastore, from the rerun. -->
+
+- Stop serve and its workers before `cutover`, which refuses and names them
+  (secrets masked); `rehearse` works while they run.
+- Start serve on v3 with the same flags: it leads without `datastore claim`. To
+  make serve the only writer: `swamp datastore claim --address <addr>`, then
+  serve with `--address <addr>`.
+- Workers restart with the same command, enrollment token and `--cache-dir` (it
+  holds the `machine-id`); no re-enrollment. Under token auth they need
+  `--server-token <minted token>`.
+- Members: one who keeps the v2 `.swamp.yaml` with `serverAddress` keeps working
+  through serve; one who pulls the v3 `.swamp.yaml` is in team mode and needs
+  the data read grants below.
+
+## Read grants after moving to v3
+
+On v3, reading a model's data from a member's checkout needs
+`--allow read --on data:<name>` as well as run or read on the model; v2 did not.
+`cutover` and `finish` warn (`grantWarnings` in JSON: `subject`, `pattern`,
+`command`) with the exact
+`swamp access grant create --subject <s> --allow read --on data:<name>` for each
+subject affected; nothing is applied. Tell the user to run the ones they want,
+as an admin, after the cutover. A member without it sees "Reading this partition
+also needs read on data:<name>"; a caller with no read on the model still sees
+"No such partition".
