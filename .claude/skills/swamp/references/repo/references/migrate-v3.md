@@ -53,8 +53,12 @@ repository doesn't need this: `swamp datastore setup … --format 3` (or
 
 - `cutover` freezes v2 under a lock that outlives the command; v2 readers are
   told "This datastore was migrated to v3 and moved to …".
-- `finish` refuses with "v2 changed after the freeze" when something wrote v2
-  after the freeze: revert, then migrate again with a new `--run`.
+- A write to v2 after the freeze stops `finish`. If v3 holds no commits of its
+  own, `finish` switches back to v2 itself ("…so it was switched back and v2 is
+  live again"): don't delete v2, and migrate again later with a new `--run`. If
+  v3 has its own commits, a v3 serve is running, or v3 can't be read back,
+  nothing changes: the user carries the late v2 changes into v3, or reverts and
+  re-enters the v3 commits.
 - `revert` before `finish` restores v2. With commits already in v3 it needs
   `--discard-v3-commits`; those commits stay in v3.
 - A bucket or extension cutover needs macOS or Linux (Litestream); on Windows it
