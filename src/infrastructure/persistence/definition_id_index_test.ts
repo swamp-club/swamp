@@ -2860,3 +2860,100 @@ Deno.test("DefinitionIdIndex: a lookup traces how many saves were noted since th
     });
   });
 });
+
+async function ownersNamed(index: DefinitionIdIndex, name: string) {
+  const view = await index.begin();
+  return (await view.findAllByName(name)).map((found) => ({
+    id: found.definition.id as string,
+    type: found.type.normalized,
+    primary: found.primary,
+  }));
+}
+
+Deno.test("DefinitionIdIndex: findAllByName finds every definition declaring a name, definitions first and auto-definitions flagged, as findAllById orders them", async () => {
+  await withTempDir(async (dir) => {
+    const { primary, auto, index } = fixture(dir);
+    const [a, b, c] = [
+      crypto.randomUUID(),
+      crypto.randomUUID(),
+      crypto.randomUUID(),
+    ];
+    await writeDefinition(join(auto, "test", "a", "db.yaml"), c, "db");
+    await writeDefinition(join(primary, "test", "b", "db.yaml"), b, "db");
+    await writeDefinition(join(primary, "test", "a", "db.yaml"), a, "db");
+    await writeDefinition(
+      join(primary, "test", "a", "other.yaml"),
+      crypto.randomUUID(),
+      "other",
+    );
+
+    assertEquals(await ownersNamed(index, "db"), [
+      { id: a, type: "test/a", primary: true },
+      { id: b, type: "test/b", primary: true },
+      { id: c, type: "test/a", primary: false },
+    ]);
+    const view = await index.begin();
+    assertEquals(
+      (await view.findAllById(c as DefinitionId)).map((o) => o.primary),
+      [false],
+    );
+    assertEquals(await ownersNamed(index, "missing"), []);
+  });
+});
+
+Deno.test("DefinitionIdIndex: a repeat findAllByName over files whose stat has not moved reads no file", async () => {
+  await withTempDir(async (dir) => {
+    const { primary, counter, index } = fixture(dir);
+    const id = crypto.randomUUID();
+    await writeDefinition(join(primary, "test", "a", "db.yaml"), id, "db");
+    const expected = [{ id, type: "test/a", primary: true }];
+    assertEquals(await ownersNamed(index, "db"), expected);
+    const reads = counter.reads;
+    assertEquals(await ownersNamed(index, "db"), expected);
+    assertEquals(counter.reads, reads);
+  });
+});
+
+Deno.test("DefinitionIdIndex: a findAllByName miss stats no file a relist kept, where a findAllById miss does", async () => {
+  await withTempDir(async (dir) => {
+    const stats = countingStats();
+    const { primary, index } = fixture(dir, stats.options);
+    const typeDir = join(primary, "test", "a");
+    const path = join(typeDir, "db.yaml");
+    await writeDefinition(path, crypto.randomUUID(), "db");
+    await index.begin();
+    // the relist keeps db.yaml without a stat, so it is unverified
+    await writeDefinition(join(typeDir, "new.yaml"), crypto.randomUUID(), "n");
+    const view = await index.begin();
+    const before = stats.of(path);
+
+    assertEquals(await view.findAllByName("missing"), []);
+    assertEquals(stats.of(path), before);
+
+    assertEquals(
+      await view.findAllById(crypto.randomUUID() as DefinitionId),
+      [],
+    );
+    assert(stats.of(path) > before);
+  });
+});
+
+Deno.test("DefinitionIdIndex: a definition edited in place to declare a new name is found by findAllByName once its directory changes", async () => {
+  await withTempDir(async (dir) => {
+    const { primary, index } = fixture(dir);
+    const path = join(primary, "test", "a", "db.yaml");
+    const id = crypto.randomUUID();
+    await writeDefinition(path, id, "before");
+    await ownersNamed(index, "before");
+
+    // In place: the directory's stat does not move.
+    await Deno.writeTextFile(path, yamlOf(id, "after"));
+    await bump(path);
+    assertEquals(await ownersNamed(index, "after"), []);
+
+    await bump(dirname(path));
+    assertEquals(await ownersNamed(index, "after"), [
+      { id, type: "test/a", primary: true },
+    ]);
+  });
+});

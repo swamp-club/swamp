@@ -86,8 +86,14 @@ export interface WorkflowSearchDeps {
   currentWorkspace?: () => Promise<BehaviorWorkspace | undefined>;
   /** left out over serve, so a remote caller never learns the host's other workspaces */
   registeredWorkspaceNames?: () => Promise<readonly string[]>;
-  /** what uses:<type> resolves steps' definition names through; over serve, only what the caller may read */
-  findDefinitions?: () => Promise<readonly DefinitionTypeEntry[]>;
+  /**
+   * what uses:<type> resolves steps' definition references through; it need
+   * return only definitions named or identified by `references`, and over
+   * serve only what the caller may read
+   */
+  findDefinitions?: (
+    references: readonly string[],
+  ) => Promise<readonly DefinitionTypeEntry[]>;
 }
 
 /** every definition a step could name, auto-definitions included and marked */
@@ -152,7 +158,7 @@ export async function* workflowSearch(
       yield { kind: "resolving" };
 
       const findDefinitions = deps.findDefinitions;
-      const [allWorkflows, workspace, registered, lookup] = await Promise.all([
+      const [allWorkflows, workspace, registered] = await Promise.all([
         withSpan("swamp.workflow.definitions.load", {}, async (span) => {
           const found = await deps.findAllWorkflows();
           span.setAttribute("workflows.count", found.length);
@@ -160,28 +166,37 @@ export async function* workflowSearch(
         }),
         lookUpCurrentWorkspace(ctx, deps.currentWorkspace),
         lookUpRegisteredWorkspaceNames(ctx, deps.registeredWorkspaceNames),
-        findDefinitions === undefined ? undefined : withSpan(
-          "swamp.workflow.search.definition_types",
-          {},
-          async (span) => {
-            try {
-              const entries = await findDefinitions();
-              span.setAttribute("definitions.count", entries.length);
-              return DefinitionTypeLookup.of(entries);
-            } catch (error) {
-              // a search with no uses: filter must not fail on one unreadable definition
-              ctx.logger
-                .warn`Definitions could not be read, so uses:<type> matched only types steps name directly: ${
-                String(error)
-              }`;
-              return undefined;
-            }
-          },
-        ),
       ]);
+      const summarized = allWorkflows.map((w) => ({
+        w,
+        summary: workflowSummaryOf(w),
+      }));
+      const lookup = findDefinitions === undefined ? undefined : await withSpan(
+        "swamp.workflow.search.definition_types",
+        {},
+        async (span) => {
+          const references = new Set<string>();
+          for (const { summary } of summarized) {
+            for (const reference of summary.references.definitions) {
+              references.add(reference);
+            }
+          }
+          try {
+            const entries = await findDefinitions([...references]);
+            span.setAttribute("definitions.count", entries.length);
+            return DefinitionTypeLookup.of(entries);
+          } catch (error) {
+            // a search with no uses: filter must not fail on one unreadable definition
+            ctx.logger
+              .warn`Definitions could not be read, so uses:<type> matched only types steps name directly: ${
+              String(error)
+            }`;
+            return undefined;
+          }
+        },
+      );
       const scope = parseWorkflowQuery(input.query ?? "");
-      const results: WorkflowSearchItem[] = allWorkflows.map((w) => {
-        const summary = workflowSummaryOf(w);
+      const results: WorkflowSearchItem[] = summarized.map(({ w, summary }) => {
         return {
           id: w.id,
           name: w.name,

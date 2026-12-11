@@ -118,6 +118,13 @@ import {
   parseWorkflowQuery,
   queryNeedsDefinitionTypes,
 } from "../../domain/workflows/workflow_query.ts";
+import type { DefinitionTypeEntry } from "../../domain/workflows/definition_types.ts";
+import type {
+  DefinitionOwnerIndex,
+  DefinitionOwnerMatch,
+} from "../../domain/definitions/repositories.ts";
+import type { DefinitionId } from "../../domain/definitions/definition.ts";
+import { isUuid } from "../../domain/models/uuid.ts";
 import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import {
   createStepLockHook,
@@ -907,6 +914,42 @@ export async function handleWorkflowRun(
   );
 }
 
+/**
+ * a DefinitionTypeLookup reads only the names and UUID ids steps reference, so
+ * it answers from these entries as from every definition
+ */
+async function referencedDefinitionTypeEntries(
+  index: DefinitionOwnerIndex,
+  references: readonly string[],
+  signal: AbortSignal,
+): Promise<DefinitionTypeEntry[]> {
+  const view = await index.begin(signal);
+  const entries = new Map<string, DefinitionTypeEntry>();
+  const add = (owners: readonly DefinitionOwnerMatch[]) => {
+    for (const { definition, type, primary } of owners) {
+      const entry: DefinitionTypeEntry = {
+        id: definition.id,
+        name: definition.name,
+        type: type.normalized,
+        ...(primary ? {} : { auto: true }),
+      };
+      entries.set(
+        JSON.stringify([entry.id, entry.name, entry.type, !primary]),
+        entry,
+      );
+    }
+  };
+  for (const reference of references) {
+    add(await view.findAllByName(reference));
+    if (!isUuid(reference)) continue;
+    // the lookup matches ids in any case; a run matches them as written
+    for (const id of new Set([reference, reference.toLowerCase()])) {
+      add(await view.findAllById(id as DefinitionId));
+    }
+  }
+  return [...entries.values()];
+}
+
 export async function handleWorkflowSearch(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -936,10 +979,15 @@ export async function handleWorkflowSearch(
     if (queryNeedsDefinitionTypes(parseWorkflowQuery(payload?.query ?? ""))) {
       // narrowed before matching: a uses:<type> match would otherwise tell the
       // caller the type of a definition it may not read
-      deps.findDefinitions = async () => {
-        const entries = await readDefinitionTypeEntries(
-          ctx.repoContext.definitionRepo,
-        );
+      const definitionIndex = ctx.definitionIndex;
+      deps.findDefinitions = async (references) => {
+        const entries = definitionIndex
+          ? await referencedDefinitionTypeEntries(
+            definitionIndex,
+            references,
+            controller.signal,
+          )
+          : await readDefinitionTypeEntries(ctx.repoContext.definitionRepo);
         const readable = await filterByResources(
           entries,
           (entry) => canonical.model(entry.id, entry.name, entry.type),
