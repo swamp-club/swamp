@@ -33,7 +33,10 @@ import "../../domain/models/models.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { v2StoreFixture } from "../../infrastructure/datastore_v3/migration/v2_store_fixture.ts";
-import { createDatastoreMigrateV3Command } from "./datastore_migrate_v3.ts";
+import {
+  createDatastoreMigrateV3Command,
+  grantWarningsBeforeCutover,
+} from "./datastore_migrate_v3.ts";
 import { SERVED_DATASTORE_MOVE_CODE } from "../../domain/datastore/served_datastore_move.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
@@ -843,4 +846,25 @@ Deno.test("datastore migrate-v3: a run snapshot no run record names, as a run ki
     `workflows-evaluated/runs/${runId}/evaluated-workflow.yaml`,
   ]);
   assertStringIncludes(orphan[0].detail ?? "", runId);
+});
+
+Deno.test("grantWarningsBeforeCutover: closes the catalog it opened, when the grants read and when the read throws, since the cut-over then renames the directory holding it", async () => {
+  for (const fails of [false, true]) {
+    let closed = 0;
+    const openRepo = (() =>
+      Promise.resolve({
+        repoContext: {
+          catalogStore: { close: () => closed++ },
+          dataQueryService: {
+            query: () =>
+              fails
+                ? Promise.reject(new Error("catalog unreadable"))
+                : Promise.resolve([]),
+          },
+        },
+      })) as never;
+    const gaps = await grantWarningsBeforeCutover("/repo", openRepo);
+    assertEquals(gaps, fails ? undefined : []);
+    assertEquals(closed, 1, fails ? "after a failed read" : "after a read");
+  }
 });
