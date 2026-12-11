@@ -1,8 +1,9 @@
 # Migrate a v2 Datastore to v3
 
-**Early access.** Tell the user it's early access before starting. A new, empty
-repository doesn't need this: `swamp datastore setup … --format 3` (or
-`repo init`, which defaults to v3) sets up v3 directly.
+A new, empty repository doesn't need this: `swamp datastore setup … --format 3`
+(or `repo init`, which defaults to v3) sets up v3 directly. For one with data,
+this is the normal route to v3. As good practice, have the user rehearse first
+and keep v2 until they've checked v3.
 
 ## Contents
 
@@ -22,8 +23,10 @@ repository doesn't need this: `swamp datastore setup … --format 3` (or
   carries them.
 - **Other swamp processes** that can write this datastore make cutover, finish
   and revert refuse; ones on other repos or datastores don't.
-- **Freeze:** `cutover` freezes writes for about 8 minutes per million files
-  (measured on fast local disk; longer on slow or remote storage). Tell the user
+- **Freeze:** `cutover` freezes writes for about 4 minutes per million files
+  (measured on fast local disk). It reuses the rehearsal's hashes and staged
+  copy, so it reads and builds only what changed. On a network or FUSE
+  filesystem, or Windows, it re-reads every file and takes longer. Tell the user
   plainly, have them run cutover at a quiet time, and rehearse first to
   estimate: rehearse doesn't freeze writes. Memory is about 4 KB per file at
   peak; 1M files (3.9 GB) made a 790 MB v3 copy plus 525 MB of staging.

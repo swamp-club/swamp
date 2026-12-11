@@ -42,6 +42,9 @@ import {
   v2StoreFixture,
 } from "./v2_store_fixture.ts";
 
+/** a local filesystem, so the walk trusts stats without reading the mount table */
+const localFilesystem = () => Promise.resolve("apfs");
+
 const noOthers = () => Promise.resolve([]);
 
 async function switched(
@@ -79,8 +82,12 @@ async function switched(
     new TextEncoder().encode('{"parked":true}'),
   );
   await beforeRehearsal?.(store.repoDir);
-  await rehearseMigration(setup, { signal });
-  await cutOverMigration(setup, { signal, scan: noOthers });
+  await rehearseMigration(setup, { filesystemTypeOf: localFilesystem, signal });
+  await cutOverMigration(setup, {
+    filesystemTypeOf: localFilesystem,
+    signal,
+    scan: noOthers,
+  });
   await fn(store.repoDir, setup.targetPath);
 }
 

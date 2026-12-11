@@ -44,7 +44,11 @@ import {
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { v3SharedCommitsDbPath } from "../v3_datastore.ts";
 import { readModelStateDir } from "../record_path_guard.ts";
-import { type FollowedLink, walkV2Datastore } from "./v2_filesystem_source.ts";
+import {
+  type FollowedLink,
+  type V2FingerprintTrust,
+  walkV2Datastore,
+} from "./v2_filesystem_source.ts";
 import {
   applyEmptySetAside,
   type EmptySetAsideRecord,
@@ -63,7 +67,14 @@ import { syncDirectoryStrict } from "../../persistence/sync_directory.ts";
 import { verifyMigration } from "./migration_verify.ts";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
 import { FileSystemStorage } from "../../persistence/fs_datastore_storage.ts";
-import { buildV3Target } from "./v3_target_builder.ts";
+import {
+  buildV3Target,
+  extendV3Target,
+  stagedCommitsDbPath,
+  type V3BuildCarry,
+} from "./v3_target_builder.ts";
+import { createHash } from "node:crypto";
+import { VERSION } from "../../runtime/build_info.ts";
 import {
   V2_DAMAGE_FILE,
   type V2DamageReport,
@@ -313,6 +324,12 @@ export interface CutoverReport {
   readonly targetPath: string;
   readonly damage: V2DamageReport;
   readonly followedLinks: readonly FollowedLink[];
+  /** how the freeze's walk reused the rehearsal's hashes, and checked them */
+  readonly fingerprintTrust?: V2FingerprintTrust;
+  readonly build?: {
+    readonly mode: "incremental" | "full";
+    readonly reason?: string;
+  };
 }
 
 export interface RevertReport {
@@ -527,17 +544,64 @@ async function buildAndVerify(
   verify: MigrationVerify,
   materialise: boolean,
   signal: AbortSignal,
+  staging: {
+    /** a rehearsal binds its build, so a cut-over can extend it */
+    readonly bind?: true;
+    /** a cut-over extends the rehearsal's build of this manifest when bound; null when it has none */
+    readonly extendFrom?: V2Manifest | null;
+  } = {},
 ) {
   let built: Awaited<ReturnType<typeof buildV3Target>> | undefined;
+  let build: { mode: "incremental" | "full"; reason?: string } | undefined;
   const buildStarted = performance.now();
-  await rebuildStaging(stagingDir, async () => {
-    built = await buildV3Target({
-      v2Root: setup.v2Root,
-      manifest,
+  // read, then gone: any build changes the staging, which then binds nothing
+  const bound = await takeStagingBinding(setup);
+  if (staging.extendFrom === null) {
+    build = {
+      mode: "full",
+      reason: "the rehearsal left no manifest to extend",
+    };
+  } else if (staging.extendFrom !== undefined) {
+    const reason = await bindingMismatch(
+      bound,
+      setup,
       stagingDir,
-      signal,
+      staging.extendFrom,
+    );
+    if (reason === undefined) {
+      const extended = await extendV3Target({
+        v2Root: setup.v2Root,
+        stagingDir,
+        rehearsal: staging.extendFrom,
+        freeze: manifest,
+        carry: bound!.carry,
+        signal,
+      });
+      if ("fallback" in extended) {
+        build = { mode: "full", reason: extended.fallback };
+      } else {
+        built = extended;
+        build = { mode: "incremental" };
+      }
+    } else {
+      build = { mode: "full", reason };
+    }
+  }
+  if (built === undefined) {
+    await rebuildStaging(stagingDir, async () => {
+      built = await buildV3Target({
+        v2Root: setup.v2Root,
+        manifest,
+        stagingDir,
+        signal,
+      });
     });
-  });
+  }
+  // the rehearsal's control plane copy is replaced, never extended
+  await Deno.remove(join(stagingDir, CONTROL_PLANE_DIR), { recursive: true })
+    .catch((error) => {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    });
   // the checkout's own plane moves too (a bucket keeps token secrets there);
   // a key both hold with other bytes refuses: picking one could break tokens
   const control = await copyControlPlane(
@@ -582,12 +646,123 @@ async function buildAndVerify(
       mismatches,
     );
   }
+  if (staging.bind) {
+    await writeStagingBinding(setup, stagingDir, manifest, built!.carry);
+  }
   return {
     built: built!,
     control,
     buildMs,
     verifyMs: performance.now() - verifyStarted,
+    ...(build !== undefined ? { build } : {}),
   };
+}
+
+/** what a rehearsal's staged build was made from: all must match to extend it */
+interface StagingBinding {
+  readonly runId: string;
+  readonly source: string;
+  readonly swampVersion: string;
+  readonly stagingDir: string;
+  readonly manifestSha256: string;
+  readonly carry: V3BuildCarry;
+}
+
+const STAGING_BINDING_FILE = "staging-binding.json";
+
+/** the datastore a run reads: a bucket by its identity, a directory by its real path */
+async function sourceOf(setup: MigrationSetup): Promise<string> {
+  if (setup.source !== undefined) {
+    return `bucket:${JSON.stringify(setup.source.identity)}`;
+  }
+  return `fs:${await Deno.realPath(setup.v2Root).catch(() => setup.v2Root)}`;
+}
+
+function manifestSha256(manifest: V2Manifest): string {
+  const hash = createHash("sha256");
+  for (const entry of manifest.entries()) hash.update(JSON.stringify(entry));
+  return hash.digest("hex");
+}
+
+async function writeStagingBinding(
+  setup: MigrationSetup,
+  stagingDir: string,
+  manifest: V2Manifest,
+  carry: V3BuildCarry,
+): Promise<void> {
+  const binding: StagingBinding = {
+    runId: setup.runId,
+    source: await sourceOf(setup),
+    swampVersion: VERSION,
+    stagingDir,
+    manifestSha256: manifestSha256(manifest),
+    carry,
+  };
+  await writeJsonInRun(
+    setup.repoDir,
+    setup.runId,
+    STAGING_BINDING_FILE,
+    binding,
+  );
+}
+
+async function takeStagingBinding(
+  setup: MigrationSetup,
+): Promise<StagingBinding | undefined> {
+  const path = join(runDirOf(setup.repoDir, setup.runId), STAGING_BINDING_FILE);
+  let text: string;
+  try {
+    text = await Deno.readTextFile(path);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return undefined;
+    throw error;
+  }
+  await Deno.remove(path);
+  // a binding that does not parse to its shape binds nothing
+  try {
+    const binding = JSON.parse(text) as Partial<StagingBinding> | null;
+    const carry = binding?.carry;
+    const strings = [
+      binding?.runId,
+      binding?.source,
+      binding?.swampVersion,
+      binding?.stagingDir,
+      binding?.manifestSha256,
+      carry?.floors,
+    ];
+    return strings.every((s) => typeof s === "string") &&
+        Array.isArray(carry?.backwardsLatest) && Array.isArray(carry?.overLimit)
+      ? binding as StagingBinding
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function bindingMismatch(
+  bound: StagingBinding | undefined,
+  setup: MigrationSetup,
+  stagingDir: string,
+  rehearsal: V2Manifest,
+): Promise<string | undefined> {
+  if (bound === undefined) return "the rehearsal left no staged copy to extend";
+  if (bound.runId !== setup.runId) return "the staged copy is another run's";
+  if (bound.source !== await sourceOf(setup)) {
+    return "the staged copy was built from another datastore";
+  }
+  if (bound.swampVersion !== VERSION) {
+    return "the staged copy was built by another swamp release";
+  }
+  if (bound.stagingDir !== stagingDir) {
+    return "the staged copy is somewhere else";
+  }
+  if (!(await exists(stagedCommitsDbPath(stagingDir)))) {
+    return "the staged copy is gone";
+  }
+  if (bound.manifestSha256 !== manifestSha256(rehearsal)) {
+    return "the staged copy was not built from this run's rehearsal";
+  }
+  return undefined;
 }
 
 async function assertTargetFree(targetPath: string) {
@@ -714,6 +889,7 @@ async function listV2(
     readonly v2Root?: string;
     readonly catalogPath?: string;
     readonly previous?: { manifest: V2Manifest; takenAtMs: number };
+    readonly filesystemTypeOf?: (path: string) => Promise<string | undefined>;
     readonly signal: AbortSignal;
   },
 ) {
@@ -722,6 +898,7 @@ async function listV2(
       join(setup.repoDir, ".swamp", "data", "_catalog.db"),
     directories: DEFAULT_DATASTORE_SUBDIRS,
     ...(options.previous !== undefined ? { previous: options.previous } : {}),
+    ...trustDetector(options),
     signal: options.signal,
   });
   if (setup.layout === "checkout" || setup.layout === "bucket") return walk;
@@ -781,6 +958,8 @@ export async function rehearseMigration(
     readonly verify?: MigrationVerify;
     readonly signal: AbortSignal;
     readonly freeBytes?: (path: string) => Promise<number | undefined>;
+    /** the filesystem type a walk reads to decide whether to trust stats; tests stand in */
+    readonly filesystemTypeOf?: (path: string) => Promise<string | undefined>;
   },
 ): Promise<RehearsalReport> {
   assertRunId(setup.runId);
@@ -798,7 +977,8 @@ export async function rehearseMigration(
     );
   }
   const stagingDir = stagingDirOf(setup.targetPath);
-  const previous = prior?.rehearsal !== undefined
+  // a bucket's tree is fetched afresh each read, so no stat of it can match
+  const previous = prior?.rehearsal !== undefined && setup.layout !== "bucket"
     ? {
       manifest: await readManifest(
         setup.repoDir,
@@ -811,6 +991,7 @@ export async function rehearseMigration(
   const walkStarted = performance.now();
   const walk = await listV2(setup, {
     ...(previous !== undefined ? { previous } : {}),
+    ...trustDetector(options),
     signal: options.signal,
   });
   const walkMs = performance.now() - walkStarted;
@@ -867,6 +1048,7 @@ export async function rehearseMigration(
     options.verify ?? defaultMigrationVerify,
     true,
     options.signal,
+    { bind: true },
   );
   const damage = v2DamageReport(built);
   await writeJsonInRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE, damage);
@@ -1049,6 +1231,8 @@ export async function cutOverMigration(
     readonly acceptDroppedFloors?: boolean;
     /** move v2's files that are all 0 bytes aside under the freeze */
     readonly setAsideEmpty?: boolean;
+    /** the filesystem type a walk reads to decide whether to trust stats; tests stand in */
+    readonly filesystemTypeOf?: (path: string) => Promise<string | undefined>;
   },
 ): Promise<CutoverReport> {
   assertRunId(setup.runId);
@@ -1137,6 +1321,7 @@ export async function cutOverMigration(
     }
     const walk = await listV2(setup, {
       previous: { manifest: rehearsal, takenAtMs: run.rehearsal!.takenAtMs },
+      ...trustDetector(options),
       signal: options.signal,
     });
     const freeze = walk.manifest;
@@ -1171,13 +1356,14 @@ export async function cutOverMigration(
     );
     await writeManifest(setup.repoDir, setup.runId, FREEZE_MANIFEST, freeze);
     const delta = rehearsal.delta(freeze);
-    const { built: builtTarget, control } = await buildAndVerify(
+    const { built: builtTarget, control, build } = await buildAndVerify(
       setup,
       freeze,
       stagingDir,
       options.verify ?? defaultMigrationVerify,
       false,
       options.signal,
+      { extendFrom: rehearsal },
     );
     const damage = v2DamageReport(builtTarget);
     await writeJsonInRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE, damage);
@@ -1240,15 +1426,23 @@ export async function cutOverMigration(
         }`,
       );
     }
+    // the freeze's hashes are reused, under the same trust rule and spot-check
+    const sinceFreeze = { manifest: freeze, takenAtMs: walk.takenAtMs };
     // pending rows decide exclusions as at the freeze; the checkout's catalog
     // moved aside with data/
     const relist = setup.layout === "checkout"
       ? await walkV2Datastore(asideDir, {
         catalogPath: join(asideDir, "data", "_catalog.db"),
         directories: DEFAULT_DATASTORE_SUBDIRS,
+        previous: sinceFreeze,
+        ...trustDetector(options),
         signal: options.signal,
       })
-      : await listV2(setup, { signal: options.signal });
+      : await listV2(setup, {
+        previous: sinceFreeze,
+        ...trustDetector(options),
+        signal: options.signal,
+      });
     // with the checkout layout the control plane is copied, not moved aside, so
     // it is re-listed where it stays
     const here = setup.layout === "checkout"
@@ -1329,6 +1523,8 @@ export async function cutOverMigration(
       targetPath: setup.targetPath,
       damage,
       followedLinks: walk.followedLinks,
+      ...(walk.trust !== undefined ? { fingerprintTrust: walk.trust } : {}),
+      ...(build !== undefined ? { build } : {}),
     };
   } catch (error) {
     if (done) throw error;
@@ -1831,6 +2027,10 @@ export interface BucketBuilt {
   readonly freezePoint: V2BucketFreezePoint;
   readonly readReport: V2BucketReadReport;
   readonly damage: V2DamageReport;
+  readonly build?: {
+    readonly mode: "incremental" | "full";
+    readonly reason?: string;
+  };
 }
 
 function modelLockKeyOf(
@@ -1993,13 +2193,22 @@ export async function bucketCutOverToBuilt(
       deps.acceptDroppedFloors === true,
     );
     const stagingDir = stagingDirOf(setup.targetPath);
-    const { built } = await buildAndVerify(
+    const rehearsal = await readManifest(
+      setup.repoDir,
+      setup.runId,
+      REHEARSAL_MANIFEST,
+    ).catch((error) => {
+      if (error instanceof Deno.errors.NotFound) return null;
+      throw error;
+    });
+    const { built, build } = await buildAndVerify(
       treeSetup,
       walk.manifest,
       stagingDir,
       deps.verify ?? defaultMigrationVerify,
       false,
       signal,
+      { extendFrom: rehearsal },
     );
     await freeze.assertHeld("after the build");
     await writeJsonInRun(
@@ -2019,6 +2228,7 @@ export async function bucketCutOverToBuilt(
       freezePoint: tree.freezePoint,
       readReport: tree.report,
       damage,
+      ...(build !== undefined ? { build } : {}),
     };
   } catch (error) {
     // nothing was switched: reopen v2 and return the run to rehearsed; a
@@ -2271,4 +2481,14 @@ function nothingToRevert(runId: string, state: string): string {
     return `Migration run ${runId} is already reverted. Nothing was changed.`;
   }
   return `Migration run ${runId} is ${state}, which revert does not undo. Nothing was changed.`;
+}
+
+function trustDetector(
+  options: {
+    readonly filesystemTypeOf?: (path: string) => Promise<string | undefined>;
+  },
+): { filesystemTypeOf?: (path: string) => Promise<string | undefined> } {
+  return options.filesystemTypeOf !== undefined
+    ? { filesystemTypeOf: options.filesystemTypeOf }
+    : {};
 }

@@ -60,7 +60,10 @@ async function migrateV3(args: string[]): Promise<void> {
     .globalOption("--json", "JSON output")
     .command(
       "migrate-v3",
-      createDatastoreMigrateV3Command({ scan: noOtherSwamp }),
+      createDatastoreMigrateV3Command({
+        scan: noOtherSwamp,
+        filesystemTypeOf: () => Promise.resolve("apfs"),
+      }),
     );
   const originalLog = console.log;
   console.log = () => {};
@@ -670,7 +673,10 @@ Deno.test({
       .globalOption("--json", "JSON output")
       .command(
         "migrate-v3",
-        createDatastoreMigrateV3Command({ scan: noOtherSwamp }),
+        createDatastoreMigrateV3Command({
+          scan: noOtherSwamp,
+          filesystemTypeOf: () => Promise.resolve("apfs"),
+        }),
       );
     console.log = (line: string) => printed.push(line);
     try {
@@ -824,7 +830,10 @@ Deno.test("datastore migrate-v3: a run snapshot no run record names, as a run ki
     .globalOption("--json", "JSON output")
     .command(
       "migrate-v3",
-      createDatastoreMigrateV3Command({ scan: noOtherSwamp }),
+      createDatastoreMigrateV3Command({
+        scan: noOtherSwamp,
+        filesystemTypeOf: () => Promise.resolve("apfs"),
+      }),
     );
   const originalLog = console.log;
   console.log = (line: string) => printed.push(line);

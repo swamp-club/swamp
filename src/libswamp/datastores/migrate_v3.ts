@@ -140,6 +140,25 @@ export interface MigrateV3CutoverData {
   readonly followedLinks?: readonly MigrateV3FollowedLink[];
   /** subjects v3 will refuse data reads that v2 allowed; never applied */
   readonly grantWarnings?: readonly MigrateV3GrantWarning[];
+  /** how the freeze's walk reused the rehearsal's hashes, and checked them */
+  readonly fingerprintTrust?: MigrateV3FingerprintTrust;
+  /** whether v3 was built from the rehearsal's copy or in full, and why */
+  readonly build?: MigrateV3Build;
+}
+
+export interface MigrateV3FingerprintTrust {
+  /** why no hash was reused, when none was */
+  readonly off?: string;
+  readonly trusted: number;
+  readonly spotChecked: number;
+  /** a spot-checked file whose bytes differed: every file was then re-read */
+  readonly mismatch?: string;
+}
+
+export interface MigrateV3Build {
+  readonly mode: "incremental" | "full";
+  /** why a full build, when the rehearsal's copy could not be used */
+  readonly reason?: string;
 }
 
 export interface MigrateV3GrantWarning {

@@ -32,9 +32,9 @@ Tell the user up front:
 
 - **Platform:** Litestream runs locally, so a v3 datastore runs on macOS and
   Linux only.
-- **New datastores only:** an existing v2 datastore on a backend without
-  `replicaTarget()` can't be migrated to v3. Only new datastores set up with
-  `--format 3` can be v3.
+- **Existing v2 datastores:** on a backend without `replicaTarget()`, users can
+  move one to v3 with `swamp datastore migrate-v3` only when the extension adds
+  the migration members in Step 8.
 - **Latency:** the store's `put` latency becomes part of every write's
   confirmation time.
 - **A real store:** the conformance suite runs against a live instance of the

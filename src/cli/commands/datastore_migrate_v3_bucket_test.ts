@@ -288,8 +288,11 @@ Deno.test("datastore migrate-v3: a bucket datastore cuts over to a sibling prefi
     await migrateV3(w, ["rehearse"]);
     const cutover = await migrateV3(w, ["cutover", "--to-prefix", "v3"]) as {
       bucket: { movedTo: string; locksKept: boolean; nextSteps: string[] };
+      build?: { mode: string; reason?: string };
     };
     assertEquals(cutover.bucket.movedTo, "s3://test-bucket/v3");
+    // the freeze's read is a fresh tree, but its bytes are the rehearsal's
+    assertEquals(cutover.build, { mode: "incremental" });
     // the team's steps reach JSON callers too, not only the log
     assertEquals(cutover.bucket.nextSteps.length, 2);
     assertEquals(cutover.bucket.nextSteps[0].includes("finish --run r1"), true);

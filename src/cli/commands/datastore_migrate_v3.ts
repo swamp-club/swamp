@@ -554,6 +554,8 @@ export interface MigrateV3Seams {
   readonly extensionForTesting?: { name: string; version: string };
   /** the platform v3 must be hostable on, for tests of cut-over logic on any OS */
   readonly platformForTesting?: { readonly os: string; readonly arch: string };
+  /** the filesystem type a walk reads, so tests spawn no mount-table read */
+  readonly filesystemTypeOf?: (path: string) => Promise<string | undefined>;
 }
 
 function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
@@ -686,7 +688,12 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
               },
             };
           }
-          const report = await rehearseMigration(setup!, { signal });
+          const report = await rehearseMigration(setup!, {
+            signal,
+            ...(seams.filesystemTypeOf !== undefined
+              ? { filesystemTypeOf: seams.filesystemTypeOf }
+              : {}),
+          });
           return { ...report, targetPath: setup!.targetPath };
         },
         cutover: async (signal) => {
@@ -776,6 +783,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                 nextSteps: bucketCutoverNextSteps(runId),
               },
               damage: report.damage,
+              ...(report.build !== undefined ? { build: report.build } : {}),
               grantWarnings: await keepGrantWarnings(
                 repoDir,
                 runId,
@@ -784,6 +792,9 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
             };
           }
           const report = await cutOverMigration(setup!, {
+            ...(seams.filesystemTypeOf !== undefined
+              ? { filesystemTypeOf: seams.filesystemTypeOf }
+              : {}),
             signal,
             scan,
             acceptDroppedFloors: options.acceptDroppedFloors === true,
