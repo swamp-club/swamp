@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { OWNER_LOCK_SUFFIX } from "../../infrastructure/persistence/workspace_owner_lock.ts";
 import {
   basename,
   dirname,
@@ -162,13 +163,18 @@ export function watchWorkspaces(
   };
 }
 
-/** an event with no paths wakes a rescan, since it cannot be placed */
+/**
+ * an event with no paths wakes a rescan, since it cannot be placed; an owner
+ * lock's never does, since every rescan opens those files and an owner's
+ * release writes nothing, so the rescan timer is what notices it
+ */
 export function wakesRescan(
   event: Pick<Deno.FsEvent, "paths">,
   ignoredDirs: readonly string[],
 ): boolean {
-  if (event.paths.length === 0 || ignoredDirs.length === 0) return true;
+  if (event.paths.length === 0) return true;
   return !event.paths.every((path) =>
+    path.endsWith(OWNER_LOCK_SUFFIX) ||
     ignoredDirs.some((dir) => isWithinOrSame(resolve(path), dir))
   );
 }

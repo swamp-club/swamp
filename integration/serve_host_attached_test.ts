@@ -102,15 +102,16 @@ function owner(stateDir: string) {
   const messages: OwnerMessage[] = [];
   const handle = startProcessHost<OwnerRequest, OwnerMessage>(
     "workspace-owner",
-    (post) => {
+    (post, stopped) => {
       const held = new Map<string, WorkspaceOwnerLock>();
       // an owner retries while the host holds the lock for a moment
       const take = async (name: string) => {
-        for (;;) {
+        while (!stopped.aborted) {
           const lock = await tryWorkspaceOwnerLock(stateDir, name);
           if (lock !== null) return lock;
           await new Promise((resolve) => setTimeout(resolve, 10));
         }
+        throw new Error("the owner stopped before it took the lock");
       };
       return (request) => {
         if ("lock" in request) {
