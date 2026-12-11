@@ -23,6 +23,7 @@ import {
   describeProcesses,
   FreezeRefusedError,
   listProcessRows,
+  maskSecrets,
   otherSwampProcesses,
   parseProcessTable,
   parseWindowsProcessList,
@@ -678,4 +679,46 @@ Deno.test("processesInScope: on an extension datastore, another repo's sidecar o
     ]),
   );
   assertEquals(kept.map((r) => r.pid), [32, 33]);
+});
+
+const SECRETS = [
+  "2d81e02c94eab73bb53cde60142f119ebba30784d1348db55d418494d1203402",
+  "340a94af30738e41c35de2729f52ee9d7379ddf3d35918cff58e96255684f5db",
+  "hunter2-pw",
+  "s3cr3t-value",
+  "key-material",
+];
+
+Deno.test("describeProcesses: a refusal naming other processes never shows a token, password, secret or key from their command lines", () => {
+  const described = describeProcesses([
+    {
+      pid: 1,
+      ppid: 0,
+      args: `swamp worker connect ws://h:1 --token w1.${
+        SECRETS[0]
+      } --server-token wop.${SECRETS[1]} --label pool=w`,
+    },
+    {
+      pid: 2,
+      ppid: 0,
+      args: `MONGO_PASSWORD=${SECRETS[2]} swamp serve --client-secret=${
+        SECRETS[3]
+      } --signing-key ${SECRETS[4]}`,
+    },
+    {
+      pid: 3,
+      ppid: 0,
+      args: `swamp data list --server mongodb://alice:${SECRETS[2]}@h/db`,
+    },
+  ]);
+  for (const secret of SECRETS) {
+    assertEquals(described.includes(secret), false, secret);
+  }
+  // what names the process is kept
+  assertEquals(described.includes("swamp worker connect"), true);
+  assertEquals(described.includes("--label pool=w"), true);
+  assertEquals(
+    maskSecrets("swamp model method run e1 --input run=echo"),
+    "swamp model method run e1 --input run=echo",
+  );
 });

@@ -346,10 +346,45 @@ export async function heldV2Locks(
 export function describeProcesses(rows: readonly ProcessRow[]): string {
   return rows.map((row) =>
     `pid ${row.pid}${row.uid !== undefined ? ` (uid ${row.uid})` : ""}: ${
-      row.args || row.exe || "?"
+      maskSecrets(row.args || row.exe || "?")
     }`
   )
     .join("; ");
+}
+
+const SECRET_NAME = /token|secret|passw|credential|auth|api[-_]?key|[-_]key$/i;
+const MASK = "***";
+
+/**
+ * another process's command line, its secrets masked: a flag or NAME= whose
+ * name says it holds one, a swamp token, and a URL's password
+ */
+export function maskSecrets(commandLine: string): string {
+  const words = commandLine.split(/(\s+)/);
+  let maskNext = false;
+  return words.map((word) => {
+    if (/^\s+$/.test(word)) return word;
+    if (maskNext) {
+      maskNext = false;
+      if (!word.startsWith("-")) return MASK;
+    }
+    const flag = /^(--?[A-Za-z0-9][A-Za-z0-9_-]*)(=(.*))?$/.exec(word);
+    if (flag !== null && SECRET_NAME.test(flag[1])) {
+      if (flag[2] === undefined) {
+        maskNext = true;
+        return word;
+      }
+      return `${flag[1]}=${MASK}`;
+    }
+    const assignment = /^([A-Za-z_][A-Za-z0-9_]*)=(.+)$/.exec(word);
+    if (assignment !== null && SECRET_NAME.test(assignment[1])) {
+      return `${assignment[1]}=${MASK}`;
+    }
+    return word
+      // a swamp token: <name>.<hex secret>
+      .replace(/\b([A-Za-z0-9_-]+)\.[0-9a-f]{32,}\b/g, `$1.${MASK}`)
+      .replace(/(\/\/[^/:@\s]+):[^@/\s]+@/g, `$1:${MASK}@`);
+  }).join("");
 }
 
 /** the v2 global lock, held with its heartbeat until released */

@@ -796,3 +796,26 @@ Deno.test("holdBucketFreeze: a bridged datastore whose lock can't be retained re
     await freeze.release();
   });
 });
+
+Deno.test("holdBucketFreeze: its refusal for another swamp process carries none of that process's secrets", async () => {
+  await withBucket(async (deps) => {
+    const secret =
+      "2d81e02c94eab73bb53cde60142f119ebba30784d1348db55d418494d1203402";
+    const refused = await assertRejects(
+      () =>
+        holdBucketFreeze({
+          ...deps,
+          scanProcesses: () =>
+            Promise.resolve([{
+              pid: 42,
+              ppid: 1,
+              args: `swamp worker connect ws://h:1 --token w1.${secret}`,
+            }]),
+        }),
+      FreezeRefusedError,
+      "Other swamp processes",
+    );
+    assertEquals(refused.message.includes(secret), false);
+    assertEquals(refused.message.includes("pid 42"), true);
+  });
+});
