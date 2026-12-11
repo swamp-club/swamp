@@ -62,6 +62,11 @@ export function parseWorkflowQuery(text: string): WorkflowQuery {
   return { terms, tags, workspaces, uses };
 }
 
+// only uses: reads typesFromDefinitions, and resolving them reads every definition
+export function queryNeedsDefinitionTypes(query: WorkflowQuery): boolean {
+  return query.uses.length > 0;
+}
+
 export function printWorkflowQuery(query: WorkflowQuery): string {
   return [
     ...query.terms.map((t) => printQueryTerm(t, FILTER_PREFIXES)),

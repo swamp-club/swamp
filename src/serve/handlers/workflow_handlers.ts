@@ -114,6 +114,10 @@ import {
   type WorkflowSearchDeps,
   type WorkflowSearchItem,
 } from "../../libswamp/workflows/search.ts";
+import {
+  parseWorkflowQuery,
+  queryNeedsDefinitionTypes,
+} from "../../domain/workflows/workflow_query.ts";
 import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import {
   createStepLockHook,
@@ -928,9 +932,11 @@ export async function handleWorkflowSearch(
     const deps: WorkflowSearchDeps = {
       findAllWorkflows: () => ctx.repoContext.workflowRepo.findAll(),
       currentWorkspace: createCurrentWorkspaceLookup(ctx.repoDir),
+    };
+    if (queryNeedsDefinitionTypes(parseWorkflowQuery(payload?.query ?? ""))) {
       // narrowed before matching: a uses:<type> match would otherwise tell the
       // caller the type of a definition it may not read
-      findDefinitions: async () => {
+      deps.findDefinitions = async () => {
         const entries = await readDefinitionTypeEntries(
           ctx.repoContext.definitionRepo,
         );
@@ -946,8 +952,8 @@ export async function handleWorkflowSearch(
           "definition_types.considered": entries.length,
         });
         return readable;
-      },
-    };
+      };
+    }
 
     let result: Record<string, unknown> | undefined;
     await consumeStream(

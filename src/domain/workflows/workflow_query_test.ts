@@ -22,6 +22,7 @@ import {
   emptyWorkflowQuery,
   parseWorkflowQuery,
   printWorkflowQuery,
+  queryNeedsDefinitionTypes,
   type WorkflowQuery,
   workflowQueryTextOf,
 } from "./workflow_query.ts";
@@ -110,4 +111,15 @@ Deno.test("workflowQueryTextOf: a stray double quote in one argument stays in th
     fromArgs(['"web', "tier", "uses:db"]),
     query({ terms: ['"web', "tier"], uses: ["db"] }),
   );
+});
+
+Deno.test("queryNeedsDefinitionTypes: only a query with a uses: filter", () => {
+  const needs = (text: string) =>
+    queryNeedsDefinitionTypes(parseWorkflowQuery(text));
+  assertEquals(needs(""), false);
+  assertEquals(needs("deploy web"), false);
+  assertEquals(needs("tag:team=platform workspace:infra"), false);
+  assertEquals(needs('"uses:db"'), false);
+  assertEquals(needs("uses:db-server"), true);
+  assertEquals(needs("deploy uses:@swamp/aws"), true);
 });
