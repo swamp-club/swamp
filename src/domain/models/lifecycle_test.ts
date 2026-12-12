@@ -24,7 +24,10 @@ import {
   type LifecycleDefinition,
   LifecycleDefinitionSchema,
   type LifecycleRecord,
+  LifecycleRecordSchema,
+  lifecycleRefusal,
   resolveLifecycle,
+  unreadableRecordRefusal,
   validateLifecycle,
 } from "./lifecycle.ts";
 import { ModelType } from "./model_type.ts";
@@ -329,4 +332,61 @@ Deno.test("allowedMethodsFrom: lists star and explicit transitions for a state",
     { method: "reject", to: "draft" },
     { method: "touch" },
   ]);
+});
+
+const SUBJECT = { behavior: "my-change", method: "approve" };
+
+Deno.test("LifecycleRecordSchema: parses a record and refuses a malformed one", () => {
+  assertEquals(LifecycleRecordSchema.safeParse(record("draft")).success, true);
+  assertEquals(
+    LifecycleRecordSchema.safeParse({ ...record("draft"), state: 3 }).success,
+    false,
+  );
+  assertEquals(
+    LifecycleRecordSchema.safeParse({ state: "draft" }).success,
+    false,
+  );
+});
+
+Deno.test("lifecycleRefusal: none for an allowed decision", () => {
+  assertEquals(lifecycleRefusal({ outcome: "allowed" }, SUBJECT), undefined);
+});
+
+Deno.test("lifecycleRefusal: wrong_state names the state and the allowed methods", () => {
+  const error = lifecycleRefusal(gate("approve", record("draft")), SUBJECT);
+  assertEquals(error?.code, "wrong_state");
+  assertEquals(
+    error?.message,
+    'Method "approve" cannot run on "my-change" in state "draft". ' +
+      'Methods allowed from it: submit (to "in_review"), touch.',
+  );
+});
+
+Deno.test("lifecycleRefusal: wrong_state from a state nothing leaves says so", () => {
+  const lifecycle = change();
+  lifecycle.transitions = { submit: { from: ["draft"], to: "in_review" } };
+  const error = lifecycleRefusal(
+    gate("submit", record("approved"), "action", lifecycle),
+    SUBJECT,
+  );
+  assertEquals(
+    error?.message.endsWith("No method runs from this state."),
+    true,
+  );
+});
+
+Deno.test("lifecycleRefusal: lifecycle_changed for a missing state and a changed owner", () => {
+  const missing = lifecycleRefusal(gate("submit", record("gone")), SUBJECT);
+  assertEquals(missing?.code, "lifecycle_changed");
+  assertEquals(missing?.message.includes('state "gone"'), true);
+  const owner = lifecycleRefusal(
+    gate("submit", record("draft", "@other/type")),
+    SUBJECT,
+  );
+  assertEquals(owner?.code, "lifecycle_changed");
+  assertEquals(owner?.message.includes('"@other/type"'), true);
+});
+
+Deno.test("unreadableRecordRefusal: refuses with lifecycle_changed", () => {
+  assertEquals(unreadableRecordRefusal(SUBJECT).code, "lifecycle_changed");
 });
