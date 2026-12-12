@@ -128,6 +128,7 @@ import type { ExtensionUpdateStatus } from "../domain/extensions/extension_updat
 
 import type { ModelCreateData } from "../libswamp/models/create.ts";
 import type { ModelDeleteData } from "../libswamp/models/delete.ts";
+import type { ModelLifecycleSetData } from "../libswamp/models/lifecycle_set.ts";
 import type { ModelEditData } from "../libswamp/models/edit.ts";
 import type {
   ModelEvaluateAllData,
@@ -1859,6 +1860,18 @@ export const ModelDeleteReplySchema = dataOf(
     name: text,
     type: text,
     expiredDataAutoCollected: optNum,
+  })),
+);
+
+export const ModelLifecycleSetReplySchema = dataOf(
+  accepting<ModelLifecycleSetData>()(z.object({
+    modelId: text,
+    modelName: text,
+    modelType: text,
+    state: text,
+    previousState: z.string().nullable(),
+    settledRunId: optText,
+    clearedUnreadableIntent: flag,
   })),
 );
 

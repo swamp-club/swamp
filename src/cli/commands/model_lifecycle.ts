@@ -25,6 +25,7 @@ import { consumeStream } from "../../libswamp/stream.ts";
 import {
   createModelLifecycleSetDeps,
   modelLifecycleSet,
+  type ModelLifecycleSetData,
 } from "../../libswamp/models/lifecycle_set.ts";
 import { createModelLifecycleSetRenderer } from "../../presentation/renderers/model_lifecycle_set.ts";
 import {
@@ -38,7 +39,14 @@ import {
   requireInitializedRepoUnlocked,
 } from "../repo_context.ts";
 import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
-import { resolveServeUrl, withRemoteOptions } from "../remote_run.ts";
+import {
+  requestServerResponse,
+  resolveServerTokenFromOptions,
+  resolveServeUrl,
+  withRemoteOptions,
+} from "../remote_run.ts";
+import type { ModelLifecycleSetResponse } from "../../serve/protocol.ts";
+import { ModelLifecycleSetReplySchema } from "../../serve/reply_schemas.ts";
 import { UserError } from "../../domain/errors.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
 import type { CommandSurface } from "../../presentation/command_surface.ts";
@@ -49,14 +57,11 @@ import {
 
 /** shared by both spellings, which twin tests require to run one action */
 async function lifecycleSetAction(
-  this: AnyCommand,
   // deno-lint-ignore no-explicit-any
   options: any,
   modelIdOrName: string,
   state: string,
 ): Promise<void> {
-  const surface: CommandSurface =
-    this.getParent()?.getParent()?.getName() === "model" ? "model" : "behavior";
   // twins log under the model category, as every behavior command does
   const cliCtx = createContext(options as GlobalOptions, [
     "model",
@@ -64,10 +69,27 @@ async function lifecycleSetAction(
     "set",
   ]);
 
-  if (resolveServeUrl(options.server as string | undefined)) {
-    throw new UserError(
-      `${surface} lifecycle set is not available through serve yet: run it in the repository.`,
+  const server = resolveServeUrl(options.server as string | undefined);
+  if (server) {
+    const token = await resolveServerTokenFromOptions(server, options);
+    const response = await requestServerResponse<ModelLifecycleSetResponse>(
+      { server, token },
+      {
+        type: "model.lifecycle.set",
+        payload: { modelIdOrName, state },
+      },
+      ModelLifecycleSetReplySchema,
     );
+    await consumeStream(
+      (async function* () {
+        yield {
+          kind: "completed" as const,
+          data: response.data as unknown as ModelLifecycleSetData,
+        };
+      })(),
+      createModelLifecycleSetRenderer(cliCtx.outputMode).handlers(),
+    );
+    return;
   }
 
   const {

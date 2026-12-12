@@ -40,6 +40,9 @@ import { ModelOutput } from "../src/domain/models/model_output.ts";
 import { Data } from "../src/domain/data/data.ts";
 import { WorkflowRun } from "../src/domain/workflows/workflow_run.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
+import { modelRegistry } from "../src/domain/models/model.ts";
+import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
+import { z } from "zod";
 import type { Workflow } from "../src/domain/workflows/workflow.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import type { AuditEvent } from "../src/domain/serve_audit/audit_event.ts";
@@ -406,6 +409,61 @@ const CASES: Record<string, Case> = {
     },
     deniedAs: "model:prod-db",
     unchanged: prodModelKept,
+  },
+  "model.lifecycle.set": {
+    send: async (f, t) => {
+      if (t === "prod") {
+        return await sendRequest(
+          f.ctx,
+          request("model.lifecycle.set", {
+            modelIdOrName: f.prodModel.id,
+            state: "done",
+          }),
+        );
+      }
+      // an allowed set needs a behavior whose type has a lifecycle
+      const type = ModelType.create(
+        `test/lifecycle-${crypto.randomUUID().slice(0, 8)}`,
+      );
+      withMockedEnv(
+        { SWAMP_EXPERIMENTAL_LIFECYCLES: "1" },
+        () =>
+          modelRegistry.register({
+            type,
+            version: "2026.12.12.1",
+            methods: {
+              finish: {
+                description: "Finish",
+                arguments: z.object({}),
+                execute: () => Promise.resolve({}),
+              },
+            },
+            lifecycle: {
+              states: ["draft", "done"],
+              initial: "draft",
+              final: ["done"],
+              transitions: { finish: { from: ["draft"], to: "done" } },
+            },
+          }),
+      );
+      try {
+        const spare = DefinitionEntity.create({
+          name: "dev-lifecycle",
+          type: type.normalized,
+        });
+        await f.repo.repoContext.definitionRepo.save(type, spare);
+        return await sendRequest(
+          f.ctx,
+          request("model.lifecycle.set", {
+            modelIdOrName: spare.id,
+            state: "done",
+          }),
+        );
+      } finally {
+        modelRegistry.invalidateType(type);
+      }
+    },
+    deniedAs: "model:prod-db",
   },
   "model.edit": simple(
     "model.edit",

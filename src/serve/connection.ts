@@ -126,6 +126,7 @@ import {
   handleModelEdit,
   handleModelEvaluate,
   handleModelGet,
+  handleModelLifecycleSet,
   handleModelMethodDescribe,
   handleModelMethodHistoryGet,
   handleModelMethodHistoryLogs,
@@ -833,6 +834,15 @@ const ModelDeleteRequestSchema = z.object({
   payload: z.object({
     modelIdOrName: z.string(),
     force: z.boolean().optional(),
+  }),
+});
+
+const ModelLifecycleSetRequestSchema = z.object({
+  type: z.literal("model.lifecycle.set"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    modelIdOrName: z.string(),
+    state: z.string().min(1),
   }),
 });
 
@@ -1902,6 +1912,7 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   ModelGetRequestSchema,
   ModelCreateRequestSchema,
   ModelDeleteRequestSchema,
+  ModelLifecycleSetRequestSchema,
   ModelOutputGetRequestSchema,
   ModelOutputDataRequestSchema,
   ModelOutputLogsRequestSchema,
@@ -3519,6 +3530,22 @@ export function handleMessage(
               controller,
               principal,
             ))
+        ),
+        auditOpts("admin", "model", request.payload?.modelIdOrName ?? "*"),
+      );
+      break;
+    case "model.lifecycle.set":
+      // takes the model lock, whose shared sync gate is not reentrant, so it is
+      // never sync-gated here, as model.method.run is not
+      task = audited(
+        confirmed(() =>
+          handleModelLifecycleSet(
+            socket,
+            ctx,
+            request.id,
+            request.payload,
+            principal,
+          )
         ),
         auditOpts("admin", "model", request.payload?.modelIdOrName ?? "*"),
       );
