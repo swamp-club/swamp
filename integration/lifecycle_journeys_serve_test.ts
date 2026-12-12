@@ -210,8 +210,7 @@ Deno.test({
     );
     assertEquals((await serveState(writer)).state, "approved");
 
-    // serve reports this wrong_state refusal as method_execution_failed
-    assertEquals(await serveRun(runOnly, "submit"), "method_execution_failed");
+    assertEquals(await serveRun(runOnly, "submit"), "wrong_state");
     assertEquals(await serveState(writer), {
       state: "approved",
       isFinal: false,
@@ -234,8 +233,10 @@ Deno.test({
       "approved",
     ]);
     assertEquals(await serveRun(runOnly, "lose"), "method_execution_failed");
-    // serve reports this lifecycle_transition_lost refusal as method_execution_failed
-    assertEquals(await serveRun(runOnly, "submit"), "method_execution_failed");
+    assertEquals(
+      await serveRun(runOnly, "submit"),
+      "lifecycle_transition_lost",
+    );
     assertEquals((await serveState(writer)).state, "draft");
 
     const repaired = replyData(
@@ -254,3 +255,63 @@ Deno.test({
     });
   },
 });
+
+for (const detached of [false, true]) {
+  Deno.test({
+    name: `lifecycle journeys through serve (${
+      detached ? "detached" : "synchronous"
+    }): a refused run reports the refusal's code, and a failed method body stays method_execution_failed`,
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      await using repo = await openJourneyRepo(3);
+      for (const name of ["s", "t"]) {
+        const created = await swamp(repo, [
+          "model",
+          "create",
+          repo.journeyType.normalized,
+          name,
+        ]);
+        assert(created.ok, errorText(created));
+      }
+      const opened = await requireInitializedRepoUnlocked({
+        repoDir: repo.dir,
+        outputMode: "log",
+      });
+      const runOnly = createServeCtx(
+        {
+          repoDir: opened.repoDir,
+          repoContext: opened.repoContext,
+          datastoreConfig: opened.datastoreConfig,
+          datastoreResolver: opened
+            .datastoreResolver as ConnectionContext["datastoreResolver"],
+          modelType: repo.journeyType,
+        },
+        RUN_ONLY,
+        {
+          syncService: opened.syncService,
+          detached,
+        },
+      );
+      const runOn = async (name: string, method: string, inputs = {}) =>
+        runErrorCode(
+          await sendRequest(
+            runOnly,
+            request("model.method.run", {
+              modelIdOrName: name,
+              methodName: method,
+              inputs,
+            }),
+            undefined,
+            { awaitRuns: true },
+          ),
+        );
+
+      assertEquals(await runOn("s", "approve"), "wrong_state");
+      assertEquals(
+        await runOn("t", "drive", { failShip: true }),
+        "method_execution_failed",
+      );
+    },
+  });
+}

@@ -77,6 +77,7 @@ import {
   secretRefusalCode,
   UnresolvedExpressionError,
 } from "../../domain/expressions/errors.ts";
+import { lifecycleRefusalCode } from "../../domain/models/lifecycle_refusal_code.ts";
 import {
   assertMethodArgumentsEvaluated,
   type FailedExpressions,
@@ -2300,8 +2301,8 @@ export function methodExecutionFailed(
   const shown = redactedError(cause, redactor);
   // keeps the cause's model wording
   return carryModelWording(shown, {
-    code: secretRefusalCode(cause) ?? datastoreOutageOf(cause)?.code ??
-      "method_execution_failed",
+    code: secretRefusalCode(cause) ?? lifecycleRefusalCode(cause) ??
+      datastoreOutageOf(cause)?.code ?? "method_execution_failed",
     message: executionErrorFrom(cause, redactor).message,
     cause: shown instanceof Error ? shown : undefined,
   });

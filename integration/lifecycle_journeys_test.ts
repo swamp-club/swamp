@@ -198,12 +198,11 @@ for (const format of FORMATS) {
     ]);
     assertEquals(new Set(history.map((r) => r.runId)).size, 4);
 
-    // the CLI reports this wrong_state refusal as method_execution_failed
     await assertRefusalLeavesState(
       repo,
       "j",
       () => run(repo, "j", "submit"),
-      "method_execution_failed",
+      "wrong_state",
     );
   });
 
@@ -239,12 +238,11 @@ for (const format of FORMATS) {
     const block = await lifecycleOf(repo, "d");
     assertEquals(block.pendingTransition, undefined);
     await assertAt(repo, "d", "approved");
-    // the CLI reports this wrong_state refusal as method_execution_failed
     await assertRefusalLeavesState(
       repo,
       "d",
       () => run(repo, "d", "submit"),
-      "method_execution_failed",
+      "wrong_state",
     );
     ok(await run(repo, "d", "ship"), "ship after the failed drive");
     await assertAt(repo, "d", "shipped");
@@ -322,12 +320,11 @@ for (const format of FORMATS) {
       ["lose", "draft", "review"],
     );
 
-    // the CLI reports this lifecycle_transition_lost refusal as method_execution_failed
     await assertRefusalLeavesState(
       repo,
       "r",
       () => run(repo, "r", "submit"),
-      "method_execution_failed",
+      "lifecycle_transition_lost",
     );
     assertEquals(
       (await lifecycleOf(repo, "r")).pendingTransition?.method,
@@ -362,12 +359,11 @@ Deno.test("lifecycle journeys: an adopter sees a read-only method without kind r
   await create(repo, "ad", true);
 
   for (const method of ["summarize", "touch"]) {
-    // the CLI reports this wrong_state refusal as method_execution_failed
     await assertRefusalLeavesState(
       repo,
       "ad",
       () => run(repo, "ad", method),
-      "method_execution_failed",
+      "wrong_state",
     );
   }
   const adopter = await lifecycleOf(repo, "ad");
@@ -425,4 +421,67 @@ function dependsOn(after: string | undefined): string[] {
     "            condition:",
     "              type: succeeded",
   ];
+}
+
+interface SearchedOutput {
+  id: string;
+  modelName?: string;
+  methodName: string;
+  status: string;
+  errorCode?: string;
+}
+
+async function outputsOf(
+  repo: JourneyRepo,
+  name: string,
+): Promise<SearchedOutput[]> {
+  const found = ok(
+    await swamp(repo, ["model", "output", "search", name]),
+    "output search",
+  );
+  return (found.json?.results as SearchedOutput[]).filter((o) =>
+    o.modelName === name
+  );
+}
+
+for (const format of FORMATS) {
+  Deno.test(`lifecycle journeys (format ${format}): a refused run's stored output carries the refusal's code in output search and output get; a failed method body carries none`, async () => {
+    await using repo = await openJourneyRepo(format);
+    await create(repo, "o");
+    ok(await run(repo, "o", "submit"), "submit");
+    assertCliRefused(await run(repo, "o", "submit"), "wrong_state");
+    assertCliRefused(
+      await run(repo, "o", "drive", ["failShip=true"]),
+      "wrong_state",
+    );
+
+    const refused = (await outputsOf(repo, "o")).filter((o) =>
+      o.status === "failed"
+    );
+    assert(refused.length >= 1, "a refused run stores a failed output");
+    for (const output of refused) {
+      assertEquals(output.errorCode, "wrong_state", output.methodName);
+      const got = ok(
+        await swamp(repo, ["model", "output", "get", output.id]),
+        "output get",
+      );
+      assertEquals(
+        (got.json?.error as { code?: string } | undefined)?.code,
+        "wrong_state",
+      );
+    }
+
+    await create(repo, "p");
+    assertCliRefused(
+      await run(repo, "p", "drive", ["failShip=true"]),
+      "method_execution_failed",
+    );
+    const thrown = (await outputsOf(repo, "p")).filter((o) =>
+      o.status === "failed" && o.methodName === "drive"
+    );
+    assert(thrown.length >= 1, "the failed drive stores a failed output");
+    for (const output of thrown) {
+      assertEquals(output.errorCode, undefined);
+    }
+  });
 }

@@ -92,3 +92,31 @@ Deno.test("outputSummaryFromData: refuses what is not a stored summary", () => {
     assertEquals(outputSummaryFromData(bad), undefined);
   }
 });
+
+Deno.test("output summaries: a lifecycle refusal's errorCode survives the stored row; a summary without one stores none", () => {
+  const output = ModelOutput.create({
+    definitionId: createDefinitionId(crypto.randomUUID()),
+    methodName: "submit",
+    status: "running",
+    startedAt: new Date("2026-12-12T01:02:03.004Z"),
+    provenance: {
+      definitionHash: "h",
+      modelVersion: "1",
+      triggeredBy: "manual",
+    },
+  });
+  output.markFailed({ message: "refused", code: "wrong_state" });
+  const summary = outputSummaryOf(output);
+  assertEquals(summary.errorCode, "wrong_state");
+  const stored = outputSummaryToData(summary);
+  assertEquals(stored.errorCode, "wrong_state");
+  assertEquals(outputSummaryFromData(stored)?.errorCode, "wrong_state");
+  assertEquals(
+    outputSummaryFromData({ ...stored, errorCode: 7 }),
+    undefined,
+  );
+  assertEquals(
+    "errorCode" in outputSummaryToData(outputSummaryOf(failedOutput())),
+    false,
+  );
+});
