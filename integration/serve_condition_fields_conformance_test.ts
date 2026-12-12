@@ -70,6 +70,7 @@ const CATEGORIES: Record<string, Category> = {
   "model.method.describe": "resource",
   "model.get": "resource",
   "model.delete": "resource",
+  "model.lifecycle.set": "resource",
   "model.edit": "resource",
   "data.get": "resource",
   "data.versions": "resource",

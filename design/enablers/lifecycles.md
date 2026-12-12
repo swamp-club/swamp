@@ -18,9 +18,9 @@ refuses an invalid one with `lifecycle_invalid`, listing every issue. The gate
 refuses a mutating method run from the wrong state, and each successful
 transition is recorded. A lost transition refuses the next run. `behavior get`
 and `type describe` show the state and the graph, and methods read
-`context.lifecycle.state`. `behavior lifecycle set` repairs a behavior's state
-in the repository; through serve it is planned, as are the CEL helper and
-attached lifecycles. The module is `src/domain/models/lifecycle.ts`,
+`context.lifecycle.state`. `behavior lifecycle set` repairs a behavior's state,
+in the repository or through serve. The CEL helper and attached lifecycles are
+planned. The module is `src/domain/models/lifecycle.ts`,
 registration is `ModelRegistry.register` in `src/domain/models/model.ts`, and
 the gate and the transition write are in
 `MethodExecutionService.executeWorkflow` in
@@ -181,11 +181,17 @@ version, so the history keeps every repair. The record is written before the
 intent is settled, so a crash between them keeps the refusal, and the command
 can run again.
 
-The command is hidden while lifecycles are experimental. It runs in the
-repository only: with `--server` it refuses, because serve does not expose it
-yet. Through serve it will need `write` on the behavior, which `run` never
-implies. Its code is `src/libswamp/models/lifecycle_set.ts` and
-`setLifecycleState` in `src/domain/models/lifecycle_store.ts`.
+The command is hidden while lifecycles are experimental. With `--server`, or a
+serve URL in the environment, it sends the serve message `model.lifecycle.set`.
+Serve authorizes it as `write` on the behavior, which `run` never implies and an
+integration's ceiling never allows; a restricted or control-plane type needs
+`admin`. Serve takes the same behavior lock a method run takes, so a repair
+never interleaves with a run, and the message is a confirmed write a follower
+forwards to the leader. It is not sync-gated at dispatch, because the lock's own
+sync gate is not reentrant. Its audit category is `admin`, as for `model.edit`
+and `model.delete`. Its code is `src/libswamp/models/lifecycle_set.ts`,
+`setLifecycleState` in `src/domain/models/lifecycle_store.ts` and
+`handleModelLifecycleSet` in `src/serve/handlers/model_handlers.ts`.
 
 ## Declaring a lifecycle
 

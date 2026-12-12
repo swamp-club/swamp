@@ -614,6 +614,11 @@ export interface ModelDeletePayload {
   force?: boolean;
 }
 
+export interface ModelLifecycleSetPayload {
+  modelIdOrName: string;
+  state: string;
+}
+
 export interface ModelOutputGetPayload {
   outputIdOrModelName: string;
 }
@@ -1219,6 +1224,11 @@ export type ServerRequest =
   | { type: "model.get"; id: string; payload: ModelGetPayload }
   | { type: "model.create"; id: string; payload: ModelCreatePayload }
   | { type: "model.delete"; id: string; payload: ModelDeletePayload }
+  | {
+    type: "model.lifecycle.set";
+    id: string;
+    payload: ModelLifecycleSetPayload;
+  }
   | { type: "model.search"; id: string; payload?: ModelSearchPayload }
   | {
     type: "model.method.describe";
@@ -1796,6 +1806,10 @@ export interface ModelCreateResponse {
 }
 
 export interface ModelDeleteResponse {
+  data: Record<string, unknown>;
+}
+
+export interface ModelLifecycleSetResponse {
   data: Record<string, unknown>;
 }
 
@@ -2711,6 +2725,11 @@ export type ServerMessage =
   | { type: "model.get"; id: string; payload: ModelGetResponse }
   | { type: "model.create"; id: string; payload: ModelCreateResponse }
   | { type: "model.delete"; id: string; payload: ModelDeleteResponse }
+  | {
+    type: "model.lifecycle.set";
+    id: string;
+    payload: ModelLifecycleSetResponse;
+  }
   | { type: "model.search"; id: string; payload: ModelSearchResponse }
   | {
     type: "model.method.describe";
