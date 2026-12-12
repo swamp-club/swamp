@@ -19,13 +19,16 @@
 
 import type { UnifiedDataRepository } from "../data/repositories.ts";
 import { DefaultDataWriter } from "./data_writer.ts";
+import { UserError } from "../errors.ts";
 import {
+  LIFECYCLE_ERROR_CODES,
   LIFECYCLE_INTENT_NAME,
   LIFECYCLE_RECORD_NAME,
   type LifecycleIntent,
   LifecycleIntentSchema,
   type LifecycleRecord,
   LifecycleRecordSchema,
+  type ResolvedLifecycle,
 } from "./lifecycle.ts";
 import type { ModelType } from "./model_type.ts";
 
@@ -113,4 +116,50 @@ export function writeLifecycleIntent(
   intent: LifecycleIntent,
 ): Promise<void> {
   return writeStored(key, LIFECYCLE_INTENT_NAME, { ...intent }, 1);
+}
+
+export interface LifecycleSetResult {
+  state: string;
+  previousState: string;
+  /** the run whose lost transition this repair cleared, if any */
+  settledRunId?: string;
+}
+
+/**
+ * the caller holds the behavior lock; the record is written before the intent
+ * is settled, so a crash between them keeps the refusal and set can run again
+ */
+export async function setLifecycleState(
+  key: LifecycleSubjectKey,
+  resolved: ResolvedLifecycle,
+  state: string,
+): Promise<LifecycleSetResult> {
+  const { lifecycle, owner } = resolved;
+  if (!lifecycle.states.includes(state)) {
+    throw new UserError(
+      `State "${state}" is not in this lifecycle. Its states are: ${
+        lifecycle.states.join(", ")
+      }.`,
+      LIFECYCLE_ERROR_CODES.stateUnknown,
+    );
+  }
+  const stored = await readLifecycleRecord(key);
+  const previousState = stored.kind === "read"
+    ? stored.value.state
+    : lifecycle.initial;
+  const intent = await readLifecycleIntent(key);
+
+  await writeLifecycleRecord(key, {
+    state,
+    previousState,
+    method: null,
+    lifecycleOwner: owner,
+    transitionedAt: new Date().toISOString(),
+  });
+
+  if (intent.kind === "read" && !intent.value.settled) {
+    await writeLifecycleIntent(key, { ...intent.value, settled: true });
+    return { state, previousState, settledRunId: intent.value.runId };
+  }
+  return { state, previousState };
 }

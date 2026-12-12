@@ -340,6 +340,14 @@ export {
   type StalenessState,
 } from "./models/get.ts";
 export {
+  createModelLifecycleSetDeps,
+  modelLifecycleSet,
+  type ModelLifecycleSetData,
+  type ModelLifecycleSetDeps,
+  type ModelLifecycleSetEvent,
+  type ModelLifecycleSetInput,
+} from "./models/lifecycle_set.ts";
+export {
   filterModelSearchItems,
   modelSearch,
   type ModelSearchData,

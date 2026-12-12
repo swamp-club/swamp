@@ -1,7 +1,7 @@
 ---
 audience: maintainer, extension-author
 enables: [behaviors, workflows]
-last-verified: 2026-12-12 @ 722e8502
+last-verified: 2026-12-12 @ a2d99a91
 ---
 
 # Lifecycles
@@ -18,9 +18,9 @@ refuses an invalid one with `lifecycle_invalid`, listing every issue. The gate
 refuses a mutating method run from the wrong state, and each successful
 transition is recorded. A lost transition refuses the next run. `behavior get`
 and `type describe` show the state and the graph, and methods read
-`context.lifecycle.state`. `behavior lifecycle set`, the CEL helper and attached
-lifecycles are planned. The
-module is `src/domain/models/lifecycle.ts`, registration is
+`context.lifecycle.state`. `behavior lifecycle set` repairs a behavior's state
+in the repository; through serve it is planned, as are the CEL helper and
+attached lifecycles. The module is `src/domain/models/lifecycle.ts`, registration is
 `ModelRegistry.register` in `src/domain/models/model.ts`, and the gate and the
 transition write are in `MethodExecutionService.executeWorkflow` in
 `src/domain/models/method_execution_service.ts`.
@@ -71,10 +71,9 @@ state was set by hand. With no record, the behavior is in `initial`. The
 resource keeps its full history.
 
 `_lifecycle` and `_lifecycle_intent` are reserved for a behavior whose type has
-a lifecycle. Its methods cannot write them, `data rename` refuses them, and a
-batch delete leaves them out. `data delete` refuses `_lifecycle` but may delete
-`_lifecycle_intent`, which clears a lost-transition refusal. Any other
-behavior can use these names as before.
+a lifecycle. Its methods cannot write them, `data delete` and `data rename`
+refuse them, and a batch delete leaves them out. `behavior lifecycle set`
+repairs them. Any other behavior can use these names as before.
 
 `lifecycleOwner` is the normalized type, or the extension, whose lifecycle wrote
 the record.
@@ -127,8 +126,8 @@ The gate refuses a mutating run with `lifecycle_transition_lost` when the latest
 intent is unsettled, no record carries its run id, and that run is not still
 running in this process. That is a run whose body returned but whose record was
 never written: the process stopped, or the record write failed. The work is not
-run again until `behavior lifecycle set` names the real state, or the intent is
-deleted.
+run again until `swamp behavior lifecycle set <behavior> <state>` names the real
+state, and the refusal prints that command with the behavior's name.
 
 The record is written last, after the run's output is marked succeeded and a
 `delete` method's deletion markers are written, so a failed record write leaves
@@ -169,10 +168,21 @@ refusal. Lifecycles do not leave the experimental flag until this is fixed.
 
 ## Setting state by hand
 
-`behavior lifecycle set <behavior> <state>` writes a record with a null
-`method`, under the behavior lock. It needs its own serve grant, because it
-skips the gate. It is for behaviors that did work before their lifecycle
-existed, and for runs that stopped before their record was written.
+`swamp behavior lifecycle set <behavior> <state>` writes a `_lifecycle` record
+with a null `method` and the current state as `previousState`, then settles an
+unsettled intent. It runs under the behavior lock. The state must be one of the
+lifecycle's `states`, and a behavior whose type has no lifecycle is refused. It
+clears `wrong_state`, `lifecycle_changed` and lost-transition refusals alike,
+and may move a behavior out of a final state. Each use is a new version, so
+the history keeps every repair. The record is written before the intent is
+settled, so a crash between them keeps the refusal, and the command can run
+again.
+
+The command is hidden while lifecycles are experimental. It runs in the
+repository only: with `--server` it refuses, because serve does not expose it
+yet. Through serve it will need `write` on the behavior, which `run` never
+implies. Its code is `src/libswamp/models/lifecycle_set.ts` and
+`setLifecycleState` in `src/domain/models/lifecycle_store.ts`.
 
 ## Declaring a lifecycle
 
@@ -205,8 +215,9 @@ read, so its output is unchanged.
 When the latest intent is unsettled and no record carries its run id, the block
 has a `pendingTransition`: the method, its `from` and `to`, and when it started.
 `behavior get` takes no lock, so this is either a run in progress or a lost
-transition. If no run is in progress, delete the `_lifecycle_intent` data to
-clear it.
+transition. If no run is in progress, its note gives the `behavior lifecycle
+set` command that repairs it. A `_lifecycle` record that cannot be read shows as
+`state: null` with an `error`, never as the initial state.
 
 `type describe` adds a `lifecycle` block for a type with a lifecycle: its owner,
 states, initial and final states, and each transition. It flags every mutating

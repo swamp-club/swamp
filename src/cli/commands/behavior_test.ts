@@ -138,6 +138,7 @@ Deno.test("behaviorCommand: has the full behavior command set and no method leve
     "history",
     "output",
     "type",
+    "lifecycle",
   ]);
   assertEquals(behaviorCommand.getCommand("method", true), undefined);
 });

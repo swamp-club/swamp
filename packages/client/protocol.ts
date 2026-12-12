@@ -1775,7 +1775,8 @@ export interface ModelGetData {
 
 // unexported: a named export would grow the app platform's SDK surface
 interface ModelLifecycleData {
-  state: string;
+  /** null when the record cannot be read; error then says so */
+  state: string | null;
   /** null before the first transition is recorded */
   since: string | null;
   isFinal: boolean;
@@ -1789,6 +1790,7 @@ interface ModelLifecycleData {
     startedAt: string;
     note: string;
   };
+  error?: string;
 }
 
 export interface ModelGetReply {

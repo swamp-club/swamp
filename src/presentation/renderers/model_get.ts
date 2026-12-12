@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { bold, cyan, dim, yellow } from "@std/fmt/colors";
+import { bold, cyan, dim, red, yellow } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { MethodDescribeData } from "../../libswamp/types/schema_helpers.ts";
 import type { ModelGetData, ModelGetEvent } from "../../libswamp/models/get.ts";
@@ -274,6 +274,13 @@ class LogModelGetRenderer implements Renderer<ModelGetEvent> {
 
 function formatLifecycle(view: LifecycleView): string[] {
   const lines = ["", bold(cyan("Lifecycle:"))];
+  if (view.state === null) {
+    lines.push(`  ${bold(cyan("State:"))} ${red("unknown")}`);
+    if (view.error) {
+      lines.push(`    ${escapeControlCharactersInText(view.error)}`);
+    }
+    return lines;
+  }
   lines.push(
     `  ${bold(cyan("State:"))} ${bold(esc(view.state))}${
       view.isFinal ? ` ${dim("(final)")}` : ""

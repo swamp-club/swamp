@@ -182,7 +182,7 @@ Deno.test("lifecycle reservation: data delete refuses _lifecycle and data rename
   });
 });
 
-Deno.test("lifecycle reservation: data delete may remove a lifecycle type's intent, the interim way to clear a lost transition", async () => {
+Deno.test("lifecycle reservation: data delete refuses a lifecycle type's intent, which behavior lifecycle set repairs instead", async () => {
   await withBehaviors(async ({ gated, repo, remove }) => {
     await repo.save(
       gated.type,
@@ -197,10 +197,14 @@ Deno.test("lifecycle reservation: data delete may remove a lifecycle type's inte
       }),
       new TextEncoder().encode("{}"),
     );
-    await remove.delete(gated.name, "_lifecycle_intent");
+    await assertRejects(
+      () => remove.delete(gated.name, "_lifecycle_intent"),
+      Error,
+      "cannot be changed this way",
+    );
     assertEquals(
       await repo.listVersions(gated.type, gated.id, "_lifecycle_intent"),
-      [],
+      [1],
     );
   });
 });

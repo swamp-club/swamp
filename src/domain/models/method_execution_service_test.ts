@@ -79,6 +79,7 @@ import { errorPaths, markErrorPaths, UserError } from "../errors.ts";
 import { MALFORMED_TYPE_VERSION_CODE } from "./definition_upgrade_service.ts";
 import { configure, getLogger, type LogRecord, reset } from "@logtape/logtape";
 import { createModelOutputId, type ModelOutput } from "./model_output.ts";
+import { setLifecycleState } from "./lifecycle_store.ts";
 import { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
 import { SecretBagRegistry } from "../vaults/secret_bag_registry.ts";
 import { VaultService } from "../vaults/vault_service.ts";
@@ -9324,7 +9325,7 @@ Deno.test("executeWorkflow: a failed transition write comes after the output is 
   );
 
   assertEquals(error.code, "lifecycle_transition_lost");
-  assertStringIncludes(error.message, "swamp data delete");
+  assertStringIncludes(error.message, "swamp behavior lifecycle set");
   assertEquals(outputs.saved.at(-1)?.output.status, "succeeded");
 });
 
@@ -9464,4 +9465,37 @@ Deno.test("executeWorkflow: a remote read-only step carries the lifecycle state,
   } finally {
     setRemoteStepDispatcher(null);
   }
+});
+
+Deno.test("executeWorkflow: lifecycle set clears a lost transition and a changed lifecycle, so the next run proceeds", async () => {
+  let failRecord = true;
+  const { repo, versions } = lifecycleStore({
+    failSave: (name) => failRecord && name === "_lifecycle",
+  });
+  const behavior = gateDefinition();
+  const model = lifecycleGateModel();
+  const key = { repo, type: model.type, modelId: behavior.id };
+  const resolved = { lifecycle: model.lifecycle!, owner: GATE_OWNER };
+
+  await refusalOf(storedRun(repo, "create", model, {}, behavior));
+  failRecord = false;
+  const lost = await refusalOf(storedRun(repo, "create", model, {}, behavior));
+  assertEquals(lost.code, "lifecycle_transition_lost");
+  assertStringIncludes(lost.message, "swamp behavior lifecycle set gated");
+
+  const repaired = await setLifecycleState(key, resolved, "active");
+  assertEquals(repaired.settledRunId !== undefined, true);
+  await storedRun(repo, "delete", model, {}, behavior);
+  assertEquals(versions("_lifecycle").map((r) => [r.method, r.state]), [
+    [null, "active"],
+    ["delete", "done"],
+  ]);
+
+  await setLifecycleState(key, { ...resolved, owner: "@other/owner" }, "draft");
+  const changed = await refusalOf(
+    storedRun(repo, "create", model, {}, behavior),
+  );
+  assertEquals(changed.code, "lifecycle_changed");
+  await setLifecycleState(key, resolved, "draft");
+  await storedRun(repo, "create", model, {}, behavior);
 });

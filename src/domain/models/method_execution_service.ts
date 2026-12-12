@@ -95,9 +95,9 @@ import { CONTROL_PLANE_STORED_TYPES } from "./control_plane_types.ts";
 import {
   decideTransition,
   LIFECYCLE_ERROR_CODES,
-  LIFECYCLE_INTENT_NAME,
   type LifecycleIntent,
   lifecycleRefusal,
+  lifecycleSetCommand,
   lostTransitionRefusal,
   remoteTransitionRefusal,
   resolveLifecycle,
@@ -1166,9 +1166,8 @@ async function recordLifecycleTransition(
         `Method "${run.subject.method}" ran on "${run.subject.behavior}" but ` +
           `its transition to "${run.to}" could not be recorded: ${
             error instanceof Error ? error.message : String(error)
-          }. Its next run is refused until the state is set with ` +
-          `"behavior lifecycle set", or until its ${LIFECYCLE_INTENT_NAME} ` +
-          `data is deleted with "swamp data delete".`,
+          }. Its next run is refused until the state is set with: ` +
+          lifecycleSetCommand(run.subject.behavior),
         LIFECYCLE_ERROR_CODES.transitionLost,
       );
     }

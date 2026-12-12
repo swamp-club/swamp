@@ -51,6 +51,7 @@ const PINNED = [
   "src/cli/commands/access_token_rotate.ts :: accessTokenRotateCommand",
   "src/cli/commands/data_delete.ts :: dataDeleteCommand",
   "src/cli/commands/data_rename.ts :: dataRenameCommand",
+  "src/cli/commands/model_lifecycle.ts :: lifecycleSetAction",
   "src/cli/commands/datastore_config_migrate.ts :: datastoreConfigMigrateCommand",
   // doctor datastores --repair -y on v2 rolls unreadable data versions back;
   // opened only when there are findings to repair
