@@ -2257,6 +2257,8 @@ export async function handleModelLifecycleSet(
     return;
   }
 
+  // libswamp writes under exactly the type authorized and locked here
+  const lockedType = ModelType.create(target.modelType);
   // the same model lock a run takes, so a repair and a run never interleave
   let modelLocks: ModelLockResult | undefined;
   let lockPushFailure: { error: unknown } | undefined;
@@ -2297,7 +2299,11 @@ export async function handleModelLifecycleSet(
                 ctx.repoContext.definitionRepo,
                 ctx.repoContext.unifiedDataRepo,
               ),
-              { modelIdOrName: target.id, state: payload.state },
+              {
+                modelType: lockedType,
+                modelId: target.id,
+                state: payload.state,
+              },
             ),
             {
               setting: () => {},

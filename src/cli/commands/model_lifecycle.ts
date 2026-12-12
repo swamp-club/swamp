@@ -150,7 +150,11 @@ async function lifecycleSetAction(
             repoContext.definitionRepo,
             repoContext.unifiedDataRepo,
           ),
-          { modelIdOrName: found.definition.id, state },
+          {
+            modelType: found.type,
+            modelId: found.definition.id,
+            state,
+          },
         ),
         createModelLifecycleSetRenderer(cliCtx.outputMode).handlers(),
       );

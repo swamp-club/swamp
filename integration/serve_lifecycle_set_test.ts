@@ -32,6 +32,8 @@ import { modelRegistry } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { requestServerResponse } from "../src/cli/remote_run.ts";
+import { createModelLifecycleCommand } from "../src/cli/commands/model_lifecycle.ts";
+import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import {
   createConnectionTeardown,
   handleMessage,
@@ -292,4 +294,91 @@ Deno.test({
       }
     });
   },
+});
+
+/** a behavior of a plain type sharing the lifecycle behavior's definition id */
+async function withTwin(
+  repo: ServeRepo,
+  gated: Gated,
+  fn: (plainType: ModelType) => Promise<void>,
+): Promise<void> {
+  const plainType = ModelType.create(
+    // sorts first, so a lookup by id alone reaches the twin
+    `@test/a-lifecycle-twin-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  modelRegistry.register({
+    type: plainType,
+    version: "2026.12.12.1",
+    methods: {
+      finish: {
+        description: "Finish",
+        arguments: z.object({}),
+        execute: () => Promise.resolve({}),
+      },
+    },
+  });
+  try {
+    const twin = Definition.create({
+      name: `twin-${crypto.randomUUID().slice(0, 8)}`,
+      type: plainType.normalized,
+    });
+    const definitions = repo.repoContext.definitionRepo;
+    await definitions.save(plainType, twin);
+    // save keeps ids unique, so the shared id comes from a copied file, as
+    // it would in a repository; the scans leave the id cache on the twin
+    const path = definitions.getPath(plainType, twin.id);
+    await Deno.writeTextFile(
+      path,
+      (await Deno.readTextFile(path)).replace(
+        `id: ${twin.id}`,
+        `id: ${gated.id}`,
+      ),
+    );
+    await definitions.findByNameGlobal(gated.name);
+    await definitions.findByNameGlobal(twin.name);
+    await fn(plainType);
+  } finally {
+    modelRegistry.invalidateType(plainType);
+  }
+}
+
+async function versionsUnder(repo: ServeRepo, type: ModelType, id: string) {
+  return (await repo.repoContext.unifiedDataRepo.listVersions(
+    type,
+    id,
+    "_lifecycle",
+  )).length;
+}
+
+Deno.test("serve lifecycle set: with one id under two types, it never writes under a type it did not authorize and lock", async () => {
+  await withGated(async (repo, gated) => {
+    await withTwin(repo, gated, async (plainType) => {
+      const frames = await sendRequest(
+        createServeCtx(repo, WRITER),
+        lifecycleSet(gated),
+      );
+      // findById(type, id) refuses when its id-only cache names the twin's
+      // file; once it scans the type instead, this becomes a write under gated
+      assertEquals(errorFrame(frames)?.error?.code, "not_found");
+      assertEquals(await versionsUnder(repo, gated.type, gated.id), 0);
+      assertEquals(await versionsUnder(repo, plainType, gated.id), 0);
+    });
+  });
+});
+
+Deno.test("cli lifecycle set: with one id under two types, the write lands only under the type it resolved and locked", async () => {
+  await initializeLogging({});
+  await withGated(async (repo, gated) => {
+    await withTwin(repo, gated, async (plainType) => {
+      await createModelLifecycleCommand("behavior").parse([
+        "set",
+        gated.name,
+        "done",
+        "--repo-dir",
+        repo.repoDir,
+      ]);
+      assertEquals(await versionsUnder(repo, gated.type, gated.id), 1);
+      assertEquals(await versionsUnder(repo, plainType, gated.id), 0);
+    });
+  });
 });

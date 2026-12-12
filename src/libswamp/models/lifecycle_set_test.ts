@@ -70,9 +70,12 @@ async function withBehavior(
   );
   const definition = Definition.create({ name: "change" });
   const definitions = {
-    findByNameGlobal: (name: string) =>
-      Promise.resolve(name === "change" ? { definition, type } : null),
-    findById: () => Promise.resolve(null),
+    findById: (asked: ModelType, id: string) =>
+      Promise.resolve(
+        asked.normalized === type.normalized && id === definition.id
+          ? definition
+          : null,
+      ),
   } as unknown as DefinitionRepository;
   const catalog = new CatalogStore(":memory:");
   try {
@@ -83,7 +86,8 @@ async function withBehavior(
     await fn((state) =>
       collect<ModelLifecycleSetEvent>(
         modelLifecycleSet(createLibSwampContext(), deps, {
-          modelIdOrName: "change",
+          modelType: type,
+          modelId: definition.id,
           state,
         }),
       )
@@ -126,7 +130,6 @@ Deno.test("modelLifecycleSet: refuses an unknown state and a type without a life
 Deno.test("modelLifecycleSet: a missing behavior is not found", async () => {
   await withBehavior(true, async () => {
     const definitions = {
-      findByNameGlobal: () => Promise.resolve(null),
       findById: () => Promise.resolve(null),
     } as unknown as DefinitionRepository;
     const catalog = new CatalogStore(":memory:");
@@ -138,7 +141,11 @@ Deno.test("modelLifecycleSet: a missing behavior is not found", async () => {
             definitions,
             new InMemoryUnifiedDataRepository(catalog),
           ),
-          { modelIdOrName: "ghost", state: "done" },
+          {
+            modelType: ModelType.create("@test/ghost"),
+            modelId: crypto.randomUUID(),
+            state: "done",
+          },
         ),
       );
       const error = events.find((e) => e.kind === "error");
@@ -147,4 +154,85 @@ Deno.test("modelLifecycleSet: a missing behavior is not found", async () => {
       catalog.close();
     }
   });
+});
+
+Deno.test("modelLifecycleSet: with one id under two types, it acts only on the type it was given", async () => {
+  const lifecycleType = ModelType.create(
+    `@test/collide-gated-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  const plainType = ModelType.create(
+    `@test/collide-plain-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  const methods = {
+    run: {
+      description: "Run",
+      arguments: z.object({}),
+      execute: () => Promise.resolve({}),
+    },
+  };
+  withMockedEnv({ SWAMP_EXPERIMENTAL_LIFECYCLES: "1" }, () => {
+    modelRegistry.register({
+      type: lifecycleType,
+      version: "2026.12.12.1",
+      methods,
+      lifecycle: {
+        states: ["draft", "done"],
+        initial: "draft",
+        final: ["done"],
+        transitions: { run: { from: ["draft"], to: "done" } },
+      },
+    });
+    modelRegistry.register({
+      type: plainType,
+      version: "2026.12.12.1",
+      methods,
+    });
+  });
+  const id = crypto.randomUUID();
+  const byType = new Map([
+    [lifecycleType.normalized, Definition.create({ id, name: "gated" })],
+    [plainType.normalized, Definition.create({ id, name: "plain" })],
+  ]);
+  const definitions = {
+    findById: (type: ModelType, asked: string) =>
+      Promise.resolve(
+        asked === id ? byType.get(type.normalized) ?? null : null,
+      ),
+  } as unknown as DefinitionRepository;
+  const catalog = new CatalogStore(":memory:");
+  const repo = new InMemoryUnifiedDataRepository(catalog);
+  const run = (modelType: ModelType) =>
+    collect<ModelLifecycleSetEvent>(
+      modelLifecycleSet(
+        createLibSwampContext(),
+        createModelLifecycleSetDeps(definitions, repo),
+        { modelType, modelId: id, state: "done" },
+      ),
+    );
+  try {
+    const set = (await run(lifecycleType)).find((e) => e.kind === "completed");
+    assertEquals(
+      set?.kind === "completed" && set.data.modelType,
+      lifecycleType.normalized,
+    );
+    const plain = (await run(plainType)).find((e) => e.kind === "error");
+    assertEquals(
+      plain?.kind === "error" && plain.error.code,
+      "lifecycle_absent",
+    );
+    const other = (await run(ModelType.create("@test/nobody"))).find((e) =>
+      e.kind === "error"
+    );
+    assertEquals(other?.kind === "error" && other.error.code, "not_found");
+
+    assertEquals(
+      (await repo.listVersions(lifecycleType, id, "_lifecycle")).length,
+      1,
+    );
+    assertEquals(await repo.listVersions(plainType, id, "_lifecycle"), []);
+  } finally {
+    modelRegistry.invalidateType(lifecycleType);
+    modelRegistry.invalidateType(plainType);
+    catalog.close();
+  }
 });

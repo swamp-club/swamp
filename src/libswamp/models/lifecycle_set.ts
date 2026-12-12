@@ -23,7 +23,8 @@ import { UserError } from "../../domain/errors.ts";
 import { resolveLifecycle } from "../../domain/models/lifecycle.ts";
 import { setLifecycleState } from "../../domain/models/lifecycle_store.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
-import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
+import type { ModelType } from "../../domain/models/model_type.ts";
+import type { DefinitionId } from "../../domain/definitions/definition.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import type { LibSwampContext } from "../context.ts";
 import { behaviorNotFound, type SwampError } from "../errors.ts";
@@ -47,8 +48,13 @@ export type ModelLifecycleSetEvent =
   | { kind: "completed"; data: ModelLifecycleSetData }
   | { kind: "error"; error: SwampError };
 
+/**
+ * the definition the caller authorized and locked, by type and id: an id can
+ * repeat across types, so it alone could reach another type's behavior
+ */
 export interface ModelLifecycleSetInput {
-  modelIdOrName: string;
+  modelType: ModelType;
+  modelId: string;
   state: string;
 }
 
@@ -73,19 +79,19 @@ export async function* modelLifecycleSet(
   yield* withUnitOfWork(ctx, () =>
     withGeneratorSpan(
       "swamp.model.lifecycle.set",
-      { "model.id_or_name": input.modelIdOrName },
+      { "model.id": input.modelId },
       (async function* () {
         yield { kind: "setting" };
 
-        const found = await findDefinitionByIdOrName(
-          deps.definitionRepo,
-          input.modelIdOrName,
+        const type = input.modelType;
+        const definition = await deps.definitionRepo.findById(
+          type,
+          input.modelId as DefinitionId,
         );
-        if (!found) {
-          yield { kind: "error", error: behaviorNotFound(input.modelIdOrName) };
+        if (!definition) {
+          yield { kind: "error", error: behaviorNotFound(input.modelId) };
           return;
         }
-        const { definition, type } = found;
         await modelRegistry.ensureTypeLoaded(type);
         const modelDef = modelRegistry.get(type);
         const resolved = modelDef ? resolveLifecycle(modelDef) : undefined;
