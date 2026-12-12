@@ -71,8 +71,7 @@ resource keeps its full history.
 `_lifecycle` and `_lifecycle_intent` are reserved for a behavior whose type has
 a lifecycle. Its methods cannot write them, `data rename` refuses them, and a
 batch delete leaves them out. `data delete` refuses `_lifecycle` but may delete
-`_lifecycle_intent`, which clears a lost-transition refusal until `behavior
-lifecycle set` exists. Any other behavior can use these names as before.
+`_lifecycle_intent`, which clears a lost-transition refusal. Any other behavior can use these names as before.
 
 `lifecycleOwner` is the normalized type, or the extension, whose lifecycle wrote
 the record.
@@ -115,31 +114,46 @@ stands.
 
 Before a transitioning method body runs, swamp writes a `_lifecycle_intent`
 under the behavior lock: the run's id, the method, and its `from` and `to`. The
-record the run writes carries the same id. When the body did not complete, the
-intent is written again as settled, because the state did not move. A body
-counts as not completed when it threw locally, when a worker reported that it
-failed, or when the step was withdrawn before it ran. Any other error, such as a
-dropped connection after dispatch, leaves the intent unsettled, because the
-body may have run. A nested run on the same behavior that fails puts back the
-intent of the run it interrupted, whose own body is still running.
+record the run writes carries the same id. When the body threw or never ran,
+the intent is written again as settled, because the state did not move. A
+failure after the body returned, such as a failed record write, leaves it
+unsettled. A nested run on the same behavior that fails puts back the intent of
+the run it interrupted, whose own body is still running.
 
 The gate refuses a mutating run with `lifecycle_transition_lost` when the latest
 intent is unsettled, no record carries its run id, and that run is not still
-running in this process. That is a run whose body succeeded but whose record
-was never written: the process stopped, or the record write failed. The work
-is not run again until `behavior lifecycle set` names the real state, or the
-intent is deleted.
+running in this process. That is a run whose body returned but whose record was
+never written: the process stopped, or the record write failed. The work is not
+run again until `behavior lifecycle set` names the real state, or the intent is
+deleted.
 
-On a v3 datastore a remote worker's writes commit before the orchestrator's unit
-does, so an intent in that unit cannot record a worker that finished and then
-lost its orchestrator. A remote step with a `to` is refused there with
-`lifecycle_remote_unsupported`, before dispatch. Locally on v3 the intent, the
-data and the record commit together, so nothing can be lost.
+The record is written last, after the run's output is marked succeeded and a
+`delete` method's deletion markers are written, so a failed record write leaves
+those in place.
+
+A remote step whose method has a `to` is refused before dispatch with
+`lifecycle_remote_unsupported`, on every datastore. The orchestrator cannot tell
+whether a worker started a body that failed to report back, so it could neither
+settle nor keep the intent truthfully. A remote step whose method has no `to`,
+and a `read` or `list` method, run remotely as before.
 
 A run of a mutating method with a `to` reads the intent and writes it, and
-writes it again only when the body fails. A mutating method with no `to` reads
+writes it again only when the body threw. A mutating method with no `to` reads
 the intent. A `read` or `list` method, and a type without a lifecycle, read and
 write nothing extra.
+
+## Known limits
+
+Each of these fails closed: the next run is refused rather than repeated.
+
+- A transitioning remote step is refused. Supporting it needs a record of the
+  dispatch that the worker acknowledges before the body runs.
+- A `swamp` subprocess that runs a mutating method on the same behavior, from
+  inside a transitioning method, is refused as a lost transition. Runs in
+  flight are known only within one process.
+- A nested run on the same behavior that fails after its body returned leaves
+  its own intent unsettled. The enclosing run's record then carries a different
+  run id, so the next run is refused.
 
 ## Setting state by hand
 

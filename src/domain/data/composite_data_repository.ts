@@ -62,10 +62,6 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     this.loadGuard = persistent.loadGuard;
   }
 
-  commitsInUnitOfWork(): boolean {
-    return this.persistent.commitsInUnitOfWork?.() ?? false;
-  }
-
   resolveResourceSizePolicy(): Promise<ResourceSizePolicy> {
     return this.persistent.resolveResourceSizePolicy?.() ??
       Promise.resolve(ResourceSizePolicy.DEFAULT);

@@ -52,7 +52,6 @@ interface Harness {
   caller: ModelType;
 }
 
-/** a lifecycle type @test/change, and a caller type that runs it with runModel */
 async function withHarness(fn: (h: Harness) => Promise<void>): Promise<void> {
   const dir = await Deno.makeTempDir({ prefix: "swamp-lifecycle-transition-" });
   const id = crypto.randomUUID().slice(0, 8);
@@ -144,7 +143,6 @@ async function withRepo<T>(
   }
 }
 
-/** every stored _lifecycle version of the change behavior, oldest first */
 async function transitions(h: Harness): Promise<Array<[unknown, unknown]>> {
   return await withRepo(h.dir, async (repo) => {
     const found = await repo.definitionRepo.findByNameGlobal("change");

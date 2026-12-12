@@ -65,7 +65,6 @@ import {
   unmetPlacement,
 } from "../domain/remote/scheduler.ts";
 import {
-  markRemoteBodyFailed,
   type RemoteStepRequest,
   type RemoteStepResult,
   withRemoteOutputs,
@@ -1211,12 +1210,12 @@ export class DispatchService {
         // code scrubbed like the message
         const message = scrub(result.error ?? "Remote execution failed");
         throw withRemoteOutputs(
-          markRemoteBodyFailed(markErrorPaths(
+          markErrorPaths(
             result.errorCode !== undefined
               ? new UserError(message, scrub(result.errorCode))
               : new Error(message),
             result.errorPaths ?? [],
-          )),
+          ),
           result.outputs,
         );
       }

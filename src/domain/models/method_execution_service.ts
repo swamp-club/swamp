@@ -17,10 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import {
-  isRemoteBodyFailure,
-  StepWithdrawnError,
-} from "../remote/remote_dispatch.ts";
+import { StepWithdrawnError } from "../remote/remote_dispatch.ts";
 import { basename } from "@std/path";
 import type { z } from "zod";
 import {
@@ -98,10 +95,11 @@ import { CONTROL_PLANE_STORED_TYPES } from "./control_plane_types.ts";
 import {
   decideTransition,
   LIFECYCLE_ERROR_CODES,
+  LIFECYCLE_INTENT_NAME,
   type LifecycleIntent,
   lifecycleRefusal,
   lostTransitionRefusal,
-  remoteOnUnitDatastoreRefusal,
+  remoteTransitionRefusal,
   resolveLifecycle,
   unreadableRecordRefusal,
 } from "./lifecycle.ts";
@@ -1045,11 +1043,10 @@ async function gateLifecycle(
     return undefined;
   }
 
-  // a worker's writes commit before this run's unit does, so an intent in that
-  // unit could not record a run that died after them
-  const remote = context.placement && hasPlacement(context.placement);
-  if (remote && context.dataRepository.commitsInUnitOfWork?.()) {
-    throw remoteOnUnitDatastoreRefusal(subject);
+  // the orchestrator cannot tell whether a worker started a body that failed
+  // to report, so it could neither settle nor keep the intent truthfully
+  if (context.placement && hasPlacement(context.placement)) {
+    throw remoteTransitionRefusal(subject);
   }
 
   return {
@@ -1083,8 +1080,8 @@ async function beginLifecycleRun(run: LifecycleRun): Promise<void> {
 }
 
 /**
- * only for a body that did not complete: its state did not move; a nested run
- * puts back the live run it interrupted, whose own body may still succeed
+ * only for a body that threw or never ran: its state did not move; a nested
+ * run puts back the live run it interrupted, whose own body may still succeed
  */
 async function settleLifecycleRun(
   run: LifecycleRun,
@@ -1113,14 +1110,14 @@ async function settleLifecycleRun(
   }
 }
 
-/** the body may have run, so the intent stays and the next run is refused */
+/** the body returned, so the intent stays and the next run is refused */
 function abandonLifecycleRun(
   run: LifecycleRun,
   logger: MethodContext["logger"],
 ): void {
   clearRunInFlight(run.runId);
   logger
-    .warn`${run.subject.method} on ${run.subject.behavior} failed after its body may have run, so its next run is refused as a lost transition`;
+    .warn`${run.subject.method} on ${run.subject.behavior} failed after its body returned, so its next run is refused as a lost transition`;
 }
 
 /**
@@ -1153,7 +1150,8 @@ async function recordLifecycleTransition(
           `its transition to "${run.to}" could not be recorded: ${
             error instanceof Error ? error.message : String(error)
           }. Its next run is refused until the state is set with ` +
-          `"behavior lifecycle set".`,
+          `"behavior lifecycle set", or until its ${LIFECYCLE_INTENT_NAME} ` +
+          `data is deleted with "swamp data delete".`,
         LIFECYCLE_ERROR_CODES.transitionLost,
       );
     }
@@ -2384,8 +2382,8 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
       if (lifecycleRun) {
         await beginLifecycleRun(lifecycleRun);
       }
-      // set only where the error proves the body did not complete
-      let bodyDidNotComplete = false;
+      // set once the body returned; a later failure must not settle the intent
+      let bodyReturned = false;
 
       try {
         if (isRemotePlacement) {
@@ -2424,7 +2422,6 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           !modelRegistry.isInternal(context.modelType)
         ) {
           const cleared = context.clearedPlacement ?? [];
-          bodyDidNotComplete = true;
           throw wordedUserError(
             wordedText((w) =>
               cleared.length > 0
@@ -2446,14 +2443,17 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
             {
               // the run's one parse of the arguments happens in #execute, which
               // calls the caller's hook before the method body
-              execute: (definition, method, context) =>
-                this.#execute(
+              execute: async (definition, method, context) => {
+                const returned = await this.#execute(
                   definition,
                   method,
                   context,
                   options.onArgumentsValidated,
                   options.unreadReferences,
-                ),
+                );
+                bodyReturned = true;
+                return returned;
+              },
             },
             currentDefinition,
             method,
@@ -2481,7 +2481,6 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           currentHandles = collectPersistedHandles(executionResult.outputs);
 
           if (executionResult.status === "error") {
-            bodyDidNotComplete = true;
             // a coded UserError comes back as one, so a failed workflow step
             // records its code
             const message = executionResult.error ?? "Method execution failed";
@@ -2503,13 +2502,10 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         }
       } catch (error) {
         if (lifecycleRun) {
-          if (
-            bodyDidNotComplete || error instanceof StepWithdrawnError ||
-            isRemoteBodyFailure(error)
-          ) {
-            await settleLifecycleRun(lifecycleRun, context.logger);
-          } else {
+          if (bodyReturned) {
             abandonLifecycleRun(lifecycleRun, context.logger);
+          } else {
+            await settleLifecycleRun(lifecycleRun, context.logger);
           }
         }
         // a failed run's writes stay on disk, and the next run writes version 2
@@ -2533,10 +2529,8 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
       }
 
       warnOnSpecNameClash(context, currentHandles);
-
-      if (lifecycleRun) {
-        await recordLifecycleTransition(lifecycleRun, context.logger);
-      }
+      // nested runs happen only inside the body, so the mark ends with it
+      if (lifecycleRun) clearRunInFlight(lifecycleRun.runId);
 
       const storedArtifacts: DataArtifactRef[] = currentHandles.map((h) => ({
         dataId: h.dataId,
@@ -2550,7 +2544,11 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           output.addDataArtifact(artifact);
         }
         output.markSucceeded();
-        await context.outputRepository.save(modelDef.type, methodName, output);
+        await context.outputRepository.save(
+          modelDef.type,
+          methodName,
+          output,
+        );
       }
 
       // mark only declared resource data; markers keep the last known active
@@ -2649,6 +2647,12 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
             }
           }
         }
+      }
+
+      // last, so a failed record write leaves the output finalized and the
+      // deletion markers written
+      if (lifecycleRun) {
+        await recordLifecycleTransition(lifecycleRun, context.logger);
       }
 
       return {

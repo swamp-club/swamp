@@ -43,7 +43,6 @@ interface Behavior {
   name: string;
 }
 
-/** a lifecycle type and a plain one, each with one behavior and one store */
 async function withBehaviors(
   fn: (ctx: {
     gated: Behavior;

@@ -156,8 +156,7 @@ export class DataDeleteService {
     }
     const { definition, type: modelType } = lookup;
     refuseIntegrationRecord(modelType);
-    // the intent may be deleted: until behavior lifecycle set exists it is the
-    // only way to clear a lost transition
+    // the intent stays deletable: it is how a lost transition is cleared
     if (
       dataName !== LIFECYCLE_INTENT_NAME &&
       await typeReservesLifecycleName(modelType, dataName)
@@ -226,8 +225,7 @@ export class DataDeleteService {
     }
     const { definition, type: modelType } = lookup;
     refuseIntegrationRecord(modelType);
-    // the intent may be deleted: until behavior lifecycle set exists it is the
-    // only way to clear a lost transition
+    // the intent stays deletable: it is how a lost transition is cleared
     if (
       dataName !== LIFECYCLE_INTENT_NAME &&
       await typeReservesLifecycleName(modelType, dataName)
@@ -292,8 +290,7 @@ export class DataDeleteService {
       modelType,
       definition.id,
     );
-    // a lifecycle's own records are left out of a batch, as a single delete
-    // refuses them
+    // a lifecycle's own records are left out of a batch
     const keepsLifecycle =
       allData.some((d) => isLifecycleReservedName(d.name)) &&
       await typeReservesLifecycleName(modelType, "_lifecycle");

@@ -198,12 +198,6 @@ export interface UnifiedDataRepository {
    */
   readonly fetchForeignContent?: ForeignContentFetcher;
 
-  /**
-   * true when writes commit only with the run's unit of work (v3), so a write
-   * made now is not durable until that unit ends; absent means false
-   */
-  commitsInUnitOfWork?(): boolean;
-
   /** decoders of stored content consult it; absent means the default guard */
   readonly loadGuard?: ResourceLoadGuard;
 

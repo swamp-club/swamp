@@ -405,13 +405,11 @@ export function lostTransitionRefusal(
   );
 }
 
-export function remoteOnUnitDatastoreRefusal(
-  subject: RefusalSubject,
-): UserError {
+export function remoteTransitionRefusal(subject: RefusalSubject): UserError {
   return new UserError(
     `Method "${subject.method}" on "${subject.behavior}" moves its lifecycle ` +
-      `state and cannot run with remote placement on this datastore yet: a ` +
-      `lost transition could not be detected there. Run it without placement.`,
+      `state and cannot run with remote placement yet: a lost transition ` +
+      `could not be detected for a remote step. Run it without placement.`,
     LIFECYCLE_ERROR_CODES.remoteUnsupported,
   );
 }
