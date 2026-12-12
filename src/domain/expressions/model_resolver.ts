@@ -1104,9 +1104,10 @@ export class ModelResolver {
         }
         return { type: found.type, modelId: found.definition.id };
       },
+      // getOrLoad loads every extension when the lazy index does not know the
+      // type yet, so a repo extension type is never mistaken for unloaded
       lifecycleOf: async (type) => {
-        await modelRegistry.ensureTypeLoaded(type);
-        const def = modelRegistry.get(type);
+        const def = await modelRegistry.getOrLoad(type);
         if (!def) return "unloaded";
         return resolveLifecycle(def) ?? "none";
       },
