@@ -92,6 +92,15 @@ import {
 } from "../data/resource_load_guard.ts";
 import { describeByteCount } from "../data/resource_size_policy.ts";
 import { CONTROL_PLANE_STORED_TYPES } from "./control_plane_types.ts";
+import {
+  decideTransition,
+  LIFECYCLE_RECORD_NAME,
+  type LifecycleRecord,
+  LifecycleRecordSchema,
+  lifecycleRefusal,
+  resolveLifecycle,
+  unreadableRecordRefusal,
+} from "./lifecycle.ts";
 import type { ExecutionOutput } from "./execution_envelope.ts";
 import { InProcessExecutor } from "./in_process_executor.ts";
 import {
@@ -958,6 +967,46 @@ function keysHoldingSentinels(
   return keys;
 }
 
+/** a type without a lifecycle, and a read or list method, read nothing here */
+// execute() and executeDispatched() are ungated: they run below executeWorkflow or on a worker after serve gated the step
+async function gateLifecycle(
+  definition: Definition,
+  modelDef: ModelDefinition,
+  method: MethodDefinition,
+  methodName: string,
+  context: MethodContext,
+): Promise<void> {
+  const resolved = resolveLifecycle(modelDef);
+  if (resolved === undefined) return;
+  const kind = inferMethodKind(methodName, method);
+  if (!isMutatingKind(kind)) return;
+
+  const subject = { behavior: definition.name, method: methodName };
+  const bytes = await context.dataRepository.getContent(
+    context.modelType,
+    definition.id,
+    LIFECYCLE_RECORD_NAME,
+  );
+  let record: LifecycleRecord | undefined;
+  if (bytes !== null) {
+    let stored: unknown;
+    try {
+      stored = JSON.parse(new TextDecoder().decode(bytes));
+    } catch {
+      throw unreadableRecordRefusal(subject);
+    }
+    const parsed = LifecycleRecordSchema.safeParse(stored);
+    if (!parsed.success) throw unreadableRecordRefusal(subject);
+    record = parsed.data;
+  }
+
+  const refusal = lifecycleRefusal(
+    decideTransition({ resolved, record, method: methodName, kind }),
+    subject,
+  );
+  if (refusal) throw refusal;
+}
+
 export class DefaultMethodExecutionService implements MethodExecutionService {
   private readonly dataOutputValidationService =
     new DataOutputValidationService();
@@ -1713,6 +1762,10 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         runtimeTags: context.runtimeTags,
         dataOutputOverrides: context.dataOutputOverrides,
       });
+
+      // callers hold the behavior lock around this call, so the state read
+      // here cannot be stale; it precedes the upgrade save, dispatch and checks
+      await gateLifecycle(definition, modelDef, method, methodName, context);
 
       const upgradeService = new DefinitionUpgradeService();
       const upgradeResult = upgradeService.upgrade(definition, modelDef);

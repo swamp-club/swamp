@@ -1,7 +1,7 @@
 ---
 audience: maintainer, extension-author
 enables: [behaviors, workflows]
-last-verified: 2026-12-12 @ 56c3c25d
+last-verified: 2026-12-12 @ 707f122e
 ---
 
 # Lifecycles
@@ -14,11 +14,14 @@ as versioned data. There is no new primitive, extension kind or store.
 ## Status
 
 A type may declare a lifecycle, under the flag. Registration validates it and
-refuses an invalid one with `lifecycle_invalid`, listing every issue. Nothing
-enforces it yet: there is no gate and no state write, so a lifecycle that
-registers has no effect on runs. Everything else on this page is planned. The
-module is `src/domain/models/lifecycle.ts`, and registration is
-`ModelRegistry.register` in `src/domain/models/model.ts`.
+refuses an invalid one with `lifecycle_invalid`, listing every issue. The gate
+is enforced: a mutating method run from the wrong state is refused. No
+transition is written yet, so every behavior of a lifecycle type stays in
+`initial` unless its `_lifecycle` record already exists. Everything else on this
+page is planned. The module is `src/domain/models/lifecycle.ts`, registration is
+`ModelRegistry.register` in `src/domain/models/model.ts`, and the gate is in
+`MethodExecutionService.executeWorkflow` in
+`src/domain/models/method_execution_service.ts`.
 
 ## The lifecycle block
 
@@ -82,6 +85,11 @@ The gate decides each method run.
 
 The gate runs after the behavior lock is taken, before pre-flight checks and
 before a step is sent to a remote worker. Skip-check flags do not bypass it.
+Every caller holds the behavior lock around `executeWorkflow`, so the gate reads
+the latest `_lifecycle` record under it. A type without a lifecycle, and a
+`read` or `list` method, read nothing. A record that does not parse is refused
+with `lifecycle_changed`. The worker's dispatched run is not gated again,
+because serve gated the step before dispatch.
 
 ## The transition write
 

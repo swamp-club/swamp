@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { z } from "zod";
+import { UserError } from "../errors.ts";
 import { isMutatingKind, type MethodKind } from "./model.ts";
 import type { ModelType } from "./model_type.ts";
 
@@ -67,6 +68,17 @@ export interface LifecycleRecord {
   lifecycleOwner: string;
   transitionedAt: string;
 }
+
+/** the stored record is repo data, so its shape is checked before it decides */
+export const LifecycleRecordSchema = z.object({
+  state: z.string().min(1),
+  previousState: z.string().nullable(),
+  method: z.string().nullable(),
+  lifecycleOwner: z.string().min(1),
+  transitionedAt: z.string(),
+});
+
+export const LIFECYCLE_RECORD_NAME = "_lifecycle";
 
 export const LIFECYCLE_ERROR_CODES = {
   wrongState: "wrong_state",
@@ -281,4 +293,55 @@ export function decideTransition(input: GateInput): GateDecision {
   return transition.to === undefined
     ? { outcome: "allowed", from: state }
     : { outcome: "allowed", from: state, to: transition.to };
+}
+
+export interface RefusalSubject {
+  behavior: string;
+  method: string;
+}
+
+function describeAllowed(allowed: AllowedMethod[]): string {
+  if (allowed.length === 0) return "No method runs from this state.";
+  const names = allowed.map((a) =>
+    a.to === undefined ? a.method : `${a.method} (to "${a.to}")`
+  );
+  return `Methods allowed from it: ${names.join(", ")}.`;
+}
+
+/** undefined when the decision allows the run */
+export function lifecycleRefusal(
+  decision: GateDecision,
+  subject: RefusalSubject,
+): UserError | undefined {
+  switch (decision.outcome) {
+    case "allowed":
+      return undefined;
+    case "wrong_state":
+      return new UserError(
+        `Method "${subject.method}" cannot run on "${subject.behavior}" ` +
+          `in state "${decision.state}". ${
+            describeAllowed(decision.allowedMethods)
+          }`,
+        LIFECYCLE_ERROR_CODES.wrongState,
+      );
+    case "lifecycle_changed":
+      return new UserError(
+        decision.reason === "state_missing"
+          ? `"${subject.behavior}" is recorded in state "${decision.state}", ` +
+            `which its lifecycle no longer has.`
+          : `"${subject.behavior}" was recorded by the lifecycle of ` +
+            `"${decision.recordedOwner}", but the lifecycle of ` +
+            `"${decision.resolvedOwner}" applies now.`,
+        LIFECYCLE_ERROR_CODES.lifecycleChanged,
+      );
+  }
+}
+
+/** a stored record that does not parse is refused like a changed lifecycle */
+export function unreadableRecordRefusal(subject: RefusalSubject): UserError {
+  return new UserError(
+    `"${subject.behavior}" has a ${LIFECYCLE_RECORD_NAME} record swamp cannot ` +
+      `read, so method "${subject.method}" is refused.`,
+    LIFECYCLE_ERROR_CODES.lifecycleChanged,
+  );
 }
