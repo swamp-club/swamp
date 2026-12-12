@@ -19,7 +19,7 @@
 
 import { z } from "zod";
 import { UserError } from "../errors.ts";
-import { isMutatingKind, type MethodKind } from "./model.ts";
+import { isMutatingKind, type MethodKind, modelRegistry } from "./model.ts";
 import type { ModelType } from "./model_type.ts";
 
 export const LIFECYCLES_GATE_VARIABLE = "SWAMP_EXPERIMENTAL_LIFECYCLES";
@@ -67,6 +67,8 @@ export interface LifecycleRecord {
   method: string | null;
   lifecycleOwner: string;
   transitionedAt: string;
+  /** the run that wrote it; absent when set by hand */
+  runId?: string;
 }
 
 /** the stored record is repo data, so its shape is checked before it decides */
@@ -76,14 +78,55 @@ export const LifecycleRecordSchema = z.object({
   method: z.string().nullable(),
   lifecycleOwner: z.string().min(1),
   transitionedAt: z.string(),
+  runId: z.string().min(1).optional(),
 });
 
 export const LIFECYCLE_RECORD_NAME = "_lifecycle";
+export const LIFECYCLE_INTENT_NAME = "_lifecycle_intent";
+
+/** names swamp writes for a behavior whose type has a lifecycle */
+export function isLifecycleReservedName(name: string): boolean {
+  return name === LIFECYCLE_RECORD_NAME || name === LIFECYCLE_INTENT_NAME;
+}
+
+/** loads the type only for a reserved name, so other names cost nothing */
+export async function typeReservesLifecycleName(
+  type: ModelType,
+  name: string,
+): Promise<boolean> {
+  if (!isLifecycleReservedName(name)) return false;
+  await modelRegistry.ensureTypeLoaded(type);
+  return modelRegistry.get(type)?.lifecycle !== undefined;
+}
+
+export function lifecycleNameRefusal(name: string, type: ModelType): Error {
+  return new UserError(
+    `Data "${name}" is the lifecycle record of a ${type.normalized} ` +
+      `behavior: swamp keeps it, so it cannot be changed this way.`,
+  );
+}
+
+/**
+ * written under the lock before a transitioning method body runs; an unsettled
+ * intent no record answers is a run that stopped before its transition
+ */
+export const LifecycleIntentSchema = z.object({
+  runId: z.string().min(1),
+  method: z.string().min(1),
+  from: z.string().min(1),
+  to: z.string().min(1),
+  startedAt: z.string(),
+  settled: z.boolean(),
+});
+
+export type LifecycleIntent = z.infer<typeof LifecycleIntentSchema>;
 
 export const LIFECYCLE_ERROR_CODES = {
   wrongState: "wrong_state",
   lifecycleChanged: "lifecycle_changed",
   lifecycleInvalid: "lifecycle_invalid",
+  transitionLost: "lifecycle_transition_lost",
+  remoteUnsupported: "lifecycle_remote_unsupported",
 } as const;
 
 export type LifecycleIssueCode =
@@ -343,5 +386,30 @@ export function unreadableRecordRefusal(subject: RefusalSubject): UserError {
     `"${subject.behavior}" has a ${LIFECYCLE_RECORD_NAME} record swamp cannot ` +
       `read, so method "${subject.method}" is refused.`,
     LIFECYCLE_ERROR_CODES.lifecycleChanged,
+  );
+}
+
+export function lostTransitionRefusal(
+  subject: RefusalSubject,
+  intent: LifecycleIntent,
+): UserError {
+  return new UserError(
+    `"${subject.behavior}" has a lost transition: method "${intent.method}" ` +
+      `started at ${intent.startedAt} to move it from "${intent.from}" to ` +
+      `"${intent.to}", but its transition was never recorded. Method ` +
+      `"${subject.method}" is refused so that work is not run again. Set the ` +
+      `state the behavior is really in with "behavior lifecycle set", or ` +
+      `clear this check by deleting its ${LIFECYCLE_INTENT_NAME} data with ` +
+      `"swamp data delete".`,
+    LIFECYCLE_ERROR_CODES.transitionLost,
+  );
+}
+
+export function remoteTransitionRefusal(subject: RefusalSubject): UserError {
+  return new UserError(
+    `Method "${subject.method}" on "${subject.behavior}" moves its lifecycle ` +
+      `state and cannot run with remote placement yet: a lost transition ` +
+      `could not be detected for a remote step. Run it without placement.`,
+    LIFECYCLE_ERROR_CODES.remoteUnsupported,
   );
 }

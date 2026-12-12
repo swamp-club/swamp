@@ -1,7 +1,7 @@
 ---
 audience: maintainer, extension-author
 enables: [behaviors, workflows]
-last-verified: 2026-12-12 @ 707f122e
+last-verified: 2026-12-12 @ d5fce724
 ---
 
 # Lifecycles
@@ -15,12 +15,12 @@ as versioned data. There is no new primitive, extension kind or store.
 
 A type may declare a lifecycle, under the flag. Registration validates it and
 refuses an invalid one with `lifecycle_invalid`, listing every issue. The gate
-is enforced: a mutating method run from the wrong state is refused. No
-transition is written yet, so every behavior of a lifecycle type stays in
-`initial` unless its `_lifecycle` record already exists. Everything else on this
-page is planned. The module is `src/domain/models/lifecycle.ts`, registration is
-`ModelRegistry.register` in `src/domain/models/model.ts`, and the gate is in
-`MethodExecutionService.executeWorkflow` in
+refuses a mutating method run from the wrong state, and each successful
+transition is recorded. A lost transition refuses the next run. `behavior
+lifecycle set`, the read surfaces and attached lifecycles are planned. The
+module is `src/domain/models/lifecycle.ts`, registration is
+`ModelRegistry.register` in `src/domain/models/model.ts`, and the gate and the
+transition write are in `MethodExecutionService.executeWorkflow` in
 `src/domain/models/method_execution_service.ts`.
 
 ## The lifecycle block
@@ -63,9 +63,16 @@ behavior out of an end state.
 ## The record
 
 Each transition writes a version of the reserved `_lifecycle` resource with
-these fields: `state`, `previousState`, `method`, `lifecycleOwner` and
-`transitionedAt`. `method` is null when the state was set by hand. With no
-record, the behavior is in `initial`. The resource keeps its full history.
+these fields: `state`, `previousState`, `method`, `lifecycleOwner`,
+`transitionedAt` and `runId`. `method` is null, and `runId` absent, when the
+state was set by hand. With no record, the behavior is in `initial`. The
+resource keeps its full history.
+
+`_lifecycle` and `_lifecycle_intent` are reserved for a behavior whose type has
+a lifecycle. Its methods cannot write them, `data rename` refuses them, and a
+batch delete leaves them out. `data delete` refuses `_lifecycle` but may delete
+`_lifecycle_intent`, which clears a lost-transition refusal. Any other
+behavior can use these names as before.
 
 `lifecycleOwner` is the normalized type, or the extension, whose lifecycle wrote
 the record.
@@ -95,12 +102,66 @@ because serve gated the step before dispatch.
 
 After a successful run, swamp writes one record if the transition has a `to`.
 A transition with `to` always writes a new version, even to the same state. A
-failed run writes nothing.
+failed run writes nothing. The record joins the run's unit of work, so on a v3
+datastore it commits with the run's data.
 
-The data write and the record write are separate on most datastores. On every
-datastore and placement, a run is refused when a successful transitioning run
-is newer than the last `_lifecycle` record. `behavior lifecycle set` fixes it.
-On a v3 datastore the record is also written in the run's commit.
+If a nested run on the same behavior recorded a transition while this run's
+body ran, this run writes nothing and logs a warning. The nested transition
+stands.
+
+## Lost transitions
+
+Before a transitioning method body runs, swamp writes a `_lifecycle_intent`
+under the behavior lock: the run's id, the method, and its `from` and `to`. The
+record the run writes carries the same id. When the body threw or never ran,
+the intent is written again as settled, because the state did not move. A
+failure after the body returned, such as a failed record write, leaves it
+unsettled. A nested run on the same behavior that fails puts back the intent of
+the run it interrupted, whose own body is still running.
+
+The gate refuses a mutating run with `lifecycle_transition_lost` when the latest
+intent is unsettled, no record carries its run id, and that run is not still
+running in this process. That is a run whose body returned but whose record was
+never written: the process stopped, or the record write failed. The work is not
+run again until `behavior lifecycle set` names the real state, or the intent is
+deleted.
+
+The record is written last, after the run's output is marked succeeded and a
+`delete` method's deletion markers are written, so a failed record write leaves
+those in place.
+
+A remote step whose method has a `to` is refused before dispatch with
+`lifecycle_remote_unsupported`, on every datastore. The orchestrator cannot tell
+whether a worker started a body that failed to report back, so it could neither
+settle nor keep the intent truthfully. A remote step whose method has no `to`,
+and a `read` or `list` method, run remotely as before.
+
+A run of a mutating method with a `to` reads the intent and writes it, and
+writes it again only when the body threw. A mutating method with no `to` reads
+the intent. A `read` or `list` method, and a type without a lifecycle, read and
+write nothing extra.
+
+## Known limits
+
+Each of these fails closed: the next run is refused rather than repeated.
+
+- A transitioning remote step is refused. Supporting it needs a record of the
+  dispatch that the worker acknowledges before the body runs.
+- A `swamp` subprocess that runs a mutating method on the same behavior, from
+  inside a transitioning method, is refused as a lost transition. Runs in
+  flight are known only within one process.
+- A nested run on the same behavior that fails after its body returned leaves
+  its own intent unsettled. The enclosing run's record then carries a different
+  run id, so the next run is refused.
+- Two nested runs on the same behavior started together, such as a body that
+  awaits two `runModel` calls on itself at once, both pass the gate from the
+  same state. One records its transition and the next run is refused.
+
+One limit does not fail closed. On a v3 datastore the intent joins the run's
+unit of work, so it is not durable before the body runs. A crash mid-body
+persists neither the intent nor the run's data, and the next run is allowed,
+so it can repeat the body's external side effects without a lost-transition
+refusal. Lifecycles do not leave the experimental flag until this is fixed.
 
 ## Setting state by hand
 
@@ -139,5 +200,7 @@ expression uses it.
 A method names one target state in v1. A method with several outcomes is split
 into one method per outcome.
 
-The newer-run refusal holds on every datastore and on remote workers, where the
-data and the record cannot share one write.
+An intent marker detects a lost transition without reading run history. The
+per-run output record could serve, but reading it scans every output of the
+type, and outputs expire with their method's retention, which would let a lost
+transition through once its evidence was collected.

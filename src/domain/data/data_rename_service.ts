@@ -30,6 +30,10 @@ import {
   findDefinitionByIdOrName,
 } from "../models/model_lookup.ts";
 import { wordedError, wordedText } from "../behavior_wording.ts";
+import {
+  lifecycleNameRefusal,
+  typeReservesLifecycleName,
+} from "../models/lifecycle.ts";
 import type { ModelRefOptions } from "./data_delete_service.ts";
 
 export interface RenameResult {
@@ -84,6 +88,11 @@ export class DataRenameService {
     }
     if (isPolicyReleaseModelType(modelType.normalized)) {
       throw new Error(POLICY_RELEASE_SERVE_ONLY);
+    }
+    for (const name of [oldName, newName]) {
+      if (await typeReservesLifecycleName(modelType, name)) {
+        throw lifecycleNameRefusal(name, modelType);
+      }
     }
 
     const renameResult = await this.dataRepo.rename(
