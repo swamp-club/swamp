@@ -632,7 +632,9 @@ A behavior's lifecycle state (see [lifecycles](lifecycles.md)):
 - the latest `_lifecycle` record's `state`;
 - the lifecycle's `initial` state before the first transition, so a check for
   the initial state needs no `null` case;
-- `null` when the behavior's type declares no lifecycle;
+- `null` when the behavior's type declares no lifecycle, and an evaluation
+  error naming the behavior and its type when that type cannot be loaded (its
+  extension is not installed), since `null` would claim it has none;
 - an evaluation error naming the record when it cannot be read, never a
   guessed state;
 - the gate's `lifecycle_changed` refusal, as an evaluation error, for a record
@@ -649,15 +651,16 @@ steps:
 
 The argument is a definition name in this repository, as for a plain
 `data.latest()` name; an id, a `namespace:` or `*:` name and an unknown name are
-errors. Unlike `data.latest()`, it finds behaviors made by direct type
-execution, which carry lifecycles too; control-plane behaviors are not found. It
-reads only when an expression calls it, one `_lifecycle` read per call, so
-building either expression context and evaluating expressions that do not call
-it read nothing more. It is asynchronous, like `data.latest`, so the synchronous
-evaluator (for example `forEach.in`) refuses it. Expression analysis treats it
-as `data.latest`: serve's step-target authorization counts
-`data.lifecycleState('x')` as a read of `x`'s data, and it orders a step after
-the steps that run `x`.
+errors. A name that several behaviors share across types resolves to the first
+one found, as the gate and `behavior get` resolve it. Unlike `data.latest()`, it
+finds behaviors made by direct type execution, which carry lifecycles too;
+control-plane behaviors are not found. It reads only when an expression calls
+it, one `_lifecycle` read per call, so building either expression context and
+evaluating expressions that do not call it read nothing more. It is
+asynchronous, like `data.latest`, so the synchronous evaluator (for example
+`forEach.in`) refuses it. Expression analysis treats it as `data.latest`:
+serve's step-target authorization counts `data.lifecycleState('x')` as a read of
+`x`'s data, and it orders a step after the steps that run `x`.
 
 ### Step-output deferral in workflows
 

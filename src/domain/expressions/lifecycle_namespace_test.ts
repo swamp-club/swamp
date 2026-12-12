@@ -102,6 +102,7 @@ function registerType(withLifecycle: boolean): ModelType {
 
 interface World {
   resolver: ModelResolver;
+  defRepo: YamlDefinitionRepository;
   dataRepo: FileSystemUnifiedDataRepository;
   defCalls: Call[];
   dataCalls: Call[];
@@ -135,6 +136,7 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
     });
     await fn({
       resolver,
+      defRepo,
       dataRepo,
       defCalls,
       dataCalls,
@@ -383,6 +385,23 @@ Deno.test("data.lifecycleState: a record in a state the lifecycle no longer has 
         "lifecycle_changed",
         label,
       );
+    }
+  });
+});
+
+Deno.test("data.lifecycleState: a behavior whose type is not loaded is an error naming the type, never null", async () => {
+  await withWorld(async (w) => {
+    const missing = ModelType.create(
+      `@test/not-installed-${crypto.randomUUID().slice(0, 8)}`,
+    );
+    await w.defRepo.save(missing, Definition.create({ name: "orphan" }));
+    for (const [label, ctx] of Object.entries(await contexts(w))) {
+      const error = await assertRejects(
+        () => evaluator.evaluateAsync("data.lifecycleState('orphan')", ctx),
+        InvalidExpressionError,
+      );
+      assertStringIncludes(error.message, missing.normalized, label);
+      assertStringIncludes(error.message, '"orphan"', label);
     }
   });
 });

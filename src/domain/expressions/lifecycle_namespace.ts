@@ -31,6 +31,7 @@ import type { StoredRead } from "../models/lifecycle_store.ts";
 import type { ModelType } from "../models/model_type.ts";
 
 export const LIFECYCLE_STATE_UNREADABLE_CODE = "lifecycle_state_unreadable";
+export const LIFECYCLE_TYPE_UNLOADED_CODE = "lifecycle_type_unloaded";
 
 export interface LifecycleSubject {
   type: ModelType;
@@ -40,7 +41,10 @@ export interface LifecycleSubject {
 export interface LifecycleNamespaceDeps {
   /** a non-control-plane definition by name, or undefined */
   findSubject(name: string): Promise<LifecycleSubject | undefined>;
-  lifecycleOf(type: ModelType): Promise<ResolvedLifecycle | undefined>;
+  /** "unloaded" when the type cannot be loaded, "none" when it has no lifecycle */
+  lifecycleOf(
+    type: ModelType,
+  ): Promise<ResolvedLifecycle | "none" | "unloaded">;
   readRecord(subject: LifecycleSubject): Promise<StoredRead<LifecycleRecord>>;
 }
 
@@ -73,7 +77,18 @@ export function buildLifecycleNamespace(
         );
       }
       const resolved = await deps.lifecycleOf(subject.type);
-      if (resolved === undefined) return null;
+      // null means the type has no lifecycle, so an unknown type is never null
+      if (resolved === "unloaded") {
+        throw new UserError(
+          `data.lifecycleState(): the type ${
+            JSON.stringify(subject.type.normalized)
+          } of ${
+            JSON.stringify(name)
+          } is not loaded, so its lifecycle is unknown; install or pull the extension that provides it`,
+          LIFECYCLE_TYPE_UNLOADED_CODE,
+        );
+      }
+      if (resolved === "none") return null;
       const stored = await deps.readRecord(subject);
       if (stored.kind === "unreadable") {
         throw new UserError(

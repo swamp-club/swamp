@@ -1107,7 +1107,8 @@ export class ModelResolver {
       lifecycleOf: async (type) => {
         await modelRegistry.ensureTypeLoaded(type);
         const def = modelRegistry.get(type);
-        return def ? resolveLifecycle(def) : undefined;
+        if (!def) return "unloaded";
+        return resolveLifecycle(def) ?? "none";
       },
       // without a data store no record can be read, so no state is guessed
       readRecord: (subject) =>

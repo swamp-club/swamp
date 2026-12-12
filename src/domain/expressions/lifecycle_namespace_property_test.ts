@@ -28,6 +28,7 @@ import { ModelType } from "../models/model_type.ts";
 import {
   buildLifecycleNamespace,
   LIFECYCLE_STATE_UNREADABLE_CODE,
+  LIFECYCLE_TYPE_UNLOADED_CODE,
 } from "./lifecycle_namespace.ts";
 
 const arbState = fc.stringMatching(/^[a-z][a-z_]{0,8}$/);
@@ -86,7 +87,7 @@ Deno.test("data.lifecycleState: always initial, a declared state the gate accept
         },
         lifecycleOf: () =>
           Promise.resolve(
-            lifecycle === undefined ? undefined : { lifecycle, owner: OWNER },
+            lifecycle === undefined ? "none" : { lifecycle, owner: OWNER },
           ),
         readRecord: () => {
           reads++;
@@ -172,4 +173,28 @@ Deno.test("data.lifecycleState: a behavior created after an earlier call is foun
   assert(first instanceof UserError);
   exists = true;
   assertEquals(await ns.state("change"), "draft");
+});
+
+Deno.test("data.lifecycleState: a behavior whose type cannot be loaded is an error naming both, never null", async () => {
+  const type = ModelType.create("@missing/ext-type");
+  let reads = 0;
+  const ns = buildLifecycleNamespace({
+    findSubject: () => Promise.resolve({ type, modelId: "id-1" }),
+    lifecycleOf: () => Promise.resolve("unloaded"),
+    readRecord: () => {
+      reads++;
+      return Promise.resolve({ kind: "absent" });
+    },
+  });
+  let error: unknown;
+  try {
+    await ns.state("change");
+  } catch (e) {
+    error = e;
+  }
+  assert(error instanceof UserError, `${error}`);
+  assertEquals(error.code, LIFECYCLE_TYPE_UNLOADED_CODE);
+  assert(error.message.includes('"@missing/ext-type"'), error.message);
+  assert(error.message.includes('"change"'), error.message);
+  assertEquals(reads, 0);
 });
