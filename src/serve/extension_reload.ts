@@ -376,11 +376,12 @@ async function detachRemovedAddOns(args: {
   if (args.extendedTypes.size === 0) return;
   const isRemoved = (sourcePath: string) =>
     args.prefixes.some((prefix) => sourcePath.startsWith(prefix));
-  let loader: ExtensionLoader | undefined;
+  const loader = args.loader();
+  // the removed rows are gone, so a lifecycle they attached no longer refuses
+  loader.refreshLifecycleAttachers();
   for (const type of args.extendedTypes) {
     detachExtensionSources(type, isRemoved);
     if (!modelRegistry.get(type)) continue;
-    loader ??= args.loader();
     await loader.attachPendingExtensionsForType(type);
   }
 }
@@ -419,24 +420,26 @@ async function attachPulledAddOns(args: {
       }
     }
   }
-  let loader: ExtensionLoader | undefined;
+  if (args.names.length === 0) return;
+  const loader = new ExtensionLoader(
+    args.denoRuntime ?? new EmbeddedDenoRuntime(),
+    modelKindAdapter,
+    args.repoDir,
+    undefined,
+    new ExtensionRepository({
+      catalog: args.catalog,
+      lockfileRepository: args.lockfile,
+      repoRoot: args.repoDir,
+      mountedSourceDirs: await mountedSourceDirsForReload(args.repoDir),
+    }),
+    undefined,
+    createDenoInfoModuleGraphReader,
+    VERSION,
+  );
+  // before attaching: a new add-on that fails to load still refuses its target
+  loader.refreshLifecycleAttachers();
   for (const type of targets) {
     if (isControlPlaneModelType(type) || !modelRegistry.get(type)) continue;
-    loader ??= new ExtensionLoader(
-      args.denoRuntime ?? new EmbeddedDenoRuntime(),
-      modelKindAdapter,
-      args.repoDir,
-      undefined,
-      new ExtensionRepository({
-        catalog: args.catalog,
-        lockfileRepository: args.lockfile,
-        repoRoot: args.repoDir,
-        mountedSourceDirs: await mountedSourceDirsForReload(args.repoDir),
-      }),
-      undefined,
-      createDenoInfoModuleGraphReader,
-      VERSION,
-    );
     try {
       await loader.attachPendingExtensionsForType(type);
     } catch (err) {

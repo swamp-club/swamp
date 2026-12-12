@@ -516,10 +516,18 @@ export class ExtensionLoader {
     return shown.split(SEPARATOR).join("/");
   }
 
+  /** for a long-lived process whose catalog rows changed, as on serve reload */
+  refreshLifecycleAttachers(): void {
+    this.recordLifecycleAttachers(
+      this.requireRepository("refreshLifecycleAttachers").getCatalogStore(),
+    );
+  }
+
   /**
    * the flag is re-read from source whenever the row's fingerprint moved since
-   * it was read, which is also how a catalog from before the column fills in;
-   * each row is written on its own, so an interrupted pass resumes next time
+   * it was read; each row is written on its own, so an interrupted pass resumes
+   * next time. A source that failed to build or validate keeps its target
+   * refused: its row may carry no type, so it is read from source every time
    */
   private recordLifecycleAttachers(catalog: ExtensionCatalogStore): void {
     const adapter = this.adapter;
@@ -530,8 +538,16 @@ export class ExtensionLoader {
     }
     const kind = adapter.catalogKinds.find((k) => k === "extension");
     if (kind === undefined) return;
+    const attachers = new Map<string, ExpectedLifecycleAttacher>();
+    const expect = (sourcePath: string, target: string) => {
+      const real = realCanonicalPath(canonicalizePath(sourcePath));
+      attachers.set(`${real}\0${target}`, {
+        type: target,
+        sourcePath: real,
+        owner: this.lifecycleOwnerOf(sourcePath),
+      });
+    };
     const flags = catalog.lifecycleAttachmentFlags(kind);
-    const attachers: ExpectedLifecycleAttacher[] = [];
     for (const row of catalog.findByKind(kind)) {
       const target = row.extends_type || row.type_normalized;
       if (!target || (row.state ?? "Indexed") !== "Indexed") continue;
@@ -551,14 +567,30 @@ export class ExtensionLoader {
           fingerprint,
         );
       }
-      if (!attaches) continue;
-      attachers.push({
-        type: target,
-        sourcePath: realCanonicalPath(canonicalizePath(row.source_path)),
-        owner: this.lifecycleOwnerOf(row.source_path),
-      });
+      if (attaches) expect(row.source_path, target);
     }
-    adapter.recordExpectedLifecycleAttachers(attachers);
+    for (const failedKind of adapter.catalogKinds) {
+      for (const row of catalog.findByKind(failedKind)) {
+        if (!LOCAL_OVERRIDE_FAILURE_STATES.has(row.state ?? "Indexed")) {
+          continue;
+        }
+        let source: string;
+        try {
+          source = Deno.readTextFileSync(row.source_path);
+        } catch {
+          continue;
+        }
+        if (!adapter.attachesLifecycle(source)) continue;
+        let target = row.extends_type;
+        try {
+          target ||= adapter.extractTypeFromSource(source)?.extendsType ?? "";
+        } catch {
+          // a target the source does not name statically cannot be refused
+        }
+        if (target) expect(row.source_path, target);
+      }
+    }
+    adapter.recordExpectedLifecycleAttachers([...attachers.values()]);
   }
 
   /**

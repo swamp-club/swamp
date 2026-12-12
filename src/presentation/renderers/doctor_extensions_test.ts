@@ -684,3 +684,41 @@ Deno.test("doctor_extensions renderers: loader errors print in both modes, and t
     }
   }
 });
+
+Deno.test("doctor_extensions log renderer: two attached lifecycles are a refusal naming each attacher, not an advisory collision with a winner", async () => {
+  const report = collisionReport();
+  const out = stripAnsiCode(
+    await captureStdout(async () => {
+      const r = createDoctorExtensionsRenderer("log");
+      await r.handlers().completed({
+        kind: "completed",
+        report: {
+          ...report,
+          memberCollisions: [
+            ...report.memberCollisions,
+            {
+              type: "@x/change",
+              memberKind: "lifecycle",
+              name: "attached",
+              winner: null,
+              losers: [
+                "/repo/extensions/models/a.ts",
+                "/repo/extensions/models/b.ts",
+              ],
+            },
+          ],
+        },
+      });
+    }),
+  );
+
+  assertStringIncludes(
+    out,
+    "1 type(s) with lifecycles attached by more than one extension",
+  );
+  assertStringIncludes(out, "mutating methods are refused");
+  assertStringIncludes(out, "attached by: /repo/extensions/models/a.ts");
+  assertStringIncludes(out, "attached by: /repo/extensions/models/b.ts");
+  assertStringIncludes(out, "2 extension member collision(s)");
+  assertFalse(out.includes("@x/change lifecycle 'attached'"));
+});

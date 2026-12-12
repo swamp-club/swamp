@@ -1511,10 +1511,6 @@ export class ExtensionCatalogStore {
     ).get(bundlePath) !== undefined;
   }
 
-  /**
-   * writes type_normalized only, leaving the fingerprint and every other column
-   * untouched, as the loader's typeless-row heal requires
-   */
   /** each row's lifecycle flag and the source fingerprint it was read at */
   lifecycleAttachmentFlags(
     kind: ExtensionKind,
@@ -1546,6 +1542,10 @@ export class ExtensionCatalogStore {
     ).run(attaches ? 1 : 0, fingerprint, rawSourcePath);
   }
 
+  /**
+   * writes type_normalized only, leaving the fingerprint and every other column
+   * untouched, as the loader's typeless-row heal requires
+   */
   setTypeNormalized(rawSourcePath: string, typeNormalized: string): void {
     this.db.prepare(
       "UPDATE bundle_types SET type_normalized = ? WHERE source_path = ?",

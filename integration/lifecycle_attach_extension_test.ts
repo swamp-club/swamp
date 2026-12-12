@@ -72,10 +72,16 @@ const stubDenoRuntime: DenoRuntime = {
   getDenoEnv: () => Deno.env.toObject(),
 };
 
+const BUNDLE_FAILS = "// this source does not bundle";
+
 // sources import nothing, so a copy stands in for the loader's bundle
 const copyingBundler = async (_cmd: string, args: string[]) => {
+  const source = await Deno.readTextFile(args[args.length - 1]);
+  if (source.includes(BUNDLE_FAILS)) {
+    return { stdout: "", stderr: "error: unexpected token", code: 1 };
+  }
   const out = args[args.indexOf("-o") + 1];
-  await Deno.writeTextFile(out, await Deno.readTextFile(args[args.length - 1]));
+  await Deno.writeTextFile(out, source);
   return { stdout: "", stderr: "", code: 0 };
 };
 
@@ -141,7 +147,10 @@ interface Repo {
 }
 
 /** a fresh command: the loader re-reads the catalog and the type loads again */
-async function openCommand(repo: Repo): Promise<void> {
+async function openCommand(
+  repo: Repo,
+  options: { rescan?: boolean } = {},
+): Promise<void> {
   modelRegistry.invalidateType(repo.type);
   removeAttachedExtensionsForType(repo.type.normalized);
   const loader = new ExtensionLoader(
@@ -158,10 +167,14 @@ async function openCommand(repo: Repo): Promise<void> {
     undefined,
     repo.runningSwampVersion,
   );
-  await loader.buildIndex(repo.modelsDir, {
-    indexOnly: true,
-    additionalDirs: repo.pulledDirs,
-  });
+  if (options.rescan === false) {
+    loader.registerFromCatalog();
+  } else {
+    await loader.buildIndex(repo.modelsDir, {
+      indexOnly: true,
+      additionalDirs: repo.pulledDirs,
+    });
+  }
   modelRegistry.setTypeLoader((t, entry) => loader.loadSingleType(t, entry));
   modelRegistry.setExtensionAttacher((t) =>
     loader.attachPendingExtensionsForType(t)
@@ -490,6 +503,42 @@ Deno.test("lifecycle attach: an attaching extension the catalog indexed that fai
     assertEquals(refused?.code, "lifecycle_invalid");
     assertStringIncludes(refused!.message, "did not load");
     assertEquals(await record(repo), undefined);
+  });
+});
+
+Deno.test("lifecycle attach: an attaching extension whose source failed to build keeps its target refused on every later command, even with no type on its row", async () => {
+  await withAttachRepo((type) => ({
+    "thing.ts": typeSource(type),
+    "attach.ts": attachSource(type),
+  }), async (repo) => {
+    assertEquals(await run(repo, "submit"), undefined);
+    await Deno.writeTextFile(
+      join(repo.modelsDir, "attach.ts"),
+      `${BUNDLE_FAILS}\n${attachSource(repo.type.normalized)}`,
+    );
+    await openCommand(repo);
+    // the row a failed build leaves, as the source failure recorder writes it:
+    // no type, so only the source can say what it attaches to
+    const row = repo.catalog.findByKind("extension")[0];
+    repo.catalog.upsert({
+      ...row,
+      type_normalized: "",
+      extends_type: "",
+      state: "BundleBuildFailed",
+      last_error: "error: unexpected token",
+    });
+    for (let command = 0; command < 2; command++) {
+      // a warm command whose catalog is fresh registers it without a rescan
+      await openCommand(repo, { rescan: false });
+      assertEquals(
+        repo.catalog.findByKind("extension")[0]?.state,
+        "BundleBuildFailed",
+      );
+      const refused = await run(repo, "approve");
+      assertEquals(refused?.code, "lifecycle_invalid");
+      assertStringIncludes(refused!.message, "did not load");
+    }
+    assertEquals((await record(repo))?.state, "in_review");
   });
 });
 

@@ -138,14 +138,14 @@ interface MemberProvenance {
 
 const memberProvenance: Map<string, Map<string, MemberProvenance>> = new Map();
 
+/** two extensions attaching lifecycles to one type are reported as this member */
+const LIFECYCLE_MEMBER_KEY = "lifecycle:attached";
+
 /**
  * A member name that more than one source provides for one model type, as
  * currently resolved. `winner` is the winning extension's canonical source
  * path, or null when a base-model member wins.
  */
-/** two extensions attaching lifecycles to one type are reported as this member */
-const LIFECYCLE_MEMBER_KEY = "lifecycle:attached";
-
 export interface ExtensionMemberCollision {
   readonly type: string;
   readonly memberKind: ExtensionMemberKind | "lifecycle";
