@@ -125,6 +125,7 @@ export function createModelGetCommand(syntax: CommandSyntax) {
       const deps = await createModelGetDeps(repoContext.definitionRepo, {
         recover: repoContext.recoverAutoDefinition,
         orphansReconnectable: repoContext.commitLog === undefined,
+        dataRepo: repoContext.unifiedDataRepo,
         findOrphanedOwners: orphanedOwnersFinder(
           repoContext.definitionRepo,
           repoContext.dataQueryService,

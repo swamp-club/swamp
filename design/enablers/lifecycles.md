@@ -1,7 +1,7 @@
 ---
 audience: maintainer, extension-author
 enables: [behaviors, workflows]
-last-verified: 2026-12-12 @ d5fce724
+last-verified: 2026-12-12 @ 722e8502
 ---
 
 # Lifecycles
@@ -16,8 +16,10 @@ as versioned data. There is no new primitive, extension kind or store.
 A type may declare a lifecycle, under the flag. Registration validates it and
 refuses an invalid one with `lifecycle_invalid`, listing every issue. The gate
 refuses a mutating method run from the wrong state, and each successful
-transition is recorded. A lost transition refuses the next run. `behavior
-lifecycle set`, the read surfaces and attached lifecycles are planned. The
+transition is recorded. A lost transition refuses the next run. `behavior get`
+and `type describe` show the state and the graph, and methods read
+`context.lifecycle.state`. `behavior lifecycle set`, the CEL helper and attached
+lifecycles are planned. The
 module is `src/domain/models/lifecycle.ts`, registration is
 `ModelRegistry.register` in `src/domain/models/model.ts`, and the gate and the
 transition write are in `MethodExecutionService.executeWorkflow` in
@@ -93,9 +95,11 @@ The gate decides each method run.
 The gate runs after the behavior lock is taken, before pre-flight checks and
 before a step is sent to a remote worker. Skip-check flags do not bypass it.
 Every caller holds the behavior lock around `executeWorkflow`, so the gate reads
-the latest `_lifecycle` record under it. A type without a lifecycle, and a
-`read` or `list` method, read nothing. A record that does not parse is refused
-with `lifecycle_changed`. The worker's dispatched run is not gated again,
+the latest `_lifecycle` record under it. A type without a lifecycle reads
+nothing. A `read` or `list` method reads only the record, for
+`context.lifecycle`. A record that does not parse refuses a mutating method with
+`lifecycle_changed`; a `read` or `list` method still runs, without
+`context.lifecycle`. The worker's dispatched run is not gated again,
 because serve gated the step before dispatch.
 
 ## The transition write
@@ -138,8 +142,8 @@ and a `read` or `list` method, run remotely as before.
 
 A run of a mutating method with a `to` reads the intent and writes it, and
 writes it again only when the body threw. A mutating method with no `to` reads
-the intent. A `read` or `list` method, and a type without a lifecycle, read and
-write nothing extra.
+the intent. A `read` or `list` method reads the record and nothing else, and a
+type without a lifecycle reads and writes nothing extra.
 
 ## Known limits
 
@@ -189,11 +193,36 @@ list of exact types, plus an optional selection by definition name or tag.
 
 ## Reading state
 
-`behavior get` shows the state, `since`, whether it is final and the allowed
-methods. `since` is the latest record's `transitionedAt`, or the definition's
-creation time when there is no record. The CEL helper `model[name].state`
-returns `initial` when there is no record. It reads state only when an
-expression uses it.
+`behavior get` adds a `lifecycle` block for a behavior whose type has a
+lifecycle: `state`, `since`, `isFinal` and `allowedMethods`. Each allowed method
+has a `to` list, empty when the method keeps the state, and only methods the
+type has are listed. `since` is the latest record's `transitionedAt`, and null
+before the first record, because a definition records no creation time. The
+block costs one read of `_lifecycle` and one of `_lifecycle_intent`, and runs no
+method or check. A behavior without a lifecycle gets no block and no extra
+read, so its output is unchanged.
+
+When the latest intent is unsettled and no record carries its run id, the block
+has a `pendingTransition`: the method, its `from` and `to`, and when it started.
+`behavior get` takes no lock, so this is either a run in progress or a lost
+transition. If no run is in progress, delete the `_lifecycle_intent` data to
+clear it.
+
+`type describe` adds a `lifecycle` block for a type with a lifecycle: its owner,
+states, initial and final states, and each transition. It flags every mutating
+method that has no transition, because such a method is always refused, and
+every transition that names a method the type does not have.
+
+Method bodies and checks read `context.lifecycle.state`: the latest record's
+state, or `initial` before the first record. It is absent for a type without a
+lifecycle. To set it, a `read` or `list` method on a lifecycle type reads the
+record once. A remote step carries the state as the optional `lifecycleState`
+field of the dispatch, and the worker gives it to `context.lifecycle`. A worker
+that predates the field drops it. A step of a type without a lifecycle never
+sends it.
+
+The CEL helper `model[name].state` returns `initial` when there is no record. It
+reads state only when an expression uses it.
 
 ## Why
 

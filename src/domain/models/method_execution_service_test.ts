@@ -8861,7 +8861,10 @@ Deno.test("executeWorkflow: read and list run from a final state, mutating metho
   for (const method of ["get", "list"]) {
     const { run, calls } = gateRun(method, done);
     await run;
-    assertEquals(calls.some((c) => c.args.includes("_lifecycle")), false);
+    // context.lifecycle needs the state: one record read, nothing else
+    assertEquals(calls.map((c) => [c.method, c.args[2]]), [
+      ["getContent", "_lifecycle"],
+    ]);
   }
   const error = await refusalOf(gateRun("create", done).run);
   assertStringIncludes(error.message, "No method runs from this state.");
@@ -9365,4 +9368,100 @@ Deno.test("executeWorkflow: a failed intent write finalizes the output as failed
 
   assertEquals(ran, false);
   assertEquals(outputs.saved.at(-1)?.output.status, "failed");
+});
+
+Deno.test("executeWorkflow: a method body and a check read context.lifecycle.state", async () => {
+  const seen: Array<[string, string | undefined]> = [];
+  const model = lifecycleGateModel({
+    look: {
+      description: "Records the state it sees",
+      execute: (context) => {
+        seen.push(["check", context.lifecycle?.state]);
+        return Promise.resolve({ pass: true });
+      },
+    },
+  });
+  model.methods.get = {
+    ...model.methods.get,
+    execute: (_args, context) => {
+      seen.push(["get", context.lifecycle?.state]);
+      return Promise.resolve({});
+    },
+  };
+  model.methods.create = {
+    ...model.methods.create,
+    execute: (_args, context) => {
+      seen.push(["create", context.lifecycle?.state]);
+      return Promise.resolve({});
+    },
+  };
+  const { repo } = lifecycleStore();
+  await storedRun(repo, "get", model);
+  await storedRun(repo, "create", model);
+  await storedRun(repo, "get", model);
+
+  assertEquals(seen, [
+    ["get", "draft"],
+    ["check", "draft"],
+    ["create", "draft"],
+    ["get", "active"],
+  ]);
+});
+
+Deno.test("executeWorkflow: a type without a lifecycle gets no context.lifecycle", async () => {
+  let seen: unknown = "unset";
+  const model: ModelDefinition = {
+    ...testEchoModel,
+    methods: {
+      write: {
+        ...testEchoModel.methods.write,
+        execute: (_args, context) => {
+          seen = context.lifecycle;
+          return Promise.resolve({});
+        },
+      },
+    },
+  };
+  const { context } = createTestContext({ modelType: model.type });
+  await new DefaultMethodExecutionService().executeWorkflow(
+    Definition.create({
+      name: "echo",
+      globalArguments: { message: "hi" },
+      methods: { write: { arguments: { message: "hi" } } },
+    }),
+    model,
+    "write",
+    context,
+  );
+  assertEquals(seen, undefined);
+});
+
+Deno.test("executeWorkflow: a remote read-only step carries the lifecycle state, and a lifecycle-less one carries none", async () => {
+  const requests: RemoteStepRequest[] = [];
+  setRemoteStepDispatcher({
+    executeRemote: (request) => {
+      requests.push(request);
+      return Promise.resolve({
+        outputs: [],
+        logs: [],
+        durationMs: 1,
+        workerName: "w1",
+      });
+    },
+    releaseAffinity: () => {},
+  });
+  try {
+    const remote = { placement: { labels: { tier: "remote" } } };
+    const { repo } = lifecycleStore();
+    await storedRun(repo, "get", lifecycleGateModel(), remote);
+
+    const plain: ModelDefinition = { ...lifecycleGateModel() };
+    delete (plain as { lifecycle?: unknown }).lifecycle;
+    await storedRun(repo, "get", plain, remote);
+
+    assertEquals(requests.map((r) => r.lifecycleState), ["draft", undefined]);
+    assertEquals("lifecycleState" in requests[1], false);
+  } finally {
+    setRemoteStepDispatcher(null);
+  }
 });

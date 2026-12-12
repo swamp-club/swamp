@@ -395,3 +395,81 @@ Deno.test("formatSchemaAttributes: tags a data-marked property and only that one
   assertEquals(lines[0].includes("data"), true);
   assertEquals(lines[1].includes("data"), false);
 });
+
+async function renderedModelGet(
+  mode: "log" | "json",
+  data: typeof testData & Record<string, unknown>,
+): Promise<string> {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  try {
+    await consumeStream(
+      toStream([{ kind: "completed", data } as ModelGetEvent]),
+      createModelGetRenderer(mode).handlers(),
+    );
+  } finally {
+    console.log = originalLog;
+  }
+  return stripAnsiCode(logs.join("\n"));
+}
+
+const lifecycleData = {
+  ...testData,
+  lifecycle: {
+    state: "in_review",
+    since: "2026-12-12T01:00:00.000Z",
+    isFinal: false,
+    allowedMethods: [
+      { method: "approve", to: ["approved"] },
+      { method: "touch", to: [] },
+    ],
+    pendingTransition: {
+      method: "approve",
+      from: "in_review",
+      to: "approved",
+      startedAt: "2026-12-12T02:00:00.000Z",
+      note: "A run may be in progress, or the transition was lost.",
+    },
+  },
+};
+
+Deno.test("LogModelGetRenderer: shows the lifecycle state, allowed methods and a pending transition", async () => {
+  const out = await renderedModelGet("log", lifecycleData);
+  for (
+    const text of [
+      "Lifecycle:",
+      "State: in_review",
+      "Since: 2026-12-12T01:00:00.000Z",
+      "approve → approved",
+      "touch (keeps the state)",
+      "Pending transition: approve in_review → approved",
+      "A run may be in progress",
+    ]
+  ) {
+    assertStringIncludes(out, text);
+  }
+});
+
+Deno.test("LogModelGetRenderer: escapes control characters in lifecycle names", async () => {
+  const out = await renderedModelGet("log", {
+    ...lifecycleData,
+    lifecycle: { ...lifecycleData.lifecycle, state: "bad\u001b[2Jstate" },
+  });
+  assertEquals(out.includes("\u001b[2J"), false);
+});
+
+Deno.test("JsonModelGetRenderer: carries the lifecycle block as given", async () => {
+  const parsed = JSON.parse(await renderedModelGet("json", lifecycleData));
+  assertEquals(parsed.lifecycle, lifecycleData.lifecycle);
+});
+
+Deno.test("ModelGetRenderer: a behavior without a lifecycle renders exactly as before in both modes", async () => {
+  assertEquals(
+    await renderedModelGet("json", testData),
+    JSON.stringify(testData, null, 2),
+  );
+  const log = await renderedModelGet("log", testData);
+  assertEquals(log.includes("Lifecycle"), false);
+  assertEquals(log.split("\n")[0].includes("my-model"), true);
+});

@@ -23,6 +23,10 @@ import {
 } from "../../domain/models/model.ts";
 import type { ModelType } from "../../domain/models/model_type.ts";
 import {
+  type LifecycleGraph,
+  lifecycleGraph,
+} from "../../domain/models/lifecycle.ts";
+import {
   extensionCandidateNames,
   resolveModelType,
 } from "../../domain/extensions/extension_auto_resolver.ts";
@@ -47,6 +51,8 @@ export interface TypeDescribeData {
   globalArguments?: object;
   dataOutputSpecs?: DataOutputSpecDescribeData[];
   methods: MethodDescribeData[];
+  /** present only for a type with a lifecycle */
+  lifecycle?: LifecycleGraph;
 }
 
 export type TypeDescribeEvent =
@@ -78,6 +84,13 @@ export function createTypeDescribeDeps(
         t.normalized
       ),
   };
+}
+
+function lifecycleBlock(
+  definition: ModelDefinition,
+): { lifecycle?: LifecycleGraph } {
+  const lifecycle = lifecycleGraph(definition, definition.methods);
+  return lifecycle ? { lifecycle } : {};
 }
 
 export async function* typeDescribe(
@@ -132,6 +145,7 @@ export async function* typeDescribe(
           globalArguments,
           dataOutputSpecs: specs.length > 0 ? specs : undefined,
           methods,
+          ...lifecycleBlock(definition),
         },
       };
     })(),

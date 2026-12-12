@@ -4431,3 +4431,13 @@ Deno.test("DispatchService: a step with no queue timeout never gives up while a 
     stop();
   }
 });
+
+Deno.test("DispatchService: forwards a lifecycle state, and sends no such key for a step without one", async () => {
+  const h = createHarness();
+  await h.service.executeRemote(
+    stepRequest({ lifecycleState: "draft" } as Partial<RemoteStepRequest>),
+  );
+  await h.service.executeRemote(stepRequest());
+  assertEquals(h.dispatchCalls[0].params.execution.lifecycleState, "draft");
+  assertEquals("lifecycleState" in h.dispatchCalls[1].params.execution, false);
+});

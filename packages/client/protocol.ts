@@ -1769,6 +1769,26 @@ export interface ModelGetData {
    * it holds no literal sensitive value. Never given to an app.
    */
   definition?: Record<string, unknown>;
+  /** Only for a behavior whose type has a lifecycle (experimental). */
+  lifecycle?: ModelLifecycleData;
+}
+
+// unexported: a named export would grow the app platform's SDK surface
+interface ModelLifecycleData {
+  state: string;
+  /** null before the first transition is recorded */
+  since: string | null;
+  isFinal: boolean;
+  /** `to` is empty when the method keeps the state */
+  allowedMethods: { method: string; to: string[] }[];
+  /** a run in progress, or a transition that was lost */
+  pendingTransition?: {
+    method: string;
+    from: string;
+    to: string;
+    startedAt: string;
+    note: string;
+  };
 }
 
 export interface ModelGetReply {

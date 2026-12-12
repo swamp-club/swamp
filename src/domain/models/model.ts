@@ -192,6 +192,12 @@ export interface MethodContext {
   methodName: string;
 
   /**
+   * the behavior's lifecycle state when its type has a lifecycle: the latest
+   * record's state, or the initial state before the first; absent otherwise
+   */
+  readonly lifecycle?: { readonly state: string };
+
+  /**
    * W3C trace headers for this execution; pass them to spawned subprocesses or
    * outbound requests. Always this execution's own context, even with
    * concurrent methods. Empty when tracing is off.

@@ -997,7 +997,13 @@ interface LifecycleRun {
   enclosing?: LifecycleIntent;
 }
 
-/** a type without a lifecycle, and a read or list method, read nothing here */
+/** the behavior's state for context.lifecycle, and the run a transition makes */
+interface LifecycleGate {
+  state?: string;
+  run?: LifecycleRun;
+}
+
+/** a type without a lifecycle reads nothing here */
 // execute() and executeDispatched() are ungated: they run below executeWorkflow or on a worker after serve gated the step
 async function gateLifecycle(
   definition: Definition,
@@ -1005,11 +1011,10 @@ async function gateLifecycle(
   method: MethodDefinition,
   methodName: string,
   context: MethodContext,
-): Promise<LifecycleRun | undefined> {
+): Promise<LifecycleGate | undefined> {
   const resolved = resolveLifecycle(modelDef);
   if (resolved === undefined) return undefined;
   const kind = inferMethodKind(methodName, method);
-  if (!isMutatingKind(kind)) return undefined;
 
   const subject = { behavior: definition.name, method: methodName };
   const key: LifecycleSubjectKey = {
@@ -1018,8 +1023,17 @@ async function gateLifecycle(
     modelId: definition.id,
   };
   const stored = await readLifecycleRecord(key);
+  // a read or list method always runs, so an unreadable record only hides it
+  if (!isMutatingKind(kind)) {
+    return stored.kind === "unreadable" ? {} : {
+      state: stored.kind === "read"
+        ? stored.value.state
+        : resolved.lifecycle.initial,
+    };
+  }
   if (stored.kind === "unreadable") throw unreadableRecordRefusal(subject);
   const record = stored.kind === "read" ? stored.value : undefined;
+  const state = record?.state ?? resolved.lifecycle.initial;
 
   const intent = await readLifecycleIntent(key);
   if (intent.kind === "unreadable") throw unreadableRecordRefusal(subject);
@@ -1040,7 +1054,7 @@ async function gateLifecycle(
   const refusal = lifecycleRefusal(decision, subject);
   if (refusal) throw refusal;
   if (decision.outcome !== "allowed" || decision.to === undefined) {
-    return undefined;
+    return { state };
   }
 
   // the orchestrator cannot tell whether a worker started a body that failed
@@ -1050,15 +1064,18 @@ async function gateLifecycle(
   }
 
   return {
-    key,
-    subject,
-    owner: resolved.owner,
-    from: decision.from!,
-    to: decision.to,
-    runId: crypto.randomUUID(),
-    startedAt: new Date().toISOString(),
-    transitionsAtGate: transitionCount(key.type.normalized, key.modelId),
-    ...(pending ? { enclosing: pending } : {}),
+    state,
+    run: {
+      key,
+      subject,
+      owner: resolved.owner,
+      from: decision.from!,
+      to: decision.to,
+      runId: crypto.randomUUID(),
+      startedAt: new Date().toISOString(),
+      transitionsAtGate: transitionCount(key.type.normalized, key.modelId),
+      ...(pending ? { enclosing: pending } : {}),
+    },
   };
 }
 
@@ -1470,6 +1487,9 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         definitionName: currentDefinition.name,
         definitionTags: currentDefinition.tags,
         definitionMeta: executionRequest.definitionMeta,
+        ...(context.lifecycle
+          ? { lifecycleState: context.lifecycle.state }
+          : {}),
         globalArgs,
         methodArgs,
         resourceSpecs: executionRequest.resourceSpecs,
@@ -1923,13 +1943,17 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
 
       // callers hold the behavior lock around this call, so the state read
       // here cannot be stale; it precedes the upgrade save, dispatch and checks
-      const lifecycleRun = await gateLifecycle(
+      const gate = await gateLifecycle(
         definition,
         modelDef,
         method,
         methodName,
         context,
       );
+      const lifecycleRun = gate?.run;
+      if (gate?.state !== undefined) {
+        context = { ...context, lifecycle: { state: gate.state } };
+      }
 
       const upgradeService = new DefinitionUpgradeService();
       const upgradeResult = upgradeService.upgrade(definition, modelDef);

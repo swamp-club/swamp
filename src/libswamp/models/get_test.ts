@@ -675,3 +675,132 @@ Deno.test("modelGet: a miss whose name or id still holds data reports it orphane
   assert(notFound?.kind === "error");
   assertEquals(notFound.error.code, "not_found");
 });
+
+const LIFECYCLE_TYPE = ModelType.create("@test/lifecycle-get");
+
+function lifecycleModelDef(lifecycle?: object) {
+  return {
+    type: LIFECYCLE_TYPE,
+    version: "2026.12.12.1",
+    methods: {
+      submit: {
+        description: "Submit",
+        arguments: z.object({}),
+        execute: () => Promise.resolve({}),
+      },
+      approve: {
+        description: "Approve",
+        arguments: z.object({}),
+        execute: () => Promise.resolve({}),
+      },
+    },
+    ...(lifecycle ? { lifecycle } : {}),
+  };
+}
+
+const GET_LIFECYCLE = {
+  states: ["draft", "in_review", "approved"],
+  initial: "draft",
+  final: ["approved"],
+  transitions: {
+    submit: { from: ["draft"], to: "in_review" },
+    approve: { from: ["in_review"], to: "approved" },
+  },
+};
+
+function lifecycleDeps(
+  modelDef: object,
+  stored: Awaited<ReturnType<NonNullable<ModelGetDeps["readLifecycle"]>>>,
+): { deps: ModelGetDeps; reads: string[] } {
+  const reads: string[] = [];
+  return {
+    deps: {
+      ...makeDeps({
+        lookupResult: { definition: testDefinition, type: LIFECYCLE_TYPE },
+        modelDef,
+      }),
+      readLifecycle: (_type, modelId) => {
+        reads.push(modelId);
+        return Promise.resolve(stored);
+      },
+    },
+    reads,
+  };
+}
+
+async function getLifecycle(deps: ModelGetDeps) {
+  return completedData(
+    await collect<ModelGetEvent>(
+      modelGet(createLibSwampContext(), deps, "my-model"),
+    ),
+  );
+}
+
+const RECORD = {
+  previousState: "draft",
+  method: "submit",
+  lifecycleOwner: "@test/lifecycle-get",
+  runId: "run-1",
+};
+
+Deno.test("modelGet: a lifecycle type with no record shows its initial state", async () => {
+  const { deps, reads } = lifecycleDeps(lifecycleModelDef(GET_LIFECYCLE), {});
+  const data = await getLifecycle(deps);
+  assertEquals(data.lifecycle, {
+    state: "draft",
+    since: null,
+    isFinal: false,
+    allowedMethods: [{ method: "submit", to: ["in_review"] }],
+  });
+  assertEquals(reads, ["def-1"]);
+});
+
+Deno.test("modelGet: after transitions, and in a final state", async () => {
+  const review = lifecycleDeps(lifecycleModelDef(GET_LIFECYCLE), {
+    record: {
+      ...RECORD,
+      state: "in_review",
+      transitionedAt: "2026-12-12T01:00:00.000Z",
+    },
+  });
+  const data = await getLifecycle(review.deps);
+  assertEquals(data.lifecycle?.state, "in_review");
+  assertEquals(data.lifecycle?.since, "2026-12-12T01:00:00.000Z");
+  assertEquals(data.lifecycle?.allowedMethods, [
+    { method: "approve", to: ["approved"] },
+  ]);
+
+  const done = lifecycleDeps(lifecycleModelDef(GET_LIFECYCLE), {
+    record: {
+      ...RECORD,
+      state: "approved",
+      transitionedAt: "2026-12-12T02:00:00.000Z",
+    },
+  });
+  const final = await getLifecycle(done.deps);
+  assertEquals(final.lifecycle?.isFinal, true);
+  assertEquals(final.lifecycle?.allowedMethods, []);
+});
+
+Deno.test("modelGet: an unsettled intent no record answers shows a pending transition", async () => {
+  const { deps } = lifecycleDeps(lifecycleModelDef(GET_LIFECYCLE), {
+    intent: {
+      runId: "run-9",
+      method: "submit",
+      from: "draft",
+      to: "in_review",
+      startedAt: "2026-12-12T03:00:00.000Z",
+      settled: false,
+    },
+  });
+  const pending = (await getLifecycle(deps)).lifecycle?.pendingTransition;
+  assertEquals(pending?.method, "submit");
+  assertEquals(pending?.startedAt, "2026-12-12T03:00:00.000Z");
+});
+
+Deno.test("modelGet: a type without a lifecycle reads nothing and has no lifecycle key", async () => {
+  const { deps, reads } = lifecycleDeps(lifecycleModelDef(), {});
+  const data = await getLifecycle(deps);
+  assertEquals(reads, []);
+  assertEquals("lifecycle" in data, false);
+});
