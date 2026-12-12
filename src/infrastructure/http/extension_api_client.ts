@@ -75,6 +75,7 @@ export interface PushMetadata {
   binaries?: string[];
   channel?: string;
   license?: string;
+  minSwampVersion?: string;
   /** The registry only accepts explicit private intent; public is omitted. */
   visibility?: "private";
 }

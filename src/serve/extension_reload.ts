@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VERSION } from "../infrastructure/runtime/build_info.ts";
 import type { SettingsReloadReport } from "./serve_settings_reload.ts";
 import { dirname, isAbsolute, join, resolve } from "@std/path";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
@@ -332,6 +333,7 @@ async function sweepRemovedPulledExtensions(args: {
             repository,
             undefined,
             createDenoInfoModuleGraphReader,
+            VERSION,
           ),
       });
       if (unregistered.size > 0) {
@@ -433,6 +435,7 @@ async function attachPulledAddOns(args: {
       }),
       undefined,
       createDenoInfoModuleGraphReader,
+      VERSION,
     );
     try {
       await loader.attachPendingExtensionsForType(type);
@@ -1145,7 +1148,16 @@ export function createExtensionDiscoverer(
         );
         if (dirs.length === 0) continue;
 
-        const loader = new ExtensionLoader(denoRuntime, adapter, repoDir);
+        const loader = new ExtensionLoader(
+          denoRuntime,
+          adapter,
+          repoDir,
+          undefined,
+          undefined,
+          undefined,
+          createDenoInfoModuleGraphReader,
+          VERSION,
+        );
         const [primary, ...rest] = dirs;
         const result = await loader.load(primary, {
           skipAlreadyRegistered: true,

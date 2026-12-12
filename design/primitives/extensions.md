@@ -130,6 +130,41 @@ including on custom registries, and pause explicit-private publishing while
 rolling back to an older service. Public or omitted requests still work with
 older servers, including their old visibility-lookup fallback.
 
+## Minimum Swamp Version
+
+An extension can name the oldest swamp release it runs on with
+`minSwampVersion` in `manifest.yaml`. The value is a release version as
+`swamp version` prints it, without the `-sha` suffix: `YYYYMMDD.HHMMSS.PATCH`,
+for example `20261211.120000.0`. Push refuses any other form, and carries the
+field in the archive's manifest and in the push metadata. An extension without
+it behaves as before, in every path.
+
+A swamp older than the minimum refuses the extension with `swamp_too_old`. The
+message names the extension and its version, the minimum and the running
+swamp:
+
+- Pull, install, update and auto-resolve refuse it when the archive's manifest
+  is read, before anything is written. A dependency is refused the same way; its
+  parent then rolls forward as it does for any failed dependency.
+- An extension already pulled is refused when its code would load for use: a
+  run of one of its types fails with `swamp_too_old`. Indexing still records its
+  types, so the refusal names the extension rather than reporting an unknown
+  type or a broken bundle, and commands that never load it print nothing.
+  The installed manifest is read at each such load, so a long-lived process
+  sees a later pull or update. Indexing in-process, without a bundle prober,
+  still imports the bundle to learn its type name, so its top-level code runs;
+  none of its methods do.
+- An extension that attaches to another type and is refused leaves that type as
+  if the extension were not installed.
+
+A development build, one whose version has no `-sha.` stamp, is never refused:
+its version is the source tree's fixed past stamp, so comparing it would refuse
+every extension that declares a minimum.
+
+The running version is checked against the extension's own manifest, so the
+registry need not understand the field. Binaries released before this field
+existed drop it from the manifest and cannot refuse anything.
+
 ## Release Channels
 
 Extensions have three release channels with a strict promotion order:
@@ -850,6 +885,8 @@ check rejects, since it refuses any tar entry containing `..` or starting with
   etc.). Always resolved relative to the manifest's own directory.
 - `platforms`: supported platform identifiers (e.g.,
   `["darwin-aarch64", "linux-x86_64"]`). Informational only; shown during pull.
+- `minSwampVersion`: the oldest swamp release this extension runs on. See
+  "Minimum Swamp Version" above.
 - `labels`: categorization labels (e.g., `["aws", "kubernetes"]`), at most
   `MAX_LABELS = 20` (`src/domain/extensions/extension_manifest.ts`).
 - `dependencies`: extension names (`@collective/name`) this extension needs.
