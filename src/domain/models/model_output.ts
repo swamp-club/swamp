@@ -21,6 +21,7 @@ import { z } from "zod";
 import type { DefinitionId } from "../definitions/definition.ts";
 import { markModelWording, modelWording } from "../behavior_wording.ts";
 import { errorPaths, markErrorPaths } from "../errors.ts";
+import { lifecycleRefusalCode } from "./lifecycle_refusal_code.ts";
 
 export type ModelOutputId = string & { readonly _brand: unique symbol };
 
@@ -52,6 +53,8 @@ export type TriggerType = typeof TriggerTypes[number];
 export const ExecutionErrorSchema = z.object({
   message: z.string(),
   stack: z.string().optional(),
+  // only a lifecycle refusal records its code; other failures record none
+  code: z.string().optional(),
 });
 
 export type ExecutionError = z.infer<typeof ExecutionErrorSchema>;
@@ -72,11 +75,13 @@ export function executionErrorFrom(
 ): ExecutionError {
   const message = error instanceof Error ? error.message : String(error);
   const stack = error instanceof Error ? error.stack : undefined;
+  const code = lifecycleRefusalCode(error);
   const clean = (text: string) =>
     redactor?.hasSecrets ? redactor.redact(text) : text;
   return {
     message: clean(message),
     ...(stack === undefined ? {} : { stack: clean(stack) }),
+    ...(code === undefined ? {} : { code }),
   };
 }
 

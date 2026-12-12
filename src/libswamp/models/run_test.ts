@@ -33,6 +33,7 @@ import {
   wordedText,
   wordedUserError,
 } from "../../domain/behavior_wording.ts";
+import { UserError } from "../../domain/errors.ts";
 import {
   methodExecutionFailed,
   modelMethodRun,
@@ -3692,4 +3693,29 @@ Deno.test("modelMethodRun: a referenced log's artifact path is its resolved copy
     ["log", "/copies/log-v1.log"],
   ]);
   assertEquals(readable, ["log"]);
+});
+
+Deno.test("methodExecutionFailed: a lifecycle refusal keeps its code; a thrown method body stays method_execution_failed", () => {
+  for (
+    const code of [
+      "wrong_state",
+      "lifecycle_changed",
+      "lifecycle_invalid",
+      "lifecycle_transition_lost",
+      "lifecycle_remote_unsupported",
+    ]
+  ) {
+    assertEquals(
+      methodExecutionFailed(new UserError("refused", code)).code,
+      code,
+    );
+  }
+  assertEquals(
+    methodExecutionFailed(new Error("boom")).code,
+    "method_execution_failed",
+  );
+  assertEquals(
+    methodExecutionFailed(new UserError("x", "some_other_code")).code,
+    "method_execution_failed",
+  );
 });

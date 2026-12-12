@@ -68,6 +68,7 @@ export interface ArtifactsData {
 export interface ErrorData {
   message: string;
   stack?: string;
+  code?: string;
 }
 
 export interface ModelOutputGetData {

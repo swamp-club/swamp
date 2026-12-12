@@ -266,6 +266,15 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
                              come from a vault; --last-evaluated cannot replay it
     missing_deps             Required extension dependencies are not installed
     method_execution_failed  The method returned an error
+    wrong_state              The ${syntax.surface}'s lifecycle state does not allow this method
+    lifecycle_changed        The recorded state belongs to a lifecycle that no longer applies
+    lifecycle_invalid        The ${syntax.surface}'s lifecycle is not valid
+    lifecycle_transition_lost
+                             An earlier run's transition was never recorded; repair it
+                             with 'swamp ${syntax.surface} lifecycle set'
+    lifecycle_remote_unsupported
+                             A method that moves the lifecycle state cannot run with
+                             remote placement
     not_authenticated        Not signed in (run 'swamp auth login')
     cancelled                Operation was cancelled (e.g. Ctrl+C)
 

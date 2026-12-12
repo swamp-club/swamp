@@ -31,6 +31,7 @@ import {
   type ModelOutputSearchCandidate,
   type ModelOutputSearchDeps,
   type ModelOutputSearchEvent,
+  toSearchItem,
 } from "./output_search.ts";
 
 function makeDeps(
@@ -1342,4 +1343,25 @@ Deno.test("modelOutputSearch: without a limit, sorts many outputs newest first a
       )
       .map(({ output }) => output.id),
   );
+});
+
+Deno.test("toSearchItem: a stored lifecycle refusal's code is the item's errorCode; other outputs carry none", () => {
+  const base = {
+    id: "o-1",
+    definitionId: "d-1",
+    methodName: "submit",
+    status: "failed",
+    startedAt: new Date("2026-12-12T00:00:00Z"),
+  };
+  const type = { normalized: "@test/t" };
+  assertEquals(
+    toSearchItem(
+      { ...base, errorCode: "wrong_state" },
+      type,
+      "b",
+      false,
+    ).errorCode,
+    "wrong_state",
+  );
+  assertEquals("errorCode" in toSearchItem(base, type, "b", false), false);
 });

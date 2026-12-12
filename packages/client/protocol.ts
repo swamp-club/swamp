@@ -1864,6 +1864,8 @@ export interface ModelOutputSearchItem {
   workflowName?: string;
   workflowRunId?: string;
   stepName?: string;
+  /** a lifecycle refusal's code, such as wrong_state; absent for other runs */
+  errorCode?: string;
 }
 
 export interface ModelOutputSearchData {
