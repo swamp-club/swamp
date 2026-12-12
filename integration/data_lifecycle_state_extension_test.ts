@@ -120,7 +120,6 @@ Deno.test("data.lifecycleState: a lifecycle declared in a repo extension file re
         await loader.load(modelsDir, { skipAlreadyRegistered: true });
       })
     );
-    // a fresh registry: neither registered nor in the lazy index
     assertEquals(modelRegistry.get(modelType), undefined);
     assertEquals(modelRegistry.isLazy(modelType), false);
 
