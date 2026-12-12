@@ -9324,3 +9324,45 @@ Deno.test("executeWorkflow: a failed transition write comes after the output is 
   assertStringIncludes(error.message, "swamp data delete");
   assertEquals(outputs.saved.at(-1)?.output.status, "succeeded");
 });
+
+Deno.test("executeWorkflow: output the body returned that fails validation leaves the intent unsettled", async () => {
+  const { repo, versions } = lifecycleStore();
+  const model = lifecycleGateModel(undefined, {
+    create: () =>
+      Promise.resolve({
+        // output validation refuses two handles under one name
+        dataHandles: [{ name: "twice" }, {
+          name: "twice",
+        }] as unknown as DataHandle[],
+      }),
+  });
+
+  await assertRejects(() => storedRun(repo, "create", model));
+
+  assertEquals(versions("_lifecycle_intent").map((i) => i.settled), [false]);
+  assertEquals(
+    (await refusalOf(storedRun(repo, "create"))).code,
+    "lifecycle_transition_lost",
+  );
+});
+
+Deno.test("executeWorkflow: a failed intent write finalizes the output as failed and runs no body", async () => {
+  let ran = false;
+  const { repo } = lifecycleStore({
+    failSave: (name) => name === "_lifecycle_intent",
+  });
+  const outputs = createMockOutputRepo();
+  const model = lifecycleGateModel(undefined, {
+    create: () => {
+      ran = true;
+      return Promise.resolve({});
+    },
+  });
+
+  await assertRejects(() =>
+    storedRun(repo, "create", model, { outputRepository: outputs.repo })
+  );
+
+  assertEquals(ran, false);
+  assertEquals(outputs.saved.at(-1)?.output.status, "failed");
+});

@@ -1193,6 +1193,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
     context: MethodContext,
     onArgumentsValidated?: () => Promise<void>,
     unread?: UnreadReferenceLookup,
+    onBodyReturned?: () => void,
   ): Promise<MethodResult> {
     // deadlock-free only while nothing on the token writer's tail takes a model
     // lock or the run sync gate, which a workflow step holds as it waits here
@@ -1205,6 +1206,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           context,
           onArgumentsValidated,
           unread,
+          onBodyReturned,
         ),
       context.signal,
     );
@@ -1220,6 +1222,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
     context: MethodContext,
     onArgumentsValidated?: () => Promise<void>,
     unread?: UnreadReferenceLookup,
+    onBodyReturned?: () => void,
   ): Promise<MethodResult> {
     const {
       rawMethodArgs,
@@ -1310,6 +1313,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
     };
 
     const result = await method.execute(argsResult.data, enrichedContext);
+    onBodyReturned?.();
 
     if (result.dataHandles) {
       const validation = this.dataOutputValidationService.validate(
@@ -2379,11 +2383,23 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         );
       }
 
-      if (lifecycleRun) {
-        await beginLifecycleRun(lifecycleRun);
-      }
       // set once the body returned; a later failure must not settle the intent
       let bodyReturned = false;
+      if (lifecycleRun) {
+        try {
+          await beginLifecycleRun(lifecycleRun);
+        } catch (error) {
+          if (output && context.outputRepository) {
+            output.markFailed(executionErrorFrom(error, context.redactor));
+            await context.outputRepository.save(
+              modelDef.type,
+              methodName,
+              output,
+            );
+          }
+          throw error;
+        }
+      }
 
       try {
         if (isRemotePlacement) {
@@ -2443,17 +2459,17 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
             {
               // the run's one parse of the arguments happens in #execute, which
               // calls the caller's hook before the method body
-              execute: async (definition, method, context) => {
-                const returned = await this.#execute(
+              execute: (definition, method, context) =>
+                this.#execute(
                   definition,
                   method,
                   context,
                   options.onArgumentsValidated,
                   options.unreadReferences,
-                );
-                bodyReturned = true;
-                return returned;
-              },
+                  () => {
+                    bodyReturned = true;
+                  },
+                ),
             },
             currentDefinition,
             method,
@@ -2544,11 +2560,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           output.addDataArtifact(artifact);
         }
         output.markSucceeded();
-        await context.outputRepository.save(
-          modelDef.type,
-          methodName,
-          output,
-        );
+        await context.outputRepository.save(modelDef.type, methodName, output);
       }
 
       // mark only declared resource data; markers keep the last known active

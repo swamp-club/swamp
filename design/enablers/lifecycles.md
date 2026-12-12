@@ -71,7 +71,8 @@ resource keeps its full history.
 `_lifecycle` and `_lifecycle_intent` are reserved for a behavior whose type has
 a lifecycle. Its methods cannot write them, `data rename` refuses them, and a
 batch delete leaves them out. `data delete` refuses `_lifecycle` but may delete
-`_lifecycle_intent`, which clears a lost-transition refusal. Any other behavior can use these names as before.
+`_lifecycle_intent`, which clears a lost-transition refusal. Any other
+behavior can use these names as before.
 
 `lifecycleOwner` is the normalized type, or the extension, whose lifecycle wrote
 the record.
@@ -101,10 +102,8 @@ because serve gated the step before dispatch.
 
 After a successful run, swamp writes one record if the transition has a `to`.
 A transition with `to` always writes a new version, even to the same state. A
-failed run writes nothing. Both placements reach the write at the same point,
-after the method body succeeded and before the run is marked succeeded. The
-record joins the run's unit of work, so on a v3 datastore it commits with the
-run's data.
+failed run writes nothing. The record joins the run's unit of work, so on a v3
+datastore it commits with the run's data.
 
 If a nested run on the same behavior recorded a transition while this run's
 body ran, this run writes nothing and logs a warning. The nested transition
@@ -154,6 +153,15 @@ Each of these fails closed: the next run is refused rather than repeated.
 - A nested run on the same behavior that fails after its body returned leaves
   its own intent unsettled. The enclosing run's record then carries a different
   run id, so the next run is refused.
+- Two nested runs on the same behavior started together, such as a body that
+  awaits two `runModel` calls on itself at once, both pass the gate from the
+  same state. One records its transition and the next run is refused.
+
+One limit does not fail closed. On a v3 datastore the intent joins the run's
+unit of work, so it is not durable before the body runs. A crash mid-body
+persists neither the intent nor the run's data, and the next run is allowed,
+so it can repeat the body's external side effects without a lost-transition
+refusal. Lifecycles do not leave the experimental flag until this is fixed.
 
 ## Setting state by hand
 
