@@ -102,7 +102,7 @@ export async function typeReservesLifecycleName(
 export function lifecycleNameRefusal(name: string, type: ModelType): Error {
   return new UserError(
     `Data "${name}" is the lifecycle record of a ${type.normalized} ` +
-      `behavior: swamp keeps it, so it cannot be deleted or renamed.`,
+      `behavior: swamp keeps it, so it cannot be changed this way.`,
   );
 }
 
@@ -398,7 +398,9 @@ export function lostTransitionRefusal(
       `started at ${intent.startedAt} to move it from "${intent.from}" to ` +
       `"${intent.to}", but its transition was never recorded. Method ` +
       `"${subject.method}" is refused so that work is not run again. Set the ` +
-      `state the behavior is really in with "behavior lifecycle set".`,
+      `state the behavior is really in with "behavior lifecycle set", or ` +
+      `clear this check by deleting its ${LIFECYCLE_INTENT_NAME} data with ` +
+      `"swamp data delete".`,
     LIFECYCLE_ERROR_CODES.transitionLost,
   );
 }

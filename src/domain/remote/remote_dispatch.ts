@@ -175,6 +175,21 @@ export function withRemoteOutputs(
   return error;
 }
 
+const REMOTE_BODY_FAILED = Symbol("swamp.remoteBodyFailed");
+
+/** the worker reported the method body itself failed, so it did not complete */
+export function markRemoteBodyFailed<E>(error: E): E {
+  if (typeof error === "object" && error !== null) {
+    Object.defineProperty(error, REMOTE_BODY_FAILED, { value: true });
+  }
+  return error;
+}
+
+export function isRemoteBodyFailure(error: unknown): boolean {
+  return typeof error === "object" && error !== null &&
+    (error as Record<symbol, unknown>)[REMOTE_BODY_FAILED] === true;
+}
+
 export function remoteOutputsOf(error: unknown): DispatchOutput[] {
   if (typeof error !== "object" || error === null) return [];
   const outputs = (error as { remoteOutputs?: unknown }).remoteOutputs;

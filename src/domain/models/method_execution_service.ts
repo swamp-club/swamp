@@ -17,7 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { StepWithdrawnError } from "../remote/remote_dispatch.ts";
+import {
+  isRemoteBodyFailure,
+  StepWithdrawnError,
+} from "../remote/remote_dispatch.ts";
 import { basename } from "@std/path";
 import type { z } from "zod";
 import {
@@ -95,6 +98,7 @@ import { CONTROL_PLANE_STORED_TYPES } from "./control_plane_types.ts";
 import {
   decideTransition,
   LIFECYCLE_ERROR_CODES,
+  type LifecycleIntent,
   lifecycleRefusal,
   lostTransitionRefusal,
   remoteOnUnitDatastoreRefusal,
@@ -989,7 +993,10 @@ interface LifecycleRun {
   from: string;
   to: string;
   runId: string;
+  startedAt: string;
   transitionsAtGate: number;
+  /** a live enclosing run's intent, restored if this nested run fails */
+  enclosing?: LifecycleIntent;
 }
 
 /** a type without a lifecycle, and a read or list method, read nothing here */
@@ -1018,12 +1025,12 @@ async function gateLifecycle(
 
   const intent = await readLifecycleIntent(key);
   if (intent.kind === "unreadable") throw unreadableRecordRefusal(subject);
-  if (
-    intent.kind === "read" && !intent.value.settled &&
-    record?.runId !== intent.value.runId &&
-    !isRunInFlight(intent.value.runId)
-  ) {
-    throw lostTransitionRefusal(subject, intent.value);
+  const pending = intent.kind === "read" && !intent.value.settled &&
+      record?.runId !== intent.value.runId
+    ? intent.value
+    : undefined;
+  if (pending && !isRunInFlight(pending.runId)) {
+    throw lostTransitionRefusal(subject, pending);
   }
 
   const decision = decideTransition({
@@ -1052,7 +1059,9 @@ async function gateLifecycle(
     from: decision.from!,
     to: decision.to,
     runId: crypto.randomUUID(),
+    startedAt: new Date().toISOString(),
     transitionsAtGate: transitionCount(key.type.normalized, key.modelId),
+    ...(pending ? { enclosing: pending } : {}),
   };
 }
 
@@ -1064,7 +1073,7 @@ async function beginLifecycleRun(run: LifecycleRun): Promise<void> {
       method: run.subject.method,
       from: run.from,
       to: run.to,
-      startedAt: new Date().toISOString(),
+      startedAt: run.startedAt,
       settled: false,
     });
   } catch (error) {
@@ -1073,20 +1082,27 @@ async function beginLifecycleRun(run: LifecycleRun): Promise<void> {
   }
 }
 
-/** only for a body that failed: its state did not move, so nothing is lost */
+/**
+ * only for a body that did not complete: its state did not move; a nested run
+ * puts back the live run it interrupted, whose own body may still succeed
+ */
 async function settleLifecycleRun(
   run: LifecycleRun,
   logger: MethodContext["logger"],
 ): Promise<void> {
   try {
-    await writeLifecycleIntent(run.key, {
-      runId: run.runId,
-      method: run.subject.method,
-      from: run.from,
-      to: run.to,
-      startedAt: new Date().toISOString(),
-      settled: true,
-    });
+    const enclosing = run.enclosing;
+    await writeLifecycleIntent(
+      run.key,
+      enclosing && isRunInFlight(enclosing.runId) ? enclosing : {
+        runId: run.runId,
+        method: run.subject.method,
+        from: run.from,
+        to: run.to,
+        startedAt: run.startedAt,
+        settled: true,
+      },
+    );
   } catch (error) {
     logger
       .warn`Could not settle the lifecycle intent of ${run.subject.behavior}; its next run is refused as a lost transition: ${
@@ -1095,6 +1111,16 @@ async function settleLifecycleRun(
   } finally {
     clearRunInFlight(run.runId);
   }
+}
+
+/** the body may have run, so the intent stays and the next run is refused */
+function abandonLifecycleRun(
+  run: LifecycleRun,
+  logger: MethodContext["logger"],
+): void {
+  clearRunInFlight(run.runId);
+  logger
+    .warn`${run.subject.method} on ${run.subject.behavior} failed after its body may have run, so its next run is refused as a lost transition`;
 }
 
 /**
@@ -2358,6 +2384,8 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
       if (lifecycleRun) {
         await beginLifecycleRun(lifecycleRun);
       }
+      // set only where the error proves the body did not complete
+      let bodyDidNotComplete = false;
 
       try {
         if (isRemotePlacement) {
@@ -2396,6 +2424,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           !modelRegistry.isInternal(context.modelType)
         ) {
           const cleared = context.clearedPlacement ?? [];
+          bodyDidNotComplete = true;
           throw wordedUserError(
             wordedText((w) =>
               cleared.length > 0
@@ -2452,6 +2481,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           currentHandles = collectPersistedHandles(executionResult.outputs);
 
           if (executionResult.status === "error") {
+            bodyDidNotComplete = true;
             // a coded UserError comes back as one, so a failed workflow step
             // records its code
             const message = executionResult.error ?? "Method execution failed";
@@ -2473,10 +2503,14 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         }
       } catch (error) {
         if (lifecycleRun) {
-          await settleLifecycleRun(
-            lifecycleRun,
-            context.logger,
-          );
+          if (
+            bodyDidNotComplete || error instanceof StepWithdrawnError ||
+            isRemoteBodyFailure(error)
+          ) {
+            await settleLifecycleRun(lifecycleRun, context.logger);
+          } else {
+            abandonLifecycleRun(lifecycleRun, context.logger);
+          }
         }
         // a failed run's writes stay on disk, and the next run writes version 2
         warnOnSpecNameClash(context, recoveredDataHandles(error));

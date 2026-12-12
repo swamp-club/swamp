@@ -69,9 +69,10 @@ state was set by hand. With no record, the behavior is in `initial`. The
 resource keeps its full history.
 
 `_lifecycle` and `_lifecycle_intent` are reserved for a behavior whose type has
-a lifecycle. Its methods cannot write them, and `data delete` and `data rename`
-refuse them. A batch delete leaves them out. Any other behavior can use these
-names as before.
+a lifecycle. Its methods cannot write them, `data rename` refuses them, and a
+batch delete leaves them out. `data delete` refuses `_lifecycle` but may delete
+`_lifecycle_intent`, which clears a lost-transition refusal until `behavior
+lifecycle set` exists. Any other behavior can use these names as before.
 
 `lifecycleOwner` is the normalized type, or the extension, whose lifecycle wrote
 the record.
@@ -114,14 +115,20 @@ stands.
 
 Before a transitioning method body runs, swamp writes a `_lifecycle_intent`
 under the behavior lock: the run's id, the method, and its `from` and `to`. The
-record the run writes carries the same id. When the body fails, the intent is
-written again as settled, because the state did not move.
+record the run writes carries the same id. When the body did not complete, the
+intent is written again as settled, because the state did not move. A body
+counts as not completed when it threw locally, when a worker reported that it
+failed, or when the step was withdrawn before it ran. Any other error, such as a
+dropped connection after dispatch, leaves the intent unsettled, because the
+body may have run. A nested run on the same behavior that fails puts back the
+intent of the run it interrupted, whose own body is still running.
 
 The gate refuses a mutating run with `lifecycle_transition_lost` when the latest
 intent is unsettled, no record carries its run id, and that run is not still
 running in this process. That is a run whose body succeeded but whose record
 was never written: the process stopped, or the record write failed. The work
-is not run again until `behavior lifecycle set` names the real state.
+is not run again until `behavior lifecycle set` names the real state, or the
+intent is deleted.
 
 On a v3 datastore a remote worker's writes commit before the orchestrator's unit
 does, so an intent in that unit cannot record a worker that finished and then

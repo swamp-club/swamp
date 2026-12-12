@@ -28,6 +28,7 @@ import {
 import type { ModelType } from "../models/model_type.ts";
 import {
   isLifecycleReservedName,
+  LIFECYCLE_INTENT_NAME,
   lifecycleNameRefusal,
   typeReservesLifecycleName,
 } from "../models/lifecycle.ts";
@@ -155,7 +156,12 @@ export class DataDeleteService {
     }
     const { definition, type: modelType } = lookup;
     refuseIntegrationRecord(modelType);
-    if (await typeReservesLifecycleName(modelType, dataName)) {
+    // the intent may be deleted: until behavior lifecycle set exists it is the
+    // only way to clear a lost transition
+    if (
+      dataName !== LIFECYCLE_INTENT_NAME &&
+      await typeReservesLifecycleName(modelType, dataName)
+    ) {
       throw lifecycleNameRefusal(dataName, modelType);
     }
 
@@ -220,7 +226,12 @@ export class DataDeleteService {
     }
     const { definition, type: modelType } = lookup;
     refuseIntegrationRecord(modelType);
-    if (await typeReservesLifecycleName(modelType, dataName)) {
+    // the intent may be deleted: until behavior lifecycle set exists it is the
+    // only way to clear a lost transition
+    if (
+      dataName !== LIFECYCLE_INTENT_NAME &&
+      await typeReservesLifecycleName(modelType, dataName)
+    ) {
       throw lifecycleNameRefusal(dataName, modelType);
     }
 

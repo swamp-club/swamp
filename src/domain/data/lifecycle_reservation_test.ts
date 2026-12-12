@@ -25,6 +25,7 @@ import { withMockedEnv } from "../../infrastructure/persistence/path_test_helper
 import { createResourceWriter } from "../models/data_writer.ts";
 import { modelRegistry, type ResourceOutputSpec } from "../models/model.ts";
 import { ModelType } from "../models/model_type.ts";
+import { Data } from "./data.ts";
 import { DataDeleteService } from "./data_delete_service.ts";
 import { DataRenameService } from "./data_rename_service.ts";
 
@@ -155,30 +156,53 @@ Deno.test("lifecycle reservation: a lifecycle-less behavior writes, deletes and 
   });
 });
 
-Deno.test("lifecycle reservation: data delete and data rename refuse the lifecycle records of a lifecycle type", async () => {
+Deno.test("lifecycle reservation: data delete refuses _lifecycle and data rename refuses both records of a lifecycle type", async () => {
   await withBehaviors(async ({ gated, remove, rename }) => {
+    await assertRejects(
+      () => remove.delete(gated.name, "_lifecycle"),
+      Error,
+      "cannot be changed this way",
+    );
+    await assertRejects(
+      () => remove.previewDelete(gated.name, "_lifecycle"),
+      Error,
+      "cannot be changed this way",
+    );
     for (const name of ["_lifecycle", "_lifecycle_intent"]) {
-      await assertRejects(
-        () => remove.delete(gated.name, name),
-        Error,
-        "cannot be deleted or renamed",
-      );
-      await assertRejects(
-        () => remove.previewDelete(gated.name, name),
-        Error,
-        "cannot be deleted or renamed",
-      );
       await assertRejects(
         () => rename.rename(gated.name, name, "elsewhere"),
         Error,
-        "cannot be deleted or renamed",
+        "cannot be changed this way",
       );
       await assertRejects(
         () => rename.rename(gated.name, "elsewhere", name),
         Error,
-        "cannot be deleted or renamed",
+        "cannot be changed this way",
       );
     }
+  });
+});
+
+Deno.test("lifecycle reservation: data delete may remove a lifecycle type's intent, the interim way to clear a lost transition", async () => {
+  await withBehaviors(async ({ gated, repo, remove }) => {
+    await repo.save(
+      gated.type,
+      gated.id,
+      Data.create({
+        name: "_lifecycle_intent",
+        contentType: "application/json",
+        lifetime: "infinite",
+        garbageCollection: 1,
+        tags: { type: "resource", specName: "_lifecycle_intent" },
+        ownerDefinition: { ownerType: "model-method", ownerRef: gated.id },
+      }),
+      new TextEncoder().encode("{}"),
+    );
+    await remove.delete(gated.name, "_lifecycle_intent");
+    assertEquals(
+      await repo.listVersions(gated.type, gated.id, "_lifecycle_intent"),
+      [],
+    );
   });
 });
 
@@ -189,7 +213,7 @@ Deno.test("lifecycle reservation: a batch delete leaves a lifecycle type's recor
     await repo.save(
       gated.type,
       gated.id,
-      (await import("./data.ts")).Data.create({
+      Data.create({
         name: "_lifecycle",
         contentType: "application/json",
         lifetime: "infinite",

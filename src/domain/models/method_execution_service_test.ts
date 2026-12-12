@@ -39,6 +39,7 @@ import {
 } from "@std/assert";
 import {
   type LegacyStepDelivery,
+  markRemoteBodyFailed,
   type RemoteStepRequest,
   setRemoteOnlyMode,
   setRemoteStepDispatcher,
@@ -46,6 +47,7 @@ import {
   withRemoteOutputs,
 } from "../remote/remote_dispatch.ts";
 import { fromResourceHandle } from "../data/data_record_mapper.ts";
+import { CompositeUnifiedDataRepository } from "../data/composite_data_repository.ts";
 import { ResourceLoadGuard } from "../data/resource_load_guard.ts";
 import { ENROLLMENT_TOKEN_MODEL_TYPE } from "./worker/enrollment_token_model.ts";
 import { setEnrollmentTokenWriteOrdering } from "./worker/enrollment_token_write_ordering.ts";
@@ -9244,5 +9246,123 @@ Deno.test("executeWorkflow: a remote transitioning step is refused before dispat
     assertEquals(writes.length, 0);
   } finally {
     setRemoteStepDispatcher(null);
+  }
+});
+
+Deno.test("executeWorkflow: the v3 remote refusal holds through the run paths' composite repository", async () => {
+  const { repo } = lifecycleStore({ commitsInUnitOfWork: true });
+  const composite = new CompositeUnifiedDataRepository(
+    repo,
+    createMockDataRepo(),
+  );
+  assertEquals(composite.commitsInUnitOfWork(), true);
+  assertEquals(
+    new CompositeUnifiedDataRepository(createMockDataRepo(), repo)
+      .commitsInUnitOfWork(),
+    false,
+  );
+  let dispatched = 0;
+  setRemoteStepDispatcher({
+    executeRemote: () => {
+      dispatched++;
+      return Promise.reject(new Error("must not dispatch"));
+    },
+    releaseAffinity: () => {},
+  });
+  try {
+    const error = await refusalOf(
+      storedRun(composite, "create", lifecycleGateModel(), {
+        placement: { labels: { tier: "remote" } },
+      }),
+    );
+    assertEquals(error.code, "lifecycle_remote_unsupported");
+    assertEquals(dispatched, 0);
+  } finally {
+    setRemoteStepDispatcher(null);
+  }
+});
+
+Deno.test("executeWorkflow: a failed nested run puts back its parent's intent, so the parent's lost transition is still refused", async () => {
+  const { repo, versions } = lifecycleStore({
+    failSave: (name) => name === "_lifecycle",
+  });
+  const behavior = gateDefinition();
+  const lifecycle = {
+    states: ["draft", "active", "review", "done"],
+    initial: "draft",
+    final: ["done"],
+    transitions: {
+      create: { from: ["draft"], to: "active" },
+      poke: { from: ["draft"], to: "review" },
+      delete: { from: ["active", "review"], to: "done" },
+    },
+  };
+  const inner: ModelDefinition = {
+    ...lifecycleGateModel(),
+    methods: {
+      ...lifecycleGateModel().methods,
+      poke: {
+        description: "Fails",
+        arguments: z.object({}),
+        execute: () => Promise.reject(new Error("nested body failed")),
+      },
+    },
+    lifecycle,
+  };
+  const outer: ModelDefinition = {
+    ...lifecycleGateModel(undefined, {
+      create: async () => {
+        await assertRejects(() => storedRun(repo, "poke", inner, {}, behavior));
+        return {};
+      },
+    }),
+    lifecycle,
+  };
+
+  const error = await refusalOf(storedRun(repo, "create", outer, {}, behavior));
+  assertEquals(error.code, "lifecycle_transition_lost");
+  assertEquals(
+    versions("_lifecycle_intent").at(-1)?.method,
+    "create",
+  );
+  const next = await refusalOf(storedRun(repo, "delete", outer, {}, behavior));
+  assertEquals(next.code, "lifecycle_transition_lost");
+});
+
+Deno.test("executeWorkflow: a remote error that does not prove the body failed leaves the intent unsettled; a reported body failure settles it", async () => {
+  const cases = [
+    { thrown: new Error("connection reset"), nextRefused: true },
+    {
+      thrown: markRemoteBodyFailed(new Error("method threw")),
+      nextRefused: false,
+    },
+  ];
+  for (const { thrown, nextRefused } of cases) {
+    const { repo, versions } = lifecycleStore({ commitsInUnitOfWork: false });
+    setRemoteStepDispatcher({
+      executeRemote: () => Promise.reject(thrown),
+      releaseAffinity: () => {},
+    });
+    try {
+      await assertRejects(() =>
+        storedRun(repo, "create", lifecycleGateModel(), {
+          placement: { labels: { tier: "remote" } },
+        })
+      );
+    } finally {
+      setRemoteStepDispatcher(null);
+    }
+    assertEquals(
+      versions("_lifecycle_intent").at(-1)?.settled,
+      !nextRefused,
+    );
+    if (nextRefused) {
+      assertEquals(
+        (await refusalOf(storedRun(repo, "create"))).code,
+        "lifecycle_transition_lost",
+      );
+    } else {
+      await storedRun(repo, "create");
+    }
   }
 });
