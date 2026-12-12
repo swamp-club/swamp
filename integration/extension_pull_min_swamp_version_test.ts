@@ -292,3 +292,42 @@ Deno.test("extension pull: a dependency needing a newer swamp is refused and is 
     assertEquals((await lockfileText(repoDir)).includes(child), false);
   });
 });
+
+for (
+  const line of [
+    "minSwampVersion:",
+    "minSwampVersion: null",
+    'minSwampVersion: ""',
+    'minSwampVersion: "  "',
+  ]
+) {
+  Deno.test(`extension pull: \`${line}\` means no minimum, so a pre-minimum swamp installs it as without the field`, async () => {
+    await withRepo(async (repoDir) => {
+      const name = `@test/blank-${crypto.randomUUID().slice(0, 8)}`;
+      const skill = `skill-${name.split("/").pop()}`;
+      const archive = await buildRawTarGz([
+        { path: "extension/", typeflag: "5" },
+        {
+          path: "extension/manifest.yaml",
+          typeflag: "0",
+          body: [
+            "manifestVersion: 1",
+            `name: "${name}"`,
+            `version: "${EXT_VERSION}"`,
+            line,
+            "skills:",
+            `  - ${skill}`,
+          ].join("\n"),
+        },
+        {
+          path: `extension/skills/${skill}/SKILL.md`,
+          typeflag: "0",
+          body: name,
+        },
+      ]);
+      await using registry = await serveRegistry(new Map([[name, archive]]));
+      await pull(repoDir, registry.url, name, RELEASE_BELOW);
+      assertStringIncludes(await lockfileText(repoDir), name);
+    });
+  });
+}

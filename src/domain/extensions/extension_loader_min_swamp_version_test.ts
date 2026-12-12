@@ -388,3 +388,59 @@ Deno.test("loadSingleType: one loader rereads the installed manifest, so an upda
     }
   });
 });
+
+for (
+  const line of [
+    "minSwampVersion:",
+    "minSwampVersion: null",
+    'minSwampVersion: ""',
+    'minSwampVersion: "  "',
+  ]
+) {
+  Deno.test(`loadSingleType: an installed manifest with \`${line}\` means no minimum, so a pre-minimum swamp loads it`, async () => {
+    await withTempDir(async (dir) => {
+      const fx = await pulledExtension(dir, undefined);
+      const manifestPath = join(
+        dir,
+        ".swamp",
+        "pulled-extensions",
+        "@test",
+        "ext",
+        "manifest.yaml",
+      );
+      await Deno.writeTextFile(
+        manifestPath,
+        (await Deno.readTextFile(manifestPath)).replace(
+          "models:",
+          `${line}\nmodels:`,
+        ),
+      );
+      const loaded = new Set<string>();
+      const catalog = new ExtensionCatalogStore(join(dir, "catalog.db"));
+      try {
+        await new ExtensionLoader(
+          stubDenoRuntime,
+          stubAdapter(loaded, new Set()),
+          dir,
+          undefined,
+          new ExtensionRepository({
+            catalog,
+            lockfileRepository: new LockfileRepository(
+              join(dir, "lockfile.json"),
+            ),
+            repoRoot: dir,
+          }),
+          undefined,
+          undefined,
+          RELEASE_BELOW,
+        ).loadSingleType(fx.type, {
+          bundlePath: fx.bundlePath,
+          sourcePath: fx.sourcePath,
+        });
+        assertEquals(loaded.has(fx.type), true);
+      } finally {
+        catalog.close();
+      }
+    });
+  });
+}
