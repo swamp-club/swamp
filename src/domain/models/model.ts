@@ -694,6 +694,34 @@ export interface ExtensionMemberSet {
   resources?: Record<string, ResourceOutputSpec>;
 }
 
+/** a lifecycle an extension attaches to a type it does not own */
+export interface LifecycleAttachment {
+  sourcePath: string;
+  /** the pulled extension's name, else the repo-relative source path */
+  owner: string;
+  /** absent when the extension loaded and declares no lifecycle */
+  lifecycle?: LifecycleDefinition;
+  /** why the attached lifecycle cannot be used: the flag is off or it is invalid */
+  refusal?: string;
+}
+
+/** an extension the catalog says attaches a lifecycle, before it loads */
+export interface ExpectedLifecycleAttacher {
+  type: string;
+  sourcePath: string;
+  owner: string;
+}
+
+export interface LifecycleAttachments {
+  expected: ReadonlyMap<string, ExpectedLifecycleAttacher>;
+  applied: ReadonlyMap<string, LifecycleAttachment>;
+}
+
+const NO_ATTACHMENTS: LifecycleAttachments = {
+  expected: new Map(),
+  applied: new Map(),
+};
+
 export interface LazyModelEntry {
   type: ModelType;
   bundlePath: string;
@@ -759,6 +787,16 @@ export class ModelRegistry {
   private extensionAttacher: ((type: string) => Promise<void>) | null = null;
   private extensionsAttached = new Set<string>();
   private extensionAttachWarned = new Set<string>();
+  /** type -> source path; replaced whole from the catalog */
+  private expectedLifecycleAttachers = new Map<
+    string,
+    Map<string, ExpectedLifecycleAttacher>
+  >();
+  /** type -> source path; recorded as each extension attaches */
+  private lifecycleAttachments = new Map<
+    string,
+    Map<string, LifecycleAttachment>
+  >();
   private sourceRefresher:
     | ((options?: SourceRefreshOptions) => Promise<number>)
     | null = null;
@@ -902,6 +940,60 @@ export class ModelRegistry {
     this.typeLoadPromises.delete(key);
     this.extensionsAttached.delete(key);
     this.extensionAttachWarned.delete(key);
+    this.lifecycleAttachments.delete(key);
+  }
+
+  setExpectedLifecycleAttachers(
+    attachers: readonly ExpectedLifecycleAttacher[],
+  ): void {
+    const next = new Map<string, Map<string, ExpectedLifecycleAttacher>>();
+    for (const attacher of attachers) {
+      const key = ModelType.create(attacher.type).normalized;
+      const bySource = next.get(key) ?? new Map();
+      bySource.set(attacher.sourcePath, attacher);
+      next.set(key, bySource);
+    }
+    this.expectedLifecycleAttachers = next;
+  }
+
+  recordLifecycleAttachment(
+    type: string | ModelType,
+    attachment: LifecycleAttachment,
+  ): void {
+    const key = (typeof type === "string" ? ModelType.create(type) : type)
+      .normalized;
+    const bySource = this.lifecycleAttachments.get(key) ?? new Map();
+    bySource.set(attachment.sourcePath, attachment);
+    this.lifecycleAttachments.set(key, bySource);
+  }
+
+  /** drops what the matching sources attached; every source when none match */
+  removeLifecycleAttachments(
+    type: string | ModelType,
+    matches: (sourcePath: string) => boolean = () => true,
+  ): void {
+    const key = (typeof type === "string" ? ModelType.create(type) : type)
+      .normalized;
+    const bySource = this.lifecycleAttachments.get(key);
+    if (!bySource) return;
+    for (const sourcePath of [...bySource.keys()]) {
+      if (matches(sourcePath)) bySource.delete(sourcePath);
+    }
+    if (bySource.size === 0) this.lifecycleAttachments.delete(key);
+  }
+
+  clearLifecycleAttachments(): void {
+    this.lifecycleAttachments.clear();
+  }
+
+  /** two Map gets, so a type nothing attaches to costs no read */
+  lifecycleAttachmentsOf(type: string | ModelType): LifecycleAttachments {
+    const key = (typeof type === "string" ? ModelType.create(type) : type)
+      .normalized;
+    const expected = this.expectedLifecycleAttachers.get(key);
+    const applied = this.lifecycleAttachments.get(key);
+    if (!expected && !applied) return NO_ATTACHMENTS;
+    return { expected: expected ?? new Map(), applied: applied ?? new Map() };
   }
 
   async ensureTypeLoaded(type: string | ModelType): Promise<void> {

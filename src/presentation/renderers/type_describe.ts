@@ -17,9 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { bold, cyan, dim, yellow } from "@std/fmt/colors";
-import type { LifecycleGraph } from "../../domain/models/lifecycle.ts";
-import { escapeControlCharacters as esc } from "../../domain/control_characters.ts";
+import { bold, cyan, dim, red, yellow } from "@std/fmt/colors";
+import type {
+  LifecycleGraph,
+  LifecycleGraphError,
+} from "../../domain/models/lifecycle.ts";
+import {
+  escapeControlCharacters as esc,
+  escapeControlCharactersInText,
+} from "../../domain/control_characters.ts";
 import type {
   DataOutputSpecDescribeData,
   MethodDescribeData,
@@ -113,8 +119,15 @@ function compactSchema(schema: object): object {
   return result;
 }
 
-function formatLifecycleGraph(graph: LifecycleGraph): string[] {
+function formatLifecycleGraph(
+  graph: LifecycleGraph | LifecycleGraphError,
+): string[] {
   const lines = ["", bold(cyan("Lifecycle:"))];
+  if ("error" in graph) {
+    lines.push(`  ${red("cannot be used")}`);
+    lines.push(`    ${escapeControlCharactersInText(graph.error)}`);
+    return lines;
+  }
   lines.push(`  ${bold(cyan("Owner:"))} ${esc(graph.owner)}`);
   lines.push(`  ${bold(cyan("States:"))} ${graph.states.map(esc).join(", ")}`);
   lines.push(`  ${bold(cyan("Initial:"))} ${esc(graph.initial)}`);

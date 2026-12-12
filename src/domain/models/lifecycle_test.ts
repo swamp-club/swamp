@@ -325,6 +325,9 @@ Deno.test("resolveLifecycle: the owner is the normalized type", () => {
     type: ModelType.create("@acme/change"),
     lifecycle,
   });
+  if ((a && "invalid" in a) || (b && "invalid" in b)) {
+    throw new Error("invalid");
+  }
   assertEquals(a?.owner, b?.owner);
   assertEquals(a?.lifecycle, lifecycle);
 });
@@ -465,6 +468,7 @@ Deno.test("lifecycleGraph: the graph and both kinds of mismatch", () => {
       get: {},
     },
   );
+  if (graph && "error" in graph) throw new Error(graph.error);
   assertEquals(graph?.owner, "@acme/change");
   assertEquals(graph?.initial, "draft");
   assertEquals(graph?.transitions[0], {

@@ -389,15 +389,38 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
           );
         }
 
-        if (e.report.memberCollisions.length > 0) {
+        // two attached lifecycles refuse the type, so they are not advisory
+        const lifecycleConflicts = e.report.memberCollisions.filter((c) =>
+          c.memberKind === "lifecycle"
+        );
+        const memberCollisions = e.report.memberCollisions.filter((c) =>
+          c.memberKind !== "lifecycle"
+        );
+        if (lifecycleConflicts.length > 0) {
           writeOutput(
-            `\n${yellow("⚠")} ${
+            `\n${red("✗")} ${
               bold(
-                `${e.report.memberCollisions.length} extension member collision(s) (advisory, not failures):`,
+                `${lifecycleConflicts.length} type(s) with lifecycles attached by more than one extension; their mutating methods are refused until all but one are removed:`,
               )
             }`,
           );
-          for (const c of e.report.memberCollisions) {
+          for (const c of lifecycleConflicts) {
+            writeOutput(`    ${red("•")} ${esc(c.type)}`);
+            for (const loser of c.losers) {
+              writeOutput(`      ${dim("attached by:")} ${esc(loser)}`);
+            }
+          }
+        }
+
+        if (memberCollisions.length > 0) {
+          writeOutput(
+            `\n${yellow("⚠")} ${
+              bold(
+                `${memberCollisions.length} extension member collision(s) (advisory, not failures):`,
+              )
+            }`,
+          );
+          for (const c of memberCollisions) {
             writeOutput(
               `    ${yellow("•")} ${esc(c.type)} ${c.memberKind} '${
                 esc(c.name)

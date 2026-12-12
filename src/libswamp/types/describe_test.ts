@@ -475,6 +475,7 @@ Deno.test("typeDescribe: a type with a lifecycle gets its graph and mismatches; 
   };
 
   const graph = (await completed(withLifecycle)).lifecycle;
+  if (graph && "error" in graph) throw new Error(graph.error);
   assertEquals(graph?.owner, "model/type");
   assertEquals(graph?.methodsWithoutTransition, ["start"]);
   assertEquals(graph?.transitionsWithoutMethod, ["finish"]);

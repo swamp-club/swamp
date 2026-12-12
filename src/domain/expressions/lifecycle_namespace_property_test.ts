@@ -198,3 +198,29 @@ Deno.test("data.lifecycleState: a behavior whose type cannot be loaded is an err
   assert(error.message.includes('"change"'), error.message);
   assertEquals(reads, 0);
 });
+
+Deno.test("data.lifecycleState: an attached lifecycle that cannot be used throws lifecycle_invalid and reads no record, never null", async () => {
+  const type = ModelType.create(OWNER);
+  let reads = 0;
+  const ns = buildLifecycleNamespace({
+    findSubject: () => Promise.resolve({ type, modelId: "id-1" }),
+    lifecycleOf: () =>
+      Promise.resolve({
+        invalid: "two extensions attach lifecycles",
+        owners: ["a", "b"],
+      }),
+    readRecord: () => {
+      reads++;
+      return Promise.resolve({ kind: "absent" });
+    },
+  });
+  let thrown: unknown;
+  try {
+    await ns.state("change");
+  } catch (e) {
+    thrown = e;
+  }
+  assert(thrown instanceof UserError);
+  assertEquals(thrown.code, LIFECYCLE_ERROR_CODES.lifecycleInvalid);
+  assertEquals(reads, 0);
+});

@@ -25,6 +25,7 @@ import type { ModelType } from "../../domain/models/model_type.ts";
 import {
   type LifecycleGraph,
   lifecycleGraph,
+  type LifecycleGraphError,
 } from "../../domain/models/lifecycle.ts";
 import {
   extensionCandidateNames,
@@ -51,8 +52,8 @@ export interface TypeDescribeData {
   globalArguments?: object;
   dataOutputSpecs?: DataOutputSpecDescribeData[];
   methods: MethodDescribeData[];
-  /** present only for a type with a lifecycle */
-  lifecycle?: LifecycleGraph;
+  /** present only for a type with a lifecycle, or an attached one that cannot be used */
+  lifecycle?: LifecycleGraph | LifecycleGraphError;
 }
 
 export type TypeDescribeEvent =
@@ -88,7 +89,7 @@ export function createTypeDescribeDeps(
 
 function lifecycleBlock(
   definition: ModelDefinition,
-): { lifecycle?: LifecycleGraph } {
+): { lifecycle?: LifecycleGraph | LifecycleGraphError } {
   const lifecycle = lifecycleGraph(definition, definition.methods);
   return lifecycle ? { lifecycle } : {};
 }

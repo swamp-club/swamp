@@ -107,7 +107,7 @@ export interface DoctorWarning {
 
 export interface DoctorMemberCollision {
   type: string;
-  memberKind: "method" | "check" | "resource";
+  memberKind: "method" | "check" | "resource" | "lifecycle";
   name: string;
   winner: string | null;
   losers: readonly string[];

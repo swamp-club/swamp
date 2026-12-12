@@ -101,7 +101,20 @@ export async function typeReservesLifecycleName(
   name: string,
 ): Promise<boolean> {
   if (!isLifecycleReservedName(name)) return false;
-  return (await lifecycleTypeDefinition(type))?.lifecycle !== undefined;
+  const def = await lifecycleTypeDefinition(type);
+  return lifecycleReservesName({ type, lifecycle: def?.lifecycle }, name);
+}
+
+/**
+ * the one decision on a reserved name, for writers, delete and rename alike:
+ * an own lifecycle, an attached one, or one refused as invalid reserves it
+ */
+export function lifecycleReservesName(
+  source: LifecycleSource,
+  name: string,
+): boolean {
+  return isLifecycleReservedName(name) &&
+    resolveLifecycle(source) !== undefined;
 }
 
 /** a repo extension type is unknown to the lazy index until every extension loads */
@@ -273,12 +286,79 @@ export interface ResolvedLifecycle {
   owner: string;
 }
 
-/** in memory only; undefined for a type without a lifecycle */
+/** an attached lifecycle that cannot be used: the type's mutating methods are refused */
+export interface InvalidLifecycle {
+  invalid: string;
+  /** the attaching extensions, sorted */
+  owners: string[];
+}
+
+export function isInvalidLifecycle(
+  resolution: ResolvedLifecycle | InvalidLifecycle,
+): resolution is InvalidLifecycle {
+  return "invalid" in resolution;
+}
+
+/**
+ * in memory only; undefined for a type without a lifecycle. A type's own
+ * lifecycle wins; an attached one applies only when exactly one extension
+ * attaches it and it loaded valid, and every other attachment is invalid
+ */
 export function resolveLifecycle(
   source: LifecycleSource,
-): ResolvedLifecycle | undefined {
-  if (source.lifecycle === undefined) return undefined;
-  return { lifecycle: source.lifecycle, owner: source.type.normalized };
+): ResolvedLifecycle | InvalidLifecycle | undefined {
+  if (source.lifecycle !== undefined) {
+    return { lifecycle: source.lifecycle, owner: source.type.normalized };
+  }
+  const { expected, applied } = modelRegistry.lifecycleAttachmentsOf(
+    source.type,
+  );
+  const attachers = new Map<string, string>();
+  for (const [sourcePath, attacher] of expected) {
+    attachers.set(sourcePath, attacher.owner);
+  }
+  for (const [sourcePath, attachment] of applied) {
+    // the catalog guessed from a key that was not a lifecycle
+    if (attachment.lifecycle === undefined && !attachment.refusal) {
+      attachers.delete(sourcePath);
+      continue;
+    }
+    attachers.set(sourcePath, attachment.owner);
+  }
+  if (attachers.size === 0) return undefined;
+  const owners = [...new Set(attachers.values())].sort();
+  const type = source.type.normalized;
+  if (attachers.size > 1) {
+    return {
+      invalid: `Behavior type "${type}" has lifecycles attached by more ` +
+        `than one extension (${owners.join(", ")}); remove all but one.`,
+      owners,
+    };
+  }
+  const [[sourcePath, owner]] = [...attachers];
+  const attachment = applied.get(sourcePath);
+  if (attachment === undefined) {
+    return {
+      invalid: `Extension "${owner}" attaches a lifecycle to behavior type ` +
+        `"${type}" but failed to load, so its lifecycle could not be checked.`,
+      owners,
+    };
+  }
+  if (attachment.refusal !== undefined || !attachment.lifecycle) {
+    return { invalid: attachment.refusal ?? "", owners };
+  }
+  return { lifecycle: attachment.lifecycle, owner: attachment.owner };
+}
+
+export function invalidLifecycleRefusal(
+  invalid: InvalidLifecycle,
+  subject: RefusalSubject,
+): UserError {
+  return new UserError(
+    `Method "${subject.method}" on "${subject.behavior}" is refused: ` +
+      invalid.invalid,
+    LIFECYCLE_ERROR_CODES.lifecycleInvalid,
+  );
 }
 
 export interface AllowedMethod {
@@ -468,6 +548,17 @@ export interface LifecycleView {
   error?: string;
 }
 
+/** an attached lifecycle that cannot be used is shown with why, never as none */
+export function invalidLifecycleView(invalid: InvalidLifecycle): LifecycleView {
+  return {
+    state: null,
+    since: null,
+    isFinal: false,
+    allowedMethods: [],
+    error: invalid.invalid,
+  };
+}
+
 /** a record that does not parse is shown as such, never as the initial state */
 export function unreadableLifecycleView(
   behavior: string,
@@ -532,12 +623,20 @@ export interface LifecycleGraph {
   transitionsWithoutMethod: string[];
 }
 
+export interface LifecycleGraphError {
+  error: string;
+  owners: string[];
+}
+
 export function lifecycleGraph(
   source: LifecycleSource,
   methods: Readonly<Record<string, { kind?: MethodKind }>>,
-): LifecycleGraph | undefined {
+): LifecycleGraph | LifecycleGraphError | undefined {
   const resolved = resolveLifecycle(source);
   if (resolved === undefined) return undefined;
+  if (isInvalidLifecycle(resolved)) {
+    return { error: resolved.invalid, owners: resolved.owners };
+  }
   const { lifecycle, owner } = resolved;
   const named = Object.keys(lifecycle.transitions);
   return {
