@@ -140,7 +140,7 @@ export function lifecycleSetCommand(behavior?: string): string {
   if (behavior === undefined) {
     return "swamp behavior lifecycle set <behavior> <state>";
   }
-  // a leading dash would read as a flag, so such a name is quoted too
+  // a leading dash is quoted but not made safe: the CLI still reads it as a flag
   const quoted = /^[A-Za-z0-9._@\/][A-Za-z0-9._@\/-]*$/.test(behavior)
     ? behavior
     : `'${behavior.replaceAll("'", "'\\''")}'`;
