@@ -25,6 +25,7 @@ import { bundleExtension } from "../models/bundle.ts";
 import { ModelType } from "../models/model_type.ts";
 import { isControlPlaneModelType } from "../models/control_plane_types.ts";
 import { CalVer } from "../models/calver.ts";
+import { LifecycleDefinitionSchema } from "../models/lifecycle.ts";
 import {
   type CheckDefinition,
   type CheckResult,
@@ -495,6 +496,7 @@ const UserModelSchema = z.object({
   checks: z.record(z.string(), UserCheckSchema).optional(),
   upgrades: z.array(UserUpgradeSchema).optional(),
   reports: z.array(z.string()).optional(),
+  lifecycle: LifecycleDefinitionSchema.optional(),
 }).superRefine((model, ctx) => {
   if (!model.upgrades || model.upgrades.length === 0) return;
   const last = model.upgrades[model.upgrades.length - 1];
@@ -730,6 +732,7 @@ function convertToModelDefinition(
     ...(checks ? { checks } : {}),
     ...(upgrades && upgrades.length > 0 ? { upgrades } : {}),
     ...(userModel.reports ? { reports: userModel.reports } : {}),
+    ...(userModel.lifecycle ? { lifecycle: userModel.lifecycle } : {}),
   };
 }
 

@@ -1,7 +1,7 @@
 ---
 audience: maintainer, extension-author
 enables: [behaviors, workflows]
-last-verified: 2026-12-11 @ 0ccc218e
+last-verified: 2026-12-12 @ 56c3c25d
 ---
 
 # Lifecycles
@@ -13,10 +13,12 @@ as versioned data. There is no new primitive, extension kind or store.
 
 ## Status
 
-Only the domain module exists today. It holds the types, the validation rules,
-the lookup of a type's lifecycle and the gate decision, and nothing imports it
-yet. Everything else on this page is planned. The module is
-`src/domain/models/lifecycle.ts`.
+A type may declare a lifecycle, under the flag. Registration validates it and
+refuses an invalid one with `lifecycle_invalid`, listing every issue. Nothing
+enforces it yet: there is no gate and no state write, so a lifecycle that
+registers has no effect on runs. Everything else on this page is planned. The
+module is `src/domain/models/lifecycle.ts`, and registration is
+`ModelRegistry.register` in `src/domain/models/model.ts`.
 
 ## The lifecycle block
 
@@ -102,9 +104,15 @@ existed, and for runs that stopped before their record was written.
 ## Declaring a lifecycle
 
 `SWAMP_EXPERIMENTAL_LIFECYCLES=1` controls only whether a lifecycle may be
-declared. Without it, a type that declares one is refused when it loads. An
-attached lifecycle refuses its target's mutating methods with
-`lifecycle_invalid`. A declared lifecycle is never silently ignored.
+declared. Without it, a type that declares one is refused when it loads, and
+the message names the flag. A lazily loaded type keeps its catalog entry, so
+every later load gives the same reason. Each extension file is refused on its
+own, so other types in the same extension still load. An attached lifecycle
+refuses its target's mutating methods with `lifecycle_invalid`. A declared
+lifecycle is never silently ignored.
+
+Remote workers run a dispatched type's bundle without registering it, so only
+the orchestrator needs the flag.
 
 An extension can attach a lifecycle to a type it does not own through
 `export const extension`. A type's own lifecycle wins. Its `type` will take a

@@ -35,6 +35,14 @@ import { assertModelSecretsMetadataValid } from "./secret_destinations.ts";
 import { assertNoDataGlobalArguments } from "./data_field_extractor.ts";
 import type { MethodExecutionEvent } from "./method_events.ts";
 import { CalVer } from "./calver.ts";
+import {
+  isLifecyclesEnabled,
+  LIFECYCLE_ERROR_CODES,
+  type LifecycleDefinition,
+  LIFECYCLES_GATE_VARIABLE,
+  validateLifecycle,
+} from "./lifecycle.ts";
+import { UserError } from "../errors.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
 import type { DataQueryService } from "../data/data_query_service.ts";
 import {
@@ -633,6 +641,8 @@ export interface ModelDefinition<
 
   reports?: string[];
 
+  lifecycle?: LifecycleDefinition;
+
   /**
    * ordered chronologically by toVersion; the last entry's toVersion must equal
    * version
@@ -701,6 +711,25 @@ function normalizedExtensionName(name: string): string | undefined {
 export interface SourceRefreshOptions {
   /** runs a full pass even when no source file changed since the last one */
   force?: boolean;
+}
+
+function assertLifecycleDeclarable(model: ModelDefinition): void {
+  if (model.lifecycle === undefined) return;
+  const key = model.type.normalized;
+  if (!isLifecyclesEnabled((name) => Deno.env.get(name))) {
+    throw new UserError(
+      `Behavior type "${key}" declares a lifecycle, which is experimental. ` +
+        `Set ${LIFECYCLES_GATE_VARIABLE}=1 to load it.`,
+    );
+  }
+  const issues = validateLifecycle(model.lifecycle);
+  if (issues.length > 0) {
+    throw new UserError(
+      `Behavior type "${key}" declares an invalid lifecycle:\n` +
+        issues.map((issue) => `  - ${issue.message}`).join("\n"),
+      LIFECYCLE_ERROR_CODES.lifecycleInvalid,
+    );
+  }
 }
 
 export class ModelRegistry {
@@ -956,6 +985,8 @@ export class ModelRegistry {
 
   promoteFromLazy(model: ModelDefinition): void {
     const key = model.type.normalized;
+    // refused before the lazy entry goes, so every later load repeats the reason
+    assertLifecycleDeclarable(model);
     this.lazyTypes.delete(key);
     if (!this.models.has(key)) {
       this.register(model);
@@ -967,6 +998,8 @@ export class ModelRegistry {
     if (this.models.has(key)) {
       throw new Error(`Behavior type already registered: ${key}`);
     }
+
+    assertLifecycleDeclarable(model);
 
     if (!CalVer.isValid(model.version)) {
       throw new Error(
