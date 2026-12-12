@@ -792,7 +792,7 @@ Deno.test("extensionDependencyName: returns a bare name unchanged", () => {
   );
 });
 
-Deno.test("parseExtensionManifest: minSwampVersion is optional and accepts a release version", () => {
+Deno.test("parseExtensionManifest: minSwampVersion is optional (missing, null, empty or blank) and accepts a release version", () => {
   const base = {
     manifestVersion: 1,
     name: "@myuser/min-ext",
@@ -801,6 +801,13 @@ Deno.test("parseExtensionManifest: minSwampVersion is optional and accepts a rel
   };
   const without = parseExtensionManifest(JSON.stringify(base));
   assertEquals("minSwampVersion" in without, false);
+  for (const minSwampVersion of [null, "", "  "]) {
+    assertEquals(
+      parseExtensionManifest(JSON.stringify({ ...base, minSwampVersion })),
+      without,
+      JSON.stringify(minSwampVersion),
+    );
+  }
   assertEquals(
     parseExtensionManifest(
       'manifestVersion: 1\nname: "@myuser/min-ext"\nversion: "2026.12.11.1"\nminSwampVersion: 20261211.120000.0\nmodels:\n  - model.ts\n',
@@ -811,10 +818,8 @@ Deno.test("parseExtensionManifest: minSwampVersion is optional and accepts a rel
     const minSwampVersion of [
       "20261211.120000.0-sha.abc12345",
       "2026.12.11.1",
-      "",
       "latest",
       20261211,
-      null,
       true,
       [],
     ]

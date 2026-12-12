@@ -114,9 +114,16 @@ const ExtensionManifestSchemaV1 = z.object({
     message: "License must be an SPDX expression, e.g. MIT",
   }).optional(),
   visibility: PublishVisibilitySchema,
-  minSwampVersion: z.string().refine(isValidMinimumSwampVersion, {
-    message: MINIMUM_SWAMP_VERSION_FORMAT_MESSAGE,
-  }).optional(),
+  // optional, as on the registry: null, empty and blank all mean no minimum
+  minSwampVersion: z.preprocess(
+    (value) =>
+      value === null || (typeof value === "string" && value.trim() === "")
+        ? undefined
+        : value,
+    z.string().refine(isValidMinimumSwampVersion, {
+      message: MINIMUM_SWAMP_VERSION_FORMAT_MESSAGE,
+    }).optional(),
+  ),
   // The control-character check runs before url(), which strips tabs and
   // newlines from the value it passes on.
   repository: z.string().refine(
