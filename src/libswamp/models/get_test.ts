@@ -804,3 +804,34 @@ Deno.test("modelGet: a type without a lifecycle reads nothing and has no lifecyc
   assertEquals(reads, []);
   assertEquals("lifecycle" in data, false);
 });
+
+Deno.test("modelGet: an unreadable record shows as an error, not as the initial state", async () => {
+  const { deps } = lifecycleDeps(lifecycleModelDef(GET_LIFECYCLE), {
+    unreadable: "_lifecycle",
+  });
+  const view = (await getLifecycle(deps)).lifecycle;
+  assertEquals(view?.state, null);
+  assertEquals(view?.allowedMethods, []);
+  assertEquals(
+    view?.error?.includes("swamp behavior lifecycle set my-model <state>"),
+    true,
+  );
+});
+
+Deno.test("modelGet: a pending transition's note names the exact repair command", async () => {
+  const { deps } = lifecycleDeps(lifecycleModelDef(GET_LIFECYCLE), {
+    intent: {
+      runId: "run-9",
+      method: "submit",
+      from: "draft",
+      to: "in_review",
+      startedAt: "2026-12-12T03:00:00.000Z",
+      settled: false,
+    },
+  });
+  const note = (await getLifecycle(deps)).lifecycle?.pendingTransition?.note;
+  assertEquals(
+    note?.includes("swamp behavior lifecycle set my-model <state>"),
+    true,
+  );
+});

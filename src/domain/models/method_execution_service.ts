@@ -98,6 +98,7 @@ import {
   LIFECYCLE_INTENT_NAME,
   type LifecycleIntent,
   lifecycleRefusal,
+  lifecycleSetCommand,
   lostTransitionRefusal,
   remoteTransitionRefusal,
   resolveLifecycle,
@@ -1036,7 +1037,9 @@ async function gateLifecycle(
   const state = record?.state ?? resolved.lifecycle.initial;
 
   const intent = await readLifecycleIntent(key);
-  if (intent.kind === "unreadable") throw unreadableRecordRefusal(subject);
+  if (intent.kind === "unreadable") {
+    throw unreadableRecordRefusal(subject, LIFECYCLE_INTENT_NAME);
+  }
   const pending = intent.kind === "read" && !intent.value.settled &&
       record?.runId !== intent.value.runId
     ? intent.value
@@ -1166,9 +1169,8 @@ async function recordLifecycleTransition(
         `Method "${run.subject.method}" ran on "${run.subject.behavior}" but ` +
           `its transition to "${run.to}" could not be recorded: ${
             error instanceof Error ? error.message : String(error)
-          }. Its next run is refused until the state is set with ` +
-          `"behavior lifecycle set", or until its ${LIFECYCLE_INTENT_NAME} ` +
-          `data is deleted with "swamp data delete".`,
+          }. Its next run is refused until the state is set with: ` +
+          lifecycleSetCommand(run.subject.behavior),
         LIFECYCLE_ERROR_CODES.transitionLost,
       );
     }

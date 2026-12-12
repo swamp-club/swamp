@@ -132,7 +132,20 @@ export const LIFECYCLE_ERROR_CODES = {
   lifecycleInvalid: "lifecycle_invalid",
   transitionLost: "lifecycle_transition_lost",
   remoteUnsupported: "lifecycle_remote_unsupported",
+  stateUnknown: "lifecycle_state_unknown",
 } as const;
+
+/** the repair a person runs; quoted so a name with spaces stays one argument */
+export function lifecycleSetCommand(behavior?: string): string {
+  if (behavior === undefined) {
+    return "swamp behavior lifecycle set <behavior> <state>";
+  }
+  // a leading dash is quoted but not made safe: the CLI still reads it as a flag
+  const quoted = /^[A-Za-z0-9._@\/][A-Za-z0-9._@\/-]*$/.test(behavior)
+    ? behavior
+    : `'${behavior.replaceAll("'", "'\\''")}'`;
+  return `swamp behavior lifecycle set ${quoted} <state>`;
+}
 
 export type LifecycleIssueCode =
   | "duplicate_state"
@@ -386,10 +399,14 @@ export function lifecycleRefusal(
 }
 
 /** a stored record that does not parse is refused like a changed lifecycle */
-export function unreadableRecordRefusal(subject: RefusalSubject): UserError {
+export function unreadableRecordRefusal(
+  subject: RefusalSubject,
+  unreadable: string = LIFECYCLE_RECORD_NAME,
+): UserError {
   return new UserError(
-    `"${subject.behavior}" has a ${LIFECYCLE_RECORD_NAME} record swamp cannot ` +
-      `read, so method "${subject.method}" is refused.`,
+    `"${subject.behavior}" has a ${unreadable} record swamp cannot read, so ` +
+      `method "${subject.method}" is refused. Set its state with: ` +
+      lifecycleSetCommand(subject.behavior),
     LIFECYCLE_ERROR_CODES.lifecycleChanged,
   );
 }
@@ -403,9 +420,8 @@ export function lostTransitionRefusal(
       `started at ${intent.startedAt} to move it from "${intent.from}" to ` +
       `"${intent.to}", but its transition was never recorded. Method ` +
       `"${subject.method}" is refused so that work is not run again. Set the ` +
-      `state the behavior is really in with "behavior lifecycle set", or ` +
-      `clear this check by deleting its ${LIFECYCLE_INTENT_NAME} data with ` +
-      `"swamp data delete".`,
+      `state the behavior is really in with: ` +
+      lifecycleSetCommand(subject.behavior),
     LIFECYCLE_ERROR_CODES.transitionLost,
   );
 }
@@ -435,12 +451,29 @@ export interface PendingTransitionView {
 }
 
 export interface LifecycleView {
-  state: string;
+  /** null when the record cannot be read; error then says so */
+  state: string | null;
   /** null before the first record: a definition records no creation time */
   since: string | null;
   isFinal: boolean;
   allowedMethods: LifecycleViewMethod[];
   pendingTransition?: PendingTransitionView;
+  error?: string;
+}
+
+/** a record that does not parse is shown as such, never as the initial state */
+export function unreadableLifecycleView(
+  behavior: string,
+  unreadable: typeof LIFECYCLE_RECORD_NAME | typeof LIFECYCLE_INTENT_NAME,
+): LifecycleView {
+  return {
+    state: null,
+    since: null,
+    isFinal: false,
+    allowedMethods: [],
+    error: `The ${unreadable} data of "${behavior}" cannot be read, so its ` +
+      `state is unknown. Set it with: ${lifecycleSetCommand(behavior)}`,
+  };
 }
 
 export function lifecycleView(
@@ -448,6 +481,7 @@ export function lifecycleView(
   record: LifecycleRecord | undefined,
   intent: LifecycleIntent | undefined,
   typeMethods: readonly string[],
+  behavior?: string,
 ): LifecycleView {
   const state = record?.state ?? lifecycle.initial;
   const present = new Set(typeMethods);
@@ -466,8 +500,8 @@ export function lifecycleView(
       to: intent.to,
       startedAt: intent.startedAt,
       note: `A run may be in progress, or the transition was lost. If no run ` +
-        `is in progress, clear it with "swamp data delete" of its ` +
-        `${LIFECYCLE_INTENT_NAME} data.`,
+        `is in progress, set the real state with: ` +
+        lifecycleSetCommand(behavior),
     };
   }
   return view;

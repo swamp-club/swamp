@@ -44,6 +44,7 @@ import {
   type LifecycleView,
   lifecycleView,
   resolveLifecycle,
+  unreadableLifecycleView,
 } from "../../domain/models/lifecycle.ts";
 import {
   readLifecycleIntent,
@@ -124,7 +125,13 @@ export interface ModelGetDeps {
   readLifecycle?: (
     type: ModelType,
     modelId: string,
-  ) => Promise<{ record?: LifecycleRecord; intent?: LifecycleIntent }>;
+  ) => Promise<
+    {
+      record?: LifecycleRecord;
+      intent?: LifecycleIntent;
+      unreadable?: "_lifecycle" | "_lifecycle_intent";
+    }
+  >;
 }
 
 export async function createModelGetDeps(
@@ -203,6 +210,11 @@ function lifecycleReader(
     return {
       ...(record.kind === "read" ? { record: record.value } : {}),
       ...(intent.kind === "read" ? { intent: intent.value } : {}),
+      ...(record.kind === "unreadable"
+        ? { unreadable: "_lifecycle" as const }
+        : intent.kind === "unreadable"
+        ? { unreadable: "_lifecycle_intent" as const }
+        : {}),
     };
   };
 }
@@ -316,16 +328,19 @@ export async function* modelGet(
 
       const resolved = modelDef ? resolveLifecycle(modelDef) : undefined;
       if (resolved && deps.readLifecycle) {
-        const { record, intent } = await deps.readLifecycle(
+        const { record, intent, unreadable } = await deps.readLifecycle(
           modelType,
           definition.id,
         );
-        data.lifecycle = lifecycleView(
-          resolved.lifecycle,
-          record,
-          intent,
-          Object.keys(modelDef!.methods),
-        );
+        data.lifecycle = unreadable
+          ? unreadableLifecycleView(definition.name, unreadable)
+          : lifecycleView(
+            resolved.lifecycle,
+            record,
+            intent,
+            Object.keys(modelDef!.methods),
+            definition.name,
+          );
       }
 
       if (options.mayReturnDefinition?.(definition, modelType)) {

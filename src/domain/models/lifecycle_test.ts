@@ -27,6 +27,7 @@ import {
   type LifecycleRecord,
   LifecycleRecordSchema,
   lifecycleRefusal,
+  lifecycleSetCommand,
   lifecycleView,
   resolveLifecycle,
   unreadableRecordRefusal,
@@ -473,4 +474,19 @@ Deno.test("lifecycleGraph: the graph and both kinds of mismatch", () => {
   });
   assertEquals(graph?.methodsWithoutTransition, ["deploy"]);
   assertEquals(graph?.transitionsWithoutMethod, ["reject", "touch", "reopen"]);
+});
+
+Deno.test("lifecycleSetCommand: quotes a name that would read as a flag or holds spaces", () => {
+  assertEquals(
+    lifecycleSetCommand("my-change"),
+    "swamp behavior lifecycle set my-change <state>",
+  );
+  assertEquals(
+    lifecycleSetCommand("-rf"),
+    "swamp behavior lifecycle set '-rf' <state>",
+  );
+  assertEquals(
+    lifecycleSetCommand("it's here"),
+    "swamp behavior lifecycle set 'it'\\''s here' <state>",
+  );
 });

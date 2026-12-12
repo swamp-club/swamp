@@ -473,3 +473,18 @@ Deno.test("ModelGetRenderer: a behavior without a lifecycle renders exactly as b
   assertEquals(log.includes("Lifecycle"), false);
   assertEquals(log.split("\n")[0].includes("my-model"), true);
 });
+
+Deno.test("LogModelGetRenderer: an unreadable lifecycle record shows an unknown state and the repair", async () => {
+  const out = await renderedModelGet("log", {
+    ...testData,
+    lifecycle: {
+      state: null,
+      since: null,
+      isFinal: false,
+      allowedMethods: [],
+      error: "The lifecycle record cannot be read. Set it with: swamp x",
+    },
+  });
+  assertStringIncludes(out, "State: unknown");
+  assertStringIncludes(out, "cannot be read");
+});

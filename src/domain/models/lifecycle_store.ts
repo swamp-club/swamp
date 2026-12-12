@@ -19,13 +19,16 @@
 
 import type { UnifiedDataRepository } from "../data/repositories.ts";
 import { DefaultDataWriter } from "./data_writer.ts";
+import { UserError } from "../errors.ts";
 import {
+  LIFECYCLE_ERROR_CODES,
   LIFECYCLE_INTENT_NAME,
   LIFECYCLE_RECORD_NAME,
   type LifecycleIntent,
   LifecycleIntentSchema,
   type LifecycleRecord,
   LifecycleRecordSchema,
+  type ResolvedLifecycle,
 } from "./lifecycle.ts";
 import type { ModelType } from "./model_type.ts";
 
@@ -113,4 +116,67 @@ export function writeLifecycleIntent(
   intent: LifecycleIntent,
 ): Promise<void> {
   return writeStored(key, LIFECYCLE_INTENT_NAME, { ...intent }, 1);
+}
+
+export interface LifecycleSetResult {
+  state: string;
+  /** null when the record it replaced could not be read */
+  previousState: string | null;
+  /** the run whose lost transition this repair cleared, if any */
+  settledRunId?: string;
+  /** an intent that could not be read was replaced by a settled one */
+  clearedUnreadableIntent?: true;
+}
+
+/**
+ * the caller holds the behavior lock; the record is written before the intent
+ * is settled, so a crash between them keeps the refusal and set can run again
+ */
+export async function setLifecycleState(
+  key: LifecycleSubjectKey,
+  resolved: ResolvedLifecycle,
+  state: string,
+): Promise<LifecycleSetResult> {
+  const { lifecycle, owner } = resolved;
+  if (!lifecycle.states.includes(state)) {
+    throw new UserError(
+      `State "${state}" is not in this lifecycle. Its states are: ${
+        lifecycle.states.join(", ")
+      }.`,
+      LIFECYCLE_ERROR_CODES.stateUnknown,
+    );
+  }
+  const stored = await readLifecycleRecord(key);
+  const previousState = stored.kind === "read"
+    ? stored.value.state
+    : stored.kind === "absent"
+    ? lifecycle.initial
+    : null;
+  const intent = await readLifecycleIntent(key);
+
+  await writeLifecycleRecord(key, {
+    state,
+    previousState,
+    method: null,
+    lifecycleOwner: owner,
+    transitionedAt: new Date().toISOString(),
+  });
+
+  // an intent that cannot be read refuses every run, so it is replaced too
+  if (intent.kind === "unreadable") {
+    await writeLifecycleIntent(key, {
+      runId: crypto.randomUUID(),
+      method: "lifecycle set",
+      from: previousState ?? state,
+      to: state,
+      startedAt: new Date().toISOString(),
+      settled: true,
+    });
+    return { state, previousState, clearedUnreadableIntent: true };
+  }
+  if (intent.kind === "read" && !intent.value.settled) {
+    await writeLifecycleIntent(key, { ...intent.value, settled: true });
+    return { state, previousState, settledRunId: intent.value.runId };
+  }
+  return { state, previousState };
 }
