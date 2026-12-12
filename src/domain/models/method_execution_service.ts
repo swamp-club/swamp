@@ -94,6 +94,8 @@ import { describeByteCount } from "../data/resource_size_policy.ts";
 import { CONTROL_PLANE_STORED_TYPES } from "./control_plane_types.ts";
 import {
   decideTransition,
+  invalidLifecycleRefusal,
+  isInvalidLifecycle,
   LIFECYCLE_ERROR_CODES,
   LIFECYCLE_INTENT_NAME,
   type LifecycleIntent,
@@ -1013,11 +1015,17 @@ async function gateLifecycle(
   methodName: string,
   context: MethodContext,
 ): Promise<LifecycleGate | undefined> {
-  const resolved = resolveLifecycle(modelDef);
-  if (resolved === undefined) return undefined;
+  const resolution = resolveLifecycle(modelDef);
+  if (resolution === undefined) return undefined;
   const kind = inferMethodKind(methodName, method);
 
   const subject = { behavior: definition.name, method: methodName };
+  // refused before any record is read; a read or list method still runs
+  if (isInvalidLifecycle(resolution)) {
+    if (!isMutatingKind(kind)) return {};
+    throw invalidLifecycleRefusal(resolution, subject);
+  }
+  const resolved = resolution;
   const key: LifecycleSubjectKey = {
     repo: context.dataRepository,
     type: context.modelType,

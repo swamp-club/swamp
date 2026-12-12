@@ -408,6 +408,18 @@ export class ExtensionCatalogStore {
         "ALTER TABLE bundle_types ADD COLUMN last_error TEXT NOT NULL DEFAULT ''",
       );
     }
+    // upsert never names these, so an older binary's writes leave them alone;
+    // the flag is trusted only while lifecycle_fingerprint is source_fingerprint
+    if (!hasColumn("attaches_lifecycle")) {
+      this.db.exec(
+        "ALTER TABLE bundle_types ADD COLUMN attaches_lifecycle INTEGER NOT NULL DEFAULT 0",
+      );
+    }
+    if (!hasColumn("lifecycle_fingerprint")) {
+      this.db.exec(
+        "ALTER TABLE bundle_types ADD COLUMN lifecycle_fingerprint TEXT NOT NULL DEFAULT ''",
+      );
+    }
     // a catalog written by an earlier binary has source_modules without the
     // graph_pending column
     // #3385 binary has without this column.
@@ -1503,6 +1515,37 @@ export class ExtensionCatalogStore {
    * writes type_normalized only, leaving the fingerprint and every other column
    * untouched, as the loader's typeless-row heal requires
    */
+  /** each row's lifecycle flag and the source fingerprint it was read at */
+  lifecycleAttachmentFlags(
+    kind: ExtensionKind,
+  ): Map<string, { attaches: boolean; fingerprint: string }> {
+    const rows = this.db.prepare(
+      `SELECT source_path, attaches_lifecycle, lifecycle_fingerprint
+         FROM bundle_types WHERE kind = ?`,
+    ).all(kind) as Array<{
+      source_path: string;
+      attaches_lifecycle: number;
+      lifecycle_fingerprint: string;
+    }>;
+    return new Map(rows.map((row) => [row.source_path, {
+      attaches: row.attaches_lifecycle === 1,
+      fingerprint: row.lifecycle_fingerprint,
+    }]));
+  }
+
+  /** one row per call, so an interrupted pass leaves every row it reached consistent */
+  setLifecycleAttachmentFlag(
+    rawSourcePath: string,
+    attaches: boolean,
+    fingerprint: string,
+  ): void {
+    this.db.prepare(
+      `UPDATE bundle_types
+          SET attaches_lifecycle = ?, lifecycle_fingerprint = ?
+        WHERE source_path = ?`,
+    ).run(attaches ? 1 : 0, fingerprint, rawSourcePath);
+  }
+
   setTypeNormalized(rawSourcePath: string, typeNormalized: string): void {
     this.db.prepare(
       "UPDATE bundle_types SET type_normalized = ? WHERE source_path = ?",

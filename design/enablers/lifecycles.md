@@ -20,7 +20,8 @@ transition is recorded. A lost transition refuses the next run. `behavior get`
 and `type describe` show the state and the graph, and methods read
 `context.lifecycle.state`, and expressions call `data.lifecycleState(name)`.
 `behavior lifecycle set` repairs a behavior's state, in the repository or
-through serve. Attached lifecycles are planned. The module is
+through serve. An extension can attach a lifecycle to a type it does not own.
+Selecting types by a list, a name or a tag is planned. The module is
 `src/domain/models/lifecycle.ts`, registration is `ModelRegistry.register` in
 `src/domain/models/model.ts`, and the gate and the transition write are in
 `MethodExecutionService.executeWorkflow` in
@@ -164,7 +165,11 @@ Each of these fails closed: the next run is refused rather than repeated.
   awaits two `runModel` calls on itself at once, both pass the gate from the
   same state. One records its transition and the next run is refused.
 
-One limit does not fail closed. On a v3 datastore the intent joins the run's
+Two limits do not fail closed. A lifecycle an extension supplies only through a
+spread is invisible to the catalog. If that extension also fails to load, its
+target is not refused.
+
+On a v3 datastore the intent joins the run's
 unit of work, so it is not durable before the body runs. A crash mid-body
 persists neither the intent nor the run's data, and the next run is allowed,
 so it can repeat the body's external side effects without a lost-transition
@@ -209,9 +214,60 @@ lifecycle is never silently ignored.
 Remote workers run a dispatched type's bundle without registering it, so only
 the orchestrator needs the flag.
 
+## Attaching a lifecycle
+
 An extension can attach a lifecycle to a type it does not own through
-`export const extension`. A type's own lifecycle wins. Its `type` will take a
-list of exact types, plus an optional selection by definition name or tag.
+`export const extension`, with the same `lifecycle` block a type declares.
+`methods` is optional, so an extension can attach only a lifecycle. Its `type`
+will take a list of exact types, plus an optional selection by definition name
+or tag.
+
+The owner of an attached lifecycle is the attaching extension: its name for a
+pulled extension, such as `@acme/change`, or else its source path relative to
+the repository, with forward slashes, such as `extensions/models/change.ts`.
+Renaming that file changes the owner, so the next mutating run is refused with
+`lifecycle_changed` until `behavior lifecycle set`.
+
+A type's own lifecycle always wins. An attachment to such a type is ignored,
+with a load warning naming both. Otherwise exactly one usable attachment
+applies. Every other case refuses the target's mutating methods with
+`lifecycle_invalid`, and read and list methods still run. Nothing is chosen
+silently and no target is left ungated:
+
+- two extensions attach lifecycles to one type. The refusal names both, and the
+  member-collision report lists a `lifecycle` member;
+- the flag is off. The refusal names it. The extension is not dropped;
+- the attached lifecycle is invalid. The refusal lists its issues;
+- the catalog knows the extension attaches a lifecycle, but it did not load:
+  refused for its `minSwampVersion`, or failing to import.
+
+`behavior get` and `type describe` show an attached lifecycle and its owner, or
+the reason it cannot be used. `data.lifecycleState` throws `lifecycle_invalid`
+for it, never null. `behavior lifecycle set` refuses it.
+
+The extension catalog records which add-ons attach a lifecycle, so the refusal
+holds before, and without, the add-on loading. Two `bundle_types` columns hold
+this: `attaches_lifecycle`, and `lifecycle_fingerprint`, the source fingerprint
+it was read at. The flag is trusted only while that fingerprint is the row's
+`source_fingerprint`. Otherwise the loader reads it again from source when it
+registers the catalog. `upsert` never names the two columns, so an older binary
+sharing the checkout reads and writes the catalog as before. A source it
+re-indexes moves only the fingerprint, and the flag is read again. The same pass
+fills the columns in a catalog from before them. Each row is written on its
+own, so an interrupted pass resumes on the next open, and a second pass writes
+nothing. The static check counts any `lifecycle` key in a file with an
+`export const extension`, whatever its value, so only a spread hides one. A
+key that is not a lifecycle, such as an argument named `lifecycle`, stops
+counting once the extension loads.
+
+Resolution reads only memory: the catalog's expected attachers and the
+attachments recorded as add-ons load, both held by `ModelRegistry`. A type
+nothing attaches to costs two map lookups and no read.
+
+Removing the extension removes the attached lifecycle and ungates the type, as
+removing a type's own lifecycle does. Its `_lifecycle` records stay. Attaching
+the same owner again resumes from them, and a different owner gives
+`lifecycle_changed` until `behavior lifecycle set`.
 
 ## Reading state
 

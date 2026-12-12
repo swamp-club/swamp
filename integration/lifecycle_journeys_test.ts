@@ -385,6 +385,9 @@ Deno.test("lifecycle journeys: an adopter sees a read-only method without kind r
   );
   const completed = described.find((e) => e.kind === "completed");
   assert(completed?.kind === "completed", JSON.stringify(described));
+  if (completed.data.lifecycle && "error" in completed.data.lifecycle) {
+    throw new Error(completed.data.lifecycle.error);
+  }
   assertEquals(
     [...(completed.data.lifecycle?.methodsWithoutTransition ?? [])].sort(),
     ["summarize", "touch"],

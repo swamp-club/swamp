@@ -39,6 +39,8 @@ import { refusedSensitivePaths } from "../../domain/promotion/vault_reference_ru
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
 import {
+  invalidLifecycleView,
+  isInvalidLifecycle,
   type LifecycleIntent,
   type LifecycleRecord,
   type LifecycleView,
@@ -326,8 +328,13 @@ export async function* modelGet(
           : undefined,
       };
 
-      const resolved = modelDef ? resolveLifecycle(modelDef) : undefined;
-      if (resolved && deps.readLifecycle) {
+      // the behavior's own type: attachments are recorded by it
+      const resolved = modelDef
+        ? resolveLifecycle({ type: modelType, lifecycle: modelDef.lifecycle })
+        : undefined;
+      if (resolved && isInvalidLifecycle(resolved)) {
+        data.lifecycle = invalidLifecycleView(resolved);
+      } else if (resolved && deps.readLifecycle) {
         const { record, intent, unreadable } = await deps.readLifecycle(
           modelType,
           definition.id,

@@ -25,12 +25,19 @@ import { bundleExtension } from "../models/bundle.ts";
 import { ModelType } from "../models/model_type.ts";
 import { isControlPlaneModelType } from "../models/control_plane_types.ts";
 import { CalVer } from "../models/calver.ts";
-import { LifecycleDefinitionSchema } from "../models/lifecycle.ts";
+import {
+  isLifecyclesEnabled,
+  type LifecycleDefinition,
+  LifecycleDefinitionSchema,
+  LIFECYCLES_GATE_VARIABLE,
+  validateLifecycle,
+} from "../models/lifecycle.ts";
 import {
   type CheckDefinition,
   type CheckResult,
   type DataHandle,
   type DeclaredExtensionAssets,
+  type ExpectedLifecycleAttacher,
   type ExtensionMemberSet,
   FileOutputSpecSchema,
   type MethodContext,
@@ -136,9 +143,12 @@ const memberProvenance: Map<string, Map<string, MemberProvenance>> = new Map();
  * currently resolved. `winner` is the winning extension's canonical source
  * path, or null when a base-model member wins.
  */
+/** two extensions attaching lifecycles to one type are reported as this member */
+const LIFECYCLE_MEMBER_KEY = "lifecycle:attached";
+
 export interface ExtensionMemberCollision {
   readonly type: string;
-  readonly memberKind: ExtensionMemberKind;
+  readonly memberKind: ExtensionMemberKind | "lifecycle";
   readonly name: string;
   readonly winner: string | null;
   readonly losers: readonly string[];
@@ -155,6 +165,7 @@ export function clearAttachedExtensions(): void {
   attachedExtensions.clear();
   memberProvenance.clear();
   memberCollisions.clear();
+  modelRegistry.clearLifecycleAttachments();
 }
 
 export function removeAttachedExtensionsForType(
@@ -163,6 +174,7 @@ export function removeAttachedExtensionsForType(
   attachedExtensions.delete(typeNormalized);
   memberProvenance.delete(typeNormalized);
   memberCollisions.delete(typeNormalized);
+  modelRegistry.removeLifecycleAttachments(typeNormalized);
 }
 
 /**
@@ -175,6 +187,9 @@ export function detachExtensionSources(
   isRemoved: (sourcePath: string) => boolean,
 ): boolean {
   let changed = false;
+
+  // a removed attacher ungates the type; its records stay for a re-attach
+  modelRegistry.removeLifecycleAttachments(typeNormalized, isRemoved);
 
   const provenance = memberProvenance.get(typeNormalized);
   if (provenance) {
@@ -240,7 +255,7 @@ export function getExtensionMemberCollisions(): ExtensionMemberCollision[] {
       const sep = key.indexOf(":");
       out.push({
         type,
-        memberKind: key.slice(0, sep) as ExtensionMemberKind,
+        memberKind: key.slice(0, sep) as ExtensionMemberKind | "lifecycle",
         name: key.slice(sep + 1),
         winner: state.winner,
         losers: [...state.losers].sort(),
@@ -341,6 +356,71 @@ function recordCollision(
   state.winner = winner;
   state.losers.add(loser);
   if (winner !== null) state.losers.delete(winner);
+}
+
+/**
+ * records what one extension attaches, so resolveLifecycle sees it: a type's
+ * own lifecycle wins, the flag and validity are checked here, and a second
+ * attacher is a collision that refuses the type until one is removed
+ */
+function recordLifecycleAttachment(
+  typeKey: string,
+  lifecycle: LifecycleDefinition | undefined,
+  contributor: ExtensionContributor,
+  owner: string,
+  target: ModelDefinition,
+): void {
+  const sourcePath = contributor.sourcePath;
+  if (lifecycle === undefined) {
+    modelRegistry.recordLifecycleAttachment(typeKey, { sourcePath, owner });
+    return;
+  }
+  if (target.lifecycle !== undefined) {
+    // recorded as not attaching, so the catalog's expectation does not refuse
+    modelRegistry.recordLifecycleAttachment(typeKey, { sourcePath, owner });
+    emitExtensionLoadWarning({
+      kind: "extension",
+      file: sourcePath,
+      error:
+        `'${typeKey}' declares its own lifecycle, which wins; the lifecycle ` +
+        `attached by ${owner} is ignored`,
+      category: "MemberCollision",
+    });
+    return;
+  }
+  let refusal: string | undefined;
+  if (!isLifecyclesEnabled((name) => Deno.env.get(name))) {
+    refusal = `Extension "${owner}" attaches a lifecycle to behavior type ` +
+      `"${typeKey}", which is experimental. Set ${LIFECYCLES_GATE_VARIABLE}=1 ` +
+      `to use it.`;
+  } else {
+    const issues = validateLifecycle(lifecycle);
+    if (issues.length > 0) {
+      refusal = `Extension "${owner}" attaches an invalid lifecycle to ` +
+        `behavior type "${typeKey}": ` +
+        issues.map((issue) => issue.message).join(" ");
+    }
+  }
+  modelRegistry.recordLifecycleAttachment(typeKey, {
+    sourcePath,
+    owner,
+    lifecycle,
+    ...(refusal === undefined ? {} : { refusal }),
+  });
+  const others = [
+    ...modelRegistry.lifecycleAttachmentsOf(typeKey).applied.values(),
+  ].filter((a) => a.sourcePath !== sourcePath && a.lifecycle !== undefined);
+  for (const other of others) {
+    recordCollision(typeKey, LIFECYCLE_MEMBER_KEY, null, other.sourcePath);
+    recordCollision(typeKey, LIFECYCLE_MEMBER_KEY, null, sourcePath);
+    emitExtensionLoadWarning({
+      kind: "extension",
+      file: sourcePath,
+      error: `lifecycle on '${typeKey}' is also attached by ${other.owner}; ` +
+        `its mutating methods are refused until one is removed`,
+      category: "MemberCollision",
+    });
+  }
 }
 
 function precedenceReason(
@@ -514,8 +594,10 @@ const UserModelSchema = z.object({
 const UserExtensionSchema = z.object({
   type: z.string(),
   resources: z.record(z.string(), ResourceOutputSpecSchema).optional(),
-  methods: z.array(z.record(z.string(), UserMethodSchema)),
+  // optional, so an extension can attach only a lifecycle
+  methods: z.array(z.record(z.string(), UserMethodSchema)).optional(),
   checks: z.array(z.record(z.string(), UserCheckSchema)).optional(),
+  lifecycle: LifecycleDefinitionSchema.optional(),
 });
 
 function formatUserModelError(error: z.ZodError): string {
@@ -927,6 +1009,21 @@ export const modelKindAdapter: KindAdapter = {
     };
   },
 
+  // any lifecycle key at all, whatever its value, so only a spread hides one;
+  // a key that is not a lifecycle is cleared when the extension loads
+  attachesLifecycle(source: string): boolean {
+    if (!declaresExport(source, /export\s+const\s+extension\s*[=:]/)) {
+      return false;
+    }
+    return /(?:^|[{,\s])["']?lifecycle["']?\s*(?::|,|\}|$)/m.test(source);
+  },
+
+  recordExpectedLifecycleAttachers(
+    attachers: readonly ExpectedLifecycleAttacher[],
+  ): void {
+    modelRegistry.setExpectedLifecycleAttachers(attachers);
+  },
+
   validateNamespace: validateUserCollective,
 
   register(
@@ -1029,7 +1126,7 @@ export const modelKindAdapter: KindAdapter = {
     const ext = parsed.data;
 
     const flatMethods: Record<string, z.infer<typeof UserMethodSchema>> = {};
-    for (const methodRecord of ext.methods) {
+    for (const methodRecord of ext.methods ?? []) {
       for (const [name, method] of Object.entries(methodRecord)) {
         if (Object.hasOwn(flatMethods, name)) {
           result.failed.push({
@@ -1063,6 +1160,14 @@ export const modelKindAdapter: KindAdapter = {
     }
 
     const typeKey = ModelType.create(ext.type).normalized;
+
+    recordLifecycleAttachment(
+      typeKey,
+      ext.lifecycle,
+      contributor,
+      source?.lifecycleOwner ?? contributor.sourcePath,
+      targetModel,
+    );
 
     const incomingMethods: Record<string, MethodDefinition> = {};
     for (const [name, method] of Object.entries(flatMethods)) {

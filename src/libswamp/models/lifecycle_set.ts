@@ -21,6 +21,8 @@ import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
 import type { DefinitionRepository } from "../../domain/definitions/repositories.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
+  isInvalidLifecycle,
+  LIFECYCLE_ERROR_CODES,
   lifecycleTypeDefinition,
   resolveLifecycle,
 } from "../../domain/models/lifecycle.ts";
@@ -96,6 +98,17 @@ export async function* modelLifecycleSet(
         }
         const modelDef = await lifecycleTypeDefinition(type);
         const resolved = modelDef ? resolveLifecycle(modelDef) : undefined;
+        if (resolved && isInvalidLifecycle(resolved)) {
+          yield {
+            kind: "error",
+            error: {
+              code: LIFECYCLE_ERROR_CODES.lifecycleInvalid,
+              message: `The lifecycle of "${definition.name}" cannot be ` +
+                `used, so its state cannot be set: ${resolved.invalid}`,
+            },
+          };
+          return;
+        }
         if (!resolved) {
           yield {
             kind: "error",

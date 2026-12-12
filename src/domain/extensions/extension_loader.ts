@@ -17,7 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { dirname, join, resolve, SEPARATOR, toFileUrl } from "@std/path";
+import {
+  dirname,
+  join,
+  relative,
+  resolve,
+  SEPARATOR,
+  toFileUrl,
+} from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import { parse as parseYaml } from "@std/yaml";
 import {
@@ -91,6 +98,7 @@ import {
   primaryExportNames,
   type RegistrationContext,
 } from "./kind_adapter.ts";
+import type { ExpectedLifecycleAttacher } from "../models/model.ts";
 import { ValidationError } from "./validation_error.ts";
 import {
   type BundleProber,
@@ -493,7 +501,64 @@ export class ExtensionLoader {
       pulled: this.isPulledBoundary(absolutePath),
       extensionName: this.owningExtension(absolutePath),
       sourceSnapshot: snapshot ?? await this.sourceSnapshot(absolutePath),
+      lifecycleOwner: this.lifecycleOwnerOf(absolutePath),
     };
+  }
+
+  /** forward slashes, so a record written on one OS matches on every other */
+  private lifecycleOwnerOf(sourcePath: string): string {
+    const name = this.owningExtension(sourcePath);
+    if (name !== undefined) return name;
+    const real = realCanonicalPath(canonicalizePath(sourcePath));
+    const shown = this.repoDir === null
+      ? real
+      : relative(realCanonicalPath(canonicalizePath(this.repoDir)), real);
+    return shown.split(SEPARATOR).join("/");
+  }
+
+  /**
+   * the flag is re-read from source whenever the row's fingerprint moved since
+   * it was read, which is also how a catalog from before the column fills in;
+   * each row is written on its own, so an interrupted pass resumes next time
+   */
+  private recordLifecycleAttachers(catalog: ExtensionCatalogStore): void {
+    const adapter = this.adapter;
+    if (
+      !adapter.attachesLifecycle || !adapter.recordExpectedLifecycleAttachers
+    ) {
+      return;
+    }
+    const kind = adapter.catalogKinds.find((k) => k === "extension");
+    if (kind === undefined) return;
+    const flags = catalog.lifecycleAttachmentFlags(kind);
+    const attachers: ExpectedLifecycleAttacher[] = [];
+    for (const row of catalog.findByKind(kind)) {
+      const target = row.extends_type || row.type_normalized;
+      if (!target || (row.state ?? "Indexed") !== "Indexed") continue;
+      const fingerprint = row.source_fingerprint ?? "";
+      let attaches = flags.get(row.source_path)?.attaches ?? false;
+      if (flags.get(row.source_path)?.fingerprint !== fingerprint) {
+        let source: string;
+        try {
+          source = Deno.readTextFileSync(row.source_path);
+        } catch {
+          continue;
+        }
+        attaches = adapter.attachesLifecycle(source);
+        catalog.setLifecycleAttachmentFlag(
+          row.source_path,
+          attaches,
+          fingerprint,
+        );
+      }
+      if (!attaches) continue;
+      attachers.push({
+        type: target,
+        sourcePath: realCanonicalPath(canonicalizePath(row.source_path)),
+        owner: this.lifecycleOwnerOf(row.source_path),
+      });
+    }
+    adapter.recordExpectedLifecycleAttachers(attachers);
   }
 
   /**
@@ -1171,6 +1236,8 @@ export class ExtensionLoader {
     }
     if (options?.indexOnly) {
       this.registerLazyFromCatalog(catalog);
+    } else {
+      this.recordLifecycleAttachers(catalog);
     }
     catalog.markPopulated(this.adapter.kind);
     catalog.setLayoutVersion(BUNDLE_LAYOUT_VERSION);
@@ -2069,6 +2136,7 @@ export class ExtensionLoader {
     catalog: ExtensionCatalogStore,
     warnBroken = true,
   ): void {
+    this.recordLifecycleAttachers(catalog);
     const skippedExtensions = new Set<string>();
     for (const kind of this.adapter.catalogKinds) {
       if (kind !== this.adapter.catalogKinds[0]) continue;

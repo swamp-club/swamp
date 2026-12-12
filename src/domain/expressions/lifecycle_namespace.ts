@@ -19,11 +19,14 @@
 
 import { UserError } from "../errors.ts";
 import type {
+  InvalidLifecycle,
   LifecycleRecord,
   ResolvedLifecycle,
 } from "../models/lifecycle.ts";
 import {
   decideTransition,
+  isInvalidLifecycle,
+  LIFECYCLE_ERROR_CODES,
   LIFECYCLE_RECORD_NAME,
   lifecycleRefusal,
 } from "../models/lifecycle.ts";
@@ -44,7 +47,7 @@ export interface LifecycleNamespaceDeps {
   /** "unloaded" when the type cannot be loaded, "none" when it has no lifecycle */
   lifecycleOf(
     type: ModelType,
-  ): Promise<ResolvedLifecycle | "none" | "unloaded">;
+  ): Promise<ResolvedLifecycle | InvalidLifecycle | "none" | "unloaded">;
   readRecord(subject: LifecycleSubject): Promise<StoredRead<LifecycleRecord>>;
 }
 
@@ -89,6 +92,15 @@ export function buildLifecycleNamespace(
         );
       }
       if (resolved === "none") return null;
+      // an attached lifecycle that cannot be used is never read as none
+      if (isInvalidLifecycle(resolved)) {
+        throw new UserError(
+          `data.lifecycleState(): the lifecycle of ${
+            JSON.stringify(name)
+          } cannot be used: ${resolved.invalid}`,
+          LIFECYCLE_ERROR_CODES.lifecycleInvalid,
+        );
+      }
       const stored = await deps.readRecord(subject);
       if (stored.kind === "unreadable") {
         throw new UserError(

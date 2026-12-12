@@ -1795,6 +1795,11 @@ path ran (swamp-club#2562):
 3. Within one tier, the lexicographically smaller canonical path wins, the same
    tie-break as I2.
 
+An `export const extension` may also attach a `lifecycle`, and then `methods`
+is optional. Two extensions attaching lifecycles to one type are not ranked:
+both are listed as a `lifecycle` member collision, and the type's mutating
+methods are refused until one is removed. See the lifecycles design.
+
 The behavior kind adapter records which extension contributed each member, along
 with the definition it contributed. When a higher-ranked extension attaches
 later, whether through a stale rescan, an auto-install, or serve reload,
@@ -4234,7 +4239,9 @@ time stays constant however many extensions are installed.
 indexes every known bundle type. Each row stores the normalized type
 (`type_normalized`), bundle path, source path, source mtime, source fingerprint
 (sha-256 content hash), version, the RowState discriminant (`state`) and, for
-extensions, the base type it targets (`extends_type`)
+extensions, the base type it targets (`extends_type`), and whether it attaches
+a lifecycle (`attaches_lifecycle`, trusted only while `lifecycle_fingerprint`
+matches the source fingerprint)
 (`src/infrastructure/persistence/extension_catalog_store.ts`). The content
 fingerprint decides freshness; `source_mtime` is kept only for observability.
 The catalog sits at the `.swamp` root because all registry types (behaviors,
