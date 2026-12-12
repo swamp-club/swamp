@@ -20,9 +20,10 @@ transition is recorded. A lost transition refuses the next run. `behavior get`
 and `type describe` show the state and the graph, and methods read
 `context.lifecycle.state`. `behavior lifecycle set` repairs a behavior's state
 in the repository; through serve it is planned, as are the CEL helper and
-attached lifecycles. The module is `src/domain/models/lifecycle.ts`, registration is
-`ModelRegistry.register` in `src/domain/models/model.ts`, and the gate and the
-transition write are in `MethodExecutionService.executeWorkflow` in
+attached lifecycles. The module is `src/domain/models/lifecycle.ts`,
+registration is `ModelRegistry.register` in `src/domain/models/model.ts`, and
+the gate and the transition write are in
+`MethodExecutionService.executeWorkflow` in
 `src/domain/models/method_execution_service.ts`.
 
 ## The lifecycle block
@@ -172,13 +173,13 @@ refusal. Lifecycles do not leave the experimental flag until this is fixed.
 with a null `method` and the current state as `previousState`, then settles an
 unsettled intent. A record that cannot be read gives a null `previousState`, and
 an intent that cannot be read is replaced by a settled one, since either would
-otherwise refuse every run. It runs under the behavior lock. The state must be one of the
-lifecycle's `states`, and a behavior whose type has no lifecycle is refused. It
-clears `wrong_state`, `lifecycle_changed` and lost-transition refusals alike,
-and may move a behavior out of a final state. Each use is a new version, so
-the history keeps every repair. The record is written before the intent is
-settled, so a crash between them keeps the refusal, and the command can run
-again.
+otherwise refuse every run. It runs under the behavior lock. The state must be
+one of the lifecycle's `states`, and a behavior whose type has no lifecycle is
+refused. It clears `wrong_state`, `lifecycle_changed` and lost-transition
+refusals alike, and may move a behavior out of a final state. Each use is a new
+version, so the history keeps every repair. The record is written before the
+intent is settled, so a crash between them keeps the refusal, and the command
+can run again.
 
 The command is hidden while lifecycles are experimental. It runs in the
 repository only: with `--server` it refuses, because serve does not expose it
