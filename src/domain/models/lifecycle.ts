@@ -19,7 +19,12 @@
 
 import { z } from "zod";
 import { UserError } from "../errors.ts";
-import { isMutatingKind, type MethodKind, modelRegistry } from "./model.ts";
+import {
+  inferMethodKind,
+  isMutatingKind,
+  type MethodKind,
+  modelRegistry,
+} from "./model.ts";
 import type { ModelType } from "./model_type.ts";
 
 export const LIFECYCLES_GATE_VARIABLE = "SWAMP_EXPERIMENTAL_LIFECYCLES";
@@ -412,4 +417,106 @@ export function remoteTransitionRefusal(subject: RefusalSubject): UserError {
       `could not be detected for a remote step. Run it without placement.`,
     LIFECYCLE_ERROR_CODES.remoteUnsupported,
   );
+}
+
+export interface LifecycleViewMethod {
+  method: string;
+  /** empty when the method keeps the state */
+  to: string[];
+}
+
+/** reading takes no lock, so this is a run in progress or a lost transition */
+export interface PendingTransitionView {
+  method: string;
+  from: string;
+  to: string;
+  startedAt: string;
+  note: string;
+}
+
+export interface LifecycleView {
+  state: string;
+  /** null before the first record: a definition records no creation time */
+  since: string | null;
+  isFinal: boolean;
+  allowedMethods: LifecycleViewMethod[];
+  pendingTransition?: PendingTransitionView;
+}
+
+export function lifecycleView(
+  lifecycle: LifecycleDefinition,
+  record: LifecycleRecord | undefined,
+  intent: LifecycleIntent | undefined,
+  typeMethods: readonly string[],
+): LifecycleView {
+  const state = record?.state ?? lifecycle.initial;
+  const present = new Set(typeMethods);
+  const view: LifecycleView = {
+    state,
+    since: record?.transitionedAt ?? null,
+    isFinal: lifecycle.final.includes(state),
+    allowedMethods: allowedMethodsFrom(lifecycle, state)
+      .filter((m) => present.has(m.method))
+      .map((m) => ({ method: m.method, to: m.to === undefined ? [] : [m.to] })),
+  };
+  if (intent && !intent.settled && record?.runId !== intent.runId) {
+    view.pendingTransition = {
+      method: intent.method,
+      from: intent.from,
+      to: intent.to,
+      startedAt: intent.startedAt,
+      note: `A run may be in progress, or the transition was lost. If no run ` +
+        `is in progress, clear it with "swamp data delete" of its ` +
+        `${LIFECYCLE_INTENT_NAME} data.`,
+    };
+  }
+  return view;
+}
+
+export interface LifecycleGraphTransition {
+  method: string;
+  from: string[] | "*";
+  to?: string;
+}
+
+export interface LifecycleGraph {
+  owner: string;
+  states: string[];
+  initial: string;
+  final: string[];
+  transitions: LifecycleGraphTransition[];
+  /** mutating methods the type has that no transition names */
+  methodsWithoutTransition: string[];
+  /** transitions naming a method the type does not have */
+  transitionsWithoutMethod: string[];
+}
+
+export function lifecycleGraph(
+  source: LifecycleSource,
+  methods: Readonly<Record<string, { kind?: MethodKind }>>,
+): LifecycleGraph | undefined {
+  const resolved = resolveLifecycle(source);
+  if (resolved === undefined) return undefined;
+  const { lifecycle, owner } = resolved;
+  const named = Object.keys(lifecycle.transitions);
+  return {
+    owner,
+    states: [...lifecycle.states],
+    initial: lifecycle.initial,
+    final: [...lifecycle.final],
+    transitions: Object.entries(lifecycle.transitions).map(([method, t]) => ({
+      method,
+      from: t.from === "*" ? "*" : [...t.from],
+      ...(t.to === undefined ? {} : { to: t.to }),
+    })),
+    methodsWithoutTransition: Object.entries(methods)
+      .filter(([name, m]) =>
+        isMutatingKind(inferMethodKind(name, m)) &&
+        !Object.hasOwn(lifecycle.transitions, name)
+      )
+      .map(([name]) => name),
+    transitionsWithoutMethod: named.filter((name) =>
+      !Object.hasOwn(methods, name)
+    ),
+  };
 }

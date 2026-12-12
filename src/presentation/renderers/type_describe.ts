@@ -17,7 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { bold, cyan, dim } from "@std/fmt/colors";
+import { bold, cyan, dim, yellow } from "@std/fmt/colors";
+import type { LifecycleGraph } from "../../domain/models/lifecycle.ts";
+import { escapeControlCharacters as esc } from "../../domain/control_characters.ts";
 import type {
   DataOutputSpecDescribeData,
   MethodDescribeData,
@@ -111,6 +113,39 @@ function compactSchema(schema: object): object {
   return result;
 }
 
+function formatLifecycleGraph(graph: LifecycleGraph): string[] {
+  const lines = ["", bold(cyan("Lifecycle:"))];
+  lines.push(`  ${bold(cyan("Owner:"))} ${esc(graph.owner)}`);
+  lines.push(`  ${bold(cyan("States:"))} ${graph.states.map(esc).join(", ")}`);
+  lines.push(`  ${bold(cyan("Initial:"))} ${esc(graph.initial)}`);
+  lines.push(
+    `  ${bold(cyan("Final:"))} ${
+      graph.final.length > 0 ? graph.final.map(esc).join(", ") : dim("none")
+    }`,
+  );
+  lines.push(`  ${cyan("Transitions:")}`);
+  for (const t of graph.transitions) {
+    const from = t.from === "*" ? "*" : t.from.map(esc).join(", ");
+    const to = t.to === undefined ? dim("(keeps the state)") : esc(t.to);
+    lines.push(`    ${bold(esc(t.method))} ${dim(`${from} \u2192`)} ${to}`);
+  }
+  for (const method of graph.methodsWithoutTransition) {
+    lines.push(
+      `  ${yellow("!")} ${bold(esc(method))} ${
+        dim("changes data but has no transition, so it never runs")
+      }`,
+    );
+  }
+  for (const method of graph.transitionsWithoutMethod) {
+    lines.push(
+      `  ${yellow("!")} ${bold(esc(method))} ${
+        dim("has a transition but the type has no such method")
+      }`,
+    );
+  }
+  return lines;
+}
+
 class LogTypeDescribeRenderer implements Renderer<TypeDescribeEvent> {
   #compact: boolean;
 
@@ -165,6 +200,14 @@ class LogTypeDescribeRenderer implements Renderer<TypeDescribeEvent> {
           lines.push("");
           lines.push(bold(cyan("Methods:")));
           lines.push(...formatMethodLines(data.methods));
+        }
+
+        for (
+          const line of data.lifecycle
+            ? formatLifecycleGraph(data.lifecycle)
+            : []
+        ) {
+          lines.push(line);
         }
 
         if (data.type.normalized.startsWith("@swamp/")) {

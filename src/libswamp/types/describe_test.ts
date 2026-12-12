@@ -450,3 +450,33 @@ Deno.test("typeDescribe: a name no installed extension matches keeps the registr
   assertStringIncludes(last.error.message, "swamp extension search gcp/oauth2");
   assertEquals(last.error.message.includes("Did you mean"), false);
 });
+
+Deno.test("typeDescribe: a type with a lifecycle gets its graph and mismatches; one without has no lifecycle key", async () => {
+  const withLifecycle: ModelDefinition = {
+    ...makeModelDefinition(),
+    lifecycle: {
+      states: ["draft", "done"],
+      initial: "draft",
+      final: ["done"],
+      transitions: { finish: { from: ["draft"], to: "done" } },
+    },
+  };
+  const completed = async (def: ModelDefinition) => {
+    const events = await collect<TypeDescribeEvent>(
+      typeDescribe(
+        createLibSwampContext(),
+        makeDeps({ resolveModelType: () => Promise.resolve(def) }),
+        makeModelType(),
+      ),
+    );
+    const done = events.find((e) => e.kind === "completed");
+    if (done?.kind !== "completed") throw new Error("not completed");
+    return done.data;
+  };
+
+  const graph = (await completed(withLifecycle)).lifecycle;
+  assertEquals(graph?.owner, "model/type");
+  assertEquals(graph?.methodsWithoutTransition, ["start"]);
+  assertEquals(graph?.transitionsWithoutMethod, ["finish"]);
+  assertEquals("lifecycle" in await completed(makeModelDefinition()), false);
+});

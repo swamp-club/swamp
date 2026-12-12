@@ -21,6 +21,7 @@ import { bold, cyan, dim, yellow } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { MethodDescribeData } from "../../libswamp/types/schema_helpers.ts";
 import type { ModelGetData, ModelGetEvent } from "../../libswamp/models/get.ts";
+import type { LifecycleView } from "../../domain/models/lifecycle.ts";
 import type { SwampError } from "../../libswamp/errors.ts";
 import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
@@ -256,6 +257,12 @@ class LogModelGetRenderer implements Renderer<ModelGetEvent> {
           }
         }
 
+        for (
+          const line of data.lifecycle ? formatLifecycle(data.lifecycle) : []
+        ) {
+          lines.push(line);
+        }
+
         writeOutput(lines.join("\n"));
       },
       error: (e) => {
@@ -263,6 +270,42 @@ class LogModelGetRenderer implements Renderer<ModelGetEvent> {
       },
     };
   }
+}
+
+function formatLifecycle(view: LifecycleView): string[] {
+  const lines = ["", bold(cyan("Lifecycle:"))];
+  lines.push(
+    `  ${bold(cyan("State:"))} ${bold(esc(view.state))}${
+      view.isFinal ? ` ${dim("(final)")}` : ""
+    }`,
+  );
+  if (view.since !== null) {
+    lines.push(`  ${bold(cyan("Since:"))} ${esc(view.since)}`);
+  }
+  lines.push(`  ${cyan("Allowed methods:")}`);
+  if (view.allowedMethods.length === 0) {
+    lines.push(`    ${dim("none")}`);
+  }
+  for (const allowed of view.allowedMethods) {
+    const to = allowed.to.length === 0
+      ? dim("(keeps the state)")
+      : dim(`\u2192 ${allowed.to.map(esc).join(", ")}`);
+    lines.push(`    ${bold(esc(allowed.method))} ${to}`);
+  }
+  const pending = view.pendingTransition;
+  if (pending) {
+    lines.push(
+      `  ${yellow("Pending transition:")} ${bold(esc(pending.method))} ${
+        dim(
+          `${esc(pending.from)} \u2192 ${esc(pending.to)}, started ${
+            esc(pending.startedAt)
+          }`,
+        )
+      }`,
+    );
+    lines.push(`    ${dim(escapeControlCharactersInText(pending.note))}`);
+  }
+  return lines;
 }
 
 // only behavior_orphaned carries its code: the not-found envelope stays codeless

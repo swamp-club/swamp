@@ -37,6 +37,18 @@ import { redactSensitiveValues } from "../../domain/models/sensitive_field_extra
 import { PromotionItem } from "../../domain/promotion/promotion_item.ts";
 import { refusedSensitivePaths } from "../../domain/promotion/vault_reference_rule.ts";
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
+import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
+import {
+  type LifecycleIntent,
+  type LifecycleRecord,
+  type LifecycleView,
+  lifecycleView,
+  resolveLifecycle,
+} from "../../domain/models/lifecycle.ts";
+import {
+  readLifecycleIntent,
+  readLifecycleRecord,
+} from "../../domain/models/lifecycle_store.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import { behaviorNotFound, behaviorOrphaned } from "../errors.ts";
@@ -73,6 +85,8 @@ export interface ModelGetData {
    * mayReturnDefinition allows, and only when refusedSensitivePaths refuses nothing
    */
   definition?: Record<string, unknown>;
+  /** present only for a behavior whose type has a lifecycle */
+  lifecycle?: LifecycleView;
 }
 
 export interface ModelGetOptions extends LookupOptions {
@@ -106,6 +120,11 @@ export interface ModelGetDeps {
   ) => Promise<readonly RecordedDataOwner[]>;
   orphansReconnectable?: boolean;
   datastoreUnchecked?: () => boolean;
+  /** absent where no data repository is at hand; then no block is shown */
+  readLifecycle?: (
+    type: ModelType,
+    modelId: string,
+  ) => Promise<{ record?: LifecycleRecord; intent?: LifecycleIntent }>;
 }
 
 export async function createModelGetDeps(
@@ -114,6 +133,7 @@ export async function createModelGetDeps(
     recover?: AutoDefinitionRecovery;
     findOrphanedOwners?: ModelGetDeps["findOrphanedOwners"];
     orphansReconnectable?: boolean;
+    dataRepo?: UnifiedDataRepository;
   } = {},
 ): Promise<ModelGetDeps> {
   await modelRegistry.ensureLoaded();
@@ -167,6 +187,23 @@ export async function createModelGetDeps(
       await modelRegistry.ensureTypeLoaded(type);
       return modelRegistry.get(type);
     },
+    ...(options.dataRepo
+      ? { readLifecycle: lifecycleReader(options.dataRepo) }
+      : {}),
+  };
+}
+
+function lifecycleReader(
+  repo: UnifiedDataRepository,
+): NonNullable<ModelGetDeps["readLifecycle"]> {
+  return async (type, modelId) => {
+    const key = { repo, type, modelId };
+    const record = await readLifecycleRecord(key);
+    const intent = await readLifecycleIntent(key);
+    return {
+      ...(record.kind === "read" ? { record: record.value } : {}),
+      ...(intent.kind === "read" ? { intent: intent.value } : {}),
+    };
   };
 }
 
@@ -276,6 +313,20 @@ export async function* modelGet(
           ? configuredMethods
           : undefined,
       };
+
+      const resolved = modelDef ? resolveLifecycle(modelDef) : undefined;
+      if (resolved && deps.readLifecycle) {
+        const { record, intent } = await deps.readLifecycle(
+          modelType,
+          definition.id,
+        );
+        data.lifecycle = lifecycleView(
+          resolved.lifecycle,
+          record,
+          intent,
+          Object.keys(modelDef!.methods),
+        );
+      }
 
       if (options.mayReturnDefinition?.(definition, modelType)) {
         const stored = storedDefinition(ctx, definition, modelType, modelDef);

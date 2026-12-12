@@ -23,9 +23,11 @@ import {
   decideTransition,
   type LifecycleDefinition,
   LifecycleDefinitionSchema,
+  lifecycleGraph,
   type LifecycleRecord,
   LifecycleRecordSchema,
   lifecycleRefusal,
+  lifecycleView,
   resolveLifecycle,
   unreadableRecordRefusal,
   validateLifecycle,
@@ -389,4 +391,86 @@ Deno.test("lifecycleRefusal: lifecycle_changed for a missing state and a changed
 
 Deno.test("unreadableRecordRefusal: refuses with lifecycle_changed", () => {
   assertEquals(unreadableRecordRefusal(SUBJECT).code, "lifecycle_changed");
+});
+
+Deno.test("lifecycleView: no record shows the initial state with no since", () => {
+  const view = lifecycleView(change(), undefined, undefined, [
+    "submit",
+    "touch",
+  ]);
+  assertEquals(view, {
+    state: "draft",
+    since: null,
+    isFinal: false,
+    allowedMethods: [
+      { method: "submit", to: ["in_review"] },
+      { method: "touch", to: [] },
+    ],
+  });
+});
+
+Deno.test("lifecycleView: a record gives the state, since and final flag, and lists only the type's methods", () => {
+  const rec = { ...record("approved"), runId: "r1" };
+  const view = lifecycleView(change(), rec, undefined, ["reopen"]);
+  assertEquals(view.state, "approved");
+  assertEquals(view.since, rec.transitionedAt);
+  assertEquals(view.isFinal, true);
+  assertEquals(view.allowedMethods, [{ method: "reopen", to: ["draft"] }]);
+});
+
+Deno.test("lifecycleView: an unsettled intent no record answers is a pending transition", () => {
+  const intent = {
+    runId: "r2",
+    method: "submit",
+    from: "draft",
+    to: "in_review",
+    startedAt: "2026-12-12T00:00:00.000Z",
+    settled: false,
+  };
+  const pending = lifecycleView(change(), undefined, intent, ["submit"])
+    .pendingTransition;
+  assertEquals(pending?.method, "submit");
+  assertEquals(pending?.note.includes("A run may be in progress"), true);
+
+  for (
+    const [rec, settled] of [
+      [{ ...record("in_review"), runId: "r2" }, false],
+      [undefined, true],
+    ] as const
+  ) {
+    assertEquals(
+      lifecycleView(change(), rec, { ...intent, settled }, ["submit"])
+        .pendingTransition,
+      undefined,
+    );
+  }
+});
+
+Deno.test("lifecycleGraph: undefined without a lifecycle", () => {
+  assertEquals(
+    lifecycleGraph({ type: ModelType.create("@acme/plain") }, {}),
+    undefined,
+  );
+});
+
+Deno.test("lifecycleGraph: the graph and both kinds of mismatch", () => {
+  const graph = lifecycleGraph(
+    { type: ModelType.create("@acme/change"), lifecycle: change() },
+    {
+      submit: {},
+      approve: {},
+      deploy: {},
+      show: { kind: "read" },
+      get: {},
+    },
+  );
+  assertEquals(graph?.owner, "@acme/change");
+  assertEquals(graph?.initial, "draft");
+  assertEquals(graph?.transitions[0], {
+    method: "submit",
+    from: ["draft"],
+    to: "in_review",
+  });
+  assertEquals(graph?.methodsWithoutTransition, ["deploy"]);
+  assertEquals(graph?.transitionsWithoutMethod, ["reject", "touch", "reopen"]);
 });

@@ -1884,7 +1884,9 @@ export async function handleModelGet(
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
-    const deps = await createModelGetDeps(ctx.repoContext.definitionRepo);
+    const deps = await createModelGetDeps(ctx.repoContext.definitionRepo, {
+      dataRepo: ctx.repoContext.unifiedDataRepo,
+    });
 
     let result: Record<string, unknown> | undefined;
     await consumeStream(

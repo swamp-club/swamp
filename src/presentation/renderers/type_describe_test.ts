@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
+import { stripAnsiCode } from "@std/fmt/colors";
 import { consumeStream } from "../../libswamp/stream.ts";
 import type { TypeDescribeEvent } from "../../libswamp/types/describe.ts";
 import { UserError } from "../../domain/errors.ts";
@@ -312,4 +313,72 @@ Deno.test("type describe: a data-marked argument is tagged in log mode and kept 
   } finally {
     console.log = originalLog;
   }
+});
+
+async function renderedTypeDescribe(
+  mode: "log" | "json",
+  data: typeof testData & Record<string, unknown>,
+): Promise<string> {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  try {
+    await consumeStream(
+      toStream([{ kind: "completed", data } as TypeDescribeEvent]),
+      createTypeDescribeRenderer(mode).handlers(),
+    );
+  } finally {
+    console.log = originalLog;
+  }
+  return stripAnsiCode(logs.join("\n"));
+}
+
+const lifecycleTypeData = {
+  ...testData,
+  lifecycle: {
+    owner: "@acme/change",
+    states: ["draft", "done"],
+    initial: "draft",
+    final: ["done"],
+    transitions: [
+      { method: "run", from: ["draft"], to: "done" },
+      { method: "touch", from: "*" as const },
+    ],
+    methodsWithoutTransition: ["deploy"],
+    transitionsWithoutMethod: ["touch"],
+  },
+};
+
+Deno.test("LogTypeDescribeRenderer: shows the lifecycle graph and flags both mismatches", async () => {
+  const out = await renderedTypeDescribe("log", lifecycleTypeData);
+  for (
+    const text of [
+      "Lifecycle:",
+      "Owner: @acme/change",
+      "States: draft, done",
+      "Initial: draft",
+      "Final: done",
+      "run draft → done",
+      "touch * → (keeps the state)",
+      "deploy changes data but has no transition",
+      "touch has a transition but the type has no such method",
+    ]
+  ) {
+    assertStringIncludes(out, text);
+  }
+});
+
+Deno.test("TypeDescribeRenderer: the lifecycle block is in JSON, and a type without one renders as before", async () => {
+  const parsed = JSON.parse(
+    await renderedTypeDescribe("json", lifecycleTypeData),
+  );
+  assertEquals(parsed.lifecycle, lifecycleTypeData.lifecycle);
+  assertEquals(
+    await renderedTypeDescribe("json", testData),
+    JSON.stringify(testData, null, 2),
+  );
+  assertEquals(
+    (await renderedTypeDescribe("log", testData)).includes("Lifecycle"),
+    false,
+  );
 });

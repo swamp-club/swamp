@@ -1081,6 +1081,9 @@ export class DispatchService {
         resourceSpecs: request.resourceSpecs,
         fileSpecs: request.fileSpecs,
         traceHeaders: request.traceHeaders,
+        ...(request.lifecycleState === undefined
+          ? {}
+          : { lifecycleState: request.lifecycleState }),
       },
       bundleFingerprint,
       reportBundleFingerprints: [],
