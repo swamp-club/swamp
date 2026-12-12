@@ -40,15 +40,24 @@ class LogModelLifecycleSetRenderer implements Renderer<ModelLifecycleSetEvent> {
           `${bold(cyan("Lifecycle set:"))} ${bold(esc(data.modelName))} ${
             dim(`(${esc(data.modelType)})`)
           }`,
-          `  ${bold(cyan("State:"))} ${esc(data.previousState)} → ${
-            bold(esc(data.state))
-          }`,
+          `  ${bold(cyan("State:"))} ${
+            data.previousState === null
+              ? dim("unknown")
+              : esc(data.previousState)
+          } → ${bold(esc(data.state))}`,
         ];
         if (data.settledRunId !== undefined) {
           lines.push(
             `  ${bold(cyan("Cleared:"))} the lost transition of run ${
               esc(data.settledRunId)
             }`,
+          );
+        }
+        if (data.clearedUnreadableIntent) {
+          lines.push(
+            `  ${
+              bold(cyan("Cleared:"))
+            } a lifecycle intent that could not be read`,
           );
         }
         writeOutput(lines.join("\n"));

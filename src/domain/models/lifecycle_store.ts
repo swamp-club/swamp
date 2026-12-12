@@ -120,9 +120,12 @@ export function writeLifecycleIntent(
 
 export interface LifecycleSetResult {
   state: string;
-  previousState: string;
+  /** null when the record it replaced could not be read */
+  previousState: string | null;
   /** the run whose lost transition this repair cleared, if any */
   settledRunId?: string;
+  /** an intent that could not be read was replaced by a settled one */
+  clearedUnreadableIntent?: true;
 }
 
 /**
@@ -146,7 +149,9 @@ export async function setLifecycleState(
   const stored = await readLifecycleRecord(key);
   const previousState = stored.kind === "read"
     ? stored.value.state
-    : lifecycle.initial;
+    : stored.kind === "absent"
+    ? lifecycle.initial
+    : null;
   const intent = await readLifecycleIntent(key);
 
   await writeLifecycleRecord(key, {
@@ -157,6 +162,18 @@ export async function setLifecycleState(
     transitionedAt: new Date().toISOString(),
   });
 
+  // an intent that cannot be read refuses every run, so it is replaced too
+  if (intent.kind === "unreadable") {
+    await writeLifecycleIntent(key, {
+      runId: crypto.randomUUID(),
+      method: "lifecycle set",
+      from: previousState ?? state,
+      to: state,
+      startedAt: new Date().toISOString(),
+      settled: true,
+    });
+    return { state, previousState, clearedUnreadableIntent: true };
+  }
   if (intent.kind === "read" && !intent.value.settled) {
     await writeLifecycleIntent(key, { ...intent.value, settled: true });
     return { state, previousState, settledRunId: intent.value.runId };

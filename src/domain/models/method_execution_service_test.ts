@@ -9499,3 +9499,27 @@ Deno.test("executeWorkflow: lifecycle set clears a lost transition and a changed
   await setLifecycleState(key, resolved, "draft");
   await storedRun(repo, "create", model, {}, behavior);
 });
+
+Deno.test("executeWorkflow: lifecycle set repairs an intent that cannot be read, so the next run proceeds", async () => {
+  const { repo, writes } = lifecycleStore();
+  const behavior = gateDefinition();
+  const model = lifecycleGateModel();
+  writes.push({
+    name: "_lifecycle_intent",
+    content: new TextEncoder().encode("not json"),
+  });
+
+  const refused = await refusalOf(
+    storedRun(repo, "create", model, {}, behavior),
+  );
+  assertStringIncludes(refused.message, "_lifecycle_intent");
+  assertStringIncludes(refused.message, "swamp behavior lifecycle set gated");
+
+  const repaired = await setLifecycleState(
+    { repo, type: model.type, modelId: behavior.id },
+    { lifecycle: model.lifecycle!, owner: GATE_OWNER },
+    "draft",
+  );
+  assertEquals(repaired.clearedUnreadableIntent, true);
+  await storedRun(repo, "create", model, {}, behavior);
+});

@@ -140,7 +140,8 @@ export function lifecycleSetCommand(behavior?: string): string {
   if (behavior === undefined) {
     return "swamp behavior lifecycle set <behavior> <state>";
   }
-  const quoted = /^[A-Za-z0-9._@\/-]+$/.test(behavior)
+  // a leading dash would read as a flag, so such a name is quoted too
+  const quoted = /^[A-Za-z0-9._@\/][A-Za-z0-9._@\/-]*$/.test(behavior)
     ? behavior
     : `'${behavior.replaceAll("'", "'\\''")}'`;
   return `swamp behavior lifecycle set ${quoted} <state>`;
@@ -398,10 +399,14 @@ export function lifecycleRefusal(
 }
 
 /** a stored record that does not parse is refused like a changed lifecycle */
-export function unreadableRecordRefusal(subject: RefusalSubject): UserError {
+export function unreadableRecordRefusal(
+  subject: RefusalSubject,
+  unreadable: string = LIFECYCLE_RECORD_NAME,
+): UserError {
   return new UserError(
-    `"${subject.behavior}" has a ${LIFECYCLE_RECORD_NAME} record swamp cannot ` +
-      `read, so method "${subject.method}" is refused.`,
+    `"${subject.behavior}" has a ${unreadable} record swamp cannot read, so ` +
+      `method "${subject.method}" is refused. Set its state with: ` +
+      lifecycleSetCommand(subject.behavior),
     LIFECYCLE_ERROR_CODES.lifecycleChanged,
   );
 }
@@ -457,13 +462,16 @@ export interface LifecycleView {
 }
 
 /** a record that does not parse is shown as such, never as the initial state */
-export function unreadableLifecycleView(behavior: string): LifecycleView {
+export function unreadableLifecycleView(
+  behavior: string,
+  unreadable: typeof LIFECYCLE_RECORD_NAME | typeof LIFECYCLE_INTENT_NAME,
+): LifecycleView {
   return {
     state: null,
     since: null,
     isFinal: false,
     allowedMethods: [],
-    error: `The lifecycle record of "${behavior}" cannot be read, so its ` +
+    error: `The ${unreadable} data of "${behavior}" cannot be read, so its ` +
       `state is unknown. Set it with: ${lifecycleSetCommand(behavior)}`,
   };
 }

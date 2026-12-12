@@ -126,7 +126,11 @@ export interface ModelGetDeps {
     type: ModelType,
     modelId: string,
   ) => Promise<
-    { record?: LifecycleRecord; intent?: LifecycleIntent; unreadable?: true }
+    {
+      record?: LifecycleRecord;
+      intent?: LifecycleIntent;
+      unreadable?: "_lifecycle" | "_lifecycle_intent";
+    }
   >;
 }
 
@@ -206,8 +210,10 @@ function lifecycleReader(
     return {
       ...(record.kind === "read" ? { record: record.value } : {}),
       ...(intent.kind === "read" ? { intent: intent.value } : {}),
-      ...(record.kind === "unreadable" || intent.kind === "unreadable"
-        ? { unreadable: true as const }
+      ...(record.kind === "unreadable"
+        ? { unreadable: "_lifecycle" as const }
+        : intent.kind === "unreadable"
+        ? { unreadable: "_lifecycle_intent" as const }
         : {}),
     };
   };
@@ -327,7 +333,7 @@ export async function* modelGet(
           definition.id,
         );
         data.lifecycle = unreadable
-          ? unreadableLifecycleView(definition.name)
+          ? unreadableLifecycleView(definition.name, unreadable)
           : lifecycleView(
             resolved.lifecycle,
             record,

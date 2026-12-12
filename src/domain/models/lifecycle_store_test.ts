@@ -134,3 +134,39 @@ Deno.test("setLifecycleState: refuses a state the lifecycle does not have, writi
     assertEquals(await record(key), undefined);
   });
 });
+
+async function storeRaw(key: LifecycleSubjectKey, name: string) {
+  const { Data } = await import("../data/data.ts");
+  await key.repo.save(
+    key.type,
+    key.modelId,
+    Data.create({
+      name,
+      contentType: "application/json",
+      lifetime: "infinite",
+      garbageCollection: 1,
+      tags: { type: "resource", specName: name },
+      ownerDefinition: { ownerType: "model-method", ownerRef: key.modelId },
+    }),
+    new TextEncoder().encode("not json"),
+  );
+}
+
+Deno.test("setLifecycleState: replaces an intent that cannot be read with a settled one", async () => {
+  await withKey(async (key) => {
+    await storeRaw(key, "_lifecycle_intent");
+    const result = await setLifecycleState(key, RESOLVED, "active");
+    assertEquals(result.clearedUnreadableIntent, true);
+    const intent = await readLifecycleIntent(key);
+    assertEquals(intent.kind === "read" && intent.value.settled, true);
+  });
+});
+
+Deno.test("setLifecycleState: a record that cannot be read gives no previous state", async () => {
+  await withKey(async (key) => {
+    await storeRaw(key, "_lifecycle");
+    const result = await setLifecycleState(key, RESOLVED, "done");
+    assertEquals(result.previousState, null);
+    assertEquals((await record(key))?.previousState, null);
+  });
+});

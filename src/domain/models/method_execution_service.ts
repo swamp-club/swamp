@@ -95,6 +95,7 @@ import { CONTROL_PLANE_STORED_TYPES } from "./control_plane_types.ts";
 import {
   decideTransition,
   LIFECYCLE_ERROR_CODES,
+  LIFECYCLE_INTENT_NAME,
   type LifecycleIntent,
   lifecycleRefusal,
   lifecycleSetCommand,
@@ -1036,7 +1037,9 @@ async function gateLifecycle(
   const state = record?.state ?? resolved.lifecycle.initial;
 
   const intent = await readLifecycleIntent(key);
-  if (intent.kind === "unreadable") throw unreadableRecordRefusal(subject);
+  if (intent.kind === "unreadable") {
+    throw unreadableRecordRefusal(subject, LIFECYCLE_INTENT_NAME);
+  }
   const pending = intent.kind === "read" && !intent.value.settled &&
       record?.runId !== intent.value.runId
     ? intent.value

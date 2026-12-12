@@ -34,9 +34,12 @@ export interface ModelLifecycleSetData {
   modelName: string;
   modelType: string;
   state: string;
-  previousState: string;
+  /** null when the record it replaced could not be read */
+  previousState: string | null;
   /** the run whose lost transition this repair cleared */
   settledRunId?: string;
+  /** an intent that could not be read was replaced by a settled one */
+  clearedUnreadableIntent?: true;
 }
 
 export type ModelLifecycleSetEvent =

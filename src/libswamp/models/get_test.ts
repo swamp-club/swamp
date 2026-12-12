@@ -807,7 +807,7 @@ Deno.test("modelGet: a type without a lifecycle reads nothing and has no lifecyc
 
 Deno.test("modelGet: an unreadable record shows as an error, not as the initial state", async () => {
   const { deps } = lifecycleDeps(lifecycleModelDef(GET_LIFECYCLE), {
-    unreadable: true,
+    unreadable: "_lifecycle",
   });
   const view = (await getLifecycle(deps)).lifecycle;
   assertEquals(view?.state, null);

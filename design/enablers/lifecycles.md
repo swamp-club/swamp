@@ -170,7 +170,9 @@ refusal. Lifecycles do not leave the experimental flag until this is fixed.
 
 `swamp behavior lifecycle set <behavior> <state>` writes a `_lifecycle` record
 with a null `method` and the current state as `previousState`, then settles an
-unsettled intent. It runs under the behavior lock. The state must be one of the
+unsettled intent. A record that cannot be read gives a null `previousState`, and
+an intent that cannot be read is replaced by a settled one, since either would
+otherwise refuse every run. It runs under the behavior lock. The state must be one of the
 lifecycle's `states`, and a behavior whose type has no lifecycle is refused. It
 clears `wrong_state`, `lifecycle_changed` and lost-transition refusals alike,
 and may move a behavior out of a final state. Each use is a new version, so
@@ -216,8 +218,9 @@ When the latest intent is unsettled and no record carries its run id, the block
 has a `pendingTransition`: the method, its `from` and `to`, and when it started.
 `behavior get` takes no lock, so this is either a run in progress or a lost
 transition. If no run is in progress, its note gives the `behavior lifecycle
-set` command that repairs it. A `_lifecycle` record that cannot be read shows as
-`state: null` with an `error`, never as the initial state.
+set` command that repairs it. A `_lifecycle` or `_lifecycle_intent` record that
+cannot be read shows as `state: null` with an `error` that names it, never as
+the initial state.
 
 `type describe` adds a `lifecycle` block for a type with a lifecycle: its owner,
 states, initial and final states, and each transition. It flags every mutating

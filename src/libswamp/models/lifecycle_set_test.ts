@@ -141,7 +141,8 @@ Deno.test("modelLifecycleSet: a missing behavior is not found", async () => {
           { modelIdOrName: "ghost", state: "done" },
         ),
       );
-      assertEquals(events.some((e) => e.kind === "error"), true);
+      const error = events.find((e) => e.kind === "error");
+      assertEquals(error?.kind === "error" && error.error.code, "not_found");
     } finally {
       catalog.close();
     }
