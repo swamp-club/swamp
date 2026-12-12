@@ -23,6 +23,7 @@ import {
   inferMethodKind,
   isMutatingKind,
   type MethodKind,
+  type ModelDefinition,
   modelRegistry,
 } from "./model.ts";
 import type { ModelType } from "./model_type.ts";
@@ -100,8 +101,14 @@ export async function typeReservesLifecycleName(
   name: string,
 ): Promise<boolean> {
   if (!isLifecycleReservedName(name)) return false;
-  await modelRegistry.ensureTypeLoaded(type);
-  return modelRegistry.get(type)?.lifecycle !== undefined;
+  return (await lifecycleTypeDefinition(type))?.lifecycle !== undefined;
+}
+
+/** a repo extension type is unknown to the lazy index until every extension loads */
+export function lifecycleTypeDefinition(
+  type: ModelType,
+): Promise<ModelDefinition | undefined> {
+  return modelRegistry.getOrLoad(type);
 }
 
 export function lifecycleNameRefusal(name: string, type: ModelType): Error {

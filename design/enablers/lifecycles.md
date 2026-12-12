@@ -24,7 +24,10 @@ through serve. Attached lifecycles are planned. The module is
 `src/domain/models/lifecycle.ts`, registration is `ModelRegistry.register` in
 `src/domain/models/model.ts`, and the gate and the transition write are in
 `MethodExecutionService.executeWorkflow` in
-`src/domain/models/method_execution_service.ts`.
+`src/domain/models/method_execution_service.ts`. Lifecycle code looks a type
+up with `lifecycleTypeDefinition`, which loads every extension when the lazy
+index does not know the type yet, so a repo extension type is never read as
+lifecycle-less.
 
 ## The lifecycle block
 
