@@ -4020,6 +4020,10 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     );
   }
 
+  commitsInUnitOfWork(): boolean {
+    return requiresUnitOfWork(this.markDirty);
+  }
+
   private catalogLatestAbove(
     type: ModelType,
     modelId: string,

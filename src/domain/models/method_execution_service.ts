@@ -94,13 +94,27 @@ import { describeByteCount } from "../data/resource_size_policy.ts";
 import { CONTROL_PLANE_STORED_TYPES } from "./control_plane_types.ts";
 import {
   decideTransition,
-  LIFECYCLE_RECORD_NAME,
-  type LifecycleRecord,
-  LifecycleRecordSchema,
+  LIFECYCLE_ERROR_CODES,
   lifecycleRefusal,
+  lostTransitionRefusal,
+  remoteOnUnitDatastoreRefusal,
   resolveLifecycle,
   unreadableRecordRefusal,
 } from "./lifecycle.ts";
+import {
+  type LifecycleSubjectKey,
+  readLifecycleIntent,
+  readLifecycleRecord,
+  writeLifecycleIntent,
+  writeLifecycleRecord,
+} from "./lifecycle_store.ts";
+import {
+  clearRunInFlight,
+  countTransition,
+  isRunInFlight,
+  markRunInFlight,
+  transitionCount,
+} from "./lifecycle_runs.ts";
 import type { ExecutionOutput } from "./execution_envelope.ts";
 import { InProcessExecutor } from "./in_process_executor.ts";
 import {
@@ -967,6 +981,17 @@ function keysHoldingSentinels(
   return keys;
 }
 
+/** a transition the gate allowed, carried to the run's success or failure */
+interface LifecycleRun {
+  key: LifecycleSubjectKey;
+  subject: { behavior: string; method: string };
+  owner: string;
+  from: string;
+  to: string;
+  runId: string;
+  transitionsAtGate: number;
+}
+
 /** a type without a lifecycle, and a read or list method, read nothing here */
 // execute() and executeDispatched() are ungated: they run below executeWorkflow or on a worker after serve gated the step
 async function gateLifecycle(
@@ -975,36 +1000,141 @@ async function gateLifecycle(
   method: MethodDefinition,
   methodName: string,
   context: MethodContext,
-): Promise<void> {
+): Promise<LifecycleRun | undefined> {
   const resolved = resolveLifecycle(modelDef);
-  if (resolved === undefined) return;
+  if (resolved === undefined) return undefined;
   const kind = inferMethodKind(methodName, method);
-  if (!isMutatingKind(kind)) return;
+  if (!isMutatingKind(kind)) return undefined;
 
   const subject = { behavior: definition.name, method: methodName };
-  const bytes = await context.dataRepository.getContent(
-    context.modelType,
-    definition.id,
-    LIFECYCLE_RECORD_NAME,
-  );
-  let record: LifecycleRecord | undefined;
-  if (bytes !== null) {
-    let stored: unknown;
-    try {
-      stored = JSON.parse(new TextDecoder().decode(bytes));
-    } catch {
-      throw unreadableRecordRefusal(subject);
-    }
-    const parsed = LifecycleRecordSchema.safeParse(stored);
-    if (!parsed.success) throw unreadableRecordRefusal(subject);
-    record = parsed.data;
+  const key: LifecycleSubjectKey = {
+    repo: context.dataRepository,
+    type: context.modelType,
+    modelId: definition.id,
+  };
+  const stored = await readLifecycleRecord(key);
+  if (stored.kind === "unreadable") throw unreadableRecordRefusal(subject);
+  const record = stored.kind === "read" ? stored.value : undefined;
+
+  const intent = await readLifecycleIntent(key);
+  if (intent.kind === "unreadable") throw unreadableRecordRefusal(subject);
+  if (
+    intent.kind === "read" && !intent.value.settled &&
+    record?.runId !== intent.value.runId &&
+    !isRunInFlight(intent.value.runId)
+  ) {
+    throw lostTransitionRefusal(subject, intent.value);
   }
 
-  const refusal = lifecycleRefusal(
-    decideTransition({ resolved, record, method: methodName, kind }),
-    subject,
-  );
+  const decision = decideTransition({
+    resolved,
+    record,
+    method: methodName,
+    kind,
+  });
+  const refusal = lifecycleRefusal(decision, subject);
   if (refusal) throw refusal;
+  if (decision.outcome !== "allowed" || decision.to === undefined) {
+    return undefined;
+  }
+
+  // a worker's writes commit before this run's unit does, so an intent in that
+  // unit could not record a run that died after them
+  const remote = context.placement && hasPlacement(context.placement);
+  if (remote && context.dataRepository.commitsInUnitOfWork?.()) {
+    throw remoteOnUnitDatastoreRefusal(subject);
+  }
+
+  return {
+    key,
+    subject,
+    owner: resolved.owner,
+    from: decision.from!,
+    to: decision.to,
+    runId: crypto.randomUUID(),
+    transitionsAtGate: transitionCount(key.type.normalized, key.modelId),
+  };
+}
+
+async function beginLifecycleRun(run: LifecycleRun): Promise<void> {
+  markRunInFlight(run.runId);
+  try {
+    await writeLifecycleIntent(run.key, {
+      runId: run.runId,
+      method: run.subject.method,
+      from: run.from,
+      to: run.to,
+      startedAt: new Date().toISOString(),
+      settled: false,
+    });
+  } catch (error) {
+    clearRunInFlight(run.runId);
+    throw error;
+  }
+}
+
+/** only for a body that failed: its state did not move, so nothing is lost */
+async function settleLifecycleRun(
+  run: LifecycleRun,
+  logger: MethodContext["logger"],
+): Promise<void> {
+  try {
+    await writeLifecycleIntent(run.key, {
+      runId: run.runId,
+      method: run.subject.method,
+      from: run.from,
+      to: run.to,
+      startedAt: new Date().toISOString(),
+      settled: true,
+    });
+  } catch (error) {
+    logger
+      .warn`Could not settle the lifecycle intent of ${run.subject.behavior}; its next run is refused as a lost transition: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+  } finally {
+    clearRunInFlight(run.runId);
+  }
+}
+
+/**
+ * a failed write leaves the intent unsettled: the body's work happened, so the
+ * next run must be refused rather than repeat it
+ */
+async function recordLifecycleTransition(
+  run: LifecycleRun,
+  logger: MethodContext["logger"],
+): Promise<void> {
+  const type = run.key.type.normalized;
+  try {
+    if (transitionCount(type, run.key.modelId) !== run.transitionsAtGate) {
+      logger
+        .warn`A nested run moved ${run.subject.behavior} while ${run.subject.method} ran, so its transition to ${run.to} is not recorded and the nested transition stands`;
+      return;
+    }
+    try {
+      await writeLifecycleRecord(run.key, {
+        state: run.to,
+        previousState: run.from,
+        method: run.subject.method,
+        lifecycleOwner: run.owner,
+        transitionedAt: new Date().toISOString(),
+        runId: run.runId,
+      });
+    } catch (error) {
+      throw new UserError(
+        `Method "${run.subject.method}" ran on "${run.subject.behavior}" but ` +
+          `its transition to "${run.to}" could not be recorded: ${
+            error instanceof Error ? error.message : String(error)
+          }. Its next run is refused until the state is set with ` +
+          `"behavior lifecycle set".`,
+        LIFECYCLE_ERROR_CODES.transitionLost,
+      );
+    }
+    countTransition(type, run.key.modelId);
+  } finally {
+    clearRunInFlight(run.runId);
+  }
 }
 
 export class DefaultMethodExecutionService implements MethodExecutionService {
@@ -1765,7 +1895,13 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
 
       // callers hold the behavior lock around this call, so the state read
       // here cannot be stale; it precedes the upgrade save, dispatch and checks
-      await gateLifecycle(definition, modelDef, method, methodName, context);
+      const lifecycleRun = await gateLifecycle(
+        definition,
+        modelDef,
+        method,
+        methodName,
+        context,
+      );
 
       const upgradeService = new DefinitionUpgradeService();
       const upgradeResult = upgradeService.upgrade(definition, modelDef);
@@ -2219,6 +2355,10 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         );
       }
 
+      if (lifecycleRun) {
+        await beginLifecycleRun(lifecycleRun);
+      }
+
       try {
         if (isRemotePlacement) {
           // remote placement runs only the method body on a worker; output
@@ -2332,6 +2472,12 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           };
         }
       } catch (error) {
+        if (lifecycleRun) {
+          await settleLifecycleRun(
+            lifecycleRun,
+            context.logger,
+          );
+        }
         // a failed run's writes stay on disk, and the next run writes version 2
         warnOnSpecNameClash(context, recoveredDataHandles(error));
         if (output && context.outputRepository) {
@@ -2353,6 +2499,10 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
       }
 
       warnOnSpecNameClash(context, currentHandles);
+
+      if (lifecycleRun) {
+        await recordLifecycleTransition(lifecycleRun, context.logger);
+      }
 
       const storedArtifacts: DataArtifactRef[] = currentHandles.map((h) => ({
         dataId: h.dataId,

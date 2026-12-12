@@ -27,6 +27,11 @@ import {
 } from "../models/control_plane_types.ts";
 import type { ModelType } from "../models/model_type.ts";
 import {
+  isLifecycleReservedName,
+  lifecycleNameRefusal,
+  typeReservesLifecycleName,
+} from "../models/lifecycle.ts";
+import {
   findDefinitionByIdGlobal,
   findDefinitionByIdOrName,
 } from "../models/model_lookup.ts";
@@ -150,6 +155,9 @@ export class DataDeleteService {
     }
     const { definition, type: modelType } = lookup;
     refuseIntegrationRecord(modelType);
+    if (await typeReservesLifecycleName(modelType, dataName)) {
+      throw lifecycleNameRefusal(dataName, modelType);
+    }
 
     const versions = await this.dataRepo.listVersions(
       modelType,
@@ -212,6 +220,9 @@ export class DataDeleteService {
     }
     const { definition, type: modelType } = lookup;
     refuseIntegrationRecord(modelType);
+    if (await typeReservesLifecycleName(modelType, dataName)) {
+      throw lifecycleNameRefusal(dataName, modelType);
+    }
 
     const versions = await this.dataRepo.listVersions(
       modelType,
@@ -270,7 +281,15 @@ export class DataDeleteService {
       modelType,
       definition.id,
     );
-    const matching = allData.filter((d) => matchesFilter(d, filter));
+    // a lifecycle's own records are left out of a batch, as a single delete
+    // refuses them
+    const keepsLifecycle =
+      allData.some((d) => isLifecycleReservedName(d.name)) &&
+      await typeReservesLifecycleName(modelType, "_lifecycle");
+    const matching = allData.filter((d) =>
+      matchesFilter(d, filter) &&
+      !(keepsLifecycle && isLifecycleReservedName(d.name))
+    );
 
     if (matching.length === 0) {
       const desc = filter.kind === "prefix"
@@ -361,7 +380,13 @@ export class DataDeleteService {
       modelType,
       definition.id,
     );
-    const matching = allData.filter((d) => matchesFilter(d, filter));
+    const keepsLifecycle =
+      allData.some((d) => isLifecycleReservedName(d.name)) &&
+      await typeReservesLifecycleName(modelType, "_lifecycle");
+    const matching = allData.filter((d) =>
+      matchesFilter(d, filter) &&
+      !(keepsLifecycle && isLifecycleReservedName(d.name))
+    );
 
     if (matching.length === 0) {
       const desc = filter.kind === "prefix"

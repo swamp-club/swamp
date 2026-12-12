@@ -8994,3 +8994,255 @@ Deno.test("executeWorkflow: a second run under the caller's lock reads the state
   assertEquals((await refusalOf(second)).code, "wrong_state");
   assertEquals(reads, [null, "active"]);
 });
+
+interface StoredWrite {
+  name: string;
+  content: Uint8Array;
+}
+
+/** keeps the versions saved under each name, and can refuse saves by name */
+function lifecycleStore(options: {
+  failSave?: (name: string) => boolean;
+  commitsInUnitOfWork?: boolean;
+} = {}) {
+  const writes: StoredWrite[] = [];
+  const base = createMockDataRepo();
+  const latest = (name: string) =>
+    writes.filter((w) => w.name === name).at(-1)?.content ?? null;
+  const repo: UnifiedDataRepository = {
+    ...base,
+    save: (_type, _modelId, data, content) => {
+      if (options.failSave?.(data.name)) {
+        return Promise.reject(new Error(`save of ${data.name} refused`));
+      }
+      writes.push({ name: data.name, content });
+      return Promise.resolve({ version: writes.length });
+    },
+    getContent: (_type, _modelId, name) => Promise.resolve(latest(name)),
+    ...(options.commitsInUnitOfWork === undefined
+      ? {}
+      : { commitsInUnitOfWork: () => options.commitsInUnitOfWork! }),
+  };
+  const versions = (name: string) =>
+    writes.filter((w) => w.name === name).map((w) =>
+      JSON.parse(new TextDecoder().decode(w.content)) as Record<
+        string,
+        unknown
+      >
+    );
+  return { repo, writes, versions };
+}
+
+function storedRun(
+  repo: UnifiedDataRepository,
+  methodName: string,
+  model: ModelDefinition = lifecycleGateModel(),
+  overrides: Partial<MethodContext> = {},
+  definition: Definition = gateDefinition(),
+): Promise<MethodResult> {
+  const { context } = createTestContext({
+    modelType: model.type,
+    dataRepository: repo,
+    ...overrides,
+  });
+  return new DefaultMethodExecutionService().executeWorkflow(
+    definition,
+    model,
+    methodName,
+    context,
+  );
+}
+
+Deno.test("executeWorkflow: each transition writes one _lifecycle version with its previous state and run", async () => {
+  const { repo, versions } = lifecycleStore();
+  await storedRun(repo, "create");
+  await storedRun(repo, "delete");
+
+  const records = versions("_lifecycle");
+  assertEquals(
+    records.map((r) => [r.previousState, r.state, r.method]),
+    [["draft", "active", "create"], ["active", "done", "delete"]],
+  );
+  assertEquals(records.map((r) => r.lifecycleOwner), [GATE_OWNER, GATE_OWNER]);
+  const intents = versions("_lifecycle_intent");
+  assertEquals(intents.map((i) => i.runId), records.map((r) => r.runId));
+  assertEquals(intents.every((i) => i.settled === false), true);
+});
+
+Deno.test("executeWorkflow: a failing method writes no record and settles its intent", async () => {
+  const { repo, versions } = lifecycleStore();
+  const model = lifecycleGateModel(undefined, {
+    create: () => Promise.reject(new Error("body failed")),
+  });
+  await assertRejects(() => storedRun(repo, "create", model));
+
+  assertEquals(versions("_lifecycle"), []);
+  assertEquals(versions("_lifecycle_intent").map((i) => i.settled), [
+    false,
+    true,
+  ]);
+  await storedRun(repo, "create");
+  assertEquals(versions("_lifecycle").map((r) => r.state), ["active"]);
+});
+
+Deno.test("executeWorkflow: a transition with no to writes nothing, and a same-state to writes a new version", async () => {
+  const model: ModelDefinition = {
+    ...lifecycleGateModel(),
+    lifecycle: {
+      states: ["draft", "active", "done"],
+      initial: "draft",
+      final: ["done"],
+      transitions: {
+        create: { from: ["draft"], to: "active" },
+        poke: { from: "*" },
+        delete: { from: ["active"], to: "active" },
+        list: { from: ["active"], to: "done" },
+      },
+    },
+  };
+  const { repo, writes, versions } = lifecycleStore();
+  await storedRun(repo, "poke", model);
+  assertEquals(writes.length, 0);
+
+  await storedRun(repo, "create", model);
+  await storedRun(repo, "delete", model);
+  assertEquals(
+    versions("_lifecycle").map((r) => [r.previousState, r.state]),
+    [["draft", "active"], ["active", "active"]],
+  );
+});
+
+Deno.test("executeWorkflow: a nested run on the same behavior keeps its transition and the outer run warns", async () => {
+  const warnings: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => warnings.push(record) },
+    loggers: [
+      { category: ["test"], lowestLevel: "warning", sinks: ["capture"] },
+      { category: ["logtape", "meta"], lowestLevel: "error", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    const { repo, versions } = lifecycleStore();
+    const lifecycle = {
+      states: ["draft", "active", "review", "done"],
+      initial: "draft",
+      final: ["done"],
+      transitions: {
+        create: { from: ["draft"], to: "active" },
+        poke: { from: ["draft"], to: "review" },
+        delete: { from: ["active", "review"], to: "done" },
+      },
+    };
+    const behavior = gateDefinition();
+    const inner: ModelDefinition = { ...lifecycleGateModel(), lifecycle };
+    const outer: ModelDefinition = {
+      ...lifecycleGateModel(undefined, {
+        create: async () => {
+          await storedRun(repo, "poke", inner, {}, behavior);
+          return {};
+        },
+      }),
+      lifecycle,
+    };
+
+    await storedRun(repo, "create", outer, {}, behavior);
+
+    assertEquals(versions("_lifecycle").map((r) => r.state), ["review"]);
+    assertEquals(
+      warnings.some((w) => String(w.message.join("")).includes("nested run")),
+      true,
+    );
+  } finally {
+    await reset();
+  }
+});
+
+Deno.test("executeWorkflow: a body that succeeded but whose transition write failed refuses the next run as a lost transition", async () => {
+  let failRecord = true;
+  const { repo, versions } = lifecycleStore({
+    failSave: (name) => failRecord && name === "_lifecycle",
+  });
+
+  const error = await refusalOf(storedRun(repo, "create"));
+  assertEquals(error.code, "lifecycle_transition_lost");
+  assertStringIncludes(error.message, 'to "active"');
+  assertEquals(versions("_lifecycle_intent").map((i) => i.settled), [false]);
+
+  failRecord = false;
+  for (const method of ["create", "poke", "delete"]) {
+    const next = await refusalOf(storedRun(repo, method));
+    assertEquals(next.code, "lifecycle_transition_lost");
+    assertStringIncludes(next.message, "behavior lifecycle set");
+  }
+  assertEquals(versions("_lifecycle"), []);
+});
+
+Deno.test("executeWorkflow: an intent a killed run left unsettled refuses the next mutating run, not a read", async () => {
+  const { repo, writes, versions } = lifecycleStore();
+  writes.push({
+    name: "_lifecycle_intent",
+    content: new TextEncoder().encode(JSON.stringify({
+      runId: crypto.randomUUID(),
+      method: "create",
+      from: "draft",
+      to: "active",
+      startedAt: "2026-12-12T00:00:00.000Z",
+      settled: false,
+    })),
+  });
+
+  const error = await refusalOf(storedRun(repo, "create"));
+  assertEquals(error.code, "lifecycle_transition_lost");
+  await storedRun(repo, "get");
+  assertEquals(versions("_lifecycle"), []);
+});
+
+Deno.test("executeWorkflow: a remote step records its transition when the datastore writes durably", async () => {
+  const { repo, versions } = lifecycleStore({ commitsInUnitOfWork: false });
+  let dispatched = 0;
+  setRemoteStepDispatcher({
+    executeRemote: () => {
+      dispatched++;
+      return Promise.resolve({
+        outputs: [],
+        logs: [],
+        durationMs: 1,
+        workerName: "w1",
+      });
+    },
+    releaseAffinity: () => {},
+  });
+  try {
+    await storedRun(repo, "create", lifecycleGateModel(), {
+      placement: { labels: { tier: "remote" } },
+    });
+    assertEquals(dispatched, 1);
+    assertEquals(versions("_lifecycle").map((r) => r.state), ["active"]);
+  } finally {
+    setRemoteStepDispatcher(null);
+  }
+});
+
+Deno.test("executeWorkflow: a remote transitioning step is refused before dispatch where writes commit with the unit", async () => {
+  const { repo, writes } = lifecycleStore({ commitsInUnitOfWork: true });
+  let dispatched = 0;
+  setRemoteStepDispatcher({
+    executeRemote: () => {
+      dispatched++;
+      return Promise.reject(new Error("must not dispatch"));
+    },
+    releaseAffinity: () => {},
+  });
+  try {
+    const placement = { placement: { labels: { tier: "remote" } } };
+    const error = await refusalOf(
+      storedRun(repo, "create", lifecycleGateModel(), placement),
+    );
+    assertEquals(error.code, "lifecycle_remote_unsupported");
+    assertEquals(dispatched, 0);
+    assertEquals(writes.length, 0);
+  } finally {
+    setRemoteStepDispatcher(null);
+  }
+});
