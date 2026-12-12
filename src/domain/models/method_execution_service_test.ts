@@ -8668,3 +8668,43 @@ Deno.test("executeWorkflow: refuses remote placement of an enrollment token meth
     setRemoteStepDispatcher(null);
   }
 });
+
+Deno.test("execute: a lifecycle type still runs a mutating method with no transition, as no gate reads the lifecycle yet", async () => {
+  const type = ModelType.create(
+    `@test/lifecycle-pin-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  withMockedEnv(
+    { SWAMP_EXPERIMENTAL_LIFECYCLES: "1" },
+    () =>
+      modelRegistry.register({
+        ...testEchoModel,
+        type,
+        lifecycle: {
+          states: ["draft", "done"],
+          initial: "draft",
+          final: ["done"],
+          transitions: { finish: { from: ["draft"], to: "done" } },
+        },
+      }),
+  );
+  try {
+    const registered = modelRegistry.get(type)!;
+    const definition = Definition.create({
+      name: "lifecycle-pin",
+      globalArguments: { message: "still runs" },
+      methods: { write: { arguments: { message: "still runs" } } },
+    });
+    const { context, getResults } = createTestContext({ modelType: type });
+
+    const result = await new DefaultMethodExecutionService().execute(
+      definition,
+      registered.methods.write,
+      context,
+    );
+
+    assertEquals(result.dataHandles?.length, 1);
+    assertEquals(getResults().length, 1);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});

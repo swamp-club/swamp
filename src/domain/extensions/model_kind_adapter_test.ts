@@ -17,7 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
+import { UserError } from "../errors.ts";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { z } from "zod";
 import {
@@ -1659,4 +1666,99 @@ Deno.test("shippableExtensionMembers: a member the registry no longer holds does
     registerTestModel(type, { get: true });
     assertEquals(shippableExtensionMembers(type), []);
   });
+});
+
+const LIFECYCLE = {
+  states: ["draft", "done"],
+  initial: "draft",
+  final: ["done"],
+  transitions: { greet: { from: ["draft"], to: "done" } },
+};
+
+function lifecycleRegistrationContext(): RegistrationContext {
+  return {
+    absolutePath: "/ext/lifecycle_model.ts",
+    denoPath: "/usr/bin/false",
+    denoRuntime: {
+      ensureDeno: () => Promise.resolve("/usr/bin/false"),
+      getDenoEnv: () => ({}),
+    },
+    repoDir: null,
+  };
+}
+
+function registerUserModel(
+  type: string,
+  lifecycle: unknown,
+  flag: string | undefined,
+): void {
+  const validated = modelKindAdapter.validatePrimaryExport(
+    makeValidModel({ type, lifecycle }),
+  );
+  assertEquals(validated.success, true);
+  withMockedEnv(
+    { SWAMP_EXPERIMENTAL_LIFECYCLES: flag },
+    () =>
+      modelKindAdapter.register(
+        type,
+        (validated as { data: Record<string, unknown> }).data,
+        {},
+        lifecycleRegistrationContext(),
+      ),
+  );
+}
+
+Deno.test("validatePrimaryExport: a model with a lifecycle passes", () => {
+  const result = modelKindAdapter.validatePrimaryExport(
+    makeValidModel({ lifecycle: LIFECYCLE }),
+  );
+  assertEquals(result.success, true);
+});
+
+Deno.test("validatePrimaryExport: a malformed lifecycle is refused", () => {
+  const result = modelKindAdapter.validatePrimaryExport(
+    makeValidModel({
+      lifecycle: { ...LIFECYCLE, transitions: { greet: { from: "draft" } } },
+    }),
+  );
+  assertEquals(result.success, false);
+});
+
+Deno.test("register: an extension model carries its lifecycle to the registered type", () => {
+  const type = `@test/lifecycle-${crypto.randomUUID().slice(0, 8)}`;
+  try {
+    registerUserModel(type, LIFECYCLE, "1");
+    assertEquals(modelRegistry.get(type)?.lifecycle, LIFECYCLE);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("register: an extension model with a lifecycle is refused without the flag", () => {
+  const type = `@test/lifecycle-${crypto.randomUUID().slice(0, 8)}`;
+  try {
+    const error = assertThrows(
+      () => registerUserModel(type, LIFECYCLE, undefined),
+      UserError,
+    );
+    assertStringIncludes(error.message, "SWAMP_EXPERIMENTAL_LIFECYCLES=1");
+    assertEquals(modelRegistry.has(type), false);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("register: an extension model with an invalid lifecycle is refused", () => {
+  const type = `@test/lifecycle-${crypto.randomUUID().slice(0, 8)}`;
+  try {
+    const error = assertThrows(
+      () => registerUserModel(type, { ...LIFECYCLE, initial: "missing" }, "1"),
+      UserError,
+    );
+    assertEquals((error as UserError).code, "lifecycle_invalid");
+    assertStringIncludes(error.message, 'Initial state "missing"');
+    assertEquals(modelRegistry.has(type), false);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
 });

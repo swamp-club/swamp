@@ -21,6 +21,14 @@ import { z } from "zod";
 import { isMutatingKind, type MethodKind } from "./model.ts";
 import type { ModelType } from "./model_type.ts";
 
+export const LIFECYCLES_GATE_VARIABLE = "SWAMP_EXPERIMENTAL_LIFECYCLES";
+
+export function isLifecyclesEnabled(
+  env: (name: string) => string | undefined,
+): boolean {
+  return env(LIFECYCLES_GATE_VARIABLE) === "1";
+}
+
 export interface LifecycleTransition {
   /** "*" holds every state except the final ones */
   from: readonly string[] | "*";
