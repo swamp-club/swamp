@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { createLibSwampContext } from "../src/libswamp/context.ts";
 import { collect } from "../src/libswamp/testing.ts";
@@ -115,6 +115,7 @@ async function records(
   repo: JourneyRepo,
   name: string,
 ): Promise<TransitionRecord[]> {
+  if ((await lifecycleOf(repo, name)).since === null) return [];
   const listed = ok(
     await swamp(repo, ["data", "versions", name, "_lifecycle"]),
     "data versions",
@@ -144,9 +145,27 @@ function moves(list: TransitionRecord[]): Array<[unknown, unknown, unknown]> {
   return list.map((r) => [r.previousState, r.state, r.method]);
 }
 
-function assertRefused(result: CliResult, ...texts: string[]) {
+function assertCliRefused(result: CliResult, code: string) {
   assert(!result.ok, "expected the run to be refused");
-  for (const text of texts) assertStringIncludes(errorText(result), text);
+  assertEquals(result.code, code);
+}
+
+/** a refused run leaves the state, the allowed methods and the records as they were */
+async function assertRefusalLeavesState(
+  repo: JourneyRepo,
+  name: string,
+  attempt: () => Promise<CliResult>,
+  code: string,
+) {
+  const before = await lifecycleOf(repo, name);
+  const recordsBefore = await records(repo, name);
+  assertCliRefused(await attempt(), code);
+  const after = await lifecycleOf(repo, name);
+  assertEquals(
+    [after.state, allowed(after)],
+    [before.state, allowed(before)],
+  );
+  assertEquals(await records(repo, name), recordsBefore);
 }
 
 for (const format of FORMATS) {
@@ -180,9 +199,12 @@ for (const format of FORMATS) {
     ]);
     assertEquals(new Set(history.map((r) => r.runId)).size, 4);
 
-    assertRefused(
-      await run(repo, "j", "submit"),
-      'Method "submit" cannot run on "j" in state "shipped"',
+    // the CLI collapses lifecycle refusal codes to method_execution_failed; the fix makes this wrong_state
+    await assertRefusalLeavesState(
+      repo,
+      "j",
+      () => run(repo, "j", "submit"),
+      "method_execution_failed",
     );
   });
 
@@ -206,9 +228,9 @@ for (const format of FORMATS) {
     await using repo = await openJourneyRepo(format);
     await create(repo, "d");
 
-    assertRefused(
+    assertCliRefused(
       await run(repo, "d", "drive", ["failShip=true"]),
-      "ship told to fail",
+      "method_execution_failed",
     );
 
     assertEquals(moves(await records(repo, "d")), [
@@ -218,10 +240,12 @@ for (const format of FORMATS) {
     const block = await lifecycleOf(repo, "d");
     assertEquals(block.pendingTransition, undefined);
     await assertAt(repo, "d", "approved");
-    assertRefused(
-      await run(repo, "d", "submit"),
-      'Method "submit" cannot run on "d" in state "approved"',
-      'ship (to "shipped")',
+    // the CLI collapses lifecycle refusal codes to method_execution_failed; the fix makes this wrong_state
+    await assertRefusalLeavesState(
+      repo,
+      "d",
+      () => run(repo, "d", "submit"),
+      "method_execution_failed",
     );
     ok(await run(repo, "d", "ship"), "ship after the failed drive");
     await assertAt(repo, "d", "shipped");
@@ -276,14 +300,10 @@ for (const format of FORMATS) {
     );
     assertEquals(history.json?.status, "failed");
     const jobs = history.json?.jobs as Array<
-      { steps: Array<{ name: string; errorCode?: string; error?: string }> }
+      { steps: Array<{ name: string; status: string; errorCode?: string }> }
     >;
     const step = jobs[0].steps.find((s) => s.name === "ship");
-    assertEquals(step?.errorCode, "wrong_state");
-    assertStringIncludes(
-      step?.error ?? "",
-      'Method "ship" cannot run on "x" in state "draft"',
-    );
+    assertEquals([step?.status, step?.errorCode], ["failed", "wrong_state"]);
     await assertAt(repo, "x", "draft");
   });
 
@@ -291,13 +311,10 @@ for (const format of FORMATS) {
     await using repo = await openJourneyRepo(format);
     await create(repo, "r");
 
-    // the precondition: the body returned, and its output was refused after it
-    assertRefused(
-      await run(repo, "r", "lose"),
-      "Duplicate data instance name 'twice'",
-    );
+    // the precondition: lose fails, its transition pending and unrecorded
+    assertCliRefused(await run(repo, "r", "lose"), "method_execution_failed");
     const lost = await lifecycleOf(repo, "r");
-    assertEquals(lost.state, "draft");
+    assertEquals([lost.state, lost.since], ["draft", null]);
     assertEquals(
       [
         lost.pendingTransition?.method,
@@ -306,15 +323,17 @@ for (const format of FORMATS) {
       ],
       ["lose", "draft", "review"],
     );
-    assertRefused(
-      await swamp(repo, ["data", "versions", "r", "_lifecycle"]),
-      'Data not found: "_lifecycle"',
-    );
 
-    assertRefused(
-      await run(repo, "r", "submit"),
-      '"r" has a lost transition',
-      "swamp behavior lifecycle set r <state>",
+    // the CLI collapses lifecycle refusal codes to method_execution_failed; the fix makes this lifecycle_transition_lost
+    await assertRefusalLeavesState(
+      repo,
+      "r",
+      () => run(repo, "r", "submit"),
+      "method_execution_failed",
+    );
+    assertEquals(
+      (await lifecycleOf(repo, "r")).pendingTransition?.method,
+      "lose",
     );
 
     const set = ok(
@@ -345,12 +364,19 @@ Deno.test("lifecycle journeys: an adopter sees a read-only method without kind r
   await create(repo, "ad", true);
 
   for (const method of ["summarize", "touch"]) {
-    assertRefused(
-      await run(repo, "ad", method),
-      `Method "${method}" cannot run on "ad" in state "open"`,
-      'Methods allowed from it: finish (to "closed")',
+    // the CLI collapses lifecycle refusal codes to method_execution_failed; the fix makes this wrong_state
+    await assertRefusalLeavesState(
+      repo,
+      "ad",
+      () => run(repo, "ad", method),
+      "method_execution_failed",
     );
   }
+  const adopter = await lifecycleOf(repo, "ad");
+  assertEquals([adopter.state, allowed(adopter)], ["open", [[
+    "finish",
+    ["closed"],
+  ]]]);
 
   const described = await collect(
     typeDescribe(

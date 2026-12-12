@@ -241,6 +241,8 @@ export interface CliResult {
   ok: boolean;
   json: Record<string, unknown> | undefined;
   error: unknown;
+  /** the error's code, as the --json error envelope reports it */
+  code: string | undefined;
 }
 
 /** runs one swamp command in-process with --json against the repo, as a user would */
@@ -280,6 +282,7 @@ export async function swamp(
     ok: captured.error === undefined && captured.exitCode === 0,
     json,
     error: captured.error ?? (captured.exitCode === 0 ? undefined : text),
+    code: (captured.error as { code?: string } | undefined)?.code,
   };
 }
 

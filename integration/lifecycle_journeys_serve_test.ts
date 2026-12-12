@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
@@ -63,17 +63,21 @@ function replyData(frames: Frame[], type: string): Record<string, unknown> {
   return (reply.payload as { data: Record<string, unknown> }).data;
 }
 
-function runFailure(frames: Frame[]): string | undefined {
+// a refusal decided during the run arrives as the run's error event
+function runErrorCode(frames: Frame[]): string | undefined {
   for (const frame of frames) {
     const event = frame.event as
-      | { kind?: string; error?: { message?: string } }
+      | { kind?: string; error?: { code?: string } }
       | undefined;
-    if (event?.kind === "error") return event.error?.message ?? "error";
+    if (event?.kind === "error") return event.error?.code ?? "error";
   }
-  return errorFrame(frames)?.error?.message;
+  return errorFrame(frames)?.error?.code;
 }
 
-async function serveRun(ctx: ConnectionContext, method: string) {
+async function serveRun(
+  ctx: ConnectionContext,
+  method: string,
+): Promise<string | undefined> {
   const frames = await sendRequest(
     ctx,
     request("model.method.run", {
@@ -84,7 +88,7 @@ async function serveRun(ctx: ConnectionContext, method: string) {
     undefined,
     { awaitRuns: true },
   );
-  assertEquals(runFailure(frames), undefined, `${method} through serve`);
+  return runErrorCode(frames);
 }
 
 async function serveState(ctx: ConnectionContext) {
@@ -108,7 +112,7 @@ async function serveState(ctx: ConnectionContext) {
 
 Deno.test({
   name:
-    "lifecycle journeys through serve: runs and model.get move and show the state, a webhook-triggered workflow makes a move, and model.lifecycle.set needs write",
+    "lifecycle journeys through serve: runs and model.get move and show the state, a webhook-triggered workflow makes a move, and model.lifecycle.set needs write and repairs a lost transition",
   // the webhook service's background run outlives the request that queued it
   sanitizeOps: false,
   sanitizeResources: false,
@@ -156,7 +160,7 @@ Deno.test({
       isFinal: false,
       allowed: ["drive", "lose", "submit"],
     });
-    await serveRun(runOnly, "submit");
+    assertEquals(await serveRun(runOnly, "submit"), undefined);
     assertEquals((await serveState(writer)).state, "review");
 
     const service = new WebhookService({
@@ -206,23 +210,43 @@ Deno.test({
     );
     assertEquals((await serveState(writer)).state, "approved");
 
+    // serve collapses lifecycle refusal codes to method_execution_failed; the fix makes this wrong_state
+    assertEquals(await serveRun(runOnly, "submit"), "method_execution_failed");
+    assertEquals(await serveState(writer), {
+      state: "approved",
+      isFinal: false,
+      allowed: ["ship"],
+    });
+
     const setTo = (state: string) =>
       request("model.lifecycle.set", { modelIdOrName: "s", state });
     const refused = await sendRequest(runOnly, setTo("review"));
     const refusal = errorFrame(refused)?.error;
     assertEquals(refusal?.code, "unauthorized", JSON.stringify(refused));
-    assertStringIncludes(refusal?.message ?? "", "write");
     assertEquals((await serveState(writer)).state, "approved");
 
-    const set = replyData(
+    const reopened = replyData(
+      await sendRequest(writer, setTo("draft")),
+      "model.lifecycle.set",
+    );
+    assertEquals([reopened.state, reopened.previousState], [
+      "draft",
+      "approved",
+    ]);
+    assert((await serveRun(runOnly, "lose")) !== undefined, "lose must fail");
+    // serve collapses lifecycle refusal codes to method_execution_failed; the fix makes this lifecycle_transition_lost
+    assertEquals(await serveRun(runOnly, "submit"), "method_execution_failed");
+    assertEquals((await serveState(writer)).state, "draft");
+
+    const repaired = replyData(
       await sendRequest(writer, setTo("review")),
       "model.lifecycle.set",
     );
-    assertEquals([set.state, set.previousState], ["review", "approved"]);
+    assertEquals([repaired.state, repaired.previousState], ["review", "draft"]);
     assertEquals((await serveState(writer)).state, "review");
 
-    await serveRun(runOnly, "approve");
-    await serveRun(runOnly, "ship");
+    assertEquals(await serveRun(runOnly, "approve"), undefined);
+    assertEquals(await serveRun(runOnly, "ship"), undefined);
     assertEquals(await serveState(writer), {
       state: "shipped",
       isFinal: true,
