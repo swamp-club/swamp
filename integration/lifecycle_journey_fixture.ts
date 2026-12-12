@@ -182,7 +182,6 @@ async function removeDir(dir: string): Promise<void> {
   }
 }
 
-/** a repository of the given datastore format, made by libswamp repoInit, with both fixture types registered */
 export async function openJourneyRepo(
   format: DatastoreFormat,
 ): Promise<JourneyRepo> {
@@ -194,7 +193,6 @@ export async function openJourneyRepo(
     await Deno.makeTempDir({ prefix: "swamp-lifecycle-journey-" }),
   );
   const dir = join(root, "repo");
-  registerJourneyTypes(journeyType, adopterType);
   const dispose = async () => {
     await closeV3Datastores();
     await flushDatastoreSync();
@@ -203,6 +201,7 @@ export async function openJourneyRepo(
     await removeDir(root);
   };
   try {
+    registerJourneyTypes(journeyType, adopterType);
     await Deno.mkdir(dir);
     const homeDir = join(root, "home");
     const service = new RepoService(VERSION, {
@@ -241,11 +240,9 @@ export interface CliResult {
   ok: boolean;
   json: Record<string, unknown> | undefined;
   error: unknown;
-  /** the error's code, as the --json error envelope reports it */
   code: string | undefined;
 }
 
-/** runs one swamp command in-process with --json against the repo, as a user would */
 export async function swamp(
   repo: JourneyRepo,
   args: string[],
@@ -292,7 +289,6 @@ export function errorText(result: CliResult): string {
   return String(error ?? JSON.stringify(result.json));
 }
 
-/** a workflow file as an author writes it */
 export async function writeWorkflow(
   repo: JourneyRepo,
   name: string,

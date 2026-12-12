@@ -210,7 +210,7 @@ Deno.test({
     );
     assertEquals((await serveState(writer)).state, "approved");
 
-    // serve collapses lifecycle refusal codes to method_execution_failed; the fix makes this wrong_state
+    // serve reports this wrong_state refusal as method_execution_failed
     assertEquals(await serveRun(runOnly, "submit"), "method_execution_failed");
     assertEquals(await serveState(writer), {
       state: "approved",
@@ -233,8 +233,8 @@ Deno.test({
       "draft",
       "approved",
     ]);
-    assert((await serveRun(runOnly, "lose")) !== undefined, "lose must fail");
-    // serve collapses lifecycle refusal codes to method_execution_failed; the fix makes this lifecycle_transition_lost
+    assertEquals(await serveRun(runOnly, "lose"), "method_execution_failed");
+    // serve reports this lifecycle_transition_lost refusal as method_execution_failed
     assertEquals(await serveRun(runOnly, "submit"), "method_execution_failed");
     assertEquals((await serveState(writer)).state, "draft");
 

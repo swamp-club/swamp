@@ -150,7 +150,6 @@ function assertCliRefused(result: CliResult, code: string) {
   assertEquals(result.code, code);
 }
 
-/** a refused run leaves the state, the allowed methods and the records as they were */
 async function assertRefusalLeavesState(
   repo: JourneyRepo,
   name: string,
@@ -199,7 +198,7 @@ for (const format of FORMATS) {
     ]);
     assertEquals(new Set(history.map((r) => r.runId)).size, 4);
 
-    // the CLI collapses lifecycle refusal codes to method_execution_failed; the fix makes this wrong_state
+    // the CLI reports this wrong_state refusal as method_execution_failed
     await assertRefusalLeavesState(
       repo,
       "j",
@@ -240,7 +239,7 @@ for (const format of FORMATS) {
     const block = await lifecycleOf(repo, "d");
     assertEquals(block.pendingTransition, undefined);
     await assertAt(repo, "d", "approved");
-    // the CLI collapses lifecycle refusal codes to method_execution_failed; the fix makes this wrong_state
+    // the CLI reports this wrong_state refusal as method_execution_failed
     await assertRefusalLeavesState(
       repo,
       "d",
@@ -311,7 +310,6 @@ for (const format of FORMATS) {
     await using repo = await openJourneyRepo(format);
     await create(repo, "r");
 
-    // the precondition: lose fails, its transition pending and unrecorded
     assertCliRefused(await run(repo, "r", "lose"), "method_execution_failed");
     const lost = await lifecycleOf(repo, "r");
     assertEquals([lost.state, lost.since], ["draft", null]);
@@ -324,7 +322,7 @@ for (const format of FORMATS) {
       ["lose", "draft", "review"],
     );
 
-    // the CLI collapses lifecycle refusal codes to method_execution_failed; the fix makes this lifecycle_transition_lost
+    // the CLI reports this lifecycle_transition_lost refusal as method_execution_failed
     await assertRefusalLeavesState(
       repo,
       "r",
@@ -358,13 +356,13 @@ for (const format of FORMATS) {
   });
 }
 
-Deno.test("lifecycle journeys: an adopter sees a read-only method without kind read, and a mutating method with no transition, refused with wrong_state, and type describe names both", async () => {
+Deno.test("lifecycle journeys: an adopter sees a read-only method without kind read, and a mutating method with no transition, refused from its state, and type describe names both", async () => {
   const format: DatastoreFormat = 3;
   await using repo = await openJourneyRepo(format);
   await create(repo, "ad", true);
 
   for (const method of ["summarize", "touch"]) {
-    // the CLI collapses lifecycle refusal codes to method_execution_failed; the fix makes this wrong_state
+    // the CLI reports this wrong_state refusal as method_execution_failed
     await assertRefusalLeavesState(
       repo,
       "ad",
