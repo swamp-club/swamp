@@ -20,9 +20,11 @@
 import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
 import type { DefinitionRepository } from "../../domain/definitions/repositories.ts";
 import { UserError } from "../../domain/errors.ts";
-import { resolveLifecycle } from "../../domain/models/lifecycle.ts";
+import {
+  lifecycleTypeDefinition,
+  resolveLifecycle,
+} from "../../domain/models/lifecycle.ts";
 import { setLifecycleState } from "../../domain/models/lifecycle_store.ts";
-import { modelRegistry } from "../../domain/models/model.ts";
 import type { ModelType } from "../../domain/models/model_type.ts";
 import type { DefinitionId } from "../../domain/definitions/definition.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
@@ -92,8 +94,7 @@ export async function* modelLifecycleSet(
           yield { kind: "error", error: behaviorNotFound(input.modelId) };
           return;
         }
-        await modelRegistry.ensureTypeLoaded(type);
-        const modelDef = modelRegistry.get(type);
+        const modelDef = await lifecycleTypeDefinition(type);
         const resolved = modelDef ? resolveLifecycle(modelDef) : undefined;
         if (!resolved) {
           yield {
