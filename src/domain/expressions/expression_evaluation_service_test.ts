@@ -2037,6 +2037,7 @@ Deno.test("runtime resolvers: preserve supplied namespaces and refresh env", asy
             queries++;
             return Promise.resolve(["data-value"]);
           },
+          lifecycleState: () => Promise.resolve(null),
         },
       };
       const args = {

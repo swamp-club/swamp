@@ -252,7 +252,7 @@ Deno.test("every secret-capable position of a cel-js built-in and of a swamp reg
     }
   }
   assertEquals(counts, {
-    refusal: 84,
+    refusal: 85,
     "named-delivery": 6,
     "argument-walk": 4,
     container: 16,
@@ -263,11 +263,11 @@ Deno.test("every secret-capable position of a cel-js built-in and of a swamp reg
   assertEquals(functionRefusalSignatures(builtins).length, 56);
   assertEquals(
     functionRefusalSignatures([...SWAMP_FUNCTION_SIGNATURES]).length,
-    54,
+    55,
   );
   assertEquals(
     functionRefusalSignatures(INTERNAL_FUNCTION_SIGNATURES).length,
-    48,
+    49,
   );
   assertEquals(
     functionRefusalSignatures(QUERY_VIEW_FUNCTION_SIGNATURES).length,
@@ -291,7 +291,7 @@ Deno.test("production half: with typed secrets on, the internal environment defi
     ...functionRefusalSignatures(INTERNAL_FUNCTION_SIGNATURES),
     ...functionRefusalSignatures(TYPED_VAULT_FUNCTION_SIGNATURES),
   ].sort();
-  assertEquals(expected.length, 107);
+  assertEquals(expected.length, 108);
   const secretBearing = definedFunctions(
     createInternalCelEnvironment(),
   ).filter((signature) => {

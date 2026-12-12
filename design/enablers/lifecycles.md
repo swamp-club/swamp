@@ -18,11 +18,11 @@ refuses an invalid one with `lifecycle_invalid`, listing every issue. The gate
 refuses a mutating method run from the wrong state, and each successful
 transition is recorded. A lost transition refuses the next run. `behavior get`
 and `type describe` show the state and the graph, and methods read
-`context.lifecycle.state`. `behavior lifecycle set` repairs a behavior's state,
-in the repository or through serve. The CEL helper and attached lifecycles are
-planned. The module is `src/domain/models/lifecycle.ts`,
-registration is `ModelRegistry.register` in `src/domain/models/model.ts`, and
-the gate and the transition write are in
+`context.lifecycle.state`, and expressions call `data.lifecycleState(name)`.
+`behavior lifecycle set` repairs a behavior's state, in the repository or
+through serve. Attached lifecycles are planned. The module is
+`src/domain/models/lifecycle.ts`, registration is `ModelRegistry.register` in
+`src/domain/models/model.ts`, and the gate and the transition write are in
 `MethodExecutionService.executeWorkflow` in
 `src/domain/models/method_execution_service.ts`.
 
@@ -242,8 +242,17 @@ field of the dispatch, and the worker gives it to `context.lifecycle`. A worker
 that predates the field drops it. A step of a type without a lifecycle never
 sends it.
 
-The CEL helper `model[name].state` returns `initial` when there is no record. It
-reads state only when an expression uses it.
+Expressions call `data.lifecycleState(name)`: the latest record's state, or
+`initial` before the first record, `null` for a type without a lifecycle, and an
+evaluation error naming the record when it cannot be read. A record the gate
+would refuse with `lifecycle_changed` (a state the lifecycle no longer has, or a
+record by another lifecycle) raises that same refusal, through the gate's own
+`decideTransition`. It is a function on the `data` namespace rather than a field
+on `model[name]`, because the `model` map is built eagerly and a field there
+would read every behavior's record, and rather than a new root, so
+`${{ lifecycle.* }}` text another system owns stays foreign. It reads only when
+called, once per call, in both expression contexts and in workflow `guard:`
+conditions; see `data.lifecycleState()` in [expressions](expressions.md).
 
 ## Why
 

@@ -29948,3 +29948,109 @@ Deno.test({
     });
   },
 });
+
+Deno.test("guard: data.lifecycleState() skips or runs a step from the behavior's state, the initial state included", async () => {
+  const { z } = await import("zod");
+  const { modelRegistry } = await import("../models/model.ts");
+  const { Definition } = await import("../definitions/definition.ts");
+  const { writeLifecycleRecord } = await import(
+    "../models/lifecycle_store.ts"
+  );
+  const { ensureDir } = await import("@std/fs");
+  const type = ModelType.create(
+    `@test/guard-lifecycle-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  withMockedEnv(
+    { SWAMP_EXPERIMENTAL_LIFECYCLES: "1" },
+    () =>
+      modelRegistry.register({
+        type,
+        version: "2026.12.12.1",
+        methods: {
+          plan: {
+            description: "Plan",
+            arguments: z.object({}),
+            execute: () => Promise.resolve({}),
+          },
+          finish: {
+            description: "Finish",
+            arguments: z.object({}),
+            execute: () => Promise.resolve({}),
+          },
+        },
+        lifecycle: {
+          states: ["draft", "planned", "done"],
+          initial: "draft",
+          final: ["done"],
+          transitions: {
+            plan: { from: ["draft"], to: "planned" },
+            finish: { from: ["planned"], to: "done" },
+          },
+        },
+      }),
+  );
+  try {
+    await withTempDir(async (tempDir) => {
+      await ensureDir(join(tempDir, "models"));
+      const change = Definition.create({ name: "change" });
+      await new YamlDefinitionRepository(tempDir).save(type, change);
+      const catalogStore = new CatalogStore(join(tempDir, "_catalog.db"));
+      try {
+        const runGuarded = async (name: string) => {
+          const workflowRepo = new InMemoryWorkflowRepository();
+          const executor = new MockStepExecutor();
+          await workflowRepo.save(Workflow.create({
+            name,
+            jobs: [Job.create({
+              name: "job1",
+              steps: [Step.create({
+                name: "plan-unless-planned",
+                task: StepTask.model("test-model", "run"),
+                guard: "${{ data.lifecycleState('change') != 'draft' }}",
+              })],
+            })],
+          }));
+          const run = await new WorkflowExecutionService(
+            workflowRepo,
+            new InMemoryWorkflowRunRepository(),
+            tempDir,
+            executor,
+            undefined,
+            catalogStore,
+          ).execute(name);
+          return { run, executed: executor.executedSteps };
+        };
+
+        const initial = await runGuarded("in-draft");
+        assertEquals(initial.run.status, "succeeded");
+        assertEquals(initial.executed, ["job1/plan-unless-planned"]);
+
+        await writeLifecycleRecord(
+          {
+            repo: new FileSystemUnifiedDataRepository(
+              tempDir,
+              undefined,
+              catalogStore,
+            ),
+            type,
+            modelId: change.id,
+          },
+          {
+            state: "planned",
+            previousState: "draft",
+            method: "plan",
+            lifecycleOwner: type.normalized,
+            transitionedAt: "2026-12-12T00:00:00.000Z",
+          },
+        );
+        const planned = await runGuarded("after-plan");
+        assertEquals(planned.run.status, "succeeded");
+        assertEquals(planned.executed, []);
+      } finally {
+        catalogStore.close();
+      }
+    });
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});

@@ -55,6 +55,7 @@ export const DATA_NAMESPACE_ACCESSORS = [
   "findByTag",
   "findBySpec",
   "query",
+  "lifecycleState",
 ] as const;
 
 export function dataAccessorAlternation(): string {

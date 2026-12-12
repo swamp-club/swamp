@@ -2510,6 +2510,7 @@ Deno.test("validateModel accepts every data namespace accessor in a global argum
     findByTag: "data.findByTag('env', 'prod')",
     findBySpec: "data.findBySpec('my-model', 'output')",
     query: `data.query('specName == "output"')`,
+    lifecycleState: "data.lifecycleState('my-model')",
   };
 
   for (const accessor of DATA_NAMESPACE_ACCESSORS) {

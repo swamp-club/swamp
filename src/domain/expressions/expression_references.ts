@@ -36,6 +36,7 @@ export const MODEL_SCOPED_DATA_ACCESSORS: ReadonlySet<string> = new Set([
   "version",
   "listVersions",
   "findBySpec",
+  "lifecycleState",
 ]);
 
 /**
