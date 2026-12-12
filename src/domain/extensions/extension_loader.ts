@@ -523,12 +523,8 @@ export class ExtensionLoader {
     );
   }
 
-  /**
-   * the flag is re-read from source whenever the row's fingerprint moved since
-   * it was read; each row is written on its own, so an interrupted pass resumes
-   * next time. A source that failed to build or validate keeps its target
-   * refused: its row may carry no type, so it is read from source every time
-   */
+  // a source that failed to build keeps its target refused: its row may carry
+  // no type, so it is read every time
   private recordLifecycleAttachers(catalog: ExtensionCatalogStore): void {
     const adapter = this.adapter;
     if (
@@ -561,11 +557,17 @@ export class ExtensionLoader {
           continue;
         }
         attaches = adapter.attachesLifecycle(source);
-        catalog.setLifecycleAttachmentFlag(
-          row.source_path,
-          attaches,
-          fingerprint,
-        );
+        try {
+          catalog.setLifecycleAttachmentFlag(
+            row.source_path,
+            attaches,
+            fingerprint,
+          );
+        } catch (error) {
+          // a busy catalog must not fail startup; the row is read again next time
+          this.logger
+            .debug`Could not record the lifecycle flag of ${row.source_path}: ${error}`;
+        }
       }
       if (attaches) expect(row.source_path, target);
     }

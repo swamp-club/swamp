@@ -1776,6 +1776,31 @@ Deno.test("modelKindAdapter.attachesLifecycle: any lifecycle key of an extension
   assertEquals(attaches(ext(`  ...withLifecycle,`)), false);
   assertEquals(attaches(ext(`  methods: [],`)), false);
   assertEquals(attaches(ext(`  // reads context.lifecycle.state`)), false);
+  assertEquals(attaches(ext(`  // lifecycle: later`)), false);
+  assertEquals(attaches(ext(`  /* lifecycle: {} */ methods: [],`)), false);
+  assertEquals(attaches(ext(`  description: "lifecycle: none",`)), false);
+  assertEquals(
+    attaches(
+      ext(
+        `  methods: [{ go: { arguments: z.object({ lifecycle: z.string() }) } }],`,
+      ),
+    ),
+    false,
+  );
+  assertEquals(
+    attaches(ext(`  resources: { lifecycle: { schema: {} } },`)),
+    false,
+  );
+  assertEquals(
+    attaches(`const ext = { lifecycle: {} };\nexport const extension = ext;\n`),
+    false,
+  );
+  assertEquals(
+    attaches(
+      `export const extension = withOptions({\n  type: "@test/t",\n  lifecycle: {},\n});\n`,
+    ),
+    true,
+  );
   assertEquals(
     attaches(`export const model = {\n  lifecycle: {},\n};\n`),
     false,

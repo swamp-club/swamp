@@ -17,8 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { ensureDir } from "@std/fs";
+import { z } from "zod";
 import { join } from "@std/path";
 import { withMockedCommand } from "@swamp-club/swamp-testing";
 import { Definition } from "../src/domain/definitions/definition.ts";
@@ -33,6 +39,7 @@ import {
   resolveLifecycle,
 } from "../src/domain/models/lifecycle.ts";
 import { readLifecycleRecord } from "../src/domain/models/lifecycle_store.ts";
+import { createResourceWriter } from "../src/domain/models/data_writer.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import type { DenoRuntime } from "../src/domain/runtime/deno_runtime.ts";
@@ -501,7 +508,7 @@ Deno.test("lifecycle attach: an attaching extension the catalog indexed that fai
   }), async (repo) => {
     const refused = await run(repo, "submit");
     assertEquals(refused?.code, "lifecycle_invalid");
-    assertStringIncludes(refused!.message, "did not load");
+    assertStringIncludes(refused!.message, "failed to load");
     assertEquals(await record(repo), undefined);
   });
 });
@@ -536,9 +543,37 @@ Deno.test("lifecycle attach: an attaching extension whose source failed to build
       );
       const refused = await run(repo, "approve");
       assertEquals(refused?.code, "lifecycle_invalid");
-      assertStringIncludes(refused!.message, "did not load");
+      assertStringIncludes(refused!.message, "failed to load");
     }
     assertEquals((await record(repo))?.state, "in_review");
+  });
+});
+
+Deno.test("lifecycle attach: a failed methods-only add-on that mentions lifecycle in a comment, a string or an argument does not refuse its target", async () => {
+  await withAttachRepo((type) => ({
+    "thing.ts": typeSource(type),
+    "extra.ts": `// lifecycle: later\n${methodsAddOnSource(type)}`.replace(
+      `description: "Extra"`,
+      `description: "lifecycle: none"`,
+    ),
+  }), async (repo) => {
+    assertEquals(
+      modelKindAdapter.attachesLifecycle!(
+        await Deno.readTextFile(join(repo.modelsDir, "extra.ts")),
+      ),
+      false,
+    );
+    const row = repo.catalog.findByKind("extension")[0];
+    repo.catalog.upsert({
+      ...row,
+      type_normalized: "",
+      extends_type: "",
+      state: "BundleBuildFailed",
+      last_error: "error: unexpected token",
+    });
+    await openCommand(repo, { rescan: false });
+    assertEquals(await lifecycleOf(repo), undefined);
+    assertEquals(await run(repo, "submit"), undefined);
   });
 });
 
@@ -626,7 +661,7 @@ Deno.test("lifecycle attach: a pulled attaching extension refused for its minSwa
     async (repo) => {
       const refused = await run(repo, "submit");
       assertEquals(refused?.code, "lifecycle_invalid");
-      assertStringIncludes(refused!.message, "did not load");
+      assertStringIncludes(refused!.message, "failed to load");
       assertEquals(await record(repo), undefined);
     },
     {
@@ -718,6 +753,37 @@ Deno.test("lifecycle attach catalog: an interrupted pass leaves every row it rea
   });
 });
 
+Deno.test("lifecycle attach catalog: a flag write that fails, as on a busy catalog, still gates the target and is retried on the next open", async () => {
+  await withAttachRepo((type) => ({
+    "thing.ts": typeSource(type),
+    "attach.ts": attachSource(type),
+  }), async (repo) => {
+    const row = repo.catalog.findByKind("extension")[0];
+    repo.catalog.setLifecycleAttachmentFlag(row.source_path, false, "");
+    const set = repo.catalog.setLifecycleAttachmentFlag.bind(repo.catalog);
+    repo.catalog.setLifecycleAttachmentFlag = () => {
+      throw new Error("database is locked");
+    };
+    await openCommand(repo);
+    assertEquals((await run(repo, "approve"))?.code, "wrong_state");
+    assertEquals(
+      repo.catalog.lifecycleAttachmentFlags("extension").get(row.source_path)
+        ?.fingerprint,
+      "",
+    );
+
+    repo.catalog.setLifecycleAttachmentFlag = set;
+    await openCommand(repo);
+    assertEquals(
+      repo.catalog.lifecycleAttachmentFlags("extension").get(row.source_path),
+      {
+        attaches: true,
+        fingerprint: repo.catalog.findByKind("extension")[0].source_fingerprint,
+      },
+    );
+  });
+});
+
 Deno.test("lifecycle attach catalog: an older binary's insert, naming only the columns it knows, still works and the new columns take their defaults", async () => {
   const dir = await Deno.makeTempDir({ prefix: "swamp_lifecycle_catalog_" });
   const dbPath = join(dir, "catalog.db");
@@ -766,3 +832,41 @@ Deno.test("lifecycle attach catalog: an older binary's insert, naming only the c
     }
   }
 });
+
+for (const attachers of [["attach.ts"], ["attach.ts", "attach_two.ts"]]) {
+  Deno.test(`lifecycle attach: a method cannot write _lifecycle or _lifecycle_intent on a type ${attachers.length === 1 ? "with an attached lifecycle" : "whose attached lifecycles are refused"}`, async () => {
+    await withAttachRepo((type) => ({
+      "thing.ts": typeSource(type),
+      ...Object.fromEntries(
+        attachers.map((file) => [file, attachSource(type)]),
+      ),
+    }), async (repo) => {
+      await modelRegistry.getOrLoad(repo.type);
+      await withRepoContext(repo.dir, async (ctx) => {
+        const found = await ctx.definitionRepo.findByNameGlobal("thing");
+        const { writeResource } = createResourceWriter(
+          ctx.unifiedDataRepo,
+          repo.type,
+          found!.definition.id,
+          {
+            item: {
+              schema: z.object({}).passthrough(),
+              lifetime: "infinite",
+              garbageCollection: 10,
+            },
+          },
+        );
+        for (const name of ["_lifecycle", "_lifecycle_intent"]) {
+          const error = await assertRejects(() =>
+            writeResource("item", name, { state: "approved" })
+          );
+          assertStringIncludes(
+            (error as Error).message,
+            "reserved for the lifecycle",
+          );
+        }
+      });
+      assertEquals(await record(repo), undefined);
+    });
+  });
+}

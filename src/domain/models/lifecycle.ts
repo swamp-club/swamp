@@ -102,8 +102,19 @@ export async function typeReservesLifecycleName(
 ): Promise<boolean> {
   if (!isLifecycleReservedName(name)) return false;
   const def = await lifecycleTypeDefinition(type);
-  // an attached lifecycle, or one refused as invalid, reserves the names too
-  return def !== undefined && resolveLifecycle(def) !== undefined;
+  return lifecycleReservesName({ type, lifecycle: def?.lifecycle }, name);
+}
+
+/**
+ * the one decision on a reserved name, for writers, delete and rename alike:
+ * an own lifecycle, an attached one, or one refused as invalid reserves it
+ */
+export function lifecycleReservesName(
+  source: LifecycleSource,
+  name: string,
+): boolean {
+  return isLifecycleReservedName(name) &&
+    resolveLifecycle(source) !== undefined;
 }
 
 /** a repo extension type is unknown to the lazy index until every extension loads */
@@ -329,7 +340,7 @@ export function resolveLifecycle(
   if (attachment === undefined) {
     return {
       invalid: `Extension "${owner}" attaches a lifecycle to behavior type ` +
-        `"${type}" but did not load, so the lifecycle cannot be checked.`,
+        `"${type}" but failed to load, so its lifecycle could not be checked.`,
       owners,
     };
   }
@@ -612,7 +623,6 @@ export interface LifecycleGraph {
   transitionsWithoutMethod: string[];
 }
 
-/** an attached lifecycle that cannot be used, shown with why */
 export interface LifecycleGraphError {
   error: string;
   owners: string[];

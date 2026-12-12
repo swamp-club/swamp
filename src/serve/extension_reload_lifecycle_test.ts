@@ -67,7 +67,6 @@ const attachCode = (type: string, prefix = "") =>
 };
 `;
 
-/** a registered target and a pulled extension that attaches a lifecycle to it */
 async function withPulledAttacher(
   code: (type: string) => string,
   fn: (args: {
@@ -176,7 +175,7 @@ Deno.test("reloadPulledExtensions: a newly pulled extension attaching a lifecycl
       await reload(repoDir, lockfilePath);
       const refused = lifecycleOf(type);
       assert(refused && isInvalidLifecycle(refused), JSON.stringify(refused));
-      assertStringIncludes(refused.invalid, "did not load");
+      assertStringIncludes(refused.invalid, "failed to load");
     },
   );
 });

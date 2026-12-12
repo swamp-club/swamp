@@ -69,8 +69,10 @@ import type {
 import {
   declaresExport,
   EXPORT_DECLARATION_PATTERNS,
+  findExportDeclaration,
   sourceFromExportDeclaration,
 } from "./export_declaration.ts";
+import { stripCommentsAndStrings } from "./extension_quality_checker.ts";
 import { emitExtensionLoadWarning } from "../../infrastructure/logging/extension_load_warnings.ts";
 import { parseExtensionManifest } from "./extension_manifest.ts";
 import { hasBehaviorDefinition } from "./extension_content_extractor.ts";
@@ -356,6 +358,50 @@ function recordCollision(
   state.winner = winner;
   state.losers.add(loser);
   if (winner !== null) state.losers.delete(winner);
+}
+
+/** the keys of the object literal a declaration assigns, read past comments and strings */
+function topLevelObjectKeys(source: string, declaration: number): string[] {
+  const code = stripCommentsAndStrings(source);
+  const assign = code.indexOf("=", declaration);
+  if (assign === -1) return [];
+  const open = code.indexOf("{", assign);
+  // an export assigned a name declared elsewhere cannot be read statically
+  if (open === -1 || code.slice(assign, open).includes(";")) return [];
+  const keys: string[] = [];
+  let depth = 0;
+  let expectKey = false;
+  for (let i = open; i < code.length; i++) {
+    const c = code[i];
+    if (c === "{" || c === "[" || c === "(") {
+      depth++;
+      if (depth === 1) expectKey = true;
+      continue;
+    }
+    if (c === "}" || c === "]" || c === ")") {
+      depth--;
+      if (depth === 0) break;
+      continue;
+    }
+    if (depth !== 1) continue;
+    if (c === ",") {
+      expectKey = true;
+      continue;
+    }
+    if (!expectKey) continue;
+    // a quoted key is blanked in code, so it is read from the source
+    const quote = source[i];
+    if (/\s/.test(c) && quote !== '"' && quote !== "'") continue;
+    expectKey = false;
+    if (quote === '"' || quote === "'") {
+      const end = source.indexOf(quote, i + 1);
+      if (end !== -1) keys.push(source.slice(i + 1, end));
+      continue;
+    }
+    const name = /^[A-Za-z_$][\w$]*/.exec(code.slice(i));
+    if (name) keys.push(name[0]);
+  }
+  return keys;
 }
 
 /**
@@ -1009,13 +1055,15 @@ export const modelKindAdapter: KindAdapter = {
     };
   },
 
-  // any lifecycle key at all, whatever its value, so only a spread hides one;
-  // a key that is not a lifecycle is cleared when the extension loads
+  // a top-level lifecycle key of the export, whatever its value, so only a
+  // spread hides one; a key in a comment, a string or a nested object is not
   attachesLifecycle(source: string): boolean {
-    if (!declaresExport(source, /export\s+const\s+extension\s*[=:]/)) {
-      return false;
-    }
-    return /(?:^|[{,\s])["']?lifecycle["']?\s*(?::|,|\}|$)/m.test(source);
+    const offset = findExportDeclaration(
+      source,
+      /export\s+const\s+extension\s*[=:]/,
+    );
+    if (offset === -1) return false;
+    return topLevelObjectKeys(source, offset).includes("lifecycle");
   },
 
   recordExpectedLifecycleAttachers(

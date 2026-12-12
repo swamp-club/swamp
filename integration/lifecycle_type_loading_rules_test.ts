@@ -65,3 +65,44 @@ Deno.test("lifecycle code never calls ensureTypeLoaded directly; it resolves a t
     "Resolve the type with lifecycleTypeDefinition from src/domain/models/lifecycle.ts (or modelRegistry.getOrLoad) instead of ensureTypeLoaded then get.",
   );
 });
+
+const RESERVATION_MODULE = "src/domain/models/lifecycle.ts";
+
+// filters data names only; whether the type reserves them is asked of
+// typeReservesLifecycleName, which decides through lifecycleReservesName
+const PINNED_RESERVED_NAME_CALLERS: readonly string[] = [
+  "src/domain/data/data_delete_service.ts",
+];
+
+Deno.test("the _lifecycle reservation is decided in one place: writers, delete and rename all go through lifecycleReservesName", async () => {
+  const callers: string[] = [];
+  const ownFieldChecks: string[] = [];
+  for await (const filePath of productionSourceFiles(SRC_DIR)) {
+    const rel = repoRelative(filePath);
+    const code = (await Deno.readTextFile(filePath))
+      .split("\n")
+      .filter((line) => !isCommentLine(line))
+      .join("\n");
+    if (
+      rel !== RESERVATION_MODULE && /\bisLifecycleReservedName\s*\(/.test(code)
+    ) {
+      callers.push(rel);
+    }
+    // a looked-up definition's own lifecycle field misses an attached one
+    if (/\)\??\.lifecycle\s*[!=]==\s*undefined/.test(code)) {
+      ownFieldChecks.push(rel);
+    }
+  }
+  assertPinnedSet(
+    callers.sort(),
+    PINNED_RESERVED_NAME_CALLERS,
+    "Reserved lifecycle name checks outside lifecycle.ts",
+    "Decide whether a type reserves a lifecycle name with lifecycleReservesName or typeReservesLifecycleName from src/domain/models/lifecycle.ts.",
+  );
+  assertPinnedSet(
+    ownFieldChecks.sort(),
+    [],
+    "Lifecycle checks on a looked-up definition's own field",
+    "Resolve the type's lifecycle with resolveLifecycle, which also sees an attached one.",
+  );
+});

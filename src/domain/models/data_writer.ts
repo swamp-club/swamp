@@ -55,7 +55,7 @@ import type {
   ResourceWriteOverrides,
 } from "./model.ts";
 import { modelRegistry } from "./model.ts";
-import { isLifecycleReservedName } from "./lifecycle.ts";
+import { lifecycleReservesName } from "./lifecycle.ts";
 import type { GarbageCollectionPolicy, Lifetime } from "../data/mod.ts";
 import type { VaultService } from "../vaults/vault_service.ts";
 import type { SecretReference } from "../vaults/secret_bag_registry.ts";
@@ -1301,8 +1301,10 @@ function lifecycleReservedRefusal(
   modelType: ModelType,
   name: string,
 ): Error | undefined {
-  if (!isLifecycleReservedName(name)) return undefined;
-  if (modelRegistry.get(modelType)?.lifecycle === undefined) return undefined;
+  const own = modelRegistry.get(modelType)?.lifecycle;
+  if (!lifecycleReservesName({ type: modelType, lifecycle: own }, name)) {
+    return undefined;
+  }
   return wordedError(
     wordedText((w) =>
       `Data name '${name}' is reserved for the lifecycle of ${w.noun} '${modelType.normalized}': ` +

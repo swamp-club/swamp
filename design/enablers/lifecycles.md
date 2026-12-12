@@ -166,8 +166,8 @@ Each of these fails closed: the next run is refused rather than repeated.
   same state. One records its transition and the next run is refused.
 
 Two limits do not fail closed. A lifecycle an extension supplies only through a
-spread is invisible to the catalog. If that extension also fails to load, its
-target is not refused.
+spread, or an export assigned from a name declared elsewhere, is invisible to
+the catalog. If that extension also fails to load, its target is not refused.
 
 On a v3 datastore the intent joins the run's
 unit of work, so it is not durable before the body runs. A crash mid-body
@@ -241,6 +241,10 @@ silently and no target is left ungated:
 - the catalog knows the extension attaches a lifecycle, but it did not load:
   refused for its `minSwampVersion`, or failing to import.
 
+Method output cannot write `_lifecycle` or `_lifecycle_intent` for a type with
+an attached lifecycle, as for an own one. Writers, `data delete` and `data
+rename` all decide through `lifecycleReservesName`.
+
 `behavior get` and `type describe` show an attached lifecycle and its owner, or
 the reason it cannot be used. `data.lifecycleState` throws `lifecycle_invalid`
 for it, never null. `behavior lifecycle set` refuses it.
@@ -255,10 +259,13 @@ sharing the checkout reads and writes the catalog as before. A source it
 re-indexes moves only the fingerprint, and the flag is read again. The same pass
 fills the columns in a catalog from before them. Each row is written on its
 own, so an interrupted pass resumes on the next open, and a second pass writes
-nothing. The static check counts any `lifecycle` key in a file with an
-`export const extension`, whatever its value, so only a spread hides one. A
-key that is not a lifecycle, such as an argument named `lifecycle`, stops
-counting once the extension loads.
+nothing. The static check counts a top-level `lifecycle` key of the
+`export const extension` object, whatever its value. A key in a comment, a
+string or a nested object, such as an argument named `lifecycle`, does not
+count, so a broken add-on that only mentions one never refuses its target.
+A catalog row in a failure state may carry no type, so its source is read
+every time. A write of the flag that fails, as on a busy catalog, is retried
+on the next open.
 
 Resolution reads only memory: the catalog's expected attachers and the
 attachments recorded as add-ons load, both held by `ModelRegistry`. A type
