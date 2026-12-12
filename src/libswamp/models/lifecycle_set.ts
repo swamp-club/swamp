@@ -126,6 +126,10 @@ export async function* modelLifecycleSet(
             { repo: deps.dataRepo, type, modelId: definition.id },
             resolved,
             input.state,
+            {
+              name: definition.name,
+              ...(modelDef?.resources ? { resources: modelDef.resources } : {}),
+            },
           );
           yield {
             kind: "completed",

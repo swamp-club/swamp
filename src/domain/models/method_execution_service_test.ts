@@ -9523,3 +9523,137 @@ Deno.test("executeWorkflow: lifecycle set repairs an intent that cannot be read,
   assertEquals(repaired.clearedUnreadableIntent, true);
   await storedRun(repo, "create", model, {}, behavior);
 });
+
+function adoptingGateModel(
+  adopt: NonNullable<ModelDefinition["lifecycle"]>["adopt"],
+): ModelDefinition {
+  const model = lifecycleGateModel();
+  return { ...model, lifecycle: { ...model.lifecycle!, adopt } };
+}
+
+/** every content and named read the gate makes, by data name */
+function countingReads(repo: UnifiedDataRepository) {
+  const reads: string[] = [];
+  const counted: UnifiedDataRepository = {
+    ...repo,
+    getContent: (type, modelId, name, version) => {
+      reads.push(name);
+      return repo.getContent(type, modelId, name, version);
+    },
+    findByName: (type, modelId, name, version) => {
+      reads.push(name);
+      return repo.findByName(type, modelId, name, version);
+    },
+  };
+  return { repo: counted, reads };
+}
+
+Deno.test("executeWorkflow: with no record, an adopted state gates the run and becomes the first transition's previousState", async () => {
+  const { repo, versions } = lifecycleStore();
+  const model = adoptingGateModel(() => "active");
+
+  const refused = await refusalOf(storedRun(repo, "create", model));
+  assertEquals(refused.code, "wrong_state");
+
+  await storedRun(repo, "delete", model);
+  const records = versions("_lifecycle");
+  assertEquals(records.length, 1);
+  assertEquals([records[0].previousState, records[0].state], [
+    "active",
+    "done",
+  ]);
+});
+
+Deno.test("executeWorkflow: an adopt that throws or returns an undeclared state refuses a mutating run with lifecycle_invalid and writes nothing", async () => {
+  for (
+    const adopt of [
+      () => "archived",
+      () => {
+        throw new Error("state resource is corrupt");
+      },
+    ]
+  ) {
+    const { repo, writes } = lifecycleStore();
+    const refused = await refusalOf(
+      storedRun(repo, "create", adoptingGateModel(adopt)),
+    );
+    assertEquals(refused.code, "lifecycle_invalid");
+    assertEquals(
+      writes.filter((w) => w.name.startsWith("_lifecycle")),
+      [],
+    );
+  }
+});
+
+Deno.test("executeWorkflow: a read method still runs when adopt fails, without a lifecycle state", async () => {
+  const { repo } = lifecycleStore();
+  let seen: unknown = "unset";
+  const model = adoptingGateModel(() => {
+    throw new Error("boom");
+  });
+  model.methods.get = {
+    ...model.methods.get,
+    execute: (_args: unknown, context: MethodContext) => {
+      seen = context.lifecycle;
+      return Promise.resolve({});
+    },
+  };
+  await storedRun(repo, "get", model);
+  assertEquals(seen, undefined);
+});
+
+Deno.test("executeWorkflow: a read method sees the adopted state in context.lifecycle", async () => {
+  const { repo } = lifecycleStore();
+  let seen: unknown;
+  const model = adoptingGateModel(() => "active");
+  model.methods.get = {
+    ...model.methods.get,
+    execute: (_args: unknown, context: MethodContext) => {
+      seen = context.lifecycle?.state;
+      return Promise.resolve({});
+    },
+  };
+  await storedRun(repo, "get", model);
+  assertEquals(seen, "active");
+});
+
+Deno.test("executeWorkflow: adopt is never called once a record exists", async () => {
+  const { repo } = lifecycleStore();
+  let calls = 0;
+  const model = adoptingGateModel(() => {
+    calls++;
+    return undefined;
+  });
+  await storedRun(repo, "create", model);
+  assertEquals(calls, 1);
+  await storedRun(repo, "delete", model);
+  await storedRun(repo, "get", model);
+  assertEquals(calls, 1);
+});
+
+Deno.test("executeWorkflow: a lifecycle without adopt reads only its own records at the gate", async () => {
+  const store = lifecycleStore();
+  const { repo, reads } = countingReads(store.repo);
+  await storedRun(repo, "get");
+  assertEquals(reads, ["_lifecycle"]);
+  reads.length = 0;
+  await storedRun(repo, "create");
+  assertEquals(
+    reads.filter((name) => !name.startsWith("_lifecycle")),
+    [],
+  );
+});
+
+Deno.test("executeWorkflow: adopt reads the behavior's own data only when there is no record", async () => {
+  const store = lifecycleStore();
+  const { repo, reads } = countingReads(store.repo);
+  const model = adoptingGateModel(async (context) => {
+    await context.readResource("state-main");
+    return undefined;
+  });
+  await storedRun(repo, "create", model);
+  assertEquals(reads.includes("state-main"), true);
+  reads.length = 0;
+  await storedRun(repo, "delete", model);
+  assertEquals(reads.includes("state-main"), false);
+});

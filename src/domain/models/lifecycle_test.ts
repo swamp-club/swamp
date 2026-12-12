@@ -494,3 +494,94 @@ Deno.test("lifecycleSetCommand: quotes a name that would read as a flag or holds
     "swamp behavior lifecycle set 'it'\\''s here' <state>",
   );
 });
+
+Deno.test("decideTransition: with no record, the adopted state decides the run", () => {
+  const resolved = { lifecycle: change(), owner: OWNER };
+  assertEquals(
+    decideTransition({
+      resolved,
+      record: undefined,
+      adopted: "in_review",
+      method: "approve",
+      kind: undefined,
+    }),
+    { outcome: "allowed", from: "in_review", to: "approved" },
+  );
+  assertEquals(
+    decideTransition({
+      resolved,
+      record: undefined,
+      adopted: "in_review",
+      method: "submit",
+      kind: undefined,
+    }).outcome,
+    "wrong_state",
+  );
+});
+
+Deno.test("decideTransition: a record wins over an adopted state", () => {
+  assertEquals(
+    decideTransition({
+      resolved: { lifecycle: change(), owner: OWNER },
+      record: record("draft"),
+      adopted: "in_review",
+      method: "submit",
+      kind: undefined,
+    }),
+    { outcome: "allowed", from: "draft", to: "in_review" },
+  );
+});
+
+Deno.test("lifecycleView: an adopted state is shown and marked adopted", () => {
+  const view = lifecycleView(
+    change(),
+    undefined,
+    undefined,
+    ["approve", "reject", "touch"],
+    "legacy",
+    { kind: "adopted", state: "in_review" },
+  );
+  assertEquals(view.state, "in_review");
+  assertEquals(view.adopted, true);
+  assertEquals(view.since, null);
+  assertEquals(view.allowedMethods.map((m) => m.method).sort(), [
+    "approve",
+    "reject",
+    "touch",
+  ]);
+});
+
+Deno.test("lifecycleView: a failing adopt shows an error, never the initial state", () => {
+  const view = lifecycleView(
+    change(),
+    undefined,
+    undefined,
+    ["submit"],
+    "legacy",
+    { kind: "invalid", reason: "adopt threw: boom" },
+  );
+  assertEquals(view.state, null);
+  assertEquals(view.allowedMethods, []);
+  assertEquals(view.adopted, undefined);
+  assertEquals(view.error?.includes("adopt threw: boom"), true);
+  assertEquals(
+    view.error?.includes("swamp behavior lifecycle set legacy <state>"),
+    true,
+  );
+});
+
+Deno.test("lifecycleView: with a record, adopt's result is ignored", () => {
+  const view = lifecycleView(
+    change(),
+    record("approved"),
+    undefined,
+    [],
+    "legacy",
+    { kind: "invalid", reason: "adopt threw: boom" },
+  );
+  assertEquals([view.state, view.adopted, view.error], [
+    "approved",
+    undefined,
+    undefined,
+  ]);
+});

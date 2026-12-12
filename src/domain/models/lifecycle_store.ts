@@ -31,6 +31,8 @@ import {
   type ResolvedLifecycle,
 } from "./lifecycle.ts";
 import type { ModelType } from "./model_type.ts";
+import { adoptState } from "./lifecycle_adopt.ts";
+import type { ResourceOutputSpec } from "./model.ts";
 
 export interface LifecycleSubjectKey {
   repo: UnifiedDataRepository;
@@ -132,10 +134,40 @@ export interface LifecycleSetResult {
  * the caller holds the behavior lock; the record is written before the intent
  * is settled, so a crash between them keeps the refusal and set can run again
  */
+/** the behavior adopt reads when there is no record */
+export interface AdoptTarget {
+  name: string;
+  resources?: Record<string, ResourceOutputSpec>;
+}
+
+// a failing adopt gives null, so the repair it exists for still goes through
+async function stateBeforeAnyRecord(
+  key: LifecycleSubjectKey,
+  resolved: ResolvedLifecycle,
+  adoptTarget: AdoptTarget | undefined,
+): Promise<string | null> {
+  const { lifecycle } = resolved;
+  if (lifecycle.adopt === undefined || adoptTarget === undefined) {
+    return lifecycle.initial;
+  }
+  const adoption = await adoptState(lifecycle, {
+    repo: key.repo,
+    type: key.type,
+    behavior: { id: key.modelId, name: adoptTarget.name },
+    ...(adoptTarget.resources ? { resources: adoptTarget.resources } : {}),
+  });
+  return adoption.kind === "adopted"
+    ? adoption.state
+    : adoption.kind === "none"
+    ? lifecycle.initial
+    : null;
+}
+
 export async function setLifecycleState(
   key: LifecycleSubjectKey,
   resolved: ResolvedLifecycle,
   state: string,
+  adoptTarget?: AdoptTarget,
 ): Promise<LifecycleSetResult> {
   const { lifecycle, owner } = resolved;
   if (!lifecycle.states.includes(state)) {
@@ -150,7 +182,7 @@ export async function setLifecycleState(
   const previousState = stored.kind === "read"
     ? stored.value.state
     : stored.kind === "absent"
-    ? lifecycle.initial
+    ? await stateBeforeAnyRecord(key, resolved, adoptTarget)
     : null;
   const intent = await readLifecycleIntent(key);
 
