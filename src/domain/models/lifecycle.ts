@@ -172,6 +172,7 @@ export const LIFECYCLE_ERROR_CODES = {
   transitionLost: "lifecycle_transition_lost",
   remoteUnsupported: "lifecycle_remote_unsupported",
   stateUnknown: "lifecycle_state_unknown",
+  notSelected: "lifecycle_not_selected",
 } as const;
 
 /** the repair a person runs; quoted so a name with spaces stays one argument */
@@ -432,6 +433,25 @@ export function resolveLifecycle(
     owner: attachment.owner,
     ...(attachment.select === undefined ? {} : { select: attachment.select }),
   };
+}
+
+/** each attached lifecycle that selects some definitions of the type, and how */
+export function attachedLifecycleSelects(
+  type: ModelType,
+): Array<{ owner: string; select: LifecycleSelect }> {
+  const { applied } = modelRegistry.lifecycleAttachmentsOf(type);
+  return [...applied.values()]
+    .filter((a) => a.lifecycle !== undefined && a.select !== undefined)
+    .map((a) => ({ owner: a.owner, select: a.select! }))
+    .sort((x, y) => x.owner < y.owner ? -1 : x.owner > y.owner ? 1 : 0);
+}
+
+/** a select as a person writes it: name prod-*, tag env=prod */
+export function describeLifecycleSelect(select: LifecycleSelect): string {
+  return [
+    ...(select.name === undefined ? [] : [`name ${select.name}`]),
+    ...Object.entries(select.tags ?? {}).map(([k, v]) => `tag ${k}=${v}`),
+  ].join(", ");
 }
 
 export function invalidLifecycleRefusal(

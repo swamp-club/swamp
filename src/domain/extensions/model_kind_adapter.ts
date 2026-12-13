@@ -1165,8 +1165,8 @@ export const modelKindAdapter: KindAdapter = {
     );
     const name = spelledModel === null ? "behavior" : "(?:model|extension)";
 
-    // the export's own top-level type names the row, a list by its first
-    // type; a nested schema's type key never does
+    // the export's own literal type names the row, a list by its first type;
+    // only a non-literal type falls back to the first type key in the export
     const topLevel = topLevelTypeNames(declaration, 0)[0];
     const typeMatch = topLevel ?? declaration.match(
       new RegExp(

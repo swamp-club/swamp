@@ -251,6 +251,10 @@ its records refuse with `lifecycle_changed` through the owner check until
 `behavior lifecycle set`. When no lifecycle selects it any more, it is ungated
 and its records are kept, as when an attaching extension is removed: telling
 the two apart would mean reading the records of every unselected definition.
+This is deliberate: renaming or retagging a definition out of every `select`
+ungates it and keeps its records, so a definition no lifecycle selects never
+costs a read. `behavior lifecycle set` on such a definition refuses with
+`lifecycle_not_selected`, naming each attached lifecycle's `select`.
 The `_lifecycle` reservation stays per type: the writer knows only a behavior's
 id, so a type with any lifecycle, own or attached, keeps the names for all its
 definitions.

@@ -752,3 +752,38 @@ export const extension = {
     },
   );
 });
+
+Deno.test("lifecycle select: lifecycle set on a definition no attached lifecycle selects says so, naming each select, instead of saying the type has no lifecycle", async () => {
+  await withSelectRepo(
+    (a) => ({ "attach.ts": attachSource(a, { name: "prod-*" }) }),
+    [["dev-a", 0, {}]],
+    async (repo) => {
+      const events = await withRepoContext(repo.dir, async (ctx) => {
+        const found = await ctx.definitionRepo.findByNameGlobal("dev-a");
+        return await collect(
+          modelLifecycleSet(
+            createLibSwampContext(),
+            createModelLifecycleSetDeps(
+              ctx.definitionRepo,
+              ctx.unifiedDataRepo,
+            ),
+            {
+              modelType: repo.types[0],
+              modelId: found!.definition.id,
+              state: "in_review",
+            },
+          ),
+        );
+      });
+      const error = events.find((e) => e.kind === "error");
+      assert(error?.kind === "error", JSON.stringify(events));
+      assertEquals(error.error.code, "lifecycle_not_selected");
+      assertStringIncludes(
+        error.error.message,
+        "extensions/models/attach.ts: name prod-*",
+      );
+      assertStringIncludes(error.error.message, "Change its name or tags");
+      assertEquals(await record(repo, "dev-a"), undefined);
+    },
+  );
+});
