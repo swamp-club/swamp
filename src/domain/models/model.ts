@@ -1000,6 +1000,12 @@ export class ModelRegistry {
     this.lifecycleAttachments.clear();
   }
 
+  allExpectedLifecycleAttachers(): ExpectedLifecycleAttacher[] {
+    return [...this.expectedLifecycleAttachers.values()].flatMap((bySource) => [
+      ...bySource.values(),
+    ]);
+  }
+
   /** two Map gets, so a type nothing attaches to costs no read */
   lifecycleAttachmentsOf(type: string | ModelType): LifecycleAttachments {
     const key = (typeof type === "string" ? ModelType.create(type) : type)

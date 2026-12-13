@@ -1779,6 +1779,10 @@ interface ModelLifecycleData {
   state: string | null;
   /** set when the behavior has no record and the lifecycle's adopt gave the state */
   adopted?: true;
+  /** whose lifecycle applies: the behavior's type, or the extension that attached it */
+  owner?: string;
+  /** the attached lifecycle's select, when it applies to chosen definitions */
+  select?: { name?: string; tags?: Readonly<Record<string, string>> };
   /** null before the first transition is recorded */
   since: string | null;
   isFinal: boolean;

@@ -438,6 +438,17 @@ async function attachPulledAddOns(args: {
   );
   // before attaching: a new add-on that fails to load still refuses its target
   loader.refreshLifecycleAttachers();
+  // a list attacher's row names only its first type; every listed type the
+  // catalog now expects it to attach to is attached too
+  const prefixes = args.names.flatMap((name) =>
+    [...roots].map((root) => pulledPrefix(root, name))
+  );
+  for (const attacher of modelRegistry.allExpectedLifecycleAttachers()) {
+    const paths = [attacher.sourcePath, attacher.catalogSourcePath ?? ""];
+    if (paths.some((p) => prefixes.some((prefix) => p.startsWith(prefix)))) {
+      targets.add(attacher.type);
+    }
+  }
   for (const type of targets) {
     if (isControlPlaneModelType(type) || !modelRegistry.get(type)) continue;
     try {

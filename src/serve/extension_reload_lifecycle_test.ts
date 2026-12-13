@@ -179,3 +179,24 @@ Deno.test("reloadPulledExtensions: a newly pulled extension attaching a lifecycl
     },
   );
 });
+
+Deno.test("reloadPulledExtensions: a pulled extension listing types gates a registered later type when its first type is not loaded", async () => {
+  const absent = `@test/reload-absent-${crypto.randomUUID().slice(0, 8)}`;
+  await withPulledAttacher(
+    (type) =>
+      attachCode(type).replace(
+        `type: "${type}",`,
+        `type: ["${absent}", "${type}"],`,
+      ),
+    async ({ repoDir, lockfilePath, type, extName }) => {
+      assertEquals(modelRegistry.get(absent), undefined);
+      await reload(repoDir, lockfilePath);
+      const attached = lifecycleOf(type);
+      assert(
+        attached && !isInvalidLifecycle(attached),
+        JSON.stringify(attached),
+      );
+      assertEquals(attached.owner, extName);
+    },
+  );
+});

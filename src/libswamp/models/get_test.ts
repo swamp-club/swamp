@@ -752,6 +752,7 @@ Deno.test("modelGet: a lifecycle type with no record shows its initial state", a
     since: null,
     isFinal: false,
     allowedMethods: [{ method: "submit", to: ["in_review"] }],
+    owner: "@test/lifecycle-get",
   });
   assertEquals(reads, ["def-1"]);
 });

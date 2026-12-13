@@ -502,3 +502,16 @@ Deno.test("LogModelGetRenderer: a state adopt gave is marked adopted; a recorded
   const recorded = await renderedModelGet("log", lifecycleData);
   assertEquals(recorded.includes("(adopted)"), false);
 });
+
+Deno.test("LogModelGetRenderer: names the lifecycle's owner and select", async () => {
+  const out = await renderedModelGet("log", {
+    ...lifecycleData,
+    lifecycle: {
+      ...lifecycleData.lifecycle,
+      owner: "extensions/models/prod.ts",
+      select: { name: "prod-*", tags: { env: "prod" } },
+    },
+  });
+  assertStringIncludes(out, "Owner: extensions/models/prod.ts");
+  assertStringIncludes(out, "Select: name prod-*, tag env=prod");
+});
