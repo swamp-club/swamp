@@ -24,6 +24,7 @@ import { ensureDirSync } from "@std/fs";
 import { canonicalizePath, canonicalizePathFor } from "./canonicalize_path.ts";
 import { deriveExtensionIdentity } from "./derive_extension_identity.ts";
 import {
+  addColumnUnlessPresent,
   ExtensionCatalogStore,
   type ExtensionTypeRow,
 } from "./extension_catalog_store.ts";
@@ -3427,5 +3428,121 @@ Deno.test("ExtensionCatalogStore: adding lifecycle_targets clears every lifecycl
     );
   } finally {
     again.close();
+  }
+});
+
+Deno.test("ExtensionCatalogStore.lifecycleAttachments: each row's flag, fingerprint and targets, across kinds, in one read", () => {
+  using tempDb = makeTempDb();
+  ensureDirSync(dirname(tempDb.path));
+  const store = new ExtensionCatalogStore(tempDb.path);
+  try {
+    store.upsert(makeRow({ source_path: "/repo/a.ts", kind: "extension" }));
+    store.upsert(makeRow({ source_path: "/repo/b.ts", kind: "model" }));
+    store.setLifecycleAttachmentFlag("/repo/a.ts", true, "fp-a", ["@t/x"]);
+    const all = store.lifecycleAttachments();
+    assertEquals(all.get("/repo/a.ts"), {
+      attaches: true,
+      fingerprint: "fp-a",
+      targets: ["@t/x"],
+    });
+    assertEquals(all.get("/repo/b.ts"), {
+      attaches: false,
+      fingerprint: "",
+      targets: [],
+    });
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("ExtensionCatalogStore.findByKindsInStates: only rows of the given kinds in the given states, and none for an empty list", () => {
+  using tempDb = makeTempDb();
+  ensureDirSync(dirname(tempDb.path));
+  const store = new ExtensionCatalogStore(tempDb.path);
+  try {
+    store.upsert(makeRow({
+      source_path: "/repo/failed.ts",
+      kind: "model",
+      state: "BundleBuildFailed",
+    }));
+    store.upsert(makeRow({
+      source_path: "/repo/invalid.ts",
+      kind: "extension",
+      state: "ValidationFailed",
+    }));
+    store.upsert(makeRow({ source_path: "/repo/ok.ts", kind: "model" }));
+    store.upsert(makeRow({
+      source_path: "/repo/vault.ts",
+      kind: "vault",
+      state: "BundleBuildFailed",
+    }));
+    const failed = ["BundleBuildFailed", "ValidationFailed"];
+    assertEquals(
+      store.findByKindsInStates(["model", "extension"], failed)
+        .map((r) => r.source_path).sort(),
+      ["/repo/failed.ts", "/repo/invalid.ts"],
+    );
+    assertEquals(store.findByKindsInStates([], failed), []);
+    assertEquals(store.findByKindsInStates(["model"], []), []);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("addColumnUnlessPresent: a column another handle already added is not an error, and any other failure still is", () => {
+  using tempDb = makeTempDb();
+  ensureDirSync(dirname(tempDb.path));
+  const db = new DatabaseSync(tempDb.path);
+  try {
+    db.exec("CREATE TABLE t (a TEXT)");
+    const sql = "ALTER TABLE t ADD COLUMN b TEXT NOT NULL DEFAULT ''";
+    assertEquals(addColumnUnlessPresent(db, sql), true);
+    assertEquals(addColumnUnlessPresent(db, sql), false);
+    assertThrows(() =>
+      addColumnUnlessPresent(db, "ALTER TABLE missing ADD COLUMN c TEXT")
+    );
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("ExtensionCatalogStore: a second process adding a column between this open's column read and its ALTER does not fail the open", () => {
+  using tempDb = makeTempDb();
+  const dbPath = tempDb.path;
+  ensureDirSync(dirname(dbPath));
+  new ExtensionCatalogStore(dbPath).close();
+  const older = new DatabaseSync(dbPath);
+  older.exec("ALTER TABLE bundle_types DROP COLUMN lifecycle_targets");
+  older.close();
+
+  const add =
+    "ALTER TABLE bundle_types ADD COLUMN lifecycle_targets TEXT NOT NULL DEFAULT ''";
+  const proto = DatabaseSync.prototype as unknown as {
+    exec: (this: DatabaseSync, sql: string) => void;
+  };
+  const exec = proto.exec;
+  let raced = false;
+  proto.exec = function (this: DatabaseSync, sql: string) {
+    if (!raced && sql === add) {
+      raced = true;
+      const other = new DatabaseSync(dbPath);
+      try {
+        exec.call(other, add);
+      } finally {
+        other.close();
+      }
+    }
+    return exec.call(this, sql);
+  };
+  try {
+    const store = new ExtensionCatalogStore(dbPath);
+    try {
+      assert(raced, "the open reached the lifecycle_targets ALTER");
+      assertEquals(store.lifecycleAttachments().size, 0);
+    } finally {
+      store.close();
+    }
+  } finally {
+    proto.exec = exec;
   }
 });
