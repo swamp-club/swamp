@@ -1777,6 +1777,8 @@ export interface ModelGetData {
 interface ModelLifecycleData {
   /** null when the record cannot be read; error then says so */
   state: string | null;
+  /** set when the behavior has no record and the lifecycle's adopt gave the state */
+  adopted?: true;
   /** null before the first transition is recorded */
   since: string | null;
   isFinal: boolean;

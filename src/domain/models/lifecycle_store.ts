@@ -130,10 +130,6 @@ export interface LifecycleSetResult {
   clearedUnreadableIntent?: true;
 }
 
-/**
- * the caller holds the behavior lock; the record is written before the intent
- * is settled, so a crash between them keeps the refusal and set can run again
- */
 /** the behavior adopt reads when there is no record */
 export interface AdoptTarget {
   name: string;
@@ -163,6 +159,10 @@ async function stateBeforeAnyRecord(
     : null;
 }
 
+/**
+ * the caller holds the behavior lock; the record is written before the intent
+ * is settled, so a crash between them keeps the refusal and set can run again
+ */
 export async function setLifecycleState(
   key: LifecycleSubjectKey,
   resolved: ResolvedLifecycle,
