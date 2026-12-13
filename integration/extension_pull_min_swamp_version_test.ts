@@ -334,7 +334,7 @@ for (
 
 // the registry refuses the download itself for a client below the minimum, so
 // this passes only when the refusal's code survives the API client
-async function serveRefusingRegistry(name: string) {
+function serveRefusingRegistry(name: string) {
   const server = Deno.serve(
     { port: 0, hostname: "127.0.0.1", onListen() {} },
     (req) => {
