@@ -21,6 +21,7 @@ import { assertEquals } from "@std/assert";
 import {
   allowedMethodsFrom,
   decideTransition,
+  isUnrecordedIntent,
   type LifecycleDefinition,
   LifecycleDefinitionSchema,
   lifecycleGraph,
@@ -584,4 +585,33 @@ Deno.test("lifecycleView: with a record, adopt's result is ignored", () => {
     undefined,
     undefined,
   ]);
+});
+
+Deno.test("isUnrecordedIntent: only an unsettled intent the latest record does not carry", () => {
+  const intent = {
+    runId: "run-1",
+    method: "submit",
+    from: "draft",
+    to: "review",
+    startedAt: "2026-12-12T00:00:00.000Z",
+    settled: false,
+  };
+  const record: LifecycleRecord = {
+    state: "review",
+    previousState: "draft",
+    method: "submit",
+    lifecycleOwner: "@test/x",
+    transitionedAt: "2026-12-12T00:00:01.000Z",
+    runId: "run-1",
+  };
+  assertEquals(isUnrecordedIntent(undefined, record), false);
+  assertEquals(
+    isUnrecordedIntent({ ...intent, settled: true }, undefined),
+    false,
+  );
+  assertEquals(isUnrecordedIntent(intent, record), false);
+  assertEquals(isUnrecordedIntent(intent, undefined), true);
+  assertEquals(isUnrecordedIntent(intent, { ...record, runId: "run-0" }), true);
+  const { runId: _set, ...byHand } = record;
+  assertEquals(isUnrecordedIntent(intent, { ...byHand, method: null }), true);
 });

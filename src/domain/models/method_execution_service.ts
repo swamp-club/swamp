@@ -96,6 +96,7 @@ import {
   decideTransition,
   invalidLifecycleRefusal,
   isInvalidLifecycle,
+  isUnrecordedIntent,
   LIFECYCLE_ERROR_CODES,
   LIFECYCLE_INTENT_NAME,
   type LifecycleIntent,
@@ -1060,10 +1061,10 @@ async function gateLifecycle(
   if (intent.kind === "unreadable") {
     throw unreadableRecordRefusal(subject, LIFECYCLE_INTENT_NAME);
   }
-  const pending = intent.kind === "read" && !intent.value.settled &&
-      record?.runId !== intent.value.runId
-    ? intent.value
-    : undefined;
+  const pending =
+    intent.kind === "read" && isUnrecordedIntent(intent.value, record)
+      ? intent.value
+      : undefined;
   if (pending && !isRunInFlight(pending.runId)) {
     throw lostTransitionRefusal(subject, pending);
   }
