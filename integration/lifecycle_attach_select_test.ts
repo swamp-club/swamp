@@ -352,7 +352,6 @@ Deno.test("lifecycle select: two lifecycles selecting one definition refuse it n
       assertEquals((await run(repo, "prod-b", "approve"))?.code, "wrong_state");
       assertEquals((await run(repo, "dev-a", "approve"))?.code, "wrong_state");
       assertEquals(await run(repo, "dev-b", "approve"), undefined);
-      // selected lifecycles do not collide on the whole type
       assertEquals(
         getExtensionMemberCollisions().filter((c) =>
           c.type === repo.types[0].normalized && c.memberKind === "lifecycle"

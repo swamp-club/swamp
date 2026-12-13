@@ -3384,3 +3384,48 @@ Deno.test("getFailedLocalSources: returns failed local rows with their error, or
     ]);
   });
 });
+
+Deno.test("ExtensionCatalogStore: adding lifecycle_targets clears every lifecycle flag's fingerprint once, so flags read without targets are read again", () => {
+  using tempDb = makeTempDb();
+  const dbPath = tempDb.path;
+  ensureDirSync(dirname(dbPath));
+  const sourcePath = "/repo/extensions/models/attach.ts";
+
+  // a catalog as the binary before lifecycle_targets left it
+  const first = new ExtensionCatalogStore(dbPath);
+  first.upsert(makeRow({ source_path: sourcePath, kind: "extension" }));
+  first.setLifecycleAttachmentFlag(sourcePath, true, "fp-read-before");
+  first.close();
+  const older = new DatabaseSync(dbPath);
+  older.exec("ALTER TABLE bundle_types DROP COLUMN lifecycle_targets");
+  older.close();
+
+  const upgraded = new ExtensionCatalogStore(dbPath);
+  try {
+    assertEquals(
+      upgraded.lifecycleAttachmentFlags("extension").get(sourcePath),
+      { attaches: true, fingerprint: "" },
+    );
+    upgraded.setLifecycleAttachmentFlag(sourcePath, true, "fp-read-after", [
+      "@test/a",
+      "@test/b",
+    ]);
+  } finally {
+    upgraded.close();
+  }
+
+  // once only: a later open keeps flags read with their targets
+  const again = new ExtensionCatalogStore(dbPath);
+  try {
+    assertEquals(
+      again.lifecycleAttachmentFlags("extension").get(sourcePath),
+      { attaches: true, fingerprint: "fp-read-after" },
+    );
+    assertEquals(
+      again.lifecycleAttachmentTargets("extension").get(sourcePath),
+      ["@test/a", "@test/b"],
+    );
+  } finally {
+    again.close();
+  }
+});

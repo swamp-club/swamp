@@ -437,6 +437,8 @@ export class ExtensionCatalogStore {
       this.db.exec(
         "ALTER TABLE bundle_types ADD COLUMN lifecycle_targets TEXT NOT NULL DEFAULT ''",
       );
+      // flags read before this column have no targets, so each is read again
+      this.db.exec("UPDATE bundle_types SET lifecycle_fingerprint = ''");
     }
     // a catalog written by an earlier binary has source_modules without the
     // graph_pending column

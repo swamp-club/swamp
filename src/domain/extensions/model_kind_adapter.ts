@@ -539,7 +539,6 @@ function recordLifecycleAttachment(
   }
 }
 
-/** a lifecycle-only extension listing several types attaches to each of them */
 function attachLifecycleToTypes(
   file: string,
   types: readonly string[],
