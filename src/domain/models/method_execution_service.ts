@@ -1016,7 +1016,7 @@ async function gateLifecycle(
   methodName: string,
   context: MethodContext,
 ): Promise<LifecycleGate | undefined> {
-  const resolution = resolveLifecycle(modelDef);
+  const resolution = resolveLifecycle(modelDef, definition);
   if (resolution === undefined) return undefined;
   const kind = inferMethodKind(methodName, method);
 

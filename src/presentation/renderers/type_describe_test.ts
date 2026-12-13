@@ -382,3 +382,27 @@ Deno.test("TypeDescribeRenderer: the lifecycle block is in JSON, and a type with
     false,
   );
 });
+
+Deno.test("LogTypeDescribeRenderer: each attached lifecycle shows with its owner and select", async () => {
+  const graph = lifecycleTypeData.lifecycle;
+  const out = await renderedTypeDescribe("log", {
+    ...lifecycleTypeData,
+    lifecycle: undefined,
+    attachedLifecycles: [
+      {
+        ...graph,
+        owner: "extensions/models/prod.ts",
+        select: { name: "prod-*", tags: { env: "prod" } },
+      },
+      {
+        error: 'Extension "x" failed to load.',
+        owners: ["x"],
+        select: { tags: { env: "dev" } },
+      },
+    ],
+  });
+  assertStringIncludes(out, "Owner: extensions/models/prod.ts");
+  assertStringIncludes(out, "Select: name prod-*, tag env=prod");
+  assertStringIncludes(out, "cannot be used");
+  assertStringIncludes(out, "Select: tag env=dev");
+});

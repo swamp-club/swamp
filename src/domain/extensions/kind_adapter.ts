@@ -116,6 +116,9 @@ export interface KindAdapter {
   /** static: whether a file's add-on export has a lifecycle key, whatever its value */
   attachesLifecycle?(source: string): boolean;
 
+  /** static: the types a file's add-on export lists, or its one type */
+  lifecycleTargets?(source: string): string[];
+
   /** the catalog's attaching add-ons, replacing those recorded before */
   recordExpectedLifecycleAttachers?(
     attachers: readonly ExpectedLifecycleAttacher[],

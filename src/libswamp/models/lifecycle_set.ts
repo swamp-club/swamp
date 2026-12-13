@@ -97,7 +97,9 @@ export async function* modelLifecycleSet(
           return;
         }
         const modelDef = await lifecycleTypeDefinition(type);
-        const resolved = modelDef ? resolveLifecycle(modelDef) : undefined;
+        const resolved = modelDef
+          ? resolveLifecycle(modelDef, definition)
+          : undefined;
         if (resolved && isInvalidLifecycle(resolved)) {
           yield {
             kind: "error",
