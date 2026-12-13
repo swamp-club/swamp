@@ -44,7 +44,7 @@ async function withBehavior(
     `@test/lifecycle-set-${crypto.randomUUID().slice(0, 8)}`,
   );
   withMockedEnv(
-    { SWAMP_EXPERIMENTAL_LIFECYCLES: "1" },
+    {},
     () =>
       modelRegistry.register({
         type,
@@ -170,7 +170,7 @@ Deno.test("modelLifecycleSet: with one id under two types, it acts only on the t
       execute: () => Promise.resolve({}),
     },
   };
-  withMockedEnv({ SWAMP_EXPERIMENTAL_LIFECYCLES: "1" }, () => {
+  withMockedEnv({}, () => {
     modelRegistry.register({
       type: lifecycleType,
       version: "2026.12.12.1",

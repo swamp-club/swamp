@@ -26,10 +26,8 @@ import { ModelType } from "../models/model_type.ts";
 import { isControlPlaneModelType } from "../models/control_plane_types.ts";
 import { CalVer } from "../models/calver.ts";
 import {
-  isLifecyclesEnabled,
   type LifecycleDefinition,
   LifecycleDefinitionSchema,
-  LIFECYCLES_GATE_VARIABLE,
   type LifecycleSelect,
   LifecycleSelectSchema,
   validateLifecycle,
@@ -466,7 +464,7 @@ function topLevelTypeNames(source: string, declaration: number): string[] {
 
 /**
  * records what one extension attaches, so resolveLifecycle sees it: a type's
- * own lifecycle wins, the flag and validity are checked here, and a second
+ * own lifecycle wins, validity is checked here, and a second
  * attacher is a collision that refuses the type until one is removed
  */
 function recordLifecycleAttachment(
@@ -498,17 +496,11 @@ function recordLifecycleAttachment(
     return;
   }
   let refusal: string | undefined;
-  if (!isLifecyclesEnabled((name) => Deno.env.get(name))) {
-    refusal = `Extension "${owner}" attaches a lifecycle to behavior type ` +
-      `"${typeKey}", which is experimental. Set ${LIFECYCLES_GATE_VARIABLE}=1 ` +
-      `to use it.`;
-  } else {
-    const issues = validateLifecycle(lifecycle);
-    if (issues.length > 0) {
-      refusal = `Extension "${owner}" attaches an invalid lifecycle to ` +
-        `behavior type "${typeKey}": ` +
-        issues.map((issue) => issue.message).join(" ");
-    }
+  const issues = validateLifecycle(lifecycle);
+  if (issues.length > 0) {
+    refusal = `Extension "${owner}" attaches an invalid lifecycle to ` +
+      `behavior type "${typeKey}": ` +
+      issues.map((issue) => issue.message).join(" ");
   }
   modelRegistry.recordLifecycleAttachment(typeKey, {
     sourcePath,

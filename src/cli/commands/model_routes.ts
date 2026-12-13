@@ -236,8 +236,7 @@ const type: SharedRoute = {
 const lifecycle: SharedRoute = {
   name: "lifecycle",
   aliases: [],
-  // shown once lifecycles leave SWAMP_EXPERIMENTAL_LIFECYCLES
-  hidden: true,
+  hidden: false,
   module: "src/cli/commands/model_lifecycle.ts",
   build: async (surface) =>
     (await import("./model_lifecycle.ts")).createModelLifecycleCommand(

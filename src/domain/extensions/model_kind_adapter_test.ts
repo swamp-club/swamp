@@ -23,7 +23,6 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
-import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { UserError } from "../errors.ts";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import { z } from "zod";
@@ -1687,24 +1686,16 @@ function lifecycleRegistrationContext(): RegistrationContext {
   };
 }
 
-function registerUserModel(
-  type: string,
-  lifecycle: unknown,
-  flag: string | undefined,
-): void {
+function registerUserModel(type: string, lifecycle: unknown): void {
   const validated = modelKindAdapter.validatePrimaryExport(
     makeValidModel({ type, lifecycle }),
   );
   assertEquals(validated.success, true);
-  withMockedEnv(
-    { SWAMP_EXPERIMENTAL_LIFECYCLES: flag },
-    () =>
-      modelKindAdapter.register(
-        type,
-        (validated as { data: Record<string, unknown> }).data,
-        {},
-        lifecycleRegistrationContext(),
-      ),
+  modelKindAdapter.register(
+    type,
+    (validated as { data: Record<string, unknown> }).data,
+    {},
+    lifecycleRegistrationContext(),
   );
 }
 
@@ -1727,22 +1718,8 @@ Deno.test("validatePrimaryExport: a malformed lifecycle is refused", () => {
 Deno.test("register: an extension model carries its lifecycle to the registered type", () => {
   const type = `@test/lifecycle-${crypto.randomUUID().slice(0, 8)}`;
   try {
-    registerUserModel(type, LIFECYCLE, "1");
+    registerUserModel(type, LIFECYCLE);
     assertEquals(modelRegistry.get(type)?.lifecycle, LIFECYCLE);
-  } finally {
-    modelRegistry.invalidateType(type);
-  }
-});
-
-Deno.test("register: an extension model with a lifecycle is refused without the flag", () => {
-  const type = `@test/lifecycle-${crypto.randomUUID().slice(0, 8)}`;
-  try {
-    const error = assertThrows(
-      () => registerUserModel(type, LIFECYCLE, undefined),
-      UserError,
-    );
-    assertStringIncludes(error.message, "SWAMP_EXPERIMENTAL_LIFECYCLES=1");
-    assertEquals(modelRegistry.has(type), false);
   } finally {
     modelRegistry.invalidateType(type);
   }
@@ -1752,7 +1729,7 @@ Deno.test("register: an extension model with an invalid lifecycle is refused", (
   const type = `@test/lifecycle-${crypto.randomUUID().slice(0, 8)}`;
   try {
     const error = assertThrows(
-      () => registerUserModel(type, { ...LIFECYCLE, initial: "missing" }, "1"),
+      () => registerUserModel(type, { ...LIFECYCLE, initial: "missing" }),
       UserError,
     );
     assertEquals((error as UserError).code, "lifecycle_invalid");

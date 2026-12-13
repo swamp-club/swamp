@@ -42,7 +42,7 @@ Deno.test("workflow lifecycle gate: a step running a method from the wrong state
   const type = ModelType.create(`@test/lifecycle-gate-${crypto.randomUUID()}`);
   let ran = false;
   withMockedEnv(
-    { SWAMP_EXPERIMENTAL_LIFECYCLES: "1" },
+    {},
     () =>
       modelRegistry.register({
         type,

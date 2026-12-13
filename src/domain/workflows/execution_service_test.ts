@@ -29961,7 +29961,7 @@ Deno.test("guard: data.lifecycleState() skips or runs a step from the behavior's
     `@test/guard-lifecycle-${crypto.randomUUID().slice(0, 8)}`,
   );
   withMockedEnv(
-    { SWAMP_EXPERIMENTAL_LIFECYCLES: "1" },
+    {},
     () =>
       modelRegistry.register({
         type,

@@ -192,7 +192,7 @@ async function withAttachRepo(
   files: (type: string) => Record<string, string>,
   fn: (repo: Repo) => Promise<void>,
   options: {
-    flag?: boolean;
+    env?: Record<string, string | undefined>;
     pulled?: (type: string) => Record<string, string>;
     minSwampVersion?: string;
     runningSwampVersion?: string;
@@ -252,9 +252,7 @@ async function withAttachRepo(
   resetExtensionLoadWarnings();
   try {
     await withMockedEnv(
-      {
-        SWAMP_EXPERIMENTAL_LIFECYCLES: options.flag === false ? undefined : "1",
-      },
+      options.env ?? {},
       () =>
         withMockedCommand(copyingBundler, async () => {
           await openCommand(repo);
@@ -472,17 +470,18 @@ Deno.test("lifecycle attach: two extensions attaching lifecycles to one type ref
   });
 });
 
-Deno.test("lifecycle attach: without the flag, the target's mutating methods are refused naming the flag", async () => {
-  await withAttachRepo((type) => ({
-    "thing.ts": typeSource(type),
-    "attach.ts": attachSource(type),
-  }), async (repo) => {
-    const refused = await run(repo, "submit");
-    assertEquals(refused?.code, "lifecycle_invalid");
-    assertStringIncludes(refused!.message, "SWAMP_EXPERIMENTAL_LIFECYCLES");
-    assertEquals(await record(repo), undefined);
-  }, { flag: false });
-});
+for (const value of [undefined, "0", "1"]) {
+  Deno.test(`lifecycle attach: the former experimental variable no longer matters (${value ?? "unset"}): an attached lifecycle gates its target`, async () => {
+    await withAttachRepo((type) => ({
+      "thing.ts": typeSource(type),
+      "attach.ts": attachSource(type),
+    }), async (repo) => {
+      assertEquals((await run(repo, "approve"))?.code, "wrong_state");
+      assertEquals(await run(repo, "submit"), undefined);
+      assertEquals((await record(repo))?.state, "in_review");
+    }, { env: { SWAMP_EXPERIMENTAL_LIFECYCLES: value } });
+  });
+}
 
 Deno.test("lifecycle attach: an invalid attached lifecycle refuses the target's mutating methods listing its issues", async () => {
   const invalid = `{

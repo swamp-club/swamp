@@ -196,8 +196,6 @@ export function createModelLifecycleCommand(
   const group: AnyCommand = new Command()
     .name("lifecycle")
     .description("Inspect and repair a behavior's lifecycle state")
-    // shown once lifecycles leave SWAMP_EXPERIMENTAL_LIFECYCLES
-    .hidden()
     .error(unknownCommandErrorHandler)
     .action(groupCommandAction)
     .command("set", createLifecycleSetCommand(surface));

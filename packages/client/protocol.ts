@@ -1769,7 +1769,7 @@ export interface ModelGetData {
    * it holds no literal sensitive value. Never given to an app.
    */
   definition?: Record<string, unknown>;
-  /** Only for a behavior whose type has a lifecycle (experimental). */
+  /** Only for a behavior whose type has a lifecycle. */
   lifecycle?: ModelLifecycleData;
 }
 
