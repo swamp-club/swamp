@@ -578,6 +578,7 @@ class JsonDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
         output.loaderErrors = e.report.loaderErrors ?? {};
         output.warnings = e.report.warnings;
         output.memberCollisions = e.report.memberCollisions;
+        output.lifecycleRefusals = e.report.lifecycleRefusals ?? [];
         output.recentTransitions = e.report.recentTransitions.map((t) => ({
           sourcePath: t.source.canonicalPath,
           fromState: t.fromState,
