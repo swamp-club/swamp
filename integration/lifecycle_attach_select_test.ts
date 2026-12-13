@@ -787,3 +787,45 @@ Deno.test("lifecycle select: lifecycle set on a definition no attached lifecycle
     },
   );
 });
+
+Deno.test("lifecycle select: behavior get names the owner of the lifecycle that applies, with its select when it has one", async () => {
+  await withSelectRepo(
+    (a, b) => ({
+      "attach_all.ts": attachSource(b),
+      "attach_prod.ts": attachSource(a, { tags: { env: "prod" } }),
+    }),
+    [["prod-a", 0, { env: "prod" }], ["dev-a", 0, {}], ["any-b", 1, {}]],
+    async (repo) => {
+      const views = await withRepoContext(repo.dir, async (ctx) => {
+        const deps = await createModelGetDeps(ctx.definitionRepo, {
+          dataRepo: ctx.unifiedDataRepo,
+        });
+        const out: Record<string, unknown> = {};
+        for (const name of ["prod-a", "dev-a", "any-b"]) {
+          const events = await collect(
+            modelGet(createLibSwampContext(), deps, name),
+          );
+          const done = events.find((e) => e.kind === "completed");
+          const view = done?.kind === "completed"
+            ? done.data.lifecycle
+            : undefined;
+          out[name] = view === undefined
+            ? undefined
+            : { owner: view.owner, select: view.select };
+        }
+        return out;
+      });
+      assertEquals(views, {
+        "prod-a": {
+          owner: "extensions/models/attach_prod.ts",
+          select: { tags: { env: "prod" } },
+        },
+        "dev-a": undefined,
+        "any-b": {
+          owner: "extensions/models/attach_all.ts",
+          select: undefined,
+        },
+      });
+    },
+  );
+});

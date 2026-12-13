@@ -326,7 +326,9 @@ the same owner again resumes from them, and a different owner gives
 ## Reading state
 
 `behavior get` adds a `lifecycle` block for a behavior whose type has a
-lifecycle: `state`, `since`, `isFinal` and `allowedMethods`. Each allowed method
+lifecycle: `state`, `since`, `isFinal`, `allowedMethods`, and `owner`, whose
+lifecycle applies (the type, or the attaching extension), with the attached
+lifecycle's `select` when it has one. Each allowed method
 has a `to` list, empty when the method keeps the state, and only methods the
 type has are listed. `since` is the latest record's `transitionedAt`, and null
 before the first record, because a definition records no creation time. The

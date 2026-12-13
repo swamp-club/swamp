@@ -21,7 +21,10 @@ import { bold, cyan, dim, red, yellow } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { MethodDescribeData } from "../../libswamp/types/schema_helpers.ts";
 import type { ModelGetData, ModelGetEvent } from "../../libswamp/models/get.ts";
-import type { LifecycleView } from "../../domain/models/lifecycle.ts";
+import {
+  describeLifecycleSelect,
+  type LifecycleView,
+} from "../../domain/models/lifecycle.ts";
 import type { SwampError } from "../../libswamp/errors.ts";
 import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
@@ -274,6 +277,14 @@ class LogModelGetRenderer implements Renderer<ModelGetEvent> {
 
 function formatLifecycle(view: LifecycleView): string[] {
   const lines = ["", bold(cyan("Lifecycle:"))];
+  if (view.owner !== undefined) {
+    lines.push(`  ${bold(cyan("Owner:"))} ${esc(view.owner)}`);
+  }
+  if (view.select !== undefined) {
+    lines.push(
+      `  ${bold(cyan("Select:"))} ${esc(describeLifecycleSelect(view.select))}`,
+    );
+  }
   if (view.state === null) {
     lines.push(`  ${bold(cyan("State:"))} ${red("unknown")}`);
     if (view.error) {

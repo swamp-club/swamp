@@ -654,6 +654,10 @@ export interface LifecycleView {
   allowedMethods: LifecycleViewMethod[];
   pendingTransition?: PendingTransitionView;
   error?: string;
+  /** whose lifecycle applies: the type, or the attaching extension */
+  owner?: string;
+  /** the attached lifecycle's select, when it chooses definitions */
+  select?: LifecycleSelect;
 }
 
 /** an attached lifecycle that cannot be used is shown with why, never as none */

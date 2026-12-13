@@ -385,7 +385,7 @@ export async function* modelGet(
             ),
           )
           : undefined;
-        data.lifecycle = unreadable
+        const view = unreadable
           ? unreadableLifecycleView(definition.name, unreadable)
           : lifecycleView(
             resolved.lifecycle,
@@ -395,6 +395,11 @@ export async function* modelGet(
             definition.name,
             adopted,
           );
+        data.lifecycle = {
+          ...view,
+          owner: resolved.owner,
+          ...(resolved.select === undefined ? {} : { select: resolved.select }),
+        };
       }
 
       if (options.mayReturnDefinition?.(definition, modelType)) {
