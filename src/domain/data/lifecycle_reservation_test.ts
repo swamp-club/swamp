@@ -70,7 +70,7 @@ async function withBehaviors(
       execute: () => Promise.resolve({}),
     },
   };
-  withMockedEnv({ SWAMP_EXPERIMENTAL_LIFECYCLES: "1" }, () => {
+  withMockedEnv({}, () => {
     modelRegistry.register({
       type: gated.type,
       version: "2026.12.12.1",

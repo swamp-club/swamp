@@ -26,16 +26,9 @@ import {
 import { z } from "zod";
 import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { UserError } from "../errors.ts";
-import {
-  isLifecyclesEnabled,
-  type LifecycleDefinition,
-  LIFECYCLES_GATE_VARIABLE,
-} from "./lifecycle.ts";
+import type { LifecycleDefinition } from "./lifecycle.ts";
 import { type ModelDefinition, modelRegistry } from "./model.ts";
 import { ModelType } from "./model_type.ts";
-
-const ON = { [LIFECYCLES_GATE_VARIABLE]: "1" };
-const OFF = { [LIFECYCLES_GATE_VARIABLE]: undefined };
 
 function validLifecycle(): LifecycleDefinition {
   return {
@@ -72,37 +65,13 @@ function registerIn(
   withMockedEnv(env, () => modelRegistry.register(def));
 }
 
-Deno.test("isLifecyclesEnabled: only the value 1 enables lifecycles", () => {
-  assertEquals(isLifecyclesEnabled(() => "1"), true);
-  for (const value of [undefined, "", "0", "true", "yes", " 1"]) {
-    assertEquals(isLifecyclesEnabled(() => value), false);
-  }
-});
-
-Deno.test("register: a valid lifecycle registers with the flag set", () => {
+Deno.test("register: a valid lifecycle registers", () => {
   const type = typeName();
   try {
-    registerIn(ON, model(type, validLifecycle()));
+    registerIn({}, model(type, validLifecycle()));
     assertEquals(modelRegistry.get(type)?.lifecycle, validLifecycle());
   } finally {
     modelRegistry.invalidateType(type);
-  }
-});
-
-Deno.test("register: a lifecycle is refused without the flag, naming it", () => {
-  for (const env of [OFF, { [LIFECYCLES_GATE_VARIABLE]: "true" }]) {
-    const type = typeName();
-    try {
-      const error = assertThrows(
-        () => registerIn(env, model(type, validLifecycle())),
-        UserError,
-      );
-      assertStringIncludes(error.message, `${LIFECYCLES_GATE_VARIABLE}=1`);
-      assertStringIncludes(error.message, type);
-      assertEquals(modelRegistry.has(type), false);
-    } finally {
-      modelRegistry.invalidateType(type);
-    }
   }
 });
 
@@ -112,7 +81,7 @@ Deno.test("register: an invalid lifecycle is refused listing every issue", () =>
     const error = assertThrows(
       () =>
         registerIn(
-          ON,
+          {},
           model(type, {
             states: ["a", "a"],
             initial: "z",
@@ -140,8 +109,8 @@ Deno.test("register: an invalid lifecycle is refused listing every issue", () =>
   }
 });
 
-Deno.test("register: a type without a lifecycle registers with or without the flag", () => {
-  for (const env of [ON, OFF]) {
+Deno.test("register: a type without a lifecycle registers as before", () => {
+  for (const env of [{}]) {
     const type = typeName();
     try {
       registerIn(env, model(type));
@@ -163,23 +132,17 @@ Deno.test("promoteFromLazy: a refused lifecycle keeps the lazy entry and repeats
       version: "2026.12.12.1",
     });
     for (let attempt = 0; attempt < 2; attempt++) {
+      const invalid = { ...validLifecycle(), initial: "missing" };
       const error = assertThrows(
-        () =>
-          withMockedEnv(
-            OFF,
-            () => modelRegistry.promoteFromLazy(model(type, validLifecycle())),
-          ),
+        () => modelRegistry.promoteFromLazy(model(type, invalid)),
         UserError,
       );
-      assertStringIncludes(error.message, `${LIFECYCLES_GATE_VARIABLE}=1`);
+      assertStringIncludes(error.message, "invalid lifecycle");
       assertEquals(modelRegistry.has(type), true);
       assertEquals(modelRegistry.get(type), undefined);
     }
 
-    withMockedEnv(
-      ON,
-      () => modelRegistry.promoteFromLazy(model(type, validLifecycle())),
-    );
+    modelRegistry.promoteFromLazy(model(type, validLifecycle()));
     assertEquals(modelRegistry.get(type)?.lifecycle, validLifecycle());
   } finally {
     modelRegistry.invalidateType(type);

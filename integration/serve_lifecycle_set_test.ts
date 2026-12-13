@@ -73,7 +73,7 @@ async function withGated(
       `@test/lifecycle-serve-${crypto.randomUUID().slice(0, 8)}`,
     );
     withMockedEnv(
-      { SWAMP_EXPERIMENTAL_LIFECYCLES: "1" },
+      {},
       () =>
         modelRegistry.register({
           type,

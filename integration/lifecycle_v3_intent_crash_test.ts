@@ -154,7 +154,7 @@ async function runChildAndKill(program: string): Promise<void> {
     args: ["run", "-A", "-"],
     // deno.json at the repo root resolves the program's bare imports
     cwd: REPO_ROOT,
-    env: { SWAMP_EXPERIMENTAL_LIFECYCLES: "1" },
+    env: {},
     stdin: "piped",
     stdout: "piped",
     stderr: "piped",
@@ -220,7 +220,7 @@ async function withV3Repo(
       ].join("\n") + "\n",
     );
     withMockedEnv(
-      { SWAMP_EXPERIMENTAL_LIFECYCLES: "1" },
+      {},
       () =>
         modelRegistry.register({
           type,

@@ -65,7 +65,7 @@ function registerType(withLifecycle: boolean): ModelType {
     `@test/lifecycle-cel-${crypto.randomUUID().slice(0, 8)}`,
   );
   withMockedEnv(
-    { SWAMP_EXPERIMENTAL_LIFECYCLES: "1" },
+    {},
     () =>
       modelRegistry.register({
         type,

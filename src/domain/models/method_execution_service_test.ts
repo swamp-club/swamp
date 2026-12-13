@@ -8676,7 +8676,7 @@ Deno.test("executeWorkflow: a registered lifecycle type refuses a mutating metho
     `@test/lifecycle-pin-${crypto.randomUUID().slice(0, 8)}`,
   );
   withMockedEnv(
-    { SWAMP_EXPERIMENTAL_LIFECYCLES: "1" },
+    {},
     () =>
       modelRegistry.register({
         ...testEchoModel,

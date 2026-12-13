@@ -197,9 +197,8 @@ async function withAdoptRepo(
       await defRepo.save(type, definition);
       ids[name] = definition.id;
     }
-    // the flag gates declaring a lifecycle, as for a CLI started with it set
     modelRegistry.setLoader(() =>
-      withMockedEnv({ SWAMP_EXPERIMENTAL_LIFECYCLES: "1" }, async () => {
+      withMockedEnv({}, async () => {
         await loader.load(modelsDir, { skipAlreadyRegistered: true });
       })
     );

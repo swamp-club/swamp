@@ -57,7 +57,7 @@ async function withHarness(fn: (h: Harness) => Promise<void>): Promise<void> {
   const id = crypto.randomUUID().slice(0, 8);
   const change = ModelType.create(`@test/change-${id}`);
   const caller = ModelType.create(`@test/caller-${id}`);
-  withMockedEnv({ SWAMP_EXPERIMENTAL_LIFECYCLES: "1" }, () => {
+  withMockedEnv({}, () => {
     modelRegistry.register({
       type: change,
       version: "2026.12.12.1",

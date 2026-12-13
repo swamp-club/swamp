@@ -65,7 +65,7 @@ function registerJourneyTypes(
   journeyType: ModelType,
   adopterType: ModelType,
 ): void {
-  withMockedEnv({ SWAMP_EXPERIMENTAL_LIFECYCLES: "1" }, () => {
+  withMockedEnv({}, () => {
     modelRegistry.register({
       type: journeyType,
       version: "2026.12.12.1",

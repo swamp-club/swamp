@@ -36,10 +36,8 @@ import { assertNoDataGlobalArguments } from "./data_field_extractor.ts";
 import type { MethodExecutionEvent } from "./method_events.ts";
 import { CalVer } from "./calver.ts";
 import {
-  isLifecyclesEnabled,
   LIFECYCLE_ERROR_CODES,
   type LifecycleDefinition,
-  LIFECYCLES_GATE_VARIABLE,
   type LifecycleSelect,
   validateLifecycle,
 } from "./lifecycle.ts";
@@ -702,7 +700,7 @@ export interface LifecycleAttachment {
   owner: string;
   /** absent when the extension loaded and declares no lifecycle */
   lifecycle?: LifecycleDefinition;
-  /** why the attached lifecycle cannot be used: the flag is off or it is invalid */
+  /** why the attached lifecycle cannot be used: it is invalid */
   refusal?: string;
   /** absent when it applies to every definition of the type */
   select?: LifecycleSelect;
@@ -755,12 +753,6 @@ export interface SourceRefreshOptions {
 function assertLifecycleDeclarable(model: ModelDefinition): void {
   if (model.lifecycle === undefined) return;
   const key = model.type.normalized;
-  if (!isLifecyclesEnabled((name) => Deno.env.get(name))) {
-    throw new UserError(
-      `Behavior type "${key}" declares a lifecycle, which is experimental. ` +
-        `Set ${LIFECYCLES_GATE_VARIABLE}=1 to load it.`,
-    );
-  }
   const issues = validateLifecycle(model.lifecycle);
   if (issues.length > 0) {
     throw new UserError(

@@ -154,10 +154,9 @@ async function withExtensionRepo(
     // would warm the registry the checks need cold
     const definition = Definition.create({ name: "change" });
     await new YamlDefinitionRepository(dir).save(type, definition);
-    // the flag gates declaring a lifecycle, as for a CLI started with it set
     let fullLoads = 0;
     modelRegistry.setLoader(() =>
-      withMockedEnv({ SWAMP_EXPERIMENTAL_LIFECYCLES: "1" }, async () => {
+      withMockedEnv({}, async () => {
         fullLoads++;
         await loader.load(modelsDir, { skipAlreadyRegistered: true });
       })

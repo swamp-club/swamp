@@ -66,6 +66,7 @@ Route to the right guide based on what the user needs.
 | Swamp apps — React apps, charts, capabilities, approval                                     | [references/app/guide.md](references/app/guide.md)                             |
 | Swamp's own issues (swamp.club Lab) — file bugs, features, security reports about swamp     | [references/issue/guide.md](references/issue/guide.md)                         |
 | Run tracking — active runs, stale detection, diagnostics                                    | [references/behavior/guide.md](references/behavior/guide.md)                   |
+| Lifecycles — state machines on behaviors, attach to others' types, select, adopt, repair    | [references/behavior/lifecycles.md](references/behavior/lifecycles.md)         |
 | Architecture — which primitive to use, design trade-offs                                    | [references/architecture/guide.md](references/architecture/guide.md)           |
 | Sharing — promote solo repo to team, datastore + vault setup                                | [references/share/guide.md](references/share/guide.md)                         |
 | Serve — auth, grants, access control, tokens, OAuth                                         | [references/serve/guide.md](references/serve/guide.md)                         |

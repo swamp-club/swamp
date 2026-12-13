@@ -19,7 +19,6 @@
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { basename, join } from "@std/path";
-import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { bundleNamespace } from "../../infrastructure/persistence/paths.ts";
 import { modelRegistry } from "../models/model.ts";
 import type { DenoRuntime } from "../runtime/deno_runtime.ts";
@@ -35,14 +34,14 @@ function modelSource(type: string, lifecycle: boolean): string {
   const schema =
     "{ _def: {}, parse: () => ({}), safeParse: () => ({ success: true, data: {} }) }";
   const block = lifecycle
-    ? `, lifecycle: { states: ["draft", "done"], initial: "draft", final: ["done"], transitions: { greet: { from: ["draft"], to: "done" } } }`
+    ? `, lifecycle: { states: ["draft", "done"], initial: "missing", final: ["done"], transitions: { greet: { from: ["draft"], to: "done" } } }`
     : "";
   return `export const model = { type: "${type}", version: "2026.12.12.1", ` +
     `methods: { greet: { description: "Greet", arguments: ${schema}, ` +
     `execute: () => Promise.resolve({}) } }${block} };\n`;
 }
 
-Deno.test("load: a type refused for its lifecycle does not stop another type in the same extension", async () => {
+Deno.test("load: a type refused for an invalid lifecycle does not stop another type in the same extension", async () => {
   const id = crypto.randomUUID().slice(0, 8);
   const withLifecycle = `@test/with-lifecycle-${id}`;
   const without = `@test/without-lifecycle-${id}`;
@@ -76,13 +75,11 @@ Deno.test("load: a type refused for its lifecycle does not stop another type in 
       await Deno.writeTextFile(join(bundleDir, `${file}.js`), source);
     }
 
-    const result = await withMockedEnv(
-      { SWAMP_EXPERIMENTAL_LIFECYCLES: undefined },
-      () =>
-        new ExtensionLoader(stubDenoRuntime, modelKindAdapter, dir).load(
-          modelsDir,
-        ),
-    );
+    const result = await new ExtensionLoader(
+      stubDenoRuntime,
+      modelKindAdapter,
+      dir,
+    ).load(modelsDir);
 
     assertEquals(result.loaded.map((f) => basename(f)), [
       "without_lifecycle.ts",
@@ -90,10 +87,7 @@ Deno.test("load: a type refused for its lifecycle does not stop another type in 
     assertEquals(result.failed.map((f) => basename(f.file)), [
       "with_lifecycle.ts",
     ]);
-    assertStringIncludes(
-      result.failed[0].error,
-      "SWAMP_EXPERIMENTAL_LIFECYCLES=1",
-    );
+    assertStringIncludes(result.failed[0].error, "invalid lifecycle");
     assertEquals(modelRegistry.get(without)?.lifecycle, undefined);
     assertEquals(modelRegistry.has(withLifecycle), false);
   } finally {

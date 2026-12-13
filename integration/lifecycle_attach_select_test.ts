@@ -198,7 +198,7 @@ async function withSelectRepo(
   const repo: Repo = { dir, modelsDir, types, catalog, lockfilePath };
   try {
     await withMockedEnv(
-      { SWAMP_EXPERIMENTAL_LIFECYCLES: "1" },
+      {},
       () =>
         withMockedCommand(copyingBundler, async () => {
           await openCommand(repo);

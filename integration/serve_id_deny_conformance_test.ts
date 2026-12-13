@@ -426,7 +426,7 @@ const CASES: Record<string, Case> = {
         `test/lifecycle-${crypto.randomUUID().slice(0, 8)}`,
       );
       withMockedEnv(
-        { SWAMP_EXPERIMENTAL_LIFECYCLES: "1" },
+        {},
         () =>
           modelRegistry.register({
             type,

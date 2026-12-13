@@ -59,7 +59,6 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
     hidden: false,
     module: "src/cli/commands/behavior.ts",
     needsFullTree: false,
-    hiddenSubcommands: ["lifecycle"],
     load: async (rest) =>
       (await import("./commands/behavior.ts")).createBehaviorCommand(rest),
   },
@@ -71,7 +70,6 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
     hidden: false,
     module: "src/cli/commands/model.ts",
     needsFullTree: false,
-    hiddenSubcommands: ["lifecycle"],
     load: async (rest) =>
       (await import("./commands/model.ts")).createModelCommand(rest),
   },

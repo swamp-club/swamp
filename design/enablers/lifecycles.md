@@ -13,7 +13,8 @@ as versioned data. There is no new primitive, extension kind or store.
 
 ## Status
 
-A type may declare a lifecycle, under the flag. Registration validates it and
+Lifecycles are generally available. A type may declare a lifecycle, and
+registration validates it and
 refuses an invalid one with `lifecycle_invalid`, listing every issue. The gate
 refuses a mutating method run from the wrong state, and each successful
 transition is recorded. A lost transition refuses the next run. `behavior get`
@@ -62,9 +63,10 @@ not count.
 
 ## What final means
 
-`final` means two things only. `"*"` never includes a final state. `behavior
-get` reports the state as final. A transition that lists a final state in its
-`from` may still run from it. That is how a method such as a restart moves a
+A final state is never included in `"*"`, needs no way out, and is reported
+by `behavior get` as final. `initial` cannot be final: a lifecycle that makes it
+so is refused as invalid. Nothing else changes. A transition that lists a final
+state in its `from` may still run from it. That is how a method such as a restart moves a
 behavior out of an end state.
 
 ## The record
@@ -201,8 +203,8 @@ version, so the history keeps every repair. The record is written before the
 intent is settled, so a crash between them keeps the refusal, and the command
 can run again.
 
-The command is hidden while lifecycles are experimental. With `--server`, or a
-serve URL in the environment, it sends the serve message `model.lifecycle.set`.
+With `--server`, or a serve URL in the environment, it sends the serve message
+`model.lifecycle.set`.
 Serve authorizes it as `write` on the behavior, which `run` never implies and an
 integration's ceiling never allows; a restricted or control-plane type needs
 `admin`. Serve takes the same behavior lock a method run takes, so a repair
@@ -215,16 +217,13 @@ and `model.delete`. Its code is `src/libswamp/models/lifecycle_set.ts`,
 
 ## Declaring a lifecycle
 
-`SWAMP_EXPERIMENTAL_LIFECYCLES=1` controls only whether a lifecycle may be
-declared. Without it, a type that declares one is refused when it loads, and
-the message names the flag. A lazily loaded type keeps its catalog entry, so
-every later load gives the same reason. Each extension file is refused on its
-own, so other types in the same extension still load. An attached lifecycle
-refuses its target's mutating methods with `lifecycle_invalid`. A declared
-lifecycle is never silently ignored.
-
-Remote workers run a dispatched type's bundle without registering it, so only
-the orchestrator needs the flag.
+A type that declares an invalid lifecycle is refused when it loads, with
+`lifecycle_invalid` listing every issue. A lazily loaded type keeps its catalog
+entry, so every later load gives the same reason. Each extension file is refused
+on its own, so other types in the same extension still load. An invalid attached
+lifecycle refuses its target's mutating methods with `lifecycle_invalid`. A
+declared lifecycle is never silently ignored. `lifecycle` is a reserved
+property on model, behavior and extension exports.
 
 ## Attaching a lifecycle
 
@@ -286,7 +285,6 @@ silently and no target is left ungated:
 
 - two extensions attach lifecycles to one type. The refusal names both, and the
   member-collision report lists a `lifecycle` member;
-- the flag is off. The refusal names it. The extension is not dropped;
 - the attached lifecycle is invalid. The refusal lists its issues;
 - the catalog knows the extension attaches a lifecycle, but it did not load:
   refused for its `minSwampVersion`, or failing to import.

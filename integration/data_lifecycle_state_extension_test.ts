@@ -113,10 +113,8 @@ Deno.test("data.lifecycleState: a lifecycle declared in a repo extension file re
     const change = Definition.create({ name: "change" });
     await defRepo.save(modelType, change);
     modelRegistry.resetLoadedFlag();
-    // the flag gates declaring a lifecycle, so the load runs under it, as a
-    // CLI started with SWAMP_EXPERIMENTAL_LIFECYCLES=1 does
     modelRegistry.setLoader(() =>
-      withMockedEnv({ SWAMP_EXPERIMENTAL_LIFECYCLES: "1" }, async () => {
+      withMockedEnv({}, async () => {
         await loader.load(modelsDir, { skipAlreadyRegistered: true });
       })
     );

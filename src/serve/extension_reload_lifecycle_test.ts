@@ -120,7 +120,7 @@ async function withPulledAttacher(
   });
   try {
     await withMockedEnv(
-      { SWAMP_EXPERIMENTAL_LIFECYCLES: "1" },
+      {},
       () =>
         withMockedCommand(
           copyingBundler,
