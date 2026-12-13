@@ -346,8 +346,10 @@ lifecycle: {
   writes one, the record is the truth and `adopt` is never called again.
 - Its context is frozen and holds the behavior's id and name and
   `readResource` for that behavior's own data. It has no write, vault or run
-  handle, so `adopt` cannot change anything. A sensitive resource needs a vault
-  and cannot be read there.
+  handle, so `adopt` cannot change anything. It is given no vault: a resource's
+  sensitive fields hold vault references, and `adopt` reads those references
+  unresolved, never a secret value. A record whose sensitive-fields tag is
+  malformed fails the read, so `adopt` fails closed.
 - The gate, `behavior get`, `data.lifecycleState` and `behavior lifecycle set`
   use it. The first transition records the adopted state as its
   `previousState`, and `lifecycle set` uses it as the previous state too.
