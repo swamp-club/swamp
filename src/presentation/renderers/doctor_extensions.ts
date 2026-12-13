@@ -412,6 +412,23 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
           }
         }
 
+        const lifecycleRefusals = e.report.lifecycleRefusals ?? [];
+        if (lifecycleRefusals.length > 0) {
+          writeOutput(
+            `\n${red("✗")} ${
+              bold(
+                `${lifecycleRefusals.length} lifecycle refusal(s); the types' mutating methods are refused:`,
+              )
+            }`,
+          );
+          for (const r of lifecycleRefusals) {
+            writeOutput(`    ${red("•")} ${esc(r.type)}: ${esc(r.reason)}`);
+            for (const attacher of r.attachers) {
+              writeOutput(`      ${dim("attached by:")} ${esc(attacher)}`);
+            }
+          }
+        }
+
         if (memberCollisions.length > 0) {
           writeOutput(
             `\n${yellow("⚠")} ${

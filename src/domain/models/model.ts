@@ -1006,6 +1006,30 @@ export class ModelRegistry {
     ]);
   }
 
+  /** every attached lifecycle that cannot be used, for doctor */
+  lifecycleAttachmentRefusals(): {
+    type: string;
+    sourcePath: string;
+    refusal: string;
+  }[] {
+    const out: { type: string; sourcePath: string; refusal: string }[] = [];
+    for (const [type, bySource] of this.lifecycleAttachments) {
+      for (const attachment of bySource.values()) {
+        if (attachment.refusal === undefined) continue;
+        out.push({
+          type,
+          sourcePath: attachment.sourcePath,
+          refusal: attachment.refusal,
+        });
+      }
+    }
+    return out.sort((a, b) =>
+      a.type === b.type
+        ? (a.sourcePath < b.sourcePath ? -1 : 1)
+        : (a.type < b.type ? -1 : 1)
+    );
+  }
+
   /** two Map gets, so a type nothing attaches to costs no read */
   lifecycleAttachmentsOf(type: string | ModelType): LifecycleAttachments {
     const key = (typeof type === "string" ? ModelType.create(type) : type)

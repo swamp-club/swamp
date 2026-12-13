@@ -33,7 +33,7 @@ import type { DatastorePathResolver } from "../../domain/datastore/datastore_pat
 import type { LibSwampContext } from "../context.ts";
 import { withUnitOfWork } from "../unit_of_work.ts";
 import type { SwampError } from "../errors.ts";
-import { validationFailed } from "../errors.ts";
+import { dataServiceError, validationFailed } from "../errors.ts";
 
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 export interface DataRenameData {
@@ -145,9 +145,7 @@ export async function* dataRename(
         } catch (error) {
           yield {
             kind: "error",
-            error: validationFailed(
-              error instanceof Error ? error.message : String(error),
-            ),
+            error: dataServiceError(error),
           };
           return;
         }

@@ -147,6 +147,7 @@ export function lifecycleNameRefusal(name: string, type: ModelType): Error {
   return new UserError(
     `Data "${name}" is the lifecycle record of a ${type.normalized} ` +
       `behavior: swamp keeps it, so it cannot be changed this way.`,
+    LIFECYCLE_ERROR_CODES.reserved,
   );
 }
 
@@ -173,6 +174,7 @@ export const LIFECYCLE_ERROR_CODES = {
   remoteUnsupported: "lifecycle_remote_unsupported",
   stateUnknown: "lifecycle_state_unknown",
   notSelected: "lifecycle_not_selected",
+  reserved: "lifecycle_reserved",
 } as const;
 
 /** the repair a person runs; quoted so a name with spaces stays one argument */

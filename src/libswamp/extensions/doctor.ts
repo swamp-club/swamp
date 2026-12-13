@@ -105,6 +105,13 @@ export interface DoctorWarning {
   message: string;
 }
 
+/** a type whose attached lifecycle cannot be used: its mutating methods are refused */
+export interface DoctorLifecycleRefusal {
+  type: string;
+  reason: string;
+  attachers: readonly string[];
+}
+
 export interface DoctorMemberCollision {
   type: string;
   memberKind: "method" | "check" | "resource" | "lifecycle";
@@ -142,6 +149,8 @@ export interface DoctorExtensionsReport {
   /** advisory only: overallStatus is unchanged by warnings */
   warnings: readonly DoctorWarning[];
   memberCollisions: readonly DoctorMemberCollision[];
+  /** any entry makes overallStatus fail: the type's mutating methods are refused */
+  lifecycleRefusals?: readonly DoctorLifecycleRefusal[];
 }
 
 /**
@@ -192,6 +201,7 @@ export interface DoctorExtensionsDeps {
   resetWarnings?: () => void;
   attachExtensionMembers?: () => Promise<readonly DoctorWarning[]>;
   getMemberCollisions?: () => readonly DoctorMemberCollision[];
+  getLifecycleRefusals?: () => readonly DoctorLifecycleRefusal[];
   findMissingExtensions?: () => Promise<DoctorMissingExtensionsResult>;
   rescanSkipped?: DoctorRescanSkipped;
 }
@@ -371,7 +381,19 @@ export async function* doctorExtensions(
     ...attachWarnings,
     ...(missingResult.warning ? [missingResult.warning] : []),
   ];
-  const memberCollisions = deps.getMemberCollisions?.() ?? [];
+  const collisions = deps.getMemberCollisions?.() ?? [];
+  const memberCollisions = collisions.filter((c) =>
+    c.memberKind !== "lifecycle"
+  );
+  const lifecycleRefusals: DoctorLifecycleRefusal[] = [
+    ...collisions.filter((c) => c.memberKind === "lifecycle").map((c) => ({
+      type: c.type,
+      reason:
+        "attached by more than one extension; its mutating methods are refused until all but one are removed",
+      attachers: c.losers,
+    })),
+    ...(deps.getLifecycleRefusals?.() ?? []),
+  ];
 
   const results: DoctorRegistryResult[] = DOCTOR_REGISTRY_ORDER.map((name) => ({
     registry: name,
@@ -388,7 +410,9 @@ export async function* doctorExtensions(
   yield {
     kind: "completed",
     report: {
-      overallStatus: overallStatus(results, missingExtensions),
+      overallStatus: lifecycleRefusals.length > 0
+        ? "fail"
+        : overallStatus(results, missingExtensions),
       registries,
       orphanFiles,
       missingExtensions,
@@ -401,6 +425,7 @@ export async function* doctorExtensions(
         : undefined,
       warnings,
       memberCollisions,
+      ...(lifecycleRefusals.length > 0 ? { lifecycleRefusals } : {}),
     },
   };
 }
@@ -420,7 +445,7 @@ export function extensionMemberDoctorDeps(
   catalog: Pick<ExtensionCatalogStore, "findByKind">,
 ): Pick<
   DoctorExtensionsDeps,
-  "attachExtensionMembers" | "getMemberCollisions"
+  "attachExtensionMembers" | "getMemberCollisions" | "getLifecycleRefusals"
 > {
   return {
     attachExtensionMembers: async () => {
@@ -446,6 +471,12 @@ export function extensionMemberDoctorDeps(
       return failures;
     },
     getMemberCollisions: () => getExtensionMemberCollisions(),
+    getLifecycleRefusals: () =>
+      modelRegistry.lifecycleAttachmentRefusals().map((r) => ({
+        type: r.type,
+        reason: r.refusal,
+        attachers: [r.sourcePath],
+      })),
   };
 }
 

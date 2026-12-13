@@ -420,6 +420,12 @@ export const DoctorExtensionsReplySchema = dataOf(
       winner: text.nullable(),
       losers: texts,
     })).nullish(),
+    // absent from an older serve
+    lifecycleRefusals: z.array(z.object({
+      type: text,
+      reason: text,
+      attachers: texts,
+    })).nullish(),
     rescanSkipped: z.object({ reason: text }).nullish(),
     recentTransitions: z.array(z.object({
       source: z.object({ canonicalPath: text }),

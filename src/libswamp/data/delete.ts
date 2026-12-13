@@ -37,7 +37,7 @@ import type { DatastorePathResolver } from "../../domain/datastore/datastore_pat
 import type { LibSwampContext } from "../context.ts";
 import { withUnitOfWork } from "../unit_of_work.ts";
 import type { SwampError } from "../errors.ts";
-import { validationFailed } from "../errors.ts";
+import { dataServiceError, validationFailed } from "../errors.ts";
 import { carryModelWording } from "../../domain/behavior_wording.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 
@@ -215,12 +215,7 @@ export async function* dataDelete(
         } catch (error) {
           yield {
             kind: "error",
-            error: carryModelWording(
-              error,
-              validationFailed(
-                error instanceof Error ? error.message : String(error),
-              ),
-            ),
+            error: carryModelWording(error, dataServiceError(error)),
           };
           return;
         }

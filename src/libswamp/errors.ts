@@ -188,6 +188,14 @@ export function forbidden(message: string): SwampError {
   };
 }
 
+/** a data service's refusal; only the lifecycle reservation keeps its own code */
+export function dataServiceError(error: unknown): SwampError {
+  const message = error instanceof Error ? error.message : String(error);
+  return error instanceof UserError && error.code === "lifecycle_reserved"
+    ? { code: error.code, message }
+    : validationFailed(message);
+}
+
 export function validationFailed(
   message: string,
   details?: unknown,
