@@ -1056,3 +1056,52 @@ Deno.test("doctorExtensions: loader errors survive the JSON a serve replies in",
   assertEquals(Object.keys(received.loaderErrors), ["vault"]);
   assertEquals(received.loaderErrors.vault.includes("stub-throw-vault"), true);
 });
+
+Deno.test("doctorExtensions: an invalid attached lifecycle is a lifecycle refusal that fails the run", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  deps.getLifecycleRefusals = () => [{
+    type: "@x/change",
+    reason: 'Extension "@x/attach" attaches an invalid lifecycle',
+    attachers: ["/repo/extensions/models/attach.ts"],
+  }];
+  const report = await completedReport(deps);
+  assertEquals(report.overallStatus, "fail");
+  assertEquals(report.lifecycleRefusals?.length, 1);
+  assertEquals(report.lifecycleRefusals?.[0].type, "@x/change");
+});
+
+Deno.test("doctorExtensions: two attached lifecycles leave the advisory collisions and fail the run as a lifecycle refusal", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  const advisory = {
+    type: "@x/base",
+    memberKind: "method" as const,
+    name: "probe",
+    winner: "/repo/extensions/models/local.ts",
+    losers: ["/repo/.swamp/pulled-extensions/@x/y/models/p.ts"],
+  };
+  deps.getMemberCollisions = () => [advisory, {
+    type: "@x/change",
+    memberKind: "lifecycle" as const,
+    name: "attached",
+    winner: null,
+    losers: ["/repo/extensions/models/a.ts", "/repo/extensions/models/b.ts"],
+  }];
+  const report = await completedReport(deps);
+  assertEquals(report.overallStatus, "fail");
+  assertEquals(report.memberCollisions, [advisory]);
+  assertEquals(report.lifecycleRefusals?.map((r) => [r.type, r.attachers]), [[
+    "@x/change",
+    ["/repo/extensions/models/a.ts", "/repo/extensions/models/b.ts"],
+  ]]);
+});
+
+Deno.test("doctorExtensions: with no lifecycle refusal the status and report are unchanged", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  deps.getLifecycleRefusals = () => [];
+  const report = await completedReport(deps);
+  assertEquals(report.overallStatus, "pass");
+  assertEquals("lifecycleRefusals" in report, false);
+});

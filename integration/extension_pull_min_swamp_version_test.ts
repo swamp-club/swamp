@@ -331,3 +331,57 @@ for (
     });
   });
 }
+
+// the registry refuses the download itself for a client below the minimum, so
+// this passes only when the refusal's code survives the API client
+function serveRefusingRegistry(name: string) {
+  const server = Deno.serve(
+    { port: 0, hostname: "127.0.0.1", onListen() {} },
+    (req) => {
+      const path = decodeURIComponent(new URL(req.url).pathname);
+      if (path === `/api/v1/extensions/${name}`) {
+        return Response.json({
+          name,
+          description: "",
+          latestVersion: EXT_VERSION,
+        });
+      }
+      if (path === `/api/v1/extensions/${name}/latest`) {
+        return Response.json({ latestVersion: EXT_VERSION });
+      }
+      if (path === `/api/v1/extensions/${name}@${EXT_VERSION}/download`) {
+        return Response.json({
+          error:
+            `Extension ${name}@${EXT_VERSION} requires swamp ${MINIMUM} or newer; this swamp is ${RELEASE_BELOW}. Run 'swamp update' to upgrade.`,
+          code: SWAMP_TOO_OLD_CODE,
+        }, { status: 409 });
+      }
+      return new Response(null, { status: 404 });
+    },
+  );
+  return {
+    url: `http://127.0.0.1:${server.addr.port}`,
+    async [Symbol.asyncDispose]() {
+      await server.shutdown();
+    },
+  };
+}
+
+Deno.test("extension pull (json): the registry's own 409 swamp_too_old refusal keeps its code in the --json envelope", async () => {
+  await withRepo(async (repoDir) => {
+    const name = `@test/min-${crypto.randomUUID().slice(0, 8)}`;
+    await using registry = await serveRefusingRegistry(name);
+    let thrown: unknown;
+    try {
+      await pull(repoDir, registry.url, name, RELEASE_BELOW);
+    } catch (error) {
+      thrown = error;
+    }
+    assert(thrown instanceof UserError, String(thrown));
+    assertEquals(thrown.code, SWAMP_TOO_OLD_CODE);
+    const parsed = JSON.parse(captureStderr(() => renderError(thrown, "json")));
+    assertEquals(parsed.code, SWAMP_TOO_OLD_CODE);
+    assertStringIncludes(parsed.error, MINIMUM);
+    assertEquals(await pulledTree(repoDir), []);
+  });
+});

@@ -722,3 +722,67 @@ Deno.test("doctor_extensions log renderer: two attached lifecycles are a refusal
   assertStringIncludes(out, "2 extension member collision(s)");
   assertFalse(out.includes("@x/change lifecycle 'attached'"));
 });
+
+Deno.test("doctor_extensions log renderer: a lifecycle refusal shows its type, reason and attacher", async () => {
+  const report = collisionReport();
+  const out = stripAnsiCode(
+    await captureStdout(async () => {
+      const r = createDoctorExtensionsRenderer("log");
+      await r.handlers().completed({
+        kind: "completed",
+        report: {
+          ...report,
+          overallStatus: "fail",
+          lifecycleRefusals: [{
+            type: "@x/change",
+            reason: 'Extension "@x/attach" attaches an invalid lifecycle',
+            attachers: ["/repo/extensions/models/attach.ts"],
+          }],
+        },
+      });
+    }),
+  );
+  assertStringIncludes(out, "1 lifecycle refusal(s)");
+  assertStringIncludes(
+    out,
+    '@x/change: Extension "@x/attach" attaches an invalid lifecycle',
+  );
+  assertStringIncludes(out, "attached by: /repo/extensions/models/attach.ts");
+});
+
+Deno.test("doctor_extensions json renderer: carries lifecycleRefusals, and an empty list when there are none", async () => {
+  const refused = JSON.parse(
+    await captureStdout(async () => {
+      const r = createDoctorExtensionsRenderer("json");
+      await r.handlers().completed({
+        kind: "completed",
+        report: {
+          ...collisionReport(),
+          overallStatus: "fail",
+          lifecycleRefusals: [{
+            type: "@x/change",
+            reason: 'Extension "@x/attach" attaches an invalid lifecycle',
+            attachers: ["/repo/extensions/models/attach.ts"],
+          }],
+        },
+      });
+    }),
+  );
+  assertEquals(refused.overallStatus, "fail");
+  assertEquals(refused.lifecycleRefusals, [{
+    type: "@x/change",
+    reason: 'Extension "@x/attach" attaches an invalid lifecycle',
+    attachers: ["/repo/extensions/models/attach.ts"],
+  }]);
+
+  const clean = JSON.parse(
+    await captureStdout(async () => {
+      const r = createDoctorExtensionsRenderer("json");
+      await r.handlers().completed({
+        kind: "completed",
+        report: buildPassReport(),
+      });
+    }),
+  );
+  assertEquals(clean.lifecycleRefusals, []);
+});

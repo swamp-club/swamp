@@ -2044,3 +2044,25 @@ Deno.test("ModelRegistry.register: a data marker in global arguments is refused;
   });
   assertEquals(registry.has("swamp/data-method"), true);
 });
+
+Deno.test("ModelRegistry.lifecycleAttachmentRefusals: lists only attachments with a refusal, by type then source", () => {
+  const registry = new ModelRegistry();
+  registry.recordLifecycleAttachment("@x/b", {
+    sourcePath: "/repo/b.ts",
+    owner: "b",
+    refusal: "invalid",
+  });
+  registry.recordLifecycleAttachment("@x/a", {
+    sourcePath: "/repo/ok.ts",
+    owner: "ok",
+  });
+  registry.recordLifecycleAttachment("@x/a", {
+    sourcePath: "/repo/a.ts",
+    owner: "a",
+    refusal: "flag off",
+  });
+  assertEquals(registry.lifecycleAttachmentRefusals(), [
+    { type: "@x/a", sourcePath: "/repo/a.ts", refusal: "flag off" },
+    { type: "@x/b", sourcePath: "/repo/b.ts", refusal: "invalid" },
+  ]);
+});

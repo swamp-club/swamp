@@ -31,10 +31,12 @@ Deno.test("dataRenameCommand module loads", async () => {
 
 Deno.test("dataRenameCommand has correct description", async () => {
   const { dataRenameCommand } = await import("./data_rename.ts");
+  const description = dataRenameCommand.getDescription();
   assertEquals(
-    dataRenameCommand.getDescription(),
+    description.split("\n")[0],
     "Rename a data instance with backwards-compatible forwarding",
   );
+  assertEquals(description.includes("lifecycle_reserved"), true);
 });
 
 Deno.test("dataRenameCommand is registered as subcommand of dataCommand", async () => {

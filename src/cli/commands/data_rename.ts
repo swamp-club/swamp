@@ -50,7 +50,13 @@ import { runCommandInRootUnit } from "../command_root_unit.ts";
 export const dataRenameCommand = withRemoteOptions(
   new Command()
     .name("rename")
-    .description("Rename a data instance with backwards-compatible forwarding")
+    .description(
+      `Rename a data instance with backwards-compatible forwarding
+
+Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes this command reports (match on "code", not the message):
+
+    lifecycle_reserved  The data is a behavior's lifecycle record, which swamp keeps`,
+    )
     .example(
       "Rename with forwarding",
       "swamp data rename my-server old-name new-name",

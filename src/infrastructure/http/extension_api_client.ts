@@ -919,6 +919,7 @@ export class ExtensionApiClient {
     }
 
     let serverMessage = body;
+    let serverCode: string | undefined;
     const contentType = res.headers.get("content-type") ?? "";
     if (
       contentType.includes("text/html") || body.trimStart().startsWith("<!")
@@ -930,6 +931,13 @@ export class ExtensionApiClient {
         const parsed = JSON.parse(body);
         if (parsed.message) serverMessage = parsed.message;
         if (parsed.error) serverMessage = parsed.error;
+        // only a short snake_case code passes, so a registry cannot inject text
+        if (
+          typeof parsed.code === "string" &&
+          /^[a-z][a-z0-9_]{0,63}$/.test(parsed.code)
+        ) {
+          serverCode = parsed.code;
+        }
         // A refusal may carry why in `reason`, as a yank's does. Some
         // already repeat it inside `error`, so it is added only when missing.
         const reason = registryReason(parsed.reason);
@@ -957,11 +965,11 @@ export class ExtensionApiClient {
     }
 
     if (res.status === 409) {
-      throw new UserError(serverMessage);
+      throw new UserError(serverMessage, serverCode);
     }
 
     if (res.status === 422) {
-      throw new UserError(serverMessage);
+      throw new UserError(serverMessage, serverCode);
     }
 
     const retried = retriedSuffix(this.retryOutcomes.get(res));
