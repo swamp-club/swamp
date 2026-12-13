@@ -549,15 +549,14 @@ export class ExtensionLoader {
     const targetsOf = (source: string, fallback: string) => [
       ...new Set([fallback, ...(adapter.lifecycleTargets?.(source) ?? [])]),
     ];
-    const flags = catalog.lifecycleAttachmentFlags(kind);
-    const storedTargets = catalog.lifecycleAttachmentTargets(kind);
+    const stored = catalog.lifecycleAttachments();
     for (const row of catalog.findByKind(kind)) {
       const target = row.extends_type || row.type_normalized;
       if (!target || (row.state ?? "Indexed") !== "Indexed") continue;
       const fingerprint = row.source_fingerprint ?? "";
-      let attaches = flags.get(row.source_path)?.attaches ?? false;
-      let targets = storedTargets.get(row.source_path) ?? [];
-      if (flags.get(row.source_path)?.fingerprint !== fingerprint) {
+      let attaches = stored.get(row.source_path)?.attaches ?? false;
+      let targets = stored.get(row.source_path)?.targets ?? [];
+      if (stored.get(row.source_path)?.fingerprint !== fingerprint) {
         let source: string;
         try {
           source = Deno.readTextFileSync(row.source_path);
@@ -584,28 +583,27 @@ export class ExtensionLoader {
         expect(row.source_path, listed);
       }
     }
-    for (const failedKind of adapter.catalogKinds) {
-      for (const row of catalog.findByKind(failedKind)) {
-        if (!LOCAL_OVERRIDE_FAILURE_STATES.has(row.state ?? "Indexed")) {
-          continue;
-        }
-        let source: string;
-        try {
-          source = Deno.readTextFileSync(row.source_path);
-        } catch {
-          continue;
-        }
-        if (!adapter.attachesLifecycle(source)) continue;
-        let target = row.extends_type;
-        try {
-          target ||= adapter.extractTypeFromSource(source)?.extendsType ?? "";
-        } catch {
-          // a target the source does not name statically cannot be refused
-        }
-        if (!target) continue;
-        for (const listed of targetsOf(source, target)) {
-          expect(row.source_path, listed);
-        }
+    for (
+      const row of catalog.findByKindsInStates(adapter.catalogKinds, [
+        ...LOCAL_OVERRIDE_FAILURE_STATES,
+      ])
+    ) {
+      let source: string;
+      try {
+        source = Deno.readTextFileSync(row.source_path);
+      } catch {
+        continue;
+      }
+      if (!adapter.attachesLifecycle(source)) continue;
+      let target = row.extends_type;
+      try {
+        target ||= adapter.extractTypeFromSource(source)?.extendsType ?? "";
+      } catch {
+        // a target the source does not name statically cannot be refused
+      }
+      if (!target) continue;
+      for (const listed of targetsOf(source, target)) {
+        expect(row.source_path, listed);
       }
     }
     adapter.recordExpectedLifecycleAttachers([...attachers.values()]);
