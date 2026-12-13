@@ -119,6 +119,7 @@ const PINNED_DOMAIN_INFRA_EDGES: readonly string[] = [
   "src/domain/workflows/execution_service.ts -> src/infrastructure/cel/cel_evaluator.ts",
   "src/domain/workflows/execution_service.ts -> src/infrastructure/persistence/catalog_store.ts",
   "src/domain/workflows/execution_service.ts -> src/infrastructure/persistence/paths.ts",
+  "src/domain/workflows/execution_service.ts -> src/infrastructure/persistence/repo_unit_of_work.ts",
   "src/domain/workflows/execution_service.ts -> src/infrastructure/persistence/unified_data_repository.ts",
   "src/domain/workflows/execution_service.ts -> src/infrastructure/persistence/yaml_definition_repository.ts",
   "src/domain/workflows/execution_service.ts -> src/infrastructure/persistence/yaml_evaluated_definition_repository.ts",

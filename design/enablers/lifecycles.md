@@ -127,6 +127,17 @@ failure after the body returned, such as a failed record write, leaves it
 unsettled. A nested run on the same behavior that fails puts back the intent of
 the run it interrupted, whose own body is still running.
 
+The intent is durable before the body runs on every datastore. On v1 and v2 a
+write is on disk at once. On v3 the intent does not join the run's unit of
+work: the data repository's `saveNow` writes it and commits it at once as its
+own commit, through the same direct append the workflow run checkpointer uses,
+and so does the settled intent. The run's data and its `_lifecycle` record
+still commit with the run's unit. An append that comes back `queued` (the
+commit outbox, while serve is unreachable) counts as durable, as it does for the
+checkpointer. If the commit fails, the intent is settled and the run fails
+before its body. Every wrapper of the data repository, such as the composite a
+run's ephemeral data uses, forwards `saveNow`.
+
 The gate refuses a mutating run with `lifecycle_transition_lost` when the latest
 intent is unsettled, no record carries its run id, and that run is not still
 running in this process. That is a run whose body returned but whose record was
@@ -145,7 +156,8 @@ settle nor keep the intent truthfully. A remote step whose method has no `to`,
 and a `read` or `list` method, run remotely as before.
 
 A run of a mutating method with a `to` reads the intent and writes it, and
-writes it again only when the body threw. A mutating method with no `to` reads
+writes it again only when the body threw; on v3 each of those writes is one
+extra commit. A mutating method with no `to` reads
 the intent. A `read` or `list` method reads the record and nothing else, and a
 type without a lifecycle reads and writes nothing extra.
 
@@ -171,12 +183,6 @@ key, or an export assigned from a name declared elsewhere is invisible to it,
 and so is a `type` list that is not a literal: then only the type the row is
 filed under is expected. If such an extension also fails to load, the types the
 catalog does not expect are not refused.
-
-On a v3 datastore the intent joins the run's
-unit of work, so it is not durable before the body runs. A crash mid-body
-persists neither the intent nor the run's data, and the next run is allowed,
-so it can repeat the body's external side effects without a lost-transition
-refusal. Lifecycles do not leave the experimental flag until this is fixed.
 
 ## Setting state by hand
 

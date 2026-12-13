@@ -1106,7 +1106,10 @@ async function gateLifecycle(
   };
 }
 
-async function beginLifecycleRun(run: LifecycleRun): Promise<void> {
+async function beginLifecycleRun(
+  run: LifecycleRun,
+  logger: MethodContext["logger"],
+): Promise<void> {
   markRunInFlight(run.runId);
   try {
     await writeLifecycleIntent(run.key, {
@@ -1116,9 +1119,10 @@ async function beginLifecycleRun(run: LifecycleRun): Promise<void> {
       to: run.to,
       startedAt: run.startedAt,
       settled: false,
-    });
+    }, { durable: true });
   } catch (error) {
-    clearRunInFlight(run.runId);
+    // the body never runs, so an intent that reached the run's unit is settled
+    await settleLifecycleRun(run, logger);
     throw error;
   }
 }
@@ -1143,6 +1147,7 @@ async function settleLifecycleRun(
         startedAt: run.startedAt,
         settled: true,
       },
+      { durable: true },
     );
   } catch (error) {
     logger
@@ -2437,7 +2442,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
       let bodyReturned = false;
       if (lifecycleRun) {
         try {
-          await beginLifecycleRun(lifecycleRun);
+          await beginLifecycleRun(lifecycleRun, context.logger);
         } catch (error) {
           if (output && context.outputRepository) {
             output.markFailed(executionErrorFrom(error, context.redactor));

@@ -67,6 +67,7 @@ import { CatalogStore, ITERATE_PAGE_SIZE } from "./catalog_store.ts";
 import {
   bindCommitLogEngine,
   type CommitLogEngine,
+  directAppendThrough,
 } from "./repo_unit_of_work.ts";
 import { unitOfWorkBinding } from "./unit_of_work_binding.ts";
 import {
@@ -497,6 +498,9 @@ export function createRepositoryContext(
       catalogDbPath(repoDir, datastoreResolver),
       { catalogStoreInjected: config.catalogStore !== undefined },
     ),
+    undefined,
+    undefined,
+    directAppendThrough(markDirty),
   );
 
   const dataQueryService = new DataQueryService(catalogStore, unifiedDataRepo, {

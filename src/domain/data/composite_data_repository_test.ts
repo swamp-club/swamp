@@ -784,3 +784,44 @@ Deno.test("CompositeUnifiedDataRepository: carries the persistent repository's l
     ephemeralCatalog.close();
   }
 });
+
+Deno.test("CompositeUnifiedDataRepository: saveNow reaches the persistent store's saveNow, and falls back to save where a store has none", async () => {
+  const { composite, persistent, ephemeral } = createCompositeRepo();
+  const durable: string[] = [];
+  const persistentWithSaveNow = Object.assign(persistent, {
+    saveNow: (
+      type: ModelType,
+      modelId: string,
+      data: Data,
+      content: Uint8Array,
+    ) => {
+      durable.push(data.name);
+      return persistent.save(type, modelId, data, content);
+    },
+  });
+  assertEquals(persistentWithSaveNow.saveNow !== undefined, true);
+
+  await composite.saveNow(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    createTestData({ name: "intent", lifetime: "infinite" }),
+    TEST_CONTENT,
+  );
+  assertEquals(durable, ["intent"]);
+  assertEquals(
+    persistent.getLatestVersionSync(TEST_TYPE, TEST_MODEL_ID, "intent"),
+    1,
+  );
+
+  await composite.saveNow(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    createTestData({ name: "scratch", lifetime: "ephemeral" }),
+    TEST_CONTENT,
+  );
+  assertEquals(durable, ["intent"]);
+  assertEquals(
+    ephemeral.getLatestVersionSync(TEST_TYPE, TEST_MODEL_ID, "scratch"),
+    1,
+  );
+});

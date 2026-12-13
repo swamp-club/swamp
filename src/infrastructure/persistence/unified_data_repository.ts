@@ -59,6 +59,7 @@ import {
 } from "./atomic_write.ts";
 import { makeDirectories } from "./make_directories.ts";
 import { SWAMP_SUBDIRS, swampPath } from "./paths.ts";
+import type { DirectAppend } from "./repo_unit_of_work.ts";
 import {
   assertContainedPath,
   assertSafePath,
@@ -315,6 +316,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     private readonly durableWriteHooks: AtomicWriteSync = {},
     public readonly loadGuard?: ResourceLoadGuard,
     resourceSizePolicy?: ResourceSizePolicy,
+    /** set only on a v3 context: saveNow commits through it */
+    private readonly directAppend?: DirectAppend,
   ) {
     this.baseDir = baseDir ?? swampPath(repoDir, SWAMP_SUBDIRS.data);
     if (resourceSizePolicy) {
@@ -599,6 +602,50 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       (changes) =>
         this.latestAfterRemoval(changes, why, type, modelId, dataName),
     );
+  }
+
+  async saveNow(
+    type: ModelType,
+    modelId: string,
+    data: Data,
+    content: Uint8Array,
+  ): Promise<{ version: number; checksum?: string }> {
+    if (this.directAppend === undefined) {
+      return await this.save(type, modelId, data, content);
+    }
+    // written unstaged, so the open unit never holds a version committed here
+    const saved = await this.saveVersion(
+      type,
+      modelId,
+      data,
+      content,
+      undefined,
+    );
+    const why: DataWrite = { kind: "data.save" };
+    const changes = new ModelChanges(type, modelId);
+    const typed = [
+      ...await this.writtenVersionChanges(
+        changes,
+        why,
+        type,
+        modelId,
+        data.name,
+        saved.version,
+      ),
+      ...await this.latestAfterWrite(
+        changes,
+        why,
+        type,
+        modelId,
+        data.name,
+        saved.version,
+      ),
+    ];
+    const outcome = await this.directAppend(typed);
+    if (outcome === "unsupported" || outcome === "no-unit") {
+      await this.stageTypedChanges(type, modelId, () => Promise.resolve(typed));
+    }
+    return saved;
   }
 
   private async stagePromotedVersion(

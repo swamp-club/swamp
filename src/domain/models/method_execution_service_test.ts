@@ -80,6 +80,7 @@ import { MALFORMED_TYPE_VERSION_CODE } from "./definition_upgrade_service.ts";
 import { configure, getLogger, type LogRecord, reset } from "@logtape/logtape";
 import { createModelOutputId, type ModelOutput } from "./model_output.ts";
 import { setLifecycleState } from "./lifecycle_store.ts";
+import { writeLifecycleIntent } from "./lifecycle_store.ts";
 import { VaultSecretBag } from "../vaults/vault_secret_bag.ts";
 import { SecretBagRegistry } from "../vaults/secret_bag_registry.ts";
 import { VaultService } from "../vaults/vault_service.ts";
@@ -9656,4 +9657,114 @@ Deno.test("executeWorkflow: adopt reads the behavior's own data only when there 
   reads.length = 0;
   await storedRun(repo, "delete", model);
   assertEquals(reads.includes("state-main"), false);
+});
+
+/** the lifecycle store with saveNow recording which data each durable save wrote */
+function durableLifecycleStore(options: { failSaveNow?: boolean } = {}) {
+  const store = lifecycleStore();
+  const durable: string[] = [];
+  const repo: UnifiedDataRepository = {
+    ...store.repo,
+    saveNow: (type, modelId, data, content) => {
+      durable.push(data.name);
+      if (options.failSaveNow) {
+        return Promise.reject(new Error("direct commit refused"));
+      }
+      return store.repo.save(type, modelId, data, content);
+    },
+  };
+  return { ...store, repo, durable };
+}
+
+Deno.test("executeWorkflow: a transitioning run writes its intent with saveNow, and only the intent", async () => {
+  const { repo, durable, versions } = durableLifecycleStore();
+  await storedRun(repo, "create");
+  assertEquals(durable, ["_lifecycle_intent"]);
+  assertEquals(versions("_lifecycle_intent").map((i) => i.settled), [false]);
+  assertEquals(versions("_lifecycle").length, 1);
+});
+
+Deno.test("executeWorkflow: read, list, no-to and lifecycle-less runs never save durably", async () => {
+  const { repo, durable } = durableLifecycleStore();
+  const base = lifecycleGateModel();
+  const withKeep: ModelDefinition = {
+    ...base,
+    lifecycle: {
+      ...base.lifecycle!,
+      transitions: { ...base.lifecycle!.transitions, poke: { from: "*" } },
+    },
+  };
+  await storedRun(repo, "get", withKeep);
+  await storedRun(repo, "list", withKeep);
+  await storedRun(repo, "poke", withKeep);
+  assertEquals(durable, []);
+
+  const plain = durableLifecycleStore();
+  const model = lifecycleGateModel();
+  const lifecycleLess: ModelDefinition = { ...model, lifecycle: undefined };
+  await storedRun(plain.repo, "create", lifecycleLess);
+  assertEquals(plain.durable, []);
+});
+
+Deno.test("executeWorkflow: a body that throws settles its intent durably", async () => {
+  const { repo, durable, versions } = durableLifecycleStore();
+  const model = lifecycleGateModel(undefined, {
+    create: () => Promise.reject(new Error("provider failed")),
+  });
+  await assertRejects(() => storedRun(repo, "create", model));
+  assertEquals(durable, ["_lifecycle_intent", "_lifecycle_intent"]);
+  assertEquals(versions("_lifecycle_intent").map((i) => i.settled), [
+    false,
+    true,
+  ]);
+  await storedRun(repo, "create");
+});
+
+Deno.test("executeWorkflow: a refused durable intent runs no body and leaves no unsettled intent", async () => {
+  let ran = false;
+  const { repo, versions } = durableLifecycleStore({ failSaveNow: true });
+  const model = lifecycleGateModel(undefined, {
+    create: () => {
+      ran = true;
+      return Promise.resolve({});
+    },
+  });
+  await assertRejects(() => storedRun(repo, "create", model));
+  assertEquals(ran, false);
+  assertEquals(versions("_lifecycle_intent").every((i) => i.settled), true);
+  assertEquals(versions("_lifecycle"), []);
+});
+
+Deno.test("executeWorkflow: a lost transition is refused whatever adopt does, and nothing is recorded", async () => {
+  const adopts: Array<NonNullable<ModelDefinition["lifecycle"]>["adopt"]> = [
+    () => {
+      throw new Error("boom");
+    },
+    () => "active",
+    () => undefined,
+  ];
+  for (const adopt of adopts) {
+    const { repo, versions } = lifecycleStore();
+    await writeLifecycleIntent(
+      {
+        repo,
+        type: ModelType.create(GATE_OWNER),
+        modelId: gateDefinition().id,
+      },
+      {
+        runId: "lost-run",
+        method: "create",
+        from: "draft",
+        to: "active",
+        startedAt: "2026-12-12T00:00:00.000Z",
+        settled: false,
+      },
+    );
+    const model = adoptingGateModel(adopt);
+    for (const method of ["create", "delete", "poke"]) {
+      const refused = await refusalOf(storedRun(repo, method, model));
+      assertEquals(refused.code, "lifecycle_transition_lost", method);
+    }
+    assertEquals(versions("_lifecycle"), []);
+  }
 });
