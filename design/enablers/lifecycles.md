@@ -20,8 +20,8 @@ transition is recorded. A lost transition refuses the next run. `behavior get`
 and `type describe` show the state and the graph, and methods read
 `context.lifecycle.state`, and expressions call `data.lifecycleState(name)`.
 `behavior lifecycle set` repairs a behavior's state, in the repository or
-through serve. An extension can attach a lifecycle to a type it does not own.
-Selecting types by a list, a name or a tag is planned. The module is
+through serve. An extension can attach a lifecycle to a type it does not own,
+or to a list of types, and select definitions by name or tag. The module is
 `src/domain/models/lifecycle.ts`, registration is `ModelRegistry.register` in
 `src/domain/models/model.ts`, and the gate and the transition write are in
 `MethodExecutionService.executeWorkflow` in
@@ -165,9 +165,12 @@ Each of these fails closed: the next run is refused rather than repeated.
   awaits two `runModel` calls on itself at once, both pass the gate from the
   same state. One records its transition and the next run is refused.
 
-Two limits do not fail closed. A lifecycle an extension supplies only through a
-spread, or an export assigned from a name declared elsewhere, is invisible to
-the catalog. If that extension also fails to load, its target is not refused.
+Static detection limits do not fail closed. The catalog reads an attaching
+extension statically. A lifecycle supplied only through a spread, a computed
+key, or an export assigned from a name declared elsewhere is invisible to it,
+and so is a `type` list that is not a literal: then only the type the row is
+filed under is expected. If such an extension also fails to load, the types the
+catalog does not expect are not refused.
 
 On a v3 datastore the intent joins the run's
 unit of work, so it is not durable before the body runs. A crash mid-body
@@ -218,9 +221,47 @@ the orchestrator needs the flag.
 
 An extension can attach a lifecycle to a type it does not own through
 `export const extension`, with the same `lifecycle` block a type declares.
-`methods` is optional, so an extension can attach only a lifecycle. Its `type`
-will take a list of exact types, plus an optional selection by definition name
-or tag.
+`methods` is optional, so an extension can attach only a lifecycle.
+
+Its `type` may be a list of exact types: the lifecycle attaches to each. No
+patterns: a type is loaded only when it is named. A list is refused without a
+lifecycle, or with methods, checks or resources, which take a single type. The
+catalog files the extension under its first type and records the whole list in
+`lifecycle_targets`, read with the flag; every listed type expects it, and
+loading any of them loads it. Only the export's own `type` key is read, and the
+type the row is filed under is always expected, so a misread fails closed.
+
+An optional `select`, beside `lifecycle`, chooses definitions: `name`, a pattern
+with the rules of access grants (exact, `*`, or a trailing `*` prefix), and
+`tags`, every one of which a definition must carry with that value. With both,
+both must match. Without `select`, the lifecycle applies to every definition of
+every listed type. A `select` without a `lifecycle` is refused.
+
+Resolution is per definition: `resolveLifecycle(type, definition)` keeps a
+type's own lifecycle first, drops attached lifecycles whose `select` misses the
+definition, and reads nothing when none is left. Two or more left refuse that
+definition with `lifecycle_invalid` naming them; definitions only one selects
+are unaffected. Two attached lifecycles without a `select` overlap on every
+definition, so only they are listed in the member-collision report. An
+attaching extension the catalog expects but that did not load has an unknown
+`select`, so it refuses every definition of every type it targets.
+
+When a definition's name or tags change so a different lifecycle selects it,
+its records refuse with `lifecycle_changed` through the owner check until
+`behavior lifecycle set`. When no lifecycle selects it any more, it is ungated
+and its records are kept, as when an attaching extension is removed: telling
+the two apart would mean reading the records of every unselected definition.
+This is deliberate: renaming or retagging a definition out of every `select`
+ungates it and keeps its records, so a definition no lifecycle selects never
+costs a read. `behavior lifecycle set` on such a definition refuses with
+`lifecycle_not_selected`, naming each attached lifecycle's `select`.
+The `_lifecycle` reservation stays per type: the writer knows only a behavior's
+id, so a type with any lifecycle, own or attached, keeps the names for all its
+definitions.
+
+`type describe` shows an attached lifecycle's `select`. When two or more
+attach and one selects, `lifecycle` is left out and `attachedLifecycles` lists
+each with its owner and `select`.
 
 The owner of an attached lifecycle is the attaching extension: its name for a
 pulled extension, such as `@acme/change`, or else its source path relative to

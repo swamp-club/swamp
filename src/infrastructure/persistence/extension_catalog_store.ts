@@ -189,6 +189,19 @@ export interface ExtensionTypeRow {
   extension_version?: string;
 }
 
+/** a value no writer of this column produced reads as no listed types */
+function parseTargets(raw: string): string[] {
+  if (raw === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((t): t is string => typeof t === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 export class ExtensionCatalogStore {
   private handle: DatabaseSync | undefined;
   private closed = false;
@@ -419,6 +432,13 @@ export class ExtensionCatalogStore {
       this.db.exec(
         "ALTER TABLE bundle_types ADD COLUMN lifecycle_fingerprint TEXT NOT NULL DEFAULT ''",
       );
+    }
+    if (!hasColumn("lifecycle_targets")) {
+      this.db.exec(
+        "ALTER TABLE bundle_types ADD COLUMN lifecycle_targets TEXT NOT NULL DEFAULT ''",
+      );
+      // flags read before this column have no targets, so each is read again
+      this.db.exec("UPDATE bundle_types SET lifecycle_fingerprint = ''");
     }
     // a catalog written by an earlier binary has source_modules without the
     // graph_pending column
@@ -1529,17 +1549,34 @@ export class ExtensionCatalogStore {
     }]));
   }
 
+  /** the types each row's lifecycle lists, read at the same fingerprint as its flag */
+  lifecycleAttachmentTargets(kind: ExtensionKind): Map<string, string[]> {
+    const rows = this.db.prepare(
+      "SELECT source_path, lifecycle_targets FROM bundle_types WHERE kind = ?",
+    ).all(kind) as Array<{ source_path: string; lifecycle_targets: string }>;
+    return new Map(
+      rows.map((row) => [row.source_path, parseTargets(row.lifecycle_targets)]),
+    );
+  }
+
   /** one row per call, so an interrupted pass leaves every row it reached consistent */
   setLifecycleAttachmentFlag(
     rawSourcePath: string,
     attaches: boolean,
     fingerprint: string,
+    targets: readonly string[] = [],
   ): void {
     this.db.prepare(
       `UPDATE bundle_types
-          SET attaches_lifecycle = ?, lifecycle_fingerprint = ?
+          SET attaches_lifecycle = ?, lifecycle_fingerprint = ?,
+              lifecycle_targets = ?
         WHERE source_path = ?`,
-    ).run(attaches ? 1 : 0, fingerprint, rawSourcePath);
+    ).run(
+      attaches ? 1 : 0,
+      fingerprint,
+      targets.length === 0 ? "" : JSON.stringify(targets),
+      rawSourcePath,
+    );
   }
 
   /**

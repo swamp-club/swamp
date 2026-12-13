@@ -362,7 +362,10 @@ export async function* modelGet(
 
       // the behavior's own type: attachments are recorded by it
       const resolved = modelDef
-        ? resolveLifecycle({ type: modelType, lifecycle: modelDef.lifecycle })
+        ? resolveLifecycle(
+          { type: modelType, lifecycle: modelDef.lifecycle },
+          definition,
+        )
         : undefined;
       if (resolved && isInvalidLifecycle(resolved)) {
         data.lifecycle = invalidLifecycleView(resolved);

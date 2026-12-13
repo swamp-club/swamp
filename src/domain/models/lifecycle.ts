@@ -172,6 +172,7 @@ export const LIFECYCLE_ERROR_CODES = {
   transitionLost: "lifecycle_transition_lost",
   remoteUnsupported: "lifecycle_remote_unsupported",
   stateUnknown: "lifecycle_state_unknown",
+  notSelected: "lifecycle_not_selected",
 } as const;
 
 /** the repair a person runs; quoted so a name with spaces stays one argument */
@@ -300,9 +301,58 @@ export interface LifecycleSource {
   lifecycle?: LifecycleDefinition;
 }
 
+/** which definitions of its types an attached lifecycle applies to */
+export interface LifecycleSelect {
+  name?: string;
+  tags?: Readonly<Record<string, string>>;
+}
+
+export const LifecycleSelectSchema = z.object({
+  name: z.string().min(1).optional(),
+  tags: z.record(z.string(), z.string()).optional(),
+});
+
+/** the definition a lifecycle is resolved for */
+export interface LifecycleSubjectDefinition {
+  name: string;
+  tags: Readonly<Record<string, string>>;
+}
+
+// the grant pattern rules (resourceSelectorMatches): exact, *, or a trailing *
+// prefix; a test pins the two together, since domain/models cannot import them
+function namePatternMatches(pattern: string, name: string): boolean {
+  if (pattern === "*") return true;
+  if (pattern.endsWith("*")) return name.startsWith(pattern.slice(0, -1));
+  return pattern === name;
+}
+
+/** both parts must match when both are given; no select matches everything */
+export function lifecycleSelectMatches(
+  select: LifecycleSelect | undefined,
+  definition: LifecycleSubjectDefinition,
+): boolean {
+  if (select === undefined) return true;
+  if (
+    select.name !== undefined &&
+    !namePatternMatches(select.name, definition.name)
+  ) {
+    return false;
+  }
+  for (const [key, value] of Object.entries(select.tags ?? {})) {
+    if (
+      !Object.hasOwn(definition.tags, key) || definition.tags[key] !== value
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export interface ResolvedLifecycle {
   lifecycle: LifecycleDefinition;
   owner: string;
+  /** an attached lifecycle's select, absent when it applies to every definition */
+  select?: LifecycleSelect;
 }
 
 /** an attached lifecycle that cannot be used: the type's mutating methods are refused */
@@ -325,6 +375,7 @@ export function isInvalidLifecycle(
  */
 export function resolveLifecycle(
   source: LifecycleSource,
+  definition?: LifecycleSubjectDefinition,
 ): ResolvedLifecycle | InvalidLifecycle | undefined {
   if (source.lifecycle !== undefined) {
     return { lifecycle: source.lifecycle, owner: source.type.normalized };
@@ -342,15 +393,26 @@ export function resolveLifecycle(
       attachers.delete(sourcePath);
       continue;
     }
+    // without a definition, as for a type-level question, every select counts
+    if (
+      definition !== undefined &&
+      !lifecycleSelectMatches(attachment.select, definition)
+    ) {
+      attachers.delete(sourcePath);
+      continue;
+    }
     attachers.set(sourcePath, attachment.owner);
   }
   if (attachers.size === 0) return undefined;
   const owners = [...new Set(attachers.values())].sort();
   const type = source.type.normalized;
   if (attachers.size > 1) {
+    const subject = definition === undefined
+      ? `Behavior type "${type}" has`
+      : `"${definition.name}" (a ${type} behavior) is selected by`;
     return {
-      invalid: `Behavior type "${type}" has lifecycles attached by more ` +
-        `than one extension (${owners.join(", ")}); remove all but one.`,
+      invalid: `${subject} lifecycles attached by more than one extension ` +
+        `(${owners.join(", ")}); remove all but one, or narrow their select.`,
       owners,
     };
   }
@@ -366,7 +428,30 @@ export function resolveLifecycle(
   if (attachment.refusal !== undefined || !attachment.lifecycle) {
     return { invalid: attachment.refusal ?? "", owners };
   }
-  return { lifecycle: attachment.lifecycle, owner: attachment.owner };
+  return {
+    lifecycle: attachment.lifecycle,
+    owner: attachment.owner,
+    ...(attachment.select === undefined ? {} : { select: attachment.select }),
+  };
+}
+
+/** each attached lifecycle that selects some definitions of the type, and how */
+export function attachedLifecycleSelects(
+  type: ModelType,
+): Array<{ owner: string; select: LifecycleSelect }> {
+  const { applied } = modelRegistry.lifecycleAttachmentsOf(type);
+  return [...applied.values()]
+    .filter((a) => a.lifecycle !== undefined && a.select !== undefined)
+    .map((a) => ({ owner: a.owner, select: a.select! }))
+    .sort((x, y) => x.owner < y.owner ? -1 : x.owner > y.owner ? 1 : 0);
+}
+
+/** a select as a person writes it: name prod-*, tag env=prod */
+export function describeLifecycleSelect(select: LifecycleSelect): string {
+  return [
+    ...(select.name === undefined ? [] : [`name ${select.name}`]),
+    ...Object.entries(select.tags ?? {}).map(([k, v]) => `tag ${k}=${v}`),
+  ].join(", ");
 }
 
 export function invalidLifecycleRefusal(
@@ -657,6 +742,7 @@ export interface LifecycleGraphTransition {
 
 export interface LifecycleGraph {
   owner: string;
+  select?: LifecycleSelect;
   states: string[];
   initial: string;
   final: string[];
@@ -670,6 +756,7 @@ export interface LifecycleGraph {
 export interface LifecycleGraphError {
   error: string;
   owners: string[];
+  select?: LifecycleSelect;
 }
 
 export function lifecycleGraph(
@@ -681,10 +768,62 @@ export function lifecycleGraph(
   if (isInvalidLifecycle(resolved)) {
     return { error: resolved.invalid, owners: resolved.owners };
   }
+  return graphOf(resolved, methods);
+}
+
+/**
+ * every lifecycle attached to a type, each with its select, when two or more
+ * attach and one selects: they may apply to different definitions
+ */
+export function attachedLifecycleGraphs(
+  source: LifecycleSource,
+  methods: Readonly<Record<string, { kind?: MethodKind }>>,
+): Array<LifecycleGraph | LifecycleGraphError> | undefined {
+  if (source.lifecycle !== undefined) return undefined;
+  const { expected, applied } = modelRegistry.lifecycleAttachmentsOf(
+    source.type,
+  );
+  const sources = new Set([...expected.keys(), ...applied.keys()]);
+  for (const [sourcePath, attachment] of applied) {
+    if (attachment.lifecycle === undefined && !attachment.refusal) {
+      sources.delete(sourcePath);
+    }
+  }
+  const selecting = [...sources].some((s) =>
+    applied.get(s)?.select !== undefined
+  );
+  if (sources.size < 2 || !selecting) return undefined;
+  return [...sources].sort().map((sourcePath) => {
+    const attachment = applied.get(sourcePath);
+    const owner = attachment?.owner ?? expected.get(sourcePath)!.owner;
+    const select = attachment?.select;
+    const shown = select === undefined ? {} : { select };
+    if (attachment === undefined) {
+      return {
+        error: `Extension "${owner}" failed to load, so its lifecycle could ` +
+          `not be checked.`,
+        owners: [owner],
+      };
+    }
+    if (attachment.refusal !== undefined || !attachment.lifecycle) {
+      return { error: attachment.refusal ?? "", owners: [owner], ...shown };
+    }
+    return graphOf(
+      { lifecycle: attachment.lifecycle, owner, ...shown },
+      methods,
+    );
+  });
+}
+
+function graphOf(
+  resolved: ResolvedLifecycle,
+  methods: Readonly<Record<string, { kind?: MethodKind }>>,
+): LifecycleGraph {
   const { lifecycle, owner } = resolved;
   const named = Object.keys(lifecycle.transitions);
   return {
     owner,
+    ...(resolved.select === undefined ? {} : { select: resolved.select }),
     states: [...lifecycle.states],
     initial: lifecycle.initial,
     final: [...lifecycle.final],

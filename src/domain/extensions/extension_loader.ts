@@ -540,15 +540,23 @@ export class ExtensionLoader {
       attachers.set(`${real}\0${target}`, {
         type: target,
         sourcePath: real,
+        catalogSourcePath: sourcePath,
         owner: this.lifecycleOwnerOf(sourcePath),
       });
     };
+    // the row's own type is always expected, so a list the static read gets
+    // wrong refuses more, never less
+    const targetsOf = (source: string, fallback: string) => [
+      ...new Set([fallback, ...(adapter.lifecycleTargets?.(source) ?? [])]),
+    ];
     const flags = catalog.lifecycleAttachmentFlags(kind);
+    const storedTargets = catalog.lifecycleAttachmentTargets(kind);
     for (const row of catalog.findByKind(kind)) {
       const target = row.extends_type || row.type_normalized;
       if (!target || (row.state ?? "Indexed") !== "Indexed") continue;
       const fingerprint = row.source_fingerprint ?? "";
       let attaches = flags.get(row.source_path)?.attaches ?? false;
+      let targets = storedTargets.get(row.source_path) ?? [];
       if (flags.get(row.source_path)?.fingerprint !== fingerprint) {
         let source: string;
         try {
@@ -557,11 +565,13 @@ export class ExtensionLoader {
           continue;
         }
         attaches = adapter.attachesLifecycle(source);
+        targets = attaches ? targetsOf(source, target) : [];
         try {
           catalog.setLifecycleAttachmentFlag(
             row.source_path,
             attaches,
             fingerprint,
+            targets,
           );
         } catch (error) {
           // a busy catalog must not fail startup; the row is read again next time
@@ -569,7 +579,10 @@ export class ExtensionLoader {
             .debug`Could not record the lifecycle flag of ${row.source_path}: ${error}`;
         }
       }
-      if (attaches) expect(row.source_path, target);
+      if (!attaches) continue;
+      for (const listed of new Set([target, ...targets])) {
+        expect(row.source_path, listed);
+      }
     }
     for (const failedKind of adapter.catalogKinds) {
       for (const row of catalog.findByKind(failedKind)) {
@@ -589,7 +602,10 @@ export class ExtensionLoader {
         } catch {
           // a target the source does not name statically cannot be refused
         }
-        if (target) expect(row.source_path, target);
+        if (!target) continue;
+        for (const listed of targetsOf(source, target)) {
+          expect(row.source_path, listed);
+        }
       }
     }
     adapter.recordExpectedLifecycleAttachers([...attachers.values()]);

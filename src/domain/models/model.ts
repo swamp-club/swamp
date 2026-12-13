@@ -40,6 +40,7 @@ import {
   LIFECYCLE_ERROR_CODES,
   type LifecycleDefinition,
   LIFECYCLES_GATE_VARIABLE,
+  type LifecycleSelect,
   validateLifecycle,
 } from "./lifecycle.ts";
 import { UserError } from "../errors.ts";
@@ -703,12 +704,16 @@ export interface LifecycleAttachment {
   lifecycle?: LifecycleDefinition;
   /** why the attached lifecycle cannot be used: the flag is off or it is invalid */
   refusal?: string;
+  /** absent when it applies to every definition of the type */
+  select?: LifecycleSelect;
 }
 
 /** an extension the catalog says attaches a lifecycle, before it loads */
 export interface ExpectedLifecycleAttacher {
   type: string;
   sourcePath: string;
+  /** the row's own spelling, so a listed type's load can find the row */
+  catalogSourcePath?: string;
   owner: string;
 }
 
@@ -980,6 +985,15 @@ export class ModelRegistry {
       if (matches(sourcePath)) bySource.delete(sourcePath);
     }
     if (bySource.size === 0) this.lifecycleAttachments.delete(key);
+  }
+
+  /** a source listing several types attached to each, so it is removed from all */
+  removeLifecycleAttachmentsBySource(
+    matches: (sourcePath: string) => boolean,
+  ): void {
+    for (const type of [...this.lifecycleAttachments.keys()]) {
+      this.removeLifecycleAttachments(type, matches);
+    }
   }
 
   clearLifecycleAttachments(): void {

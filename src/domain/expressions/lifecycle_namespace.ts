@@ -21,6 +21,7 @@ import { UserError } from "../errors.ts";
 import type {
   InvalidLifecycle,
   LifecycleRecord,
+  LifecycleSubjectDefinition,
   ResolvedLifecycle,
 } from "../models/lifecycle.ts";
 import {
@@ -40,6 +41,8 @@ export const LIFECYCLE_TYPE_UNLOADED_CODE = "lifecycle_type_unloaded";
 export interface LifecycleSubject {
   type: ModelType;
   modelId: string;
+  /** its name and tags, which a select on an attached lifecycle reads */
+  definition?: LifecycleSubjectDefinition;
 }
 
 export interface LifecycleNamespaceDeps {
@@ -48,6 +51,7 @@ export interface LifecycleNamespaceDeps {
   /** "unloaded" when the type cannot be loaded, "none" when it has no lifecycle */
   lifecycleOf(
     type: ModelType,
+    definition?: LifecycleSubjectDefinition,
   ): Promise<ResolvedLifecycle | InvalidLifecycle | "none" | "unloaded">;
   readRecord(subject: LifecycleSubject): Promise<StoredRead<LifecycleRecord>>;
   /** runs the lifecycle's adopt for a behavior with no record */
@@ -86,7 +90,7 @@ export function buildLifecycleNamespace(
           }; it takes a definition name, not an id`,
         );
       }
-      const resolved = await deps.lifecycleOf(subject.type);
+      const resolved = await deps.lifecycleOf(subject.type, subject.definition);
       // null means the type has no lifecycle, so an unknown type is never null
       if (resolved === "unloaded") {
         throw new UserError(

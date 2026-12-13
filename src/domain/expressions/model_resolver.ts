@@ -1103,14 +1103,18 @@ export class ModelResolver {
         if (!found || isControlPlaneModelType(found.type.normalized)) {
           return undefined;
         }
-        return { type: found.type, modelId: found.definition.id };
+        return {
+          type: found.type,
+          modelId: found.definition.id,
+          definition: found.definition,
+        };
       },
       // getOrLoad loads every extension when the lazy index does not know the
       // type yet, so a repo extension type is never mistaken for unloaded
-      lifecycleOf: async (type) => {
+      lifecycleOf: async (type, definition) => {
         const def = await modelRegistry.getOrLoad(type);
         if (!def) return "unloaded";
-        return resolveLifecycle(def) ?? "none";
+        return resolveLifecycle(def, definition) ?? "none";
       },
       // without a data store no record can be read, so no state is guessed
       readRecord: (subject) =>

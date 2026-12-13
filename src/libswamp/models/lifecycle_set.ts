@@ -21,6 +21,8 @@ import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
 import type { DefinitionRepository } from "../../domain/definitions/repositories.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
+  attachedLifecycleSelects,
+  describeLifecycleSelect,
   isInvalidLifecycle,
   LIFECYCLE_ERROR_CODES,
   lifecycleTypeDefinition,
@@ -97,7 +99,9 @@ export async function* modelLifecycleSet(
           return;
         }
         const modelDef = await lifecycleTypeDefinition(type);
-        const resolved = modelDef ? resolveLifecycle(modelDef) : undefined;
+        const resolved = modelDef
+          ? resolveLifecycle(modelDef, definition)
+          : undefined;
         if (resolved && isInvalidLifecycle(resolved)) {
           yield {
             kind: "error",
@@ -105,6 +109,26 @@ export async function* modelLifecycleSet(
               code: LIFECYCLE_ERROR_CODES.lifecycleInvalid,
               message: `The lifecycle of "${definition.name}" cannot be ` +
                 `used, so its state cannot be set: ${resolved.invalid}`,
+            },
+          };
+          return;
+        }
+        // the type has lifecycles, but none selects this definition
+        const selects = modelDef && !resolved
+          ? attachedLifecycleSelects(type)
+          : [];
+        if (!resolved && selects.length > 0) {
+          yield {
+            kind: "error",
+            error: {
+              code: LIFECYCLE_ERROR_CODES.notSelected,
+              message:
+                `"${definition.name}" is not selected by any lifecycle ` +
+                `attached to ${type.normalized} (${
+                  selects.map((s) =>
+                    `${s.owner}: ${describeLifecycleSelect(s.select)}`
+                  ).join("; ")
+                }). Change its name or tags, or the lifecycle's select.`,
             },
           };
           return;

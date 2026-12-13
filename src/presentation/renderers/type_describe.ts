@@ -123,12 +123,25 @@ function formatLifecycleGraph(
   graph: LifecycleGraph | LifecycleGraphError,
 ): string[] {
   const lines = ["", bold(cyan("Lifecycle:"))];
+  const select = graph.select;
+  const selectLine = select === undefined ? [] : [
+    `  ${bold(cyan("Select:"))} ${
+      [
+        ...(select.name === undefined ? [] : [`name ${esc(select.name)}`]),
+        ...Object.entries(select.tags ?? {}).map(([k, v]) =>
+          `tag ${esc(k)}=${esc(v)}`
+        ),
+      ].join(", ")
+    }`,
+  ];
   if ("error" in graph) {
     lines.push(`  ${red("cannot be used")}`);
     lines.push(`    ${escapeControlCharactersInText(graph.error)}`);
+    for (const line of selectLine) lines.push(line);
     return lines;
   }
   lines.push(`  ${bold(cyan("Owner:"))} ${esc(graph.owner)}`);
+  for (const line of selectLine) lines.push(line);
   lines.push(`  ${bold(cyan("States:"))} ${graph.states.map(esc).join(", ")}`);
   lines.push(`  ${bold(cyan("Initial:"))} ${esc(graph.initial)}`);
   lines.push(
@@ -221,6 +234,9 @@ class LogTypeDescribeRenderer implements Renderer<TypeDescribeEvent> {
             : []
         ) {
           lines.push(line);
+        }
+        for (const graph of data.attachedLifecycles ?? []) {
+          for (const line of formatLifecycleGraph(graph)) lines.push(line);
         }
 
         if (data.type.normalized.startsWith("@swamp/")) {
