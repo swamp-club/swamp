@@ -1000,7 +1000,6 @@ export class ModelRegistry {
     this.lifecycleAttachments.clear();
   }
 
-  /** every attacher the catalog expects, across all types */
   allExpectedLifecycleAttachers(): ExpectedLifecycleAttacher[] {
     return [...this.expectedLifecycleAttachers.values()].flatMap((bySource) => [
       ...bySource.values(),
