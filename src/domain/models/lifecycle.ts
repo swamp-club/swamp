@@ -166,6 +166,15 @@ export const LifecycleIntentSchema = z.object({
 
 export type LifecycleIntent = z.infer<typeof LifecycleIntentSchema>;
 
+/** the one rule for a lost transition: an unsettled intent the latest record does not answer */
+export function isUnrecordedIntent(
+  intent: LifecycleIntent | undefined,
+  record: LifecycleRecord | undefined,
+): intent is LifecycleIntent {
+  return intent !== undefined && !intent.settled &&
+    record?.runId !== intent.runId;
+}
+
 export const LIFECYCLE_ERROR_CODES = {
   wrongState: "wrong_state",
   lifecycleChanged: "lifecycle_changed",
@@ -726,7 +735,7 @@ export function lifecycleView(
       .filter((m) => present.has(m.method))
       .map((m) => ({ method: m.method, to: m.to === undefined ? [] : [m.to] })),
   };
-  if (intent && !intent.settled && record?.runId !== intent.runId) {
+  if (isUnrecordedIntent(intent, record)) {
     view.pendingTransition = {
       method: intent.method,
       from: intent.from,

@@ -188,9 +188,12 @@ catalog does not expect are not refused.
 
 `swamp behavior lifecycle set <behavior> <state>` writes a `_lifecycle` record
 with a null `method` and the current state as `previousState`, then settles an
-unsettled intent. A record that cannot be read gives a null `previousState`, and
-an intent that cannot be read is replaced by a settled one, since either would
-otherwise refuse every run. It runs under the behavior lock. The state must be
+unsettled intent. It reports that run as a cleared lost transition only when no
+record carries its run id, the rule the gate and `behavior get` use through
+`isUnrecordedIntent`; an intent its record answers is settled silently. A
+record that cannot be read gives a null `previousState`, and an intent that
+cannot be read is replaced by a settled one, since either would otherwise refuse
+every run. It runs under the behavior lock. The state must be
 one of the lifecycle's `states`, and a behavior whose type has no lifecycle is
 refused. It clears `wrong_state`, `lifecycle_changed` and lost-transition
 refusals alike, and may move a behavior out of a final state. Each use is a new

@@ -21,6 +21,7 @@ import type { UnifiedDataRepository } from "../data/repositories.ts";
 import { DefaultDataWriter } from "./data_writer.ts";
 import { UserError } from "../errors.ts";
 import {
+  isUnrecordedIntent,
   LIFECYCLE_ERROR_CODES,
   LIFECYCLE_INTENT_NAME,
   LIFECYCLE_RECORD_NAME,
@@ -220,7 +221,11 @@ export async function setLifecycleState(
   }
   if (intent.kind === "read" && !intent.value.settled) {
     await writeLifecycleIntent(key, { ...intent.value, settled: true });
-    return { state, previousState, settledRunId: intent.value.runId };
+    // an intent its record answers was never lost, so it is settled silently
+    const record = stored.kind === "read" ? stored.value : undefined;
+    return isUnrecordedIntent(intent.value, record)
+      ? { state, previousState, settledRunId: intent.value.runId }
+      : { state, previousState };
   }
   return { state, previousState };
 }

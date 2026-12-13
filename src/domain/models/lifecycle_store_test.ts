@@ -216,3 +216,28 @@ Deno.test("setLifecycleState: adopt is not called once a record exists", async (
     assertEquals((await record(key))?.previousState, "active");
   });
 });
+
+Deno.test("setLifecycleState: an intent its record answers is settled without being reported as lost", async () => {
+  await withKey(async (key) => {
+    await writeLifecycleIntent(key, {
+      runId: "recorded-run",
+      method: "create",
+      from: "draft",
+      to: "active",
+      startedAt: "2026-12-12T00:00:00.000Z",
+      settled: false,
+    });
+    await writeLifecycleRecord(key, {
+      state: "active",
+      previousState: "draft",
+      method: "create",
+      lifecycleOwner: "@test/store",
+      transitionedAt: "2026-12-12T00:00:01.000Z",
+      runId: "recorded-run",
+    });
+    const result = await setLifecycleState(key, RESOLVED, "draft");
+    assertEquals(result, { state: "draft", previousState: "active" });
+    const intent = await readLifecycleIntent(key);
+    assertEquals(intent.kind === "read" && intent.value.settled, true);
+  });
+});
