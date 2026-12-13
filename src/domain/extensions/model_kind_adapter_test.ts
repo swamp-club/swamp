@@ -1828,3 +1828,45 @@ Deno.test("modelKindAdapter.lifecycleTargets: only the export's own type key is 
     [],
   );
 });
+
+Deno.test("modelKindAdapter.extractTypeFromSource: the export's own type names the row, even with a nested type list before it", () => {
+  const extracted = modelKindAdapter.extractTypeFromSource(
+    `export const extension = {\n  methods: [{ go: { description: 'type: ["string", "null"]', schema: { type: ["string", "null"] } } }],\n  type: "@test/real",\n};\n`,
+  );
+  assertEquals(
+    [extracted?.typeNormalized, extracted?.kind, extracted?.extendsType],
+    ["@test/real", "extension", "@test/real"],
+  );
+});
+
+Deno.test("modelKindAdapter.extractTypeFromSource: a single top-level type is read first, last, or among nested schema types", () => {
+  const cases: Array<[string, string]> = [
+    [
+      `export const model = {\n  type: "@test/first",\n  version: "2026.01.01.1",\n  methods: { go: { arguments: { type: "object" } } },\n};\n`,
+      "@test/first",
+    ],
+    [
+      `export const model = {\n  version: "2026.01.01.1",\n  methods: { go: {} },\n  type: "@test/last",\n};\n`,
+      "@test/last",
+    ],
+    [
+      `export const model = {\n  globalArguments: { type: "object" },\n  type: "@test/between",\n  methods: { go: { arguments: { type: "string" } } },\n};\n`,
+      "@test/between",
+    ],
+    [
+      `export const extension = {\n  type: "@test/addon",\n  methods: [{ go: { schema: { type: ["string", "null"] } } }],\n};\n`,
+      "@test/addon",
+    ],
+    [
+      `export const extension = {\n  type: ["@test/a", "@test/b"],\n  lifecycle: {},\n};\n`,
+      "@test/a",
+    ],
+  ];
+  for (const [source, type] of cases) {
+    assertEquals(
+      modelKindAdapter.extractTypeFromSource(source)?.typeNormalized,
+      type,
+      source,
+    );
+  }
+});

@@ -1166,15 +1166,17 @@ export const modelKindAdapter: KindAdapter = {
     );
     const name = spelledModel === null ? "behavior" : "(?:model|extension)";
 
-    // a list of types names the row by its first type
-    const typeMatch = declaration.match(
+    // the export's own top-level type names the row, a list by its first
+    // type; a nested schema's type key never does
+    const topLevel = topLevelTypeNames(declaration, 0)[0];
+    const typeMatch = topLevel ?? declaration.match(
       new RegExp(
-        `export\\s+const\\s+${name}\\b[\\s\\S]*?=\\s*\\{[\\s\\S]*?type\\s*:\\s*\\[?\\s*["']([^"']+)["']`,
+        `export\\s+const\\s+${name}\\b[\\s\\S]*?=\\s*\\{[\\s\\S]*?type\\s*:\\s*["']([^"']+)["']`,
       ),
-    );
+    )?.[1];
     if (!typeMatch) return null;
 
-    const typeNormalized = ModelType.create(typeMatch[1]).normalized;
+    const typeNormalized = ModelType.create(typeMatch).normalized;
     const versionMatch = declaration.match(
       new RegExp(
         `export\\s+const\\s+${name}\\b[\\s\\S]*?=\\s*\\{[\\s\\S]*?version\\s*:\\s*["']([^"']+)["']`,

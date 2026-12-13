@@ -727,3 +727,29 @@ Deno.test("lifecycle select: a list with a malformed later type attaches to none
     },
   );
 });
+
+Deno.test("lifecycle select: a methods-only add-on with a nested type list before its own type still attaches its method", async () => {
+  await withSelectRepo(
+    (a) => ({
+      "extra.ts": `const { z } = globalThis.__swamp_zod;
+export const extension = {
+  methods: [{
+    extra: {
+      description: 'takes type: ["string", "null"]',
+      arguments: z.object({}),
+      execute: async () => ({ dataHandles: [] }),
+    },
+  }],
+  type: "${a}",
+};
+`,
+    }),
+    [["one", 0, {}]],
+    async (repo) => {
+      await openCommand(repo);
+      const def = await modelRegistry.getOrLoad(repo.types[0]);
+      assert(def && Object.hasOwn(def.methods, "extra"), "the method attached");
+      assertEquals(await run(repo, "one", "extra"), undefined);
+    },
+  );
+});
