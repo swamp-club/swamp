@@ -113,11 +113,23 @@ export function writeLifecycleRecord(
   return writeStored(key, LIFECYCLE_RECORD_NAME, { ...record }, "all");
 }
 
+// durable commits it on its own before the run's unit, so a crash mid-body
+// still leaves it; the run's unit never holds it
 export function writeLifecycleIntent(
   key: LifecycleSubjectKey,
   intent: LifecycleIntent,
+  options: { durable?: boolean } = {},
 ): Promise<void> {
-  return writeStored(key, LIFECYCLE_INTENT_NAME, { ...intent }, 1);
+  const repo = key.repo;
+  const durableKey = options.durable && repo.saveNow
+    ? {
+      ...key,
+      repo: Object.create(repo, {
+        save: { value: repo.saveNow.bind(repo) },
+      }) as UnifiedDataRepository,
+    }
+    : key;
+  return writeStored(durableKey, LIFECYCLE_INTENT_NAME, { ...intent }, 1);
 }
 
 export interface LifecycleSetResult {

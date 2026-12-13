@@ -437,6 +437,19 @@ export function commitsThroughCommitLog(
   return commitLogOf(repoContext) !== undefined;
 }
 
+/** commits typed changes at once, outside the open unit */
+export type DirectAppend = (
+  changes: readonly TypedChange[],
+) => Promise<OpenUnitAppend>;
+
+// built where the hook is held, so a repository appends without touching it
+export function directAppendThrough(
+  markDirty: MarkDirtyHook | undefined,
+): DirectAppend | undefined {
+  if (!commitsThroughCommitLog({ markDirty })) return undefined;
+  return (changes) => appendToOpenUnitOfWork({ markDirty }, changes);
+}
+
 export async function appendToOpenUnitOfWork(
   repoContext: Pick<RepositoryContext, "markDirty" | "commitLog">,
   changes: readonly TypedChange[],
