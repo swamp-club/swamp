@@ -27,7 +27,7 @@ import type { OutputMode } from "../output/output.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
 
-// only the lifecycle reservation reaches --json with its code; other errors stay as they were
+// only the lifecycle reservation keeps its code; any other error carries none
 function reservedCode(code: string): string | undefined {
   return code === "lifecycle_reserved" ? code : undefined;
 }
