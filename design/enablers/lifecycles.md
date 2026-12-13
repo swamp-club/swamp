@@ -320,6 +320,55 @@ would read every behavior's record, and rather than a new root, so
 called, once per call, in both expression contexts and in workflow `guard:`
 conditions; see `data.lifecycleState()` in [expressions](expressions.md).
 
+## Adopting existing behaviors
+
+A type that gains a lifecycle already has behaviors with no `_lifecycle`
+record, and without help they would all read as `initial`. A lifecycle may
+declare an `adopt` function that gives such a behavior its real starting state:
+
+```typescript
+lifecycle: {
+  states: ["draft", "in_review", "approved"],
+  initial: "draft",
+  final: ["approved"],
+  transitions: { /* ... */ },
+  adopt: async (context) => {
+    const state = await context.readResource("state-main");
+    return state?.phase; // a state from states, or undefined for initial
+  },
+}
+```
+
+- An attached lifecycle may declare `adopt` too. It reads the target type's
+  existing data, which is how an extension gives a lifecycle to a type that
+  already tracked its own state.
+- `adopt` runs only when the behavior has no record. Once the first transition
+  writes one, the record is the truth and `adopt` is never called again.
+- Its context is frozen and holds the behavior's id and name and
+  `readResource` for that behavior's own data. It has no write, vault or run
+  handle, so `adopt` cannot change anything. It is given no vault: a resource's
+  sensitive fields hold vault references, and `adopt` reads those references
+  unresolved, never a secret value. A record whose sensitive-fields tag is
+  malformed fails the read, so `adopt` fails closed.
+- The gate, `behavior get`, `data.lifecycleState` and `behavior lifecycle set`
+  use it. The first transition records the adopted state as its
+  `previousState`, and `lifecycle set` uses it as the previous state too.
+  `behavior get` marks such a state `adopted: true`.
+- If `adopt` throws, or returns something that is not one of `states`, a
+  mutating method is refused with `lifecycle_invalid`, naming the behavior and
+  the reason. `behavior get` shows `state: null` with the error, and
+  `data.lifecycleState` is an error. A `read` or `list` method still runs,
+  without `context.lifecycle`. `behavior lifecycle set` still repairs the
+  behavior, recording a null `previousState`. It never falls back to `initial`.
+- A lifecycle without `adopt`, and a behavior that already has a record, read
+  nothing extra.
+- `adopt` must be a quick, pure read. A hanging `adopt` blocks that behavior as
+  a hanging method would. It runs on read paths too, so a principal with only
+  `read` triggers it through `behavior get`; that is the same trust as the code
+  that runs when the type loads.
+- The extension loader registers the validated export, so `adopt` is part of
+  the lifecycle schema: a key the schema does not list would be dropped.
+
 ## Why
 
 A method names one target state in v1. A method with several outcomes is split

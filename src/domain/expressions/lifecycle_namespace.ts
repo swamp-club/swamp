@@ -31,6 +31,7 @@ import {
   lifecycleRefusal,
 } from "../models/lifecycle.ts";
 import type { StoredRead } from "../models/lifecycle_store.ts";
+import type { AdoptResult } from "../models/lifecycle_adopt.ts";
 import type { ModelType } from "../models/model_type.ts";
 
 export const LIFECYCLE_STATE_UNREADABLE_CODE = "lifecycle_state_unreadable";
@@ -49,6 +50,12 @@ export interface LifecycleNamespaceDeps {
     type: ModelType,
   ): Promise<ResolvedLifecycle | InvalidLifecycle | "none" | "unloaded">;
   readRecord(subject: LifecycleSubject): Promise<StoredRead<LifecycleRecord>>;
+  /** runs the lifecycle's adopt for a behavior with no record */
+  adopt?(
+    subject: LifecycleSubject,
+    resolved: ResolvedLifecycle,
+    name: string,
+  ): Promise<AdoptResult>;
 }
 
 export interface LifecycleNamespace {
@@ -110,7 +117,23 @@ export function buildLifecycleNamespace(
           LIFECYCLE_STATE_UNREADABLE_CODE,
         );
       }
-      if (stored.kind === "absent") return resolved.lifecycle.initial;
+      if (stored.kind === "absent") {
+        if (resolved.lifecycle.adopt === undefined || !deps.adopt) {
+          return resolved.lifecycle.initial;
+        }
+        const adoption = await deps.adopt(subject, resolved, name);
+        if (adoption.kind === "invalid") {
+          throw new UserError(
+            `data.lifecycleState(): ${
+              JSON.stringify(name)
+            } has no lifecycle record and its type's adopt cannot give its state: ${adoption.reason}`,
+            LIFECYCLE_ERROR_CODES.lifecycleInvalid,
+          );
+        }
+        return adoption.kind === "adopted"
+          ? adoption.state
+          : resolved.lifecycle.initial;
+      }
       // the gate's own check: a state the gate would refuse is never returned
       const decision = decideTransition({
         resolved,

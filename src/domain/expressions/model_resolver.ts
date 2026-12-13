@@ -34,6 +34,7 @@ import {
 import { modelRegistry } from "../models/model.ts";
 import { resolveLifecycle } from "../models/lifecycle.ts";
 import { readLifecycleRecord } from "../models/lifecycle_store.ts";
+import { adoptState } from "../models/lifecycle_adopt.ts";
 import type { Data } from "../data/data.ts";
 import type { DataRecord } from "../data/data_record.ts";
 import type {
@@ -1116,6 +1117,16 @@ export class ModelResolver {
         repo
           ? readLifecycleRecord({ repo, ...subject })
           : Promise.resolve({ kind: "unreadable" as const }),
+      adopt: async (subject, resolved, name) => {
+        if (!repo) return { kind: "invalid", reason: "no data store to read" };
+        const def = await modelRegistry.getOrLoad(subject.type);
+        return await adoptState(resolved.lifecycle, {
+          repo,
+          type: subject.type,
+          behavior: { id: subject.modelId, name },
+          ...(def?.resources ? { resources: def.resources } : {}),
+        });
+      },
     });
   }
 

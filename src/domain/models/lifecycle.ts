@@ -43,11 +43,27 @@ export interface LifecycleTransition {
   to?: string;
 }
 
+/** what adopt may see of the behavior it gives a state to: its own data, read only */
+export interface AdoptContext {
+  readonly behavior: { readonly id: string; readonly name: string };
+  readResource(
+    instanceName: string,
+    version?: number,
+  ): Promise<Record<string, unknown> | null>;
+}
+
+/** returns a declared state, or undefined for initial */
+export type AdoptFunction = (
+  context: AdoptContext,
+) => string | undefined | Promise<string | undefined>;
+
 export interface LifecycleDefinition {
   states: readonly string[];
   initial: string;
   final: readonly string[];
   transitions: Readonly<Record<string, LifecycleTransition>>;
+  /** called only for a behavior with no record */
+  adopt?: AdoptFunction;
 }
 
 const StateNameSchema = z.string().min(1);
@@ -64,6 +80,9 @@ export const LifecycleDefinitionSchema = z.object({
       to: StateNameSchema.optional(),
     }),
   ),
+  // the loader registers the parsed export, so an unlisted key would be dropped
+  adopt: z.custom<AdoptFunction>((value) => typeof value === "function")
+    .optional(),
 });
 
 export interface LifecycleRecord {
@@ -381,6 +400,8 @@ export function allowedMethodsFrom(
 export interface GateInput {
   resolved: ResolvedLifecycle;
   record: LifecycleRecord | undefined;
+  /** adopt's state for a behavior with no record */
+  adopted?: string;
   method: string;
   kind: MethodKind | undefined;
 }
@@ -426,7 +447,7 @@ export function decideTransition(input: GateInput): GateDecision {
     }
   }
 
-  const state = record?.state ?? lifecycle.initial;
+  const state = record?.state ?? input.adopted ?? lifecycle.initial;
   const transition = transitionFor(lifecycle, input.method);
   if (
     transition === undefined ||
@@ -538,8 +559,10 @@ export interface PendingTransitionView {
 }
 
 export interface LifecycleView {
-  /** null when the record cannot be read; error then says so */
+  /** null when the record cannot be read or adopt fails; error then says so */
   state: string | null;
+  /** set when the behavior has no record and adopt gave the state */
+  adopted?: true;
   /** null before the first record: a definition records no creation time */
   since: string | null;
   isFinal: boolean;
@@ -574,17 +597,38 @@ export function unreadableLifecycleView(
   };
 }
 
+export type AdoptedView =
+  | { kind: "adopted"; state: string }
+  | { kind: "invalid"; reason: string };
+
 export function lifecycleView(
   lifecycle: LifecycleDefinition,
   record: LifecycleRecord | undefined,
   intent: LifecycleIntent | undefined,
   typeMethods: readonly string[],
   behavior?: string,
+  adopted?: AdoptedView,
 ): LifecycleView {
-  const state = record?.state ?? lifecycle.initial;
+  if (record === undefined && adopted?.kind === "invalid") {
+    return {
+      state: null,
+      since: null,
+      isFinal: false,
+      allowedMethods: [],
+      error:
+        `adopt cannot give the state of "${behavior ?? "this behavior"}": ` +
+        `${adopted.reason}. Mutating methods are refused until adopt is ` +
+        `fixed or the state is set with: ${lifecycleSetCommand(behavior)}`,
+    };
+  }
+  const adoptedState = record === undefined && adopted?.kind === "adopted"
+    ? adopted.state
+    : undefined;
+  const state = record?.state ?? adoptedState ?? lifecycle.initial;
   const present = new Set(typeMethods);
   const view: LifecycleView = {
     state,
+    ...(adoptedState !== undefined ? { adopted: true as const } : {}),
     since: record?.transitionedAt ?? null,
     isFinal: lifecycle.final.includes(state),
     allowedMethods: allowedMethodsFrom(lifecycle, state)

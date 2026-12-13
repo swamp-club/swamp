@@ -113,6 +113,7 @@ import {
   writeLifecycleIntent,
   writeLifecycleRecord,
 } from "./lifecycle_store.ts";
+import { adoptRefusal, adoptState } from "./lifecycle_adopt.ts";
 import {
   clearRunInFlight,
   countTransition,
@@ -1032,17 +1033,28 @@ async function gateLifecycle(
     modelId: definition.id,
   };
   const stored = await readLifecycleRecord(key);
-  // a read or list method always runs, so an unreadable record only hides it
+  const adoption = stored.kind === "absent"
+    ? await adoptState(resolved.lifecycle, {
+      repo: context.dataRepository,
+      type: context.modelType,
+      behavior: { id: definition.id, name: definition.name },
+      resources: modelDef.resources,
+    })
+    : undefined;
+  const adopted = adoption?.kind === "adopted" ? adoption.state : undefined;
+  // a read or list method always runs, so an unreadable record or a failing
+  // adopt only hides the state from it
   if (!isMutatingKind(kind)) {
-    return stored.kind === "unreadable" ? {} : {
+    if (stored.kind === "unreadable" || adoption?.kind === "invalid") return {};
+    return {
       state: stored.kind === "read"
         ? stored.value.state
-        : resolved.lifecycle.initial,
+        : adopted ?? resolved.lifecycle.initial,
     };
   }
   if (stored.kind === "unreadable") throw unreadableRecordRefusal(subject);
   const record = stored.kind === "read" ? stored.value : undefined;
-  const state = record?.state ?? resolved.lifecycle.initial;
+  const state = record?.state ?? adopted ?? resolved.lifecycle.initial;
 
   const intent = await readLifecycleIntent(key);
   if (intent.kind === "unreadable") {
@@ -1055,10 +1067,14 @@ async function gateLifecycle(
   if (pending && !isRunInFlight(pending.runId)) {
     throw lostTransitionRefusal(subject, pending);
   }
+  if (adoption?.kind === "invalid") {
+    throw adoptRefusal(subject, adoption.reason);
+  }
 
   const decision = decideTransition({
     resolved,
     record,
+    ...(adopted !== undefined ? { adopted } : {}),
     method: methodName,
     kind,
   });

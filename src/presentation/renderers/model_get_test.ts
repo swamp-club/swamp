@@ -488,3 +488,17 @@ Deno.test("LogModelGetRenderer: an unreadable lifecycle record shows an unknown 
   assertStringIncludes(out, "State: unknown");
   assertStringIncludes(out, "cannot be read");
 });
+
+Deno.test("LogModelGetRenderer: a state adopt gave is marked adopted; a recorded one is not", async () => {
+  const adopted = await renderedModelGet("log", {
+    ...lifecycleData,
+    lifecycle: {
+      ...lifecycleData.lifecycle,
+      since: null,
+      adopted: true,
+    },
+  });
+  assertStringIncludes(adopted, "State: in_review (adopted)");
+  const recorded = await renderedModelGet("log", lifecycleData);
+  assertEquals(recorded.includes("(adopted)"), false);
+});

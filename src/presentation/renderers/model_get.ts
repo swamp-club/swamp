@@ -284,7 +284,7 @@ function formatLifecycle(view: LifecycleView): string[] {
   lines.push(
     `  ${bold(cyan("State:"))} ${bold(esc(view.state))}${
       view.isFinal ? ` ${dim("(final)")}` : ""
-    }`,
+    }${view.adopted ? ` ${dim("(adopted)")}` : ""}`,
   );
   if (view.since !== null) {
     lines.push(`  ${bold(cyan("Since:"))} ${esc(view.since)}`);

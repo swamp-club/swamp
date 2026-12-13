@@ -170,3 +170,49 @@ Deno.test("setLifecycleState: a record that cannot be read gives no previous sta
     assertEquals((await record(key))?.previousState, null);
   });
 });
+
+function adopting(adopt: LifecycleDefinition["adopt"]): ResolvedLifecycle {
+  return { ...RESOLVED, lifecycle: { ...LIFECYCLE, adopt } };
+}
+
+Deno.test("setLifecycleState: with no record, previousState is adopt's state", async () => {
+  await withKey(async (key) => {
+    const result = await setLifecycleState(
+      key,
+      adopting(() => "active"),
+      "done",
+      { name: "legacy" },
+    );
+    assertEquals(result, { state: "done", previousState: "active" });
+    assertEquals((await record(key))?.previousState, "active");
+  });
+});
+
+Deno.test("setLifecycleState: a failing adopt gives previousState null and the repair still goes through", async () => {
+  await withKey(async (key) => {
+    const result = await setLifecycleState(
+      key,
+      adopting(() => {
+        throw new Error("boom");
+      }),
+      "active",
+      { name: "legacy" },
+    );
+    assertEquals(result, { state: "active", previousState: null });
+    assertEquals((await record(key))?.state, "active");
+  });
+});
+
+Deno.test("setLifecycleState: adopt is not called once a record exists", async () => {
+  await withKey(async (key) => {
+    let calls = 0;
+    const resolved = adopting(() => {
+      calls++;
+      return "active";
+    });
+    await setLifecycleState(key, resolved, "active", { name: "legacy" });
+    await setLifecycleState(key, resolved, "done", { name: "legacy" });
+    assertEquals(calls, 1);
+    assertEquals((await record(key))?.previousState, "active");
+  });
+});

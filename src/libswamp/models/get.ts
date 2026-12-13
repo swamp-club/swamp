@@ -39,8 +39,10 @@ import { refusedSensitivePaths } from "../../domain/promotion/vault_reference_ru
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
 import {
+  type AdoptedView,
   invalidLifecycleView,
   isInvalidLifecycle,
+  type LifecycleDefinition,
   type LifecycleIntent,
   type LifecycleRecord,
   type LifecycleView,
@@ -52,6 +54,10 @@ import {
   readLifecycleIntent,
   readLifecycleRecord,
 } from "../../domain/models/lifecycle_store.ts";
+import {
+  type AdoptResult,
+  adoptState,
+} from "../../domain/models/lifecycle_adopt.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import { behaviorNotFound, behaviorOrphaned } from "../errors.ts";
@@ -134,6 +140,13 @@ export interface ModelGetDeps {
       unreadable?: "_lifecycle" | "_lifecycle_intent";
     }
   >;
+  /** runs the lifecycle's adopt for a behavior with no record */
+  adoptLifecycle?: (
+    lifecycle: LifecycleDefinition,
+    type: ModelType,
+    behavior: { id: string; name: string },
+    resources: ModelDefinition["resources"],
+  ) => Promise<AdoptResult>;
 }
 
 export async function createModelGetDeps(
@@ -197,9 +210,28 @@ export async function createModelGetDeps(
       return modelRegistry.get(type);
     },
     ...(options.dataRepo
-      ? { readLifecycle: lifecycleReader(options.dataRepo) }
+      ? {
+        readLifecycle: lifecycleReader(options.dataRepo),
+        adoptLifecycle: lifecycleAdopter(options.dataRepo),
+      }
       : {}),
   };
+}
+
+function lifecycleAdopter(
+  repo: UnifiedDataRepository,
+): NonNullable<ModelGetDeps["adoptLifecycle"]> {
+  return (lifecycle, type, behavior, resources) =>
+    adoptState(lifecycle, {
+      repo,
+      type,
+      behavior,
+      ...(resources ? { resources } : {}),
+    });
+}
+
+function adoptedView(result: AdoptResult): AdoptedView | undefined {
+  return result.kind === "none" ? undefined : result;
 }
 
 function lifecycleReader(
@@ -339,6 +371,17 @@ export async function* modelGet(
           modelType,
           definition.id,
         );
+        const adopted = !unreadable && record === undefined &&
+            resolved.lifecycle.adopt !== undefined && deps.adoptLifecycle
+          ? adoptedView(
+            await deps.adoptLifecycle(
+              resolved.lifecycle,
+              modelType,
+              { id: definition.id, name: definition.name },
+              modelDef!.resources,
+            ),
+          )
+          : undefined;
         data.lifecycle = unreadable
           ? unreadableLifecycleView(definition.name, unreadable)
           : lifecycleView(
@@ -347,6 +390,7 @@ export async function* modelGet(
             intent,
             Object.keys(modelDef!.methods),
             definition.name,
+            adopted,
           );
       }
 

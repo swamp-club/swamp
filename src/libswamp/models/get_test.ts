@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { AdoptResult } from "../../domain/models/lifecycle_adopt.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { z } from "zod";
 import { collect } from "../testing.ts";
@@ -834,4 +835,70 @@ Deno.test("modelGet: a pending transition's note names the exact repair command"
     note?.includes("swamp behavior lifecycle set my-model <state>"),
     true,
   );
+});
+
+function adoptingDeps(
+  adopt: (() => string | undefined) | undefined,
+  stored: Awaited<ReturnType<NonNullable<ModelGetDeps["readLifecycle"]>>>,
+  result: AdoptResult,
+) {
+  const { deps, reads } = lifecycleDeps(
+    lifecycleModelDef(adopt ? { ...GET_LIFECYCLE, adopt } : GET_LIFECYCLE),
+    stored,
+  );
+  const adopted: string[] = [];
+  deps.adoptLifecycle = (_lifecycle, _type, behavior) => {
+    adopted.push(behavior.name);
+    return Promise.resolve(result);
+  };
+  return { deps, reads, adopted };
+}
+
+Deno.test("modelGet: a behavior with no record shows adopt's state, marked adopted", async () => {
+  const { deps, adopted } = adoptingDeps(() => "in_review", {}, {
+    kind: "adopted",
+    state: "in_review",
+  });
+  const view = (await getLifecycle(deps)).lifecycle;
+  assertEquals(adopted, ["my-model"]);
+  assertEquals([view?.state, view?.adopted, view?.since], [
+    "in_review",
+    true,
+    null,
+  ]);
+  assertEquals(view?.allowedMethods.map((m) => m.method), ["approve"]);
+});
+
+Deno.test("modelGet: a failing adopt shows an error, not the initial state", async () => {
+  const { deps } = adoptingDeps(() => "x", {}, {
+    kind: "invalid",
+    reason: "adopt threw: boom",
+  });
+  const view = (await getLifecycle(deps)).lifecycle;
+  assertEquals(view?.state, null);
+  assertEquals(view?.error?.includes("adopt threw: boom"), true);
+});
+
+Deno.test("modelGet: adopt is not called when a record exists", async () => {
+  const { deps, adopted } = adoptingDeps(() => "in_review", {
+    record: {
+      ...RECORD,
+      state: "approved",
+      transitionedAt: "2026-12-12T00:00:00.000Z",
+    },
+  }, { kind: "adopted", state: "in_review" });
+  const view = (await getLifecycle(deps)).lifecycle;
+  assertEquals(adopted, []);
+  assertEquals([view?.state, view?.adopted], ["approved", undefined]);
+});
+
+Deno.test("modelGet: a lifecycle without adopt never calls the adopter", async () => {
+  const { deps, adopted, reads } = adoptingDeps(undefined, {}, {
+    kind: "adopted",
+    state: "in_review",
+  });
+  const view = (await getLifecycle(deps)).lifecycle;
+  assertEquals(adopted, []);
+  assertEquals(reads.length, 1);
+  assertEquals([view?.state, view?.adopted], ["draft", undefined]);
 });
