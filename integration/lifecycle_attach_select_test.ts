@@ -90,7 +90,6 @@ export const model = {
 `;
 }
 
-/** two states named after the owner, so each attacher's lifecycle is told apart */
 function attachSource(
   types: string | string[],
   select?: { name?: string; tags?: Record<string, string> },
@@ -652,6 +651,79 @@ Deno.test("lifecycle select: each definition adopts its starting state through t
         (await run(repo, "staging-a", "approve"))?.code,
         "wrong_state",
       );
+    },
+  );
+});
+
+Deno.test("lifecycle select: a failed attacher whose method schema holds a nested type list still refuses its own type, not the nested names", async () => {
+  await withSelectRepo(
+    (a) => ({
+      "attach.ts": `throw new Error("broken at import");\n` +
+        attachSource(a).replace(
+          "lifecycle: {",
+          `methods: [{ go: { description: "x", schema: { type: ["string", "null"] }, arguments: globalThis.__swamp_zod.z.object({}), execute: async () => ({ dataHandles: [] }) } }],\n  lifecycle: {`,
+        ),
+    }),
+    [["one", 0, {}]],
+    async (repo) => {
+      await openCommand(repo);
+      const refused = await run(repo, "one", "approve");
+      assertEquals(refused?.code, "lifecycle_invalid");
+      assertStringIncludes(refused!.message, "failed to load");
+    },
+  );
+});
+
+Deno.test("lifecycle select: a list attacher removed and restored in a long-lived process gates its second type again", async () => {
+  await withSelectRepo(
+    (a, b) => ({ "attach.ts": attachSource([a, b]) }),
+    [["one", 0, {}], ["two", 1, {}]],
+    async (repo) => {
+      for (const name of ["one", "two"]) {
+        assertEquals((await run(repo, name, "approve"))?.code, "wrong_state");
+      }
+      const attachPath = join(repo.modelsDir, "attach.ts");
+      const attach = await Deno.readTextFile(attachPath);
+      const row = repo.catalog.findByKind("extension")[0];
+      // as serve reload does: the row names only the first listed type
+      const removed = (path: string) => path.endsWith("attach.ts");
+      await Deno.remove(attachPath);
+      repo.catalog.removeBySourcePath(row.source_path);
+      modelRegistry.setExpectedLifecycleAttachers([]);
+      detachExtensionSources(repo.types[0].normalized, removed);
+
+      // the same file comes back unchanged, with its row
+      await Deno.writeTextFile(attachPath, attach);
+      repo.catalog.upsert(row);
+      const loader = new ExtensionLoader(
+        stubDenoRuntime,
+        modelKindAdapter,
+        repo.dir,
+        undefined,
+        new ExtensionRepository({
+          catalog: repo.catalog,
+          lockfileRepository: await LockfileRepository.create(
+            repo.lockfilePath,
+          ),
+          repoRoot: repo.dir,
+        }),
+      );
+      loader.refreshLifecycleAttachers();
+      // only the second type attaches, so a stale mark on it would skip the file
+      await loader.attachPendingExtensionsForType(repo.types[1].normalized);
+      assertEquals((await run(repo, "two", "approve"))?.code, "wrong_state");
+    },
+  );
+});
+
+Deno.test("lifecycle select: a list with a malformed later type attaches to none of its types", async () => {
+  await withSelectRepo(
+    (a) => ({ "attach.ts": attachSource([a, " "]) }),
+    [["one", 0, {}]],
+    async (repo) => {
+      const refused = await run(repo, "one", "approve");
+      assertEquals(refused?.code, "lifecycle_invalid");
+      assertStringIncludes(refused!.message, "failed to load");
     },
   );
 });

@@ -544,10 +544,11 @@ export class ExtensionLoader {
         owner: this.lifecycleOwnerOf(sourcePath),
       });
     };
-    const targetsOf = (source: string, fallback: string) => {
-      const listed = adapter.lifecycleTargets?.(source) ?? [];
-      return listed.length > 0 ? listed : [fallback];
-    };
+    // the row's own type is always expected, so a list the static read gets
+    // wrong refuses more, never less
+    const targetsOf = (source: string, fallback: string) => [
+      ...new Set([fallback, ...(adapter.lifecycleTargets?.(source) ?? [])]),
+    ];
     const flags = catalog.lifecycleAttachmentFlags(kind);
     const storedTargets = catalog.lifecycleAttachmentTargets(kind);
     for (const row of catalog.findByKind(kind)) {
@@ -579,7 +580,7 @@ export class ExtensionLoader {
         }
       }
       if (!attaches) continue;
-      for (const listed of targets.length > 0 ? targets : [target]) {
+      for (const listed of new Set([target, ...targets])) {
         expect(row.source_path, listed);
       }
     }

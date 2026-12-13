@@ -1806,3 +1806,25 @@ Deno.test("modelKindAdapter.attachesLifecycle: any lifecycle key of an extension
     false,
   );
 });
+
+Deno.test("modelKindAdapter.lifecycleTargets: only the export's own type key is read, never a type list nested in a schema", () => {
+  const targets = modelKindAdapter.lifecycleTargets!;
+  assertEquals(
+    targets(
+      `export const extension = {\n  methods: [{ go: { schema: { type: ["string", "null"] } } }],\n  type: "@test/real",\n  lifecycle: {},\n};\n`,
+    ),
+    ["@test/real"],
+  );
+  assertEquals(
+    targets(
+      `export const extension = {\n  type: ["@test/a", "@test/b"],\n  lifecycle: {},\n};\n`,
+    ),
+    ["@test/a", "@test/b"],
+  );
+  assertEquals(
+    targets(
+      `export const extension = {\n  type: types,\n  lifecycle: {},\n};\n`,
+    ),
+    [],
+  );
+});

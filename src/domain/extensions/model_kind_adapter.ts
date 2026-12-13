@@ -250,6 +250,14 @@ export function detachExtensionSources(
     }
   }
 
+  // a source listing several types was marked attached on each of them
+  for (const [type, paths] of attachedExtensions) {
+    if (type === typeNormalized) continue;
+    for (const sourcePath of [...paths.keys()]) {
+      if (isRemoved(sourcePath)) paths.delete(sourcePath);
+    }
+  }
+
   const attached = attachedExtensions.get(typeNormalized);
   if (attached) {
     for (const sourcePath of [...attached.keys()]) {
@@ -380,13 +388,21 @@ function recordCollision(
 
 /** the keys of the object literal a declaration assigns, read past comments and strings */
 function topLevelObjectKeys(source: string, declaration: number): string[] {
+  return topLevelObjectEntries(source, declaration).map((entry) => entry.name);
+}
+
+/** each top-level key and the offset just past it, read past comments and strings */
+function topLevelObjectEntries(
+  source: string,
+  declaration: number,
+): Array<{ name: string; end: number }> {
   const code = stripCommentsAndStrings(source);
   const assign = code.indexOf("=", declaration);
   if (assign === -1) return [];
   const open = code.indexOf("{", assign);
   // an export assigned a name declared elsewhere cannot be read statically
   if (open === -1 || code.slice(assign, open).includes(";")) return [];
-  const keys: string[] = [];
+  const keys: Array<{ name: string; end: number }> = [];
   let depth = 0;
   let expectKey = false;
   for (let i = open; i < code.length; i++) {
@@ -413,13 +429,39 @@ function topLevelObjectKeys(source: string, declaration: number): string[] {
     expectKey = false;
     if (quote === '"' || quote === "'") {
       const end = source.indexOf(quote, i + 1);
-      if (end !== -1) keys.push(source.slice(i + 1, end));
+      if (end !== -1) {
+        keys.push({ name: source.slice(i + 1, end), end: end + 1 });
+      }
       continue;
     }
     const name = /^[A-Za-z_$][\w$]*/.exec(code.slice(i));
-    if (name) keys.push(name[0]);
+    if (name) keys.push({ name: name[0], end: i + name[0].length });
   }
   return keys;
+}
+
+/** the type names a top-level type key holds as a literal string or list */
+function topLevelTypeNames(source: string, declaration: number): string[] {
+  const entry = topLevelObjectEntries(source, declaration).find((e) =>
+    e.name === "type"
+  );
+  if (entry === undefined) return [];
+  const code = stripCommentsAndStrings(source);
+  const colon = /^\s*:/.exec(code.slice(entry.end));
+  if (colon === null) return [];
+  // a string is blanked in code, so whitespace is skipped in the source
+  let at = entry.end + colon[0].length;
+  while (at < source.length && /\s/.test(source[at])) at++;
+  const quoted = (text: string) =>
+    [...text.matchAll(/"([^"]+)"|'([^']+)'/g)].map((m) => m[1] ?? m[2]);
+  if (code[at] === "[") {
+    const close = code.indexOf("]", at);
+    return close === -1 ? [] : quoted(source.slice(at, close + 1));
+  }
+  const quote = source[at];
+  if (quote !== '"' && quote !== "'") return [];
+  const end = source.indexOf(quote, at + 1);
+  return end === -1 ? [] : [source.slice(at + 1, end)];
 }
 
 /**
@@ -523,6 +565,8 @@ function attachLifecycleToTypes(
     });
     return;
   }
+  // every name is checked before any is attached, so a refusal leaves none
+  const typeKeys: string[] = [];
   for (const type of types) {
     if (isControlPlaneModelType(type)) {
       result.failed.push({
@@ -531,9 +575,14 @@ function attachLifecycleToTypes(
       });
       return;
     }
+    try {
+      typeKeys.push(ModelType.create(type).normalized);
+    } catch (error) {
+      result.failed.push({ file, error: String(error) });
+      return;
+    }
   }
-  for (const type of types) {
-    const typeKey = ModelType.create(type).normalized;
+  for (const typeKey of typeKeys) {
     recordLifecycleAttachment(
       typeKey,
       ext.lifecycle,
@@ -1155,19 +1204,14 @@ export const modelKindAdapter: KindAdapter = {
 
   // every type an extension's literal type lists, or its one type
   lifecycleTargets(source: string): string[] {
-    const declaration = sourceFromExportDeclaration(
+    const offset = findExportDeclaration(
       source,
       /export\s+const\s+extension\s*[=:]/,
     );
-    if (declaration === null) return [];
-    const list = declaration.match(/\btype\s*:\s*\[([^\]]*)\]/);
-    const quoted = list
-      ? [...list[1].matchAll(/["']([^"']+)["']/g)].map((m) => m[1])
-      : [declaration.match(/\btype\s*:\s*["']([^"']+)["']/)?.[1]].filter(
-        (t): t is string => t !== undefined,
-      );
+    if (offset === -1) return [];
     const targets: string[] = [];
-    for (const type of quoted) {
+    // only the export's own type key: a nested type in a schema is not a target
+    for (const type of topLevelTypeNames(source, offset)) {
       try {
         targets.push(ModelType.create(type).normalized);
       } catch {

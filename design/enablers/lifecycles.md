@@ -224,11 +224,12 @@ An extension can attach a lifecycle to a type it does not own through
 `methods` is optional, so an extension can attach only a lifecycle.
 
 Its `type` may be a list of exact types: the lifecycle attaches to each. No
-patterns: a type is loaded only when it is named. A list is refused with
-methods, checks or resources, which take a single type. The catalog files the
-extension under its first type and records the whole list in
+patterns: a type is loaded only when it is named. A list is refused without a
+lifecycle, or with methods, checks or resources, which take a single type. The
+catalog files the extension under its first type and records the whole list in
 `lifecycle_targets`, read with the flag; every listed type expects it, and
-loading any of them loads it.
+loading any of them loads it. Only the export's own `type` key is read, and the
+type the row is filed under is always expected, so a misread fails closed.
 
 An optional `select`, beside `lifecycle`, chooses definitions: `name`, a pattern
 with the rules of access grants (exact, `*`, or a trailing `*` prefix), and
