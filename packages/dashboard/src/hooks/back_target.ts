@@ -88,10 +88,14 @@ export interface BackTarget {
 /**
  * An item page reached in-app goes back to where it was opened; one visited
  * directly offers its owner instead, named so the reader knows where it goes.
+ * A behavior page is opened from runs as well as its list, so in-app it too
+ * goes back to where it was opened.
  */
 export function backTarget(detail: DetailView, inApp: boolean): BackTarget {
   const parent = parentOf(detail);
-  if (inApp && parent) return { history: true, label: "Back", parent };
+  if (inApp && (parent || detail?.kind === "model")) {
+    return { history: true, label: "Back", parent };
+  }
   switch (parent?.kind) {
     case "model":
       return { history: false, label: `Go to ${parent.modelName}`, parent };

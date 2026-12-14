@@ -217,3 +217,28 @@ Deno.test("RunStatusIcon: names the status unless told not to", () => {
     'aria-hidden="true"',
   );
 });
+
+Deno.test("RunGraph: a job's description is in its title and label, not its box", () => {
+  const html = renderToStaticMarkup(
+    <RunGraph
+      graph={buildRunGraph(
+        {
+          status: "succeeded",
+          jobs: [{
+            name: "pr",
+            status: "succeeded",
+            steps: [{ name: "pr", status: "succeeded" }],
+          }],
+        },
+        { jobs: [{ name: "pr", description: "Fetch GitHub PR overview" }] },
+      )}
+      selected={null}
+      onSelect={() => {}}
+      now={now}
+      onNavigate={() => {}}
+    />,
+  );
+  assertStringIncludes(html, 'title="pr\nFetch GitHub PR overview"');
+  assertStringIncludes(html, 'aria-label="pr, Fetch GitHub PR overview, ');
+  assertStringIncludes(html, '<span class="rg-node-name">pr</span>');
+});

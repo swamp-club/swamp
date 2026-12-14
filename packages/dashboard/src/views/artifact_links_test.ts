@@ -21,6 +21,7 @@ import { assertEquals } from "@std/assert";
 import {
   behaviorFilterOptions,
   dataRowLink,
+  displayDataName,
   isWorkflowOwned,
   partitionModelData,
   stepArtifactLink,
@@ -43,7 +44,7 @@ Deno.test("stepArtifactLink: model data links to its owner's exact version", () 
       tags: { type: "resource", modelName: "incidents" },
     }),
     {
-      label: "state v7",
+      label: "state · v7",
       to: {
         view: "models",
         detail: {
@@ -123,7 +124,7 @@ Deno.test("stepArtifactLink: a report whose own name ends in json is kept", () =
 Deno.test("stepArtifactLink: no owner or workflow scope gives a plain label", () => {
   assertEquals(
     stepArtifactLink({ dataId: "x", name: "out", version: 2, tags: {} }),
-    { label: "out v2", to: null },
+    { label: "out · v2", to: null },
   );
   assertEquals(
     stepArtifactLink({
@@ -255,5 +256,45 @@ Deno.test("partitionModelData: reports by name and variant, JSON halves hidden",
     modelName: "collector",
     reportName: "@acme/cost",
     variant: "eu",
+  });
+});
+
+Deno.test("displayDataName: decodes percent-escapes for display", () => {
+  assertEquals(displayDataName("example%2Fshop"), "example/shop");
+  assertEquals(displayDataName("plain-name"), "plain-name");
+});
+
+Deno.test("displayDataName: a malformed escape shows the raw name", () => {
+  assertEquals(displayDataName("bad%E0%A4%A"), "bad%E0%A4%A");
+  assertEquals(displayDataName("100%"), "100%");
+});
+
+Deno.test("displayDataName: a name that decodes to control or bidi characters stays raw", () => {
+  assertEquals(displayDataName("evil%E2%80%AEtxt.exe"), "evil%E2%80%AEtxt.exe");
+  assertEquals(displayDataName("line%0Abreak"), "line%0Abreak");
+  assertEquals(displayDataName("a%E2%81%A0b"), "a%E2%81%A0b");
+  assertEquals(displayDataName("a%E1%A0%8Eb"), "a%E1%A0%8Eb");
+  assertEquals(displayDataName("a%C2%ADb"), "a%C2%ADb");
+  assertEquals(displayDataName("a%F3%A0%80%81b"), "a%F3%A0%80%81b");
+  assertEquals(displayDataName("a%EF%B8%8Fb"), "a%EF%B8%8Fb");
+  assertEquals(displayDataName("caf%C3%A9"), "café");
+});
+
+Deno.test("stepArtifactLink: an escaped name reads decoded but links by its raw name", () => {
+  const link = stepArtifactLink({
+    dataId: "d",
+    name: "example%2Fshop",
+    version: 3,
+    tags: { modelName: "shop" },
+  });
+  assertEquals(link?.label, "example/shop · v3");
+  assertEquals(link?.to, {
+    view: "models",
+    detail: {
+      kind: "data",
+      modelName: "shop",
+      dataName: "example%2Fshop",
+      version: 3,
+    },
   });
 });

@@ -165,7 +165,7 @@ Deno.test("layoutDiagram: boxes never overlap and stay inside the canvas", () =>
 });
 
 Deno.test("layoutDiagram: caps each group and adds a '+N more' toggle", () => {
-  const l = layoutDiagram(spec({ arguments: 2, outputs: 20 }), {
+  const l = layoutDiagram(spec({ arguments: 2, outputs: 20, reports: 2 }), {
     orientation: "horizontal",
     maxPerGroup: 6,
   });
@@ -173,6 +173,25 @@ Deno.test("layoutDiagram: caps each group and adds a '+N more' toggle", () => {
   assertEquals(l.toggles.length, 1);
   assertEquals(l.toggles[0].label, "+15 more");
   assertEquals(l.toggles[0].expanded, false);
+});
+
+Deno.test("layoutDiagram: a group alone on its side gets the room of two", () => {
+  const l = layoutDiagram(spec({ arguments: 2, outputs: 20 }), {
+    orientation: "horizontal",
+    maxPerGroup: 6,
+  });
+  assertEquals(l.boxes.filter((b) => b.group === "outputs").length, 11);
+  assertEquals(l.toggles[0].label, "+9 more");
+});
+
+Deno.test("layoutDiagram: saved items get a wider column than inputs", () => {
+  const l = layoutDiagram(spec({ arguments: 1, outputs: 1 }), {
+    orientation: "horizontal",
+  });
+  const arg = l.boxes.find((b) => b.group === "arguments")!;
+  const out = l.boxes.find((b) => b.group === "outputs")!;
+  assert(out.w > arg.w, "the output column is wider");
+  assert(out.x + out.w <= l.width, "and still inside the diagram");
 });
 
 Deno.test("layoutDiagram: an expanded group shows every box and 'Show fewer'", () => {

@@ -910,6 +910,15 @@ a.rd-hop:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+.rj-desc {
+  margin: 4px 0 0;
+  font-size: 0.8rem;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.rj-list-job > .rj-desc {
+  margin: 0 16px 4px;
+}
 .rj-sub {
   display: flex;
   flex-wrap: wrap;
@@ -1101,6 +1110,31 @@ a.rd-hop:focus-visible {
   color: var(--text-3);
   overflow-wrap: anywhere;
 }
+.rs-step-desc {
+  margin-top: 2px;
+  font-size: 0.76rem;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.rs-step-what-label {
+  font-weight: 600;
+  color: var(--text-3);
+}
+.rs-step-what a {
+  color: var(--accent);
+  text-decoration: none;
+}
+.rs-step-what a:hover {
+  text-decoration: underline;
+}
+.rs-step-what code {
+  font-family: var(--font-mono);
+  color: var(--text-2);
+}
 .rs-error {
   margin: 6px 0 0;
   padding: 6px 10px;
@@ -1173,13 +1207,24 @@ a.rs-chip:focus-visible {
   background: var(--surface-inset);
   border-color: transparent;
 }
-.rs-chip-kind {
+.rs-produced {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 8px;
+}
+.rs-produced .rs-artifacts {
+  margin-top: 0;
+  min-width: 0;
+}
+.rs-produced-label {
+  flex: none;
   font-family: var(--font-body);
-  font-size: 0.58rem;
+  font-size: 0.62rem;
   font-weight: 700;
   letter-spacing: 0.05em;
   text-transform: uppercase;
-  color: var(--accent);
+  color: var(--text-3);
 }
 .rs-outputs {
   margin-top: 8px;
@@ -1195,6 +1240,14 @@ a.rs-chip:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: calc(3px * var(--radius-scale));
+}
+.rs-output-preview {
+  color: var(--text-3);
+  font-weight: 400;
+}
+.rs-output-view {
+  color: var(--accent);
+  font-weight: 500;
 }
 .rs-outputs .code-block {
   margin-top: 6px;

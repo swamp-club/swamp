@@ -70,6 +70,21 @@ Deno.test("backTarget: a page with no parent never steps back through history", 
   );
 });
 
+Deno.test("backTarget: a behavior page opened in-app, such as from a run step, steps back through history", () => {
+  assertEquals(backTarget({ kind: "model", modelName: "gh" }, true), {
+    history: true,
+    label: "Back",
+    parent: null,
+  });
+});
+
+Deno.test("backTarget: a behavior page visited directly goes to the Behaviors list", () => {
+  assertEquals(
+    backTarget({ kind: "model", modelName: "gh" }, false),
+    { history: false, label: "Back", parent: null },
+  );
+});
+
 Deno.test("cameInApp: only the marker an in-app push writes counts", () => {
   assertEquals(cameInApp({ inApp: true }), true);
   assertEquals(cameInApp({ inApp: true, runDrawer: true }), true);

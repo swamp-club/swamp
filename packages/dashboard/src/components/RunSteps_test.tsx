@@ -23,10 +23,18 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   type ApprovalInfo,
+  behaviorHref,
+  type JobRun,
+  outputPreview,
+  RunJobList,
+  RunJobPanel,
   skipReasonText,
   type StepContext,
   StepList,
+  type StepRun,
 } from "./RunSteps.tsx";
+import { indexDefinition } from "./step_definition.ts";
+import { buildRunGraph } from "./run_graph_model.ts";
 
 const DECIDED_AT = "2026-11-12T15:00:00.000Z";
 
@@ -45,6 +53,7 @@ function note(approval: ApprovalInfo): string {
         status: approval.status === "approved" ? "succeeded" : "failed",
         approval,
       }]}
+      jobName="review"
       ctx={ctx}
     />,
   );
@@ -138,5 +147,148 @@ Deno.test("skipReasonText: a guard skip recorded without a result shows only the
   assertEquals(
     skipReasonText({ kind: "guarded", expression: "x < 0.5" }),
     "Skipped by its guard: x < 0.5",
+  );
+});
+
+const prDefinition = {
+  jobs: [{
+    name: "pr",
+    description: "Fetch GitHub PR overview",
+    steps: [{
+      name: "pr",
+      description: "Read the description, checks and commit IDs.",
+      task: {
+        type: "model_method",
+        modelIdOrName: "github-pr",
+        methodName: "get_pull_request_context",
+        inputs: { repo: "${{ inputs.repo }}", number: "${{ inputs.pr }}" },
+      },
+    }],
+  }],
+};
+
+const prStep: StepRun = { name: "pr", status: "succeeded" };
+
+function steps(step: StepRun, definition: unknown = prDefinition): string {
+  return renderToStaticMarkup(
+    <StepList
+      steps={[step]}
+      jobName="pr"
+      ctx={{
+        ...ctx,
+        definition: indexDefinition(
+          definition as Parameters<typeof indexDefinition>[0],
+        ),
+      }}
+    />,
+  );
+}
+
+Deno.test("StepList: a step shows its description, behavior, method and input names", () => {
+  const html = steps(prStep);
+  assertStringIncludes(
+    html,
+    '<div class="rs-step-desc">Read the description, checks and commit IDs.</div>',
+  );
+  assertStringIncludes(
+    html,
+    `href="${behaviorHref("github-pr", "get_pull_request_context")}"`,
+  );
+  assertStringIncludes(html, "<code>get_pull_request_context</code>");
+  assertStringIncludes(html, ">repo, number</span>");
+  assert(!html.includes("inputs.repo"), "input values stay out of the panel");
+});
+
+Deno.test("behaviorHref: opens the behavior page on the method's details", () => {
+  assertEquals(
+    behaviorHref("github-pr", "get_pull_request_context"),
+    "/dashboard/behaviors/github-pr?inspect=method%3Aget_pull_request_context",
+  );
+  assertEquals(behaviorHref("github-pr"), "/dashboard/behaviors/github-pr");
+});
+
+Deno.test("StepList: without a definition a step reads as before", () => {
+  const html = steps(prStep, null);
+  assert(!html.includes("rs-step-desc"));
+  assert(!html.includes("rs-step-what"));
+});
+
+Deno.test("StepList: what a step produced is labelled output, saved and report", () => {
+  const html = steps({
+    ...prStep,
+    outputs: { url: "u", number: 7, title: "t", head: "h", base: "b" },
+    dataArtifacts: [
+      {
+        dataId: "d1",
+        name: "pull%2Frequest",
+        version: 1,
+        tags: { modelName: "github-pr" },
+      },
+      {
+        dataId: "r1",
+        name: "report-swamp-method-summary",
+        version: 4,
+        tags: {
+          type: "report",
+          reportName: "@swamp/method-summary",
+          reportScope: "method",
+          modelName: "github-pr",
+          methodName: "get_pull_request_context",
+        },
+      },
+    ],
+  });
+  assertStringIncludes(html, ">Step output</span>");
+  assertStringIncludes(html, "{ url, number, title, head, … }");
+  assertStringIncludes(html, ">View JSON</span>");
+  assertStringIncludes(html, ">Saved</span>");
+  assertStringIncludes(html, ">pull/request · v1</a>");
+  assertStringIncludes(html, 'title="Open pull%2Frequest v1"');
+  assertStringIncludes(html, ">Step report</span>");
+  assertStringIncludes(html, ">@swamp/method-summary</a>");
+  assert(!html.includes(">Outputs<"), "the old label is gone");
+});
+
+Deno.test("outputPreview: lists up to four keys", () => {
+  assertEquals(outputPreview({ a: 1, b: 2 }), "{ a, b }");
+  assertEquals(
+    outputPreview({ a: 1, b: 2, c: 3, d: 4, e: 5 }),
+    "{ a, b, c, d, … }",
+  );
+});
+
+const prJob: JobRun = { name: "pr", status: "succeeded", steps: [prStep] };
+const prGraph = buildRunGraph(
+  { status: "succeeded", jobs: [prJob] },
+  prDefinition,
+);
+
+Deno.test("RunJobPanel: the job keeps its name as heading and shows its description", () => {
+  const html = renderToStaticMarkup(
+    <RunJobPanel
+      job={prJob}
+      graph={prGraph}
+      ctx={{ ...ctx, definition: indexDefinition(prDefinition) }}
+      onClose={() => {}}
+    />,
+  );
+  assertStringIncludes(html, ">pr</h2>");
+  assertStringIncludes(
+    html,
+    '<p class="rj-desc">Fetch GitHub PR overview</p>',
+  );
+});
+
+Deno.test("RunJobList: each job shows its description", () => {
+  const html = renderToStaticMarkup(
+    <RunJobList
+      jobs={[prJob]}
+      graph={prGraph}
+      ctx={{ ...ctx, definition: indexDefinition(prDefinition) }}
+    />,
+  );
+  assertStringIncludes(
+    html,
+    '<p class="rj-desc">Fetch GitHub PR overview</p>',
   );
 });

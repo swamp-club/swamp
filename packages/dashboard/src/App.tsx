@@ -391,7 +391,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
           ? (
             <ModelDetail
               modelName={detail.modelName}
-              onBack={closeDetail}
+              onBack={goUp}
             />
           )
           : (
