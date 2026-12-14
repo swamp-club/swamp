@@ -22,7 +22,8 @@ What does the user need?
 │   └── Workflow — see design/primitives/workflows.md
 │       ├── Steps are all behavior methods? → workflow with behavior steps
 │       ├── Mix of behaviors and scripts? → workflow with mixed step types
-│       └── Need to nest workflows? → see references/workflow/references/nested-workflows.md
+│       ├── Need to nest workflows? → see references/workflow/references/nested-workflows.md
+│       └── How to split the work into steps? → see references/workflow/references/design.md
 │
 ├── Analyze or summarize execution results
 │   └── Report — see design/enablers/reports.md

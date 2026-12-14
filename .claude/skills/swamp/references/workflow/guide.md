@@ -18,8 +18,27 @@ machine-readable output.
   runs a behavior method doing it in code, and read its output (see
   [joins.md](../data/references/joins.md)).
 
-Correct flow: `swamp workflow create <name> --json` → edit the YAML → validate →
-run.
+Correct flow: sketch the stages → `swamp workflow create <name> --json` → edit
+the YAML → validate → run.
+
+## Design Before You Build
+
+A workflow whose single method or LLM prompt does all the work runs, but leaves
+nothing to inspect, retry or check along the way. When the work has more than
+one stage:
+
+- Sketch the stages (read, decide, check, act) and what each produces first.
+- Keep deterministic work and LLM reasoning in separate steps; an LLM step
+  records what it decided and why.
+- Give each stage someone would want to read, retry or stop on its own step and
+  data.
+- Keep order, fan-out, conditions, `assert` checks and approvals in the YAML,
+  not inside a method.
+- Don't split further than that: a single action stays one step.
+
+Before calling the workflow done, run the review checklist in
+[references/design.md](references/design.md), which also has a poorly and a well
+decomposed worked example.
 
 ## Skill boundary
 
