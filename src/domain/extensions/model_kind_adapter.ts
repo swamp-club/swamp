@@ -388,6 +388,15 @@ function recordCollision(
   if (winner !== null) state.losers.delete(winner);
 }
 
+/** a property write or Object.assign on the export may add keys the literal lacks; an alias is not seen */
+function writesAfterDeclaration(source: string, name: string): boolean {
+  const code = stripCommentsAndStrings(source);
+  return new RegExp(
+    `(?<![.\\w$])${name}\\s*(?:\\.\\s*[A-Za-z_$][\\w$]*|\\[[^\\]]*\\])\\s*=(?!=)` +
+      `|Object\\.(?:assign|defineProperty|defineProperties)\\(\\s*${name}\\b`,
+  ).test(code);
+}
+
 /**
  * the keys topLevelObjectEntries reads, and whether some key cannot be read:
  * a spread, a computed key, or an export that is not an object literal
@@ -1247,14 +1256,25 @@ export const modelKindAdapter: KindAdapter = {
   },
 
   declaresLifecycle(source: string): LifecycleDeclaration {
-    const offset = findExportDeclaration(
-      source,
-      /export\s+const\s+(?:model|behavior)\s*[=:]/,
-    );
+    // the export primaryExport reads: model, else behavior in a file that is
+    // not an add-on, so an unrelated behavior beside a model is ignored
+    let name = "model";
+    let offset = findExportDeclaration(source, /export\s+const\s+model\s*[=:]/);
+    if (
+      offset === -1 &&
+      !declaresExport(source, /export\s+const\s+extension\s*[=:]/)
+    ) {
+      name = "behavior";
+      offset = findExportDeclaration(
+        source,
+        /export\s+const\s+behavior\s*[=:]/,
+      );
+    }
     if (offset === -1) return "none";
     const shape = topLevelObjectShape(source, offset);
     if (shape.keys.some((key) => key.name === "lifecycle")) return "declares";
-    return shape.opaque ? "unknown" : "none";
+    if (shape.opaque || writesAfterDeclaration(source, name)) return "unknown";
+    return "none";
   },
 
   // every type an extension's literal type lists, or its one type

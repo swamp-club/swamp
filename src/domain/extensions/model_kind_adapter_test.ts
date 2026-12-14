@@ -2072,3 +2072,80 @@ Deno.test("modelKindAdapter.declaresLifecycle: a spread, a computed key or a non
     "declares",
   );
 });
+
+Deno.test("modelKindAdapter.declaresLifecycle: a model export is read even when an unrelated behavior export comes first", () => {
+  const declares = modelKindAdapter.declaresLifecycle!;
+  assertEquals(
+    declares(
+      `export const behavior = { mode: "retry" };\nexport const model = { type: "@a/b", lifecycle: {} };`,
+    ),
+    "declares",
+  );
+  assertEquals(
+    declares(
+      `export const behavior = { type: "@a/b", lifecycle: {} };\nexport const extension = { type: "@a/c" };`,
+    ),
+    "none",
+  );
+});
+
+Deno.test("modelKindAdapter.declaresLifecycle: a later write to the exported object is unknown, and another object's write is not", () => {
+  const declares = modelKindAdapter.declaresLifecycle!;
+  const literal = `export const model = { type: "@a/b", methods: {} };\n`;
+  for (
+    const write of [
+      `model.lifecycle = shared;`,
+      `model["lifecycle"] = shared;`,
+      `Object.assign(model, { lifecycle: shared });`,
+      `Object.defineProperty(model, "lifecycle", { value: shared });`,
+    ]
+  ) {
+    assertEquals(declares(literal + write), "unknown", write);
+  }
+  assertEquals(
+    declares(
+      `export const behavior = { type: "@a/b", methods: {} };\nbehavior.lifecycle = shared;`,
+    ),
+    "unknown",
+  );
+  for (
+    const other of [
+      `ctx.model.state = 1;`,
+      `if (model.type == "x") {}`,
+      `// model.lifecycle = shared;`,
+      `const note = "model.lifecycle = x";`,
+    ]
+  ) {
+    assertEquals(declares(literal + other), "none", other);
+  }
+});
+
+Deno.test("modelKindAdapter.declaresLifecycle: reads the export extractTypeFromSource types the row from", () => {
+  const lc = `lifecycle: {}`;
+  const cases: Array<[string, string | null]> = [
+    [
+      `export const behavior = { mode: "r" };\nexport const model = { type: "@a/m", ${lc}, methods: {} };`,
+      "@a/m",
+    ],
+    [
+      `export const model = { type: "@a/m", ${lc}, methods: {} };\nexport const behavior = { mode: "r" };`,
+      "@a/m",
+    ],
+    [
+      `export const behavior = { type: "@a/b", ${lc}, methods: { m: {} } };`,
+      "@a/b",
+    ],
+  ];
+  for (const [source, type] of cases) {
+    assertEquals(
+      modelKindAdapter.extractTypeFromSource(source)?.typeNormalized ?? null,
+      type,
+      source,
+    );
+    assertEquals(
+      modelKindAdapter.declaresLifecycle!(source),
+      "declares",
+      source,
+    );
+  }
+});
