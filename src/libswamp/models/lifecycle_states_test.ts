@@ -1,0 +1,260 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals } from "@std/assert";
+import { ensureDir } from "@std/fs";
+import { join } from "@std/path";
+import { z } from "zod";
+import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
+import { FileSystemUnifiedDataRepository } from "../../infrastructure/persistence/unified_data_repository.ts";
+import { DataQueryService } from "../../domain/data/data_query_service.ts";
+import { Definition } from "../../domain/definitions/definition.ts";
+import type { LifecycleDefinition } from "../../domain/models/lifecycle.ts";
+import {
+  writeLifecycleIntent,
+  writeLifecycleRecord,
+} from "../../domain/models/lifecycle_store.ts";
+import { modelRegistry } from "../../domain/models/model.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
+import {
+  type BehaviorLifecycleState,
+  createLifecycleStatesDeps,
+  type LifecycleStatesDefinition,
+  lookUpLifecycleStates,
+} from "./lifecycle_states.ts";
+
+const LIFECYCLE: LifecycleDefinition = {
+  states: ["draft", "review", "done"],
+  initial: "draft",
+  final: ["done"],
+  transitions: {
+    submit: { from: ["draft"], to: "review" },
+    finish: { from: ["review"], to: "done" },
+  },
+};
+
+function newType(label: string): ModelType {
+  return ModelType.create(
+    `@test/state-${label}-${crypto.randomUUID().slice(0, 8)}`,
+  );
+}
+
+function register(type: ModelType, lifecycle?: LifecycleDefinition): void {
+  withMockedEnv({}, () =>
+    modelRegistry.register({
+      type,
+      version: "2026.12.14.1",
+      methods: {
+        submit: {
+          description: "Submit",
+          arguments: z.object({}),
+          execute: () => Promise.resolve({}),
+        },
+      },
+      ...(lifecycle ? { lifecycle } : {}),
+    }));
+}
+
+interface World {
+  states(
+    states: string[],
+    adopt?: boolean,
+  ): Promise<Record<string, BehaviorLifecycleState>>;
+}
+
+/** every state class in one repo; ids are mapped back to names */
+async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
+  const repoDir = await Deno.makeTempDir({ prefix: "swamp-state-search-" });
+  const own = newType("own");
+  const plain = newType("plain");
+  const attached = newType("attached");
+  const refused = newType("refused");
+  const adopting = newType("adopt");
+  register(own, LIFECYCLE);
+  register(plain);
+  register(attached);
+  register(refused);
+  register(adopting, {
+    ...LIFECYCLE,
+    adopt: (context) => {
+      if (context.behavior.name === "d-adopted") return "review";
+      if (context.behavior.name === "d-broken") throw new Error("no access");
+      return undefined;
+    },
+  });
+  modelRegistry.recordLifecycleAttachment(attached, {
+    sourcePath: "/ext/select.ts",
+    owner: "@test/select",
+    lifecycle: LIFECYCLE,
+    select: { name: "sel-*" },
+  });
+  modelRegistry.recordLifecycleAttachment(refused, {
+    sourcePath: "/ext/bad.ts",
+    owner: "@test/bad",
+    lifecycle: LIFECYCLE,
+    refusal: "it is invalid",
+  });
+  const catalog = new CatalogStore(join(repoDir, "_catalog.db"));
+  try {
+    await ensureDir(join(repoDir, ".swamp", "data"));
+    const dataRepo = new FileSystemUnifiedDataRepository(
+      repoDir,
+      undefined,
+      catalog,
+    );
+    const definitions: LifecycleStatesDefinition[] = [];
+    const names = new Map<string, string>();
+    const add = (type: ModelType, name: string) => {
+      const d = Definition.create({ name });
+      definitions.push({ id: d.id, name, type: type.normalized, tags: {} });
+      names.set(d.id, name);
+      return { repo: dataRepo, type, modelId: d.id };
+    };
+    const record = (
+      key: ReturnType<typeof add>,
+      state: string,
+      owner: string,
+      runId?: string,
+    ) =>
+      writeLifecycleRecord(key, {
+        state,
+        previousState: "draft",
+        method: "submit",
+        lifecycleOwner: owner,
+        transitionedAt: "2026-12-14T00:00:00.000Z",
+        ...(runId ? { runId } : {}),
+      });
+    const intent = (key: ReturnType<typeof add>, runId: string) =>
+      writeLifecycleIntent(key, {
+        runId,
+        method: "finish",
+        from: "review",
+        to: "done",
+        startedAt: "2026-12-14T00:00:00.000Z",
+        settled: false,
+      });
+
+    await record(add(own, "a-review"), "review", own.normalized);
+    add(own, "a-norecord");
+    await record(add(own, "a-owner"), "review", "@test/someone-else");
+    await record(add(own, "a-gone"), "gone", own.normalized);
+    const lost = add(own, "a-lost");
+    await record(lost, "review", own.normalized, "run-1");
+    await intent(lost, "run-2");
+    const answered = add(own, "a-answered");
+    await record(answered, "review", own.normalized, "run-3");
+    await intent(answered, "run-3");
+    await intent(add(own, "a-firstlost"), "run-4");
+    const p = add(plain, "p-plain");
+    await record(p, "review", plain.normalized);
+    add(attached, "sel-1");
+    await record(add(attached, "other-1"), "review", "@test/select");
+    add(attached, "other-2");
+    add(refused, "c-refused");
+    add(adopting, "d-adopted");
+    add(adopting, "d-broken");
+    add(adopting, "d-none");
+
+    const deps = createLifecycleStatesDeps(
+      new DataQueryService(catalog, dataRepo),
+      dataRepo,
+    );
+    await fn({
+      states: async (states, adopt) => {
+        const found = await lookUpLifecycleStates(deps, definitions, {
+          states,
+          ...(adopt === undefined ? {} : { adopt }),
+        });
+        return Object.fromEntries(
+          [...found].map(([id, state]) => [names.get(id)!, state]),
+        );
+      },
+    });
+  } finally {
+    for (const type of [own, plain, attached, refused, adopting]) {
+      modelRegistry.removeLifecycleAttachments(type);
+      modelRegistry.invalidateType(type);
+    }
+    catalog.close();
+    await Deno.remove(repoDir, { recursive: true }).catch((error) => {
+      if (Deno.build.os !== "windows") throw error;
+    });
+  }
+}
+
+Deno.test("lookUpLifecycleStates: a recorded state matches, and an answered intent is not lost", async () => {
+  await withWorld(async (w) => {
+    assertEquals(await w.states(["review"]), {
+      "a-review": { state: "review" },
+      "a-answered": { state: "review" },
+    });
+  });
+});
+
+Deno.test("lookUpLifecycleStates: a behavior with no record is in initial, marked, including an attached lifecycle that selects it", async () => {
+  await withWorld(async (w) => {
+    assertEquals(await w.states(["draft"]), {
+      "a-norecord": { state: "draft", noRecord: true },
+      "sel-1": { state: "draft", noRecord: true },
+      "d-adopted": { state: "draft", noRecord: true },
+      "d-broken": { state: "draft", noRecord: true },
+      "d-none": { state: "draft", noRecord: true },
+    });
+  });
+});
+
+Deno.test("lookUpLifecycleStates: unknown carries each reason, and a lifecycle-less behavior never matches", async () => {
+  await withWorld(async (w) => {
+    assertEquals(await w.states(["unknown"]), {
+      "a-owner": { state: null, reason: "lifecycle_changed" },
+      "a-gone": { state: null, reason: "lifecycle_changed" },
+      "a-lost": { state: null, reason: "lifecycle_transition_lost" },
+      "a-firstlost": { state: null, reason: "lifecycle_transition_lost" },
+      "other-1": { state: null, reason: "not_selected" },
+      "c-refused": { state: null, reason: "lifecycle_invalid" },
+    });
+  });
+});
+
+Deno.test("lookUpLifecycleStates: with adopt, adopt gives a behavior with no record its state, and a failing adopt is unknown", async () => {
+  await withWorld(async (w) => {
+    assertEquals(await w.states(["review", "draft", "unknown"], true), {
+      "a-review": { state: "review" },
+      "a-answered": { state: "review" },
+      "a-norecord": { state: "draft", noRecord: true },
+      "a-owner": { state: null, reason: "lifecycle_changed" },
+      "a-gone": { state: null, reason: "lifecycle_changed" },
+      "a-lost": { state: null, reason: "lifecycle_transition_lost" },
+      "a-firstlost": { state: null, reason: "lifecycle_transition_lost" },
+      "sel-1": { state: "draft", noRecord: true },
+      "other-1": { state: null, reason: "not_selected" },
+      "c-refused": { state: null, reason: "lifecycle_invalid" },
+      "d-adopted": { state: "review", noRecord: true },
+      "d-broken": { state: null, reason: "lifecycle_invalid" },
+      "d-none": { state: "draft", noRecord: true },
+    });
+  });
+});
+
+Deno.test("lookUpLifecycleStates: a state no behavior is in matches nothing", async () => {
+  await withWorld(async (w) => {
+    assertEquals(await w.states(["done"]), {});
+  });
+});

@@ -2504,6 +2504,23 @@
             "value": "<name:string>"
           },
           {
+            "flags": "--state",
+            "description": "Keep only behaviors in these lifecycle states, comma-separated; unknown selects those whose state cannot be determined (experimental)",
+            "required": false,
+            "collect": false,
+            "takesValue": true,
+            "hidden": true,
+            "value": "<states:string>"
+          },
+          {
+            "flags": "--adopt",
+            "description": "With --state, run adopt for behaviors with no lifecycle record, one call each (experimental)",
+            "required": false,
+            "collect": false,
+            "takesValue": false,
+            "hidden": true
+          },
+          {
             "flags": "--server",
             "description": "Run through a 'swamp serve' server (ws:// or http://) instead of locally; no local repo required (env: SWAMP_SERVE_URL or SWAMP_SERVER_URL; in a checkout whose datastore is format 3, only this flag runs it on serve, and the env makes serve its datastore's upstream). For proxy/tunnel pass-through headers see SWAMP_SERVE_EXTRA_HEADERS.",
             "required": false,

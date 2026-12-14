@@ -59,6 +59,14 @@ import {
   createRegisteredWorkspaceNamesLookup,
 } from "../../libswamp/workspace/current_workspace.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
+import {
+  isStateSearchEnabled,
+  STATE_SEARCH_GATE_VARIABLE,
+} from "../../domain/models/state_search_gate.ts";
+import {
+  createLifecycleStatesDeps,
+  lookUpLifecycleStates,
+} from "../../libswamp/models/lifecycle_states.ts";
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import {
   createCrossWorkspaceSearchRenderer,
@@ -171,11 +179,55 @@ async function crossWorkspaceSearchAction(
   );
 }
 
+/** the requested states, or undefined for a search not filtered by state */
+export function stateSearchInput(
+  options: AnyOptions,
+  env: (name: string) => string | undefined,
+  server: string | undefined,
+): { state: string[]; adopt: boolean } | undefined {
+  const state = options.state as string | undefined;
+  const adopt = options.adopt === true;
+  if (state === undefined && !adopt) return undefined;
+  if (!isStateSearchEnabled(env)) {
+    throw new UserError(
+      `--state and --adopt are experimental: set ${STATE_SEARCH_GATE_VARIABLE}=1 to use them.`,
+    );
+  }
+  if (state === undefined) {
+    throw new UserError(
+      "--adopt requires --state, e.g. --state draft --adopt.",
+    );
+  }
+  const states = [
+    ...new Set(state.split(",").map((s) => s.trim()).filter((s) => s !== "")),
+  ];
+  if (states.length === 0) {
+    throw new UserError("--state needs at least one state name.");
+  }
+  if (options.allWorkspaces === true || options.workspace !== undefined) {
+    throw new UserError(
+      "--state cannot be combined with --all-workspaces or --workspace yet: it searches this repo only.",
+    );
+  }
+  // the server may come from SWAMP_SERVE_URL or the repo marker, not only the flag
+  if (server !== undefined) {
+    throw new UserError(
+      "--state cannot be used with a serve connection yet (--server, SWAMP_SERVE_URL or the repo's server address): it searches this repo only.",
+    );
+  }
+  return { state: states, adopt };
+}
+
 export async function modelSearchAction(
   options: AnyOptions,
   query?: string,
   surface: CommandSurface = DEFAULT_COMMAND_SURFACE,
 ): Promise<void> {
+  const stateFilter = stateSearchInput(
+    options,
+    (name) => Deno.env.get(name),
+    resolveServeUrl(options.server as string | undefined),
+  );
   if (options.allWorkspaces === true || options.workspace !== undefined) {
     await crossWorkspaceSearchAction(options, query, surface);
     return;
@@ -225,6 +277,16 @@ export async function modelSearchAction(
     isInternalType: (type: string) => modelRegistry.isInternal(type),
     currentWorkspace: createCurrentWorkspaceLookup(repoDir),
     registeredWorkspaceNames: createRegisteredWorkspaceNamesLookup(),
+    ...(stateFilter === undefined ? {} : {
+      lifecycleStates: (() => {
+        const lifecycleDeps = createLifecycleStatesDeps(
+          repoContext.dataQueryService,
+          repoContext.unifiedDataRepo,
+        );
+        return (definitions, input) =>
+          lookUpLifecycleStates(lifecycleDeps, definitions, input);
+      })(),
+    }),
   };
 
   // The picker filters as the user types, so it gets every definition and
@@ -240,6 +302,7 @@ export async function modelSearchAction(
       query: picker ? undefined : query,
       scopeQuery: query,
       includeInternal,
+      ...(stateFilter ?? {}),
     }),
     renderer.handlers(),
   );
@@ -308,6 +371,16 @@ export function createModelSearchCommand(syntax: CommandSyntax) {
         "--workspace <name:string>",
         "Search this registered workspace instead of this repo (repeatable)",
         { collect: true },
+      )
+      .option(
+        "--state <states:string>",
+        `Keep only ${syntax.surface}s in these lifecycle states, comma-separated; unknown selects those whose state cannot be determined (experimental)`,
+        { hidden: true },
+      )
+      .option(
+        "--adopt",
+        `With --state, run adopt for ${syntax.surface}s with no lifecycle record, one call each (experimental)`,
+        { hidden: true },
       ),
     syntax,
   )).action((options: AnyOptions, query?: string) =>
