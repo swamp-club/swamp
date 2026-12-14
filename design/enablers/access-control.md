@@ -1647,10 +1647,14 @@ action, resource) triple:
    matching deny wins and the request is rejected.
 6. **Evaluate allows**: check each allow's condition, if any. The first matching
    allow wins and the request proceeds.
-7. **Service trigger default**: a `service` principal asking to `run` a
+7. **Service trigger defaults**: a `service` principal asking to `run` a
    `workflow` is allowed (decision grant id `builtin:service-trigger-default`).
-   It covers no other action or resource kind, so it never implies `approve`
-   or `signal`.
+   `service:lifecycle-timer` asking to `run` a behavior's method is allowed too
+   (`builtin:lifecycle-timer-default`), so a lifecycle timer fires with no grant
+   (`src/domain/access/lifecycle_timer_default_grant.ts`). An admin-only type is
+   judged as `admin` on `access`, which neither default covers. They cover no
+   other action or resource kind, so they never imply `approve` or `signal`. A
+   matching deny in step 5 overrides both.
 8. **No match**: if an `admin` grant on `access:*` matches, the request proceeds
    (admin fallback). Otherwise it is denied by default.
 

@@ -230,8 +230,12 @@ the run starts executing, against current policy, so a replayed firing is
 checked again. It allows everything under `authMode: none`, and otherwise asks
 the decision service for the same action on the behavior that a person running
 the method through serve needs. A lookup error refuses
-(`src/serve/trigger_authorizer.ts`). Operators grant the principal like any
-other subject, scoped to the behaviors they choose.
+(`src/serve/trigger_authorizer.ts`). A built-in default lets
+`service:lifecycle-timer` run any behavior's method with no grant, so under
+token auth a timer fires where a person without a grant could not. A deny on
+the principal overrides it, scoped to the behaviors an operator chooses, and an
+admin-only type still needs `admin` on `access`, which the default never covers
+(`builtin:lifecycle-timer-default` in [access control](./access-control.md)).
 
 The run records `initiatedBy` as the service principal and carries runtime tags
 naming the timer and its due time, as scheduled runs carry
