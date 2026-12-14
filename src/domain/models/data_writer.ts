@@ -341,7 +341,6 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
         data,
         { deferred: this.deferred },
       );
-      this.warnSpecReplaced(this.allocated.replacedSpec);
       await Deno.writeFile(this.allocated.contentPath, new Uint8Array());
       this.lineBuffer = [];
     }
@@ -376,7 +375,6 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
       { deferred: this.deferred },
     );
     this.allocated = allocated;
-    this.warnSpecReplaced(allocated.replacedSpec);
 
     try {
       const written = await this.streamContent(
@@ -506,7 +504,6 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
         data,
         { deferred: this.deferred },
       );
-      this.warnSpecReplaced(this.allocated.replacedSpec);
     }
 
     this.pathHandedOut = true;
@@ -539,6 +536,7 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
       );
       this.deferredReceipt = receipt;
       this.finalized = true;
+      this.warnSpecReplaced(this.allocated.replacedSpec);
       return this.buildHandle(this.allocated.version, size);
     }
 
@@ -552,6 +550,7 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
     );
 
     this.finalized = true;
+    this.warnSpecReplaced(this.allocated.replacedSpec);
     // as writeAll reports it: only what was hashed as it was written
     return this.buildHandle(
       this.allocated.version,

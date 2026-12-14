@@ -879,3 +879,27 @@ Deno.test("InMemoryUnifiedDataRepository.findSpecLatestForModelSync: each spec o
   await repo.save(type, "m", specData("server"), content);
   assertEquals(specVersions(), [[5, "server"]]);
 });
+
+Deno.test("InMemoryUnifiedDataRepository.findSpecLatestForModelSync: a deferred version below a later latest is not read", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  const type = ModelType.create("test/type");
+  const content = new TextEncoder().encode("{}");
+  const specVersions = () =>
+    repo.findSpecLatestForModelSync(type, "m").map((d) => [
+      d.version,
+      d.tags["specName"],
+    ]).sort((a, b) => Number(a[0]) - Number(b[0]));
+
+  await repo.save(type, "m", specData("metrics"), content);
+  const receipt = await repo.saveDeferred(
+    type,
+    "m",
+    specData("server"),
+    content,
+  );
+  await repo.save(type, "m", specData("metrics"), content);
+  assertEquals(specVersions(), [[3, "metrics"]]);
+
+  await repo.rollbackVersions([receipt]);
+  assertEquals(specVersions(), [[3, "metrics"]]);
+});

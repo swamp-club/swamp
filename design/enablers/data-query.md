@@ -1060,9 +1060,10 @@ name-wide flag, so a spec-latest row of an overwritten spec carries
 `readModelData`/`queryData`, `data.findBySpec`, serve and MCP queries, and the
 CEL `model.<def>.resource|file.<spec>.<name>` map, which the repositories build
 with `findSpecLatestForModelSync` (the name-wide latest from disk, plus each
-older spec's newest version from the catalog, confirmed on disk). Reads by name
-(`data.latest`, `data get`, `data list`) and the spec-name hints stay name-wide.
-Retention still counts versions per name.
+older spec's newest version from the catalog, used only while the catalog knows
+the name's latest on disk). Reads by name (`data.latest`, `data get`,
+`data list`) and the `data.latest` spec-name hints stay name-wide. Retention
+still counts versions per name.
 
 SQL pushdown must return a superset of matching rows. CEL can only narrow,
 never widen. If a translation is uncertain, the conjunct stays

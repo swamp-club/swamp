@@ -7620,7 +7620,26 @@ Deno.test("createFileWriterFactory: a later run that writes another file spec un
   const lines = runWriter(repo);
   const writer = lines.createFileWriter("log", "x");
   await writer.writeLine("three");
+  assertEquals(lines.warnings(), []);
   await writer.finalize();
   assertEquals(lines.warnings().length, 1);
   assertStringIncludes(lines.warnings()[0], "of spec 'trace'");
+});
+
+Deno.test("createFileWriterFactory: a streamed write of another file spec that fails warns of nothing", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  await runWriter(repo).createFileWriter("log", "x").writeText("one");
+
+  const failed = runWriter(repo);
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.error(new Error("upstream closed"));
+    },
+  });
+  await assertRejects(
+    () => failed.createFileWriter("trace", "x").writeStream(stream),
+    Error,
+    "upstream closed",
+  );
+  assertEquals(failed.warnings(), []);
 });

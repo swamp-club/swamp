@@ -81,6 +81,8 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
   private readonly dataMap = new Map<string, Data>();
   private readonly contentMap = new Map<string, Uint8Array>();
   private readonly latestVersionMap = new Map<string, number>();
+  // deferred versions not yet promoted, which may sit below a later latest
+  private readonly unpromoted = new Set<string>();
   private readonly allocatedPaths = new Map<string, {
     typeNormalized: string;
     modelId: string;
@@ -112,6 +114,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     this.dataMap.clear();
     this.contentMap.clear();
     this.latestVersionMap.clear();
+    this.unpromoted.clear();
     this.allocatedPaths.clear();
     this.disposed = true;
   }
@@ -462,6 +465,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     this.dataMap.set(key, dataToSave);
     this.contentMap.set(key, content);
     this.totalBytes += content.length;
+    this.unpromoted.add(key);
     // latestVersionMap is not updated here: the version is deferred until
     // promoted
 
@@ -518,6 +522,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     this.dataMap.set(key, dataToSave);
     this.contentMap.set(key, content);
     this.totalBytes += content.length;
+    this.unpromoted.add(key);
     // latestVersionMap is not updated here: the version is deferred until
     // promoted
 
@@ -533,6 +538,14 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
   ): Promise<void> {
     for (const receipt of receipts) {
       const data = this.dataMap.get(
+        dataKey(
+          receipt.type.normalized,
+          receipt.modelId,
+          receipt.dataName,
+          receipt.version,
+        ),
+      );
+      this.unpromoted.delete(
         dataKey(
           receipt.type.normalized,
           receipt.modelId,
@@ -590,6 +603,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
       }
       this.dataMap.delete(key);
       this.contentMap.delete(key);
+      this.unpromoted.delete(key);
       this.releaseAllocation(receipt);
     }
     return Promise.resolve();
@@ -1161,16 +1175,20 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
 
   findSpecLatestForModelSync(type: ModelType, modelId: string): Data[] {
     const results = this.findAllForModelSync(type, modelId);
+    const prefix = `${type.normalized}${SEP}${modelId}${SEP}`;
+    const versionsByName = new Map<string, Data[]>();
+    for (const [key, data] of this.dataMap) {
+      if (!key.startsWith(prefix) || this.unpromoted.has(key)) continue;
+      const versions = versionsByName.get(data.name) ?? [];
+      versions.push(data);
+      versionsByName.set(data.name, versions);
+    }
     for (const latest of [...results]) {
       const seen = new Set([latest.tags["specName"]]);
-      const older = this.listVersionsSync(type, modelId, latest.name)
-        .filter((v) => v < latest.version)
-        .sort((a, b) => b - a);
-      for (const version of older) {
-        const data = this.dataMap.get(
-          dataKey(type.normalized, modelId, latest.name, version),
-        );
-        if (!data) continue;
+      const older = (versionsByName.get(latest.name) ?? [])
+        .filter((d) => d.version < latest.version)
+        .sort((a, b) => b.version - a.version);
+      for (const data of older) {
         if (data.isDeleted) break;
         const specName = data.tags["specName"];
         if (!specName || seen.has(specName)) continue;
