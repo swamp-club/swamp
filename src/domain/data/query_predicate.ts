@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { Environment } from "cel-js";
 import { UserError } from "../errors.ts";
 import { celString } from "./data_query_command.ts";
 import {
@@ -599,6 +600,23 @@ export function buildSpecNameFallback(ast: ASTNode): SpecNameFallback | null {
     namePredicate: kept.join(" && "),
     droppedConjuncts,
   };
+}
+
+/**
+ * a call the environment does not define fails every row at evaluation, where
+ * per-row failures are skipped; checked once here it fails the query instead
+ */
+export function assertTypeChecks(
+  env: Environment,
+  expression: string,
+  part: "query predicate" | "--select",
+): void {
+  const result = env.check(expression);
+  if (!result.valid) {
+    throw new UserError(
+      `Invalid ${part}: ${result.error?.message ?? "type check failed"}`,
+    );
+  }
 }
 
 export function validateFieldReferences(identifiers: string[]): void {

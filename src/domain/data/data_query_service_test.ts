@@ -6552,14 +6552,15 @@ Deno.test("DataQueryService: a view's environment evaluates the predicate and th
   const { view, seen } = fakeView();
   const count = (results: unknown) => (results as unknown[]).length;
   // viewed() exists only in the view's environment: without the view the
-  // row fails its predicate and is skipped, as any evaluation error is.
+  // predicate fails its type check.
   assertEquals(
     count(service.querySync('viewed() && modelName == "ingest"', { view })),
     1,
   );
-  assertEquals(
-    count(service.querySync('viewed() && modelName == "ingest"')),
-    0,
+  assertThrows(
+    () => service.querySync('viewed() && modelName == "ingest"'),
+    UserError,
+    "'viewed()'",
   );
   // The history-opening and latestPerStep programs are the first parse.
   assertEquals(
@@ -8925,6 +8926,65 @@ Deno.test("createQueryEnvironment: a query predicate cannot read the clock", () 
   ) {
     assertEquals(env.check(predicate).valid, false, predicate);
   }
+});
+
+Deno.test("DataQueryService: a predicate or --select calling a function the query environment does not define fails the query instead of matching nothing", async () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  catalog.upsert(makeRow({ data_name: "x" }));
+  const cases: [string, string | undefined, string][] = [
+    ['name != "" && nosuchfn() == 1', undefined, "nosuchfn()"],
+    ['now() > timestamp("2020-01-01T00:00:00Z")', undefined, "now()"],
+    ["name.nosuch() == 1", undefined, "dyn.nosuch()"],
+    ["attributes.x.now() == 1", undefined, "dyn.now()"],
+    ['name == "x" || nosuchfn()', undefined, "nosuchfn()"],
+    ['name != ""', "nosuchfn()", "nosuchfn()"],
+  ];
+  for (const [predicate, select, overload] of cases) {
+    const part = select ? "Invalid --select" : "Invalid query predicate";
+    const sync = assertThrows(
+      () => service.querySync(predicate, { select }),
+      UserError,
+      undefined,
+      predicate,
+    );
+    assertStringIncludes(sync.message, part, predicate);
+    assertStringIncludes(sync.message, `'${overload}'`, predicate);
+    const async = await assertRejects(
+      () => service.query(predicate, { select }),
+      UserError,
+      undefined,
+      predicate,
+    );
+    assertStringIncludes(async.message, `'${overload}'`, predicate);
+  }
+  catalog.close();
+});
+
+Deno.test("DataQueryService: dyn predicates and selects that evaluate today still type-check", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  catalog.upsert(makeRow({ data_name: "x" }));
+  for (
+    const predicate of [
+      'name == "x" && size(name) == 1',
+      'name == 1 || name == "x"',
+      'null != name && name in [1, "x"]',
+      'tags["k"] == "v" || attributes.a.b == 1 || name == "x"',
+      'string(version) == "1" && name == "x"',
+      'name.startsWith("x") && [1, 2].exists(n, n == 2)',
+    ]
+  ) {
+    assertEquals(
+      (service.querySync(predicate) as DataRecord[]).map((r) => r.name),
+      ["x"],
+      predicate,
+    );
+  }
+  assertEquals(service.querySync('name == "x"', { select: "size(name)" }), [
+    1,
+  ]);
+  catalog.close();
 });
 
 function setupYieldingTest(sliceMs = 0): {
