@@ -23,6 +23,7 @@ import { UserError } from "../../domain/errors.ts";
 import {
   acquireHostStateLock,
   HOST_STATE_LOCK_FILE,
+  hostStateLockHeld,
 } from "./host_state_lock.ts";
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
@@ -155,3 +156,25 @@ Deno.test("acquireHostStateLock: without a retry, tries once and never waits", a
     }
   });
 });
+
+Deno.test("hostStateLockHeld: no folder or file is not held and creates neither; a held lock is held; a probe leaves the lock free", async () => {
+  await withTempDir(async (dir) => {
+    const stateDir = join(dir, "state");
+    assertEquals(await hostStateLockHeld(stateDir), false);
+    assertEquals(await exists(stateDir), false);
+    const lock = await acquireHostStateLock(stateDir);
+    assertEquals(await hostStateLockHeld(stateDir), true);
+    lock.release();
+    assertEquals(await hostStateLockHeld(stateDir), false);
+    (await acquireHostStateLock(stateDir, { retryMs: 0 })).release();
+  });
+});
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await Deno.stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}

@@ -1,0 +1,509 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
+import { UserError } from "../../domain/errors.ts";
+import type {
+  HostRecordView,
+  ObservedWorkspace,
+} from "../../domain/serve/attached_start.ts";
+import { ATTACHED_START_CAPABILITY } from "../../domain/serve/host_record.ts";
+import {
+  HostedWorkspace,
+  type HostedWorkspaceRead,
+  type HostedWorkspaceRepository,
+} from "../../domain/serve/hosted_workspace.ts";
+import {
+  type AttachedStartDeps,
+  type AttachedStartEvent,
+  runAttachedStart,
+} from "./attached_start_runner.ts";
+import type { WorkspaceLogLine } from "./workspace_log_follower.ts";
+
+const FOLDER = "/srv/repos/edge-dns";
+const HOST = "http://127.0.0.1:8080";
+const ADDRESS = `${HOST}/w/edge-dns`;
+
+function liveHost(
+  over: Partial<{ state: "starting" | "listening"; caps: string[] }> = {},
+): HostRecordView {
+  return {
+    kind: "found",
+    liveness: "live",
+    record: {
+      pid: 7,
+      version: "1.0.0",
+      capabilities: over.caps ?? [ATTACHED_START_CAPABILITY],
+      address: HOST,
+      startedBy: "foreground",
+      state: over.state ?? "listening",
+    },
+  };
+}
+
+/** an in-memory host: the test's tick moves it along as the real one would */
+class World {
+  clock = Date.parse("2026-12-01T10:00:00.000Z");
+  host: HostRecordView = liveHost();
+  hostLockHeld = false;
+  rootFolder: string | null = null;
+  record: HostedWorkspaceRead = { kind: "absent" };
+  status: ObservedWorkspace | null | undefined = null;
+  lockHeldByOther = false;
+  envFile = false;
+  imports = 0;
+  saves: HostedWorkspace[] = [];
+  released = 0;
+  warnings: string[] = [];
+  lines: WorkspaceLogLine[] = [];
+  readonly abort = new AbortController();
+  /** runs at each sleep, as time passes */
+  tick: (world: World) => void = () => {};
+  failAt: Partial<
+    Record<"writeEnv" | "save" | "removeEnv" | "release", Error>
+  > = {};
+
+  now = () => new Date(this.clock);
+
+  statusAt(
+    state: ObservedWorkspace["state"],
+    wanted: ObservedWorkspace["wanted"] = "active",
+    reason: string | null = null,
+  ): ObservedWorkspace {
+    return { state, wanted, reason, updatedAt: this.now().toISOString() };
+  }
+
+  current(): HostedWorkspace | null {
+    return this.record.kind === "found" ? this.record.workspace : null;
+  }
+
+  deps(): AttachedStartDeps {
+    const repository: HostedWorkspaceRepository = {
+      findByName: () => Promise.resolve(this.record),
+      save: (workspace) => {
+        if (this.failAt.save) return Promise.reject(this.failAt.save);
+        this.saves.push(workspace);
+        this.record = { kind: "found", workspace };
+        return Promise.resolve();
+      },
+      remove: () => Promise.resolve(),
+    };
+    return {
+      stateDir: "/state",
+      version: "1.0.0",
+      readHostRecord: () => Promise.resolve(this.host),
+      probeHostLock: () => Promise.resolve(this.hostLockHeld),
+      rootFolder: () => Promise.resolve(this.rootFolder),
+      realPath: (path) => Promise.resolve(path),
+      importRepo: (path) => {
+        this.imports++;
+        return Promise.resolve({
+          name: "edge-dns",
+          path,
+          alreadyRegistered: true,
+        });
+      },
+      takeOwnerLock: () =>
+        Promise.resolve(
+          this.lockHeldByOther ? null : {
+            release: () => {
+              this.released++;
+              if (this.failAt.release) throw this.failAt.release;
+            },
+          },
+        ),
+      withNameLock: (_name, fn) => fn(),
+      repository,
+      readStatus: () => Promise.resolve(this.status),
+      writeEnvFile: () => {
+        if (this.failAt.writeEnv) return Promise.reject(this.failAt.writeEnv);
+        this.envFile = true;
+        return Promise.resolve();
+      },
+      removeEnvFile: () => {
+        if (this.failAt.removeEnv) {
+          return Promise.reject(this.failAt.removeEnv);
+        }
+        this.envFile = false;
+        return Promise.resolve();
+      },
+      followLog: () =>
+        Promise.resolve({
+          poll: () => {
+            const lines = this.lines.splice(0);
+            return Promise.resolve(
+              lines.map((line) => ({ kind: "line" as const, line })),
+            );
+          },
+        }),
+      sleep: (ms, signal) => {
+        if (signal?.aborted) return Promise.reject(signal.reason);
+        this.clock += ms;
+        this.tick(this);
+        if (signal?.aborted) return Promise.reject(signal.reason);
+        return Promise.resolve();
+      },
+      now: this.now,
+      warn: (message) => this.warnings.push(message),
+      signal: this.abort.signal,
+    };
+  }
+}
+
+async function run(world: World): Promise<AttachedStartEvent[]> {
+  const events: AttachedStartEvent[] = [];
+  for await (const event of runAttachedStart(FOLDER, world.deps())) {
+    events.push(event);
+  }
+  return events;
+}
+
+const kinds = (events: AttachedStartEvent[]) => events.map((e) => e.kind);
+
+/** the host takes the attach and starts it; Ctrl-C once it is ready; the host stops it */
+function hostThatStartsThenCtrlC(world: World) {
+  let ticks = 0;
+  world.tick = (w) => {
+    ticks++;
+    const current = w.current();
+    if (current?.wanted === "active" && ticks === 1) {
+      w.status = w.statusAt("starting");
+      w.lines.push({
+        time: "t",
+        source: "record",
+        level: "info",
+        message: "booting",
+      });
+    } else if (current?.wanted === "active" && ticks === 2) {
+      w.status = w.statusAt("ready");
+    } else if (current?.wanted === "active" && ticks === 3) {
+      w.abort.abort();
+    } else if (current?.wanted === "suspended") {
+      w.status = w.statusAt("stopped", "suspended");
+    }
+  };
+}
+
+Deno.test("runAttachedStart: an attach registers, writes start attached with the folder, follows to ready, and Ctrl-C suspends, waits for stopped and cleans up", async () => {
+  const world = new World();
+  hostThatStartsThenCtrlC(world);
+  const events = await run(world);
+  assertEquals(kinds(events), [
+    "registered",
+    "owning",
+    "waiting",
+    "log",
+    "waiting",
+    "ready",
+    "stopping",
+    "stopped",
+  ]);
+  assertEquals(events[5], {
+    kind: "ready",
+    name: "edge-dns",
+    address: ADDRESS,
+  });
+  assertEquals(world.saves.length, 2);
+  assertEquals(world.saves[0].wanted, "active");
+  assertEquals(world.saves[0].start, "attached");
+  assertEquals(world.saves[0].folder, FOLDER);
+  assertEquals(world.saves[1].wanted, "suspended");
+  assertEquals(world.saves[1].start, "attached");
+  assertEquals(world.envFile, false);
+  assertEquals(world.released, 1);
+});
+
+Deno.test("runAttachedStart: with no host and a free host lock it is refused naming swamp serve host, registering nothing", async () => {
+  const world = new World();
+  world.host = { kind: "absent" };
+  const error = await assertRejects(() => run(world), UserError);
+  assertStringIncludes(error.message, "swamp serve host");
+  assertEquals(world.imports, 0);
+  assertEquals(world.saves, []);
+});
+
+Deno.test("runAttachedStart: a host without attached-start is refused as old, naming how to stop it", async () => {
+  const world = new World();
+  world.host = liveHost({ caps: [] });
+  const error = await assertRejects(() => run(world), UserError);
+  assertStringIncludes(error.message, "swamp serve host stop");
+  assertEquals(world.imports, 0);
+});
+
+Deno.test("runAttachedStart: a held host lock with no record is waited on for 2 s, then refused as an old host", async () => {
+  const world = new World();
+  world.host = { kind: "absent" };
+  world.hostLockHeld = true;
+  const events: AttachedStartEvent[] = [];
+  const error = await assertRejects(async () => {
+    for await (const e of runAttachedStart(FOLDER, world.deps())) {
+      events.push(e);
+    }
+  }, UserError);
+  assertStringIncludes(error.message, "writes no host record");
+  assertEquals(kinds(events), ["waiting-host"]);
+});
+
+Deno.test("runAttachedStart: a starting host is waited for, and attached to once listening", async () => {
+  const world = new World();
+  world.host = liveHost({ state: "starting" });
+  let ticks = 0;
+  world.tick = (w) => {
+    if (++ticks === 2) w.host = liveHost();
+    if (w.current()?.wanted === "active") w.status = w.statusAt("ready");
+    if (ticks === 5) w.abort.abort();
+    if (w.current()?.wanted === "suspended") {
+      w.status = w.statusAt("stopped", "suspended");
+    }
+  };
+  const events = await run(world);
+  assertEquals(kinds(events).slice(0, 5), [
+    "waiting-host",
+    "registered",
+    "owning",
+    "waiting",
+    "ready",
+  ]);
+});
+
+Deno.test("runAttachedStart: host-root's own folder is refused before any host is looked for", async () => {
+  const world = new World();
+  world.rootFolder = FOLDER;
+  const error = await assertRejects(() => run(world), UserError);
+  assertStringIncludes(error.message, "host-root");
+  assertEquals(world.imports, 0);
+});
+
+Deno.test("runAttachedStart: beside a live owner it reports the address and state, changing nothing", async () => {
+  const world = new World();
+  world.lockHeldByOther = true;
+  world.status = world.statusAt("ready");
+  const events = await run(world);
+  assertEquals(events.at(-1), {
+    kind: "reported",
+    name: "edge-dns",
+    address: ADDRESS,
+    state: "ready",
+    owned: true,
+  });
+  assertEquals(world.saves, []);
+  assertEquals(world.envFile, false);
+});
+
+Deno.test("runAttachedStart: a workspace resumed without an owner and running is reported, and the lock it took is released", async () => {
+  const world = new World();
+  world.record = {
+    kind: "found",
+    workspace: HostedWorkspace.active("edge-dns").resume(world.now()),
+  };
+  world.status = world.statusAt("backoff");
+  const events = await run(world);
+  assertEquals(events.at(-1)?.kind, "reported");
+  assertEquals(world.saves, []);
+  assertEquals(world.released, 1);
+});
+
+Deno.test("runAttachedStart: a takeover of a ready attached workspace is ready without a newer status, and does not restart it", async () => {
+  const world = new World();
+  const earlier = new Date(world.clock - 60_000);
+  world.record = {
+    kind: "found",
+    workspace: HostedWorkspace.active("edge-dns").attach(FOLDER, earlier),
+  };
+  world.status = {
+    state: "ready",
+    wanted: "active",
+    reason: null,
+    updatedAt: earlier.toISOString(),
+  };
+  let ticks = 0;
+  world.tick = (w) => {
+    if (++ticks === 1) w.abort.abort();
+    if (w.current()?.wanted === "suspended") {
+      w.status = w.statusAt("stopped", "suspended");
+    }
+  };
+  const events = await run(world);
+  assertEquals(kinds(events), [
+    "registered",
+    "owning",
+    "ready",
+    "stopping",
+    "stopped",
+  ]);
+  assertEquals(events[1], { kind: "owning", name: "edge-dns", takeover: true });
+  assertEquals(world.saves[0].wanted, "active");
+});
+
+Deno.test("runAttachedStart: a root admin's resume makes the owner complete without writing, removing its file and releasing the lock", async () => {
+  const world = new World();
+  world.tick = (w) => {
+    const current = w.current();
+    if (current?.start === "attached") {
+      w.record = { kind: "found", workspace: current.resume(w.now()) };
+      w.status = w.statusAt("ready");
+    }
+  };
+  const events = await run(world);
+  assertEquals(events.at(-1), {
+    kind: "replaced",
+    name: "edge-dns",
+    wanted: "active",
+  });
+  assertEquals(world.saves.length, 1);
+  assertEquals(world.current()?.start, null);
+  assertEquals(world.envFile, false);
+  assertEquals(world.released, 1);
+});
+
+Deno.test("runAttachedStart: a failed workspace exits non-zero with its reason, and backoff is waited through", async () => {
+  const world = new World();
+  let ticks = 0;
+  world.tick = (w) => {
+    ticks++;
+    if (ticks === 1) w.status = w.statusAt("backoff", "active", "exit 75");
+    if (ticks === 2) w.status = w.statusAt("failed", "active", "exit 1");
+  };
+  const events: AttachedStartEvent[] = [];
+  const error = await assertRejects(async () => {
+    for await (const e of runAttachedStart(FOLDER, world.deps())) {
+      events.push(e);
+    }
+  }, UserError);
+  assertStringIncludes(error.message, "exit 1");
+  assert(kinds(events).includes("backoff"));
+  assertEquals(world.envFile, false);
+  assertEquals(world.released, 1);
+});
+
+Deno.test("runAttachedStart: a host that goes away while followed exits non-zero", async () => {
+  const world = new World();
+  world.tick = (w) => {
+    w.host = { ...liveHost(), liveness: "stale" } as HostRecordView;
+  };
+  const error = await assertRejects(() => run(world), UserError);
+  assertStringIncludes(error.message, "serve host stopped");
+  assertEquals(world.envFile, false);
+  assertEquals(world.released, 1);
+});
+
+Deno.test("runAttachedStart: the wait after Ctrl-C ends when the host goes away", async () => {
+  const world = new World();
+  let ticks = 0;
+  world.tick = (w) => {
+    if (++ticks === 1) {
+      w.status = w.statusAt("ready");
+      w.abort.abort();
+    } else if (w.current()?.wanted === "suspended") {
+      w.host = { kind: "absent" };
+    }
+  };
+  const events = await run(world);
+  assertEquals(events.at(-1), {
+    kind: "stopped",
+    name: "edge-dns",
+    why: "host-gone",
+  });
+});
+
+Deno.test("runAttachedStart: an unreadable wanted file is refused naming it, and nothing is written", async () => {
+  const world = new World();
+  world.record = {
+    kind: "unreadable",
+    reason: "The wanted file /state/edge-dns.wanted.yaml cannot be read: bad",
+  };
+  const error = await assertRejects(() => run(world), UserError);
+  assertStringIncludes(error.message, "/state/edge-dns.wanted.yaml");
+  assertEquals(world.envFile, false);
+  assertEquals(world.released, 1);
+});
+
+Deno.test("runAttachedStart: a workspace being deleted is refused", async () => {
+  const world = new World();
+  world.record = {
+    kind: "found",
+    workspace: HostedWorkspace.active("edge-dns").markDeleted(world.now()),
+  };
+  await assertRejects(() => run(world), UserError, "being deleted");
+  assertEquals(world.released, 1);
+});
+
+Deno.test("runAttachedStart: Ctrl-C while waiting for the host leaves nothing behind", async () => {
+  const world = new World();
+  world.host = liveHost({ state: "starting" });
+  world.tick = (w) => w.abort.abort();
+  const events = await run(world);
+  assertEquals(kinds(events), ["waiting-host"]);
+  assertEquals(world.imports, 0);
+  assertEquals(world.released, 0);
+});
+
+Deno.test("runAttachedStart: an environment write that fails removes any file and releases the lock, surfacing its own error", async () => {
+  const world = new World();
+  world.failAt.writeEnv = new UserError("too big");
+  await assertRejects(() => run(world), UserError, "too big");
+  assertEquals(world.saves, []);
+  assertEquals(world.released, 1);
+});
+
+Deno.test("runAttachedStart: a record write that fails removes the environment file and releases the lock", async () => {
+  const world = new World();
+  world.failAt.save = new Error("disk full");
+  await assertRejects(() => run(world), Error, "disk full");
+  assertEquals(world.envFile, false);
+  assertEquals(world.released, 1);
+});
+
+Deno.test("runAttachedStart: a cleanup that fails is warned about and never replaces the error that ended the run", async () => {
+  const world = new World();
+  world.failAt.save = new Error("disk full");
+  world.failAt.removeEnv = new Error("remove failed");
+  world.failAt.release = new Error("release failed");
+  await assertRejects(() => run(world), Error, "disk full");
+  assertEquals(world.warnings.length, 2);
+  assertEquals(world.released, 1);
+});
+
+Deno.test("runAttachedStart: an attach stopped by Ctrl-C after the environment file but before its record leaves no file", async () => {
+  const world = new World();
+  const deps = world.deps();
+  const events: AttachedStartEvent[] = [];
+  for await (
+    const e of runAttachedStart(FOLDER, {
+      ...deps,
+      writeEnvFile: async (name) => {
+        await deps.writeEnvFile(name);
+        world.abort.abort();
+      },
+      withNameLock: (name, fn) => {
+        world.abort.signal.throwIfAborted();
+        return deps.withNameLock(name, fn);
+      },
+    })
+  ) events.push(e);
+  assertEquals(kinds(events), ["registered", "owning"]);
+  assertEquals(world.saves, []);
+  assertEquals(world.envFile, false);
+  assertEquals(world.released, 1);
+});

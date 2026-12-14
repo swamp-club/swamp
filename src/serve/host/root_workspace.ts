@@ -287,6 +287,18 @@ function sameRepo(identity: RepoIdentity, repoId: string): boolean {
   return identity.kind === "id" && identity.repoId === repoId;
 }
 
+/** host-root's folder as the host recorded it; null when none is recorded or the record cannot be read */
+export async function recordedRootFolder(
+  stateDir: string,
+): Promise<string | null> {
+  try {
+    return (await readRecord(join(stateDir, ROOT_WORKSPACE_RECORD_FILE)))
+      ?.folder ?? null;
+  } catch {
+    return null;
+  }
+}
+
 async function readRecord(file: string): Promise<RootWorkspaceRecord | null> {
   let text: string | null | "not a file";
   try {

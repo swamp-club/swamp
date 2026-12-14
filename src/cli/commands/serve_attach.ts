@@ -1,0 +1,279 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { join, resolve } from "@std/path";
+import type { Logger } from "@logtape/logtape";
+import { parse as parseYaml } from "@std/yaml";
+import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
+import { UserError } from "../../domain/errors.ts";
+import {
+  attachedSettingsRefusals,
+  type ServeOptionSpec,
+} from "../../domain/serve/attached_settings.ts";
+import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
+import { API_KEY_FILE_ENV } from "../../infrastructure/persistence/api_key_source.ts";
+import { probeHostProcess } from "../../infrastructure/persistence/host_record_file.ts";
+import { hostStateLockHeld } from "../../infrastructure/persistence/host_state_lock.ts";
+import {
+  HostedWorkspaceFileRepository,
+  hostedWorkspaceLock,
+} from "../../infrastructure/persistence/hosted_workspace_file_repository.ts";
+import { readHostedWorkspaceStatus } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
+import {
+  getSwampConfigDir,
+  getSwampDataDir,
+} from "../../infrastructure/persistence/paths.ts";
+import { takeWorkspaceOwnerLock } from "../../infrastructure/persistence/workspace_owner_lock.ts";
+import { VERSION } from "../../infrastructure/runtime/build_info.ts";
+import { createLibSwampContext } from "../../libswamp/context.ts";
+import { result } from "../../libswamp/stream.ts";
+import { createWorkspaceDeps } from "../../libswamp/workspace/deps.ts";
+import { workspaceImport } from "../../libswamp/workspace/import.ts";
+import { renderAttachedStartEvent } from "../../presentation/output/serve_attach_output.ts";
+import {
+  attachedEnvOf,
+  removeAttachedEnvFile,
+  writeAttachedEnvFile,
+} from "../../serve/host/attached_env_file.ts";
+import {
+  type AttachedStartDeps,
+  runAttachedStart,
+} from "../../serve/host/attached_start_runner.ts";
+import { hostLayout, workspaceLogFile } from "../../serve/host/host_layout.ts";
+import { readHostStatusRecord } from "../../serve/host/host_status.ts";
+import { recordedRootFolder } from "../../serve/host/root_workspace.ts";
+import { followWorkspaceLog } from "../../serve/host/workspace_log_follower.ts";
+import { parseExplicitFlags } from "../../serve/serve_config.ts";
+import { SERVE_ENV_MAP } from "../../serve/serve_env_map.ts";
+import {
+  createContext,
+  type GlobalOptions,
+  resolveRepoDir,
+} from "../context.ts";
+
+const logger = getSwampLogger(["serve", "attach"]);
+
+const SERVE_YAML = join(".swamp", "serve.yaml");
+// a create holds the per-name lock through its whole set-up; an attach does not wait that long
+const NAME_LOCK_WAIT_MS = 30_000;
+const SECOND_SIGNAL_EXIT_CODE = 130;
+
+interface CliffyOption {
+  readonly name: string;
+  readonly flags: readonly string[];
+  readonly hidden?: boolean;
+}
+
+/** the serve command's own options, never the global ones a root adds */
+export function serveOptionSpecs(
+  options: readonly CliffyOption[],
+): ServeOptionSpec[] {
+  return options.map((option) => ({
+    name: option.name,
+    flags: option.flags,
+    hidden: option.hidden === true,
+  }));
+}
+
+/** the refusals of an attached start, each naming where the setting belongs */
+export async function attachedStartRefusals(input: {
+  readonly options: readonly ServeOptionSpec[];
+  readonly args: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+  readonly repoDir: string;
+  readonly hostYamlPath: string;
+}): Promise<string[]> {
+  const serveYamlPath = join(input.repoDir, SERVE_YAML);
+  return attachedSettingsRefusals({
+    options: input.options,
+    explicitFlags: parseExplicitFlags(input.args),
+    env: input.env,
+    serveVariables: SERVE_ENV_MAP,
+    sharedVariables: new Set([SERVE_ENV_MAP.caCert]),
+    serveYaml: await readServeYaml(serveYamlPath),
+    serveYamlPath,
+    hostYamlPath: input.hostYamlPath,
+    apiKeyFileVariable: API_KEY_FILE_ENV,
+  });
+}
+
+/** a file that is missing or does not parse is left to the workspace's own serve */
+async function readServeYaml(path: string): Promise<unknown> {
+  let text: string;
+  try {
+    text = await Deno.readTextFile(path);
+  } catch {
+    return null;
+  }
+  try {
+    return parseYaml(text);
+  } catch {
+    return null;
+  }
+}
+
+/** a gated swamp serve: the host runs the repo's serve, and this process owns it */
+export async function runServeAttach(
+  options: GlobalOptions & { readonly repoDir?: string },
+  serveOptions: readonly CliffyOption[],
+): Promise<void> {
+  const ctx = createContext(options, ["serve"]);
+  const repoDir = resolve(resolveRepoDir(options.repoDir));
+  const layout = hostLayout({
+    configDir: resolve(getSwampConfigDir()),
+    dataDir: resolve(getSwampDataDir()),
+  });
+  const shellEnv = Deno.env.toObject();
+  const refusals = await attachedStartRefusals({
+    options: serveOptionSpecs(serveOptions),
+    args: Deno.args,
+    env: shellEnv,
+    repoDir,
+    hostYamlPath: layout.configFile,
+  });
+  if (refusals.length > 0) {
+    throw new UserError(
+      `Under a serve host, swamp serve takes a repo's settings from files only:\n${
+        refusals.map((refusal) => `  - ${refusal}`).join("\n")
+      }`,
+    );
+  }
+
+  const abort = new AbortController();
+  const signals: Deno.Signal[] = Deno.build.os === "windows"
+    ? ["SIGINT", "SIGBREAK"]
+    : ["SIGINT", "SIGTERM"];
+  const onSignal = () => {
+    // the kernel releases the owner lock, and the host stops the workspace as for a killed terminal
+    if (abort.signal.aborted) Deno.exit(SECOND_SIGNAL_EXIT_CODE);
+    abort.abort();
+  };
+  for (const signal of signals) Deno.addSignalListener(signal, onSignal);
+  try {
+    const deps = createAttachDeps({
+      stateDir: layout.stateDir,
+      shellEnv,
+      cwd: Deno.cwd(),
+      signal: abort.signal,
+      logger: ctx.logger,
+    });
+    for await (const event of runAttachedStart(repoDir, deps)) {
+      renderAttachedStartEvent(event, ctx.outputMode);
+    }
+  } finally {
+    for (const signal of signals) Deno.removeSignalListener(signal, onSignal);
+  }
+}
+
+/** the real effects of an attached start, over the host's state folder */
+export function createAttachDeps(options: {
+  readonly stateDir: string;
+  readonly shellEnv: Readonly<Record<string, string>>;
+  /** what a relative path in the shell's environment is taken from */
+  readonly cwd: string;
+  readonly signal: AbortSignal;
+  readonly logger: Logger;
+}): AttachedStartDeps {
+  const { stateDir, shellEnv, cwd, signal } = options;
+  const repository = new HostedWorkspaceFileRepository(stateDir);
+  return {
+    stateDir,
+    version: VERSION,
+    readHostRecord: () => readHostStatusRecord(stateDir, probeHostProcess),
+    probeHostLock: () => hostStateLockHeld(stateDir),
+    rootFolder: async () => {
+      const folder = await recordedRootFolder(stateDir);
+      if (folder === null) return null;
+      try {
+        return await Deno.realPath(folder);
+      } catch {
+        return folder;
+      }
+    },
+    realPath: (path) => Deno.realPath(path),
+    importRepo: async (path) => {
+      try {
+        const { data } = await result(
+          workspaceImport(
+            createLibSwampContext({ logger: options.logger }),
+            createWorkspaceDeps({ version: VERSION }),
+            { path },
+          ),
+        );
+        return data;
+      } catch (error) {
+        if (error instanceof Error) throw error;
+        const swamp = error as { message?: string; cause?: unknown };
+        if (swamp.cause instanceof UserError) throw swamp.cause;
+        throw new UserError(swamp.message ?? String(error));
+      }
+    },
+    takeOwnerLock: (name, abortSignal) =>
+      takeWorkspaceOwnerLock(stateDir, name, { signal: abortSignal }),
+    withNameLock: async (name, fn) => {
+      const lock = hostedWorkspaceLock(stateDir, name, NAME_LOCK_WAIT_MS);
+      try {
+        await lock.acquire();
+      } catch (error) {
+        if (error instanceof LockTimeoutError) {
+          throw new UserError(
+            `Workspace ${name} is busy with another change. Run swamp serve again in a moment.`,
+          );
+        }
+        throw error;
+      }
+      try {
+        return await fn();
+      } finally {
+        await lock.release();
+      }
+    },
+    repository,
+    readStatus: async (name) => {
+      const read = await readHostedWorkspaceStatus(stateDir, name);
+      return read.kind === "found"
+        ? read.status
+        : read.kind === "absent"
+        ? null
+        : undefined;
+    },
+    writeEnvFile: (name) =>
+      writeAttachedEnvFile(stateDir, name, attachedEnvOf(shellEnv, cwd)),
+    removeEnvFile: (name) => removeAttachedEnvFile(stateDir, name),
+    followLog: (name) =>
+      followWorkspaceLog(workspaceLogFile(stateDir, name), { fromEnd: true }),
+    sleep: (ms, abortSignal) =>
+      new Promise<void>((done, fail) => {
+        if (abortSignal?.aborted) return fail(abortSignal.reason);
+        const timer = setTimeout(() => {
+          abortSignal?.removeEventListener("abort", onAbort);
+          done();
+        }, ms);
+        const onAbort = () => {
+          clearTimeout(timer);
+          fail(abortSignal!.reason);
+        };
+        abortSignal?.addEventListener("abort", onAbort, { once: true });
+      }),
+    now: () => new Date(),
+    warn: (message, error) =>
+      logger.warn("{message}: {error}", { message, error }),
+    signal,
+  };
+}

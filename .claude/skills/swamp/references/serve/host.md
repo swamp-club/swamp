@@ -64,6 +64,20 @@ order: import the repo, delete `root:`, start the host, set `auth.mode` in
 A gated `daemon enable` writes the variable into the service's environment,
 which keeps it until `enable` runs again without it.
 
+With the same variable set, `swamp serve` in a repo serves it through the
+running host instead of on its own port: it registers the repo as a workspace
+(as `swamp workspace import` would), prints `<address>/w/<name>` once ready and
+follows the workspace's log until Ctrl-C, which stops the workspace.
+
+- Start the host first; without one, `swamp serve` refuses and names
+  `swamp serve host`.
+- Serve flags, serve environment variables and the listener keys of
+  `.swamp/serve.yaml` (`port`, `host`, `address`, `tls`, `trust-proxy`, ...) are
+  refused, each naming where the setting goes instead: usually `host.yaml`.
+- A second `swamp serve` in the same repo prints the address and state and
+  exits; if the first terminal is gone, or the workspace is `failed`, it takes
+  over.
+
 ## Secure the root
 
 The host authenticates no one. The root and each workspace use their own

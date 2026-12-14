@@ -16,8 +16,14 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
-import { join } from "@std/path";
+import { isAbsolute, join, resolve } from "@std/path";
+import { UserError } from "../../domain/errors.ts";
+import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
 import { parseWorkspaceName } from "../../domain/workspace/workspace_name.ts";
+import { API_KEY_FILE_ENV } from "../../infrastructure/persistence/api_key_source.ts";
+import { atomicWriteTextFile } from "../../infrastructure/persistence/atomic_write.ts";
+import { removeIfPresent } from "../../infrastructure/persistence/hosted_workspace_file_repository.ts";
+import { SERVE_ENV_MAP } from "../serve_env_map.ts";
 import {
   readPrivateFile,
   type WorkspaceEnvFileDeps,
@@ -105,4 +111,66 @@ export function parseAttachedEnv(
     env[name] = value;
   }
   return env;
+}
+
+const CA_CERT_NAME = "SWAMP_CA_CERT";
+
+const OWNER_DROPPED_NAMES: ReadonlySet<string> = new Set([
+  SERVE_VIA_HOST_GATE_VARIABLE,
+  ...Object.values(SERVE_ENV_MAP).filter((name) => name !== CA_CERT_NAME),
+  "SWAMP_OAUTH_CLIENT_SECRET",
+  "SWAMP_OAUTH_CLIENT_SECRET_FILE",
+]);
+
+const OWNER_RELATIVE_PATH_NAMES: ReadonlySet<string> = new Set([
+  CA_CERT_NAME,
+  API_KEY_FILE_ENV,
+]);
+
+/**
+ * the owner's shell environment as the host is to start its workspace with;
+ * a relative path is resolved here, since the host would resolve it against
+ * its own folder
+ */
+export function attachedEnvOf(
+  shellEnv: Readonly<Record<string, string>>,
+  cwd: string,
+): Record<string, string> {
+  // no prototype, so a variable named __proto__ is kept as a variable
+  const env: Record<string, string> = Object.create(null);
+  for (const [name, value] of Object.entries(shellEnv)) {
+    // Windows spells names in any case
+    const upper = name.toUpperCase();
+    if (OWNER_DROPPED_NAMES.has(upper)) continue;
+    env[name] = OWNER_RELATIVE_PATH_NAMES.has(upper) && value !== "" &&
+        !isAbsolute(value)
+      ? resolve(cwd, value)
+      : value;
+  }
+  return env;
+}
+
+/** written readable by the user only; refused unwritten past the size the host reads */
+export async function writeAttachedEnvFile(
+  stateDir: string,
+  name: string,
+  env: Readonly<Record<string, string>>,
+): Promise<void> {
+  const text = JSON.stringify(env);
+  const bytes = new TextEncoder().encode(text).length;
+  if (bytes > MAX_ATTACHED_ENV_BYTES) {
+    throw new UserError(
+      `The shell's environment is ${bytes} bytes as JSON, over the ${MAX_ATTACHED_ENV_BYTES} bytes a serve host reads for an attached workspace. Unset the variables the workspace does not need, or put them in .swamp/serve.env.`,
+    );
+  }
+  await atomicWriteTextFile(attachedEnvFile(stateDir, name), text, {
+    mode: 0o600,
+  });
+}
+
+export async function removeAttachedEnvFile(
+  stateDir: string,
+  name: string,
+): Promise<void> {
+  await removeIfPresent(attachedEnvFile(stateDir, name));
 }

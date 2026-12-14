@@ -271,3 +271,50 @@ Deno.test("HostedWorkspace.resume: a resume or suspend writes no start, and a de
   assertEquals(attached.suspend(T2).start, null);
   assertEquals(attached.markDeleted(T2).start, "attached");
 });
+
+Deno.test("HostedWorkspace.attach: an active record with start attached, the folder and a new time", () => {
+  const attached = HostedWorkspace.active("edge-dns").attach(
+    "/srv/repos/edge-dns",
+    T1,
+  );
+  assertEquals(attached.toRecord(), {
+    name: "edge-dns",
+    creator: null,
+    wanted: "active",
+    changedAt: T1.toISOString(),
+    folder: "/srv/repos/edge-dns",
+    start: "attached",
+  });
+  assert(attached.needsOwner());
+  const again = attached.attach("/srv/repos/edge-dns", T2);
+  assertEquals(again.changedAt, T2.toISOString());
+  assert(!again.equals(attached));
+});
+
+Deno.test("HostedWorkspace.detach: a suspended record that keeps start attached and needs no owner", () => {
+  const detached = HostedWorkspace.active("edge-dns")
+    .attach("/srv/repos/edge-dns", T1)
+    .detach(T2);
+  assertEquals(detached.wanted, "suspended");
+  assertEquals(detached.start, "attached");
+  assertEquals(detached.folder, "/srv/repos/edge-dns");
+  assertEquals(detached.changedAt, T2.toISOString());
+  assert(!detached.needsOwner());
+});
+
+Deno.test("HostedWorkspace.attach: a deleted workspace is neither attached nor detached", () => {
+  const deleted = HostedWorkspace.active("edge-dns").markDeleted(T1);
+  assertThrows(() => deleted.attach("/srv/repos/edge-dns", T2), UserError);
+  assertThrows(() => deleted.detach(T2), UserError);
+});
+
+Deno.test("HostedWorkspace.heldBy: only an attached record with that time", () => {
+  const attached = HostedWorkspace.active("edge-dns").attach("/srv/a", T1);
+  const at = T1.toISOString();
+  assert(attached.heldBy(at));
+  assert(!attached.heldBy(T2.toISOString()));
+  assert(attached.detach(T2).heldBy(T2.toISOString()));
+  assert(!attached.resume(T1).heldBy(at));
+  assert(!attached.suspend(T1).heldBy(at));
+  assert(!HostedWorkspace.active("edge-dns").heldBy(at));
+});

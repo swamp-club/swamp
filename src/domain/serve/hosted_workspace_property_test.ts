@@ -137,3 +137,42 @@ Deno.test("HostedWorkspace: after any resume or suspend the record has no start"
     ),
   );
 });
+
+type OwnerCommand = "attach" | "detach" | "resume" | "suspend";
+
+Deno.test("HostedWorkspace: an owner holds its record until anyone else changes it, and only its attach needs an owner", () => {
+  fc.assert(
+    fc.property(
+      fc.array(
+        fc.tuple(
+          fc.constantFrom<OwnerCommand>(
+            "attach",
+            "detach",
+            "resume",
+            "suspend",
+          ),
+          arbDate,
+        ),
+        { maxLength: 30 },
+      ),
+      (commands) => {
+        let workspace = HostedWorkspace.active("edge-dns");
+        let mine: string | null = null;
+        for (const [command, at] of commands) {
+          workspace = command === "attach"
+            ? workspace.attach("/srv/repos/edge-dns", at)
+            : workspace[command](at);
+          mine = command === "attach" || command === "detach"
+            ? workspace.changedAt
+            : null;
+          assertEquals(
+            workspace.needsOwner(),
+            command === "attach",
+          );
+          if (mine !== null) assert(workspace.heldBy(mine));
+          assertEquals(workspace.start !== null, mine !== null);
+        }
+      },
+    ),
+  );
+});

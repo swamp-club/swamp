@@ -64,3 +64,39 @@ export async function tryWorkspaceOwnerLock(
     },
   };
 }
+
+/** how long an owner, or a second serve probing for one, retries a held owner lock */
+export const OWNER_LOCK_RETRY_MS = 5_000;
+const OWNER_LOCK_POLL_MS = 100;
+
+export interface OwnerLockRetry {
+  readonly withinMs?: number;
+  readonly pollMs?: number;
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly now?: () => number;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * retries a held lock, since the host holds it for a moment while it acts
+ * on a workspace with no owner; null once the time is up
+ */
+export async function takeWorkspaceOwnerLock(
+  stateDir: string,
+  name: string,
+  retry: OwnerLockRetry = {},
+): Promise<WorkspaceOwnerLock | null> {
+  const withinMs = retry.withinMs ?? OWNER_LOCK_RETRY_MS;
+  const pollMs = retry.pollMs ?? OWNER_LOCK_POLL_MS;
+  const sleep = retry.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const now = retry.now ?? (() => Date.now());
+  const deadline = now() + withinMs;
+  while (true) {
+    retry.signal?.throwIfAborted();
+    const lock = await tryWorkspaceOwnerLock(stateDir, name);
+    if (lock !== null) return lock;
+    if (now() >= deadline) return null;
+    await sleep(pollMs);
+  }
+}

@@ -97,3 +97,33 @@ async function tryLockWithin(
   }
   return false;
 }
+
+/**
+ * one tryLock, released at once, so a host starting in that instant fails
+ * only if it does not retry its own; creates neither the folder nor the file
+ */
+export async function hostStateLockHeld(stateDir: string): Promise<boolean> {
+  let file: Deno.FsFile;
+  try {
+    file = await Deno.open(join(stateDir, HOST_STATE_LOCK_FILE), {
+      read: true,
+      write: true,
+    });
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  }
+  let locked: boolean;
+  try {
+    locked = await file.tryLock(true);
+  } catch (error) {
+    file.close();
+    throw error;
+  }
+  if (!locked) {
+    file.close();
+    return true;
+  }
+  unlockAndClose(file);
+  return false;
+}
