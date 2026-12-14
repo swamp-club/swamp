@@ -40,6 +40,7 @@ import {
   runAttachedStart,
 } from "./attached_start_runner.ts";
 import type { WorkspaceLogLine } from "./workspace_log_follower.ts";
+import type { DetachedStartOutcome } from "./detached_host_launcher.ts";
 
 const FOLDER = "/srv/repos/edge-dns";
 const HOST = "http://127.0.0.1:8080";
@@ -77,6 +78,13 @@ class World {
   released = 0;
   warnings: string[] = [];
   lines: WorkspaceLogLine[] = [];
+  pidOne = false;
+  /** what a detached start does to the world, and what it reports */
+  launch: (world: World) => DetachedStartOutcome = (w) => {
+    w.host = liveHost();
+    return { kind: "listening" };
+  };
+  launches = 0;
   readonly abort = new AbortController();
   /** runs at each sleep, as time passes */
   tick: (world: World) => void = () => {};
@@ -114,6 +122,12 @@ class World {
       version: "1.0.0",
       readHostRecord: () => Promise.resolve(this.host),
       probeHostLock: () => Promise.resolve(this.hostLockHeld),
+      pidOne: this.pidOne,
+      startDetachedHost: () => {
+        this.launches++;
+        return Promise.resolve(this.launch(this));
+      },
+      hostLogPath: "/state/logs/host.log",
       rootFolder: () => Promise.resolve(this.rootFolder),
       realPath: (path) => Promise.resolve(path),
       importRepo: (path) => {
@@ -234,13 +248,86 @@ Deno.test("runAttachedStart: an attach registers, writes start attached with the
   assertEquals(world.released, 1);
 });
 
-Deno.test("runAttachedStart: with no host and a free host lock it is refused naming swamp serve host, registering nothing", async () => {
+Deno.test("runAttachedStart: with no host and a free host lock it starts one detached, once, then attaches to it", async () => {
   const world = new World();
   world.host = { kind: "absent" };
+  hostThatStartsThenCtrlC(world);
+  const events = await run(world);
+  assertEquals(world.launches, 1);
+  assertEquals(kinds(events).slice(0, 3), [
+    "starting-host",
+    "host-started",
+    "registered",
+  ]);
+  assertEquals(events[0], {
+    kind: "starting-host",
+    logPath: "/state/logs/host.log",
+  });
+});
+
+Deno.test("runAttachedStart: as PID 1 with no host it is refused naming swamp serve host as the entrypoint, starting and registering nothing", async () => {
+  const world = new World();
+  world.host = { kind: "absent" };
+  world.pidOne = true;
   const error = await assertRejects(() => run(world), UserError);
+  assertStringIncludes(error.message, "PID 1");
   assertStringIncludes(error.message, "swamp serve host");
+  assertEquals(world.launches, 0);
   assertEquals(world.imports, 0);
-  assertEquals(world.saves, []);
+});
+
+Deno.test("runAttachedStart: a detached start that fails is refused with the end of the host's log, registering nothing", async () => {
+  for (const why of ["exited", "timeout"] as const) {
+    const world = new World();
+    world.host = { kind: "absent" };
+    world.launch = () => ({
+      kind: "fail",
+      why,
+      logTail: ["Cannot listen on 127.0.0.1:8080: address in use"],
+    });
+    const error = await assertRejects(() => run(world), UserError);
+    assertStringIncludes(
+      error.message,
+      why === "exited" ? "exited before it listened" : "within 30 s",
+    );
+    assertStringIncludes(error.message, "/state/logs/host.log");
+    assertStringIncludes(
+      error.message,
+      "  Cannot listen on 127.0.0.1:8080: address in use",
+    );
+    assertEquals(world.imports, 0);
+  }
+});
+
+Deno.test("runAttachedStart: a detached start that finds an old host is refused as one", async () => {
+  const world = new World();
+  world.host = { kind: "absent" };
+  world.launch = () => ({ kind: "refuse", why: "old", detail: null });
+  const error = await assertRejects(() => run(world), UserError);
+  assertStringIncludes(error.message, "writes no host record");
+});
+
+Deno.test("runAttachedStart: a host that listened and is gone again is not started a second time", async () => {
+  const world = new World();
+  world.host = { kind: "absent" };
+  world.launch = () => ({ kind: "listening" });
+  const error = await assertRejects(() => run(world), UserError);
+  assertStringIncludes(error.message, "exited before it listened");
+  assertEquals(world.launches, 1);
+});
+
+Deno.test("runAttachedStart: Ctrl-C while the host starts leaves it running and stops with nothing to unwind", async () => {
+  const world = new World();
+  world.host = { kind: "absent" };
+  // the launcher's wait rejects with the abort, as its sleep does
+  world.launch = (w) => {
+    w.abort.abort();
+    throw w.abort.signal.reason;
+  };
+  const events = await run(world);
+  assertEquals(kinds(events), ["starting-host"]);
+  assertEquals(world.imports, 0);
+  assertEquals(world.released, 0);
 });
 
 Deno.test("runAttachedStart: a host without attached-start is refused as old, naming how to stop it", async () => {

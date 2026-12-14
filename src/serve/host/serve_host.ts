@@ -158,11 +158,14 @@ export interface ServeHost {
   readonly rootWorkspace: RootWorkspace | null;
   reload(): void;
   /** the reason is recorded only by a host that keeps a record */
-  shutdown(reason?: HostStopReason): Promise<void>;
+  shutdown(reason?: HostShutdownReason): Promise<void>;
   readonly finished: Promise<void>;
   /** resolves with a stop request's reason; never resolves without the gate */
   readonly stopRequested: Promise<HostStopReason>;
 }
+
+/** lost: a detached host's log relay is gone; it drains but records no stop, so its record reads stale */
+export type HostShutdownReason = HostStopReason | "lost";
 
 /** short, so a rescan never waits out a create's set-up */
 const IDLE_LOCK_WAIT_MS = 250;
@@ -552,12 +555,13 @@ interface HostStack {
 // refused; status files are marked stopped once no serve can report again
 async function stopAll(
   stack: HostStack,
-  reason: HostStopReason = "stop",
+  reason: HostShutdownReason = "stop",
 ): Promise<void> {
   const record = stack.record;
   const listened = record?.listened ?? false;
+  const recorded = reason === "lost" ? null : reason;
   try {
-    if (listened) await record?.stopping(reason);
+    if (listened && recorded !== null) await record?.stopping(recorded);
     await stack.watcher?.stop();
     await stack.supervisor.shutdown();
     await stack.reconciler.drain();
@@ -568,7 +572,7 @@ async function stopAll(
     await stack.server.shutdown();
   } finally {
     try {
-      if (listened) await record?.stopped(reason);
+      if (listened && recorded !== null) await record?.stopped(recorded);
     } finally {
       stack.lock.release();
     }

@@ -50,6 +50,14 @@ function jsonOf(event: AttachedStartEvent): Record<string, unknown> {
 
 function logLine(event: AttachedStartEvent): string | null {
   switch (event.kind) {
+    case "starting-host":
+      return dim(
+        `No serve host is running; starting one in the background. It keeps running after this command ends, until swamp serve host stop. Its log is ${
+          one(event.logPath)
+        }.`,
+      );
+    case "host-started":
+      return dim("The serve host is listening.");
     case "waiting-host":
       return dim(
         event.why === "starting"

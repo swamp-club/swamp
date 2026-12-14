@@ -22,6 +22,7 @@ import { join, resolve } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
 import { assertPathEquals } from "../../infrastructure/persistence/path_test_helpers.ts";
 import {
+  hostLogFile,
   hostLogsDir,
   type HostYamlCreator,
   locateHostYaml,
@@ -116,6 +117,7 @@ Deno.test("workspaceLogFile: under logs/workspaces, so no workspace name can be 
     join(state, "logs", "workspaces", "host.log"),
   );
   assertPathEquals(hostLogsDir(state), join(state, "logs"));
+  assertPathEquals(hostLogFile(state), join(state, "logs", "host.log"));
 });
 
 Deno.test("workspaceLogFile: refuses a name that is not a workspace name", () => {

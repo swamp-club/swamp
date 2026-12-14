@@ -99,7 +99,7 @@ Deno.test("hostVerdict: a starting host is waited for, then refused; a stopping 
   });
 });
 
-Deno.test("hostVerdict: with no live record the lock decides: free is no host, held is a record still to come and then an old host", () => {
+Deno.test("hostVerdict: with no live record the lock decides: free starts a host, held is a record still to come and then an old host", () => {
   const records: HostRecordView[] = [
     { kind: "absent" },
     { ...live("listening"), liveness: "stale" } as HostRecordView,
@@ -107,9 +107,7 @@ Deno.test("hostVerdict: with no live record the lock decides: free is no host, h
   for (const record of records) {
     assertEquals(hostVerdict({ ...base, record }), { kind: "probe-lock" });
     assertEquals(hostVerdict({ ...base, record, hostLockHeld: false }), {
-      kind: "refuse",
-      why: "none",
-      detail: null,
+      kind: "start",
     });
     assertEquals(hostVerdict({ ...base, record, hostLockHeld: true }), {
       kind: "wait",
@@ -120,6 +118,22 @@ Deno.test("hostVerdict: with no live record the lock decides: free is no host, h
       { kind: "refuse", why: "old", detail: null },
     );
   }
+});
+
+Deno.test("hostVerdict: as PID 1, no host is refused rather than started, and a running one is still attached", () => {
+  assertEquals(
+    hostVerdict({
+      ...base,
+      record: { kind: "absent" },
+      hostLockHeld: false,
+      pidOne: true,
+    }),
+    { kind: "refuse", why: "pid-one", detail: null },
+  );
+  assertEquals(
+    hostVerdict({ ...base, record: live("listening"), pidOne: true }).kind,
+    "attach",
+  );
 });
 
 Deno.test("hostVerdict: an unreadable record is refused with its reason", () => {

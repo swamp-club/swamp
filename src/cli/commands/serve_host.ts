@@ -48,7 +48,11 @@ import {
   rootWorkspaceLocation,
   SERVE_CONFIG_PATH,
 } from "../../serve/host/root_workspace.ts";
-import { type ServeHost, startServeHost } from "../../serve/host/serve_host.ts";
+import {
+  type HostShutdownReason,
+  type ServeHost,
+  startServeHost,
+} from "../../serve/host/serve_host.ts";
 import type { HostStopReason } from "../../domain/serve/host_record.ts";
 import { startedByFromEnv } from "../../serve/host/host_record_writer.ts";
 import { childRootWorkspaceCreator } from "../../serve/root_workspace_process.ts";
@@ -57,6 +61,8 @@ import {
   hostWorkspaceStore,
 } from "../../serve/host/workspace_registration.ts";
 import { reloadsOnHangup } from "../../serve/reload_on_hangup.ts";
+import { watchStdinClose } from "../../serve/stdin_close_trigger.ts";
+import { UserError } from "../../domain/errors.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -127,6 +133,7 @@ export async function runServeHost(
   const configDir = resolve(getSwampConfigDir());
   const pinnedDirs = { swampHome, configDir, cwd: Deno.cwd() };
   const childEnv = hostChildEnv(hostEnv, pinnedDirs);
+  const startedBy = startedByFromEnv((name) => hostEnv[name]);
   const workspaceStore = hostWorkspaceStore({
     dataDir: swampHome,
     configDir,
@@ -153,7 +160,7 @@ export async function runServeHost(
     onWorkspaceChange: (change) => renderer.workspacesChanged(change),
     serveViaHost: config.hostRootOnly,
     pinnedDirs,
-    startedBy: startedByFromEnv((name) => hostEnv[name]),
+    startedBy,
   });
   if (host.rootWorkspace !== null) {
     renderer.rootWorkspace({
@@ -171,8 +178,25 @@ export async function runServeHost(
     rootWorkspace: host.rootWorkspace?.name ?? null,
     workspaces: host.workspaces.length,
   });
-  await serveUntilStopped(host, PROCESS_STOP_SIGNALS);
+  const reason = await serveUntilStopped(
+    host,
+    PROCESS_STOP_SIGNALS,
+    startedBy === "detached" ? relayGone() : undefined,
+  );
+  if (reason === "lost") {
+    throw new UserError(
+      "The log relay of this detached serve host exited, so the host stopped its workspaces and exits without recording a stop.",
+    );
+  }
   renderer.stopped();
+}
+
+/** a detached host's stdin is a pipe its relay never writes, so end of file means the relay is gone */
+function relayGone(): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  // never rejects, and is not awaited: after a clean stop the open pipe must not hold the process
+  void watchStdinClose(() => Deno.stdin.readable, resolve);
+  return promise;
 }
 
 export function listeningUrl(
@@ -245,7 +269,9 @@ export const PROCESS_STOP_SIGNALS: StopSignals = {
 export async function serveUntilStopped(
   host: Pick<ServeHost, "reload" | "shutdown" | "finished" | "stopRequested">,
   signals: StopSignals,
-): Promise<void> {
+  /** resolves when a detached host's log relay is gone */
+  relayLost?: Promise<void>,
+): Promise<HostShutdownReason> {
   const { promise: signalled, resolve: requestStop } = Promise
     .withResolvers<HostStopReason>();
   let stopping = false;
@@ -254,12 +280,15 @@ export async function serveUntilStopped(
     if (!stopping) host.reload();
   });
   const unregister = signals.onStop(() => requestStop("stop"));
-  let reason: HostStopReason = "stop";
+  let reason: HostShutdownReason = "stop";
   try {
     reason = await Promise.race([
       signalled,
       host.stopRequested,
       host.finished.then((): HostStopReason => "stop"),
+      ...(relayLost === undefined
+        ? []
+        : [relayLost.then((): HostShutdownReason => "lost")]),
     ]);
   } finally {
     stopping = true;
@@ -270,6 +299,7 @@ export async function serveUntilStopped(
       unregisterReload();
     }
   }
+  return reason;
 }
 
 /** the swamp dirs are read here, so the host and the children it pins to them agree */

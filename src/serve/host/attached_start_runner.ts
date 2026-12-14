@@ -29,6 +29,7 @@ import {
   stopVerdict,
 } from "../../domain/serve/attached_start.ts";
 import { HOST_LOCK_RETRY_MS } from "../../infrastructure/persistence/host_state_lock.ts";
+import { DETACHED_START_WAIT_MS } from "../../domain/serve/detached_host.ts";
 import {
   HostedWorkspace,
   type HostedWorkspaceRepository,
@@ -40,6 +41,7 @@ import type {
   WorkspaceLogFollower,
   WorkspaceLogLine,
 } from "./workspace_log_follower.ts";
+import type { DetachedStartOutcome } from "./detached_host_launcher.ts";
 
 export const HOST_START_WAIT_MS = 30_000;
 export const ATTACH_POLL_MS = 250;
@@ -51,6 +53,12 @@ export interface AttachedStartDeps {
   readonly readHostRecord: () => Promise<HostRecordView>;
   /** one tryLock of .host-lock, released at once; true while another process holds it */
   readonly probeHostLock: () => Promise<boolean>;
+  /** nothing would reap a detached host started by an init process */
+  readonly pidOne: boolean;
+  /** starts swamp serve host detached and waits until a host listens */
+  readonly startDetachedHost: () => Promise<DetachedStartOutcome>;
+  /** where a detached host's stdout and stderr go */
+  readonly hostLogPath: string;
   /** host-root's folder by its real path; null when none is recorded */
   readonly rootFolder: () => Promise<string | null>;
   readonly realPath: (path: string) => Promise<string>;
@@ -82,6 +90,9 @@ export interface AttachedStartDeps {
 }
 
 export type AttachedStartEvent =
+  /** a detached host keeps running after this command ends, Ctrl-C included */
+  | { readonly kind: "starting-host"; readonly logPath: string }
+  | { readonly kind: "host-started" }
   | {
     readonly kind: "waiting-host";
     readonly why: "starting" | "no-record-yet";
@@ -274,6 +285,7 @@ async function* findHost(
 ): AsyncGenerator<AttachedStartEvent, string> {
   const started = deps.now().getTime();
   let announced = false;
+  let launched = false;
   while (true) {
     const record = await deps.readHostRecord();
     const starting = record.kind === "found" &&
@@ -285,6 +297,7 @@ async function* findHost(
       record,
       waitedEnough,
       version: deps.version,
+      pidOne: deps.pidOne,
     });
     if (verdict.kind === "probe-lock") {
       verdict = hostVerdict({
@@ -292,6 +305,7 @@ async function* findHost(
         hostLockHeld: await deps.probeHostLock(),
         waitedEnough,
         version: deps.version,
+        pidOne: deps.pidOne,
       });
     }
     switch (verdict.kind) {
@@ -311,6 +325,21 @@ async function* findHost(
         }
         await deps.sleep(ATTACH_POLL_MS, deps.signal);
         continue;
+      case "start": {
+        // the host it started listened and is already gone
+        if (launched) throw hostStartFailed("exited", [], deps.hostLogPath);
+        launched = true;
+        yield { kind: "starting-host", logPath: deps.hostLogPath };
+        const outcome = await deps.startDetachedHost();
+        if (outcome.kind === "refuse") {
+          throw hostRefusal(outcome.why, outcome.detail, deps.stateDir);
+        }
+        if (outcome.kind === "fail") {
+          throw hostStartFailed(outcome.why, outcome.logTail, deps.hostLogPath);
+        }
+        yield { kind: "host-started" };
+        continue;
+      }
       case "refuse":
         throw hostRefusal(verdict.why, verdict.detail, deps.stateDir);
       case "probe-lock":
@@ -450,18 +479,34 @@ function hostGone(name: string): UserError {
 const HOST_STOP_HELP =
   "Stop it from its own terminal with Ctrl-C, with swamp serve host daemon disable if a daemon runs it, or with swamp serve host stop, then start it again with this swamp";
 
+function hostStartFailed(
+  why: "exited" | "timeout",
+  logTail: readonly string[],
+  logPath: string,
+): UserError {
+  const what = why === "exited"
+    ? "exited before it listened"
+    : `did not listen within ${DETACHED_START_WAIT_MS / 1000} s`;
+  const tail = logTail.length === 0
+    ? ` Its log ${logPath} has nothing to show.`
+    : ` The end of its log, ${logPath}:\n${
+      logTail.map((line) => `  ${line}`).join("\n")
+    }`;
+  return markErrorPaths(
+    new UserError(`The serve host started in the background ${what}.${tail}`),
+    [logPath],
+  );
+}
+
 function hostRefusal(
-  why: "none" | "old" | "stopping" | "still-starting" | "unreadable",
+  why: "pid-one" | "old" | "stopping" | "still-starting" | "unreadable",
   detail: string | null,
   stateDir: string,
 ): UserError {
   switch (why) {
-    case "none":
-      return markErrorPaths(
-        new UserError(
-          `No swamp serve host is running on the state folder ${stateDir}. Start one with swamp serve host, then run swamp serve again.`,
-        ),
-        [stateDir],
+    case "pid-one":
+      return new UserError(
+        "No serve host is running, and swamp is running as PID 1, where nothing would reap a host started in the background. Run swamp serve host as the container's entrypoint, then run swamp serve in it.",
       );
     case "old":
       return detail === null

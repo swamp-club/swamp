@@ -31,9 +31,15 @@ const HOST_STATE_DIR = "host";
 /** a subfolder, so log writes never wake the state folder's watch */
 export const HOST_LOGS_DIR = "logs";
 const WORKSPACE_LOGS_DIR = "workspaces";
+const HOST_LOG_FILE = "host.log";
 
 export function hostLogsDir(stateDir: string): string {
   return join(stateDir, HOST_LOGS_DIR);
+}
+
+/** a detached host's stdout and stderr, written by its log relay */
+export function hostLogFile(stateDir: string): string {
+  return join(stateDir, HOST_LOGS_DIR, HOST_LOG_FILE);
 }
 
 export function workspaceLogsDir(stateDir: string): string {

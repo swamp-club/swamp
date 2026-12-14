@@ -58,7 +58,18 @@ import {
   type AttachedStartDeps,
   runAttachedStart,
 } from "../../serve/host/attached_start_runner.ts";
-import { hostLayout, workspaceLogFile } from "../../serve/host/host_layout.ts";
+import {
+  hostLayout,
+  hostLogFile,
+  workspaceLogFile,
+} from "../../serve/host/host_layout.ts";
+import {
+  readLogTail,
+  startDetachedHost,
+} from "../../serve/host/detached_host_launcher.ts";
+import { launchDetachedHost } from "../../serve/detached_host_process.ts";
+import { detachedHostEnv } from "../../serve/host/detached_host_env.ts";
+import { isPidOneOnLinux } from "../../infrastructure/process/init_process.ts";
 import { readHostStatusRecord } from "../../serve/host/host_status.ts";
 import { recordedRootFolder } from "../../serve/host/root_workspace.ts";
 import { followWorkspaceLog } from "../../serve/host/workspace_log_follower.ts";
@@ -139,10 +150,9 @@ export async function runServeAttach(
 ): Promise<void> {
   const ctx = createContext(options, ["serve"]);
   const repoDir = resolve(resolveRepoDir(options.repoDir));
-  const layout = hostLayout({
-    configDir: resolve(getSwampConfigDir()),
-    dataDir: resolve(getSwampDataDir()),
-  });
+  const configDir = resolve(getSwampConfigDir());
+  const swampHome = resolve(getSwampDataDir());
+  const layout = hostLayout({ configDir, dataDir: swampHome });
   const shellEnv = Deno.env.toObject();
   const refusals = await attachedStartRefusals({
     options: serveOptionSpecs(serveOptions),
@@ -172,6 +182,8 @@ export async function runServeAttach(
   try {
     const deps = createAttachDeps({
       stateDir: layout.stateDir,
+      swampHome,
+      configDir,
       shellEnv,
       cwd: Deno.cwd(),
       signal: abort.signal,
@@ -188,6 +200,9 @@ export async function runServeAttach(
 /** the real effects of an attached start, over the host's state folder */
 export function createAttachDeps(options: {
   readonly stateDir: string;
+  /** the resolved folders a detached host is pinned to */
+  readonly swampHome: string;
+  readonly configDir: string;
   readonly shellEnv: Readonly<Record<string, string>>;
   /** what a relative path in the shell's environment is taken from */
   readonly cwd: string;
@@ -196,11 +211,49 @@ export function createAttachDeps(options: {
 }): AttachedStartDeps {
   const { stateDir, shellEnv, cwd, signal } = options;
   const repository = new HostedWorkspaceFileRepository(stateDir);
+  const readHostRecord = () => readHostStatusRecord(stateDir, probeHostProcess);
+  const probeHostLock = () => hostStateLockHeld(stateDir);
+  const sleep = (ms: number, abortSignal?: AbortSignal) =>
+    new Promise<void>((done, fail) => {
+      if (abortSignal?.aborted) return fail(abortSignal.reason);
+      const timer = setTimeout(() => {
+        abortSignal?.removeEventListener("abort", onAbort);
+        done();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        fail(abortSignal!.reason);
+      };
+      abortSignal?.addEventListener("abort", onAbort, { once: true });
+    });
+  const now = () => new Date();
+  const hostLogPath = hostLogFile(stateDir);
   return {
     stateDir,
     version: VERSION,
-    readHostRecord: () => readHostStatusRecord(stateDir, probeHostProcess),
-    probeHostLock: () => hostStateLockHeld(stateDir),
+    readHostRecord,
+    probeHostLock,
+    pidOne: isPidOneOnLinux({ os: Deno.build.os, pid: Deno.pid }),
+    startDetachedHost: () =>
+      startDetachedHost({
+        version: VERSION,
+        readHostRecord,
+        probeHostLock,
+        launch: () =>
+          launchDetachedHost({
+            env: detachedHostEnv(shellEnv, {
+              os: Deno.build.os,
+              swampHome: options.swampHome,
+              configDir: options.configDir,
+            }),
+            cwd: options.swampHome,
+          }),
+        readLogTail: () => readLogTail(hostLogPath),
+        sleep,
+        now,
+        signal,
+      }),
+    hostLogPath,
     rootFolder: async () => {
       const folder = await recordedRootFolder(stateDir);
       if (folder === null) return null;
@@ -259,20 +312,8 @@ export function createAttachDeps(options: {
     removeEnvFile: (name) => removeAttachedEnvFile(stateDir, name),
     followLog: (name) =>
       followWorkspaceLog(workspaceLogFile(stateDir, name), { fromEnd: true }),
-    sleep: (ms, abortSignal) =>
-      new Promise<void>((done, fail) => {
-        if (abortSignal?.aborted) return fail(abortSignal.reason);
-        const timer = setTimeout(() => {
-          abortSignal?.removeEventListener("abort", onAbort);
-          done();
-        }, ms);
-        const onAbort = () => {
-          clearTimeout(timer);
-          fail(abortSignal!.reason);
-        };
-        abortSignal?.addEventListener("abort", onAbort, { once: true });
-      }),
-    now: () => new Date(),
+    sleep,
+    now,
     warn: (message, error) =>
       options.logger.warn("{message}: {error}", { message, error }),
     signal,

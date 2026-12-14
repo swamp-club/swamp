@@ -311,6 +311,10 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       CLI_REINVOCATION,
     "src/serve/root_workspace_process.ts: childRootWorkspaceCreator":
       CLI_REINVOCATION,
+    "src/serve/detached_host_process.ts: launchDetachedHost":
+      "Re-runs swamp as a detached serve host's log relay with a fixed marker on argv and an allowlisted environment; no expression is evaluated into either.",
+    "src/serve/detached_host_process.ts: runHostLogRelayMain":
+      "Runs swamp serve host with fixed arguments in the relay's own environment, which its launcher allowlisted; no expression is evaluated into either.",
     "src/cli/context.ts: getGitRootSync": TOOLING,
     "src/domain/extensions/dependency_resolution/deno_info.ts: runDenoInfo":
       TOOLING,

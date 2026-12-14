@@ -38,7 +38,8 @@ const logger = getSwampLogger(["serve", "host", "record"]);
 export function startedByFromEnv(
   env: (name: string) => string | undefined,
 ): HostStartedBy {
-  return env(HOST_STARTED_BY_VARIABLE) === "daemon" ? "daemon" : "foreground";
+  const value = env(HOST_STARTED_BY_VARIABLE);
+  return value === "daemon" || value === "detached" ? value : "foreground";
 }
 
 export type HostRecordWrite = (

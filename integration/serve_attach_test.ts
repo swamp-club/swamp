@@ -35,7 +35,10 @@ import {
   tryWorkspaceOwnerLock,
 } from "../src/infrastructure/persistence/workspace_owner_lock.ts";
 import { WorkspaceRegistryFileRepository } from "../src/infrastructure/persistence/workspace_registry_file_repository.ts";
-import { writeHostRecord } from "../src/infrastructure/persistence/host_record_file.ts";
+import {
+  readHostRecord,
+  writeHostRecord,
+} from "../src/infrastructure/persistence/host_record_file.ts";
 import { HostRecord } from "../src/domain/serve/host_record.ts";
 import { createAttachDeps } from "../src/cli/commands/serve_attach.ts";
 import { attachedEnvFile } from "../src/serve/host/attached_env_file.ts";
@@ -47,8 +50,16 @@ import {
 import { HostConfig } from "../src/serve/host/host_config.ts";
 import {
   type ServeHost,
+  type ServeHostOptions,
   startServeHost,
 } from "../src/serve/host/serve_host.ts";
+import {
+  type LaunchedHost,
+  readLogTail,
+  startDetachedHost,
+} from "../src/serve/host/detached_host_launcher.ts";
+import { hostLogFile } from "../src/serve/host/host_layout.ts";
+import { startProcessHost } from "./process_host.ts";
 import type {
   ServeChild,
   ServeChildExit,
@@ -119,6 +130,8 @@ interface Fixture extends AsyncDisposable {
   readonly stateDir: string;
   repo(folderName: string): Promise<string>;
   startHost(): Promise<{ host: ServeHost; port: Port }>;
+  /** a detached start's host, played by a process of its own */
+  launchHost(): LaunchedHostProcess;
   /** runs one attached start in this process, as swamp serve would */
   attach(
     repoDir: string,
@@ -145,6 +158,7 @@ async function fixture(): Promise<Fixture> {
   await Deno.mkdir(configDir);
   await Deno.mkdir(stateDir, { recursive: true });
   const hosts: ServeHost[] = [];
+  const launched: LaunchedHostProcess[] = [];
   const attaches: Attach[] = [];
   const env = { SWAMP_HOME: dataDir, SWAMP_CONFIG_DIR: configDir };
   return {
@@ -177,12 +191,33 @@ async function fixture(): Promise<Fixture> {
       hosts.push(host);
       return { host, port };
     },
+    launchHost() {
+      const process = launchHostProcess({
+        config: HostConfig.fromValue(
+          { address: "http://127.0.0.1:8080", listen: { port: 0 } },
+          { source: "the test's host settings", stateDir },
+        ),
+        processPort: new Port(),
+        childEnv: { PATH: "/usr/bin" },
+        workspaceStore: hostWorkspaceStore({ dataDir, configDir }),
+        configuredParent: hostConfiguredParent(configDir),
+        rescanMs: 50,
+        serveViaHost: true,
+        startedBy: "detached",
+        pinnedDirs: { swampHome: dataDir, configDir, cwd: dir },
+        checkEnvFilePrivate: () => Promise.resolve({ ok: true } as const),
+      });
+      launched.push(process);
+      return process;
+    },
     attach(repoDir, over) {
       const abort = new AbortController();
       const events: AttachedStartEvent[] = [];
       const done = withMockedEnv(env, async () => {
         const base = createAttachDeps({
           stateDir,
+          swampHome: dataDir,
+          configDir,
           shellEnv: { PATH: "/usr/bin", FROM_SHELL: "yes" },
           cwd: dir,
           signal: abort.signal,
@@ -209,11 +244,68 @@ async function fixture(): Promise<Fixture> {
         await attach.done.catch(() => {});
       }
       for (const host of hosts) await host.shutdown();
+      for (const process of launched) await process.stop();
       if (Deno.build.os === "windows") {
         await Deno.remove(dir, { recursive: true }).catch(() => {});
       } else {
         await Deno.remove(dir, { recursive: true });
       }
+    },
+  };
+}
+
+interface LaunchedHostProcess extends LaunchedHost {
+  /** why the host exited, once it has */
+  readonly exitedWith: () => unknown;
+  stop(): Promise<void>;
+}
+
+type HostRequest = "stop";
+type HostMessage =
+  | { readonly kind: "listening" }
+  | { readonly kind: "exited"; readonly error: unknown }
+  | { readonly kind: "stopped" };
+
+/** runs startServeHost as another swamp process would, as a launcher's relay starts swamp serve host */
+function launchHostProcess(options: ServeHostOptions): LaunchedHostProcess {
+  let exited = false;
+  let error: unknown = undefined;
+  let stopped = false;
+  const handle = startProcessHost<HostRequest, HostMessage>(
+    "detached-host",
+    (post) => {
+      const starting = startServeHost(options);
+      starting.then(
+        () => post({ kind: "listening" }),
+        (cause) => post({ kind: "exited", error: cause }),
+      );
+      return () => {
+        starting.then(
+          (host) => host.shutdown(),
+          () => {},
+        ).then(() => post({ kind: "stopped" }));
+      };
+    },
+    (message) => {
+      if (message.kind === "exited") {
+        exited = true;
+        error = message.error;
+      } else if (message.kind === "stopped") {
+        exited = true;
+        stopped = true;
+      }
+    },
+  );
+  return {
+    pid: 0,
+    exited: () => exited,
+    exitedWith: () => error,
+    async stop() {
+      if (!exited) {
+        handle.postMessage("stop");
+        await waitFor(() => stopped, "the launched host to stop");
+      }
+      handle.terminate();
     },
   };
 }
@@ -452,4 +544,101 @@ Deno.test("serve attach: a host stopped while the owner waits after Ctrl-C ends 
     name: "edge-dns",
     why: "host-gone",
   });
+});
+
+/** the real detached start over this fixture's state folder, with each launched host played by its own process */
+function detachedStart(
+  f: Fixture,
+  launch: () => LaunchedHost = () => f.launchHost(),
+) {
+  return (deps: AttachedStartDeps, abort: AbortController) => ({
+    startDetachedHost: () =>
+      startDetachedHost({
+        version: deps.version,
+        readHostRecord: deps.readHostRecord,
+        probeHostLock: deps.probeHostLock,
+        launch,
+        readLogTail: () => readLogTail(hostLogFile(f.stateDir)),
+        sleep: deps.sleep,
+        now: deps.now,
+        signal: abort.signal,
+      }),
+  });
+}
+
+Deno.test("serve attach: with no host running, an attach starts one detached and attaches to it", async () => {
+  await using f = await fixture();
+  const folder = await f.repo("edge-dns");
+  const attach = f.attach(folder, detachedStart(f));
+  await waitFor(() => attach.seen("ready"), "the workspace to be ready");
+  assertEquals(
+    attach.events.slice(0, 2).map((e) => e.kind),
+    ["starting-host", "host-started"],
+  );
+  const record = await readHostRecord(f.stateDir);
+  assert(record.kind === "found");
+  assertEquals(record.record.fields.startedBy, "detached");
+  assertEquals(record.record.state, "listening");
+});
+
+Deno.test("serve attach: two attaches starting hosts at once leave one host record, the loser's lock refusal fails neither, and both attach", async () => {
+  await using f = await fixture();
+  const edge = await f.repo("edge-dns");
+  const billing = await f.repo("billing");
+  // neither host starts until both attaches have decided to start one
+  const both = Promise.withResolvers<void>();
+  let asked = 0;
+  const launches: LaunchedHostProcess[] = [];
+  const starts: Promise<void>[] = [];
+  const launch = (): LaunchedHost => {
+    asked++;
+    if (asked === 2) both.resolve();
+    let host: LaunchedHostProcess | null = null;
+    starts.push(both.promise.then(() => {
+      host = f.launchHost();
+      launches.push(host);
+    }));
+    return { pid: 0, exited: () => host?.exited() ?? false };
+  };
+  const first = f.attach(edge, detachedStart(f, launch));
+  const second = f.attach(billing, detachedStart(f, launch));
+  await waitFor(
+    () => first.seen("ready") && second.seen("ready"),
+    "both workspaces to be ready",
+  );
+  await Promise.all(starts);
+  assertEquals(asked, 2);
+  assert(first.seen("starting-host") && second.seen("starting-host"));
+  // the losing host retries .host-lock before it gives up
+  await waitFor(
+    () => launches.some((host) => host.exited()),
+    "the losing host to exit",
+  );
+  const losers = launches.filter((host) => host.exited());
+  assertEquals(losers.length, 1);
+  const refusal = losers[0].exitedWith();
+  assert(refusal instanceof UserError);
+  assertEquals(refusal.code, "host_state_locked");
+  const record = await readHostRecord(f.stateDir);
+  assert(record.kind === "found");
+  assertEquals(record.record.state, "listening");
+});
+
+Deno.test("serve attach: a launched host that exits before listening fails the attach with the end of logs/host.log, registering nothing", async () => {
+  await using f = await fixture();
+  const folder = await f.repo("edge-dns");
+  const logPath = hostLogFile(f.stateDir);
+  await Deno.mkdir(join(f.stateDir, "logs"), { recursive: true });
+  await Deno.writeTextFile(
+    logPath,
+    "Cannot listen on 127.0.0.1:8080: address in use\n",
+  );
+  const attach = f.attach(
+    folder,
+    detachedStart(f, () => ({ pid: 0, exited: () => true })),
+  );
+  const error = await assertRejects(() => attach.done, UserError);
+  assert(error.message.includes("exited before it listened"));
+  assert(error.message.includes("address in use"));
+  assertEquals(attach.events.map((e) => e.kind), ["starting-host"]);
 });
