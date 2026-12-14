@@ -22,8 +22,9 @@ import {
   isInvalidLifecycle,
   type LifecycleDefinition,
   resolveLifecycle,
+  triggerStates,
 } from "./lifecycle.ts";
-import type { ModelType } from "./model_type.ts";
+import { ModelType } from "./model_type.ts";
 
 export type LifecycleFindingKind =
   | "timer_cycle"
@@ -125,8 +126,16 @@ function neverArmed(of: LifecycleOfType): LifecycleFinding[] {
   return findings;
 }
 
-// a node is a type and a state; an edge is a trigger: a behavior of the
-// watched type reaching `to` moves the owning type's targets to run's `to`
+function normalizedType(type: string): string {
+  try {
+    return ModelType.create(type).normalized;
+  } catch {
+    return type;
+  }
+}
+
+// a node is a type and a state; an edge is a trigger that moves its targets
+// somewhere it can fire from again, since only such a chain never stops
 function triggerCycles(lifecycles: readonly LifecycleOfType[]): string[][] {
   const node = (type: string, state: string) => `${type}\u0000${state}`;
   const edges = new Map<string, Set<string>>();
@@ -135,7 +144,8 @@ function triggerCycles(lifecycles: readonly LifecycleOfType[]): string[][] {
       if (!("transition" in trigger.on)) continue;
       const to = transitionTo(lifecycle, trigger.run);
       if (to === undefined) continue;
-      const watched = trigger.on.transition.type ?? type;
+      if (!triggerStates(lifecycle, trigger).includes(to)) continue;
+      const watched = normalizedType(trigger.on.transition.type ?? type);
       const from = node(watched, trigger.on.transition.to);
       const set = edges.get(from) ?? new Set();
       set.add(node(type, to));

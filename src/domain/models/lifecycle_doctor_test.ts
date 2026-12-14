@@ -103,10 +103,9 @@ Deno.test("lifecycleFindings: a timer cycle is reported once, with the shortest 
   }]);
 });
 
-Deno.test("lifecycleFindings: triggers that fire each other across types are a cycle; a loop inside one type is left to the load check", () => {
+Deno.test("lifecycleFindings: triggers that move each other's targets back into a state they fire from loop forever across types", () => {
   const two = (
     watched: string,
-    to: string,
     run: string,
   ): LifecycleDefinition => ({
     states: ["idle", "busy"],
@@ -114,29 +113,48 @@ Deno.test("lifecycleFindings: triggers that fire each other across types are a c
     final: [],
     transitions: {
       start: { from: ["idle"], to: "busy" },
-      stop: { from: ["busy"], to: "idle" },
+      bump: { from: ["busy"], to: "busy" },
     },
     triggers: [{
       on: {
-        transition: { type: watched, to, target: "${{ self.name }}" },
+        transition: { type: watched, to: "busy", target: "${{ self.name }}" },
       },
       run,
     }],
   });
-  const findings = lifecycleFindings([
-    { type: "@acme/a", lifecycle: two("@acme/b", "busy", "start") },
-    { type: "@acme/b", lifecycle: two("@acme/a", "busy", "start") },
-  ]);
-  assertEquals(findings, [{
+  const loop = [{
     kind: "trigger_cycle",
     type: "@acme/a",
     message:
       'Triggers fire each other forever across types: @acme/a "busy" -> @acme/b "busy" -> @acme/a "busy".',
-  }]);
+  }];
+  assertEquals(
+    lifecycleFindings([
+      { type: "@acme/a", lifecycle: two("@acme/b", "bump") },
+      { type: "@acme/b", lifecycle: two("@acme/a", "bump") },
+    ]),
+    loop,
+  );
+  // the watched type is matched however it is spelled, as the load check does
+  assertEquals(
+    lifecycleFindings([
+      { type: "@acme/a", lifecycle: two("@Acme/B", "bump") },
+      { type: "@acme/b", lifecycle: two("@acme/a", "bump") },
+    ]),
+    loop,
+  );
+  // start runs only from idle, so each target moves once and the chain stops
+  assertEquals(
+    lifecycleFindings([
+      { type: "@acme/a", lifecycle: two("@acme/b", "start") },
+      { type: "@acme/b", lifecycle: two("@acme/a", "start") },
+    ]),
+    [],
+  );
   assertEquals(
     lifecycleFindings([{
       type: "@acme/a",
-      lifecycle: two("@acme/a", "busy", "start"),
+      lifecycle: two("@acme/a", "bump"),
     }]),
     [],
   );
