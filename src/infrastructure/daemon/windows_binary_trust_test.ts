@@ -211,3 +211,22 @@ Deno.test("parseSddl: an S: inside a conditional ACE does not end the DACL", () 
   );
   assertEquals(sd.aces.map((ace) => ace.sid).at(-1), "S-1-5-11");
 });
+
+Deno.test("checkBinaryTrust: a link left on the resolved path is refused", () => {
+  const trust = checkBinaryTrust(
+    "C:\\Program Files\\swamp\\swamp.exe",
+    () => "O:BAD:(A;;FA;;;BA)(A;;FA;;;SY)",
+    (path) => path === "C:\\Program Files\\swamp",
+  );
+  assertEquals(trust, {
+    trusted: false,
+    path: "C:\\Program Files\\swamp",
+    reason: "link",
+  });
+  assertStringIncludes(
+    describeBinaryTrustFailure(
+      trust as Exclude<typeof trust, { trusted: true }>,
+    ),
+    "is a link",
+  );
+});

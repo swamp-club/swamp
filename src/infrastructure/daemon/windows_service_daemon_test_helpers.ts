@@ -120,6 +120,7 @@ export function setup(baseDir: string) {
     unsafeFolder: false,
     recreated: [] as string[],
     kept: [] as string[],
+    links: new Map<string, string>(),
   };
   const deps: WindowsServiceDaemonDeps = {
     scm,
@@ -132,6 +133,7 @@ export function setup(baseDir: string) {
         sid: "S-1-5-11",
         mask: 0x2,
       },
+    realPath: (path) => Promise.resolve(state.links.get(path) ?? path),
     baseDir: () => baseDir,
     folders: () => ({
       assertRecreatable: () =>

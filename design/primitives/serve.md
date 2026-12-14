@@ -2779,7 +2779,9 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   refuses. Because the service runs the binary as LocalSystem, enable refuses
   a binary that anyone but SYSTEM, Administrators or TrustedInstaller owns or
   could replace, checked on the binary and every folder above it from their
-  security descriptors (`windows_binary_trust.ts`), and serve's enable warns
+  security descriptors (`windows_binary_trust.ts`). The binary's path is
+  resolved first and the service names the real path, since a link on the way
+  could be retargeted by whoever owns it. Serve's enable warns
   when anyone signed in can write to the repository, whose behaviors,
   extensions and workflows the service runs as SYSTEM. The host's enable keeps
   its root-only rule, read from security descriptors rather than mode bits
@@ -2787,15 +2789,17 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   dir, root and every registered workspace, and the folders above them, may be
   changed only by SYSTEM, Administrators, TrustedInstaller and the enabling
   admin, whose own dirs the service keeps. A folder not made yet is judged by
-  what it would inherit from the nearest one above, and a link by the folders
-  it sits in as well as by its target. It checks elevation and whether the
+  what it would inherit from the nearest one above, and a link by its own
+  descriptor, read without following it, as well as by its target. It checks elevation and whether the
   other kind is installed first, before it stops anything. The spec, pid record,
   log and request files live in `%ProgramData%\swamp\daemons\<daemon>\`,
   and a system worker's cache in `%ProgramData%\swamp\worker-cache`. Each
-  level is refused if it is a link or another account owns it, then locked to
-  SYSTEM and Administrators with `icacls` and read back
+  level is refused if it is a link or another account owns it, created with a
+  protected descriptor so nothing can be added before it is locked, then locked
+  to SYSTEM and Administrators with `icacls` and read back
   (`windows_service_files.ts`); enable recreates the daemon folder so nothing
-  planted there survives, and keeps the worker cache. A `--cache-dir` the
+  planted there survives, and keeps the worker cache, refusing one that holds a
+  file another account owns. A `--cache-dir` the
   admin chooses instead is refused unless only SYSTEM, Administrators and the
   admin can change it and the folders above it. Disable sends STOP, waits
   the stop timeout plus 10 s, ends the supervisor if it is still there, and

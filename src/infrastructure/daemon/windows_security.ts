@@ -34,6 +34,23 @@ const ADVAPI32_SECURITY_SYMBOLS = {
     ],
     result: "u32",
   },
+  GetSecurityInfo: {
+    parameters: [
+      "pointer",
+      "u32",
+      "u32",
+      "pointer",
+      "pointer",
+      "pointer",
+      "pointer",
+      "buffer",
+    ],
+    result: "u32",
+  },
+  ConvertStringSecurityDescriptorToSecurityDescriptorW: {
+    parameters: ["buffer", "u32", "buffer", "pointer"],
+    result: "i32",
+  },
   ConvertSecurityDescriptorToStringSecurityDescriptorW: {
     parameters: ["pointer", "u32", "u32", "buffer", "pointer"],
     result: "i32",
@@ -50,6 +67,11 @@ const ADVAPI32_SECURITY_SYMBOLS = {
 
 const KERNEL32_SECURITY_SYMBOLS = {
   GetFileAttributesW: { parameters: ["buffer"], result: "u32" },
+  CreateFileW: {
+    parameters: ["buffer", "u32", "u32", "pointer", "u32", "u32", "pointer"],
+    result: "pointer",
+  },
+  CreateDirectoryW: { parameters: ["buffer", "buffer"], result: "i32" },
   GetCurrentProcess: { parameters: [], result: "pointer" },
   CloseHandle: { parameters: ["pointer"], result: "i32" },
   LocalFree: { parameters: ["pointer"], result: "pointer" },
@@ -64,6 +86,13 @@ const TOKEN_QUERY = 0x8;
 const TOKEN_ELEVATION = 20;
 const INVALID_FILE_ATTRIBUTES = 0xffffffff;
 const FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+const READ_CONTROL = 0x20000;
+const FILE_SHARE_ALL = 0x7;
+const OPEN_EXISTING = 3;
+const FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+const FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+const INVALID_HANDLE_VALUE = 0xffffffffffffffffn;
+const SECURITY_ATTRIBUTES_SIZE = 24;
 
 type Advapi32Security = Deno.DynamicLibrary<typeof ADVAPI32_SECURITY_SYMBOLS>[
   "symbols"
@@ -95,9 +124,9 @@ export function readWide(pointer: Deno.PointerObject): string {
   }
 }
 
-/** the owner and DACL of a file or folder as SDDL, in SIDs rather than localized names */
+/** the owner and DACL of a file or folder as SDDL, in SIDs rather than localized names; a link is read through to its target */
 export function readOwnerAndDaclSddl(path: string): string {
-  const { advapi32, kernel32 } = load();
+  const { advapi32 } = load();
   const descriptor = new BigUint64Array(1);
   const status = advapi32.GetNamedSecurityInfoW(
     toWide(path),
@@ -109,6 +138,56 @@ export function readOwnerAndDaclSddl(path: string): string {
     null,
     descriptor,
   );
+  return descriptorToSddl(path, status, descriptor);
+}
+
+/** the owner and DACL of a junction or symlink itself, which decide who can retarget it */
+export function readLinkOwnerAndDaclSddl(path: string): string {
+  const { advapi32, kernel32 } = load();
+  const handle = kernel32.CreateFileW(
+    toWide(path),
+    READ_CONTROL,
+    FILE_SHARE_ALL,
+    null,
+    OPEN_EXISTING,
+    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+    null,
+  );
+  if (
+    handle === null ||
+    BigInt(Deno.UnsafePointer.value(handle)) === INVALID_HANDLE_VALUE
+  ) {
+    throw markErrorPaths(
+      new Error(
+        `Opening the link ${path} failed with Windows error ${kernel32.GetLastError()}`,
+      ),
+      [path],
+    );
+  }
+  try {
+    const descriptor = new BigUint64Array(1);
+    const status = advapi32.GetSecurityInfo(
+      handle,
+      SE_FILE_OBJECT,
+      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+      null,
+      null,
+      null,
+      null,
+      descriptor,
+    );
+    return descriptorToSddl(path, status, descriptor);
+  } finally {
+    kernel32.CloseHandle(handle);
+  }
+}
+
+function descriptorToSddl(
+  path: string,
+  status: number,
+  descriptor: BigUint64Array,
+): string {
+  const { advapi32, kernel32 } = load();
   if (status !== 0) {
     throw markErrorPaths(
       new Error(
@@ -144,6 +223,46 @@ export function readOwnerAndDaclSddl(path: string): string {
       return readWide(textPointer);
     } finally {
       kernel32.LocalFree(textPointer);
+    }
+  } finally {
+    kernel32.LocalFree(descriptorPointer);
+  }
+}
+
+/** creates a folder that has the given DACL from the start, so no one can add to it before it is locked */
+export function createDirectoryWithSddl(path: string, sddl: string): void {
+  const { advapi32, kernel32 } = load();
+  const descriptor = new BigUint64Array(1);
+  if (
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+      toWide(sddl),
+      SDDL_REVISION_1,
+      descriptor,
+      null,
+    ) === 0
+  ) {
+    throw new Error(
+      `Building the security descriptor ${sddl} failed with Windows error ${kernel32.GetLastError()}`,
+    );
+  }
+  const descriptorPointer = Deno.UnsafePointer.create(descriptor[0]);
+  try {
+    const attributes = new DataView(new ArrayBuffer(SECURITY_ATTRIBUTES_SIZE));
+    attributes.setUint32(0, SECURITY_ATTRIBUTES_SIZE, true);
+    attributes.setBigUint64(8, descriptor[0], true);
+    attributes.setInt32(16, 0, true);
+    if (
+      kernel32.CreateDirectoryW(
+        toWide(path),
+        new Uint8Array(attributes.buffer),
+      ) === 0
+    ) {
+      throw markErrorPaths(
+        new Error(
+          `Creating ${path} failed with Windows error ${kernel32.GetLastError()}`,
+        ),
+        [path],
+      );
     }
   } finally {
     kernel32.LocalFree(descriptorPointer);

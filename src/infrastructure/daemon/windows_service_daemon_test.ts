@@ -32,6 +32,7 @@ import {
 } from "./windows_scm_structs.ts";
 import {
   stopAllowanceMs,
+  stripVerbatimPrefix,
   WindowsServiceDaemon,
 } from "./windows_service_daemon.ts";
 import type { DaemonLaunch } from "./windows_task_daemon.ts";
@@ -269,4 +270,62 @@ Deno.test("WindowsServiceDaemon.restartChild: a caller Windows refuses is told t
   await daemon.install(launch);
   scm.refuse.set(`control ${SERVICE_CONTROL_RESTART_CHILD}`, 5);
   await assertRejects(() => daemon.restartChild(), UserError, "elevated shell");
+});
+
+Deno.test("WindowsServiceDaemon.install: registers and checks the binary's real path, not a link to it", async () => {
+  await using dir = await makeTempDaemonDir();
+  const { scm, deps, state } = setup(dir.path);
+  const checked: string[] = [];
+  state.links.set(
+    "C:\\tools\\swamp.exe",
+    "C:\\Program Files\\swamp\\swamp.exe",
+  );
+  const daemon = new WindowsServiceDaemon("serve", "Swamp serve daemon", {
+    ...deps,
+    binaryTrust: (path) => {
+      checked.push(path);
+      return { trusted: true };
+    },
+  });
+  await daemon.install({ ...launch, binaryPath: "C:\\tools\\swamp.exe" });
+  assertEquals(checked, ["C:\\Program Files\\swamp\\swamp.exe"]);
+  assertStringIncludes(
+    scm.services.get("swamp-serve")!.definition.imagePath,
+    '"C:\\Program Files\\swamp\\swamp.exe" daemon-supervisor',
+  );
+  assertEquals(
+    (await daemon.readSpec())?.binaryPath,
+    "C:\\Program Files\\swamp\\swamp.exe",
+  );
+});
+
+Deno.test("stripVerbatimPrefix: drops the \\\\?\\ prefix Windows may return, local or UNC", () => {
+  assertEquals(
+    stripVerbatimPrefix("\\\\?\\C:\\x\\swamp.exe"),
+    "C:\\x\\swamp.exe",
+  );
+  assertEquals(
+    stripVerbatimPrefix("\\\\?\\UNC\\server\\share\\swamp.exe"),
+    "\\\\server\\share\\swamp.exe",
+  );
+  assertEquals(stripVerbatimPrefix("C:\\x"), "C:\\x");
+});
+
+Deno.test("WindowsServiceDaemon.install: a folder it cannot rebuild after removing the earlier service says so", async () => {
+  await using dir = await makeTempDaemonDir();
+  const { deps } = setup(dir.path);
+  const daemon = new WindowsServiceDaemon("serve", "Swamp serve daemon", deps);
+  await daemon.install(launch);
+  const failing = new WindowsServiceDaemon("serve", "Swamp serve daemon", {
+    ...deps,
+    folders: () => ({
+      ...deps.folders(),
+      recreate: () => Promise.reject(new UserError("icacls failed.")),
+    }),
+  });
+  await assertRejects(
+    () => failing.install(launch),
+    UserError,
+    "icacls failed. The earlier service was already removed.",
+  );
 });

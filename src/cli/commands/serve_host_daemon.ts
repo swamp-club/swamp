@@ -81,6 +81,7 @@ import {
 } from "../../infrastructure/daemon/windows_admin_only_paths.ts";
 import {
   isReparsePoint,
+  readLinkOwnerAndDaclSddl,
   readOwnerAndDaclSddl,
 } from "../../infrastructure/daemon/windows_security.ts";
 import { currentUserSid } from "../../infrastructure/daemon/schtasks.ts";
@@ -252,7 +253,11 @@ export async function enableHostDaemon(
     : windows
     ? input.adminOnlyPaths ?? new WindowsAdminOnlyPaths(
       defaultAdminOnlyPathDeps(
-        { readSddl: readOwnerAndDaclSddl, isReparsePoint },
+        {
+          readSddl: readOwnerAndDaclSddl,
+          readLinkSddl: readLinkOwnerAndDaclSddl,
+          isReparsePoint,
+        },
         await currentUserSid(),
       ),
     )

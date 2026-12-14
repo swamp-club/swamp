@@ -20,6 +20,12 @@
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { UserError } from "../../domain/errors.ts";
 import {
+  parseSddl,
+  SID_ADMINISTRATORS,
+  SID_SYSTEM,
+} from "./windows_binary_trust.ts";
+import {
+  LOCKED_FOLDER_SDDL,
   type ServiceFolderDeps,
   ServiceFolders,
   windowsSystemDaemonBaseDir,
@@ -246,4 +252,26 @@ Deno.test("ServiceFolders.recreate: a folder whose name only starts like the roo
     )
   );
   assertEquals(fake.log, []);
+});
+
+Deno.test("ServiceFolders.keep: refuses a cache holding a file another account owns, before locking", async () => {
+  const cache = `${ROOT}\\worker-cache`;
+  const fake = new FakeFolders();
+  fake.add(ROOT, LOCKED);
+  fake.add(cache, LOCKED);
+  fake.add(`${cache}\\bundles`, LOCKED);
+  fake.add(`${cache}\\bundles\\planted.js`, USER_MADE);
+  const error = await assertRejects(
+    () => new ServiceFolders(ROOT, fake.deps()).keep(cache),
+    UserError,
+  );
+  assertStringIncludes(error.message, `${cache}\\bundles\\planted.js`);
+  assertStringIncludes(error.message, USER_SID);
+  assertEquals(fake.log, [`lock ${ROOT}`]);
+});
+
+Deno.test("LOCKED_FOLDER_SDDL: a folder created with it is what the lock check accepts", () => {
+  const sd = parseSddl(`O:BA${LOCKED_FOLDER_SDDL}`);
+  assertEquals(sd.aces.map((ace) => ace.sid), [SID_SYSTEM, SID_ADMINISTRATORS]);
+  assertEquals(sd.aces.every((ace) => ace.flags.includes("OI")), true);
 });

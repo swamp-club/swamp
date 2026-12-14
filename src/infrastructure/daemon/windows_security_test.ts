@@ -21,8 +21,10 @@ import { assert, assertEquals, assertThrows } from "@std/assert";
 import { join } from "@std/path";
 import { parseSddl } from "./windows_binary_trust.ts";
 import {
+  createDirectoryWithSddl,
   isElevated,
   isReparsePoint,
+  readLinkOwnerAndDaclSddl,
   readOwnerAndDaclSddl,
 } from "./windows_security.ts";
 import { Win32ServiceControlManager } from "./windows_scm.ts";
@@ -60,5 +62,38 @@ Deno.test({
   fn: () => {
     const scm = new Win32ServiceControlManager();
     assertEquals(scm.query(`swamp-test-${crypto.randomUUID()}`), undefined);
+  },
+});
+
+Deno.test({
+  name:
+    "readLinkOwnerAndDaclSddl: reads a junction's own descriptor, not its target's (Windows)",
+  ignore: Deno.build.os !== "windows",
+  fn: async () => {
+    const dir = await Deno.makeTempDir({ prefix: "swamp-link-" });
+    try {
+      const target = join(dir, "target");
+      const link = join(dir, "link");
+      createDirectoryWithSddl(
+        target,
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
+      );
+      await Deno.symlink(target, link, { type: "junction" });
+      assertEquals(isReparsePoint(link), true);
+      const throughLink = parseSddl(readOwnerAndDaclSddl(link));
+      const linkItself = parseSddl(readLinkOwnerAndDaclSddl(link));
+      assertEquals(
+        throughLink.aces.map((ace) => ace.sid),
+        ["S-1-5-18", "S-1-5-32-544", "S-1-3-4"],
+      );
+      assert(
+        linkItself.aces.some((ace) =>
+          !["S-1-5-18", "S-1-5-32-544", "S-1-3-4"].includes(ace.sid)
+        ),
+        "the junction keeps the inherited entries of its folder",
+      );
+    } finally {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    }
   },
 });

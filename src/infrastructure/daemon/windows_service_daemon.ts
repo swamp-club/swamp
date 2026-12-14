@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { markErrorPaths, UserError } from "../../domain/errors.ts";
+import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
 import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
 import {
   type BinaryTrust,
@@ -37,11 +37,13 @@ import {
 } from "./windows_scm_structs.ts";
 import {
   defaultServiceFolderDeps,
+  LOCKED_FOLDER_SDDL,
   ServiceFolders,
   windowsSystemDaemonBaseDir,
   windowsSystemDaemonRoot,
 } from "./windows_service_files.ts";
 import {
+  createDirectoryWithSddl,
   isElevated,
   isReparsePoint,
   readOwnerAndDaclSddl,
@@ -81,6 +83,8 @@ export interface WindowsServiceDaemonDeps {
   readonly scm: ServiceControlManager;
   readonly isElevated: () => boolean;
   readonly binaryTrust: (binaryPath: string) => BinaryTrust;
+  /** the binary with every link on its path resolved */
+  readonly realPath: (path: string) => Promise<string>;
   /** C:\ProgramData\swamp\daemons */
   readonly baseDir: () => string;
   readonly folders: () => Pick<
@@ -98,7 +102,8 @@ export function defaultWindowsServiceDaemonDeps(): WindowsServiceDaemonDeps {
     scm: new Win32ServiceControlManager(),
     isElevated: () => isElevated(),
     binaryTrust: (binaryPath) =>
-      checkBinaryTrust(binaryPath, readOwnerAndDaclSddl),
+      checkBinaryTrust(binaryPath, readOwnerAndDaclSddl, isReparsePoint),
+    realPath: async (path) => stripVerbatimPrefix(await Deno.realPath(path)),
     baseDir: () => windowsSystemDaemonBaseDir(windowsSystemDaemonRoot()),
     folders: () =>
       new ServiceFolders(
@@ -106,6 +111,10 @@ export function defaultWindowsServiceDaemonDeps(): WindowsServiceDaemonDeps {
         defaultServiceFolderDeps({
           readSddl: readOwnerAndDaclSddl,
           isReparsePoint,
+          mkdir: (path) => {
+            createDirectoryWithSddl(path, LOCKED_FOLDER_SDDL);
+            return Promise.resolve();
+          },
         }),
       ),
     processStart: (pid) => windowsProcessStart(pid),
@@ -113,6 +122,12 @@ export function defaultWindowsServiceDaemonDeps(): WindowsServiceDaemonDeps {
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     now: () => Date.now(),
   };
+}
+
+/** Deno may return \\?\C:\...; the service's command line keeps the plain form */
+export function stripVerbatimPrefix(path: string): string {
+  if (path.startsWith("\\\\?\\UNC\\")) return `\\\\${path.slice(8)}`;
+  return path.startsWith("\\\\?\\") ? path.slice(4) : path;
 }
 
 export interface ServiceDaemonState {
@@ -157,8 +172,13 @@ export class WindowsServiceDaemon {
     await this.deps.folders().keep(path);
   }
 
-  async install(launch: DaemonLaunch): Promise<void> {
+  async install(requested: DaemonLaunch): Promise<void> {
     if (!this.deps.isElevated()) throw elevationError("Enabling");
+    // a link on the way to the binary could be retargeted by whoever owns it, so the service names the real path
+    const launch: DaemonLaunch = {
+      ...requested,
+      binaryPath: await this.deps.realPath(requested.binaryPath),
+    };
     const trust = this.deps.binaryTrust(launch.binaryPath);
     if (!trust.trusted) {
       throw markErrorPaths(
@@ -190,7 +210,19 @@ export class WindowsServiceDaemon {
       restartDelaySeconds: RESTART_DELAY_SECONDS,
       stopTimeoutSeconds: launch.stopTimeoutSeconds,
     };
-    await this.deps.folders().recreate(files.dir);
+    try {
+      await this.deps.folders().recreate(files.dir);
+    } catch (error) {
+      if (!replaced) throw error;
+      throw markErrorPaths(
+        new UserError(
+          `${
+            error instanceof Error ? error.message : String(error)
+          } The earlier service was already removed.`,
+        ),
+        errorPaths(error),
+      );
+    }
     try {
       await atomicWriteTextFile(files.spec, renderSupervisorSpec(spec));
       this.deps.scm.create({

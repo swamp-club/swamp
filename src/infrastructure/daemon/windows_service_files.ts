@@ -52,11 +52,15 @@ export function windowsWorkerServiceCacheDir(
   return join(root, "worker-cache");
 }
 
+/** what lock() leaves, given to a folder as it is created so nothing can be added first */
+export const LOCKED_FOLDER_SDDL = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
 export interface ServiceFolderDeps {
   /** owner and DACL as SDDL */
   readSddl(path: string): string;
   isReparsePoint(path: string): boolean;
   exists(path: string): Promise<boolean>;
+  /** creates the folder already restricted to SYSTEM and Administrators */
   mkdir(path: string): Promise<void>;
   /** entries below the folder, depth first, never following a reparse point */
   entries(path: string): Promise<string[]>;
@@ -65,7 +69,7 @@ export interface ServiceFolderDeps {
 }
 
 export function defaultServiceFolderDeps(
-  security: Pick<ServiceFolderDeps, "readSddl" | "isReparsePoint">,
+  security: Pick<ServiceFolderDeps, "readSddl" | "isReparsePoint" | "mkdir">,
 ): ServiceFolderDeps {
   return {
     ...security,
@@ -78,7 +82,6 @@ export function defaultServiceFolderDeps(
         throw error;
       }
     },
-    mkdir: (path) => Deno.mkdir(path),
     async entries(path) {
       const found: string[] = [];
       const walk = async (folder: string) => {
@@ -123,6 +126,7 @@ export class ServiceFolders {
     if (await this.deps.exists(folder)) {
       this.refuseUntrusted(folder);
       await this.refuseLinks(folder);
+      await this.refuseForeignEntries(folder);
     } else {
       await this.deps.mkdir(folder);
     }
@@ -208,6 +212,23 @@ export class ServiceFolders {
             `${path} is a link, and removing or writing through it with admin rights could change files elsewhere. Remove it from an elevated shell and run enable again.`,
           ),
           [path],
+        );
+      }
+    }
+  }
+
+  // locking the folder leaves its entries' owners as they were, and an owner can always regrant itself
+  private async refuseForeignEntries(folder: string): Promise<void> {
+    for (const path of await this.deps.entries(folder)) {
+      const owner = parseSddl(this.deps.readSddl(path)).owner;
+      if (!isTrustedOwner(owner)) {
+        throw markErrorPaths(
+          new UserError(
+            `${path} is owned by ${
+              owner ?? "an unknown account"
+            }, not SYSTEM or Administrators, so whoever made it could change what the service reads from ${folder}. Remove ${folder} from an elevated shell and run enable again.`,
+          ),
+          [path, folder],
         );
       }
     }

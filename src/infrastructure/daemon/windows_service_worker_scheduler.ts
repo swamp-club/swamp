@@ -31,7 +31,11 @@ import {
   defaultAdminOnlyPathDeps,
   WindowsAdminOnlyPaths,
 } from "./windows_admin_only_paths.ts";
-import { isReparsePoint, readOwnerAndDaclSddl } from "./windows_security.ts";
+import {
+  isReparsePoint,
+  readLinkOwnerAndDaclSddl,
+  readOwnerAndDaclSddl,
+} from "./windows_security.ts";
 import {
   defaultWindowsServiceDaemonDeps,
   WindowsServiceDaemon,
@@ -54,7 +58,11 @@ export class WindowsServiceWorkerScheduler implements WorkerDaemonScheduler {
     ) => Promise<SharedPath | null> = async (dir) =>
       await new WindowsAdminOnlyPaths(
         defaultAdminOnlyPathDeps(
-          { readSddl: readOwnerAndDaclSddl, isReparsePoint },
+          {
+            readSddl: readOwnerAndDaclSddl,
+            readLinkSddl: readLinkOwnerAndDaclSddl,
+            isReparsePoint,
+          },
           await currentUserSid(),
         ),
       ).findSharedInside(dir),

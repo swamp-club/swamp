@@ -33,7 +33,10 @@ import {
 const MAX_LINKS = 40;
 
 export interface AdminOnlyPathDeps {
+  /** follows a link to its target */
   readonly readSddl: ReadSddl;
+  /** a link's own descriptor, which decides who can retarget it */
+  readonly readLinkSddl: ReadSddl;
   readonly isReparsePoint: (path: string) => boolean;
   readonly exists: (path: string) => Promise<boolean>;
   readonly entries: (
@@ -63,7 +66,8 @@ export class WindowsAdminOnlyPaths {
       if (exists) ancestors.push(folder);
     }
     for (const folder of ancestors) {
-      const shared = this.judge(folder, "ancestor");
+      const shared = this.judgeLinkItself(folder) ??
+        this.judge(folder, "ancestor");
       if (shared !== null) return shared;
     }
     const exists = await this.exists(path);
@@ -77,7 +81,8 @@ export class WindowsAdminOnlyPaths {
         this.judge(nearest, "contents") ??
         await this.followLink(nearest, hops);
     }
-    return this.judge(path, "contents") ?? await this.followLink(path, hops);
+    return this.judgeLinkItself(path) ?? this.judge(path, "contents") ??
+      await this.followLink(path, hops);
   }
 
   private async exists(path: string): Promise<boolean | SharedPath> {
@@ -163,10 +168,21 @@ export class WindowsAdminOnlyPaths {
     return null;
   }
 
-  private judge(path: string, level: PathLevel): SharedPath | null {
+  // reading a link's descriptor reads its target's, so the link is judged apart
+  private judgeLinkItself(path: string): SharedPath | null {
+    const link = this.isLink(path);
+    if (typeof link === "object") return link;
+    return link ? this.judge(path, "link", this.deps.readLinkSddl) : null;
+  }
+
+  private judge(
+    path: string,
+    level: PathLevel,
+    read: ReadSddl = this.deps.readSddl,
+  ): SharedPath | null {
     let sd: SecurityDescriptor;
     try {
-      sd = parseSddl(this.deps.readSddl(path));
+      sd = parseSddl(read(path));
     } catch {
       return { path, reason: "cannot be checked" };
     }
@@ -187,7 +203,10 @@ export class WindowsAdminOnlyPaths {
 }
 
 export function defaultAdminOnlyPathDeps(
-  security: Pick<AdminOnlyPathDeps, "readSddl" | "isReparsePoint">,
+  security: Pick<
+    AdminOnlyPathDeps,
+    "readSddl" | "readLinkSddl" | "isReparsePoint"
+  >,
   userSid: string,
 ): AdminOnlyPathDeps {
   return {

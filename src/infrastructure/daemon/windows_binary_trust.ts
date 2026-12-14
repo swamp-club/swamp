@@ -99,7 +99,9 @@ const RIGHT_LETTERS: Readonly<Record<string, number>> = {
 
 const FILE_WRITE_DATA = 0x2;
 const FILE_APPEND_DATA = 0x4;
+const FILE_WRITE_EA = 0x10;
 const FILE_DELETE_CHILD = 0x40;
+const FILE_WRITE_ATTRIBUTES = 0x100;
 const DELETE = 0x10000;
 const WRITE_DAC = 0x40000;
 const WRITE_OWNER = 0x80000;
@@ -107,7 +109,12 @@ const GENERIC_ALL = 0x10000000;
 const GENERIC_WRITE = 0x40000000;
 
 /** what lets someone replace the object or take its permissions, by where it sits on the binary's path */
-export type PathLevel = "binary" | "binaryFolder" | "ancestor" | "contents";
+export type PathLevel =
+  | "binary"
+  | "binaryFolder"
+  | "ancestor"
+  | "contents"
+  | "link";
 
 // the add-folder right (LC) that C:\ grants Authenticated Users is allowed
 // on ancestors; on the binary's own folder an added file could be a DLL it loads
@@ -119,6 +126,10 @@ const FORBIDDEN_RIGHTS: Readonly<Record<PathLevel, number>> = {
   ancestor: FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL,
   contents: FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_DELETE_CHILD | DELETE |
     WRITE_DAC | WRITE_OWNER | GENERIC_ALL | GENERIC_WRITE,
+  // a link's target is rewritten through its data, attributes or extended attributes
+  link: FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
+    FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE | WRITE_DAC |
+    WRITE_OWNER | GENERIC_ALL | GENERIC_WRITE,
 };
 
 export interface SddlAce {
@@ -275,7 +286,7 @@ export type BinaryTrust =
   | {
     readonly trusted: false;
     readonly path: string;
-    readonly reason: "owner" | "grant" | "unreadable";
+    readonly reason: "owner" | "grant" | "unreadable" | "link";
     readonly sid?: string;
     readonly mask?: number;
   };
@@ -291,12 +302,19 @@ export type ReadSddl = (path: string) => string;
 export function checkBinaryTrust(
   binaryPath: string,
   readSddl: ReadSddl,
+  // the path is resolved first, so a link left on it was put there since
+  isLink: (path: string) => boolean = () => false,
 ): BinaryTrust {
   const levels: [string, PathLevel][] = [[binaryPath, "binary"]];
   ancestorFolders(binaryPath).forEach((folder, i) =>
     levels.push([folder, i === 0 ? "binaryFolder" : "ancestor"])
   );
   for (const [path, level] of levels) {
+    try {
+      if (isLink(path)) return { trusted: false, path, reason: "link" };
+    } catch {
+      return { trusted: false, path, reason: "unreadable" };
+    }
     let sd: SecurityDescriptor;
     try {
       sd = parseSddl(readSddl(path));
@@ -331,6 +349,8 @@ export function describeBinaryTrustFailure(
   switch (failure.reason) {
     case "unreadable":
       return `the permissions of ${failure.path} could not be read`;
+    case "link":
+      return `${failure.path} is a link, which whoever owns it could point elsewhere`;
     case "owner":
       return `${failure.path} is owned by ${
         failure.sid ?? "an unknown account"

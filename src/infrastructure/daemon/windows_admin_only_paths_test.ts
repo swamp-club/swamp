@@ -40,7 +40,11 @@ interface Entry {
   sddl: string;
   dir?: boolean;
   link?: string;
+  /** the link's own descriptor; an admin-made link by default */
+  linkSddl?: string;
 }
+
+const ADMIN_LINK_SDDL = "O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;AU)";
 
 function deps(entries: Record<string, Entry>): AdminOnlyPathDeps {
   return {
@@ -49,6 +53,11 @@ function deps(entries: Record<string, Entry>): AdminOnlyPathDeps {
       const entry = entries[path];
       if (entry === undefined) throw new Error(`missing ${path}`);
       return entry.sddl;
+    },
+    readLinkSddl: (path) => {
+      const entry = entries[path];
+      if (entry?.link === undefined) throw new Error(`not a link ${path}`);
+      return entry.linkSddl ?? ADMIN_LINK_SDDL;
     },
     isReparsePoint: (path) => entries[path]?.link !== undefined,
     exists: (path) => Promise.resolve(path in entries),
@@ -212,4 +221,69 @@ Deno.test("WindowsAdminOnlyPaths: a folder that cannot be listed or checked is s
     (await unstattable.findShared("C:\\Users\\admin\\.swamp"))?.reason,
     "cannot be checked",
   );
+});
+
+const OTHER_SID = "S-1-5-21-1246508801-2966950843-3208676251-1002";
+/** a junction made in C:\\, which takes C:\\'s inheritable entries */
+const JUNCTION_IN_ROOT = (owner: string) =>
+  `O:${owner}D:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1301bf;;;AU)(A;ID;0x1200a9;;;BU)`;
+
+Deno.test("WindowsAdminOnlyPaths: a junction another user owns is shared, though it leads to an admin's folder", async () => {
+  const paths = new WindowsAdminOnlyPaths(deps({
+    ...PROFILE,
+    "C:\\ws": {
+      sddl: OWN_FILE_SDDL,
+      dir: true,
+      link: "C:\\Users\\admin\\.swamp",
+      linkSddl: `O:${OTHER_SID}D:(A;;FA;;;${OTHER_SID})(A;;FA;;;BA)`,
+    },
+  }));
+  const shared = await paths.findShared("C:\\ws");
+  assertEquals(shared?.path, "C:\\ws");
+  assertStringIncludes(shared!.reason, `owned by ${OTHER_SID}`);
+});
+
+Deno.test("WindowsAdminOnlyPaths: an admin's junction that signed-in users may change is shared", async () => {
+  const paths = new WindowsAdminOnlyPaths(deps({
+    ...PROFILE,
+    "C:\\ws": {
+      sddl: OWN_FILE_SDDL,
+      dir: true,
+      link: "C:\\Users\\admin\\.swamp",
+      linkSddl: JUNCTION_IN_ROOT("BA"),
+    },
+  }));
+  const shared = await paths.findShared("C:\\ws");
+  assertEquals(shared?.path, "C:\\ws");
+  assertStringIncludes(shared!.reason, "S-1-5-11");
+});
+
+Deno.test("WindowsAdminOnlyPaths: a link above the path is judged by its own descriptor too", async () => {
+  const paths = new WindowsAdminOnlyPaths(deps({
+    ...PROFILE,
+    "C:\\ws": {
+      sddl: OWN_FILE_SDDL,
+      dir: true,
+      link: "C:\\Users\\admin\\.swamp",
+      linkSddl: JUNCTION_IN_ROOT(OTHER_SID),
+    },
+    "C:\\ws\\host.yaml": { sddl: OWN_FILE_SDDL },
+  }));
+  assertEquals(
+    (await paths.findShared("C:\\ws\\host.yaml"))?.path,
+    "C:\\ws",
+  );
+});
+
+Deno.test("WindowsAdminOnlyPaths: an admin's own junction in their profile is theirs alone", async () => {
+  const paths = new WindowsAdminOnlyPaths(deps({
+    ...PROFILE,
+    "C:\\Users\\admin\\ws": {
+      sddl: OWN_FILE_SDDL,
+      dir: true,
+      link: "C:\\Users\\admin\\.swamp",
+      linkSddl: `O:${USER_SID}D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;${USER_SID})`,
+    },
+  }));
+  assertEquals(await paths.findShared("C:\\Users\\admin\\ws"), null);
 });
