@@ -261,7 +261,9 @@ class LogModelGetRenderer implements Renderer<ModelGetEvent> {
         }
 
         for (
-          const line of data.lifecycle ? formatLifecycle(data.lifecycle) : []
+          const line of data.lifecycle
+            ? formatLifecycle(data.lifecycle, data.type)
+            : []
         ) {
           lines.push(line);
         }
@@ -275,10 +277,15 @@ class LogModelGetRenderer implements Renderer<ModelGetEvent> {
   }
 }
 
-function formatLifecycle(view: LifecycleView): string[] {
+// an own lifecycle's owner is the type itself, so any other owner attached it
+function formatLifecycle(view: LifecycleView, type: string): string[] {
   const lines = ["", bold(cyan("Lifecycle:"))];
   if (view.owner !== undefined) {
-    lines.push(`  ${bold(cyan("Owner:"))} ${esc(view.owner)}`);
+    lines.push(
+      `  ${bold(cyan("Owner:"))} ${esc(view.owner)}${
+        view.owner === type ? "" : ` ${dim("(attached)")}`
+      }`,
+    );
   }
   if (view.select !== undefined) {
     lines.push(

@@ -451,10 +451,16 @@ export function attachedLifecycleSelects(
 
 /** a select as a person writes it: name prod-*, tag env=prod */
 export function describeLifecycleSelect(select: LifecycleSelect): string {
-  return [
+  const parts = [
     ...(select.name === undefined ? [] : [`name ${select.name}`]),
     ...Object.entries(select.tags ?? {}).map(([k, v]) => `tag ${k}=${v}`),
-  ].join(", ");
+  ];
+  return parts.length > 0 ? parts.join(", ") : "any definition";
+}
+
+/** a reason set before a further sentence, so one that ends in a period is not given a second */
+export function reasonClause(reason: string): string {
+  return reason.replace(/\.+$/, "");
 }
 
 export function invalidLifecycleRefusal(
@@ -708,8 +714,10 @@ export function lifecycleView(
       isFinal: false,
       allowedMethods: [],
       error:
-        `adopt cannot give the state of "${behavior ?? "this behavior"}": ` +
-        `${adopted.reason}. Mutating methods are refused until adopt is ` +
+        `the state of "${behavior ?? "this behavior"}" cannot be adopted: ` +
+        `${
+          reasonClause(adopted.reason)
+        }. Mutating methods are refused until adopt is ` +
         `fixed or the state is set with: ${lifecycleSetCommand(behavior)}`,
     };
   }

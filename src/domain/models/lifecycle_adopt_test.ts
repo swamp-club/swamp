@@ -137,3 +137,17 @@ Deno.test("LifecycleDefinitionSchema: refuses an adopt that is not a function", 
     false,
   );
 });
+
+Deno.test("adoptRefusal: says adopt once, and a reason ending in a period gets no second one", () => {
+  const error = adoptRefusal(
+    { behavior: "legacy", method: "create" },
+    "adopt threw: the state resource is corrupt.",
+  );
+  assertStringIncludes(
+    error.message,
+    "its state cannot be adopted: adopt threw:",
+  );
+  assertEquals(error.message.includes("adopt cannot give"), false);
+  assertEquals(error.message.includes(".."), false);
+  assertStringIncludes(error.message, "the state resource is corrupt. Method");
+});

@@ -130,7 +130,7 @@ export function buildLifecycleNamespace(
           throw new UserError(
             `data.lifecycleState(): ${
               JSON.stringify(name)
-            } has no lifecycle record and its type's adopt cannot give its state: ${adoption.reason}`,
+            } has no lifecycle record and its state cannot be adopted: ${adoption.reason}`,
             LIFECYCLE_ERROR_CODES.lifecycleInvalid,
           );
         }

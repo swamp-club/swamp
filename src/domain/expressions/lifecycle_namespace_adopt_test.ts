@@ -235,3 +235,29 @@ Deno.test("data.lifecycleState: a type without adopt reads only its lifecycle re
     );
   });
 });
+
+Deno.test("data.lifecycleState: a failing adopt's error names adopt once before the reason", async () => {
+  const adopt = (() => {
+    throw new Error("boom");
+  }) as AdoptFunction;
+  await withWorld(adopt, async (w) => {
+    for (const [label, ctx] of Object.entries(await contexts(w))) {
+      const error = await assertRejects(() =>
+        evaluator.evaluateAsync("data.lifecycleState('legacy')", ctx)
+      );
+      const message = String((error as Error).message);
+      // the evaluator wraps the refusal, so its code is on the cause
+      assertEquals(
+        (error as { cause?: { code?: string } }).cause?.code,
+        "lifecycle_invalid",
+        label,
+      );
+      assertEquals(message.includes("adopt cannot give"), false, label);
+      assertEquals(
+        message.includes("its state cannot be adopted: adopt threw: boom"),
+        true,
+        label,
+      );
+    }
+  });
+});
