@@ -57,11 +57,12 @@ and the `_control/` records this layout sits beside.
    team mode the serve leader's fence. Litestream 0.5 has no generations, and
    a second writer on the same path corrupts the replica.
 6. **Windows: off until enabled.** Litestream 0.5.16 and 0.5.17 cannot
-   replicate on Windows (litestream#1542); 0.5.18, the pinned release, has the
-   fix (#1548). v3 on Windows stays off (`LITESTREAM_WINDOWS_ENABLED`) until
-   swamp's Windows path is built and turned on as a decision of its own: Deno
-   has no AF_UNIX client on Windows, so swamp would reach the socket there
-   through `litestream sync`. See [Windows and macOS](#windows-and-macos-q7).
+   replicate on Windows (litestream#1542); 0.5.18 and later, the pinned release
+   among them, have the fix (#1548). v3 on Windows stays off
+   (`LITESTREAM_WINDOWS_ENABLED`) until swamp's Windows path is built and
+   turned on as a decision of its own: Deno has no AF_UNIX client on Windows,
+   so swamp would reach the socket there through `litestream sync`. See
+   [Windows and macOS](#windows-and-macos-q7).
 
 ## Why a sidecar
 
@@ -128,6 +129,11 @@ Built in swamp-club#3358, dormant until the sidecar uses it. The code is
   `/usr/local/bin/litestream` and sets `SWAMP_LITESTREAM_PATH` to it, so serve
   never downloads at runtime. `integration/toolchain_pins_rules_test.ts` fails
   if the Dockerfile and the pin drift apart.
+- **The pinned release is 0.5.20.** It moved from 0.5.18 for the Go modules
+  compiled into the binary: klauspost/compress 1.20.2 and golang.org/x/net
+  0.62.0 clear two HIGH scanner findings in the image. go-jose/v4 is still
+  4.1.4 upstream; it reaches the binary only through the GCS client's gRPC
+  direct-path code, which Litestream's HTTP/JSON GCS client never runs.
 - **Windows** needs Litestream 0.5.18 or later (litestream#1542). Below it the
   provider reports that v3 replication isn't available on Windows yet, and
   Windows stays on v2. From 0.5.18 the pin can replicate there, but v3 on
@@ -1583,9 +1589,9 @@ fetches every L0 file since the snapshot: the 1,480 files at about 47 ms each
 in the `1h` row above. S3 and the file replica list from the offset, which is
 why the local plans above stay at 4 to 8 files.
 
-**0.5.18**, which swamp pins, fixes the listing (24ead772, litestream#1461)
-and opens a restore plan's files 32 at a time (#1568), so a faster takeover is
-not the seek fix alone. Two other changes reach swamp:
+**0.5.18** fixes the listing (24ead772, litestream#1461) and opens a restore
+plan's files 32 at a time (#1568), so a faster takeover is not the seek fix
+alone. Two other changes reach swamp:
 
 - A restore replans itself up to 3 times when a listed file vanishes, then
   fails with `restore plan retries exhausted for txid …: … file does not
@@ -2360,7 +2366,7 @@ for Phase 4:
 - **Litestream 0.5.16 and 0.5.17 can't replicate on Windows.** Directory fsync
   fails with `Access is denied`: the first two LTX files land, then every sync
   fails, and restore fails the same way (litestream#1542). The fix (#1548)
-  shipped in 0.5.18, which swamp pins.
+  shipped in 0.5.18, and the pinned release has it.
 - **Deno 2.9.7 has no AF_UNIX client on Windows**
   (`op_net_connect_unix not supported on non-unix platforms`). Litestream's
   socket itself works there (curl reaches it). swamp uses
@@ -2401,8 +2407,8 @@ child with `Deno.kill(pid, "SIGTERM")`, so on Windows the result is
 **undetermined**. Phase 4's pidfile guard covers both outcomes.
 
 **Verdict: Litestream can replicate on Windows from 0.5.18** (the first
-release with #1548), which swamp pins, but v3 on Windows stays off
-(`LITESTREAM_WINDOWS_ENABLED`) until swamp's own Windows path, the
+release with #1548), and the pinned release has it, but v3 on Windows stays
+off (`LITESTREAM_WINDOWS_ENABLED`) until swamp's own Windows path, the
 `litestream sync` subprocess client among it, is built and enabled as a
 decision of its own. A write command there would cost about 110–150 ms
 locally, against 17–30 ms on Linux and macOS arm64.
