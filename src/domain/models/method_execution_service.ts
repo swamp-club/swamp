@@ -1418,7 +1418,9 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         { ...filteredRawGlobalArgs, ...rawMethodArgs },
     };
 
-    const result = await method.execute(argsResult.data, enrichedContext);
+    // a worker runs a bundle's own execute, so a method that returns nothing reaches here unwrapped
+    const result: MethodResult =
+      (await method.execute(argsResult.data, enrichedContext)) ?? {};
     onBodyReturned?.();
 
     if (result.dataHandles) {

@@ -388,6 +388,32 @@ Deno.test("execute with valid definition returns method result", async () => {
   assertEquals(typeof content.timestamp, "string");
 });
 
+for (const returned of [undefined, null]) {
+  Deno.test(`execute: a method whose body returns ${returned} succeeds with no data handles`, async () => {
+    const service = new DefaultMethodExecutionService();
+    const definition = Definition.create({
+      name: "test-definition",
+      globalArguments: {},
+      methods: { touch: { arguments: {} } },
+    });
+    let ran = false;
+    const touch: MethodDefinition = {
+      description: "Side effect only",
+      arguments: z.object({}),
+      execute: () => {
+        ran = true;
+        return Promise.resolve(returned as unknown as MethodResult);
+      },
+    };
+
+    const { context } = createTestContext({ methodName: "touch" });
+    const result = await service.execute(definition, touch, context);
+
+    assertEquals(ran, true);
+    assertEquals(result.dataHandles, undefined);
+  });
+}
+
 Deno.test("execute with missing required attribute throws error", async () => {
   const service = new DefaultMethodExecutionService();
   const definition = Definition.create({
