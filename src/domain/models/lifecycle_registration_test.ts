@@ -26,7 +26,13 @@ import {
 import { z } from "zod";
 import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { UserError } from "../errors.ts";
-import type { LifecycleDefinition } from "./lifecycle.ts";
+import {
+  type AdoptContext,
+  type LifecycleDefinition,
+  LifecycleDefinitionSchema,
+} from "./lifecycle.ts";
+import { LIFECYCLE_TIMERS_GATE_VARIABLE } from "./lifecycle_timers_gate.ts";
+import { LIFECYCLE_TRIGGERS_GATE_VARIABLE } from "./lifecycle_triggers_gate.ts";
 import { type ModelDefinition, modelRegistry } from "./model.ts";
 import { ModelType } from "./model_type.ts";
 
@@ -144,6 +150,105 @@ Deno.test("promoteFromLazy: a refused lifecycle keeps the lazy entry and repeats
 
     modelRegistry.promoteFromLazy(model(type, validLifecycle()));
     assertEquals(modelRegistry.get(type)?.lifecycle, validLifecycle());
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+const FLAGS_ON = {
+  [LIFECYCLE_TIMERS_GATE_VARIABLE]: "1",
+  [LIFECYCLE_TRIGGERS_GATE_VARIABLE]: "1",
+};
+
+const ADOPT_CONTEXT: AdoptContext = {
+  behavior: { id: "id-1", name: "one" },
+  readResource: () => Promise.resolve(null),
+};
+
+Deno.test("register: an in-process lifecycle with a malformed trigger is refused as lifecycle_invalid", () => {
+  const type = typeName();
+  const lifecycle = {
+    ...validLifecycle(),
+    triggers: [{ run: "finish" }],
+  } as unknown as LifecycleDefinition;
+  try {
+    const error = assertThrows(
+      () => registerIn(FLAGS_ON, model(type, lifecycle)),
+      UserError,
+    );
+    assertEquals((error as UserError).code, "lifecycle_invalid");
+    assertStringIncludes(error.message, "triggers.0.on");
+    assertEquals(modelRegistry.get(type), undefined);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("register: an in-process lifecycle with a malformed timer is refused as lifecycle_invalid", () => {
+  const type = typeName();
+  const lifecycle = {
+    ...validLifecycle(),
+    timers: [{ in: "draft", run: "finish" }],
+  } as unknown as LifecycleDefinition;
+  try {
+    const error = assertThrows(
+      () => registerIn(FLAGS_ON, model(type, lifecycle)),
+      UserError,
+    );
+    assertEquals((error as UserError).code, "lifecycle_invalid");
+    assertStringIncludes(error.message, "timers.0.after");
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("register: an in-process lifecycle without initial or final gets the defaults", () => {
+  const type = typeName();
+  const lifecycle = {
+    states: ["draft", "done"],
+    transitions: { finish: { from: ["draft"], to: "done" } },
+  } as unknown as LifecycleDefinition;
+  try {
+    registerIn({}, model(type, lifecycle));
+    const stored = modelRegistry.get(type)?.lifecycle;
+    assertEquals(stored?.initial, "draft");
+    assertEquals(stored?.final, ["done"]);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("register: adopt survives the parse, in-process and when the loader already parsed it", async () => {
+  for (const reparsed of [false, true]) {
+    const type = typeName();
+    const declared: LifecycleDefinition = {
+      ...validLifecycle(),
+      adopt: (context) => context.behavior.name === "one" ? "done" : undefined,
+    };
+    const lifecycle = reparsed
+      ? LifecycleDefinitionSchema.parse(declared)
+      : declared;
+    try {
+      registerIn({}, model(type, lifecycle));
+      const adopt = modelRegistry.get(type)?.lifecycle?.adopt;
+      assert(typeof adopt === "function", `reparsed=${reparsed}`);
+      assertEquals(await adopt(ADOPT_CONTEXT), "done");
+      assertEquals(
+        await adopt({ ...ADOPT_CONTEXT, behavior: { id: "2", name: "two" } }),
+        undefined,
+      );
+    } finally {
+      modelRegistry.invalidateType(type);
+    }
+  }
+});
+
+Deno.test("register: a definition without a lifecycle is stored as the same object", () => {
+  const type = typeName();
+  const def = model(type);
+  try {
+    registerIn({}, def);
+    assert(modelRegistry.get(type) === def);
   } finally {
     modelRegistry.invalidateType(type);
   }

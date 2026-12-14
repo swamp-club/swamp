@@ -38,6 +38,7 @@ import { CalVer } from "./calver.ts";
 import {
   LIFECYCLE_ERROR_CODES,
   type LifecycleDefinition,
+  LifecycleDefinitionSchema,
   type LifecycleSelect,
   validateLifecycle,
 } from "./lifecycle.ts";
@@ -752,10 +753,24 @@ export interface SourceRefreshOptions {
   force?: boolean;
 }
 
-function assertLifecycleDeclarable(model: ModelDefinition): void {
-  if (model.lifecycle === undefined) return;
+// parsed here as the loader parses an export, so an in-process definition gets
+// the same refusals and defaults; a definition without a lifecycle is returned as is
+function assertLifecycleDeclarable(model: ModelDefinition): ModelDefinition {
+  if (model.lifecycle === undefined) return model;
   const key = model.type.normalized;
-  const issues = validateLifecycle(model.lifecycle, {
+  const parsed = LifecycleDefinitionSchema.safeParse(model.lifecycle);
+  if (!parsed.success) {
+    const problems = parsed.error.issues.map((issue) =>
+      `  - ${issue.path.join(".") || "lifecycle"}: ${issue.message}`
+    );
+    throw new UserError(
+      `Behavior type "${key}" declares an invalid lifecycle:\n` +
+        problems.join("\n"),
+      LIFECYCLE_ERROR_CODES.lifecycleInvalid,
+    );
+  }
+  const lifecycle = parsed.data;
+  const issues = validateLifecycle(lifecycle, {
     timersEnabled: isLifecycleTimersEnabled((name) => Deno.env.get(name)),
     triggersEnabled: isLifecycleTriggersEnabled((name) => Deno.env.get(name)),
     ownTypes: [key],
@@ -767,6 +782,7 @@ function assertLifecycleDeclarable(model: ModelDefinition): void {
       LIFECYCLE_ERROR_CODES.lifecycleInvalid,
     );
   }
+  return { ...model, lifecycle };
 }
 
 export class ModelRegistry {
@@ -1177,7 +1193,7 @@ export class ModelRegistry {
       throw new Error(`Behavior type already registered: ${key}`);
     }
 
-    assertLifecycleDeclarable(model);
+    model = assertLifecycleDeclarable(model);
 
     if (!CalVer.isValid(model.version)) {
       throw new Error(
