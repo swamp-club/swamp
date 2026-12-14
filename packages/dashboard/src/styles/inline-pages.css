@@ -97,6 +97,10 @@
   gap: 14px;
 }
 
+.rd-facts + .workflow-detail-body {
+  margin-top: 14px;
+}
+
 .workflow-stats {
   grid-template-columns: repeat(3, 1fr);
 }
