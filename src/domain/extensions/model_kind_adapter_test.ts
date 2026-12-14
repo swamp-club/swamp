@@ -1725,6 +1725,28 @@ Deno.test("register: an extension model carries its lifecycle to the registered 
   }
 });
 
+Deno.test("register: a lifecycle without initial or final registers with the first state as initial and the states no method leaves as final", () => {
+  const type = `@test/lifecycle-${crypto.randomUUID().slice(0, 8)}`;
+  try {
+    registerUserModel(type, {
+      states: LIFECYCLE.states,
+      transitions: LIFECYCLE.transitions,
+    });
+    assertEquals(modelRegistry.get(type)?.lifecycle, LIFECYCLE);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("validateSecondaryExport: an attached lifecycle without initial or final gets the same defaults", () => {
+  const result = modelKindAdapter.validateSecondaryExport!({
+    type: "@test/target",
+    lifecycle: { states: LIFECYCLE.states, transitions: LIFECYCLE.transitions },
+  });
+  if (!result.success) throw result.error;
+  assertEquals(result.data.lifecycle, LIFECYCLE);
+});
+
 Deno.test("register: an extension model with an invalid lifecycle is refused", () => {
   const type = `@test/lifecycle-${crypto.randomUUID().slice(0, 8)}`;
   try {

@@ -63,8 +63,8 @@ const StateNameSchema = z.string().min(1);
 /** shape only; graph rules live in validateLifecycle */
 export const LifecycleDefinitionSchema = z.object({
   states: z.array(StateNameSchema).min(1),
-  initial: StateNameSchema,
-  final: z.array(StateNameSchema),
+  initial: StateNameSchema.optional(),
+  final: z.array(StateNameSchema).optional(),
   transitions: z.record(
     z.string().min(1),
     z.object({
@@ -75,7 +75,11 @@ export const LifecycleDefinitionSchema = z.object({
   // the loader registers the parsed export, so an unlisted key would be dropped
   adopt: z.custom<AdoptFunction>((value) => typeof value === "function")
     .optional(),
-});
+}).transform(({ initial, final, ...rest }) => ({
+  ...rest,
+  initial: initial ?? rest.states[0],
+  final: final ?? statesWithNoWayOut(rest.states, rest.transitions),
+}));
 
 export interface LifecycleRecord {
   state: string;
@@ -221,6 +225,22 @@ function fromHolds(
 ): boolean {
   if (transition.from === "*") return !finals.has(state);
   return transition.from.includes(state);
+}
+
+/**
+ * the default for an omitted final: with "*" read as every state, a state
+ * left out here always has a way out, so the default never meets no_way_out
+ */
+export function statesWithNoWayOut(
+  states: readonly string[],
+  transitions: Readonly<Record<string, LifecycleTransition>>,
+): string[] {
+  const none = new Set<string>();
+  return states.filter((state) =>
+    !Object.values(transitions).some((t) =>
+      t.to !== undefined && t.to !== state && fromHolds(t, state, none)
+    )
+  );
 }
 
 /** returns every issue found; an empty list means the lifecycle is valid */

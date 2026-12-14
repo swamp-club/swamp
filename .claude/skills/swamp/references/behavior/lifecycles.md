@@ -37,7 +37,13 @@ export const model = {
 };
 ```
 
-- `from: "*"` means every state except the final ones.
+- `states` and `transitions` are required. `initial` is optional and defaults to
+  the first state. `final` is optional and defaults to the states no transition
+  leaves, so a lifecycle without it never fails for a state with no way out.
+  `behavior get` and `type describe` show the effective values.
+- `from` is required on every transition: there is deliberately no default, so a
+  method never runs from every state by omission.
+- `from: "*"` means every state except the final ones, derived or written.
 - A transition without `to` lets the method run without moving the state.
 - An invalid lifecycle (initial or final not in `states`, a duplicate state, a
   state with no way out) stops the type loading with `lifecycle_invalid`,
