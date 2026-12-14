@@ -154,6 +154,10 @@ import {
   findDefinitionByIdOrName,
   findDefinitionsByIdGlobal,
 } from "../../domain/models/model_lookup.ts";
+import {
+  behaviorRunResource,
+  methodRunCheck,
+} from "./method_run_authorization.ts";
 import type { AccessResource } from "../../domain/access/access_decision_service.ts";
 import type { Action } from "../../domain/access/action.ts";
 import {
@@ -586,10 +590,11 @@ async function resolveMethodRunTarget(
   );
   return {
     definition,
-    resource: {
-      ...resolution.resource,
-      fields: { ...resolution.resource.fields, methodName },
-    },
+    resource: behaviorRunResource(
+      definition,
+      payload.modelIdOrName,
+      methodName,
+    ),
     modelIdOrName: idOrName,
     byId,
     expectedName,
@@ -649,25 +654,34 @@ function authorizeMethodRun(
     // judged on the requested model's fields and, for a direct type execution,
     // on those of the definition it acts on, so a condition on the record's
     // name applies
-    return authorizeOrReject(socket, requestId, principal, "admin", {
-      kind: "access",
-      name: "*",
-      fields: target.resource.fields,
-    }, ctx).allowed &&
-      (!target.run ||
-        authorizeOrReject(socket, requestId, principal, "admin", {
-          kind: "access",
-          name: "*",
-          fields: target.run.resource.fields,
-        }, ctx).allowed);
+    const check = methodRunCheck(target.resource, true);
+    const runCheck = target.run && methodRunCheck(target.run.resource, true);
+    return authorizeOrReject(
+      socket,
+      requestId,
+      principal,
+      check.action,
+      check.resource,
+      ctx,
+    ).allowed &&
+      (!runCheck ||
+        authorizeOrReject(
+          socket,
+          requestId,
+          principal,
+          runCheck.action,
+          runCheck.resource,
+          ctx,
+        ).allowed);
   }
+  const check = methodRunCheck(target.resource, false);
   if (
     !authorizeOrReject(
       socket,
       requestId,
       principal,
-      "run",
-      target.resource,
+      check.action,
+      check.resource,
       ctx,
     )
       .allowed

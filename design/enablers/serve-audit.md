@@ -446,6 +446,15 @@ workflow as the resource:
   this traffic is unauthenticated, rejections are coalesced per route and reason:
   one event per 60 s window, with `suppressed=<n>` counting those dropped since
   the previous event (`src/serve/webhook_audit_coalescer.ts`).
+- `behavior.lifecycle.timer.fire`: a lifecycle timer started a run, as
+  `service:lifecycle-timer`, with the behavior as the resource
+  (`resourceKind: "model"`). Detail carries `timer`, `in`, `run`,
+  `anchorVersion`, `dueAt`, `lateMs` and `runId`. Proposed; not emitted until
+  timers run under serve.
+- `behavior.lifecycle.timer.skipped`: a timer firing did not run. Outcome
+  `success` for `reason=stale`, `wrong_state`, `claimed` or `paused`, and
+  `failure` for `transition_pending`, `too_late` or `remote_unsupported`,
+  where a due firing was lost (`src/serve/trigger_audit.ts`).
 
 A run refused by authorization is an `access` denial (`action: run`, outcome
 `denied`, with the decision), like a refused WebSocket request. Audit writes for
