@@ -1038,6 +1038,7 @@ Deno.test("ScheduledExecutionService: a fire whose state cannot be re-read still
   const states = new MemoryStateRepo();
   const later = new Date("2099-01-01T00:00:00.000Z");
   seed(states, wf, later);
+  states.failGets = true;
   const executor = recordingExecutor();
   const service = new ScheduledExecutionService({
     workflowRepo: createRepo([wf]),
@@ -1047,7 +1048,6 @@ Deno.test("ScheduledExecutionService: a fire whose state cannot be re-read still
   });
 
   await service.start();
-  states.failGets = true;
   await waitFor(() => executor.inputs.length > 0, "a fire");
   await service.stop();
 
