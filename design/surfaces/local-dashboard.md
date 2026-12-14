@@ -91,9 +91,14 @@ serve's (`client/workspace_path.ts`, `serverPath`). In local mode:
   own port) and strips it; `client/workspace_path.ts` offers it on every
   request. A workspace page with no token says to open it from `swamp start`
   or `swamp dashboard`.
-- The sidebar names the page's workspace from its `/w/<workspace>` segment,
-  even with no switcher to show; never its folder (`CurrentWorkspace` in
-  `components/WorkspaceSwitcher.tsx`).
+- Every dashboard's expanded sidebar shows the workspace switcher, named from
+  the page's `/w/<workspace>` segment and never its folder. Where it cannot
+  switch, it is disabled and offers only that workspace: a fixed repo's
+  (`swamp dashboard`) says to run `swamp start`, and a plain serve's, which
+  has no segment and is named `default`, says to run `swamp serve host`.
+  Until `/auth/info` answers it offers the page's own, with no note
+  (`SingleWorkspaceSwitcher` in `components/WorkspaceSwitcher.tsx`). Only
+  the start page shows none.
 
 ## Actions
 

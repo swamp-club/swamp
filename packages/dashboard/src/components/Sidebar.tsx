@@ -28,7 +28,10 @@ import { useBrandName } from "../theme/useCustomTheme.ts";
 import { NavIcon } from "./nav_icons.tsx";
 import { ThemeToggle } from "./ThemeToggle.tsx";
 import { ThemePicker } from "../theme/ThemePicker.tsx";
-import { CurrentWorkspace, WorkspaceSwitcher } from "./WorkspaceSwitcher.tsx";
+import {
+  SingleWorkspaceSwitcher,
+  WorkspaceSwitcher,
+} from "./WorkspaceSwitcher.tsx";
 import { HostWorkspaceSwitcher } from "./HostWorkspaceSwitcher.tsx";
 import { operationsOff, showsLogout } from "./sidebar_state.ts";
 import type { AuthMode } from "../client/connection.ts";
@@ -202,9 +205,16 @@ interface SidebarProps {
   workspace?: string | null;
 }
 
+/** The switcher's name for a page with no workspace segment, a plain serve's. */
+export const DEFAULT_WORKSPACE_NAME = "default";
+
+export const PLAIN_SERVE_NOTE =
+  "This serve runs one workspace. Run swamp serve host to serve several.";
+
 /**
  * Which list the switcher reads: the local hub's, a serve host's root, or
- * none. Nothing until `/auth/info` answers, so a local page never asks a root.
+ * only the page's own. Only its own until `/auth/info` answers, so a local
+ * page never asks a root; none on the local hub's start page.
  */
 export function workspaceSwitcherKind(
   { workspace, local, hostRoot, authMode }: {
@@ -213,10 +223,10 @@ export function workspaceSwitcherKind(
     hostRoot: boolean;
     authMode: AuthMode | null;
   },
-): "local" | "host" | null {
-  if (authMode === null) return null;
+): "local" | "host" | "single" | null {
+  if (authMode === null) return "single";
   if (local) return workspace === null ? null : "local";
-  return workspace !== null || hostRoot ? "host" : null;
+  return workspace !== null || hostRoot ? "host" : "single";
 }
 
 export function Sidebar({
@@ -378,8 +388,11 @@ export function Sidebar({
       {!collapsed && switcher === "local" && workspace !== null && (
         <WorkspaceSwitcher current={workspace} />
       )}
-      {!collapsed && switcher === null && workspace !== null && (
-        <CurrentWorkspace name={workspace} />
+      {!collapsed && switcher === "single" && (
+        <SingleWorkspaceSwitcher
+          name={workspace ?? DEFAULT_WORKSPACE_NAME}
+          note={authMode === null ? undefined : PLAIN_SERVE_NOTE}
+        />
       )}
       {!collapsed && switcher === "host" && (
         <HostWorkspaceSwitcher current={workspace} />
