@@ -23,6 +23,7 @@ import {
   type DeclaredLimitBatchResult,
   type DeclaredLimitScan,
   DefaultDataLifecycleService,
+  deleteExpiredVersions,
   type ExpiredDataInfo,
   type LifecycleGCResult,
   type PinnedVersionId,
@@ -55,16 +56,15 @@ import type {
 import type { ModelType } from "../../domain/models/model_type.ts";
 import type { DataLifecycleService } from "../../domain/data/data_lifecycle_service.ts";
 import { getLogger } from "@logtape/logtape";
-import {
-  ContentRefPins,
-  deleteNameKeepingPinned,
-} from "../../domain/data/content_ref_pins.ts";
+import { ContentRefPins } from "../../domain/data/content_ref_pins.ts";
 
 export interface DataGcPreviewItem {
   type: string;
   modelId: string;
   dataName: string;
   reason: string;
+  /** present when only these specs' versions expire and the name remains */
+  specNames?: readonly string[];
 }
 
 export interface VersionGcPreviewItem {
@@ -106,6 +106,7 @@ export interface DataGcData {
     modelId: string;
     dataName: string;
     reason: string;
+    specNames?: readonly string[];
   }>;
 }
 
@@ -252,6 +253,7 @@ export async function dataGcPreview(
       modelId: item.modelId,
       dataName: item.dataName,
       reason: item.reason,
+      ...(item.specNames ? { specNames: item.specNames } : {}),
     })),
     versionGcItems: versionGc.map((item) => ({
       type: item.type.toDirectoryPath(),
@@ -344,8 +346,11 @@ export interface AutoGcLifecycleDeps {
       UnifiedDataRepository,
       "findAllForModel" | "delete" | "listVersions" | "findByName"
     >
-    & Pick<Partial<UnifiedDataRepository>, "listDataNames">;
-  lifecycleService: Pick<DataLifecycleService, "isExpired">;
+    & Pick<
+      Partial<UnifiedDataRepository>,
+      "listDataNames" | "raiseVersionFloor"
+    >;
+  lifecycleService: Pick<DataLifecycleService, "expiryOf">;
 }
 
 /**
@@ -376,41 +381,53 @@ export async function autoGc(
       );
       const pins = new ContentRefPins(lifecycleDeps.dataRepo);
       // a name kept for a log goes again after the rest, its log among them
-      const kept: string[] = [];
-      const expire = async (name: string) => {
+      const kept: Array<{ expired: ExpiredDataInfo; pinned: number[] }> = [];
+      const expire = async (
+        expired: ExpiredDataInfo,
+        versions?: readonly number[],
+      ) => {
         try {
-          const removal = await deleteNameKeepingPinned(
+          const removal = await deleteExpiredVersions(
             lifecycleDeps.dataRepo,
             pins,
-            type,
-            modelId,
-            name,
-            { dryRun: false },
+            expired,
+            { dryRun: false, ...(versions === undefined ? {} : { versions }) },
           );
           if (removal.pinned.length === 0) dataEntriesExpired++;
-          return removal.pinned.length > 0;
+          return removal.pinned;
         } catch (err) {
           logger
-            .warn`Auto-GC lifetime check failed for ${type.normalized}/${modelId}/${name}: ${
+            .warn`Auto-GC lifetime check failed for ${type.normalized}/${modelId}/${expired.dataName}: ${
             err instanceof Error ? err.message : String(err)
           }`;
-          return false;
+          return [];
         }
       };
       for (const data of allData) {
-        if (data.isDeleted) continue;
-        let expired = false;
+        let expired: ExpiredDataInfo | null = null;
         try {
-          expired = await lifecycleDeps.lifecycleService.isExpired(data);
+          expired = await lifecycleDeps.lifecycleService.expiryOf(
+            type,
+            modelId,
+            data,
+          );
         } catch (err) {
           logger
             .warn`Auto-GC lifetime check failed for ${type.normalized}/${modelId}/${data.name}: ${
             err instanceof Error ? err.message : String(err)
           }`;
         }
-        if (expired && await expire(data.name)) kept.push(data.name);
+        if (expired === null) continue;
+        const pinned = await expire(expired);
+        if (pinned.length > 0) kept.push({ expired, pinned });
       }
-      for (const name of kept) await expire(name);
+      // a partial expiry goes again over its pinned versions only; the rest are gone
+      for (const { expired, pinned } of kept) {
+        await expire(
+          expired,
+          expired.versions === undefined ? undefined : pinned,
+        );
+      }
     }
 
     logger

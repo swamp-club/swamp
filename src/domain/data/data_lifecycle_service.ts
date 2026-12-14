@@ -23,7 +23,13 @@ import type { Data } from "./data.ts";
 import type { Lifetime } from "./data_metadata.ts";
 import { parseDataDuration } from "./duration.ts";
 import type { UnifiedDataRepository } from "./repositories.ts";
-import { ContentRefPins, deleteNameKeepingPinned } from "./content_ref_pins.ts";
+import {
+  ContentRefPins,
+  deleteNameKeepingPinned,
+  type NameRemoval,
+} from "./content_ref_pins.ts";
+import { versionFactsOf } from "./keep_last_versions.ts";
+import { nameExpiry } from "./spec_lifetime_expiry.ts";
 import type { WorkflowRunRepository } from "../workflows/repositories.ts";
 import type { ModelType } from "../models/model_type.ts";
 import {
@@ -39,6 +45,9 @@ export interface ExpiredDataInfo {
   dataName: string;
   data: Data;
   reason: "duration-expired" | "workflow-deleted" | "job-deleted";
+  /** absent when the whole name expired */
+  versions?: readonly number[];
+  specNames?: readonly string[];
 }
 
 export interface VersionGcPreviewInfo {
@@ -70,6 +79,8 @@ export interface LifecycleGCResult {
     dataName: string;
     reason: string;
     versionCount: number;
+    /** present when only these specs' versions expired and the name remains */
+    specNames?: readonly string[];
   }>;
 }
 
@@ -178,6 +189,13 @@ export interface OrphanReclamationResult {
 
 export interface DataLifecycleService {
   findExpiredData(): Promise<ExpiredDataInfo[]>;
+
+  /** null when nothing of the name expired; latest is the name's latest version */
+  expiryOf(
+    type: ModelType,
+    modelId: string,
+    latest: Data,
+  ): Promise<ExpiredDataInfo | null>;
 
   previewVersionGarbage(): Promise<VersionGcPreviewInfo[]>;
 
@@ -290,35 +308,77 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
     return Date.now() > expiration.getTime();
   }
 
+  async expiryOf(
+    type: ModelType,
+    modelId: string,
+    latest: Data,
+  ): Promise<ExpiredDataInfo | null> {
+    // a tombstone keeps a deleted resource's final state until explicitly removed
+    if (latest.isDeleted) return null;
+    if (!(await this.isExpired(latest))) return null;
+    const reason: ExpiredDataInfo["reason"] = latest.lifetime === "workflow"
+      ? "workflow-deleted"
+      : latest.lifetime === "job"
+      ? "job-deleted"
+      : "duration-expired";
+    const whole: ExpiredDataInfo = {
+      type,
+      modelId,
+      dataName: latest.name,
+      data: latest,
+      reason,
+    };
+    // each version read itself, not through the catalog: a live spec missed here would be deleted
+    const versions = (await this.dataRepo.listVersions(
+      type,
+      modelId,
+      latest.name,
+    )).filter((version) => version <= latest.version);
+    if (versions.length <= 1) return whole;
+    const read = new Map<number, Data | null>([[latest.version, latest]]);
+    const versionData = async (version: number) => {
+      if (!read.has(version)) {
+        read.set(
+          version,
+          await this.dataRepo.findByName(type, modelId, latest.name, version),
+        );
+      }
+      return read.get(version)!;
+    };
+    const expiry = await nameExpiry(
+      versions,
+      async (version) => {
+        const data = await versionData(version);
+        return data === null ? null : versionFactsOf(data.tags, data.isDeleted);
+      },
+      async (version) => {
+        const data = await versionData(version);
+        return data !== null && await this.isExpired(data);
+      },
+    );
+    if (expiry.kind === "none") return null;
+    if (expiry.kind === "whole") return whole;
+    // which version ends up latest is not known until a deferred write settles
+    if (
+      await this.dataRepo.hasPendingVersions?.(type, modelId, latest.name)
+    ) {
+      return null;
+    }
+    return {
+      ...whole,
+      versions: expiry.versions,
+      specNames: expiry.specNames,
+    };
+  }
+
   async findExpiredData(): Promise<ExpiredDataInfo[]> {
     const expired: ExpiredDataInfo[] = [];
 
     const allData = await this.dataRepo.findAllGlobal();
     for (const { data, modelType, modelId } of allData) {
-      // Skip deletion markers — they are tombstones and should not be auto-expired
-      if (data.isDeleted) {
-        continue;
-      }
       try {
-        const isExpired = await this.isExpired(data);
-        if (isExpired) {
-          let reason: ExpiredDataInfo["reason"];
-          if (data.lifetime === "workflow" || data.lifetime === "job") {
-            reason = data.lifetime === "workflow"
-              ? "workflow-deleted"
-              : "job-deleted";
-          } else {
-            reason = "duration-expired";
-          }
-
-          expired.push({
-            type: modelType,
-            modelId,
-            dataName: data.name,
-            data,
-            reason,
-          });
-        }
+        const found = await this.expiryOf(modelType, modelId, data);
+        if (found) expired.push(found);
       } catch (error) {
         logger.error(
           "Error checking data {path}",
@@ -377,26 +437,9 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
 
     const expiredData: ExpiredDataInfo[] = [];
     for (const { data, modelType, modelId } of allData) {
-      if (data.isDeleted) continue;
       try {
-        const isExpired = await this.isExpired(data);
-        if (isExpired) {
-          let reason: ExpiredDataInfo["reason"];
-          if (data.lifetime === "workflow" || data.lifetime === "job") {
-            reason = data.lifetime === "workflow"
-              ? "workflow-deleted"
-              : "job-deleted";
-          } else {
-            reason = "duration-expired";
-          }
-          expiredData.push({
-            type: modelType,
-            modelId,
-            dataName: data.name,
-            data,
-            reason,
-          });
-        }
+        const found = await this.expiryOf(modelType, modelId, data);
+        if (found) expiredData.push(found);
       } catch (error) {
         console.error(
           `Error checking data ${modelType.toDirectoryPath()}/${modelId}/${data.name}:`,
@@ -417,7 +460,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       versions?: readonly number[],
     ) => {
       const { type, modelId, dataName } = expired;
-      const listed = versions ??
+      const listed = versions ?? expired.versions ??
         await this.dataRepo.listVersions(type, modelId, dataName);
       // measured before the removal takes the files
       const sizes = new Map<number, number>();
@@ -427,12 +470,10 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
           await this.storedSize(type, modelId, dataName, version),
         );
       }
-      const removal = await deleteNameKeepingPinned(
+      const removal = await deleteExpiredVersions(
         this.dataRepo,
         pins,
-        type,
-        modelId,
-        dataName,
+        expired,
         { dryRun, ...(versions === undefined ? {} : { versions }) },
       );
       for (const version of removal.deleted) {
@@ -472,6 +513,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
         dataName: expired.dataName,
         reason: expired.reason,
         versionCount: counts.get(expired)!,
+        ...(expired.specNames ? { specNames: expired.specNames } : {}),
       });
     }
 
@@ -939,4 +981,35 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       reclaimedModels,
     };
   }
+}
+
+/**
+ * removes what expired of a name, keeping versions a surviving log shows;
+ * versions narrows a second pass over the pinned ones
+ */
+export async function deleteExpiredVersions(
+  repo: Pick<
+    UnifiedDataRepository,
+    "listVersions" | "delete" | "raiseVersionFloor"
+  >,
+  pins: ContentRefPins,
+  expired: Pick<
+    ExpiredDataInfo,
+    "type" | "modelId" | "dataName" | "versions"
+  >,
+  options: { dryRun: boolean; versions?: readonly number[] },
+): Promise<NameRemoval> {
+  const { type, modelId, dataName } = expired;
+  const versions = options.versions ?? expired.versions;
+  if (expired.versions !== undefined && !options.dryRun) {
+    // raised first, so a later write never reuses a deleted newest version's number
+    const newest = maxOf(expired.versions);
+    if (newest !== undefined) {
+      await repo.raiseVersionFloor?.(type, modelId, dataName, newest);
+    }
+  }
+  return await deleteNameKeepingPinned(repo, pins, type, modelId, dataName, {
+    dryRun: options.dryRun,
+    ...(versions === undefined ? {} : { versions }),
+  });
 }

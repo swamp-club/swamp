@@ -145,3 +145,18 @@ value. Both fields are absent with `--no-content`.
   "expiredEntries": [...]
 }
 ```
+
+An entry (in `expiredEntries`, and in the dry run's `expiredData`) has
+`specNames` when only those specs' versions of the name expired and the name
+remains; such an entry still counts in `dataEntriesExpired`.
+
+```json
+{
+  "type": "my-type",
+  "modelId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+  "dataName": "x",
+  "reason": "duration-expired",
+  "versionCount": 1,
+  "specNames": ["server"]
+}
+```

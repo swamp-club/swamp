@@ -946,3 +946,31 @@ Deno.test("CompositeUnifiedDataRepository: saveNow reaches the persistent store'
     1,
   );
 });
+
+Deno.test("CompositeUnifiedDataRepository.raiseVersionFloor: reaches the persistent store, never for a name the ephemeral store holds", async () => {
+  const { composite, persistent, ephemeral } = createCompositeRepo();
+  const raised: string[] = [];
+  Object.assign(persistent, {
+    raiseVersionFloor: (
+      _type: ModelType,
+      _modelId: string,
+      name: string,
+      version: number,
+    ) => {
+      raised.push(`${name}@${version}`);
+      return Promise.resolve();
+    },
+  });
+  const type = ModelType.create("test/composite");
+  await ephemeral.save(
+    type,
+    "m1",
+    createTestData({ name: "scratch", lifetime: "ephemeral" }),
+    new TextEncoder().encode("{}"),
+  );
+
+  await composite.raiseVersionFloor(type, "m1", "kept", 4);
+  await composite.raiseVersionFloor(type, "m1", "scratch", 2);
+
+  assertEquals(raised, ["kept@4"]);
+});
