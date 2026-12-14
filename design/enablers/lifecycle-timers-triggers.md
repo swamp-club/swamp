@@ -15,9 +15,14 @@ so the lifecycle stays the one place that decides what may happen next.
 
 ## Status
 
-Proposed. Nothing here is built. The lifecycle gate, the serve scheduler and
-the claim records it builds on are shipped. The decisions, with their reasons,
-are under [Decided](#decided).
+Partly built, behind `SWAMP_EXPERIMENTAL_LIFECYCLE_TIMERS`. The `timers` field
+and its load checks are built: a lifecycle may declare timers, registration
+validates them, and with the flag off it refuses them with `lifecycle_invalid`
+naming the flag (`validateLifecycle`, `src/domain/models/lifecycle.ts`; the
+gate is `src/domain/models/lifecycle_timers_gate.ts`). Nothing fires yet. The
+rest is proposed. The lifecycle gate, the serve scheduler and the claim records
+it builds on are shipped. The decisions, with their reasons, are under
+[Decided](#decided).
 
 ## Optional, and free when absent
 
@@ -357,6 +362,16 @@ the flag. A declared timer is never silently ignored.
    transition triggers, the trigger depth limit and their surfaces.
 
 Making a slice generally available removes its flag, as lifecycles did.
+
+A swamp from before the timers slice does not refuse a lifecycle that declares
+`timers`. Its lifecycle schema drops keys it does not know, so it accepts the
+lifecycle, gates its methods, and the timers silently never exist.
+
+Serve resolves types on demand, so the timer service cannot find every type
+with timers without importing every extension. The timer service slice adds an
+additive catalog column for it, read statically from source like
+`attaches_lifecycle` and trusted only while its fingerprint matches, with the
+same limit for a lifecycle built through a spread.
 
 ## Decided
 

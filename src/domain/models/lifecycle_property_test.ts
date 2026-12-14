@@ -258,3 +258,21 @@ Deno.test("LifecycleDefinitionSchema: an omitted final holds exactly the states 
     }),
   );
 });
+
+Deno.test("LifecycleDefinitionSchema: a lifecycle without timers gains no timers key and validates the same whatever the timers flag", () => {
+  fc.assert(
+    fc.property(fc.oneof(arbLifecycle, arbAnyExplicit, arbAnyGraph), (l) => {
+      const parsed = LifecycleDefinitionSchema.parse(l);
+      assertEquals(Object.hasOwn(parsed, "timers"), false);
+      const issues = validateLifecycle(parsed);
+      assertEquals(
+        validateLifecycle(parsed, { timersEnabled: true }),
+        issues,
+      );
+      assertEquals(
+        validateLifecycle(parsed, { timersEnabled: false }),
+        issues,
+      );
+    }),
+  );
+});
