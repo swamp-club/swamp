@@ -19,7 +19,6 @@
 
 import { Cron } from "croner";
 
-/** whether croner accepts a cron expression, as a workflow schedule requires */
 export function isValidCronExpression(expression: string): boolean {
   try {
     const cron = new Cron(expression);
