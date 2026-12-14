@@ -28,6 +28,7 @@ import type { OutputMode } from "../output/output.ts";
 import { UserError } from "../../domain/errors.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { escapeControlCharacters } from "../../domain/control_characters.ts";
+import { maxOf } from "../../domain/array_extrema.ts";
 
 const CHECKSUM_LENGTH = 12;
 
@@ -39,7 +40,7 @@ function formatSize(bytes?: number): string {
 }
 
 function widest(cells: string[]): number {
-  return Math.max(0, ...cells.map((cell) => cell.length));
+  return maxOf(cells.map((cell) => cell.length)) ?? 0;
 }
 
 function formatDataVersions(data: DataVersionsData): string {
@@ -68,7 +69,13 @@ function formatDataVersions(data: DataVersionsData): string {
 
   for (const row of rows) {
     const cells = [bold(row.version.padEnd(versionWidth))];
-    if (latestWidth > 0) cells.push(green(row.latest.padEnd(latestWidth)));
+    if (latestWidth > 0) {
+      cells.push(
+        row.latest === ""
+          ? "".padEnd(latestWidth)
+          : green(row.latest.padEnd(latestWidth)),
+      );
+    }
     if (sizeWidth > 0) cells.push(row.size.padStart(sizeWidth));
     cells.push(
       row.checksum === ""

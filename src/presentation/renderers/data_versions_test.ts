@@ -103,7 +103,7 @@ Deno.test("LogDataVersionsRenderer: names the data, behavior and type, and lists
 
 Deno.test("LogDataVersionsRenderer: only the latest version carries the latest marker", async () => {
   const output = stripAnsiCode(await render("log", twoVersions));
-  const rows = output.split("\n").filter((line) => /^  v\d/.test(line));
+  const rows = output.split("\n").filter((line) => line.startsWith("  v"));
 
   assertEquals(rows.length, 2);
   assertStringIncludes(rows[0], "latest");

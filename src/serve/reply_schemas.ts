@@ -1308,11 +1308,9 @@ export const DataSearchReplySchema = dataOf(
   })),
 );
 
-// both renderers print the reply whole as JSON
 export const DataVersionsReplySchema = dataOf(
   accepting<DataVersionsData>()(z.object({
     dataName: text,
-    modelId: text,
     modelName: text,
     modelType: text,
     versions: z.array(z.object({
