@@ -2382,3 +2382,34 @@ for (const status of [409, 422]) {
     }
   });
 }
+
+Deno.test("ExtensionApiClient.getLatestVersionDetail: keeps a well-formed minSwampVersion and drops an absent, null, blank or malformed one", async () => {
+  const kept = await latestDetailClient({
+    version: "2026.12.14.1",
+    publishedAt: "2026-12-14T10:00:00.000Z",
+    minSwampVersion: "20261213.121929.0",
+  }).getLatestVersionDetail("@test/ext");
+  assertEquals(kept?.minSwampVersion, "20261213.121929.0");
+  for (
+    const extra of [
+      {},
+      { minSwampVersion: null },
+      { minSwampVersion: "" },
+      { minSwampVersion: "  " },
+      { minSwampVersion: "latest" },
+      { minSwampVersion: "20261213.121929.0\u001b[31m" },
+      { minSwampVersion: 20261213 },
+    ]
+  ) {
+    const detail = await latestDetailClient({
+      version: "2026.12.14.1",
+      publishedAt: "2026-12-14T10:00:00.000Z",
+      ...extra,
+    }).getLatestVersionDetail("@test/ext");
+    assertEquals(
+      "minSwampVersion" in (detail ?? {}),
+      false,
+      JSON.stringify(extra),
+    );
+  }
+});
