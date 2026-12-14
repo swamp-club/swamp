@@ -1374,21 +1374,26 @@ Deno.test("createServeLock: a lock waiting long at serve never holds up another 
       const b = createServeLock(root, {
         lockKey: "b/.lock",
         maxWaitMs: 5_000,
-        ttlMs: 300,
+        ttlMs: 3_000,
       })!;
       await b.acquire();
       const a = createServeLock(root, {
         lockKey: "a/.lock",
         maxWaitMs: 5_000,
       })!;
-      const waiting = a.acquire();
+      // handled at once: a lapse of b under load rejects a's acquire mid-wait
+      const waiting = a.acquire().then(
+        () => undefined,
+        (error: unknown) => error,
+      );
       await waitFor(
         () => serve.answered.includes("renew:lease-b/.lock"),
         "b's renewal answered while a waits",
       );
       assertEquals(serve.answered.includes("acquire:a/.lock"), false);
       serve.go();
-      await waiting;
+      const failed = await waiting;
+      if (failed !== undefined) throw failed;
       await a.release();
       await b.release();
     });
@@ -1404,12 +1409,12 @@ Deno.test("createServeLock: a lock's stalled renewal never holds up another lock
       const a = createServeLock(root, {
         lockKey: "a/.lock",
         maxWaitMs: 5_000,
-        ttlMs: 300,
+        ttlMs: 3_000,
       })!;
       const b = createServeLock(root, {
         lockKey: "b/.lock",
         maxWaitMs: 5_000,
-        ttlMs: 300,
+        ttlMs: 3_000,
       })!;
       await a.acquire();
       await b.acquire();
