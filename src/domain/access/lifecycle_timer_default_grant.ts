@@ -23,11 +23,17 @@ import type {
   AccessResource,
 } from "./access_decision_service.ts";
 import type { Action } from "./action.ts";
-import { LIFECYCLE_TIMER_PRINCIPAL } from "./service_principal.ts";
+import {
+  LIFECYCLE_TIMER_PRINCIPAL,
+  LIFECYCLE_TRIGGER_PRINCIPAL,
+} from "./service_principal.ts";
 
 /** computed, never stored, as the service trigger default is */
 export const LIFECYCLE_TIMER_DEFAULT_GRANT_ID =
   "builtin:lifecycle-timer-default";
+
+export const LIFECYCLE_TRIGGER_DEFAULT_GRANT_ID =
+  "builtin:lifecycle-trigger-default";
 
 /** an admin-only type is judged as admin on access, which this never grants */
 export function lifecycleTimerDefault(
@@ -36,16 +42,20 @@ export function lifecycleTimerDefault(
   resource: AccessResource,
 ): AccessDecision | null {
   const { principal } = accessPrincipal;
+  const grantId = principal.id === LIFECYCLE_TIMER_PRINCIPAL.id
+    ? LIFECYCLE_TIMER_DEFAULT_GRANT_ID
+    : principal.id === LIFECYCLE_TRIGGER_PRINCIPAL.id
+    ? LIFECYCLE_TRIGGER_DEFAULT_GRANT_ID
+    : undefined;
   if (
-    principal.kind !== LIFECYCLE_TIMER_PRINCIPAL.kind ||
-    principal.id !== LIFECYCLE_TIMER_PRINCIPAL.id || action !== "run" ||
-    resource.kind !== "model"
+    principal.kind !== "service" || grantId === undefined ||
+    action !== "run" || resource.kind !== "model"
   ) {
     return null;
   }
   return {
     effect: "allow",
-    grantId: LIFECYCLE_TIMER_DEFAULT_GRANT_ID,
+    grantId,
     subject: { kind: "service", name: principal.id },
   };
 }

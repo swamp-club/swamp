@@ -190,12 +190,24 @@ import {
 } from "../../serve/trigger_authorizer.ts";
 import { isLifecycleTimersEnabled } from "../../domain/models/lifecycle_timers_gate.ts";
 import { timerRunTags } from "../../domain/models/lifecycle_timer.ts";
+import { isLifecycleTriggersEnabled } from "../../domain/models/lifecycle_triggers_gate.ts";
+import {
+  triggerLabel,
+  triggerRunTags,
+} from "../../domain/models/lifecycle_trigger_firing.ts";
+import { LifecycleTriggerService } from "../../serve/lifecycle_trigger_service.ts";
+import {
+  lifecycleTriggerRecordReader,
+  lifecycleTriggerWatches,
+} from "../../serve/lifecycle_trigger_wiring.ts";
+import { reapTriggerFires } from "../../serve/lifecycle_trigger_claims.ts";
 import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
 import { LifecycleTimerIndex } from "../../serve/lifecycle_timer_index.ts";
 import { LifecycleTimerService } from "../../serve/lifecycle_timer_service.ts";
 import {
   fireAsRegisteredRun,
   lifecycleTimerIndexDeps,
+  timerFiringSubject,
 } from "../../serve/lifecycle_timer_wiring.ts";
 import {
   claimTimerFire,
@@ -211,6 +223,7 @@ import {
 } from "../../infrastructure/runtime/ambient_context.ts";
 import {
   auditLifecycleTimerEvent,
+  auditLifecycleTriggerEvent,
   auditScheduledEvent,
   auditWebhookEvent,
   createScheduledRunAuthorizer,
@@ -304,6 +317,7 @@ import {
 } from "../../serve/club_integration_report.ts";
 import {
   LIFECYCLE_TIMER_PRINCIPAL,
+  LIFECYCLE_TRIGGER_PRINCIPAL,
   SCHEDULER_PRINCIPAL,
   WEBHOOK_PRINCIPAL,
 } from "../../domain/access/service_principal.ts";
@@ -6336,7 +6350,7 @@ export const serveCommand = new Command()
         fire: (due, signal) =>
           fireAsRegisteredRun(
             activeRunRegistry,
-            due,
+            timerFiringSubject(due),
             principalToString(LIFECYCLE_TIMER_PRINCIPAL),
             signal,
             (runSignal, onEvent) =>
@@ -6384,6 +6398,102 @@ export const serveCommand = new Command()
       })
       : undefined;
     lifecycleTimers?.start();
+
+    const lifecycleTriggers = isLifecycleTriggersEnabled((name) =>
+        Deno.env.get(name)
+      )
+      ? new LifecycleTriggerService({
+        leads: () => leaderWorkStarted && leadsScheduledFires(),
+        now: () => new Date(),
+        watched: lifecycleTriggerWatches(modelRegistry, repoContext),
+        readRecord: lifecycleTriggerRecordReader(repoContext),
+        claim: (key) =>
+          controlPlaneStore
+            ? claimTimerFire(controlPlaneStore, key, instanceId)
+            : Promise.resolve("unsupported"),
+        release: (key) =>
+          controlPlaneStore
+            ? controlPlaneStore.delete(key)
+            : Promise.resolve(),
+        authorize: (firing) =>
+          createBehaviorRunAuthorizer({
+            authMode: authConfig.mode,
+            policySnapshotLoader,
+            findBehavior: (idOrName) =>
+              findDefinitionByIdOrName(repoContext.definitionRepo, idOrName),
+            restrictedModelTypes: connectionCtx.authConfig.restrictedModelTypes,
+          })(
+            LIFECYCLE_TRIGGER_PRINCIPAL,
+            firing.behavior.id,
+            firing.trigger.run,
+          ),
+        onDenied: (firing, authorization) =>
+          emitTriggerDenial(
+            connectionCtx,
+            LIFECYCLE_TRIGGER_PRINCIPAL,
+            {
+              ...authorization,
+              workflowIdOrName: authorization.behaviorIdOrName,
+            },
+            LOCAL_SOURCE_IP,
+            { trigger: triggerLabel(firing.trigger), event: firing.event },
+          ),
+        fire: (firing, signal) =>
+          fireAsRegisteredRun(
+            activeRunRegistry,
+            {
+              behavior: firing.behavior,
+              method: firing.trigger.run,
+              label: triggerLabel(firing.trigger),
+            },
+            principalToString(LIFECYCLE_TRIGGER_PRINCIPAL),
+            signal,
+            (runSignal, onEvent) =>
+              executeMethodRunWithLock(
+                resolvedRepoDir,
+                repoContext,
+                datastoreConfig,
+                syncService,
+                {
+                  modelType: firing.behavior.type,
+                  modelId: firing.behavior.id,
+                },
+                {
+                  modelIdOrName: firing.behavior.id,
+                  byId: true,
+                  methodName: firing.trigger.run,
+                  inputs: {},
+                  lastEvaluated: false,
+                  runtimeTags: triggerRunTags(
+                    firing.trigger,
+                    firing.event,
+                    firing.depth,
+                  ),
+                  initiatedBy: principalToString(LIFECYCLE_TRIGGER_PRINCIPAL),
+                  instanceId,
+                  ...(firing.anchor ? { anchor: firing.anchor } : {}),
+                },
+                runSignal,
+                onEvent,
+                {
+                  syncGate,
+                  vaultAccess: serviceRunVaultScope(
+                    runVaultScopeContext(connectionCtx),
+                    LIFECYCLE_TRIGGER_PRINCIPAL,
+                  ),
+                  runTracker,
+                  defaultVault: repoMarker?.defaultVault,
+                },
+              ),
+          ),
+        audit: (event) => auditLifecycleTriggerEvent(connectionCtx, event),
+        reap: () =>
+          controlPlaneStore
+            ? reapTriggerFires(controlPlaneStore, new Date())
+            : Promise.resolve(0),
+      })
+      : undefined;
+    lifecycleTriggers?.start();
     if (enableSchedule) {
       if (triggerOverrides && triggerOverrides.size > 0) {
         logger.info(
@@ -9476,6 +9586,10 @@ export const serveCommand = new Command()
         "lifecycle timers",
         () => lifecycleTimers?.stop() ?? Promise.resolve(),
       );
+      await stages.run(
+        "lifecycle triggers",
+        () => lifecycleTriggers?.stop() ?? Promise.resolve(),
+      );
       let remaining: Awaited<ReturnType<typeof runShutdownDrain>> = [];
       try {
         remaining = await runShutdownDrain({
@@ -10143,6 +10257,7 @@ export const serveCommand = new Command()
       // after the replay, so a replayed run queues ahead of a catch-up
       scheduler.current()?.startCatchUp();
       lifecycleTimers?.queueLead();
+      lifecycleTriggers?.queueLead();
     }
     scheduler.markBootReplayed();
 
@@ -10451,6 +10566,7 @@ export const serveCommand = new Command()
           policyReleasePublisher?.offer(policySnapshotLoader.release());
           await scheduler.atLead();
           lifecycleTimers?.queueLead();
+          lifecycleTriggers?.queueLead();
           // this node's allowlist may be narrower than the last leader's
           await applyMcpOAuthPolicy();
         },

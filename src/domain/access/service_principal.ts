@@ -44,6 +44,11 @@ export const LIFECYCLE_TIMER_PRINCIPAL: Principal = Object.freeze({
   id: "lifecycle-timer",
 });
 
+export const LIFECYCLE_TRIGGER_PRINCIPAL: Principal = Object.freeze({
+  kind: "service",
+  id: "lifecycle-trigger",
+});
+
 export function isServicePrincipal(principal: Principal): boolean {
   return principal.kind === "service";
 }

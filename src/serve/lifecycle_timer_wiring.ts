@@ -161,13 +161,27 @@ export function timerFireOutcome(
 
 const TIMER_RUN_BUFFER_CAPACITY = 1_000;
 
+export interface FiringSubject {
+  behavior: TimerBehavior;
+  method: string;
+  label: string;
+}
+
+export function timerFiringSubject(due: DueTimer): FiringSubject {
+  return {
+    behavior: due.entry.behavior,
+    method: due.armed.timer.run,
+    label: due.armed.name,
+  };
+}
+
 /**
  * runs a firing as a registered run, so shutdown keeps its writer markers and
  * cancel reaches it; a run the registry refuses never started
  */
 export async function fireAsRegisteredRun(
   registry: Pick<ActiveRunRegistry, "register" | "deregister"> | undefined,
-  due: DueTimer,
+  subject: FiringSubject,
   initiatedBy: string,
   signal: AbortSignal,
   run: (
@@ -188,10 +202,10 @@ export async function fireAsRegisteredRun(
     registry?.register({
       runId,
       kind: "method-run",
-      resourceName: due.entry.behavior.name,
-      resourceId: due.entry.behavior.id,
-      methodName: due.armed.timer.run,
-      resourceType: due.entry.behavior.type,
+      resourceName: subject.behavior.name,
+      resourceId: subject.behavior.id,
+      methodName: subject.method,
+      resourceType: subject.behavior.type,
       buffer: new RunEventBuffer(TIMER_RUN_BUFFER_CAPACITY),
       controller,
       startedAt: new Date(),
@@ -213,7 +227,7 @@ export async function fireAsRegisteredRun(
   } catch (error) {
     thrown = error;
     logger
-      .warn`Lifecycle timer ${due.armed.name} on ${due.entry.behavior.name} failed: ${error}`;
+      .warn`Lifecycle firing ${subject.label} on ${subject.behavior.name} failed: ${error}`;
   } finally {
     registry?.deregister(runId);
     settle();

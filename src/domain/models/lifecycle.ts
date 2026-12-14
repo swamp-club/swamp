@@ -430,7 +430,7 @@ function isOwnTypeTrigger(
 }
 
 // fields in a fixed order and in sorted, so two triggers that fire alike match
-function triggerKey(trigger: LifecycleTrigger): string {
+export function triggerKey(trigger: LifecycleTrigger): string {
   const on = "schedule" in trigger.on
     ? [trigger.on.schedule, null, null, null]
     : [

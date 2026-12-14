@@ -26,6 +26,7 @@ import {
 import { PolicySnapshot } from "../domain/access/policy_snapshot.ts";
 import {
   LIFECYCLE_TIMER_PRINCIPAL,
+  LIFECYCLE_TRIGGER_PRINCIPAL,
   SCHEDULER_PRINCIPAL,
   WEBHOOK_PRINCIPAL,
 } from "../domain/access/service_principal.ts";
@@ -348,4 +349,21 @@ Deno.test("createBehaviorRunAuthorizer: the lifecycle timer default covers no ot
     (await authorize(WEBHOOK_PRINCIPAL, "change-1", "escalate")).allowed,
     false,
   );
+});
+
+Deno.test("createBehaviorRunAuthorizer: the lifecycle trigger default lets a trigger run a behavior's method, and only run", async () => {
+  const authorize = createBehaviorRunAuthorizer({
+    authMode: "token",
+    policySnapshotLoader: loaderWith([]),
+    findBehavior: () => Promise.resolve(null),
+    restrictedModelTypes: [],
+  });
+  const result = await authorize(
+    LIFECYCLE_TRIGGER_PRINCIPAL,
+    "change-1",
+    "approve",
+  );
+  assertEquals(result.allowed, true);
+  assertEquals(result.action, "run");
+  assertEquals(result.decision?.grantId, "builtin:lifecycle-trigger-default");
 });

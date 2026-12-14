@@ -457,6 +457,16 @@ workflow as the resource:
   `success` for `reason=stale`, `wrong_state`, `claimed` or `paused`, and
   `failure` for `transition_pending`, `too_late` or `remote_unsupported`,
   where a due firing was lost (`src/serve/trigger_audit.ts`).
+- `behavior.lifecycle.trigger.fire`: a lifecycle trigger started a run, as
+  `service:lifecycle-trigger`, with the behavior as the resource. Detail
+  carries `trigger`, `event` (the schedule slot or the source record),
+  `run`, `depth` and `runId`. Emitted by the leading serve when
+  `SWAMP_EXPERIMENTAL_LIFECYCLE_TRIGGERS` is set.
+- `behavior.lifecycle.trigger.skipped`: a trigger firing did not run. Outcome
+  `success` for `reason=stale`, `wrong_state`, `claimed` or `paused`, and
+  `failure` for every other reason, including `claim_failed`,
+  `trigger_chain_too_deep` and the `target_*` reasons, where a firing was
+  lost.
 
 A run refused by authorization is an `access` denial (`action: run`, outcome
 `denied`, with the decision), like a refused WebSocket request. Audit writes for
