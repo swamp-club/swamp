@@ -131,6 +131,7 @@ import {
   type GlobalOptions,
   resolveRepoDir,
 } from "../context.ts";
+import { isServeViaHostEnabled } from "../../domain/serve/serve_via_host_gate.ts";
 import {
   attachSignalWaits,
   cacheRelativeMarkPath,
@@ -2447,6 +2448,10 @@ export const serveCommand = new Command()
       "--cert-file server.crt --key-file server.key --auth-mode token",
   )
   .action(async function (options: AnyOptions) {
+    if (isServeViaHostEnabled((name) => Deno.env.get(name))) {
+      const { runServeAttach } = await import("./serve_attach.ts");
+      return await runServeAttach(options, this.getBaseOptions(true));
+    }
     using bootTrace = new ServeBootTrace();
     const ctx = createContext(options as GlobalOptions, ["serve"]);
     const repoDir = resolveRepoDir(options.repoDir as string | undefined);

@@ -229,6 +229,11 @@ A repo's settings come from files only: `host.yaml` for the listener and
 - **Serve variables are refused.** A name in `SERVE_ENV_MAP` set in the
   invoking shell is refused, naming it (`src/serve/serve_env_map.ts`).
   `SWAMP_CA_CERT` is the exception, as the host already makes it.
+- **A non-empty `SWAMP_DATASTORE` is refused.** The host drops it from every
+  workspace's environment, so a workspace always uses the datastore in its
+  `.swamp.yaml`; honouring it in the shell alone would split the serve and that
+  shell's commands across two datastores. The refusal names
+  `swamp datastore setup`.
 - **Unsupported listener settings.** Among the refused flags,
   `--trusted-hosts` and `--reuse-port`, and their variables, get a message of
   their own: they are unsupported under a host, since `host.yaml` has no such
@@ -358,6 +363,11 @@ owner. A lock still held after that means a live owner, so beside one a second
 `swamp serve` reports after 5 s. A `tryLock` that succeeds means the owner is
 gone and the host would stop the workspace at its next rescan, so this
 `swamp serve` keeps the lock and carries on as its owner.
+
+A workspace in `backoff` counts as running, as [Upgrades](#upgrades) counts it
+active. One that is `failed` does not: `swamp serve` becomes its owner, and its
+new `start: attached` record takes it out of `failed`, even when a root admin's
+resume started it.
 
 Taking over runs the rest of the attached start, steps 6 to 9: it writes its own
 environment file over the lost owner's and a new `start: attached` record with
@@ -579,7 +589,7 @@ Windows has no SIGHUP, so `swamp serve reload` reaches a workspace with
 | How does the launcher know the host started? | The host record. Without one in 30 s, it prints the end of the host's log and exits non-zero.                                                                                                                                                                               |
 | What if the host dies?                       | The owner restarts a detached host once and keeps its lock; a second death within 10 minutes exits non-zero. It waits for a daemon unit's restart, and exits for a host run in a terminal.                                                                                                                                                                             |
 | What about an upgrade?                       | A host without `attached-start`, or with no record, is refused. Another version restarts an idle detached host, else attaches and warns. `update.restart-daemons` gains a target for the detached host.                                                                                         |
-| A second `swamp serve` in a served repo?     | Beside a live owner, or for a workspace that needs none, prints the address and state and exits 0. If the owner is gone, keeps the lock and becomes the owner.                                                                                                                                                                                                                   |
+| A second `swamp serve` in a served repo?     | Beside a live owner, or for a workspace that needs none and runs (`backoff` included), prints the address and state and exits 0. If the owner is gone, or the workspace is `failed`, keeps the lock and becomes the owner.                                                                                                                                                       |
 | Simultaneous first starts?                   | `.host-lock` and exclusive creation of `host.yaml` pick one host; the other launcher attaches.                                                                                                                                                                              |
 | Inspecting and stopping the host?            | `swamp serve host status` and `swamp serve host stop`, through a stop request file. Stop refuses a daemon-run host. As PID 1, a detached start is refused.                                                                                                                  |
 | Which port?                                  | `host.yaml`'s default, 8080 or 443 with TLS. Direct serve keeps 9090.                                                                                                                                                                                                                       |
@@ -775,6 +785,22 @@ retries no lock and keeps no workspace log:
   `src/infrastructure/persistence/host_stop_request_file.ts`; `startServeHost`
   sweeps it at start and takes it at each rescan, and `serveUntilStopped`
   drains with its reason. Nothing writes `restart` yet.
+
+- The attached start, behind the gate: `swamp serve`'s action hands off to
+  `src/cli/commands/serve_attach.ts` before any direct-serve setup. The
+  refusals are decided in `src/domain/serve/attached_settings.ts` from the
+  command's own options, the shell and `.swamp/serve.yaml`; the host, takeover
+  and follow decisions in `src/domain/serve/attached_start.ts`; and
+  `runAttachedStart` in `src/serve/host/attached_start_runner.ts` runs the
+  steps over injected effects, removing the environment file and releasing
+  the owner lock on every way out. The owner writes its file with
+  `writeAttachedEnvFile`, beside the host's reader, and follows the
+  workspace's log with `src/serve/host/workspace_log_follower.ts`. Without a
+  running host it refuses and names `swamp serve host`; the detached start is
+  item 3.
+- Not yet built: the foreground [OAuth approval](#first-time-oauth-approval).
+  Until it is, a workspace's own serve asks for it, and its prompt reaches the
+  owner's terminal through the followed log, within the host's ready deadline.
 
 Ungated, since the root and `swamp workspace` write wanted files without the
 gate: the `start` field is read by `HostedWorkspace` and its file store, and a

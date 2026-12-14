@@ -187,6 +187,28 @@ export class HostedWorkspace {
     return this.#change("active", at);
   }
 
+  /** an owner's start: runs from `folder` only while that owner holds the owner lock */
+  attach(folder: string, at: Date): HostedWorkspace {
+    return new HostedWorkspace(
+      recordWithStart(
+        recordWithFolder(this.#changed("active", at), folder),
+        "attached",
+      ),
+    );
+  }
+
+  /** an owner's stop; it keeps start so the record stays the owner's */
+  detach(at: Date): HostedWorkspace {
+    return new HostedWorkspace(
+      recordWithStart(this.#changed("suspended", at), "attached"),
+    );
+  }
+
+  /** the record an owner wrote at `changedAt` is still the one in place */
+  heldBy(changedAt: string): boolean {
+    return this.start === "attached" && this.changedAt === changedAt;
+  }
+
   markDeleted(at: Date): HostedWorkspace {
     if (this.wanted === "deleted") return this;
     return new HostedWorkspace({
@@ -197,6 +219,16 @@ export class HostedWorkspace {
   }
 
   #change(wanted: HostedWorkspaceWanted, at: Date): HostedWorkspace {
+    // no start, since only an owner's attach writes one and a resume or suspend by anyone else ends the ownership
+    return new HostedWorkspace(
+      recordWithStart(this.#changed(wanted, at), null),
+    );
+  }
+
+  #changed(
+    wanted: HostedWorkspaceWanted,
+    at: Date,
+  ): HostedWorkspaceRecord {
     if (this.wanted === "deleted") {
       throw new UserError(
         `Workspace ${this.name} is being deleted, so it cannot be ${
@@ -204,15 +236,8 @@ export class HostedWorkspace {
         }.`,
       );
     }
-    // a new changedAt even for the same state: a changed active record is what takes a workspace out of failed;
-    // no start, since only an owner's attach writes one and a resume or suspend by anyone else ends the ownership
-    return new HostedWorkspace(
-      recordWithStart({
-        ...this.record,
-        wanted,
-        changedAt: at.toISOString(),
-      }, null),
-    );
+    // a new changedAt even for the same state: a changed active record is what takes a workspace out of failed
+    return { ...this.record, wanted, changedAt: at.toISOString() };
   }
 }
 

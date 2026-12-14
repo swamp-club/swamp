@@ -195,6 +195,14 @@ Table notes:
   a resume chained after another cannot start on an instance that is going
   away.
 
+### Under a serve host
+
+With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, `swamp serve` runs no serve of its
+own: it attaches its repo to a running `swamp serve host` as the workspace
+`/w/<name>`, refusing every serve flag, serve variable and `.swamp/serve.yaml`
+listener key, and owns it until Ctrl-C. See
+[Serve via a host](../surfaces/serve-via-host.md#the-attached-start).
+
 ### Deployment mode
 
 At startup serve classifies the datastore and vault into a mode

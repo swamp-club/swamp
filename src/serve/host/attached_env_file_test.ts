@@ -16,15 +16,26 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
-import { join } from "@std/path";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
+import { join, resolve } from "@std/path";
 import {
   attachedEnvFile,
   attachedEnvFileOf,
+  attachedEnvOf,
   type AttachedEnvRead,
   MAX_ATTACHED_ENV_BYTES,
   readAttachedEnvFile,
+  removeAttachedEnvFile,
+  writeAttachedEnvFile,
 } from "./attached_env_file.ts";
+import { UserError } from "../../domain/errors.ts";
+import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
+import { SERVE_ENV_MAP } from "../serve_env_map.ts";
 import { hostedWorkspaceFileOf } from "../../infrastructure/persistence/hosted_workspace_file_repository.ts";
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
@@ -193,4 +204,85 @@ Deno.test("attachedEnvFileOf: names the workspace of an environment file and not
   assertEquals(attachedEnvFileOf("../x.env.json"), null);
   assertEquals(attachedEnvFileOf(".env.json"), null);
   assertEquals(hostedWorkspaceFileOf("edge-dns.env.json"), null);
+});
+
+Deno.test("attachedEnvOf: leaves out the gate, every serve setting but SWAMP_CA_CERT and the OAuth client secret, in any case", () => {
+  const shell: Record<string, string> = {
+    PATH: "/usr/bin",
+    AWS_PROFILE: "ops",
+    [SERVE_VIA_HOST_GATE_VARIABLE]: "1",
+    swamp_oauth_client_secret: "s3cret",
+    SWAMP_OAUTH_CLIENT_SECRET_FILE: "/run/secret",
+    SWAMP_CA_CERT: "/etc/ca.pem",
+  };
+  for (const name of Object.values(SERVE_ENV_MAP)) shell[name] ??= "x";
+  const env = attachedEnvOf(shell, "/repo");
+  assertEquals(Object.keys(env).sort(), [
+    "AWS_PROFILE",
+    "PATH",
+    "SWAMP_CA_CERT",
+  ]);
+});
+
+Deno.test("attachedEnvOf: a relative SWAMP_CA_CERT or SWAMP_API_KEY_FILE is resolved against the foreground's folder, others are kept as they are", () => {
+  const cwd = resolve("/repo");
+  const env = attachedEnvOf({
+    SWAMP_CA_CERT: "certs/ca.pem",
+    SWAMP_API_KEY_FILE: "key",
+    SWAMP_HOME: "relative-home",
+    EMPTY: "",
+    SWAMP_API_KEY: "",
+  }, cwd);
+  assertEquals(env.SWAMP_CA_CERT, join(cwd, "certs", "ca.pem"));
+  assertEquals(env.SWAMP_API_KEY_FILE, join(cwd, "key"));
+  assertEquals(env.SWAMP_HOME, "relative-home");
+  assertEquals(env.EMPTY, "");
+});
+
+Deno.test("writeAttachedEnvFile: the host reads back what the owner wrote, a variable named __proto__ included, and removing it leaves none", async () => {
+  await withTempDir(async (stateDir) => {
+    const env = attachedEnvOf({ PATH: "/usr/bin", ["__proto__"]: "kept" }, "/");
+    await writeAttachedEnvFile(stateDir, "edge-dns", env);
+    const read = await readAttachedEnvFile(stateDir, "edge-dns", PRIVATE);
+    assert(read.kind === "found");
+    assertEquals(Object.entries(read.env), [
+      ["PATH", "/usr/bin"],
+      ["__proto__", "kept"],
+    ]);
+    await removeAttachedEnvFile(stateDir, "edge-dns");
+    await removeAttachedEnvFile(stateDir, "edge-dns");
+    assertEquals(
+      (await readAttachedEnvFile(stateDir, "edge-dns", PRIVATE)).kind,
+      "none",
+    );
+  });
+});
+
+Deno.test({
+  name: "writeAttachedEnvFile: the file is readable by its user only",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withTempDir(async (stateDir) => {
+      await writeAttachedEnvFile(stateDir, "edge-dns", { PATH: "/usr/bin" });
+      const info = await Deno.stat(attachedEnvFile(stateDir, "edge-dns"));
+      assertEquals((info.mode ?? 0) & 0o077, 0);
+    });
+  },
+});
+
+Deno.test("writeAttachedEnvFile: an environment over the host's limit is refused and nothing is written", async () => {
+  await withTempDir(async (stateDir) => {
+    const error = await assertRejects(
+      () =>
+        writeAttachedEnvFile(stateDir, "edge-dns", {
+          BIG: "x".repeat(MAX_ATTACHED_ENV_BYTES),
+        }),
+      UserError,
+    );
+    assertStringIncludes(error.message, `${MAX_ATTACHED_ENV_BYTES} bytes`);
+    assertEquals(
+      (await readAttachedEnvFile(stateDir, "edge-dns", PRIVATE)).kind,
+      "none",
+    );
+  });
 });

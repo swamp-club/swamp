@@ -27,6 +27,7 @@ import {
 import { assertPathEquals } from "../../infrastructure/persistence/path_test_helpers.ts";
 import {
   planRootWorkspace,
+  recordedRootFolder,
   resolveRootWorkspace,
   ROOT_WORKSPACE_NAME,
   ROOT_WORKSPACE_RECORD_FILE,
@@ -373,6 +374,16 @@ Deno.test("resolveRootWorkspace: a record that is not one the host writes is rep
       assertEquals(f.creates, []);
     });
   }
+});
+
+Deno.test("recordedRootFolder: the recorded folder, or null when there is no record or it cannot be read", async () => {
+  await withFixture(async (f) => {
+    assertEquals(await recordedRootFolder(f.stateDir), null);
+    await resolveWith(f);
+    assertPathEquals((await recordedRootFolder(f.stateDir))!, f.location);
+    await Deno.writeTextFile(f.recordFile, "{ not yaml");
+    assertEquals(await recordedRootFolder(f.stateDir), null);
+  });
 });
 
 function planWith(f: Fixture) {

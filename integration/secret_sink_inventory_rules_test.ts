@@ -553,6 +553,11 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Writes the serve host's own pid, process start time, swamp version, " +
       "capabilities, public address from host.yaml, how it was started and " +
       "its state; no expression or secret reaches it.",
+    "src/serve/host/attached_env_file.ts: writeAttachedEnvFile":
+      "Writes the invoking shell's environment, without serve settings, the " +
+      "gate or the OAuth client secret, user-only in the host's state folder " +
+      "for the host to start the owner's workspace with; its values come " +
+      "from the shell, never from an expression.",
     "src/infrastructure/persistence/host_stop_request_file.ts: writeHostStopRequest":
       "Writes the serve host stop request: the reason stop or restart, a " +
       "fixed word; no expression or secret reaches it.",

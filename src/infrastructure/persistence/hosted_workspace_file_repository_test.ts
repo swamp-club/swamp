@@ -281,3 +281,27 @@ Deno.test("hostedWorkspaceFileOf: names the workspace of a wanted or status file
   assertEquals(hostedWorkspaceFileOf(".wanted.yaml"), null);
   assertEquals(hostedWorkspaceFileOf("edge-dns.wanted.yml"), null);
 });
+
+Deno.test("HostedWorkspaceFileRepository: an owner's attach and detach read back as records it still holds", async () => {
+  await withTempDir(async (dir) => {
+    const repository = new HostedWorkspaceFileRepository(dir);
+    const folder = join(dir, "edge-dns");
+    const attached = HostedWorkspace.active("edge-dns").attach(
+      folder,
+      new Date("2026-12-01T10:00:00.000Z"),
+    );
+    await repository.save(attached);
+    const read = await repository.findByName("edge-dns");
+    assert(read.kind === "found");
+    assert(read.workspace.equals(attached));
+    assert(read.workspace.heldBy(attached.changedAt!));
+    const detached = read.workspace.detach(
+      new Date("2026-12-01T11:00:00.000Z"),
+    );
+    await repository.save(detached);
+    const after = await repository.findByName("edge-dns");
+    assert(after.kind === "found");
+    assertEquals(after.workspace.wanted, "suspended");
+    assert(after.workspace.heldBy(detached.changedAt!));
+  });
+});
