@@ -443,9 +443,13 @@ Deno.test("serve attach: a host stopped while the owner waits after Ctrl-C ends 
     },
   }));
   await waitFor(() => attach.seen("ready"), "the workspace to be ready");
-  await host.shutdown();
   attach.abort.abort();
+  await waitFor(() => attach.seen("stopping"), "the owner to wait on the stop");
+  await host.shutdown();
   await attach.done;
-  const last = attach.events.at(-1);
-  assert(last?.kind === "stopped" || last?.kind === "replaced", last?.kind);
+  assertEquals(attach.events.at(-1), {
+    kind: "stopped",
+    name: "edge-dns",
+    why: "host-gone",
+  });
 });
