@@ -111,9 +111,11 @@ import {
   type LifecycleSubjectKey,
   readLifecycleIntent,
   readLifecycleRecord,
+  readLifecycleRecordVersioned,
   writeLifecycleIntent,
   writeLifecycleRecord,
 } from "./lifecycle_store.ts";
+import { AnchorRefusal, type FiringAnchor } from "./firing_anchor.ts";
 import { adoptRefusal, adoptState } from "./lifecycle_adopt.ts";
 import {
   clearRunInFlight,
@@ -371,6 +373,8 @@ export interface MethodExecutionService {
 }
 
 export interface MethodDeliveryOptions {
+  /** a firing's compare-and-run anchor; without one the gate is unchanged */
+  anchor?: FiringAnchor;
   /**
    * where data sits after the runtime pass, so placeDataSplices keeps data text
    * from being parsed as syntax; required, since leaving it out would run data
@@ -1008,6 +1012,36 @@ interface LifecycleGate {
   run?: LifecycleRun;
 }
 
+/** call only under the behavior lock */
+async function refuseStaleFiring(
+  key: LifecycleSubjectKey,
+  anchor: FiringAnchor,
+  stored: Awaited<ReturnType<typeof readLifecycleRecordVersioned>>,
+  subject: { behavior: string; method: string },
+): Promise<void> {
+  if (stored.kind === "unreadable") throw unreadableRecordRefusal(subject);
+  const intent = await readLifecycleIntent(key);
+  if (intent.kind === "unreadable") {
+    throw unreadableRecordRefusal(subject, LIFECYCLE_INTENT_NAME);
+  }
+  const record = stored.kind === "read" ? stored.value : undefined;
+  if (intent.kind === "read" && isUnrecordedIntent(intent.value, record)) {
+    throw new AnchorRefusal(
+      "transition_pending",
+      `"${subject.behavior}" has a transition that is not recorded yet; method "${subject.method}" is skipped.`,
+    );
+  }
+  if (
+    stored.kind !== "read" || stored.value.state !== anchor.state ||
+    stored.version !== anchor.version
+  ) {
+    throw new AnchorRefusal(
+      "stale",
+      `"${subject.behavior}" changed since this firing was armed in state "${anchor.state}" at record version ${anchor.version}; method "${subject.method}" is skipped.`,
+    );
+  }
+}
+
 /** a type without a lifecycle reads nothing here */
 // execute() and executeDispatched() are ungated: they run below executeWorkflow or on a worker after serve gated the step
 async function gateLifecycle(
@@ -1016,14 +1050,31 @@ async function gateLifecycle(
   method: MethodDefinition,
   methodName: string,
   context: MethodContext,
+  anchor?: FiringAnchor,
 ): Promise<LifecycleGate | undefined> {
   const resolution = resolveLifecycle(modelDef, definition);
-  if (resolution === undefined) return undefined;
+  if (resolution === undefined) {
+    // nothing to compare an anchor with, so the firing never runs
+    if (anchor !== undefined) {
+      throw new AnchorRefusal(
+        "stale",
+        `"${definition.name}" has no lifecycle; method "${methodName}" is skipped.`,
+      );
+    }
+    return undefined;
+  }
   const kind = inferMethodKind(methodName, method);
 
   const subject = { behavior: definition.name, method: methodName };
   // refused before any record is read; a read or list method still runs
+  // unless it carries an anchor
   if (isInvalidLifecycle(resolution)) {
+    if (anchor !== undefined) {
+      throw new AnchorRefusal(
+        "stale",
+        `"${definition.name}" has an invalid lifecycle; method "${methodName}" is skipped.`,
+      );
+    }
     if (!isMutatingKind(kind)) return {};
     throw invalidLifecycleRefusal(resolution, subject);
   }
@@ -1033,7 +1084,10 @@ async function gateLifecycle(
     type: context.modelType,
     modelId: definition.id,
   };
-  const stored = await readLifecycleRecord(key);
+  const versioned = anchor !== undefined
+    ? await readLifecycleRecordVersioned(key)
+    : undefined;
+  const stored = versioned ?? await readLifecycleRecord(key);
   const adoption = stored.kind === "absent"
     ? await adoptState(resolved.lifecycle, {
       repo: context.dataRepository,
@@ -1043,6 +1097,9 @@ async function gateLifecycle(
     })
     : undefined;
   const adopted = adoption?.kind === "adopted" ? adoption.state : undefined;
+  if (anchor !== undefined && versioned !== undefined) {
+    await refuseStaleFiring(key, anchor, versioned, subject);
+  }
   // a read or list method always runs, so an unreadable record or a failing
   // adopt only hides the state from it
   if (!isMutatingKind(kind)) {
@@ -1981,6 +2038,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         method,
         methodName,
         context,
+        options.anchor,
       );
       const lifecycleRun = gate?.run;
       if (gate?.state !== undefined) {
