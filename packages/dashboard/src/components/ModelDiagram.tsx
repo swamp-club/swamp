@@ -30,7 +30,6 @@ import { buildPath, isPlainLeftClick, type RouteState } from "../routes.ts";
 import {
   type DiagramGroupKey,
   type DiagramLayout,
-  type DiagramNode,
   type DiagramNodeKind,
   type DiagramOrientation,
   type DiagramSpec,
@@ -40,7 +39,7 @@ import {
   type PlacedToggle,
 } from "./model_diagram_layout.ts";
 import { describeDiagram } from "./model_diagram_spec.ts";
-import { inspectParam } from "../views/model_inspect.ts";
+import { inspectParam, type InspectTarget } from "./inspect_target.ts";
 
 // The model diagram: inputs → model → outputs and reports. Both
 // orientations render; a container query shows the horizontal one when
@@ -95,13 +94,11 @@ function Glyph({ kind }: { kind: DiagramNodeKind }) {
 /** In-app navigation for a link; without one, links load like plain hrefs. */
 export type Navigate = (to: RouteState) => void;
 
-export type InspectNode = NonNullable<DiagramNode["inspect"]>;
-
 /** Opens a method's or argument's details; without one, those boxes are plain. */
-export type Inspect = (target: InspectNode) => void;
+export type Inspect = (target: InspectTarget) => void;
 
 /** The key a box is selected by: the page's `?inspect=` text. */
-export function inspectKey(target: InspectNode): string {
+export function inspectKey(target: InspectTarget): string {
   return inspectParam(target)!;
 }
 

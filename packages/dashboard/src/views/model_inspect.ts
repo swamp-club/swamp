@@ -24,30 +24,6 @@ import {
 } from "../components/model_diagram_spec.ts";
 import type { ModelOutput } from "./model_executions.ts";
 
-/** What the behavior page's side panel shows: a method or a global argument. */
-export interface InspectTarget {
-  kind: "method" | "argument";
-  name: string;
-}
-
-const PREFIX = { method: "method:", argument: "arg:" } as const;
-
-/** `?inspect=method:<name>` or `?inspect=arg:<name>`; anything else is nothing. */
-export function parseInspect(raw: string | null): InspectTarget | null {
-  if (!raw) return null;
-  for (const kind of ["method", "argument"] as const) {
-    const prefix = PREFIX[kind];
-    if (raw.startsWith(prefix) && raw.length > prefix.length) {
-      return { kind, name: raw.slice(prefix.length) };
-    }
-  }
-  return null;
-}
-
-export function inspectParam(target: InspectTarget | null): string | null {
-  return target === null ? null : `${PREFIX[target.kind]}${target.name}`;
-}
-
 export interface ArgumentRow {
   name: string;
   type: string;
@@ -73,6 +49,11 @@ function record(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function valueKind(value: unknown): string {
+  if (value === null) return "null";
+  return Array.isArray(value) ? "array" : typeof value;
+}
+
 /** A value on one line: strings as they are, anything else as JSON. */
 export function valueText(value: unknown): string {
   if (typeof value === "string") return value;
@@ -81,6 +62,22 @@ export function valueText(value: unknown): string {
   } catch {
     return String(value);
   }
+}
+
+/** The schema, or any schema nested in it, marks a field sensitive. */
+function holdsSensitive(schema: unknown, depth = 0): boolean {
+  const s = record(schema);
+  if (!s || depth > 32) return false;
+  if (s.sensitive === true) return true;
+  const nested: unknown[] = [
+    ...Object.values(record(s.properties) ?? {}),
+    s.items,
+    s.additionalProperties,
+    ...(Array.isArray(s.anyOf) ? s.anyOf : []),
+    ...(Array.isArray(s.oneOf) ? s.oneOf : []),
+    ...(Array.isArray(s.allOf) ? s.allOf : []),
+  ];
+  return nested.some((n) => holdsSensitive(n, depth + 1));
 }
 
 /** One row per property of an object schema, with what the definition sets. */
@@ -96,7 +93,7 @@ export function argumentRows(
   );
   return Object.entries(props).map(([name, raw]) => {
     const prop = record(raw) ?? {};
-    const sensitive = prop.sensitive === true;
+    const sensitive = holdsSensitive(prop);
     const hasDefault = "default" in prop;
     const set = configured && name in configured
       ? valueText(configured[name])
@@ -173,7 +170,8 @@ export function argumentDetails(
         required: false,
         defaultHidden: false,
         sensitive: false,
-        setInDefinition: valueText(model.globalArguments[name]),
+        // without the type's schema nothing says which values are sensitive
+        setInDefinition: `set (${valueKind(model.globalArguments[name])})`,
       }
       : null);
   if (!row) return null;

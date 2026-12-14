@@ -30,13 +30,17 @@ import {
 import { CodeBlock } from "../components/CodeBlock.tsx";
 import { EmptyState } from "../components/EmptyState.tsx";
 import { inspectKey, ModelDiagram } from "../components/ModelDiagram.tsx";
-import { asNullableString, useQueryState } from "../client/useQueryState.ts";
+import {
+  asNullableString,
+  nullableParam,
+  useQueryState,
+} from "../client/useQueryState.ts";
 import { ModelInspectPanel } from "./ModelInspectPanel.tsx";
 import {
   inspectParam,
   type InspectTarget,
   parseInspect,
-} from "./model_inspect.ts";
+} from "../components/inspect_target.ts";
 import { navigateTo } from "../hooks/useRouter.ts";
 import { ModelDiagramSkeleton } from "../components/ModelDiagramSkeleton.tsx";
 import {
@@ -90,8 +94,6 @@ const EXECUTION_COLUMNS = [
   { header: "Triggered by", cell: "40%" },
 ];
 
-const keepRaw = (v: string | null): string | null => v;
-
 /** An open popover closes on its own Escape, so the details panel waits its turn. */
 function popoverOpen(): boolean {
   return document.querySelector(
@@ -113,7 +115,7 @@ export function ModelDetail({ modelName, onBack }: ModelDetailProps) {
     "inspect",
     null,
     asNullableString,
-    keepRaw,
+    nullableParam,
   );
   const target = parseInspect(inspectRaw);
   const inspect = useCallback(
@@ -128,10 +130,11 @@ export function ModelDetail({ modelName, onBack }: ModelDetailProps) {
     requestAnimationFrame(() => visibleBox(key)?.focus());
   }, [inspectRaw, setInspectRaw]);
 
+  const open = target !== null;
   useEffect(() => {
-    if (!target) return;
+    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || popoverOpen()) return;
+      if (e.key !== "Escape" || popoverOpen()) return;
       // ahead of the page's own Escape, which would leave the behavior page
       e.preventDefault();
       e.stopPropagation();
@@ -139,7 +142,7 @@ export function ModelDetail({ modelName, onBack }: ModelDetailProps) {
     };
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
-  }, [target, closeInspect]);
+  }, [open, closeInspect]);
 
   const { range } = useTimeRange();
   const bounds = useTimeBounds();

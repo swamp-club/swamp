@@ -21,11 +21,10 @@ import { assertEquals } from "@std/assert";
 import {
   argumentDetails,
   argumentRows,
-  inspectParam,
   methodDetails,
-  parseInspect,
   valueText,
 } from "./model_inspect.ts";
+import { inspectParam, parseInspect } from "../components/inspect_target.ts";
 import type { ModelInfo } from "../components/model_diagram_spec.ts";
 import type { ModelOutput } from "./model_executions.ts";
 
@@ -145,13 +144,13 @@ Deno.test("argumentDetails: a global argument names the methods that also declar
   assertEquals(region.alsoDeclaredBy, ["plan"]);
 });
 
-Deno.test("argumentDetails: an argument the schema does not describe still shows its value", () => {
+Deno.test("argumentDetails: without the type's schema an argument shows only that it is set", () => {
   const details = argumentDetails(
     { globalArguments: { extra: { a: 1 } } },
     "extra",
   )!;
   assertEquals(details.type, "any");
-  assertEquals(details.setInDefinition, '{"a":1}');
+  assertEquals(details.setInDefinition, "set (object)");
   assertEquals(argumentDetails({}, "missing"), null);
 });
 
@@ -160,4 +159,19 @@ Deno.test("valueText: strings stay as they are, other values read as JSON", () =
   assertEquals(valueText(5), "5");
   assertEquals(valueText(false), "false");
   assertEquals(valueText(null), "null");
+});
+
+Deno.test("argumentRows: a default holding a nested sensitive field is shown as set", () => {
+  const [row] = argumentRows({
+    type: "object",
+    properties: {
+      auth: {
+        type: "object",
+        default: { user: "u", token: "s3cr3t" },
+        properties: { token: { type: "string", sensitive: true } },
+      },
+    },
+  });
+  assertEquals(row.defaultHidden, true);
+  assertEquals(row.defaultText, undefined);
 });

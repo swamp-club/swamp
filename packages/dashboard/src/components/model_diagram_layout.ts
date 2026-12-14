@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { RouteState } from "../routes.ts";
+import type { InspectTarget } from "./inspect_target.ts";
 
 // Geometry for the model diagram: a model's inputs on the left, the model
 // (inside its extension's frame) in the centre, and its outputs and
@@ -46,7 +47,7 @@ export interface DiagramNode {
   /** Longer text for the tooltip (a description). */
   description?: string;
   /** Opens the page's details panel instead of a page. */
-  inspect?: { kind: "method" | "argument"; name: string };
+  inspect?: InspectTarget;
 }
 
 export type DiagramGroupKey = "arguments" | "methods" | "outputs" | "reports";

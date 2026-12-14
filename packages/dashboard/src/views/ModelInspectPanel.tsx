@@ -33,9 +33,9 @@ import { type ModelOutput, outputRunRoute } from "./model_executions.ts";
 import {
   argumentDetails,
   type ArgumentRow,
-  type InspectTarget,
   methodDetails,
 } from "./model_inspect.ts";
+import type { InspectTarget } from "../components/inspect_target.ts";
 
 const RECENT_RUNS = 5;
 
