@@ -317,6 +317,29 @@ function formatLifecycle(view: LifecycleView, type: string): string[] {
       : dim(`\u2192 ${allowed.to.map(esc).join(", ")}`);
     lines.push(`    ${bold(esc(allowed.method))} ${to}`);
   }
+  if (view.timers !== undefined) {
+    lines.push(`  ${cyan("Timers:")} ${dim("(only swamp serve fires them)")}`);
+    const next = view.timers
+      .filter((t) => t.dueAt !== undefined)
+      .sort((a, b) => a.dueAt! < b.dueAt! ? -1 : 1)[0];
+    if (next !== undefined) {
+      lines.push(
+        `    ${bold(cyan("Next:"))} ${bold(esc(next.run))} ${dim("at")} ${
+          esc(next.dueAt!)
+        }`,
+      );
+    }
+    for (const timer of view.timers) {
+      const status = timer.armed
+        ? dim(`due ${esc(timer.dueAt ?? "")}`)
+        : dim("not armed");
+      lines.push(
+        `    ${esc(timer.run)} ${dim(`after ${esc(timer.after)} in`)} ${
+          esc(timer.in)
+        } ${status}`,
+      );
+    }
+  }
   const pending = view.pendingTransition;
   if (pending) {
     lines.push(

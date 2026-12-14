@@ -36,6 +36,11 @@ import type { ExtensionCatalogStore } from "../../infrastructure/persistence/ext
 import type { ExtensionLoadWarningEvent } from "../../infrastructure/logging/extension_load_warnings.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import { getExtensionMemberCollisions } from "../../domain/extensions/model_kind_adapter.ts";
+import {
+  type LifecycleFinding,
+  lifecycleFindings,
+  lifecyclesWithTimersOrTriggers,
+} from "../../domain/models/lifecycle_doctor.ts";
 
 /**
  * extension is a sub-kind of the model loader and folds into the model row, so
@@ -151,6 +156,8 @@ export interface DoctorExtensionsReport {
   memberCollisions: readonly DoctorMemberCollision[];
   /** any entry makes overallStatus fail: the type's mutating methods are refused */
   lifecycleRefusals?: readonly DoctorLifecycleRefusal[];
+  /** advisory: overallStatus is unchanged by findings; absent when there are none */
+  lifecycleFindings?: readonly LifecycleFinding[];
 }
 
 /**
@@ -202,6 +209,7 @@ export interface DoctorExtensionsDeps {
   attachExtensionMembers?: () => Promise<readonly DoctorWarning[]>;
   getMemberCollisions?: () => readonly DoctorMemberCollision[];
   getLifecycleRefusals?: () => readonly DoctorLifecycleRefusal[];
+  getLifecycleFindings?: () => readonly LifecycleFinding[];
   findMissingExtensions?: () => Promise<DoctorMissingExtensionsResult>;
   rescanSkipped?: DoctorRescanSkipped;
 }
@@ -395,6 +403,8 @@ export async function* doctorExtensions(
     ...(deps.getLifecycleRefusals?.() ?? []),
   ];
 
+  const findings = deps.getLifecycleFindings?.() ?? [];
+
   const results: DoctorRegistryResult[] = DOCTOR_REGISTRY_ORDER.map((name) => ({
     registry: name,
     status: (loaderErrors.has(name) ||
@@ -426,6 +436,7 @@ export async function* doctorExtensions(
       warnings,
       memberCollisions,
       ...(lifecycleRefusals.length > 0 ? { lifecycleRefusals } : {}),
+      ...(findings.length > 0 ? { lifecycleFindings: findings } : {}),
     },
   };
 }
@@ -445,7 +456,10 @@ export function extensionMemberDoctorDeps(
   catalog: Pick<ExtensionCatalogStore, "findByKind">,
 ): Pick<
   DoctorExtensionsDeps,
-  "attachExtensionMembers" | "getMemberCollisions" | "getLifecycleRefusals"
+  | "attachExtensionMembers"
+  | "getMemberCollisions"
+  | "getLifecycleRefusals"
+  | "getLifecycleFindings"
 > {
   return {
     attachExtensionMembers: async () => {
@@ -471,6 +485,13 @@ export function extensionMemberDoctorDeps(
       return failures;
     },
     getMemberCollisions: () => getExtensionMemberCollisions(),
+    getLifecycleFindings: () =>
+      lifecycleFindings(
+        lifecyclesWithTimersOrTriggers(
+          modelRegistry.types(),
+          (type) => modelRegistry.get(type)?.lifecycle,
+        ),
+      ),
     getLifecycleRefusals: () =>
       modelRegistry.lifecycleAttachmentRefusals().map((r) => ({
         type: r.type,

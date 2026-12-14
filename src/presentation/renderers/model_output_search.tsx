@@ -22,6 +22,7 @@ import React from "react";
 import { Box, Text } from "ink";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { ModelOutputGetData } from "../../libswamp/models/output_get.ts";
+import { runTriggerDisplay } from "../../domain/models/run_trigger_display.ts";
 import type {
   ModelOutputSearchData,
   ModelOutputSearchEvent,
@@ -326,7 +327,7 @@ function renderOutputPreview(
   );
   lines.push(
     <Text key="prov-trigger" dimColor wrap="truncate-end">
-      {`  triggeredBy: ${esc(detail.provenance.triggeredBy)}`}
+      {`  triggeredBy: ${esc(runTriggerDisplay(detail.provenance))}`}
     </Text>,
   );
   lines.push(
@@ -389,7 +390,7 @@ function renderOutputPreview(
   );
 }
 
-function renderOutputScrollback(
+export function renderOutputScrollback(
   item: ModelOutputSearchItem,
   detail: ModelOutputGetData | undefined,
 ): string {
@@ -427,7 +428,7 @@ function renderOutputScrollback(
 
   lines.push("");
   lines.push("Provenance:");
-  lines.push(`  triggeredBy: ${esc(detail.provenance.triggeredBy)}`);
+  lines.push(`  triggeredBy: ${esc(runTriggerDisplay(detail.provenance))}`);
   lines.push(`  modelVersion: ${esc(detail.provenance.modelVersion)}`);
   if (detail.provenance.workflowId) {
     lines.push(`  workflow: ${esc(detail.provenance.workflowId)}`);

@@ -1105,3 +1105,62 @@ Deno.test("doctorExtensions: with no lifecycle refusal the status and report are
   assertEquals(report.overallStatus, "pass");
   assertEquals("lifecycleRefusals" in report, false);
 });
+
+Deno.test("doctorExtensions: lifecycle timer and trigger findings are advisory and absent when there are none", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  const clean = await completedReport(deps);
+  assertEquals("lifecycleFindings" in clean, false);
+  deps.getLifecycleFindings = () => [{
+    kind: "timer_never_armed",
+    type: "@x/change",
+    message: "never arms",
+  }];
+  const report = await completedReport(deps);
+  assertEquals(report.overallStatus, clean.overallStatus);
+  assertEquals(report.lifecycleFindings, [{
+    kind: "timer_never_armed",
+    type: "@x/change",
+    message: "never arms",
+  }]);
+});
+
+Deno.test("extensionMemberDoctorDeps: lifecycle findings come from each registered type's lifecycle", async () => {
+  const { withMockedEnv } = await import(
+    "../../infrastructure/persistence/path_test_helpers.ts"
+  );
+  const { LIFECYCLE_TIMERS_GATE_VARIABLE } = await import(
+    "../../domain/models/lifecycle_timers_gate.ts"
+  );
+  const type = `@test/doctor-timer-${crypto.randomUUID().slice(0, 8)}`;
+  withMockedEnv(
+    { [LIFECYCLE_TIMERS_GATE_VARIABLE]: "1" },
+    () =>
+      modelRegistry.register({
+        type: ModelType.create(type),
+        version: "2026.12.14.1",
+        methods: {
+          escalate: {
+            description: "Escalate",
+            arguments: z.object({}),
+            execute: () => Promise.resolve({}),
+          },
+        },
+        lifecycle: {
+          states: ["draft", "done"],
+          initial: "draft",
+          final: ["done"],
+          transitions: { escalate: { from: ["draft"], to: "done" } },
+          timers: [{ in: "draft", after: "72h", run: "escalate" }],
+        },
+      }),
+  );
+  try {
+    const findings = extensionMemberDoctorDeps({ findByKind: () => [] })
+      .getLifecycleFindings!()
+      .filter((f) => f.type === type);
+    assertEquals(findings.map((f) => f.kind), ["timer_never_armed"]);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});

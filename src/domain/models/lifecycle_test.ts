@@ -646,3 +646,73 @@ Deno.test("describeLifecycleSelect: an empty select reads any definition", () =>
     "name prod-*, tag env=prod",
   );
 });
+
+Deno.test("lifecycleGraph: timers and triggers are listed when declared, each trigger with the states it fires from", () => {
+  const graph = lifecycleGraph(
+    {
+      type: ModelType.create("@acme/change"),
+      lifecycle: {
+        ...change(),
+        timers: [{ in: "in_review", after: "72h", run: "reject" }],
+        triggers: [
+          { on: { schedule: "0 9 * * 1" }, run: "reject" },
+          { on: { schedule: "0 9 * * 2" }, in: ["in_review"], run: "touch" },
+          { on: { transition: { to: "approved" } }, run: "reopen" },
+        ],
+      },
+    },
+    { submit: {}, approve: {}, reject: {}, touch: {}, reopen: {} },
+  );
+  if (graph === undefined || "error" in graph) throw new Error("no graph");
+  assertEquals(graph.timers, [{
+    in: "in_review",
+    after: "72h",
+    run: "reject",
+  }]);
+  assertEquals(graph.triggers, [
+    { on: { schedule: "0 9 * * 1" }, in: ["in_review"], run: "reject" },
+    { on: { schedule: "0 9 * * 2" }, in: ["in_review"], run: "touch" },
+    { on: { transition: { to: "approved" } }, in: ["approved"], run: "reopen" },
+  ]);
+});
+
+Deno.test("lifecycleGraph: a lifecycle without timers or triggers has neither key", () => {
+  const graph = lifecycleGraph(
+    { type: ModelType.create("@acme/change"), lifecycle: change() },
+    {},
+  );
+  if (graph === undefined || "error" in graph) throw new Error("no graph");
+  assertEquals("timers" in graph, false);
+  assertEquals("triggers" in graph, false);
+});
+
+Deno.test("lifecycleView: each timer shows whether it is armed and when it is due, from the record", () => {
+  const timed: LifecycleDefinition = {
+    ...change(),
+    timers: [
+      { in: "in_review", after: "72h", run: "reject", maxLate: "1h" },
+      { in: "draft", after: "1h", run: "submit" },
+    ],
+  };
+  const rec = {
+    ...record("in_review"),
+    transitionedAt: "2026-12-14T00:00:00.000Z",
+  };
+  assertEquals(lifecycleView(timed, rec, undefined, []).timers, [
+    {
+      in: "in_review",
+      after: "72h",
+      run: "reject",
+      maxLate: "1h",
+      armed: true,
+      dueAt: "2026-12-17T00:00:00.000Z",
+    },
+    { in: "draft", after: "1h", run: "submit", armed: false },
+  ]);
+  // no record means no time to measure from, even in a timer's state
+  assertEquals(
+    lifecycleView(timed, undefined, undefined, []).timers?.map((t) => t.armed),
+    [false, false],
+  );
+  assertEquals("timers" in lifecycleView(change(), rec, undefined, []), false);
+});

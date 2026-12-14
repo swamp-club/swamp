@@ -866,3 +866,52 @@ Deno.test(
     assertEquals("previousError" in json.recentTransitions[0], false);
   },
 );
+
+Deno.test("doctor_extensions renderers: lifecycle findings show as advisory in log and are carried in JSON only when present", async () => {
+  const finding = {
+    kind: "timer_never_armed" as const,
+    type: "@x/change",
+    message: 'Timer on "draft" running "escalate" never arms',
+  };
+  const out = stripAnsiCode(
+    await captureStdout(async () => {
+      await createDoctorExtensionsRenderer("log").handlers().completed({
+        kind: "completed",
+        report: { ...buildPassReport(), lifecycleFindings: [finding] },
+      });
+    }),
+  );
+  assertStringIncludes(
+    out,
+    "1 lifecycle timer and trigger finding(s) (advisory, not failures):",
+  );
+  assertStringIncludes(
+    out,
+    '@x/change: Timer on "draft" running "escalate" never arms',
+  );
+  const json = JSON.parse(
+    await captureStdout(async () => {
+      await createDoctorExtensionsRenderer("json").handlers().completed({
+        kind: "completed",
+        report: { ...buildPassReport(), lifecycleFindings: [finding] },
+      });
+    }),
+  );
+  assertEquals(json.lifecycleFindings, [finding]);
+  const clean = JSON.parse(
+    await captureStdout(async () => {
+      await createDoctorExtensionsRenderer("json").handlers().completed({
+        kind: "completed",
+        report: buildPassReport(),
+      });
+    }),
+  );
+  assertEquals("lifecycleFindings" in clean, false);
+  const cleanLog = await captureStdout(async () => {
+    await createDoctorExtensionsRenderer("log").handlers().completed({
+      kind: "completed",
+      report: buildPassReport(),
+    });
+  });
+  assertFalse(cleanLog.includes("lifecycle timer and trigger"));
+});

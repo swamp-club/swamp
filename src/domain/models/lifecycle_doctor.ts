@@ -1,0 +1,222 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { parseDataDuration } from "../data/duration.ts";
+import {
+  isInvalidLifecycle,
+  type LifecycleDefinition,
+  resolveLifecycle,
+  triggerStates,
+} from "./lifecycle.ts";
+import { ModelType } from "./model_type.ts";
+
+export type LifecycleFindingKind =
+  | "timer_cycle"
+  | "trigger_cycle"
+  | "timer_never_armed";
+
+export interface LifecycleFinding {
+  kind: LifecycleFindingKind;
+  /** the type whose lifecycle declares it; the first type of a cycle across types */
+  type: string;
+  message: string;
+}
+
+export interface LifecycleOfType {
+  type: string;
+  lifecycle: LifecycleDefinition;
+}
+
+function hours(ms: number): string {
+  const h = ms / 3_600_000;
+  return Number.isInteger(h) ? `${h}h` : `${Math.round(ms / 60_000)}m`;
+}
+
+function transitionTo(
+  lifecycle: LifecycleDefinition,
+  method: string,
+): string | undefined {
+  return Object.hasOwn(lifecycle.transitions, method)
+    ? lifecycle.transitions[method].to
+    : undefined;
+}
+
+/** each distinct cycle once, as its states from the smallest, with the shortest time around it */
+function timerCycles(
+  lifecycle: LifecycleDefinition,
+): Array<{ states: string[]; ms: number }> {
+  const edges = new Map<string, Array<{ to: string; ms: number }>>();
+  for (const timer of lifecycle.timers ?? []) {
+    const to = transitionTo(lifecycle, timer.run);
+    if (to === undefined || to === timer.in) continue;
+    let ms: number;
+    try {
+      ms = parseDataDuration(timer.after);
+    } catch {
+      continue;
+    }
+    const list = edges.get(timer.in) ?? [];
+    list.push({ to, ms });
+    edges.set(timer.in, list);
+  }
+  const found = new Map<string, { states: string[]; ms: number }>();
+  const walk = (
+    start: string,
+    at: string,
+    path: string[],
+    ms: number,
+  ): void => {
+    for (const edge of edges.get(at) ?? []) {
+      if (edge.to === start) {
+        const key = [...path].sort().join("\u0000");
+        const total = ms + edge.ms;
+        const known = found.get(key);
+        if (known === undefined || total < known.ms) {
+          const i = path.indexOf([...path].sort()[0]);
+          found.set(key, {
+            states: [...path.slice(i), ...path.slice(0, i)],
+            ms: total,
+          });
+        }
+      } else if (!path.includes(edge.to)) {
+        walk(start, edge.to, [...path, edge.to], ms + edge.ms);
+      }
+    }
+  };
+  for (const start of edges.keys()) walk(start, start, [start], 0);
+  return [...found.values()];
+}
+
+function neverArmed(of: LifecycleOfType): LifecycleFinding[] {
+  const entered = new Set(
+    Object.values(of.lifecycle.transitions).flatMap((t) =>
+      t.to === undefined ? [] : [t.to]
+    ),
+  );
+  const findings: LifecycleFinding[] = [];
+  for (const timer of of.lifecycle.timers ?? []) {
+    if (entered.has(timer.in)) continue;
+    const why = timer.in === of.lifecycle.initial
+      ? `"${timer.in}" is the initial state and no transition returns to it`
+      : `no transition enters "${timer.in}"`;
+    findings.push({
+      kind: "timer_never_armed",
+      type: of.type,
+      message:
+        `Timer on "${timer.in}" running "${timer.run}" never arms: ${why}; ` +
+        `it arms only after behavior lifecycle set.`,
+    });
+  }
+  return findings;
+}
+
+function normalizedType(type: string): string {
+  try {
+    return ModelType.create(type).normalized;
+  } catch {
+    return type;
+  }
+}
+
+// a node is a type and a state; an edge is a trigger that moves its targets
+// somewhere it can fire from again, since only such a chain never stops
+function triggerCycles(lifecycles: readonly LifecycleOfType[]): string[][] {
+  const node = (type: string, state: string) => `${type}\u0000${state}`;
+  const edges = new Map<string, Set<string>>();
+  for (const { type, lifecycle } of lifecycles) {
+    for (const trigger of lifecycle.triggers ?? []) {
+      if (!("transition" in trigger.on)) continue;
+      const to = transitionTo(lifecycle, trigger.run);
+      if (to === undefined) continue;
+      if (!triggerStates(lifecycle, trigger).includes(to)) continue;
+      const watched = normalizedType(trigger.on.transition.type ?? type);
+      const from = node(watched, trigger.on.transition.to);
+      const set = edges.get(from) ?? new Set();
+      set.add(node(type, to));
+      edges.set(from, set);
+    }
+  }
+  const found = new Map<string, string[]>();
+  const walk = (start: string, at: string, path: string[]): void => {
+    for (const next of edges.get(at) ?? []) {
+      if (next === start) {
+        const types = new Set(path.map((n) => n.split("\u0000")[0]));
+        // a loop within one type is refused when the lifecycle loads
+        if (types.size < 2) continue;
+        const key = [...path].sort().join("\u0001");
+        if (!found.has(key)) {
+          const i = path.indexOf([...path].sort()[0]);
+          found.set(key, [...path.slice(i), ...path.slice(0, i)]);
+        }
+      } else if (!path.includes(next)) {
+        walk(start, next, [...path, next]);
+      }
+    }
+  };
+  for (const start of edges.keys()) walk(start, start, [start]);
+  return [...found.values()];
+}
+
+export function lifecycleFindings(
+  lifecycles: readonly LifecycleOfType[],
+): LifecycleFinding[] {
+  const findings: LifecycleFinding[] = [];
+  for (const of of lifecycles) {
+    for (const cycle of timerCycles(of.lifecycle)) {
+      findings.push({
+        kind: "timer_cycle",
+        type: of.type,
+        message: `Timers move a behavior around ${
+          [...cycle.states, cycle.states[0]].map((s) => `"${s}"`).join(" -> ")
+        } forever, once every ${hours(cycle.ms)} at the soonest.`,
+      });
+    }
+    for (const finding of neverArmed(of)) findings.push(finding);
+  }
+  for (const cycle of triggerCycles(lifecycles)) {
+    const [type] = cycle[0].split("\u0000");
+    findings.push({
+      kind: "trigger_cycle",
+      type,
+      message: `Triggers fire each other forever across types: ${
+        [...cycle, cycle[0]].map((n) => {
+          const [t, s] = n.split("\u0000");
+          return `${t} "${s}"`;
+        }).join(" -> ")
+      }.`,
+    });
+  }
+  return findings;
+}
+
+/** a lazy type is not loaded for this, so its own lifecycle goes unchecked */
+export function lifecyclesWithTimersOrTriggers(
+  types: readonly ModelType[],
+  lifecycleOf: (type: ModelType) => LifecycleDefinition | undefined,
+): LifecycleOfType[] {
+  const out: LifecycleOfType[] = [];
+  for (const type of types) {
+    const resolved = resolveLifecycle({ type, lifecycle: lifecycleOf(type) });
+    if (resolved === undefined || isInvalidLifecycle(resolved)) continue;
+    const { lifecycle } = resolved;
+    if (!lifecycle.timers?.length && !lifecycle.triggers?.length) continue;
+    out.push({ type: type.normalized, lifecycle });
+  }
+  return out;
+}

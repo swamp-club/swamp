@@ -538,3 +538,39 @@ Deno.test("LogModelGetRenderer: an attached lifecycle's owner is marked, an own 
   assertStringIncludes(own, `Owner: ${testData.type}`);
   assertEquals(own.includes("(attached)"), false);
 });
+
+Deno.test("LogModelGetRenderer: shows the next timer and each timer's state, and JSON carries them", async () => {
+  const timers = [
+    {
+      in: "in_review",
+      after: "72h",
+      run: "reject",
+      armed: true,
+      dueAt: "2026-12-17T00:00:00.000Z",
+    },
+    { in: "draft", after: "1h", run: "submit", armed: false },
+  ];
+  const data = {
+    ...lifecycleData,
+    lifecycle: { ...lifecycleData.lifecycle, timers },
+  };
+  const out = await renderedModelGet("log", data);
+  for (
+    const text of [
+      "Timers: (only swamp serve fires them)",
+      "Next: reject at 2026-12-17T00:00:00.000Z",
+      "reject after 72h in in_review due 2026-12-17T00:00:00.000Z",
+      "submit after 1h in draft not armed",
+    ]
+  ) {
+    assertStringIncludes(out, text);
+  }
+  assertEquals(
+    JSON.parse(await renderedModelGet("json", data)).lifecycle.timers,
+    timers,
+  );
+  assertEquals(
+    (await renderedModelGet("log", lifecycleData)).includes("Timers:"),
+    false,
+  );
+});

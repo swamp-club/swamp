@@ -373,10 +373,12 @@ does nothing.
 
 ## Remote transitions
 
-A transitioning remote step is refused today. A firing runs on the serve that
-fires it, so a timer or trigger whose method would be dispatched to a worker is
-skipped with reason `remote_unsupported`, and `doctor extensions` reports it.
-This changes only if remote transitions are supported first
+A transitioning remote step is refused today. Placement belongs to a workflow
+step, never to a method or a type, and a firing runs its method directly on the
+serve that fires it, so a firing never carries placement. `remote_unsupported`
+stays a skip reason for the run that is refused anyway, and `doctor extensions`
+has no remote check: nothing in a type says a method runs remotely. This
+changes only if remote transitions are supported first
 ([lifecycles](./lifecycles.md), "Known limits").
 
 ## Surfaces
@@ -386,9 +388,12 @@ This changes only if remote transitions are supported first
   next timer and when it fires. The due time is computed from the record, so it
   shows outside serve too, with a note that only serve fires it.
 - `type describe` adds `timers` and `triggers` to the lifecycle graph.
-- `doctor extensions` reports timer cycles, trigger cycles across types it can
-  see, triggers skipped with `claim_failed`, timers
-  that can never be armed, and timers or triggers whose method is remote.
+- `doctor extensions` reports timer cycles with the shortest time around each,
+  trigger cycles across the types it has loaded, and timers no transition can
+  arm. The commonest is a timer on the initial state that no transition returns
+  to: it arms only after `behavior lifecycle set`. These are advisory and never
+  fail the run. Failed firings and skipped triggers are in serve's audit log,
+  which doctor does not read: the audit sink is serve's, and may not be local.
 - `behavior history` and the audit log show `initiatedBy` as the service
   principal.
 

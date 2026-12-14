@@ -33,6 +33,7 @@ import { LIFECYCLE_TRIGGERS_GATE_VARIABLE } from "./lifecycle_triggers_gate.ts";
 import { isValidCronExpression } from "../cron_expression.ts";
 import { matchSingleExpression } from "../expressions/expression_scanner.ts";
 import { parsesAsCel } from "../expressions/cel_grammar.ts";
+import { armedTimers } from "./lifecycle_timer_due.ts";
 
 export interface LifecycleTransition {
   /** "*" holds every state except the final ones */
@@ -1104,6 +1105,16 @@ export interface PendingTransitionView {
   note: string;
 }
 
+export interface LifecycleViewTimer {
+  in: string;
+  after: string;
+  run: string;
+  maxLate?: string;
+  /** a timer arms only from a record in its state: a behavior with none has no time to measure from */
+  armed: boolean;
+  dueAt?: string;
+}
+
 export interface LifecycleView {
   /** null when the record cannot be read or adopt fails; error then says so */
   state: string | null;
@@ -1119,6 +1130,8 @@ export interface LifecycleView {
   owner?: string;
   /** the attached lifecycle's select, when it chooses definitions */
   select?: LifecycleSelect;
+  /** absent when the lifecycle declares none */
+  timers?: LifecycleViewTimer[];
 }
 
 /** an attached lifecycle that cannot be used is shown with why, never as none */
@@ -1187,6 +1200,22 @@ export function lifecycleView(
       .filter((m) => present.has(m.method))
       .map((m) => ({ method: m.method, to: m.to === undefined ? [] : [m.to] })),
   };
+  if (lifecycle.timers !== undefined && lifecycle.timers.length > 0) {
+    const due = new Map(
+      armedTimers(lifecycle, record).map((a) => [a.timer, a.dueAt]),
+    );
+    view.timers = lifecycle.timers.map((timer) => {
+      const dueAt = due.get(timer);
+      return {
+        in: timer.in,
+        after: timer.after,
+        run: timer.run,
+        ...(timer.maxLate === undefined ? {} : { maxLate: timer.maxLate }),
+        armed: dueAt !== undefined,
+        ...(dueAt === undefined ? {} : { dueAt: dueAt.toISOString() }),
+      };
+    });
+  }
   if (isUnrecordedIntent(intent, record)) {
     view.pendingTransition = {
       method: intent.method,
@@ -1207,6 +1236,13 @@ export interface LifecycleGraphTransition {
   to?: string;
 }
 
+/** a trigger as type describe shows it: `in` is where it actually fires */
+export interface LifecycleGraphTrigger {
+  on: LifecycleTrigger["on"];
+  in: string[];
+  run: string;
+}
+
 export interface LifecycleGraph {
   owner: string;
   select?: LifecycleSelect;
@@ -1218,6 +1254,10 @@ export interface LifecycleGraph {
   methodsWithoutTransition: string[];
   /** transitions naming a method the type does not have */
   transitionsWithoutMethod: string[];
+  /** absent when the lifecycle declares none */
+  timers?: LifecycleTimer[];
+  /** absent when the lifecycle declares none */
+  triggers?: LifecycleGraphTrigger[];
 }
 
 export interface LifecycleGraphError {
@@ -1308,5 +1348,17 @@ function graphOf(
     transitionsWithoutMethod: named.filter((name) =>
       !Object.hasOwn(methods, name)
     ),
+    ...(lifecycle.timers === undefined || lifecycle.timers.length === 0
+      ? {}
+      : { timers: lifecycle.timers.map((timer) => ({ ...timer })) }),
+    ...(lifecycle.triggers === undefined || lifecycle.triggers.length === 0
+      ? {}
+      : {
+        triggers: lifecycle.triggers.map((trigger) => ({
+          on: trigger.on,
+          in: triggerStates(lifecycle, trigger),
+          run: trigger.run,
+        })),
+      }),
   };
 }

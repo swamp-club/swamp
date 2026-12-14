@@ -427,3 +427,48 @@ Deno.test("LogTypeDescribeRenderer: several attached lifecycles share one header
   assertStringIncludes(out, "Select: name prod-*");
   assertStringIncludes(out, "Select: any definition");
 });
+
+const timedTypeData = {
+  ...lifecycleTypeData,
+  lifecycle: {
+    ...lifecycleTypeData.lifecycle,
+    timers: [{ in: "draft", after: "72h", run: "run", maxLate: "1h" }],
+    triggers: [
+      { on: { schedule: "0 9 * * 1" }, in: ["draft"], run: "run" },
+      {
+        on: { transition: { type: "@acme/release", to: "shipped" } },
+        in: ["draft"],
+        run: "run",
+      },
+    ],
+  },
+};
+
+Deno.test("LogTypeDescribeRenderer: lists a lifecycle's timers and triggers, each trigger with the states it fires from", async () => {
+  const out = stripAnsiCode(await renderedTypeDescribe("log", timedTypeData));
+  for (
+    const text of [
+      "Timers:",
+      "run after 72h in draft (at most 1h late)",
+      "Triggers:",
+      "run on schedule 0 9 * * 1 in draft",
+      "run on @acme/release reaching shipped in draft",
+    ]
+  ) {
+    assertStringIncludes(out, text);
+  }
+  const json = JSON.parse(await renderedTypeDescribe("json", timedTypeData));
+  assertEquals(json.lifecycle.timers, timedTypeData.lifecycle.timers);
+  assertEquals(json.lifecycle.triggers, timedTypeData.lifecycle.triggers);
+});
+
+Deno.test("LogTypeDescribeRenderer: a lifecycle without timers or triggers renders exactly as before", async () => {
+  const out = await renderedTypeDescribe("log", lifecycleTypeData);
+  assertEquals(out.includes("Timers:"), false);
+  assertEquals(out.includes("Triggers:"), false);
+  const timed = await renderedTypeDescribe("log", timedTypeData);
+  const extra = stripAnsiCode(timed).split("\n").filter((line) =>
+    !stripAnsiCode(out).split("\n").includes(line)
+  );
+  assertEquals(extra.length, 5);
+});
