@@ -795,6 +795,12 @@ export class ModelRegistry {
     string,
     Map<string, ExpectedLifecycleAttacher>
   >();
+  /** the catalog's static read of each lazy type's own export; null until read */
+  private catalogLifecycleDeclarations: {
+    declaring: ReadonlySet<string>;
+    unverified: ReadonlySet<string>;
+    known: ReadonlySet<string>;
+  } | null = null;
   /** type -> source path; recorded as each extension attaches */
   private lifecycleAttachments = new Map<
     string,
@@ -957,6 +963,38 @@ export class ModelRegistry {
       next.set(key, bySource);
     }
     this.expectedLifecycleAttachers = next;
+  }
+
+  setCatalogLifecycleDeclarations(declarations: {
+    declaring: ReadonlySet<string>;
+    unverified: ReadonlySet<string>;
+    known: ReadonlySet<string>;
+  }): void {
+    this.catalogLifecycleDeclarations = declarations;
+  }
+
+  /**
+   * the types that may carry a lifecycle, importing nothing; a lazy type the
+   * catalog cannot answer for is unverified, and a caller loads it to know
+   */
+  lifecycleBearingTypes(): { bearing: Set<string>; unverified: Set<string> } {
+    const bearing = new Set<string>([
+      ...this.expectedLifecycleAttachers.keys(),
+      ...this.lifecycleAttachments.keys(),
+    ]);
+    const unverified = new Set<string>();
+    for (const [key, model] of this.models) {
+      if (model.lifecycle !== undefined) bearing.add(key);
+    }
+    const catalog = this.catalogLifecycleDeclarations;
+    for (const key of this.lazyTypes.keys()) {
+      if (this.models.has(key) || bearing.has(key)) continue;
+      if (catalog?.declaring.has(key)) bearing.add(key);
+      else if (!catalog?.known.has(key) || catalog.unverified.has(key)) {
+        unverified.add(key);
+      }
+    }
+    return { bearing, unverified };
   }
 
   recordLifecycleAttachment(

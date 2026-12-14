@@ -27,6 +27,8 @@ import {
   addColumnUnlessPresent,
   ExtensionCatalogStore,
   type ExtensionTypeRow,
+  type LifecycleDeclarationRow,
+  lifecycleDeclarationSets,
 } from "./extension_catalog_store.ts";
 import { MAX_SOURCE_MODULES } from "../../domain/extensions/bundle_freshness.ts";
 
@@ -3545,4 +3547,159 @@ Deno.test("ExtensionCatalogStore: a second process adding a column between this 
   } finally {
     proto.exec = exec;
   }
+});
+
+function declarationOf(
+  store: ExtensionCatalogStore,
+  sourcePath: string,
+): LifecycleDeclarationRow["declaration"] | "no row" {
+  const row = store.lifecycleCatalogState().declarations.find((r) =>
+    r.sourcePath === sourcePath
+  );
+  return row === undefined ? "no row" : row.declaration;
+}
+
+Deno.test("ExtensionCatalogStore: a catalog from before declares_lifecycle gains it unverified, and keeps every attachment fingerprint", () => {
+  using tempDb = makeTempDb();
+  const dbPath = tempDb.path;
+  ensureDirSync(dirname(dbPath));
+  const model = "/repo/extensions/models/own.ts";
+  const attach = "/repo/extensions/models/attach.ts";
+  const first = new ExtensionCatalogStore(dbPath);
+  first.upsert(makeRow({ source_path: model, source_fingerprint: "fp-m" }));
+  first.upsert(makeRow({
+    source_path: attach,
+    kind: "extension",
+    type_normalized: "@myorg/other",
+    source_fingerprint: "fp-a",
+  }));
+  first.setLifecycleAttachmentFlag(attach, true, "fp-a", ["@myorg/echo"]);
+  first.close();
+  const older = new DatabaseSync(dbPath);
+  older.exec("ALTER TABLE bundle_types DROP COLUMN declares_lifecycle");
+  older.exec(
+    "ALTER TABLE bundle_types DROP COLUMN lifecycle_declaration_fingerprint",
+  );
+  older.close();
+
+  const upgraded = new ExtensionCatalogStore(dbPath);
+  try {
+    assertEquals(declarationOf(upgraded, model), undefined);
+    assertEquals(upgraded.lifecycleAttachments().get(attach), {
+      attaches: true,
+      fingerprint: "fp-a",
+      targets: ["@myorg/echo"],
+    });
+    upgraded.setLifecycleDeclaration(model, "declares", "fp-m");
+    assertEquals(declarationOf(upgraded, model), "declares");
+  } finally {
+    upgraded.close();
+  }
+});
+
+Deno.test("ExtensionCatalogStore: a second process adding declares_lifecycle between this open's column read and its ALTER does not fail the open", () => {
+  using tempDb = makeTempDb();
+  const dbPath = tempDb.path;
+  ensureDirSync(dirname(dbPath));
+  new ExtensionCatalogStore(dbPath).close();
+  const older = new DatabaseSync(dbPath);
+  older.exec("ALTER TABLE bundle_types DROP COLUMN declares_lifecycle");
+  older.exec(
+    "ALTER TABLE bundle_types DROP COLUMN lifecycle_declaration_fingerprint",
+  );
+  older.close();
+
+  const adds = [
+    "ALTER TABLE bundle_types ADD COLUMN declares_lifecycle TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE bundle_types ADD COLUMN lifecycle_declaration_fingerprint TEXT NOT NULL DEFAULT ''",
+  ];
+  const proto = DatabaseSync.prototype as unknown as {
+    exec: (this: DatabaseSync, sql: string) => void;
+  };
+  const exec = proto.exec;
+  const raced = new Set<string>();
+  proto.exec = function (this: DatabaseSync, sql: string) {
+    if (adds.includes(sql) && !raced.has(sql)) {
+      raced.add(sql);
+      const other = new DatabaseSync(dbPath);
+      try {
+        exec.call(other, sql);
+      } finally {
+        other.close();
+      }
+    }
+    return exec.call(this, sql);
+  };
+  try {
+    const store = new ExtensionCatalogStore(dbPath);
+    try {
+      assertEquals(raced.size, 2, "the open reached both ALTERs");
+      assertEquals(store.lifecycleCatalogState().declarations, []);
+    } finally {
+      store.close();
+    }
+  } finally {
+    proto.exec = exec;
+  }
+});
+
+Deno.test("ExtensionCatalogStore: a declaration read at another fingerprint is not trusted", () => {
+  using tempDb = makeTempDb();
+  ensureDirSync(dirname(tempDb.path));
+  const store = new ExtensionCatalogStore(tempDb.path);
+  try {
+    const path = "/repo/extensions/models/echo.ts";
+    store.upsert(makeRow({ source_fingerprint: "fp-1" }));
+    store.setLifecycleDeclaration(path, "none", "fp-1");
+    assertEquals(declarationOf(store, path), "none");
+    store.upsert(makeRow({ source_fingerprint: "fp-2" }));
+    assertEquals(declarationOf(store, path), undefined);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("ExtensionCatalogStore: a binary that writes only the attachment flag never makes a stale declaration current", () => {
+  using tempDb = makeTempDb();
+  ensureDirSync(dirname(tempDb.path));
+  const store = new ExtensionCatalogStore(tempDb.path);
+  try {
+    const path = "/repo/extensions/models/echo.ts";
+    store.upsert(makeRow({ source_fingerprint: "fp-1" }));
+    store.setLifecycleDeclaration(path, "none", "fp-1");
+    // what a swamp from before the column writes after the source is edited
+    store.upsert(makeRow({ source_fingerprint: "fp-2" }));
+    store.setLifecycleAttachmentFlag(path, false, "fp-2");
+    assertEquals(declarationOf(store, path), undefined);
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("lifecycleDeclarationSets: declares wins for its type, none is settled, and unknown or unread is unverified", () => {
+  const row = (
+    type: string,
+    declaration: LifecycleDeclarationRow["declaration"],
+  ): LifecycleDeclarationRow => ({
+    sourcePath: `/repo/${type}-${declaration}.ts`,
+    type,
+    indexed: true,
+    sourceFingerprint: "fp",
+    declaration,
+  });
+  const sets = lifecycleDeclarationSets([
+    row("@t/own", "declares"),
+    row("@t/own", "unknown"),
+    row("@t/plain", "none"),
+    row("@t/spread", "unknown"),
+    row("@t/unread", undefined),
+  ]);
+  assertEquals([...sets.declaring], ["@t/own"]);
+  assertEquals([...sets.unverified].sort(), ["@t/spread", "@t/unread"]);
+  assertEquals([...sets.known].sort(), [
+    "@t/own",
+    "@t/plain",
+    "@t/spread",
+    "@t/unread",
+  ]);
 });

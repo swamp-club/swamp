@@ -31,6 +31,15 @@ import type { SourceSnapshot } from "./source_snapshot.ts";
 import type { ExtensionOrigin } from "./extension_origin.ts";
 import { UserError } from "../errors.ts";
 
+export type LifecycleDeclaration = "declares" | "none" | "unknown";
+
+export interface CatalogLifecycleDeclarations {
+  declaring: ReadonlySet<string>;
+  unverified: ReadonlySet<string>;
+  /** every model type the catalog has a row for */
+  known: ReadonlySet<string>;
+}
+
 export type LoaderKind =
   | "model"
   | "vault"
@@ -116,8 +125,19 @@ export interface KindAdapter {
   /** static: whether a file's add-on export has a lifecycle key, whatever its value */
   attachesLifecycle?(source: string): boolean;
 
+  /**
+   * static: whether a file's own type export has a lifecycle key; unknown when
+   * a spread, a computed key or a non-literal export hides its keys
+   */
+  declaresLifecycle?(source: string): LifecycleDeclaration;
+
   /** static: the types a file's add-on export lists, or its one type */
   lifecycleTargets?(source: string): string[];
+
+  /** the catalog's lifecycle declarations, replacing those recorded before */
+  recordLifecycleDeclarations?(
+    declarations: CatalogLifecycleDeclarations,
+  ): void;
 
   /** the catalog's attaching add-ons, replacing those recorded before */
   recordExpectedLifecycleAttachers?(

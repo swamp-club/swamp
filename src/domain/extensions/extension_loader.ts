@@ -66,6 +66,7 @@ import {
   BUNDLE_LAYOUT_VERSION,
   type ExtensionCatalogStore,
   type ExtensionTypeRow,
+  lifecycleDeclarationSets,
   sourceDirsFingerprint,
   warnPulledTypeConflicts,
 } from "../../infrastructure/persistence/extension_catalog_store.ts";
@@ -549,7 +550,40 @@ export class ExtensionLoader {
     const targetsOf = (source: string, fallback: string) => [
       ...new Set([fallback, ...(adapter.lifecycleTargets?.(source) ?? [])]),
     ];
-    const stored = catalog.lifecycleAttachments();
+    const state = catalog.lifecycleCatalogState();
+    const stored = state.attachments;
+    if (adapter.declaresLifecycle) {
+      const declarations = state.declarations.map((row) => {
+        if (
+          row.declaration !== undefined || !row.indexed ||
+          row.sourceFingerprint === ""
+        ) {
+          return row;
+        }
+        let source: string;
+        try {
+          source = Deno.readTextFileSync(row.sourcePath);
+        } catch {
+          return row;
+        }
+        const declaration = adapter.declaresLifecycle!(source);
+        try {
+          catalog.setLifecycleDeclaration(
+            row.sourcePath,
+            declaration,
+            row.sourceFingerprint,
+          );
+        } catch (error) {
+          // a busy catalog must not fail startup; the row is read again next time
+          this.logger
+            .debug`Could not record the lifecycle declaration of ${row.sourcePath}: ${error}`;
+        }
+        return { ...row, declaration };
+      });
+      adapter.recordLifecycleDeclarations?.(
+        lifecycleDeclarationSets(declarations),
+      );
+    }
     for (const row of catalog.findByKind(kind)) {
       const target = row.extends_type || row.type_normalized;
       if (!target || (row.state ?? "Indexed") !== "Indexed") continue;
@@ -2354,6 +2388,13 @@ export class ExtensionLoader {
           source_mtime: sourceStat.mtime?.toISOString() ?? "",
           source_fingerprint: sourceFingerprint,
         });
+        if (extracted.kind === "model" && this.adapter.declaresLifecycle) {
+          catalog.setLifecycleDeclaration(
+            sourcePath,
+            this.adapter.declaresLifecycle(source),
+            sourceFingerprint,
+          );
+        }
       } catch {
         // Skip files that can't be read or don't have bundles
       }
@@ -2543,6 +2584,13 @@ export class ExtensionLoader {
         source_fingerprint: effectiveFingerprint,
         state: "Indexed",
       });
+      if (this.adapter.declaresLifecycle) {
+        catalog.setLifecycleDeclaration(
+          canonicalizePath(absolutePath),
+          validated.lifecycle === undefined ? "none" : "declares",
+          effectiveFingerprint,
+        );
+      }
 
       if (outranked) {
         return {

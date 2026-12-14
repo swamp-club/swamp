@@ -2017,3 +2017,54 @@ Deno.test("processSecondaryExport: an attached lifecycle's trigger on any type i
     modelRegistry.invalidateType(second);
   }
 });
+
+Deno.test("modelKindAdapter.declaresLifecycle: a top-level lifecycle key of a model or behavior export declares, whatever its value", () => {
+  const declares = modelKindAdapter.declaresLifecycle!;
+  assertEquals(
+    declares(
+      `export const model = { type: "@a/b", lifecycle: { states: [] }, methods: {} };`,
+    ),
+    "declares",
+  );
+  assertEquals(
+    declares(
+      `export const behavior = { type: "@a/b", "lifecycle": shared, methods: {} };`,
+    ),
+    "declares",
+  );
+  assertEquals(
+    declares(`export const model = { type: "@a/b", methods: {} };`),
+    "none",
+  );
+});
+
+Deno.test("modelKindAdapter.declaresLifecycle: a lifecycle key in a comment, a string, a nested object or an add-on export does not declare", () => {
+  const declares = modelKindAdapter.declaresLifecycle!;
+  for (
+    const source of [
+      `export const model = { type: "@a/b", // lifecycle: {}\n methods: {} };`,
+      `export const model = { type: "@a/b", description: "lifecycle: x" };`,
+      `export const model = { type: "@a/b", methods: { m: { lifecycle: 1 } } };`,
+      `export const extension = { type: "@a/b", lifecycle: {} };`,
+    ]
+  ) {
+    assertEquals(declares(source), "none", source);
+  }
+});
+
+Deno.test("modelKindAdapter.declaresLifecycle: a spread, a computed key or a non-literal export is unknown, never none", () => {
+  const declares = modelKindAdapter.declaresLifecycle!;
+  for (
+    const source of [
+      `export const model = { ...base, type: "@a/b" };`,
+      `export const model = { type: "@a/b", ["life" + "cycle"]: {} };`,
+      `export const model = makeModel();`,
+    ]
+  ) {
+    assertEquals(declares(source), "unknown", source);
+  }
+  assertEquals(
+    declares(`export const model = { ...base, lifecycle: {} };`),
+    "declares",
+  );
+});
