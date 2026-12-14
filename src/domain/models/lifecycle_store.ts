@@ -85,6 +85,43 @@ export function readLifecycleIntent(
   );
 }
 
+/**
+ * the record and the version it was read at; the content is that version's, so
+ * the pair always matches, and it is still the latest only under the behavior
+ * lock every _lifecycle write takes, so call it only with that lock held
+ */
+export async function readLifecycleRecordVersioned(
+  key: LifecycleSubjectKey,
+): Promise<
+  | { kind: "absent" }
+  | { kind: "read"; value: LifecycleRecord; version: number }
+  | { kind: "unreadable" }
+> {
+  const version = key.repo.getLatestVersionSync(
+    key.type,
+    key.modelId,
+    LIFECYCLE_RECORD_NAME,
+  );
+  if (version === null) return { kind: "absent" };
+  const bytes = await key.repo.getContent(
+    key.type,
+    key.modelId,
+    LIFECYCLE_RECORD_NAME,
+    version,
+  );
+  if (bytes === null) return { kind: "absent" };
+  let stored: unknown;
+  try {
+    stored = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    return { kind: "unreadable" };
+  }
+  const parsed = LifecycleRecordSchema.safeParse(stored);
+  return parsed.success
+    ? { kind: "read", value: parsed.data, version }
+    : { kind: "unreadable" };
+}
+
 // swamp's own records bypass the method writers, whose reservation refuses
 // these names; they join whatever unit of work the run is in
 async function writeStored(
