@@ -189,11 +189,15 @@ export async function* modelSearch(
           ...(workspace !== undefined ? { workspace: workspace.name } : {}),
         }),
       );
-      // looked up after the query, so adopt runs only for behaviors the query keeps
       const matched = filterModelSearchItems(items, input.query);
-      const results = input.state === undefined
-        ? matched
-        : await withStates(deps, matched, input.state, input.adopt);
+      // over the typed query's matches even for the picker, which gets no
+      // query, so adopt runs only for behaviors the query keeps
+      const results = input.state === undefined ? matched : await withStates(
+        deps,
+        filterModelSearchItems(matched, input.scopeQuery ?? input.query),
+        input.state,
+        input.adopt,
+      );
 
       yield {
         kind: "completed",

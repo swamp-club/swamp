@@ -510,3 +510,20 @@ Deno.test("modelSearch: with state and a query, the lifecycle lookup sees only t
   );
   assertEquals(asked, [["def-2"]]);
 });
+
+Deno.test("modelSearch: with state, the picker's search, with no query but a scope query, looks up only the typed query's matches", async () => {
+  const asked: string[][] = [];
+  await collect<ModelSearchEvent>(
+    modelSearch(
+      createLibSwampContext(),
+      makeDeps({
+        lifecycleStates: (definitions) => {
+          asked.push(definitions.map((d) => d.id));
+          return Promise.resolve(new Map());
+        },
+      }),
+      { scopeQuery: "my-bucket", state: ["draft"], adopt: true },
+    ),
+  );
+  assertEquals(asked, [["def-2"]]);
+});

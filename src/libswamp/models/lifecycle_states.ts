@@ -62,7 +62,7 @@ export interface LifecycleStatesDefinition {
 
 export interface LifecycleStatesDeps {
   bearingTypes(): { bearing: Set<string>; unverified: Set<string> };
-  /** an unverified type is loaded here to know */
+  /** loads an unverified type, to learn whether it carries a lifecycle */
   typeDefinition(type: string): Promise<ModelDefinition | undefined>;
   /** latest rows only; attributes are read only when asked for */
   queryLatest(
