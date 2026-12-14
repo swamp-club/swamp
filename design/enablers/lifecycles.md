@@ -163,6 +163,9 @@ extra commit. A mutating method with no `to` reads
 the intent. A `read` or `list` method reads the record and nothing else, and a
 type without a lifecycle reads and writes nothing extra.
 
+Timers and triggers that run a lifecycle's methods under serve are proposed in
+[lifecycle timers and triggers](./lifecycle-timers-triggers.md).
+
 ## Known limits
 
 Each of these fails closed: the next run is refused rather than repeated.

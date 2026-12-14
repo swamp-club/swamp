@@ -1,0 +1,412 @@
+---
+audience: maintainer, extension-author
+enables: [behaviors, serve]
+last-verified: 2026-12-14 @ 9320de7f
+---
+
+# Lifecycle timers and triggers
+
+A lifecycle timer runs a method when a behavior has been in one state for a set
+time: "in `review` for 72 hours, run `escalate`". A lifecycle trigger runs a
+method when something outside the behavior happens: a schedule comes due, or
+another behavior changes state. Both build on [lifecycles](./lifecycles.md).
+A firing is an ordinary method run. It passes the same gate as a person's run,
+so the lifecycle stays the one place that decides what may happen next.
+
+## Status
+
+Proposed. Nothing here is built. The lifecycle gate, the serve scheduler and
+the claim records it builds on are shipped. The decisions, with their reasons,
+are under [Decided](#decided).
+
+## Optional, and free when absent
+
+`timers` and `triggers` are optional fields on a lifecycle. When a lifecycle
+leaves them out, it has none. Declaring one is the opt-in.
+
+A lifecycle without timers or triggers, and every type without a lifecycle,
+costs nothing extra. It adds no index entries, no serve work and no reads. This
+holds for serve and for every command. The timers slice pins it with a
+read-count test, as lifecycles pin the cost of a type without a lifecycle.
+
+## Timers
+
+### Declaring a timer
+
+A timer is declared on the lifecycle, next to its transitions:
+
+```ts
+lifecycle: {
+  states: ["draft", "review", "escalated", "approved"],
+  initial: "draft",
+  final: ["approved"],
+  transitions: {
+    submit: { from: ["draft"], to: "review" },
+    escalate: { from: ["review"], to: "escalated" },
+    approve: { from: ["review", "escalated"], to: "approved" },
+  },
+  timers: [
+    { in: "review", after: "72h", run: "escalate" },
+  ],
+}
+```
+
+- `in` is the state the behavior must be in.
+- `after` is how long it must have been there, in the duration format the
+  schedule `catchUp.maxDelay` already uses (`parseDataDuration`,
+  `src/domain/workflows/schedule_catch_up.ts`).
+- `run` names a transition method of the same lifecycle.
+
+An attached lifecycle may declare timers too. They belong to the lifecycle, so
+they apply to every definition the attachment selects, and `owner` is reported
+as it is for the rest of the lifecycle.
+
+### What load checks
+
+`validateLifecycle` gains timer checks and keeps its rule of returning every
+issue at once. Registration refuses an invalid lifecycle with
+`lifecycle_invalid`, as it does today (`src/domain/models/lifecycle.ts`).
+
+- `timer_state_unknown`: `in` is not one of `states`.
+- `timer_method_unknown`: `run` is not a transition of the lifecycle.
+- `timer_not_from_state`: the transition named by `run` cannot run from `in`.
+  A `from` of `"*"` matches every state except a final one, as it does for any
+  run.
+- `timer_keeps_state`: the transition has no `to`, or its `to` is `in`. A
+  timer must leave its state, so it can never re-arm itself.
+- `timer_after_invalid`: `after` does not parse, or is shorter than the minimum
+  of one minute.
+- `duplicate_timer`: two timers share both `in` and `run`.
+
+Several timers may share one state with different `after` values. The first to
+fire leaves the state, so the others become stale and are skipped.
+
+### What a timer measures from
+
+A timer measures from the `_lifecycle` record: its `transitionedAt`, and the
+record's data version, which is the anchor a firing carries. A transition with
+a `to` always writes a new record, even to the same state, so every entry into
+a state starts a new anchor. A method with no `to` writes no record, so it
+leaves the clock running (`LifecycleRecord`, `src/domain/models/lifecycle.ts`).
+
+A behavior with no record has no time to measure from. `since` is null before
+the first record, because a definition records no creation time. Its state then
+comes from `adopt`, or from `initial` (`LifecycleView`,
+`src/domain/models/lifecycle.ts`). Such a behavior's timers are not armed. A
+first transition, or `behavior lifecycle set`, which always writes a record,
+arms them. This was [decided](#decided).
+
+## Where firings run
+
+Timers and triggers fire only under `swamp serve`, and only on the serve that
+holds the datastore's writer lease. This is the rule scheduled workflows follow
+today. `leadsScheduledFires` is true only for a serve that is not following and
+holds the current writer lease (`src/cli/commands/serve.ts`). A follower never
+fires. A leader that loses the lease shuts down and restarts as a follower, so
+two serves never fire at once for long (`ServeLeadership`,
+`src/serve/serve_leadership.ts`).
+
+A `LifecycleTimerService` is owned the way `ScheduledExecutionLifecycle` owns
+the scheduler. It is turned on when this serve starts to lead and turned off
+when it stops (`src/serve/scheduled_execution_lifecycle.ts`). `swamp serve
+--no-schedule` turns off scheduled workflows today. A matching serve setting
+turns off lifecycle timers.
+
+### Finding due timers
+
+The service keeps an index of armed timers: behavior, timer, anchor version and
+due time. It builds the index when the serve starts to lead, from the
+`_lifecycle` record of each behavior whose type has timers. That costs one
+record read per such behavior, once per lead. It then updates the index from
+each transition serve commits, instead of scanning every behavior on every tick.
+It checks the index on a fixed tick of 30 seconds, so a firing can be up to one
+tick late.
+
+A transition can also arrive without passing through serve: a CLI run in
+another checkout of the same datastore. The index picks it up when serve next
+syncs the behavior's data. Until then the index may hold an old due time. That
+is safe: a firing reads the latest record under the behavior lock, so an old
+entry is found stale and skipped. A transition serve has not seen yet can only
+delay a firing, never cause a wrong one.
+
+### Restarts and leader changes
+
+A timer needs no watermark. Its due time is a function of the record, so a new
+leader rebuilds the index and finds the same due times. Anything overdue fires
+once at lead, after pending runs are replayed and interrupted runs continue.
+That is the order `atLead()` uses for the scheduler today
+(`src/serve/scheduled_execution_lifecycle.ts`). A timer that was due while no
+serve led fires late, once, and its audit event records how late. A timer with
+`maxLate` skips a firing later than that, as `too_late`. This was
+[decided](#decided).
+
+### Claiming a firing
+
+Before it runs a firing, the leader claims it with `putIfAbsent` on
+`timer-fires/<behavior id>/<timer>/<anchor version>`. This mirrors the
+scheduler's `fire-records/<workflow id>/<fire time>` claim, and is reaped the
+same way (`design/primitives/serve.md`). If a timer's claim fails or times
+out, the firing runs anyway. Compare-and-run, below, makes a second attempt
+harmless. Triggers follow a stricter rule, under
+[Triggers are at most once](#triggers-are-at-most-once).
+
+## Safety: compare-and-run
+
+A firing is a method run, so the gate already refuses it from a state whose
+transitions do not allow the method, with `wrong_state`
+(`decideTransition`, `src/domain/models/lifecycle.ts`). That alone is not
+enough. A method allowed from several states could still run from the wrong
+situation. The behavior may have left `in` and come back, or reached another
+state that also allows the method, after the timer was armed.
+
+So a timer firing is compare-and-run. It carries its anchor: the expected
+state `in` and the data version of the record it was armed from. Under the
+behavior lock, before the method runs, the fire path reads the latest record.
+If its state or its version differs from the anchor, the firing is stale. It
+does not run, and it is recorded as skipped with reason `stale`. The gate
+already runs under the behavior lock, so this check adds a field to the gate's
+input, not a new lock (`MethodExecutionService.executeWorkflow`,
+`src/domain/models/method_execution_service.ts`).
+
+For timers, this makes a late, repeated or duplicated firing harmless for every
+method:
+
+- a duplicate firing finds the record the first firing wrote, and is stale;
+- a late firing after the behavior moved on is stale, even if it came back;
+- a firing while a transition is pending is skipped with reason
+  `transition_pending`. A lost transition is never retried by a timer. It
+  refuses the next run as today, until `behavior lifecycle set` repairs it.
+
+One limit remains: side effects before the gate. The fire path writes nothing
+before the gate, but resolving the method's inputs runs first. An input that
+reads a vault or calls an extension's resolver does so before the firing is
+found stale.
+
+## Who a firing runs as
+
+A timer-started run executes as a new in-process service principal,
+`service:lifecycle-timer`, defined beside `SCHEDULER_PRINCIPAL` and
+`WEBHOOK_PRINCIPAL`. No credential can be minted for a service principal, so it
+exists only inside serve (`src/domain/access/service_principal.ts`). A
+trigger-started run executes as `service:lifecycle-trigger`.
+
+Authorization follows `createTriggerAuthorizer`. It decides once per run, when
+the run starts executing, against current policy, so a replayed firing is
+checked again. It allows everything under `authMode: none`, and otherwise asks
+the decision service for the same action on the behavior that a person running
+the method through serve needs. A lookup error refuses
+(`src/serve/trigger_authorizer.ts`). Operators grant the principal like any
+other subject, scoped to the behaviors they choose.
+
+The run records `initiatedBy` as the service principal and carries runtime tags
+naming the timer and its due time, as scheduled runs carry
+`swamp.trigger.scheduledFor` (`src/libswamp/workflows/scheduled_execution.ts`).
+
+Audit events mirror the scheduler's `workflow.schedule.*` events, in the
+`execution` category, with the behavior as the resource
+(`src/serve/trigger_audit.ts`, `design/enablers/serve-audit.md`):
+
+- `behavior.lifecycle.timer.fire`: timer, `in`, `run`, anchor version, due
+  time, lateness and run id;
+- `behavior.lifecycle.timer.skipped`: reason `stale`, `wrong_state`,
+  `transition_pending`, `claimed`, `too_late`, `paused` or
+  `remote_unsupported`;
+- `behavior.lifecycle.trigger.fire` and `.skipped`, the same for triggers, plus
+  reason `claim_failed`.
+
+A refusal is an `access` event with outcome `denied`, as `emitTriggerDenial`
+writes for schedules today.
+
+## Loops
+
+Load refuses the loop a single timer could make: `timer_keeps_state` means a
+timer always leaves its state. Cycles through several states remain possible:
+`review` times out to `escalated`, and a timer on `escalated` returns to
+`review`. A cycle like that may be intended, such as a reminder. Two rules bound
+it instead of refusing it:
+
+- The one-minute minimum `after` bounds how often any timer can fire.
+- `doctor extensions` reports every cycle made only of timer edges, with the
+  shortest time around it. The check walks the timer graph the way
+  `TopologicalSortService` finds job cycles in a workflow
+  (`src/domain/workflows/topological_sort_service.ts`).
+
+Triggers can loop across types: a transition of A triggers B, whose transition
+triggers A. Load cannot see every type at once, so a run carries a trigger
+depth. A trigger-started run adds one to the depth of the run that caused it,
+and a run past a depth of 10 is refused with `trigger_chain_too_deep`. This
+mirrors `MAX_WORKFLOW_NESTING_DEPTH` (`src/domain/workflows/nested_run_ref.ts`).
+`doctor extensions` also reports trigger cycles it can see among loaded types.
+
+## Triggers
+
+### Declaring a trigger
+
+A trigger is declared on the lifecycle and names the method it runs:
+
+```ts
+triggers: [
+  { on: { schedule: "0 9 * * 1" }, in: ["review"], run: "remind" },
+  { on: { transition: { to: "approved" } }, run: "deploy" },
+  { on: { transition: { type: "@acme/release", to: "shipped" } },
+    in: ["approved"], run: "close" },
+]
+```
+
+- `on.schedule` is a cron expression, validated with the same croner check as a
+  workflow schedule (`WorkflowObjectSchema`, `src/domain/workflows/workflow.ts`).
+  It fires for every selected definition in one of the `in` states.
+- `on.transition` with no `type` fires when this behavior reaches `to`, and
+  runs the method on the same behavior. It needs no expression and no `in`:
+  the behavior is in `to` when it fires.
+- `on.transition` with a `type` fires when a behavior of that other type
+  reaches `to`. It runs the method on the definitions of this type that an
+  expression over the source behavior names, such as a global argument holding
+  the related definition's name, when they are in one of the `in` states. This
+  was [decided](#decided).
+- `in` limits the states a trigger fires from. It must name states whose
+  transitions allow `run`, checked at load like a timer.
+
+`type describe` shows triggers with the rest of the lifecycle.
+
+Load checks a same-type transition trigger the way it checks a timer. The
+transition named by `run` must be allowed from `to`. It must not have `to` as
+its own `to`, or every run would reach `to` again and fire the trigger again:
+`trigger_keeps_state`. A cycle made only of same-type triggers, where each
+`run` reaches the next trigger's `to`, is refused as `trigger_cycle`. Both loops
+are visible inside one lifecycle, so load refuses them rather than leaving them
+to the depth limit.
+
+### How triggers relate to workflow triggers
+
+Workflow triggers stay as they are. A workflow schedule and a webhook route
+still start workflows. A webhook can only run a workflow today: its route entry
+names a workflow and nothing else (`WebhookEndpoint`, `src/serve/webhook.ts`).
+A workflow remains the tool for anything with more than one step, and a
+workflow step can already guard on `data.lifecycleState`.
+
+A lifecycle trigger reuses the machinery, not the declaration:
+
+- schedule triggers use the scheduler's cron evaluation, `fire-records` claim
+  and `catchUp` policy (`src/domain/workflows/schedule_catch_up.ts`);
+- transition triggers use the same claim records, keyed by the source record.
+
+There is no webhook lifecycle trigger. A webhook keeps starting a workflow,
+whose trigger inputs already map a payload to a definition and its inputs, and
+a workflow step can run the method.
+
+`on.transition` replaces the earlier idea of a serve `state` trigger. A trigger
+on another type's transition is that idea, declared where the state machine
+lives.
+
+### Triggers are at most once
+
+A trigger can be missed, but never doubled. A schedule trigger, and a
+transition trigger on another type, have no anchor on the target behavior, so
+compare-and-run cannot catch a second attempt. The gate refuses a method from a
+state that does not allow it, but a method that writes no record, such as
+`remind`, would run twice.
+
+So a trigger runs only once its claim succeeds. The claim key is the event: the
+schedule slot, or the source record that reached `to`. A trigger whose claim
+fails or times out does not run. It is skipped with reason `claim_failed`, an
+audit event records it, and `doctor extensions` counts such skips. This is the
+opposite of a timer, which runs anyway because compare-and-run protects it.
+
+A same-type transition trigger does have an anchor: the record that reached
+`to`. It is compare-and-run as well. It is skipped as `stale` unless that record
+is still the latest when it runs, so a late firing after the behavior moved on
+does nothing.
+
+## Remote transitions
+
+A transitioning remote step is refused today. A firing runs on the serve that
+fires it, so a timer or trigger whose method would be dispatched to a worker is
+skipped with reason `remote_unsupported`, and `doctor extensions` reports it.
+This changes only if remote transitions are supported first
+([lifecycles](./lifecycles.md), "Known limits").
+
+## Surfaces
+
+- `behavior get` adds `timers` to the lifecycle block: each timer with `in`,
+  `after`, `run`, whether it is armed, and its due time. The log view shows the
+  next timer and when it fires. The due time is computed from the record, so it
+  shows outside serve too, with a note that only serve fires it.
+- `type describe` adds `timers` and `triggers` to the lifecycle graph.
+- `doctor extensions` reports timer cycles, trigger cycles across types it can
+  see, triggers skipped with `claim_failed`, timers
+  that can never be armed, and timers or triggers whose method is remote.
+- `behavior history` and the audit log show `initiatedBy` as the service
+  principal.
+
+## Delivery
+
+Each slice ships behind its own gate module, with one exported variable, one
+predicate that is true only for `"1"`, and a fitness test that it is the only
+reader. This is the `SWAMP_EXPERIMENTAL_PROMOTION` pattern
+(`src/domain/promotion/promotion_gate.ts`). With a slice's flag off, a lifecycle
+that declares what the slice adds is refused with `lifecycle_invalid`, naming
+the flag. A declared timer is never silently ignored.
+
+1. **Timers** (`SWAMP_EXPERIMENTAL_LIFECYCLE_TIMERS`): declaration and load
+   checks, the leader-only timer service, compare-and-run, the service
+   principal and the audit events.
+2. **Surfaces**: `behavior get`, `type describe` and `doctor extensions`, behind
+   the same flag.
+3. **Triggers** (`SWAMP_EXPERIMENTAL_LIFECYCLE_TRIGGERS`): schedule and
+   transition triggers, the trigger depth limit and their surfaces.
+
+Making a slice generally available removes its flag, as lifecycles did.
+
+## Decided
+
+Each decision below has its reason.
+
+1. **What a timer measures from with no record.** It is not armed until a
+   record exists. A first transition or `behavior lifecycle set` arms it.
+   Firing from a creation time would need a time no definition records. Firing
+   from when a serve first saw the behavior would differ between leaders unless
+   that moment were stored as new state.
+2. **A very late timer.** By default it fires once however late, and the audit
+   event records the lateness. "In `review` for at least 72 hours" is still
+   true when it is late. A timer may set an optional `maxLate`, validated like
+   `after`. A firing later than `maxLate` past its due time is skipped with
+   reason `too_late`, and an audit event records it.
+3. **Which triggers to support.** Schedule and transition triggers only.
+   Webhooks keep starting workflows, because mapping a payload to a definition
+   and its inputs is what workflow trigger inputs already do.
+4. **How a transition trigger finds its definitions.** An expression over the
+   source behavior, such as a global argument that names the related
+   definition. Firing for every definition in the `in` states is simpler but
+   rarely what a user means.
+5. **Timer resolution.** A 30-second tick and a one-minute minimum `after`.
+6. **Opting in and turning off.** Timers and triggers are optional, and
+   declaring them is the opt-in. A lifecycle without them costs nothing. For
+   operators, a serve-wide setting turns lifecycle timers off, mirroring
+   `--no-schedule`. One type's timers and triggers can also be paused. The
+   pause mirrors a schedule pause: a record in the control-plane store, keyed
+   by the type, holding a bounded reason, who paused it, when, and an optional
+   `until`, so every serve sharing the store sees it and it survives restarts.
+   A schedule pause needs `write` on the workflow it resolves to. There is no
+   type resource kind to grant on today (`ResourceKindSchema`,
+   `src/domain/access/resource_selector.ts`), so the timers slice decides who
+   may pause a type: `admin`, as `behavior lifecycle set` of a restricted type
+   requires, or a kind-level check. Recommended: `admin`. A paused firing is
+   skipped with reason
+   `paused` (`SchedulePause`, `src/domain/workflows/schedule_pause.ts`;
+   `ControlPlaneSchedulePauseRepository`,
+   `src/infrastructure/persistence/control_plane_schedule_pause_repository.ts`;
+   the pause handler in `src/serve/handlers/workflow_handlers.ts`).
+7. **Principals.** One service principal for timers and one for triggers,
+   scoped by grants. A principal per type would give finer audit, at the cost
+   of many principals to grant.
+
+## Why
+
+Making a firing an ordinary method run keeps one gate. Timers and triggers add
+no path that writes state directly, so everything the gate guarantees holds for
+them. Compare-and-run closes the one gap the gate leaves for timers: a method
+that is allowed from several states. Triggers without an anchor run at most
+once instead, so a lost claim misses a firing rather than doubling it. Reusing
+the scheduler's leadership rule, its claim records and its replay order means
+high availability and restarts need no new coordination.
