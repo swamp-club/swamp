@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import * as yaml from "js-yaml";
-import { useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { useRequest } from "../client/useRequest.ts";
 import { useModelOutputSearch } from "../client/model_outputs.ts";
 import { extractArray, extractObject } from "../client/extract.ts";
@@ -29,7 +29,14 @@ import {
 } from "../client/time_range.ts";
 import { CodeBlock } from "../components/CodeBlock.tsx";
 import { EmptyState } from "../components/EmptyState.tsx";
-import { ModelDiagram } from "../components/ModelDiagram.tsx";
+import { inspectKey, ModelDiagram } from "../components/ModelDiagram.tsx";
+import { asNullableString, useQueryState } from "../client/useQueryState.ts";
+import { ModelInspectPanel } from "./ModelInspectPanel.tsx";
+import {
+  inspectParam,
+  type InspectTarget,
+  parseInspect,
+} from "./model_inspect.ts";
 import { navigateTo } from "../hooks/useRouter.ts";
 import { ModelDiagramSkeleton } from "../components/ModelDiagramSkeleton.tsx";
 import {
@@ -52,7 +59,8 @@ import {
   formatDuration,
   formatRelativeTime,
 } from "../lib/format.ts";
-import { type ItemLink, partitionModelData } from "./artifact_links.ts";
+import { partitionModelData } from "./artifact_links.ts";
+import { DATA_LIMIT, LinkPanel, SEARCH_FROM } from "./LinkPanel.tsx";
 import {
   filterOutputs,
   type ModelOutput,
@@ -82,7 +90,56 @@ const EXECUTION_COLUMNS = [
   { header: "Triggered by", cell: "40%" },
 ];
 
+const keepRaw = (v: string | null): string | null => v;
+
+/** The diagram box for a target, in whichever orientation is showing. */
+function visibleBox(key: string): HTMLElement | null {
+  const doc = (globalThis as { document?: Document }).document;
+  if (!doc) return null;
+  const all = [...doc.querySelectorAll<HTMLElement>("[data-inspect]")]
+    .filter((el) => el.getAttribute("data-inspect") === key);
+  return all.find((el) => el.getClientRects().length > 0) ?? null;
+}
+
 export function ModelDetail({ modelName, onBack }: ModelDetailProps) {
+  const [inspectRaw, setInspectRaw] = useQueryState<string | null>(
+    "inspect",
+    null,
+    asNullableString,
+    keepRaw,
+  );
+  const target = parseInspect(inspectRaw);
+  const inspect = useCallback(
+    (next: InspectTarget) => setInspectRaw(inspectParam(next)),
+    [setInspectRaw],
+  );
+  const closeInspect = useCallback(() => {
+    const key = inspectRaw;
+    setInspectRaw(null);
+    if (!key) return;
+    // back to the box that opened it, once the panel has gone
+    requestAnimationFrame(() => visibleBox(key)?.focus());
+  }, [inspectRaw, setInspectRaw]);
+  useEffect(() => {
+    if (!target) return;
+    // ahead of the page's own Escape, which leaves the behavior page
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeInspect();
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [target, closeInspect]);
+
+  const { range } = useTimeRange();
+  const bounds = useTimeBounds();
+  const outputSearch = useModelOutputSearch({
+    model: modelName,
+    limit: EXECUTION_LIMIT,
+  });
+
   const { data, error, errorInfo, refetch } = useRequest(
     "model.get",
     { modelIdOrName: modelName },
@@ -90,7 +147,7 @@ export function ModelDetail({ modelName, onBack }: ModelDetailProps) {
   const model = extractObject<ModelInfo>(data);
   const { data: searchData, error: dataError } = useRequest(
     "data.search",
-    { model: modelName, limit: 1000 },
+    { model: modelName, limit: DATA_LIMIT },
   );
   const rows = useMemo(
     () => extractArray<ModelDataRow>(searchData),
@@ -106,6 +163,14 @@ export function ModelDetail({ modelName, onBack }: ModelDetailProps) {
   const spec = useMemo(
     () => (model && dataSettled ? buildDiagramSpec(model, rows) : null),
     [model, rows, dataSettled],
+  );
+  const outputs = useMemo(
+    () =>
+      outputSearch.data === null ? null : filterOutputs(
+        extractArray<ModelOutput>(outputSearch.data),
+        { modelName, modelId: model?.id, ...bounds },
+      ),
+    [outputSearch.data, modelName, model?.id, bounds],
   );
 
   const stale = model?.staleness && model.staleness !== "current"
@@ -176,16 +241,55 @@ export function ModelDetail({ modelName, onBack }: ModelDetailProps) {
             <section className="panel model-diagram-panel">
               <div className="panel-header">
                 <h2 className="panel-title">Inputs and outputs</h2>
+                {items.length > SEARCH_FROM && (
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    onClick={() => focusDataFilter()}
+                  >
+                    Search {formatCount(items.length)} saved items
+                  </button>
+                )}
               </div>
-              <ModelDiagram spec={spec} onNavigate={navigateTo} />
+              <div
+                className={`model-diagram-body${target ? " has-inspect" : ""}`}
+              >
+                <ModelDiagram
+                  spec={spec}
+                  onNavigate={navigateTo}
+                  onInspect={inspect}
+                  selected={target
+                    ? inspectKey({ kind: target.kind, name: target.name })
+                    : null}
+                />
+                {target && (
+                  <ModelInspectPanel
+                    model={model}
+                    target={target}
+                    outputs={outputs}
+                    rangeText={describeTimeRange(range)}
+                    onClose={closeInspect}
+                    onInspect={inspect}
+                  />
+                )}
+              </div>
             </section>
 
-            <ModelExecutions modelName={modelName} modelId={model.id} />
+            <ModelExecutions
+              modelName={modelName}
+              modelId={model.id}
+              search={outputSearch}
+            />
 
             {(reports.length > 0 || items.length > 0) && (
               <div className="panels-grid model-section">
                 <LinkPanel title="Reports" links={reports} />
-                <LinkPanel title="Data" links={items} />
+                <LinkPanel
+                  title="Saved items"
+                  links={items}
+                  filterId={DATA_FILTER_ID}
+                  capped={rows.length >= DATA_LIMIT}
+                />
               </div>
             )}
 
@@ -217,7 +321,7 @@ function ModelDetailSkeleton() {
       </section>
       <section className="panel model-section">
         <div className="panel-header">
-          <h2 className="panel-title">Recent executions</h2>
+          <h2 className="panel-title">Runs</h2>
         </div>
         <div className="model-exec-summary">
           <SkeletonRunHistory slots={40} height={18} />
@@ -230,7 +334,7 @@ function ModelDetailSkeleton() {
       </section>
       <div className="panels-grid model-section">
         <SkeletonPanel title="Reports" rows={2} label="Loading reports" />
-        <SkeletonPanel title="Data" rows={3} label="Loading data" />
+        <SkeletonPanel title="Saved items" rows={3} label="Loading data" />
       </div>
     </>
   );
@@ -261,14 +365,16 @@ const PIP_SLOTS = 40;
 
 /** The model's recent method runs within the dashboard time range. */
 export function ModelExecutions(
-  { modelName, modelId }: { modelName: string; modelId?: string },
+  { modelName, modelId, search }: {
+    modelName: string;
+    modelId?: string;
+    /** The page's `model.output.search`, shared with the details panel. */
+    search: ReturnType<typeof useModelOutputSearch>;
+  },
 ) {
   const bounds = useTimeBounds();
   const { range } = useTimeRange();
-  const { data, error, refetch } = useModelOutputSearch({
-    model: modelName,
-    limit: EXECUTION_LIMIT,
-  });
+  const { data, error, refetch } = search;
   const outputs = useMemo(
     () =>
       filterOutputs(extractArray<ModelOutput>(data), {
@@ -311,7 +417,7 @@ export function ModelExecutions(
     <section className="panel model-section" aria-labelledby="model-exec-title">
       <div className="panel-header">
         <h2 className="panel-title" id="model-exec-title">
-          Recent executions
+          Runs · {rangeText}
           {data !== null && <span className="panel-count">{total}</span>}
         </h2>
         {lastUsed && (
@@ -416,23 +522,11 @@ export function ModelExecutions(
   );
 }
 
-function LinkPanel({ title, links }: { title: string; links: ItemLink[] }) {
-  if (links.length === 0) return null;
-  return (
-    <section className="panel">
-      <div className="panel-header">
-        <h2 className="panel-title">{title}</h2>
-        <span className="panel-count">{links.length}</span>
-      </div>
-      <ul className="version-list">
-        {links.map((link) => (
-          <li key={link.label}>
-            {link.to
-              ? <RouteLink to={link.to}>{link.label}</RouteLink>
-              : link.label}
-          </li>
-        ))}
-      </ul>
-    </section>
-  );
+const DATA_FILTER_ID = "behavior-data-filter";
+
+function focusDataFilter(): void {
+  const input = (globalThis as { document?: Document }).document
+    ?.getElementById(DATA_FILTER_ID);
+  input?.scrollIntoView({ block: "center" });
+  input?.focus();
 }

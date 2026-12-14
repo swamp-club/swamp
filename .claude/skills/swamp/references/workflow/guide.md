@@ -170,6 +170,10 @@ and unsure of its inputs or checks. Skip it when the task names the workflow and
 how to run it, or a skill or the prompt already covers it. Once read, follow it
 unless it conflicts with what the user asked.
 
+When authoring, give each job and step a `description`: the dashboard's run
+panel shows it beside the result, where short names alike (a job and its only
+step both called `pr`) otherwise say nothing about what ran.
+
 ## IMPORTANT: Always Get Schema First
 
 Before creating or editing a workflow file, ALWAYS get the schema first:

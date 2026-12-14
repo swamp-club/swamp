@@ -52,6 +52,7 @@ import {
   type VersionInfo,
 } from "./data_target.ts";
 import { reportDataName } from "./report_name.ts";
+import { displayDataName } from "./artifact_links.ts";
 import { StaleNotice } from "./StaleNotice.tsx";
 import { LoadingProgress } from "./LoadingProgress.tsx";
 import { type StaleNoticeText, staleNoticeText } from "./stale_notice.ts";
@@ -144,7 +145,8 @@ function DataItemPage(
 
   return (
     <ItemPage
-      title={isReport ? item.tags.reportName : dataName}
+      title={isReport ? item.tags.reportName : displayDataName(dataName)}
+      rawName={isReport ? undefined : dataName}
       kindLabel={isReport ? "report" : "data"}
       context={modelName}
       onBack={onBack}
@@ -462,6 +464,8 @@ function ModelCrumb({ modelName }: { modelName: string }) {
 
 interface ItemPageProps {
   title: string;
+  /** The stored name, shown to copy when the title decodes it. */
+  rawName?: string;
   kindLabel: string;
   context: string;
   onBack: () => void;
@@ -525,6 +529,11 @@ function ItemPage(props: ItemPageProps) {
                   &larr; {currentBackTarget(props.link.detail).label}
                 </button>
                 <h1 className="item-title">{title}</h1>
+                {props.rawName && props.rawName !== title && (
+                  <code className="item-raw-name" title="Stored name">
+                    {props.rawName}
+                  </code>
+                )}
                 <span className="cron-badge">{kindLabel}</span>
                 {item && <span className="cron-badge">v{item.version}</span>}
                 {!item && loading && !error && <VersionBadgeSkeleton />}

@@ -124,17 +124,20 @@ Deno.test("buildDiagramSpec: without serve's new fields falls back to schema, da
     view: "models",
     detail: { kind: "data", modelName: "echo-shell", dataName: "log" },
   });
-  const reports = group(spec, "reports")!;
-  assertEquals(reports.nodes.length, 1);
-  assertEquals(reports.nodes[0].label, "@swamp/method-summary");
-  assertEquals(reports.nodes[0].to, {
-    view: "models",
-    detail: {
-      kind: "report",
-      modelName: "echo-shell",
-      reportName: "@swamp/method-summary",
+  // The standard method summary alone is a link, not a report column.
+  assertEquals(group(spec, "reports"), undefined);
+  assertEquals(spec.summaryReport, {
+    label: "Method summary",
+    to: {
+      view: "models",
+      detail: {
+        kind: "report",
+        modelName: "echo-shell",
+        reportName: "@swamp/method-summary",
+      },
     },
   });
+  assertEquals(methods.nodes[0].inspect, { kind: "method", name: "execute" });
   assertEquals(spec.extension, null);
   assertEquals(spec.model.summary, "1 method");
 });
@@ -222,7 +225,7 @@ Deno.test("buildDiagramSpec: a declared report generated only with a variant sho
 Deno.test("buildDiagramSpec: a model with nothing shows placeholders, not empty columns", () => {
   const spec = buildDiagramSpec({ name: "bare", type: "x/y" }, []);
   assertEquals(group(spec, "arguments")!.nodes[0].kind, "placeholder");
-  assertEquals(group(spec, "outputs")!.nodes[0].label, "No outputs yet");
+  assertEquals(group(spec, "outputs")!.nodes[0].label, "No saved items yet");
   assertEquals(group(spec, "reports"), undefined);
 });
 
@@ -244,6 +247,51 @@ Deno.test("describeDiagram: summarises every group in words", () => {
   assertStringIncludes(text, "Behavior echo-shell of type @acme/aws/ec2");
   assertStringIncludes(text, "extension @acme/aws (inferred from its type)");
   assertStringIncludes(text, "Offers 1 method: execute()");
-  assertStringIncludes(text, "Writes 2 outputs: log, result");
-  assertStringIncludes(text, "Generates 1 report: @swamp/method-summary");
+  assertStringIncludes(text, "Writes 2 saved items: log, result");
+  assertStringIncludes(text, "Generates the method summary report.");
+});
+
+Deno.test("buildDiagramSpec: a declared report keeps the report column beside the summary", () => {
+  const spec = buildDiagramSpec(
+    { ...base, reports: [{ name: "@acme/cost" }] },
+    rows,
+  );
+  assertEquals(spec.summaryReport, undefined);
+  assertEquals(
+    group(spec, "reports")!.nodes.map((n) => n.label),
+    ["@acme/cost", "@swamp/method-summary"],
+  );
+  assertEquals(group(spec, "reports")!.title, "Report types");
+});
+
+Deno.test("buildDiagramSpec: a saved item's escaped name reads decoded and links raw", () => {
+  const spec = buildDiagramSpec(base, [{
+    name: "example%2Fshop",
+    type: "resource",
+    tags: {},
+  }]);
+  const node = group(spec, "outputs")!.nodes[0];
+  assertEquals(node.label, "example/shop");
+  assertEquals(node.to, {
+    view: "models",
+    detail: {
+      kind: "data",
+      modelName: "echo-shell",
+      dataName: "example%2Fshop",
+    },
+  });
+});
+
+Deno.test("buildDiagramSpec: global arguments open their details", () => {
+  const spec = buildDiagramSpec({
+    ...base,
+    globalArgumentsSchema: {
+      type: "object",
+      properties: { region: { type: "string" } },
+    },
+  }, []);
+  assertEquals(group(spec, "arguments")!.nodes[0].inspect, {
+    kind: "argument",
+    name: "region",
+  });
 });

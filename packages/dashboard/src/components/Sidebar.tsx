@@ -28,7 +28,7 @@ import { useBrandName } from "../theme/useCustomTheme.ts";
 import { NavIcon } from "./nav_icons.tsx";
 import { ThemeToggle } from "./ThemeToggle.tsx";
 import { ThemePicker } from "../theme/ThemePicker.tsx";
-import { WorkspaceSwitcher } from "./WorkspaceSwitcher.tsx";
+import { CurrentWorkspace, WorkspaceSwitcher } from "./WorkspaceSwitcher.tsx";
 import { HostWorkspaceSwitcher } from "./HostWorkspaceSwitcher.tsx";
 import { operationsOff, showsLogout } from "./sidebar_state.ts";
 import type { AuthMode } from "../client/connection.ts";
@@ -198,6 +198,8 @@ interface SidebarProps {
   initialLogoutStep?: LogoutStep;
   /** Where the theme choice is kept; the browser's storage unless a test passes its own. */
   themeStorage?: () => Storage;
+  /** The page's workspace; read from the URL unless a test passes its own. */
+  workspace?: string | null;
 }
 
 /**
@@ -239,6 +241,7 @@ export function Sidebar({
   onCloseDrawer,
   initialLogoutStep = "idle",
   themeStorage,
+  workspace = PAGE_WORKSPACE,
 }: SidebarProps) {
   const brand = useBrandName();
   const [tooltip, setTooltip] = useState<RailTooltip | null>(null);
@@ -246,7 +249,7 @@ export function Sidebar({
   const [flyout, setFlyout] = useState<FlyoutAnchor | null>(null);
   const off = operationsOff({ auditEnabled, local });
   const switcher = workspaceSwitcherKind({
-    workspace: PAGE_WORKSPACE,
+    workspace,
     local,
     hostRoot,
     authMode,
@@ -372,11 +375,14 @@ export function Sidebar({
         </button>
       </div>
 
-      {!collapsed && switcher === "local" && PAGE_WORKSPACE !== null && (
-        <WorkspaceSwitcher current={PAGE_WORKSPACE} />
+      {!collapsed && switcher === "local" && workspace !== null && (
+        <WorkspaceSwitcher current={workspace} />
+      )}
+      {!collapsed && switcher === null && workspace !== null && (
+        <CurrentWorkspace name={workspace} />
       )}
       {!collapsed && switcher === "host" && (
-        <HostWorkspaceSwitcher current={PAGE_WORKSPACE} />
+        <HostWorkspaceSwitcher current={workspace} />
       )}
 
       <div className="sidebar-section">

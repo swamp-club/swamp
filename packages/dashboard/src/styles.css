@@ -221,6 +221,14 @@ a.start-dashboard-link {
   font: inherit;
   font-size: 0.8rem;
 }
+.workspace-switcher-current {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--sidebar-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .workspace-switcher-all {
   font-size: 0.74rem;
   color: var(--sidebar-text-muted, rgba(255, 255, 255, 0.55));
@@ -2846,6 +2854,13 @@ a.start-primary {
 /* Data item / report detail (deep links) */
 .item-title {
   overflow-wrap: anywhere;
+}
+.item-raw-name {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+  user-select: all;
 }
 
 .breadcrumb {

@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { RouteState } from "../routes.ts";
-import type { SearchItem } from "../views/artifact_links.ts";
+import { displayDataName, type SearchItem } from "../views/artifact_links.ts";
 import { reportDataName } from "../views/report_name.ts";
 import { pluralize } from "../lib/format.ts";
 import type {
@@ -52,6 +52,7 @@ export interface MethodInfo {
   name: string;
   description?: string;
   arguments?: object;
+  kind?: string;
 }
 
 /** Mirrors ModelGetData in src/libswamp/models/get.ts. */
@@ -65,6 +66,8 @@ export interface ModelInfo {
   globalArguments?: Record<string, unknown>;
   globalArgumentsSchema?: object;
   methods?: MethodInfo[];
+  /** Per-method argument values the definition sets, sensitive ones redacted. */
+  configuredMethods?: Record<string, { arguments?: Record<string, unknown> }>;
   typeVersion?: string;
   currentTypeVersion?: string;
   staleness?: string;
@@ -160,6 +163,7 @@ function argumentNodes(model: ModelInfo): DiagramNode[] {
       kind: "argument",
       to: null,
       description: asSchema(prop)?.description,
+      inspect: { kind: "argument", name: key },
     }));
   }
   return Object.entries(model.globalArguments ?? {}).map(([key, value]) => ({
@@ -168,6 +172,7 @@ function argumentNodes(model: ModelInfo): DiagramNode[] {
     detail: valueTypeLabel(value),
     kind: "argument",
     to: null,
+    inspect: { kind: "argument", name: key },
   }));
 }
 
@@ -182,6 +187,7 @@ function methodNodes(model: ModelInfo): DiagramNode[] {
       kind: "method",
       to: null,
       description: m.description,
+      inspect: { kind: "method", name: m.name },
     };
   });
 }
@@ -246,7 +252,7 @@ function outputNodes(model: ModelInfo, rows: ModelDataRow[]): DiagramNode[] {
     if (row.contentType) parts.push(row.contentType);
     nodes.push({
       id: `data:${row.name}`,
-      label: row.name,
+      label: displayDataName(row.name),
       detail: parts.join(" · "),
       kind,
       to: dataRoute(model.name, row.name),
@@ -311,6 +317,9 @@ function reportNodes(model: ModelInfo, rows: ModelDataRow[]): DiagramNode[] {
   return [...nodes.values()].sort(byLabel);
 }
 
+/** The built-in report every method writes. */
+export const METHOD_SUMMARY_REPORT = "@swamp/method-summary";
+
 function placeholder(id: string, label: string): DiagramNode {
   return { id, label, kind: "placeholder", to: null };
 }
@@ -351,16 +360,21 @@ export function buildDiagramSpec(
   }
   groups.push({
     key: "outputs",
-    title: "Outputs",
+    title: "Saved items",
     side: "out",
     nodes: outputs.length > 0
       ? outputs
-      : [placeholder("none", "No outputs yet")],
+      : [placeholder("none", "No saved items yet")],
   });
-  if (reports.length > 0) {
+  // The standard summary alone needs no column: it becomes a link, and the
+  // saved items get the room.
+  const onlySummary = reports.length === 1 &&
+    reports[0].id === `report:${METHOD_SUMMARY_REPORT}` &&
+    (model.reports ?? []).length === 0;
+  if (reports.length > 0 && !onlySummary) {
     groups.push({
       key: "reports",
-      title: "Reports",
+      title: "Report types",
       side: "out",
       nodes: reports,
     });
@@ -379,6 +393,9 @@ export function buildDiagramSpec(
     },
     groups,
     extension: modelExtension(model),
+    ...(onlySummary && reports[0].to
+      ? { summaryReport: { label: "Method summary", to: reports[0].to } }
+      : {}),
   };
 }
 
@@ -414,6 +431,9 @@ export function describeDiagram(spec: DiagramSpec): string {
         }: ${names.join(", ")}.`,
       );
     }
+  }
+  if (spec.summaryReport) {
+    sentences.push("Generates the method summary report.");
   }
   return sentences.join(" ");
 }

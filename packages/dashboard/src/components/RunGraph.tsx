@@ -656,6 +656,7 @@ function JobNode(props: JobNodeProps) {
   ].filter(Boolean).join(" ");
   const label = [
     job.name,
+    job.description ?? null,
     statusLabel(job.status),
     summary !== statusLabel(job.status) ? summary : null,
     time,
@@ -680,9 +681,13 @@ function JobNode(props: JobNodeProps) {
         tabIndex={props.tabbable ? 0 : -1}
         aria-pressed={props.selected}
         aria-label={label}
-        title={job.failedStep?.error
-          ? `${job.name}\n${job.failedStep.name}: ${job.failedStep.error}`
-          : job.name}
+        title={[
+          job.name,
+          job.description,
+          job.failedStep?.error
+            ? `${job.failedStep.name}: ${job.failedStep.error}`
+            : undefined,
+        ].filter(Boolean).join("\n")}
         onClick={props.onSelect}
         onKeyDown={props.onKeyDown}
         onFocus={() => props.onFocusChange(true)}

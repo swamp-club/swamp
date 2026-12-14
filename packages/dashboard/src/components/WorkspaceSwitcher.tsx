@@ -24,11 +24,21 @@ import {
   type WorkspaceList,
 } from "../client/workspace_list.ts";
 
+/** The page's workspace by name, for a dashboard that cannot switch; never its folder. */
+export function CurrentWorkspace({ name }: { name: string }) {
+  return (
+    <div className="workspace-switcher">
+      <span className="workspace-switcher-label">Workspace</span>
+      <span className="workspace-switcher-current" title={name}>{name}</span>
+    </div>
+  );
+}
+
 /**
  * The local dashboard's workspace picker: every workspace `swamp start`
  * knows, and the way back to the start page. Switching loads the other
- * workspace's dashboard, which a separate swamp process serves. It shows
- * nothing until the list arrives, and nothing for a fixed repo.
+ * workspace's dashboard, which a separate swamp process serves. Until the
+ * list arrives, and for a fixed repo, it names the workspace instead.
  */
 export function WorkspaceSwitcher({ current }: { current: string }) {
   const [list, setList] = useState<WorkspaceList | null>(null);
@@ -45,7 +55,9 @@ export function WorkspaceSwitcher({ current }: { current: string }) {
     return () => controller.abort();
   }, []);
 
-  if (list === null || !list.switchable) return null;
+  if (list === null || !list.switchable) {
+    return <CurrentWorkspace name={current} />;
+  }
   const options = list.workspaces;
   const known = options.some((w) => w.name === current);
   const currentPath = options.find((w) => w.name === current)?.path;
