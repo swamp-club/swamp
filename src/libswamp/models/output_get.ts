@@ -48,6 +48,7 @@ export interface ProvenanceData {
   definitionHash: string;
   modelVersion: string;
   triggeredBy: string;
+  initiatedBy?: string;
   workflowId?: string;
   workflowRunId?: string;
   stepName?: string;
