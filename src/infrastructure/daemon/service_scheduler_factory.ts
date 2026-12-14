@@ -65,6 +65,7 @@ async function resolveWindowsServiceMode(): Promise<LaunchdMode> {
   } catch {
     return "agent";
   }
+  // whoami is spawned only for an owner that is not already trusted
   const result = isTrustedOwner(owner)
     ? "daemon"
     : windowsModeForOwner(owner, await currentUserSid());

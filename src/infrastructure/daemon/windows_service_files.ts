@@ -20,6 +20,7 @@
 import { join } from "@std/path/windows";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import {
+  ALLOW_TYPES,
   isTrustedOwner,
   parseSddl,
   SID_ADMINISTRATORS,
@@ -142,7 +143,13 @@ export class ServiceFolders {
   }
 
   private parentsOf(folder: string): string[] {
-    if (!folder.toLowerCase().startsWith(this.root.toLowerCase())) {
+    const root = this.root.toLowerCase();
+    const under = folder.toLowerCase();
+    if (
+      !under.startsWith(root) ||
+      (under.length > root.length && !root.endsWith("\\") &&
+        under[root.length] !== "\\")
+    ) {
       throw markErrorPaths(new Error(`${folder} is not under ${this.root}`), [
         folder,
         this.root,
@@ -226,14 +233,16 @@ export class ServiceFolders {
     }
     const sd = parseSddl(this.deps.readSddl(folder));
     const stray = sd.aces.find((ace) =>
-      ace.type === "A" && ace.sid !== SID_SYSTEM &&
+      ALLOW_TYPES.has(ace.type) && ace.sid !== SID_SYSTEM &&
       ace.sid !== SID_ADMINISTRATORS
     );
     if (!isTrustedOwner(sd.owner) || stray !== undefined) {
       throw markErrorPaths(
         new UserError(
-          `${folder} still grants access to ${
-            stray?.sid ?? sd.owner ?? "an unknown account"
+          `${folder} ${
+            stray !== undefined
+              ? `still grants access to ${stray.sid}`
+              : `is owned by ${sd.owner ?? "an unknown account"}`
           } after it was restricted to SYSTEM and Administrators. Remove the folder from an elevated shell and run enable again.`,
         ),
         [folder],

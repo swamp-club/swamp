@@ -329,6 +329,7 @@ Deno.test("enableHostDaemon: a Windows service judges the dirs by their permissi
     });
     assertEquals(user, "LocalSystem");
     assertStringIncludes(warnings[0], "run code as SYSTEM");
+    assertStringIncludes(warnings[1], "elevated or not, can act as SYSTEM");
     assertEquals(asked.includes("/usr/local/bin/swamp"), true);
   });
 });

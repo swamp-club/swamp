@@ -188,13 +188,14 @@ Deno.test("WindowsServiceDaemon.uninstall: with nothing installed, succeeds with
   assertEquals(scm.services.size, 0);
 });
 
-Deno.test("WindowsServiceDaemon.uninstall: files left without a service still need elevation to remove", async () => {
+Deno.test("WindowsServiceDaemon.uninstall: files left by an earlier install do not make a disable with no service need elevation", async () => {
   await using dir = await makeTempDaemonDir();
   const { deps, state } = setup(dir.path);
   await Deno.mkdir(join(dir.path, "serve"));
+  await Deno.writeTextFile(join(dir.path, "serve", "serve.log"), "");
   state.elevated = false;
   const daemon = new WindowsServiceDaemon("serve", "Swamp serve daemon", deps);
-  await assertRejects(() => daemon.uninstall(), UserError, "elevated shell");
+  await daemon.uninstall();
 });
 
 Deno.test("WindowsServiceDaemon.install: an image path it cannot write leaves the running service alone", async () => {

@@ -244,8 +244,8 @@ export class WindowsServiceDaemon {
   async uninstall(): Promise<void> {
     let status = this.query();
     if (!this.deps.isElevated()) {
-      // querying needs no elevation, so a disable with nothing to remove succeeds for anyone
-      if (status === undefined && !await this.mayHaveFiles()) return;
+      // files left in the locked folder are only for an elevated disable to remove
+      if (status === undefined) return;
       throw elevationError("Disabling");
     }
     if (status !== undefined && status.state !== ServiceState.stopped) {
@@ -292,15 +292,6 @@ export class WindowsServiceDaemon {
           );
         }
       }
-    }
-  }
-
-  private async mayHaveFiles(): Promise<boolean> {
-    try {
-      await Deno.lstat(this.files.dir);
-      return true;
-    } catch (error) {
-      return !(error instanceof Deno.errors.NotFound);
     }
   }
 

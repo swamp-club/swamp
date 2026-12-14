@@ -320,6 +320,11 @@ export async function enableHostDaemon(
       }.`,
     );
   }
+  if (system && windows) {
+    warnings.push(
+      `The service runs as SYSTEM what your own account can change in ${dataDir}, ${configDir} and the workspaces, so any program you run, elevated or not, can act as SYSTEM through them.`,
+    );
+  }
   if (input.os === "darwin") {
     warnings.push(
       `launchd kills the host ${LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS} s after asking it to stop, so a workspace whose runs take longer to drain is cut short.`,

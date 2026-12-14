@@ -57,12 +57,12 @@ Deno.test("parseSddl: resolves aliases and keeps inheritance flags", () => {
   ]);
 });
 
-Deno.test("parseSddl: reads a full owner SID and ignores the SACL", () => {
+Deno.test("parseSddl: reads a full owner SID, and an audit entry grants nothing", () => {
   const sd = parseSddl(
     `O:${SID_TRUSTED_INSTALLER}D:(A;;FA;;;SY)S:(AU;SA;FA;;;WD)`,
   );
   assertEquals(sd.owner, SID_TRUSTED_INSTALLER);
-  assertEquals(sd.aces.length, 1);
+  assertEquals(untrustedWriteGrant(sd, "contents"), undefined);
 });
 
 Deno.test("parseSddlRights: reads hex and letter codes, and reads an unknown code as every right", () => {
@@ -190,4 +190,24 @@ Deno.test("inheritedByNewFolder: a folder made in C:\\ is changeable by every si
     ),
     undefined,
   );
+});
+
+Deno.test("parseSddl: a NULL DACL, or none, reads as everyone with every right", () => {
+  for (
+    const sddl of [
+      "O:BAD:NO_ACCESS_CONTROL",
+      "O:BAD:PNO_ACCESS_CONTROL",
+      "O:BA",
+    ]
+  ) {
+    const grant = untrustedWriteGrant(parseSddl(sddl), "ancestor");
+    assertEquals(grant?.sid, "S-1-1-0", sddl);
+  }
+});
+
+Deno.test("parseSddl: an S: inside a conditional ACE does not end the DACL", () => {
+  const sd = parseSddl(
+    'O:BAD:(A;;FA;;;BA)(XA;;FA;;;WD;(@User.Title == "BOSS:"))(A;;FA;;;AU)',
+  );
+  assertEquals(sd.aces.map((ace) => ace.sid).at(-1), "S-1-5-11");
 });

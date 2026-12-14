@@ -181,3 +181,35 @@ Deno.test("WindowsAdminOnlyPaths: an entry whose attributes cannot be read is sh
     reason: "cannot be checked",
   });
 });
+
+Deno.test("WindowsAdminOnlyPaths: a folder not made yet is shared when another user may add folders where it would go", async () => {
+  const paths = new WindowsAdminOnlyPaths(deps({
+    "C:\\": { sddl: DRIVE_ROOT_SDDL, dir: true },
+    "C:\\data": {
+      sddl: "O:BAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x1200ad;;;BU)",
+      dir: true,
+    },
+  }));
+  const shared = await paths.findShared("C:\\data\\swamp-state");
+  assertEquals(shared?.path, "C:\\data");
+  assertStringIncludes(shared!.reason, "S-1-5-32-545");
+});
+
+Deno.test("WindowsAdminOnlyPaths: a folder that cannot be listed or checked is shared, not an error", async () => {
+  const unlistable = new WindowsAdminOnlyPaths({
+    ...deps(PROFILE),
+    entries: () => Promise.reject(new Deno.errors.PermissionDenied("denied")),
+  });
+  assertEquals(
+    await unlistable.findSharedInside("C:\\Users\\admin\\.swamp"),
+    { path: "C:\\Users\\admin\\.swamp", reason: "cannot be checked" },
+  );
+  const unstattable = new WindowsAdminOnlyPaths({
+    ...deps(PROFILE),
+    exists: () => Promise.reject(new Deno.errors.PermissionDenied("denied")),
+  });
+  assertEquals(
+    (await unstattable.findShared("C:\\Users\\admin\\.swamp"))?.reason,
+    "cannot be checked",
+  );
+});

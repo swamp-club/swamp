@@ -58,20 +58,34 @@ export class WindowsAdminOnlyPaths {
   async findShared(path: string, hops = 0): Promise<SharedPath | null> {
     const ancestors: string[] = [];
     for (const folder of ancestorFolders(path)) {
-      if (await this.deps.exists(folder)) ancestors.push(folder);
+      const exists = await this.exists(folder);
+      if (typeof exists === "object") return exists;
+      if (exists) ancestors.push(folder);
     }
     for (const folder of ancestors) {
       const shared = this.judge(folder, "ancestor");
       if (shared !== null) return shared;
     }
-    if (!await this.deps.exists(path)) {
-      // a folder made later takes its permissions from the nearest one above
+    const exists = await this.exists(path);
+    if (typeof exists === "object") return exists;
+    if (!exists) {
       const nearest = ancestors[0];
       if (nearest === undefined) return null;
+      // a folder made later takes its permissions from the nearest one above,
+      // and whoever can add to that one could make it first
       return this.judgeInherited(nearest, path) ??
+        this.judge(nearest, "contents") ??
         await this.followLink(nearest, hops);
     }
     return this.judge(path, "contents") ?? await this.followLink(path, hops);
+  }
+
+  private async exists(path: string): Promise<boolean | SharedPath> {
+    try {
+      return await this.deps.exists(path);
+    } catch {
+      return { path, reason: "cannot be checked" };
+    }
   }
 
   private async followLink(
@@ -122,12 +136,18 @@ export class WindowsAdminOnlyPaths {
   /** findShared, and everything inside; a link is judged by its target */
   async findSharedInside(folder: string): Promise<SharedPath | null> {
     const top = await this.findShared(folder);
-    if (top !== null || !await this.deps.exists(folder)) return top;
+    if (top !== null || await this.exists(folder) !== true) return top;
     const pending = [folder];
     for (let dir = pending.pop(); dir !== undefined; dir = pending.pop()) {
       if (this.#checked.has(dir)) continue;
       this.#checked.add(dir);
-      for (const { path, isDirectory } of await this.deps.entries(dir)) {
+      let entries: { path: string; isDirectory: boolean }[];
+      try {
+        entries = await this.deps.entries(dir);
+      } catch {
+        return { path: dir, reason: "cannot be checked" };
+      }
+      for (const { path, isDirectory } of entries) {
         const link = this.isLink(path);
         if (typeof link === "object") return link;
         if (link) {

@@ -233,7 +233,7 @@ Deno.test("renderHostDaemonEnabled: json mode carries every field", () => {
 
 Deno.test("renderHostDaemonEnabled: log mode names whose workspaces a system-wide host serves", () => {
   const output = stripAnsiCode(
-    captureLogs(() => renderHostDaemonEnabled(hostEnabled, "log")),
+    captureLogs(() => renderHostDaemonEnabled(hostEnabled, "log", "linux")),
   );
   assertStringIncludes(output, `Host daemon enabled as ${SYSTEM_LABEL}`);
   assertStringIncludes(output, "root's workspaces");

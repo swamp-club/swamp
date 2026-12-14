@@ -473,7 +473,11 @@ Deno.test("resolveDaemonCacheDir: leaves a Windows service's cache for the servi
     );
     await assertRejects(() => Deno.stat(dir), Deno.errors.NotFound);
   } finally {
-    await Deno.remove(parent, { recursive: true }).catch(() => {});
+    await Deno.remove(parent, { recursive: true }).catch(
+      Deno.build.os === "windows" ? () => {} : (e) => {
+        throw e;
+      },
+    );
   }
 });
 

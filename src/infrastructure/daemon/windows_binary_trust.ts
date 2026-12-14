@@ -155,16 +155,27 @@ function splitFlags(field: string): string[] {
   return flags;
 }
 
-/** reads the owner and the DACL; a SACL or group, if present, is skipped */
+// a NULL DACL, or none, lets everyone do anything
+const EVERYONE_ALL: SddlAce = {
+  type: "A",
+  flags: [],
+  mask: 0xffffffff,
+  sid: "S-1-1-0",
+};
+
+/** reads the owner and the DACL, the only parts readOwnerAndDaclSddl asks for */
 export function parseSddl(sddl: string): SecurityDescriptor {
-  const owner = /O:([A-Z]{2}|S-[0-9-]+)/.exec(sddl)?.[1];
+  const owner = /^O:([A-Z]{2}|S-[0-9-]+)/.exec(sddl)?.[1];
   const daclStart = sddl.indexOf("D:");
+  const firstAce = sddl.indexOf("(", daclStart);
+  const daclFlags = daclStart < 0
+    ? undefined
+    : sddl.slice(daclStart + 2, firstAce < 0 ? undefined : firstAce);
   const aces: SddlAce[] = [];
-  if (daclStart >= 0) {
-    // a SID is written S-, so S: can only start the SACL
-    const saclStart = sddl.indexOf("S:", daclStart);
-    const dacl = sddl.slice(daclStart, saclStart >= 0 ? saclStart : undefined);
-    for (const match of dacl.matchAll(/\(([^)]*)\)/g)) {
+  if (daclFlags === undefined || daclFlags.includes("NO_ACCESS_CONTROL")) {
+    aces.push(EVERYONE_ALL);
+  } else {
+    for (const match of sddl.slice(daclStart).matchAll(/\(([^)]*)\)/g)) {
       const fields = match[1].split(";");
       if (fields.length < 6) continue;
       aces.push({
@@ -186,7 +197,12 @@ export function isTrustedOwner(sid: string | undefined): boolean {
 }
 
 // callback and object allows grant access as plain ones do when their condition holds
-const ALLOW_TYPES: ReadonlySet<string> = new Set(["A", "XA", "ZA", "OA"]);
+export const ALLOW_TYPES: ReadonlySet<string> = new Set([
+  "A",
+  "XA",
+  "ZA",
+  "OA",
+]);
 
 /** allow ACEs that apply to the object itself; inherit-only ones reach only its children */
 function effectiveAllows(sd: SecurityDescriptor): SddlAce[] {

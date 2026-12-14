@@ -227,3 +227,23 @@ Deno.test("ServiceFolders.assertRecreatable: refuses a link inside the daemon fo
     `${DAEMONS}\\worker`,
   );
 });
+
+Deno.test("ServiceFolders.recreate: a callback allow left after the lock also counts", async () => {
+  const fake = new FakeFolders();
+  fake.strayAfterLock = "(XA;OICI;FA;;;AU;(WIN://x == 1))";
+  const error = await assertRejects(
+    () => new ServiceFolders(ROOT, fake.deps()).recreate(SERVE),
+    UserError,
+  );
+  assertStringIncludes(error.message, "still grants access to S-1-5-11");
+});
+
+Deno.test("ServiceFolders.recreate: a folder whose name only starts like the root is not under it", async () => {
+  const fake = new FakeFolders();
+  await assertRejects(() =>
+    new ServiceFolders(ROOT, fake.deps()).recreate(
+      "C:\\ProgramData\\swampX\\daemons\\serve",
+    )
+  );
+  assertEquals(fake.log, []);
+});
