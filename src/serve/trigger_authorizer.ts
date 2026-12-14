@@ -24,6 +24,13 @@ import type {
 import type { PolicySnapshotLoader } from "../domain/access/policy_snapshot_loader.ts";
 import type { Principal } from "../domain/access/principal.ts";
 import type { AuthMode } from "../domain/access/serve_auth_config.ts";
+import type { Action } from "../domain/access/action.ts";
+import type { DefinitionLookupResult } from "../domain/models/model_lookup.ts";
+import {
+  behaviorRunResource,
+  methodRunCheck,
+} from "./handlers/method_run_authorization.ts";
+import { isAdminOnlyModelType } from "./handlers/shared.ts";
 import type { WorkflowRepository } from "../domain/workflows/repositories.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import type { Workflow } from "../domain/workflows/workflow.ts";
@@ -91,78 +98,189 @@ export function createTriggerAuthorizer(
         ? workflowAccessFields({ name: workflow.name, tags: workflow.tags })
         : { name: configured },
     };
-    const refuse = (reason: string, decision: AccessDecision | null) => ({
-      allowed: false,
+    const outcome = decideServiceRun(
+      deps,
+      principal,
+      "run",
+      resource,
+      lookupError,
+    );
+    if (outcome.failure?.stage === "lookup") {
+      logger.error(
+        "Looking up {workflow} failed, refusing the run: {error}",
+        { workflow: configured, error: outcome.failure.message },
+      );
+    } else if (outcome.failure?.stage === "decide") {
+      logger.error(
+        "Authorizing {workflow} failed, refusing the run: {error}",
+        { workflow: workflowIdOrName, error: outcome.failure.message },
+      );
+    }
+    return {
+      allowed: outcome.allowed,
       workflowIdOrName,
       workflowId,
       resource,
-      decision,
-      reason,
+      decision: outcome.decision,
+      ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+    };
+  };
+}
+
+interface ServiceRunOutcome {
+  readonly allowed: boolean;
+  readonly decision: AccessDecision | null;
+  readonly reason?: string;
+  readonly failure?: { stage: "lookup" | "decide"; message: string };
+}
+
+// the one decision a service-started run gets, for a workflow or a behavior:
+// authMode none allows, a lookup error refuses, and otherwise current policy
+// decides, falling back to admin on access as a person's request does
+function decideServiceRun(
+  deps: Pick<TriggerAuthorizerDeps, "authMode" | "policySnapshotLoader">,
+  principal: Principal,
+  action: Action,
+  resource: AccessResource,
+  lookupError: string | undefined,
+): ServiceRunOutcome {
+  const refuse = (
+    reason: string,
+    decision: AccessDecision | null,
+    failure?: ServiceRunOutcome["failure"],
+  ): ServiceRunOutcome => ({
+    allowed: false,
+    decision,
+    reason,
+    ...(failure === undefined ? {} : { failure }),
+  });
+  if (deps.authMode === "none") return { allowed: true, decision: null };
+  if (lookupError !== undefined) {
+    return refuse(`authorization_error: ${lookupError}`, null, {
+      stage: "lookup",
+      message: lookupError,
     });
+  }
+  const loader = deps.policySnapshotLoader;
+  if (!loader) {
+    return refuse(
+      "authorization is enabled but no policy snapshot is loaded",
+      null,
+    );
+  }
+  try {
+    const accessPrincipal = {
+      principal,
+      collectives: [],
+      groups: [],
+      client: undefined,
+      delegation: undefined,
+    };
+    const decision = loader.decisionService.decide(
+      accessPrincipal,
+      action,
+      resource,
+    );
+    if (decision) {
+      return decision.effect === "allow"
+        ? { allowed: true, decision }
+        : refuse(`denied by grant ${decision.grantId}`, decision);
+    }
+    const admin = loader.decisionService.decide(
+      accessPrincipal,
+      "admin",
+      { kind: "access", name: "*", fields: {} },
+    );
+    return admin?.effect === "allow"
+      ? { allowed: true, decision: admin }
+      : refuse("no grant allows it", null);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return refuse(`authorization_error: ${message}`, null, {
+      stage: "decide",
+      message,
+    });
+  }
+}
 
-    if (deps.authMode === "none") {
-      return {
-        allowed: true,
-        workflowIdOrName,
-        workflowId,
-        resource,
-        decision: null,
-      };
-    }
-    if (lookupError !== undefined) {
-      logger.error(
-        "Looking up {workflow} failed, refusing the run: {error}",
-        { workflow: configured, error: lookupError },
-      );
-      return refuse(`authorization_error: ${lookupError}`, null);
-    }
-    const loader = deps.policySnapshotLoader;
-    if (!loader) {
-      return refuse(
-        "authorization is enabled but no policy snapshot is loaded",
-        null,
-      );
-    }
+export interface BehaviorRunAuthorization {
+  readonly allowed: boolean;
+  readonly behaviorIdOrName: string;
+  readonly behaviorId?: string;
+  readonly action: Action;
+  readonly resource: AccessResource;
+  readonly decision: AccessDecision | null;
+  readonly reason?: string;
+}
 
+/**
+ * Decides whether a service principal may run a behavior's method. Never
+ * throws: an internal failure is a denial carrying its reason.
+ */
+export type BehaviorRunAuthorizer = (
+  principal: Principal,
+  behaviorIdOrName: string,
+  methodName: string,
+) => Promise<BehaviorRunAuthorization>;
+
+export interface BehaviorRunAuthorizerDeps {
+  readonly authMode: AuthMode;
+  readonly policySnapshotLoader?: Pick<PolicySnapshotLoader, "decisionService">;
+  readonly findBehavior: (
+    idOrName: string,
+  ) => Promise<DefinitionLookupResult | null>;
+  readonly restrictedModelTypes: readonly string[];
+}
+
+/**
+ * judges the run on the action and resource a person running the method
+ * through serve is judged on, from the same functions, so the two never differ
+ */
+export function createBehaviorRunAuthorizer(
+  deps: BehaviorRunAuthorizerDeps,
+): BehaviorRunAuthorizer {
+  return async (principal, behaviorIdOrName, methodName) => {
+    let definition: DefinitionLookupResult | null = null;
+    let lookupError: string | undefined;
     try {
-      const accessPrincipal = {
-        principal,
-        collectives: [],
-        groups: [],
-        client: undefined,
-        delegation: undefined,
-      };
-      const decision = loader.decisionService.decide(
-        accessPrincipal,
-        "run",
-        resource,
-      );
-      if (decision) {
-        return decision.effect === "allow"
-          ? { allowed: true, workflowIdOrName, workflowId, resource, decision }
-          : refuse(`denied by grant ${decision.grantId}`, decision);
-      }
-      const admin = loader.decisionService.decide(
-        accessPrincipal,
-        "admin",
-        { kind: "access", name: "*", fields: {} },
-      );
-      return admin?.effect === "allow"
-        ? {
-          allowed: true,
-          workflowIdOrName,
-          workflowId,
-          resource,
-          decision: admin,
-        }
-        : refuse("no grant allows it", null);
+      definition = await deps.findBehavior(behaviorIdOrName);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      logger.error(
-        "Authorizing {workflow} failed, refusing the run: {error}",
-        { workflow: workflowIdOrName, error: message },
-      );
-      return refuse(`authorization_error: ${message}`, null);
+      lookupError = error instanceof Error ? error.message : String(error);
     }
+    const check = methodRunCheck(
+      behaviorRunResource(definition, behaviorIdOrName, methodName),
+      isAdminOnlyModelType(
+        undefined,
+        definition?.type.normalized,
+        deps.restrictedModelTypes,
+      ),
+    );
+    const outcome = decideServiceRun(
+      deps,
+      principal,
+      check.action,
+      check.resource,
+      lookupError,
+    );
+    if (outcome.failure?.stage === "lookup") {
+      logger.error(
+        "Looking up behavior {behavior} failed, refusing the run: {error}",
+        { behavior: behaviorIdOrName, error: outcome.failure.message },
+      );
+    } else if (outcome.failure?.stage === "decide") {
+      logger.error(
+        "Authorizing behavior {behavior} failed, refusing the run: {error}",
+        { behavior: behaviorIdOrName, error: outcome.failure.message },
+      );
+    }
+    return {
+      allowed: outcome.allowed,
+      behaviorIdOrName,
+      ...(definition ? { behaviorId: definition.definition.id } : {}),
+      action: check.action,
+      resource: check.resource,
+      decision: outcome.decision,
+      ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
+    };
   };
 }

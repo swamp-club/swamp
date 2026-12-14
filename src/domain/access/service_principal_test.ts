@@ -22,6 +22,7 @@ import { parsePrincipal, principalToString } from "./principal.ts";
 import {
   assertAuthenticatablePrincipal,
   isServicePrincipal,
+  LIFECYCLE_TIMER_PRINCIPAL,
   parseCredentialPrincipal,
   SCHEDULER_PRINCIPAL,
   WEBHOOK_PRINCIPAL,
@@ -77,4 +78,22 @@ Deno.test("parseCredentialPrincipal: parse errors name only user and worker", ()
     kind: "worker",
     id: "build-1",
   });
+});
+
+Deno.test("LIFECYCLE_TIMER_PRINCIPAL: renders as service:lifecycle-timer and can hold no credential", () => {
+  assertEquals(
+    principalToString(LIFECYCLE_TIMER_PRINCIPAL),
+    "service:lifecycle-timer",
+  );
+  assertEquals(isServicePrincipal(LIFECYCLE_TIMER_PRINCIPAL), true);
+  assertThrows(
+    () => assertAuthenticatablePrincipal(LIFECYCLE_TIMER_PRINCIPAL),
+    Error,
+    "cannot hold a credential",
+  );
+  assertThrows(
+    () => parseCredentialPrincipal("service:lifecycle-timer"),
+    Error,
+    "cannot hold a credential",
+  );
 });

@@ -25,6 +25,7 @@ import {
 } from "../domain/access/grant_based_access_decision_service.ts";
 import { PolicySnapshot } from "../domain/access/policy_snapshot.ts";
 import {
+  LIFECYCLE_TIMER_PRINCIPAL,
   SCHEDULER_PRINCIPAL,
   WEBHOOK_PRINCIPAL,
 } from "../domain/access/service_principal.ts";
@@ -32,7 +33,10 @@ import type { WorkflowRepository } from "../domain/workflows/repositories.ts";
 import { Workflow } from "../domain/workflows/workflow.ts";
 import type { WorkflowId } from "../domain/workflows/workflow_id.ts";
 import { createConditionEvaluator } from "../domain/access/policy_snapshot_loader.ts";
-import { createTriggerAuthorizer } from "./trigger_authorizer.ts";
+import {
+  createBehaviorRunAuthorizer,
+  createTriggerAuthorizer,
+} from "./trigger_authorizer.ts";
 
 function repoWith(workflows: Workflow[]): WorkflowRepository {
   return {
@@ -246,4 +250,69 @@ Deno.test("createTriggerAuthorizer: reports the id of the workflow it decided on
     (await authorize(WEBHOOK_PRINCIPAL, "missing")).workflowId,
     undefined,
   );
+});
+
+Deno.test("createBehaviorRunAuthorizer: auth mode none allows, even when the lookup fails", async () => {
+  const authorize = createBehaviorRunAuthorizer({
+    authMode: "none",
+    findBehavior: () => Promise.reject(new Error("repo offline")),
+    restrictedModelTypes: [],
+  });
+  const result = await authorize(
+    LIFECYCLE_TIMER_PRINCIPAL,
+    "change-1",
+    "escalate",
+  );
+  assertEquals(result.allowed, true);
+  assertEquals(result.decision, null);
+});
+
+Deno.test("createBehaviorRunAuthorizer: a lookup error refuses with its reason", async () => {
+  const authorize = createBehaviorRunAuthorizer({
+    authMode: "token",
+    policySnapshotLoader: loaderWith([]),
+    findBehavior: () => Promise.reject(new Error("repo offline")),
+    restrictedModelTypes: [],
+  });
+  const result = await authorize(
+    LIFECYCLE_TIMER_PRINCIPAL,
+    "change-1",
+    "escalate",
+  );
+  assertEquals(result.allowed, false);
+  assertEquals(result.reason, "authorization_error: repo offline");
+});
+
+Deno.test("createBehaviorRunAuthorizer: with authorization on and no policy loaded, refuses", async () => {
+  const authorize = createBehaviorRunAuthorizer({
+    authMode: "token",
+    findBehavior: () => Promise.resolve(null),
+    restrictedModelTypes: [],
+  });
+  const result = await authorize(
+    LIFECYCLE_TIMER_PRINCIPAL,
+    "change-1",
+    "escalate",
+  );
+  assertEquals(result.allowed, false);
+  assertStringIncludes(result.reason ?? "", "no policy snapshot");
+});
+
+Deno.test("createBehaviorRunAuthorizer: the service default covers workflows only, so a timer needs a grant", async () => {
+  const authorize = createBehaviorRunAuthorizer({
+    authMode: "token",
+    policySnapshotLoader: loaderWith([]),
+    findBehavior: () => Promise.resolve(null),
+    restrictedModelTypes: [],
+  });
+  const result = await authorize(
+    LIFECYCLE_TIMER_PRINCIPAL,
+    "change-1",
+    "escalate",
+  );
+  assertEquals(result.allowed, false);
+  assertEquals(result.action, "run");
+  assertEquals(result.resource.kind, "model");
+  assertEquals(result.resource.fields?.methodName, "escalate");
+  assertEquals(result.reason, "no grant allows it");
 });
