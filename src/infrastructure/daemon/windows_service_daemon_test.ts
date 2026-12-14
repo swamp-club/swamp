@@ -25,151 +25,19 @@ import {
 } from "@std/assert";
 import { join } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
-import type {
-  ServiceControlManager,
-  ServiceDefinition,
-} from "./windows_scm.ts";
 import {
-  ScmError,
   SERVICE_CONTROL_RESTART_CHILD,
   ServiceControl,
-  type ServiceProcessStatus,
   ServiceState,
 } from "./windows_scm_structs.ts";
 import {
   stopAllowanceMs,
   WindowsServiceDaemon,
-  type WindowsServiceDaemonDeps,
 } from "./windows_service_daemon.ts";
 import type { DaemonLaunch } from "./windows_task_daemon.ts";
 import { makeTempDaemonDir } from "./windows_task_daemon_test_helpers.ts";
+import { setup } from "./windows_service_daemon_test_helpers.ts";
 import { renderSupervisorPidRecord } from "./windows_supervisor_spec.ts";
-
-type StopBehavior = "honors-stop" | "ignores-stop" | "unkillable";
-
-class FakeScm implements ServiceControlManager {
-  readonly services = new Map<
-    string,
-    { definition: ServiceDefinition; state: number; processId: number }
-  >();
-  readonly calls: string[] = [];
-  readonly refuse = new Map<string, number>();
-  stopBehavior: StopBehavior = "honors-stop";
-  private nextPid = 700;
-
-  private check(operation: string): void {
-    const code = this.refuse.get(operation);
-    if (code !== undefined) throw new ScmError(operation, code);
-  }
-
-  query(name: string): ServiceProcessStatus | undefined {
-    this.check("query");
-    const service = this.services.get(name);
-    if (service === undefined) return undefined;
-    return {
-      state: service.state,
-      processId: service.processId,
-      win32ExitCode: 0,
-      serviceExitCode: 0,
-    };
-  }
-
-  create(definition: ServiceDefinition): void {
-    this.calls.push(`create ${definition.name}`);
-    this.check("create");
-    if (this.services.has(definition.name)) {
-      throw new ScmError("CreateServiceW", 1073);
-    }
-    this.services.set(definition.name, {
-      definition,
-      state: ServiceState.stopped,
-      processId: 0,
-    });
-  }
-
-  start(name: string): void {
-    this.calls.push(`start ${name}`);
-    this.check("start");
-    const service = this.services.get(name)!;
-    service.state = ServiceState.running;
-    service.processId = this.nextPid++;
-  }
-
-  control(name: string, control: number): void {
-    this.calls.push(`control ${name} ${control}`);
-    this.check(`control ${control}`);
-    const service = this.services.get(name);
-    if (service === undefined) throw new ScmError("OpenServiceW", 1060);
-    if (
-      control === ServiceControl.stop && this.stopBehavior === "honors-stop"
-    ) {
-      service.state = ServiceState.stopped;
-      service.processId = 0;
-    }
-  }
-
-  remove(name: string): void {
-    this.calls.push(`remove ${name}`);
-    this.check("remove");
-    this.services.delete(name);
-  }
-
-  kill(pid: number): void {
-    if (this.stopBehavior === "unkillable") throw new Error("access denied");
-    for (const service of this.services.values()) {
-      if (service.processId === pid) {
-        service.state = ServiceState.stopped;
-        service.processId = 0;
-      }
-    }
-  }
-}
-
-function setup(baseDir: string) {
-  const scm = new FakeScm();
-  const processes = new Map<number, string>();
-  let clock = 0;
-  const state = {
-    elevated: true,
-    trusted: true,
-    unsafeFolder: false,
-    recreated: [] as string[],
-  };
-  const deps: WindowsServiceDaemonDeps = {
-    scm,
-    isElevated: () => state.elevated,
-    binaryTrust: (binaryPath) =>
-      state.trusted ? { trusted: true } : {
-        trusted: false,
-        path: binaryPath,
-        reason: "grant",
-        sid: "S-1-5-11",
-        mask: 0x2,
-      },
-    baseDir: () => baseDir,
-    folders: () => ({
-      assertRecreatable: () =>
-        state.unsafeFolder
-          ? Promise.reject(new UserError("a link in the daemon folder"))
-          : Promise.resolve(),
-      recreate: async (folder) => {
-        state.recreated.push(folder);
-        await Deno.remove(folder, { recursive: true }).catch(() => {});
-        await Deno.mkdir(folder, { recursive: true });
-      },
-      keep: (folder) => Deno.mkdir(folder, { recursive: true }),
-      assertSafe: () => Promise.resolve(),
-    }),
-    processStart: (pid) => processes.get(pid),
-    kill: (pid) => scm.kill(pid),
-    sleep: (ms) => {
-      clock += ms;
-      return Promise.resolve();
-    },
-    now: () => clock,
-  };
-  return { scm, deps, state, processes };
-}
 
 const launch: DaemonLaunch = {
   binaryPath: "C:\\Program Files\\swamp\\swamp.exe",

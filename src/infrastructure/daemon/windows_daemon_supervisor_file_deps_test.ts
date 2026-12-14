@@ -134,6 +134,29 @@ Deno.test("fileSupervisorDeps: the task's console ending is taken as a stop", as
   }
 });
 
+Deno.test("fileSupervisorDeps: a service, which has no console, watches no parent but still takes request files", async () => {
+  await using dir = await makeTempDaemonDir();
+  const asked: number[] = [];
+  const { paths, log, deps } = await setUp(dir.path, {
+    parentPid: undefined,
+    processStart: (pid) => {
+      asked.push(pid);
+      return undefined;
+    },
+  });
+  await using _ = log;
+  const { seen, requests } = recorder();
+  const unwatch = deps.watch(requests);
+  try {
+    await Deno.writeTextFile(paths.restartRequestPath, "");
+    await waitFor(() => seen.includes("restart"), "the restart request");
+    assertEquals(seen, ["restart"]);
+    assertEquals(asked, []);
+  } finally {
+    unwatch();
+  }
+});
+
 Deno.test("fileSupervisorDeps: the session's stop event stops the supervisor, and unwatching stops listening", async () => {
   await using dir = await makeTempDaemonDir();
   let handler: (() => void) | undefined;
