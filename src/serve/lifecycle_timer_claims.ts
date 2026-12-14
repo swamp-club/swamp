@@ -59,23 +59,44 @@ export async function claimTimerFire(
   return written ? "claimed" : "lost";
 }
 
+export function timerFireAnchorOf(
+  key: string,
+): { behaviorId: string; version: number } | undefined {
+  if (!key.startsWith(TIMER_FIRES_PREFIX)) return undefined;
+  const parts = key.slice(TIMER_FIRES_PREFIX.length).split("/");
+  if (parts.length !== 3) return undefined;
+  const version = Number(parts[2]);
+  if (!Number.isInteger(version)) return undefined;
+  return { behaviorId: parts[0], version };
+}
+
 /**
  * deletes timer claims older than the fire-claim TTL, aged by their claimedAt
  * since the key holds no time; an unreadable claim is deleted, as a fire record
- * whose time does not parse is
+ * whose time does not parse is. With superseded, a claim is kept unless it also
+ * answers true: a failed firing's claim must outlive any TTL while its anchor
+ * is current, or the next tick would fire it again
  */
 export async function reapTimerFires(
   store: Pick<ControlPlaneStore, "list" | "get" | "delete">,
   now: Date = new Date(),
+  superseded?: (behaviorId: string, version: number) => boolean,
 ): Promise<number> {
   const cutoff = now.getTime() - FIRE_CLAIM_TTL_MS;
   let reaped = 0;
   for (const key of await store.list(TIMER_FIRES_PREFIX)) {
     const claimedAt = await claimTime(store, key);
-    if (claimedAt === undefined || claimedAt < cutoff) {
-      await store.delete(key);
-      reaped++;
+    if (claimedAt !== undefined && claimedAt >= cutoff) continue;
+    if (superseded !== undefined) {
+      const anchor = timerFireAnchorOf(key);
+      if (
+        anchor !== undefined && !superseded(anchor.behaviorId, anchor.version)
+      ) {
+        continue;
+      }
     }
+    await store.delete(key);
+    reaped++;
   }
   return reaped;
 }

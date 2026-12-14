@@ -28,6 +28,7 @@ import type {
   AccessResource,
 } from "./access_decision_service.ts";
 import { adminFallbackDecision } from "./access_decision_service.ts";
+import { lifecycleTimerDefault } from "./lifecycle_timer_default_grant.ts";
 import type { Action } from "./action.ts";
 import { clientConditionValue, integrationOfClient } from "./client.ts";
 import type { IntegrationLookup } from "./integration_directory.ts";
@@ -300,8 +301,9 @@ export const SERVICE_TRIGGER_DEFAULT_GRANT_ID =
   "builtin:service-trigger-default";
 
 /**
- * a service principal may run a workflow unless a deny matches; it covers no
- * other action or kind, so it never implies approve or signal
+ * a service principal may run a workflow unless a deny matches; beyond that
+ * only service:lifecycle-timer may run a behavior's method, so neither implies
+ * approve or signal
  */
 function serviceTriggerDefault(
   accessPrincipal: AccessPrincipal,
@@ -312,7 +314,7 @@ function serviceTriggerDefault(
     accessPrincipal.principal.kind !== "service" || action !== "run" ||
     resource.kind !== "workflow"
   ) {
-    return null;
+    return lifecycleTimerDefault(accessPrincipal, action, resource);
   }
   return {
     effect: "allow",

@@ -388,6 +388,58 @@ function recordCollision(
   if (winner !== null) state.losers.delete(winner);
 }
 
+/** like writesAfterDeclaration, through any chain of properties, so model.lifecycle.timers = ... counts */
+function writesThroughDeclaration(source: string, name: string): boolean {
+  const code = stripCommentsAndStrings(source);
+  return new RegExp(
+    `(?<![.\\w$])${name}(?:\\s*(?:\\.\\s*[A-Za-z_$][\\w$]*|\\[[^\\]]*\\]))+\\s*=(?!=)` +
+      `|Object\\.(?:assign|defineProperty|defineProperties)\\(\\s*${name}\\b`,
+  ).test(code);
+}
+
+function objectShapeAt(
+  source: string,
+  code: string,
+  open: number,
+): { keys: string[]; opaque: boolean } {
+  const keys: string[] = [];
+  let depth = 0;
+  let expectKey = false;
+  let opaque = false;
+  for (let i = open; i < code.length; i++) {
+    const c = code[i];
+    if (depth === 1 && expectKey && (c === "[" || c === ".")) opaque = true;
+    if (c === "{" || c === "[" || c === "(") {
+      depth++;
+      if (depth === 1) expectKey = true;
+      continue;
+    }
+    if (c === "}" || c === "]" || c === ")") {
+      depth--;
+      if (depth === 0) break;
+      continue;
+    }
+    if (depth !== 1) continue;
+    if (c === ",") {
+      expectKey = true;
+      continue;
+    }
+    if (!expectKey) continue;
+    // a quoted key is blanked in code, so it is read from the source
+    const quote = source[i];
+    if (/\s/.test(c) && quote !== '"' && quote !== "'") continue;
+    expectKey = false;
+    if (quote === '"' || quote === "'") {
+      const end = source.indexOf(quote, i + 1);
+      if (end !== -1) keys.push(source.slice(i + 1, end));
+      continue;
+    }
+    const name = /^[A-Za-z_$][\w$]*/.exec(code.slice(i));
+    if (name) keys.push(name[0]);
+  }
+  return { keys, opaque };
+}
+
 /** a property write or Object.assign on the export may add keys the literal lacks; an alias is not seen */
 function writesAfterDeclaration(source: string, name: string): boolean {
   const code = stripCommentsAndStrings(source);
@@ -1306,6 +1358,41 @@ export const modelKindAdapter: KindAdapter = {
     declarations: CatalogLifecycleDeclarations,
   ): void {
     modelRegistry.setCatalogLifecycleDeclarations(declarations);
+  },
+
+  recordTimerDeclarations(declarations: CatalogLifecycleDeclarations): void {
+    modelRegistry.setCatalogTimerDeclarations(declarations);
+  },
+
+  declaresTimers(source: string): LifecycleDeclaration {
+    // the export primaryExport reads, as declaresLifecycle chooses it
+    let name = "model";
+    let offset = findExportDeclaration(source, /export\s+const\s+model\s*[=:]/);
+    if (
+      offset === -1 &&
+      !declaresExport(source, /export\s+const\s+extension\s*[=:]/)
+    ) {
+      name = "behavior";
+      offset = findExportDeclaration(
+        source,
+        /export\s+const\s+behavior\s*[=:]/,
+      );
+    }
+    if (offset === -1) return "none";
+    const shape = topLevelObjectShape(source, offset);
+    const written = writesThroughDeclaration(source, name);
+    const lifecycle = shape.keys.find((key) => key.name === "lifecycle");
+    if (lifecycle === undefined) {
+      return shape.opaque || written ? "unknown" : "none";
+    }
+    const code = stripCommentsAndStrings(source);
+    const value = /^\s*:\s*/.exec(code.slice(lifecycle.end));
+    const open = value === null ? -1 : lifecycle.end + value[0].length;
+    // a shorthand, a name, a call or a spread hides the lifecycle's keys
+    if (open === -1 || code[open] !== "{") return "unknown";
+    const inner = objectShapeAt(source, code, open);
+    if (inner.keys.includes("timers")) return "declares";
+    return inner.opaque || shape.opaque || written ? "unknown" : "none";
   },
 
   validateNamespace: validateUserCollective,

@@ -449,8 +449,10 @@ workflow as the resource:
 - `behavior.lifecycle.timer.fire`: a lifecycle timer started a run, as
   `service:lifecycle-timer`, with the behavior as the resource
   (`resourceKind: "model"`). Detail carries `timer`, `in`, `run`,
-  `anchorVersion`, `dueAt`, `lateMs` and `runId`. Proposed; not emitted until
-  timers run under serve.
+  `anchorVersion`, `dueAt`, `lateMs` and `runId`. A firing whose method failed
+  has outcome `failure` and an `errorCode`, and no `runId` when the run reported
+  none. Emitted by the leading serve when `SWAMP_EXPERIMENTAL_LIFECYCLE_TIMERS`
+  is set.
 - `behavior.lifecycle.timer.skipped`: a timer firing did not run. Outcome
   `success` for `reason=stale`, `wrong_state`, `claimed` or `paused`, and
   `failure` for `transition_pending`, `too_late` or `remote_unsupported`,

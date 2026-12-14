@@ -215,6 +215,8 @@ export interface LifecycleDeclarationRow {
   sourceFingerprint: string;
   /** undefined when not read at the row's current fingerprint */
   declaration: LifecycleDeclaration | undefined;
+  /** whether the type's own lifecycle has timers; undefined as declaration is */
+  timers?: LifecycleDeclaration;
 }
 
 function isLifecycleDeclaration(value: string): value is LifecycleDeclaration {
@@ -504,6 +506,16 @@ export class ExtensionCatalogStore {
     if (!hasColumn("lifecycle_declaration_fingerprint")) {
       addColumn(
         "ALTER TABLE bundle_types ADD COLUMN lifecycle_declaration_fingerprint TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!hasColumn("declares_timers")) {
+      addColumn(
+        "ALTER TABLE bundle_types ADD COLUMN declares_timers TEXT NOT NULL DEFAULT ''",
+      );
+    }
+    if (!hasColumn("timers_declaration_fingerprint")) {
+      addColumn(
+        "ALTER TABLE bundle_types ADD COLUMN timers_declaration_fingerprint TEXT NOT NULL DEFAULT ''",
       );
     }
     // a catalog written by an earlier binary has source_modules without the
@@ -1645,7 +1657,8 @@ export class ExtensionCatalogStore {
       `SELECT source_path, attaches_lifecycle, lifecycle_fingerprint,
               lifecycle_targets, kind, state, type_normalized,
               source_fingerprint, declares_lifecycle,
-              lifecycle_declaration_fingerprint
+              lifecycle_declaration_fingerprint, declares_timers,
+              timers_declaration_fingerprint
          FROM bundle_types`,
     ).all() as Array<{
       source_path: string;
@@ -1658,6 +1671,8 @@ export class ExtensionCatalogStore {
       source_fingerprint: string;
       declares_lifecycle: string;
       lifecycle_declaration_fingerprint: string;
+      declares_timers: string;
+      timers_declaration_fingerprint: string;
     }>;
     return {
       attachments: new Map(rows.map((row) => [row.source_path, {
@@ -1677,6 +1692,11 @@ export class ExtensionCatalogStore {
                 row.source_fingerprint &&
               isLifecycleDeclaration(row.declares_lifecycle)
             ? row.declares_lifecycle
+            : undefined,
+          timers: row.source_fingerprint !== "" &&
+              row.timers_declaration_fingerprint === row.source_fingerprint &&
+              isLifecycleDeclaration(row.declares_timers)
+            ? row.declares_timers
             : undefined,
         })),
     };
@@ -1717,6 +1737,18 @@ export class ExtensionCatalogStore {
       targets.length === 0 ? "" : JSON.stringify(targets),
       rawSourcePath,
     );
+  }
+
+  setTimersDeclaration(
+    rawSourcePath: string,
+    declaration: LifecycleDeclaration,
+    fingerprint: string,
+  ): void {
+    this.db.prepare(
+      `UPDATE bundle_types
+          SET declares_timers = ?, timers_declaration_fingerprint = ?
+        WHERE source_path = ?`,
+    ).run(declaration, fingerprint, rawSourcePath);
   }
 
   setLifecycleDeclaration(

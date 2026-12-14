@@ -139,6 +139,11 @@ export interface KindAdapter {
     declarations: CatalogLifecycleDeclarations,
   ): void;
 
+  /** static; unknown when the export or its lifecycle hides its keys */
+  declaresTimers?(source: string): LifecycleDeclaration;
+
+  recordTimerDeclarations?(declarations: CatalogLifecycleDeclarations): void;
+
   /** the catalog's attaching add-ons, replacing those recorded before */
   recordExpectedLifecycleAttachers?(
     attachers: readonly ExpectedLifecycleAttacher[],

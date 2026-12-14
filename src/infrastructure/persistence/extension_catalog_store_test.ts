@@ -3703,3 +3703,27 @@ Deno.test("lifecycleDeclarationSets: declares wins for its type, none is settled
     "@t/unread",
   ]);
 });
+
+Deno.test("ExtensionCatalogStore: a timer declaration is kept apart from the lifecycle declaration, and is not trusted at another fingerprint", () => {
+  using tempDb = makeTempDb();
+  ensureDirSync(dirname(tempDb.path));
+  const store = new ExtensionCatalogStore(tempDb.path);
+  try {
+    const path = "/repo/extensions/models/echo.ts";
+    const timersOf = () =>
+      store.lifecycleCatalogState().declarations.find((r) =>
+        r.sourcePath === path
+      )?.timers;
+    store.upsert(makeRow({ source_fingerprint: "fp-1" }));
+    assertEquals(timersOf(), undefined, "never read");
+    store.setTimersDeclaration(path, "declares", "fp-1");
+    assertEquals(timersOf(), "declares");
+    assertEquals(declarationOf(store, path), undefined, "lifecycle unread");
+    store.setLifecycleDeclaration(path, "declares", "fp-1");
+    assertEquals(timersOf(), "declares");
+    store.upsert(makeRow({ source_fingerprint: "fp-2" }));
+    assertEquals(timersOf(), undefined);
+  } finally {
+    store.close();
+  }
+});

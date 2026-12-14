@@ -43,6 +43,7 @@ const CASES: {
   grants: (behavior: string) => Grant[];
   restricted: boolean;
   allowed: boolean;
+  timerAllowed?: boolean;
 }[] = [
   {
     label: "run on the behavior",
@@ -78,7 +79,13 @@ const CASES: {
     restricted: false,
     allowed: false,
   },
-  { label: "no grants", grants: () => [], restricted: false, allowed: false },
+  {
+    label: "no grants",
+    grants: () => [],
+    restricted: false,
+    allowed: false,
+    timerAllowed: true,
+  },
 ];
 
 function asTimer(grants: Grant[]): Grant[] {
@@ -148,7 +155,7 @@ Deno.test("createBehaviorRunAuthorizer: a timer run is decided as a person runni
         model.name,
       );
       assertEquals(person, c.allowed, `person: ${c.label}`);
-      assertEquals(timer, person, c.label);
+      assertEquals(timer, c.timerAllowed ?? person, c.label);
     }
   }, { scopedType: true });
 });

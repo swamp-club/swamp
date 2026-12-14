@@ -56,6 +56,7 @@ Deno.test("callCount: counts calls, not comments", () => {
 
 const SCOPED = [
   "src/cli/commands/model_method_run.ts",
+  "src/serve/deps.ts",
   "src/serve/handlers/model_handlers.ts",
 ];
 
@@ -192,6 +193,7 @@ Deno.test("a run's locks reach a hop only through a hand-off that is ended", asy
 const NESTED_RUN_LOCKED = [
   "src/cli/commands/model_method_run.ts",
   "src/domain/workflows/execution_service.ts",
+  "src/serve/deps.ts",
   "src/serve/handlers/model_handlers.ts",
 ];
 

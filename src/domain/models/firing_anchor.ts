@@ -27,14 +27,14 @@ export interface FiringAnchor {
 
 export type AnchorRefusalReason = "stale" | "transition_pending";
 
-const CODES: Record<AnchorRefusalReason, string> = {
+export const FIRING_REFUSAL_CODES: Record<AnchorRefusalReason, string> = {
   stale: "firing_stale",
   transition_pending: "firing_transition_pending",
 };
 
 export class AnchorRefusal extends UserError {
   constructor(readonly reason: AnchorRefusalReason, message: string) {
-    super(message, CODES[reason]);
+    super(message, FIRING_REFUSAL_CODES[reason]);
     this.name = "AnchorRefusal";
   }
 }

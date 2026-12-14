@@ -33,6 +33,8 @@ import {
 import type { WorkflowId } from "../domain/workflows/workflow_id.ts";
 import type { TriggerAuthorizer } from "./trigger_authorizer.ts";
 import { WebhookRejectionCoalescer } from "./webhook_audit_coalescer.ts";
+import { formatAuditCsvRow } from "./audit_sinks/csv_formatter.ts";
+import { formatCefLine } from "./audit_sinks/cef_formatter.ts";
 
 function recorder(): { events: AuditEvent[]; emitter: AuditEmitter } {
   const events: AuditEvent[] = [];
@@ -531,4 +533,33 @@ Deno.test("auditLifecycleTimerEvent: a skip that loses a firing fails, one that 
     paused: "success",
     remote_unsupported: "failure",
   });
+});
+
+Deno.test("auditLifecycleTimerEvent: a firing that ran and failed is a fire event with outcome failure and its error code, with no run id when it had none, and exports as such", () => {
+  const { events, emitter } = recorder();
+  auditLifecycleTimerEvent({ auditEmitter: emitter }, {
+    kind: "timer_fired",
+    behaviorName: "change-1",
+    timer: "review:escalate",
+    in: "review",
+    run: "escalate",
+    anchorVersion: 4,
+    dueAt: "2026-12-14T09:00:00.000Z",
+    lateMs: 1500,
+    errorCode: "method_execution_failed",
+  });
+  assertEquals(events.length, 1);
+  const event = events[0];
+  assertEquals(event.action, "behavior.lifecycle.timer.fire");
+  assertEquals(event.outcome, "failure");
+  assertEquals(
+    event.detail,
+    "timer=review:escalate in=review run=escalate anchorVersion=4 dueAt=2026-12-14T09:00:00.000Z lateMs=1500 errorCode=method_execution_failed",
+  );
+  const csv = formatAuditCsvRow(event);
+  assertEquals(csv.includes("behavior.lifecycle.timer.fire"), true, csv);
+  assertEquals(csv.includes("failure"), true, csv);
+  assertEquals(csv.includes("errorCode=method_execution_failed"), true, csv);
+  const cef = formatCefLine(event);
+  assertEquals(cef.includes("outcome=failure"), true, cef);
 });

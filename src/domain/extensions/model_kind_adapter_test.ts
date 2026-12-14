@@ -2263,3 +2263,74 @@ Deno.test("modelKindAdapter.declaresLifecycle: reads the export extractTypeFromS
     );
   }
 });
+
+Deno.test("modelKindAdapter.declaresTimers: a literal timers key in the export's literal lifecycle declares, its absence is none, and anything that hides either is unknown", () => {
+  const read = (body: string, after = "") =>
+    modelKindAdapter.declaresTimers!(
+      `export const model = {\n  type: "@test/t",\n${body}\n};\n${after}`,
+    );
+  const LIFE =
+    `states: ["a", "b"], transitions: { go: { from: ["a"], to: "b" } }`;
+  assertEquals(
+    read(
+      `  lifecycle: { ${LIFE}, timers: [{ in: "a", after: "1h", run: "go" }] },`,
+    ),
+    "declares",
+  );
+  assertEquals(
+    read(`  lifecycle: { ${LIFE}, "timers": [] },`),
+    "declares",
+    "a quoted key",
+  );
+  assertEquals(read(`  lifecycle: { ${LIFE} },`), "none");
+  assertEquals(read(`  methods: {},`), "none", "no lifecycle");
+  assertEquals(
+    read(`  lifecycle: { ${LIFE}, meta: { timers: [] } },`),
+    "none",
+    "timers nested deeper",
+  );
+  assertEquals(
+    read(`  // timers: []\n  lifecycle: { ${LIFE} },`),
+    "none",
+    "a comment",
+  );
+  for (
+    const [label, body, after] of [
+      ["a name", `  lifecycle: shared,`, ""],
+      ["a call", `  lifecycle: makeLifecycle(),`, ""],
+      ["shorthand", `  lifecycle,`, ""],
+      ["a spread inside", `  lifecycle: { ...base, ${LIFE} },`, ""],
+      ["a computed key inside", `  lifecycle: { [key]: [], ${LIFE} },`, ""],
+      ["a spread on the export", `  ...base,`, ""],
+      [
+        "a later write",
+        `  lifecycle: { ${LIFE} },`,
+        `model.lifecycle.timers = [];`,
+      ],
+      [
+        "Object.assign on the lifecycle",
+        `  lifecycle: { ${LIFE} },`,
+        `Object.assign(model.lifecycle, extra);`,
+      ],
+      [
+        "a property write on the export",
+        `  methods: {},`,
+        `model.lifecycle = shared;`,
+      ],
+    ]
+  ) {
+    assertEquals(read(body, after), "unknown", label);
+  }
+  assertEquals(
+    modelKindAdapter.declaresTimers!(
+      `export const model = defineModel({ type: "@test/t", lifecycle: { ${LIFE}, timers: [] } });\n`,
+    ),
+    "unknown",
+    "a call-wrapped export",
+  );
+  assertEquals(
+    modelKindAdapter.declaresTimers!(`export const other = 1;\n`),
+    "none",
+    "no type export",
+  );
+});

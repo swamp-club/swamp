@@ -26,7 +26,12 @@ import {
 } from "../infrastructure/persistence/repo_unit_of_work.ts";
 import { WorkflowRunCheckpointer } from "../infrastructure/persistence/workflow_run_checkpointer.ts";
 import { withCommittedUnknownSteps } from "./handlers/shared.ts";
-import type { ModelMethodRunDeps } from "../libswamp/models/run.ts";
+import {
+  modelMethodRun,
+  type ModelMethodRunDeps,
+  type ModelMethodRunEvent,
+  type ModelMethodRunInput,
+} from "../libswamp/models/run.ts";
 import type {
   WorkflowRunDeps,
   WorkflowRunEvent,
@@ -96,6 +101,7 @@ import {
   createWorkflowRunClaims,
   type LockProgressWriter,
   type ModelLockResult,
+  runUnderModelLocks,
   tryModelLock,
 } from "../cli/repo_context.ts";
 import {
@@ -117,7 +123,10 @@ import {
   pushNamespace,
 } from "../infrastructure/persistence/push_paths.ts";
 import { refreshLocalModelsForRun } from "./local_model_refresh.ts";
-import { runWithVaultAccess } from "../domain/vaults/run_vault_access.ts";
+import {
+  runGeneratorWithVaultAccess,
+  runWithVaultAccess,
+} from "../domain/vaults/run_vault_access.ts";
 import type { ServeRunVaultScope } from "./run_vault_access_policy.ts";
 import type { RunWriteFence } from "../domain/workflows/run_write_fence.ts";
 import type { WorkflowRun } from "../domain/workflows/workflow_run.ts";
@@ -581,6 +590,90 @@ export function createRecordLock(
         repoContext,
       },
     );
+}
+
+/** runs as model.method.run does; call only where no root is open */
+export async function executeMethodRunWithLock(
+  repoDir: string,
+  repoContext: RepositoryContext,
+  datastoreConfig: DatastoreConfig,
+  syncService: DatastoreSyncService | undefined,
+  model: { modelType: string; modelId: string },
+  input: ModelMethodRunInput,
+  signal: AbortSignal,
+  onEvent: (event: ModelMethodRunEvent) => void,
+  options: {
+    syncGate: SyncGate | undefined;
+    vaultAccess?: ServeRunVaultScope;
+    runTracker?: RunTrackerRepository;
+    defaultVault?: string;
+  },
+): Promise<void> {
+  const lock = await createRecordLock(
+    repoDir,
+    repoContext,
+    datastoreConfig,
+    syncService,
+    options.syncGate,
+  )(model.modelType, model.modelId);
+  if (lock.synced) {
+    await refreshCatalogAfterLockPull(
+      lock,
+      repoContext.dataQueryService,
+      repoContext.catalogStore,
+    );
+  }
+  try {
+    await runInRootUnitOfWork(repoContext, {
+      flush: async ({ completed }) => {
+        if (!completed) return;
+        try {
+          await lock.push();
+        } catch (error) {
+          logger.warn(
+            "Post-run push failed; terminal status may be delayed: {error}",
+            { error: error instanceof Error ? error.message : String(error) },
+          );
+        }
+      },
+      pushWhen: "completed",
+    }, async () => {
+      const deps = await createModelMethodRunDeps(repoDir, repoContext, {
+        runTracker: options.runTracker,
+        defaultVault: options.defaultVault,
+      });
+      const runDeps: ModelMethodRunDeps = {
+        ...deps,
+        nestedRunLock: createStepLockHook(
+          repoDir,
+          repoContext,
+          datastoreConfig,
+          syncService,
+          options.syncGate,
+        ),
+      };
+      const libCtx = createLibSwampContext({
+        signal,
+        openUnitOfWork: repoUnitOfWorkFactory(repoContext),
+      });
+      await runUnderModelLocks(lock, async () => {
+        for await (
+          const event of runGeneratorWithVaultAccess(
+            options.vaultAccess?.access,
+            () =>
+              modelMethodRun(libCtx, runDeps, {
+                ...input,
+                lockedDefinitionId: model.modelId,
+              }),
+          )
+        ) {
+          onEvent(event);
+        }
+      });
+    });
+  } finally {
+    await lock.release();
+  }
 }
 
 /**
