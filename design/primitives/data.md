@@ -486,7 +486,7 @@ an aged version goes whatever its spec. These remove versions:
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
 | Write-time cap (`autoGc: true`) | On each save, and when a deferred write is promoted, versions beyond an **integer** `garbageCollection` cap — for direct runs and workflow steps alike | `unified_data_repository.ts` `pruneExcessVersions`; `.swamp.yaml` `autoGc`     |
 | Post-run GC (`autoGc: true`)    | After each `behavior run`: the behavior's `collectGarbage` plus lifetime expiry of its names                                                           | `src/libswamp/models/run.ts`; `src/libswamp/data/gc.ts` `autoGc`               |
-| `swamp data gc`                 | Phase 1: whole names whose `lifetime` expired. Phase 2: per-name version GC                                                                            | `src/domain/data/data_lifecycle_service.ts` `deleteExpiredData`                |
+| `swamp data gc`                 | Phase 1: each spec of a name whose `lifetime` expired, the whole name once no spec is left. Phase 2: per-name version GC                              | `src/domain/data/data_lifecycle_service.ts` `deleteExpiredData`                |
 | `swamp data delete`             | One version, one name, `--prefix` many names, or `--all` for a behavior                                                                                | `src/domain/data/data_delete_service.ts`; `src/libswamp/data/delete.ts`        |
 | `swamp data prune`              | Every name under a `(type, modelId)` whose definition no longer resolves                                                                               | `data_lifecycle_service.ts` `deleteOrphanedData`; `src/libswamp/data/prune.ts` |
 | `swamp run gc`                  | Old `outputs/` and `workflow-runs/` records and their run snapshots; never `data/`                                                                     | `src/domain/data/run_lifecycle_service.ts`                                     |
@@ -513,8 +513,19 @@ at `createdAt + duration`; `infinite` never; `workflow` and `job` when the
 owning workflow run record is gone; `ephemeral` never reaches the persistent
 store. Lifetime expiry (phase 1, `data_lifecycle_service.ts`) skips tombstones
 (`lifecycle: deleted`), so a deleted resource's final state stays until it is
-explicitly removed. Phase 2 `collectGarbage` still prunes older versions under
-a tombstoned name.
+explicitly removed. It looks past the latest version only when that version
+has expired: then each spec of the name is judged by its own newest version
+above the newest marker, the version a read by spec returns
+(`spec_lifetime_expiry.ts`). Every version of an expired spec goes, untagged
+versions counting as one group; the name goes whole only when no spec is left
+unexpired, so a name one spec writes expires by its latest. A partial expiry's
+entry names the expired specs in `specNames`, empty when only versions written
+without a spec expired. After a partial expiry the newest version of a live
+spec becomes the name's latest, and the version floor is raised first so a
+later write never reuses a deleted number. A name with an in-flight deferred
+write is left for a later pass. An expired older spec under a live latest is
+not expired: the latest decides whether the name is looked at. Phase 2
+`collectGarbage` still prunes older versions under a tombstoned name.
 
 What each removal keeps:
 

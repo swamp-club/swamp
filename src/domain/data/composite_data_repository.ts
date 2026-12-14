@@ -316,6 +316,24 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     return this.persistent.collectDeclaredGarbageBatch(options);
   }
 
+  raiseVersionFloor(
+    type: ModelType,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): Promise<void> {
+    if (this.ephemeral.getLatestVersionSync(type, modelId, dataName) !== null) {
+      return Promise.resolve();
+    }
+    if (!this.persistent.raiseVersionFloor) return Promise.resolve();
+    return this.persistent.raiseVersionFloor(
+      type,
+      modelId,
+      dataName,
+      version,
+    );
+  }
+
   hasPendingVersions(
     type: ModelType,
     modelId: string,
