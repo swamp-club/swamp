@@ -63,8 +63,10 @@ import {
 } from "../../infrastructure/persistence/paths.ts";
 import type {
   AddOnSource,
+  CatalogLifecycleDeclarations,
   ExtensionLoadResult,
   KindAdapter,
+  LifecycleDeclaration,
   RegistrationContext,
   ValidationResult,
 } from "./kind_adapter.ts";
@@ -384,6 +386,56 @@ function recordCollision(
   state.winner = winner;
   state.losers.add(loser);
   if (winner !== null) state.losers.delete(winner);
+}
+
+/** a property write or Object.assign on the export may add keys the literal lacks; an alias is not seen */
+function writesAfterDeclaration(source: string, name: string): boolean {
+  const code = stripCommentsAndStrings(source);
+  return new RegExp(
+    `(?<![.\\w$])${name}\\s*(?:\\.\\s*[A-Za-z_$][\\w$]*|\\[[^\\]]*\\])\\s*=(?!=)` +
+      `|Object\\.(?:assign|defineProperty|defineProperties)\\(\\s*${name}\\b`,
+  ).test(code);
+}
+
+/**
+ * the keys topLevelObjectEntries reads, and whether some key cannot be read:
+ * a spread, a computed key, or an export that is not an object literal
+ */
+function topLevelObjectShape(
+  source: string,
+  declaration: number,
+): { keys: Array<{ name: string; end: number }>; opaque: boolean } {
+  const code = stripCommentsAndStrings(source);
+  const assign = code.indexOf("=", declaration);
+  const open = assign === -1 ? -1 : code.indexOf("{", assign);
+  // anything between = and { (a call, a ternary, a name) hides the real keys
+  if (open === -1 || code.slice(assign + 1, open).trim() !== "") {
+    return { keys: [], opaque: true };
+  }
+  let depth = 0;
+  let expectKey = false;
+  let opaque = false;
+  for (let i = open; i < code.length; i++) {
+    const c = code[i];
+    if (depth === 1 && expectKey && (c === "[" || c === ".")) opaque = true;
+    if (c === "{" || c === "[" || c === "(") {
+      depth++;
+      if (depth === 1) expectKey = true;
+      continue;
+    }
+    if (c === "}" || c === "]" || c === ")") {
+      depth--;
+      if (depth === 0) break;
+      continue;
+    }
+    if (depth !== 1) continue;
+    if (c === ",") {
+      expectKey = true;
+      continue;
+    }
+    if (expectKey && !/\s/.test(c)) expectKey = false;
+  }
+  return { keys: topLevelObjectEntries(source, declaration), opaque };
 }
 
 /** the keys of the object literal a declaration assigns, read past comments and strings */
@@ -1203,6 +1255,28 @@ export const modelKindAdapter: KindAdapter = {
     return topLevelObjectKeys(source, offset).includes("lifecycle");
   },
 
+  declaresLifecycle(source: string): LifecycleDeclaration {
+    // the export primaryExport reads: model, else behavior in a file that is
+    // not an add-on, so an unrelated behavior beside a model is ignored
+    let name = "model";
+    let offset = findExportDeclaration(source, /export\s+const\s+model\s*[=:]/);
+    if (
+      offset === -1 &&
+      !declaresExport(source, /export\s+const\s+extension\s*[=:]/)
+    ) {
+      name = "behavior";
+      offset = findExportDeclaration(
+        source,
+        /export\s+const\s+behavior\s*[=:]/,
+      );
+    }
+    if (offset === -1) return "none";
+    const shape = topLevelObjectShape(source, offset);
+    if (shape.keys.some((key) => key.name === "lifecycle")) return "declares";
+    if (shape.opaque || writesAfterDeclaration(source, name)) return "unknown";
+    return "none";
+  },
+
   // every type an extension's literal type lists, or its one type
   lifecycleTargets(source: string): string[] {
     const offset = findExportDeclaration(
@@ -1226,6 +1300,12 @@ export const modelKindAdapter: KindAdapter = {
     attachers: readonly ExpectedLifecycleAttacher[],
   ): void {
     modelRegistry.setExpectedLifecycleAttachers(attachers);
+  },
+
+  recordLifecycleDeclarations(
+    declarations: CatalogLifecycleDeclarations,
+  ): void {
+    modelRegistry.setCatalogLifecycleDeclarations(declarations);
   },
 
   validateNamespace: validateUserCollective,
