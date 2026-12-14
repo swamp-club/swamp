@@ -492,7 +492,9 @@ function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
   const { client, scratchDir, signal } = options;
   const handles: DataHandle[] = [];
   const warnSpecChanges = (remote: RemoteDataHandle) => {
-    for (const message of remote.specChangeWarnings ?? []) {
+    const warnings = remote.specChangeWarnings;
+    if (!Array.isArray(warnings)) return;
+    for (const message of warnings) {
       if (typeof message !== "string") continue;
       options.onEvent?.({ type: "data_spec_change_warning", message });
     }

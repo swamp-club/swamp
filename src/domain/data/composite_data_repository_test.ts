@@ -830,7 +830,7 @@ Deno.test("CompositeUnifiedDataRepository.findSpecLatestForModelSync: specs of o
 });
 
 Deno.test("CompositeUnifiedDataRepository: a write of another spec reports the spec it replaces once, against the latest a read by name sees across both stores", async () => {
-  const { composite } = createCompositeRepo();
+  const { composite, ephemeral } = createCompositeRepo();
   const first = await composite.save(
     TEST_TYPE,
     TEST_MODEL_ID,
@@ -856,12 +856,17 @@ Deno.test("CompositeUnifiedDataRepository: a write of another spec reports the s
   );
   assertEquals(receipt.replacedSpec, { specName: "server", version: 1 });
 
-  const allocated = await composite.allocateVersion(
-    TEST_TYPE,
-    TEST_MODEL_ID,
-    specData("server", "ephemeral"),
-  );
-  assertEquals(allocated.replacedSpec, undefined);
+  try {
+    const allocated = await composite.allocateVersion(
+      TEST_TYPE,
+      TEST_MODEL_ID,
+      specData("server", "ephemeral"),
+    );
+    assertEquals(allocated.replacedSpec, undefined);
+  } finally {
+    // the allocation's temp file is removed only by dispose
+    ephemeral.dispose();
+  }
 });
 
 Deno.test("CompositeUnifiedDataRepository.findSpecLatestForModelSync: a persistent deletion marker does not stand beside the ephemeral store's version of the name", async () => {

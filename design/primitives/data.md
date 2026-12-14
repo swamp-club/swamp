@@ -640,8 +640,8 @@ workflow-runs/{workflow-id}/workflow-run-{run-id}.yaml
   `allocateVersion` report a version whose spec differs from the latest's as
   `replacedSpec` (`data_kind.ts` `specChangeOf`), from the read the kind check
   makes. The writers raise it as `data_spec_change_warning` once such a write
-  commits, and serve returns it to a remote worker on the response that commits
-  the version. The composite repository compares against the latest a read by
+  is finalized (a deferred one before its step promotes it), and serve returns
+  it to a remote worker on the response that commits the version. The composite repository compares against the latest a read by
   name sees, the ephemeral store's when it holds the name. Two concurrent
   writes can read the same latest, so the warning is best-effort. Within one
   method execution a second spec for a name is still refused
