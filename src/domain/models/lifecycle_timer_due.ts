@@ -38,9 +38,11 @@ export interface ArmedTimer {
 }
 
 /** earliest first; none when the record's time does not parse */
-export function armedTimers(
+export function armedTimers<
+  R extends Pick<TimerAnchorRecord, "state" | "transitionedAt">,
+>(
   lifecycle: LifecycleDefinition,
-  record: TimerAnchorRecord | undefined,
+  record: R | undefined,
 ): ArmedTimer[] {
   if (record === undefined || lifecycle.timers === undefined) return [];
   const since = new Date(record.transitionedAt).getTime();

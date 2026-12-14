@@ -1802,6 +1802,15 @@ interface ModelLifecycleData {
     note: string;
   };
   error?: string;
+  /** absent when the lifecycle declares none; only swamp serve fires them */
+  timers?: {
+    in: string;
+    after: string;
+    run: string;
+    maxLate?: string;
+    armed: boolean;
+    dueAt?: string;
+  }[];
 }
 
 export interface ModelGetReply {

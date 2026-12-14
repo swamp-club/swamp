@@ -389,10 +389,11 @@ changes only if remote transitions are supported first
   shows outside serve too, with a note that only serve fires it.
 - `type describe` adds `timers` and `triggers` to the lifecycle graph.
 - `doctor extensions` reports timer cycles with the shortest time around each,
-  trigger cycles across the types it has loaded, triggers skipped with
-  `claim_failed`, and timers no transition can arm. The commonest is a timer on
-  the initial state that no transition returns to: it arms only after
-  `behavior lifecycle set`. These are advisory and never fail the run.
+  trigger cycles across the types it has loaded, and timers no transition can
+  arm. The commonest is a timer on the initial state that no transition returns
+  to: it arms only after `behavior lifecycle set`. These are advisory and never
+  fail the run. Failed firings and skipped triggers are in serve's audit log,
+  which doctor does not read: the audit sink is serve's, and may not be local.
 - `behavior history` and the audit log show `initiatedBy` as the service
   principal.
 

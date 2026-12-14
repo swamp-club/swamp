@@ -685,3 +685,34 @@ Deno.test("lifecycleGraph: a lifecycle without timers or triggers has neither ke
   assertEquals("timers" in graph, false);
   assertEquals("triggers" in graph, false);
 });
+
+Deno.test("lifecycleView: each timer shows whether it is armed and when it is due, from the record", () => {
+  const timed: LifecycleDefinition = {
+    ...change(),
+    timers: [
+      { in: "in_review", after: "72h", run: "reject", maxLate: "1h" },
+      { in: "draft", after: "1h", run: "submit" },
+    ],
+  };
+  const rec = {
+    ...record("in_review"),
+    transitionedAt: "2026-12-14T00:00:00.000Z",
+  };
+  assertEquals(lifecycleView(timed, rec, undefined, []).timers, [
+    {
+      in: "in_review",
+      after: "72h",
+      run: "reject",
+      maxLate: "1h",
+      armed: true,
+      dueAt: "2026-12-17T00:00:00.000Z",
+    },
+    { in: "draft", after: "1h", run: "submit", armed: false },
+  ]);
+  // no record means no time to measure from, even in a timer's state
+  assertEquals(
+    lifecycleView(timed, undefined, undefined, []).timers?.map((t) => t.armed),
+    [false, false],
+  );
+  assertEquals("timers" in lifecycleView(change(), rec, undefined, []), false);
+});
