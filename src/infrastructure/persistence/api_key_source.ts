@@ -24,6 +24,12 @@ export { API_KEY_ENV };
 export const API_KEY_FILE_ENV = "SWAMP_API_KEY_FILE";
 export const CLUB_API_KEY_FILE_FLAG = "--club-api-key-file";
 
+const COLLECTIVE_TOKEN_PREFIX = "swamp_org_";
+
+export function isCollectiveApiKey(apiKey: string): boolean {
+  return apiKey.startsWith(COLLECTIVE_TOKEN_PREFIX);
+}
+
 export type ApiKeySourceName =
   | typeof CLUB_API_KEY_FILE_FLAG
   | typeof API_KEY_FILE_ENV

@@ -23,6 +23,7 @@ import { errorPaths, UserError } from "../../domain/errors.ts";
 import {
   apiKeySourceName,
   hasApiKeySource,
+  isCollectiveApiKey,
   resolveApiKey,
   setApiKeyFileOverride,
 } from "./api_key_source.ts";
@@ -211,4 +212,10 @@ Deno.test("hasApiKeySource: reads no file, so a missing key file still counts as
     );
     return Promise.resolve();
   });
+});
+
+Deno.test("isCollectiveApiKey: tells a collective key from a personal one by its prefix", () => {
+  assertEquals(isCollectiveApiKey("swamp_org_abc"), true);
+  assertEquals(isCollectiveApiKey("swamp_abc"), false);
+  assertEquals(isCollectiveApiKey(""), false);
 });

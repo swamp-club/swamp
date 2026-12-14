@@ -694,11 +694,16 @@ import {
 import { refreshLocalModelsForRun } from "../../serve/local_model_refresh.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import {
+  lookupKeyCollective,
   registerInstance,
   type RegisterInstanceRequest,
   resolveUsername,
   sendInstanceHeartbeat,
 } from "../../serve/oauth_client.ts";
+import {
+  type ClubRegistration,
+  setUpClubRegistration,
+} from "../../serve/club_registration.ts";
 import {
   adminSubjectsOf,
   allowedUsersPartialReason,
@@ -4768,49 +4773,71 @@ export const serveCommand = new Command()
           ),
       )
       : undefined;
-    const clubRegistration: RegisterInstanceRequest | undefined =
-      authConfig.mode === "oauth" &&
-        authConfig.oauthClientId &&
-        authConfig.allowedCollectives.length > 0 &&
-        clubApiKey
-        ? withReportedIntegrations({
-          oauthClientId: authConfig.oauthClientId,
-          instanceId,
-          collectiveSlugs: [...authConfig.allowedCollectives],
-          hostname: Deno.hostname(),
-          version: VERSION,
-          deploymentMode: deploymentMode.mode,
-        }, integrationDirectory)
-        : undefined;
     // a reload replaces the list's contents in place, so the getter stays current
     setServeCollectivesSource(() => authConfig.allowedCollectives);
-    // a reload changes the collectives, so every registration sends the ones in force
-    const clubRegistrationNow = (
-      oauthClientId: string,
-    ): RegisterInstanceRequest =>
-      withReportedIntegrations({
-        oauthClientId,
-        instanceId,
-        collectiveSlugs: [...authConfig.allowedCollectives],
-        hostname: Deno.hostname(),
-        version: VERSION,
-        deploymentMode: deploymentMode.mode,
-      }, integrationDirectory);
-    if (clubRegistration !== undefined && clubApiKey) {
+    const clubSetup = authConfig.mode === "oauth"
+      ? setUpClubRegistration({
+        providerUrl: authConfig.oauthProvider,
+        oauthClientId: authConfig.oauthClientId,
+        apiKey: clubApiKey,
+        allowedCollectives: () => authConfig.allowedCollectives,
+        lookupKeyCollective,
+        build: (oauthClientId, collectiveSlugs) =>
+          withReportedIntegrations({
+            oauthClientId,
+            instanceId,
+            collectiveSlugs,
+            hostname: Deno.hostname(),
+            version: VERSION,
+            deploymentMode: deploymentMode.mode,
+          }, integrationDirectory),
+      })
+      : undefined;
+    const clubRegistration = clubSetup && "registration" in clubSetup
+      ? clubSetup.registration
+      : undefined;
+    const clubSkipReason = clubSetup && "skipReason" in clubSetup
+      ? clubSetup.skipReason
+      : clubRegistration?.skipReason();
+    const registerWithClub = async (
+      registration: ClubRegistration,
+      accessToken: string,
+      signal: AbortSignal,
+    ): Promise<RegisterInstanceRequest> => {
+      const request = await registration.request(signal);
+      await registerInstance(
+        authConfig.oauthProvider,
+        accessToken,
+        request,
+        signal,
+      );
+      return request;
+    };
+    let clubRegisteredIntegrations: RegisterInstanceRequest["integrations"];
+    if (clubSkipReason !== undefined) {
+      logger.info(
+        "Not registering this serve instance with swamp-club: {reason}",
+        { reason: clubSkipReason },
+      );
+    } else if (clubRegistration !== undefined) {
       try {
-        await registerInstance(
-          authConfig.oauthProvider,
-          clubApiKey,
+        // one deadline covers the key's collective lookup and the registration
+        const request = await registerWithClub(
           clubRegistration,
+          clubRegistration.apiKey,
           AbortSignal.timeout(30_000),
         );
+        clubRegisteredIntegrations = request.integrations;
         logger.info(
-          "Registered serve instance with swamp-club (clientId: {clientId})",
-          { clientId: authConfig.oauthClientId },
+          "Registered serve instance with swamp-club (clientId: {clientId}, collectives: {collectives})",
+          {
+            clientId: clubRegistration.oauthClientId,
+            collectives: request.collectiveSlugs.join(", "),
+          },
         );
       } catch (err) {
         logger.warn(
-          "Failed to register serve instance with swamp-club: {error}",
+          "Failed to register serve instance with swamp-club, will retry at the next heartbeat: {error}",
           { error: err instanceof Error ? err.message : String(err) },
         );
       }
@@ -6625,31 +6652,33 @@ export const serveCommand = new Command()
     );
 
     let clubHeartbeatService: ClubHeartbeatService | null = null;
-    if (clubRegistration !== undefined && clubApiKey) {
-      clubHeartbeatService = new ClubHeartbeatService({
+    const startClubHeartbeat = (
+      registration: ClubRegistration,
+    ): ClubHeartbeatService => {
+      const service = new ClubHeartbeatService({
         providerUrl: authConfig.oauthProvider,
-        oauthClientId: clubRegistration.oauthClientId,
+        oauthClientId: registration.oauthClientId,
         instanceId,
         intervalMs: DEFAULT_CLUB_HEARTBEAT_INTERVAL_MS,
-        getAccessToken: () => Promise.resolve(clubApiKey),
+        getAccessToken: () => Promise.resolve(registration.apiKey),
         sendHeartbeat: sendInstanceHeartbeat,
         reportedIntegrations: () => integrationDirectory.reported(),
         reregister: (accessToken, signal) =>
-          registerInstance(
-            authConfig.oauthProvider,
-            accessToken,
-            clubRegistrationNow(clubRegistration.oauthClientId),
-            signal,
-          ),
+          registerWithClub(registration, accessToken, signal),
       });
-      clubHeartbeatService.start();
+      service.start();
+      return service;
+    };
+    // started even when the boot registration failed: its 404 registers again
+    if (clubRegistration !== undefined && clubSkipReason === undefined) {
+      clubHeartbeatService = startClubHeartbeat(clubRegistration);
     }
     beatOnIntegrationChange(integrationDirectory, () => clubHeartbeatService);
-    // a change between registering and subscribing would otherwise wait an hour
+    // a change between registering and subscribing would otherwise wait for the next beat
     if (
       clubHeartbeatService &&
       JSON.stringify(integrationDirectory.reported()) !==
-        JSON.stringify(clubRegistration?.integrations)
+        JSON.stringify(clubRegisteredIntegrations)
     ) {
       clubHeartbeatService.beatNow();
     }
@@ -7626,47 +7655,34 @@ export const serveCommand = new Command()
                 : store({ ...plan.cache }),
           });
         }
-        const clientId = authConfig.oauthClientId;
-        const apiKey = clubApiKey;
+        const registration = clubRegistration;
+        // a collective key registers under its own collective whatever is admitted
         if (
           applied.includes("allowedCollectives") &&
-          authConfig.mode === "oauth" && clientId && apiKey
+          registration?.dependsOnAllowedCollectives
         ) {
           followUps.push({
             name: "swamp-club re-registration",
             run: async () => {
-              if (authConfig.allowedCollectives.length === 0) {
+              const reason = registration.skipReason();
+              if (reason !== undefined) {
+                logger.info(
+                  "No longer registering this serve instance with swamp-club: {reason}",
+                  { reason },
+                );
                 const stopped = clubHeartbeatService;
                 clubHeartbeatService = null;
                 stopped?.stop();
                 await stopped?.settled();
                 return;
               }
-              await registerInstance(
-                authConfig.oauthProvider,
-                apiKey,
-                clubRegistrationNow(clientId),
+              // started first, so its 404 can retry when swamp-club holds no registration
+              clubHeartbeatService ??= startClubHeartbeat(registration);
+              await registerWithClub(
+                registration,
+                registration.apiKey,
                 AbortSignal.timeout(30_000),
               );
-              if (!clubHeartbeatService) {
-                clubHeartbeatService = new ClubHeartbeatService({
-                  providerUrl: authConfig.oauthProvider,
-                  oauthClientId: clientId,
-                  instanceId,
-                  intervalMs: DEFAULT_CLUB_HEARTBEAT_INTERVAL_MS,
-                  getAccessToken: () => Promise.resolve(apiKey),
-                  sendHeartbeat: sendInstanceHeartbeat,
-                  reportedIntegrations: () => integrationDirectory.reported(),
-                  reregister: (accessToken, signal) =>
-                    registerInstance(
-                      authConfig.oauthProvider,
-                      accessToken,
-                      clubRegistrationNow(clientId),
-                      signal,
-                    ),
-                });
-                clubHeartbeatService.start();
-              }
             },
           });
         }
