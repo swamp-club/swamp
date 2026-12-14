@@ -45,6 +45,9 @@ export function renderWorkflowTriggerGet(
     if (data.builtIn.schedule) {
       logger.info`    schedule: ${data.builtIn.schedule}`;
     }
+    if (data.builtIn.timezone) {
+      logger.info`    time zone: ${data.builtIn.timezone}`;
+    }
     if (Object.keys(data.builtIn.inputs).length > 0) {
       for (const [key, value] of Object.entries(data.builtIn.inputs)) {
         logger.info`    input ${key}: ${value}`;
@@ -60,6 +63,9 @@ export function renderWorkflowTriggerGet(
     if (data.override.schedule) {
       logger.info`    schedule: ${data.override.schedule}`;
     }
+    if (data.override.timezone) {
+      logger.info`    time zone: ${data.override.timezone}`;
+    }
     if (data.override.inputs && Object.keys(data.override.inputs).length > 0) {
       for (const [key, value] of Object.entries(data.override.inputs)) {
         logger.info`    input ${key}: ${value}`;
@@ -74,6 +80,11 @@ export function renderWorkflowTriggerGet(
   if (data.effective.schedule) {
     const source = data.override?.schedule ? "override" : "built-in";
     logger.info`    schedule: ${data.effective.schedule} (${source})`;
+    if (data.effective.timezone) {
+      logger.info`    time zone: ${data.effective.timezone} (${source})`;
+    } else {
+      logger.info("    time zone: the serve host's zone");
+    }
   } else {
     logger.info("    schedule: (none)");
   }

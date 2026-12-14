@@ -37,6 +37,9 @@
           "schedule": {
             "type": "string"
           },
+          "timezone": {
+            "type": "string"
+          },
           "inputs": {
             "type": "object",
             "propertyNames": {

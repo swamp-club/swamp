@@ -69,6 +69,23 @@ Deno.test("workflowTriggerSetCommand: has correct name and options", async () =>
   assertEquals(inputOpt !== undefined, true);
 });
 
+Deno.test("parseTimezoneFlag: passes an IANA zone through and no flag as none", async () => {
+  const { parseTimezoneFlag } = await import("./workflow_trigger_set.ts");
+  assertEquals(parseTimezoneFlag(undefined), undefined);
+  assertEquals(parseTimezoneFlag("Europe/Berlin"), "Europe/Berlin");
+});
+
+Deno.test("parseTimezoneFlag: refuses an offset or unknown zone, naming the flag", async () => {
+  const { parseTimezoneFlag } = await import("./workflow_trigger_set.ts");
+  for (const zone of ["+02:00", "Nowhere/Land"]) {
+    assertThrows(
+      () => parseTimezoneFlag(zone),
+      UserError,
+      `Invalid --timezone '${zone}'`,
+    );
+  }
+});
+
 Deno.test("parseCatchUpFlags: no flags is no catch-up", async () => {
   const { parseCatchUpFlags } = await import("./workflow_trigger_set.ts");
   assertEquals(parseCatchUpFlags(undefined, undefined), undefined);

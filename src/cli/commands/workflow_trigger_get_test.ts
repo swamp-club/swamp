@@ -75,6 +75,7 @@ async function initRepoWith(
   dir: string,
   trigger: {
     schedule: string;
+    timezone?: string;
     catchUp?: { policy: "none" | "latest"; maxDelay?: string };
   },
   serveConfig: ServeConfigFile,
@@ -181,5 +182,40 @@ Deno.test("workflowTriggerGetCommand: effective catch-up is null when neither se
 
     assertEquals(result.builtIn?.catchUp, null);
     assertEquals(result.effective.catchUp, null);
+  });
+});
+
+Deno.test("workflowTriggerGetCommand: the zone resolves with the schedule it was written for", async () => {
+  await withTempDir(async (dir) => {
+    await initRepoWith(
+      dir,
+      { schedule: "0 6 * * *", timezone: "Asia/Tokyo" },
+      {
+        triggers: {
+          "scan-cves": { schedule: "0 3 * * *", timezone: "Europe/Berlin" },
+        },
+      },
+    );
+
+    const result = await triggerGet(dir);
+
+    assertEquals(result.builtIn?.timezone, "Asia/Tokyo");
+    assertEquals(result.override?.timezone, "Europe/Berlin");
+    assertEquals(result.effective.timezone, "Europe/Berlin");
+  });
+});
+
+Deno.test("workflowTriggerGetCommand: an override schedule without a zone is read in the host zone", async () => {
+  await withTempDir(async (dir) => {
+    await initRepoWith(
+      dir,
+      { schedule: "0 6 * * *", timezone: "Asia/Tokyo" },
+      { triggers: { "scan-cves": { schedule: "0 3 * * *" } } },
+    );
+
+    const result = await triggerGet(dir);
+
+    assertEquals(result.effective.schedule, "0 3 * * *");
+    assertEquals(result.effective.timezone, null);
   });
 });

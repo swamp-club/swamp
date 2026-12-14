@@ -44,6 +44,7 @@ import {
 import type { WorkflowRepository } from "../../domain/workflows/repositories.ts";
 import {
   effectiveSchedule,
+  effectiveTimezone,
   nextFireTime,
 } from "../../domain/workflows/workflow_scheduler.ts";
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
@@ -68,12 +69,18 @@ export interface LiveSchedule {
   readonly workflowId: string;
   readonly workflowName: string;
   readonly cronExpression: string;
+  readonly timezone?: string;
   readonly nextRun: Date | null;
+}
+
+export interface OverrideSchedule {
+  readonly schedule: string;
+  readonly timezone?: string;
 }
 
 export interface WorkflowScheduleDeps {
   workflowRepo: Pick<WorkflowRepository, "findById" | "findByName" | "findAll">;
-  overrideSchedules: () => Promise<ReadonlyMap<string, string>>;
+  overrideSchedules: () => Promise<ReadonlyMap<string, OverrideSchedule>>;
   pauses: SchedulePauseRepository;
   /** when absent, no schedule reports a missed fire */
   states?: ScheduleStateRepository;
@@ -103,11 +110,17 @@ export function createWorkflowScheduleDeps(options: {
 }
 
 export function overrideSchedulesOf(
-  overrides: Iterable<[string, { readonly schedule?: string }]>,
-): Map<string, string> {
-  const schedules = new Map<string, string>();
+  overrides: Iterable<
+    [string, { readonly schedule?: string; readonly timezone?: string }]
+  >,
+): Map<string, OverrideSchedule> {
+  const schedules = new Map<string, OverrideSchedule>();
   for (const [name, override] of overrides) {
-    if (override.schedule !== undefined) schedules.set(name, override.schedule);
+    if (override.schedule === undefined) continue;
+    schedules.set(name, {
+      schedule: override.schedule,
+      ...(override.timezone ? { timezone: override.timezone } : {}),
+    });
   }
   return schedules;
 }
@@ -161,6 +174,8 @@ export interface ScheduleListEntry {
   workflowId: string;
   workflowName: string;
   schedule: string | null;
+  /** the zone schedule is read in; absent is the serve host's zone */
+  timezone?: string;
   source: ScheduleSource | null;
   nextRun: string | null;
   paused: boolean;
@@ -309,7 +324,7 @@ export async function* workflowSchedulePause(
       const overrides = await deps.overrideSchedules();
       const schedule = effectiveSchedule(
         workflow.schedule ?? null,
-        overrides.get(workflow.name),
+        overrides.get(workflow.name)?.schedule,
       );
       if (schedule === null) {
         yield {
@@ -429,6 +444,7 @@ export async function* workflowScheduleList(
           workflowId: live.workflowId,
           workflowName: live.workflowName,
           schedule: live.cronExpression,
+          timezone: live.timezone,
           source: (overrides.has(live.workflowName)
             ? "override"
             : "definition") as ScheduleSource,
@@ -452,6 +468,7 @@ export async function* workflowScheduleList(
           workflowId: entry.workflowId,
           workflowName: entry.workflowName,
           schedule: entry.schedule,
+          ...(entry.timezone ? { timezone: entry.timezone } : {}),
           source: entry.source,
           nextRun: entry.nextRun?.toISOString() ?? null,
           orphaned: false,
@@ -517,13 +534,14 @@ function pauseFields(
 
 async function definedSchedules(
   deps: WorkflowScheduleDeps,
-  overrides: ReadonlyMap<string, string>,
+  overrides: ReadonlyMap<string, OverrideSchedule>,
   now: Date,
 ): Promise<
   Array<{
     workflowId: string;
     workflowName: string;
     schedule: string;
+    timezone: string | undefined;
     source: ScheduleSource;
     nextRun: Date | null;
   }>
@@ -531,15 +549,20 @@ async function definedSchedules(
   const result = [];
   for (const workflow of await deps.workflowRepo.findAll()) {
     const override = overrides.get(workflow.name);
-    const schedule = effectiveSchedule(workflow.schedule ?? null, override);
+    const schedule = effectiveSchedule(
+      workflow.schedule ?? null,
+      override?.schedule,
+    );
     if (schedule === null) continue;
+    const timezone = effectiveTimezone(workflow.timezone, override);
     result.push({
       workflowId: workflow.id,
       workflowName: workflow.name,
       schedule,
+      timezone,
       source:
         (override !== undefined ? "override" : "definition") as ScheduleSource,
-      nextRun: nextFireTime(schedule, now),
+      nextRun: nextFireTime(schedule, now, timezone),
     });
   }
   return result;

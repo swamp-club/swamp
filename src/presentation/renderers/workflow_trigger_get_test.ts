@@ -56,13 +56,19 @@ Deno.test("renderWorkflowTriggerGet: json mode outputs complete data", () => {
   try {
     renderWorkflowTriggerGet("json", {
       workflowName: "scan-cves",
-      builtIn: { schedule: "0 6 * * *", inputs: {}, catchUp: null },
+      builtIn: {
+        schedule: "0 6 * * *",
+        timezone: null,
+        inputs: {},
+        catchUp: null,
+      },
       override: {
         schedule: "0 3 * * *",
         catchUp: { policy: "latest", maxDelay: "6h" },
       },
       effective: {
         schedule: "0 3 * * *",
+        timezone: null,
         inputs: {},
         catchUp: { policy: "latest", maxDelay: "6h" },
       },
@@ -87,7 +93,7 @@ Deno.test("renderWorkflowTriggerGet: json mode with no trigger", () => {
       workflowName: "nonexistent",
       builtIn: null,
       override: null,
-      effective: { schedule: null, inputs: {}, catchUp: null },
+      effective: { schedule: null, timezone: null, inputs: {}, catchUp: null },
     });
   } finally {
     console.log = origLog;
@@ -96,6 +102,58 @@ Deno.test("renderWorkflowTriggerGet: json mode with no trigger", () => {
   assertEquals(parsed.workflowName, "nonexistent");
   assertEquals(parsed.builtIn, null);
   assertEquals(parsed.override, null);
+});
+
+Deno.test("renderWorkflowTriggerGet: log mode names the effective zone, or the host's when none is set", () => {
+  const zoned = messages(captureLog(() =>
+    renderWorkflowTriggerGet("log", {
+      workflowName: "daily-report",
+      builtIn: {
+        schedule: "0 6 * * *",
+        timezone: "Asia/Tokyo",
+        inputs: {},
+        catchUp: null,
+      },
+      override: { schedule: "0 7 * * *", timezone: "Europe/Berlin" },
+      effective: {
+        schedule: "0 7 * * *",
+        timezone: "Europe/Berlin",
+        inputs: {},
+        catchUp: null,
+      },
+    })
+  ));
+  const zoneLines = zoned.filter((l) => l.includes("time zone:"));
+  assertEquals(zoneLines.length, 3);
+  assertMatch(zoneLines[0], /^ {4}time zone: "?Asia\/Tokyo"?$/);
+  assertMatch(zoneLines[1], /^ {4}time zone: "?Europe\/Berlin"?$/);
+  assertMatch(
+    zoneLines[2],
+    /^ {4}time zone: "?Europe\/Berlin"? \("?override"?\)$/,
+  );
+
+  const host = messages(captureLog(() =>
+    renderWorkflowTriggerGet("log", {
+      workflowName: "daily-report",
+      builtIn: {
+        schedule: "0 6 * * *",
+        timezone: null,
+        inputs: {},
+        catchUp: null,
+      },
+      override: null,
+      effective: {
+        schedule: "0 6 * * *",
+        timezone: null,
+        inputs: {},
+        catchUp: null,
+      },
+    })
+  ));
+  assertEquals(
+    host.filter((l) => l.includes("time zone:")),
+    ["    time zone: the serve host's zone"],
+  );
 });
 
 // LogTape may quote interpolated strings, so quotes around values are optional
@@ -109,6 +167,7 @@ Deno.test("renderWorkflowTriggerGet: log mode shows each catch-up policy, the ef
       workflowName: "scan-cves",
       builtIn: {
         schedule: "0 6 * * *",
+        timezone: null,
         inputs: {},
         catchUp: { policy: "none" },
       },
@@ -118,6 +177,7 @@ Deno.test("renderWorkflowTriggerGet: log mode shows each catch-up policy, the ef
       },
       effective: {
         schedule: "0 3 * * *",
+        timezone: null,
         inputs: {},
         catchUp: { policy: "latest", maxDelay: "6h" },
       },
@@ -153,12 +213,14 @@ Deno.test("renderWorkflowTriggerGet: log mode marks a built-in catch-up policy a
       workflowName: "scan-cves",
       builtIn: {
         schedule: "0 6 * * *",
+        timezone: null,
         inputs: {},
         catchUp: { policy: "latest", maxDelay: "2h" },
       },
       override: { schedule: "0 3 * * *" },
       effective: {
         schedule: "0 3 * * *",
+        timezone: null,
         inputs: {},
         catchUp: { policy: "latest", maxDelay: "2h" },
       },
@@ -177,9 +239,19 @@ Deno.test("renderWorkflowTriggerGet: log mode prints no catch-up line when no po
   const lines = captureLog(() =>
     renderWorkflowTriggerGet("log", {
       workflowName: "scan-cves",
-      builtIn: { schedule: "0 6 * * *", inputs: {}, catchUp: null },
+      builtIn: {
+        schedule: "0 6 * * *",
+        timezone: null,
+        inputs: {},
+        catchUp: null,
+      },
       override: null,
-      effective: { schedule: "0 6 * * *", inputs: {}, catchUp: null },
+      effective: {
+        schedule: "0 6 * * *",
+        timezone: null,
+        inputs: {},
+        catchUp: null,
+      },
     })
   );
   assertEquals(messages(lines).includes("  effective:"), true);

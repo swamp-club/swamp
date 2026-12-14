@@ -1857,6 +1857,38 @@ Deno.test("validateTriggerOverrideEntry: catchUp needs a schedule beside it, inp
   );
 });
 
+Deno.test("validateTriggerOverrideEntry: timezone needs a schedule beside it and an IANA name", () => {
+  const path = "/repo/.swamp/serve.yaml";
+  assertThrows(
+    () =>
+      validateTriggerOverrideEntry(
+        { inputs: { count: 5 }, timezone: "Europe/Berlin" },
+        path,
+        "my-workflow",
+      ),
+    Error,
+    "timezone requires 'schedule' in the same override",
+  );
+  for (const timezone of ["+02:00", "Nowhere/Land", 7]) {
+    assertThrows(
+      () =>
+        validateTriggerOverrideEntry(
+          { schedule: "0 7 * * *", timezone },
+          path,
+          "my-workflow",
+        ),
+      Error,
+      "timezone must be an IANA time zone name",
+    );
+  }
+  validateTriggerOverrideEntry(
+    { schedule: "0 7 * * *", timezone: "Europe/Berlin" },
+    path,
+    "my-workflow",
+    "reject",
+  );
+});
+
 Deno.test("validateTriggerOverrideEntry: an invalid catchUp names catchUp in the error", () => {
   const cases: [unknown, string][] = [
     [

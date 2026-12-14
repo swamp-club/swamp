@@ -3011,7 +3011,14 @@ jobs:
   are accepted.
 - Validated at parse time by building a croner `Cron`
   (`src/domain/workflows/workflow.ts`).
-- Slots follow the host time zone. Across a DST fall-back croner's `nextRun`
+- Slots follow `trigger.timezone` (an IANA name, checked by
+  `ScheduleTimeZoneSchema` in `src/domain/workflows/schedule_time_zone.ts`),
+  else the host time zone. A zone belongs to the schedule it was written for:
+  a serve.yaml override that sets `schedule` uses its own `timezone` or the
+  host's, never the workflow's (`effectiveTimezone` in
+  `src/domain/workflows/workflow_scheduler.ts`). The schedule state records the
+  zone beside the expression, so changing either starts the watermark afresh.
+  Across a DST fall-back croner's `nextRun`
   can return a time at or before its argument, so slot arithmetic goes through
   `nextSlotAfter` (`src/domain/workflows/cron_slots.ts`), which follows
   croner's own chain to the first slot strictly after the instant. Catch-up,

@@ -71,6 +71,8 @@ export const SERVE_CAPABILITY_RESUME_FROM_JOB = "resume-from-job";
 
 export const SERVE_CAPABILITY_SCHEDULE_CATCH_UP = "schedule-catch-up";
 
+export const SERVE_CAPABILITY_SCHEDULE_TIMEZONE = "schedule-timezone";
+
 export const SERVE_CAPABILITY_HTTP_ACTIONS = "http-actions";
 
 /** an older serve ignores suspendedAt, deciding whichever attempt now waits */
@@ -1050,6 +1052,7 @@ export interface WorkflowEvaluatePayload {
 export interface WorkflowTriggerSetPayload {
   workflowName: string;
   schedule: string;
+  timezone?: string;
   inputs?: Record<string, unknown>;
   catchUp?: TriggerCatchUp;
 }
@@ -1081,6 +1084,8 @@ export interface TriggerCatchUp {
 
 export interface EffectiveTrigger {
   readonly schedule: string | null;
+  /** the zone schedule is read in; null is the serve host's zone */
+  readonly timezone: string | null;
   readonly inputs: Record<string, unknown>;
   readonly catchUp: TriggerCatchUp | null;
 }
@@ -1090,6 +1095,7 @@ export interface WorkflowTriggerGetResult {
   readonly builtIn: EffectiveTrigger | null;
   readonly override: {
     readonly schedule?: string;
+    readonly timezone?: string;
     readonly inputs?: Record<string, unknown>;
     readonly catchUp?: TriggerCatchUp;
   } | null;
@@ -2518,6 +2524,7 @@ export interface WorkflowScheduleListEntry {
   workflowId: string;
   workflowName: string;
   schedule: string | null;
+  timezone?: string;
   source: "definition" | "override" | null;
   nextRun: string | null;
   paused: boolean;

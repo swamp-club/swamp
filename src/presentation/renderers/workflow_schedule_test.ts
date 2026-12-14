@@ -144,6 +144,35 @@ Deno.test("renderWorkflowScheduleList: log mode shows paused, active and orphane
   );
 });
 
+Deno.test("renderWorkflowScheduleList: log mode names each schedule's zone, or the host's when none is set", () => {
+  const entry = {
+    workflowName: "report",
+    schedule: "0 7 * * *",
+    source: "definition" as const,
+    nextRun: "2026-10-17T05:00:00.000Z",
+    paused: false,
+    orphaned: false,
+  };
+  const text = capture(() =>
+    renderWorkflowScheduleList("log", {
+      schedules: [
+        {
+          ...entry,
+          workflowId: "22222222-2222-4222-8222-222222222222",
+          timezone: "Europe/Berlin",
+        },
+        {
+          ...entry,
+          workflowId: "33333333-3333-4333-8333-333333333333",
+          workflowName: "host-report",
+        },
+      ],
+    })
+  );
+  assertStringIncludes(text, "Time zone: Europe/Berlin");
+  assertStringIncludes(text, "Time zone: the serve host's zone");
+});
+
 Deno.test("renderWorkflowScheduleList: empty list in both modes", () => {
   assertStringIncludes(
     capture(() => renderWorkflowScheduleList("log", { schedules: [] })),

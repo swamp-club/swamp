@@ -147,6 +147,47 @@ Deno.test("WorkflowScheduler: a schedule armed in the repeated fall-back hour wa
   assertEquals(fires.map((f) => f.at), fires.map((f) => f.fireTime));
 });
 
+Deno.test("WorkflowScheduler: an entry's own zone wins over the scheduler's and shows in listSchedules", () => {
+  const { scheduler } = fakeScheduler("2026-10-21T12:00:00Z", "UTC");
+  scheduler.register(TEST_ID_1, "0 7 * * *", "America/Los_Angeles");
+  scheduler.register(TEST_ID_2, "0 7 * * *");
+
+  const byId = new Map(scheduler.listSchedules().map((e) => [e.workflowId, e]));
+  scheduler.stop();
+
+  assertEquals(byId.get(TEST_ID_1)?.timezone, "America/Los_Angeles");
+  assertEquals(
+    byId.get(TEST_ID_1)?.nextRun?.toISOString(),
+    "2026-10-21T14:00:00.000Z",
+  );
+  assertEquals(byId.get(TEST_ID_2)?.timezone, "UTC");
+  assertEquals(
+    byId.get(TEST_ID_2)?.nextRun?.toISOString(),
+    "2026-10-22T07:00:00.000Z",
+  );
+});
+
+Deno.test("WorkflowScheduler: an entry zoned apart from the scheduler fires each slot once through its own fall-back hour", () => {
+  const { clock, scheduler, fires, record } = fakeScheduler(
+    "2026-11-01T04:05:00Z",
+    "UTC",
+  );
+  scheduler.register(TEST_ID_1, "*/30 * * * *", "America/New_York");
+  scheduler.start(record);
+
+  clock.advanceTo(new Date("2026-11-01T06:50:00Z"));
+  scheduler.stop();
+
+  assertEquals(fires.map((f) => hhmm(f.fireTime)), [
+    "04:30",
+    "05:00",
+    "05:30",
+    "06:00",
+    "06:30",
+  ]);
+  assertEquals(fires.map((f) => f.at), fires.map((f) => f.fireTime));
+});
+
 Deno.test("WorkflowScheduler: a second-level schedule fires every slot through the repeated fall-back hour", () => {
   const { clock, scheduler, fires, record } = fakeScheduler(
     "2026-11-01T06:50:00Z",
@@ -422,4 +463,15 @@ Deno.test("nextFireTime: gives the first slot strictly after the instant, or nul
     new Date(2026, 7, 1, 16, 0, 0, 0),
   );
   assertEquals(nextFireTime("not a cron", new Date()), null);
+});
+
+Deno.test("nextFireTime: reads the expression in the given zone", () => {
+  assertEquals(
+    nextFireTime(
+      "0 7 * * *",
+      new Date("2026-10-21T12:00:00Z"),
+      "America/Los_Angeles",
+    )?.toISOString(),
+    "2026-10-21T14:00:00.000Z",
+  );
 });

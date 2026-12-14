@@ -129,6 +129,7 @@ export function Schedules(
       workflowName: s.workflowName,
       cron: s.cronExpression,
       description: describeCron(s.cronExpression),
+      timezone: s.timezone,
       nextRun: s.nextRun,
       running: s.running,
       runningCount: summary?.running ?? 0,
@@ -274,7 +275,8 @@ export function Schedules(
         <ScheduleEditDialog
           workflowName={editing}
           mutations={mutations}
-          timeZone={health?.scheduling?.timeZone}
+          timeZone={schedules.find((s) => s.workflowName === editing)
+            ?.timezone ?? health?.scheduling?.timeZone}
           onClose={() => setEditing(null)}
         />
       )}

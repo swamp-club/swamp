@@ -45,12 +45,29 @@ import {
 } from "../remote_run.ts";
 import {
   SERVE_CAPABILITY_SCHEDULE_CATCH_UP,
+  SERVE_CAPABILITY_SCHEDULE_TIMEZONE,
   type WorkflowTriggerSetResponse,
 } from "../../serve/protocol.ts";
 import {
   type ScheduleCatchUp,
   ScheduleCatchUpSchema,
 } from "../../domain/workflows/schedule_catch_up.ts";
+import {
+  isValidScheduleTimeZone,
+  SCHEDULE_TIME_ZONE_MESSAGE,
+} from "../../domain/workflows/schedule_time_zone.ts";
+
+export function parseTimezoneFlag(
+  timezone: string | undefined,
+): string | undefined {
+  if (timezone === undefined) return undefined;
+  if (!isValidScheduleTimeZone(timezone)) {
+    throw new UserError(
+      `Invalid --timezone '${timezone}': ${SCHEDULE_TIME_ZONE_MESSAGE}`,
+    );
+  }
+  return timezone;
+}
 
 export function parseCatchUpFlags(
   policy: string | undefined,
@@ -117,7 +134,7 @@ export const workflowTriggerSetCommand = withRemoteOptions(
   new Command()
     .name("set")
     .description(
-      "Set a trigger override for a workflow in serve.yaml, replacing any existing override (schedule, inputs and catch-up)",
+      "Set a trigger override for a workflow in serve.yaml, replacing any existing override (schedule, time zone, inputs and catch-up)",
     )
     .example(
       "Override schedule",
@@ -128,6 +145,10 @@ export const workflowTriggerSetCommand = withRemoteOptions(
       'swamp workflow trigger set @swamp/cve/researcher/scan --schedule "0 12 * * 1" --input channel=#security',
     )
     .example(
+      "Read the schedule in a given time zone",
+      'swamp workflow trigger set daily-report --schedule "0 7 * * *" --timezone Europe/Berlin',
+    )
+    .example(
       "Catch up a fire missed while serve was down",
       'swamp workflow trigger set monthly-maintenance --schedule "0 9 1 * *" --catch-up latest --catch-up-max-delay 6h',
     )
@@ -136,6 +157,10 @@ export const workflowTriggerSetCommand = withRemoteOptions(
       "--schedule <cron:string>",
       "Cron expression for the trigger schedule",
       { required: true },
+    )
+    .option(
+      "--timezone <zone:string>",
+      "IANA time zone the schedule is read in (e.g. Europe/Berlin); the serve host's zone when omitted",
     )
     .option(
       "--input <value:string>",
@@ -176,16 +201,18 @@ export const workflowTriggerSetCommand = withRemoteOptions(
     options.catchUpMaxDelay as string | undefined,
   );
 
+  const timezone = parseTimezoneFlag(options.timezone as string | undefined);
+
   const server = resolveServeUrl(options.server as string | undefined);
   if (server) {
     const token = await resolveServerTokenFromOptions(
       server,
       options,
     );
-    // an older server drops catchUp and saves the override without it, so the
-    // probe comes first and asks the leader, which saves the override; a
-    // catch-up of none is probed too, or it is lost
-    if (catchUp) {
+    // an older server drops catchUp and timezone and saves the override
+    // without them, so the probe comes first and asks the leader, which saves
+    // the override; a catch-up of none is probed too, or it is lost
+    if (catchUp || timezone) {
       const version = await requestServerResponse<
         { version: string; capabilities?: string[] }
       >(
@@ -194,10 +221,19 @@ export const workflowTriggerSetCommand = withRemoteOptions(
         ServerVersionReplySchema,
       );
       if (
+        catchUp &&
         !version.capabilities?.includes(SERVE_CAPABILITY_SCHEDULE_CATCH_UP)
       ) {
         throw new UserError(
           `The server (swamp ${version.version}) does not support --catch-up, so it would save the override without its catch-up. Upgrade swamp serve, or run without --server.`,
+        );
+      }
+      if (
+        timezone &&
+        !version.capabilities?.includes(SERVE_CAPABILITY_SCHEDULE_TIMEZONE)
+      ) {
+        throw new UserError(
+          `The server (swamp ${version.version}) does not support --timezone, so it would read the schedule in its own zone. Upgrade swamp serve, or run without --server.`,
         );
       }
     }
@@ -208,6 +244,7 @@ export const workflowTriggerSetCommand = withRemoteOptions(
         payload: {
           workflowName,
           schedule: options.schedule as string,
+          ...(timezone ? { timezone } : {}),
           ...(Object.keys(inputs).length > 0 ? { inputs } : {}),
           ...(catchUp ? { catchUp } : {}),
         },
@@ -225,6 +262,7 @@ export const workflowTriggerSetCommand = withRemoteOptions(
 
   const entryWithInputs: TriggerOverrideEntry = {
     schedule: options.schedule as string,
+    ...(timezone ? { timezone } : {}),
     ...(Object.keys(inputs).length > 0 ? { inputs } : {}),
     ...(catchUp ? { catchUp } : {}),
   };

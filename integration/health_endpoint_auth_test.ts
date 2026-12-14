@@ -165,6 +165,7 @@ Deno.test("health endpoint auth: a valid token without grants reads health with 
             workflowId: "1",
             workflowName: "nightly",
             cronExpression: "0 3 * * *",
+            timezone: "UTC",
             nextRun: null,
             running: false,
             queued: 0,
