@@ -474,8 +474,10 @@ observation goes, restatements included (`keep_last_versions.ts`). So with N of
 collected just because restatements sit above it. A count or duration policy
 also never collects a version a read by spec returns: for each spec of the name,
 its newest version with no deletion or rename marker above it. These are kept on
-top of the N observations, so a name two specs write holds at most N + 1, and
-the write-time cap counts the spec of the version being written. The spec and
+top of the N observations, so a name k specs write holds at most N + k − 1, and
+the write-time cap counts the spec of the version being written. Protection is
+per spec, not per step: a per-step read (`latestPerStep`) can still lose an
+older version of a spec that is newest for one step. The spec and
 marker come from each version's metadata on disk. The repo-wide data retention
 cutoff (`deleteDataOlderThan`) gives no such protection: it is an age policy, and
 an aged version goes whatever its spec. These remove versions:

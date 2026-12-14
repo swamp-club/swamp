@@ -18,10 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 /**
- * N counts observations, not restatements; walking down from the highest,
- * versions are kept until N observations are kept and the rest removed, so the
- * highest is kept whenever N is at least 1. Below the cut, each spec's newest
- * version is kept as well, since a read by spec still returns it.
+ * N counts observations, not restatements; the highest is kept whenever N >= 1.
+ * Below the cut each spec's newest version is kept too: a read by spec returns it.
  */
 
 import { RESTATES_TAG } from "./data.ts";
@@ -40,7 +38,7 @@ export interface VersionFacts {
   readonly marker: boolean;
 }
 
-/** the version a write is adding, above every version passed with it */
+/** above every version passed with it */
 export interface WrittenVersion {
   readonly specName?: string;
   readonly marker?: boolean;
