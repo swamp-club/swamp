@@ -2688,3 +2688,47 @@ Deno.test(
     );
   },
 );
+
+Deno.test(
+  "ReconcileFromDisk: a source re-indexed from a failed build carries the error it had failed with",
+  async () => {
+    await withFixtureRepo(
+      async ({ repoDir, repository, catalog, lockfileRepository }) => {
+        const typeId = `@test/reconcile-prev-${crypto.randomUUID()}`;
+        const modelPath = join(repoDir, "extensions", "models", "test.ts");
+        await Deno.writeTextFile(modelPath, MINIMAL_MODEL_CODE(typeId));
+        const service = () =>
+          new ReconcileFromDiskService({
+            denoRuntime: testDenoRuntime,
+            repository,
+            lockfileRepository,
+            repoDir,
+          });
+        await service().execute();
+
+        const row = catalog.findByKind("model").find((r) =>
+          r.type_normalized === typeId
+        )!;
+        const failure =
+          `deno bundle timed out after 120s for ${modelPath}, twice`;
+        catalog.upsert({
+          ...row,
+          state: "BundleBuildFailed",
+          last_error: failure,
+        });
+
+        const result = await service().execute();
+        const reindexed = result.transitions.find((t) =>
+          t.fromState === "BundleBuildFailed" && t.toState === "Indexed"
+        );
+        assertEquals(reindexed?.previousError, failure);
+        assertEquals(
+          result.transitions.filter((t) =>
+            t.fromState === null && t.previousError !== undefined
+          ),
+          [],
+        );
+      },
+    );
+  },
+);

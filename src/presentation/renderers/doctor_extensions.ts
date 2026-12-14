@@ -505,6 +505,11 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
               `  ${esc(t.source.canonicalPath)}  ${from} ${dim("→")} ${to}`,
             );
             writeOutput(`    ${dim(esc(t.reason))}`);
+            if (t.previousError) {
+              writeOutput(
+                `    ${dim(escapeControlCharactersInText(t.previousError))}`,
+              );
+            }
           }
         }
 
@@ -588,6 +593,7 @@ class JsonDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
           fromState: t.fromState,
           toState: t.toState,
           reason: t.reason,
+          ...(t.previousError ? { previousError: t.previousError } : {}),
         }));
         output.missingExtensions = e.report.missingExtensions;
         if (this.#denoPath) {

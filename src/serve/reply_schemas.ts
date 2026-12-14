@@ -432,6 +432,7 @@ export const DoctorExtensionsReplySchema = dataOf(
       fromState: optText,
       toState: text,
       reason: text,
+      previousError: optText,
     })),
     aggregateState: z.object({
       aggregates: z.array(z.object({
