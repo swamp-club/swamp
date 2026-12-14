@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { SERVE_VIA_HOST_GATE_VARIABLE } from "../src/domain/serve/serve_via_host_gate.ts";
+import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { assert, assertEquals } from "@std/assert";
 import { walk as walkFs } from "@std/fs";
 import { dirname, fromFileUrl, join, relative, toFileUrl } from "@std/path";
@@ -215,9 +217,17 @@ function definingFileOf(
 
 let cachedTree: CliTree | undefined;
 
+// with every experimental gate on, so gated commands are held to the same rules
 async function buildCliTree(): Promise<CliTree> {
   if (cachedTree) return cachedTree;
+  cachedTree = await withMockedEnv(
+    { [SERVE_VIA_HOST_GATE_VARIABLE]: "1" },
+    buildTreeWithGates,
+  );
+  return cachedTree;
+}
 
+async function buildTreeWithGates(): Promise<CliTree> {
   const { fileOfCommand, sources } = await loadCommandModules();
 
   // Mirrors the root wiring in src/cli/mod.ts. The `--json` global option is
@@ -255,12 +265,11 @@ async function buildCliTree(): Promise<CliTree> {
     visit(sub, [sub.getName() as string]);
   }
 
-  cachedTree = {
+  return {
     leaves,
     sources,
     topLevelNames: [...ROOT_ROUTES.map((route) => route.name), "help"],
   };
-  return cachedTree;
 }
 
 Deno.test("cli command tree: root declares --json as a global option", async () => {

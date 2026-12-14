@@ -49,6 +49,7 @@ import {
   SERVE_CONFIG_PATH,
 } from "../../serve/host/root_workspace.ts";
 import { type ServeHost, startServeHost } from "../../serve/host/serve_host.ts";
+import type { HostStopReason } from "../../domain/serve/host_record.ts";
 import { startedByFromEnv } from "../../serve/host/host_record_writer.ts";
 import { childRootWorkspaceCreator } from "../../serve/root_workspace_process.ts";
 import {
@@ -242,23 +243,28 @@ export const PROCESS_STOP_SIGNALS: StopSignals = {
  * still ends a host whose children are slow to stop
  */
 export async function serveUntilStopped(
-  host: Pick<ServeHost, "reload" | "shutdown" | "finished">,
+  host: Pick<ServeHost, "reload" | "shutdown" | "finished" | "stopRequested">,
   signals: StopSignals,
 ): Promise<void> {
-  const { promise: stopRequested, resolve: requestStop } = Promise
-    .withResolvers<void>();
+  const { promise: signalled, resolve: requestStop } = Promise
+    .withResolvers<HostStopReason>();
   let stopping = false;
   // held through the drain, so a SIGHUP then is ignored rather than fatal
   const unregisterReload = signals.onReload(() => {
     if (!stopping) host.reload();
   });
-  const unregister = signals.onStop(() => requestStop());
+  const unregister = signals.onStop(() => requestStop("stop"));
+  let reason: HostStopReason = "stop";
   try {
-    await Promise.race([stopRequested, host.finished]);
+    reason = await Promise.race([
+      signalled,
+      host.stopRequested,
+      host.finished.then((): HostStopReason => "stop"),
+    ]);
   } finally {
     stopping = true;
     try {
-      await host.shutdown();
+      await host.shutdown(reason);
     } finally {
       unregister();
       unregisterReload();

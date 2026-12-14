@@ -511,17 +511,37 @@ the update and an owner both starting a host.
 
 ## Inspecting and stopping the host
 
+Both commands are behind the gate, as the record they read is: with it off they
+are not registered, hidden or not. Neither creates `host.yaml` or the state
+folder, and neither touches `.host-lock`, which an ungated host tries once and
+would fail to start on. The record is a hint: a host started without the gate
+keeps none, so when no record is live both say one may still run and is stopped
+with Ctrl-C or SIGTERM.
+
 - **`swamp serve host status`** reads the record and the status files: the
-  address, version, who started it, and each workspace's state and whether an
-  owner holds it.
+  address, version, pid, who started it, whether the record is live, stopped
+  or stale, and each workspace's state. When the record is not live, the
+  workspace states are labelled as the host last wrote them, since a host that
+  died leaves its status files as they were. It exits 0 whatever it finds.
+  Whether an owner holds each workspace comes with the owner lock
+  ([Ownership](#ownership)).
 - **`swamp serve host stop`** writes `stop-requested` in the state folder and
   waits for the drain. The file holds the reason, `stop` here and `restart`
-  from an upgrade or `update.restart-daemons`; a file with no readable reason
-  is a `stop`. The host watches its state folder already, so it sees the file
-  at once, writes `state: stopping` and the file's reason as `stopReason` to its
-  record and drains every child. Stop refuses a host a daemon unit runs, and
-  names `swamp serve host daemon disable`. The Windows supervisor's stop works
-  the same way, with the file named in `daemonFiles`
+  from an upgrade or `update.restart-daemons`; a file with no readable reason,
+  over 1 KiB or not text, is a `stop`. The host watches its state folder
+  already, so it sees the file at its next rescan, removes it, writes
+  `state: stopping` and the file's reason as `stopReason` to its record and
+  drains every child; that rescan starts no newly wanted workspace. A gated
+  host removes a request left from an earlier host before it writes its
+  record, and stop writes one only once a record is live, so a request is
+  never lost and never stops the wrong host. With no live record stop writes
+  nothing and exits 0. It waits up to `--timeout` seconds, 120 by default, and
+  exits non-zero naming the pid while the host still drains; a Ctrl-C leaves
+  the request, and the host still stops. Stop refuses a host a daemon unit
+  runs, and names `swamp serve host daemon disable`. A unit counts as
+  daemon-run only when a gated `daemon enable` installed it, so stop says that
+  a host that comes back is run by a service. The Windows supervisor's stop
+  works the same way, with the file named in `daemonFiles`
   (`src/infrastructure/daemon/windows_supervisor_spec.ts`).
 
 ## Port
@@ -597,8 +617,8 @@ issues are filed once this doc merges.
    `logs/host.log`, [When the host dies](#when-the-host-dies),
    [Simultaneous first starts](#simultaneous-first-starts), the restart on
    upgrade and the `update.restart-daemons` target, and
-   [Inspecting and stopping the host](#inspecting-and-stopping-the-host). Done
-   when the remaining acceptance tests pass. After 2.
+   [Inspecting and stopping the host](#inspecting-and-stopping-the-host), behind
+   the gate. Done when the remaining acceptance tests pass. After 2.
 
 ## Migration
 
@@ -649,6 +669,9 @@ Moving a repo from direct serve to the attached path:
   an owner.
 - A takeover by a second `swamp serve` writes its own environment file and
   record, does not restart the running workspace, and its Ctrl-C suspends it.
+- A stop request drains every child and leaves the record `stopped` with its
+  reason; a request left from an earlier host is removed at start and stops
+  nothing; a host without the gate ignores the file.
 - `stop-requested` with `restart` gives `stopReason: restart`, and owners wait
   through it.
 - Releasing the owner lock stops the workspace and removes its environment
@@ -714,8 +737,8 @@ From item 2 of this plan:
   `src/domain/serve/serve_via_host_gate.ts`, and
   `integration/serve_via_host_gate_rules_test.ts` holds that no other
   production file names the variable, that the module imports nothing outside
-  the domain layer, and that the help schema is the same with the gate on and
-  off.
+  the domain layer, and that the gate changes the help schema by
+  `swamp serve host status` and `swamp serve host stop` alone.
 - The host drops the variable from every child it starts, in any case, and a
   workspace's `.swamp/serve.env` that sets it is refused (`DROPPED_NAMES` in
   `src/serve/host/child_env.ts`).
@@ -744,6 +767,14 @@ retries no lock and keeps no workspace log:
   `src/serve/host/attached_env_file.ts`, sharing `readPrivateFile` with
   `.swamp/serve.env`. A record that needs an owner whose environment file is
   missing or refused is held, naming the file.
+- `swamp serve host status` and `swamp serve host stop`, as
+  [Inspecting and stopping the host](#inspecting-and-stopping-the-host)
+  describes, registered through `serveHostRoutes` in
+  `src/cli/commands/serve_routes.ts`. The request is parsed in
+  `src/domain/serve/host_stop_request.ts` and kept in
+  `src/infrastructure/persistence/host_stop_request_file.ts`; `startServeHost`
+  sweeps it at start and takes it at each rescan, and `serveUntilStopped`
+  drains with its reason. Nothing writes `restart` yet.
 
 Ungated, since the root and `swamp workspace` write wanted files without the
 gate: the `start` field is read by `HostedWorkspace` and its file store, and a

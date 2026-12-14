@@ -38,7 +38,11 @@ import {
   type HostStateLock,
   type HostStateLockOptions,
 } from "../../infrastructure/persistence/host_state_lock.ts";
-import type { HostStartedBy } from "../../domain/serve/host_record.ts";
+import type {
+  HostStartedBy,
+  HostStopReason,
+} from "../../domain/serve/host_record.ts";
+import { takeHostStopRequest } from "../../infrastructure/persistence/host_stop_request_file.ts";
 import {
   beginHostRecord,
   type HostRecordWriter,
@@ -135,7 +139,7 @@ export interface ServeHostOptions {
     ServeSupervisorOptions,
     "clock" | "policy" | "readyTimeoutMs" | "stopGraceMs"
   >;
-  /** the experimental serve-via-host gate: the host record, the lock retry, workspace logs and attached workspaces */
+  /** the experimental serve-via-host gate: the host record, the lock retry, workspace logs, attached workspaces and stop requests */
   readonly serveViaHost?: boolean;
   /** what an attached workspace's environment file is pinned to; the SWAMP_HOME and SWAMP_CONFIG_DIR of childEnv when absent */
   readonly pinnedDirs?: PinnedSwampDirs;
@@ -153,8 +157,11 @@ export interface ServeHost {
   /** null when the config names the root */
   readonly rootWorkspace: RootWorkspace | null;
   reload(): void;
-  shutdown(): Promise<void>;
+  /** the reason is recorded only by a host that keeps a record */
+  shutdown(reason?: HostStopReason): Promise<void>;
   readonly finished: Promise<void>;
+  /** resolves with a stop request's reason; never resolves without the gate */
+  readonly stopRequested: Promise<HostStopReason>;
 }
 
 /** short, so a rescan never waits out a create's set-up */
@@ -222,6 +229,8 @@ export async function startServeHost(
   // the owner locks a start holds until its first reconcile, let go on any failure
   const startup: { owners: OwnerCheck | null } = { owners: null };
   try {
+    // an earlier host's request; stop writes one only once this host's record exists
+    if (options.serveViaHost) await takeHostStopRequest(config.stateDir);
     // before anything slow, so a held lock without a record means a host that keeps none
     const record = options.serveViaHost
       ? await beginHostRecord({
@@ -414,6 +423,27 @@ async function startLocked(
       ? { removeLog: (name: string) => workspaceLogs.remove(name) }
       : {}),
   });
+  const { promise: stopRequested, resolve: requestStop } = Promise
+    .withResolvers<HostStopReason>();
+  let stopAsked = false;
+  // a rescan that finds a stop request, or follows one, starts no child
+  const stopRequestTaken = async (): Promise<boolean> => {
+    if (stopAsked) return true;
+    let reason: HostStopReason | null;
+    try {
+      reason = await takeHostStopRequest(config.stateDir);
+    } catch (error) {
+      logger.error("Reading the host's stop request failed: {error}", {
+        error,
+      });
+      return false;
+    }
+    if (reason === null) return false;
+    logger.info("A stop request asks the host to {reason}", { reason });
+    stopAsked = true;
+    requestStop(reason);
+    return true;
+  };
   const stack: HostStack = {
     lock,
     record,
@@ -445,6 +475,9 @@ async function startLocked(
       ignoredDir: hostLogsDir(config.stateDir),
       onChange: (change) => options.onWorkspaceChange?.(change),
       onRescan: async (rescan) => {
+        if (options.serveViaHost && await stopRequestTaken()) {
+          return;
+        }
         const rescanReads = await readWantedFiles(repository, rescan);
         const rescanFolders = await roster.read(rescanReads);
         const rescanEnvReads = await readWorkspaceEnvFiles(
@@ -494,11 +527,12 @@ async function startLocked(
       const asked = supervisor.reload();
       logger.info("Asked {count} ready serves to reload", { count: asked });
     },
-    shutdown() {
-      stopping ??= stopAll(stack);
+    shutdown(reason = "stop") {
+      stopping ??= stopAll(stack, reason);
       return stopping;
     },
     finished: server.finished,
+    stopRequested,
   };
 }
 
@@ -516,11 +550,14 @@ interface HostStack {
 
 // the listener closes last, so a request during the drain is answered, not
 // refused; status files are marked stopped once no serve can report again
-async function stopAll(stack: HostStack): Promise<void> {
+async function stopAll(
+  stack: HostStack,
+  reason: HostStopReason = "stop",
+): Promise<void> {
   const record = stack.record;
   const listened = record?.listened ?? false;
   try {
-    if (listened) await record?.stopping("stop");
+    if (listened) await record?.stopping(reason);
     await stack.watcher?.stop();
     await stack.supervisor.shutdown();
     await stack.reconciler.drain();
@@ -531,7 +568,7 @@ async function stopAll(stack: HostStack): Promise<void> {
     await stack.server.shutdown();
   } finally {
     try {
-      if (listened) await record?.stopped("stop");
+      if (listened) await record?.stopped(reason);
     } finally {
       stack.lock.release();
     }
