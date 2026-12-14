@@ -3106,27 +3106,19 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
 
   findSpecLatestForModelSync(type: ModelType, modelId: string): Data[] {
     const results = this.collectModelDataSync(type, modelId);
-    // the catalog only adds older specs, each confirmed on disk, so a catalog
-    // behind the disk reads as the name-wide latest does
-    const rows = this.catalogStore.specLatestVersions(
-      type.normalized,
-      modelId,
-      this.namespace,
-    );
-    for (const row of rows) {
-      const latestVersion = this.getLatestVersionSync(
-        type,
+    const latestByName = new Map(results.map((data) => [data.name, data]));
+    // a name's older specs come from the catalog only while it knows the
+    // name's latest on disk, so a catalog behind the disk adds nothing
+    for (
+      const row of this.catalogStore.olderSpecLatestVersions(
+        type.normalized,
         modelId,
-        row.data_name,
-      );
-      if (latestVersion === null || row.version >= latestVersion) continue;
-      const latest = this.findByNameSync(
-        type,
-        modelId,
-        row.data_name,
-        latestVersion,
-      );
+        this.namespace,
+      )
+    ) {
+      const latest = latestByName.get(row.data_name);
       if (!latest || latest.isDeleted) continue;
+      if (row.known_latest !== latest.version) continue;
       if (latest.tags["specName"] === row.spec_name) continue;
       const older = this.findByNameSync(
         type,

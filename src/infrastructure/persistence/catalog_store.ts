@@ -2104,20 +2104,42 @@ export class CatalogStore {
     >;
   }
 
-  /** the spec-latest version of each (data name, spec) pair of one owner */
-  specLatestVersions(
+  /**
+   * the spec-latest versions of one owner that are not their name's latest,
+   * each with the newest published version the catalog knows for the name
+   */
+  olderSpecLatestVersions(
     typeNormalized: string,
     modelId: string,
     namespace: string,
-  ): Array<{ data_name: string; version: number; spec_name: string }> {
+  ): Array<
+    {
+      data_name: string;
+      version: number;
+      spec_name: string;
+      known_latest: number;
+    }
+  > {
     const stmt = this.db.prepare(
-      `SELECT data_name, version, spec_name FROM catalog
+      `SELECT data_name, version, spec_name,
+         (SELECT MAX(newest.version) FROM catalog newest
+          WHERE newest.namespace = catalog.namespace
+            AND newest.type_normalized = catalog.type_normalized
+            AND newest.model_id = catalog.model_id
+            AND newest.data_name = catalog.data_name
+            AND newest.is_pending = 0) AS known_latest
+       FROM catalog
        WHERE type_normalized = ? AND model_id = ? AND namespace = ?
-         AND lifecycle != 'deleted' AND spec_name != ''
+         AND is_latest = 0 AND lifecycle != 'deleted' AND spec_name != ''
          AND ${SPEC_LATEST_ROWS}`,
     );
     return stmt.all(typeNormalized, modelId, namespace) as Array<
-      { data_name: string; version: number; spec_name: string }
+      {
+        data_name: string;
+        version: number;
+        spec_name: string;
+        known_latest: number;
+      }
     >;
   }
 

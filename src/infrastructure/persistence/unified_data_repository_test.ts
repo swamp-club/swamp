@@ -835,6 +835,41 @@ Deno.test("findSpecLatestForModelSync: a catalog without the name's rows reads a
   });
 });
 
+Deno.test("findSpecLatestForModelSync: a catalog that missed a later delete and write adds no older spec", async () => {
+  await withSpecRepo(async (repo, dir, write) => {
+    const metrics = await write("x", "metrics");
+
+    // another writer's catalog sees the delete and the new spec; this one never does
+    const otherCatalog = new CatalogStore(join(dir, "_other.db"));
+    try {
+      const other = new FileSystemUnifiedDataRepository(
+        dir,
+        undefined,
+        otherCatalog,
+      );
+      await other.save(
+        testType,
+        "model-1",
+        metrics.withDeletionMarker({ version: 2 }),
+        new TextEncoder().encode("{}"),
+      );
+      await other.save(
+        testType,
+        "model-1",
+        makeSpecData("x", "server"),
+        new TextEncoder().encode("{}"),
+      );
+    } finally {
+      otherCatalog.close();
+    }
+
+    assertEquals(
+      specVersions(repo.findSpecLatestForModelSync(testType, "model-1")),
+      [["x", 3, "server"]],
+    );
+  });
+});
+
 Deno.test("findAllForModelSync returns empty for missing model", async () => {
   await withTempRepo((repo) => {
     const results = repo.findAllForModelSync(testType, "missing-model");

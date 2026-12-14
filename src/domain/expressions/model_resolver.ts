@@ -963,7 +963,10 @@ export class ModelResolver {
         if (keys.every(covered) && resourceKeys.every(resourceCovered)) {
           continue;
         }
-        for (const data of await dataRepo.findAllForModel(modelType, modelId)) {
+        // the versions the model map holds, so an older spec's content is local
+        for (
+          const data of dataRepo.findSpecLatestForModelSync(modelType, modelId)
+        ) {
           if (data.isRenamed || !wanted(data)) continue;
           const contentPath = dataRepo.getContentPath(
             modelType,

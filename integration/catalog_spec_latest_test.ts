@@ -205,13 +205,17 @@ Deno.test("spec latest: a newer version of the spec, then a deletion marker, eac
 Deno.test("spec latest: a catalog rebuilt from disk reads each spec as the write-through catalog did", async () => {
   await withTempDir(async (dir) => {
     const first = await openRepo(dir);
-    first.catalog.markPopulated();
-    await writeTwoSpecs(first.dataRepo);
-    const before = [
-      await read(first.query, 'specName == "metrics"'),
-      await read(first.query, 'specName == "server"'),
-    ];
-    first.catalog.close();
+    let before;
+    try {
+      first.catalog.markPopulated();
+      await writeTwoSpecs(first.dataRepo);
+      before = [
+        await read(first.query, 'specName == "metrics"'),
+        await read(first.query, 'specName == "server"'),
+      ];
+    } finally {
+      first.catalog.close();
+    }
     for (const suffix of ["", "-wal", "-shm"]) {
       await Deno.remove(catalogPath(dir) + suffix).catch(() => {});
     }

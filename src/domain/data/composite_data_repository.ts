@@ -97,8 +97,9 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
   }
 
   /**
-   * against the latest a read by name sees, the ephemeral store's when it
-   * holds the name, so a write warns once whichever store it lands in
+   * compares the write's spec with the latest a read by name sees, the
+   * ephemeral store's when it holds the name, so a write warns once whichever
+   * store it lands in
    */
   private async specChangeAcrossStores(
     type: ModelType,
@@ -727,9 +728,12 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
       const data of this.persistent.findSpecLatestForModelSync(type, modelId)
     ) {
       if (seen.has(key(data))) continue;
-      // a version without a spec stands for the name, which the ephemeral
-      // store already supplies
-      if (ephemeralNames.has(data.name) && !data.tags["specName"]) continue;
+      // a marker or a version without a spec stands for the name, which the
+      // ephemeral store already supplies
+      if (
+        ephemeralNames.has(data.name) &&
+        (data.isDeleted || !data.tags["specName"])
+      ) continue;
       merged.push(data);
     }
     return merged;

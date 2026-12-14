@@ -3222,7 +3222,7 @@ async function setupLazyFixture(
   await defRepo.save(type, model);
   for (const item of items) {
     const bytes = new TextEncoder().encode(item.body);
-    await dataRepo.save(
+    const { version } = await dataRepo.save(
       type,
       model.id,
       Data.create({
@@ -3235,9 +3235,9 @@ async function setupLazyFixture(
       }),
       bytes,
     );
-    const path = dataRepo.getContentPath(type, model.id, item.name, 1);
+    const path = dataRepo.getContentPath(type, model.id, item.name, version);
     remote.set(path, bytes);
-    names.set(path, item.name);
+    names.set(path, version === 1 ? item.name : `${item.name}@${version}`);
     await Deno.remove(path);
   }
   const dqs = new DataQueryService(catalog, dataRepo, {
@@ -3315,6 +3315,27 @@ Deno.test("prepare: on a lazy v3 checkout, expressions read files the read model
       "line1\n",
     );
     assertEquals(hydrated, ["main", "log"]);
+    catalog.close();
+  });
+});
+
+Deno.test("prepare: on a lazy checkout, model.<name>.resource reads an older spec's version a later spec replaced as the name's latest", async () => {
+  await withTempDir(async (repoDir) => {
+    const status: LazyItem = {
+      ...STATE,
+      specName: "status",
+      body: '{"phase":"up"}',
+    };
+    const { resolver, catalog, hydrated } = await setupLazyFixture(repoDir, [
+      STATE,
+      status,
+    ]);
+    const ctx = await resolver.buildContext(new RunSensitiveValues());
+    assertEquals(
+      await evaluateIn(ctx, "model.vpc.resource.state.main.attributes.vpcId"),
+      "vpc-0abc123",
+    );
+    assertEquals(hydrated, ["main"]);
     catalog.close();
   });
 });
