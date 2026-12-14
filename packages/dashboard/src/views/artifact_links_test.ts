@@ -269,6 +269,12 @@ Deno.test("displayDataName: a malformed escape shows the raw name", () => {
   assertEquals(displayDataName("100%"), "100%");
 });
 
+Deno.test("displayDataName: a name that decodes to control or bidi characters stays raw", () => {
+  assertEquals(displayDataName("evil%E2%80%AEtxt.exe"), "evil%E2%80%AEtxt.exe");
+  assertEquals(displayDataName("line%0Abreak"), "line%0Abreak");
+  assertEquals(displayDataName("caf%C3%A9"), "café");
+});
+
 Deno.test("stepArtifactLink: an escaped name reads decoded but links by its raw name", () => {
   const link = stepArtifactLink({
     dataId: "d",

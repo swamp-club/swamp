@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import * as yaml from "js-yaml";
-import { useCallback, useEffect, useMemo } from "react";
+import { type KeyboardEvent, useCallback, useMemo } from "react";
 import { useRequest } from "../client/useRequest.ts";
 import { useModelOutputSearch } from "../client/model_outputs.ts";
 import { extractArray, extractObject } from "../client/extract.ts";
@@ -120,18 +120,6 @@ export function ModelDetail({ modelName, onBack }: ModelDetailProps) {
     // back to the box that opened it, once the panel has gone
     requestAnimationFrame(() => visibleBox(key)?.focus());
   }, [inspectRaw, setInspectRaw]);
-  useEffect(() => {
-    if (!target) return;
-    // ahead of the page's own Escape, which leaves the behavior page
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
-      e.preventDefault();
-      e.stopPropagation();
-      closeInspect();
-    };
-    document.addEventListener("keydown", onKey, true);
-    return () => document.removeEventListener("keydown", onKey, true);
-  }, [target, closeInspect]);
 
   const { range } = useTimeRange();
   const bounds = useTimeBounds();
@@ -224,7 +212,11 @@ export function ModelDetail({ modelName, onBack }: ModelDetailProps) {
                   <button type="button" className="btn-sm" onClick={refetch}>
                     Retry
                   </button>
-                  <button type="button" className="btn-sm" onClick={onBack}>
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    onClick={() => navigateTo({ view: "models", detail: null })}
+                  >
                     Back to behaviors
                   </button>
                 </span>
@@ -253,6 +245,15 @@ export function ModelDetail({ modelName, onBack }: ModelDetailProps) {
               </div>
               <div
                 className={`model-diagram-body${target ? " has-inspect" : ""}`}
+                onKeyDown={(e: KeyboardEvent<HTMLDivElement>) => {
+                  if (e.key !== "Escape" || !target || e.defaultPrevented) {
+                    return;
+                  }
+                  // close the details only; the page's Escape leaves the behavior page
+                  e.preventDefault();
+                  e.stopPropagation();
+                  closeInspect();
+                }}
               >
                 <ModelDiagram
                   spec={spec}

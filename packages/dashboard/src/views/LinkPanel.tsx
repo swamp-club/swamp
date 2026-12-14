@@ -21,6 +21,7 @@
 /** @jsxImportSource react */
 import { useState } from "react";
 import { RouteLink } from "../components/RouteLink.tsx";
+import { buildPath } from "../routes.ts";
 import { formatCount } from "../lib/format.ts";
 import type { ItemLink } from "./artifact_links.ts";
 
@@ -87,7 +88,7 @@ export function LinkPanel(
         : (
           <ul className="version-list">
             {shown.map((link) => (
-              <li key={link.label}>
+              <li key={link.to ? buildPath(link.to) : link.label}>
                 {link.to
                   ? <RouteLink to={link.to}>{link.label}</RouteLink>
                   : link.label}

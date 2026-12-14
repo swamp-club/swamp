@@ -171,8 +171,8 @@ how to run it, or a skill or the prompt already covers it. Once read, follow it
 unless it conflicts with what the user asked.
 
 When authoring, give each job and step a `description`: the dashboard's run
-panel shows it beside the result, where short names alike (a job and its only
-step both called `pr`) otherwise say nothing about what ran.
+panel shows it beside the result, where a short name such as `pr`, shared by a
+job and its only step, says nothing about what ran.
 
 ## IMPORTANT: Always Get Schema First
 

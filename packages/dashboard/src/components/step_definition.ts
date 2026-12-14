@@ -78,10 +78,8 @@ function sole(values: Iterable<string>): string | undefined {
 }
 
 /**
- * A step's facts, the run's own record first. Runs do not record their
- * workflow version, so the definition may have changed since: the behavior
- * comes from the step's saved items and the method from its method report
- * when they say, and the definition fills the rest.
+ * A step's facts, the run's own record first: runs do not record their workflow
+ * version, so tags on what the step saved win over a definition that may have changed.
  */
 export function stepFacts(
   index: DefinitionIndex | undefined,
