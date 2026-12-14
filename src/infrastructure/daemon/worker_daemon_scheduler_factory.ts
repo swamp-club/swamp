@@ -62,7 +62,8 @@ export async function createWorkerDaemonScheduler(
         : new WindowsExclusiveScheduler("swamp worker daemon", signInTask, {
           kind: "system",
           status: () => service.status(),
-          disableCommand: "swamp worker daemon disable from an elevated shell",
+          disableCommand:
+            "swamp worker daemon disable, run from an elevated shell with the swamp installed for all users",
         });
     }
     default:

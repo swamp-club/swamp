@@ -37,13 +37,14 @@ Deno.test("resolveServiceMode: returns agent when user flag is true", async () =
   assertEquals(mode, "agent");
 });
 
-Deno.test("resolveServiceMode: user undefined behaves same as no options", async () => {
-  const mode = await resolveServiceMode({ user: undefined });
-  assertEquals(mode, await resolveServiceMode());
+// the Windows branch reads the real binary's owner and spawns whoami, so these stay on the POSIX branch
+Deno.test("resolveServiceMode: user undefined behaves same as no user flag", async () => {
+  const mode = await resolveServiceMode({ user: undefined, os: "linux" });
+  assertEquals(mode, await resolveServiceMode({ os: "linux" }));
 });
 
-Deno.test("resolveServiceMode: returns agent when options are undefined", async () => {
-  const mode = await resolveServiceMode();
+Deno.test("resolveServiceMode: resolves a mode with no user flag", async () => {
+  const mode = await resolveServiceMode({ os: "linux" });
   assertEquals(typeof mode, "string");
 });
 

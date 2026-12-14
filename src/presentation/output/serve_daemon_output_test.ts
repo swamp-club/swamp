@@ -317,7 +317,7 @@ Deno.test("renderDaemonStatus: names the other kind of the same daemon left inst
   );
   assertStringIncludes(
     output,
-    "Also installed as a per-user sign-in task; see it with swamp serve daemon status --user",
+    "Also installed as a per-user sign-in task; remove it with swamp serve daemon disable --user",
   );
 });
 
@@ -330,7 +330,10 @@ Deno.test("renderDaemonStatus: a host's enable --user still yields its status co
       "swamp serve host daemon enable --user",
     )
   );
-  assertStringIncludes(output, "see it with swamp serve host daemon status");
+  assertStringIncludes(
+    output,
+    "remove it with swamp serve host daemon disable, run from an elevated shell with the swamp installed for all users",
+  );
 });
 
 Deno.test("renderDaemonDisabled: json carries the other kind left installed", () => {

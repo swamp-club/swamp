@@ -147,9 +147,13 @@ export class WindowsServiceDaemon {
     return daemonFiles(this.deps.baseDir(), this.name);
   }
 
+  requireElevatedToEnable(): void {
+    if (!this.deps.isElevated()) throw elevationError("Enabling");
+  }
+
   /** a folder under ProgramData the daemon keeps across reinstalls, such as a worker's cache */
   async prepareKeptFolder(path: string): Promise<void> {
-    if (!this.deps.isElevated()) throw elevationError("Enabling");
+    this.requireElevatedToEnable();
     await this.deps.folders().keep(path);
   }
 
@@ -167,7 +171,14 @@ export class WindowsServiceDaemon {
       );
     }
     const files = this.files;
+    const imagePath = renderServiceImagePath(launch.binaryPath, [
+      DAEMON_SUPERVISOR_COMMAND,
+      "--service",
+      this.name,
+      files.spec,
+    ]);
     await this.deps.folders().assertRecreatable(files.dir);
+    const replaced = this.query() !== undefined;
     await this.uninstall();
     const spec: SupervisorSpec = {
       version: 1,
@@ -179,12 +190,6 @@ export class WindowsServiceDaemon {
       restartDelaySeconds: RESTART_DELAY_SECONDS,
       stopTimeoutSeconds: launch.stopTimeoutSeconds,
     };
-    const imagePath = renderServiceImagePath(launch.binaryPath, [
-      DAEMON_SUPERVISOR_COMMAND,
-      "--service",
-      this.name,
-      files.spec,
-    ]);
     await this.deps.folders().recreate(files.dir);
     try {
       await atomicWriteTextFile(files.spec, renderSupervisorSpec(spec));
@@ -204,7 +209,9 @@ export class WindowsServiceDaemon {
       await this.rollBack();
       throw this.explain(
         error,
-        "Enable undid its changes; fix this and run enable again.",
+        replaced
+          ? "Enable removed the earlier service and undid its own changes; fix this and run enable again."
+          : "Enable undid its changes; fix this and run enable again.",
       );
     }
   }
@@ -235,8 +242,12 @@ export class WindowsServiceDaemon {
   }
 
   async uninstall(): Promise<void> {
-    if (!this.deps.isElevated()) throw elevationError("Disabling");
     let status = this.query();
+    if (!this.deps.isElevated()) {
+      // querying needs no elevation, so a disable with nothing to remove succeeds for anyone
+      if (status === undefined && !await this.mayHaveFiles()) return;
+      throw elevationError("Disabling");
+    }
     if (status !== undefined && status.state !== ServiceState.stopped) {
       // a spec someone broke must not keep disable from stopping the service
       const spec = await this.readSpec().catch(() => undefined);
@@ -281,6 +292,15 @@ export class WindowsServiceDaemon {
           );
         }
       }
+    }
+  }
+
+  private async mayHaveFiles(): Promise<boolean> {
+    try {
+      await Deno.lstat(this.files.dir);
+      return true;
+    } catch (error) {
+      return !(error instanceof Deno.errors.NotFound);
     }
   }
 

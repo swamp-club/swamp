@@ -169,12 +169,43 @@ Deno.test("WindowsServiceDaemon.uninstall: names the pid when the service cannot
   assertEquals(scm.services.size, 1);
 });
 
-Deno.test("WindowsServiceDaemon.uninstall: refuses without elevation", async () => {
+Deno.test("WindowsServiceDaemon.uninstall: refuses without elevation when a service is installed", async () => {
+  await using dir = await makeTempDaemonDir();
+  const { scm, deps, state } = setup(dir.path);
+  const daemon = new WindowsServiceDaemon("serve", "Swamp serve daemon", deps);
+  await daemon.install(launch);
+  state.elevated = false;
+  await assertRejects(() => daemon.uninstall(), UserError, "elevated shell");
+  assertEquals(scm.services.get("swamp-serve")?.state, ServiceState.running);
+});
+
+Deno.test("WindowsServiceDaemon.uninstall: with nothing installed, succeeds without elevation", async () => {
+  await using dir = await makeTempDaemonDir();
+  const { scm, deps, state } = setup(dir.path);
+  state.elevated = false;
+  const daemon = new WindowsServiceDaemon("serve", "Swamp serve daemon", deps);
+  await daemon.uninstall();
+  assertEquals(scm.services.size, 0);
+});
+
+Deno.test("WindowsServiceDaemon.uninstall: files left without a service still need elevation to remove", async () => {
   await using dir = await makeTempDaemonDir();
   const { deps, state } = setup(dir.path);
+  await Deno.mkdir(join(dir.path, "serve"));
   state.elevated = false;
   const daemon = new WindowsServiceDaemon("serve", "Swamp serve daemon", deps);
   await assertRejects(() => daemon.uninstall(), UserError, "elevated shell");
+});
+
+Deno.test("WindowsServiceDaemon.install: an image path it cannot write leaves the running service alone", async () => {
+  await using dir = await makeTempDaemonDir();
+  const { scm, deps } = setup(dir.path);
+  const daemon = new WindowsServiceDaemon("serve", "Swamp serve daemon", deps);
+  await daemon.install(launch);
+  await assertRejects(() =>
+    daemon.install({ ...launch, binaryPath: "C:\\100%\\swamp.exe" })
+  );
+  assertEquals(scm.services.get("swamp-serve")?.state, ServiceState.running);
 });
 
 Deno.test("WindowsServiceDaemon.state: reports the serve process from the pid record, else the supervisor", async () => {

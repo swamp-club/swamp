@@ -23,6 +23,7 @@ import {
   broadWriteGrant,
   checkBinaryTrust,
   describeBinaryTrustFailure,
+  inheritedByNewFolder,
   isTrustedOwner,
   parseSddl,
   parseSddlRights,
@@ -170,6 +171,23 @@ Deno.test("broadWriteGrant: flags a repo every signed-in user can write to", () 
   );
   assertEquals(
     broadWriteGrant(parseSddl(`O:${USER_SID}D:PAI(A;OICI;FA;;;${USER_SID})`)),
+    undefined,
+  );
+});
+
+Deno.test("untrustedWriteGrant: a callback allow ACE grants as a plain one does", () => {
+  const sd = parseSddl("O:BAD:(A;;FA;;;BA)(XA;;FA;;;AU;(WIN://x == 1))");
+  assertEquals(untrustedWriteGrant(sd, "contents")?.sid, "S-1-5-11");
+});
+
+Deno.test("inheritedByNewFolder: a folder made in C:\\ is changeable by every signed-in user", () => {
+  const inherited = inheritedByNewFolder(parseSddl(DRIVE_ROOT_SDDL));
+  assertEquals(untrustedWriteGrant(inherited, "contents")?.sid, "S-1-5-11");
+  assertEquals(
+    untrustedWriteGrant(
+      inheritedByNewFolder(parseSddl(PROGRAM_FILES_SDDL)),
+      "contents",
+    ),
     undefined,
   );
 });

@@ -28,7 +28,7 @@ import {
   USER_SID,
 } from "./windows_sddl_fixtures_test_helpers.ts";
 
-/** as Windows sets it on C:\Users and a profile, read from a Windows 11 VM */
+/** as Windows sets it on C:\Users and a profile */
 const USERS_SDDL = "O:SYG:SYD:PAI(A;OICIIO;GA;;;CO)(A;OICI;FA;;;SY)" +
   "(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)(A;OICIIO;GXGR;;;BU)(A;OICI;0x1200a9;;;WD)";
 const PROFILE_SDDL =
@@ -131,4 +131,53 @@ Deno.test("WindowsAdminOnlyPaths: a path whose permissions cannot be read is sha
   });
   const shared = await paths.findShared("C:\\Users\\admin\\.swamp");
   assertEquals(shared?.reason, "cannot be checked");
+});
+
+Deno.test("WindowsAdminOnlyPaths: a folder not made yet under C:\\ is shared, since it would inherit write for every signed-in user", async () => {
+  const paths = new WindowsAdminOnlyPaths(deps({
+    "C:\\": { sddl: DRIVE_ROOT_SDDL, dir: true },
+  }));
+  const shared = await paths.findShared("C:\\hostdata\\state");
+  assertEquals(shared?.path, "C:\\hostdata\\state");
+  assertStringIncludes(shared!.reason, "S-1-5-11");
+});
+
+Deno.test("WindowsAdminOnlyPaths: a link in a folder others can change is shared, wherever it leads", async () => {
+  const paths = new WindowsAdminOnlyPaths(deps({
+    ...PROFILE,
+    "C:\\dev": { sddl: USER_FOLDER_UNDER_ROOT_SDDL, dir: true },
+    "C:\\dev\\proj": {
+      sddl: OWN_FILE_SDDL,
+      dir: true,
+      link: "C:\\Users\\admin\\.swamp",
+    },
+  }));
+  const shared = await paths.findShared("C:\\dev\\proj");
+  assertEquals(shared?.path, "C:\\dev");
+});
+
+Deno.test("WindowsAdminOnlyPaths: a reparse point that resolves to itself is judged in place, not followed forever", async () => {
+  const paths = new WindowsAdminOnlyPaths(deps({
+    ...PROFILE,
+    "C:\\Users\\admin\\.swamp\\dedup.bin": {
+      sddl: OWN_FILE_SDDL,
+      link: "C:\\Users\\admin\\.swamp\\dedup.bin",
+    },
+  }));
+  assertEquals(await paths.findSharedInside("C:\\Users\\admin\\.swamp"), null);
+});
+
+Deno.test("WindowsAdminOnlyPaths: an entry whose attributes cannot be read is shared", async () => {
+  const paths = new WindowsAdminOnlyPaths({
+    ...deps(PROFILE),
+    isReparsePoint: (path) => {
+      if (path.endsWith("host.yaml")) throw new Error("sharing violation");
+      return false;
+    },
+  });
+  const shared = await paths.findSharedInside("C:\\Users\\admin\\.swamp");
+  assertEquals(shared, {
+    path: "C:\\Users\\admin\\.swamp\\host.yaml",
+    reason: "cannot be checked",
+  });
 });

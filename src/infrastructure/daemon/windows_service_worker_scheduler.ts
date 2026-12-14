@@ -23,7 +23,15 @@ import type {
   WorkerDaemonScheduler,
   WorkerDaemonStatus,
 } from "../../domain/worker/worker_daemon_scheduler.ts";
+import { markErrorPaths, UserError } from "../../domain/errors.ts";
+import type { SharedPath } from "../persistence/root_only_path.ts";
 import { WORKER_DAEMON_NEEDS_REENABLE } from "./daemon_restart_commands.ts";
+import { currentUserSid } from "./schtasks.ts";
+import {
+  defaultAdminOnlyPathDeps,
+  WindowsAdminOnlyPaths,
+} from "./windows_admin_only_paths.ts";
+import { isReparsePoint, readOwnerAndDaclSddl } from "./windows_security.ts";
 import {
   defaultWindowsServiceDaemonDeps,
   WindowsServiceDaemon,
@@ -41,6 +49,15 @@ export class WindowsServiceWorkerScheduler implements WorkerDaemonScheduler {
       defaultWindowsServiceDaemonDeps(),
     private readonly defaultCacheDir: () => string = () =>
       windowsWorkerServiceCacheDir(),
+    private readonly findShared: (
+      dir: string,
+    ) => Promise<SharedPath | null> = async (dir) =>
+      await new WindowsAdminOnlyPaths(
+        defaultAdminOnlyPathDeps(
+          { readSddl: readOwnerAndDaclSddl, isReparsePoint },
+          await currentUserSid(),
+        ),
+      ).findSharedInside(dir),
   ) {
     this.daemon = new WindowsServiceDaemon(
       "worker",
@@ -49,12 +66,31 @@ export class WindowsServiceWorkerScheduler implements WorkerDaemonScheduler {
     );
   }
 
+  requireElevatedToEnable(): void {
+    this.daemon.requireElevatedToEnable();
+  }
+
   async enable(config: WorkerDaemonConfig): Promise<void> {
+    this.requireElevatedToEnable();
     if (config.cacheDir !== undefined && this.isDefaultCache(config.cacheDir)) {
       await this.daemon.prepareKeptFolder(config.cacheDir);
+    } else if (config.cacheDir !== undefined) {
+      await this.refuseSharedCache(config.cacheDir);
     }
     // enable always passes the cache dir; the fallback keeps LocalSystem out of System32
     await this.daemon.install(workerLaunch(config, this.deps.baseDir()));
+  }
+
+  // the worker runs the bundles it caches as LocalSystem
+  private async refuseSharedCache(cacheDir: string): Promise<void> {
+    const shared = await this.findShared(cacheDir);
+    if (shared === null) return;
+    throw markErrorPaths(
+      new UserError(
+        `The worker service runs the bundles it caches in ${cacheDir} as LocalSystem, but ${shared.path} ${shared.reason}. Choose a cache folder only SYSTEM, Administrators and you can change, leave out --cache-dir to use ${this.defaultCacheDir()}, or pass --user for a per-user sign-in task.`,
+      ),
+      [cacheDir, shared.path],
+    );
   }
 
   private isDefaultCache(cacheDir: string): boolean {

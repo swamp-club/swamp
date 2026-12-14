@@ -2786,18 +2786,22 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   (`windows_admin_only_paths.ts`): the binary, data and config dirs, state
   dir, root and every registered workspace, and the folders above them, may be
   changed only by SYSTEM, Administrators, TrustedInstaller and the enabling
-  admin, whose own dirs the service keeps. It checks first whether the other
-  kind is installed, before it stops anything. The spec, pid record,
+  admin, whose own dirs the service keeps. A folder not made yet is judged by
+  what it would inherit from the nearest one above, and a link by the folders
+  it sits in as well as by its target. It checks elevation and whether the
+  other kind is installed first, before it stops anything. The spec, pid record,
   log and request files live in `%ProgramData%\swamp\daemons\<daemon>\`,
   and a system worker's cache in `%ProgramData%\swamp\worker-cache`. Each
   level is refused if it is a link or another account owns it, then locked to
   SYSTEM and Administrators with `icacls` and read back
   (`windows_service_files.ts`); enable recreates the daemon folder so nothing
-  planted there survives, and keeps the worker cache. Disable sends STOP, waits
+  planted there survives, and keeps the worker cache. A `--cache-dir` the
+  admin chooses instead is refused unless only SYSTEM, Administrators and the
+  admin can change it and the folders above it. Disable sends STOP, waits
   the stop timeout plus 10 s, ends the supervisor if it is still there, and
   deletes the service. A restart sends control 128, and the supervisor itself
-  moves to a new binary at the next service start. The update restarts both
-  kinds on Windows, the services only when it runs elevated.
+  moves to a new binary at the next service start. An update by a per-user
+  install also restarts the services, only when it runs elevated.
 - **Dashboard.** The same bundle also runs with no serve, on local repos: see
   [local dashboard](../surfaces/local-dashboard.md). Serve never sends its
   `local` flag, so everything below is unchanged by it.

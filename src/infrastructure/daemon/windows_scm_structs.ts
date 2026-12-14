@@ -75,11 +75,7 @@ export const SDDL_REVISION_1 = 1;
 
 export const ERROR_SERVICE_SPECIFIC_ERROR = 1066;
 
-/**
- * Query and interrogate for any signed-in account; starting, stopping and the
- * restart control for SYSTEM and Administrators alone, so a user cannot bounce
- * the daemon. The default descriptor grants Interactive Users the user control.
- */
+// signed-in users may only query; start, stop and the restart control stay with SYSTEM and Administrators
 export const SERVICE_SECURITY_SDDL = "D:" +
   "(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)" +
   "(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)" +

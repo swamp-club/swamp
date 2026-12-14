@@ -397,7 +397,7 @@ const hostDaemonEnableCommand = new Command()
   .description(
     "Enable swamp serve host as a system daemon (launchd, systemd, or a Windows service or sign-in task), beside any swamp serve daemon. " +
       "It is started from host.yaml in the config dir, which is created with the defaults when there is none; a host that could not start from it is refused. " +
-      "A --user service keeps this shell's PATH; a system-wide one keeps the system's and serves root's own workspaces (LocalSystem's on Windows). Besides SWAMP_HOME and SWAMP_CONFIG_DIR, nothing else in this shell's environment is carried to the service.",
+      "A --user service keeps this shell's PATH; a system-wide one keeps the system's and serves root's own workspaces (on Windows, the enabling administrator's, run as LocalSystem). Besides SWAMP_HOME and SWAMP_CONFIG_DIR, nothing else in this shell's environment is carried to the service.",
   )
   .option(
     "--user",

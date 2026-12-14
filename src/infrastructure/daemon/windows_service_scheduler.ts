@@ -54,6 +54,10 @@ export class WindowsServiceScheduler<C> implements ServiceScheduler<C> {
     this.daemon = new WindowsServiceDaemon(job.name, job.description, deps);
   }
 
+  requireElevatedToEnable(): void {
+    this.daemon.requireElevatedToEnable();
+  }
+
   async enable(config: C): Promise<void> {
     await this.daemon.install(this.job.launch(config));
   }
@@ -106,12 +110,14 @@ export class WindowsExclusiveScheduler<
       disable(): Promise<void>;
       status(): Promise<S>;
       restart(): Promise<R>;
+      requireElevatedToEnable?(): void;
     },
     private readonly other: OtherKind<S>,
   ) {}
 
   /** for a caller that changes things before enable, such as the host's earlier disable */
   async assertCanEnable(): Promise<void> {
+    this.primary.requireElevatedToEnable?.();
     if (isPresent(await this.other.status())) {
       throw new UserError(
         `The ${this.daemon} is already installed as a ${

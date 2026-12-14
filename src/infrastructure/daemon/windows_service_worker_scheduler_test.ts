@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
 import { WORKER_DAEMON_NEEDS_REENABLE } from "./daemon_restart_commands.ts";
@@ -45,15 +45,47 @@ Deno.test("WindowsServiceWorkerScheduler.enable: keeps the default cache in Prog
 Deno.test("WindowsServiceWorkerScheduler.enable: leaves a cache dir the user chose as it is", async () => {
   await using dir = await makeTempDaemonDir();
   const { deps, state } = setup(dir.path);
+  const judged: string[] = [];
   const scheduler = new WindowsServiceWorkerScheduler(
     deps,
     () => join(dir.path, "worker-cache"),
+    (path) => {
+      judged.push(path);
+      return Promise.resolve(null);
+    },
   );
   await scheduler.enable({
     binaryPath: "swamp.exe",
     cacheDir: join(dir.path, "mine"),
   });
   assertEquals(state.kept, []);
+  assertEquals(judged, [join(dir.path, "mine")]);
+});
+
+Deno.test("WindowsServiceWorkerScheduler.enable: refuses a chosen cache dir others can change, before installing", async () => {
+  await using dir = await makeTempDaemonDir();
+  const { scm, deps } = setup(dir.path);
+  const scheduler = new WindowsServiceWorkerScheduler(
+    deps,
+    () => join(dir.path, "worker-cache"),
+    (path) =>
+      Promise.resolve({
+        path,
+        reason: "can be changed by S-1-5-11 (access mask 0x1301bf)",
+      }),
+  );
+  const error = await assertRejects(
+    () =>
+      scheduler.enable({
+        binaryPath: "swamp.exe",
+        cacheDir: join(dir.path, "mine"),
+      }),
+    UserError,
+    "LocalSystem",
+  );
+  assertStringIncludes(error.message, "S-1-5-11");
+  assertStringIncludes(error.message, "--user");
+  assertEquals(scm.services.size, 0);
 });
 
 Deno.test("WindowsServiceWorkerScheduler.enable: refuses without elevation before touching the cache", async () => {
@@ -73,7 +105,7 @@ Deno.test("WindowsServiceWorkerScheduler.enable: refuses without elevation befor
 Deno.test("WindowsServiceWorkerScheduler.status: a leftover service reads as not enabled, without the serve-only leftover flag", async () => {
   await using dir = await makeTempDaemonDir();
   const { deps } = setup(dir.path);
-  const scheduler = new WindowsServiceWorkerScheduler(deps, () => "x");
+  const scheduler = new WindowsServiceWorkerScheduler(deps, () => dir.path);
   await scheduler.enable({ binaryPath: "swamp.exe", cacheDir: dir.path });
   await Deno.remove(join(dir.path, "worker", "spec.json"));
   const status = await scheduler.status();
@@ -84,7 +116,7 @@ Deno.test("WindowsServiceWorkerScheduler.status: a leftover service reads as not
 Deno.test("WindowsServiceWorkerScheduler.restart: asks for a re-enable when the spec predates the cache dir, else restarts the child", async () => {
   await using dir = await makeTempDaemonDir();
   const { scm, deps } = setup(dir.path);
-  const scheduler = new WindowsServiceWorkerScheduler(deps, () => "x");
+  const scheduler = new WindowsServiceWorkerScheduler(deps, () => dir.path);
   assertEquals(await scheduler.restart(), "not_installed");
   await scheduler.enable({ binaryPath: "swamp.exe" });
   await assertRejects(

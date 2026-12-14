@@ -21,6 +21,7 @@ import { join } from "@std/path/windows";
 import type { SharedPath } from "../persistence/root_only_path.ts";
 import {
   ancestorFolders,
+  inheritedByNewFolder,
   isTrustedOwner,
   parseSddl,
   type PathLevel,
@@ -28,6 +29,8 @@ import {
   type SecurityDescriptor,
   untrustedWriteGrant,
 } from "./windows_binary_trust.ts";
+
+const MAX_LINKS = 40;
 
 export interface AdminOnlyPathDeps {
   readonly readSddl: ReadSddl;
@@ -51,20 +54,69 @@ export class WindowsAdminOnlyPaths {
 
   constructor(private readonly deps: AdminOnlyPathDeps) {}
 
-  async findShared(path: string): Promise<SharedPath | null> {
-    const exists = await this.deps.exists(path);
-    if (exists && this.deps.isReparsePoint(path)) {
-      return await this.findShared(await this.deps.realPath(path));
-    }
-    const levels: [string, PathLevel][] = exists ? [[path, "contents"]] : [];
+  // the folders as spelled are checked first: whoever can replace a link can redirect it
+  async findShared(path: string, hops = 0): Promise<SharedPath | null> {
+    const ancestors: string[] = [];
     for (const folder of ancestorFolders(path)) {
-      if (await this.deps.exists(folder)) levels.push([folder, "ancestor"]);
+      if (await this.deps.exists(folder)) ancestors.push(folder);
     }
-    for (const [candidate, level] of levels) {
-      const shared = this.judge(candidate, level);
+    for (const folder of ancestors) {
+      const shared = this.judge(folder, "ancestor");
       if (shared !== null) return shared;
     }
-    return null;
+    if (!await this.deps.exists(path)) {
+      // a folder made later takes its permissions from the nearest one above
+      const nearest = ancestors[0];
+      if (nearest === undefined) return null;
+      return this.judgeInherited(nearest, path) ??
+        await this.followLink(nearest, hops);
+    }
+    return this.judge(path, "contents") ?? await this.followLink(path, hops);
+  }
+
+  private async followLink(
+    path: string,
+    hops: number,
+  ): Promise<SharedPath | null> {
+    let real: string;
+    try {
+      real = await this.deps.realPath(path);
+    } catch {
+      return { path, reason: "cannot be checked" };
+    }
+    // a placeholder or deduplicated file is a reparse point that leads nowhere else
+    if (real.toLowerCase() === path.toLowerCase()) return null;
+    if (hops >= MAX_LINKS) return { path, reason: "has too many links" };
+    return await this.findShared(real, hops + 1);
+  }
+
+  private judgeInherited(folder: string, missing: string): SharedPath | null {
+    let sd: SecurityDescriptor;
+    try {
+      sd = parseSddl(this.deps.readSddl(folder));
+    } catch {
+      return { path: folder, reason: "cannot be checked" };
+    }
+    const grant = untrustedWriteGrant(
+      inheritedByNewFolder(sd),
+      "contents",
+      this.deps.userSid,
+    );
+    return grant === undefined ? null : {
+      path: missing,
+      reason:
+        `does not exist yet, and would let ${grant.sid} change it (access mask 0x${
+          grant.mask.toString(16)
+        }) once made in ${folder}`,
+    };
+  }
+
+  private isLink(path: string): boolean | SharedPath {
+    try {
+      return this.deps.isReparsePoint(path);
+    } catch {
+      return { path, reason: "cannot be checked" };
+    }
   }
 
   /** findShared, and everything inside; a link is judged by its target */
@@ -76,7 +128,9 @@ export class WindowsAdminOnlyPaths {
       if (this.#checked.has(dir)) continue;
       this.#checked.add(dir);
       for (const { path, isDirectory } of await this.deps.entries(dir)) {
-        if (this.deps.isReparsePoint(path)) {
+        const link = this.isLink(path);
+        if (typeof link === "object") return link;
+        if (link) {
           const shared = await this.findShared(path);
           if (shared !== null) return shared;
           continue;

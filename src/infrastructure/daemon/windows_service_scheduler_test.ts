@@ -103,7 +103,8 @@ Deno.test("WindowsExclusiveScheduler.enable: a leftover of the other kind also b
     {
       kind: "system",
       status: () => other.status(),
-      disableCommand: "swamp serve daemon disable from an elevated shell",
+      disableCommand:
+        "swamp serve daemon disable, run from an elevated shell with the swamp installed for all users",
     },
   );
   await assertRejects(
@@ -142,4 +143,27 @@ Deno.test("WindowsExclusiveScheduler.status: names the other kind when it is ins
     disableCommand: "x",
   });
   assertEquals((await failing.status()).alsoInstalledAs, undefined);
+});
+
+Deno.test("WindowsExclusiveScheduler.assertCanEnable: names elevation before anything else", async () => {
+  const other = new FakeScheduler({ enabled: true, running: true });
+  const primary = Object.assign(new FakeScheduler(), {
+    requireElevatedToEnable: () => {
+      throw new UserError("needs an elevated shell");
+    },
+  });
+  const scheduler = new WindowsExclusiveScheduler(
+    "swamp serve host daemon",
+    primary,
+    {
+      kind: "user",
+      status: () => other.status(),
+      disableCommand: "swamp serve host daemon disable --user",
+    },
+  );
+  await assertRejects(
+    () => scheduler.assertCanEnable(),
+    UserError,
+    "elevated shell",
+  );
 });

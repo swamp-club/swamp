@@ -97,12 +97,8 @@ export function defaultServiceFolderDeps(
   };
 }
 
-/**
- * Users can create folders in ProgramData, so a folder someone made first, or
- * a link they planted, would redirect what the SYSTEM supervisor writes.
- * Each level is checked and locked before the next is created, so a folder a
- * user races in between fails the owner check instead of surviving it.
- */
+// users can create folders in ProgramData, so each level is checked and locked
+// before the next is made; a folder or link planted first fails the owner check
 export class ServiceFolders {
   constructor(
     private readonly root: string,

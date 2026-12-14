@@ -109,7 +109,7 @@ const GENERIC_WRITE = 0x40000000;
 /** what lets someone replace the object or take its permissions, by where it sits on the binary's path */
 export type PathLevel = "binary" | "binaryFolder" | "ancestor" | "contents";
 
-// the AD that C:\ grants Authenticated Users only adds folders, so it is allowed
+// the add-folder right (LC) that C:\ grants Authenticated Users is allowed
 // on ancestors; on the binary's own folder an added file could be a DLL it loads
 const FORBIDDEN_RIGHTS: Readonly<Record<PathLevel, number>> = {
   binary: FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | WRITE_DAC |
@@ -185,9 +185,29 @@ export function isTrustedOwner(sid: string | undefined): boolean {
   return sid !== undefined && TRUSTED_OWNERS.has(sid);
 }
 
+// callback and object allows grant access as plain ones do when their condition holds
+const ALLOW_TYPES: ReadonlySet<string> = new Set(["A", "XA", "ZA", "OA"]);
+
 /** allow ACEs that apply to the object itself; inherit-only ones reach only its children */
 function effectiveAllows(sd: SecurityDescriptor): SddlAce[] {
-  return sd.aces.filter((ace) => ace.type === "A" && !ace.flags.includes("IO"));
+  return sd.aces.filter((ace) =>
+    ALLOW_TYPES.has(ace.type) && !ace.flags.includes("IO")
+  );
+}
+
+/** what a folder created inside this one would be granted */
+export function inheritedByNewFolder(
+  sd: SecurityDescriptor,
+): SecurityDescriptor {
+  return {
+    ...(sd.owner === undefined ? {} : { owner: sd.owner }),
+    aces: sd.aces
+      .filter((ace) => ace.flags.includes("CI"))
+      .map((ace) => ({
+        ...ace,
+        flags: ace.flags.filter((flag) => flag !== "IO"),
+      })),
+  };
 }
 
 export interface UntrustedGrant {

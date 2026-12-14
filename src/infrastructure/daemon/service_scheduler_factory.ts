@@ -65,7 +65,9 @@ async function resolveWindowsServiceMode(): Promise<LaunchdMode> {
   } catch {
     return "agent";
   }
-  const result = windowsModeForOwner(owner, await currentUserSid());
+  const result = isTrustedOwner(owner)
+    ? "daemon"
+    : windowsModeForOwner(owner, await currentUserSid());
   if (result === "foreign") {
     throw markErrorPaths(
       new UserError(
@@ -191,7 +193,8 @@ function windowsScheduler<C>(
     : new WindowsExclusiveScheduler(command, signInTask, {
       kind: "system",
       status: () => service.status(),
-      disableCommand: `${command} disable from an elevated shell`,
+      disableCommand:
+        `${command} disable, run from an elevated shell with the swamp installed for all users`,
     });
 }
 

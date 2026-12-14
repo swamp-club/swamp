@@ -42,8 +42,8 @@ export function alsoInstalledLine(
   command: string,
 ): string {
   return alsoInstalledAs === "user"
-    ? `Also installed as a per-user sign-in task; see it with ${command} status --user`
-    : `Also installed as a system-wide Windows service; see it with ${command} status`;
+    ? `Also installed as a per-user sign-in task; remove it with ${command} disable --user`
+    : `Also installed as a system-wide Windows service; remove it with ${command} disable, run from an elevated shell with the swamp installed for all users`;
 }
 
 export function writeAlsoInstalled(
@@ -90,7 +90,7 @@ export function userServiceStartLine(
   os: typeof Deno.build.os = Deno.build.os,
 ): string {
   return os === "windows"
-    ? "  Starts when you sign in to Windows; to start at boot, install swamp for all users (install.ps1 from an elevated shell) and run enable from an elevated shell"
+    ? "  Starts when you sign in to Windows; to start at boot, install swamp for all users and run enable, both from an elevated shell"
     : `  To start at boot: ${bootHint}`;
 }
 
