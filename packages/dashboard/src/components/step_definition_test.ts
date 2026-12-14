@@ -179,3 +179,50 @@ Deno.test("stepFacts: an expanded step that saved data still names its behavior"
     inputs: [],
   });
 });
+
+Deno.test("stepFacts: an expression for the behavior or method names nothing", () => {
+  const facts = stepFacts(
+    indexDefinition({
+      jobs: [{
+        name: "j",
+        steps: [{
+          name: "s",
+          task: {
+            type: "model_method",
+            modelIdOrName: "${{ inputs.model }}",
+            methodName: "${{ inputs.method }}",
+            inputs: { a: 1 },
+          },
+        }],
+      }],
+    }),
+    "j",
+    { name: "s" },
+  );
+  assertEquals(facts?.behavior, undefined);
+  assertEquals(facts?.method, undefined);
+  assertEquals(facts?.inputs, ["a"]);
+});
+
+Deno.test("stepFacts: a report's method is not paired with the definition's behavior", () => {
+  const facts = stepFacts(index, "fetch", {
+    name: "run",
+    dataArtifacts: [
+      { dataId: "a", name: "x", version: 1, tags: { modelName: "one" } },
+      { dataId: "b", name: "y", version: 1, tags: { modelName: "two" } },
+      {
+        dataId: "c",
+        name: "report-swamp-method-summary",
+        version: 1,
+        tags: {
+          type: "report",
+          reportScope: "method",
+          modelName: "one",
+          methodName: "other_method",
+        },
+      },
+    ],
+  });
+  assertEquals(facts?.behavior, "github-pr");
+  assertEquals(facts?.method, "get_context");
+});

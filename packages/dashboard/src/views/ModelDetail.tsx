@@ -233,7 +233,7 @@ export function ModelDetail({ modelName, onBack }: ModelDetailProps) {
             <section className="panel model-diagram-panel">
               <div className="panel-header">
                 <h2 className="panel-title">Inputs and outputs</h2>
-                {items.length > SEARCH_FROM && (
+                {items.length >= SEARCH_FROM && (
                   <button
                     type="button"
                     className="btn-sm"

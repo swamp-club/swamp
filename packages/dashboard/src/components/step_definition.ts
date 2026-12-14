@@ -37,6 +37,12 @@ export interface JobFacts {
 
 export type DefinitionIndex = ReadonlyMap<string, JobFacts>;
 
+/** A literal name; an expression is resolved only at run time, so it names nothing yet. */
+function literal(value: unknown): string | undefined {
+  const t = text(value);
+  return t === undefined || t.includes("${{") ? undefined : t;
+}
+
 function text(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() !== ""
     ? value.trim()
@@ -60,9 +66,9 @@ export function indexDefinition(
         description: text(step.description),
         taskType: text(task.type),
         behavior: isMethod
-          ? text(task.modelIdOrName) ?? text(task.modelName)
+          ? literal(task.modelIdOrName) ?? literal(task.modelName)
           : undefined,
-        method: isMethod ? text(task.methodName) : undefined,
+        method: isMethod ? literal(task.methodName) : undefined,
         inputs,
       });
     }
@@ -95,7 +101,7 @@ export function stepFacts(
         : []
     ),
   );
-  const method = sole(
+  const reportMethod = sole(
     refs.flatMap((r) =>
       r.tags?.type === "report" && r.tags.reportScope === "method" &&
         r.tags.methodName
@@ -108,7 +114,10 @@ export function stepFacts(
     description: fromDefinition?.description,
     taskType: fromDefinition?.taskType,
     behavior: behavior ?? fromDefinition?.behavior,
-    method: method ?? fromDefinition?.method,
+    // a report's method belongs with the tags' behavior, never the definition's
+    method: behavior !== undefined
+      ? reportMethod ?? fromDefinition?.method
+      : fromDefinition?.method,
     inputs: fromDefinition?.inputs ?? [],
   };
 }

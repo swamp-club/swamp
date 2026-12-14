@@ -272,6 +272,8 @@ Deno.test("displayDataName: a malformed escape shows the raw name", () => {
 Deno.test("displayDataName: a name that decodes to control or bidi characters stays raw", () => {
   assertEquals(displayDataName("evil%E2%80%AEtxt.exe"), "evil%E2%80%AEtxt.exe");
   assertEquals(displayDataName("line%0Abreak"), "line%0Abreak");
+  assertEquals(displayDataName("a%E2%81%A0b"), "a%E2%81%A0b");
+  assertEquals(displayDataName("a%E1%A0%8Eb"), "a%E1%A0%8Eb");
   assertEquals(displayDataName("caf%C3%A9"), "café");
 });
 

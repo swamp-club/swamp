@@ -240,9 +240,10 @@ export function StepRow(
       : undefined);
   const badge = taskType ? TASK_BADGES[taskType] : undefined;
   const skip = status === "skipped" ? skipReasonText(step.skipReason) : null;
-  const artifacts = (step.dataArtifacts ?? [])
-    .map((ref) => ({ ref, link: stepArtifactLink(ref) }))
-    .filter((a) => a.link !== null);
+  const artifacts = (step.dataArtifacts ?? []).flatMap((ref) => {
+    const link = stepArtifactLink(ref);
+    return link ? [{ ref, link }] : [];
+  });
   const saved = artifacts.filter((a) => a.ref.tags?.type !== "report");
   const reports = artifacts.filter((a) => a.ref.tags?.type === "report");
   const hasOutputs = step.outputs !== undefined &&
@@ -386,7 +387,7 @@ export function StepRow(
 
 type ArtifactEntry = {
   ref: NonNullable<StepRunLike["dataArtifacts"]>[number];
-  link: ReturnType<typeof stepArtifactLink>;
+  link: NonNullable<ReturnType<typeof stepArtifactLink>>;
 };
 
 /** One kind of thing a step produced, under its own label. */
@@ -402,16 +403,16 @@ function ArtifactGroup(
       <span className="rs-produced-label">{label}</span>
       <div className="rs-artifacts">
         {items.map(({ ref, link }) =>
-          link!.to
+          link.to
             ? (
               <ItemLink
                 key={ref.dataId}
-                to={link!.to}
+                to={link.to}
                 onOpen={ctx.onOpenItem}
                 className="rs-chip"
                 title={`Open ${ref.name} v${ref.version}`}
               >
-                {link!.label}
+                {link.label}
               </ItemLink>
             )
             : (
@@ -420,7 +421,7 @@ function ArtifactGroup(
                 key={ref.dataId}
                 title={ref.name}
               >
-                {link!.label}
+                {link.label}
               </span>
             )
         )}

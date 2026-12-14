@@ -33,10 +33,18 @@ function isReportJson(name: string, tags: Record<string, string>): boolean {
     name === `${reportDataName(tags.reportName, tags.varySuffix)}-json`;
 }
 
-// control characters and bidi overrides would let a decoded name disguise itself
-// deno-lint-ignore no-control-regex
-const UNSAFE_DECODED =
-  /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/;
+/** Control, invisible and bidi characters, which would let a decoded name disguise itself. */
+function hidesItself(text: string): boolean {
+  for (const ch of text) {
+    const c = ch.codePointAt(0)!;
+    if (
+      c < 0x20 || (c >= 0x7f && c <= 0x9f) || c === 0x61c || c === 0x180e ||
+      (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) ||
+      (c >= 0x2060 && c <= 0x2069) || c === 0xfeff
+    ) return true;
+  }
+  return false;
+}
 
 /**
  * A data name as a reader sees it: percent-escapes decoded, so a name saved as
@@ -46,7 +54,7 @@ export function displayDataName(name: string): string {
   if (!name.includes("%")) return name;
   try {
     const decoded = decodeURIComponent(name);
-    return UNSAFE_DECODED.test(decoded) ? name : decoded;
+    return hidesItself(decoded) ? name : decoded;
   } catch {
     return name;
   }

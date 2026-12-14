@@ -40,6 +40,7 @@ import {
   type PlacedToggle,
 } from "./model_diagram_layout.ts";
 import { describeDiagram } from "./model_diagram_spec.ts";
+import { inspectParam } from "../views/model_inspect.ts";
 
 // The model diagram: inputs → model → outputs and reports. Both
 // orientations render; a container query shows the horizontal one when
@@ -99,9 +100,9 @@ export type InspectNode = NonNullable<DiagramNode["inspect"]>;
 /** Opens a method's or argument's details; without one, those boxes are plain. */
 export type Inspect = (target: InspectNode) => void;
 
-/** The key a box is selected by: the same text as the page's `?inspect=`. */
+/** The key a box is selected by: the page's `?inspect=` text. */
 export function inspectKey(target: InspectNode): string {
-  return `${target.kind === "method" ? "method" : "arg"}:${target.name}`;
+  return inspectParam(target)!;
 }
 
 function go(e: MouseEvent, to: RouteState, navigate: Navigate | undefined) {
