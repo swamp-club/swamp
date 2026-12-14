@@ -121,6 +121,10 @@ const BUNDLED_SKILLS: SkillInfo[] = [
     name: "swamp",
   },
   {
+    relativePath: "swamp/references/workflow/references/design.md",
+    name: "swamp",
+  },
+  {
     relativePath: "swamp/references/workflow/references/direct-execution.md",
     name: "swamp",
   },

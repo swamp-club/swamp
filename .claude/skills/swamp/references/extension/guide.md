@@ -142,6 +142,12 @@ A behavior that only combines data your repo already holds (see
 [joins.md](../data/references/joins.md)) calls no external service: skip the
 registry search and write it.
 
+When the methods serve a workflow, write one method per stage (fetch, an LLM
+decision, an apply), not one method that fetches, prompts and posts in a loop:
+that hides each decision and makes stages impossible to retry or judge. Leave
+the order and the fan-out to the workflow; see
+[design.md](../workflow/references/design.md) for a worked example.
+
 Trusted collectives auto-resolve on first use. Only `@swamp/*` is trusted by
 default; trust others explicitly with `swamp extension trust add <collective>`
 (`swamp extension trust list` shows which).

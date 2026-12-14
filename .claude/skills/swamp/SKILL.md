@@ -55,7 +55,7 @@ Route to the right guide based on what the user needs.
 | User intent                                                                                 | Guide                                                                          |
 | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
 | Behaviors — create, run, edit, delete, search types                                         | [references/behavior/guide.md](references/behavior/guide.md)                   |
-| Workflows — create, run, validate, DAG, history, fan out a job to every matching worker     | [references/workflow/guide.md](references/workflow/guide.md)                   |
+| Workflows — design, create, run, validate, DAG, history, fan out a job to matching workers  | [references/workflow/guide.md](references/workflow/guide.md)                   |
 | Data — list, query, versions, GC, delete                                                    | [references/data/guide.md](references/data/guide.md)                           |
 | Combine data from several behaviors (join, group by team, look up, match) for a step        | [references/data/references/joins.md](references/data/references/joins.md)     |
 | Vaults — create, store/read secrets, expressions                                            | [references/vault/guide.md](references/vault/guide.md)                         |

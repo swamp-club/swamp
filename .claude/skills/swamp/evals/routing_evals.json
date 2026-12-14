@@ -277,5 +277,15 @@
     "query": "My data.query predicate concatenates each item's name inside a filter lambda to cross-reference two behaviors; is there a better way?",
     "expected_guide": "data",
     "note": "CEL join smell — joins.md"
+  },
+  {
+    "query": "I'm writing a swamp workflow that fetches tickets, has an LLM classify them and posts replies; how should I split it into jobs and steps so I can see what each stage decided?",
+    "expected_guide": "workflow",
+    "note": "workflow design — decomposition"
+  },
+  {
+    "query": "My swamp workflow has one step that fetches, calls the LLM and posts results; how do I break that step up so each stage shows its own output?",
+    "expected_guide": "workflow",
+    "note": "workflow design — splitting a single-step workflow"
   }
 ]

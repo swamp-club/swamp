@@ -394,5 +394,17 @@
     "guide": "workflow",
     "answerable_from_guide": true,
     "note": "Workflow Creation Rules — join data in a method"
+  },
+  {
+    "query": "My workflow mixes API calls with LLM reasoning; what should go in separate steps?",
+    "guide": "workflow",
+    "answerable_from_guide": true,
+    "note": "Design Before You Build section in guide.md"
+  },
+  {
+    "query": "Show me a worked example of a poorly and a well decomposed workflow, and a checklist to review mine",
+    "guide": "workflow",
+    "answerable_from_guide": false,
+    "note": "worked example and review checklist live in references/design.md"
   }
 ]
