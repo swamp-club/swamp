@@ -29,6 +29,7 @@ import { z } from "zod";
 import { UserError } from "../errors.ts";
 import {
   bundleExtension,
+  BundleTimeoutError,
   denoProjectArgs,
   fixCjsEsmInterop,
   groupStaleLockfiles,
@@ -1846,5 +1847,117 @@ Deno.test("bundleExtension: no fallback when Deno resolves zod to zod 3 in some 
     } finally {
       await Deno.remove(config);
     }
+  });
+});
+
+/**
+ * fake deno bundle whose runs listed in timesOut write a partial bundle, fire
+ * their own timeout and report a kill, as a child killed under load does
+ */
+function timeoutBundler(timesOut: boolean[]) {
+  const timers: AbortController[] = [];
+  const outFiles: string[] = [];
+  const handler = async (_cmd: string, args: string[]) => {
+    const run = outFiles.length;
+    const out = args[args.indexOf("-o") + 1];
+    outFiles.push(out);
+    if (timesOut[run]) {
+      await Deno.writeTextFile(out, "export const fromKilledRun = 1;\n");
+      timers[run].abort();
+      return {
+        stdout: "",
+        stderr: "⚠️  deno bundle is experimental and subject to changes",
+        code: 143,
+      };
+    }
+    await Deno.writeTextFile(out, "export const bundled = 1;\n");
+    return { stdout: "", code: 0 };
+  };
+  const timeoutSignal = () => {
+    const timer = new AbortController();
+    timers.push(timer);
+    return timer.signal;
+  };
+  return { handler, timeoutSignal, outFiles };
+}
+
+async function removed(path: string): Promise<boolean> {
+  try {
+    await Deno.stat(path);
+    return false;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return true;
+    throw error;
+  }
+}
+
+Deno.test("bundleExtension: a bundle killed by its own timeout is retried once, and nothing from the killed run is returned or kept", async () => {
+  await withTempFile("export const x = 1;\n", async (path) => {
+    const { handler, timeoutSignal, outFiles } = timeoutBundler([true, false]);
+    const { result } = await withMockedCommand(
+      handler,
+      () =>
+        bundleExtension(path, DENO_PATH, {
+          env: { DENO_DIR: `/cache-${crypto.randomUUID()}` },
+          timeoutSignal,
+        }),
+    );
+    assertStringIncludes(result, "bundled");
+    assertEquals(result.includes("fromKilledRun"), false);
+    assertEquals(outFiles.length, 2);
+    assertEquals(
+      outFiles[0] === outFiles[1],
+      false,
+      "each run writes its own file",
+    );
+    assertEquals(await removed(outFiles[0]), true);
+    assertEquals(await removed(outFiles[1]), true);
+  });
+});
+
+Deno.test("bundleExtension: a bundle whose retry also times out fails naming the timeout, not the killed run's output", async () => {
+  await withTempFile("export const x = 1;\n", async (path) => {
+    const { handler, timeoutSignal, outFiles } = timeoutBundler([true, true]);
+    await withMockedCommand(handler, async () => {
+      const error = await assertRejects(
+        () =>
+          bundleExtension(path, DENO_PATH, {
+            env: { DENO_DIR: `/cache-${crypto.randomUUID()}` },
+            timeoutSignal,
+          }),
+        BundleTimeoutError,
+        "deno bundle timed out after 120s",
+      );
+      assertEquals(error.message.includes("experimental"), false);
+      assertStringIncludes(error.message, path);
+    });
+    assertEquals(outFiles.length, 2);
+    for (const file of outFiles) assertEquals(await removed(file), true);
+  });
+});
+
+Deno.test("bundleExtension: a run stopped by the caller's signal is not retried as a timeout", async () => {
+  await withTempFile("export const x = 1;\n", async (path) => {
+    let timeouts = 0;
+    const { calls } = await withMockedCommand(
+      [{ stdout: "", stderr: "", code: 143 }],
+      async () => {
+        await assertRejects(
+          () =>
+            bundleExtension(path, DENO_PATH, {
+              env: { DENO_DIR: `/cache-${crypto.randomUUID()}` },
+              signal: new AbortController().signal,
+              timeoutSignal: () => {
+                timeouts++;
+                return new AbortController().signal;
+              },
+            }),
+          Error,
+          "deno bundle failed",
+        );
+      },
+    );
+    assertEquals(calls.length, 1);
+    assertEquals(timeouts, 0);
   });
 });

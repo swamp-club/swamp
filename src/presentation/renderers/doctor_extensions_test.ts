@@ -808,3 +808,61 @@ Deno.test("doctor_extensions log renderer: the summary counts lifecycle refusals
     "5 passed, 0 failed, 1 lifecycle refusal(s) — OVERALL: FAIL",
   );
 });
+
+function reindexedFromFailure(previousError: string): ReconcileTransition[] {
+  return [
+    {
+      source: makeSourceLocation("/repo/extensions/models/a.ts", "/repo"),
+      fromState: "BundleBuildFailed",
+      toState: "Indexed",
+      reason: "re-indexed from BundleBuildFailed",
+      previousError,
+    },
+  ];
+}
+
+Deno.test(
+  "doctor_extensions renderers: a re-indexed source's previous error is in the JSON and, escaped, in verbose log output",
+  async () => {
+    const failure =
+      "deno bundle timed out after 120s for /repo/extensions/models/a.ts\u001b[31m, twice";
+    const report: DoctorExtensionsReport = {
+      ...buildPassReport(),
+      recentTransitions: reindexedFromFailure(failure),
+    };
+    const json = JSON.parse(
+      await captureStdout(async () => {
+        await createDoctorExtensionsRenderer("json").handlers().completed({
+          kind: "completed",
+          report,
+        });
+      }),
+    );
+    assertEquals(json.recentTransitions[0].previousError, failure);
+
+    const log = await captureConsole(async () => {
+      await createDoctorExtensionsRenderer("log", { verbose: true }).handlers()
+        .completed({ kind: "completed", report });
+    });
+    assertStringIncludes(log, "deno bundle timed out after 120s");
+    assertStringIncludes(log, "\\x1b[31m, twice");
+  },
+);
+
+Deno.test(
+  "doctor_extensions json renderer: a transition without a previous error has no previousError key",
+  async () => {
+    const json = JSON.parse(
+      await captureStdout(async () => {
+        await createDoctorExtensionsRenderer("json").handlers().completed({
+          kind: "completed",
+          report: {
+            ...buildPassReport(),
+            recentTransitions: sampleTransitions(),
+          },
+        });
+      }),
+    );
+    assertEquals("previousError" in json.recentTransitions[0], false);
+  },
+);

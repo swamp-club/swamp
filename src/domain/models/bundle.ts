@@ -444,6 +444,9 @@ export interface BundleOptions {
 
   signal?: AbortSignal;
 
+  /** each attempt's own timeout when no caller signal is given; tests fire it */
+  timeoutSignal?: () => AbortSignal;
+
   /**
    * without it the bundler reads the module graph itself to decide whether a
    * bare zod is the host's zod 4
@@ -613,6 +616,25 @@ async function isZod4InPackageJson(
   }
 }
 
+interface BundleAttempt {
+  output: Deno.CommandOutput;
+  tempFile: string;
+  timedOut: boolean;
+}
+
+/** a deno bundle killed by its own timeout twice; the kill reports no output of its own */
+export class BundleTimeoutError extends Error {
+  constructor(absolutePath: string, timeoutMs: number) {
+    super(
+      `deno bundle timed out after ${
+        timeoutMs / 1000
+      }s for ${absolutePath}, twice; the machine may be overloaded`,
+    );
+    this.name = "BundleTimeoutError";
+    markErrorPaths(this, [absolutePath]);
+  }
+}
+
 /**
  * two bundles started at once on a cache without esbuild both install it, and
  * one can fail copying the binary the other is writing
@@ -678,10 +700,8 @@ export async function bundleExtension(
 ): Promise<string> {
   logger.debug`Bundling extension: ${absolutePath}`;
 
-  const tempFile = await Deno.makeTempFile({
-    prefix: "swamp_bundle_",
-    suffix: ".js",
-  });
+  // each attempt writes its own file, so a killed attempt's output is never read
+  const tempFiles: string[] = [];
 
   try {
     // deno.json: --config so the import map governs; package.json: deno finds
@@ -733,25 +753,53 @@ export async function bundleExtension(
       }
     }
 
-    args.push("--platform", "deno", "-o", tempFile, absolutePath);
+    args.push("--platform", "deno");
+    const newTimeout = options?.timeoutSignal ??
+      (() => AbortSignal.timeout(BUNDLE_TIMEOUT_MS));
 
     // Each run gets its own timeout, started when it runs: never spent
     // waiting behind the first bundle.
-    const runBundle = () =>
-      new Deno.Command(denoPath, {
-        args,
+    const runBundle = async (): Promise<BundleAttempt> => {
+      const tempFile = await Deno.makeTempFile({
+        prefix: "swamp_bundle_",
+        suffix: ".js",
+      });
+      tempFiles.push(tempFile);
+      const timer = options?.signal ? undefined : newTimeout();
+      const output = await new Deno.Command(denoPath, {
+        args: [...args, "-o", tempFile, absolutePath],
         stdout: "piped",
         stderr: "piped",
-        signal: options?.signal ?? AbortSignal.timeout(BUNDLE_TIMEOUT_MS),
+        signal: options?.signal ?? timer,
         ...(options?.packageJsonDir ? { cwd: options.packageJsonDir } : {}),
         ...(options?.env ? { env: options.env } : {}),
       }).output();
+      // a killed child reports only SIGTERM, so whether our timer fired is
+      // the one sign of a timeout; a caller's abort is never one
+      return {
+        output,
+        tempFile,
+        timedOut: !output.success && timer?.aborted === true,
+      };
+    };
 
     // A bundle that lost an esbuild install race to another process is
-    // retried once, inside the gate: a waiter must not start beside it.
-    const runWithRetry = async () => {
+    // retried once, inside the gate: a waiter must not start beside it. One
+    // killed by its own timeout, as under heavy load, is retried once too.
+    const runWithRetry = async (): Promise<BundleAttempt> => {
       const first = await runBundle();
-      if (first.success || !isEsbuildInstallRace(outputText(first))) {
+      if (first.timedOut) {
+        logger
+          .debug`Retrying bundle of ${absolutePath} after it timed out`;
+        const second = await runBundle();
+        if (second.timedOut) {
+          throw new BundleTimeoutError(absolutePath, BUNDLE_TIMEOUT_MS);
+        }
+        return second;
+      }
+      if (
+        first.output.success || !isEsbuildInstallRace(outputText(first.output))
+      ) {
         return first;
       }
       logger
@@ -762,13 +810,15 @@ export async function bundleExtension(
     // The child's cache: options.env merges over this process's env.
     const denoDir = options?.env?.DENO_DIR ?? Deno.env.get("DENO_DIR") ??
       "";
-    const output = await runFirstAlone(firstBundles, denoDir, runWithRetry, {
+    const attempt = await runFirstAlone(firstBundles, denoDir, runWithRetry, {
       signal: options?.signal,
       // Still lost after the retry: the cache may lack esbuild, so the next
       // bundle installs it alone again.
       succeeded: (result) =>
-        result.success || !isEsbuildInstallRace(outputText(result)),
+        result.output.success ||
+        !isEsbuildInstallRace(outputText(result.output)),
     });
+    const output = attempt.output;
 
     if (!output.success) {
       const lockPath = options?.readOnlyLock?.lockPath;
@@ -791,7 +841,7 @@ export async function bundleExtension(
       );
     }
 
-    let js = await Deno.readTextFile(tempFile);
+    let js = await Deno.readTextFile(attempt.tempFile);
 
     if (!js) {
       // type-only files bundle to nothing, so return a minimal module the
@@ -809,10 +859,12 @@ export async function bundleExtension(
     logger.debug`Bundled ${absolutePath} (${js.length} bytes)`;
     return js;
   } finally {
-    try {
-      await Deno.remove(tempFile);
-    } catch {
-      // Temp file cleanup is best-effort
+    for (const tempFile of tempFiles) {
+      try {
+        await Deno.remove(tempFile);
+      } catch {
+        // Temp file cleanup is best-effort
+      }
     }
   }
 }

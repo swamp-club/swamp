@@ -114,6 +114,8 @@ export interface ReconcileTransition {
   readonly fromState: RowStateTag | null;
   readonly toState: RowStateTag;
   readonly reason: string;
+  /** the failure a re-indexed row had recorded, so doctor can say why it had failed */
+  readonly previousError?: string;
 }
 
 export interface ReconcileResult {
@@ -724,6 +726,10 @@ export class ReconcileFromDiskService {
         );
         const bundle = makeBundleLocation(out.bundlePath, fp);
         const fromState = existingSource?.state.tag ?? null;
+        const previousState = existingSource?.state;
+        const previousError = previousState && "lastError" in previousState
+          ? previousState.lastError
+          : "";
 
         ext = observeFreshSource(ext, {
           location: effectiveLoc,
@@ -748,6 +754,7 @@ export class ReconcileFromDiskService {
             reason: fromState === null
               ? "new source discovered on disk"
               : `re-indexed from ${fromState}`,
+            ...(previousError ? { previousError } : {}),
           });
         }
       } catch (error) {
