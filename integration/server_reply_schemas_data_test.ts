@@ -26,6 +26,7 @@ import { requestRemoteOutputData } from "../src/cli/commands/model_output_data.t
 import {
   DataGetReplySchema,
   DataQueryReplySchema,
+  DataVersionsReplySchema,
 } from "../src/serve/reply_schemas.ts";
 
 await initializeLogging({});
@@ -159,6 +160,53 @@ Deno.test("reply schemas: a data get reply with only one of the part counts is r
     !DataGetReplySchema.safeParse({ data: dataGetRecord, contentLength: 1 })
       .success,
   );
+});
+
+const dataVersionsRecord = {
+  dataName: "result",
+  modelId: "def-1",
+  modelName: "m",
+  modelType: "command/shell",
+  versions: [
+    {
+      version: 2,
+      createdAt: "2026-12-14T18:45:32.994Z",
+      size: 118,
+      checksum: "000d9619b059",
+      isLatest: true,
+    },
+    { version: 1, createdAt: "2026-12-14T18:45:32.036Z", isLatest: false },
+  ],
+  total: 2,
+};
+
+Deno.test("reply schemas: a data versions reply is accepted with or without size and checksum", () => {
+  assert(
+    DataVersionsReplySchema.safeParse({ data: dataVersionsRecord }).success,
+  );
+});
+
+Deno.test("reply schemas: a data versions reply without a field the renderer reads, or with one of the wrong type, is refused", () => {
+  const [latest, ...rest] = dataVersionsRecord.versions;
+  const { createdAt: _createdAt, ...latestWithoutCreatedAt } = latest;
+  const { total: _total, ...withoutTotal } = dataVersionsRecord;
+  const { versions: _versions, ...withoutVersions } = dataVersionsRecord;
+  const refused = [
+    withoutVersions,
+    { ...dataVersionsRecord, versions: "v2" },
+    {
+      ...dataVersionsRecord,
+      versions: [{ ...latest, version: "\x1b]0;title\x07" }, ...rest],
+    },
+    { ...dataVersionsRecord, versions: [latestWithoutCreatedAt, ...rest] },
+    withoutTotal,
+  ];
+  for (const data of refused) {
+    assert(
+      !DataVersionsReplySchema.safeParse({ data }).success,
+      JSON.stringify(data),
+    );
+  }
 });
 
 Deno.test("reply schemas: a null query a data get filters only for undefined is refused", () => {

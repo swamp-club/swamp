@@ -926,7 +926,15 @@ const CASES: Record<string, Case> = {
   },
   "data versions": {
     schema: schemas.DataVersionsReplySchema,
-    minimal: { data: {} },
+    minimal: {
+      data: {
+        dataName: "d",
+        modelName: "m",
+        modelType: "t",
+        versions: [{ version: 1, createdAt: "c", isLatest: true }],
+        total: 1,
+      },
+    },
     render: (r: { data: never }) =>
       done(createDataVersionsRenderer("log"), r.data),
   },

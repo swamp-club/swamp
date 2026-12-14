@@ -1308,9 +1308,20 @@ export const DataSearchReplySchema = dataOf(
   })),
 );
 
-// both renderers print the reply whole as JSON
 export const DataVersionsReplySchema = dataOf(
-  accepting<DataVersionsData>()(anyRecord),
+  accepting<DataVersionsData>()(z.object({
+    dataName: text,
+    modelName: text,
+    modelType: text,
+    versions: z.array(z.object({
+      version: num,
+      createdAt: text,
+      size: num.optional(),
+      checksum: text.optional(),
+      isLatest: z.boolean(),
+    })),
+    total: num,
+  })),
 );
 
 export const DatastoreClaimReplySchema = dataOf(
