@@ -274,6 +274,9 @@ Deno.test("displayDataName: a name that decodes to control or bidi characters st
   assertEquals(displayDataName("line%0Abreak"), "line%0Abreak");
   assertEquals(displayDataName("a%E2%81%A0b"), "a%E2%81%A0b");
   assertEquals(displayDataName("a%E1%A0%8Eb"), "a%E1%A0%8Eb");
+  assertEquals(displayDataName("a%C2%ADb"), "a%C2%ADb");
+  assertEquals(displayDataName("a%F3%A0%80%81b"), "a%F3%A0%80%81b");
+  assertEquals(displayDataName("a%EF%B8%8Fb"), "a%EF%B8%8Fb");
   assertEquals(displayDataName("caf%C3%A9"), "café");
 });
 

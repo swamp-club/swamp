@@ -33,18 +33,9 @@ function isReportJson(name: string, tags: Record<string, string>): boolean {
     name === `${reportDataName(tags.reportName, tags.varySuffix)}-json`;
 }
 
-/** Control, invisible and bidi characters, which would let a decoded name disguise itself. */
-function hidesItself(text: string): boolean {
-  for (const ch of text) {
-    const c = ch.codePointAt(0)!;
-    if (
-      c < 0x20 || (c >= 0x7f && c <= 0x9f) || c === 0x61c || c === 0x180e ||
-      (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) ||
-      (c >= 0x2060 && c <= 0x2069) || c === 0xfeff
-    ) return true;
-  }
-  return false;
-}
+/** Control, format, invisible and line-separator characters, which would let a decoded name disguise itself. */
+const HIDES_ITSELF =
+  /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\u180e]/u;
 
 /**
  * A data name as a reader sees it: percent-escapes decoded, so a name saved as
@@ -54,7 +45,7 @@ export function displayDataName(name: string): string {
   if (!name.includes("%")) return name;
   try {
     const decoded = decodeURIComponent(name);
-    return hidesItself(decoded) ? name : decoded;
+    return HIDES_ITSELF.test(decoded) ? name : decoded;
   } catch {
     return name;
   }

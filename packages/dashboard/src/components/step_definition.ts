@@ -77,6 +77,27 @@ export function indexDefinition(
   return jobs;
 }
 
+const DEFINITION_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * A method only beside the behavior it belongs to: a report's with the tags'
+ * behavior, the definition's unless the tags name a different behavior.
+ */
+function pairedMethod(
+  tagBehavior: string | undefined,
+  reportMethod: string | undefined,
+  definition: StepFacts | undefined,
+): string | undefined {
+  if (tagBehavior === undefined) return definition?.method;
+  if (reportMethod !== undefined) return reportMethod;
+  const named = definition?.behavior;
+  // an id cannot be compared with a name, so it is taken to agree
+  const agrees = named === undefined || named === tagBehavior ||
+    DEFINITION_ID.test(named);
+  return agrees ? definition?.method : undefined;
+}
+
 /** The one value every candidate agrees on, or undefined when none or several. */
 function sole(values: Iterable<string>): string | undefined {
   const set = new Set(values);
@@ -114,10 +135,7 @@ export function stepFacts(
     description: fromDefinition?.description,
     taskType: fromDefinition?.taskType,
     behavior: behavior ?? fromDefinition?.behavior,
-    // a report's method belongs with the tags' behavior, never the definition's
-    method: behavior !== undefined
-      ? reportMethod ?? fromDefinition?.method
-      : fromDefinition?.method,
+    method: pairedMethod(behavior, reportMethod, fromDefinition),
     inputs: fromDefinition?.inputs ?? [],
   };
 }

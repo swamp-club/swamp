@@ -226,3 +226,38 @@ Deno.test("stepFacts: a report's method is not paired with the definition's beha
   assertEquals(facts?.behavior, "github-pr");
   assertEquals(facts?.method, "get_context");
 });
+
+Deno.test("stepFacts: a definition's method is not paired with a different behavior from tags", () => {
+  const facts = stepFacts(index, "fetch", {
+    name: "run",
+    dataArtifacts: [
+      { dataId: "a", name: "x", version: 1, tags: { modelName: "legacy-pr" } },
+    ],
+  });
+  assertEquals(facts?.behavior, "legacy-pr");
+  assertEquals(facts?.method, undefined);
+});
+
+Deno.test("stepFacts: a definition naming its behavior by id keeps its method beside the tags' name", () => {
+  const byId = indexDefinition({
+    jobs: [{
+      name: "j",
+      steps: [{
+        name: "s",
+        task: {
+          type: "model_method",
+          modelIdOrName: "832e6eb7-ba99-4bb0-af27-42bad1898900",
+          methodName: "execute",
+        },
+      }],
+    }],
+  });
+  const facts = stepFacts(byId, "j", {
+    name: "s",
+    dataArtifacts: [
+      { dataId: "a", name: "x", version: 1, tags: { modelName: "github-pr" } },
+    ],
+  });
+  assertEquals(facts?.behavior, "github-pr");
+  assertEquals(facts?.method, "execute");
+});

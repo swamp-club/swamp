@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import * as yaml from "js-yaml";
-import { type KeyboardEvent, useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { useRequest } from "../client/useRequest.ts";
 import { useModelOutputSearch } from "../client/model_outputs.ts";
 import { extractArray, extractObject } from "../client/extract.ts";
@@ -92,6 +92,13 @@ const EXECUTION_COLUMNS = [
 
 const keepRaw = (v: string | null): string | null => v;
 
+/** An open popover closes on its own Escape, so the details panel waits its turn. */
+function popoverOpen(): boolean {
+  return document.querySelector(
+    '[role="dialog"], [role="listbox"], .view-menu.is-open',
+  ) !== null;
+}
+
 /** The diagram box for a target, in whichever orientation is showing. */
 function visibleBox(key: string): HTMLElement | null {
   const doc = (globalThis as { document?: Document }).document;
@@ -120,6 +127,19 @@ export function ModelDetail({ modelName, onBack }: ModelDetailProps) {
     // back to the box that opened it, once the panel has gone
     requestAnimationFrame(() => visibleBox(key)?.focus());
   }, [inspectRaw, setInspectRaw]);
+
+  useEffect(() => {
+    if (!target) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || popoverOpen()) return;
+      // ahead of the page's own Escape, which would leave the behavior page
+      e.preventDefault();
+      e.stopPropagation();
+      closeInspect();
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [target, closeInspect]);
 
   const { range } = useTimeRange();
   const bounds = useTimeBounds();
@@ -245,15 +265,6 @@ export function ModelDetail({ modelName, onBack }: ModelDetailProps) {
               </div>
               <div
                 className={`model-diagram-body${target ? " has-inspect" : ""}`}
-                onKeyDown={(e: KeyboardEvent<HTMLDivElement>) => {
-                  if (e.key !== "Escape" || !target || e.defaultPrevented) {
-                    return;
-                  }
-                  // close the details only; the page's Escape leaves the behavior page
-                  e.preventDefault();
-                  e.stopPropagation();
-                  closeInspect();
-                }}
               >
                 <ModelDiagram
                   spec={spec}
