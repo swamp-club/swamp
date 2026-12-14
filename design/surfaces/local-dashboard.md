@@ -95,7 +95,9 @@ serve's (`client/workspace_path.ts`, `serverPath`). In local mode:
   the page's `/w/<workspace>` segment and never its folder. Where it cannot
   switch, it is disabled and offers only that workspace: a fixed repo's
   (`swamp dashboard`) says to run `swamp start`, and a plain serve's, which
-  has no segment and is named `default`, says to run `swamp serve host`.
+  has no segment, says to run `swamp serve host`. A plain serve's is named
+  from `server.version`'s `workspaceName` when its repo is a registered
+  workspace, else `default`.
   Until `/auth/info` answers it offers the page's own, with no note
   (`SingleWorkspaceSwitcher` in `components/WorkspaceSwitcher.tsx`). Only
   the start page shows none.

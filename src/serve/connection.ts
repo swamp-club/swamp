@@ -2544,6 +2544,9 @@ export function handleMessage(
             payload: {
               version: SERVER_VERSION,
               gitSha: SERVER_GIT_SHA,
+              ...(ctx.workspaceName !== undefined
+                ? { workspaceName: ctx.workspaceName }
+                : {}),
               capabilities: [
                 SERVE_CAPABILITY_LITERAL_INPUTS,
                 SERVE_CAPABILITY_RESUME_FROM_JOB,
