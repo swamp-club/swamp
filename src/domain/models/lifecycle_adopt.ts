@@ -25,6 +25,7 @@ import {
   LIFECYCLE_ERROR_CODES,
   type LifecycleDefinition,
   lifecycleSetCommand,
+  reasonClause,
   type RefusalSubject,
 } from "./lifecycle.ts";
 import type { ResourceOutputSpec } from "./model.ts";
@@ -92,8 +93,8 @@ export function adoptRefusal(
   reason: string,
 ): UserError {
   return new UserError(
-    `"${subject.behavior}" has no lifecycle record and its type's adopt ` +
-      `cannot give its state: ${reason}. Method "${subject.method}" is ` +
+    `"${subject.behavior}" has no lifecycle record and its state cannot be ` +
+      `adopted: ${reasonClause(reason)}. Method "${subject.method}" is ` +
       `refused. Fix adopt, or set the state with: ` +
       lifecycleSetCommand(subject.behavior),
     LIFECYCLE_ERROR_CODES.lifecycleInvalid,

@@ -406,3 +406,24 @@ Deno.test("LogTypeDescribeRenderer: each attached lifecycle shows with its owner
   assertStringIncludes(out, "cannot be used");
   assertStringIncludes(out, "Select: tag env=dev");
 });
+
+Deno.test("LogTypeDescribeRenderer: several attached lifecycles share one header, and an empty select reads any definition", async () => {
+  const graph = lifecycleTypeData.lifecycle;
+  const out = await renderedTypeDescribe("log", {
+    ...testData,
+    attachedLifecycles: [
+      {
+        ...graph,
+        owner: "extensions/behaviors/a.ts",
+        select: { name: "prod-*" },
+      },
+      { ...graph, owner: "extensions/behaviors/b.ts", select: {} },
+    ],
+  });
+  assertEquals(out.match(/Attached lifecycles:/g)?.length, 1);
+  assertEquals(out.includes("Lifecycle:"), false);
+  assertStringIncludes(out, "Owner: extensions/behaviors/a.ts");
+  assertStringIncludes(out, "Owner: extensions/behaviors/b.ts");
+  assertStringIncludes(out, "Select: name prod-*");
+  assertStringIncludes(out, "Select: any definition");
+});

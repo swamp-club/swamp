@@ -21,6 +21,7 @@ import { assertEquals } from "@std/assert";
 import {
   allowedMethodsFrom,
   decideTransition,
+  describeLifecycleSelect,
   isUnrecordedIntent,
   type LifecycleDefinition,
   LifecycleDefinitionSchema,
@@ -614,4 +615,34 @@ Deno.test("isUnrecordedIntent: only an unsettled intent the latest record does n
   assertEquals(isUnrecordedIntent(intent, { ...record, runId: "run-0" }), true);
   const { runId: _set, ...byHand } = record;
   assertEquals(isUnrecordedIntent(intent, { ...byHand, method: null }), true);
+});
+
+Deno.test("lifecycleView: a failing adopt's error names adopt once, with no doubled period", () => {
+  const view = lifecycleView(
+    change(),
+    undefined,
+    undefined,
+    ["submit"],
+    "legacy",
+    { kind: "invalid", reason: "adopt threw: boom." },
+  );
+  assertEquals(view.error?.includes("adopt cannot give"), false);
+  assertEquals(
+    view.error?.includes("cannot be adopted: adopt threw: boom. "),
+    true,
+  );
+  assertEquals(view.error?.includes(".."), false);
+  assertEquals(
+    view.error?.startsWith('the state of "legacy" cannot be adopted'),
+    true,
+  );
+});
+
+Deno.test("describeLifecycleSelect: an empty select reads any definition", () => {
+  assertEquals(describeLifecycleSelect({}), "any definition");
+  assertEquals(describeLifecycleSelect({ tags: {} }), "any definition");
+  assertEquals(
+    describeLifecycleSelect({ name: "prod-*", tags: { env: "prod" } }),
+    "name prod-*, tag env=prod",
+  );
 });

@@ -18,9 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { bold, cyan, dim, red, yellow } from "@std/fmt/colors";
-import type {
-  LifecycleGraph,
-  LifecycleGraphError,
+import {
+  describeLifecycleSelect,
+  type LifecycleGraph,
+  type LifecycleGraphError,
 } from "../../domain/models/lifecycle.ts";
 import {
   escapeControlCharacters as esc,
@@ -121,19 +122,13 @@ function compactSchema(schema: object): object {
 
 function formatLifecycleGraph(
   graph: LifecycleGraph | LifecycleGraphError,
+  header: string | null = "Lifecycle:",
 ): string[] {
-  const lines = ["", bold(cyan("Lifecycle:"))];
+  const lines = header === null ? [""] : ["", bold(cyan(header))];
   const select = graph.select;
-  const selectLine = select === undefined ? [] : [
-    `  ${bold(cyan("Select:"))} ${
-      [
-        ...(select.name === undefined ? [] : [`name ${esc(select.name)}`]),
-        ...Object.entries(select.tags ?? {}).map(([k, v]) =>
-          `tag ${esc(k)}=${esc(v)}`
-        ),
-      ].join(", ")
-    }`,
-  ];
+  const selectLine = select === undefined
+    ? []
+    : [`  ${bold(cyan("Select:"))} ${esc(describeLifecycleSelect(select))}`];
   if ("error" in graph) {
     lines.push(`  ${red("cannot be used")}`);
     lines.push(`    ${escapeControlCharactersInText(graph.error)}`);
@@ -235,9 +230,13 @@ class LogTypeDescribeRenderer implements Renderer<TypeDescribeEvent> {
         ) {
           lines.push(line);
         }
-        for (const graph of data.attachedLifecycles ?? []) {
-          for (const line of formatLifecycleGraph(graph)) lines.push(line);
-        }
+        // one header over every attached graph, each set apart by a blank line
+        (data.attachedLifecycles ?? []).forEach((graph, i) => {
+          const header = i === 0 ? "Attached lifecycles:" : null;
+          for (const line of formatLifecycleGraph(graph, header)) {
+            lines.push(line);
+          }
+        });
 
         if (data.type.normalized.startsWith("@swamp/")) {
           lines.push("");

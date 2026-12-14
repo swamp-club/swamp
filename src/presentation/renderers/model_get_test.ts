@@ -515,3 +515,26 @@ Deno.test("LogModelGetRenderer: names the lifecycle's owner and select", async (
   assertStringIncludes(out, "Owner: extensions/models/prod.ts");
   assertStringIncludes(out, "Select: name prod-*, tag env=prod");
 });
+
+Deno.test("LogModelGetRenderer: an attached lifecycle's owner is marked, an own one is not, and an empty select reads any definition", async () => {
+  const attached = await renderedModelGet("log", {
+    ...lifecycleData,
+    lifecycle: {
+      ...lifecycleData.lifecycle,
+      owner: "extensions/behaviors/gate.ts",
+      select: {},
+    },
+  });
+  assertStringIncludes(
+    attached,
+    "Owner: extensions/behaviors/gate.ts (attached)",
+  );
+  assertStringIncludes(attached, "Select: any definition");
+
+  const own = await renderedModelGet("log", {
+    ...lifecycleData,
+    lifecycle: { ...lifecycleData.lifecycle, owner: testData.type },
+  });
+  assertStringIncludes(own, `Owner: ${testData.type}`);
+  assertEquals(own.includes("(attached)"), false);
+});

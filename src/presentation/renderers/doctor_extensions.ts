@@ -521,8 +521,12 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
         const missingTerm = missingCount > 0
           ? `, ${missingCount} missing pinned extension(s)`
           : "";
+        const refusalCount = e.report.lifecycleRefusals?.length ?? 0;
+        const refusalTerm = refusalCount > 0
+          ? `, ${refusalCount} lifecycle refusal(s)`
+          : "";
         writeOutput(
-          `\n${passCount} passed, ${failCount} failed${missingTerm} — ${
+          `\n${passCount} passed, ${failCount} failed${refusalTerm}${missingTerm} — ${
             summaryLine(e.report.overallStatus)
           }`,
         );

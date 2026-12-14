@@ -786,3 +786,25 @@ Deno.test("doctor_extensions json renderer: carries lifecycleRefusals, and an em
   );
   assertEquals(clean.lifecycleRefusals, []);
 });
+
+Deno.test("doctor_extensions log renderer: the summary counts lifecycle refusals", async () => {
+  const out = await captureStdout(async () => {
+    const r = createDoctorExtensionsRenderer("log");
+    await r.handlers().completed({
+      kind: "completed",
+      report: {
+        ...buildPassReport(),
+        overallStatus: "fail",
+        lifecycleRefusals: [{
+          type: "@x/change",
+          reason: "attached by more than one extension",
+          attachers: ["/repo/a.ts", "/repo/b.ts"],
+        }],
+      },
+    });
+  });
+  assertStringIncludes(
+    stripAnsiCode(out),
+    "5 passed, 0 failed, 1 lifecycle refusal(s) — OVERALL: FAIL",
+  );
+});
