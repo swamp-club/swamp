@@ -15,8 +15,9 @@ dashboard view grouped by state would build on it.
 
 ## Status
 
-Proposed. Nothing here is built. The lifecycle records, the data catalog and
-serve's read filtering it builds on are shipped. The decisions, with their
+S1 is built behind `SWAMP_EXPERIMENTAL_STATE_SEARCH=1`: `--state` and `--adopt`
+on behavior search, from `lookUpLifecycleStates` in
+`src/libswamp/models/lifecycle_states.ts`. S2 and S3 are not built. The decisions, with their
 reasons, are under [Decided](#decided). Questions for the user are under
 [Open questions](#open-questions).
 
@@ -50,8 +51,9 @@ behavior's state cheaply. Three options were measured.
   per lifecycle behavior, whatever matches.
 - **(b) One catalog query.** Ask the data catalog for the latest `_lifecycle`
   rows, as `swamp data query 'name == "_lifecycle" && attributes.state ==
-  "in_review"'` already can. Metadata narrows the rows before any body is read.
-  A body is read only for a row that can match.
+  "in_review"'` already can. Metadata narrows the rows to the lifecycle types'
+  records before any body is read. The state is only in the body, so the
+  catalog reads the body of each remaining record to check it.
 - **(c) A catalog column.** Store each behavior's state in a new catalog column
   at write time. Every writer, every checkout and every rebuild would have to
   keep it in step.
@@ -60,32 +62,29 @@ This design uses (b).
 
 ### Measurements
 
-The counts below are statements prepared or run through `node:sqlite` and files
-opened or read, counted in process around the CLI. Each command ran twice and
-the second, warm run is reported. The repository was format 3 with 1800
-behaviors of a type without a lifecycle and 200 of a type with one, 100 of
-them with a record. The counting wraps `DatabaseSync.prototype.prepare` and
-`exec` and Deno's file read calls before the CLI is imported, so the method can
-be repeated.
+Counted in process with a real catalog: record body reads through the data
+repository, and type loads. The repository had 30 behaviors of a type without a
+lifecycle, each carrying a record named `_lifecycle`, and 15 of a type with
+one, 10 of them with a record.
 
-| Command                                        | Statements | File reads |
-| ---------------------------------------------- | ---------- | ---------- |
-| `behavior search`, all 2000 behaviors          | 0          | 2006       |
-| `_lifecycle` with a state filter, 100 matches  | 6          | 104        |
-| `_lifecycle` with a state filter, 50 matches   | 6          | 54         |
-| `_lifecycle` with a state filter, no matches   | 6          | 4          |
-| `_lifecycle`, metadata only                    | 6          | 4          |
+| Filter                    | Matches | Body reads | Type loads |
+| ------------------------- | ------- | ---------- | ---------- |
+| `--state review`          | 4       | 20         | 1          |
+| `--state draft`           | 5       | 20         | 1          |
+| `--state unknown`         | 0       | 20         | 1          |
+| Lifecycle-less behaviors  | -       | 0          | 0          |
 
-Search already reads about one file per behavior. The state filter adds 4 reads
-and one read per matching row. The 1800 behaviors without a lifecycle add
-nothing, because the query's metadata terms exclude them. The
+A state filter costs one body per lifecycle behavior with a record, whatever
+matches. The catalog reads each body twice. Behaviors of a type without a
+lifecycle cost nothing, and their type is never loaded. The
 [no-record half](#the-no-record-half) adds no reads.
 
-The counts were taken on format 3 only. Formats 1 and 2 use the same catalog
-query path. On a datastore with lazy hydration, a matched body that is not yet
-local is downloaded, as `data query` does today. There the expected cost is
-one download per matching row on first use, and none after
-([datastores](./datastores.md)).
+On a datastore with lazy hydration, a body that is not yet local is downloaded,
+as `data query` does today ([datastores](./datastores.md)).
+
+Storing the state where the catalog can filter it without the body would make
+the cost one read per match. That changes the write every transition makes, so
+it waits until a measured repository needs it.
 
 ## The no-record half
 
@@ -133,8 +132,8 @@ is a lost transition. Such a behavior shows as `unknown` with
 the rule the gate, `behavior get` and `behavior lifecycle set` use
 (`src/domain/models/lifecycle.ts`).
 
-The intent query is a second metadata-narrowed catalog query. It reads a body
-only for unsettled intents.
+The intent query is a second catalog query, narrowed to the lifecycle types'
+intents. It reads each of their bodies to see whether it is settled.
 
 ## Freshness
 
@@ -210,7 +209,7 @@ behind `SWAMP_EXPERIMENTAL_PROMOTION`.
 Each decision below has its reason.
 
 1. **Read path (b).** It adds nothing for types without a lifecycle and one
-   read per match. (a) costs per lifecycle behavior whatever matches. (c) adds
+   read per lifecycle behavior with a record. (a) costs per lifecycle behavior whatever matches. (c) adds
    state every writer must keep fresh.
 2. **No record means `initial`.** That is how the gate reads such a behavior.
 3. **Changed, unselected, invalid and lost read as `unknown`.** Each has a

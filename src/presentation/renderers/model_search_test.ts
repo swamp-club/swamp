@@ -35,6 +35,7 @@ import type {
 import type {
   ModelSearchData,
   ModelSearchItem,
+  ModelSearchStateItem,
 } from "../../libswamp/models/search.ts";
 import {
   type BuiltInTypeDetailFetcher,
@@ -49,9 +50,11 @@ import {
   type ModelPreviewFetcher,
   type ModelSearchFetchers,
   modelSearchPickerLabels,
+  modelSearchStateText,
   type ModelTypeDetailFetcher,
   renderCrossWorkspaceResultLine,
   renderCrossWorkspaceScrollback,
+  renderModelResultLine,
 } from "./model_search.tsx";
 
 Deno.test("JsonModelSearchRenderer: single match returns envelope shape", async () => {
@@ -1130,4 +1133,85 @@ Deno.test("createModelSearchRenderer: a --server list words warnings for the ser
     stripAnsiCode(lines[0]),
     'Warning: workspace:apps only filters the server\'s repo, registered as "infra"',
   );
+});
+
+Deno.test("createModelSearchRenderer: a search filtered by state lists each row's state, and JSON carries it", async () => {
+  const results: ModelSearchStateItem[] = [
+    {
+      id: "id-1",
+      name: "web",
+      type: "command/shell",
+      lifecycle: { state: "review" },
+    },
+    {
+      id: "id-2",
+      name: "db",
+      type: "swamp/echo",
+      lifecycle: { state: "draft", noRecord: true },
+    },
+    {
+      id: "id-3",
+      name: "old",
+      type: "swamp/echo",
+      lifecycle: { state: null, reason: "lifecycle_changed" },
+    },
+  ];
+  const renderer = createModelSearchRenderer("log", {}, "behavior", {
+    interactive: false,
+  });
+  const lines = await captureLog(() =>
+    renderer.handlers().completed({
+      kind: "completed",
+      data: { query: "", results },
+    })
+  );
+  assertEquals(lines, [
+    [
+      "web (command/shell) state: review",
+      "db (swamp/echo) state: draft (no record)",
+      "old (swamp/echo) state: unknown (lifecycle_changed)",
+    ].join("\n\n"),
+    "",
+    "behaviors: 3",
+  ]);
+  const json = await captureLog(() =>
+    createModelSearchRenderer("json").handlers().completed({
+      kind: "completed",
+      data: { query: "", results },
+    })
+  );
+  assertEquals(
+    JSON.parse(json.join("\n")).results.map((r: ModelSearchStateItem) =>
+      r.lifecycle
+    ),
+    results.map((r) => r.lifecycle),
+  );
+});
+
+Deno.test("modelSearchStateText: empty for a search not filtered by state", () => {
+  assertEquals(
+    modelSearchStateText({ id: "id-1", name: "web", type: "command/shell" }),
+    "",
+  );
+});
+
+Deno.test("renderModelResultLine: a picker row shows its state only on a search filtered by state", () => {
+  const plain = render(
+    renderModelResultLine({ id: "id-1", name: "web", type: "command/shell" }),
+  );
+  assertEquals(stripAnsiCode(plain.lastFrame() ?? ""), "web (command/shell)");
+  plain.unmount();
+  const filtered = render(
+    renderModelResultLine({
+      id: "id-1",
+      name: "web",
+      type: "command/shell",
+      lifecycle: { state: "draft", noRecord: true },
+    }),
+  );
+  assertEquals(
+    stripAnsiCode(filtered.lastFrame() ?? ""),
+    "web (command/shell) state: draft (no record)",
+  );
+  filtered.unmount();
 });

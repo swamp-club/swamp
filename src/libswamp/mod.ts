@@ -348,6 +348,16 @@ export {
   type ModelLifecycleSetInput,
 } from "./models/lifecycle_set.ts";
 export {
+  type BehaviorLifecycleState,
+  createLifecycleStatesDeps,
+  type LifecycleStateReason,
+  type LifecycleStatesDefinition,
+  type LifecycleStatesDeps,
+  type LifecycleStatesInput,
+  lookUpLifecycleStates,
+  UNKNOWN_LIFECYCLE_STATE,
+} from "./models/lifecycle_states.ts";
+export {
   filterModelSearchItems,
   modelSearch,
   type ModelSearchData,
@@ -355,6 +365,7 @@ export {
   type ModelSearchEvent,
   type ModelSearchInput,
   type ModelSearchItem,
+  type ModelSearchStateItem,
 } from "./models/search.ts";
 export {
   builtInModelTypeDetail,

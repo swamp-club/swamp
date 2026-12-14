@@ -211,3 +211,64 @@ Deno.test("modelSearchAction: an unknown --workspace name is a UserError that na
   );
   assertStringIncludes(error.message, "nope");
 });
+
+Deno.test("stateSearchInput: a search without --state or --adopt is not filtered, flag or not", async () => {
+  const { stateSearchInput } = await import("./model_search.ts");
+  assertEquals(stateSearchInput({}, () => undefined), undefined);
+  assertEquals(stateSearchInput({ all: true }, () => "1"), undefined);
+});
+
+Deno.test("stateSearchInput: --state and --adopt are refused naming the flag while it is off", async () => {
+  const { stateSearchInput } = await import("./model_search.ts");
+  for (const options of [{ state: "draft" }, { adopt: true }]) {
+    const error = (() => {
+      try {
+        stateSearchInput(options, () => undefined);
+      } catch (e) {
+        return e as Error;
+      }
+    })();
+    assertEquals(error instanceof UserError, true);
+    assertStringIncludes(error!.message, "SWAMP_EXPERIMENTAL_STATE_SEARCH=1");
+  }
+});
+
+Deno.test("stateSearchInput: with the flag, states are split and de-duplicated, and other searches are refused", async () => {
+  const { stateSearchInput } = await import("./model_search.ts");
+  const on = () => "1";
+  assertEquals(stateSearchInput({ state: " draft, review,draft" }, on), {
+    state: ["draft", "review"],
+    adopt: false,
+  });
+  assertEquals(stateSearchInput({ state: "draft", adopt: true }, on), {
+    state: ["draft"],
+    adopt: true,
+  });
+  for (
+    const [options, text] of [
+      [{ adopt: true }, "--adopt is used with --state"],
+      [{ state: " , " }, "at least one state"],
+      [{ state: "draft", allWorkspaces: true }, "--all-workspaces"],
+      [{ state: "draft", workspace: ["a"] }, "--workspace"],
+      [{ state: "draft", server: "http://x" }, "--server"],
+    ] as const
+  ) {
+    const error = (() => {
+      try {
+        stateSearchInput(options, on);
+      } catch (e) {
+        return e as Error;
+      }
+    })();
+    assertEquals(error instanceof UserError, true, text);
+    assertStringIncludes(error!.message, text);
+  }
+});
+
+Deno.test("modelSearchCommand: --state and --adopt are hidden options", async () => {
+  const { modelSearchCommand } = await import("./model_search.ts");
+  for (const name of ["state", "adopt"]) {
+    const option = modelSearchCommand.getOption(name, true);
+    assertEquals(option?.hidden, true, name);
+  }
+});

@@ -35,6 +35,7 @@ import {
   filterModelSearchItems,
   type ModelSearchEvent,
   type ModelSearchItem,
+  type ModelSearchStateItem,
 } from "../../libswamp/models/search.ts";
 import type {
   SearchRenderer,
@@ -327,10 +328,25 @@ export function createModelSearchRenderer(
   }
 }
 
-function renderModelResultLine(item: ModelSearchItem): React.ReactElement {
+/** the state a filtered row shows; empty when the search was not filtered by state */
+export function modelSearchStateText(item: ModelSearchStateItem): string {
+  const lifecycle = item.lifecycle;
+  if (lifecycle === undefined) return "";
+  if (lifecycle.state === null) {
+    return `state: unknown (${esc(lifecycle.reason ?? "")})`;
+  }
+  return `state: ${esc(lifecycle.state)}` +
+    (lifecycle.noRecord ? " (no record)" : "");
+}
+
+export function renderModelResultLine(
+  item: ModelSearchStateItem,
+): React.ReactElement {
+  const state = modelSearchStateText(item);
   return (
     <Text>
       {esc(item.name)} <Text dimColor>({esc(item.type)})</Text>
+      {state === "" ? null : <Text color="cyan">{` ${state}`}</Text>}
     </Text>
   );
 }
@@ -426,7 +442,9 @@ function renderModelScrollback(
   detail: ModelGetData | undefined,
 ): string {
   if (!detail) {
-    return `${esc(item.name)} (${esc(item.type)})`;
+    const state = modelSearchStateText(item);
+    return `${esc(item.name)} (${esc(item.type)})` +
+      (state === "" ? "" : ` ${state}`);
   }
 
   const lines: string[] = [

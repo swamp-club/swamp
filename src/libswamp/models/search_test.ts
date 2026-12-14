@@ -26,6 +26,7 @@ import {
   type ModelSearchDeps,
   type ModelSearchEvent,
   type ModelSearchItem,
+  type ModelSearchStateItem,
 } from "./search.ts";
 
 const DEFAULT_RESULTS = [
@@ -432,4 +433,63 @@ Deno.test("modelSearch: scopeQuery feeds warnings without filtering results", as
     prefix: "uses:",
     understoodBy: "workflow",
   }]);
+});
+
+Deno.test("modelSearch: without state, the lifecycle lookup is never called and rows carry no lifecycle", async () => {
+  let called = 0;
+  const events = await collect<ModelSearchEvent>(
+    modelSearch(
+      createLibSwampContext(),
+      makeDeps({
+        lifecycleStates: () => {
+          called++;
+          return Promise.resolve(new Map());
+        },
+      }),
+      {},
+    ),
+  );
+  const completed = events[1] as Extract<
+    ModelSearchEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(called, 0);
+  assertEquals(
+    completed.data.results.map((r) => "lifecycle" in r),
+    [false, false],
+  );
+});
+
+Deno.test("modelSearch: with state, only behaviors the lookup returns are kept, each with its lifecycle", async () => {
+  const asked: unknown[] = [];
+  const events = await collect<ModelSearchEvent>(
+    modelSearch(
+      createLibSwampContext(),
+      makeDeps({
+        lifecycleStates: (definitions, input) => {
+          asked.push({ ids: definitions.map((d) => d.id), input });
+          return Promise.resolve(
+            new Map([["def-2", { state: "draft", noRecord: true as const }]]),
+          );
+        },
+      }),
+      { state: ["draft"], adopt: true },
+    ),
+  );
+  const completed = events[1] as Extract<
+    ModelSearchEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(asked, [{
+    ids: ["def-1", "def-2"],
+    input: { states: ["draft"], adopt: true },
+  }]);
+  assertEquals(
+    completed.data.results.map((
+      r,
+    ) => [r.id, (r as ModelSearchStateItem).lifecycle]),
+    [
+      ["def-2", { state: "draft", noRecord: true }],
+    ],
+  );
 });

@@ -31,6 +31,11 @@ import {
   lookUpCurrentWorkspace,
   lookUpRegisteredWorkspaceNames,
 } from "../workspace/current_workspace.ts";
+import type {
+  BehaviorLifecycleState,
+  LifecycleStatesDefinition,
+  LifecycleStatesInput,
+} from "./lifecycle_states.ts";
 import {
   BEHAVIOR_SEARCH_FOREIGN_FILTERS,
   type SearchScopeWarning,
@@ -45,6 +50,12 @@ export interface ModelSearchItem {
   tags?: Record<string, string>;
   /** the current repo's registered name; never its folder */
   workspace?: string;
+}
+
+/** kept off ModelSearchItem, the serve reply's shape, until serve filters by state */
+export interface ModelSearchStateItem extends ModelSearchItem {
+  /** present only on a search filtered by state */
+  lifecycle?: BehaviorLifecycleState;
 }
 
 export interface ModelSearchData {
@@ -75,6 +86,11 @@ export interface ModelSearchDeps {
   currentWorkspace?: () => Promise<BehaviorWorkspace | undefined>;
   /** left out over serve, so a remote caller never learns the host's other workspaces */
   registeredWorkspaceNames?: () => Promise<readonly string[]>;
+  /** called only for a search filtered by state */
+  lifecycleStates?: (
+    definitions: readonly LifecycleStatesDefinition[],
+    input: LifecycleStatesInput,
+  ) => Promise<Map<string, BehaviorLifecycleState>>;
 }
 
 export interface ModelSearchInput {
@@ -82,6 +98,10 @@ export interface ModelSearchInput {
   /** what warnings read, when the picker filters the typed text itself; defaults to query */
   scopeQuery?: string;
   includeInternal?: boolean;
+  /** keeps only behaviors in one of these states; unknown selects undeterminable ones */
+  state?: readonly string[];
+  /** runs adopt for behaviors with no record; only with state */
+  adopt?: boolean;
 }
 
 /**
@@ -113,6 +133,26 @@ export function filterModelSearchItems(
   );
 }
 
+function lookUpStates(
+  deps: ModelSearchDeps,
+  visible: Awaited<ReturnType<ModelSearchDeps["findAllGlobal"]>>,
+  state: readonly string[],
+  adopt: boolean | undefined,
+): Promise<Map<string, BehaviorLifecycleState>> {
+  if (deps.lifecycleStates === undefined) {
+    throw new Error("a search filtered by state needs lifecycleStates");
+  }
+  return deps.lifecycleStates(
+    visible.map(({ definition, type }) => ({
+      id: definition.id,
+      name: definition.name,
+      type: type.normalized,
+      tags: definition.tags ?? {},
+    })),
+    { states: state, ...(adopt === undefined ? {} : { adopt }) },
+  );
+}
+
 export async function* modelSearch(
   ctx: LibSwampContext,
   deps: ModelSearchDeps,
@@ -133,7 +173,13 @@ export async function* modelSearch(
       const visible = input.includeInternal || !deps.isInternalType
         ? allResults
         : allResults.filter((r) => !deps.isInternalType!(r.type.normalized));
-      const items: ModelSearchItem[] = visible.map(
+      const states = input.state === undefined
+        ? undefined
+        : await lookUpStates(deps, visible, input.state, input.adopt);
+      const kept = states === undefined
+        ? visible
+        : visible.filter(({ definition }) => states.has(definition.id));
+      const items: ModelSearchStateItem[] = kept.map(
         ({ definition, type }) => ({
           id: definition.id,
           name: definition.name,
@@ -143,6 +189,9 @@ export async function* modelSearch(
             : {}),
           tags: { ...(definition.tags ?? {}) },
           ...(workspace !== undefined ? { workspace: workspace.name } : {}),
+          ...(states === undefined
+            ? {}
+            : { lifecycle: states.get(definition.id)! }),
         }),
       );
 
