@@ -377,7 +377,6 @@ function rehearsable(state: MigrationState): boolean {
     state === "refused";
 }
 
-/** refuses a run recorded as refused or still rehearsing; undefined otherwise */
 function unverifiedRehearsal(
   runId: string,
   state: MigrationState,
@@ -1063,7 +1062,7 @@ export async function rehearseMigration(
     rehearsal: { takenAtMs: walk.takenAtMs, at: new Date().toISOString() },
   };
   await writeRun(setup.repoDir, run);
-  // cleared before the build, so a rehearsal that does not verify leaves no damage report
+  // cleared before the build, so a build or verification that refuses leaves no damage report
   await removeFromRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE);
   await writeManifest(
     setup.repoDir,

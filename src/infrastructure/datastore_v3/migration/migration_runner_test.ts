@@ -1637,7 +1637,6 @@ function damageReportOf(repoDir: string, runId: string) {
   return exists(join(runDirOf(repoDir, runId), "damage.json"));
 }
 
-/** every metadata.yaml under one model id, as if its objects were deleted */
 async function removeModelMetadata(datastoreRoot: string, modelId: string) {
   const removed: string[] = [];
   for await (
