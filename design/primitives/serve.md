@@ -2929,8 +2929,10 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   its own collective, read from `/api/whoami`, whatever
   `--allowed-collectives` holds; a personal key registers under
   `--allowed-collectives` and needs at least one. A serve that does not
-  register logs the reason at startup. A failed registration is retried by the
-  next heartbeat, which swamp-club answers 404.
+  register logs the reason at startup. A registration that fails while
+  swamp-club holds none for the process, as at boot, is retried by the next
+  heartbeat, which swamp-club answers 404. A reload whose re-registration fails
+  keeps the earlier registration until a restart or the next reload.
 
 ## Known limits
 

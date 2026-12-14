@@ -48,7 +48,6 @@ export interface ClubHeartbeatDeps {
   /** undefined leaves the field out, so swamp-club keeps what it stored */
   reportedIntegrations?(): readonly ReportedIntegration[] | undefined;
 
-  /** registers this process again */
   reregister(accessToken: string, signal: AbortSignal): Promise<unknown>;
 }
 

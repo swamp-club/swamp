@@ -7676,7 +7676,7 @@ export const serveCommand = new Command()
                 await stopped?.settled();
                 return;
               }
-              // as at boot, a failed registration is retried by the heartbeat's 404
+              // started first, so its 404 can retry when swamp-club holds no registration
               clubHeartbeatService ??= startClubHeartbeat(registration);
               await registerWithClub(
                 registration,
