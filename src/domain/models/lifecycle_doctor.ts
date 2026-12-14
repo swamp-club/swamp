@@ -163,7 +163,6 @@ function triggerCycles(lifecycles: readonly LifecycleOfType[]): string[][] {
   return [...found.values()];
 }
 
-/** what doctor reports about timers and triggers, from lifecycles already resolved */
 export function lifecycleFindings(
   lifecycles: readonly LifecycleOfType[],
 ): LifecycleFinding[] {
@@ -196,7 +195,7 @@ export function lifecycleFindings(
   return findings;
 }
 
-/** each loaded type's lifecycle that declares timers or triggers; lazy types are not loaded for this */
+/** a lazy type is not loaded for this, so its own lifecycle goes unchecked */
 export function lifecyclesWithTimersOrTriggers(
   types: readonly ModelType[],
   lifecycleOf: (type: ModelType) => LifecycleDefinition | undefined,

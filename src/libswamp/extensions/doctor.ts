@@ -156,7 +156,7 @@ export interface DoctorExtensionsReport {
   memberCollisions: readonly DoctorMemberCollision[];
   /** any entry makes overallStatus fail: the type's mutating methods are refused */
   lifecycleRefusals?: readonly DoctorLifecycleRefusal[];
-  /** timer and trigger cycles and timers that never arm; advisory, absent when none */
+  /** advisory: overallStatus is unchanged by findings; absent when there are none */
   lifecycleFindings?: readonly LifecycleFinding[];
 }
 
