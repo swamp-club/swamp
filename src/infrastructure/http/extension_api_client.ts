@@ -20,6 +20,7 @@
 import { UserError } from "../../domain/errors.ts";
 import type { ExtensionContentMetadata } from "../../domain/extensions/extension_content.ts";
 import { parseRegistryAcceptances } from "../../domain/extensions/registry_acceptances.ts";
+import { isValidMinimumSwampVersion } from "../../domain/extensions/minimum_swamp_version.ts";
 import {
   RegistryServerError,
   RegistryUnavailableError,
@@ -157,6 +158,8 @@ export interface LatestVersionDetail {
   publishedAt: string;
   channel?: string;
   license?: string | null;
+  /** the version's declared minimum swamp; absent when none or not well formed */
+  minSwampVersion?: string;
   contentMetadata: ExtensionContentMetadata | null;
 }
 
@@ -365,6 +368,12 @@ export class ExtensionApiClient {
       ...("license" in detail
         // Printed by `extension info`, so cleaned where it enters.
         ? { license: registryReason(detail.license) }
+        : {}),
+      // printed by `extension info`; the release-version form also keeps
+      // registry text that is not one from reaching the terminal
+      ...(typeof detail.minSwampVersion === "string" &&
+          isValidMinimumSwampVersion(detail.minSwampVersion)
+        ? { minSwampVersion: detail.minSwampVersion }
         : {}),
       contentMetadata: {
         models: detail.models ?? [],

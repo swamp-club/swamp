@@ -228,6 +228,9 @@ class LogExtensionInfoRenderer implements Renderer<ExtensionInfoEvent> {
         if (d.license) {
           logger.info`License:     ${d.license}`;
         }
+        if (d.minSwampVersion) {
+          logger.info`Requires:    swamp ≥ ${d.minSwampVersion}`;
+        }
         if (d.repository) {
           const verified = d.repositoryVerified ? " (verified)" : "";
           logger.info`Repository:  ${d.repository}${verified}`;

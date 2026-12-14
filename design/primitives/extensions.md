@@ -137,7 +137,8 @@ An extension can name the oldest swamp release it runs on with
 `swamp version` prints it, without the `-sha` suffix: `YYYYMMDD.HHMMSS.PATCH`,
 for example `20261211.120000.0`. Push refuses any other form, and carries the
 field in the archive's manifest and in the push metadata. An extension without
-it behaves as before, in every path.
+it behaves as before, in every path. A `null`, an empty string or a
+whitespace-only string means no minimum, as on the registry.
 
 A swamp older than the minimum refuses the extension with `swamp_too_old`. The
 message names the extension and its version, the minimum and the running
