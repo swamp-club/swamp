@@ -25,6 +25,7 @@ import {
   TIMER_FIRES_PREFIX,
   timerFireKey,
 } from "./lifecycle_timer_claims.ts";
+import { timerFireAnchorOf } from "./lifecycle_timer_claims.ts";
 
 function memoryStore() {
   const records = new Map<string, Uint8Array>();
@@ -94,4 +95,45 @@ Deno.test("reapTimerFires: removes claims past the fire-claim TTL and unreadable
     "fire-records/wf/2026-12-14T00-00-00Z",
     timerFireKey("b", "fresh", 1),
   ]);
+});
+
+Deno.test("reapTimerFires: with superseded, an old claim is kept unless its anchor is known superseded, and a fresh one is kept regardless", async () => {
+  const store = memoryStore();
+  const now = new Date("2026-12-14T12:00:00.000Z");
+  const old = new Date(now.getTime() - FIRE_CLAIM_TTL_MS - 1);
+  const current = timerFireKey("b-current", "review:escalate", 3);
+  const moved = timerFireKey("b-moved", "review:escalate", 3);
+  const unknown = timerFireKey("b-unknown", "review:escalate", 3);
+  const fresh = timerFireKey("b-moved", "review:escalate", 9);
+  await claimTimerFire(store, current, "a", old);
+  await claimTimerFire(store, moved, "a", old);
+  await claimTimerFire(store, unknown, "a", old);
+  await claimTimerFire(store, fresh, "a", now);
+  const newer: Record<string, number> = { "b-current": 3, "b-moved": 5 };
+  const reaped = await reapTimerFires(
+    store,
+    now,
+    (behaviorId, version) =>
+      newer[behaviorId] !== undefined && newer[behaviorId] > version,
+  );
+  assertEquals(reaped, 1);
+  assertEquals(
+    [...store.records.keys()].sort(),
+    [current, fresh, unknown].sort(),
+  );
+});
+
+Deno.test("timerFireAnchorOf: reads a claim key's behavior and version, and nothing else", () => {
+  assertEquals(
+    timerFireAnchorOf(timerFireKey("b-1", "a/b:c", 7)),
+    { behaviorId: "b-1", version: 7 },
+  );
+  assertEquals(timerFireAnchorOf("fire-records/w/2026"), undefined);
+  assertEquals(timerFireAnchorOf(`${TIMER_FIRES_PREFIX}b-1/x`), undefined);
+  assertEquals(timerFireAnchorOf(`${TIMER_FIRES_PREFIX}b-1/x/nope`), undefined);
+});
+
+Deno.test("timer claims sit under a prefix the fire-record reaper never lists", () => {
+  assertEquals(TIMER_FIRES_PREFIX.startsWith("fire-records/"), false);
+  assertEquals("fire-records/".startsWith(TIMER_FIRES_PREFIX), false);
 });

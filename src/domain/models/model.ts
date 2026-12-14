@@ -989,6 +989,49 @@ export class ModelRegistry {
     this.catalogLifecycleDeclarations = declarations;
   }
 
+  /** the catalog's static read of each lazy type's lifecycle timers; null until read */
+  private catalogTimerDeclarations: {
+    declaring: ReadonlySet<string>;
+    unverified: ReadonlySet<string>;
+    known: ReadonlySet<string>;
+  } | null = null;
+  setCatalogTimerDeclarations(declarations: {
+    declaring: ReadonlySet<string>;
+    unverified: ReadonlySet<string>;
+    known: ReadonlySet<string>;
+  }): void {
+    this.catalogTimerDeclarations = declarations;
+  }
+
+  /** an unanswered lazy type or an unapplied attacher is unverified: load it to know */
+  timerBearingTypes(): { bearing: Set<string>; unverified: Set<string> } {
+    const bearing = new Set<string>();
+    const unverified = new Set<string>();
+    for (const [key, model] of this.models) {
+      if ((model.lifecycle?.timers?.length ?? 0) > 0) bearing.add(key);
+    }
+    for (const [key, attachments] of this.lifecycleAttachments) {
+      for (const attachment of attachments.values()) {
+        if ((attachment.lifecycle?.timers?.length ?? 0) > 0) bearing.add(key);
+      }
+    }
+    for (const [key, expected] of this.expectedLifecycleAttachers) {
+      const applied = this.lifecycleAttachments.get(key);
+      for (const sourcePath of expected.keys()) {
+        if (!bearing.has(key) && !applied?.has(sourcePath)) unverified.add(key);
+      }
+    }
+    const catalog = this.catalogTimerDeclarations;
+    for (const key of this.lazyTypes.keys()) {
+      if (this.models.has(key) || bearing.has(key)) continue;
+      if (catalog?.declaring.has(key)) bearing.add(key);
+      else if (!catalog?.known.has(key) || catalog.unverified.has(key)) {
+        unverified.add(key);
+      }
+    }
+    return { bearing, unverified };
+  }
+
   /**
    * the types that may carry a lifecycle, importing nothing; a lazy type the
    * catalog cannot answer for is unverified, and a caller loads it to know

@@ -184,7 +184,23 @@ import {
   readableNestedCascade,
 } from "../../serve/handlers/nested_run_redaction.ts";
 import type { CancelTargetWorkflow } from "../../libswamp/workflows/cancel_suspended.ts";
-import { createTriggerAuthorizer } from "../../serve/trigger_authorizer.ts";
+import {
+  createBehaviorRunAuthorizer,
+  createTriggerAuthorizer,
+} from "../../serve/trigger_authorizer.ts";
+import { isLifecycleTimersEnabled } from "../../domain/models/lifecycle_timers_gate.ts";
+import { timerRunTags } from "../../domain/models/lifecycle_timer.ts";
+import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
+import { LifecycleTimerIndex } from "../../serve/lifecycle_timer_index.ts";
+import { LifecycleTimerService } from "../../serve/lifecycle_timer_service.ts";
+import {
+  fireAsRegisteredRun,
+  lifecycleTimerIndexDeps,
+} from "../../serve/lifecycle_timer_wiring.ts";
+import {
+  claimTimerFire,
+  reapTimerFires,
+} from "../../serve/lifecycle_timer_claims.ts";
 import {
   runVaultScopeContext,
   serviceRunVaultScope,
@@ -194,10 +210,13 @@ import {
   runOutsideAmbientContext,
 } from "../../infrastructure/runtime/ambient_context.ts";
 import {
+  auditLifecycleTimerEvent,
   auditScheduledEvent,
   auditWebhookEvent,
   createScheduledRunAuthorizer,
   createWebhookRunAuthorizer,
+  emitTriggerDenial,
+  LOCAL_SOURCE_IP,
 } from "../../serve/trigger_audit.ts";
 import { WebhookRejectionCoalescer } from "../../serve/webhook_audit_coalescer.ts";
 import {
@@ -284,6 +303,7 @@ import {
   withReportedIntegrations,
 } from "../../serve/club_integration_report.ts";
 import {
+  LIFECYCLE_TIMER_PRINCIPAL,
   SCHEDULER_PRINCIPAL,
   WEBHOOK_PRINCIPAL,
 } from "../../domain/access/service_principal.ts";
@@ -421,7 +441,10 @@ import {
   probeStorage,
   wireLeaderCommitHealth,
 } from "../../serve/leader_commit_health.ts";
-import { executeWorkflowWithLocks } from "../../serve/deps.ts";
+import {
+  executeMethodRunWithLock,
+  executeWorkflowWithLocks,
+} from "../../serve/deps.ts";
 import { DaemonTelemetryFlushService } from "../../serve/telemetry_flush.ts";
 import { runDetached, withSpan } from "../../infrastructure/tracing/mod.ts";
 import { getActiveTelemetryContext } from "../telemetry_integration.ts";
@@ -6269,6 +6292,98 @@ export const serveCommand = new Command()
       },
     );
     connectionCtx.retiringScheduled = () => scheduler.retiring();
+
+    const lifecycleTimers = isLifecycleTimersEnabled((name) =>
+        Deno.env.get(name)
+      )
+      ? new LifecycleTimerService({
+        index: new LifecycleTimerIndex(
+          lifecycleTimerIndexDeps(modelRegistry, repoContext),
+        ),
+        leads: () => leaderWorkStarted && leadsScheduledFires(),
+        now: () => new Date(),
+        claim: (key) =>
+          controlPlaneStore
+            ? claimTimerFire(controlPlaneStore, key, instanceId)
+            : Promise.resolve("unsupported"),
+        release: (key) =>
+          controlPlaneStore
+            ? controlPlaneStore.delete(key)
+            : Promise.resolve(),
+        authorize: (due) =>
+          createBehaviorRunAuthorizer({
+            authMode: authConfig.mode,
+            policySnapshotLoader,
+            findBehavior: (idOrName) =>
+              findDefinitionByIdOrName(repoContext.definitionRepo, idOrName),
+            restrictedModelTypes: connectionCtx.authConfig.restrictedModelTypes,
+          })(
+            LIFECYCLE_TIMER_PRINCIPAL,
+            due.entry.behavior.id,
+            due.armed.timer.run,
+          ),
+        onDenied: (due, authorization) =>
+          emitTriggerDenial(
+            connectionCtx,
+            LIFECYCLE_TIMER_PRINCIPAL,
+            {
+              ...authorization,
+              workflowIdOrName: authorization.behaviorIdOrName,
+            },
+            LOCAL_SOURCE_IP,
+            { timer: due.armed.name, dueAt: due.armed.dueAt.toISOString() },
+          ),
+        fire: (due, signal) =>
+          fireAsRegisteredRun(
+            activeRunRegistry,
+            due,
+            principalToString(LIFECYCLE_TIMER_PRINCIPAL),
+            signal,
+            (runSignal, onEvent) =>
+              executeMethodRunWithLock(
+                resolvedRepoDir,
+                repoContext,
+                datastoreConfig,
+                syncService,
+                {
+                  modelType: due.entry.behavior.type,
+                  modelId: due.entry.behavior.id,
+                },
+                {
+                  modelIdOrName: due.entry.behavior.id,
+                  byId: true,
+                  methodName: due.armed.timer.run,
+                  inputs: {},
+                  lastEvaluated: false,
+                  runtimeTags: timerRunTags(due.armed.name, due.armed.dueAt),
+                  initiatedBy: principalToString(LIFECYCLE_TIMER_PRINCIPAL),
+                  instanceId,
+                  anchor: {
+                    state: due.armed.timer.in,
+                    version: due.entry.version ?? 0,
+                  },
+                },
+                runSignal,
+                onEvent,
+                {
+                  syncGate,
+                  vaultAccess: serviceRunVaultScope(
+                    runVaultScopeContext(connectionCtx),
+                    LIFECYCLE_TIMER_PRINCIPAL,
+                  ),
+                  runTracker,
+                  defaultVault: repoMarker?.defaultVault,
+                },
+              ),
+          ),
+        audit: (event) => auditLifecycleTimerEvent(connectionCtx, event),
+        reap: (superseded) =>
+          controlPlaneStore
+            ? reapTimerFires(controlPlaneStore, new Date(), superseded)
+            : Promise.resolve(0),
+      })
+      : undefined;
+    lifecycleTimers?.start();
     if (enableSchedule) {
       if (triggerOverrides && triggerOverrides.size > 0) {
         logger.info(
@@ -9357,6 +9472,10 @@ export const serveCommand = new Command()
       });
       // before the drain, so a pass that claims a run cannot race it
       await stages.run("pending replay sweep", () => pendingReplaySweep.stop());
+      await stages.run(
+        "lifecycle timers",
+        () => lifecycleTimers?.stop() ?? Promise.resolve(),
+      );
       let remaining: Awaited<ReturnType<typeof runShutdownDrain>> = [];
       try {
         remaining = await runShutdownDrain({
@@ -10023,6 +10142,7 @@ export const serveCommand = new Command()
       await continueInterruptedAtLead("boot");
       // after the replay, so a replayed run queues ahead of a catch-up
       scheduler.current()?.startCatchUp();
+      lifecycleTimers?.queueLead();
     }
     scheduler.markBootReplayed();
 
@@ -10330,6 +10450,7 @@ export const serveCommand = new Command()
           // a new fence: followers wait for this leader's own release
           policyReleasePublisher?.offer(policySnapshotLoader.release());
           await scheduler.atLead();
+          lifecycleTimers?.queueLead();
           // this node's allowlist may be narrower than the last leader's
           await applyMcpOAuthPolicy();
         },

@@ -19,11 +19,16 @@ Partly built, behind `SWAMP_EXPERIMENTAL_LIFECYCLE_TIMERS`. The `timers` field
 and its load checks are built: a lifecycle may declare timers, registration
 validates them, and with the flag off it refuses them with `lifecycle_invalid`
 naming the flag (`validateLifecycle`, `src/domain/models/lifecycle.ts`; the
-gate is `src/domain/models/lifecycle_timers_gate.ts`). The `triggers` field and
-its load checks are built the same way, behind
+gate is `src/domain/models/lifecycle_timers_gate.ts`). With the flag set, the
+leading serve fires due timers: `LifecycleTimerService` and its index
+(`src/serve/lifecycle_timer_service.ts`, `src/serve/lifecycle_timer_index.ts`),
+the method run under the behavior lock (`executeMethodRunWithLock`,
+`src/serve/deps.ts`), claims, audit and a default grant. Draining at shutdown,
+the serve setting and the per-type pause are not built yet. The `triggers`
+field and its load checks are built the same way, behind
 `SWAMP_EXPERIMENTAL_LIFECYCLE_TRIGGERS` (the gate is
-`src/domain/models/lifecycle_triggers_gate.ts`). Nothing fires yet. The rest is
-proposed. The lifecycle gate, the serve scheduler and the claim records
+`src/domain/models/lifecycle_triggers_gate.ts`); no trigger fires yet. The
+rest is proposed. The lifecycle gate, the serve scheduler and the claim records
 it builds on are shipped. The decisions, with their reasons, are under
 [Decided](#decided).
 
@@ -125,17 +130,18 @@ turns off lifecycle timers.
 The service keeps an index of armed timers: behavior, timer, anchor version and
 due time. It builds the index when the serve starts to lead, from the
 `_lifecycle` record of each behavior whose type has timers. That costs one
-record read per such behavior, once per lead. It then updates the index from
-each transition serve commits, instead of scanning every behavior on every tick.
-It checks the index on a fixed tick of 30 seconds, so a firing can be up to one
-tick late.
+record read per such behavior, once per rebuild. It refreshes a behavior after
+each firing, and rebuilds every `LIFECYCLE_TIMER_REBUILD_TICKS` ticks. It checks
+the index on a fixed tick of 30 seconds, so a firing can be up to one tick late.
+With no type declaring timers, a rebuild lists and reads nothing.
 
-A transition can also arrive without passing through serve: a CLI run in
-another checkout of the same datastore. The index picks it up when serve next
-syncs the behavior's data. Until then the index may hold an old due time. That
-is safe: a firing reads the latest record under the behavior lock, so an old
-entry is found stale and skipped. A transition serve has not seen yet can only
-delay a firing, never cause a wrong one.
+A transition can arrive without the timer service seeing it: a person's run
+through serve, or a CLI run in another checkout of the same datastore. The next
+rebuild picks it up, so such a transition delays a firing by at most about five
+minutes. Until then the index may hold an old due time. That is safe: a firing
+reads the latest record under the behavior lock, so an old entry is found stale
+and skipped. A transition the service has not seen yet can only delay a firing,
+never cause a wrong one.
 
 ### Restarts and leader changes
 
@@ -152,10 +158,31 @@ serve led fires late, once, and its audit event records how late. A timer with
 
 Before it runs a firing, the leader claims it with `putIfAbsent` on
 `timer-fires/<behavior id>/<timer>/<anchor version>`. This mirrors the
-scheduler's `fire-records/<workflow id>/<fire time>` claim, and is reaped the
-same way (`design/primitives/serve.md`). If a timer's claim fails or times
-out, the firing runs anyway. Compare-and-run, below, makes a second attempt
-harmless. Triggers follow a stricter rule, under
+scheduler's `fire-records/<workflow id>/<fire time>` claim. If a timer's claim
+fails, or the store cannot claim, the firing runs anyway. Compare-and-run,
+below, makes a second attempt harmless.
+
+A firing whose method fails is not retried. Its claim is kept, so no serve fires
+that anchor again, and the failure is audited as a firing with outcome
+`failure`. Only a firing whose lock could not be taken, or one aborted before
+it executed, gives its claim back and is tried again on the next tick. Any other
+setup failure is a failed firing a person repairs with `behavior lifecycle
+set`. The service authorizes a firing before it claims it, so a refused firing
+holds no claim once its grant changes. The leader reaps a claim only once it is
+past the fire-claim TTL and the index has read a newer record for its behavior.
+A behavior the index does not know, or could not read, keeps its claim. The
+fire-record reaper lists only `fire-records/`, so it never touches a timer
+claim.
+
+A firing is a registered run, so shutdown keeps its writer markers and
+`swamp cancel` reaches it. When serve stops, it aborts a firing in progress. A
+firing aborted before it executed is tried again; one aborted after keeps its
+claim and is audited as a failed firing, and a person repairs it with
+`behavior lifecycle set`, as after a crash. Without a control-plane store that
+can claim, nothing outlives the process: a restart or a new leader can fire a
+failed firing again. Firings run one at a time, so a slow method delays the
+others, and a `too_late` skip is audited again by each new leader. Triggers
+follow a stricter rule, under
 [Triggers are at most once](#triggers-are-at-most-once).
 
 ## Safety: compare-and-run
@@ -203,8 +230,12 @@ the run starts executing, against current policy, so a replayed firing is
 checked again. It allows everything under `authMode: none`, and otherwise asks
 the decision service for the same action on the behavior that a person running
 the method through serve needs. A lookup error refuses
-(`src/serve/trigger_authorizer.ts`). Operators grant the principal like any
-other subject, scoped to the behaviors they choose.
+(`src/serve/trigger_authorizer.ts`). A built-in default lets
+`service:lifecycle-timer` run any behavior's method with no grant, so under
+token auth a timer fires where a person without a grant could not. A deny on
+the principal overrides it, scoped to the behaviors an operator chooses, and an
+admin-only type still needs `admin` on `access`, which the default never covers
+(`builtin:lifecycle-timer-default` in [access control](./access-control.md)).
 
 The run records `initiatedBy` as the service principal and carries runtime tags
 naming the timer and its due time, as scheduled runs carry

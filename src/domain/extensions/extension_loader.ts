@@ -584,6 +584,36 @@ export class ExtensionLoader {
         lifecycleDeclarationSets(declarations),
       );
     }
+    if (adapter.declaresTimers) {
+      const timers = state.declarations.map((row) => {
+        if (
+          row.timers !== undefined || !row.indexed ||
+          row.sourceFingerprint === ""
+        ) {
+          return { ...row, declaration: row.timers };
+        }
+        let source: string;
+        try {
+          source = Deno.readTextFileSync(row.sourcePath);
+        } catch {
+          return { ...row, declaration: row.timers };
+        }
+        const declaration = adapter.declaresTimers!(source);
+        try {
+          catalog.setTimersDeclaration(
+            row.sourcePath,
+            declaration,
+            row.sourceFingerprint,
+          );
+        } catch (error) {
+          // a busy catalog must not fail startup; the row is read again next time
+          this.logger
+            .debug`Could not record the timer declaration of ${row.sourcePath}: ${error}`;
+        }
+        return { ...row, declaration };
+      });
+      adapter.recordTimerDeclarations?.(lifecycleDeclarationSets(timers));
+    }
     for (const row of catalog.findByKind(kind)) {
       const target = row.extends_type || row.type_normalized;
       if (!target || (row.state ?? "Indexed") !== "Indexed") continue;
@@ -2395,6 +2425,13 @@ export class ExtensionLoader {
             sourceFingerprint,
           );
         }
+        if (extracted.kind === "model" && this.adapter.declaresTimers) {
+          catalog.setTimersDeclaration(
+            sourcePath,
+            this.adapter.declaresTimers(source),
+            sourceFingerprint,
+          );
+        }
       } catch {
         // Skip files that can't be read or don't have bundles
       }
@@ -2588,6 +2625,16 @@ export class ExtensionLoader {
         catalog.setLifecycleDeclaration(
           canonicalizePath(absolutePath),
           validated.lifecycle === undefined ? "none" : "declares",
+          effectiveFingerprint,
+        );
+      }
+      if (this.adapter.declaresTimers) {
+        const timers =
+          (validated.lifecycle as { timers?: unknown[] } | undefined)
+            ?.timers;
+        catalog.setTimersDeclaration(
+          canonicalizePath(absolutePath),
+          timers !== undefined && timers.length > 0 ? "declares" : "none",
           effectiveFingerprint,
         );
       }

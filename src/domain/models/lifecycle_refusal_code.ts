@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { LIFECYCLE_ERROR_CODES } from "./lifecycle.ts";
+import { FIRING_REFUSAL_CODES } from "./firing_anchor.ts";
 
 const METHOD_RUN_REFUSAL_CODES: ReadonlySet<string> = new Set([
   LIFECYCLE_ERROR_CODES.wrongState,
@@ -25,6 +26,8 @@ const METHOD_RUN_REFUSAL_CODES: ReadonlySet<string> = new Set([
   LIFECYCLE_ERROR_CODES.lifecycleInvalid,
   LIFECYCLE_ERROR_CODES.transitionLost,
   LIFECYCLE_ERROR_CODES.remoteUnsupported,
+  FIRING_REFUSAL_CODES.stale,
+  FIRING_REFUSAL_CODES.transition_pending,
 ]);
 
 /** the lifecycle refusal code a method run's error carries, here or as a cause */

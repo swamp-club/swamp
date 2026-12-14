@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { FiringAnchor } from "../../domain/models/firing_anchor.ts";
 import { isContentRef } from "../../domain/data/log_content_ref.ts";
 import type { DeferredExpression } from "../../domain/expressions/deferred_expression.ts";
 import {
@@ -448,6 +449,8 @@ export interface ModelMethodRunInput {
   tracestate?: string;
   initiatedBy?: string;
   instanceId?: string;
+  /** refuse the run as stale unless the behavior's record still matches */
+  anchor?: FiringAnchor;
 }
 
 export async function* modelMethodRun(
@@ -1619,6 +1622,7 @@ export async function* modelMethodRun(
                           onArgumentsValidated: saveEvaluation,
                           argumentProvenance: runtimeResult.provenance,
                           unreadReferences: sensitiveValues,
+                          anchor: input.anchor,
                         },
                       )),
                 );

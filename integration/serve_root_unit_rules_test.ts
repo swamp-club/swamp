@@ -254,6 +254,9 @@ const PINNED_SERVE_ROOT_ENTRY_POINTS: readonly string[] = [
   // Workflow runs from the workflow.run handler, webhooks and the scheduler:
   // the post-run push. Each step's model lock still pushes on its own.
   "src/serve/deps.ts: executeWorkflowWithLocks",
+  // a lifecycle timer's firing, from the timer service's tick, never inside a
+  // run's root
+  "src/serve/deps.ts: executeMethodRunWithLock",
   // the link service, routes and operator end call it from a request handler or
   // a timer, never from inside a run's root
   "src/serve/delegation_store.ts: DelegationStore",

@@ -36,6 +36,7 @@ const PINNED: Readonly<Record<string, Classification>> = {
     "queue",
   "src/libswamp/workflows/scheduled_execution.ts: ScheduledExecutionService: this.deps.executeWorkflow":
     "injected",
+  "src/serve/deps.ts: executeMethodRunWithLock: modelMethodRun": "user-run",
   "src/serve/dispatch_service.ts: DispatchService: modelMethodRun":
     "control-plane",
   "src/serve/handlers/admin_handlers.ts: handleWorkerPrune: modelMethodRun":

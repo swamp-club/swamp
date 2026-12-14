@@ -314,7 +314,10 @@ export type LifecycleTimerAuditEvent =
     readonly anchorVersion: number;
     readonly dueAt: string;
     readonly lateMs: number;
-    readonly runId: string;
+    /** absent when the run failed before it reported one */
+    readonly runId?: string;
+    /** set when the firing ran and failed: it fired, with outcome failure */
+    readonly errorCode?: string;
   }
   | {
     readonly kind: "timer_skipped";
@@ -342,7 +345,7 @@ export function auditLifecycleTimerEvent(
     emitTriggerAuditEvent(ctx, {
       principal: LIFECYCLE_TIMER_PRINCIPAL,
       action: "behavior.lifecycle.timer.fire",
-      outcome: "success",
+      outcome: event.errorCode === undefined ? "success" : "failure",
       resourceKind: "model",
       workflowName: event.behaviorName,
       sourceIp: LOCAL_SOURCE_IP,
@@ -354,6 +357,7 @@ export function auditLifecycleTimerEvent(
         dueAt: event.dueAt,
         lateMs: event.lateMs,
         runId: event.runId,
+        errorCode: event.errorCode,
       },
     });
     return;

@@ -298,7 +298,7 @@ Deno.test("createBehaviorRunAuthorizer: with authorization on and no policy load
   assertStringIncludes(result.reason ?? "", "no policy snapshot");
 });
 
-Deno.test("createBehaviorRunAuthorizer: the service default covers workflows only, so a timer needs a grant", async () => {
+Deno.test("createBehaviorRunAuthorizer: the lifecycle timer default lets a timer run a behavior's method without a grant", async () => {
   const authorize = createBehaviorRunAuthorizer({
     authMode: "token",
     policySnapshotLoader: loaderWith([]),
@@ -310,9 +310,42 @@ Deno.test("createBehaviorRunAuthorizer: the service default covers workflows onl
     "change-1",
     "escalate",
   );
-  assertEquals(result.allowed, false);
+  assertEquals(result.allowed, true);
   assertEquals(result.action, "run");
   assertEquals(result.resource.kind, "model");
   assertEquals(result.resource.fields?.methodName, "escalate");
-  assertEquals(result.reason, "no grant allows it");
+  assertEquals(result.decision?.grantId, "builtin:lifecycle-timer-default");
+});
+
+Deno.test("createBehaviorRunAuthorizer: a deny on the behavior refuses a timer despite the lifecycle timer default", async () => {
+  const authorize = createBehaviorRunAuthorizer({
+    authMode: "token",
+    policySnapshotLoader: loaderWith([
+      denyGrant({
+        subject: { kind: "service", name: "lifecycle-timer" },
+        resource: { kind: "model", pattern: "change-1" },
+      }),
+    ]),
+    findBehavior: () => Promise.resolve(null),
+    restrictedModelTypes: [],
+  });
+  const result = await authorize(
+    LIFECYCLE_TIMER_PRINCIPAL,
+    "change-1",
+    "escalate",
+  );
+  assertEquals(result.allowed, false);
+});
+
+Deno.test("createBehaviorRunAuthorizer: the lifecycle timer default covers no other service principal", async () => {
+  const authorize = createBehaviorRunAuthorizer({
+    authMode: "token",
+    policySnapshotLoader: loaderWith([]),
+    findBehavior: () => Promise.resolve(null),
+    restrictedModelTypes: [],
+  });
+  assertEquals(
+    (await authorize(WEBHOOK_PRINCIPAL, "change-1", "escalate")).allowed,
+    false,
+  );
 });
