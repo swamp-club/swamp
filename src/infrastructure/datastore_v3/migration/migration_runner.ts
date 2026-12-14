@@ -201,9 +201,9 @@ export interface BucketRunRecord {
 }
 
 export type MigrationState =
-  /** built but not verified: a rehearse in progress, or one that died */
+  /** a rehearse in progress, or one that ended before it passed or was recorded as refused */
   | "rehearsing"
-  /** the rehearsal's verification found mismatches */
+  /** the rehearsal's build or verification refused */
   | "refused"
   | "rehearsed"
   | "setting_aside"

@@ -644,7 +644,6 @@ Deno.test("rehearseBucketMigration: a refused rehearsal leaves the run refused, 
 
 Deno.test("rehearseBucketMigration: a model whose every metadata object is gone from the bucket refuses the rehearsal, naming each version", async () => {
   await using w = await world();
-  // the fixture's second model, the only one with no records beside its data
   const modelId = "5f1e2d3c-4b5a-4968-8778-695a4b3c2d1e";
   const lost = [...w.remote.files().keys()].filter((key) =>
     key.includes(modelId) && key.endsWith("metadata.yaml")
