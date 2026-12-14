@@ -189,6 +189,11 @@ function harness(
   const writeBodies: Array<{ route: string; body: Record<string, unknown> }> =
     [];
   let writerCounter = 0;
+  const replyWarnings: string[] = [];
+  const warned = () =>
+    replyWarnings.length === 0
+      ? {}
+      : { specChangeWarnings: [...replyWarnings] };
   const client = {
     queryData: (params: { predicate: string }) => {
       calls.push({ method: "queryData", params });
@@ -221,6 +226,7 @@ function harness(
         version: 1,
         size: 1,
         tags: {},
+        ...warned(),
       });
     },
     openWriter: (body: { specName: string; name: string }) => {
@@ -260,6 +266,7 @@ function harness(
         version: 1,
         size,
         tags: {},
+        ...warned(),
       };
     },
     finalizeWriter: (_writerId: string) =>
@@ -271,6 +278,7 @@ function harness(
         version: 1,
         size: lines.length,
         tags: {},
+        ...warned(),
       }),
     deleteResource: (body: { name: string }) => {
       calls.push({ method: "deleteResource", params: body });
@@ -320,6 +328,7 @@ function harness(
     lines,
     contents,
     writeBodies,
+    replyWarnings,
   };
 }
 
@@ -1421,6 +1430,36 @@ Deno.test("remote context: writeResource keeps the checksum serve reported on th
   const { context } = stampingHarness([DataPlaneCapability.contentRef], true);
   const handle = await context.writeResource!("result", "result", {});
   assertEquals(handle.sha256, "d".repeat(64));
+});
+
+Deno.test("remote context: a spec-change warning the orchestrator returns is raised as an event, for a resource and a file", async () => {
+  await withScratch(async (dir) => {
+    const events: Record<string, unknown>[] = [];
+    const h = harness(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      (e) => events.push(e),
+    );
+    const warnings = () =>
+      events.filter((e) => e.type === "data_spec_change_warning").map((e) =>
+        e.message
+      );
+
+    await h.context.writeResource!("out", "quiet", { a: 1 });
+    assertEquals(warnings(), []);
+
+    h.replyWarnings.push("resource replaced");
+    await h.context.writeResource!("out", "x", { a: 1 });
+    assertEquals(warnings(), ["resource replaced"]);
+
+    h.replyWarnings.splice(0, 1, "file replaced");
+    const writer = h.context.createFileWriter!("log", "y");
+    await writer.writeLine("line");
+    await writer.finalize();
+    assertEquals(warnings(), ["resource replaced", "file replaced"]);
+  });
 });
 
 Deno.test("remote context: context.lifecycle comes from the dispatch's lifecycle state, and is absent without one", async () => {

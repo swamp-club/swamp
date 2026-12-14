@@ -706,6 +706,172 @@ Deno.test("data.findBySpec() returns only latest version when multiple versions 
   });
 });
 
+Deno.test("data.findBySpec() returns a spec's newest version after another spec wrote the same data name", async () => {
+  await withTempDir(async (repoDir) => {
+    await setupRepoDir(repoDir);
+    const defRepo = new YamlDefinitionRepository(repoDir);
+    const catalog = new CatalogStore(join(repoDir, "_catalog.db"));
+    const dataRepo = new FileSystemUnifiedDataRepository(
+      repoDir,
+      undefined,
+      catalog,
+    );
+    const type = ModelType.create("test/model");
+
+    const model = Definition.create({
+      name: "spec-model",
+      globalArguments: {},
+    });
+    await defRepo.save(type, model);
+
+    for (const specName of ["metrics", "server"]) {
+      await dataRepo.save(
+        type,
+        model.id,
+        Data.create({
+          name: "x",
+          contentType: "application/json",
+          lifetime: "infinite",
+          garbageCollection: 10,
+          tags: { type: "resource", specName, modelName: "spec-model" },
+          ownerDefinition: owner,
+        }),
+        new TextEncoder().encode(JSON.stringify({ from: specName })),
+      );
+    }
+    const dqs = new DataQueryService(catalog, dataRepo);
+    await dqs.query('name == ""');
+
+    const resolver = new ModelResolver(defRepo, {
+      repoDir,
+      dataRepo,
+      dataQueryService: dqs,
+    });
+    const ctx = await resolver.buildContext(new RunSensitiveValues());
+
+    assertExists(ctx.data);
+    const read = async (specName: string) =>
+      (await ctx.data!.findBySpec("spec-model", specName)).map((r) => [
+        r.name,
+        r.version,
+        r.attributes,
+      ]);
+    assertEquals(await read("metrics"), [["x", 1, { from: "metrics" }]]);
+    assertEquals(await read("server"), [["x", 2, { from: "server" }]]);
+    catalog.close();
+  });
+});
+
+async function withSharedNameRepo(
+  fn: (ctx: {
+    write: (specName: string) => Promise<Data>;
+    resource: () => Promise<
+      Record<string, Record<string, { version: number; attributes: unknown }>>
+    >;
+    dataRepo: FileSystemUnifiedDataRepository;
+    type: ModelType;
+    modelId: string;
+  }) => Promise<void>,
+): Promise<void> {
+  await withTempDir(async (repoDir) => {
+    await setupRepoDir(repoDir);
+    const defRepo = new YamlDefinitionRepository(repoDir);
+    const catalog = new CatalogStore(join(repoDir, "_catalog.db"));
+    const dataRepo = new FileSystemUnifiedDataRepository(
+      repoDir,
+      undefined,
+      catalog,
+    );
+    const type = ModelType.create("test/model");
+    const model = Definition.create({
+      name: "spec-model",
+      globalArguments: {},
+    });
+    await defRepo.save(type, model);
+    const write = async (specName: string) => {
+      const data = Data.create({
+        name: "x",
+        contentType: "application/json",
+        lifetime: "infinite",
+        garbageCollection: 10,
+        tags: { type: "resource", specName, modelName: "spec-model" },
+        ownerDefinition: owner,
+      });
+      const saved = await dataRepo.save(
+        type,
+        model.id,
+        data,
+        new TextEncoder().encode(JSON.stringify({ from: specName })),
+      );
+      const written = await dataRepo.findByName(
+        type,
+        model.id,
+        "x",
+        saved.version,
+      );
+      assertExists(written);
+      return written;
+    };
+    const resource = async () => {
+      const resolver = new ModelResolver(defRepo, {
+        repoDir,
+        dataRepo,
+        dataQueryService: new DataQueryService(catalog, dataRepo),
+      });
+      const ctx = await resolver.buildContext(new RunSensitiveValues());
+      const specs = ctx.model["spec-model"].resource ?? {};
+      return Object.fromEntries(
+        Object.entries(specs).map(([spec, instances]) => [
+          spec,
+          Object.fromEntries(
+            Object.entries(instances).map(([name, record]) => [
+              name,
+              { version: record.version, attributes: record.attributes },
+            ]),
+          ),
+        ]),
+      );
+    };
+    try {
+      await fn({ write, resource, dataRepo, type, modelId: model.id });
+    } finally {
+      catalog.close();
+    }
+  });
+}
+
+Deno.test("model.<name>.resource keeps each spec's newest version after another spec wrote the same data name", async () => {
+  await withSharedNameRepo(async ({ write, resource }) => {
+    await write("metrics");
+    await write("server");
+
+    assertEquals(await resource(), {
+      metrics: { x: { version: 1, attributes: { from: "metrics" } } },
+      server: { x: { version: 2, attributes: { from: "server" } } },
+    });
+  });
+});
+
+Deno.test("model.<name>.resource holds no older spec of a data name its deletion marker ends", async () => {
+  await withSharedNameRepo(
+    async ({ write, resource, dataRepo, type, modelId }) => {
+      await write("metrics");
+      const server = await write("server");
+      await dataRepo.save(
+        type,
+        modelId,
+        server.withDeletionMarker({ version: server.version + 1 }),
+        new TextEncoder().encode("{}"),
+      );
+
+      // the marker stands in for the name, as it does for a single-spec name
+      const specs = await resource();
+      assertEquals(Object.keys(specs), ["server"]);
+      assertEquals(specs.server.x.version, 3);
+    },
+  );
+});
+
 Deno.test("data.findByTag() returns only latest version when multiple versions exist", async () => {
   await withTempDir(async (repoDir) => {
     await setupRepoDir(repoDir);
@@ -3056,7 +3222,7 @@ async function setupLazyFixture(
   await defRepo.save(type, model);
   for (const item of items) {
     const bytes = new TextEncoder().encode(item.body);
-    await dataRepo.save(
+    const { version } = await dataRepo.save(
       type,
       model.id,
       Data.create({
@@ -3069,9 +3235,9 @@ async function setupLazyFixture(
       }),
       bytes,
     );
-    const path = dataRepo.getContentPath(type, model.id, item.name, 1);
+    const path = dataRepo.getContentPath(type, model.id, item.name, version);
     remote.set(path, bytes);
-    names.set(path, item.name);
+    names.set(path, version === 1 ? item.name : `${item.name}@${version}`);
     await Deno.remove(path);
   }
   const dqs = new DataQueryService(catalog, dataRepo, {
@@ -3149,6 +3315,27 @@ Deno.test("prepare: on a lazy v3 checkout, expressions read files the read model
       "line1\n",
     );
     assertEquals(hydrated, ["main", "log"]);
+    catalog.close();
+  });
+});
+
+Deno.test("prepare: on a lazy checkout, model.<name>.resource reads an older spec's version a later spec replaced as the name's latest", async () => {
+  await withTempDir(async (repoDir) => {
+    const status: LazyItem = {
+      ...STATE,
+      specName: "status",
+      body: '{"phase":"up"}',
+    };
+    const { resolver, catalog, hydrated } = await setupLazyFixture(repoDir, [
+      STATE,
+      status,
+    ]);
+    const ctx = await resolver.buildContext(new RunSensitiveValues());
+    assertEquals(
+      await evaluateIn(ctx, "model.vpc.resource.state.main.attributes.vpcId"),
+      "vpc-0abc123",
+    );
+    assertEquals(hydrated, ["main"]);
     catalog.close();
   });
 });

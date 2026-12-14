@@ -130,7 +130,11 @@ import {
   type GarbageCollectionPolicy,
   garbageCollectionToColumn,
 } from "../../domain/data/data_metadata.ts";
-import { assertKindContinues } from "../../domain/data/data_kind.ts";
+import {
+  assertKindContinues,
+  type ReplacedSpec,
+  specChangeOf,
+} from "../../domain/data/data_kind.ts";
 import { ContentRefPins } from "../../domain/data/content_ref_pins.ts";
 import { computeLatestFlags } from "../../domain/data/data_query_service.ts";
 import {
@@ -1316,7 +1320,9 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     modelId: string,
     data: Data,
     content: Uint8Array,
-  ): Promise<{ version: number; checksum?: string }> {
+  ): Promise<
+    { version: number; checksum?: string; replacedSpec?: ReplacedSpec }
+  > {
     return this.saveVersion(type, modelId, data, content, {
       kind: "data.save",
     });
@@ -1328,7 +1334,9 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     data: Data,
     content: Uint8Array,
     stageAs: DataWrite | undefined,
-  ): Promise<{ version: number; checksum?: string }> {
+  ): Promise<
+    { version: number; checksum?: string; replacedSpec?: ReplacedSpec }
+  > {
     if (isReservedDataName(data.name)) {
       throw new Error(
         `Data name '${data.name}' is reserved for internal use. Use a different name.`,
@@ -1339,7 +1347,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       kind: "write",
       path: this.getDataNameDir(type, modelId, data.name),
     }, async () => {
-      await this.assertWritable(type, modelId, data);
+      const replacedSpec = await this.assertWritable(type, modelId, data);
 
       const { version: newVersion, priorVersions } = await this
         .atomicAllocateVersionDir(
@@ -1418,9 +1426,11 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         );
       }
 
-      return typedStagingActive(this.markDirty)
-        ? { version: newVersion, checksum }
-        : { version: newVersion };
+      return {
+        version: newVersion,
+        ...(typedStagingActive(this.markDirty) ? { checksum } : {}),
+        ...(replacedSpec ? { replacedSpec } : {}),
+      };
     });
   }
 
@@ -1440,7 +1450,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       kind: "write",
       path: this.getDataNameDir(type, modelId, data.name),
     }, async () => {
-      await this.assertWritable(type, modelId, data);
+      const replacedSpec = await this.assertWritable(type, modelId, data);
 
       const checksum = await this.computeChecksum(content);
       const { version: newVersion } = await this.atomicAllocateVersionDir(
@@ -1489,7 +1499,13 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         throw error;
       }
 
-      return { type, modelId, dataName: data.name, version: newVersion };
+      return {
+        type,
+        modelId,
+        dataName: data.name,
+        version: newVersion,
+        ...(replacedSpec ? { replacedSpec } : {}),
+      };
     });
   }
 
@@ -2408,7 +2424,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       kind: "write",
       path: this.getDataNameDir(type, modelId, data.name),
     }, async () => {
-      await this.assertWritable(type, modelId, data);
+      const replacedSpec = await this.assertWritable(type, modelId, data);
 
       const { version: newVersion, priorVersions } = await this
         .atomicAllocateVersionDir(
@@ -2460,6 +2476,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
           syncContent: (file: Deno.FsFile, temp?: string) =>
             syncFile(file, { temp: temp ?? contentPath, target: contentPath }),
         }),
+        ...(replacedSpec ? { replacedSpec } : {}),
       };
     });
   }
@@ -3135,6 +3152,35 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
 
   findAllForModelSync(type: ModelType, modelId: string): Data[] {
     return this.collectModelDataSync(type, modelId);
+  }
+
+  findSpecLatestForModelSync(type: ModelType, modelId: string): Data[] {
+    const results = this.collectModelDataSync(type, modelId);
+    const latestByName = new Map(results.map((data) => [data.name, data]));
+    // a name's older specs come from the catalog only while it knows the
+    // name's latest on disk, so a catalog behind the disk adds nothing
+    for (
+      const row of this.catalogStore.olderSpecLatestVersions(
+        type.normalized,
+        modelId,
+        this.namespace,
+      )
+    ) {
+      const latest = latestByName.get(row.data_name);
+      if (!latest || latest.isDeleted) continue;
+      if (row.known_latest !== latest.version) continue;
+      if (latest.tags["specName"] === row.spec_name) continue;
+      const older = this.findByNameSync(
+        type,
+        modelId,
+        row.data_name,
+        row.version,
+      );
+      if (!older || older.isDeleted) continue;
+      if (older.tags["specName"] !== row.spec_name) continue;
+      results.push(older);
+    }
+    return results;
   }
 
   private collectModelDataSync(
@@ -3873,9 +3919,9 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     type: ModelType,
     modelId: string,
     data: Data,
-  ): Promise<void> {
+  ): Promise<ReplacedSpec | undefined> {
     const version = await this.getLatestVersion(type, modelId, data.name);
-    if (version === null) return;
+    if (version === null) return undefined;
     const latest = await this.findByName(type, modelId, data.name, version);
     const owner = latest?.isRenamed
       ? await this.findByName(type, modelId, data.name)
@@ -3888,6 +3934,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       );
     }
     assertKindContinues(latest, data, modelId);
+    return specChangeOf(latest, data);
   }
 
   private async atomicAllocateVersionDir(

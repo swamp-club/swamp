@@ -729,6 +729,149 @@ Deno.test("findAllForModelSync returns all data items", async () => {
   }
 });
 
+function makeSpecData(name: string, specName: string): Data {
+  return Data.create({
+    name,
+    contentType: "application/json",
+    lifetime: "infinite",
+    garbageCollection: 100,
+    tags: { type: "resource", specName },
+    ownerDefinition: owner,
+  });
+}
+
+async function withSpecRepo(
+  fn: (
+    repo: FileSystemUnifiedDataRepository,
+    dir: string,
+    write: (name: string, specName: string) => Promise<Data>,
+  ) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
+  const catalogStore = new CatalogStore(join(dir, "_catalog.db"));
+  try {
+    const repo = new FileSystemUnifiedDataRepository(
+      dir,
+      undefined,
+      catalogStore,
+    );
+    const write = async (name: string, specName: string) => {
+      const saved = await repo.save(
+        testType,
+        "model-1",
+        makeSpecData(name, specName),
+        new TextEncoder().encode("{}"),
+      );
+      return (await repo.findByName(testType, "model-1", name, saved.version))!;
+    };
+    await fn(repo, dir, write);
+  } finally {
+    catalogStore.close();
+    if (Deno.build.os === "windows") {
+      // Best-effort: EBUSY can fire when V8 hasn't GC'd native
+      // sqlite handles yet. Temp dir is ephemeral, OS reclaims.
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+const specVersions = (items: Data[]) =>
+  items.map((d) => [d.name, d.version, d.tags["specName"]]).sort((a, b) =>
+    `${a[0]}${a[1]}`.localeCompare(`${b[0]}${b[1]}`)
+  );
+
+Deno.test("findSpecLatestForModelSync: each name's latest plus the newest version of every other spec it holds", async () => {
+  await withSpecRepo(async (repo, _dir, write) => {
+    await write("x", "metrics");
+    await write("x", "metrics");
+    await write("x", "server");
+    await write("y", "metrics");
+
+    assertEquals(
+      specVersions(repo.findSpecLatestForModelSync(testType, "model-1")),
+      [["x", 2, "metrics"], ["x", 3, "server"], ["y", 1, "metrics"]],
+    );
+  });
+});
+
+Deno.test("findSpecLatestForModelSync: a deletion marker ends every spec of the name", async () => {
+  await withSpecRepo(async (repo, _dir, write) => {
+    await write("x", "metrics");
+    const server = await write("x", "server");
+    await repo.save(
+      testType,
+      "model-1",
+      server.withDeletionMarker({ version: server.version + 1 }),
+      new TextEncoder().encode("{}"),
+    );
+    await write("x", "server");
+
+    assertEquals(
+      specVersions(repo.findSpecLatestForModelSync(testType, "model-1")),
+      [["x", 4, "server"]],
+    );
+  });
+});
+
+Deno.test("findSpecLatestForModelSync: a catalog without the name's rows reads as findAllForModelSync", async () => {
+  await withSpecRepo(async (_repo, dir, write) => {
+    await write("x", "metrics");
+    await write("x", "server");
+
+    const emptyCatalog = new CatalogStore(join(dir, "_empty.db"));
+    try {
+      const behind = new FileSystemUnifiedDataRepository(
+        dir,
+        undefined,
+        emptyCatalog,
+      );
+      assertEquals(
+        specVersions(behind.findSpecLatestForModelSync(testType, "model-1")),
+        [["x", 2, "server"]],
+      );
+    } finally {
+      emptyCatalog.close();
+    }
+  });
+});
+
+Deno.test("findSpecLatestForModelSync: a catalog that missed a later delete and write adds no older spec", async () => {
+  await withSpecRepo(async (repo, dir, write) => {
+    const metrics = await write("x", "metrics");
+
+    // another writer's catalog sees the delete and the new spec; this one never does
+    const otherCatalog = new CatalogStore(join(dir, "_other.db"));
+    try {
+      const other = new FileSystemUnifiedDataRepository(
+        dir,
+        undefined,
+        otherCatalog,
+      );
+      await other.save(
+        testType,
+        "model-1",
+        metrics.withDeletionMarker({ version: 2 }),
+        new TextEncoder().encode("{}"),
+      );
+      await other.save(
+        testType,
+        "model-1",
+        makeSpecData("x", "server"),
+        new TextEncoder().encode("{}"),
+      );
+    } finally {
+      otherCatalog.close();
+    }
+
+    assertEquals(
+      specVersions(repo.findSpecLatestForModelSync(testType, "model-1")),
+      [["x", 3, "server"]],
+    );
+  });
+});
+
 Deno.test("findAllForModelSync returns empty for missing model", async () => {
   await withTempRepo((repo) => {
     const results = repo.findAllForModelSync(testType, "missing-model");

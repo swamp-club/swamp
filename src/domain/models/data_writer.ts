@@ -40,6 +40,7 @@ import type {
   DeferredWriteReceipt,
   UnifiedDataRepository,
 } from "../data/repositories.ts";
+import type { ReplacedSpec } from "../data/data_kind.ts";
 import type { ModelType } from "./model_type.ts";
 import type { ResourceAttributeBudget } from "./resource_attribute_budget.ts";
 import type { MethodExecutionEvent } from "./method_events.ts";
@@ -174,6 +175,18 @@ export function carryContentRefStamp(
 }
 const resourceSizeLogger = getLogger(["swamp", "data", "resource-size"]);
 
+export function specChangeWarning(
+  name: string,
+  replaced: ReplacedSpec,
+  specName: string,
+): string {
+  return `Data name '${name}' was version ${replaced.version} of spec '${replaced.specName}'; ` +
+    `this write of spec '${specName}' is now its latest. ` +
+    `Reads by spec still find '${replaced.specName}', ` +
+    `but reads by name (data.latest, data get, data list) now return '${specName}'. ` +
+    `Use a distinct data name per spec to keep them apart.`;
+}
+
 type AllocatedVersion = Awaited<
   ReturnType<UnifiedDataRepository["allocateVersion"]>
 >;
@@ -222,6 +235,14 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
 
   getDeferredReceipt(): DeferredWriteReceipt | null {
     return this.deferredReceipt;
+  }
+
+  private warnSpecReplaced(replaced: ReplacedSpec | undefined): void {
+    if (!replaced) return;
+    this.callbacks.onEvent?.({
+      type: "data_spec_change_warning",
+      message: specChangeWarning(this.name, replaced, this.options.specName),
+    });
   }
 
   [STAMP_CONTENT_REF](serializedRef: string): void {
@@ -286,6 +307,7 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
       );
       this.deferredReceipt = receipt;
       this.finalized = true;
+      this.warnSpecReplaced(receipt.replacedSpec);
       return this.buildHandle(receipt.version, content.length);
     }
 
@@ -295,6 +317,7 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
       data,
       content,
     );
+    this.warnSpecReplaced(saveResult.replacedSpec);
 
     this.finalized = true;
     return this.buildHandle(
@@ -515,6 +538,7 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
       );
       this.deferredReceipt = receipt;
       this.finalized = true;
+      this.warnSpecReplaced(this.allocated.replacedSpec);
       return this.buildHandle(this.allocated.version, size);
     }
 
@@ -528,6 +552,7 @@ export class DefaultDataWriter implements DataWriter, ContentRefStamping {
     );
 
     this.finalized = true;
+    this.warnSpecReplaced(this.allocated.replacedSpec);
     // as writeAll reports it: only what was hashed as it was written
     return this.buildHandle(
       this.allocated.version,
@@ -1712,7 +1737,7 @@ export function createResourceWriter(
       modelType,
       modelId,
       resolvedOptions,
-      {},
+      onEvent ? { onEvent } : {},
       deferred,
     );
 

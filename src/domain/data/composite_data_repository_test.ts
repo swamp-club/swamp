@@ -785,6 +785,127 @@ Deno.test("CompositeUnifiedDataRepository: carries the persistent repository's l
   }
 });
 
+function specData(
+  specName: string,
+  lifetime: "ephemeral" | "infinite",
+  name = "x",
+): Data {
+  return Data.create({
+    name,
+    contentType: "application/json",
+    lifetime,
+    garbageCollection: 5,
+    tags: { type: "resource", specName, modelName: "test-model" },
+    ownerDefinition: { ownerType: "model-method", ownerRef: "test-ref" },
+  });
+}
+
+Deno.test("CompositeUnifiedDataRepository.findSpecLatestForModelSync: a name the ephemeral store holds reads only its versions, so each reads its own content", async () => {
+  const { composite } = createCompositeRepo();
+  const write = (
+    spec: string,
+    lifetime: "ephemeral" | "infinite",
+    name: string,
+  ) =>
+    composite.save(
+      TEST_TYPE,
+      TEST_MODEL_ID,
+      specData(spec, lifetime, name),
+      new TextEncoder().encode(`${spec}-${lifetime}`),
+    );
+  await write("metrics", "infinite", "x");
+  await write("server", "ephemeral", "x");
+  await write("metrics", "infinite", "y");
+  await write("server", "infinite", "y");
+
+  const read = composite.findSpecLatestForModelSync(TEST_TYPE, TEST_MODEL_ID)
+    .map((d) => [
+      d.name,
+      d.tags["specName"],
+      d.version,
+      new TextDecoder().decode(
+        composite.getContentSync(TEST_TYPE, TEST_MODEL_ID, d.name, d.version)!,
+      ),
+    ])
+    .sort((a, b) => `${a[0]}${a[1]}`.localeCompare(`${b[0]}${b[1]}`));
+  assertEquals(read, [
+    ["x", "server", 1, "server-ephemeral"],
+    ["y", "metrics", 1, "metrics-infinite"],
+    ["y", "server", 2, "server-infinite"],
+  ]);
+});
+
+Deno.test("CompositeUnifiedDataRepository: a write of another spec reports the spec it replaces once, against the latest a read by name sees across both stores", async () => {
+  const { composite, ephemeral } = createCompositeRepo();
+  const first = await composite.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("metrics", "infinite"),
+    TEST_CONTENT,
+  );
+  assertEquals(first.replacedSpec, undefined);
+
+  const toEphemeral = await composite.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("server", "ephemeral"),
+    TEST_CONTENT,
+  );
+  assertEquals(toEphemeral.replacedSpec, { specName: "metrics", version: 1 });
+
+  // the persistent store's own latest is metrics; the name's is ephemeral server
+  const receipt = await composite.saveDeferred(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("metrics", "infinite"),
+    TEST_CONTENT,
+  );
+  assertEquals(receipt.replacedSpec, { specName: "server", version: 1 });
+
+  try {
+    const allocated = await composite.allocateVersion(
+      TEST_TYPE,
+      TEST_MODEL_ID,
+      specData("server", "ephemeral"),
+    );
+    assertEquals(allocated.replacedSpec, undefined);
+  } finally {
+    // the allocation's temp file is removed only by dispose
+    ephemeral.dispose();
+  }
+});
+
+Deno.test("CompositeUnifiedDataRepository.findSpecLatestForModelSync: a persistent deletion marker does not stand beside the ephemeral store's version of the name", async () => {
+  const { composite, persistent } = createCompositeRepo();
+  await composite.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("metrics", "infinite"),
+    TEST_CONTENT,
+  );
+  const metrics = (await persistent.findByName(TEST_TYPE, TEST_MODEL_ID, "x"))!;
+  await persistent.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    metrics.withDeletionMarker({ version: 2 }),
+    TEST_CONTENT,
+  );
+  await composite.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("server", "ephemeral"),
+    TEST_CONTENT,
+  );
+
+  assertEquals(
+    composite.findSpecLatestForModelSync(TEST_TYPE, TEST_MODEL_ID).map((d) => [
+      d.tags["specName"],
+      d.lifetime,
+    ]),
+    [["server", "ephemeral"]],
+  );
+});
+
 Deno.test("CompositeUnifiedDataRepository: saveNow reaches the persistent store's saveNow, and falls back to save where a store has none", async () => {
   const { composite, persistent, ephemeral } = createCompositeRepo();
   const durable: string[] = [];

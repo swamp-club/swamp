@@ -24,6 +24,7 @@ import {
   type DataKind,
   DataKindConflictError,
   dataKindOf,
+  specChangeOf,
 } from "./data_kind.ts";
 import { UserError } from "../errors.ts";
 
@@ -151,5 +152,46 @@ Deno.test("assertKindContinues: nothing to compare when there is no prior versio
     version({ type: "agent-session" }),
     version({ kind: "file", type: "file" }),
     "id",
+  );
+});
+
+Deno.test("specChangeOf: a version of another spec than the latest names the latest's spec and version", () => {
+  assertEquals(
+    specChangeOf(
+      version({ kind: "resource", spec: "metrics", version: 3 }),
+      version({ kind: "resource", spec: "server" }),
+    ),
+    { specName: "metrics", version: 3 },
+  );
+});
+
+Deno.test("specChangeOf: the same spec, a first write, or a missing spec changes nothing", () => {
+  const metrics = version({ kind: "resource", spec: "metrics" });
+  assertEquals(specChangeOf(metrics, metrics), undefined);
+  assertEquals(specChangeOf(null, metrics), undefined);
+  assertEquals(specChangeOf(version({ kind: "resource" }), metrics), undefined);
+  assertEquals(specChangeOf(metrics, version({ kind: "resource" })), undefined);
+});
+
+Deno.test("specChangeOf: a delete or rename marker on either side changes nothing", () => {
+  const metrics = version({ kind: "resource", spec: "metrics" });
+  const server = version({ kind: "resource", spec: "server" });
+  assertEquals(
+    specChangeOf(metrics.withDeletionMarker({ version: 2 }), server),
+    undefined,
+  );
+  assertEquals(
+    specChangeOf(metrics, server.withDeletionMarker({ version: 2 })),
+    undefined,
+  );
+});
+
+Deno.test("specChangeOf: a change of kind is left to assertKindContinues", () => {
+  assertEquals(
+    specChangeOf(
+      version({ kind: "file", spec: "blob" }),
+      version({ kind: "resource", spec: "meta" }),
+    ),
+    undefined,
   );
 });

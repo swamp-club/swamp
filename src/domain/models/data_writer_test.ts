@@ -114,6 +114,8 @@ import {
   SecretNotFoundError,
 } from "../vaults/secret_not_found_error.ts";
 import { ExecutionOutputNames } from "./execution_output_names.ts";
+import { InMemoryUnifiedDataRepository } from "../../infrastructure/persistence/in_memory_data_repository.ts";
+import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import { UserError } from "../errors.ts";
 
 function createMockRepo(): UnifiedDataRepository {
@@ -158,6 +160,7 @@ function createMockRepo(): UnifiedDataRepository {
     getContentSync: () => null,
     getStoredContentSync: () => null,
     findAllForModelSync: () => [],
+    findSpecLatestForModelSync: () => [],
     findAllGlobalSync: () => [],
     findByTaggedName: () => Promise.resolve([]),
     rename: () => {
@@ -7505,4 +7508,138 @@ Deno.test("DataWriter.writeStream: a BOM leading the stream is not handed to onL
   const { lines, callbackLines } = await streamedLines("﻿a\n", "b\n");
   assertEquals(lines, ["a", "b"]);
   assertEquals(callbackLines, ["a", "b"]);
+});
+
+const sharedNameResources: Record<string, ResourceOutputSpec> = {
+  metrics: {
+    schema: z.object({ value: z.string() }),
+    lifetime: "infinite",
+    garbageCollection: 10,
+  },
+  server: {
+    schema: z.object({ value: z.string() }),
+    lifetime: "infinite",
+    garbageCollection: 10,
+  },
+};
+
+const sharedNameFiles = {
+  log: { ...testFiles.log },
+  trace: { ...testFiles.log },
+};
+
+function specChangeWarnings(events: MethodExecutionEvent[]): string[] {
+  return events.flatMap((e) =>
+    e.type === "data_spec_change_warning" ? [e.message] : []
+  );
+}
+
+/** each call is a separate execution, as a later method run is */
+function runWriter(repo: UnifiedDataRepository) {
+  const events: MethodExecutionEvent[] = [];
+  const { writeResource } = createResourceWriter(
+    repo,
+    modelType,
+    modelId,
+    sharedNameResources,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (e) => events.push(e),
+  );
+  const { createFileWriter } = createFileWriterFactory(
+    repo,
+    modelType,
+    modelId,
+    sharedNameFiles,
+    undefined,
+    undefined,
+    { onEvent: (e) => events.push(e) },
+  );
+  return {
+    writeResource,
+    createFileWriter,
+    warnings: () => specChangeWarnings(events),
+  };
+}
+
+Deno.test("createResourceWriter: each later run that writes another spec under a data name warns, naming both specs", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+
+  const first = runWriter(repo);
+  await first.writeResource("metrics", "x", { value: "a" });
+  assertEquals(first.warnings(), []);
+
+  const second = runWriter(repo);
+  await second.writeResource("server", "x", { value: "b" });
+  assertEquals(second.warnings(), [
+    "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest. " +
+    "Reads by spec still find 'metrics', but reads by name (data.latest, data get, data list) now return 'server'. " +
+    "Use a distinct data name per spec to keep them apart.",
+  ]);
+
+  const third = runWriter(repo);
+  await third.writeResource("metrics", "x", { value: "c" });
+  assertEquals(third.warnings().length, 1);
+  assertStringIncludes(third.warnings()[0], "version 2 of spec 'server'");
+});
+
+Deno.test("createResourceWriter: a write of the latest version's own spec, or after a deletion marker, does not warn", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  await runWriter(repo).writeResource("metrics", "x", { value: "a" });
+
+  const same = runWriter(repo);
+  await same.writeResource("metrics", "x", { value: "b" });
+  assertEquals(same.warnings(), []);
+
+  const latest = (await repo.findByName(modelType, modelId, "x"))!;
+  await repo.save(
+    modelType,
+    modelId,
+    latest.withDeletionMarker({ version: latest.version + 1 }),
+    new TextEncoder().encode("{}"),
+  );
+  const afterDelete = runWriter(repo);
+  await afterDelete.writeResource("server", "x", { value: "c" });
+  assertEquals(afterDelete.warnings(), []);
+});
+
+Deno.test("createFileWriterFactory: a later run that writes another file spec under a data name warns, whether it writes whole or line by line", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  await runWriter(repo).createFileWriter("log", "x").writeText("one");
+
+  const whole = runWriter(repo);
+  await whole.createFileWriter("trace", "x").writeText("two");
+  assertEquals(whole.warnings().length, 1);
+  assertStringIncludes(whole.warnings()[0], "of spec 'log'");
+
+  const lines = runWriter(repo);
+  const writer = lines.createFileWriter("log", "x");
+  await writer.writeLine("three");
+  assertEquals(lines.warnings(), []);
+  await writer.finalize();
+  assertEquals(lines.warnings().length, 1);
+  assertStringIncludes(lines.warnings()[0], "of spec 'trace'");
+});
+
+Deno.test("createFileWriterFactory: a streamed write of another file spec that fails warns of nothing", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  await runWriter(repo).createFileWriter("log", "x").writeText("one");
+
+  const failed = runWriter(repo);
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.error(new Error("upstream closed"));
+    },
+  });
+  await assertRejects(
+    () => failed.createFileWriter("trace", "x").writeStream(stream),
+    Error,
+    "upstream closed",
+  );
+  assertEquals(failed.warnings(), []);
 });

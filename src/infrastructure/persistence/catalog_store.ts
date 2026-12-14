@@ -569,6 +569,31 @@ const NEXT_STEP_NAME = `SELECT step_name FROM catalog
   WHERE ${NAME_COLUMNS} AND step_name > ?
   ORDER BY step_name LIMIT 1`;
 
+const NEWER_OF_SPEC = `SELECT 1 FROM catalog newer
+  WHERE newer.namespace = catalog.namespace
+    AND newer.type_normalized = catalog.type_normalized
+    AND newer.model_id = catalog.model_id
+    AND newer.data_name = catalog.data_name
+    AND newer.version > catalog.version
+    AND newer.is_pending = 0
+    AND (newer.spec_name = catalog.spec_name OR newer.lifecycle = 'deleted')`;
+
+/**
+ * a published row no newer version of its own spec, or deletion marker, has
+ * replaced: the is_latest row of a name whose versions share one spec; a
+ * deletion marker only while it is the name's latest
+ */
+export const SPEC_LATEST_ROWS = `catalog.is_pending = 0
+  AND (catalog.lifecycle != 'deleted' OR catalog.is_latest = 1)
+  AND NOT EXISTS (${NEWER_OF_SPEC})`;
+
+/** the same per step, by the rule is_step_latest follows */
+export const SPEC_STEP_LATEST_ROWS = `catalog.is_pending = 0
+  AND (catalog.lifecycle != 'deleted' OR catalog.is_step_latest = 1)
+  AND NOT EXISTS (${NEWER_OF_SPEC}
+    AND (newer.step_name = catalog.step_name OR newer.step_name = ''
+      OR catalog.step_name = ''))`;
+
 // ordered as idx_catalog_pending is, so the planner reads that partial index;
 // without table statistics it otherwise scans the whole namespace
 export const PENDING_ROWS_SQL = `SELECT * FROM catalog
@@ -2095,6 +2120,45 @@ export class CatalogStore {
     );
     return stmt.all(typeNormalized, modelId, namespace) as Array<
       { data_name: string; version: number }
+    >;
+  }
+
+  /**
+   * the spec-latest versions of one owner that are not their name's latest,
+   * each with the newest published version the catalog knows for the name
+   */
+  olderSpecLatestVersions(
+    typeNormalized: string,
+    modelId: string,
+    namespace: string,
+  ): Array<
+    {
+      data_name: string;
+      version: number;
+      spec_name: string;
+      known_latest: number;
+    }
+  > {
+    const stmt = this.db.prepare(
+      `SELECT data_name, version, spec_name,
+         (SELECT MAX(newest.version) FROM catalog newest
+          WHERE newest.namespace = catalog.namespace
+            AND newest.type_normalized = catalog.type_normalized
+            AND newest.model_id = catalog.model_id
+            AND newest.data_name = catalog.data_name
+            AND newest.is_pending = 0) AS known_latest
+       FROM catalog
+       WHERE type_normalized = ? AND model_id = ? AND namespace = ?
+         AND is_latest = 0 AND lifecycle != 'deleted' AND spec_name != ''
+         AND ${SPEC_LATEST_ROWS}`,
+    );
+    return stmt.all(typeNormalized, modelId, namespace) as Array<
+      {
+        data_name: string;
+        version: number;
+        spec_name: string;
+        known_latest: number;
+      }
     >;
   }
 

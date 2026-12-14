@@ -392,12 +392,26 @@ Deno.test("ConsoleModelMethodRunRenderer: handles method_event types", () => {
         message: "Data name 'a:b' contains ':'",
       },
     });
+    handlers.method_event({
+      kind: "method_event",
+      modelName: "test-model",
+      methodName: "run",
+      event: {
+        type: "data_spec_change_warning",
+        message:
+          "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
+      },
+    });
   });
   const output = lines.join("\n");
   assertStringIncludes(output, "password");
   assertStringIncludes(output, "Warning");
   assertStringIncludes(output, "field required");
   assertStringIncludes(output, "Data name 'a:b' contains ':'");
+  assertStringIncludes(
+    output,
+    "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
+  );
 });
 
 Deno.test("JsonModelMethodRunRenderer: intermediate events produce no output", () => {
@@ -494,6 +508,16 @@ Deno.test("JsonModelMethodRunRenderer: vault single-quote warning goes to stderr
         message: "Data name 'a:b' contains ':'",
       },
     });
+    renderer.handlers().method_event({
+      kind: "method_event",
+      modelName: "test-model",
+      methodName: "run",
+      event: {
+        type: "data_spec_change_warning",
+        message:
+          "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
+      },
+    });
     assertEquals(stdout.length, 0);
     assertEquals(stderr.map((line) => JSON.parse(line)), [
       {
@@ -510,6 +534,12 @@ Deno.test("JsonModelMethodRunRenderer: vault single-quote warning goes to stderr
         warning: "data_name_portability",
         modelName: "test-model",
         message: "Data name 'a:b' contains ':'",
+      },
+      {
+        warning: "data_spec_change",
+        modelName: "test-model",
+        message:
+          "Data name 'x' was version 1 of spec 'metrics'; this write of spec 'server' is now its latest.",
       },
     ]);
   } finally {

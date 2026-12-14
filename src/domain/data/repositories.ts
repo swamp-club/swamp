@@ -19,6 +19,7 @@
 
 import type { Data } from "./data.ts";
 import type { DataId } from "./data_id.ts";
+import type { ReplacedSpec } from "./data_kind.ts";
 import type { ModelType, ModelTypeInput } from "../models/model_type.ts";
 import { isForeignToReader, type Namespace } from "./namespace.ts";
 import type { ResourceLoadGuard } from "./resource_load_guard.ts";
@@ -119,6 +120,7 @@ export interface DeferredWriteReceipt {
   readonly modelId: string;
   readonly dataName: string;
   readonly version: number;
+  readonly replacedSpec?: ReplacedSpec;
 }
 
 export interface RenameForward {
@@ -269,7 +271,9 @@ export interface UnifiedDataRepository {
     modelId: string,
     data: Data,
     content: Uint8Array,
-  ): Promise<{ version: number; checksum?: string }>;
+  ): Promise<
+    { version: number; checksum?: string; replacedSpec?: ReplacedSpec }
+  >;
 
   append(
     type: ModelType,
@@ -377,6 +381,7 @@ export interface UnifiedDataRepository {
       priorVersions: number[];
       durable?: boolean;
       syncContent?: (file: Deno.FsFile, temp?: string) => Promise<void>;
+      replacedSpec?: ReplacedSpec;
     }
   >;
 
@@ -502,6 +507,12 @@ export interface UnifiedDataRepository {
   ): Uint8Array | null;
 
   findAllForModelSync(type: ModelType, modelId: string): Data[];
+
+  /**
+   * findAllForModelSync, plus the newest live version of each other spec a
+   * name's history holds since its last deletion marker
+   */
+  findSpecLatestForModelSync(type: ModelType, modelId: string): Data[];
 
   findAllGlobalSync(options?: FindAllGlobalOptions): Array<
     { data: Data; modelType: ModelType; modelId: string }

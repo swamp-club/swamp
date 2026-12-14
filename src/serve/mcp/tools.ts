@@ -585,7 +585,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
     name: "data_query",
     title: "Query data",
     description:
-      `Filter the data your token may read with a CEL predicate over each item's fields (name, modelName, modelType, specName, dataType, tags, attributes, content, createdAt, version, workflowName, workflowRunId), optionally projecting each match with a CEL select. Latest versions only unless the predicate names version or isLatest. At most ${DATA_MAX_LIMIT} (default ${DATA_DEFAULT_LIMIT}); a reply over ${
+      `Filter the data your token may read with a CEL predicate over each item's fields (name, modelName, modelType, specName, dataType, tags, attributes, content, createdAt, version, workflowName, workflowRunId), optionally projecting each match with a CEL select. Latest versions only unless the predicate names version or isLatest; with specName == "<spec>", each item's newest version of that spec. At most ${DATA_MAX_LIMIT} (default ${DATA_DEFAULT_LIMIT}); a reply over ${
         DATA_REPLY_MAX_BYTES / 1024
       } KiB keeps whole items and is marked truncated. To page, sort and pass the reply's nextCursor.`,
     inputSchema: z.object({

@@ -80,6 +80,8 @@ export interface RemoteDataHandle {
   /** absent from an orchestrator that predates it */
   sha256?: string;
   tags: Record<string, string>;
+  /** absent from an orchestrator that predates it */
+  specChangeWarnings?: string[];
 }
 
 /**

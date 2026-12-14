@@ -278,6 +278,8 @@ function createRemoteDataRepository(
       unsupported("dataRepository.isContentAcceptedSync"),
     findAllForModelSync: () =>
       unsupported("dataRepository.findAllForModelSync"),
+    findSpecLatestForModelSync: () =>
+      unsupported("dataRepository.findSpecLatestForModelSync"),
     findAllGlobalSync: () => unsupported("dataRepository.findAllGlobalSync"),
     findByTaggedName: () => unsupported("dataRepository.findByTaggedName"),
     saveDeferred: () => unsupported("dataRepository.saveDeferred"),
@@ -489,6 +491,14 @@ interface RemoteWriters {
 function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
   const { client, scratchDir, signal } = options;
   const handles: DataHandle[] = [];
+  const warnSpecChanges = (remote: RemoteDataHandle) => {
+    const warnings = remote.specChangeWarnings;
+    if (!Array.isArray(warnings)) return;
+    for (const message of warnings) {
+      if (typeof message !== "string") continue;
+      options.onEvent?.({ type: "data_spec_change_warning", message });
+    }
+  };
   const stampsContentRefs = options.dataPlaneCapabilities.includes(
     DataPlaneCapability.contentRef,
   );
@@ -503,6 +513,7 @@ function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
       { specName, name, data, ...(overrides ? { overrides } : {}) },
       signal,
     );
+    warnSpecChanges(remote);
     const handle = toDataHandle(remote);
     handles.push(handle);
     return handle;
@@ -540,6 +551,7 @@ function createRemoteWriters(options: RemoteContextOptions): RemoteWriters {
       return opened;
     };
     const track = (remote: RemoteDataHandle): DataHandle => {
+      warnSpecChanges(remote);
       const handle = toDataHandle(remote);
       handles.push(handle);
       finalized = true;

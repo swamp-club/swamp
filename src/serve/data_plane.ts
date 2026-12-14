@@ -52,6 +52,7 @@ import {
   STAMP_CONTENT_REF,
   stampsContentRef,
 } from "../domain/models/data_writer.ts";
+import type { MethodExecutionEvent } from "../domain/models/method_events.ts";
 import {
   ContentRefError,
   isContentRef,
@@ -137,6 +138,22 @@ interface WriterSession {
   writer: DataWriter;
   workerName: string;
   dispatchId: string;
+  specChanges: SpecChangeWarnings;
+}
+
+/** the worker raises these itself: a served writer has no run to report to */
+class SpecChangeWarnings {
+  readonly #messages: string[] = [];
+  readonly onEvent = (event: MethodExecutionEvent): void => {
+    if (event.type === "data_spec_change_warning") {
+      this.#messages.push(event.message);
+    }
+  };
+  reply(body: Record<string, unknown>): Record<string, unknown> {
+    return this.#messages.length === 0
+      ? body
+      : { ...body, specChangeWarnings: [...this.#messages] };
+  }
 }
 
 function json(body: unknown, status = 200): Response {
@@ -935,6 +952,7 @@ export class DataPlane {
     }
 
     const repo = this.#repoForWorker(workerName, dispatchId);
+    const specChanges = new SpecChangeWarnings();
     const { writeResource } = createResourceWriter(
       repo,
       dispatch.modelType,
@@ -947,7 +965,7 @@ export class DataPlane {
       dispatch.definitionName,
       await this.#vault(),
       dispatch.methodName,
-      undefined,
+      specChanges.onEvent,
       dispatch.redactor,
       false,
       Deno.build.os,
@@ -998,7 +1016,9 @@ export class DataPlane {
       handle,
     );
     return json(
-      handleToJson(sha256 === undefined ? handle : { ...handle, sha256 }),
+      specChanges.reply(
+        handleToJson(sha256 === undefined ? handle : { ...handle, sha256 }),
+      ),
     );
   }
 
@@ -1080,6 +1100,7 @@ export class DataPlane {
     }
 
     const repo = this.#repoForWorker(workerName, dispatchId);
+    const specChanges = new SpecChangeWarnings();
     const { createFileWriter } = createFileWriterFactory(
       repo,
       dispatch.modelType,
@@ -1087,7 +1108,7 @@ export class DataPlane {
       dispatch.modelDef.files ?? {},
       dispatch.tagOverrides,
       dispatch.dataOutputOverrides,
-      undefined,
+      { onEvent: specChanges.onEvent },
       dispatch.definitionTags,
       dispatch.runtimeTags,
       dispatch.definitionName,
@@ -1116,6 +1137,7 @@ export class DataPlane {
       writer,
       workerName,
       dispatchId: dispatch.dispatchId,
+      specChanges,
     });
     return json({
       writerId,
@@ -1167,7 +1189,7 @@ export class DataPlane {
           );
           this.#recordVersion(dispatch, handle);
           this.#writers.delete(writerId);
-          return json(handleToJson(handle));
+          return json(session.specChanges.reply(handleToJson(handle)));
         } finally {
           done();
         }
@@ -1183,7 +1205,7 @@ export class DataPlane {
           );
           this.#recordVersion(dispatch, handle);
           this.#writers.delete(writerId);
-          return json(handleToJson(handle));
+          return json(session.specChanges.reply(handleToJson(handle)));
         } finally {
           done();
         }

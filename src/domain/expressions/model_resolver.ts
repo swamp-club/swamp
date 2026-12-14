@@ -649,7 +649,7 @@ export class ModelResolver {
           const allCoords = coordsMap.get(defName) ?? [];
 
           for (const { modelType: mt, modelId: mid } of allCoords) {
-            const items = dataRepo.findAllForModelSync(mt, mid);
+            const items = dataRepo.findSpecLatestForModelSync(mt, mid);
             populateFromItems(
               items,
               result,
@@ -669,6 +669,7 @@ export class ModelResolver {
             if (!orphanData) {
               orphanData = dataRepo.findAllGlobalSync();
             }
+            const owners = new Map<string, ModelCoordinates>();
             for (
               const { data, modelType: mt, modelId: mid } of orphanData
             ) {
@@ -678,8 +679,16 @@ export class ModelResolver {
               ) {
                 continue;
               }
+              owners.set(`${mt.normalized}\0${mid}`, {
+                modelType: mt,
+                modelId: mid,
+              });
+            }
+            for (const { modelType: mt, modelId: mid } of owners.values()) {
               populateFromItems(
-                [data],
+                dataRepo.findSpecLatestForModelSync(mt, mid).filter((data) =>
+                  !data.isRenamed && data.tags["modelName"] === defName
+                ),
                 result,
                 dataRepo,
                 boundDataToRecord,
@@ -968,7 +977,10 @@ export class ModelResolver {
         if (keys.every(covered) && resourceKeys.every(resourceCovered)) {
           continue;
         }
-        for (const data of await dataRepo.findAllForModel(modelType, modelId)) {
+        // the versions the model map holds, so an older spec's content is local
+        for (
+          const data of dataRepo.findSpecLatestForModelSync(modelType, modelId)
+        ) {
           if (data.isRenamed || !wanted(data)) continue;
           const contentPath = dataRepo.getContentPath(
             modelType,

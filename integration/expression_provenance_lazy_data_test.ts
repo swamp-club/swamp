@@ -79,18 +79,12 @@ Deno.test("workflow provenance: definition reads leave stored data lazy", async 
       // A data-less behavior would trigger the global orphan scan if touched.
       await definitions.save(type, Definition.create({ name: "empty" }));
       const modelReads: string[] = [];
-      const asyncModelReads: string[] = [];
       const contentReads: string[] = [];
       let globalScans = 0;
-      const findModel = data.findAllForModelSync.bind(data);
-      data.findAllForModelSync = (type, id) => {
+      const findModel = data.findSpecLatestForModelSync.bind(data);
+      data.findSpecLatestForModelSync = (type, id) => {
         modelReads.push(id);
         return findModel(type, id);
-      };
-      const findModelAsync = data.findAllForModel.bind(data);
-      data.findAllForModel = async (type, id) => {
-        asyncModelReads.push(id);
-        return await findModelAsync(type, id);
       };
       const findGlobal = data.findAllGlobalSync.bind(data);
       data.findAllGlobalSync = (options) => {
@@ -141,7 +135,6 @@ Deno.test("workflow provenance: definition reads leave stored data lazy", async 
       assertEquals(result.diagnostics.celEvaluations, 2);
       assertEquals(result.diagnostics.modelKeys, 26);
       assertEquals(modelReads, []);
-      assertEquals(asyncModelReads, []);
       assertEquals(contentReads, []);
       assertEquals(globalScans, 0);
 
@@ -155,7 +148,6 @@ Deno.test("workflow provenance: definition reads leave stored data lazy", async 
         "new",
       );
       assertEquals(new Set(modelReads), new Set([models[0].id]));
-      assertEquals(new Set(asyncModelReads), new Set([models[0].id]));
       assertEquals(new Set(contentReads), new Set([models[0].id]));
       assertEquals(globalScans, 0);
       assertEquals(context.model.b0, context.model[models[0].id]);

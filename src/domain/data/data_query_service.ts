@@ -21,12 +21,14 @@ import { getLogger } from "@logtape/logtape";
 import { join } from "@std/path";
 import { Environment } from "cel-js";
 import { coerceBigIntsShared } from "../../infrastructure/cel/cel_evaluator.ts";
-import type {
-  CatalogRow,
-  CatalogRowSource,
-  CatalogSortOrder,
-  CatalogStore,
-  PublishedRowRef,
+import {
+  type CatalogRow,
+  type CatalogRowSource,
+  type CatalogSortOrder,
+  type CatalogStore,
+  type PublishedRowRef,
+  SPEC_LATEST_ROWS,
+  SPEC_STEP_LATEST_ROWS,
 } from "../../infrastructure/persistence/catalog_store.ts";
 import { UserError } from "../errors.ts";
 import {
@@ -1723,13 +1725,16 @@ export class DataQueryService {
 
     // unless the predicate references version or isLatest at root, restrict to
     // latest rows; the AST walk means string literals do not opt out.
-    // latestPerStep filters on is_step_latest and omits isLatest == true
+    // latestPerStep filters on is_step_latest and omits isLatest == true; so
+    // does a pinned spec, whose latest is the newest version of that spec
     const opensHistory = rootIds.some((id) => HISTORY_OPT_IN_FIELDS.has(id));
     const latestPerStep = options?.latestPerStep ?? false;
-    const effectivePredicate = opensHistory || latestPerStep
+    const specNameLiteral = extractStringEquality(userAst, "specName");
+    const specLatest = !opensHistory && !!specNameLiteral;
+    const effectivePredicate = opensHistory || latestPerStep || specLatest
       ? predicate
       : `(${predicate}) && isLatest == true`;
-    const parsed = opensHistory || latestPerStep
+    const parsed = opensHistory || latestPerStep || specLatest
       ? userParsed
       : env.parse(effectivePredicate);
     const filterAst = parsed.ast as ASTNode;
@@ -1765,7 +1770,11 @@ export class DataQueryService {
     const whereClauses: string[] = [];
     const whereParams: (string | number)[] = [];
 
-    if (!opensHistory) {
+    if (specLatest) {
+      whereClauses.push(
+        latestPerStep ? SPEC_STEP_LATEST_ROWS : SPEC_LATEST_ROWS,
+      );
+    } else if (!opensHistory) {
       whereClauses.push(latestPerStep ? "is_step_latest = ?" : "is_latest = ?");
       whereParams.push(1);
     }
@@ -1787,7 +1796,6 @@ export class DataQueryService {
       whereParams.push(modelNameLiteral);
     }
 
-    const specNameLiteral = extractStringEquality(userAst, "specName");
     if (specNameLiteral !== null) {
       whereClauses.push("spec_name = ?");
       whereParams.push(specNameLiteral);

@@ -57,6 +57,9 @@ newest one, whichever run or step wrote it. So:
 - `latestRun("<workflow>")` takes a workflow name or id as a string literal and
   resolves to its most recent run, as `data list --workflow` reads it. It works
   in `swamp data query` only, not in `data.query()` expressions.
+- `specName == "<spec>"` returns each item's newest version of that spec, even
+  when a later run wrote the item under another spec; its `isLatest` is then
+  `false`.
 
 ### CLI shortcut mapping
 
