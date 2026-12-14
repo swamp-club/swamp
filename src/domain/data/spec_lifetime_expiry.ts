@@ -32,12 +32,7 @@ export type NameExpiry =
 
 const UNTAGGED = Symbol("untagged");
 
-/**
- * each spec of a name is judged by its own newest version above the newest
- * marker, the version a read by spec returns; the name goes whole only when
- * every spec is expired, so a name written by one spec expires by its latest.
- * describe returns null for a version it cannot read, which then stays.
- */
+/** a spec is judged by its newest version above the newest marker; the name goes whole only when every spec is */
 export async function nameExpiry(
   versions: readonly number[],
   describe: (
@@ -52,6 +47,7 @@ export async function nameExpiry(
   let latestGroupExpired: boolean | undefined;
   for (const version of [...versions].sort((a, b) => b - a)) {
     const facts = await describe(version);
+    // an unreadable version is kept, never judged
     if (facts === null) continue;
     if (facts.marker) break;
     const key = facts.specName ?? UNTAGGED;

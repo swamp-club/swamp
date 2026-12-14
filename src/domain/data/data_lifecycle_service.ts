@@ -190,7 +190,7 @@ export interface OrphanReclamationResult {
 export interface DataLifecycleService {
   findExpiredData(): Promise<ExpiredDataInfo[]>;
 
-  /** null when nothing of the name expired; latest is the name's latest version */
+  /** null when nothing of the name expired */
   expiryOf(
     type: ModelType,
     modelId: string,
@@ -352,6 +352,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
         return data === null ? null : versionFactsOf(data.tags, data.isDeleted);
       },
       async (version) => {
+        if (version === latest.version) return true;
         const data = await versionData(version);
         return data !== null && await this.isExpired(data);
       },

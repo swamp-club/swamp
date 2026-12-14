@@ -518,13 +518,14 @@ has expired: then each spec of the name is judged by its own newest version
 above the newest marker, the version a read by spec returns
 (`spec_lifetime_expiry.ts`). Every version of an expired spec goes, untagged
 versions counting as one group; the name goes whole only when no spec is left
-unexpired, so a name one spec writes expires by its latest as before. After a
-partial expiry the newest version of a live spec becomes the name's latest, and
-the version floor is raised first so a later write never reuses a deleted
-number. A name with an in-flight deferred write is left for a later pass. An
-expired older spec under a live latest is not expired: the latest decides
-whether the name is looked at. Phase 2 `collectGarbage` still prunes older versions under
-a tombstoned name.
+unexpired, so a name one spec writes expires by its latest. A partial expiry's
+entry names the expired specs in `specNames`, empty when only versions written
+without a spec expired. After a partial expiry the newest version of a live
+spec becomes the name's latest, and the version floor is raised first so a
+later write never reuses a deleted number. A name with an in-flight deferred
+write is left for a later pass. An expired older spec under a live latest is
+not expired: the latest decides whether the name is looked at. Phase 2
+`collectGarbage` still prunes older versions under a tombstoned name.
 
 What each removal keeps:
 

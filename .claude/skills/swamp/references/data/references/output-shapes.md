@@ -148,7 +148,8 @@ value. Both fields are absent with `--no-content`.
 
 An entry (in `expiredEntries`, and in the dry run's `expiredData`) has
 `specNames` when only those specs' versions of the name expired and the name
-remains; such an entry still counts in `dataEntriesExpired`.
+remains (empty when only versions written without a spec expired); such an entry
+still counts in `dataEntriesExpired`.
 
 ```json
 {
