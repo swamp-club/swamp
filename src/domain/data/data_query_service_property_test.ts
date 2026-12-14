@@ -215,7 +215,7 @@ const arbSpecWrites = fc.array(
   { minLength: 1, maxLength: 10 },
 );
 
-Deno.test("property: a pinned spec reads the rows the latest flags would mark if each spec were its own name, and never fewer than they mark now", () => {
+Deno.test("property: a pinned spec reads the rows the latest flags would mark if each spec were its own name, less a marker a later spec replaced, and never fewer than they mark now", () => {
   const dir = Deno.makeTempDirSync({ prefix: "swamp-spec-latest-property-" });
   try {
     fc.assert(
@@ -239,14 +239,23 @@ Deno.test("property: a pinned spec reads the rows the latest flags would mark if
               .filter((r) => r.spec_name === spec || r.lifecycle === "deleted")
               .map((r) => ({ ...r }));
             computeLatestFlags(alone);
+            // a marker a later write of another spec replaced ends, not matches
+            const replacedMarker = (
+              flag: "is_latest" | "is_step_latest",
+              version: number,
+            ) => {
+              const row = stored.find((r) => r.version === version)!;
+              return row.lifecycle === "deleted" && row[flag] !== 1;
+            };
+            const expected = (flag: "is_latest" | "is_step_latest") =>
+              flaggedVersions(alone, flag, spec).filter((v) =>
+                !replacedMarker(flag, v)
+              );
 
             const latest = pinnedSpecVersions(store, dir, spec, false);
             const perStep = pinnedSpecVersions(store, dir, spec, true);
-            assertEquals(latest, flaggedVersions(alone, "is_latest", spec));
-            assertEquals(
-              perStep,
-              flaggedVersions(alone, "is_step_latest", spec),
-            );
+            assertEquals(latest, expected("is_latest"));
+            assertEquals(perStep, expected("is_step_latest"));
             for (const v of flaggedVersions(stored, "is_latest", spec)) {
               assert(latest.includes(v), `latest lost v${v} of ${spec}`);
             }

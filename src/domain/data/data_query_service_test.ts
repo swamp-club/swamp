@@ -4810,6 +4810,22 @@ Deno.test("DataQueryService: a deletion marker hides the older version of every 
   catalog.close();
 });
 
+Deno.test("DataQueryService: a deletion marker a later write of another spec replaced matches neither spec", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [
+    { spec: "metrics" },
+    { spec: "metrics", lifecycle: "deleted" },
+    { spec: "server" },
+  ]);
+
+  assertEquals(specVersions(service, 'specName == "metrics"'), []);
+  assertEquals(specVersions(service, 'specName == "server"'), [
+    ["server", 3, true],
+  ]);
+  catalog.close();
+});
+
 Deno.test("DataQueryService: a predicate that does not pin one spec still reads the latest version of the name", () => {
   using t = setupTest();
   const { catalog, service } = t;

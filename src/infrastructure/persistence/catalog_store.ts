@@ -580,14 +580,17 @@ const NEWER_OF_SPEC = `SELECT 1 FROM catalog newer
 
 /**
  * a published row no newer version of its own spec, or deletion marker, has
- * replaced: the is_latest row of a name whose versions share one spec
+ * replaced: the is_latest row of a name whose versions share one spec; a
+ * deletion marker only while it is the name's latest
  */
-export const SPEC_LATEST_ROWS =
-  `catalog.is_pending = 0 AND NOT EXISTS (${NEWER_OF_SPEC})`;
+export const SPEC_LATEST_ROWS = `catalog.is_pending = 0
+  AND (catalog.lifecycle != 'deleted' OR catalog.is_latest = 1)
+  AND NOT EXISTS (${NEWER_OF_SPEC})`;
 
 /** the same per step, by the rule is_step_latest follows */
-export const SPEC_STEP_LATEST_ROWS =
-  `catalog.is_pending = 0 AND NOT EXISTS (${NEWER_OF_SPEC}
+export const SPEC_STEP_LATEST_ROWS = `catalog.is_pending = 0
+  AND (catalog.lifecycle != 'deleted' OR catalog.is_step_latest = 1)
+  AND NOT EXISTS (${NEWER_OF_SPEC}
     AND (newer.step_name = catalog.step_name OR newer.step_name = ''
       OR catalog.step_name = ''))`;
 

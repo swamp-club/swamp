@@ -1540,6 +1540,9 @@ workflow run or method run. It uses a parallel in-memory stack:
 - **`CompositeUnifiedDataRepository`**: wraps the filesystem and in-memory
   repos. Writes route by `data.lifetime === "ephemeral"`. Reads check
   ephemeral first, then persistent, so `data.latest()` resolves transparently.
+  Content is read by name and version, and the two stores number versions
+  apart, so `findSpecLatestForModelSync` takes none of the persistent store's
+  versions of a name the ephemeral store holds.
 - **`CompositeDataQueryService`**: merges query results from both catalogs,
   with deduplication.
 

@@ -718,23 +718,14 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
   }
 
   findSpecLatestForModelSync(type: ModelType, modelId: string): Data[] {
-    // the stores number versions apart, so a spec the ephemeral store holds
-    // wins, as findAllForModelSync prefers it for a name
-    const key = (data: Data) => `${data.name}\0${data.tags["specName"] ?? ""}`;
+    // content is read by name and version, ephemeral store first, so a name
+    // the ephemeral store holds takes none of the persistent store's versions
     const merged = this.ephemeral.findSpecLatestForModelSync(type, modelId);
-    const seen = new Set(merged.map(key));
     const ephemeralNames = new Set(merged.map((data) => data.name));
     for (
       const data of this.persistent.findSpecLatestForModelSync(type, modelId)
     ) {
-      if (seen.has(key(data))) continue;
-      // a marker or a version without a spec stands for the name, which the
-      // ephemeral store already supplies
-      if (
-        ephemeralNames.has(data.name) &&
-        (data.isDeleted || !data.tags["specName"])
-      ) continue;
-      merged.push(data);
+      if (!ephemeralNames.has(data.name)) merged.push(data);
     }
     return merged;
   }

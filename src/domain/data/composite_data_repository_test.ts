@@ -788,9 +788,10 @@ Deno.test("CompositeUnifiedDataRepository: carries the persistent repository's l
 function specData(
   specName: string,
   lifetime: "ephemeral" | "infinite",
+  name = "x",
 ): Data {
   return Data.create({
-    name: "x",
+    name,
     contentType: "application/json",
     lifetime,
     garbageCollection: 5,
@@ -799,33 +800,38 @@ function specData(
   });
 }
 
-Deno.test("CompositeUnifiedDataRepository.findSpecLatestForModelSync: specs of one name in different stores each read their newest version, the ephemeral store winning a spec both hold", async () => {
+Deno.test("CompositeUnifiedDataRepository.findSpecLatestForModelSync: a name the ephemeral store holds reads only its versions, so each reads its own content", async () => {
   const { composite } = createCompositeRepo();
-  await composite.save(
-    TEST_TYPE,
-    TEST_MODEL_ID,
-    specData("metrics", "infinite"),
-    TEST_CONTENT,
-  );
-  await composite.save(
-    TEST_TYPE,
-    TEST_MODEL_ID,
-    specData("server", "infinite"),
-    TEST_CONTENT,
-  );
-  await composite.save(
-    TEST_TYPE,
-    TEST_MODEL_ID,
-    specData("server", "ephemeral"),
-    TEST_CONTENT,
-  );
+  const write = (
+    spec: string,
+    lifetime: "ephemeral" | "infinite",
+    name: string,
+  ) =>
+    composite.save(
+      TEST_TYPE,
+      TEST_MODEL_ID,
+      specData(spec, lifetime, name),
+      new TextEncoder().encode(`${spec}-${lifetime}`),
+    );
+  await write("metrics", "infinite", "x");
+  await write("server", "ephemeral", "x");
+  await write("metrics", "infinite", "y");
+  await write("server", "infinite", "y");
 
   const read = composite.findSpecLatestForModelSync(TEST_TYPE, TEST_MODEL_ID)
-    .map((d) => [d.tags["specName"], d.lifetime, d.version])
-    .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+    .map((d) => [
+      d.name,
+      d.tags["specName"],
+      d.version,
+      new TextDecoder().decode(
+        composite.getContentSync(TEST_TYPE, TEST_MODEL_ID, d.name, d.version)!,
+      ),
+    ])
+    .sort((a, b) => `${a[0]}${a[1]}`.localeCompare(`${b[0]}${b[1]}`));
   assertEquals(read, [
-    ["metrics", "infinite", 1],
-    ["server", "ephemeral", 1],
+    ["x", "server", 1, "server-ephemeral"],
+    ["y", "metrics", 1, "metrics-infinite"],
+    ["y", "server", 2, "server-infinite"],
   ]);
 });
 
