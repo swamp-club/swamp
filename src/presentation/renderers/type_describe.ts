@@ -22,6 +22,7 @@ import {
   describeLifecycleSelect,
   type LifecycleGraph,
   type LifecycleGraphError,
+  type LifecycleGraphTrigger,
 } from "../../domain/models/lifecycle.ts";
 import {
   escapeControlCharacters as esc,
@@ -120,6 +121,14 @@ function compactSchema(schema: object): object {
   return result;
 }
 
+function triggerEventText(on: LifecycleGraphTrigger["on"]): string {
+  if ("schedule" in on) return `schedule ${esc(on.schedule)}`;
+  const { type, to } = on.transition;
+  return type === undefined
+    ? `reaching ${esc(to)}`
+    : `${esc(type)} reaching ${esc(to)}`;
+}
+
 function formatLifecycleGraph(
   graph: LifecycleGraph | LifecycleGraphError,
   header: string | null = "Lifecycle:",
@@ -149,6 +158,29 @@ function formatLifecycleGraph(
     const from = t.from === "*" ? "*" : t.from.map(esc).join(", ");
     const to = t.to === undefined ? dim("(keeps the state)") : esc(t.to);
     lines.push(`    ${bold(esc(t.method))} ${dim(`${from} \u2192`)} ${to}`);
+  }
+  if (graph.timers !== undefined) {
+    lines.push(`  ${cyan("Timers:")}`);
+    for (const timer of graph.timers) {
+      const late = timer.maxLate === undefined
+        ? ""
+        : dim(` (at most ${esc(timer.maxLate)} late)`);
+      lines.push(
+        `    ${bold(esc(timer.run))} ${dim(`after ${esc(timer.after)} in`)} ${
+          esc(timer.in)
+        }${late}`,
+      );
+    }
+  }
+  if (graph.triggers !== undefined) {
+    lines.push(`  ${cyan("Triggers:")}`);
+    for (const trigger of graph.triggers) {
+      lines.push(
+        `    ${bold(esc(trigger.run))} ${dim("on")} ${
+          triggerEventText(trigger.on)
+        } ${dim("in")} ${trigger.in.map(esc).join(", ")}`,
+      );
+    }
   }
   for (const method of graph.methodsWithoutTransition) {
     lines.push(

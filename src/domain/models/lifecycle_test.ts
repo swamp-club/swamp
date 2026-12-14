@@ -646,3 +646,42 @@ Deno.test("describeLifecycleSelect: an empty select reads any definition", () =>
     "name prod-*, tag env=prod",
   );
 });
+
+Deno.test("lifecycleGraph: timers and triggers are listed when declared, each trigger with the states it fires from", () => {
+  const graph = lifecycleGraph(
+    {
+      type: ModelType.create("@acme/change"),
+      lifecycle: {
+        ...change(),
+        timers: [{ in: "in_review", after: "72h", run: "reject" }],
+        triggers: [
+          { on: { schedule: "0 9 * * 1" }, run: "reject" },
+          { on: { schedule: "0 9 * * 2" }, in: ["in_review"], run: "touch" },
+          { on: { transition: { to: "approved" } }, run: "reopen" },
+        ],
+      },
+    },
+    { submit: {}, approve: {}, reject: {}, touch: {}, reopen: {} },
+  );
+  if (graph === undefined || "error" in graph) throw new Error("no graph");
+  assertEquals(graph.timers, [{
+    in: "in_review",
+    after: "72h",
+    run: "reject",
+  }]);
+  assertEquals(graph.triggers, [
+    { on: { schedule: "0 9 * * 1" }, in: ["in_review"], run: "reject" },
+    { on: { schedule: "0 9 * * 2" }, in: ["in_review"], run: "touch" },
+    { on: { transition: { to: "approved" } }, in: ["approved"], run: "reopen" },
+  ]);
+});
+
+Deno.test("lifecycleGraph: a lifecycle without timers or triggers has neither key", () => {
+  const graph = lifecycleGraph(
+    { type: ModelType.create("@acme/change"), lifecycle: change() },
+    {},
+  );
+  if (graph === undefined || "error" in graph) throw new Error("no graph");
+  assertEquals("timers" in graph, false);
+  assertEquals("triggers" in graph, false);
+});

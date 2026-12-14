@@ -1207,6 +1207,13 @@ export interface LifecycleGraphTransition {
   to?: string;
 }
 
+/** a trigger as type describe shows it: `in` is where it actually fires */
+export interface LifecycleGraphTrigger {
+  on: LifecycleTrigger["on"];
+  in: string[];
+  run: string;
+}
+
 export interface LifecycleGraph {
   owner: string;
   select?: LifecycleSelect;
@@ -1218,6 +1225,10 @@ export interface LifecycleGraph {
   methodsWithoutTransition: string[];
   /** transitions naming a method the type does not have */
   transitionsWithoutMethod: string[];
+  /** absent when the lifecycle declares none */
+  timers?: LifecycleTimer[];
+  /** absent when the lifecycle declares none */
+  triggers?: LifecycleGraphTrigger[];
 }
 
 export interface LifecycleGraphError {
@@ -1308,5 +1319,17 @@ function graphOf(
     transitionsWithoutMethod: named.filter((name) =>
       !Object.hasOwn(methods, name)
     ),
+    ...(lifecycle.timers === undefined || lifecycle.timers.length === 0
+      ? {}
+      : { timers: lifecycle.timers.map((timer) => ({ ...timer })) }),
+    ...(lifecycle.triggers === undefined || lifecycle.triggers.length === 0
+      ? {}
+      : {
+        triggers: lifecycle.triggers.map((trigger) => ({
+          on: trigger.on,
+          in: triggerStates(lifecycle, trigger),
+          run: trigger.run,
+        })),
+      }),
   };
 }

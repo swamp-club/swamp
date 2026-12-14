@@ -429,6 +429,20 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
           }
         }
 
+        const findings = e.report.lifecycleFindings ?? [];
+        if (findings.length > 0) {
+          writeOutput(
+            `\n${yellow("⚠")} ${
+              bold(
+                `${findings.length} lifecycle timer and trigger finding(s) (advisory, not failures):`,
+              )
+            }`,
+          );
+          for (const f of findings) {
+            writeOutput(`    ${yellow("•")} ${esc(f.type)}: ${esc(f.message)}`);
+          }
+        }
+
         if (memberCollisions.length > 0) {
           writeOutput(
             `\n${yellow("⚠")} ${
@@ -588,6 +602,9 @@ class JsonDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
         output.warnings = e.report.warnings;
         output.memberCollisions = e.report.memberCollisions;
         output.lifecycleRefusals = e.report.lifecycleRefusals ?? [];
+        if (e.report.lifecycleFindings) {
+          output.lifecycleFindings = e.report.lifecycleFindings;
+        }
         output.recentTransitions = e.report.recentTransitions.map((t) => ({
           sourcePath: t.source.canonicalPath,
           fromState: t.fromState,
