@@ -272,7 +272,8 @@ export async function lookupKeyCollective(
       `Looking up the API key's collective failed: ${resp.status} ${resp.statusText}`,
     );
   }
-  const data = await resp.json().catch(() => ({}));
+  const data: { collectiveToken?: unknown; collectiveSlug?: unknown } =
+    await resp.json().catch(() => ({}));
   if (
     data?.collectiveToken !== true || typeof data.collectiveSlug !== "string" ||
     !data.collectiveSlug

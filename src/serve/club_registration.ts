@@ -64,12 +64,11 @@ export class ClubRegistration {
       this.dependsOnAllowedCollectives &&
       this.#deps.allowedCollectives().length === 0
     ) {
-      return "the API key is a personal key, which registers under the allowed collectives, and none are set";
+      return "the API key is a personal key, which registers under --allowed-collectives, and that is empty; set it, or use a collective API key";
     }
     return undefined;
   }
 
-  // a failed lookup is not kept, so the next registration asks again
   async request(signal: AbortSignal): Promise<RegisterInstanceRequest> {
     const reason = this.skipReason();
     if (reason !== undefined) throw new Error(`Not registering: ${reason}`);
@@ -78,6 +77,7 @@ export class ClubRegistration {
         ...this.#deps.allowedCollectives(),
       ]);
     }
+    // a failed lookup is not kept, so the next registration asks again
     this.#keyCollective ??= await this.#deps.lookupKeyCollective(
       this.#deps.providerUrl,
       this.#deps.apiKey,

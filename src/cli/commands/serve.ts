@@ -6652,7 +6652,6 @@ export const serveCommand = new Command()
     );
 
     let clubHeartbeatService: ClubHeartbeatService | null = null;
-    // started even when the boot registration failed: its 404 registers again
     const startClubHeartbeat = (
       registration: ClubRegistration,
     ): ClubHeartbeatService => {
@@ -6670,6 +6669,7 @@ export const serveCommand = new Command()
       service.start();
       return service;
     };
+    // started even when the boot registration failed: its 404 registers again
     if (clubRegistration !== undefined && clubSkipReason === undefined) {
       clubHeartbeatService = startClubHeartbeat(clubRegistration);
     }
@@ -7664,19 +7664,25 @@ export const serveCommand = new Command()
           followUps.push({
             name: "swamp-club re-registration",
             run: async () => {
-              if (registration.skipReason() !== undefined) {
+              const reason = registration.skipReason();
+              if (reason !== undefined) {
+                logger.info(
+                  "No longer registering this serve instance with swamp-club: {reason}",
+                  { reason },
+                );
                 const stopped = clubHeartbeatService;
                 clubHeartbeatService = null;
                 stopped?.stop();
                 await stopped?.settled();
                 return;
               }
+              // as at boot, a failed registration is retried by the heartbeat's 404
+              clubHeartbeatService ??= startClubHeartbeat(registration);
               await registerWithClub(
                 registration,
                 registration.apiKey,
                 AbortSignal.timeout(30_000),
               );
-              clubHeartbeatService ??= startClubHeartbeat(registration);
             },
           });
         }
