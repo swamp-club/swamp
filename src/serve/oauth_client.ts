@@ -256,6 +256,34 @@ export async function registerInstance(
   return await resp.json() as RegisterInstanceResponse;
 }
 
+/** the collective a collective API key belongs to, the only one swamp-club lets it register under */
+export async function lookupKeyCollective(
+  providerUrl: string,
+  apiKey: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const resp = await fetch(`${providerUrl}/api/whoami`, {
+    headers: { "x-api-key": apiKey },
+    signal,
+  });
+  if (!resp.ok) {
+    await resp.body?.cancel();
+    throw new Error(
+      `Looking up the API key's collective failed: ${resp.status} ${resp.statusText}`,
+    );
+  }
+  const data = await resp.json().catch(() => ({}));
+  if (
+    data?.collectiveToken !== true || typeof data.collectiveSlug !== "string" ||
+    !data.collectiveSlug
+  ) {
+    throw new Error(
+      "Looking up the API key's collective failed: swamp-club did not answer with a collective for the key",
+    );
+  }
+  return data.collectiveSlug;
+}
+
 export interface HeartbeatResponse {
   readonly oauthClientId: string;
   readonly lastHeartbeatAt: string;

@@ -702,16 +702,17 @@ applies the same gate, keyed on the auth mode the daemon will resolve
 (including one set in `serve.yaml`). OAuth mode also reads the collective
 API key to register the instance with the provider and resolve admin
 usernames. Every process registers under its own `instanceId` and names it in
-the hourly heartbeat; a heartbeat answered 404 registers again, once per beat
+the heartbeat it sends every 20 minutes; a collective key registers under its
+own collective (see **Club heartbeat** below); a heartbeat answered 404 registers again, once per beat
 (`src/serve/club_heartbeat_service.ts`). Registration and heartbeat carry the
 integrations the serve hosts as `integrations: [{ id, state, createdAt,
 revokedAt? }]`: the whole list each time, `[]` for none, and left out until
 the integration directory has read every record. A change to that list sends
 one extra heartbeat at once, so a revoke reaches swamp-club before the next
-hour (`src/serve/club_integration_report.ts`). This is the functional channel,
+timed beat (`src/serve/club_integration_report.ts`). This is the functional channel,
 sent whatever the telemetry opt-outs say, so it carries no names, ceilings or
-members. A serve that does not register (no OAuth, no allowed collective or no
-key) reports nothing. The key comes from
+members. A serve that does not register (no OAuth, no client id, no key, or a
+personal key with no allowed collective) logs why and reports nothing. The key comes from
 `--club-api-key-file`, then `SWAMP_API_KEY_FILE`, then `SWAMP_API_KEY`
 (`src/infrastructure/persistence/api_key_source.ts`). Setting both env vars is
 an error. The flag is read from argv before Cliffy parses, so the operator
@@ -2917,11 +2918,16 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   it, are not redacted; they name the nested run, and its
   `approval_requested` event names its workflow.
 - **Club heartbeat.** In OAuth mode serve registers with swamp-club at startup
-  and sends a heartbeat hourly (`src/serve/club_heartbeat_service.ts`,
-  `src/serve/oauth_client.ts`). This needs a resolved OAuth client id, a
-  non-empty `--allowed-collectives` and a collective API key
-  (`--club-api-key-file`, `SWAMP_API_KEY_FILE` or `SWAMP_API_KEY`); otherwise
-  registration is silently skipped.
+  and sends a heartbeat every 20 minutes, inside the hour swamp-club shows an
+  instance as active (`src/serve/club_heartbeat_service.ts`,
+  `src/serve/club_registration.ts`, `src/serve/oauth_client.ts`). This needs a
+  resolved OAuth client id and a swamp-club API key (`--club-api-key-file`,
+  `SWAMP_API_KEY_FILE` or `SWAMP_API_KEY`). A collective key registers under
+  its own collective, read from `/api/whoami`, whatever
+  `--allowed-collectives` holds; a personal key registers under
+  `--allowed-collectives` and needs at least one. A serve that does not
+  register logs the reason at startup. A failed registration is retried by the
+  next heartbeat, which swamp-club answers 404.
 
 ## Known limits
 
