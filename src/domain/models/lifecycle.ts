@@ -26,9 +26,13 @@ import {
   type ModelDefinition,
   modelRegistry,
 } from "./model.ts";
-import type { ModelType } from "./model_type.ts";
+import { ModelType } from "./model_type.ts";
 import { parseDataDuration } from "../data/duration.ts";
 import { LIFECYCLE_TIMERS_GATE_VARIABLE } from "./lifecycle_timers_gate.ts";
+import { LIFECYCLE_TRIGGERS_GATE_VARIABLE } from "./lifecycle_triggers_gate.ts";
+import { isValidCronExpression } from "../cron_expression.ts";
+import { matchSingleExpression } from "../expressions/expression_scanner.ts";
+import { parsesAsCel } from "../expressions/cel_grammar.ts";
 
 export interface LifecycleTransition {
   /** "*" holds every state except the final ones */
@@ -60,6 +64,20 @@ export interface LifecycleTimer {
   maxLate?: string;
 }
 
+/**
+ * run `run` when `on` happens: a schedule slot, this behavior reaching `to`,
+ * or a behavior of another type reaching `to`, whose `target` names the
+ * definitions of this type it applies to
+ */
+export interface LifecycleTrigger {
+  on:
+    | { schedule: string }
+    | { transition: { to: string; type?: string; target?: string } };
+  /** limits the states it fires from; absent, the states `run` may run from */
+  in?: readonly string[];
+  run: string;
+}
+
 export interface LifecycleDefinition {
   states: readonly string[];
   initial: string;
@@ -68,6 +86,7 @@ export interface LifecycleDefinition {
   /** called only for a behavior with no record */
   adopt?: AdoptFunction;
   timers?: readonly LifecycleTimer[];
+  triggers?: readonly LifecycleTrigger[];
 }
 
 const StateNameSchema = z.string().min(1);
@@ -92,6 +111,21 @@ export const LifecycleDefinitionSchema = z.object({
     after: z.string().min(1),
     run: z.string().min(1),
     maxLate: z.string().min(1).optional(),
+  })).optional(),
+  // strict, so an `on` that names both a schedule and a transition is refused
+  triggers: z.array(z.object({
+    on: z.union([
+      z.object({ schedule: z.string().min(1) }).strict(),
+      z.object({
+        transition: z.object({
+          to: StateNameSchema,
+          type: z.string().min(1).optional(),
+          target: z.string().min(1).optional(),
+        }).strict(),
+      }).strict(),
+    ]),
+    in: z.array(StateNameSchema).min(1).optional(),
+    run: z.string().min(1),
   })).optional(),
 }).transform(({ initial, final, ...rest }) => ({
   ...rest,
@@ -227,7 +261,19 @@ export type LifecycleIssueCode =
   | "timer_keeps_state"
   | "timer_after_invalid"
   | "timer_max_late_invalid"
-  | "duplicate_timer";
+  | "duplicate_timer"
+  | "triggers_require_flag"
+  | "trigger_state_unknown"
+  | "trigger_method_unknown"
+  | "trigger_not_from_state"
+  | "trigger_keeps_state"
+  | "trigger_cycle"
+  | "trigger_schedule_invalid"
+  | "trigger_target_missing"
+  | "trigger_target_invalid"
+  | "trigger_target_unexpected"
+  | "trigger_in_unexpected"
+  | "duplicate_trigger";
 
 export interface LifecycleIssue {
   code: LifecycleIssueCode;
@@ -325,6 +371,258 @@ function timerIssues(
 }
 
 /**
+ * the states a trigger fires from: a same-type transition fires in its `to`;
+ * otherwise the declared `in`, or every state `run` may run from
+ */
+export function triggerStates(
+  lifecycle: LifecycleDefinition,
+  trigger: LifecycleTrigger,
+): string[] {
+  if ("transition" in trigger.on && trigger.on.transition.type === undefined) {
+    return [trigger.on.transition.to];
+  }
+  if (trigger.in !== undefined) return [...trigger.in];
+  const transition = transitionFor(lifecycle, trigger.run);
+  if (transition === undefined) return [];
+  const finals = new Set(lifecycle.final);
+  return lifecycle.states.filter((state) =>
+    fromHolds(transition, state, finals)
+  );
+}
+
+function describeTrigger(trigger: LifecycleTrigger): string {
+  if ("schedule" in trigger.on) {
+    return `Trigger on schedule "${trigger.on.schedule}" running "${trigger.run}"`;
+  }
+  const { type, to } = trigger.on.transition;
+  return type === undefined
+    ? `Trigger on reaching "${to}" running "${trigger.run}"`
+    : `Trigger on ${type} reaching "${to}" running "${trigger.run}"`;
+}
+
+/** a target is one ${{ }} expression whose CEL parses; it is never evaluated */
+function isTargetExpression(target: string): boolean {
+  const span = matchSingleExpression(target.trim(), { exact: true });
+  return span !== null && parsesAsCel(span.inner.trim());
+}
+
+function normalizedTypeName(type: string): string {
+  try {
+    return ModelType.create(type).normalized;
+  } catch {
+    return type;
+  }
+}
+
+/**
+ * a transition trigger whose `type` is one this lifecycle applies to: another
+ * behavior of that type reaching `to` runs `run` on the targets, so its loops
+ * are visible here too
+ */
+function isOwnTypeTrigger(
+  trigger: LifecycleTrigger,
+  ownTypes: ReadonlySet<string>,
+): boolean {
+  return "transition" in trigger.on &&
+    trigger.on.transition.type !== undefined &&
+    ownTypes.has(normalizedTypeName(trigger.on.transition.type));
+}
+
+// fields in a fixed order and in sorted, so two triggers that fire alike match
+function triggerKey(trigger: LifecycleTrigger): string {
+  const on = "schedule" in trigger.on
+    ? [trigger.on.schedule, null, null, null]
+    : [
+      null,
+      trigger.on.transition.to,
+      trigger.on.transition.type ?? null,
+      trigger.on.transition.target ?? null,
+    ];
+  const states = trigger.in === undefined
+    ? null
+    : [...new Set(trigger.in)].sort();
+  return JSON.stringify([...on, states, trigger.run]);
+}
+
+function triggerIssues(
+  lifecycle: LifecycleDefinition,
+  states: ReadonlySet<string>,
+  finals: ReadonlySet<string>,
+  ownTypes: ReadonlySet<string>,
+): LifecycleIssue[] {
+  const issues: LifecycleIssue[] = [];
+  const seen = new Set<string>();
+  for (const trigger of lifecycle.triggers ?? []) {
+    const label = describeTrigger(trigger);
+    const transition = transitionFor(lifecycle, trigger.run);
+    if (transition === undefined) {
+      issues.push({
+        code: "trigger_method_unknown",
+        message: `${label}: "${trigger.run}" is not a transition.`,
+      });
+    }
+    const sameType = "transition" in trigger.on &&
+      trigger.on.transition.type === undefined;
+    if ("schedule" in trigger.on) {
+      if (!isValidCronExpression(trigger.on.schedule)) {
+        issues.push({
+          code: "trigger_schedule_invalid",
+          message:
+            `${label}: "${trigger.on.schedule}" is not a valid cron expression.`,
+        });
+      }
+    } else if (sameType) {
+      const { to, target } = trigger.on.transition;
+      if (!states.has(to)) {
+        issues.push({
+          code: "trigger_state_unknown",
+          message: `${label}: "${to}" is not in states.`,
+        });
+      }
+      if (trigger.in !== undefined) {
+        issues.push({
+          code: "trigger_in_unexpected",
+          message:
+            `${label}: it fires in "${to}", so it takes no in; remove in.`,
+        });
+      }
+      if (target !== undefined) {
+        issues.push({
+          code: "trigger_target_unexpected",
+          message:
+            `${label}: target names definitions of another type; remove it, or add the type it applies to.`,
+        });
+      }
+      if (transition !== undefined) {
+        if (states.has(to) && !fromHolds(transition, to, finals)) {
+          issues.push({
+            code: "trigger_not_from_state",
+            message: `${label}: "${trigger.run}" cannot run from "${to}".`,
+          });
+        }
+        if (transition.to === undefined || transition.to === to) {
+          issues.push({
+            code: "trigger_keeps_state",
+            message:
+              `${label}: "${trigger.run}" must move out of "${to}", or every run would fire it again.`,
+          });
+        }
+      }
+    } else {
+      const { target } = trigger.on.transition;
+      if (target === undefined) {
+        issues.push({
+          code: "trigger_target_missing",
+          message:
+            `${label}: a trigger on another type needs a target naming the definitions it applies to.`,
+        });
+      } else if (!isTargetExpression(target)) {
+        issues.push({
+          code: "trigger_target_invalid",
+          message:
+            `${label}: target "${target}" must be one \${{ }} expression.`,
+        });
+      }
+      if (isOwnTypeTrigger(trigger, ownTypes)) {
+        const { to } = trigger.on.transition;
+        if (!states.has(to)) {
+          issues.push({
+            code: "trigger_state_unknown",
+            message: `${label}: "${to}" is not in states.`,
+          });
+        }
+        if (transition?.to === to) {
+          issues.push({
+            code: "trigger_keeps_state",
+            message:
+              `${label}: "${trigger.run}" moves its targets into "${to}", so each run would fire it again.`,
+          });
+        }
+      }
+    }
+    if (!sameType && trigger.in !== undefined) {
+      for (const state of trigger.in) {
+        if (!states.has(state)) {
+          issues.push({
+            code: "trigger_state_unknown",
+            message: `${label}: "${state}" is not in states.`,
+          });
+        } else if (
+          transition !== undefined && !fromHolds(transition, state, finals)
+        ) {
+          issues.push({
+            code: "trigger_not_from_state",
+            message: `${label}: "${trigger.run}" cannot run from "${state}".`,
+          });
+        }
+      }
+    }
+    const key = triggerKey(trigger);
+    if (seen.has(key)) {
+      issues.push({
+        code: "duplicate_trigger",
+        message: `${label} is declared more than once.`,
+      });
+    }
+    seen.add(key);
+  }
+  const cycle = sameTypeTriggerCycle(lifecycle, ownTypes);
+  if (cycle !== undefined) {
+    issues.push({
+      code: "trigger_cycle",
+      message: `Triggers on reaching a state form a cycle: ${
+        cycle.map((state) => `"${state}"`).join(" → ")
+      }; each run would fire the next.`,
+    });
+  }
+  return issues;
+}
+
+// an edge from a trigger's `to` to the state its `run` reaches, for triggers
+// on this type or one it applies to; an edge back to the same state is
+// trigger_keeps_state, reported on its own
+function sameTypeTriggerCycle(
+  lifecycle: LifecycleDefinition,
+  ownTypes: ReadonlySet<string>,
+): string[] | undefined {
+  const edges = new Map<string, Set<string>>();
+  for (const trigger of lifecycle.triggers ?? []) {
+    if (!("transition" in trigger.on)) continue;
+    const { to, type } = trigger.on.transition;
+    if (type !== undefined && !isOwnTypeTrigger(trigger, ownTypes)) continue;
+    const reaches = transitionFor(lifecycle, trigger.run)?.to;
+    if (reaches === undefined || reaches === to) continue;
+    const next = edges.get(to) ?? new Set<string>();
+    next.add(reaches);
+    edges.set(to, next);
+  }
+  const done = new Set<string>();
+  const path: string[] = [];
+  const onPath = new Set<string>();
+  const visit = (state: string): string[] | undefined => {
+    if (onPath.has(state)) {
+      return [...path.slice(path.indexOf(state)), state];
+    }
+    if (done.has(state)) return undefined;
+    onPath.add(state);
+    path.push(state);
+    for (const next of edges.get(state) ?? []) {
+      const cycle = visit(next);
+      if (cycle !== undefined) return cycle;
+    }
+    path.pop();
+    onPath.delete(state);
+    done.add(state);
+    return undefined;
+  };
+  for (const state of [...edges.keys()].sort()) {
+    const cycle = visit(state);
+    if (cycle !== undefined) return cycle;
+  }
+  return undefined;
+}
+
+/**
  * the default for an omitted final: with "*" read as every state, a state
  * left out here always has a way out, so the default never meets no_way_out
  */
@@ -343,7 +641,12 @@ export function statesWithNoWayOut(
 /** returns every issue found; an empty list means the lifecycle is valid */
 export function validateLifecycle(
   lifecycle: LifecycleDefinition,
-  options: { timersEnabled?: boolean } = {},
+  options: {
+    timersEnabled?: boolean;
+    triggersEnabled?: boolean;
+    /** the types the lifecycle applies to, so a trigger on one is checked for loops */
+    ownTypes?: readonly string[];
+  } = {},
 ): LifecycleIssue[] {
   const issues: LifecycleIssue[] = [];
   const states = new Set<string>();
@@ -424,6 +727,23 @@ export function validateLifecycle(
         code: "timers_require_flag",
         message:
           `Timers are experimental: set ${LIFECYCLE_TIMERS_GATE_VARIABLE}=1 to declare them.`,
+      });
+    }
+  }
+
+  if (lifecycle.triggers !== undefined) {
+    if (options.triggersEnabled) {
+      const ownTypes = new Set(
+        (options.ownTypes ?? []).map((type) => normalizedTypeName(type)),
+      );
+      for (const issue of triggerIssues(lifecycle, states, finals, ownTypes)) {
+        issues.push(issue);
+      }
+    } else {
+      issues.push({
+        code: "triggers_require_flag",
+        message:
+          `Triggers are experimental: set ${LIFECYCLE_TRIGGERS_GATE_VARIABLE}=1 to declare them.`,
       });
     }
   }

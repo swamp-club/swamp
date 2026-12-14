@@ -1846,3 +1846,28 @@ Deno.test("Workflow.fromSnapshot: every workflow file in the repo rebuilds equal
   }
   assert(checked > 0);
 });
+
+Deno.test("WorkflowObjectSchema: a refused cron schedule reports the same issue it always has", () => {
+  const result = WorkflowObjectSchema.safeParse({
+    id: "550e8400-e29b-41d4-a716-446655440000",
+    name: "bad-schedule",
+    trigger: { schedule: "not a cron expression" },
+    jobs: [],
+  });
+  assertEquals(result.success, false);
+  const issues = result.error!.issues.filter((issue) =>
+    issue.path.join(".") === "trigger.schedule"
+  );
+  assertEquals(
+    issues.map((issue) => ({
+      code: issue.code,
+      path: issue.path,
+      message: issue.message,
+    })),
+    [{
+      code: "custom",
+      path: ["trigger", "schedule"],
+      message: "Invalid cron expression",
+    }],
+  );
+});
