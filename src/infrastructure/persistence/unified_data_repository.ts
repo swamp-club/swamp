@@ -201,7 +201,8 @@ function looksLikeModelId(name: string): boolean {
 
 /**
  * a numeric directory may be a data name, so only one holding metadata.yaml or
- * raw is a version; a wrong call drops data, which backfill then deletes
+ * raw is a version; a wrong call drops data from the walk, and backfill then
+ * deletes its catalog rows
  */
 async function hasVersionFile(versionDir: string): Promise<boolean> {
   for (const name of DATA_VERSION_FILES) {
