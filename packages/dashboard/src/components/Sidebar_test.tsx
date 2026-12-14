@@ -22,7 +22,11 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryStorage } from "../client/memory_storage_test_helpers.ts";
-import { Sidebar, workspaceSwitcherKind } from "./Sidebar.tsx";
+import {
+  PLAIN_SERVE_NOTE,
+  Sidebar,
+  workspaceSwitcherKind,
+} from "./Sidebar.tsx";
 import type { AuthMode } from "../client/connection.ts";
 import {
   type ServerVersion,
@@ -148,7 +152,7 @@ Deno.test("Sidebar: apps open under /apps; only a manager or reviewer sees Manag
   assert(!render().includes('href="/apps"'));
 });
 
-Deno.test("workspaceSwitcherKind: the local hub's list on a local workspace page, the host's on a hosted page or a host root, none elsewhere", () => {
+Deno.test("workspaceSwitcherKind: the local hub's list on a local workspace page, the host's on a hosted page or a host root, only the page's own elsewhere", () => {
   const kind = (
     workspace: string | null,
     local: boolean,
@@ -159,10 +163,10 @@ Deno.test("workspaceSwitcherKind: the local hub's list on a local workspace page
   assertEquals(kind(null, true, false, "none"), null);
   assertEquals(kind("edge-dns", false, false), "host");
   assertEquals(kind(null, false, true), "host");
-  assertEquals(kind(null, false, false), null);
+  assertEquals(kind(null, false, false), "single");
   // before /auth/info answers, a local page is not yet known to be local
-  assertEquals(kind("repo1", false, false, null), null);
-  assertEquals(kind(null, false, true, null), null);
+  assertEquals(kind("repo1", false, false, null), "single");
+  assertEquals(kind(null, false, true, null), "single");
 });
 
 const RELEASE = serverVersionFrom({
@@ -206,28 +210,47 @@ Deno.test("Sidebar: the footer shows no version line when serve gave none", () =
   assert(!render().includes("sidebar-version"));
 });
 
-Deno.test("Sidebar: a workspace page names its workspace with no switcher to show", () => {
+Deno.test("Sidebar: before /auth/info answers, the switcher offers only the page's workspace, with no note", () => {
   const html = render({ expanded: true, workspace: "demo-shop" });
   assertStringIncludes(
     html,
-    '<span class="workspace-switcher-current" title="demo-shop">demo-shop</span>',
+    '<option value="demo-shop" selected="">demo-shop</option></select>',
   );
-  assert(!html.includes("<select"), "nothing to switch to");
+  assertStringIncludes(html, `disabled=""`);
+  assert(!html.includes("workspace-switcher-note"));
 });
 
-Deno.test("Sidebar: a local dashboard names its workspace before its list arrives", () => {
+Deno.test("Sidebar: a local dashboard offers only its workspace before its list arrives", () => {
   const html = render({
     expanded: true,
     local: true,
     authMode: "none",
     workspace: "demo-shop",
   });
-  assertStringIncludes(html, ">demo-shop</span>");
-  assert(!html.includes("<select"), "the fixed repo's list never switches");
+  assertStringIncludes(
+    html,
+    '<option value="demo-shop" selected="">demo-shop</option>',
+  );
+  assertStringIncludes(html, `disabled=""`);
 });
 
-Deno.test("Sidebar: serve's own pages, with no workspace, show no workspace line", () => {
-  const html = render({ expanded: true, workspace: null });
+Deno.test("Sidebar: a plain serve, with no workspace, shows the switcher holding default and why it cannot switch", () => {
+  const html = render({ expanded: true, workspace: null, authMode: "token" });
+  assertStringIncludes(
+    html,
+    '<option value="default" selected="">default</option>',
+  );
+  assertStringIncludes(html, `disabled=""`);
+  assertStringIncludes(html, PLAIN_SERVE_NOTE);
+});
+
+Deno.test("Sidebar: the local hub's start page, with no workspace, shows no switcher", () => {
+  const html = render({
+    expanded: true,
+    local: true,
+    authMode: "none",
+    workspace: null,
+  });
   assert(!html.includes("workspace-switcher"));
 });
 

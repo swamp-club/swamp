@@ -1192,7 +1192,9 @@ is marked stopped, starting (backoff included), failed, or not running when
 the host has written no state, and choosing it opens its page, which names the
 same state. The page's own workspace is always listed, read
 or not (`packages/dashboard/src/client/host_workspace_list.ts`,
-`components/HostWorkspaceSwitcher.tsx`).
+`components/HostWorkspaceSwitcher.tsx`). A plain serve, not a
+host's root or workspace, shows the switcher disabled with its one workspace,
+`default`, and a note to run `swamp serve host` to serve several.
 
 - **Reaching the root.** A workspace page's connection goes to the workspace,
   and `workspace.list` is a host folder request, never answered on the HTTP

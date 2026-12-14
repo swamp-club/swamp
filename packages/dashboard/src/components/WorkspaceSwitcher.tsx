@@ -24,21 +24,40 @@ import {
   type WorkspaceList,
 } from "../client/workspace_list.ts";
 
-/** The page's workspace by name, for a dashboard that cannot switch; never its folder. */
-export function CurrentWorkspace({ name }: { name: string }) {
+/**
+ * The switcher of a dashboard that cannot switch: its one workspace, by name
+ * and never its folder, and why the others are not offered.
+ */
+export function SingleWorkspaceSwitcher(
+  { name, note }: { name: string; note?: string },
+) {
   return (
     <div className="workspace-switcher">
-      <span className="workspace-switcher-label">Workspace</span>
-      <span className="workspace-switcher-current" title={name}>{name}</span>
+      <label className="workspace-switcher-label" htmlFor="workspace-switch">
+        Workspace
+      </label>
+      <select
+        id="workspace-switch"
+        className="workspace-switcher-select"
+        value={name}
+        title={name}
+        disabled
+      >
+        <option value={name}>{name}</option>
+      </select>
+      {note !== undefined && <p className="workspace-switcher-note">{note}</p>}
     </div>
   );
 }
+
+export const FIXED_REPO_NOTE =
+  "This dashboard opens one repo. Run swamp start to switch workspaces.";
 
 /**
  * The local dashboard's workspace picker: every workspace `swamp start`
  * knows, and the way back to the start page. Switching loads the other
  * workspace's dashboard, which a separate swamp process serves. Until the
- * list arrives, and for a fixed repo, it names the workspace instead.
+ * list arrives, and for a fixed repo, it offers only the page's own.
  */
 export function WorkspaceSwitcher({ current }: { current: string }) {
   const [list, setList] = useState<WorkspaceList | null>(null);
@@ -55,8 +74,9 @@ export function WorkspaceSwitcher({ current }: { current: string }) {
     return () => controller.abort();
   }, []);
 
-  if (list === null || !list.switchable) {
-    return <CurrentWorkspace name={current} />;
+  if (list === null) return <SingleWorkspaceSwitcher name={current} />;
+  if (!list.switchable) {
+    return <SingleWorkspaceSwitcher name={current} note={FIXED_REPO_NOTE} />;
   }
   const options = list.workspaces;
   const known = options.some((w) => w.name === current);
