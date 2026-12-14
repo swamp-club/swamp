@@ -25,7 +25,8 @@ reasons, are under [Decided](#decided). Questions for the user are under
 `swamp behavior search --state <state>` keeps only behaviors in that state.
 `list` is an alias of `search`, so it gets the filter too. A comma list
 selects any of several states. The filter works in log mode, in `--json` and in
-the interactive search. Each row shows its state.
+the interactive search. With `--state`, each row shows its state. Without it,
+search reads no lifecycle data and its output is unchanged.
 
 A behavior whose type has no lifecycle never matches a state. `--state unknown`
 selects behaviors whose type has a lifecycle but whose state cannot be
@@ -106,8 +107,9 @@ candidate set.
 ## Attached lifecycles
 
 Each candidate, with or without a record, is resolved with
-`resolveLifecycle(type, definition)`. That is the gate's own resolution, so the
-filter and the gate never disagree.
+`resolveLifecycle(source, definition)`, where `source` carries the type and any
+lifecycle it declares. That is the gate's own resolution, so the filter and the
+gate never disagree.
 
 - A record whose owner is not the lifecycle that applies now, or whose state
   that lifecycle does not have, shows as `unknown` with `lifecycle_changed`.
@@ -191,7 +193,9 @@ tool dispatches `model.search`, so the same filtering applies
 
 ## Delivery
 
-Each slice is behind a flag until it ships.
+Each slice is behind the environment variable
+`SWAMP_EXPERIMENTAL_STATE_SEARCH=1` until it ships, as workspace promotion is
+behind `SWAMP_EXPERIMENTAL_PROMOTION`.
 
 1. **S1: libswamp and CLI.** The state lookup in libswamp, the `--state` and
    `--adopt` flags, log, JSON and interactive output. Tests cover both halves,
