@@ -113,6 +113,7 @@ export async function attachedStartRefusals(input: {
     apiKeyFileVariable: API_KEY_FILE_ENV,
     datastoreVariable: "SWAMP_DATASTORE",
     repoMarkerPath: join(input.repoDir, ".swamp.yaml"),
+    envNamesIgnoreCase: Deno.build.os === "windows",
   });
 }
 

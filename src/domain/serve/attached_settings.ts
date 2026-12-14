@@ -104,6 +104,8 @@ export interface AttachedSettingsInput {
   readonly datastoreVariable: string;
   /** the repo's marker file, where its datastore is set */
   readonly repoMarkerPath: string;
+  /** Windows reads variable names in any case; Linux and macOS only as written */
+  readonly envNamesIgnoreCase: boolean;
 }
 
 /** every refusal at once, each naming where the setting belongs */
@@ -126,27 +128,29 @@ export function attachedSettingsRefusals(
   const byName = new Map(
     input.options.map((option) => [option.name.replace(/^no-/, ""), option]),
   );
-  const shared = new Set(
-    [...input.sharedVariables].map((name) => name.toUpperCase()),
-  );
+  const fold = (name: string) =>
+    input.envNamesIgnoreCase ? name.toUpperCase() : name;
+  const shared = new Set([...input.sharedVariables].map(fold));
   const variables = new Map(
     Object.entries(input.serveVariables).map(([key, name]) => [
-      name.toUpperCase(),
+      fold(name),
       kebabOf(key),
     ]),
   );
   const setNames = Object.keys(input.env)
-    .filter((name) => variables.has(name.toUpperCase()))
-    .filter((name) => !shared.has(name.toUpperCase()))
+    .filter((name) => variables.has(fold(name)))
+    .filter((name) => !shared.has(fold(name)))
     .sort();
   for (const name of setNames) {
-    const option = variables.get(name.toUpperCase())!;
+    const option = variables.get(fold(name))!;
     const spec = byName.get(option);
     const kind = spec === undefined ? "serve-yaml" : classifyServeOption(spec);
     refusals.push(variableRefusal(name, kind, input));
   }
+  // an empty value is unset, as the CLI reads it
   const datastore = Object.keys(input.env).find((name) =>
-    name.toUpperCase() === input.datastoreVariable.toUpperCase()
+    fold(name) === fold(input.datastoreVariable) &&
+    input.env[name] !== ""
   );
   if (datastore !== undefined) {
     refusals.push(

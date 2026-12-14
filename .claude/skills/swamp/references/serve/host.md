@@ -74,8 +74,9 @@ follows the workspace's log until Ctrl-C, which stops the workspace.
 - Serve flags, serve environment variables and the listener keys of
   `.swamp/serve.yaml` (`port`, `host`, `address`, `tls`, `trust-proxy`, ...) are
   refused, each naming where the setting goes instead: usually `host.yaml`.
-- `SWAMP_DATASTORE` is refused too: a workspace always uses the datastore in its
-  `.swamp.yaml`, so set that with `swamp datastore setup` instead.
+- A non-empty `SWAMP_DATASTORE` is refused too: a workspace always uses the
+  datastore in its `.swamp.yaml`, so set that with `swamp datastore setup`
+  instead.
 - A second `swamp serve` in the same repo prints the address and state and
   exits; if the first terminal is gone, or the workspace is `failed`, it takes
   over.

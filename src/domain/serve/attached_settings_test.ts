@@ -63,6 +63,7 @@ function input(over: Partial<AttachedSettingsInput>): AttachedSettingsInput {
     apiKeyFileVariable: "KEY_FILE_VARIABLE",
     datastoreVariable: "DATASTORE_VARIABLE",
     repoMarkerPath: "/repo/.swamp.yaml",
+    envNamesIgnoreCase: false,
     ...over,
   };
 }
@@ -120,10 +121,10 @@ Deno.test("attachedSettingsRefusals: each given flag is refused once, naming the
   );
 });
 
-Deno.test("attachedSettingsRefusals: a serve variable set in the shell is refused in any case, and SWAMP_CA_CERT passes", () => {
+Deno.test("attachedSettingsRefusals: a serve variable set in the shell is refused, and SWAMP_CA_CERT passes", () => {
   const refusals = attachedSettingsRefusals(input({
     env: {
-      swamp_serve_address: "http://x",
+      SWAMP_SERVE_ADDRESS: "http://x",
       SWAMP_TRUSTED_HOSTS: "a",
       SWAMP_MCP: "1",
       SWAMP_CA_CERT: "/ca.pem",
@@ -133,22 +134,41 @@ Deno.test("attachedSettingsRefusals: a serve variable set in the shell is refuse
   assertEquals(refusals.length, 3);
   assertStringIncludes(refusals[0], "SWAMP_MCP");
   assertStringIncludes(refusals[0], "/repo/.swamp/serve.yaml");
-  assertStringIncludes(refusals[1], "SWAMP_TRUSTED_HOSTS");
-  assertStringIncludes(refusals[1], "not supported");
-  assertStringIncludes(refusals[2], "swamp_serve_address");
-  assertStringIncludes(refusals[2], "host.yaml");
+  assertStringIncludes(refusals[1], "SWAMP_SERVE_ADDRESS");
+  assertStringIncludes(refusals[1], "host.yaml");
+  assertStringIncludes(refusals[2], "SWAMP_TRUSTED_HOSTS");
+  assertStringIncludes(refusals[2], "not supported");
 });
 
-Deno.test("attachedSettingsRefusals: the datastore variable is refused in any case, naming the repo's marker file", () => {
-  for (const name of ["DATASTORE_VARIABLE", "datastore_variable"]) {
-    const refusals = attachedSettingsRefusals(input({
-      env: { [name]: "filesystem:/elsewhere", PATH: "/usr/bin" },
-    }));
-    assertEquals(refusals.length, 1);
-    assertStringIncludes(refusals[0], name);
-    assertStringIncludes(refusals[0], "/repo/.swamp.yaml");
-    assertStringIncludes(refusals[0], "swamp datastore setup");
-  }
+Deno.test("attachedSettingsRefusals: a name in another case is refused only where names ignore case", () => {
+  const env = {
+    swamp_serve_address: "http://x",
+    datastore_variable: "filesystem:/elsewhere",
+  };
+  assertEquals(attachedSettingsRefusals(input({ env })), []);
+  const windows = attachedSettingsRefusals(
+    input({ env, envNamesIgnoreCase: true }),
+  );
+  assertEquals(windows.length, 2);
+  assertStringIncludes(windows[0], "swamp_serve_address");
+  assertStringIncludes(windows[1], "datastore_variable");
+});
+
+Deno.test("attachedSettingsRefusals: the datastore variable is refused, naming the repo's marker file", () => {
+  const refusals = attachedSettingsRefusals(input({
+    env: { DATASTORE_VARIABLE: "filesystem:/elsewhere", PATH: "/usr/bin" },
+  }));
+  assertEquals(refusals.length, 1);
+  assertStringIncludes(refusals[0], "DATASTORE_VARIABLE");
+  assertStringIncludes(refusals[0], "/repo/.swamp.yaml");
+  assertStringIncludes(refusals[0], "swamp datastore setup");
+});
+
+Deno.test("attachedSettingsRefusals: an empty datastore variable is unset, so it passes", () => {
+  const refusals = attachedSettingsRefusals(input({
+    env: { DATASTORE_VARIABLE: "", PATH: "/usr/bin" },
+  }));
+  assertEquals(refusals, []);
 });
 
 Deno.test("attachedSettingsRefusals: listener keys in serve.yaml name host.yaml, unsupported ones are to be removed, and other keys pass", () => {
