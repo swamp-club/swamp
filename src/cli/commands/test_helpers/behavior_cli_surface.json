@@ -2505,7 +2505,7 @@
           },
           {
             "flags": "--state",
-            "description": "Keep only behaviors in these lifecycle states, comma-separated; unknown selects those whose state cannot be determined, reading every lifecycle record (experimental)",
+            "description": "Keep only behaviors in these lifecycle states, comma-separated; unknown selects those whose state cannot be determined (experimental)",
             "required": false,
             "collect": false,
             "takesValue": true,

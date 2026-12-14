@@ -493,3 +493,20 @@ Deno.test("modelSearch: with state, only behaviors the lookup returns are kept, 
     ],
   );
 });
+
+Deno.test("modelSearch: with state and a query, the lifecycle lookup sees only the query's matches", async () => {
+  const asked: string[][] = [];
+  await collect<ModelSearchEvent>(
+    modelSearch(
+      createLibSwampContext(),
+      makeDeps({
+        lifecycleStates: (definitions) => {
+          asked.push(definitions.map((d) => d.id));
+          return Promise.resolve(new Map());
+        },
+      }),
+      { query: "my-bucket", state: ["draft"], adopt: true },
+    ),
+  );
+  assertEquals(asked, [["def-2"]]);
+});

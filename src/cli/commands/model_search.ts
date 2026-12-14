@@ -183,6 +183,7 @@ async function crossWorkspaceSearchAction(
 export function stateSearchInput(
   options: AnyOptions,
   env: (name: string) => string | undefined,
+  server: string | undefined,
 ): { state: string[]; adopt: boolean } | undefined {
   const state = options.state as string | undefined;
   const adopt = options.adopt === true;
@@ -193,7 +194,9 @@ export function stateSearchInput(
     );
   }
   if (state === undefined) {
-    throw new UserError("--adopt is used with --state.");
+    throw new UserError(
+      "--adopt requires --state, e.g. --state draft --adopt.",
+    );
   }
   const states = [
     ...new Set(state.split(",").map((s) => s.trim()).filter((s) => s !== "")),
@@ -206,9 +209,10 @@ export function stateSearchInput(
       "--state cannot be combined with --all-workspaces or --workspace yet: it searches this repo only.",
     );
   }
-  if (options.server !== undefined) {
+  // the server may come from SWAMP_SERVE_URL or the repo marker, not only the flag
+  if (server !== undefined) {
     throw new UserError(
-      "--state cannot be combined with --server yet: it searches this repo only.",
+      "--state cannot be used with a serve connection yet (--server, SWAMP_SERVE_URL or the repo's server address): it searches this repo only.",
     );
   }
   return { state: states, adopt };
@@ -219,7 +223,11 @@ export async function modelSearchAction(
   query?: string,
   surface: CommandSurface = DEFAULT_COMMAND_SURFACE,
 ): Promise<void> {
-  const stateFilter = stateSearchInput(options, (name) => Deno.env.get(name));
+  const stateFilter = stateSearchInput(
+    options,
+    (name) => Deno.env.get(name),
+    resolveServeUrl(options.server as string | undefined),
+  );
   if (options.allWorkspaces === true || options.workspace !== undefined) {
     await crossWorkspaceSearchAction(options, query, surface);
     return;
@@ -366,7 +374,7 @@ export function createModelSearchCommand(syntax: CommandSyntax) {
       )
       .option(
         "--state <states:string>",
-        `Keep only ${syntax.surface}s in these lifecycle states, comma-separated; unknown selects those whose state cannot be determined, reading every lifecycle record (experimental)`,
+        `Keep only ${syntax.surface}s in these lifecycle states, comma-separated; unknown selects those whose state cannot be determined (experimental)`,
         { hidden: true },
       )
       .option(

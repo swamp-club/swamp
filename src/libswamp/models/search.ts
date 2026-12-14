@@ -133,24 +133,28 @@ export function filterModelSearchItems(
   );
 }
 
-function lookUpStates(
+async function withStates(
   deps: ModelSearchDeps,
-  visible: Awaited<ReturnType<ModelSearchDeps["findAllGlobal"]>>,
+  items: readonly ModelSearchStateItem[],
   state: readonly string[],
   adopt: boolean | undefined,
-): Promise<Map<string, BehaviorLifecycleState>> {
+): Promise<ModelSearchStateItem[]> {
   if (deps.lifecycleStates === undefined) {
     throw new Error("a search filtered by state needs lifecycleStates");
   }
-  return deps.lifecycleStates(
-    visible.map(({ definition, type }) => ({
-      id: definition.id,
-      name: definition.name,
-      type: type.normalized,
-      tags: definition.tags ?? {},
+  const states = await deps.lifecycleStates(
+    items.map((item) => ({
+      id: item.id,
+      name: item.name,
+      type: item.type,
+      tags: item.tags ?? {},
     })),
     { states: state, ...(adopt === undefined ? {} : { adopt }) },
   );
+  return items.flatMap((item) => {
+    const lifecycle = states.get(item.id);
+    return lifecycle === undefined ? [] : [{ ...item, lifecycle }];
+  });
 }
 
 export async function* modelSearch(
@@ -173,13 +177,7 @@ export async function* modelSearch(
       const visible = input.includeInternal || !deps.isInternalType
         ? allResults
         : allResults.filter((r) => !deps.isInternalType!(r.type.normalized));
-      const states = input.state === undefined
-        ? undefined
-        : await lookUpStates(deps, visible, input.state, input.adopt);
-      const kept = states === undefined
-        ? visible
-        : visible.filter(({ definition }) => states.has(definition.id));
-      const items: ModelSearchStateItem[] = kept.map(
+      const items: ModelSearchStateItem[] = visible.map(
         ({ definition, type }) => ({
           id: definition.id,
           name: definition.name,
@@ -189,17 +187,19 @@ export async function* modelSearch(
             : {}),
           tags: { ...(definition.tags ?? {}) },
           ...(workspace !== undefined ? { workspace: workspace.name } : {}),
-          ...(states === undefined
-            ? {}
-            : { lifecycle: states.get(definition.id)! }),
         }),
       );
+      // looked up after the query, so adopt runs only for behaviors the query keeps
+      const matched = filterModelSearchItems(items, input.query);
+      const results = input.state === undefined
+        ? matched
+        : await withStates(deps, matched, input.state, input.adopt);
 
       yield {
         kind: "completed",
         data: {
           query: input.query ?? "",
-          results: filterModelSearchItems(items, input.query),
+          results,
           warnings: searchScopeWarnings({
             workspaceFilters: scope.workspaces,
             terms: scope.terms,
