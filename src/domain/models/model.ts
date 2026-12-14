@@ -41,6 +41,7 @@ import {
   type LifecycleSelect,
   validateLifecycle,
 } from "./lifecycle.ts";
+import { isLifecycleTimersEnabled } from "./lifecycle_timers_gate.ts";
 import { UserError } from "../errors.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
 import type { DataQueryService } from "../data/data_query_service.ts";
@@ -753,7 +754,9 @@ export interface SourceRefreshOptions {
 function assertLifecycleDeclarable(model: ModelDefinition): void {
   if (model.lifecycle === undefined) return;
   const key = model.type.normalized;
-  const issues = validateLifecycle(model.lifecycle);
+  const issues = validateLifecycle(model.lifecycle, {
+    timersEnabled: isLifecycleTimersEnabled((name) => Deno.env.get(name)),
+  });
   if (issues.length > 0) {
     throw new UserError(
       `Behavior type "${key}" declares an invalid lifecycle:\n` +

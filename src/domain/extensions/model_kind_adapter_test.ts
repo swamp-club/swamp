@@ -43,6 +43,9 @@ import {
 import { ModelType } from "../models/model_type.ts";
 import type { ExtensionContributor } from "./extension_precedence.ts";
 import { modelRegistry, resolveMethodKind } from "../models/model.ts";
+import { isInvalidLifecycle, resolveLifecycle } from "../models/lifecycle.ts";
+import { LIFECYCLE_TIMERS_GATE_VARIABLE } from "../models/lifecycle_timers_gate.ts";
+import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import type { DenoRuntime } from "../runtime/deno_runtime.ts";
 import type { RegistrationContext } from "./kind_adapter.ts";
 import {
@@ -1867,5 +1870,49 @@ Deno.test("modelKindAdapter.extractTypeFromSource: a single top-level type is re
       type,
       source,
     );
+  }
+});
+
+Deno.test("processSecondaryExport: an attached lifecycle declaring timers is refused naming the flag unless the flag is 1", () => {
+  for (const value of [undefined, "1"]) {
+    const type = `@test/timer-target-${crypto.randomUUID().slice(0, 8)}`;
+    registerTestModel(type, { escalate: true });
+    try {
+      const result = {
+        loaded: [] as string[],
+        extended: [] as string[],
+        failed: [] as { file: string; error: string }[],
+      };
+      withMockedEnv(
+        { [LIFECYCLE_TIMERS_GATE_VARIABLE]: value },
+        () =>
+          modelKindAdapter.processSecondaryExport!(
+            "extensions/models/timers.ts",
+            {
+              type,
+              lifecycle: {
+                states: ["review", "escalated"],
+                transitions: {
+                  escalate: { from: ["review"], to: "escalated" },
+                },
+                timers: [{ in: "review", after: "72h", run: "escalate" }],
+              },
+            },
+            result,
+            localContributor("/repo/extensions/models/timers.ts"),
+          ),
+      );
+      const resolved = resolveLifecycle(modelRegistry.get(type)!);
+      if (resolved === undefined) throw new Error("no lifecycle attached");
+      if (value === "1") {
+        if (isInvalidLifecycle(resolved)) throw new Error(resolved.invalid);
+        assertEquals(resolved.lifecycle.timers?.length, 1);
+      } else {
+        if (!isInvalidLifecycle(resolved)) throw new Error("not refused");
+        assertStringIncludes(resolved.invalid, LIFECYCLE_TIMERS_GATE_VARIABLE);
+      }
+    } finally {
+      modelRegistry.invalidateType(type);
+    }
   }
 });

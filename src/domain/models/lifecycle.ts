@@ -27,6 +27,8 @@ import {
   modelRegistry,
 } from "./model.ts";
 import type { ModelType } from "./model_type.ts";
+import { parseDataDuration } from "../data/duration.ts";
+import { LIFECYCLE_TIMERS_GATE_VARIABLE } from "./lifecycle_timers_gate.ts";
 
 export interface LifecycleTransition {
   /** "*" holds every state except the final ones */
@@ -49,6 +51,15 @@ export type AdoptFunction = (
   context: AdoptContext,
 ) => string | undefined | Promise<string | undefined>;
 
+/** run `run` once the behavior has been in `in` for `after` */
+export interface LifecycleTimer {
+  in: string;
+  after: string;
+  run: string;
+  /** a firing later than this past its due time is skipped */
+  maxLate?: string;
+}
+
 export interface LifecycleDefinition {
   states: readonly string[];
   initial: string;
@@ -56,6 +67,7 @@ export interface LifecycleDefinition {
   transitions: Readonly<Record<string, LifecycleTransition>>;
   /** called only for a behavior with no record */
   adopt?: AdoptFunction;
+  timers?: readonly LifecycleTimer[];
 }
 
 const StateNameSchema = z.string().min(1);
@@ -75,6 +87,12 @@ export const LifecycleDefinitionSchema = z.object({
   // the loader registers the parsed export, so an unlisted key would be dropped
   adopt: z.custom<AdoptFunction>((value) => typeof value === "function")
     .optional(),
+  timers: z.array(z.object({
+    in: StateNameSchema,
+    after: z.string().min(1),
+    run: z.string().min(1),
+    maxLate: z.string().min(1).optional(),
+  })).optional(),
 }).transform(({ initial, final, ...rest }) => ({
   ...rest,
   initial: initial ?? rest.states[0],
@@ -201,7 +219,15 @@ export type LifecycleIssueCode =
   | "initial_is_final"
   | "from_not_in_states"
   | "to_not_in_states"
-  | "no_way_out";
+  | "no_way_out"
+  | "timers_require_flag"
+  | "timer_state_unknown"
+  | "timer_method_unknown"
+  | "timer_not_from_state"
+  | "timer_keeps_state"
+  | "timer_after_invalid"
+  | "timer_max_late_invalid"
+  | "duplicate_timer";
 
 export interface LifecycleIssue {
   code: LifecycleIssueCode;
@@ -227,6 +253,77 @@ function fromHolds(
   return transition.from.includes(state);
 }
 
+const MIN_TIMER_DURATION_MS = 60_000;
+
+function isTimerDuration(value: string): boolean {
+  try {
+    return parseDataDuration(value) >= MIN_TIMER_DURATION_MS;
+  } catch {
+    return false;
+  }
+}
+
+function timerIssues(
+  lifecycle: LifecycleDefinition,
+  states: ReadonlySet<string>,
+  finals: ReadonlySet<string>,
+): LifecycleIssue[] {
+  const issues: LifecycleIssue[] = [];
+  const seen = new Set<string>();
+  for (const timer of lifecycle.timers ?? []) {
+    const label = `Timer on "${timer.in}" running "${timer.run}"`;
+    if (!states.has(timer.in)) {
+      issues.push({
+        code: "timer_state_unknown",
+        message: `${label}: "${timer.in}" is not in states.`,
+      });
+    }
+    const transition = transitionFor(lifecycle, timer.run);
+    if (transition === undefined) {
+      issues.push({
+        code: "timer_method_unknown",
+        message: `${label}: "${timer.run}" is not a transition.`,
+      });
+    } else {
+      if (states.has(timer.in) && !fromHolds(transition, timer.in, finals)) {
+        issues.push({
+          code: "timer_not_from_state",
+          message: `${label}: "${timer.run}" cannot run from "${timer.in}".`,
+        });
+      }
+      if (transition.to === undefined || transition.to === timer.in) {
+        issues.push({
+          code: "timer_keeps_state",
+          message: `${label}: "${timer.run}" must move out of "${timer.in}".`,
+        });
+      }
+    }
+    if (!isTimerDuration(timer.after)) {
+      issues.push({
+        code: "timer_after_invalid",
+        message:
+          `${label}: after "${timer.after}" must be a duration of at least 1m, such as 30m, 72h or 7d.`,
+      });
+    }
+    if (timer.maxLate !== undefined && !isTimerDuration(timer.maxLate)) {
+      issues.push({
+        code: "timer_max_late_invalid",
+        message:
+          `${label}: maxLate "${timer.maxLate}" must be a duration of at least 1m, such as 30m, 72h or 7d.`,
+      });
+    }
+    const key = JSON.stringify([timer.in, timer.run]);
+    if (seen.has(key)) {
+      issues.push({
+        code: "duplicate_timer",
+        message: `${label} is declared more than once.`,
+      });
+    }
+    seen.add(key);
+  }
+  return issues;
+}
+
 /**
  * the default for an omitted final: with "*" read as every state, a state
  * left out here always has a way out, so the default never meets no_way_out
@@ -246,6 +343,7 @@ export function statesWithNoWayOut(
 /** returns every issue found; an empty list means the lifecycle is valid */
 export function validateLifecycle(
   lifecycle: LifecycleDefinition,
+  options: { timersEnabled?: boolean } = {},
 ): LifecycleIssue[] {
   const issues: LifecycleIssue[] = [];
   const states = new Set<string>();
@@ -312,6 +410,20 @@ export function validateLifecycle(
       issues.push({
         code: "no_way_out",
         message: `State "${state}" is not final but no method moves out of it.`,
+      });
+    }
+  }
+
+  if (lifecycle.timers !== undefined) {
+    if (options.timersEnabled) {
+      for (const issue of timerIssues(lifecycle, states, finals)) {
+        issues.push(issue);
+      }
+    } else {
+      issues.push({
+        code: "timers_require_flag",
+        message:
+          `Timers are experimental: set ${LIFECYCLE_TIMERS_GATE_VARIABLE}=1 to declare them.`,
       });
     }
   }
