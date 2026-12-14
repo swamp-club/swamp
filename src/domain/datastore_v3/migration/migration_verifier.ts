@@ -435,8 +435,9 @@ export async function compareMigration(
         check: "v2_enumeration",
         path,
         actual: sha256,
-        detail:
-          `the v2 repositories hold this ${kind}, which the manifest does not account for`,
+        detail: sha256 === undefined
+          ? `the v2 repositories list this ${kind}, but it is missing and the manifest does not account for it`
+          : `the v2 repositories hold this ${kind}, which the manifest does not account for`,
       });
       return undefined;
     }

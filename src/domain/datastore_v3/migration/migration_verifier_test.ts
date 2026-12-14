@@ -162,6 +162,31 @@ Deno.test("compareMigration: refuses a v2 version the manifest dropped", async (
   assert(verdict.mismatches.some((m) => m.check === "v2_enumeration"));
 });
 
+Deno.test("compareMigration: a version's metadata v2 lists but no longer has is named as missing, and a present one as held", async () => {
+  const store = migrated();
+  store.manifest = store.manifest.filter((e) =>
+    !e.path.startsWith("data/t/m1/a/2/")
+  );
+  const [kept, lost] = store.v2[0].versions;
+  store.v2[0] = {
+    ...store.v2[0],
+    versions: [kept, { ...lost, metadataSha256: undefined }],
+  };
+  const verdict = await verify(store);
+  const detailOf = (path: string) =>
+    verdict.mismatches.find((m) =>
+      m.check === "v2_enumeration" && m.path === path
+    )?.detail;
+  assertEquals(
+    detailOf("data/t/m1/a/2/metadata.yaml"),
+    "the v2 repositories list this version's metadata, but it is missing and the manifest does not account for it",
+  );
+  assertEquals(
+    detailOf("data/t/m1/a/2/raw"),
+    "the v2 repositories hold this version's raw, which the manifest does not account for",
+  );
+});
+
 Deno.test("compareMigration: refuses a moved entry with no v3 record, and a v3 record no entry moved", async () => {
   const store = migrated();
   const records = store.v3[0].records as Map<string, string>;

@@ -38,6 +38,7 @@ import {
   type BucketRevertDeps,
   type BucketSourceIdentity,
   cutOverMigration,
+  MigrationRefusedError,
   type MigrationSetup,
   type MigrationVerify,
   readMigrationRun,
@@ -604,4 +605,61 @@ Deno.test("bucketCutOverToBuilt: another publisher's extension, of unknown versi
   } finally {
     await built.freeze.release();
   }
+});
+
+const refusingVerify: MigrationVerify = () =>
+  Promise.resolve({ ok: false, mismatches: ["x: differs"] });
+
+Deno.test("rehearseBucketMigration: a refused rehearsal leaves the run refused, it can be rehearsed again, and the cut-over refuses it before freezing", async () => {
+  await using w = await world();
+  await assertRejects(
+    () =>
+      rehearseBucketMigration(w.setup, w.deps, {
+        signal: signal(),
+        verify: refusingVerify,
+      }),
+    MigrationRefusedError,
+    "x: differs",
+  );
+  assertEquals(
+    (await readMigrationRun(w.setup.repoDir, "run-1"))?.state,
+    "refused",
+  );
+  await assertRejects(
+    () => bucketCutOverToBuilt(w.setup, w.deps, { signal: signal() }),
+    MigrationRefusedError,
+    "last rehearsal was refused",
+  );
+  assertEquals(w.markerOf(), undefined);
+
+  await rehearseBucketMigration(w.setup, w.deps, {
+    signal: signal(),
+    verify: okVerify,
+  });
+  assertEquals(
+    (await readMigrationRun(w.setup.repoDir, "run-1"))?.state,
+    "rehearsed",
+  );
+});
+
+Deno.test("rehearseBucketMigration: a model whose every metadata object is gone from the bucket refuses the rehearsal, naming each version", async () => {
+  await using w = await world();
+  const modelId = "5f1e2d3c-4b5a-4968-8778-695a4b3c2d1e";
+  const lost = [...w.remote.files().keys()].filter((key) =>
+    key.includes(modelId) && key.endsWith("metadata.yaml")
+  );
+  assert(lost.length > 0);
+  for (const key of lost) {
+    w.remote.removeObject(key);
+    await Deno.remove(join(w.setup.v2Root, key));
+  }
+  // the real verifier: it is the one that must notice the lost versions
+  const refused = await rehearseBucketMigration(w.setup, w.deps, {
+    signal: signal(),
+  }).catch((error) => error);
+  assert(refused instanceof MigrationRefusedError, Deno.inspect(refused));
+  const named = refused.details.filter((d) =>
+    d.startsWith("v2_enumeration:") && d.includes(modelId)
+  );
+  assertEquals(named.length, lost.length, refused.message);
 });

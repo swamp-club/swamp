@@ -1623,3 +1623,237 @@ Deno.test("migration runner: a record removed since the rehearsal, or a data nam
     );
   });
 });
+
+const refusingVerify = () =>
+  Promise.resolve({ ok: false, mismatches: ["x: differs"] });
+
+async function runStateOf(repoDir: string, runId: string) {
+  return JSON.parse(
+    await Deno.readTextFile(join(runDirOf(repoDir, runId), "run.json")),
+  ).state;
+}
+
+function damageReportOf(repoDir: string, runId: string) {
+  return exists(join(runDirOf(repoDir, runId), "damage.json"));
+}
+
+async function removeModelMetadata(datastoreRoot: string, modelId: string) {
+  const removed: string[] = [];
+  for await (
+    const entry of walk(join(datastoreRoot, "data"), { includeDirs: false })
+  ) {
+    if (entry.name === "metadata.yaml" && entry.path.includes(modelId)) {
+      await Deno.remove(entry.path);
+      removed.push(entry.path);
+    }
+  }
+  return removed;
+}
+
+Deno.test("migration runner: a refused rehearsal records the run as refused and leaves no damage report", async () => {
+  await withRepo(async (store, setupFor) => {
+    const setup = setupFor("run-1", "v3");
+    await assertRejects(
+      () =>
+        rehearseMigration(setup, {
+          filesystemTypeOf: localFilesystem,
+          signal: AbortSignal.timeout(120_000),
+          verify: refusingVerify,
+        }),
+      MigrationRefusedError,
+      "x: differs",
+    );
+    assertEquals(await runStateOf(store.repoDir, "run-1"), "refused");
+    assertEquals(await damageReportOf(store.repoDir, "run-1"), false);
+  });
+});
+
+Deno.test("migration runner: a refused repeat rehearsal removes the earlier damage report, and the cut-over refuses before freezing until a rehearsal passes", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
+    assertEquals(await runStateOf(store.repoDir, "run-1"), "rehearsed");
+    assertEquals(await damageReportOf(store.repoDir, "run-1"), true);
+
+    await assertRejects(
+      () =>
+        rehearseMigration(setup, {
+          filesystemTypeOf: localFilesystem,
+          signal,
+          verify: refusingVerify,
+        }),
+      MigrationRefusedError,
+      "x: differs",
+    );
+    assertEquals(await runStateOf(store.repoDir, "run-1"), "refused");
+    assertEquals(await damageReportOf(store.repoDir, "run-1"), false);
+
+    await assertRejects(
+      () =>
+        cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
+          signal,
+          scan: noOthers,
+        }),
+      MigrationRefusedError,
+      "last rehearsal was refused",
+    );
+    assertEquals(
+      await exists(join(runDirOf(store.repoDir, "run-1"), "freeze.jsonl")),
+      false,
+    );
+    assertEquals(await datastoreBlock(store.repoDir), undefined);
+    assertEquals(await exists(setup.targetPath), false);
+
+    await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
+    assertEquals(await runStateOf(store.repoDir, "run-1"), "rehearsed");
+    assertEquals(await damageReportOf(store.repoDir, "run-1"), true);
+    await cutOverMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+      scan: noOthers,
+    });
+    assertEquals((await datastoreBlock(store.repoDir))?.format, 3);
+  });
+});
+
+Deno.test("migration runner: a rehearsal that dies leaves the run rehearsing; the cut-over refuses and the next rehearsal hashes every file again", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const setup = setupFor("run-1", "v3");
+    // settled files, so a rehearsal may trust the hashes of the one before it
+    const old = new Date(Date.now() - 60_000);
+    for (
+      const entry of (await walkV2Datastore(store.datastoreRoot)).manifest
+        .entries()
+    ) {
+      await Deno.utime(join(store.datastoreRoot, entry.path), old, old);
+    }
+    const first = await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
+    if (Deno.build.os !== "windows") {
+      const reused = await rehearseMigration(setup, {
+        filesystemTypeOf: localFilesystem,
+        signal,
+      });
+      assertEquals(reused.filesRead < first.filesRead, true);
+    }
+
+    const dying = new AbortController();
+    await assertRejects(() =>
+      rehearseMigration(setup, {
+        filesystemTypeOf: localFilesystem,
+        signal: dying.signal,
+        verify: () => {
+          dying.abort();
+          return Promise.reject(dying.signal.reason);
+        },
+      })
+    );
+    assertEquals(await runStateOf(store.repoDir, "run-1"), "rehearsing");
+    assertEquals(await damageReportOf(store.repoDir, "run-1"), false);
+    await assertRejects(
+      () =>
+        cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
+          signal,
+          scan: noOthers,
+        }),
+      MigrationRefusedError,
+      "last rehearsal did not finish",
+    );
+
+    const again = await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
+    assertEquals(again.filesRead, first.filesRead);
+    assertEquals(await runStateOf(store.repoDir, "run-1"), "rehearsed");
+  });
+});
+
+Deno.test("migration runner: a refused run has nothing to revert", async () => {
+  await withRepo(async (store, setupFor) => {
+    const setup = setupFor("run-1", "v3");
+    await assertRejects(() =>
+      rehearseMigration(setup, {
+        filesystemTypeOf: localFilesystem,
+        signal: AbortSignal.timeout(120_000),
+        verify: refusingVerify,
+      })
+    );
+    await assertRejects(
+      () => revertMigration(store.repoDir, "run-1", { scan: noOthers }),
+      MigrationRefusedError,
+      "nothing to revert",
+    );
+  });
+});
+
+Deno.test({
+  name:
+    "migration runner: when the refused run cannot be recorded, the verifier's refusal still surfaces and the run stays rehearsing",
+  ignore: Deno.build.os === "windows",
+  fn: async () => {
+    await withRepo(async (store, setupFor) => {
+      const setup = setupFor("run-1", "v3");
+      const runDir = runDirOf(store.repoDir, "run-1");
+      try {
+        await assertRejects(
+          () =>
+            rehearseMigration(setup, {
+              filesystemTypeOf: localFilesystem,
+              signal: AbortSignal.timeout(120_000),
+              verify: async () => {
+                await Deno.chmod(runDir, 0o555);
+                return { ok: false, mismatches: ["x: differs"] };
+              },
+            }),
+          MigrationRefusedError,
+          "x: differs",
+        );
+      } finally {
+        await Deno.chmod(runDir, 0o755);
+      }
+      assertEquals(await runStateOf(store.repoDir, "run-1"), "rehearsing");
+    });
+  },
+});
+
+Deno.test("migration runner: a model whose every version lost its metadata refuses the rehearsal, naming each version", async () => {
+  await withRepo(async (store, setupFor) => {
+    const removed = await removeModelMetadata(
+      store.datastoreRoot,
+      store.modelIds[1],
+    );
+    assertEquals(removed.length > 0, true);
+    const setup = setupFor("run-1", "v3");
+    const refused = await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal: AbortSignal.timeout(120_000),
+    }).catch((error) => error);
+    assertEquals(
+      refused instanceof MigrationRefusedError,
+      true,
+      String(refused),
+    );
+    const lost = (refused as MigrationRefusedError).details.filter((d) =>
+      d.startsWith("v2_enumeration:") && d.includes(store.modelIds[1])
+    );
+    assertEquals(lost.length, removed.length, lost.join("\n"));
+    for (const detail of lost) {
+      assertStringIncludes(detail, "is missing");
+      assertStringIncludes(detail, "metadata.yaml");
+    }
+    assertEquals(await runStateOf(store.repoDir, "run-1"), "refused");
+  });
+});
