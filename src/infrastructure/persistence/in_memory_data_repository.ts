@@ -235,6 +235,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
       }
       this.dataMap.delete(key);
       this.contentMap.delete(key);
+      this.unpromoted.delete(key);
     }
   }
 
@@ -820,6 +821,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
       if (content) this.totalBytes -= content.length;
       this.dataMap.delete(key);
       this.contentMap.delete(key);
+      this.unpromoted.delete(key);
 
       const latest = this.getLatestVersionNumber(type, modelId, dataName);
       if (latest === version) {
@@ -844,6 +846,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
         if (content) this.totalBytes -= content.length;
         this.dataMap.delete(key);
         this.contentMap.delete(key);
+        this.unpromoted.delete(key);
       }
       this.latestVersionMap.delete(
         latestKey(type.normalized, modelId, dataName),
@@ -913,6 +916,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
           if (content) this.totalBytes -= content.length;
           this.dataMap.delete(key);
           this.contentMap.delete(key);
+          this.unpromoted.delete(key);
         }
       }
     }
