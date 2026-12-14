@@ -287,7 +287,7 @@ function sameRepo(identity: RepoIdentity, repoId: string): boolean {
   return identity.kind === "id" && identity.repoId === repoId;
 }
 
-/** host-root's folder as the host recorded it; null when none is recorded or the record cannot be read */
+/** null when unreadable too: a host refuses to start on such a record, so the attach then finds no host */
 export async function recordedRootFolder(
   stateDir: string,
 ): Promise<string | null> {

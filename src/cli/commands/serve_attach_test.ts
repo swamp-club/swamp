@@ -86,6 +86,12 @@ async function withRepo(
   }
 }
 
+Deno.test("serveOptionSpecs: no option of swamp serve has a short flag, which the refusals cannot see", () => {
+  const short = SPECS.flatMap((spec) => spec.flags)
+    .filter((flag) => /^-[^-]/.test(flag));
+  assertEquals(short, []);
+});
+
 Deno.test("attachedStartRefusals: general options pass, and each serve flag, serve variable and serve.yaml listener key is refused", async () => {
   await withRepo(async (repoDir) => {
     const base = {
