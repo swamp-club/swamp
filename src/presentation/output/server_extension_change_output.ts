@@ -51,7 +51,7 @@ export function renderServerExtensionChange(
   const logger = getSwampLogger(["cli", "remote"]);
   if (!serveReload) {
     logger
-      .warn`The serve instance did not reload after the extension change; its runs keep the old code, and remote steps of a changed type fail until it does. Restart it, or run ${reloadCommand} if it was started with --hot-reload`;
+      .warn`The serve instance did not reload after the extension change; its runs keep the old code, and remote steps of a changed type fail until it does. Restart it, or run ${reloadCommand}; a serve started with --hot-reload reloads itself after such a change`;
     return;
   }
   if (serveReload.status === "ok") {
