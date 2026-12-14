@@ -2202,6 +2202,37 @@ Deno.test(
 );
 
 Deno.test(
+  "iterateDataNames: a model whose every version lost its metadata.yaml is still walked, and reads find none of its data",
+  async () => {
+    await withDataRepo(async (repo) => {
+      const bytes = new TextEncoder().encode("x");
+      await repo.save(testType, "model-1", makeData("kept"), bytes);
+      for (const name of ["lost-a", "207333"]) {
+        await repo.save(testType, "model-2", makeData(name), bytes);
+        await Deno.remove(repo.getMetadataPath(testType, "model-2", name, 1));
+      }
+
+      const names = await Array.fromAsync(repo.iterateDataNames());
+
+      assertEquals(
+        names.map((n) => `${n.type.normalized}/${n.modelId}/${n.dataName}`)
+          .sort(),
+        [
+          `${testType.normalized}/model-1/kept`,
+          `${testType.normalized}/model-2/207333`,
+          `${testType.normalized}/model-2/lost-a`,
+        ],
+      );
+      assertEquals(
+        (await repo.findAllGlobal()).map((f) => f.data.name),
+        ["kept"],
+      );
+      assertEquals(repo.findAllGlobalSync().map((f) => f.data.name), ["kept"]);
+    });
+  },
+);
+
+Deno.test(
   "findAllGlobal: numeric and named data coexist under one model",
   async () => {
     await withDataRepo(async (repo) => {

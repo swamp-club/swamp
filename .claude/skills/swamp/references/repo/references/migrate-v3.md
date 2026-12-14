@@ -42,6 +42,10 @@ and keep v2 until they've checked v3.
 
 - `rehearse` can repeat; each run brings the copy up to date. `--full-read`
   reads every bucket object instead of the checkout's cache.
+- A refused or interrupted `rehearse` leaves the run unusable: `cutover` refuses
+  it ("…last rehearsal was refused" or "…did not finish") until a `rehearse` of
+  the same `--run` passes. The run's `damage.json` is always the report of the
+  last rehearsal that passed.
 - `--to-prefix` and `--to-bucket` are aliases for `--to prefix=` and
   `--to bucket=`. A v2 at a bucket's root needs `bucket=`.
 - `@swamp/s3-datastore` and `@swamp/gcs-datastore` need 2026.12.08.2 or later;

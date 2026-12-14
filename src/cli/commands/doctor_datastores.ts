@@ -523,7 +523,7 @@ export async function findCatalogSurplus(
     ) {
       continue;
     }
-    // the walk skips a model directory with no version metadata at all
+    // the walk skips a model directory whose versions hold no files at all
     if (
       await dataRepo.hasDataNameDir(
         name.type_normalized,

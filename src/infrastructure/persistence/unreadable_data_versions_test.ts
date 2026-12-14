@@ -151,13 +151,31 @@ Deno.test("scanUnreadableVersions: a catalog name whose whole directory is gone 
   });
 });
 
-Deno.test("scanUnreadableVersions: a name under a model directory the walk skips, its only metadata gone, is still reported", async () => {
+Deno.test("scanUnreadableVersions: a name whose model has no metadata left is still reported", async () => {
   await withFixture(async (f) => {
     await f.write("state", 1);
     await Deno.remove(join(f.versionDir("state", 1), "metadata.yaml"));
     const [finding] = await f.scan();
     assertEquals(finding.dataName, "state");
     assertEquals(finding.version, 1);
+  });
+});
+
+Deno.test("scanUnreadableVersions: a model with no metadata left and no catalog rows is found by the walk, its latest reported", async () => {
+  await withFixture(async (f) => {
+    await f.write("state", 2);
+    await Deno.remove(join(f.versionDir("state", 1), "metadata.yaml"));
+    await Deno.remove(join(f.versionDir("state", 2), "metadata.yaml"));
+    const empty = new CatalogStore(join(f.dir, "_empty_catalog.db"));
+    try {
+      const found = await scanUnreadableVersions(f.repo, empty, SOLO_NAMESPACE);
+      assertEquals(
+        found.map((u) => [u.dataName, u.version, u.reason, u.latest]),
+        [["state", 2, "metadata_missing", true]],
+      );
+    } finally {
+      empty.close();
+    }
   });
 });
 

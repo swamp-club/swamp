@@ -200,17 +200,19 @@ function looksLikeModelId(name: string): boolean {
 }
 
 /**
- * a numeric directory is either a version or a numeric data name, so confirm it
- * holds metadata.yaml; otherwise the walk mistakes the type dir for a model-id
- * dir and drops data, which backfill then deletes
+ * a numeric directory is a version only if it holds metadata.yaml or raw;
+ * otherwise the walk mistakes the type dir for a model-id dir and drops data,
+ * which backfill then deletes
  */
-async function hasVersionMetadata(versionDir: string): Promise<boolean> {
-  try {
-    const stat = await Deno.stat(join(versionDir, "metadata.yaml"));
-    return stat.isFile;
-  } catch {
-    return false;
+async function hasVersionFile(versionDir: string): Promise<boolean> {
+  for (const name of DATA_VERSION_FILES) {
+    try {
+      if ((await Deno.stat(join(versionDir, name))).isFile) return true;
+    } catch {
+      // absent or unreadable: try the other file
+    }
   }
+  return false;
 }
 
 /**
@@ -269,6 +271,17 @@ function hasVersionMetadataSync(versionDir: string): boolean {
   } catch {
     return false;
   }
+}
+
+function hasVersionFileSync(versionDir: string): boolean {
+  for (const name of DATA_VERSION_FILES) {
+    try {
+      if (Deno.statSync(join(versionDir, name)).isFile) return true;
+    } catch {
+      // absent or unreadable: try the other file
+    }
+  }
+  return false;
 }
 
 /**
@@ -1028,7 +1041,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         try {
           for await (const subEntry of Deno.readDir(childPath)) {
             if (!subEntry.isDirectory || !/^\d+$/.test(subEntry.name)) continue;
-            if (await hasVersionMetadata(join(childPath, subEntry.name))) {
+            if (await hasVersionFile(join(childPath, subEntry.name))) {
               return true;
             }
           }
@@ -3367,7 +3380,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         try {
           for (const subEntry of Deno.readDirSync(childPath)) {
             if (!subEntry.isDirectory || !/^\d+$/.test(subEntry.name)) continue;
-            if (hasVersionMetadataSync(join(childPath, subEntry.name))) {
+            if (hasVersionFileSync(join(childPath, subEntry.name))) {
               return true;
             }
           }

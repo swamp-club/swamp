@@ -75,6 +75,7 @@ import {
 } from "./v3_target_builder.ts";
 import { createHash } from "node:crypto";
 import { VERSION } from "../../runtime/build_info.ts";
+import { getSwampLogger } from "../../logging/logger.ts";
 import {
   V2_DAMAGE_FILE,
   type V2DamageReport,
@@ -115,6 +116,8 @@ import {
   holdV2GlobalLock,
   scanForOtherSwampProcesses,
 } from "./v2_freeze.ts";
+
+const logger = getSwampLogger(["datastore", "v3", "migrate"]);
 
 export const MIGRATION_RUNS_DIR = "migrate-v3";
 export const REHEARSAL_MANIFEST = "rehearsal.jsonl";
@@ -198,6 +201,10 @@ export interface BucketRunRecord {
 }
 
 export type MigrationState =
+  /** built but not verified: a rehearse in progress, or one that died */
+  | "rehearsing"
+  /** the rehearsal's verification found mismatches */
+  | "refused"
   | "rehearsed"
   | "setting_aside"
   | "switching"
@@ -363,6 +370,25 @@ export function runDirOf(repoDir: string, runId: string): string {
 
 function stagingDirOf(targetPath: string): string {
   return `${targetPath}.migrate-v3-staging`;
+}
+
+function rehearsable(state: MigrationState): boolean {
+  return state === "rehearsed" || state === "rehearsing" ||
+    state === "refused";
+}
+
+/** a run whose last rehearsal did not pass cannot cut over; undefined when it passed */
+function unverifiedRehearsal(
+  runId: string,
+  state: MigrationState,
+): string | undefined {
+  if (state === "refused") {
+    return `Migration run ${runId}'s last rehearsal was refused; fix what it reported and run rehearse again. Nothing was changed.`;
+  }
+  if (state === "rehearsing") {
+    return `Migration run ${runId}'s last rehearsal did not finish; run rehearse again. Nothing was changed.`;
+  }
+  return undefined;
 }
 
 async function readRun(
@@ -971,14 +997,16 @@ export async function rehearseMigration(
   await assertTargetFree(setup.targetPath);
   await assertTargetBesideStaging(setup.targetPath);
   const prior = await readRun(setup.repoDir, setup.runId);
-  if (prior !== undefined && prior.state !== "rehearsed") {
+  if (prior !== undefined && !rehearsable(prior.state)) {
     throw new MigrationRefusedError(
       `Migration run ${setup.runId} is already ${prior.state}; start a new run.`,
     );
   }
   const stagingDir = stagingDirOf(setup.targetPath);
-  // a bucket's tree is fetched afresh each read, so no stat of it can match
-  const previous = prior?.rehearsal !== undefined && setup.layout !== "bucket"
+  // a bucket's tree is fetched afresh each read, so no stat of it can match;
+  // a rehearse that died may have recorded its walk time beside an older manifest
+  const previous = prior?.rehearsal !== undefined &&
+      prior.state !== "rehearsing" && setup.layout !== "bucket"
     ? {
       manifest: await readManifest(
         setup.repoDir,
@@ -1027,7 +1055,7 @@ export async function rehearseMigration(
   const run: MigrationRunRecord = {
     v: 1,
     runId: setup.runId,
-    state: "rehearsed",
+    state: "rehearsing",
     v2Root: setup.v2Root,
     layout: setup.layout,
     targetPath: setup.targetPath,
@@ -1035,23 +1063,41 @@ export async function rehearseMigration(
     rehearsal: { takenAtMs: walk.takenAtMs, at: new Date().toISOString() },
   };
   await writeRun(setup.repoDir, run);
+  // a damage report is only ever the outcome of the rehearsal that verified
+  await removeFromRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE);
   await writeManifest(
     setup.repoDir,
     setup.runId,
     REHEARSAL_MANIFEST,
     walk.manifest,
   );
-  const { built, buildMs, verifyMs } = await buildAndVerify(
-    setup,
-    walk.manifest,
-    stagingDir,
-    options.verify ?? defaultMigrationVerify,
-    true,
-    options.signal,
-    { bind: true },
-  );
+  let verified: Awaited<ReturnType<typeof buildAndVerify>>;
+  try {
+    verified = await buildAndVerify(
+      setup,
+      walk.manifest,
+      stagingDir,
+      options.verify ?? defaultMigrationVerify,
+      true,
+      options.signal,
+      { bind: true },
+    );
+  } catch (error) {
+    if (error instanceof MigrationRefusedError) {
+      // the refusal is what the operator needs: a failed record write must not replace it
+      try {
+        await writeRun(setup.repoDir, { ...run, state: "refused" });
+      } catch (recordError) {
+        logger
+          .warn`Could not record migration run ${setup.runId} as refused, so it stays rehearsing: ${recordError}`;
+      }
+    }
+    throw error;
+  }
+  const { built, buildMs, verifyMs } = verified;
   const damage = v2DamageReport(built);
   await writeJsonInRun(setup.repoDir, setup.runId, V2_DAMAGE_FILE, damage);
+  await writeRun(setup.repoDir, { ...run, state: "rehearsed" });
   return {
     runId: setup.runId,
     counts: walk.manifest.counts(),
@@ -1247,6 +1293,8 @@ export async function cutOverMigration(
     throw new MigrationRefusedError(stoppedPartWay(stopped));
   }
   const run = await readRun(setup.repoDir, setup.runId);
+  const unverified = run && unverifiedRehearsal(setup.runId, run.state);
+  if (unverified !== undefined) throw new MigrationRefusedError(unverified);
   if (run === undefined || run.state !== "rehearsed") {
     throw new MigrationRefusedError(
       `Migration run ${setup.runId} has no rehearsal to cut over from${
@@ -1856,6 +1904,16 @@ export async function readFreezePointFile(
   ) as V2BucketFreezePoint;
 }
 
+async function removeFromRun(
+  repoDir: string,
+  runId: string,
+  name: string,
+): Promise<void> {
+  await Deno.remove(join(runDirOf(repoDir, runId), name)).catch((error) => {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  });
+}
+
 async function writeJsonInRun(
   repoDir: string,
   runId: string,
@@ -1971,7 +2029,7 @@ export async function rehearseBucketMigration(
 ): Promise<BucketRehearsalReport> {
   assertRunId(setup.runId);
   const prior = await readRun(setup.repoDir, setup.runId);
-  if (prior !== undefined && prior.state !== "rehearsed") {
+  if (prior !== undefined && !rehearsable(prior.state)) {
     throw new MigrationRefusedError(
       `Migration run ${setup.runId} is already ${prior.state}; ${
         prior.state === "freezing" || prior.state === "built"
@@ -2105,6 +2163,8 @@ export async function bucketCutOverToBuilt(
 ): Promise<BucketBuilt> {
   assertRunId(setup.runId);
   const run = await readRun(setup.repoDir, setup.runId);
+  const unverified = run && unverifiedRehearsal(setup.runId, run.state);
+  if (unverified !== undefined) throw new MigrationRefusedError(unverified);
   if (run === undefined || run.state !== "rehearsed") {
     throw new MigrationRefusedError(
       run === undefined
@@ -2474,7 +2534,7 @@ export async function readMigrationRun(
 
 /** a run in a state revert has nothing to undo for, said as a state, not a limit */
 function nothingToRevert(runId: string, state: string): string {
-  if (state === "rehearsed") {
+  if (state === "rehearsed" || state === "rehearsing" || state === "refused") {
     return `Migration run ${runId} was only rehearsed, so there is nothing to revert. Nothing was changed.`;
   }
   if (state === "reverted") {
