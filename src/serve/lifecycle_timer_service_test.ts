@@ -98,7 +98,8 @@ function harness(options: {
   leads?: boolean;
   claim?: (key: string) => Promise<"claimed" | "lost" | "unsupported">;
   leadsNow?: () => boolean;
-  fire?: (call: number) => Promise<TimerFireOutcome>;
+  fire?: (call: number, signal: AbortSignal) => Promise<TimerFireOutcome>;
+  lifecycle?: typeof LIFECYCLE;
   every?: (fn: () => void, ms: number) => () => void;
   behaviorsList?: TimerBehavior[];
   authorization?: BehaviorRunAuthorization;
@@ -121,7 +122,7 @@ function harness(options: {
       state.lists++;
       return Promise.resolve(state.behaviors);
     },
-    lifecycleOf: () => LIFECYCLE,
+    lifecycleOf: () => options.lifecycle ?? LIFECYCLE,
     readRecord: () => {
       state.reads++;
       return Promise.resolve(state.record);
@@ -140,9 +141,9 @@ function harness(options: {
         options.authorize?.() ?? options.authorization ?? ALLOWED,
       ),
     onDenied: (due) => denied.push(due.armed.name),
-    fire: (due) => {
+    fire: (due, signal) => {
       fired.push(`${due.entry.behavior.id}/${due.armed.name}`);
-      if (options.fire) return options.fire(fired.length);
+      if (options.fire) return options.fire(fired.length, signal);
       return Promise.resolve(options.outcome ?? { kind: "ran", runId: "r1" });
     },
     audit: (event) => audits.push(event),
@@ -394,4 +395,49 @@ Deno.test("LifecycleTimerService: a refusal is audited once per anchor per lead,
   allowed = true;
   await h.service.tick();
   assertEquals(h.fired, ["b1/review:escalate"]);
+});
+
+Deno.test("LifecycleTimerService: stop aborts a firing in progress and waits for it", async () => {
+  let aborted: boolean | undefined;
+  let started!: () => void;
+  const running = new Promise<void>((resolve) => started = resolve);
+  const h = harness({
+    fire: (_call, signal) =>
+      new Promise((resolve) => {
+        started();
+        signal.addEventListener("abort", () => {
+          aborted = signal.aborted;
+          resolve({ kind: "retry", error: "stopped" });
+        });
+      }),
+  });
+  await h.index.rebuild();
+  h.service.queueLead();
+  await running;
+  await h.service.stop();
+  assertEquals(aborted, true);
+});
+
+Deno.test("LifecycleTimerService: a sibling timer of a behavior the first firing moved is skipped, never fired stale", async () => {
+  const twoTimers = LifecycleDefinitionSchema.parse({
+    states: ["review", "escalated", "approved"],
+    transitions: {
+      escalate: { from: ["review"], to: "escalated" },
+      approve: { from: ["review"], to: "approved" },
+    },
+    timers: [
+      { in: "review", after: "1h", run: "escalate" },
+      { in: "review", after: "1h", run: "approve" },
+    ],
+  });
+  const h = harness({
+    lifecycle: twoTimers,
+    fire: () => {
+      h.state.record = read("escalated", 4);
+      return Promise.resolve({ kind: "ran", runId: "r1" });
+    },
+  });
+  await h.service.atLead();
+  assertEquals(h.fired.length, 1);
+  assertEquals(h.audits.map((a) => a.kind), ["timer_fired"]);
 });

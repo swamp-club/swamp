@@ -171,7 +171,17 @@ once its grant changes. The leader reaps a claim only once it is past the
 fire-claim TTL and the index has read a newer record for its behavior. A
 behavior the index does not know, or could not read, keeps its claim. The
 fire-record reaper lists only `fire-records/`, so it never touches a timer
-claim. Triggers follow a stricter rule, under
+claim.
+
+A firing is a registered run, so shutdown keeps its writer markers and
+`swamp cancel` reaches it. When serve stops, it aborts a firing in progress. A
+firing aborted before it executed is tried again; one aborted after keeps its
+claim and is audited as a failed firing, and a person repairs it with
+`behavior lifecycle set`, as after a crash. Without a control-plane store that
+can claim, nothing outlives the process: a restart or a new leader can fire a
+failed firing again. Firings run one at a time, so a slow method delays the
+others, and a `too_late` skip is audited again by each new leader. Triggers
+follow a stricter rule, under
 [Triggers are at most once](#triggers-are-at-most-once).
 
 ## Safety: compare-and-run

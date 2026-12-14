@@ -51,7 +51,8 @@ export interface LifecycleTimerServiceDeps {
   release(key: string): Promise<void>;
   authorize(due: DueTimer): Promise<BehaviorRunAuthorization>;
   onDenied(due: DueTimer, authorization: BehaviorRunAuthorization): void;
-  fire(due: DueTimer): Promise<TimerFireOutcome>;
+  /** signal aborts when the service stops */
+  fire(due: DueTimer, signal: AbortSignal): Promise<TimerFireOutcome>;
   audit(event: LifecycleTimerAuditEvent): void;
   /** setInterval by default */
   every?(fn: () => void, ms: number): () => void;
@@ -69,6 +70,7 @@ export class LifecycleTimerService {
   #ticks = 0;
   #built = false;
   #stopping = false;
+  #abort = new AbortController();
   #deniedAudited = new Set<string>();
   #inFlight = false;
   #attempted = new Set<string>();
@@ -119,6 +121,7 @@ export class LifecycleTimerService {
 
   async stop(): Promise<void> {
     this.#stopping = true;
+    this.#abort.abort();
     this.#cancelEvery?.();
     this.#cancelEvery = undefined;
     await this.#tick;
@@ -139,6 +142,13 @@ export class LifecycleTimerService {
       const key = keyOf(timer);
       dueKeys.add(key);
       if (this.#attempted.has(key)) continue;
+      // a sibling firing moved the behavior since the tick began
+      if (
+        this.deps.index.versionOf(timer.entry.behavior.id) !==
+          timer.entry.version
+      ) {
+        continue;
+      }
       // a stopping serve, or one that lost the lead, starts no further firing
       if (this.#stopping || !this.deps.leads()) break;
       this.#attempted.add(key);
@@ -187,7 +197,7 @@ export class LifecycleTimerService {
       this.deps.audit({ kind: "timer_skipped", ...base, reason: "claimed" });
       return;
     }
-    const outcome = await this.deps.fire(due);
+    const outcome = await this.deps.fire(due, this.#abort.signal);
     if (outcome.kind === "retry") {
       logger
         .warn`Lifecycle timer ${key} did not start, trying again: ${outcome.error}`;

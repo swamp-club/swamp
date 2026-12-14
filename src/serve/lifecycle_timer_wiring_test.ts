@@ -23,9 +23,11 @@ import type { ModelRegistry } from "../domain/models/model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import type { ModelMethodRunEvent } from "../libswamp/models/run.ts";
 import {
+  fireAsRegisteredRun,
   registryTimerTypes,
   timerFireOutcome,
 } from "./lifecycle_timer_wiring.ts";
+import { ActiveRunRegistry } from "./active_run_registry.ts";
 
 function view(status: "succeeded" | "failed" | "cancelled") {
   return {
@@ -142,4 +144,100 @@ Deno.test("registryTimerTypes: a type counts when its own or an attached lifecyc
     "@test/attached",
     "@test/own",
   ]);
+});
+
+Deno.test("timerFireOutcome: a run aborted before it executed is a retry, and one aborted after is a failed firing", () => {
+  assertEquals(
+    timerFireOutcome([{ kind: "validating_inputs" }], undefined, true),
+    { kind: "retry", error: "no run events" },
+  );
+  assertEquals(
+    timerFireOutcome(
+      [
+        { kind: "executing", modelName: "change-1", methodName: "escalate" },
+        { kind: "cancelled", run: view("cancelled") },
+      ],
+      undefined,
+      true,
+    ),
+    { kind: "failed", errorCode: "method_cancelled", runId: "out-1" },
+  );
+});
+
+const DUE = {
+  entry: {
+    behavior: { id: "b1", name: "change-1", type: "@test/change" },
+    version: 3,
+    armed: [],
+  },
+  armed: {
+    name: "review:escalate",
+    timer: { in: "review", after: "1h", run: "escalate" },
+    dueAt: new Date(0),
+  },
+};
+
+Deno.test("fireAsRegisteredRun: the firing is a registered run while it runs, so cancel reaches it, and is gone after", async () => {
+  const registry = new ActiveRunRegistry();
+  let seen: string[] = [];
+  const outcome = await fireAsRegisteredRun(
+    registry,
+    DUE,
+    "service:lifecycle-timer",
+    new AbortController().signal,
+    (signal, onEvent) => {
+      seen = registry.list().map((run) => run.resourceName ?? "");
+      onEvent({
+        kind: "executing",
+        modelName: "change-1",
+        methodName: "escalate",
+      });
+      registry.cancel(registry.list()[0].runId);
+      assertEquals(signal.aborted, true, "cancel reached the run");
+      onEvent({ kind: "cancelled", run: view("cancelled") });
+      return Promise.resolve();
+    },
+  );
+  assertEquals(seen, ["change-1"]);
+  assertEquals(registry.size, 0);
+  assertEquals(outcome, {
+    kind: "failed",
+    errorCode: "method_cancelled",
+    runId: "out-1",
+  });
+});
+
+Deno.test("fireAsRegisteredRun: a draining registry refuses the run, which never started, so it is a retry", async () => {
+  const registry = new ActiveRunRegistry();
+  registry.beginDraining();
+  let ran = false;
+  const outcome = await fireAsRegisteredRun(
+    registry,
+    DUE,
+    "service:lifecycle-timer",
+    new AbortController().signal,
+    () => {
+      ran = true;
+      return Promise.resolve();
+    },
+  );
+  assertEquals(ran, false);
+  assertEquals(outcome.kind, "retry");
+});
+
+Deno.test("fireAsRegisteredRun: the service's stop signal aborts the run; before it executed that is a retry", async () => {
+  const stop = new AbortController();
+  const outcome = await fireAsRegisteredRun(
+    new ActiveRunRegistry(),
+    DUE,
+    "service:lifecycle-timer",
+    stop.signal,
+    (signal, onEvent) => {
+      onEvent({ kind: "validating_inputs" });
+      stop.abort();
+      assertEquals(signal.aborted, true);
+      return Promise.resolve();
+    },
+  );
+  assertEquals(outcome.kind, "retry");
 });

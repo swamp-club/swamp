@@ -193,8 +193,8 @@ import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
 import { LifecycleTimerIndex } from "../../serve/lifecycle_timer_index.ts";
 import { LifecycleTimerService } from "../../serve/lifecycle_timer_service.ts";
 import {
+  fireAsRegisteredRun,
   lifecycleTimerIndexDeps,
-  timerFireOutcome,
 } from "../../serve/lifecycle_timer_wiring.ts";
 import {
   claimTimerFire,
@@ -523,10 +523,7 @@ import {
   type NestedCascadeResult,
 } from "../../libswamp/workflows/nested_cascade.ts";
 import { cascadeEndedRunAndPush } from "../../serve/nested_run_cascade.ts";
-import {
-  modelMethodRun,
-  type ModelMethodRunEvent,
-} from "../../libswamp/models/run.ts";
+import { modelMethodRun } from "../../libswamp/models/run.ts";
 import {
   normalizeFireTime,
   type ScheduledExecutionEvent,
@@ -6331,52 +6328,49 @@ export const serveCommand = new Command()
             LOCAL_SOURCE_IP,
             { timer: due.armed.name, dueAt: due.armed.dueAt.toISOString() },
           ),
-        fire: async (due) => {
-          const events: ModelMethodRunEvent[] = [];
-          let thrown: unknown;
-          try {
-            await executeMethodRunWithLock(
-              resolvedRepoDir,
-              repoContext,
-              datastoreConfig,
-              syncService,
-              {
-                modelType: due.entry.behavior.type,
-                modelId: due.entry.behavior.id,
-              },
-              {
-                modelIdOrName: due.entry.behavior.id,
-                byId: true,
-                methodName: due.armed.timer.run,
-                inputs: {},
-                lastEvaluated: false,
-                runtimeTags: timerRunTags(due.armed.name, due.armed.dueAt),
-                initiatedBy: principalToString(LIFECYCLE_TIMER_PRINCIPAL),
-                instanceId,
-                anchor: {
-                  state: due.armed.timer.in,
-                  version: due.entry.version ?? 0,
+        fire: (due, signal) =>
+          fireAsRegisteredRun(
+            activeRunRegistry,
+            due,
+            principalToString(LIFECYCLE_TIMER_PRINCIPAL),
+            signal,
+            (runSignal, onEvent) =>
+              executeMethodRunWithLock(
+                resolvedRepoDir,
+                repoContext,
+                datastoreConfig,
+                syncService,
+                {
+                  modelType: due.entry.behavior.type,
+                  modelId: due.entry.behavior.id,
                 },
-              },
-              new AbortController().signal,
-              (event) => events.push(event),
-              {
-                syncGate,
-                vaultAccess: serviceRunVaultScope(
-                  runVaultScopeContext(connectionCtx),
-                  LIFECYCLE_TIMER_PRINCIPAL,
-                ),
-                runTracker,
-                defaultVault: repoMarker?.defaultVault,
-              },
-            );
-          } catch (error) {
-            thrown = error;
-            logger
-              .warn`Lifecycle timer ${due.armed.name} on ${due.entry.behavior.name} failed: ${error}`;
-          }
-          return timerFireOutcome(events, thrown);
-        },
+                {
+                  modelIdOrName: due.entry.behavior.id,
+                  byId: true,
+                  methodName: due.armed.timer.run,
+                  inputs: {},
+                  lastEvaluated: false,
+                  runtimeTags: timerRunTags(due.armed.name, due.armed.dueAt),
+                  initiatedBy: principalToString(LIFECYCLE_TIMER_PRINCIPAL),
+                  instanceId,
+                  anchor: {
+                    state: due.armed.timer.in,
+                    version: due.entry.version ?? 0,
+                  },
+                },
+                runSignal,
+                onEvent,
+                {
+                  syncGate,
+                  vaultAccess: serviceRunVaultScope(
+                    runVaultScopeContext(connectionCtx),
+                    LIFECYCLE_TIMER_PRINCIPAL,
+                  ),
+                  runTracker,
+                  defaultVault: repoMarker?.defaultVault,
+                },
+              ),
+          ),
         audit: (event) => auditLifecycleTimerEvent(connectionCtx, event),
         reap: (superseded) =>
           controlPlaneStore

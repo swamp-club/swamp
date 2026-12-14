@@ -36,6 +36,9 @@ import type {
   TimerBehavior,
 } from "./lifecycle_timer_index.ts";
 import type { TimerFireOutcome } from "./lifecycle_timer_service.ts";
+import type { ActiveRunRegistry } from "./active_run_registry.ts";
+import type { DueTimer } from "./lifecycle_timer_index.ts";
+import { RunEventBuffer } from "./run_event_buffer.ts";
 
 const logger = getSwampLogger(["serve", "lifecycle-timers"]);
 
@@ -123,8 +126,12 @@ const SKIPPED_BY_CODE: ReadonlyMap<string, TimerSkipReason> = new Map([
 export function timerFireOutcome(
   events: readonly ModelMethodRunEvent[],
   thrown?: unknown,
+  aborted = false,
 ): TimerFireOutcome {
-  if (events.length === 0) {
+  // aborted before it executed, it did nothing, so it is tried again; after,
+  // it may have, so it is a failed firing a person repairs
+  const executed = events.some((event) => event.kind === "executing");
+  if (events.length === 0 || (aborted && !executed)) {
     return {
       kind: "retry",
       error: thrown instanceof Error
@@ -150,4 +157,67 @@ export function timerFireOutcome(
     }
   }
   return { kind: "failed", errorCode: "method_execution_failed" };
+}
+
+const TIMER_RUN_BUFFER_CAPACITY = 1_000;
+
+/**
+ * runs a firing as a registered run, so shutdown keeps its writer markers and
+ * cancel reaches it; a run the registry refuses never started
+ */
+export async function fireAsRegisteredRun(
+  registry: Pick<ActiveRunRegistry, "register" | "deregister"> | undefined,
+  due: DueTimer,
+  initiatedBy: string,
+  signal: AbortSignal,
+  run: (
+    signal: AbortSignal,
+    onEvent: (event: ModelMethodRunEvent) => void,
+  ) => Promise<void>,
+): Promise<TimerFireOutcome> {
+  if (signal.aborted) return { kind: "retry", error: "serve is stopping" };
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  const runId = crypto.randomUUID();
+  let settle!: () => void;
+  const completion = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
+  try {
+    registry?.register({
+      runId,
+      kind: "method-run",
+      resourceName: due.entry.behavior.name,
+      resourceId: due.entry.behavior.id,
+      methodName: due.armed.timer.run,
+      resourceType: due.entry.behavior.type,
+      buffer: new RunEventBuffer(TIMER_RUN_BUFFER_CAPACITY),
+      controller,
+      startedAt: new Date(),
+      completion,
+      principalId: initiatedBy,
+    });
+  } catch (error) {
+    signal.removeEventListener("abort", onAbort);
+    settle();
+    return {
+      kind: "retry",
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+  const events: ModelMethodRunEvent[] = [];
+  let thrown: unknown;
+  try {
+    await run(controller.signal, (event) => events.push(event));
+  } catch (error) {
+    thrown = error;
+    logger
+      .warn`Lifecycle timer ${due.armed.name} on ${due.entry.behavior.name} failed: ${error}`;
+  } finally {
+    registry?.deregister(runId);
+    settle();
+    signal.removeEventListener("abort", onAbort);
+  }
+  return timerFireOutcome(events, thrown, controller.signal.aborted);
 }

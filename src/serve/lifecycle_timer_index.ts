@@ -104,6 +104,10 @@ export class LifecycleTimerIndex {
     return latest !== undefined && latest > version;
   }
 
+  versionOf(behaviorId: string): number | undefined {
+    return this.#entries.get(behaviorId)?.version;
+  }
+
   get size(): number {
     return this.#entries.size;
   }
