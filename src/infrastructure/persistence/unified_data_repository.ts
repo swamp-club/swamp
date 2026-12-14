@@ -138,8 +138,11 @@ import {
 import { ContentRefPins } from "../../domain/data/content_ref_pins.ts";
 import { computeLatestFlags } from "../../domain/data/data_query_service.ts";
 import {
-  isRestatement,
+  specLatestVersions,
+  type VersionFacts,
+  versionFactsOf,
   versionsBeyondKeep,
+  type WrittenVersion,
 } from "../../domain/data/keep_last_versions.ts";
 import { currentDiagnosticTally } from "../../domain/diagnostics/diagnostic_phase.ts";
 import {
@@ -1423,6 +1426,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
           data.name,
           priorVersions,
           data.garbageCollection,
+          versionFactsOf(dataToSave.tags, dataToSave.isDeleted),
         );
       }
 
@@ -2581,6 +2585,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
           data.name,
           priorVersions,
           data.garbageCollection,
+          versionFactsOf(dataToSave.tags, dataToSave.isDeleted),
         );
       }
 
@@ -3609,7 +3614,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         versionsToRemove = await versionsBeyondKeep(
           versions,
           policy,
-          this.restatesIn(type, modelId, dataName),
+          this.versionFactsIn(type, modelId, dataName),
         );
       }
     } else {
@@ -3623,6 +3628,13 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         if (createdAt !== undefined && createdAt.getTime() < cutoff) {
           versionsToRemove.push(version);
         }
+      }
+      if (versionsToRemove.length > 0) {
+        const specLatest = await specLatestVersions(
+          versions,
+          this.versionFactsIn(type, modelId, dataName),
+        );
+        versionsToRemove = versionsToRemove.filter((v) => !specLatest.has(v));
       }
     }
 
@@ -4002,6 +4014,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     dataName: string,
     priorVersions: number[],
     cap: number,
+    written?: WrittenVersion,
   ): Promise<void> {
     const pending = this.catalogStore.pendingVersions(
       this.namespace,
@@ -4016,7 +4029,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     const beyond = await versionsBeyondKeep(
       promoted,
       cap - 1,
-      this.restatesIn(type, modelId, dataName),
+      this.versionFactsIn(type, modelId, dataName),
+      written,
     );
     const pinned = beyond.length === 0
       ? new Map<number, unknown>()
@@ -4060,27 +4074,31 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
   }
 
   /**
-   * a version that cannot be read counts as an observation, silently: a write
-   * or a collection never fails or warns over it
+   * read from the version's own metadata, never the catalog, which can be
+   * behind the disk; a version that cannot be read is an untagged observation,
+   * silently: a write or a collection never fails or warns over it
    */
-  private restatesIn(
+  private versionFactsIn(
     type: ModelType,
     modelId: string,
     dataName: string,
-  ): (version: number) => Promise<boolean> {
+  ): (version: number) => Promise<VersionFacts> {
     return async (version) => {
       try {
         const path = this.getMetadataPath(type, modelId, dataName, version);
         await this.assertModelReadPath(path, type, modelId);
         const metadata = parseYaml(await Deno.readTextFile(path)) as
-          | { readonly tags?: unknown }
+          | { readonly tags?: unknown; readonly lifecycle?: unknown }
           | null;
         const tags = metadata?.tags;
-        return typeof tags === "object" && tags !== null &&
-          !Array.isArray(tags) &&
-          isRestatement(tags as Readonly<Record<string, string>>);
+        return versionFactsOf(
+          typeof tags === "object" && tags !== null && !Array.isArray(tags)
+            ? tags as Readonly<Record<string, string>>
+            : undefined,
+          metadata?.lifecycle === "deleted",
+        );
       } catch {
-        return false;
+        return versionFactsOf(undefined, false);
       }
     };
   }

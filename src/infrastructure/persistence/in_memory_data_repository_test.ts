@@ -923,3 +923,79 @@ Deno.test("InMemoryUnifiedDataRepository.findSpecLatestForModelSync: a version t
     [[1, "metrics"], [2, "server"]],
   );
 });
+
+function cappedSpecData(specName: string, garbageCollection: number): Data {
+  return Data.create({
+    name: "x",
+    contentType: "application/json",
+    lifetime: "infinite",
+    garbageCollection,
+    tags: { type: "resource", specName },
+    ownerDefinition: { ownerType: "model-method", ownerRef: "test-ref" },
+  });
+}
+
+Deno.test("collectGarbage: keeps another spec's newest version that the N newest of the name push out", async () => {
+  const { repo } = createRepo();
+  await repo.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    cappedSpecData("metrics", 3),
+    TEST_CONTENT,
+  );
+  for (let i = 0; i < 4; i++) {
+    await repo.save(
+      TEST_TYPE,
+      TEST_MODEL_ID,
+      cappedSpecData("server", 3),
+      TEST_CONTENT,
+    );
+  }
+
+  const result = await repo.collectGarbage(TEST_TYPE, TEST_MODEL_ID);
+
+  assertEquals(result.versionsRemoved, 1);
+  assertEquals(
+    await repo.listVersions(TEST_TYPE, TEST_MODEL_ID, "x"),
+    [1, 3, 4, 5],
+  );
+});
+
+Deno.test("save: write-time pruning keeps another spec's newest version until that spec writes again", async () => {
+  const repo = new InMemoryUnifiedDataRepository(
+    new CatalogStore(":memory:"),
+    undefined,
+    undefined,
+    true,
+  );
+  await repo.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    cappedSpecData("metrics", 3),
+    TEST_CONTENT,
+  );
+  for (let i = 0; i < 4; i++) {
+    await repo.save(
+      TEST_TYPE,
+      TEST_MODEL_ID,
+      cappedSpecData("server", 3),
+      TEST_CONTENT,
+    );
+  }
+  assertEquals(
+    await repo.listVersions(TEST_TYPE, TEST_MODEL_ID, "x"),
+    [1, 3, 4, 5],
+  );
+
+  await repo.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    cappedSpecData("metrics", 3),
+    TEST_CONTENT,
+  );
+
+  assertEquals(
+    await repo.listVersions(TEST_TYPE, TEST_MODEL_ID, "x"),
+    [4, 5, 6],
+  );
+});

@@ -471,7 +471,14 @@ count toward a keep-last-N cap: walking down from the highest version, every
 version is kept until N observations are kept, and everything below the N-th
 observation goes, restatements included (`keep_last_versions.ts`). So with N of
 1 or more the highest version is never collected, and a rebased write is not
-collected just because restatements sit above it. These remove versions:
+collected just because restatements sit above it. A count or duration policy
+also never collects a version a read by spec returns: for each spec of the name,
+its newest version with no deletion or rename marker above it. These are kept on
+top of the N observations, so a name two specs write holds at most N + 1, and
+the write-time cap counts the spec of the version being written. The spec and
+marker come from each version's metadata on disk. The repo-wide data retention
+cutoff (`deleteDataOlderThan`) gives no such protection: it is an age policy, and
+an aged version goes whatever its spec. These remove versions:
 
 | Mechanism                       | Removes                                                                                                                                                | Source                                                                         |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
