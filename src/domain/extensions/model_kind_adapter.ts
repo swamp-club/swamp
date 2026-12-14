@@ -753,7 +753,7 @@ interface UserMethodResult {
 type UserExecuteFn = (
   args: Record<string, unknown>,
   context: MethodContext,
-) => Promise<UserMethodResult>;
+) => Promise<UserMethodResult | void>;
 
 const MethodKindSchema = z.enum([
   "create",
@@ -989,7 +989,7 @@ function wrapUserExecute(
 ) => Promise<MethodResult> {
   return async (args, context): Promise<MethodResult> => {
     const userResult = await userExecuteFn(args, context);
-    return { dataHandles: userResult.dataHandles };
+    return { dataHandles: userResult?.dataHandles };
   };
 }
 

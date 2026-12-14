@@ -538,6 +538,120 @@ Deno.test("register: a method kind declared by an extension model is kept", () =
   }
 });
 
+function registerStandalone(
+  type: string,
+  methods: Record<string, unknown>,
+): void {
+  const stubDenoRuntime: DenoRuntime = {
+    ensureDeno: () => Promise.resolve("/usr/bin/false"),
+    getDenoEnv: () => ({}),
+  };
+  const validated = modelKindAdapter.validatePrimaryExport(
+    makeValidModel({ type, methods }),
+  );
+  assertEquals(validated.success, true);
+  modelKindAdapter.register(
+    type,
+    (validated as { data: Record<string, unknown> }).data,
+    {},
+    {
+      absolutePath: "/ext/standalone.ts",
+      denoPath: "/usr/bin/false",
+      denoRuntime: stubDenoRuntime,
+      repoDir: null,
+    },
+  );
+}
+
+function runRegistered(type: string, method: string) {
+  const execute = modelRegistry.get(type)?.methods[method]?.execute;
+  if (!execute) throw new Error(`${type} has no method ${method}`);
+  return execute({}, {} as Parameters<typeof execute>[1]);
+}
+
+Deno.test("register: a method that returns nothing resolves with no data handles", async () => {
+  const type = `@test/no-return-${crypto.randomUUID().slice(0, 8)}`;
+  let ran = 0;
+  try {
+    registerStandalone(type, {
+      none: {
+        description: "Side effect only",
+        arguments: testArgs,
+        execute: () => {
+          ran++;
+          return Promise.resolve(undefined);
+        },
+      },
+      nil: {
+        description: "Side effect only, returns null",
+        arguments: testArgs,
+        execute: () => {
+          ran++;
+          return Promise.resolve(null);
+        },
+      },
+    });
+
+    assertEquals((await runRegistered(type, "none")).dataHandles, undefined);
+    assertEquals((await runRegistered(type, "nil")).dataHandles, undefined);
+    assertEquals(ran, 2);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("register: a method's returned data handles pass through unchanged", async () => {
+  const type = `@test/handles-${crypto.randomUUID().slice(0, 8)}`;
+  const handles = [{ name: "out", specName: "out", kind: "resource" }];
+  try {
+    registerStandalone(type, {
+      produce: {
+        description: "Returns a handle",
+        arguments: testArgs,
+        execute: () => Promise.resolve({ dataHandles: handles }),
+      },
+    });
+
+    assertEquals((await runRegistered(type, "produce")).dataHandles, handles);
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("processSecondaryExport: an attached method that returns nothing resolves with no data handles", async () => {
+  const type = `@test/attached-no-return-${crypto.randomUUID().slice(0, 8)}`;
+  resetExtensionLoadWarnings();
+  registerTestModel(type, { run: true });
+  try {
+    const result = {
+      loaded: [] as string[],
+      extended: [] as string[],
+      failed: [] as { file: string; error: string }[],
+    };
+    modelKindAdapter.processSecondaryExport!(
+      "extensions/models/side_effect.ts",
+      {
+        type,
+        methods: [{
+          touch: {
+            description: "Side effect only",
+            arguments: testArgs,
+            execute: () => Promise.resolve(undefined),
+          },
+        }],
+      },
+      result,
+      localContributor("/repo/extensions/models/side_effect.ts"),
+    );
+
+    assertEquals(result.failed, []);
+    assertEquals((await runRegistered(type, "touch")).dataHandles, undefined);
+  } finally {
+    modelRegistry.invalidateType(type);
+    resetExtensionLoadWarnings();
+  }
+});
+
 Deno.test("processSecondaryExport: a method kind declared by an extension is kept", () => {
   const type = `@test/extension-kind-${crypto.randomUUID().slice(0, 8)}`;
   resetExtensionLoadWarnings();

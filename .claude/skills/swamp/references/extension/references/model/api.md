@@ -351,7 +351,9 @@ through `getContent` too.
 
 **UserMethodResult:**
 
-The execute function returns `{ dataHandles?: DataHandle[] }`.
+The execute function returns `{ dataHandles?: DataHandle[] }`. A method that
+produces no data may return nothing or `{}`; when typing against
+`@swamp-club/swamp-testing`, return `{}`.
 
 ---
 
@@ -703,8 +705,10 @@ methods you call.
 execute: (async (
   args: z.infer<typeof MethodArgsSchema>,
   context: {/* only the fields you use */},
-) => Promise<{ dataHandles?: Array<{ name: string }> }>);
+) => Promise<{ dataHandles?: Array<{ name: string }> } | void>);
 ```
+
+A method with only side effects may return nothing; it succeeds with no data.
 
 ### Context Fields Available in Methods
 
