@@ -49,17 +49,35 @@ lifecycle: {
 ```
 
 - `states` lists every state once.
-- `initial` is the state of a behavior with no record yet.
-- `final` lists end states.
+- `initial` is the state of a behavior with no record yet. It is optional and
+  defaults to the first entry in `states`.
+- `final` lists end states. It is optional. When it is left out, the final
+  states are the states no transition leaves. A transition leaves a state when
+  its `to` is a different state and its `from` lists the state or is `"*"`.
 - `transitions` maps a method name to the states it may run from and the state
   it moves to. `from` is a list of states or `"*"`. A transition with no `to`
   keeps the state.
+
+`states` and `transitions` are required: they are the lifecycle. A
+transition's `from` is required too. It is the one field with a natural default
+that has none: a default of "every state" would let a method whose `from` was
+forgotten run from anywhere, which is the opposite of what a gate is for.
+
+The defaults are applied when the lifecycle is parsed, so `behavior get` and
+`type describe` show the effective `initial` and `final`. A lifecycle that
+writes both means exactly what it meant before they became optional.
+
+When `final` is left out, two rules of explicit final states still apply to the
+derived ones. A `"*"` transition, such as one with no `to`, does not run from a
+derived final state. And if the first state has no way out, it is derived final
+and the lifecycle is refused as `initial_is_final`.
 
 A lifecycle is valid when its states are unique, `states` holds `initial` and
 every final state, `initial` is not final, and every `from` and `to` names a
 state. Every non-final state also needs a way out: a transition that may run
 from it and moves to a different state. A transition that keeps the state does
-not count.
+not count. A lifecycle that leaves out `final` always meets this rule, because
+its final states are exactly the states with no way out.
 
 ## What final means
 

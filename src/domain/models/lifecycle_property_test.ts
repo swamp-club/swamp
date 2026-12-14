@@ -25,6 +25,7 @@ import {
   LifecycleDefinitionSchema,
   type LifecycleRecord,
   type LifecycleTransition,
+  statesWithNoWayOut,
   validateLifecycle,
 } from "./lifecycle.ts";
 
@@ -151,6 +152,108 @@ Deno.test("decideTransition: star never allows a mutating run from a final state
           const t = lifecycle.transitions[method];
           if (t.from === "*") assertEquals(d.outcome, "wrong_state");
         }
+      }
+    }),
+  );
+});
+
+/** any graph, valid or not, with no initial or final written */
+const arbAnyGraph = fc
+  .record({
+    stateCount: fc.integer({ min: 1, max: 8 }),
+    transitions: fc.array(
+      fc.record({
+        star: fc.boolean(),
+        from: fc.array(fc.nat(), { maxLength: 4 }),
+        to: fc.option(fc.nat(), { nil: undefined }),
+      }),
+      { maxLength: 10 },
+    ),
+  })
+  .map(({ stateCount, transitions }) => {
+    const states = Array.from({ length: stateCount }, (_, i) => `s${i}`);
+    const graph: Record<string, LifecycleTransition> = {};
+    transitions.forEach((t, i) => {
+      const to = t.to === undefined ? undefined : states[t.to % states.length];
+      graph[`m${i}`] = {
+        from: t.star ? "*" : t.from.map((n) => states[n % states.length]),
+        ...(to === undefined ? {} : { to }),
+      };
+    });
+    return { states, transitions: graph };
+  });
+
+const arbAnyExplicit = fc
+  .tuple(
+    arbAnyGraph,
+    fc.nat(),
+    fc.array(fc.nat(), { maxLength: 4 }),
+  )
+  .map(([graph, initial, final]) => ({
+    ...graph,
+    initial: graph.states[initial % graph.states.length],
+    final: final.map((n) => graph.states[n % graph.states.length]),
+  }));
+
+Deno.test("LifecycleDefinitionSchema: a lifecycle that writes initial and final parses to itself, valid or not", () => {
+  fc.assert(
+    fc.property(fc.oneof(arbLifecycle, arbAnyExplicit), (l) => {
+      const parsed = LifecycleDefinitionSchema.parse(
+        JSON.parse(JSON.stringify(l)),
+      );
+      assertEquals(parsed, l);
+      assertEquals(validateLifecycle(parsed), validateLifecycle(l));
+    }),
+  );
+});
+
+Deno.test("LifecycleDefinitionSchema: omitting initial is the same as writing the first state", () => {
+  fc.assert(
+    fc.property(arbAnyExplicit, ({ initial: _, ...omitted }) => {
+      assertEquals(
+        LifecycleDefinitionSchema.parse(omitted),
+        LifecycleDefinitionSchema.parse({
+          ...omitted,
+          initial: omitted.states[0],
+        }),
+      );
+    }),
+  );
+});
+
+Deno.test("LifecycleDefinitionSchema: omitting final is the same as writing the states with no way out", () => {
+  fc.assert(
+    fc.property(arbAnyExplicit, ({ final: _, ...omitted }) => {
+      assertEquals(
+        LifecycleDefinitionSchema.parse(omitted),
+        LifecycleDefinitionSchema.parse({
+          ...omitted,
+          final: statesWithNoWayOut(omitted.states, omitted.transitions),
+        }),
+      );
+    }),
+  );
+});
+
+Deno.test("validateLifecycle: a lifecycle without final never meets no_way_out", () => {
+  fc.assert(
+    fc.property(arbAnyGraph, (graph) => {
+      const issues = validateLifecycle(LifecycleDefinitionSchema.parse(graph));
+      assertEquals(issues.filter((i) => i.code === "no_way_out"), []);
+    }),
+  );
+});
+
+Deno.test("LifecycleDefinitionSchema: an omitted final holds exactly the states no method leaves, a star method leaving every state", () => {
+  fc.assert(
+    fc.property(arbAnyGraph, (graph) => {
+      const parsed = LifecycleDefinitionSchema.parse(graph);
+      for (const state of graph.states) {
+        const leaves = Object.values(graph.transitions).some((t) =>
+          t.to !== undefined && t.to !== state &&
+          (t.from === "*" || t.from.includes(state))
+        );
+        assertEquals(parsed.final.includes(state), !leaves, state);
       }
     }),
   );
