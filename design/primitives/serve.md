@@ -2466,6 +2466,12 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   or SHA. The version comes from the socket and the start time from the health
   stream, so behind a load balancer that does not pin both to one member they
   can describe different members during a rolling upgrade.
+- **Which workspace it is.** At start, serve looks its repo up in the
+  machine's workspace registry, the one `swamp start` writes. When the repo is
+  registered, `server.version` returns that name as `workspaceName`, and a page
+  whose address names no workspace uses it in the switcher. It is read once,
+  so a repo registered later is named on the next start. It is never in
+  `/auth/info`, which answers before sign-in.
 - **Process guards.** `installUnhandledRejectionGuard` swallows unhandled
   rejections and uncaught errors from extension code so the daemon stays up
   (`src/serve/unhandled_rejection_guard.ts`). The open-file limit is raised at

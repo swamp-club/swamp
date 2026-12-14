@@ -5706,6 +5706,34 @@ Deno.test("handleMessage: server.version lists its capabilities", async () => {
   ]);
 });
 
+async function versionReply(
+  workspaceName?: string,
+): Promise<{ payload: Record<string, unknown> }> {
+  using ctx = {
+    ...makeCtx(modeTokenConfig, []),
+    ...(workspaceName !== undefined ? { workspaceName } : {}),
+    auditEmitter: { emit: () => {} },
+  } as unknown as ConnectionContext & Disposable;
+  const mock = createMockSocket();
+  handleMessage(
+    mock as unknown as WebSocket,
+    ctx,
+    new Map<string, AbortController>(),
+    makeEvent(JSON.stringify({ type: "server.version", id: "req-ws" })),
+    testPrincipal,
+  );
+  await waitFor(() => mock.sent.length >= 1, "version reply sent");
+  return parseSent(mock) as { payload: Record<string, unknown> };
+}
+
+Deno.test("handleMessage: server.version names the repo's registered workspace", async () => {
+  assertEquals((await versionReply("infra")).payload.workspaceName, "infra");
+});
+
+Deno.test("handleMessage: server.version from an unregistered repo has no workspaceName", async () => {
+  assert(!("workspaceName" in (await versionReply()).payload));
+});
+
 function tracedCtx(lagMs?: number): ConnectionContext & Disposable {
   return {
     ...makeCtx(modeTokenConfig),

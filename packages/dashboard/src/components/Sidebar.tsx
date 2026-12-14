@@ -205,7 +205,7 @@ interface SidebarProps {
   workspace?: string | null;
 }
 
-/** The switcher's name for a page with no workspace segment, a plain serve's. */
+/** The switcher's name for a plain serve whose repo is not a registered workspace. */
 export const DEFAULT_WORKSPACE_NAME = "default";
 
 export const PLAIN_SERVE_NOTE =
@@ -390,7 +390,8 @@ export function Sidebar({
       )}
       {!collapsed && switcher === "single" && (
         <SingleWorkspaceSwitcher
-          name={workspace ?? DEFAULT_WORKSPACE_NAME}
+          name={workspace ?? serverVersion?.workspaceName ??
+            DEFAULT_WORKSPACE_NAME}
           note={authMode === null ? undefined : PLAIN_SERVE_NOTE}
         />
       )}

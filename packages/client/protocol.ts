@@ -1531,6 +1531,8 @@ export interface ServerVersionPayload {
 export interface ServerVersionReply {
   version: string;
   gitSha: string;
+  /** The repo's registered workspace name; absent when it is not registered. */
+  workspaceName?: string;
   /** Optional request features this server honours; absent on older servers. */
   capabilities?: string[];
 }

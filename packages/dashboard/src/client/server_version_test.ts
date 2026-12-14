@@ -107,3 +107,19 @@ Deno.test("serverVersionTitle: adds when the instance started", () => {
     "swamp 1.2.3",
   );
 });
+
+Deno.test("serverVersionFrom: reads the serve's registered workspace name", () => {
+  assertEquals(
+    serverVersionFrom({ version: "1.2.3", workspaceName: "infra" })
+      ?.workspaceName,
+    "infra",
+  );
+});
+
+Deno.test("serverVersionFrom: drops a workspace name that is missing, blank, not a string or over-long", () => {
+  for (const workspaceName of [undefined, "", "  ", 42, "x".repeat(129)]) {
+    const parsed = serverVersionFrom({ version: "1.2.3", workspaceName });
+    assert(parsed !== null);
+    assert(!("workspaceName" in parsed), String(workspaceName));
+  }
+});

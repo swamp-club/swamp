@@ -892,6 +892,7 @@ export const AccessGroupListIdpReplySchema = accepting<
 export const ServerVersionReplySchema = z.object({
   version: text,
   gitSha: optText,
+  workspaceName: optText,
   capabilities: texts.optional(),
 });
 

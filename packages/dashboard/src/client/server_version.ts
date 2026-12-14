@@ -27,6 +27,8 @@ export interface ServerVersion {
   readonly gitSha: string;
   /** The version without a `-sha.<x>` tail that repeats the SHA. */
   readonly shortVersion: string;
+  /** The repo's registered workspace name, for a serve whose pages carry none. */
+  readonly workspaceName?: string;
 }
 
 // a server-supplied string longer than this is not a version
@@ -46,6 +48,7 @@ export function serverVersionFrom(reply: unknown): ServerVersion | null {
   const version = field(record.version);
   if (version === undefined || version.trim() === "") return null;
   const gitSha = field(record.gitSha)?.trim() ?? "";
+  const workspaceName = field(record.workspaceName)?.trim();
   const tail = version.match(/-sha\.([0-9a-f]*)$/);
   const shortVersion = tail !== null && (tail[1] === "" || tail[1] === gitSha)
     ? version.slice(0, tail.index)
@@ -54,6 +57,7 @@ export function serverVersionFrom(reply: unknown): ServerVersion | null {
     version,
     gitSha,
     shortVersion,
+    ...(workspaceName ? { workspaceName } : {}),
   };
 }
 

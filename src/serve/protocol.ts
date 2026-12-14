@@ -2702,6 +2702,8 @@ export type ServerMessage =
     payload: {
       version: string;
       gitSha: string;
+      /** the repo's registered workspace name; absent when it is not registered */
+      workspaceName?: string;
       capabilities?: string[];
     };
   }

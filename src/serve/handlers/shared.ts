@@ -404,6 +404,8 @@ export interface ConnectionContext {
   delegationStore?: DelegationStore;
   delegationAudit?: (event: DelegationAuditRecord) => void;
   repoDir: string;
+  /** the repo's registered workspace name, read once at start; server.version returns it */
+  workspaceName?: string;
   repoContext: RepositoryContext;
   followerGate?: FollowerGate;
   leaderLink?: LeaderLink;

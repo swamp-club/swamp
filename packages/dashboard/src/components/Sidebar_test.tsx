@@ -244,6 +244,39 @@ Deno.test("Sidebar: a plain serve, with no workspace, shows the switcher holding
   assertStringIncludes(html, PLAIN_SERVE_NOTE);
 });
 
+Deno.test("Sidebar: a plain serve in a registered repo shows the name serve sent", () => {
+  const html = render({
+    expanded: true,
+    workspace: null,
+    authMode: "token",
+    serverVersion: serverVersionFrom({
+      version: "1.2.3",
+      workspaceName: "infra",
+    }),
+  });
+  assertStringIncludes(
+    html,
+    '<option value="infra" selected="">infra</option>',
+  );
+  assert(!html.includes(">default<"));
+});
+
+Deno.test("Sidebar: the page's own workspace beats the name serve sent", () => {
+  const html = render({
+    expanded: true,
+    workspace: "demo-shop",
+    serverVersion: serverVersionFrom({
+      version: "1.2.3",
+      workspaceName: "infra",
+    }),
+  });
+  assertStringIncludes(
+    html,
+    '<option value="demo-shop" selected="">demo-shop</option>',
+  );
+  assert(!html.includes(">infra<"));
+});
+
 Deno.test("Sidebar: the local hub's start page, with no workspace, shows no switcher", () => {
   const html = render({
     expanded: true,

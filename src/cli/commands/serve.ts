@@ -487,6 +487,7 @@ import {
   resolveApiKey,
 } from "../../infrastructure/persistence/api_key_source.ts";
 import { consumeStream, withDefaults } from "../../libswamp/stream.ts";
+import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import {
   createModelDeleteDeps,
   modelDelete,
@@ -5302,6 +5303,13 @@ export const serveCommand = new Command()
       sourceDirs: () => resolveMountedSourceRoots(resolvedRepoDir),
     });
     const appRouteCatalog = cachedAppCatalog(appCatalog);
+    // a registry that cannot be read leaves the dashboard naming it default
+    const workspaceName = await createCurrentWorkspaceLookup(resolvedRepoDir)()
+      .then((found) => found?.name)
+      .catch((error: unknown) => {
+        logger.debug`Workspace name lookup failed: ${String(error)}`;
+        return undefined;
+      });
     const connectionCtx: import("../../serve/connection.ts").ConnectionContext =
       {
         handover: serveHandover,
@@ -5310,6 +5318,7 @@ export const serveCommand = new Command()
         integrationDirectory,
         delegationDirectory,
         repoDir: resolvedRepoDir,
+        ...(workspaceName !== undefined ? { workspaceName } : {}),
         repoContext,
         gcMutex,
         eventLoopLag,
