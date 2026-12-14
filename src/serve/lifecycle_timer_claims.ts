@@ -70,7 +70,6 @@ export function timerFireAnchorOf(
   return { behaviorId: parts[0], version };
 }
 
-/** deletes timer claims past the TTL, aged by claimedAt; an unreadable claim goes too */
 export async function reapTimerFires(
   store: Pick<ControlPlaneStore, "list" | "get" | "delete">,
   now: Date = new Date(),
