@@ -1,0 +1,305 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { exists, walk } from "@std/fs";
+import { createHash } from "node:crypto";
+import { basename, join, relative, SEPARATOR } from "@std/path";
+import { UserError } from "../../domain/errors.ts";
+import type { DatastoreSyncService } from "../../domain/datastore/datastore_sync_service.ts";
+import {
+  isReadableV2Version,
+  keyOfV2DataName,
+  parseLatestMarker,
+  parseV2DataPath,
+  type V2DataNameView,
+  V2DataNameViewBuilder,
+  type V2IndexDamageRepair,
+} from "../../domain/datastore/v2_index_damage.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
+import { assertContainedPath } from "./safe_path.ts";
+import { maxOf } from "../../domain/array_extrema.ts";
+
+const MARKER_READS_AT_ONCE = 8;
+import type { FileSystemUnifiedDataRepository } from "./unified_data_repository.ts";
+import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
+import {
+  CLOCK_SKEW_MARGIN_MS,
+  serveHeartbeatFresh,
+} from "../datastore_v3/migration/bucket_freeze.ts";
+
+const encode = (text: string) => new TextEncoder().encode(text);
+
+export async function scanV2BucketIndex(
+  service: DatastoreSyncService,
+  options: {
+    readonly namespace?: string;
+    readonly signal?: AbortSignal;
+    /** the cache's copy; a marker's is used only when it holds the bytes the index records */
+    readonly readLocal?: (relPath: string) => Promise<Uint8Array | null>;
+    readonly fetchRemote: (relPath: string) => Promise<Uint8Array | null>;
+  },
+): Promise<V2DataNameView[]> {
+  if (typeof service.readRemoteIndex !== "function") {
+    throw new UserError(
+      "This datastore extension cannot list its remote index, which the v2 index damage repair needs; update the extension, then retry.",
+    );
+  }
+  const snapshot = await service.readRemoteIndex({
+    ...(options.namespace ? { namespace: options.namespace } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  const builder = new V2DataNameViewBuilder();
+  const markerSha = new Map<string, string | undefined>();
+  const sha = (bytes: Uint8Array) =>
+    createHash("sha256").update(bytes).digest("hex");
+  for await (const entry of snapshot.entries) {
+    options.signal?.throwIfAborted();
+    const present = entry.object !== undefined;
+    // any local copy of a lost object counts, as migrate-v3's own refusal treats it: it is never deleted
+    const cached = !present && parseV2DataPath(entry.relPath) !== undefined &&
+      await options.readLocal?.(entry.relPath) != null;
+    builder.add(entry.relPath, present, cached);
+    if (entry.relPath.endsWith("/latest")) {
+      markerSha.set(entry.relPath, entry.sha256);
+    }
+  }
+  const newest = new Map<string, number>();
+  for (const view of builder.views()) {
+    const readable = [...view.versions]
+      .filter(([, files]) => isReadableV2Version(files))
+      .map(([version]) => version);
+    const top = maxOf(readable);
+    if (top !== undefined) newest.set(keyOfV2DataName(view), top);
+  }
+  const pending: Array<() => Promise<void>> = [];
+  for (const marker of builder.markers()) {
+    const indexed = markerSha.get(marker.relPath);
+    const top = newest.get(keyOfV2DataName(marker));
+    // a sound marker is the newest version's number, which its index hash proves without a read
+    if (
+      top !== undefined && indexed !== undefined &&
+      sha(encode(String(top))) === indexed
+    ) {
+      builder.setLatest(marker, encode(String(top)));
+      continue;
+    }
+    pending.push(async () => {
+      const local = await options.readLocal?.(marker.relPath) ?? null;
+      builder.setLatest(
+        marker,
+        local !== null && indexed !== undefined && sha(local) === indexed
+          ? local
+          : await options.fetchRemote(marker.relPath),
+      );
+    });
+  }
+  for (let at = 0; at < pending.length; at += MARKER_READS_AT_ONCE) {
+    options.signal?.throwIfAborted();
+    await Promise.all(
+      pending.slice(at, at + MARKER_READS_AT_ONCE).map((read) => read()),
+    );
+  }
+  return builder.views();
+}
+
+/** a filesystem v2 datastore lists what its disk holds, every file present */
+export async function scanV2LocalData(
+  datastoreRoot: string,
+): Promise<V2DataNameView[]> {
+  const builder = new V2DataNameViewBuilder();
+  const dataRoot = join(datastoreRoot, "data");
+  try {
+    for await (
+      const entry of walk(dataRoot, {
+        includeDirs: false,
+        followSymlinks: false,
+      })
+    ) {
+      builder.add(
+        relative(datastoreRoot, entry.path).split(SEPARATOR).join("/"),
+        true,
+      );
+    }
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return [];
+    throw error;
+  }
+  for (const marker of builder.markers()) {
+    builder.setLatest(
+      marker,
+      await readLocalMarker(join(datastoreRoot, ...marker.relPath.split("/"))),
+    );
+  }
+  return builder.views();
+}
+
+/** a legacy marker is a symlink to its version's directory */
+export async function readLocalMarker(
+  path: string,
+): Promise<Uint8Array | null> {
+  try {
+    const info = await Deno.lstat(path);
+    if (info.isSymlink) return encode(basename(await Deno.readLink(path)));
+    return await Deno.readFile(path);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return null;
+    throw error;
+  }
+}
+
+/** through the repository, so the catalog follows; the target caps the reset, which may land lower */
+export function repairV2DataName(
+  dataRepo: FileSystemUnifiedDataRepository,
+  options: {
+    /** the directory holding data/, the cache's for a bucket */
+    readonly root: string;
+    readonly hydrate?: (absPath: string) => Promise<void>;
+  },
+): (repair: V2IndexDamageRepair) => Promise<number | null> {
+  return async (repair) => {
+    const type = ModelType.create(repair.modelType);
+    const nameDir = [
+      "data",
+      ...repair.modelType.split("/"),
+      repair.modelId,
+      repair.dataName,
+    ].join("/");
+    // fetched before anything is deleted, so a failed download changes nothing
+    if (options.hydrate !== undefined) {
+      for (const file of ["metadata.yaml", "raw"]) {
+        const rel = `${nameDir}/${repair.becomesLatest}/${file}`;
+        assertContainedPath(rel, options.root);
+        const path = join(options.root, ...rel.split("/"));
+        if (!await exists(path)) await options.hydrate(path);
+      }
+    }
+    for (const version of repair.removeVersions) {
+      await dataRepo.delete(type, repair.modelId, repair.dataName, version);
+    }
+    await dataRepo.resetLatestMarkerToReadable(
+      type,
+      repair.modelId,
+      repair.dataName,
+      repair.becomesLatest,
+    );
+    // what the push will carry: a delete moves the marker too, even when the reset does not
+    assertContainedPath(`${nameDir}/latest`, options.root);
+    const marker = parseLatestMarker(
+      await readLocalMarker(
+        join(options.root, ...`${nameDir}/latest`.split("/")),
+      ),
+    );
+    return typeof marker === "number" ? marker : null;
+  };
+}
+
+/** a fresh heartbeat, or one that can't be read, refuses: a running serve is never assumed away */
+export async function liveServeRefusal(
+  stores: readonly Pick<ControlPlaneStore, "list" | "get">[],
+  clock: () => number = Date.now,
+): Promise<string | undefined> {
+  // judged as if this host's clock were behind theirs: refusing errs safe
+  const now = clock() - CLOCK_SKEW_MARGIN_MS;
+  for (const store of stores) {
+    let keys: string[];
+    try {
+      keys = await store.list("heartbeats/");
+    } catch (error) {
+      return `Serve heartbeats could not be read (${
+        error instanceof Error ? error.message : String(error)
+      }), so a running serve can't be ruled out; nothing was repaired.`;
+    }
+    for (const key of keys) {
+      const bytes = await store.get(key).catch(() => undefined);
+      if (bytes === null) continue;
+      const fresh = bytes === undefined
+        ? undefined
+        : serveHeartbeatFresh(bytes, now);
+      if (fresh !== false) {
+        return `A swamp serve is running against this datastore (_control/${key}); the repair rewrites records serve writes, so stop serve, then run 'swamp doctor datastores --repair -y' again. Nothing was repaired.`;
+      }
+    }
+  }
+  return undefined;
+}
+
+/** a namespace's heartbeats as its serve writes them, read once; refused as text when they can't be read */
+export async function namespaceHeartbeats(
+  service: DatastoreSyncService,
+  namespace: string,
+  signal?: AbortSignal,
+): Promise<Pick<ControlPlaneStore, "list" | "get"> | string> {
+  if (typeof service.readControlPlane !== "function") {
+    return "This datastore extension cannot read a namespace's control plane, so a running serve can't be ruled out; update it, then run the repair again. Nothing was repaired.";
+  }
+  const keys = new Map<string, Uint8Array>();
+  try {
+    const read = await service.readControlPlane({
+      namespace,
+      ...(signal ? { signal } : {}),
+    });
+    for await (const entry of read.own) {
+      if (entry.key.startsWith("heartbeats/")) keys.set(entry.key, entry.bytes);
+    }
+  } catch (error) {
+    return `Serve heartbeats in namespace ${namespace} could not be read (${
+      error instanceof Error ? error.message : String(error)
+    }), so a running serve can't be ruled out; nothing was repaired.`;
+  }
+  return {
+    list: (prefix: string) =>
+      Promise.resolve([...keys.keys()].filter((k) => k.startsWith(prefix))),
+    get: (key: string) => Promise.resolve(keys.get(key) ?? null),
+  };
+}
+
+/** a bucket's own reasons to refuse: unpushed writes the repair would overwrite, or a live serve */
+export async function v2BucketWriteRefusal(
+  service: DatastoreSyncService,
+  options: {
+    readonly datastoreType: string;
+    readonly namespace?: string;
+    readonly signal?: AbortSignal;
+  },
+): Promise<string | undefined> {
+  const scope = {
+    ...(options.namespace ? { namespace: options.namespace } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+  };
+  const local = await service.localSyncState?.(scope);
+  if (local === undefined) {
+    return `${options.datastoreType} cannot report whether this cache holds unpushed writes, so the repair could overwrite them; nothing was repaired.`;
+  }
+  if (local.dirty) {
+    return "This cache holds writes the datastore never received; push them with 'swamp datastore sync --push', then run 'swamp doctor datastores --repair -y' again. Nothing was repaired.";
+  }
+  const planes: Array<Pick<ControlPlaneStore, "list" | "get">> = [];
+  const plane = service.controlPlaneStore?.();
+  if (plane) planes.push(plane);
+  if (options.namespace !== undefined) {
+    const view = await namespaceHeartbeats(
+      service,
+      options.namespace,
+      options.signal,
+    );
+    if (typeof view === "string") return view;
+    planes.push(view);
+  }
+  return await liveServeRefusal(planes);
+}

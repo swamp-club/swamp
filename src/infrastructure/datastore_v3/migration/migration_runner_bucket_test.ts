@@ -30,6 +30,9 @@ import { FileLock } from "../../persistence/file_lock.ts";
 import { v2StoreFixture } from "./v2_store_fixture.ts";
 import { V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION } from "../../../domain/datastore/v3_hosting.ts";
 import { DATASTORE_FORMAT_MARKER_KEY } from "../../../domain/datastore/datastore_format.ts";
+import { swampPath } from "../../persistence/paths.ts";
+import { FileSystemControlPlaneStore } from "../../persistence/fs_control_plane_store.ts";
+import { CHECKOUT_IMPORT_SENTINEL } from "../../../domain/datastore/control_plane_carry.ts";
 import {
   BUCKET_FREEZE_POINT_FILE,
   type BucketBuilt,
@@ -38,6 +41,7 @@ import {
   type BucketRevertDeps,
   type BucketSourceIdentity,
   cutOverMigration,
+  defaultMigrationVerify,
   MigrationRefusedError,
   type MigrationSetup,
   type MigrationVerify,
@@ -662,4 +666,25 @@ Deno.test("rehearseBucketMigration: a model whose every metadata object is gone 
     d.startsWith("v2_enumeration:") && d.includes(modelId)
   );
   assertEquals(named.length, lost.length, refused.message);
+});
+
+Deno.test("rehearseBucketMigration: the import sentinel datastore setup leaves, in the checkout's control plane or the bucket's, stays local and verifies (swamp-club#5835)", async () => {
+  await using w = await world();
+  const sentinel = encode(JSON.stringify({ target: "bucket-x", at: "now" }));
+  const checkout = new FileSystemControlPlaneStore(swampPath(w.setup.repoDir));
+  await checkout.put(CHECKOUT_IMPORT_SENTINEL, sentinel);
+  await checkout.put("token-secrets/encryption-key", encode("key"));
+  await w.deps.markerStore.put(CHECKOUT_IMPORT_SENTINEL, sentinel);
+  const report = await rehearseBucketMigration(w.setup, w.deps, {
+    signal: signal(),
+    verify: defaultMigrationVerify,
+  });
+  assertEquals(report.refusals, []);
+  const manifest = await Deno.readTextFile(
+    join(runDirOf(w.setup.repoDir, w.setup.runId), "rehearsal.jsonl"),
+  );
+  const entry = manifest.split("\n").filter((l) => l !== "")
+    .map((l) => JSON.parse(l))
+    .find((e) => e.path === `_control/${CHECKOUT_IMPORT_SENTINEL}`);
+  assertEquals(entry?.excluded?.reason, "always_local");
 });

@@ -141,6 +141,8 @@ export interface MigrationMismatch {
   readonly expected?: string;
   readonly actual?: string;
   readonly detail: string;
+  /** set when swamp doctor datastores --repair may fix this in v2 */
+  readonly repair?: "v2_index_damage";
 }
 
 export interface MigrationVerdict {
@@ -438,6 +440,7 @@ export async function compareMigration(
         detail: sha256 === undefined
           ? `the v2 repositories list this ${kind}, but it is missing and the manifest does not account for it`
           : `the v2 repositories hold this ${kind}, which the manifest does not account for`,
+        ...(sha256 === undefined ? { repair: "v2_index_damage" as const } : {}),
       });
       return undefined;
     }
@@ -584,6 +587,12 @@ export async function compareMigration(
       });
     }
     seen.add(name.latestPath);
+    const operatorExcluded = (version: number) => {
+      const named = name.versions.find((v) => v.version === version);
+      return named !== undefined &&
+        byPath.get(named.metadataPath)?.excluded?.reason ===
+          "excluded_by_operator";
+    };
     const latestEntry = byPath.get(name.latestPath);
     if (latestEntry?.moved !== undefined) {
       // copied as it is, a marker naming a version left behind reads as gone
@@ -596,6 +605,9 @@ export async function compareMigration(
           expected: v2Versions.join(","),
           actual: String(name.latest),
           detail: "latest names a version the migration does not move",
+          ...(operatorExcluded(name.latest)
+            ? {}
+            : { repair: "v2_index_damage" as const }),
         });
       }
       const v3Latest = latestOf.get(partition)?.get(name.name);
@@ -608,6 +620,11 @@ export async function compareMigration(
           expected: String(name.latest),
           actual: String(v3Latest),
           detail: "the latest version differs",
+          // only a marker out of step with the versions v2 moves is v2 damage
+          ...(name.latest !== v2Versions.at(-1) &&
+              !(name.latest !== undefined && operatorExcluded(name.latest))
+            ? { repair: "v2_index_damage" as const }
+            : {}),
         });
       }
     }

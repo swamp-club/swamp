@@ -57,6 +57,22 @@ and keep v2 until they've checked v3.
   seeded solo at its new place; the switch drops the datastore-level
   `namespace:`, and revert restores it.
 
+## Rehearse refuses on v2 damage
+
+- A refusal prints 20 mismatches; the rest, with `check`, `path`, `expected` and
+  `actual`, are in `.swamp/migrate-v3/<run>/mismatches.json` (past the
+  verifier's 10,000 cap they are only counted, as `unlisted`).
+- A `latest` marker out of step with its versions, or a listed version whose
+  `metadata.yaml` or `raw` is gone (a bucket object lost, or only `raw` listed),
+  is v2 damage. The refusal names `swamp doctor datastores --repair`: stop
+  serve, push the cache, preview it, run it with `-y`, then rehearse again. It
+  drops the unreadable versions and moves `latest` to the newest readable one; a
+  name with no readable version is reported and left alone, and a version the
+  bucket lost but this cache still holds is kept and listed, to restore from the
+  cache.
+- Objects the index does not list are orphans: reported in `damage.json`, left
+  in v2, never refused.
+
 ## Freeze, late writes and revert
 
 - `cutover` freezes v2 under a lock that outlives the command; v2 readers are

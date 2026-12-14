@@ -790,6 +790,9 @@ const PINNED_CLI_ROOT_UNIT_COMMANDS: readonly string[] = [
   // doctor datastores --repair rolls back unreadable data versions under the
   // affected models' locks
   "src/cli/commands/doctor_datastores.ts: createUnreadableVersionsRepairDeps",
+  // doctor datastores --repair repairs v2 index damage under the affected
+  // models' locks
+  "src/cli/commands/doctor_datastores.ts: createV2IndexDamageRepairDeps",
   "src/cli/commands/model_create.ts: createModelCreateCommand",
   "src/cli/commands/model_delete.ts: createModelDeleteCommand",
   "src/cli/commands/model_edit.ts: createModelEditCommand",

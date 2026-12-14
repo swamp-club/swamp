@@ -65,6 +65,7 @@ import {
 import { sha256Hex } from "../../persistence/config_staging.ts";
 import { syncDirectoryStrict } from "../../persistence/sync_directory.ts";
 import { verifyMigration } from "./migration_verify.ts";
+import type { MigrationMismatch } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
 import { FileSystemStorage } from "../../persistence/fs_datastore_storage.ts";
 import {
@@ -267,16 +268,26 @@ export type MigrationVerify = (input: {
   readonly stagingDir: string;
   readonly signal: AbortSignal;
   readonly catalogPath?: string;
-}) => Promise<{ readonly ok: boolean; readonly mismatches: readonly string[] }>;
+}) => Promise<{
+  readonly ok: boolean;
+  readonly mismatches: readonly string[];
+  /** the same mismatches, structured, for mismatches.json and the repair hint */
+  readonly findings?: readonly MigrationMismatch[];
+  readonly unlisted?: number;
+}>;
 
 export class MigrationRefusedError extends UserError {
-  constructor(message: string, readonly details: readonly string[] = []) {
+  constructor(
+    message: string,
+    readonly details: readonly string[] = [],
+    footer?: string,
+  ) {
     super(
-      details.length === 0
+      (details.length === 0
         ? message
         : `${message}\n  ${details.slice(0, 20).join("\n  ")}${
           details.length > 20 ? `\n  … and ${details.length - 20} more` : ""
-        }`,
+        }`) + (footer === undefined ? "" : `\n${footer}`),
     );
     this.name = "MigrationRefusedError";
   }
@@ -518,6 +529,13 @@ async function selfCheck(
   return mismatches;
 }
 
+/** a refusal's mismatches up to the verifier's list cap, beyond what its message shows */
+export const MISMATCHES_FILE = "mismatches.json";
+
+function mismatchLine(m: MigrationMismatch): string {
+  return `${m.check}: ${m.detail}${m.path ? ` ${m.path}` : ""}`;
+}
+
 /** the independent verifier: v2 through its own repositories, v3 by its log */
 export const defaultMigrationVerify: MigrationVerify = async (input) => {
   const commitStore = SqliteCommitStore.open(input.commitsDbPath);
@@ -550,9 +568,9 @@ export const defaultMigrationVerify: MigrationVerify = async (input) => {
     });
     return {
       ok: verdict.ok,
-      mismatches: verdict.mismatches.map((m) =>
-        `${m.check}: ${m.detail}${m.path ? ` ${m.path}` : ""}`
-      ),
+      mismatches: verdict.mismatches.map(mismatchLine),
+      findings: verdict.mismatches,
+      unlisted: verdict.unlisted,
     };
   } finally {
     await commitStore.close();
@@ -641,6 +659,8 @@ async function buildAndVerify(
   const buildMs = performance.now() - buildStarted;
   const verifyStarted = performance.now();
   const mismatches = await selfCheck(manifest, built!.commitsDbPath);
+  const findings: MigrationMismatch[] = [];
+  let unlisted = 0;
   {
     const verdict = await verify({
       repoDir: setup.repoDir,
@@ -663,14 +683,55 @@ async function buildAndVerify(
         const path = m.slice(m.lastIndexOf(" ") + 1);
         if (!refused.has(path)) mismatches.push(m);
       }
+      for (const m of verdict.findings ?? []) {
+        if (m.path === undefined || !refused.has(m.path)) findings.push(m);
+      }
+      unlisted = verdict.unlisted ?? 0;
     }
   }
   if (mismatches.length > 0) {
+    const listed = new Set(findings.map(mismatchLine));
+    const file = join(runDirOf(setup.repoDir, setup.runId), MISMATCHES_FILE);
+    let written = true;
+    // the refusal is what the operator needs: a failed write of the list must not replace it
+    try {
+      await writeJsonInRun(setup.repoDir, setup.runId, MISMATCHES_FILE, {
+        mismatches: [
+          ...mismatches.filter((m) => !listed.has(m)).map((detail) => ({
+            detail,
+          })),
+          ...findings,
+        ],
+        unlisted,
+      });
+    } catch (writeError) {
+      written = false;
+      logger
+        .warn`Could not write the mismatch list of migration run ${setup.runId}: ${writeError}`;
+    }
+    const repairable = findings.some((m) => m.repair === "v2_index_damage");
+    const where = !written
+      ? ""
+      : `${
+        unlisted > 0
+          ? `The first ${mismatches.length} mismatches are listed in`
+          : "Every mismatch is listed in"
+      } ${file}${
+        unlisted > 0 ? `; ${unlisted} more were counted, not listed` : ""
+      }.`;
+    const hint = repairable
+      ? "Some are v2 damage that 'swamp doctor datastores --repair' repairs: preview it, run it with -y while serve is stopped, then rehearse again."
+      : "";
+    const footer = [where, hint].filter((part) => part !== "").join(" ");
     throw new MigrationRefusedError(
       `The v3 copy does not match v2 (${mismatches.length} mismatches). Nothing was switched.`,
       mismatches,
+      ...(footer === "" ? [] : [footer]),
     );
   }
+  await Deno.remove(
+    join(runDirOf(setup.repoDir, setup.runId), MISMATCHES_FILE),
+  ).catch(() => {});
   if (staging.bind) {
     await writeStagingBinding(setup, stagingDir, manifest, built!.carry);
   }

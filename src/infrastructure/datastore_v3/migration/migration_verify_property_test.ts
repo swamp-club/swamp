@@ -354,7 +354,59 @@ Deno.test("verifyMigration: a latest naming a version the migration leaves behin
   assert(!verdict.ok);
   assert(
     verdict.mismatches.some((m) =>
-      m.detail === "latest names a version the migration does not move"
+      m.detail === "latest names a version the migration does not move" &&
+      m.repair === "v2_index_damage"
+    ),
+    JSON.stringify(verdict.mismatches),
+  );
+});
+
+Deno.test("verifyMigration: a latest marker behind v2's newest version refuses, tagged for the doctor repair (swamp-club#5827)", async () => {
+  const verdict = await verifyFixture(
+    [
+      { kind: "save", model: 0, name: 0, bytes: 10, keep: 5 },
+      { kind: "save", model: 0, name: 0, bytes: 20, keep: 5 },
+    ] as V2StoreStep[],
+    async (root) => {
+      for await (
+        const file of walkFs(join(root, "data"), { includeDirs: false })
+      ) {
+        if (file.name === "latest") await Deno.writeTextFile(file.path, "1");
+      }
+    },
+  );
+  assert(!verdict.ok);
+  assert(
+    verdict.mismatches.some((m) =>
+      m.detail === "the latest version differs" &&
+      m.repair === "v2_index_damage"
+    ),
+    JSON.stringify(verdict.mismatches),
+  );
+});
+
+Deno.test("verifyMigration: a listed version whose metadata.yaml is gone is reported missing, tagged for the doctor repair (swamp-club#5827)", async () => {
+  const verdict = await verifyFixture(
+    [
+      { kind: "save", model: 0, name: 0, bytes: 10, keep: 5 },
+      { kind: "save", model: 0, name: 0, bytes: 20, keep: 5 },
+    ] as V2StoreStep[],
+    async (root) => {
+      for await (
+        const file of walkFs(join(root, "data"), { includeDirs: false })
+      ) {
+        if (file.path.endsWith(join("1", "metadata.yaml"))) {
+          await Deno.remove(file.path);
+        }
+      }
+    },
+  );
+  assert(!verdict.ok);
+  assert(
+    verdict.mismatches.some((m) =>
+      m.detail ===
+        "the v2 repositories list this version's metadata, but it is missing and the manifest does not account for it" &&
+      m.repair === "v2_index_damage" && m.actual === undefined
     ),
     JSON.stringify(verdict.mismatches),
   );
