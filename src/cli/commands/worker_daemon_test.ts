@@ -453,6 +453,30 @@ Deno.test("defaultDaemonCacheDir: a system daemon uses a system path, never the 
   });
 });
 
+Deno.test("defaultDaemonCacheDir: a Windows service keeps its cache under ProgramData", async () => {
+  await withMockedEnv({ ProgramData: "C:\\ProgramData" }, () => {
+    assertEquals(
+      defaultDaemonCacheDir("daemon", "windows"),
+      "C:\\ProgramData\\swamp\\worker-cache",
+    );
+    return Promise.resolve();
+  });
+});
+
+Deno.test("resolveDaemonCacheDir: leaves a Windows service's cache for the service to create once it runs elevated", async () => {
+  const parent = await Deno.makeTempDir();
+  try {
+    const dir = join(parent, "worker-cache");
+    assertEquals(
+      await resolveDaemonCacheDir(undefined, "daemon", dir, "windows"),
+      dir,
+    );
+    await assertRejects(() => Deno.stat(dir), Deno.errors.NotFound);
+  } finally {
+    await Deno.remove(parent, { recursive: true }).catch(() => {});
+  }
+});
+
 Deno.test({
   name:
     "resolveDaemonCacheDir: a system default the user cannot create says to use sudo or --user",

@@ -26,10 +26,15 @@ import {
   renderWorkerDaemonEnabled,
   renderWorkerDaemonStatus,
 } from "./worker_daemon_output.ts";
+import { serviceModeLabel } from "./serve_daemon_output.ts";
+
+// a renderer prints the labels of the platform it runs on
+const SYSTEM_LABEL = serviceModeLabel("system");
+const USER_LABEL = serviceModeLabel("user");
 
 // a renderer prints the start line of the platform it runs on
 const START_AT_BOOT = Deno.build.os === "windows"
-  ? "starting at boot is not available on Windows yet"
+  ? "to start at boot, install swamp for all users"
   : "loginctl enable-linger";
 
 function captureLogs(run: () => void): string {
@@ -83,7 +88,7 @@ Deno.test("renderWorkerDaemonEnabled: log mode user service says runs while logg
   const output = captureLogs(() => renderWorkerDaemonEnabled("log", "user"));
   const stripped = stripAnsiCode(output);
   assertStringIncludes(stripped, "Worker daemon enabled");
-  assertStringIncludes(stripped, "user service");
+  assertStringIncludes(stripped, USER_LABEL);
   assertStringIncludes(stripped, "runs while you are logged in");
   assertStringIncludes(stripped, START_AT_BOOT);
 });
@@ -92,7 +97,7 @@ Deno.test("renderWorkerDaemonEnabled: log mode system service says starts at boo
   const output = captureLogs(() => renderWorkerDaemonEnabled("log", "system"));
   const stripped = stripAnsiCode(output);
   assertStringIncludes(stripped, "Worker daemon enabled");
-  assertStringIncludes(stripped, "system service");
+  assertStringIncludes(stripped, SYSTEM_LABEL);
   assertStringIncludes(stripped, "starts automatically at boot");
   assertFalse(stripped.includes("runs while you are logged in"));
 });
@@ -107,7 +112,7 @@ Deno.test("renderWorkerDaemonDisabled: log mode mentions disabled", () => {
   const output = captureLogs(() => renderWorkerDaemonDisabled("log", "system"));
   const stripped = stripAnsiCode(output);
   assertStringIncludes(stripped, "Worker daemon disabled");
-  assertStringIncludes(stripped, "system service");
+  assertStringIncludes(stripped, SYSTEM_LABEL);
 });
 
 Deno.test("renderWorkerDaemonStatus: json mode outputs full status with service mode", () => {
@@ -131,7 +136,7 @@ Deno.test("renderWorkerDaemonStatus: log mode shows not configured when disabled
   );
   const stripped = stripAnsiCode(output);
   assertStringIncludes(stripped, "not configured");
-  assertStringIncludes(stripped, "user service");
+  assertStringIncludes(stripped, USER_LABEL);
 });
 
 Deno.test("renderWorkerDaemonStatus: log mode shows the unsupported reason instead of the enable hint", () => {
@@ -176,7 +181,7 @@ Deno.test("renderWorkerDaemonStatus: log mode shows running when enabled and run
   const stripped = stripAnsiCode(output);
   assertStringIncludes(stripped, "running");
   assertStringIncludes(stripped, "5678");
-  assertStringIncludes(stripped, "system service");
+  assertStringIncludes(stripped, SYSTEM_LABEL);
 });
 
 Deno.test("renderWorkerDaemonStatus: log mode shows stopped when enabled but not running", () => {

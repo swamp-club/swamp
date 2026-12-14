@@ -25,6 +25,8 @@ export interface WorkerDaemonStatus {
   readonly pid?: number;
   readonly logPath?: string;
   readonly unsupportedReason?: string;
+  /** on Windows, the same daemon is also installed as the other kind */
+  readonly alsoInstalledAs?: "user" | "system";
 }
 
 export type WorkerDaemonRestartOutcome =

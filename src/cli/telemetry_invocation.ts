@@ -103,7 +103,7 @@ export const REDACTED_ARGUMENTS: ReadonlySet<string> = new Set([
   "path",
   "predicate",
   "principal",
-  // `daemon-supervisor <spec>`: a path under the user's profile.
+  // `daemon-supervisor <spec>`: a path under the user's profile or ProgramData.
   "spec",
   // `swamp start close|reopen <task-id>`: a local task, of no use upstream.
   "task-id",

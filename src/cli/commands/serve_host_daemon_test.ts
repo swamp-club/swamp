@@ -309,6 +309,77 @@ Deno.test("enableHostDaemon: the auth mode none warning of a system-wide service
   });
 });
 
+Deno.test("enableHostDaemon: a Windows service judges the dirs by their permissions and names LocalSystem", async () => {
+  await withFixture(async (f) => {
+    const asked: string[] = [];
+    const { user, warnings } = await f.enable({
+      mode: "daemon",
+      os: "windows",
+      lstat: () => Promise.reject(new Error("mode bits mean nothing here")),
+      adminOnlyPaths: {
+        findShared: (path) => {
+          asked.push(path);
+          return Promise.resolve(null);
+        },
+        findSharedInside: (path) => {
+          asked.push(path);
+          return Promise.resolve(null);
+        },
+      },
+    });
+    assertEquals(user, "LocalSystem");
+    assertStringIncludes(warnings[0], "run code as SYSTEM");
+    assertEquals(asked.includes("/usr/local/bin/swamp"), true);
+  });
+});
+
+Deno.test("enableHostDaemon: a Windows service refuses a dir another user can change, in Windows terms", async () => {
+  await withFixture(async (f) => {
+    const message = await refused(
+      f,
+      f.enable({
+        mode: "daemon",
+        os: "windows",
+        adminOnlyPaths: {
+          findShared: () => Promise.resolve(null),
+          findSharedInside: (path) =>
+            Promise.resolve(
+              path === resolve(f.home)
+                ? { path, reason: "can be changed by S-1-5-11" }
+                : null,
+            ),
+        },
+      }),
+    );
+    assertStringIncludes(message, "runs as LocalSystem");
+    assertStringIncludes(message, "can be changed by S-1-5-11");
+    assertStringIncludes(message, "per-user sign-in task");
+    assertEquals(message.includes("sudo"), false);
+    assertEquals(f.scheduler.events, []);
+  });
+});
+
+Deno.test("enableHostDaemon: a refusal to run both kinds on Windows comes before anything is stopped or made", async () => {
+  await withFixture(async (f) => {
+    await assertRejects(
+      () =>
+        f.enable({
+          scheduler: {
+            ...f.scheduler,
+            enable: (config) => f.scheduler.enable(config),
+            disable: () => f.scheduler.disable(),
+            assertCanEnable: () =>
+              Promise.reject(new UserError("already a sign-in task")),
+          },
+        }),
+      UserError,
+      "already a sign-in task",
+    );
+    assertEquals(f.scheduler.events, []);
+    await assertRejects(() => Deno.stat(f.hostYaml), Deno.errors.NotFound);
+  });
+});
+
 Deno.test("enableHostDaemon: a user service never asks who owns the dirs", async () => {
   await withFixture(async (f) => {
     await f.enable({ lstat: () => Promise.reject(new Error("asked")) });

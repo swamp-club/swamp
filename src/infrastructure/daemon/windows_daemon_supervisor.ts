@@ -280,7 +280,8 @@ export interface FileSupervisorPrimitives {
   listenForStop(handler: () => void): (() => void) | undefined;
   requestStop(pid: number): boolean;
   kill(pid: number): void;
-  readonly parentPid: number;
+  /** the task's conhost; a service's parent is services.exe, so it has none to watch */
+  readonly parentPid?: number;
 }
 
 /**
@@ -297,7 +298,10 @@ export async function fileSupervisorDeps(
   // requests left by an earlier run are not meant for this one
   await takeFile(paths.stopRequestPath);
   await takeFile(paths.restartRequestPath);
-  const parentStart = primitives.processStart(primitives.parentPid);
+  const parentPid = primitives.parentPid;
+  const parentStart = parentPid === undefined
+    ? undefined
+    : primitives.processStart(parentPid);
   // the spec was read just before this, so one already gone counts as removed
   let startedSpec = await specStamp(paths.specPath);
 
@@ -353,12 +357,8 @@ export async function fileSupervisorDeps(
           requests.stop("The daemon's spec was removed or replaced");
         }
         if (
-          parentStart !== undefined &&
-          !isRecordedProcess(
-            primitives.processStart,
-            primitives.parentPid,
-            parentStart,
-          )
+          parentPid !== undefined && parentStart !== undefined &&
+          !isRecordedProcess(primitives.processStart, parentPid, parentStart)
         ) {
           requests.stop("The task's console ended");
         }

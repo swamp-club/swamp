@@ -22,9 +22,15 @@ import { UserError } from "../../domain/errors.ts";
 import {
   createHostServiceScheduler,
   createServiceScheduler,
+  otherKindAfterDisable,
   resolveServiceMode,
+  windowsModeForOwner,
 } from "./service_scheduler_factory.ts";
 import { WindowsTaskServiceScheduler } from "./windows_task_service_scheduler.ts";
+import {
+  WindowsExclusiveScheduler,
+  WindowsServiceScheduler,
+} from "./windows_service_scheduler.ts";
 
 Deno.test("resolveServiceMode: returns agent when user flag is true", async () => {
   const mode = await resolveServiceMode({ user: true });
@@ -41,14 +47,51 @@ Deno.test("resolveServiceMode: returns agent when options are undefined", async 
   assertEquals(typeof mode, "string");
 });
 
-Deno.test("createServiceScheduler: windows returns the scheduled task scheduler for serve and serve host", async () => {
-  assertInstanceOf(
-    await createServiceScheduler({ os: "windows" }),
-    WindowsTaskServiceScheduler,
+Deno.test("createServiceScheduler: windows installs the sign-in task per user and the service system-wide, for serve and serve host", async () => {
+  for (const create of [createServiceScheduler, createHostServiceScheduler]) {
+    const user = await create({ os: "windows", mode: "agent" });
+    assertInstanceOf(user, WindowsExclusiveScheduler);
+    assertInstanceOf(user.primary, WindowsTaskServiceScheduler);
+    const system = await create({ os: "windows", mode: "daemon" });
+    assertInstanceOf(system, WindowsExclusiveScheduler);
+    assertInstanceOf(system.primary, WindowsServiceScheduler);
+  }
+});
+
+Deno.test("windowsModeForOwner: an administrator-owned binary is system-wide, the user's own is per-user", () => {
+  const user = "S-1-5-21-1-2-3-1001";
+  assertEquals(windowsModeForOwner("S-1-5-32-544", user), "daemon");
+  assertEquals(windowsModeForOwner("S-1-5-18", user), "daemon");
+  assertEquals(
+    windowsModeForOwner(
+      "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+      user,
+    ),
+    "daemon",
   );
-  assertInstanceOf(
-    await createHostServiceScheduler({ os: "windows" }),
-    WindowsTaskServiceScheduler,
+  assertEquals(windowsModeForOwner(user, user), "agent");
+  assertEquals(windowsModeForOwner("S-1-5-21-1-2-3-1002", user), "foreign");
+});
+
+Deno.test("otherKindAfterDisable: names the other kind on Windows only", async () => {
+  const scheduler = {
+    status: () => Promise.resolve({ alsoInstalledAs: "user" as const }),
+  };
+  assertEquals(
+    await otherKindAfterDisable(scheduler, "swamp serve daemon", "windows"),
+    { as: "user", command: "swamp serve daemon" },
+  );
+  assertEquals(
+    await otherKindAfterDisable(scheduler, "swamp serve daemon", "linux"),
+    undefined,
+  );
+  assertEquals(
+    await otherKindAfterDisable(
+      { status: () => Promise.reject(new Error("x")) },
+      "swamp serve daemon",
+      "windows",
+    ),
+    undefined,
   );
 });
 

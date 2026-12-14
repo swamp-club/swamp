@@ -25,6 +25,8 @@ import { SystemdWorkerScheduler } from "./systemd_worker_scheduler.ts";
 import { UnsupportedPlatformWorkerScheduler } from "./unsupported_platform_worker_scheduler.ts";
 import { hasSystemctl } from "./has_systemctl.ts";
 import { WindowsTaskWorkerScheduler } from "./windows_task_worker_scheduler.ts";
+import { WindowsServiceWorkerScheduler } from "./windows_service_worker_scheduler.ts";
+import { WindowsExclusiveScheduler } from "./windows_service_scheduler.ts";
 
 export interface WorkerDaemonSchedulerOptions {
   mode?: LaunchdMode;
@@ -48,8 +50,21 @@ export async function createWorkerDaemonScheduler(
           "If you need support for your init system, please file a feature request:\n\n" +
           "  swamp issue feature",
       );
-    case "windows":
-      return new WindowsTaskWorkerScheduler();
+    case "windows": {
+      const signInTask = new WindowsTaskWorkerScheduler();
+      const service = new WindowsServiceWorkerScheduler();
+      return mode === "daemon"
+        ? new WindowsExclusiveScheduler("swamp worker daemon", service, {
+          kind: "user",
+          status: () => signInTask.status(),
+          disableCommand: "swamp worker daemon disable --user",
+        })
+        : new WindowsExclusiveScheduler("swamp worker daemon", signInTask, {
+          kind: "system",
+          status: () => service.status(),
+          disableCommand: "swamp worker daemon disable from an elevated shell",
+        });
+    }
     default:
       return new UnsupportedPlatformWorkerScheduler(os);
   }

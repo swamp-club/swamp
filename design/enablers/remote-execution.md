@@ -1554,8 +1554,8 @@ dispatch response reached the orchestrator, and a worker process that exits
 straight after closing cannot lose it. The orchestrator ignores the repeat. The
 gateway removes a draining worker on disconnect with no grace window. A drain
 has no limit of its own: a worker daemon's service manager ends it, systemd
-after 300 s, launchd after 60 s and the Windows daemon supervisor after
-300 s (see **Daemon units** in
+after 300 s, launchd after 60 s and the Windows daemon supervisor, as a
+sign-in task or a service, after 300 s (see **Daemon units** in
 [serve](../primitives/serve.md)).
 
 ## Shipping extension code

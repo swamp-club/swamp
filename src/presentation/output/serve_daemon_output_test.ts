@@ -27,12 +27,17 @@ import {
   renderDaemonEnabled,
   renderDaemonStatus,
   renderHostDaemonEnabled,
+  serviceModeLabel,
   userServiceStartLine,
 } from "./serve_daemon_output.ts";
 
+// a renderer prints the labels of the platform it runs on
+const SYSTEM_LABEL = serviceModeLabel("system");
+const USER_LABEL = serviceModeLabel("user");
+
 // a renderer prints the start line of the platform it runs on
 const START_AT_BOOT = Deno.build.os === "windows"
-  ? "starting at boot is not available on Windows yet"
+  ? "to start at boot, install swamp for all users"
   : "loginctl enable-linger";
 
 function captureLogs(run: () => void): string {
@@ -72,7 +77,7 @@ Deno.test("renderDaemonEnabled: log mode prints each warning after the enabled l
       renderDaemonEnabled("log", "system", ["first warning", "second warning"])
     ),
   );
-  const enabledAt = output.indexOf("Daemon enabled as system service");
+  const enabledAt = output.indexOf(`Daemon enabled as ${SYSTEM_LABEL}`);
   assert(enabledAt >= 0);
   assert(output.indexOf("⚠ first warning") > enabledAt);
   assert(output.indexOf("⚠ second warning") > output.indexOf("first warning"));
@@ -86,7 +91,7 @@ Deno.test("renderDaemonEnabled: log mode prints no warning line when there are n
 Deno.test("renderDaemonEnabled: log mode user service says runs while logged in", () => {
   const output = captureLogs(() => renderDaemonEnabled("log", "user"));
   const stripped = stripAnsiCode(output);
-  assertStringIncludes(stripped, "Daemon enabled as user service");
+  assertStringIncludes(stripped, `Daemon enabled as ${USER_LABEL}`);
   assertStringIncludes(stripped, "runs while you are logged in");
   assertFalse(stripped.includes("starts automatically at boot"));
 });
@@ -100,7 +105,7 @@ Deno.test("renderDaemonEnabled: log mode user service shows boot hint", () => {
 Deno.test("renderDaemonEnabled: log mode system service says starts at boot", () => {
   const output = captureLogs(() => renderDaemonEnabled("log", "system"));
   const stripped = stripAnsiCode(output);
-  assertStringIncludes(stripped, "Daemon enabled as system service");
+  assertStringIncludes(stripped, `Daemon enabled as ${SYSTEM_LABEL}`);
   assertStringIncludes(stripped, "starts automatically at boot");
   assertFalse(stripped.includes("runs while you are logged in"));
 });
@@ -121,7 +126,7 @@ Deno.test("renderDaemonDisabled: log mode mentions disabled", () => {
   const output = captureLogs(() => renderDaemonDisabled("log", "system"));
   const stripped = stripAnsiCode(output);
   assertStringIncludes(stripped, "Daemon disabled");
-  assertStringIncludes(stripped, "system service");
+  assertStringIncludes(stripped, SYSTEM_LABEL);
 });
 
 Deno.test("renderDaemonStatus: json mode outputs full status with service mode", () => {
@@ -141,7 +146,7 @@ Deno.test("renderDaemonStatus: log mode shows not configured when disabled", () 
   const output = captureLogs(() => renderDaemonStatus(status, "log", "user"));
   const stripped = stripAnsiCode(output);
   assertStringIncludes(stripped, "not configured");
-  assertStringIncludes(stripped, "user service");
+  assertStringIncludes(stripped, USER_LABEL);
 });
 
 Deno.test("renderDaemonStatus: log mode user service shows startup on login", () => {
@@ -168,7 +173,7 @@ Deno.test("renderDaemonStatus: log mode shows running when enabled and running",
   const stripped = stripAnsiCode(output);
   assertStringIncludes(stripped, "running");
   assertStringIncludes(stripped, "5678");
-  assertStringIncludes(stripped, "system service");
+  assertStringIncludes(stripped, SYSTEM_LABEL);
 });
 
 Deno.test("renderDaemonStatus: log mode shows stopped when enabled but not running", () => {
@@ -230,7 +235,7 @@ Deno.test("renderHostDaemonEnabled: log mode names whose workspaces a system-wid
   const output = stripAnsiCode(
     captureLogs(() => renderHostDaemonEnabled(hostEnabled, "log")),
   );
-  assertStringIncludes(output, "Host daemon enabled as system service");
+  assertStringIncludes(output, `Host daemon enabled as ${SYSTEM_LABEL}`);
   assertStringIncludes(output, "root's workspaces");
   assertStringIncludes(
     output,
@@ -286,10 +291,60 @@ Deno.test("renderDaemonDisabled: log mode names the host daemon", () => {
   assertStringIncludes(output, "Host daemon disabled");
 });
 
-Deno.test("userServiceStartLine: Windows says the daemon starts at sign-in and has no start at boot", () => {
+Deno.test("userServiceStartLine: Windows says the daemon starts at sign-in and how to start it at boot", () => {
   const line = userServiceStartLine("loginctl enable-linger", "windows");
   assertStringIncludes(line, "Starts when you sign in to Windows");
+  assertStringIncludes(line, "install swamp for all users");
   assertFalse(line.includes("loginctl"));
+});
+
+Deno.test("serviceModeLabel: names the Windows sign-in task and service", () => {
+  assertEquals(serviceModeLabel("user", "windows"), "per-user sign-in task");
+  assertEquals(
+    serviceModeLabel("system", "windows"),
+    "system-wide Windows service",
+  );
+  assertEquals(serviceModeLabel("system", "linux"), "system service");
+});
+
+Deno.test("renderDaemonStatus: names the other kind of the same daemon left installed", () => {
+  const output = captureLogs(() =>
+    renderDaemonStatus(
+      { enabled: true, running: true, alsoInstalledAs: "user" },
+      "log",
+      "system",
+    )
+  );
+  assertStringIncludes(
+    output,
+    "Also installed as a per-user sign-in task; see it with swamp serve daemon status --user",
+  );
+});
+
+Deno.test("renderDaemonStatus: a host's enable --user still yields its status command", () => {
+  const output = captureLogs(() =>
+    renderDaemonStatus(
+      { enabled: false, running: false, alsoInstalledAs: "system" },
+      "log",
+      "user",
+      "swamp serve host daemon enable --user",
+    )
+  );
+  assertStringIncludes(output, "see it with swamp serve host daemon status");
+});
+
+Deno.test("renderDaemonDisabled: json carries the other kind left installed", () => {
+  const output = captureLogs(() =>
+    renderDaemonDisabled("json", "system", "Daemon", {
+      as: "user",
+      command: "swamp serve daemon",
+    })
+  );
+  assertEquals(JSON.parse(output), {
+    enabled: false,
+    serviceMode: "system",
+    alsoInstalledAs: "user",
+  });
 });
 
 Deno.test("userServiceStartLine: elsewhere it gives the boot hint", () => {
@@ -299,4 +354,29 @@ Deno.test("userServiceStartLine: elsewhere it gives the boot hint", () => {
       "  To start at boot: loginctl enable-linger",
     );
   }
+});
+
+Deno.test("renderHostDaemonEnabled: a Windows service names the account it runs as, not whose workspaces", () => {
+  const data: HostDaemonEnabledData = {
+    serviceMode: "system",
+    user: "LocalSystem",
+    configFile: "C:\\Users\\a\\.config\\swamp\\host.yaml",
+    configCreated: false,
+    configDir: "C:\\Users\\a\\.config\\swamp",
+    dataDir: "C:\\Users\\a\\.swamp",
+    path: null,
+    apiKeyFile: null,
+    warnings: [],
+  };
+  const windows = stripAnsiCode(
+    captureLogs(() => renderHostDaemonEnabled(data, "log", "windows")),
+  );
+  assertStringIncludes(windows, "Runs as:    LocalSystem");
+  assertFalse(windows.includes("LocalSystem's workspaces"));
+  const linux = stripAnsiCode(
+    captureLogs(() =>
+      renderHostDaemonEnabled({ ...data, user: "root" }, "log", "linux")
+    ),
+  );
+  assertStringIncludes(linux, "Serves:     root's workspaces");
 });

@@ -24,8 +24,34 @@ import type { OutputMode } from "./output.ts";
 
 export type ServiceMode = "user" | "system";
 
-export function serviceModeLabel(serviceMode: ServiceMode): string {
+export function serviceModeLabel(
+  serviceMode: ServiceMode,
+  os: typeof Deno.build.os = Deno.build.os,
+): string {
+  if (os === "windows") {
+    return serviceMode === "user"
+      ? "per-user sign-in task"
+      : "system-wide Windows service";
+  }
   return serviceMode === "user" ? "user service" : "system service";
+}
+
+/** on Windows, a sign-in task and a service of one daemon can both be left installed */
+export function alsoInstalledLine(
+  alsoInstalledAs: ServiceMode,
+  command: string,
+): string {
+  return alsoInstalledAs === "user"
+    ? `Also installed as a per-user sign-in task; see it with ${command} status --user`
+    : `Also installed as a system-wide Windows service; see it with ${command} status`;
+}
+
+export function writeAlsoInstalled(
+  alsoInstalledAs: ServiceMode | undefined,
+  command: string,
+): void {
+  if (alsoInstalledAs === undefined) return;
+  writeOutput(`${yellow("⚠")} ${alsoInstalledLine(alsoInstalledAs, command)}`);
 }
 
 export function toServiceMode(launchdMode: "agent" | "daemon"): ServiceMode {
@@ -58,13 +84,13 @@ const BOOT_HINT =
 // a system-wide host serves root's workspaces, so sudo is no way to start this user's at boot
 const HOST_BOOT_HINT = "loginctl enable-linger $USER (Linux)";
 
-/** a per-user Windows task has no way to start before sign-in until the system-wide service exists */
+/** Windows picks the system-wide service from who owns the binary, so starting at boot needs an install for all users */
 export function userServiceStartLine(
   bootHint: string,
   os: typeof Deno.build.os = Deno.build.os,
 ): string {
   return os === "windows"
-    ? "  Starts when you sign in to Windows; starting at boot is not available on Windows yet"
+    ? "  Starts when you sign in to Windows; to start at boot, install swamp for all users (install.ps1 from an elevated shell) and run enable from an elevated shell"
     : `  To start at boot: ${bootHint}`;
 }
 
@@ -113,6 +139,7 @@ export interface HostDaemonEnabledData {
 export function renderHostDaemonEnabled(
   data: HostDaemonEnabledData,
   mode: OutputMode,
+  os: typeof Deno.build.os = Deno.build.os,
 ): void {
   if (mode === "json") {
     // deno-lint-ignore no-console
@@ -125,7 +152,10 @@ export function renderHostDaemonEnabled(
       data.configCreated ? " (created with the defaults)" : ""
     }`,
   );
-  if (data.user !== null) {
+  // a Windows service keeps the enabling admin's dirs, so it serves theirs, not LocalSystem's
+  if (data.user !== null && os === "windows") {
+    writeOutput(`${dim("Runs as:")}    ${data.user}`);
+  } else if (data.user !== null) {
     writeOutput(`${dim("Serves:")}     ${data.user}'s workspaces`);
   }
   writeOutput(`${dim("Config dir:")} ${data.configDir}`);
@@ -143,12 +173,19 @@ export function renderDaemonDisabled(
   mode: OutputMode,
   serviceMode: ServiceMode,
   name = "Daemon",
+  alsoInstalled?: { readonly as: ServiceMode; readonly command: string },
 ): void {
   if (mode === "json") {
     // deno-lint-ignore no-console
     console.log(
       JSON.stringify(
-        { enabled: false, serviceMode },
+        {
+          enabled: false,
+          serviceMode,
+          ...(alsoInstalled === undefined
+            ? {}
+            : { alsoInstalledAs: alsoInstalled.as }),
+        },
         null,
         2,
       ),
@@ -158,6 +195,7 @@ export function renderDaemonDisabled(
     writeOutput(
       `${green("✓")} ${name} disabled — ${label} definition removed`,
     );
+    writeAlsoInstalled(alsoInstalled?.as, alsoInstalled?.command ?? "");
   }
 }
 
@@ -174,6 +212,7 @@ export function renderDaemonStatus(
   }
 
   const label = serviceModeLabel(serviceMode);
+  const statusCommand = enableCommand.replace(/ enable( .*)?$/, "");
 
   if (status.leftover) {
     writeOutput(
@@ -185,6 +224,7 @@ export function renderDaemonStatus(
           : "the service manager still holds it"
       }`,
     );
+    writeAlsoInstalled(status.alsoInstalledAs, statusCommand);
     return;
   }
 
@@ -195,6 +235,7 @@ export function renderDaemonStatus(
     writeOutput(
       `${dim("Run")} ${bold(enableCommand)} ${dim("to set up the daemon")}`,
     );
+    writeAlsoInstalled(status.alsoInstalledAs, statusCommand);
     return;
   }
 
@@ -216,4 +257,5 @@ export function renderDaemonStatus(
   if (status.logPath) {
     writeOutput(`${dim("Logs:")}    ${status.logPath}`);
   }
+  writeAlsoInstalled(status.alsoInstalledAs, statusCommand);
 }

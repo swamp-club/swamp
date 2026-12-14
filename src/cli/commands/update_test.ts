@@ -336,7 +336,7 @@ Deno.test("daemonRestartTargets: asks for the worker, serve and serve host sched
         asked.push(`host:${m}`);
         return Promise.resolve({ restart: () => Promise.resolve("restarted") });
       },
-    });
+    }, "linux");
     assertEquals(targets.map((t) => t.name), ["worker", "serve", "serve host"]);
     assertEquals(await (await targets[0].scheduler()).restart(), "restarted");
     assertEquals(await (await targets[1].scheduler()).restart(), "not_running");
@@ -364,4 +364,62 @@ Deno.test("daemonRestartTargets: a platform without daemon support reads as not 
   });
   assertEquals(await (await worker.scheduler()).restart(), "not_installed");
   await assertRejects(() => serve.scheduler(), Error, "systemctl crashed");
+});
+
+Deno.test("daemonRestartTargets: on Windows also restarts the system-wide services, when the update is elevated", async () => {
+  const asked: string[] = [];
+  const factory = (name: string) => (m: LaunchdMode) => {
+    asked.push(`${name}:${m}`);
+    return Promise.resolve({
+      restart: () => Promise.resolve("restarted" as const),
+    });
+  };
+  const factories = {
+    worker: factory("worker"),
+    serve: factory("serve"),
+    host: factory("host"),
+  };
+  const elevated = daemonRestartTargets(
+    "agent",
+    factories,
+    "windows",
+    () => true,
+  );
+  assertEquals(elevated.map((t) => t.name), [
+    "worker",
+    "serve",
+    "serve host",
+    "worker service",
+    "serve service",
+    "serve host service",
+  ]);
+  for (const target of elevated) {
+    assertEquals(await (await target.scheduler()).restart(), "restarted");
+  }
+  assertEquals(asked.filter((a) => a.endsWith(":daemon")), [
+    "worker:daemon",
+    "serve:daemon",
+    "host:daemon",
+  ]);
+});
+
+Deno.test("daemonRestartTargets: a non-elevated update on Windows skips the services quietly", async () => {
+  const asked: string[] = [];
+  const factory = (m: LaunchdMode) => {
+    asked.push(m);
+    return Promise.resolve({
+      restart: () => Promise.resolve("restarted" as const),
+    });
+  };
+  const targets = daemonRestartTargets(
+    "agent",
+    { worker: factory, serve: factory, host: factory },
+    "windows",
+    () => false,
+  );
+  const services = targets.slice(3);
+  for (const target of services) {
+    assertEquals(await (await target.scheduler()).restart(), "not_installed");
+  }
+  assertEquals(asked.includes("daemon"), false);
 });

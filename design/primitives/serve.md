@@ -2706,9 +2706,15 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   user is logged in. To start a user service at boot, enable systemd lingering
   (`loginctl enable-linger $USER`) or install system-wide.
 
-  **Windows:** serve, serve host and worker daemons are always per-user; a
-  system-wide Windows service is not built yet (swamp-club#5610). Enable
-  registers a scheduled task with no trigger, `swamp-<daemon>-<user SID>`
+  **Windows:** serve, serve host and worker daemons are a per-user sign-in
+  task or a system-wide service, chosen like the other platforms by who owns
+  the binary: SYSTEM, Administrators or TrustedInstaller means the service
+  (install.ps1 run elevated), the current user means the task, and anyone
+  else is refused; `--user` always means the task. One kind of a daemon is
+  installed at a time: enable refuses while the other kind is, and status
+  names it. The system-wide service is described after the task.
+
+  The per-user enable registers a scheduled task with no trigger, `swamp-<daemon>-<user SID>`
   (`InteractiveToken`, `LeastPrivilege`, `ExecutionTimeLimit PT0S`), and a
   `swamp-<daemon>` value in the user's `HKCU\…\Run` key that starts it through
   a headless `conhost.exe` at sign-in, then starts it; a step Windows refuses
@@ -2756,6 +2762,42 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   daemon. Sign-out and shutdown end the session's processes without a drain;
   serve's crash recovery covers the runs they cut off. SIGHUP reload does not
   exist on Windows: use `swamp serve reload --server`.
+
+  The system-wide enable, from an elevated shell, registers the service
+  `swamp-<daemon>` with the Service Control Manager
+  (`src/infrastructure/daemon/windows_scm.ts`, through FFI to advapi32):
+  LocalSystem, automatic delayed start, so it runs at boot with no one signed
+  in, a couple of minutes after the automatic services; restart 10 s after a
+  failure three times, reset after a day; and a preshutdown timeout of the
+  stop timeout plus 10 s, so shutdown drains it. Its security descriptor gives
+  control to SYSTEM and Administrators and only query to signed-in users. The
+  image path runs `swamp daemon-supervisor --service <daemon> <spec>`: the same
+  supervisor, which hands the SCM its control handler, reports RUNNING once it
+  has recorded itself, maps STOP and PRESHUTDOWN to its stop and user control
+  128 to a child restart, and reports STOP_PENDING with a checkpoint each
+  second while it drains. It writes nothing to stdio. Run outside the SCM it
+  refuses. Because the service runs the binary as LocalSystem, enable refuses
+  a binary that anyone but SYSTEM, Administrators or TrustedInstaller owns or
+  could replace, checked on the binary and every folder above it from their
+  security descriptors (`windows_binary_trust.ts`), and serve's enable warns
+  when anyone signed in can write to the repository, whose behaviors,
+  extensions and workflows the service runs as SYSTEM. The host's enable keeps
+  its root-only rule, read from security descriptors rather than mode bits
+  (`windows_admin_only_paths.ts`): the binary, data and config dirs, state
+  dir, root and every registered workspace, and the folders above them, may be
+  changed only by SYSTEM, Administrators, TrustedInstaller and the enabling
+  admin, whose own dirs the service keeps. It checks first whether the other
+  kind is installed, before it stops anything. The spec, pid record,
+  log and request files live in `%ProgramData%\swamp\daemons\<daemon>\`,
+  and a system worker's cache in `%ProgramData%\swamp\worker-cache`. Each
+  level is refused if it is a link or another account owns it, then locked to
+  SYSTEM and Administrators with `icacls` and read back
+  (`windows_service_files.ts`); enable recreates the daemon folder so nothing
+  planted there survives, and keeps the worker cache. Disable sends STOP, waits
+  the stop timeout plus 10 s, ends the supervisor if it is still there, and
+  deletes the service. A restart sends control 128, and the supervisor itself
+  moves to a new binary at the next service start. The update restarts both
+  kinds on Windows, the services only when it runs elevated.
 - **Dashboard.** The same bundle also runs with no serve, on local repos: see
   [local dashboard](../surfaces/local-dashboard.md). Serve never sends its
   `local` flag, so everything below is unchanged by it.

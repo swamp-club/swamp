@@ -41,12 +41,53 @@ import {
   type WindowsTaskJob,
   WindowsTaskServiceScheduler,
 } from "./windows_task_service_scheduler.ts";
+import {
+  WindowsExclusiveScheduler,
+  WindowsServiceScheduler,
+} from "./windows_service_scheduler.ts";
+import { isTrustedOwner, parseSddl } from "./windows_binary_trust.ts";
+import { readOwnerAndDaclSddl } from "./windows_security.ts";
+import { currentUserSid } from "./schtasks.ts";
+
+/** the Windows counterpart of the Unix ownership rule: an administrator-owned install is system-wide */
+export function windowsModeForOwner(
+  ownerSid: string | undefined,
+  userSid: string,
+): LaunchdMode | "foreign" {
+  if (isTrustedOwner(ownerSid)) return "daemon";
+  return ownerSid === userSid ? "agent" : "foreign";
+}
+
+async function resolveWindowsServiceMode(): Promise<LaunchdMode> {
+  let owner: string | undefined;
+  try {
+    owner = parseSddl(readOwnerAndDaclSddl(Deno.execPath())).owner;
+  } catch {
+    return "agent";
+  }
+  const result = windowsModeForOwner(owner, await currentUserSid());
+  if (result === "foreign") {
+    throw markErrorPaths(
+      new UserError(
+        `The swamp binary at ${Deno.execPath()} is owned by ${owner}, ` +
+          `not your account, Administrators or SYSTEM.\n` +
+          `Reinstall swamp for yourself (install.ps1 from a normal shell) or ` +
+          `for all users (install.ps1 from an elevated shell), or pass --user.`,
+      ),
+      [Deno.execPath()],
+    );
+  }
+  return result;
+}
 
 export async function resolveServiceMode(
-  options?: { user?: boolean },
+  options?: { user?: boolean; os?: typeof Deno.build.os },
 ): Promise<LaunchdMode> {
   if (options?.user) {
     return "agent";
+  }
+  if ((options?.os ?? Deno.build.os) === "windows") {
+    return await resolveWindowsServiceMode();
   }
 
   let currentUid: number | null = null;
@@ -125,12 +166,48 @@ async function createScheduler<C>(
           "If you need support for your init system, please file a feature request:\n\n" +
           "  swamp issue feature",
       );
-    // a per-user task started at sign-in; the system-wide Windows service is not built yet
     case "windows":
-      return new WindowsTaskServiceScheduler(task);
+      return windowsScheduler(command, task, mode);
     default:
       throw new UserError(
         `${command} is not yet supported on ${os}`,
       );
+  }
+}
+
+function windowsScheduler<C>(
+  command: string,
+  task: WindowsTaskJob<C>,
+  mode: LaunchdMode,
+): ServiceScheduler<C> {
+  const signInTask = new WindowsTaskServiceScheduler(task);
+  const service = new WindowsServiceScheduler(task);
+  return mode === "daemon"
+    ? new WindowsExclusiveScheduler(command, service, {
+      kind: "user",
+      status: () => signInTask.status(),
+      disableCommand: `${command} disable --user`,
+    })
+    : new WindowsExclusiveScheduler(command, signInTask, {
+      kind: "system",
+      status: () => service.status(),
+      disableCommand: `${command} disable from an elevated shell`,
+    });
+}
+
+/** on Windows, the other kind of the same daemon still installed after a disable, for the output to name */
+export async function otherKindAfterDisable(
+  scheduler: { status(): Promise<{ alsoInstalledAs?: "user" | "system" }> },
+  command: string,
+  os: typeof Deno.build.os = Deno.build.os,
+): Promise<{ as: "user" | "system"; command: string } | undefined> {
+  if (os !== "windows") return undefined;
+  try {
+    const { alsoInstalledAs } = await scheduler.status();
+    return alsoInstalledAs === undefined
+      ? undefined
+      : { as: alsoInstalledAs, command };
+  } catch {
+    return undefined;
   }
 }

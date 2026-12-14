@@ -25,6 +25,7 @@ import {
   type ServiceMode,
   serviceModeLabel,
   userServiceStartLine,
+  writeAlsoInstalled,
 } from "./serve_daemon_output.ts";
 
 /**
@@ -84,12 +85,17 @@ export function renderWorkerDaemonEnabled(
 export function renderWorkerDaemonDisabled(
   mode: OutputMode,
   serviceMode: ServiceMode,
+  alsoInstalledAs?: ServiceMode,
 ): void {
   if (mode === "json") {
     // deno-lint-ignore no-console
     console.log(
       JSON.stringify(
-        { enabled: false, serviceMode },
+        {
+          enabled: false,
+          serviceMode,
+          ...(alsoInstalledAs === undefined ? {} : { alsoInstalledAs }),
+        },
         null,
         2,
       ),
@@ -99,8 +105,11 @@ export function renderWorkerDaemonDisabled(
     writeOutput(
       `${green("✓")} Worker daemon disabled — ${label} definition removed`,
     );
+    writeAlsoInstalled(alsoInstalledAs, WORKER_DAEMON_COMMAND);
   }
 }
+
+const WORKER_DAEMON_COMMAND = "swamp worker daemon";
 
 export function renderWorkerDaemonStatus(
   status: WorkerDaemonStatus,
@@ -128,6 +137,7 @@ export function renderWorkerDaemonStatus(
         dim("to stop it")
       }`,
     );
+    writeAlsoInstalled(status.alsoInstalledAs, WORKER_DAEMON_COMMAND);
     return;
   }
 
@@ -144,6 +154,7 @@ export function renderWorkerDaemonStatus(
         dim("to set up the daemon")
       }`,
     );
+    writeAlsoInstalled(status.alsoInstalledAs, WORKER_DAEMON_COMMAND);
     return;
   }
 
@@ -162,4 +173,5 @@ export function renderWorkerDaemonStatus(
   if (status.logPath) {
     writeOutput(`${dim("Logs:")}    ${status.logPath}`);
   }
+  writeAlsoInstalled(status.alsoInstalledAs, WORKER_DAEMON_COMMAND);
 }

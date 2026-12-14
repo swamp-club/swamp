@@ -151,19 +151,34 @@ PowerShell walkthrough.
 ### Windows daemons
 
 `swamp serve daemon`, `serve host daemon` and `worker daemon` on Windows are
-per-user: a scheduled task `swamp-<daemon>-<user SID>` that the user's Run key
-entry `swamp-<daemon>` starts at sign-in. Nothing runs before someone signs in
-and there is no start at boot yet.
+either per-user or system-wide, by who owns the swamp binary:
+
+- **Per-user** (a binary in the user's profile, or `--user`): a scheduled task
+  `swamp-<daemon>-<user SID>` that the user's Run key entry `swamp-<daemon>`
+  starts at sign-in. Nothing runs before someone signs in.
+- **System-wide** (swamp installed for all users by install.ps1 from an elevated
+  shell): a Windows service `swamp-<daemon>` running as LocalSystem, started at
+  boot with no one signed in, a couple of minutes after the automatic services
+  (delayed start). Enable, disable and restart need an elevated shell; status
+  does not. Its files are in `%ProgramData%\swamp\daemons\<daemon>\`.
+- `enable` refuses while the other kind of the same daemon is installed, and
+  `status` names it; disable that one first.
+- A system-wide enable refused because the binary is not trusted: reinstall
+  swamp for all users so only administrators can change it; a binary in a user
+  folder cannot run as LocalSystem.
+- A service Windows is still deleting (an open Services console holds it): close
+  the console and run `enable` again.
 
 - `swamp <...> daemon status` prints the log path,
-  `%LOCALAPPDATA%\swamp\daemons\<daemon>\<daemon>.log`. Lines tagged
+  `%LOCALAPPDATA%\swamp\daemons\<daemon>\<daemon>.log` (per-user) or
+  `%ProgramData%\swamp\daemons\<daemon>\<daemon>.log` (service). Lines tagged
   `[supervisor]` record each start, exit, restart and stop; the rest is the
   daemon's own output.
 - Enabled but stopped after a sign-in: check that the user has not turned the
   `swamp-<daemon>` entry off in Settings → Apps → Startup, then sign out and in,
   or re-run `enable`.
-- Sign-out and shutdown end the daemon without a drain, and a later sign-in
-  starts it again. A daemon whose supervisor was killed stays stopped until the
-  next sign-in or `enable`.
+- Sign-out and shutdown end a per-user daemon without a drain, and a later
+  sign-in starts it again; a service drains at shutdown. A daemon whose
+  supervisor was killed stays stopped until the next sign-in or `enable`.
 
 For detailed walkthroughs of each tier, see [reference.md](reference.md).

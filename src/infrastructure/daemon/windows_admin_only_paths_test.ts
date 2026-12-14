@@ -1,0 +1,134 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  type AdminOnlyPathDeps,
+  WindowsAdminOnlyPaths,
+} from "./windows_admin_only_paths.ts";
+import {
+  DRIVE_ROOT_SDDL,
+  USER_FOLDER_UNDER_ROOT_SDDL,
+  USER_SID,
+} from "./windows_sddl_fixtures_test_helpers.ts";
+
+/** as Windows sets it on C:\Users and a profile, read from a Windows 11 VM */
+const USERS_SDDL = "O:SYG:SYD:PAI(A;OICIIO;GA;;;CO)(A;OICI;FA;;;SY)" +
+  "(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)(A;OICIIO;GXGR;;;BU)(A;OICI;0x1200a9;;;WD)";
+const PROFILE_SDDL =
+  `O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${USER_SID})`;
+const OWN_FILE_SDDL =
+  `O:${USER_SID}D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;${USER_SID})`;
+
+interface Entry {
+  sddl: string;
+  dir?: boolean;
+  link?: string;
+}
+
+function deps(entries: Record<string, Entry>): AdminOnlyPathDeps {
+  return {
+    userSid: USER_SID,
+    readSddl: (path) => {
+      const entry = entries[path];
+      if (entry === undefined) throw new Error(`missing ${path}`);
+      return entry.sddl;
+    },
+    isReparsePoint: (path) => entries[path]?.link !== undefined,
+    exists: (path) => Promise.resolve(path in entries),
+    entries: (folder) =>
+      Promise.resolve(
+        Object.entries(entries)
+          .filter(([path]) =>
+            path.startsWith(`${folder}\\`) &&
+            !path.slice(folder.length + 1).includes("\\")
+          )
+          .map(([path, entry]) => ({ path, isDirectory: entry.dir === true })),
+      ),
+    realPath: (path) => Promise.resolve(entries[path]?.link ?? path),
+  };
+}
+
+const PROFILE = {
+  "C:\\": { sddl: DRIVE_ROOT_SDDL, dir: true },
+  "C:\\Users": { sddl: USERS_SDDL, dir: true },
+  "C:\\Users\\admin": { sddl: PROFILE_SDDL, dir: true },
+  "C:\\Users\\admin\\.swamp": { sddl: OWN_FILE_SDDL, dir: true },
+  "C:\\Users\\admin\\.swamp\\host.yaml": { sddl: OWN_FILE_SDDL },
+};
+
+Deno.test("WindowsAdminOnlyPaths: the enabling admin's own profile is theirs alone", async () => {
+  const paths = new WindowsAdminOnlyPaths(deps(PROFILE));
+  assertEquals(await paths.findSharedInside("C:\\Users\\admin\\.swamp"), null);
+});
+
+Deno.test("WindowsAdminOnlyPaths: a folder under C:\\ that every signed-in user may change is shared", async () => {
+  const paths = new WindowsAdminOnlyPaths(deps({
+    "C:\\": { sddl: DRIVE_ROOT_SDDL, dir: true },
+    "C:\\repo": { sddl: USER_FOLDER_UNDER_ROOT_SDDL, dir: true },
+  }));
+  const shared = await paths.findShared("C:\\repo");
+  assertEquals(shared?.path, "C:\\repo");
+  assertStringIncludes(shared!.reason, "S-1-5-11");
+});
+
+Deno.test("WindowsAdminOnlyPaths: a file inside owned by another user is shared", async () => {
+  const paths = new WindowsAdminOnlyPaths(deps({
+    ...PROFILE,
+    "C:\\Users\\admin\\.swamp\\theirs": {
+      sddl: "O:S-1-5-21-1-2-3-1002D:AI(A;ID;FA;;;SY)",
+    },
+  }));
+  const shared = await paths.findSharedInside("C:\\Users\\admin\\.swamp");
+  assertEquals(shared?.path, "C:\\Users\\admin\\.swamp\\theirs");
+  assertStringIncludes(shared!.reason, "owned by S-1-5-21-1-2-3-1002");
+});
+
+Deno.test("WindowsAdminOnlyPaths: a link inside is judged by where it leads", async () => {
+  const paths = new WindowsAdminOnlyPaths(deps({
+    ...PROFILE,
+    "C:\\Users\\admin\\.swamp\\out": {
+      sddl: OWN_FILE_SDDL,
+      dir: true,
+      link: "C:\\open",
+    },
+    "C:\\open": { sddl: USER_FOLDER_UNDER_ROOT_SDDL, dir: true },
+  }));
+  const shared = await paths.findSharedInside("C:\\Users\\admin\\.swamp");
+  assertEquals(shared?.path, "C:\\open");
+});
+
+Deno.test("WindowsAdminOnlyPaths: a folder not made yet is judged by the folders above it", async () => {
+  const paths = new WindowsAdminOnlyPaths(deps(PROFILE));
+  assertEquals(
+    await paths.findShared("C:\\Users\\admin\\.swamp\\workspaces"),
+    null,
+  );
+});
+
+Deno.test("WindowsAdminOnlyPaths: a path whose permissions cannot be read is shared", async () => {
+  const paths = new WindowsAdminOnlyPaths({
+    ...deps(PROFILE),
+    readSddl: () => {
+      throw new Error("access denied");
+    },
+  });
+  const shared = await paths.findShared("C:\\Users\\admin\\.swamp");
+  assertEquals(shared?.reason, "cannot be checked");
+});
