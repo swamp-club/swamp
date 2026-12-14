@@ -33,10 +33,14 @@ Deno.test("loadingStatus: a slow read shows whole seconds elapsed", () => {
   });
 });
 
-Deno.test("loadingStatus: a dropped socket says so at once", () => {
-  assertEquals(loadingStatus(1_000, 1_000, false), {
+Deno.test("loadingStatus: a dropped socket says so once the grace period is over", () => {
+  assertEquals(loadingStatus(1_000, 1_000 + LOADING_GRACE_MS, false), {
     kind: "waiting-connection",
   });
+});
+
+Deno.test("loadingStatus: a socket still opening on page load shows nothing extra", () => {
+  assertEquals(loadingStatus(1_000, 1_500, false), { kind: "quiet" });
 });
 
 Deno.test("loadingStatus: a clock that steps backwards reads as no time elapsed", () => {

@@ -30,9 +30,10 @@ export function loadingStatus(
   now: number,
   connected: boolean,
 ): LoadingStatus {
+  const elapsed = Math.max(0, now - startedAt);
+  // the socket starts closed on every page load, so its wait gets the grace too
+  if (elapsed < LOADING_GRACE_MS) return { kind: "quiet" };
   // reads are refused while the socket is down and resent when it is back
   if (!connected) return { kind: "waiting-connection" };
-  const elapsed = Math.max(0, now - startedAt);
-  if (elapsed < LOADING_GRACE_MS) return { kind: "quiet" };
   return { kind: "slow", seconds: Math.floor(elapsed / 1000) };
 }

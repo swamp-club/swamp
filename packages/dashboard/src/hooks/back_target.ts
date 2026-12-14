@@ -52,11 +52,21 @@ export function pushInApp(path: string): void {
   history.pushState({ [IN_APP]: true }, "", path);
 }
 
-/** Puts back the scroll this history entry had when the reader left it. */
+/** Puts back, once, the scroll this history entry had when the reader left it. */
 export function restoreSavedScroll(): void {
-  const saved = savedScrollTop(browserHistory()?.state);
+  const history = browserHistory();
+  const saved = savedScrollTop(history?.state);
   const scroller = mainScroller();
-  if (saved !== null && scroller) scroller.scrollTop = saved;
+  const href = globalThis.location?.href;
+  if (!history || saved === null || !scroller || !href) return;
+  scroller.scrollTop = saved;
+  // a later reload of the same entry, such as a filter change, keeps its own scroll
+  history.replaceState(withoutScroll(history.state), "", href);
+}
+
+export function withoutScroll(state: unknown): Record<string, unknown> {
+  const { [SCROLL_TOP]: _dropped, ...rest } = stateRecord(state);
+  return rest;
 }
 
 export function savedScrollTop(state: unknown): number | null {

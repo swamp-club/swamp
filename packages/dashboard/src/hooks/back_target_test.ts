@@ -18,7 +18,12 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { backTarget, cameInApp, savedScrollTop } from "./back_target.ts";
+import {
+  backTarget,
+  cameInApp,
+  savedScrollTop,
+  withoutScroll,
+} from "./back_target.ts";
 
 const dataItem = {
   kind: "data" as const,
@@ -79,4 +84,11 @@ Deno.test("savedScrollTop: reads the scroll a page kept when the reader left it"
   assertEquals(savedScrollTop(null), null);
   assertEquals(savedScrollTop({ scrollTop: "840" }), null);
   assertEquals(savedScrollTop({ scrollTop: Number.NaN }), null);
+});
+
+Deno.test("withoutScroll: drops only the saved scroll, keeping the in-app marker", () => {
+  assertEquals(withoutScroll({ inApp: true, scrollTop: 840 }), {
+    inApp: true,
+  });
+  assertEquals(withoutScroll(null), {});
 });

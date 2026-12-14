@@ -492,6 +492,12 @@ interface ItemPageProps {
 
 function ItemPage(props: ItemPageProps) {
   const { title, kindLabel, item, error, loading } = props;
+  // a retry remounts the progress notice, so its elapsed time starts again
+  const [attempt, setAttempt] = useState(0);
+  const retry = () => {
+    setAttempt((n) => n + 1);
+    props.onRetry();
+  };
   useDocumentTitle(
     props.embedded ? null : documentTitle(title, props.context),
   );
@@ -540,8 +546,9 @@ function ItemPage(props: ItemPageProps) {
 
       {loading && !item && !error && (
         <LoadingProgress
+          key={attempt}
           subject={props.loadingSubject ?? `the saved ${kindLabel}`}
-          onRetry={props.onRetry}
+          onRetry={retry}
         />
       )}
 
