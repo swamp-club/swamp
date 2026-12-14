@@ -7,10 +7,10 @@
 # ADD --checksum needs BuildKit (docker buildx, or Docker 23+); the classic
 # builder is not supported. TARGETARCH picks the stage for the platform built.
 FROM scratch AS litestream-amd64
-ADD --checksum=sha256:d3687b9fd0f2e9426bbd3da828429ff3f1dfc5c9b74d54fdf028e4ee510e7dea https://github.com/benbjohnson/litestream/releases/download/v0.5.18/litestream-0.5.18-linux-x86_64.tar.gz /litestream.tar.gz
+ADD --checksum=sha256:4e1688865b0b3e064de9ca3c6b4145389c4835b05c416e584f034b9c3bf424f6 https://github.com/benbjohnson/litestream/releases/download/v0.5.20/litestream-0.5.20-linux-x86_64.tar.gz /litestream.tar.gz
 
 FROM scratch AS litestream-arm64
-ADD --checksum=sha256:922a09e6a7ac67f2095571894dc6382e94e1dd4cdd9674883ddf1a8e74ab982d https://github.com/benbjohnson/litestream/releases/download/v0.5.18/litestream-0.5.18-linux-arm64.tar.gz /litestream.tar.gz
+ADD --checksum=sha256:3d6161620c67fbaa040e17a3cc829216199ecb6b0e0773d77ea93b0c75230328 https://github.com/benbjohnson/litestream/releases/download/v0.5.20/litestream-0.5.20-linux-arm64.tar.gz /litestream.tar.gz
 
 FROM litestream-${TARGETARCH} AS litestream
 
