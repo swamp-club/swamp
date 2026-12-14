@@ -155,6 +155,7 @@ async function persistReportData(
   json: Record<string, unknown>,
   varySuffix?: string,
   modelName?: string,
+  methodName?: string,
 ): Promise<DataHandle[]> {
   const handles: DataHandle[] = [];
   const tags: Record<string, string> = {
@@ -163,6 +164,9 @@ async function persistReportData(
     reportScope: scope,
     ...(varySuffix ? { varySuffix } : {}),
     ...(modelName ? { modelName } : {}),
+    // every method of a behavior writes the same report name, so each version
+    // records which method wrote it
+    ...(scope === "method" && methodName ? { methodName } : {}),
   };
 
   const sanitized = sanitizeReportNameForData(reportName);
@@ -315,6 +319,9 @@ export async function executeReports(
   const modelName = context.scope === "workflow"
     ? context.workflowName
     : context.definition.name;
+  const reportMethodName = context.scope === "workflow"
+    ? undefined
+    : context.methodName;
 
   await promoteCandidateReports(registry, selection, modelTypeReports);
 
@@ -365,6 +372,7 @@ export async function executeReports(
           fallback.json,
           varySuffix,
           modelName,
+          reportMethodName,
         );
       } catch {
         // Best-effort — the failure event carries the message regardless.
@@ -445,6 +453,7 @@ export async function executeReports(
         result.json,
         varySuffix,
         modelName,
+        reportMethodName,
       );
 
       events?.onReportCompleted(
@@ -487,6 +496,7 @@ export async function executeReports(
           fallback.json,
           varySuffix,
           modelName,
+          reportMethodName,
         );
       } catch {
         // Best-effort — don't mask the original report error.

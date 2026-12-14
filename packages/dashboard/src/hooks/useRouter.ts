@@ -23,12 +23,12 @@ import {
   buildPath,
   type DetailView,
   legacyRedirectPath,
-  parentOf,
   parseRoute,
   type RouteState,
   viewForDetail,
 } from "../routes.ts";
 import { browserHistory } from "../components/dom_types.ts";
+import { currentBackTarget, pushInApp } from "./back_target.ts";
 
 // `location` is absent outside a browser (deno test renders components that
 // import this module); start at the overview there.
@@ -72,9 +72,7 @@ function getSnapshot(): RouteState {
 
 function pushState(next: RouteState) {
   const path = buildPath(next);
-  if (path !== buildPath(currentState)) {
-    browserHistory()?.pushState(null, "", path);
-  }
+  if (path !== buildPath(currentState)) pushInApp(path);
   currentState = next;
   notify();
 }
@@ -104,8 +102,9 @@ export interface Router {
   openApp: (appName: string, path?: string) => void;
   closeDetail: () => void;
   /**
-   * Back/Escape: a deep-linked data item or report returns to its model or
-   * run; any other detail closes to its list view, as before.
+   * Back/Escape: an item page opened in-app returns to where it was opened; a
+   * deep-linked one goes to its model or run; any other detail closes to its
+   * list view.
    */
   goUp: () => void;
 }
@@ -147,7 +146,12 @@ export function useRouter(): Router {
   }, [state.view]);
 
   const goUp = useCallback(() => {
-    const parent = parentOf(state.detail);
+    const target = currentBackTarget(state.detail);
+    if (target.history) {
+      browserHistory()?.back();
+      return;
+    }
+    const parent = target.parent;
     pushState(
       parent
         ? { view: viewForDetail(parent), detail: parent }
