@@ -1,0 +1,150 @@
+# Lifecycles
+
+A lifecycle is a state machine on a behavior type: its states, and which method
+moves a behavior from one state to the next. Swamp refuses a mutating method run
+from the wrong state and records each transition as the behavior's `_lifecycle`
+data.
+
+## Contents
+
+- [Declare a lifecycle on your own type](#declare-a-lifecycle-on-your-own-type)
+- [Which methods are gated](#which-methods-are-gated)
+- [Attach a lifecycle to a type you do not own](#attach-a-lifecycle-to-a-type-you-do-not-own)
+- [Give existing behaviors their real state with adopt](#give-existing-behaviors-their-real-state-with-adopt)
+- [Read the state](#read-the-state)
+- [Refusal codes and what to do](#refusal-codes-and-what-to-do)
+- [Repair a behavior's state](#repair-a-behaviors-state)
+
+## Declare a lifecycle on your own type
+
+Add `lifecycle` beside `methods` in `export const model` (or `behavior`):
+
+```typescript
+export const model = {
+  type: "@acme/change",
+  version: "2026.12.13.1",
+  methods: {/* submit, approve, show ... */},
+  lifecycle: {
+    states: ["draft", "in_review", "approved"],
+    initial: "draft",
+    final: ["approved"],
+    transitions: {
+      submit: { from: ["draft"], to: "in_review" },
+      approve: { from: ["in_review"], to: "approved" },
+      touch: { from: "*" }, // any non-final state; no `to` keeps the state
+    },
+  },
+};
+```
+
+- `states` and `transitions` are required. `initial` is optional and defaults to
+  the first state. `final` is optional and defaults to the states no transition
+  leaves, so a lifecycle without it never fails for a state with no way out.
+  `behavior get` and `type describe` show the effective values.
+- `from` is required on every transition: there is deliberately no default, so a
+  method never runs from every state by omission.
+- `from: "*"` means every state except the final ones, derived or written.
+- A transition without `to` lets the method run without moving the state.
+- An invalid lifecycle (initial or final not in `states`, a duplicate state, a
+  state with no way out) stops the type loading with `lifecycle_invalid`,
+  listing every issue.
+- `lifecycle` is a reserved property on model, behavior and extension exports.
+
+## Which methods are gated
+
+- Methods with `kind: "read"` or `kind: "list"` always run. Methods named `get`,
+  `read`, `describe` or `show` count as read without a kind.
+- Every other method is mutating. It runs only when a transition names it and
+  its `from` holds for the current state.
+- A mutating method with no transition is always refused. Give read-only methods
+  `kind: "read"` so they stay usable. `swamp behavior type describe` flags
+  mutating methods without a transition.
+- Method bodies and checks read the state as `context.lifecycle.state`.
+- A transitioning step cannot run with remote placement
+  (`lifecycle_remote_unsupported`).
+
+## Attach a lifecycle to a type you do not own
+
+Use `export const extension` with a `lifecycle` and no methods:
+
+```typescript
+export const extension = {
+  type: ["@acme/server", "@acme/database"], // one type, or a list of exact types
+  select: { name: "prod-*", tags: { env: "prod" } }, // optional
+  lifecycle: {/* same shape as above */},
+};
+```
+
+- A type's own lifecycle always wins over an attached one.
+- `select.name` is exact, `*`, or a trailing-`*` prefix. `select.tags` must all
+  match. With both, both must match. Without `select`, every definition of every
+  listed type is gated.
+- A list of types is only for an extension that attaches nothing but a
+  lifecycle. Methods, checks and resources take a single type.
+- Two lifecycles selecting the same definition refuse it with
+  `lifecycle_invalid`. Narrow one `select` or remove an extension.
+- Renaming or retagging a definition so a different lifecycle selects it gives
+  `lifecycle_changed`. Out of every `select`, it is ungated and keeps its
+  records.
+- The owner of an attached lifecycle is the pulled extension's name, or its
+  repo-relative source path. Renaming that file changes the owner.
+
+## Give existing behaviors their real state with adopt
+
+A behavior created before its type had a lifecycle has no record, so it reads as
+`initial`. Add `adopt` to work out its real state from its own data:
+
+```typescript
+lifecycle: {
+  // ...
+  adopt: async (context) => {
+    const status = await context.readResource("status");
+    return status?.approved ? "approved" : undefined; // undefined = initial
+  },
+},
+```
+
+- `adopt` runs only when the behavior has no `_lifecycle` record. It gets the
+  behavior's `id` and `name` and a read-only `readResource`.
+- Return a declared state, or `undefined` for `initial`. A throw or an
+  undeclared state refuses mutating runs with `lifecycle_invalid`.
+
+## Read the state
+
+- `swamp behavior get <name> --json`: a `lifecycle` block with `state`, `since`,
+  `isFinal`, `allowedMethods`, `owner`, `select` (attached), `adopted`, and
+  `pendingTransition` for a run in progress or a lost transition.
+- `swamp behavior type describe <type> --json`: the graph, its owner, and
+  `attachedLifecycles` when several attach.
+- Expressions: `data.lifecycleState('behavior-name')` is the state, or `null`
+  for a behavior without a lifecycle.
+
+## Refusal codes and what to do
+
+| Code                           | Meaning                                                      | Fix                                                         |
+| ------------------------------ | ------------------------------------------------------------ | ----------------------------------------------------------- |
+| `wrong_state`                  | The method is not allowed from the current state             | Run an allowed method first; the message lists them         |
+| `lifecycle_changed`            | The record's state or owner no longer matches                | `swamp behavior lifecycle set <name> <state>`               |
+| `lifecycle_transition_lost`    | A run stopped before recording its transition                | Check what the run did, then `lifecycle set` the real state |
+| `lifecycle_invalid`            | The lifecycle is invalid, overlaps, or failed to load        | Fix the lifecycle, the `select`, or the extension's load    |
+| `lifecycle_remote_unsupported` | A transitioning step was placed on a remote worker           | Run it without placement                                    |
+| `lifecycle_not_selected`       | `lifecycle set` on a definition no `select` matches          | Change its name or tags, or the `select`                    |
+| `lifecycle_absent`             | `lifecycle set` on a type with no lifecycle                  | Nothing to set                                              |
+| `lifecycle_state_unknown`      | `lifecycle set` with a state the lifecycle does not have     | Use a declared state                                        |
+| `lifecycle_reserved`           | `data delete` or `data rename` on a `_lifecycle` record      | Use `lifecycle set`; swamp keeps those records              |
+| `lifecycle_type_unloaded`      | `data.lifecycleState` on a behavior whose type will not load | Install or pull the extension that provides the type        |
+| `lifecycle_state_unreadable`   | `data.lifecycleState` cannot read the `_lifecycle` record    | `swamp behavior lifecycle set <name> <state>`               |
+
+`swamp doctor extensions` fails when an extension's lifecycle is refused, and
+lists it under `lifecycleRefusals` in JSON.
+
+## Repair a behavior's state
+
+```bash
+swamp behavior lifecycle set <behavior_id_or_name> <state>
+```
+
+It writes a new `_lifecycle` record and clears a lost transition. Use it after
+`lifecycle_changed` or `lifecycle_transition_lost`, once you know the behavior's
+real state. It works through serve with `write` on the behavior (`admin` for a
+restricted type).

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VERSION } from "../infrastructure/runtime/build_info.ts";
 import { getLogger } from "@logtape/logtape";
 import {
   isBundleArtifactPath,
@@ -409,6 +410,7 @@ export function createAutoResolveInstallerAdapter(
         repository,
         undefined,
         createDenoInfoModuleGraphReader,
+        VERSION,
       );
       const [primary, ...rest] = pulledDirs;
       const result = await loader.load(primary, {
@@ -450,6 +452,7 @@ export function createAutoResolveInstallerAdapter(
         repository,
         undefined,
         createDenoInfoModuleGraphReader,
+        VERSION,
       );
       const [primary, ...rest] = pulledDirs;
       await loader.load(primary, {
@@ -473,6 +476,7 @@ export function createAutoResolveInstallerAdapter(
         repository,
         undefined,
         createDenoInfoModuleGraphReader,
+        VERSION,
       );
       const [primary, ...rest] = pulledDirs;
       await loader.load(primary, {
@@ -496,6 +500,7 @@ export function createAutoResolveInstallerAdapter(
         repository,
         undefined,
         createDenoInfoModuleGraphReader,
+        VERSION,
       );
       const [primary, ...rest] = pulledDirs;
       await loader.load(primary, {

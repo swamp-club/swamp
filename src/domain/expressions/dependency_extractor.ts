@@ -56,7 +56,7 @@ const MODEL_REF_PATTERN =
  * needs an explicit dependsOn
  */
 const DATA_FUNCTION_PATTERN =
-  /data\.(version|latest|listVersions|findBySpec)\s*\(\s*['"]([^'"]+)['"]/g;
+  /data\.(version|latest|listVersions|findBySpec|lifecycleState)\s*\(\s*['"]([^'"]+)['"]/g;
 
 const FILE_CONTENTS_PATTERN = /file\.contents\s*\(\s*['"]([^'"]+)['"]/g;
 

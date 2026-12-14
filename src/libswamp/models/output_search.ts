@@ -46,6 +46,7 @@ export interface ModelOutputSearchItem {
   workflowName?: string;
   workflowRunId?: string;
   stepName?: string;
+  errorCode?: string;
 }
 
 export interface ModelOutputSearchData {
@@ -65,6 +66,7 @@ export interface ModelOutputSearchOutput {
   status: string;
   startedAt: Date;
   durationMs?: number;
+  errorCode?: string;
   provenance?: {
     triggeredBy: TriggerType;
     workflowId?: string;
@@ -470,6 +472,7 @@ export function toSearchItem(
     ...(provenance?.stepName !== undefined
       ? { stepName: provenance.stepName }
       : {}),
+    ...(output.errorCode !== undefined ? { errorCode: output.errorCode } : {}),
   };
 }
 

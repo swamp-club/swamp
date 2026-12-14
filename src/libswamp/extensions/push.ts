@@ -536,6 +536,7 @@ export interface ExtensionPushMetadata {
   binaries?: string[];
   channel?: string;
   license?: string;
+  minSwampVersion?: string;
   /** Public/default selection is represented by omission on the wire. */
   visibility?: "private";
   contentMetadata?: ExtensionContentMetadata;
@@ -2696,6 +2697,9 @@ export async function* extensionPush(
           : {}),
         ...(input.channel ? { channel: input.channel } : {}),
         ...(input.manifest.license ? { license: input.manifest.license } : {}),
+        ...(input.manifest.minSwampVersion !== undefined
+          ? { minSwampVersion: input.manifest.minSwampVersion }
+          : {}),
         ...(requestedVisibility === "private"
           ? { visibility: requestedVisibility }
           : {}),
@@ -3435,6 +3439,9 @@ async function createArchive(
         ...(input.manifest.license ? { license: input.manifest.license } : {}),
         ...(input.manifest.visibility
           ? { visibility: input.manifest.visibility }
+          : {}),
+        ...(input.manifest.minSwampVersion !== undefined
+          ? { minSwampVersion: input.manifest.minSwampVersion }
           : {}),
         ...(input.manifest.repository
           ? { repository: input.manifest.repository }

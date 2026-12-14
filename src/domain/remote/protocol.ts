@@ -308,6 +308,8 @@ export const DispatchExecutionSchema = z.object({
   resourceSpecs: z.record(z.string(), z.unknown()).optional(),
   fileSpecs: z.record(z.string(), z.unknown()).optional(),
   traceHeaders: z.record(z.string(), z.string()).optional(),
+  // a worker that predates it drops it, as this schema strips unknown keys
+  lifecycleState: z.string().optional(),
 });
 
 export type DispatchExecution = z.infer<typeof DispatchExecutionSchema>;

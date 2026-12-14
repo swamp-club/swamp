@@ -76,8 +76,10 @@ export function resizeObserverClass(): ResizeObserverCtor | undefined {
 }
 
 interface HistoryLike {
+  readonly state?: unknown;
   pushState(state: unknown, unused: string, url: string): void;
   replaceState(state: unknown, unused: string, url: string): void;
+  back(): void;
 }
 
 /** The browser's History, when there is one. */

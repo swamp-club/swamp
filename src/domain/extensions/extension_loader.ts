@@ -17,7 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { dirname, join, resolve, SEPARATOR, toFileUrl } from "@std/path";
+import {
+  dirname,
+  join,
+  relative,
+  resolve,
+  SEPARATOR,
+  toFileUrl,
+} from "@std/path";
 import { getLogger } from "@logtape/logtape";
 import { parse as parseYaml } from "@std/yaml";
 import {
@@ -76,6 +83,11 @@ import {
   realCanonicalPath,
 } from "../../infrastructure/persistence/canonicalize_path.ts";
 import { evictRemovedBundles } from "./bundle_eviction.ts";
+import { parseExtensionManifest } from "./extension_manifest.ts";
+import {
+  checkSwampSupports,
+  SWAMP_TOO_OLD_CODE,
+} from "./minimum_swamp_version.ts";
 import type { DatastorePathResolver } from "../datastore/datastore_path_resolver.ts";
 import {
   type AddOnSource,
@@ -86,6 +98,7 @@ import {
   primaryExportNames,
   type RegistrationContext,
 } from "./kind_adapter.ts";
+import type { ExpectedLifecycleAttacher } from "../models/model.ts";
 import { ValidationError } from "./validation_error.ts";
 import {
   type BundleProber,
@@ -108,7 +121,7 @@ import {
 } from "./extension_precedence.ts";
 import type { ExtensionOrigin } from "./extension_origin.ts";
 import { isStagingEntryName } from "./install_journal.ts";
-import { markErrorPaths } from "../errors.ts";
+import { markErrorPaths, userErrorCode } from "../errors.ts";
 
 /**
  * the ES module registry never evicts modules, so identical bundle bytes map to
@@ -308,6 +321,46 @@ export interface SourceRefreshChanges {
   removed: RemovedRefreshSource[];
 }
 
+/**
+ * the install directory is <pulled root>/<name>/; the outermost match wins, as
+ * a package may hold a directory named like itself
+ */
+function installedManifestPath(
+  sourcePath: string,
+  extensionName: string,
+): string | undefined {
+  const tail = SEPARATOR + extensionName.split("/").join(SEPARATOR);
+  let found: string | undefined;
+  let dir = dirname(resolve(sourcePath));
+  while (true) {
+    if (dir.endsWith(tail)) found = join(dir, "manifest.yaml");
+    const parent = dirname(dir);
+    if (parent === dir) return found;
+    dir = parent;
+  }
+}
+
+async function readInstalledMinimum(
+  manifestPath: string,
+  logger: ReturnType<typeof getLogger>,
+): Promise<{ version: string; minSwampVersion?: string } | undefined> {
+  try {
+    const manifest = parseExtensionManifest(
+      await Deno.readTextFile(manifestPath),
+    );
+    return {
+      version: manifest.version,
+      ...(manifest.minSwampVersion !== undefined
+        ? { minSwampVersion: manifest.minSwampVersion }
+        : {}),
+    };
+  } catch (error) {
+    logger
+      .debug`No minSwampVersion check for ${manifestPath}: the installed manifest cannot be read: ${error}`;
+    return undefined;
+  }
+}
+
 export class ExtensionLoader {
   private readonly denoRuntime: DenoRuntime;
   private readonly repoDir: string | null;
@@ -316,6 +369,8 @@ export class ExtensionLoader {
   private readonly datastoreResolver?: DatastorePathResolver;
   private readonly repository?: ExtensionRepository;
   private readonly adapter: KindAdapter;
+  /** absent, no pulled extension is checked against its minSwampVersion */
+  private readonly runningSwampVersion: string | undefined;
   private readonly logger;
   /**
    * when set, indexing probes a bundle in isolation and registers its type
@@ -340,7 +395,9 @@ export class ExtensionLoader {
     repository?: ExtensionRepository,
     bundleProber?: BundleProber,
     moduleGraphReader?: ModuleGraphReaderFactory,
+    runningSwampVersion?: string,
   ) {
+    this.runningSwampVersion = runningSwampVersion;
     this.bundleProber = bundleProber;
     this.moduleGraphReader = moduleGraphReader;
     this.denoRuntime = denoRuntime;
@@ -367,6 +424,48 @@ export class ExtensionLoader {
       this.repoDir,
       repository && ((name) => repository.isInstalledExtension(name)),
     );
+  }
+
+  /**
+   * read on every call, so a long-lived loader sees a pull or update; a
+   * missing or unreadable manifest is not refused
+   */
+  private async assertPulledSourceSupported(sourcePath: string): Promise<void> {
+    const running = this.runningSwampVersion;
+    if (running === undefined || !this.isPulledSourcePath(sourcePath)) return;
+    const name = this.owningExtension(sourcePath);
+    if (name === undefined) return;
+    const manifestPath = installedManifestPath(sourcePath, name);
+    if (manifestPath === undefined) return;
+    const installed = await readInstalledMinimum(manifestPath, this.logger);
+    if (!installed) return;
+    checkSwampSupports({
+      extensionName: name,
+      extensionVersion: installed.version,
+      minSwampVersion: installed.minSwampVersion,
+      runningSwampVersion: running,
+    });
+  }
+
+  private async refusesPulledSource(sourcePath: string): Promise<boolean> {
+    try {
+      await this.assertPulledSourceSupported(sourcePath);
+      return false;
+    } catch (error) {
+      if (userErrorCode(error) === SWAMP_TOO_OLD_CODE) return true;
+      throw error;
+    }
+  }
+
+  private async importCheckedBundleByPath(
+    paths: {
+      bundlePath: string;
+      sourcePath: string;
+      sourceFingerprint?: string;
+    },
+  ): Promise<Record<string, unknown>> {
+    await this.assertPulledSourceSupported(paths.sourcePath);
+    return await this.importBundleByPath(paths);
   }
 
   private sourceModules(): SourceModuleLookup {
@@ -402,7 +501,112 @@ export class ExtensionLoader {
       pulled: this.isPulledBoundary(absolutePath),
       extensionName: this.owningExtension(absolutePath),
       sourceSnapshot: snapshot ?? await this.sourceSnapshot(absolutePath),
+      lifecycleOwner: this.lifecycleOwnerOf(absolutePath),
     };
+  }
+
+  /** forward slashes, so a record written on one OS matches on every other */
+  private lifecycleOwnerOf(sourcePath: string): string {
+    const name = this.owningExtension(sourcePath);
+    if (name !== undefined) return name;
+    const real = realCanonicalPath(canonicalizePath(sourcePath));
+    const shown = this.repoDir === null
+      ? real
+      : relative(realCanonicalPath(canonicalizePath(this.repoDir)), real);
+    return shown.split(SEPARATOR).join("/");
+  }
+
+  /** for a long-lived process whose catalog rows changed, as on serve reload */
+  refreshLifecycleAttachers(): void {
+    this.recordLifecycleAttachers(
+      this.requireRepository("refreshLifecycleAttachers").getCatalogStore(),
+    );
+  }
+
+  // a source that failed to build keeps its target refused: its row may carry
+  // no type, so it is read every time
+  private recordLifecycleAttachers(catalog: ExtensionCatalogStore): void {
+    const adapter = this.adapter;
+    if (
+      !adapter.attachesLifecycle || !adapter.recordExpectedLifecycleAttachers
+    ) {
+      return;
+    }
+    const kind = adapter.catalogKinds.find((k) => k === "extension");
+    if (kind === undefined) return;
+    const attachers = new Map<string, ExpectedLifecycleAttacher>();
+    const expect = (sourcePath: string, target: string) => {
+      const real = realCanonicalPath(canonicalizePath(sourcePath));
+      attachers.set(`${real}\0${target}`, {
+        type: target,
+        sourcePath: real,
+        catalogSourcePath: sourcePath,
+        owner: this.lifecycleOwnerOf(sourcePath),
+      });
+    };
+    // the row's own type is always expected, so a list the static read gets
+    // wrong refuses more, never less
+    const targetsOf = (source: string, fallback: string) => [
+      ...new Set([fallback, ...(adapter.lifecycleTargets?.(source) ?? [])]),
+    ];
+    const stored = catalog.lifecycleAttachments();
+    for (const row of catalog.findByKind(kind)) {
+      const target = row.extends_type || row.type_normalized;
+      if (!target || (row.state ?? "Indexed") !== "Indexed") continue;
+      const fingerprint = row.source_fingerprint ?? "";
+      let attaches = stored.get(row.source_path)?.attaches ?? false;
+      let targets = stored.get(row.source_path)?.targets ?? [];
+      if (stored.get(row.source_path)?.fingerprint !== fingerprint) {
+        let source: string;
+        try {
+          source = Deno.readTextFileSync(row.source_path);
+        } catch {
+          continue;
+        }
+        attaches = adapter.attachesLifecycle(source);
+        targets = attaches ? targetsOf(source, target) : [];
+        try {
+          catalog.setLifecycleAttachmentFlag(
+            row.source_path,
+            attaches,
+            fingerprint,
+            targets,
+          );
+        } catch (error) {
+          // a busy catalog must not fail startup; the row is read again next time
+          this.logger
+            .debug`Could not record the lifecycle flag of ${row.source_path}: ${error}`;
+        }
+      }
+      if (!attaches) continue;
+      for (const listed of new Set([target, ...targets])) {
+        expect(row.source_path, listed);
+      }
+    }
+    for (
+      const row of catalog.findByKindsInStates(adapter.catalogKinds, [
+        ...LOCAL_OVERRIDE_FAILURE_STATES,
+      ])
+    ) {
+      let source: string;
+      try {
+        source = Deno.readTextFileSync(row.source_path);
+      } catch {
+        continue;
+      }
+      if (!adapter.attachesLifecycle(source)) continue;
+      let target = row.extends_type;
+      try {
+        target ||= adapter.extractTypeFromSource(source)?.extendsType ?? "";
+      } catch {
+        // a target the source does not name statically cannot be refused
+      }
+      if (!target) continue;
+      for (const listed of targetsOf(source, target)) {
+        expect(row.source_path, listed);
+      }
+    }
+    adapter.recordExpectedLifecycleAttachers([...attachers.values()]);
   }
 
   /**
@@ -724,6 +928,7 @@ export class ExtensionLoader {
           this.logHelperModuleSkip(file);
           continue;
         }
+        await this.assertPulledSourceSupported(absolutePath);
 
         // taken before bundling, so an edit landing meanwhile reads as a change
         // rather than as the code that was loaded
@@ -983,6 +1188,11 @@ export class ExtensionLoader {
       let localFallback: import("./extension.ts").Extension | undefined;
       const kindDir = extensionKindToKindDir(this.adapter.kind);
       for (const failure of fullResult.failed) {
+        // recorded, it would read as a broken bundle on every later run; the
+        // next refresh indexes it so a use is refused by name
+        if (userErrorCode(failure.originalError) === SWAMP_TOO_OLD_CODE) {
+          continue;
+        }
         const resolveDir = failure.baseDir ?? dir;
         const absolutePath = resolve(resolveDir, failure.file);
         const loc = makeSourceLocation(absolutePath, this.repoDir);
@@ -1074,6 +1284,8 @@ export class ExtensionLoader {
     }
     if (options?.indexOnly) {
       this.registerLazyFromCatalog(catalog);
+    } else {
+      this.recordLifecycleAttachers(catalog);
     }
     catalog.markPopulated(this.adapter.kind);
     catalog.setLayoutVersion(BUNDLE_LAYOUT_VERSION);
@@ -1403,7 +1615,7 @@ export class ExtensionLoader {
         await this.adapter.attachPendingExtensionsForType(
           type,
           catalog,
-          (paths) => this.importBundleByPath(paths),
+          (paths) => this.importCheckedBundleByPath(paths),
           (sourcePath) => this.contributorFor(sourcePath),
           (sourcePath) => this.addOnSource(sourcePath),
         );
@@ -1491,7 +1703,7 @@ export class ExtensionLoader {
           try {
             await this.adapter.importAndExtendBundle(
               ext,
-              (paths) => this.importBundleByPath(paths),
+              (paths) => this.importCheckedBundleByPath(paths),
               { loaded: [], extended: [], failed: [] },
               contributor,
               await this.addOnSource(ext.source_path),
@@ -1514,7 +1726,7 @@ export class ExtensionLoader {
     await this.adapter.attachPendingExtensionsForType(
       typeNormalized,
       catalog,
-      (paths) => this.importBundleByPath(paths),
+      (paths) => this.importCheckedBundleByPath(paths),
       (sourcePath) => this.contributorFor(sourcePath),
       (sourcePath) => this.addOnSource(sourcePath),
     );
@@ -1688,6 +1900,7 @@ export class ExtensionLoader {
     },
   ): Promise<void> {
     if (this.adapter.isFullyLoaded(entry.type_normalized)) return;
+    await this.assertPulledSourceSupported(entry.source_path);
 
     // taken before the import, so an edit landing meanwhile reads as a change
     // rather than as the code that was loaded
@@ -1971,6 +2184,7 @@ export class ExtensionLoader {
     catalog: ExtensionCatalogStore,
     warnBroken = true,
   ): void {
+    this.recordLifecycleAttachers(catalog);
     const skippedExtensions = new Set<string>();
     for (const kind of this.adapter.catalogKinds) {
       if (kind !== this.adapter.catalogKinds[0]) continue;
@@ -2344,6 +2558,11 @@ export class ExtensionLoader {
             },
           },
         };
+      }
+      // the Indexed row stays, so a later use of the type is refused by name
+      // rather than reported as a broken bundle
+      if (await this.refusesPulledSource(absolutePath)) {
+        return { registeredType: typeNormalized, bundleKept };
       }
       if (!this.adapter.hasType(typeNormalized)) {
         this.adapter.register(

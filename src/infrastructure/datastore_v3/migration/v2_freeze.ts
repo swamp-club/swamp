@@ -78,13 +78,19 @@ function writesNoDatastore(row: ProcessRow): boolean {
  * by the executable, not the text of its arguments: a shell whose script
  * mentions swamp is not a writer, and the swamp it starts is its own row
  */
-function isSwampProcess(row: ProcessRow): boolean {
+function executableName(row: ProcessRow): string {
   const argv0 = row.exe ?? row.args.split(/\s+/)[0] ?? "";
-  let name = argv0.slice(
+  const name = argv0.slice(
     Math.max(argv0.lastIndexOf("/"), argv0.lastIndexOf("\\")) + 1,
   );
   // a Windows executable name carries .exe and is matched without case
-  if (row.exe !== undefined) name = name.toLowerCase().replace(/\.exe$/, "");
+  return row.exe !== undefined
+    ? name.toLowerCase().replace(/\.exe$/, "")
+    : name;
+}
+
+function isSwampProcess(row: ProcessRow): boolean {
+  const name = executableName(row);
   if (name.startsWith("swamp")) return true;
   return name === "deno" && /[\s"\\/]main\.ts"?(\s|$)/.test(row.args);
 }
@@ -194,7 +200,58 @@ export async function scanForOtherSwampProcesses(
   run: ProcessListRunner = defaultRun,
   options: ProcessScanOptions = {},
 ): Promise<ProcessRow[]> {
-  return otherSwampProcesses(await listProcessRows(run, options), Deno.pid);
+  return await withoutOtherDenoPrograms(
+    otherSwampProcesses(await listProcessRows(run, options), Deno.pid),
+  );
+}
+
+const SWAMP_PACKAGE = "@swamp/cli";
+
+/**
+ * a `deno … main.ts` counts as swamp unless its main.ts is found beside no
+ * deno.json or one naming another package; an unread one counts as swamp
+ */
+export async function withoutOtherDenoPrograms(
+  rows: readonly ProcessRow[],
+  probe: ProcessProbe = defaultProcessProbe,
+): Promise<ProcessRow[]> {
+  const kept: ProcessRow[] = [];
+  for (const row of rows) {
+    if (!(await isOtherDenoProgram(row, probe))) kept.push(row);
+  }
+  return kept;
+}
+
+async function isOtherDenoProgram(
+  row: ProcessRow,
+  probe: ProcessProbe,
+): Promise<boolean> {
+  // a compiled swamp is swamp whatever main.ts its arguments name
+  if (executableName(row) !== "deno") return false;
+  const main = row.args.match(
+    /"([^"]*main\.ts)"|(?:^|\s)(\S*main\.ts)(?=\s|$)/,
+  );
+  if (main === null) return false;
+  let path = main[1] ?? main[2];
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path)) return false;
+  if (!isAbsolute(path)) {
+    const cwd = await probe.cwdOf(row.pid);
+    if (cwd === undefined) return false;
+    path = resolve(cwd, path);
+  }
+  // swamp's main.ts always sits beside its deno.json, named for the package
+  if (!(await probe.isFile(path))) return false;
+  const real = await probe.realPath(path);
+  if (real === undefined) return false;
+  const config = join(dirname(real), "deno.json");
+  if (!(await probe.isFile(config))) return true;
+  const text = await probe.readText?.(config);
+  if (text === undefined) return false;
+  try {
+    return (JSON.parse(text) as { name?: unknown }).name !== SWAMP_PACKAGE;
+  } catch {
+    return false;
+  }
 }
 
 /** every process, with a row for this one, or a refusal */
@@ -430,6 +487,8 @@ export interface ProcessProbe {
   envOf(pid: number): Promise<Readonly<Record<string, string>> | undefined>;
   realPath(path: string): Promise<string | undefined>;
   isFile(path: string): Promise<boolean>;
+  /** a file's text; undefined when it cannot be read */
+  readText?(path: string): Promise<string | undefined>;
 }
 
 const SUPERVISOR_ARG = "__swamp_v3_replication_supervisor";
@@ -638,6 +697,13 @@ const defaultProcessProbe: ProcessProbe = {
       return (await Deno.stat(path)).isFile;
     } catch {
       return false;
+    }
+  },
+  async readText(path) {
+    try {
+      return await Deno.readTextFile(path);
+    } catch {
+      return undefined;
     }
   },
 };

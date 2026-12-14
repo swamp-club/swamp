@@ -843,6 +843,10 @@ export interface BucketCutOverReport {
   readonly locksKept: boolean;
   readonly warnings: readonly string[];
   readonly damage: V2DamageReport;
+  readonly build?: {
+    readonly mode: "incremental" | "full";
+    readonly reason?: string;
+  };
 }
 
 /** both places, or none: a bucket's nesting is read from its config */
@@ -1023,6 +1027,7 @@ export async function bucketCutOver(
       outcome.locks.every((lock) => lock.retained),
     warnings,
     damage: built.damage,
+    ...(built.build !== undefined ? { build: built.build } : {}),
   };
 }
 

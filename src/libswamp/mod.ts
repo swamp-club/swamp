@@ -340,6 +340,14 @@ export {
   type StalenessState,
 } from "./models/get.ts";
 export {
+  createModelLifecycleSetDeps,
+  modelLifecycleSet,
+  type ModelLifecycleSetData,
+  type ModelLifecycleSetDeps,
+  type ModelLifecycleSetEvent,
+  type ModelLifecycleSetInput,
+} from "./models/lifecycle_set.ts";
+export {
   filterModelSearchItems,
   modelSearch,
   type ModelSearchData,
@@ -2216,6 +2224,7 @@ export {
   datastoreMigrateV3,
   type MigrateV3Action,
   type MigrateV3BucketRead,
+  type MigrateV3Build,
   type MigrateV3Counts,
   type MigrateV3CutoverData,
   type MigrateV3Damage,
@@ -2224,6 +2233,7 @@ export {
   type MigrateV3Event,
   type MigrateV3Excluded,
   type MigrateV3Finding,
+  type MigrateV3FingerprintTrust,
   type MigrateV3Input,
   type MigrateV3RehearseData,
   type MigrateV3RevertData,
@@ -2280,6 +2290,7 @@ export {
   startCheckSwampifyKickoff,
   startCheckWorkspaceLocation,
   startChooseHarness,
+  startCloseTask,
   type StartContents,
   type StartDeps,
   type StartFolderCheck,
@@ -2302,6 +2313,7 @@ export {
   startPickFolder,
   startPrepare,
   type StartPrepareEvent,
+  startReopenTask,
   type StartRepoOps,
   startResume,
   startSaveSwampifyKickoff,
@@ -2314,6 +2326,9 @@ export {
   startStatus,
   type StartStatusEvent,
   type StartSwampifyKickoffInput,
+  type StartTaskClosure,
+  type StartTaskClosureEvent,
+  type StartTaskClosureInput,
   type StartTaskSummary,
   type StartWorkspaceLocationInput,
   type StartWorkspaceSummary,
@@ -2480,6 +2495,7 @@ export {
   type WorkspaceRemoveEvent,
 } from "./workspace/remove.ts";
 export {
+  importedWorkspaceName,
   MAX_WORKSPACE_PARENT_LENGTH,
   newWorkspaceLocation,
   realPathOrSelf,

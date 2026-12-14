@@ -54,6 +54,7 @@ import {
 } from "../../domain/start/swampify_kickoff.ts";
 import {
   type LaunchMethod,
+  START_TASK_ID_PATTERN,
   StartSession,
   type TrustMode,
 } from "../../domain/start/start_session.ts";
@@ -174,6 +175,7 @@ export interface StartStatus {
     readonly createdAt: string;
     readonly kind: StartTaskKind;
     readonly briefFile?: string;
+    readonly closedAt?: string;
   };
   readonly harness?: {
     readonly id: string;
@@ -394,6 +396,7 @@ export function buildStartStatus(
           createdAt: session.createdAt,
           kind: task.kind,
           ...(session.briefFile ? { briefFile: session.briefFile } : {}),
+          ...(session.closedAt ? { closedAt: session.closedAt } : {}),
         },
       }
       : {}),
@@ -499,6 +502,7 @@ export interface StartTaskSummary {
   readonly createdAt: string;
   readonly launchedAt: string | null;
   readonly briefFile: string | null;
+  readonly closedAt: string | null;
 }
 
 function summariseTask(session: StartSession): StartTaskSummary | null {
@@ -514,6 +518,7 @@ function summariseTask(session: StartSession): StartTaskSummary | null {
     createdAt: session.createdAt,
     launchedAt: session.launch?.at ?? null,
     briefFile: session.briefFile ?? null,
+    closedAt: session.closedAt ?? null,
   };
 }
 
@@ -525,6 +530,7 @@ async function listTasks(
     .map(summariseTask)
     .filter((t): t is StartTaskSummary => t !== null)
     .sort((a, b) =>
+      Number(a.closedAt !== null) - Number(b.closedAt !== null) ||
       b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id)
     );
 }
@@ -1853,6 +1859,12 @@ export async function* startResume(
     if (session.step !== "launched") {
       throw new UserError("This task hasn't been launched yet.");
     }
+    if (session.closed) {
+      throw new UserError(
+        "This task is closed. Reopen it first.",
+        "task_closed",
+      );
+    }
     const { harness, binaryPath, signedIn } = await prepareHarness(
       deps,
       session,
@@ -2025,6 +2037,135 @@ export async function* startOpenAgent(
   } catch (error) {
     yield errorEvent(error);
   }
+}
+
+export interface StartTaskClosure {
+  readonly taskId: string;
+  readonly workspace: string;
+  readonly workspacePath: string;
+  readonly title: string;
+  readonly closedAt: string | null;
+}
+
+export type StartTaskClosureEvent =
+  | { kind: "completed"; data: StartTaskClosure }
+  | { kind: "error"; error: SwampError };
+
+export interface StartTaskClosureInput {
+  readonly taskId: string;
+  /** the start server's open workspace; the CLI leaves it out */
+  readonly workspacePath?: string;
+  readonly workspaceName?: string;
+}
+
+export function startCloseTask(
+  _ctx: LibSwampContext,
+  deps: StartDeps,
+  input: StartTaskClosureInput,
+): AsyncIterable<StartTaskClosureEvent> {
+  return setTaskClosed(deps, input, (s) => s.close(deps.now()));
+}
+
+export function startReopenTask(
+  _ctx: LibSwampContext,
+  deps: StartDeps,
+  input: StartTaskClosureInput,
+): AsyncIterable<StartTaskClosureEvent> {
+  return setTaskClosed(deps, input, (s) => s.reopen());
+}
+
+function setTaskClosed(
+  deps: StartDeps,
+  input: StartTaskClosureInput,
+  apply: (session: StartSession) => void,
+): AsyncIterable<StartTaskClosureEvent> {
+  return (async function* () {
+    try {
+      if (!START_TASK_ID_PATTERN.test(input.taskId)) {
+        throw new UserError(
+          `${JSON.stringify(input.taskId)} isn't a task id. ` +
+            "`swamp start status` lists each task's id.",
+          "invalid_task_id",
+        );
+      }
+      const { name, path } = await findTaskWorkspace(deps, input);
+      // A task from before per-task records is listed but not loadable
+      // until its workspace is converted, as opening it would do.
+      await migrateLegacyTasks(deps, path);
+      const session = await loadTask(deps, path, input.taskId);
+      apply(session);
+      await deps.sessions.save(session);
+      yield {
+        kind: "completed",
+        data: {
+          taskId: session.id,
+          workspace: name,
+          workspacePath: path,
+          title: session.task?.title() ?? "",
+          closedAt: session.closedAt ?? null,
+        },
+      };
+    } catch (error) {
+      yield errorEvent(error);
+    }
+  })();
+}
+
+async function findTaskWorkspace(
+  deps: StartDeps,
+  input: StartTaskClosureInput,
+): Promise<{ name: string; path: string }> {
+  const entries = (await loadWorkspaceRegistry(deps, { readOnly: true }))
+    .list();
+  if (input.workspacePath !== undefined) {
+    const path = input.workspacePath;
+    return {
+      name: entries.find((e) => e.path === path)?.name ?? basename(path),
+      path,
+    };
+  }
+  const wanted = input.workspaceName === undefined
+    ? undefined
+    : parseWorkspaceName(input.workspaceName);
+  const candidates = wanted === undefined
+    ? entries
+    : entries.filter((e) => e.name === wanted);
+  if (wanted !== undefined && candidates.length === 0) {
+    throw new UserError(
+      `No workspace named "${wanted}". \`swamp start status\` lists them.`,
+      "workspace_missing",
+    );
+  }
+  const holders = (await Promise.all(
+    candidates.map(async (entry) => {
+      try {
+        // A registered folder that is gone, not a repo or unreadable is
+        // skipped, as the workspace list does.
+        if (!await deps.repo.isRepo(entry.path)) return null;
+        const tasks = await deps.sessions.list(entry.path);
+        return tasks.some((t) => t.id === input.taskId) ? entry : null;
+      } catch {
+        return null;
+      }
+    }),
+  )).filter((e): e is NonNullable<typeof e> => e !== null);
+  if (holders.length === 0) {
+    throw new UserError(
+      `No task ${input.taskId} in ${
+        wanted === undefined ? "your workspaces" : wanted
+      }. \`swamp start status\` lists each task's id.`,
+      "task_missing",
+    );
+  }
+  if (holders.length > 1) {
+    throw new UserError(
+      `Task ${input.taskId} is in more than one workspace (${
+        holders.map((h) => h.name).join(", ")
+      }). Pick one with --workspace.`,
+      "task_ambiguous",
+    );
+  }
+  return { name: holders[0].name, path: holders[0].path };
 }
 
 export interface StartInspection {

@@ -68,6 +68,8 @@ export interface RemoteStepRequest {
     version: number;
     tags: Record<string, string>;
   };
+  /** set only for a lifecycle type; a worker gives it to context.lifecycle */
+  lifecycleState?: string;
   /**
    * arguments as the definition holds them: sentinels for secrets, global args
    * not yet validated; a version 6 worker resolves and validates them itself, a

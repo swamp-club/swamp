@@ -79,6 +79,9 @@ Write in plain English:
 | [expressions](./enablers/expressions.md)                   | behaviors, workflows                | CEL surface                                                          |
 | [typed-secrets](./enablers/typed-secrets.md)               | behaviors, workflows, vaults, serve | Plan: secrets stay references in CEL; expressions.md is current      |
 | [inputs](./enablers/inputs.md)                             | behaviors, workflows                |                                                                      |
+| [lifecycles](./enablers/lifecycles.md)                     | behaviors, workflows                | State machines on behavior types: the gate, records, attach, adopt   |
+| [lifecycle-timers-triggers](./enablers/lifecycle-timers-triggers.md) | behaviors, serve                    | Proposed: timers and triggers that run lifecycle methods under serve |
+| [lifecycle-state-search](./enablers/lifecycle-state-search.md)       | behaviors, serve                    | Proposed: behavior search --state, its read path and cost            |
 | [input-pinning](./enablers/input-pinning.md)               | workflows                           | Write-once resume inputs, replay runs on the cache's inputs          |
 | [data-query](./enablers/data-query.md)                     | data                                | `data query`, catalog                                                |
 | [datastores](./enablers/datastores.md)                     | data                                | To be split: operator view / sync contract / locking                 |

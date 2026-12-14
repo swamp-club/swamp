@@ -23,6 +23,7 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryStorage } from "../client/memory_storage_test_helpers.ts";
 import { Sidebar, workspaceSwitcherKind } from "./Sidebar.tsx";
+import type { AuthMode } from "../client/connection.ts";
 import {
   type ServerVersion,
   serverVersionFrom,
@@ -44,6 +45,9 @@ function render(
     canReviewApps?: boolean;
     serverVersion?: ServerVersion | null;
     health?: HealthSnapshot | null;
+    expanded?: boolean;
+    workspace?: string | null;
+    authMode?: AuthMode | null;
   } = {},
 ): string {
   return renderToStaticMarkup(
@@ -59,7 +63,9 @@ function render(
       canReviewApps={options.canReviewApps}
       local={options.local}
       onLogout={() => {}}
-      collapsed
+      collapsed={!options.expanded}
+      authMode={options.authMode ?? null}
+      workspace={options.workspace ?? null}
       onToggleCollapsed={() => {}}
       drawerOpen={false}
       onCloseDrawer={() => {}}
@@ -198,4 +204,34 @@ Deno.test("Sidebar: the footer labels the instance id and uptime", () => {
 Deno.test("Sidebar: the footer shows no version line when serve gave none", () => {
   assert(!render({ serverVersion: null }).includes("sidebar-version"));
   assert(!render().includes("sidebar-version"));
+});
+
+Deno.test("Sidebar: a workspace page names its workspace with no switcher to show", () => {
+  const html = render({ expanded: true, workspace: "demo-shop" });
+  assertStringIncludes(
+    html,
+    '<span class="workspace-switcher-current" title="demo-shop">demo-shop</span>',
+  );
+  assert(!html.includes("<select"), "nothing to switch to");
+});
+
+Deno.test("Sidebar: a local dashboard names its workspace before its list arrives", () => {
+  const html = render({
+    expanded: true,
+    local: true,
+    authMode: "none",
+    workspace: "demo-shop",
+  });
+  assertStringIncludes(html, ">demo-shop</span>");
+  assert(!html.includes("<select"), "the fixed repo's list never switches");
+});
+
+Deno.test("Sidebar: serve's own pages, with no workspace, show no workspace line", () => {
+  const html = render({ expanded: true, workspace: null });
+  assert(!html.includes("workspace-switcher"));
+});
+
+Deno.test("Sidebar: the collapsed rail hides the workspace name", () => {
+  const html = render({ workspace: "demo-shop" });
+  assert(!html.includes("demo-shop"));
 });

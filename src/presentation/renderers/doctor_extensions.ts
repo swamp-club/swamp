@@ -389,15 +389,55 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
           );
         }
 
-        if (e.report.memberCollisions.length > 0) {
+        // two attached lifecycles refuse the type, so they are not advisory
+        const lifecycleConflicts = e.report.memberCollisions.filter((c) =>
+          c.memberKind === "lifecycle"
+        );
+        const memberCollisions = e.report.memberCollisions.filter((c) =>
+          c.memberKind !== "lifecycle"
+        );
+        if (lifecycleConflicts.length > 0) {
           writeOutput(
-            `\n${yellow("⚠")} ${
+            `\n${red("✗")} ${
               bold(
-                `${e.report.memberCollisions.length} extension member collision(s) (advisory, not failures):`,
+                `${lifecycleConflicts.length} type(s) with lifecycles attached by more than one extension; their mutating methods are refused until all but one are removed:`,
               )
             }`,
           );
-          for (const c of e.report.memberCollisions) {
+          for (const c of lifecycleConflicts) {
+            writeOutput(`    ${red("•")} ${esc(c.type)}`);
+            for (const loser of c.losers) {
+              writeOutput(`      ${dim("attached by:")} ${esc(loser)}`);
+            }
+          }
+        }
+
+        const lifecycleRefusals = e.report.lifecycleRefusals ?? [];
+        if (lifecycleRefusals.length > 0) {
+          writeOutput(
+            `\n${red("✗")} ${
+              bold(
+                `${lifecycleRefusals.length} lifecycle refusal(s); the types' mutating methods are refused:`,
+              )
+            }`,
+          );
+          for (const r of lifecycleRefusals) {
+            writeOutput(`    ${red("•")} ${esc(r.type)}: ${esc(r.reason)}`);
+            for (const attacher of r.attachers) {
+              writeOutput(`      ${dim("attached by:")} ${esc(attacher)}`);
+            }
+          }
+        }
+
+        if (memberCollisions.length > 0) {
+          writeOutput(
+            `\n${yellow("⚠")} ${
+              bold(
+                `${memberCollisions.length} extension member collision(s) (advisory, not failures):`,
+              )
+            }`,
+          );
+          for (const c of memberCollisions) {
             writeOutput(
               `    ${yellow("•")} ${esc(c.type)} ${c.memberKind} '${
                 esc(c.name)
@@ -465,6 +505,11 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
               `  ${esc(t.source.canonicalPath)}  ${from} ${dim("→")} ${to}`,
             );
             writeOutput(`    ${dim(esc(t.reason))}`);
+            if (t.previousError) {
+              writeOutput(
+                `    ${dim(escapeControlCharactersInText(t.previousError))}`,
+              );
+            }
           }
         }
 
@@ -481,8 +526,12 @@ class LogDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
         const missingTerm = missingCount > 0
           ? `, ${missingCount} missing pinned extension(s)`
           : "";
+        const refusalCount = e.report.lifecycleRefusals?.length ?? 0;
+        const refusalTerm = refusalCount > 0
+          ? `, ${refusalCount} lifecycle refusal(s)`
+          : "";
         writeOutput(
-          `\n${passCount} passed, ${failCount} failed${missingTerm} — ${
+          `\n${passCount} passed, ${failCount} failed${refusalTerm}${missingTerm} — ${
             summaryLine(e.report.overallStatus)
           }`,
         );
@@ -538,11 +587,13 @@ class JsonDoctorExtensionsRenderer implements DoctorExtensionsRenderer {
         output.loaderErrors = e.report.loaderErrors ?? {};
         output.warnings = e.report.warnings;
         output.memberCollisions = e.report.memberCollisions;
+        output.lifecycleRefusals = e.report.lifecycleRefusals ?? [];
         output.recentTransitions = e.report.recentTransitions.map((t) => ({
           sourcePath: t.source.canonicalPath,
           fromState: t.fromState,
           toState: t.toState,
           reason: t.reason,
+          ...(t.previousError ? { previousError: t.previousError } : {}),
         }));
         output.missingExtensions = e.report.missingExtensions;
         if (this.#denoPath) {

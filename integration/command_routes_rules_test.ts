@@ -47,10 +47,14 @@ import {
   ACCESS_TOKEN_ROUTES,
 } from "../src/cli/commands/access_routes.ts";
 import {
+  SERVE_HOST_GATED_ROUTES,
   SERVE_HOST_ROUTES,
   SERVE_ROUTES,
   SERVE_WORKSPACE_ROUTES,
+  serveHostRoutes,
 } from "../src/cli/commands/serve_routes.ts";
+import { SERVE_VIA_HOST_GATE_VARIABLE } from "../src/domain/serve/serve_via_host_gate.ts";
+import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import {
   BEHAVIOR_GROUP_WORDS,
   METHOD_LEVEL_WORDS,
@@ -149,6 +153,20 @@ const GROUP_TABLES: readonly GroupTable[] = [
   },
 ];
 
+// the tables a gate adds to: each holds with its gate set
+const GATED_GROUP_TABLES: readonly (GroupTable & {
+  readonly env: Record<string, string>;
+})[] = [
+  {
+    path: ["serve", "host"],
+    file: "src/cli/commands/serve_routes.ts",
+    routes: serveHostRoutes((name) =>
+      name === SERVE_VIA_HOST_GATE_VARIABLE ? "1" : undefined
+    ),
+    env: { [SERVE_VIA_HOST_GATE_VARIABLE]: "1" },
+  },
+];
+
 function childrenOf(node: AnyCommand) {
   const visible = new Set(node.getCommands(false));
   return node.getCommands(true).map((command) => ({
@@ -208,7 +226,7 @@ Deno.test("command routes: each route's module is the file its load imports", as
 });
 
 Deno.test("command routes: each group row's module is the file its load imports", async () => {
-  const allTables = GROUP_TABLES;
+  const allTables = [...GROUP_TABLES, ...GATED_GROUP_TABLES];
   const files = [...new Set(allTables.map((table) => table.file))];
   for (const file of files) {
     const tables = allTables.filter((table) => table.file === file);
@@ -253,6 +271,44 @@ Deno.test("command routes: each group's children in the full tree equal its tabl
         "registration order with its aliases and hidden flag; an alias " +
         "missing from the table makes routing load the whole group",
     );
+  }
+});
+
+// a module first imported inside withMockedEnv carries the mocked env into
+// later tests, so every gated route is loaded once outside it
+async function warmGatedModules(): Promise<void> {
+  await buildCommandTree();
+  for (const { routes } of GATED_GROUP_TABLES) {
+    for (const route of routes) await route.load([]);
+  }
+}
+
+Deno.test("command routes: with its gate set, each gated group's children in the full tree equal its table", async () => {
+  await warmGatedModules();
+  for (const { path, file, routes, env } of GATED_GROUP_TABLES) {
+    const tree = await withMockedEnv(env, () => buildCommandTree());
+    assertEquals(
+      childrenOf(resolvePath(tree, [...path])!),
+      tableRows(routes),
+      `${file} must list every gated swamp ${path.join(" ")} subcommand`,
+    );
+  }
+});
+
+Deno.test("command routes: with its gate set, a gated subcommand path loads only that subcommand", async () => {
+  await warmGatedModules();
+  for (const { path, routes, env } of GATED_GROUP_TABLES) {
+    for (const route of routes) {
+      for (
+        const args of [[...path, route.name], ["help", ...path, route.name]]
+      ) {
+        assertOnlyPathLoaded(
+          await withMockedEnv(env, () => buildCommandTree(args)),
+          [...path, route.name],
+          `swamp ${args.join(" ")} should load only ${route.module}`,
+        );
+      }
+    }
   }
 });
 
@@ -415,6 +471,7 @@ Deno.test("command routes: a serve subcommand path never reaches serve.ts static
     ...SERVE_ROUTES.map((route) => route.module),
     "src/cli/commands/serve_host.ts",
     ...SERVE_HOST_ROUTES.map((route) => route.module),
+    ...SERVE_HOST_GATED_ROUTES.map((route) => route.module),
   ];
   const reaching: string[] = [];
   for (const entry of entries) {
@@ -691,6 +748,11 @@ async function inBatches<T, R>(
 }
 
 Deno.test("command routes: each route loads alone in a fresh module graph with the full tree's schema and error handlers", async () => {
+  assertEquals(
+    Deno.env.get(SERVE_VIA_HOST_GATE_VARIABLE),
+    undefined,
+    "an earlier test left the serve-via-host gate mocked on",
+  );
   const full = await buildCommandTree();
   const requests: Array<RouteWorkerRequest & { expected: string }> = [
     ...ROOT_ROUTES.map((route) => ({

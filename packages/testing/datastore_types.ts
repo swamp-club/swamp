@@ -220,7 +220,8 @@ export interface DatastoreSyncService {
    * received them. Only marks made before the call are dropped; a parent's
    * or child's mark, a bulk mark and an overflowed path set are kept, and
    * nothing remote is touched. Swamp calls it after undoing a refused push's
-   * writes (swamp-club#4091).
+   * writes (swamp-club#4091), whether or not the service implements
+   * `fetchContent`.
    */
   clearDirty?(relPaths: readonly string[]): Promise<void>;
   /** Advertise what this sync service supports. */

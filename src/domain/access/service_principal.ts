@@ -39,6 +39,11 @@ export const WEBHOOK_PRINCIPAL: Principal = Object.freeze({
   id: "webhook",
 });
 
+export const LIFECYCLE_TIMER_PRINCIPAL: Principal = Object.freeze({
+  kind: "service",
+  id: "lifecycle-timer",
+});
+
 export function isServicePrincipal(principal: Principal): boolean {
   return principal.kind === "service";
 }

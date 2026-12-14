@@ -62,6 +62,11 @@ export interface AppBridgeConformanceHarness {
   ): AppBridgePort;
   /** Starts a host that offers recording, whose microphone grants at once and returns bytes on stop. */
   startRecording?(grant: AppBridgeGrant): AppBridgePort;
+  /** Starts a host whose socket to serve has not opened; `connect` opens it. */
+  startDisconnected?(
+    grant: AppBridgeGrant,
+    replies: Readonly<Record<string, unknown>>,
+  ): { readonly port: AppBridgePort; connect(): void };
   /** Starts a host that offers copying; `personAction` is whether a click or key press came just before each copy. */
   startClipboard?(
     grant: AppBridgeGrant,
@@ -100,6 +105,11 @@ function open(port: AppBridgePort): Session {
   };
 }
 
+/** Delivery is on microtasks, so this runs everything already sent. */
+async function deliverSent(): Promise<void> {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+}
+
 /** Rules every host holds to, so a mock host cannot drift from the broker. */
 export function appBridgeConformanceSuite(
   harness: AppBridgeConformanceHarness,
@@ -113,6 +123,31 @@ export function appBridgeConformanceSuite(
     await new Promise((resolve) => queueMicrotask(() => resolve(null)));
     assertEquals(session.received[0]?.kind, "init");
   });
+
+  if (harness.startDisconnected !== undefined) {
+    const startDisconnected = harness.startDisconnected;
+    test("answers a request sent before it connects once it connects", async () => {
+      const host = startDisconnected(
+        { capabilities: ["runs:read"], run: [] },
+        { "workflow.run.search": { data: { total: 3 } } },
+      );
+      const session = open(host.port);
+      let answered = false;
+      const reply = session.reply("a").then((frame) => {
+        answered = true;
+        return frame;
+      });
+      session.send({ type: "workflow.run.search", id: "a" });
+      await deliverSent();
+      assertEquals(answered, false);
+      host.connect();
+      assertEquals((await reply).payload, { data: { total: 3 } });
+      assertEquals(
+        session.received.some((message) => message.kind === "connection"),
+        true,
+      );
+    });
+  }
 
   test("answers a request its capability allows", async () => {
     const session = open(

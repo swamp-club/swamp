@@ -179,6 +179,40 @@ Deno.test("HostedWorkspaceFileRepository: a repoId is written and read back, a w
   });
 });
 
+Deno.test("HostedWorkspaceFileRepository: start attached is written and read back, a workspace without one writes no key, and any other start is unreadable", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new HostedWorkspaceFileRepository(dir);
+    const folder = join(dir, "elsewhere", "edge-dns");
+    const attached = HostedWorkspace.fromRecord({
+      name: "edge-dns",
+      creator: null,
+      wanted: "active",
+      changedAt: new Date().toISOString(),
+      folder,
+      start: "attached",
+    });
+    await repo.save(attached);
+    const read = await repo.findByName("edge-dns");
+    assert(read.kind === "found");
+    assert(read.workspace.equals(attached));
+    assertEquals(read.workspace.start, "attached");
+
+    await repo.save(attached.resume(new Date()));
+    const written = parseYaml(
+      await Deno.readTextFile(join(dir, "edge-dns.wanted.yaml")),
+    ) as Record<string, unknown>;
+    assert(!("start" in written));
+
+    for (const start of ["detached", "1", '""']) {
+      await Deno.writeTextFile(
+        join(dir, "edge-dns.wanted.yaml"),
+        `wanted: active\nfolder: ${folder}\nstart: ${start}\n`,
+      );
+      assertStringIncludes(await unreadableReason(repo, "edge-dns"), "start");
+    }
+  });
+});
+
 Deno.test("HostedWorkspaceFileRepository: a missing file is absent and removing it again is fine", async () => {
   await withTempDir(async (dir) => {
     const repo = new HostedWorkspaceFileRepository(dir);

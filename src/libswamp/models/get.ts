@@ -37,6 +37,27 @@ import { redactSensitiveValues } from "../../domain/models/sensitive_field_extra
 import { PromotionItem } from "../../domain/promotion/promotion_item.ts";
 import { refusedSensitivePaths } from "../../domain/promotion/vault_reference_rule.ts";
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
+import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
+import {
+  type AdoptedView,
+  invalidLifecycleView,
+  isInvalidLifecycle,
+  type LifecycleDefinition,
+  type LifecycleIntent,
+  type LifecycleRecord,
+  type LifecycleView,
+  lifecycleView,
+  resolveLifecycle,
+  unreadableLifecycleView,
+} from "../../domain/models/lifecycle.ts";
+import {
+  readLifecycleIntent,
+  readLifecycleRecord,
+} from "../../domain/models/lifecycle_store.ts";
+import {
+  type AdoptResult,
+  adoptState,
+} from "../../domain/models/lifecycle_adopt.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import { behaviorNotFound, behaviorOrphaned } from "../errors.ts";
@@ -73,6 +94,8 @@ export interface ModelGetData {
    * mayReturnDefinition allows, and only when refusedSensitivePaths refuses nothing
    */
   definition?: Record<string, unknown>;
+  /** present only for a behavior whose type has a lifecycle */
+  lifecycle?: LifecycleView;
 }
 
 export interface ModelGetOptions extends LookupOptions {
@@ -106,6 +129,24 @@ export interface ModelGetDeps {
   ) => Promise<readonly RecordedDataOwner[]>;
   orphansReconnectable?: boolean;
   datastoreUnchecked?: () => boolean;
+  /** absent where no data repository is at hand; then no block is shown */
+  readLifecycle?: (
+    type: ModelType,
+    modelId: string,
+  ) => Promise<
+    {
+      record?: LifecycleRecord;
+      intent?: LifecycleIntent;
+      unreadable?: "_lifecycle" | "_lifecycle_intent";
+    }
+  >;
+  /** runs the lifecycle's adopt for a behavior with no record */
+  adoptLifecycle?: (
+    lifecycle: LifecycleDefinition,
+    type: ModelType,
+    behavior: { id: string; name: string },
+    resources: ModelDefinition["resources"],
+  ) => Promise<AdoptResult>;
 }
 
 export async function createModelGetDeps(
@@ -114,6 +155,7 @@ export async function createModelGetDeps(
     recover?: AutoDefinitionRecovery;
     findOrphanedOwners?: ModelGetDeps["findOrphanedOwners"];
     orphansReconnectable?: boolean;
+    dataRepo?: UnifiedDataRepository;
   } = {},
 ): Promise<ModelGetDeps> {
   await modelRegistry.ensureLoaded();
@@ -167,6 +209,47 @@ export async function createModelGetDeps(
       await modelRegistry.ensureTypeLoaded(type);
       return modelRegistry.get(type);
     },
+    ...(options.dataRepo
+      ? {
+        readLifecycle: lifecycleReader(options.dataRepo),
+        adoptLifecycle: lifecycleAdopter(options.dataRepo),
+      }
+      : {}),
+  };
+}
+
+function lifecycleAdopter(
+  repo: UnifiedDataRepository,
+): NonNullable<ModelGetDeps["adoptLifecycle"]> {
+  return (lifecycle, type, behavior, resources) =>
+    adoptState(lifecycle, {
+      repo,
+      type,
+      behavior,
+      ...(resources ? { resources } : {}),
+    });
+}
+
+function adoptedView(result: AdoptResult): AdoptedView | undefined {
+  return result.kind === "none" ? undefined : result;
+}
+
+function lifecycleReader(
+  repo: UnifiedDataRepository,
+): NonNullable<ModelGetDeps["readLifecycle"]> {
+  return async (type, modelId) => {
+    const key = { repo, type, modelId };
+    const record = await readLifecycleRecord(key);
+    const intent = await readLifecycleIntent(key);
+    return {
+      ...(record.kind === "read" ? { record: record.value } : {}),
+      ...(intent.kind === "read" ? { intent: intent.value } : {}),
+      ...(record.kind === "unreadable"
+        ? { unreadable: "_lifecycle" as const }
+        : intent.kind === "unreadable"
+        ? { unreadable: "_lifecycle_intent" as const }
+        : {}),
+    };
   };
 }
 
@@ -276,6 +359,48 @@ export async function* modelGet(
           ? configuredMethods
           : undefined,
       };
+
+      // the behavior's own type: attachments are recorded by it
+      const resolved = modelDef
+        ? resolveLifecycle(
+          { type: modelType, lifecycle: modelDef.lifecycle },
+          definition,
+        )
+        : undefined;
+      if (resolved && isInvalidLifecycle(resolved)) {
+        data.lifecycle = invalidLifecycleView(resolved);
+      } else if (resolved && deps.readLifecycle) {
+        const { record, intent, unreadable } = await deps.readLifecycle(
+          modelType,
+          definition.id,
+        );
+        const adopted = !unreadable && record === undefined &&
+            resolved.lifecycle.adopt !== undefined && deps.adoptLifecycle
+          ? adoptedView(
+            await deps.adoptLifecycle(
+              resolved.lifecycle,
+              modelType,
+              { id: definition.id, name: definition.name },
+              modelDef!.resources,
+            ),
+          )
+          : undefined;
+        const view = unreadable
+          ? unreadableLifecycleView(definition.name, unreadable)
+          : lifecycleView(
+            resolved.lifecycle,
+            record,
+            intent,
+            Object.keys(modelDef!.methods),
+            definition.name,
+            adopted,
+          );
+        data.lifecycle = {
+          ...view,
+          owner: resolved.owner,
+          ...(resolved.select === undefined ? {} : { select: resolved.select }),
+        };
+      }
 
       if (options.mayReturnDefinition?.(definition, modelType)) {
         const stored = storedDefinition(ctx, definition, modelType, modelDef);

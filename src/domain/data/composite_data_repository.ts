@@ -71,6 +71,17 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
       Promise.resolve(ResourceSizePolicy.DEFAULT);
   }
 
+  saveNow(
+    type: ModelType,
+    modelId: string,
+    data: Data,
+    content: Uint8Array,
+  ): Promise<{ version: number; checksum?: string }> {
+    const repo = this.routeWrite(data);
+    return repo.saveNow?.(type, modelId, data, content) ??
+      repo.save(type, modelId, data, content);
+  }
+
   private routeWrite(data: Data): UnifiedDataRepository {
     return data.lifetime === "ephemeral" ? this.ephemeral : this.persistent;
   }

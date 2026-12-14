@@ -27,6 +27,14 @@ import type { Definition, InputsSchema } from "../definitions/definition.ts";
 import type { YamlOutputRepository } from "../../infrastructure/persistence/yaml_output_repository.ts";
 import type { YamlDefinitionRepository } from "../../infrastructure/persistence/yaml_definition_repository.ts";
 import type { UnifiedDataRepository } from "../data/repositories.ts";
+import {
+  buildLifecycleNamespace,
+  type LifecycleNamespace,
+} from "./lifecycle_namespace.ts";
+import { modelRegistry } from "../models/model.ts";
+import { resolveLifecycle } from "../models/lifecycle.ts";
+import { readLifecycleRecord } from "../models/lifecycle_store.ts";
+import { adoptState } from "../models/lifecycle_adopt.ts";
 import type { Data } from "../data/data.ts";
 import type { DataRecord } from "../data/data_record.ts";
 import type {
@@ -284,6 +292,12 @@ export interface DataNamespace {
     select?: string,
     view?: QueryView,
   ): Promise<DataRecord[] | unknown[]>;
+
+  /**
+   * the behavior's lifecycle state: its latest _lifecycle record, initial
+   * before one, null without a lifecycle; reads only when called
+   */
+  lifecycleState(modelName: string): Promise<string | null>;
 
   /**
    * no-op kept for interface compatibility; latest() always reads from disk, so
@@ -1091,6 +1105,47 @@ export class ModelResolver {
     }
   }
 
+  // unlike the data identity lookup, auto definitions count, since they carry
+  // lifecycles
+  private buildLifecycleReader(): LifecycleNamespace {
+    const repo = this.dataRepo;
+    return buildLifecycleNamespace({
+      findSubject: async (name) => {
+        const found = await this.definitionRepo.findByNameGlobal(name);
+        if (!found || isControlPlaneModelType(found.type.normalized)) {
+          return undefined;
+        }
+        return {
+          type: found.type,
+          modelId: found.definition.id,
+          definition: found.definition,
+        };
+      },
+      // getOrLoad loads every extension when the lazy index does not know the
+      // type yet, so a repo extension type is never mistaken for unloaded
+      lifecycleOf: async (type, definition) => {
+        const def = await modelRegistry.getOrLoad(type);
+        if (!def) return "unloaded";
+        return resolveLifecycle(def, definition) ?? "none";
+      },
+      // without a data store no record can be read, so no state is guessed
+      readRecord: (subject) =>
+        repo
+          ? readLifecycleRecord({ repo, ...subject })
+          : Promise.resolve({ kind: "unreadable" as const }),
+      adopt: async (subject, resolved, name) => {
+        if (!repo) return { kind: "invalid", reason: "no data store to read" };
+        const def = await modelRegistry.getOrLoad(subject.type);
+        return await adoptState(resolved.lifecycle, {
+          repo,
+          type: subject.type,
+          behavior: { id: subject.modelId, name },
+          ...(def?.resources ? { resources: def.resources } : {}),
+        });
+      },
+    });
+  }
+
   /**
    * lookUpIdentities: the full context passes every definition's coordinates,
    * so a name missing from coordsMap has no definition; the light context
@@ -1142,6 +1197,7 @@ export class ModelResolver {
           }) + filter + ` && ns == "${escapeCelString(ownNamespace)}"`
         );
 
+    const lifecycle = this.buildLifecycleReader();
     return {
       namespace: ownNamespace,
       readsSoloNamespace:
@@ -1477,6 +1533,9 @@ export class ModelResolver {
           CONTROL_PLANE_STORED_TYPES,
         );
       },
+      lifecycleState: (modelName: string): Promise<string | null> =>
+        lifecycle.state(modelName),
+
       query: async (
         predicate: string,
         select?: string,

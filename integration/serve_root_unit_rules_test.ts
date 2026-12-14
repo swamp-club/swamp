@@ -246,6 +246,7 @@ const PINNED_SERVE_ROOT_ENTRY_POINTS: readonly string[] = [
   // still pushes through the locks' flush outside the root; the detached resume
   // launches the parent's auto-resume after its root ends
   "src/serve/handlers/model_handlers.ts: handleModelMethodRun (x2)",
+  "src/serve/handlers/model_handlers.ts: handleModelLifecycleSet",
   "src/serve/handlers/workflow_handlers.ts: handleWorkflowResume",
   "src/serve/resume_launcher.ts: startDetachedResume",
   // runs from the boot, lead and reconciliation passes, never inside a root

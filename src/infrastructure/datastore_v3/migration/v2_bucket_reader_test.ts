@@ -688,6 +688,15 @@ Deno.test("readV2BucketTree: a cached file whose object the bucket lost refuses,
   assertEquals(err.paths, ["data/m/1/raw"]);
 });
 
+Deno.test("readV2BucketTree: a cached catalog export the bucket lost is not moved anyway, so it is listed rather than refused", async () => {
+  await using w = await world();
+  await w.push({ ...DATA, ".catalog-export.json": "{}" });
+  await w.reader.pullChanged();
+  w.remote.removeObject(".catalog-export.json");
+  const { report } = await w.read();
+  assertEquals(report.missingNotMoved, [".catalog-export.json"]);
+});
+
 Deno.test("readV2BucketTree: an abort leaves no fetch still writing once the read rejects", async () => {
   await using w = await world();
   await w.push({ ...DATA, "data/m/3/raw": "three" });

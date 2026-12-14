@@ -233,6 +233,17 @@ const type: SharedRoute = {
   },
 };
 
+const lifecycle: SharedRoute = {
+  name: "lifecycle",
+  aliases: [],
+  hidden: false,
+  module: "src/cli/commands/model_lifecycle.ts",
+  build: async (surface) =>
+    (await import("./model_lifecycle.ts")).createModelLifecycleCommand(
+      surface,
+    ),
+};
+
 const method: SharedRoute = {
   name: "method",
   aliases: [],
@@ -273,6 +284,7 @@ export const BEHAVIOR_ROUTES: readonly CommandRoute[] = bind("behavior", [
   history,
   output,
   type,
+  lifecycle,
 ]);
 
 export const MODEL_ROUTES: readonly CommandRoute[] = bind("model", [
@@ -289,6 +301,7 @@ export const MODEL_ROUTES: readonly CommandRoute[] = bind("model", [
   method,
   output,
   type,
+  lifecycle,
 ]);
 
 export const MODEL_METHOD_ROUTES: readonly CommandRoute[] = bind("model", [

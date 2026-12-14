@@ -684,3 +684,185 @@ Deno.test("doctor_extensions renderers: loader errors print in both modes, and t
     }
   }
 });
+
+Deno.test("doctor_extensions log renderer: two attached lifecycles are a refusal naming each attacher, not an advisory collision with a winner", async () => {
+  const report = collisionReport();
+  const out = stripAnsiCode(
+    await captureStdout(async () => {
+      const r = createDoctorExtensionsRenderer("log");
+      await r.handlers().completed({
+        kind: "completed",
+        report: {
+          ...report,
+          memberCollisions: [
+            ...report.memberCollisions,
+            {
+              type: "@x/change",
+              memberKind: "lifecycle",
+              name: "attached",
+              winner: null,
+              losers: [
+                "/repo/extensions/models/a.ts",
+                "/repo/extensions/models/b.ts",
+              ],
+            },
+          ],
+        },
+      });
+    }),
+  );
+
+  assertStringIncludes(
+    out,
+    "1 type(s) with lifecycles attached by more than one extension",
+  );
+  assertStringIncludes(out, "mutating methods are refused");
+  assertStringIncludes(out, "attached by: /repo/extensions/models/a.ts");
+  assertStringIncludes(out, "attached by: /repo/extensions/models/b.ts");
+  assertStringIncludes(out, "2 extension member collision(s)");
+  assertFalse(out.includes("@x/change lifecycle 'attached'"));
+});
+
+Deno.test("doctor_extensions log renderer: a lifecycle refusal shows its type, reason and attacher", async () => {
+  const report = collisionReport();
+  const out = stripAnsiCode(
+    await captureStdout(async () => {
+      const r = createDoctorExtensionsRenderer("log");
+      await r.handlers().completed({
+        kind: "completed",
+        report: {
+          ...report,
+          overallStatus: "fail",
+          lifecycleRefusals: [{
+            type: "@x/change",
+            reason: 'Extension "@x/attach" attaches an invalid lifecycle',
+            attachers: ["/repo/extensions/models/attach.ts"],
+          }],
+        },
+      });
+    }),
+  );
+  assertStringIncludes(out, "1 lifecycle refusal(s)");
+  assertStringIncludes(
+    out,
+    '@x/change: Extension "@x/attach" attaches an invalid lifecycle',
+  );
+  assertStringIncludes(out, "attached by: /repo/extensions/models/attach.ts");
+});
+
+Deno.test("doctor_extensions json renderer: carries lifecycleRefusals, and an empty list when there are none", async () => {
+  const refused = JSON.parse(
+    await captureStdout(async () => {
+      const r = createDoctorExtensionsRenderer("json");
+      await r.handlers().completed({
+        kind: "completed",
+        report: {
+          ...collisionReport(),
+          overallStatus: "fail",
+          lifecycleRefusals: [{
+            type: "@x/change",
+            reason: 'Extension "@x/attach" attaches an invalid lifecycle',
+            attachers: ["/repo/extensions/models/attach.ts"],
+          }],
+        },
+      });
+    }),
+  );
+  assertEquals(refused.overallStatus, "fail");
+  assertEquals(refused.lifecycleRefusals, [{
+    type: "@x/change",
+    reason: 'Extension "@x/attach" attaches an invalid lifecycle',
+    attachers: ["/repo/extensions/models/attach.ts"],
+  }]);
+
+  const clean = JSON.parse(
+    await captureStdout(async () => {
+      const r = createDoctorExtensionsRenderer("json");
+      await r.handlers().completed({
+        kind: "completed",
+        report: buildPassReport(),
+      });
+    }),
+  );
+  assertEquals(clean.lifecycleRefusals, []);
+});
+
+Deno.test("doctor_extensions log renderer: the summary counts lifecycle refusals", async () => {
+  const out = await captureStdout(async () => {
+    const r = createDoctorExtensionsRenderer("log");
+    await r.handlers().completed({
+      kind: "completed",
+      report: {
+        ...buildPassReport(),
+        overallStatus: "fail",
+        lifecycleRefusals: [{
+          type: "@x/change",
+          reason: "attached by more than one extension",
+          attachers: ["/repo/a.ts", "/repo/b.ts"],
+        }],
+      },
+    });
+  });
+  assertStringIncludes(
+    stripAnsiCode(out),
+    "5 passed, 0 failed, 1 lifecycle refusal(s) — OVERALL: FAIL",
+  );
+});
+
+function reindexedFromFailure(previousError: string): ReconcileTransition[] {
+  return [
+    {
+      source: makeSourceLocation("/repo/extensions/models/a.ts", "/repo"),
+      fromState: "BundleBuildFailed",
+      toState: "Indexed",
+      reason: "re-indexed from BundleBuildFailed",
+      previousError,
+    },
+  ];
+}
+
+Deno.test(
+  "doctor_extensions renderers: a re-indexed source's previous error is in the JSON and, escaped, in verbose log output",
+  async () => {
+    const failure =
+      "deno bundle timed out after 120s for /repo/extensions/models/a.ts\u001b[31m, twice";
+    const report: DoctorExtensionsReport = {
+      ...buildPassReport(),
+      recentTransitions: reindexedFromFailure(failure),
+    };
+    const json = JSON.parse(
+      await captureStdout(async () => {
+        await createDoctorExtensionsRenderer("json").handlers().completed({
+          kind: "completed",
+          report,
+        });
+      }),
+    );
+    assertEquals(json.recentTransitions[0].previousError, failure);
+
+    const log = await captureConsole(async () => {
+      await createDoctorExtensionsRenderer("log", { verbose: true }).handlers()
+        .completed({ kind: "completed", report });
+    });
+    assertStringIncludes(log, "deno bundle timed out after 120s");
+    assertStringIncludes(log, "\\x1b[31m, twice");
+  },
+);
+
+Deno.test(
+  "doctor_extensions json renderer: a transition without a previous error has no previousError key",
+  async () => {
+    const json = JSON.parse(
+      await captureStdout(async () => {
+        await createDoctorExtensionsRenderer("json").handlers().completed({
+          kind: "completed",
+          report: {
+            ...buildPassReport(),
+            recentTransitions: sampleTransitions(),
+          },
+        });
+      }),
+    );
+    assertEquals("previousError" in json.recentTransitions[0], false);
+  },
+);

@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { FIRE_CLAIM_TTL_MS } from "../../serve/fire_claim_ttl.ts";
 import { HeadBaseDriver } from "../../infrastructure/datastore_v3/head_base/head_base_driver.ts";
 import { InProcessFolder } from "../../infrastructure/datastore_v3/head_base/head_base_folder_port.ts";
 import {
@@ -10374,11 +10375,10 @@ export const serveCommand = new Command()
 
     if (controlPlaneStore?.putIfAbsent) {
       const FIRE_RECORD_REAP_INTERVAL_MS = 10 * 60 * 1000;
-      const FIRE_RECORD_TTL_MS = 4 * 60 * 60 * 1000;
       const reapFireRecords = async () => {
         try {
           const keys = await controlPlaneStore!.list("fire-records/");
-          const cutoff = Date.now() - FIRE_RECORD_TTL_MS;
+          const cutoff = Date.now() - FIRE_CLAIM_TTL_MS;
           for (const key of keys) {
             const segments = key.split("/");
             if (segments.length < 3) continue;

@@ -23,10 +23,9 @@ import { waitFor } from "@swamp-club/swamp-testing";
 import {
   fileSupervisorDeps,
   type FileSupervisorPrimitives,
-  LOG_ROLL_BYTES,
-  rollLog,
   type SupervisorRequests,
 } from "./windows_daemon_supervisor.ts";
+import { LOG_ROLL_BYTES, rollLog } from "../logging/rolling_log_file.ts";
 import { makeTempDaemonDir } from "./windows_task_daemon_test_helpers.ts";
 
 async function exists(path: string): Promise<boolean> {

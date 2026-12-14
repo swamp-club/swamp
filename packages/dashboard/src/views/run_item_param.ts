@@ -23,6 +23,7 @@
 // `/dashboard/` prefix), so it reuses the route grammar instead of
 // inventing a second one.
 
+import { displayDataName } from "./artifact_links.ts";
 import { buildPath, type DetailView, parseRoute } from "../routes.ts";
 
 export const ITEM_PARAM = "item";
@@ -67,8 +68,8 @@ export function drawerTitle(item: DrawerItem): string {
   switch (item.kind) {
     case "data":
       return item.version !== undefined
-        ? `${item.dataName} v${item.version}`
-        : item.dataName;
+        ? `${displayDataName(item.dataName)} · v${item.version}`
+        : displayDataName(item.dataName);
     case "report":
       return item.variant
         ? `${item.reportName} · ${item.variant}`

@@ -211,3 +211,63 @@ Deno.test("HostedWorkspace.fromRecord: a record with no repoId or a null repoId 
     UserError,
   );
 });
+
+Deno.test("HostedWorkspace.fromRecord: start attached is kept and part of equals, and none leaves no key", () => {
+  const record = {
+    name: "edge-dns",
+    creator: null,
+    wanted: "active" as const,
+    changedAt: T1.toISOString(),
+    folder: "/srv/repos/edge-dns",
+  };
+  const attached = HostedWorkspace.fromRecord({ ...record, start: "attached" });
+  const plain = HostedWorkspace.fromRecord({ ...record, start: null });
+  assertEquals(attached.start, "attached");
+  assertEquals(plain.start, null);
+  assertEquals(attached.toRecord().start, "attached");
+  assert(!("start" in plain.toRecord()));
+  assert(!attached.equals(plain));
+  assert(plain.equals(HostedWorkspace.fromRecord(record)));
+});
+
+Deno.test("HostedWorkspace.fromRecord: an unknown start is refused", () => {
+  assertThrows(
+    () =>
+      HostedWorkspace.fromRecord({
+        name: "edge-dns",
+        creator: null,
+        wanted: "active",
+        changedAt: null,
+        start: "detached" as "attached",
+      }),
+    UserError,
+  );
+});
+
+Deno.test("HostedWorkspace.needsOwner: only an active record with an attached start", () => {
+  const of = (wanted: HostedWorkspaceWanted, start: "attached" | null) =>
+    HostedWorkspace.fromRecord({
+      name: "edge-dns",
+      creator: null,
+      wanted,
+      changedAt: null,
+      start,
+    }).needsOwner();
+  assert(of("active", "attached"));
+  assert(!of("active", null));
+  assert(!of("suspended", "attached"));
+  assert(!of("deleted", "attached"));
+});
+
+Deno.test("HostedWorkspace.resume: a resume or suspend writes no start, and a delete keeps it", () => {
+  const attached = HostedWorkspace.fromRecord({
+    name: "edge-dns",
+    creator: null,
+    wanted: "active",
+    changedAt: T1.toISOString(),
+    start: "attached",
+  });
+  assertEquals(attached.resume(T2).start, null);
+  assertEquals(attached.suspend(T2).start, null);
+  assertEquals(attached.markDeleted(T2).start, "attached");
+});

@@ -21,9 +21,9 @@ import type { ModelType } from "../models/model_type.ts";
 import type { Definition, DefinitionId } from "./definition.ts";
 
 /**
- * finds definitions declaring an id without reading every definition on each
- * request; answers as findAllIncludingAutoGlobal filtered by id would when the
- * view began
+ * finds definitions declaring an id or name without reading every definition
+ * on each request; answers as findAllIncludingAutoGlobal filtered by that id
+ * or name would when the view began
  */
 export interface DefinitionOwnerIndex {
   begin(signal?: AbortSignal): Promise<DefinitionOwnerView>;
@@ -40,7 +40,14 @@ export interface DefinitionOwnerView {
    * Every definition declaring `id`, each as its file declares it now, primary
    * definitions first, in the order a scan of every definition reads them.
    */
-  findAllById(id: DefinitionId): Promise<DefinitionOwner[]>;
+  findAllById(id: DefinitionId): Promise<DefinitionOwnerMatch[]>;
+  /** Every definition declaring `name`, ordered as findAllById orders them. */
+  findAllByName(name: string): Promise<DefinitionOwnerMatch[]>;
+}
+
+export interface DefinitionOwnerMatch extends DefinitionOwner {
+  // false for an auto-definition
+  primary: boolean;
 }
 
 export interface DefinitionRepository {

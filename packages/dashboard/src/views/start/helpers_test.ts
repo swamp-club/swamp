@@ -17,12 +17,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import {
   agentScreenHeading,
   agentsToggleLabel,
   allTasksLabel,
   backRequest,
+  closedLabel,
   contentsLabel,
   contentsNames,
   createdLabel,
@@ -72,6 +73,7 @@ import {
   showExtrasOpen,
   showPastSessions,
   sortWorkspaces,
+  splitClosedTasks,
   splitHarnesses,
   splitTask,
   START_EXAMPLES,
@@ -1299,4 +1301,27 @@ Deno.test("toLaunchEvent: carries what a launch tried, dropping malformed entrie
     },
   );
   assertEquals(toLaunchFailure({ reason: "elsewhere", tried: "x" }), {});
+});
+
+Deno.test("taskStatusLabel: a closed task says when it was closed, whatever its step", () => {
+  const now = new Date("2026-10-11T12:00:00Z");
+  assertEquals(
+    taskStatusLabel(
+      taskSummary({ step: "agent", closedAt: "2026-10-11T09:00:00Z" }),
+      now,
+    ),
+    closedLabel("2026-10-11T09:00:00Z", now),
+  );
+  assert(closedLabel("2026-10-11T09:00:00Z", now).startsWith("Closed "));
+  assertEquals(closedLabel("not a date", now), "Closed");
+});
+
+Deno.test("splitClosedTasks: open and closed tasks, each in the order given", () => {
+  const a = taskSummary({ id: "a" });
+  const b = taskSummary({ id: "b", closedAt: "2026-10-11T09:00:00Z" });
+  const c = taskSummary({ id: "c", closedAt: null });
+  const d = taskSummary({ id: "d", closedAt: "2026-10-10T09:00:00Z" });
+  const { open, closed } = splitClosedTasks([a, b, c, d]);
+  assertEquals(open.map((t) => t.id), ["a", "c"]);
+  assertEquals(closed.map((t) => t.id), ["b", "d"]);
 });

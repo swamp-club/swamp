@@ -22,6 +22,10 @@ import { parse as parseYaml } from "@std/yaml";
 import { getLogger } from "@logtape/logtape";
 import { CalVer } from "../models/calver.ts";
 import { UserError } from "../errors.ts";
+import {
+  isValidMinimumSwampVersion,
+  MINIMUM_SWAMP_VERSION_FORMAT_MESSAGE,
+} from "./minimum_swamp_version.ts";
 
 const logger = getLogger(["swamp", "extensions", "manifest"]);
 
@@ -110,6 +114,16 @@ const ExtensionManifestSchemaV1 = z.object({
     message: "License must be an SPDX expression, e.g. MIT",
   }).optional(),
   visibility: PublishVisibilitySchema,
+  // optional, as on the registry: null, empty and blank all mean no minimum
+  minSwampVersion: z.preprocess(
+    (value) =>
+      value === null || (typeof value === "string" && value.trim() === "")
+        ? undefined
+        : value,
+    z.string().refine(isValidMinimumSwampVersion, {
+      message: MINIMUM_SWAMP_VERSION_FORMAT_MESSAGE,
+    }).optional(),
+  ),
   // The control-character check runs before url(), which strips tabs and
   // newlines from the value it passes on.
   repository: z.string().refine(
@@ -171,6 +185,7 @@ export interface ExtensionManifest {
   description: string | undefined;
   license?: string;
   visibility?: PublishVisibility;
+  minSwampVersion?: string;
   repository: string | undefined;
   paths: { base: PathsBase };
   workflows: string[];
@@ -274,6 +289,9 @@ export function parseExtensionManifest(content: string): ExtensionManifest {
     description: result.data.description,
     ...(result.data.license ? { license: result.data.license } : {}),
     ...(result.data.visibility ? { visibility: result.data.visibility } : {}),
+    ...(result.data.minSwampVersion !== undefined
+      ? { minSwampVersion: result.data.minSwampVersion }
+      : {}),
     repository: result.data.repository,
     paths: { base: result.data.paths?.base ?? "typedDir" },
     workflows: result.data.workflows ?? [],

@@ -61,7 +61,12 @@ interface World {
 
 async function withWorld(
   fn: (w: World) => Promise<void>,
-  options: { prefix?: string; namespace?: string } = {},
+  options: {
+    prefix?: string;
+    namespace?: string;
+    /** the code the root's index read refuses with, as a provider listing the namespace there does */
+    rootReadRefusal?: string;
+  } = {},
 ): Promise<void> {
   const typeName = `test-bucket-${crypto.randomUUID()}`;
   await using store = await v2StoreFixture([
@@ -142,8 +147,22 @@ async function withWorld(
           // as the pull below spells it: Windows expands an 8.3 temp path
           resolveCachePath: (repoDir: string) =>
             join(Deno.realPathSync(repoDir), ".bucket-cache"),
-          createSyncService: (_repoDir: string, cachePath: string) =>
-            remote.connect(cachePath),
+          createSyncService: (_repoDir: string, cachePath: string) => {
+            const service = remote.connect(cachePath);
+            const refusal = options.rootReadRefusal;
+            if (refusal === undefined) return service;
+            const read = service.readRemoteIndex!.bind(service);
+            return Object.assign(service, {
+              readRemoteIndex: (o?: { namespace?: string }) =>
+                o?.namespace === undefined
+                  ? Promise.reject(
+                    Object.assign(new Error("no root index"), {
+                      code: refusal,
+                    }),
+                  )
+                  : read(o),
+            });
+          },
           datastoreControlPlaneStore: () =>
             remote.datastoreControlPlaneStore!(),
           datastoreWideLease: true,
@@ -269,8 +288,11 @@ Deno.test("datastore migrate-v3: a bucket datastore cuts over to a sibling prefi
     await migrateV3(w, ["rehearse"]);
     const cutover = await migrateV3(w, ["cutover", "--to-prefix", "v3"]) as {
       bucket: { movedTo: string; locksKept: boolean; nextSteps: string[] };
+      build?: { mode: string; reason?: string };
     };
     assertEquals(cutover.bucket.movedTo, "s3://test-bucket/v3");
+    // the freeze's read is a fresh tree, but its bytes are the rehearsal's
+    assertEquals(cutover.build, { mode: "incremental" });
     // the team's steps reach JSON callers too, not only the log
     assertEquals(cutover.bucket.nextSteps.length, 2);
     assertEquals(cutover.bucket.nextSteps[0].includes("finish --run r1"), true);
@@ -458,4 +480,20 @@ Deno.test("datastore migrate-v3: a bucket datastore whose older default list alr
     );
     await migrateV3(w, ["rehearse"]);
   }, { prefix: "v2" });
+});
+
+Deno.test("datastore migrate-v3: a namespace on a prefix whose root has no v2 index rehearses, and says the root holds no v2 data; another root read refusal still refuses", async () => {
+  await withWorld(async (w) => {
+    const report = await migrateV3(w, ["rehearse"]) as {
+      bucketRead: { rootIndexAbsent?: boolean };
+    };
+    assertEquals(report.bucketRead.rootIndexAbsent, true);
+  }, { prefix: "v2", namespace: "team", rootReadRefusal: "index_absent" });
+  await withWorld(async (w) => {
+    await assertRejects(
+      () => migrateV3(w, ["rehearse"]),
+      Error,
+      "no root index",
+    );
+  }, { prefix: "v2", namespace: "team", rootReadRefusal: "index_moved" });
 });

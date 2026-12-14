@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VERSION } from "../infrastructure/runtime/build_info.ts";
 import type { SettingsReloadReport } from "./serve_settings_reload.ts";
 import { dirname, isAbsolute, join, resolve } from "@std/path";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
@@ -332,6 +333,7 @@ async function sweepRemovedPulledExtensions(args: {
             repository,
             undefined,
             createDenoInfoModuleGraphReader,
+            VERSION,
           ),
       });
       if (unregistered.size > 0) {
@@ -374,11 +376,12 @@ async function detachRemovedAddOns(args: {
   if (args.extendedTypes.size === 0) return;
   const isRemoved = (sourcePath: string) =>
     args.prefixes.some((prefix) => sourcePath.startsWith(prefix));
-  let loader: ExtensionLoader | undefined;
+  const loader = args.loader();
+  // the removed rows are gone, so a lifecycle they attached no longer refuses
+  loader.refreshLifecycleAttachers();
   for (const type of args.extendedTypes) {
     detachExtensionSources(type, isRemoved);
     if (!modelRegistry.get(type)) continue;
-    loader ??= args.loader();
     await loader.attachPendingExtensionsForType(type);
   }
 }
@@ -417,23 +420,37 @@ async function attachPulledAddOns(args: {
       }
     }
   }
-  let loader: ExtensionLoader | undefined;
+  if (args.names.length === 0) return;
+  const loader = new ExtensionLoader(
+    args.denoRuntime ?? new EmbeddedDenoRuntime(),
+    modelKindAdapter,
+    args.repoDir,
+    undefined,
+    new ExtensionRepository({
+      catalog: args.catalog,
+      lockfileRepository: args.lockfile,
+      repoRoot: args.repoDir,
+      mountedSourceDirs: await mountedSourceDirsForReload(args.repoDir),
+    }),
+    undefined,
+    createDenoInfoModuleGraphReader,
+    VERSION,
+  );
+  // before attaching: a new add-on that fails to load still refuses its target
+  loader.refreshLifecycleAttachers();
+  // a list attacher's row names only its first type; every listed type the
+  // catalog now expects it to attach to is attached too
+  const prefixes = args.names.flatMap((name) =>
+    [...roots].map((root) => pulledPrefix(root, name))
+  );
+  for (const attacher of modelRegistry.allExpectedLifecycleAttachers()) {
+    const paths = [attacher.sourcePath, attacher.catalogSourcePath ?? ""];
+    if (paths.some((p) => prefixes.some((prefix) => p.startsWith(prefix)))) {
+      targets.add(attacher.type);
+    }
+  }
   for (const type of targets) {
     if (isControlPlaneModelType(type) || !modelRegistry.get(type)) continue;
-    loader ??= new ExtensionLoader(
-      args.denoRuntime ?? new EmbeddedDenoRuntime(),
-      modelKindAdapter,
-      args.repoDir,
-      undefined,
-      new ExtensionRepository({
-        catalog: args.catalog,
-        lockfileRepository: args.lockfile,
-        repoRoot: args.repoDir,
-        mountedSourceDirs: await mountedSourceDirsForReload(args.repoDir),
-      }),
-      undefined,
-      createDenoInfoModuleGraphReader,
-    );
     try {
       await loader.attachPendingExtensionsForType(type);
     } catch (err) {
@@ -1145,7 +1162,16 @@ export function createExtensionDiscoverer(
         );
         if (dirs.length === 0) continue;
 
-        const loader = new ExtensionLoader(denoRuntime, adapter, repoDir);
+        const loader = new ExtensionLoader(
+          denoRuntime,
+          adapter,
+          repoDir,
+          undefined,
+          undefined,
+          undefined,
+          createDenoInfoModuleGraphReader,
+          VERSION,
+        );
         const [primary, ...rest] = dirs;
         const result = await loader.load(primary, {
           skipAlreadyRegistered: true,

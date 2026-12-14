@@ -138,6 +138,7 @@ Deno.test("behaviorCommand: has the full behavior command set and no method leve
     "history",
     "output",
     "type",
+    "lifecycle",
   ]);
   assertEquals(behaviorCommand.getCommand("method", true), undefined);
 });
@@ -352,6 +353,8 @@ Deno.test("behaviorCommand: the CLI schema lists the full subtree", () => {
       "type",
       "type describe",
       "type search",
+      "lifecycle",
+      "lifecycle set",
     ],
   );
   const run = schema.root.subcommands.find((cmd) => cmd.name === "run");

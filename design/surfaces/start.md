@@ -1,6 +1,6 @@
 ---
 audience: maintainer
-last-verified: 2026-12-07 @ 925d4e2f9
+last-verified: 2026-12-11 @ 20fa2d5c7
 ---
 
 # swamp start
@@ -107,6 +107,23 @@ others open a fresh session there. A resume that fails within
 `RESUME_FALLBACK_SECONDS` (10s) opens a fresh session instead, for example when
 a copied command was never run. Codex starts a fresh session on its own. "Launch again", which re-sends the
 task, appears only right after a launch in the same run.
+
+A task can be closed, at any step, and reopened: `closedAt` on its record,
+beside the step rather than a step of its own, so reopening returns it to
+where it was and an older swamp still reads the record (rewriting it drops the
+mark). The open task's summary has **Close task**; a closed task's summary
+offers only **Reopen**, and the server presents a closed task on home, never
+in its editor. Home lists open tasks first and closed ones under a collapsed
+"Closed (n)", and opening a workspace selects the newest open task, else the
+newest task. A closed task refuses edits, launches and resumes
+(`task_closed`) until reopened. From the terminal,
+`swamp start close <task-id>` and `swamp start reopen <task-id>` find the task
+across registered workspaces (`--workspace` picks one when a copied
+workspace holds the same id), converting an older workspace first as opening
+it would; `swamp start status` prints each task's id. Like every other task
+change, close and reopen load, change and save the record with no version
+check, so a close that lands while a launch of the same task is under way
+can be lost to the launch's save.
 
 Workspaces are registered centrally in `<config dir>/workspaces.json`
 (`WorkspaceRegistry`, `src/domain/workspace/`), beside `auth.json`. The

@@ -124,6 +124,27 @@
   stroke-width: 2.5;
 }
 
+.md-inspectable {
+  cursor: pointer;
+  outline: none;
+}
+
+.md-inspectable:hover .md-box {
+  fill: var(--surface-hover);
+  stroke: var(--md-hue, var(--accent));
+}
+
+.md-inspectable:focus-visible .md-box {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+
+.md-inspectable.is-selected .md-box {
+  stroke: var(--accent);
+  stroke-width: 2;
+  fill: var(--accent-subtle);
+}
+
 .md-kind-placeholder .md-box {
   fill: transparent;
   stroke-dasharray: 3 3;
@@ -263,6 +284,31 @@
 }
 
 /* Legend */
+.md-summary-report {
+  margin: 4px 0 0;
+  padding: 0 16px;
+  text-align: center;
+  font-size: 0.78rem;
+  color: var(--text-3);
+}
+
+.md-summary-label {
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.md-summary-report a {
+  color: var(--accent);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.md-summary-report a:hover {
+  text-decoration: underline;
+}
+
 .md-legend {
   display: flex;
   flex-wrap: wrap;

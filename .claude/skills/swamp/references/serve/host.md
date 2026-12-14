@@ -47,6 +47,23 @@ With no `root:`, the host makes an ordinary workspace named `host-root` on its
 first start and uses it as the root. State lives in `<data dir>/host/`; one host
 runs per state folder.
 
+`root:` is being removed. With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`,
+`swamp serve host` and `swamp serve host daemon enable` refuse a file that sets
+it, and `host-root` is the only root. Follow the refusal's numbered steps in
+order: import the repo, delete `root:`, start the host, set `auth.mode` in
+`host-root`'s `.swamp/serve.yaml` to what the old root's set and restart, then
+`swamp serve workspace resume <name> --server <address>` and point clients at
+`<address>/w/<name>`.
+
+- `host-root` starts in auth mode `none` and now controls the host, so skipping
+  the auth step leaves anyone on the machine able to manage it; behind a proxy
+  the host refuses `host-root` instead, and resume answers 503.
+- Resume is a request to the running host, so it comes after the host starts.
+- A client still set to the bare address reaches `host-root`, not the repo.
+
+A gated `daemon enable` writes the variable into the service's environment,
+which keeps it until `enable` runs again without it.
+
 ## Secure the root
 
 The host authenticates no one. The root and each workspace use their own

@@ -22,10 +22,12 @@ import fc from "fast-check";
 import {
   classifyV2Path,
   classifyV2RootName,
+  excludeOrphanRunSnapshots,
   V2_EXCLUSION_REASONS,
   V2_MOVED_KINDS,
   V2Manifest,
   type V2ManifestEntry,
+  type V2MovedKind,
 } from "./v2_manifest.ts";
 
 const MODEL = "0b6c4bb4-9d61-4f0c-9a43-6f0c1f7b2a11";
@@ -259,4 +261,30 @@ Deno.test("classifyV2Path: a control-plane key the carry rule keeps behind, a de
   ) {
     assertEquals("moved" in classifyV2Path(path), true, path);
   }
+});
+
+Deno.test("excludeOrphanRunSnapshots: a run snapshot no run record names is excluded with its run id; one whose run recorded moves", () => {
+  const fp = { size: 1, mtimeMs: 0 };
+  const entry = (path: string, kind: V2MovedKind): V2ManifestEntry => ({
+    path,
+    moved: { kind, partition: "p", key: path },
+    fingerprint: fp,
+    sha256: "a".repeat(64),
+  });
+  const [recorded, orphan, record] = excludeOrphanRunSnapshots([
+    entry(
+      "workflows-evaluated/runs/run-1/evaluated-workflow.yaml",
+      "run_snapshot",
+    ),
+    entry(
+      "workflows-evaluated/runs/run-2/evaluated-workflow.yaml",
+      "run_snapshot",
+    ),
+    entry("workflow-runs/wf/workflow-run-run-1.yaml", "run_record"),
+  ]);
+  assertEquals(recorded.moved?.kind, "run_snapshot");
+  assertEquals(record.moved?.kind, "run_record");
+  assertEquals(orphan.moved, undefined);
+  assertEquals(orphan.excluded?.reason, "orphan_run_snapshot");
+  assertEquals(orphan.excluded?.detail?.includes("run-2"), true);
 });

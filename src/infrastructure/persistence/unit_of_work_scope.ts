@@ -231,6 +231,12 @@ export function typedStagingActive(
     boundTypedStager(markDirty) !== undefined;
 }
 
+export function requiresUnitOfWork(
+  markDirty: MarkDirtyHook | undefined,
+): boolean {
+  return markDirty !== undefined && unitOfWorkBinding.requiresUnit(markDirty);
+}
+
 /**
  * false with no such unit, so a caller that did not first ask
  * typedStagingActive makes its write durable rather than skip it

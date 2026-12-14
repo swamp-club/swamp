@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { isAppMessage } from "./bridge.ts";
+import { isAppMessage, isAppPath } from "./bridge.ts";
 
 Deno.test("isAppMessage: accepts a well-formed recording start and stop", () => {
   assertEquals(isAppMessage({ kind: "audio-record-start", id: "a" }), true);
@@ -73,5 +73,23 @@ Deno.test("isAppMessage: refuses a clipboard write with a bad field", () => {
     ]
   ) {
     assertEquals(isAppMessage(message), false, JSON.stringify(message));
+  }
+});
+
+Deno.test("isAppPath: only a path inside the app", () => {
+  assertEquals(isAppPath("/reports/monthly"), true);
+  for (
+    const path of [
+      "x",
+      "/../vaults",
+      "//evil.example",
+      "/a\\b",
+      "/%2e%2e/vaults",
+      "/%2E%2E/%2e%2e/vaults",
+      "/%5cevil",
+      "/%zz",
+    ]
+  ) {
+    assertEquals(isAppPath(path), false, path);
   }
 });

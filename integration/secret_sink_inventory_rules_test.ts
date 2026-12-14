@@ -287,6 +287,8 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Caches summaries of authored definitions (id, name, type, description, tags, method names) and file stats; never an argument value or a value derived from an expression.",
   },
   "spawn": {
+    "src/infrastructure/datastore_v3/migration/v2_filesystem_source.ts: filesystemTypeOf":
+      "Runs /sbin/mount with no arguments on macOS, or /bin/cat on Linux's fixed /proc/self/mountinfo, to read the mount table's filesystem types; nothing else is passed in.",
     "src/infrastructure/datastore_v3/migration/disk_space.ts: defaultRun":
       "Runs df with fixed arguments on a directory path to read free space; nothing else is passed in.",
     "src/infrastructure/datastore_v3/migration/v2_freeze.ts: defaultRun":
@@ -547,6 +549,17 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Writes the host's root workspace record: a fixed workspace name, the " +
       "folder swamp workspace create made and that repo's repoId; no " +
       "expression or secret reaches it.",
+    "src/infrastructure/persistence/host_record_file.ts: writeHostRecord":
+      "Writes the serve host's own pid, process start time, swamp version, " +
+      "capabilities, public address from host.yaml, how it was started and " +
+      "its state; no expression or secret reaches it.",
+    "src/infrastructure/persistence/host_stop_request_file.ts: writeHostStopRequest":
+      "Writes the serve host stop request: the reason stop or restart, a " +
+      "fixed word; no expression or secret reaches it.",
+    "src/serve/host/workspace_logs.ts: createWorkspaceLogs":
+      "The write found here is a workspace log's owner file, which holds " +
+      "only the folder the workspace serves from, already in its wanted " +
+      "file; no expression or secret reaches it.",
     "src/infrastructure/persistence/hosted_workspace_status_file.ts: writeHostedWorkspaceStatus":
       "Writes a hosted workspace's observed state, restart count and a " +
       "reason: a wanted-file or admission message, or the last lines of the " +

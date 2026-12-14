@@ -173,6 +173,9 @@ datastore throughout (every read answered, every write and directory sync
 succeeded), the discard then calls `clearDirty` with the refused version
 directories, the files restored or left removed, the `latest` marker and the
 data-name directory. A name with any failure keeps its marks. A sync service
+without `fetchContent` restores nothing, so its discard calls `clearDirty` for
+every discarded data name: a dropped mark never reaches the datastore, and the
+next pull brings the cache up to date. A sync service
 without `clearDirty`, which today includes the S3 and GCS extensions, keeps
 every mark, and the deletion stays possible until the extension implements
 it. The refusal then warns once, naming the data names whose marks stay, that
@@ -1740,8 +1743,9 @@ The contract has eight rules:
 
 `clearDirty(relPaths)` is optional (swamp-club#4091). Core calls it after it
 undoes writes it had marked: a push refused because its model lock was lost
-discards the refused versions and puts back the datastore's copy of each file
-(see "Lock Breakglass" below). The marks those writes left would make the next
+discards the refused versions and, when the service has `fetchContent`, puts
+back the datastore's copy of each file (see "Lock Breakglass" below). Core calls
+`clearDirty` with or without `fetchContent`. The marks those writes left would make the next
 push delete the new lock holder's files under a marked directory and upload a
 stale `latest` marker over the holder's.
 
@@ -12980,10 +12984,11 @@ the attempt's versions are discarded the same way and the push fails with
 `ModelLockLostError` naming the read's error, without the pull, since the
 datastore is unreachable. A push with no versions to discard keeps the read's
 own error. An attempt abandoned at the deadline stops after its
-read returns, so it never stages or uploads over the discard. A breakglass followed by an outage before the restore,
-or a sync service without `fetchContent`, can still leave a removed file that a
+read returns, so it never stages or uploads over the discard. A breakglass followed by an outage before the restore
+can still leave a removed file that a
 push-only sync turns into a delete of the other run's copy; a sync that pulls
-first does not. Once the restore matched the datastore, the discard also drops
+first does not. Once the restore matched the datastore, or when the sync service
+has no `fetchContent` to restore with, the discard also drops
 the marks the refused writes left with `clearDirty` (swamp-club#4091), so a
 later push neither deletes the other run's versions under the marked data-name
 directory nor uploads a stale `latest` marker; without `clearDirty` those marks

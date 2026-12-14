@@ -58,7 +58,15 @@ They run in a fixed order so output is stable:
 5. **`recording-smoke-test`**: the end-to-end check, and the one that
    catches upstream normalizer changes. It pipes a synthetic `postToolUse`
    payload for the tool through `swamp audit record --from-hook`, then asserts
-   that today's JSONL has a row with the sentinel command prefix.
+   that today's JSONL has a row with the sentinel command prefix. When no row
+   lands, it consults the `diagnoseHookGate` port before blaming normalizer
+   drift. A hook runs the swamp-club account gate in hook mode, which never
+   calls swamp-club and passes only on a locally valid cached proof; a block
+   writes nothing and exits 0. The CLI wires the port to `diagnoseHookGate` in
+   `src/cli/auth_gate.ts`, which runs the same `runAuthGate` with hook-mode
+   deps and writes nothing. A block fails the check with the proof state (no
+   credential, missing, expired, invalid) and whether this user owns the config
+   dir; the drift hint stays for a gate that passes.
 
 A check result may carry a `warning` on a pass. The report's `overallStatus`
 is `fail` when any check fails, `warn` when every check is skipped or any
@@ -68,7 +76,7 @@ carries a warning, and `pass` otherwise. Only `fail` exits non-zero.
 
 ```
 src/domain/audit/doctor/
-├── check.ts                       — PreflightCheck interface, CheckResult, SpawnFn, NoToolConfiguredError
+├── check.ts                       — PreflightCheck interface, CheckResult, SpawnFn, HookGateDiagnosis, NoToolConfiguredError
 ├── doctor_service.ts              — auditDoctor() streaming service; defaultCheckOrder()
 ├── synthetic_payloads.ts          — per-tool fixture payloads; imports DIAGNOSTIC_COMMAND_PREFIX
 └── checks/
@@ -77,7 +85,7 @@ src/domain/audit/doctor/
     ├── swamp_binary_on_path.ts    — PATH lookup for swamp binary
     ├── agent_config_loadable.ts   — tool-dispatched parser
     ├── default_agent_set.ts       — Kiro-only
-    └── recording_smoke.ts         — uses ctx.spawnSwamp + reads today's JSONL
+    └── recording_smoke.ts         — uses ctx.spawnSwamp + reads today's JSONL; ctx.diagnoseHookGate explains a missing row
 ```
 
 The service emits four event kinds: `check-started`, `check-completed`,

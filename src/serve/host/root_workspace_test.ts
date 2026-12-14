@@ -117,12 +117,14 @@ async function withFixture(fn: (f: Fixture) => Promise<void>): Promise<void> {
 function resolveWith(
   f: Fixture,
   creator: RootWorkspaceCreator = creatorFor(f),
+  hostRootOnly = false,
 ) {
   return resolveRootWorkspace({
     stateDir: f.stateDir,
     store: { registry: f.registry },
     location: () => Promise.resolve(f.location),
     creator,
+    hostRootOnly,
   });
 }
 
@@ -414,6 +416,87 @@ Deno.test("planRootWorkspace: refuses what a start refuses", async () => {
     const planned = await assertRejects(() => planWith(f), UserError);
     assertEquals(planned.message, await refusal(f));
   });
+});
+
+const ROOT_KEY_REFUSALS: ReadonlyArray<{
+  readonly name: string;
+  readonly says: string;
+  readonly arrange: (f: Fixture) => Promise<RootWorkspaceCreator | undefined>;
+}> = [
+  {
+    name: "a host-root entry this host did not make",
+    says: "was not made by this host",
+    arrange: async (f) => {
+      const theirs = join(f.stateDir, "..", "theirs");
+      await makeRepo(theirs, "repo-9");
+      register(f, theirs, "imported");
+      return undefined;
+    },
+  },
+  {
+    name: "a registered folder that is gone",
+    says: "that folder is gone",
+    arrange: async (f) => {
+      await resolveWith(f);
+      await Deno.remove(f.location, { recursive: true });
+      return undefined;
+    },
+  },
+  {
+    name: "a registered folder holding another repo",
+    says: "no longer holds the repo the host made there",
+    arrange: async (f) => {
+      await resolveWith(f);
+      await makeRepo(f.location, "someone-elses");
+      return undefined;
+    },
+  },
+  {
+    name: "the root's own folder left unregistered",
+    says: "is no longer registered",
+    arrange: async (f) => {
+      await makeRepo(f.location, "repo-1");
+      await writeRecord(f, f.location, "repo-1");
+      return undefined;
+    },
+  },
+  {
+    name: "a folder at the location the host did not make",
+    says: "a folder this host did not make",
+    arrange: async (f) => {
+      await makeRepo(f.location, "repo-1");
+      return undefined;
+    },
+  },
+  {
+    name: "a failed create",
+    says: "could not create its root workspace",
+    arrange: (f) => {
+      const creator = creatorFor(f);
+      creator.fail = new Error("The workspaces folder /nope doesn't exist.");
+      return Promise.resolve(creator);
+    },
+  },
+];
+
+Deno.test("resolveRootWorkspace: every refusal offers root: only while a named root is allowed", async () => {
+  for (const { name, says, arrange } of ROOT_KEY_REFUSALS) {
+    for (const hostRootOnly of [false, true]) {
+      await withFixture(async (f) => {
+        const creator = await arrange(f);
+        const error = await assertRejects(
+          () => resolveWith(f, creator ?? creatorFor(f), hostRootOnly),
+          UserError,
+        );
+        assertStringIncludes(error.message, says, name);
+        assertEquals(
+          error.message.includes("set root:"),
+          !hostRootOnly,
+          `${name}, hostRootOnly ${hostRootOnly}: ${error.message}`,
+        );
+      });
+    }
+  }
 });
 
 Deno.test("SERVE_CONFIG_PATH: is serve's own default config path", () => {

@@ -244,6 +244,7 @@ import {
 import { computeWorkflowFingerprint } from "./workflow_fingerprint.ts";
 import { YamlOutputRepository } from "../../infrastructure/persistence/yaml_output_repository.ts";
 import { FileSystemUnifiedDataRepository } from "../../infrastructure/persistence/unified_data_repository.ts";
+import { directAppendThrough } from "../../infrastructure/persistence/repo_unit_of_work.ts";
 import { resolveDurableWrites } from "../datastore/datastore_config.ts";
 import { type Namespace, SOLO_NAMESPACE } from "../data/namespace.ts";
 import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
@@ -1737,6 +1738,9 @@ export class DefaultStepExecutor implements StepExecutor {
       opts.unreadableContent,
       resolveDurableWrites(opts.datastoreResolver?.config()),
       opts.durableWriteSync,
+      undefined,
+      undefined,
+      directAppendThrough(opts.markDirty),
     );
     const unifiedDataRepo: UnifiedDataRepository = opts.ephemeralRepo
       ? new CompositeUnifiedDataRepository(fsDataRepo, opts.ephemeralRepo)
@@ -3799,6 +3803,9 @@ export class WorkflowExecutionService {
       unreadableContent,
       resolveDurableWrites(datastoreResolver?.config()),
       durableWriteSync,
+      undefined,
+      undefined,
+      directAppendThrough(markDirty),
     );
     this.dataRepo = ephemeralRepo
       ? new CompositeUnifiedDataRepository(fsDataRepo, ephemeralRepo)

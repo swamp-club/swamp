@@ -85,8 +85,47 @@ export async function readWorkspaceEnvFile(
   folder: string,
   deps: WorkspaceEnvFileDeps,
 ): Promise<WorkspaceEnvRead> {
-  const path = join(folder, WORKSPACE_ENV_FILE);
-  const refused = (reason: string): WorkspaceEnvRead => ({
+  const read = await readPrivateFile({
+    path: join(folder, WORKSPACE_ENV_FILE),
+    within: folder,
+    maxBytes: MAX_WORKSPACE_ENV_BYTES,
+    linkReason:
+      "it is a symbolic link, and the host reads only a regular file in the workspace's own folder",
+    outsideReason: (realFile, realFolder) =>
+      `its real path ${realFile} is outside the workspace's folder ${realFolder}, through a link in .swamp or above it`,
+  }, deps);
+  if (read.kind !== "text") return read;
+  const parsed = WorkspaceEnv.parse(read.text, deps.os);
+  return parsed.ok
+    ? { kind: "found", env: parsed.env }
+    : { kind: "refused", path: read.path, reason: parsed.reason };
+}
+
+export interface PrivateFileRules {
+  readonly path: string;
+  /** the folder the file must sit in by its real path */
+  readonly within: string;
+  readonly maxBytes: number;
+  readonly linkReason: string;
+  readonly outsideReason: (realFile: string, realFolder: string) => string;
+}
+
+export type PrivateFileRead =
+  | { readonly kind: "none" }
+  | { readonly kind: "text"; readonly path: string; readonly text: string }
+  | {
+    readonly kind: "refused";
+    readonly path: string;
+    readonly reason: string;
+  };
+
+/** a regular, private file inside its folder, read whole; a reason never carries its content */
+export async function readPrivateFile(
+  rules: PrivateFileRules,
+  deps: WorkspaceEnvFileDeps,
+): Promise<PrivateFileRead> {
+  const { path } = rules;
+  const refused = (reason: string): PrivateFileRead => ({
     kind: "refused",
     path,
     reason,
@@ -99,23 +138,15 @@ export async function readWorkspaceEnvFile(
       if (error instanceof Deno.errors.NotFound) return { kind: "none" };
       throw error;
     }
-    if (info.isSymlink) {
-      return refused(
-        "it is a symbolic link, and the host reads only a regular file in the workspace's own folder",
-      );
-    }
+    if (info.isSymlink) return refused(rules.linkReason);
     if (!info.isFile) return refused("it is not a regular file");
-    const realFolder = await Deno.realPath(folder);
+    const realFolder = await Deno.realPath(rules.within);
     const realFile = await Deno.realPath(path);
     if (!isWithin(realFolder, realFile)) {
-      return refused(
-        `its real path ${realFile} is outside the workspace's folder ${realFolder}, through a link in .swamp or above it`,
-      );
+      return refused(rules.outsideReason(realFile, realFolder));
     }
-    if (info.size > MAX_WORKSPACE_ENV_BYTES) {
-      return refused(
-        `it is larger than ${MAX_WORKSPACE_ENV_BYTES} bytes`,
-      );
+    if (info.size > rules.maxBytes) {
+      return refused(`it is larger than ${rules.maxBytes} bytes`);
     }
     const privacy = await deps.checkPrivate(path);
     if (!privacy.ok) {
@@ -126,15 +157,12 @@ export async function readWorkspaceEnvFile(
         }),
       );
     }
-    const text = await readBounded(path);
+    const text = await readBounded(path, rules.maxBytes);
     // a link or a larger file swapped in between the checks and the read is caught here
     if (text === null || await Deno.realPath(path) !== realFile) {
       return refused("it changed while the host was reading it");
     }
-    const parsed = WorkspaceEnv.parse(text, deps.os);
-    return parsed.ok
-      ? { kind: "found", env: parsed.env }
-      : refused(parsed.reason);
+    return { kind: "text", path, text };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     return refused(`it cannot be read: ${reason}`);
@@ -142,16 +170,19 @@ export async function readWorkspaceEnvFile(
 }
 
 /** the file's text, or null when it holds more than the limit; never reads past it */
-async function readBounded(path: string): Promise<string | null> {
+async function readBounded(
+  path: string,
+  maxBytes: number,
+): Promise<string | null> {
   using file = await Deno.open(path);
-  const buffer = new Uint8Array(MAX_WORKSPACE_ENV_BYTES + 1);
+  const buffer = new Uint8Array(maxBytes + 1);
   let filled = 0;
   while (filled < buffer.length) {
     const read = await file.read(buffer.subarray(filled));
     if (read === null) break;
     filled += read;
   }
-  if (filled > MAX_WORKSPACE_ENV_BYTES) return null;
+  if (filled > maxBytes) return null;
   return new TextDecoder().decode(buffer.subarray(0, filled));
 }
 

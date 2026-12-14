@@ -20,13 +20,19 @@
 import { assert, assertEquals } from "@std/assert";
 import fc from "fast-check";
 import { StartTask } from "./start_task.ts";
-import { StartSession, StartTransitionError } from "./start_session.ts";
+import {
+  StartClosedError,
+  StartSession,
+  StartTransitionError,
+} from "./start_session.ts";
 
 type Command =
   | { kind: "save"; text: string }
   | { kind: "choose"; harness: "claude" | "codex" | "cursor" }
   | { kind: "back" }
-  | { kind: "launch" };
+  | { kind: "launch" }
+  | { kind: "close" }
+  | { kind: "reopen" };
 
 const arbCommand: fc.Arbitrary<Command> = fc.oneof(
   fc.record({
@@ -45,6 +51,8 @@ const arbCommand: fc.Arbitrary<Command> = fc.oneof(
   }),
   fc.constant({ kind: "back" as const }),
   fc.constant({ kind: "launch" as const }),
+  fc.constant({ kind: "close" as const }),
+  fc.constant({ kind: "reopen" as const }),
 );
 
 function apply(session: StartSession, command: Command): void {
@@ -61,6 +69,10 @@ function apply(session: StartSession, command: Command): void {
         { method: "copy_command", command: "c", opened: false },
         now,
       );
+    case "close":
+      return session.close(now);
+    case "reopen":
+      return session.reopen();
   }
 }
 
@@ -77,10 +89,17 @@ Deno.test("StartSession: no command sequence reaches launched without task, harn
         try {
           apply(session, command);
         } catch (error) {
-          assert(error instanceof StartTransitionError);
+          assert(
+            error instanceof StartTransitionError ||
+              error instanceof StartClosedError,
+          );
           assertEquals(session.toData(), before);
         }
         const data = session.toData();
+        if (before.closedAt !== undefined && command.kind !== "reopen") {
+          assertEquals(data, before);
+        }
+        assertEquals(StartSession.fromData(data).toData(), data);
         if (data.step === "launched") {
           assert(data.task !== undefined);
           assert(data.harness !== undefined);

@@ -21,6 +21,7 @@ import { basename, join } from "@std/path";
 import { ensureDir } from "@std/fs";
 import { z } from "zod";
 import {
+  START_TASK_ID_PATTERN,
   StartSession,
   type StartSessionData,
 } from "../../domain/start/start_session.ts";
@@ -123,7 +124,7 @@ const MAX_TERMINAL_NAME = 256;
  * a task id names a file under .swamp/start/tasks/, so nothing that could leave
  * that folder (.., a separator) is accepted
  */
-const TASK_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
+const TASK_ID_PATTERN = START_TASK_ID_PATTERN;
 
 const TOOL_IDS = [
   "amp",
@@ -171,6 +172,8 @@ const TaskDataSchema = z.object({
       .optional().catch(undefined),
   }).optional(),
   briefFile: z.string().optional(),
+  // A bad value reads as open rather than hiding the task.
+  closedAt: z.string().datetime().optional().catch(undefined),
 });
 
 const RecordFileSchema = z.object({

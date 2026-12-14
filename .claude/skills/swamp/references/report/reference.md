@@ -104,7 +104,9 @@ Report results are automatically persisted as data artifacts:
 - **JSON**: data name `report-{reportName}-json`, content type
   `application/json`
 - **Lifetime**: 30 days, garbage collection keeps 5 versions
-- **Tags**: `type=report`, `reportName={name}`, `reportScope={scope}`
+- **Tags**: `type=report`, `reportName={name}`, `reportScope={scope}`, and on
+  method-scope reports `methodName={method}` (the method that wrote that
+  version)
 
 Access stored reports via data query (see the [data guide](../data/guide.md)):
 

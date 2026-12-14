@@ -22,6 +22,7 @@ import { WEBHOOK_PRINCIPAL } from "../domain/access/service_principal.ts";
 import type { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
 import type { AuditEvent } from "../domain/serve_audit/audit_event.ts";
 import {
+  auditLifecycleTimerEvent,
   auditScheduledEvent,
   auditWebhookEvent,
   createScheduledRunAuthorizer,
@@ -461,4 +462,73 @@ Deno.test("createWebhookRunAuthorizer: a refusal audit names the run id the send
     events[0].detail,
     "route=/hooks/gh run=7c9e6679-7425-40de-944b-e07fc1f90ae7 reason=denied",
   );
+});
+
+Deno.test("auditLifecycleTimerEvent: a firing is a behavior.lifecycle.timer.fire on the behavior, as the timer service", () => {
+  const { events, emitter } = recorder();
+  auditLifecycleTimerEvent({ auditEmitter: emitter }, {
+    kind: "timer_fired",
+    behaviorName: "change-1",
+    timer: "escalate",
+    in: "review",
+    run: "escalate",
+    anchorVersion: 4,
+    dueAt: "2026-12-14T09:00:00.000Z",
+    lateMs: 1500,
+    runId: "run-1",
+  });
+  assertEquals(events.length, 1);
+  const event = events[0];
+  assertEquals(event.action, "behavior.lifecycle.timer.fire");
+  assertEquals(event.category, "execution");
+  assertEquals(event.outcome, "success");
+  assertEquals(event.resourceKind, "model");
+  assertEquals(event.resourceName, "change-1");
+  assertEquals(event.principalKind, "service");
+  assertEquals(event.initiatedBy, "service:lifecycle-timer");
+  assertEquals(event.sourceIp, "127.0.0.1");
+  assertEquals(
+    event.detail,
+    "timer=escalate in=review run=escalate anchorVersion=4 dueAt=2026-12-14T09:00:00.000Z lateMs=1500 runId=run-1",
+  );
+});
+
+Deno.test("auditLifecycleTimerEvent: a skip that loses a firing fails, one that loses nothing succeeds", () => {
+  const outcomes: Record<string, string> = {};
+  for (
+    const reason of [
+      "stale",
+      "wrong_state",
+      "transition_pending",
+      "claimed",
+      "too_late",
+      "paused",
+      "remote_unsupported",
+    ] as const
+  ) {
+    const { events, emitter } = recorder();
+    auditLifecycleTimerEvent({ auditEmitter: emitter }, {
+      kind: "timer_skipped",
+      behaviorName: "change-1",
+      timer: "escalate",
+      reason,
+      anchorVersion: 4,
+    });
+    assertEquals(events[0].action, "behavior.lifecycle.timer.skipped");
+    assertEquals(events[0].resourceKind, "model");
+    assertEquals(
+      events[0].detail,
+      `timer=escalate reason=${reason} anchorVersion=4`,
+    );
+    outcomes[reason] = events[0].outcome;
+  }
+  assertEquals(outcomes, {
+    stale: "success",
+    wrong_state: "success",
+    transition_pending: "failure",
+    claimed: "success",
+    too_late: "failure",
+    paused: "success",
+    remote_unsupported: "failure",
+  });
 });

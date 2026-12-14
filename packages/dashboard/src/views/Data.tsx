@@ -18,7 +18,9 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { Select } from "../components/Select.tsx";
-import { useState } from "react";
+import { useEffect } from "react";
+import { asString, useQueryState } from "../client/useQueryState.ts";
+import { restoreSavedScroll } from "../hooks/back_target.ts";
 import { useRequest } from "../client/useRequest.ts";
 import { extractArray } from "../client/extract.ts";
 import { RouteLink } from "../components/RouteLink.tsx";
@@ -50,9 +52,20 @@ interface DataItem {
 
 const PAGE_SIZE = 25;
 
+// 1-based in the URL, as the pager shows it
+const asPage = (raw: string | null): number => {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 1 ? n - 1 : 0;
+};
+const pageParam = (page: number): string => String(page + 1);
+
 export function Data() {
-  const [modelFilter, setModelFilter] = useState("");
-  const [page, setPage] = useState(0);
+  const [modelFilter, setModelFilter] = useQueryState(
+    "behavior",
+    "",
+    asString,
+  );
+  const [page, setPage] = useQueryState("page", 0, asPage, pageParam);
   const payload: Record<string, unknown> = {};
   if (modelFilter) payload.model = modelFilter;
 
@@ -63,6 +76,10 @@ export function Data() {
   const models = behaviorFilterOptions(allItems, modelFilter);
   const totalPages = Math.ceil(allItems.length / PAGE_SIZE);
   const items = allItems.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+
+  useEffect(() => {
+    if (state === "ready") restoreSavedScroll();
+  }, [state]);
 
   const handleModelChange = (m: string) => {
     setModelFilter(m);

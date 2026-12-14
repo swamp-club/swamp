@@ -31,10 +31,12 @@ Deno.test("dataDeleteCommand module loads", async () => {
 
 Deno.test("dataDeleteCommand has correct description", async () => {
   const { dataDeleteCommand } = await import("./data_delete.ts");
+  const description = dataDeleteCommand.getDescription();
   assertEquals(
-    dataDeleteCommand.getDescription(),
+    description.split("\n")[0],
     "Delete data artifacts: one by name, many by prefix, or all for a behavior",
   );
+  assertEquals(description.includes("lifecycle_reserved"), true);
 });
 
 Deno.test("dataDeleteCommand is registered as subcommand of dataCommand", async () => {

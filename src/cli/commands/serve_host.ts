@@ -21,6 +21,7 @@ import { Command } from "@cliffy/command";
 import type { Logger } from "@logtape/logtape";
 import { join, resolve } from "@std/path";
 import { createContext, type GlobalOptions } from "../context.ts";
+import { isServeViaHostEnabled } from "../../domain/serve/serve_via_host_gate.ts";
 import {
   getSwampConfigDir,
   getSwampDataDir,
@@ -48,6 +49,8 @@ import {
   SERVE_CONFIG_PATH,
 } from "../../serve/host/root_workspace.ts";
 import { type ServeHost, startServeHost } from "../../serve/host/serve_host.ts";
+import type { HostStopReason } from "../../domain/serve/host_record.ts";
+import { startedByFromEnv } from "../../serve/host/host_record_writer.ts";
 import { childRootWorkspaceCreator } from "../../serve/root_workspace_process.ts";
 import {
   hostConfiguredParent,
@@ -94,7 +97,9 @@ export const serveHostCommand = new Command()
       file: layout.configFile,
       state: layout.stateDir,
     });
-    const config = HostConfig.parse(text, layout);
+    const config = HostConfig.parse(text, layout, {
+      hostRootOnly: isServeViaHostEnabled((name) => Deno.env.get(name)),
+    });
     await runServeHost(config, { renderer, logger: ctx.logger });
   });
 
@@ -120,11 +125,8 @@ export async function runServeHost(
   // the children are pinned to the same two folders, so the root writes the same registry
   const swampHome = resolve(getSwampDataDir());
   const configDir = resolve(getSwampConfigDir());
-  const childEnv = hostChildEnv(hostEnv, {
-    swampHome,
-    configDir,
-    cwd: Deno.cwd(),
-  });
+  const pinnedDirs = { swampHome, configDir, cwd: Deno.cwd() };
+  const childEnv = hostChildEnv(hostEnv, pinnedDirs);
   const workspaceStore = hostWorkspaceStore({
     dataDir: swampHome,
     configDir,
@@ -141,6 +143,7 @@ export async function runServeHost(
         stateDir: config.stateDir,
         store: workspaceStore,
         configSource: config.source,
+        hostRootOnly: config.hostRootOnly,
         location: rootWorkspaceLocation({
           dataDir: swampHome,
           configuredParent,
@@ -148,6 +151,9 @@ export async function runServeHost(
         creator: childRootWorkspaceCreator({ env: childEnv, cwd: swampHome }),
       }),
     onWorkspaceChange: (change) => renderer.workspacesChanged(change),
+    serveViaHost: config.hostRootOnly,
+    pinnedDirs,
+    startedBy: startedByFromEnv((name) => hostEnv[name]),
   });
   if (host.rootWorkspace !== null) {
     renderer.rootWorkspace({
@@ -237,23 +243,28 @@ export const PROCESS_STOP_SIGNALS: StopSignals = {
  * still ends a host whose children are slow to stop
  */
 export async function serveUntilStopped(
-  host: Pick<ServeHost, "reload" | "shutdown" | "finished">,
+  host: Pick<ServeHost, "reload" | "shutdown" | "finished" | "stopRequested">,
   signals: StopSignals,
 ): Promise<void> {
-  const { promise: stopRequested, resolve: requestStop } = Promise
-    .withResolvers<void>();
+  const { promise: signalled, resolve: requestStop } = Promise
+    .withResolvers<HostStopReason>();
   let stopping = false;
   // held through the drain, so a SIGHUP then is ignored rather than fatal
   const unregisterReload = signals.onReload(() => {
     if (!stopping) host.reload();
   });
-  const unregister = signals.onStop(() => requestStop());
+  const unregister = signals.onStop(() => requestStop("stop"));
+  let reason: HostStopReason = "stop";
   try {
-    await Promise.race([stopRequested, host.finished]);
+    reason = await Promise.race([
+      signalled,
+      host.stopRequested,
+      host.finished.then((): HostStopReason => "stop"),
+    ]);
   } finally {
     stopping = true;
     try {
-      await host.shutdown();
+      await host.shutdown(reason);
     } finally {
       unregister();
       unregisterReload();

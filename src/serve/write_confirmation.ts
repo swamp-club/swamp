@@ -29,6 +29,8 @@ export const CONFIRMED_WRITE_REQUESTS: ReadonlySet<string> = new Set([
   // A run's final reply reports it finished; detached runs confirm at
   // their buffer's terminal as well.
   "model.method.run",
+  // takes the model lock, so it is never sync-gated at dispatch
+  "model.lifecycle.set",
   "workflow.run",
   "workflow.resume",
   // Persists the cancel of a suspended run, or waits for an aborted one.

@@ -1037,6 +1037,154 @@ for (const twoPhaseSync of [true, false]) {
   });
 }
 
+// without fetchContent nothing is restored, yet the marks the refused writes
+// left still go, so a later push cannot delete the other run's copy
+for (const twoPhaseSync of [true, false]) {
+  for (const later of ["push", "pull then push"] as const) {
+    const sync = (
+      a: { pushUnlocked(): Promise<void>; syncUnlocked(): Promise<void> },
+    ) => later === "push" ? a.pushUnlocked() : a.syncUnlocked();
+
+    Deno.test(`acquireModelLocks: without fetchContent, a refusal whose refresh pull fails clears its marks with no warning, and the other run's version and latest marker survive a later ${later} (twoPhaseSync=${twoPhaseSync})`, async () => {
+      await withClones(twoPhaseSync, async (c) => {
+        const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}');
+        try {
+          c.locks.breakglass(c.modelId);
+          await saveAndPush(c.repoB, c.modelId, '{"by":"b"}');
+          c.remote.failNext("pull");
+          const warnings = await warningsDuring(async () => {
+            await assertRejects(() => a.flush(), ModelLockLostError);
+          });
+          assertEquals(
+            warnings.filter((text) => text.includes("dirty marks")),
+            [],
+          );
+          assertEquals(
+            await marksUnderName(c.remote, c.repoA, await a.nameDir()),
+            [],
+          );
+          assertEquals(
+            c.remote.ops().filter((op) => op.op === "clearDirty").length,
+            1,
+          );
+          await sync(a);
+        } finally {
+          await a.close();
+        }
+        assertEquals(remoteBodies(c.remote, c.modelId), ['{"by":"b"}']);
+        assertEquals(remoteLatest(c.remote, c.modelId), ["1"]);
+
+        assertEquals(await saveAndPush(c.repoA, c.modelId, '{"by":"a2"}'), 2);
+        assertEquals(
+          remoteBodies(c.remote, c.modelId).sort(),
+          ['{"by":"a2"}', '{"by":"b"}'],
+        );
+        assertEquals(remoteLatest(c.remote, c.modelId), ["2"]);
+      }, { noFetchA: true });
+    });
+  }
+
+  Deno.test(`acquireModelLocks: without fetchContent, a refusal that rewrites the local latest marker to an earlier version leaves the other run's latest on the datastore, and a pull brings it back (twoPhaseSync=${twoPhaseSync})`, async () => {
+    await withClones(twoPhaseSync, async (c) => {
+      assertEquals(await saveAndPush(c.repoA, c.modelId, '{"by":"a0"}'), 1);
+      const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}');
+      try {
+        assertEquals(a.version, 2);
+        c.locks.breakglass(c.modelId);
+        assertEquals(await saveAndPush(c.repoB, c.modelId, '{"by":"b"}'), 2);
+        c.remote.failNext("pull");
+        await assertRejects(() => a.flush(), ModelLockLostError);
+        assertEquals(await localLatest(await a.nameDir()), "1");
+        await a.pushUnlocked();
+        assertEquals(
+          remoteBodies(c.remote, c.modelId).sort(),
+          ['{"by":"a0"}', '{"by":"b"}'],
+        );
+        assertEquals(remoteLatest(c.remote, c.modelId), ["2"]);
+        await a.syncUnlocked();
+        assertEquals(await a.localVersions(), [1, 2]);
+        assertEquals(await a.content(2), '{"by":"b"}');
+      } finally {
+        await a.close();
+      }
+      assertEquals(remoteLatest(c.remote, c.modelId), ["2"]);
+    }, { noFetchA: true });
+  });
+
+  Deno.test(`acquireModelLocks: without fetchContent, a refusal whose refresh pull succeeds clears its marks, keeps the other run's version in the cache, and a later push leaves the datastore as that run wrote it (twoPhaseSync=${twoPhaseSync})`, async () => {
+    await withClones(twoPhaseSync, async (c) => {
+      const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}');
+      try {
+        c.locks.breakglass(c.modelId);
+        await saveAndPush(c.repoB, c.modelId, '{"by":"b"}');
+        await assertRejects(() => a.flush(), ModelLockLostError);
+        assertEquals(
+          await marksUnderName(c.remote, c.repoA, await a.nameDir()),
+          [],
+        );
+        assertEquals(await a.localVersions(), [1]);
+        assertEquals(await a.content(1), '{"by":"b"}');
+        await a.pushUnlocked();
+      } finally {
+        await a.close();
+      }
+      assertEquals(remoteBodies(c.remote, c.modelId), ['{"by":"b"}']);
+      assertEquals(remoteLatest(c.remote, c.modelId), ["1"]);
+    }, { noFetchA: true });
+  });
+
+  Deno.test(`acquireModelLocks: without fetchContent, a lock that cannot be read discards the run's version and clears its marks, so a later push keeps the version another run pushed (twoPhaseSync=${twoPhaseSync})`, async () => {
+    await withClones(twoPhaseSync, async (c) => {
+      const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}');
+      try {
+        c.locks.breakglass(c.modelId);
+        await saveAndPush(c.repoB, c.modelId, '{"by":"b"}');
+        c.locks.inspectFault = () =>
+          Promise.reject(new Error("getObject timed out after 30000ms"));
+        const error = await assertRejects(
+          () => a.flush(),
+          ModelLockLostError,
+        );
+        assertEquals(error.unconfirmed, true);
+        c.locks.inspectFault = undefined;
+        assertEquals(await a.localVersions(), []);
+        assertEquals(
+          await marksUnderName(c.remote, c.repoA, await a.nameDir()),
+          [],
+        );
+        await a.pushUnlocked();
+      } finally {
+        c.locks.inspectFault = undefined;
+        await a.close();
+      }
+      assertEquals(remoteBodies(c.remote, c.modelId), ['{"by":"b"}']);
+      assertEquals(remoteLatest(c.remote, c.modelId), ["1"]);
+    }, { noFetchA: true });
+  });
+
+  Deno.test(`acquireModelLocks: with neither fetchContent nor clearDirty, a refusal keeps its marks and warns once (twoPhaseSync=${twoPhaseSync})`, async () => {
+    await withClones(twoPhaseSync, async (c) => {
+      const a = await lockAndSave(c.repoA, c.modelId, '{"by":"a"}');
+      try {
+        c.locks.breakglass(c.modelId);
+        await saveAndPush(c.repoB, c.modelId, '{"by":"b"}');
+        c.remote.failNext("pull");
+        const warnings = (await warningsDuring(async () => {
+          await assertRejects(() => a.flush(), ModelLockLostError);
+        })).filter((text) => text.includes("clear the dirty marks"));
+        assertEquals(warnings.length, 1, warnings.join("\n"));
+        assertStringIncludes(warnings[0], `${c.modelId}/x`);
+        assert(
+          (await marksUnderName(c.remote, c.repoA, await a.nameDir())).length >
+            0,
+        );
+      } finally {
+        await a.close();
+      }
+    }, { noFetchA: true, noClearA: true });
+  });
+}
+
 const SHORT_SYNC_TIMEOUT = { SWAMP_DATASTORE_SYNC_TIMEOUT_MS: "300" };
 
 // a lock that cannot be read at push may have been taken over, so the run's

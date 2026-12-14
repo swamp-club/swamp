@@ -1,0 +1,296 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assert, assertEquals } from "@std/assert";
+import fc from "fast-check";
+import {
+  decideTransition,
+  type LifecycleDefinition,
+  LifecycleDefinitionSchema,
+  type LifecycleRecord,
+  type LifecycleTransition,
+  statesWithNoWayOut,
+  validateLifecycle,
+} from "./lifecycle.ts";
+
+const OWNER = "@acme/prop";
+const KINDS = [
+  "create",
+  "read",
+  "update",
+  "delete",
+  "list",
+  "action",
+  undefined,
+] as const;
+
+/** built by construction: every non-final state gets a transition that leaves it */
+const arbLifecycle: fc.Arbitrary<LifecycleDefinition> = fc
+  .record({
+    stateCount: fc.integer({ min: 2, max: 8 }),
+    finalCount: fc.integer({ min: 1, max: 3 }),
+    extras: fc.array(
+      fc.record({
+        star: fc.boolean(),
+        from: fc.array(fc.nat(), { maxLength: 4 }),
+        to: fc.option(fc.nat(), { nil: undefined }),
+      }),
+      { maxLength: 8 },
+    ),
+    exits: fc.array(fc.nat(), { minLength: 8, maxLength: 8 }),
+  })
+  .map(({ stateCount, finalCount, extras, exits }) => {
+    const states = Array.from({ length: stateCount }, (_, i) => `s${i}`);
+    const finals = states.slice(
+      stateCount - Math.min(finalCount, stateCount - 1),
+    );
+    const nonFinals = states.filter((s) => !finals.includes(s));
+    const transitions: Record<string, LifecycleTransition> = {};
+    nonFinals.forEach((state, i) => {
+      const others = states.filter((s) => s !== state);
+      transitions[`leave_${state}`] = {
+        from: [state],
+        to: others[exits[i] % others.length],
+      };
+    });
+    extras.forEach((e, i) => {
+      const to = e.to === undefined ? undefined : states[e.to % states.length];
+      transitions[`m${i}`] = {
+        from: e.star ? "*" : e.from.map((n) => states[n % states.length]),
+        ...(to === undefined ? {} : { to }),
+      };
+    });
+    return { states, initial: states[0], final: finals, transitions };
+  });
+
+const arbCase = arbLifecycle.chain((lifecycle) =>
+  fc.record({
+    lifecycle: fc.constant(lifecycle),
+    state: fc.option(fc.constantFrom(...lifecycle.states), { nil: undefined }),
+    method: fc.oneof(
+      fc.constantFrom(...Object.keys(lifecycle.transitions)),
+      fc.string(),
+    ),
+    kind: fc.constantFrom(...KINDS),
+  })
+);
+
+function recordAt(state: string | undefined): LifecycleRecord | undefined {
+  return state === undefined ? undefined : {
+    state,
+    previousState: null,
+    method: null,
+    lifecycleOwner: OWNER,
+    transitionedAt: "2026-12-11T00:00:00.000Z",
+  };
+}
+
+Deno.test("validateLifecycle: generated valid graphs have no issues", () => {
+  fc.assert(
+    fc.property(arbLifecycle, (l) => {
+      assertEquals(validateLifecycle(l), []);
+    }),
+  );
+});
+
+Deno.test("LifecycleDefinitionSchema: a valid graph survives a JSON round trip", () => {
+  fc.assert(
+    fc.property(arbLifecycle, (l) => {
+      const parsed = LifecycleDefinitionSchema.parse(
+        JSON.parse(JSON.stringify(l)),
+      );
+      assertEquals(parsed, l);
+      assertEquals(validateLifecycle(parsed), []);
+    }),
+  );
+});
+
+Deno.test("decideTransition: an allowed target is always in states", () => {
+  fc.assert(
+    fc.property(arbCase, ({ lifecycle, state, method, kind }) => {
+      const d = decideTransition({
+        resolved: { lifecycle, owner: OWNER },
+        record: recordAt(state),
+        method,
+        kind,
+      });
+      if (d.outcome === "allowed" && d.to !== undefined) {
+        assert(lifecycle.states.includes(d.to));
+      }
+      assert(d.outcome !== "lifecycle_changed");
+    }),
+  );
+});
+
+Deno.test("decideTransition: star never allows a mutating run from a final state", () => {
+  fc.assert(
+    fc.property(arbCase, ({ lifecycle, method }) => {
+      for (const finalState of lifecycle.final) {
+        const d = decideTransition({
+          resolved: { lifecycle, owner: OWNER },
+          record: recordAt(finalState),
+          method,
+          kind: "action",
+        });
+        if (Object.hasOwn(lifecycle.transitions, method)) {
+          const t = lifecycle.transitions[method];
+          if (t.from === "*") assertEquals(d.outcome, "wrong_state");
+        }
+      }
+    }),
+  );
+});
+
+/** any graph, valid or not, with no initial or final written */
+const arbAnyGraph = fc
+  .record({
+    stateCount: fc.integer({ min: 1, max: 8 }),
+    transitions: fc.array(
+      fc.record({
+        star: fc.boolean(),
+        from: fc.array(fc.nat(), { maxLength: 4 }),
+        to: fc.option(fc.nat(), { nil: undefined }),
+      }),
+      { maxLength: 10 },
+    ),
+  })
+  .map(({ stateCount, transitions }) => {
+    const states = Array.from({ length: stateCount }, (_, i) => `s${i}`);
+    const graph: Record<string, LifecycleTransition> = {};
+    transitions.forEach((t, i) => {
+      const to = t.to === undefined ? undefined : states[t.to % states.length];
+      graph[`m${i}`] = {
+        from: t.star ? "*" : t.from.map((n) => states[n % states.length]),
+        ...(to === undefined ? {} : { to }),
+      };
+    });
+    return { states, transitions: graph };
+  });
+
+const arbAnyExplicit = fc
+  .tuple(
+    arbAnyGraph,
+    fc.nat(),
+    fc.array(fc.nat(), { maxLength: 4 }),
+  )
+  .map(([graph, initial, final]) => ({
+    ...graph,
+    initial: graph.states[initial % graph.states.length],
+    final: final.map((n) => graph.states[n % graph.states.length]),
+  }));
+
+Deno.test("LifecycleDefinitionSchema: a lifecycle that writes initial and final parses to itself, valid or not", () => {
+  fc.assert(
+    fc.property(fc.oneof(arbLifecycle, arbAnyExplicit), (l) => {
+      const parsed = LifecycleDefinitionSchema.parse(
+        JSON.parse(JSON.stringify(l)),
+      );
+      assertEquals(parsed, l);
+      assertEquals(validateLifecycle(parsed), validateLifecycle(l));
+    }),
+  );
+});
+
+Deno.test("LifecycleDefinitionSchema: omitting initial is the same as writing the first state", () => {
+  fc.assert(
+    fc.property(arbAnyExplicit, ({ initial: _, ...omitted }) => {
+      assertEquals(
+        LifecycleDefinitionSchema.parse(omitted),
+        LifecycleDefinitionSchema.parse({
+          ...omitted,
+          initial: omitted.states[0],
+        }),
+      );
+    }),
+  );
+});
+
+Deno.test("LifecycleDefinitionSchema: omitting final is the same as writing the states with no way out", () => {
+  fc.assert(
+    fc.property(arbAnyExplicit, ({ final: _, ...omitted }) => {
+      assertEquals(
+        LifecycleDefinitionSchema.parse(omitted),
+        LifecycleDefinitionSchema.parse({
+          ...omitted,
+          final: statesWithNoWayOut(omitted.states, omitted.transitions),
+        }),
+      );
+    }),
+  );
+});
+
+Deno.test("validateLifecycle: a lifecycle without final never meets no_way_out", () => {
+  fc.assert(
+    fc.property(arbAnyGraph, (graph) => {
+      const issues = validateLifecycle(LifecycleDefinitionSchema.parse(graph));
+      assertEquals(issues.filter((i) => i.code === "no_way_out"), []);
+    }),
+  );
+});
+
+Deno.test("LifecycleDefinitionSchema: an omitted final holds exactly the states no method leaves, a star method leaving every state", () => {
+  fc.assert(
+    fc.property(arbAnyGraph, (graph) => {
+      const parsed = LifecycleDefinitionSchema.parse(graph);
+      for (const state of graph.states) {
+        const leaves = Object.values(graph.transitions).some((t) =>
+          t.to !== undefined && t.to !== state &&
+          (t.from === "*" || t.from.includes(state))
+        );
+        assertEquals(parsed.final.includes(state), !leaves, state);
+      }
+    }),
+  );
+});
+
+Deno.test("LifecycleDefinitionSchema: a lifecycle without timers gains no timers key and validates the same whatever the timers flag", () => {
+  fc.assert(
+    fc.property(fc.oneof(arbLifecycle, arbAnyExplicit, arbAnyGraph), (l) => {
+      const parsed = LifecycleDefinitionSchema.parse(l);
+      assertEquals(Object.hasOwn(parsed, "timers"), false);
+      const issues = validateLifecycle(parsed);
+      assertEquals(
+        validateLifecycle(parsed, { timersEnabled: true }),
+        issues,
+      );
+      assertEquals(
+        validateLifecycle(parsed, { timersEnabled: false }),
+        issues,
+      );
+    }),
+  );
+});
+
+Deno.test("LifecycleDefinitionSchema: a lifecycle without triggers gains no triggers key and validates the same whatever the triggers flag", () => {
+  fc.assert(
+    fc.property(fc.oneof(arbLifecycle, arbAnyExplicit, arbAnyGraph), (l) => {
+      const parsed = LifecycleDefinitionSchema.parse(l);
+      assertEquals(Object.hasOwn(parsed, "triggers"), false);
+      const issues = validateLifecycle(parsed);
+      assertEquals(
+        validateLifecycle(parsed, { triggersEnabled: true }),
+        issues,
+      );
+      assertEquals(
+        validateLifecycle(parsed, { triggersEnabled: false }),
+        issues,
+      );
+    }),
+  );
+});

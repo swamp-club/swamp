@@ -39,6 +39,7 @@ import {
   type PlacedToggle,
 } from "./model_diagram_layout.ts";
 import { describeDiagram } from "./model_diagram_spec.ts";
+import { inspectParam, type InspectTarget } from "./inspect_target.ts";
 
 // The model diagram: inputs → model → outputs and reports. Both
 // orientations render; a container query shows the horizontal one when
@@ -48,8 +49,8 @@ import { describeDiagram } from "./model_diagram_spec.ts";
 const GROUP_NOUN: Record<DiagramGroupKey, string> = {
   arguments: "Argument",
   methods: "Method",
-  outputs: "Output",
-  reports: "Report",
+  outputs: "Saved item",
+  reports: "Report type",
 };
 
 const KIND_LABEL: Record<DiagramNodeKind, string> = {
@@ -93,6 +94,14 @@ function Glyph({ kind }: { kind: DiagramNodeKind }) {
 /** In-app navigation for a link; without one, links load like plain hrefs. */
 export type Navigate = (to: RouteState) => void;
 
+/** Opens a method's or argument's details; without one, those boxes are plain. */
+export type Inspect = (target: InspectTarget) => void;
+
+/** The key a box is selected by: the page's `?inspect=` text. */
+export function inspectKey(target: InspectTarget): string {
+  return inspectParam(target)!;
+}
+
 function go(e: MouseEvent, to: RouteState, navigate: Navigate | undefined) {
   if (!navigate || !isPlainLeftClick(e)) return;
   e.preventDefault();
@@ -107,11 +116,13 @@ function boxTitle(box: PlacedBox): string {
 }
 
 function BoxNode(
-  { box, active, onHover, navigate }: {
+  { box, active, onHover, navigate, inspect, selected }: {
     box: PlacedBox;
     active: string | null;
     onHover: (id: string | null) => void;
     navigate?: Navigate;
+    inspect?: Inspect;
+    selected?: string | null;
   },
 ) {
   const edgeId = `${box.side}:${box.group}:${box.node.id}`;
@@ -148,6 +159,34 @@ function BoxNode(
     onBlur: () => onHover(null),
   };
   const transform = `translate(${box.x} ${box.y})`;
+  const target = box.node.inspect;
+  if (target && inspect) {
+    const isSelected = selected === inspectKey(target);
+    const open = () => inspect(target);
+    return (
+      <g
+        className={`${className} md-inspectable${
+          isSelected ? " is-selected" : ""
+        }`}
+        transform={transform}
+        role="button"
+        tabIndex={0}
+        aria-pressed={isSelected}
+        aria-label={`${GROUP_NOUN[box.group]} ${box.node.label}, details`}
+        data-inspect={inspectKey(target)}
+        onClick={open}
+        onKeyDown={(e: KeyboardEvent<SVGGElement>) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            open();
+          }
+        }}
+        {...hover}
+      >
+        {body}
+      </g>
+    );
+  }
   const to = box.node.to;
   if (to) {
     const aria = [
@@ -327,9 +366,20 @@ function Frame(
 }
 
 function DiagramSvg(
-  { spec, orientation, expanded, onToggle, describedBy, navigate }: {
+  {
+    spec,
+    orientation,
+    expanded,
+    onToggle,
+    describedBy,
+    navigate,
+    inspect,
+    selected,
+  }: {
     spec: DiagramSpec;
     navigate?: Navigate;
+    inspect?: Inspect;
+    selected?: string | null;
     orientation: DiagramOrientation;
     expanded: ReadonlySet<DiagramGroupKey>;
     onToggle: (group: DiagramGroupKey) => void;
@@ -386,6 +436,8 @@ function DiagramSvg(
           active={active}
           onHover={setActive}
           navigate={navigate}
+          inspect={inspect}
+          selected={selected}
         />
       ))}
       {layout.toggles.map((t) => (
@@ -410,7 +462,13 @@ function legendKinds(spec: DiagramSpec): DiagramNodeKind[] {
 }
 
 export function ModelDiagram(
-  { spec, onNavigate }: { spec: DiagramSpec; onNavigate?: Navigate },
+  { spec, onNavigate, onInspect, selected = null }: {
+    spec: DiagramSpec;
+    onNavigate?: Navigate;
+    onInspect?: Inspect;
+    /** The `inspectKey` of the box whose details are open. */
+    selected?: string | null;
+  },
 ) {
   const [expanded, setExpanded] = useState<ReadonlySet<DiagramGroupKey>>(
     () => new Set(),
@@ -437,9 +495,23 @@ export function ModelDiagram(
             onToggle={toggle}
             describedBy={descId}
             navigate={onNavigate}
+            inspect={onInspect}
+            selected={selected}
           />
         ))}
       </div>
+      {spec.summaryReport && (
+        <p className="md-summary-report">
+          <span className="md-summary-label">Report</span>{" "}
+          <a
+            href={buildPath(spec.summaryReport.to)}
+            onClick={(e) => go(e, spec.summaryReport!.to, onNavigate)}
+          >
+            {spec.summaryReport.label}
+          </a>{" "}
+          <span className="md-summary-note">written by every method run</span>
+        </p>
+      )}
       <ul className="md-legend" aria-label="Legend">
         {legendKinds(spec).map((k) => (
           <li key={k} className={`md-kind-${k}`}>

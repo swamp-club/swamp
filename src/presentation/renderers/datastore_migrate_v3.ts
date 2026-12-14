@@ -18,9 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type {
+  MigrateV3Build,
   MigrateV3Damage,
   MigrateV3Event,
   MigrateV3Excluded,
+  MigrateV3FingerprintTrust,
 } from "../../libswamp/datastores/migrate_v3.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { Renderer } from "../renderer.ts";
@@ -64,6 +66,13 @@ const LEFT_BEHIND: readonly {
     paths: true,
   },
   {
+    reason: "orphan_run_snapshot",
+    level: "warn",
+    says:
+      "snapshots of runs that never wrote a run record (stopped before it) are not moved; v2 sweeps them",
+    paths: true,
+  },
+  {
     reason: "version_floor",
     level: "info",
     says: "version floors are carried as v3 high-water marks, not as files",
@@ -101,6 +110,28 @@ function logGrantWarnings(
   for (const warning of warnings ?? []) {
     logger
       .warn`On v3, ${warning.subject} needs read on data:${warning.pattern}, which v2 did not require; to keep their access: ${warning.command}`;
+  }
+}
+
+/** what the freeze trusted or reused, and why it did not, never left unsaid */
+function logFreezeShortcuts(
+  logger: ReturnType<typeof getSwampLogger>,
+  trust: MigrateV3FingerprintTrust | undefined,
+  build: MigrateV3Build | undefined,
+): void {
+  if (trust?.mismatch !== undefined) {
+    logger
+      .warn`A spot-checked file differed from its trusted hash, so every file was re-read: ${trust.mismatch}`;
+  } else if (trust?.off !== undefined) {
+    logger.info`Every file was re-read under the freeze: ${trust.off}`;
+  } else if (trust !== undefined) {
+    logger
+      .info`${trust.trusted} unchanged files kept the rehearsal's hash; ${trust.spotChecked} of them were re-read to check`;
+  }
+  if (build?.mode === "incremental") {
+    logger.info`v3 was built from the rehearsal's copy, adding what changed`;
+  } else if (build?.reason !== undefined) {
+    logger.info`v3 was built in full: ${build.reason}`;
   }
 }
 
@@ -261,6 +292,13 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
                 logger
                   .info`From the bucket, under the freeze: ${read.trustedByVersion} cached files trusted by version, ${read.trustedByMd5} by MD5, ${read.fetched} fetched; ${read.controlPlaneFiles} control-plane files`;
               }
+              if (read.rootIndexAbsent) {
+                logger
+                  .info`The prefix root has no v2 index, so it holds no v2 root data; only the namespace moves`;
+              }
+              for (const path of read.missingNotMoved.slice(0, 20)) {
+                logger.warn`Missing from the bucket, not moved: ${path}`;
+              }
               if (read.droppedNoObject > 0 || read.droppedFromCache > 0) {
                 logger
                   .info`Left out: ${read.droppedNoObject} index entries with no object, ${read.droppedFromCache} cache files no longer in the index`;
@@ -305,6 +343,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
               logger
                 .info`Switched to v3 at ${bucket.movedTo}: ${bucket.commits} commits seeded, through commit ${bucket.cursor}`;
               logger.info`Writes were frozen for ${seconds(data.freezeMs)}s`;
+              logFreezeShortcuts(logger, undefined, data.build);
               for (const warning of bucket.warnings) logger.warn`${warning}`;
               logDamage(logger, data.damage, data.runId);
               logGrantWarnings(logger, data.grantWarnings);
@@ -320,6 +359,7 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             logger
               .info`Switched to v3 at ${data.targetPath}: ${data.versions} data versions and ${data.records} other records, ${data.changedSinceRehearsal} changed since the rehearsal`;
             logger.info`Writes were frozen for ${seconds(data.freezeMs)}s`;
+            logFreezeShortcuts(logger, data.fingerprintTrust, data.build);
             logLeftBehind(logger, data.excluded);
             logDamage(logger, data.damage, data.runId);
             logFollowedLinks(logger, data.followedLinks);

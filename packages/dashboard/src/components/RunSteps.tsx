@@ -29,6 +29,8 @@ import {
 import { formatAbsoluteTime, formatDuration } from "../lib/format.ts";
 import { clientSuffix, principalLabel } from "../views/actor_label.ts";
 import { stepArtifactLink } from "../views/artifact_links.ts";
+import { navigateToHref } from "../views/run_links.ts";
+import { type DefinitionIndex, stepFacts } from "./step_definition.ts";
 import type { DrawerItem } from "../views/run_item_param.ts";
 import { CodeBlock } from "./CodeBlock.tsx";
 import { StepSignalWait, type StepSignalWaitInfo } from "./StepSignalWait.tsx";
@@ -59,8 +61,6 @@ export interface ApprovalInfo {
 
 /** A step as `workflow.history.get` returns it. */
 export interface StepRun extends StepRunLike {
-  modelName?: string;
-  methodName?: string;
   approval?: ApprovalInfo;
   wait?: StepSignalWaitInfo;
   outputs?: Record<string, unknown>;
@@ -83,8 +83,8 @@ export interface StepContext {
   onOpenItem: (item: DrawerItem) => void;
   /** In-app navigation for plain clicks on other links. */
   onNavigate: (to: RouteState) => void;
-  /** Task type per step name, from the definition, when known. */
-  taskTypes?: ReadonlyMap<string, string>;
+  /** The workflow definition's jobs and steps, when it could be read. */
+  definition?: DefinitionIndex;
   /** A step to open and scroll to (a failure link's target). */
   focusStep?: string | null;
   /** Changes each time the focus is requested, to re-scroll. */
@@ -152,6 +152,24 @@ export function NavLink(
   );
 }
 
+/** A behavior's page, opened on one method's details when the method is known. */
+export function behaviorHref(behavior: string, method?: string): string {
+  const path = buildPath({
+    view: "models",
+    detail: { kind: "model", modelName: behavior },
+  });
+  return method
+    ? `${path}?${new URLSearchParams({ inspect: `method:${method}` })}`
+    : path;
+}
+
+/** The first few top-level keys of a step's output, as a one-line preview. */
+export function outputPreview(outputs: Record<string, unknown>): string {
+  const keys = Object.keys(outputs);
+  const shown = keys.slice(0, 4).join(", ");
+  return keys.length > 4 ? `{ ${shown}, … }` : `{ ${shown} }`;
+}
+
 const TASK_BADGES: Record<string, string> = {
   manual_approval: "approval",
   wait_for_signal: "signal",
@@ -181,7 +199,9 @@ export function skipReasonText(
 }
 
 /** One step: status, name, timing, and whatever explains its outcome. */
-export function StepRow({ step, ctx }: { step: StepRun; ctx: StepContext }) {
+export function StepRow(
+  { step, jobName, ctx }: { step: StepRun; jobName: string; ctx: StepContext },
+) {
   const status = displayStatus(step.status, ctx.runStatus);
   const isFailure = status === "failed" && !step.allowedFailure;
   const focused = !!ctx.focusStep && ctx.focusStep === step.name;
@@ -209,7 +229,8 @@ export function StepRow({ step, ctx }: { step: StepRun; ctx: StepContext }) {
   }, [focused, ctx.focusNonce]);
 
   const duration = elapsed(step, ctx.now, isLive(status));
-  const taskType = ctx.taskTypes?.get(step.name) ??
+  const facts = stepFacts(ctx.definition, jobName, step);
+  const taskType = facts?.taskType ??
     (step.nestedRun
       ? "workflow"
       : step.approval || step.status === "waiting_approval"
@@ -219,9 +240,12 @@ export function StepRow({ step, ctx }: { step: StepRun; ctx: StepContext }) {
       : undefined);
   const badge = taskType ? TASK_BADGES[taskType] : undefined;
   const skip = status === "skipped" ? skipReasonText(step.skipReason) : null;
-  const artifacts = (step.dataArtifacts ?? [])
-    .map((ref) => ({ ref, link: stepArtifactLink(ref) }))
-    .filter((a) => a.link !== null);
+  const artifacts = (step.dataArtifacts ?? []).flatMap((ref) => {
+    const link = stepArtifactLink(ref);
+    return link ? [{ ref, link }] : [];
+  });
+  const saved = artifacts.filter((a) => a.ref.tags?.type !== "report");
+  const reports = artifacts.filter((a) => a.ref.tags?.type === "report");
   const hasOutputs = step.outputs !== undefined &&
     Object.keys(step.outputs).length > 0;
 
@@ -239,10 +263,37 @@ export function StepRow({ step, ctx }: { step: StepRun; ctx: StepContext }) {
             <span className="rs-badge rs-badge-warn">allowed to fail</span>
           )}
         </div>
-        {step.modelName && (
-          <div className="rs-step-sub mono">
-            {step.modelName}
-            {step.methodName ? `.${step.methodName}` : ""}
+        {facts?.description && (
+          <div className="rs-step-desc">{facts.description}</div>
+        )}
+        {facts?.behavior && (
+          <div className="rs-step-sub rs-step-what">
+            <span className="rs-step-what-label">Behavior</span>{" "}
+            <a
+              href={behaviorHref(facts.behavior, facts.method)}
+              className="mono"
+              title={`View behavior ${facts.behavior}`}
+              onClick={(e) => {
+                if (!isPlainLeftClick(e)) return;
+                e.preventDefault();
+                navigateToHref(behaviorHref(facts.behavior!, facts.method));
+              }}
+            >
+              {facts.behavior}
+            </a>
+            {facts.method && (
+              <>
+                {" · "}
+                <span className="rs-step-what-label">Method</span>{" "}
+                <code>{facts.method}</code>
+              </>
+            )}
+          </div>
+        )}
+        {facts && facts.inputs.length > 0 && (
+          <div className="rs-step-sub rs-step-what">
+            <span className="rs-step-what-label">Inputs</span>{" "}
+            <span className="mono">{facts.inputs.join(", ")}</span>
           </div>
         )}
         {skip && <div className="rs-step-sub">{skip}</div>}
@@ -269,31 +320,23 @@ export function StepRow({ step, ctx }: { step: StepRun; ctx: StepContext }) {
             {step.nestedRun.detached && " (left suspended)"}
           </div>
         )}
-        {artifacts.length > 0 && (
-          <div className="rs-artifacts">
-            {artifacts.map(({ ref, link }) =>
-              link!.to
-                ? (
-                  <ItemLink
-                    key={ref.dataId}
-                    to={link!.to}
-                    onOpen={ctx.onOpenItem}
-                    className="rs-chip"
-                    title={`Open ${ref.name} v${ref.version}`}
-                  >
-                    {ref.tags?.type === "report" && (
-                      <span className="rs-chip-kind">report</span>
-                    )}
-                    {link!.label}
-                  </ItemLink>
-                )
-                : (
-                  <span className="rs-chip is-static" key={ref.dataId}>
-                    {link!.label}
-                  </span>
-                )
-            )}
-          </div>
+        {hasOutputs && (
+          <details className="rs-outputs">
+            <summary>
+              <span className="rs-produced-label">Step output</span>{" "}
+              <span className="rs-output-preview mono">
+                {outputPreview(step.outputs!)}
+              </span>{" "}
+              <span className="rs-output-view">View JSON</span>
+            </summary>
+            <CodeBlock code={JSON.stringify(step.outputs, null, 2)} />
+          </details>
+        )}
+        {saved.length > 0 && (
+          <ArtifactGroup label="Saved" items={saved} ctx={ctx} />
+        )}
+        {reports.length > 0 && (
+          <ArtifactGroup label="Step report" items={reports} ctx={ctx} />
         )}
         {expanded && hasLog && (
           <div id={logId}>
@@ -304,12 +347,6 @@ export function StepRow({ step, ctx }: { step: StepRun; ctx: StepContext }) {
               onOpenItem={ctx.onOpenItem}
             />
           </div>
-        )}
-        {hasOutputs && (
-          <details className="rs-outputs">
-            <summary>Outputs</summary>
-            <CodeBlock code={JSON.stringify(step.outputs, null, 2)} />
-          </details>
         )}
       </div>
       <span className="rs-step-aside">
@@ -345,6 +382,51 @@ export function StepRow({ step, ctx }: { step: StepRun; ctx: StepContext }) {
         )}
       </span>
     </li>
+  );
+}
+
+type ArtifactEntry = {
+  ref: NonNullable<StepRunLike["dataArtifacts"]>[number];
+  link: NonNullable<ReturnType<typeof stepArtifactLink>>;
+};
+
+/** One kind of thing a step produced, under its own label. */
+function ArtifactGroup(
+  { label, items, ctx }: {
+    label: string;
+    items: ArtifactEntry[];
+    ctx: StepContext;
+  },
+) {
+  return (
+    <div className="rs-produced">
+      <span className="rs-produced-label">{label}</span>
+      <div className="rs-artifacts">
+        {items.map(({ ref, link }) =>
+          link.to
+            ? (
+              <ItemLink
+                key={ref.dataId}
+                to={link.to}
+                onOpen={ctx.onOpenItem}
+                className="rs-chip"
+                title={`Open ${ref.name} v${ref.version}`}
+              >
+                {link.label}
+              </ItemLink>
+            )
+            : (
+              <span
+                className="rs-chip is-static"
+                key={ref.dataId}
+                title={ref.name}
+              >
+                {link.label}
+              </span>
+            )
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -384,14 +466,20 @@ function ApprovalNote({ approval }: { approval: ApprovalInfo }) {
 
 /** A job's steps as a list. */
 export function StepList(
-  { steps, ctx }: { steps: StepRun[]; ctx: StepContext },
+  { steps, jobName, ctx }: {
+    steps: StepRun[];
+    jobName: string;
+    ctx: StepContext;
+  },
 ) {
   if (steps.length === 0) {
     return <p className="rs-empty">This job has no steps.</p>;
   }
   return (
     <ol className="rs-steps">
-      {steps.map((step) => <StepRow key={step.name} step={step} ctx={ctx} />)}
+      {steps.map((step) => (
+        <StepRow key={step.name} step={step} jobName={jobName} ctx={ctx} />
+      ))}
     </ol>
   );
 }
@@ -412,6 +500,7 @@ export function RunJobPanel(
   const node = graph.jobs.find((j) => j.name === job.name);
   const status = node?.status ?? displayStatus(job.status, ctx.runStatus);
   const duration = elapsed(job, ctx.now, isLive(status));
+  const description = ctx.definition?.get(job.name)?.description;
   const needs = graph.edges.filter((e) => e.to === job.name);
   const feeds = graph.edges.filter((e) => e.from === job.name);
   const statusOf = (name: string) =>
@@ -430,6 +519,7 @@ export function RunJobPanel(
           >
             {job.name}
           </h2>
+          {description && <p className="rj-desc">{description}</p>}
           <div className="rj-sub">
             <span className={`rj-status rs-text-${status}`}>
               {statusLabel(status)}
@@ -515,7 +605,7 @@ export function RunJobPanel(
           )}
         </dl>
       )}
-      <StepList steps={job.steps ?? []} ctx={ctx} />
+      <StepList steps={job.steps ?? []} jobName={job.name} ctx={ctx} />
     </section>
   );
 }
@@ -531,6 +621,7 @@ export function RunJobList(
         const status = node?.status ??
           displayStatus(job.status, ctx.runStatus);
         const duration = elapsed(job, ctx.now, isLive(status));
+        const description = ctx.definition?.get(job.name)?.description;
         return (
           <section className="panel rj-list-job" key={job.name}>
             <div className="panel-header">
@@ -547,7 +638,8 @@ export function RunJobList(
                 </span>
               )}
             </div>
-            <StepList steps={job.steps ?? []} ctx={ctx} />
+            {description && <p className="rj-desc">{description}</p>}
+            <StepList steps={job.steps ?? []} jobName={job.name} ctx={ctx} />
           </section>
         );
       })}

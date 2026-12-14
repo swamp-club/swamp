@@ -77,12 +77,21 @@ export interface HostConfigValueOrigin {
   readonly stateDir: string;
   /** what relative paths are taken from; absent, a relative path is refused */
   readonly baseDir?: string;
+  /** as HostConfigReading.hostRootOnly */
+  readonly hostRootOnly?: boolean;
+}
+
+/** how the process reads a host config, beside what the file holds */
+export interface HostConfigReading {
+  /** host-root is the only root: root: is kept only to be refused, and no message offers it */
+  readonly hostRootOnly?: boolean;
 }
 
 interface BuildOrigin {
   readonly source: string;
   readonly baseDir: string | null;
   readonly stateDir: string;
+  readonly hostRootOnly: boolean;
 }
 
 export class HostConfig {
@@ -98,9 +107,14 @@ export class HostConfig {
     readonly trustedProxyHops: number,
     readonly allowUnauthenticatedBehindProxy: boolean,
     readonly oauthClient: HostOAuthClient | null,
+    readonly hostRootOnly: boolean,
   ) {}
 
-  static parse(text: string, layout: HostLayout): HostConfig {
+  static parse(
+    text: string,
+    layout: HostLayout,
+    reading: HostConfigReading = {},
+  ): HostConfig {
     let raw: unknown;
     try {
       raw = parseYaml(text);
@@ -112,6 +126,7 @@ export class HostConfig {
       source: HOST_CONFIG_FILE,
       baseDir: resolve(layout.baseDir),
       stateDir: resolve(layout.stateDir),
+      hostRootOnly: reading.hostRootOnly ?? false,
     });
   }
 
@@ -123,11 +138,12 @@ export class HostConfig {
       source: origin.source,
       baseDir: origin.baseDir === undefined ? null : resolve(origin.baseDir),
       stateDir: resolve(origin.stateDir),
+      hostRootOnly: origin.hostRootOnly ?? false,
     });
   }
 
   private static build(raw: unknown, origin: BuildOrigin): HostConfig {
-    const { source, stateDir } = origin;
+    const { source, stateDir, hostRootOnly } = origin;
     const refuse = (reason: string) => invalid(source, reason);
     // before the schema, so a newer config's new keys are not refused as unknown
     const newer = newerVersion(raw);
@@ -184,7 +200,8 @@ export class HostConfig {
     let root: string | null = null;
     if (yaml.root !== undefined) {
       root = path("root", yaml.root);
-      const refusal = rootPlacementRefusal(
+      // a gated root: is refused by refuseRootKey, which says where the repo goes instead
+      const refusal = hostRootOnly ? null : rootPlacementRefusal(
         `root ${yaml.root}`,
         root,
         stateDir,
@@ -218,7 +235,7 @@ export class HostConfig {
       refuse,
       stateDir,
       stateName,
-      root,
+      root: hostRootOnly ? null : root,
     });
 
     return new HostConfig(
@@ -231,6 +248,7 @@ export class HostConfig {
       trustedProxyHops,
       allowBehindProxy,
       oauthClient,
+      hostRootOnly,
     );
   }
 

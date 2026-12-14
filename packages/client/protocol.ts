@@ -1769,6 +1769,34 @@ export interface ModelGetData {
    * it holds no literal sensitive value. Never given to an app.
    */
   definition?: Record<string, unknown>;
+  /** Only for a behavior whose type has a lifecycle. */
+  lifecycle?: ModelLifecycleData;
+}
+
+// unexported: a named export would grow the app platform's SDK surface
+interface ModelLifecycleData {
+  /** null when the record cannot be read; error then says so */
+  state: string | null;
+  /** set when the behavior has no record and the lifecycle's adopt gave the state */
+  adopted?: true;
+  /** whose lifecycle applies: the behavior's type, or the extension that attached it */
+  owner?: string;
+  /** the attached lifecycle's select, when it applies to chosen definitions */
+  select?: { name?: string; tags?: Readonly<Record<string, string>> };
+  /** null before the first transition is recorded */
+  since: string | null;
+  isFinal: boolean;
+  /** `to` is empty when the method keeps the state */
+  allowedMethods: { method: string; to: string[] }[];
+  /** a run in progress, or a transition that was lost */
+  pendingTransition?: {
+    method: string;
+    from: string;
+    to: string;
+    startedAt: string;
+    note: string;
+  };
+  error?: string;
 }
 
 export interface ModelGetReply {
@@ -1842,6 +1870,8 @@ export interface ModelOutputSearchItem {
   workflowName?: string;
   workflowRunId?: string;
   stepName?: string;
+  /** a lifecycle refusal's code, such as wrong_state; absent for other runs */
+  errorCode?: string;
 }
 
 export interface ModelOutputSearchData {

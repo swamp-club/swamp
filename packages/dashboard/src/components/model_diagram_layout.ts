@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { RouteState } from "../routes.ts";
+import type { InspectTarget } from "./inspect_target.ts";
 
 // Geometry for the model diagram: a model's inputs on the left, the model
 // (inside its extension's frame) in the centre, and its outputs and
@@ -45,6 +46,8 @@ export interface DiagramNode {
   to: RouteState | null;
   /** Longer text for the tooltip (a description). */
   description?: string;
+  /** Opens the page's details panel instead of a page. */
+  inspect?: InspectTarget;
 }
 
 export type DiagramGroupKey = "arguments" | "methods" | "outputs" | "reports";
@@ -78,6 +81,8 @@ export interface DiagramSpec {
   model: DiagramModel;
   groups: DiagramGroup[];
   extension: DiagramExtension | null;
+  /** The standard method summary, when it is the only report: a link, not a group. */
+  summaryReport?: { label: string; to: RouteState };
 }
 
 export type DiagramOrientation = "horizontal" | "vertical";
@@ -165,6 +170,7 @@ export const HEAD_H = 26;
 export const GROUP_GAP = 18;
 export const TOGGLE_H = 30;
 const COL_W = 224;
+const OUT_COL_W = 296;
 const GAP = 92;
 const MODEL_W = 256;
 const MODEL_H = 108;
@@ -241,6 +247,16 @@ function blockOf(
   let height = HEAD_H + rows * BOX_H + Math.max(0, rows - 1) * BOX_GAP;
   if (v.collapsible) height += BOX_GAP + TOGGLE_H;
   return { group, ...v, expanded: isExpanded, height };
+}
+
+/** A side with one group gives it the room two would take. */
+function blocksFor(
+  groups: readonly DiagramGroup[],
+  max: number,
+  expanded: ReadonlySet<DiagramGroupKey>,
+): GroupBlock[] {
+  const cap = groups.length === 1 ? max * 2 : max;
+  return groups.map((g) => blockOf(g, cap, expanded));
 }
 
 function stackHeight(blocks: readonly GroupBlock[]): number {
@@ -380,11 +396,15 @@ function layoutHorizontal(
   max: number,
   expanded: ReadonlySet<DiagramGroupKey>,
 ): DiagramLayout {
-  const ins = spec.groups.filter((g) => g.side === "in").map((g) =>
-    blockOf(g, max, expanded)
+  const ins = blocksFor(
+    spec.groups.filter((g) => g.side === "in"),
+    max,
+    expanded,
   );
-  const outs = spec.groups.filter((g) => g.side === "out").map((g) =>
-    blockOf(g, max, expanded)
+  const outs = blocksFor(
+    spec.groups.filter((g) => g.side === "out"),
+    max,
+    expanded,
   );
   const hasFrame = spec.extension !== null;
   const inH = stackHeight(ins);
@@ -396,7 +416,7 @@ function layoutHorizontal(
   const leftX = PAD;
   const modelX = PAD + COL_W + GAP;
   const rightX = modelX + MODEL_W + GAP;
-  const width = rightX + COL_W + PAD;
+  const width = rightX + OUT_COL_W + PAD;
 
   const blockTop = PAD + (inner - modelH) / 2;
   const modelRect: Rect = {
@@ -418,7 +438,7 @@ function layoutHorizontal(
     edges: [],
   };
   placeStack(ins, leftX, PAD + (inner - inH) / 2, COL_W, layout);
-  placeStack(outs, rightX, PAD + (inner - outH) / 2, COL_W, layout);
+  placeStack(outs, rightX, PAD + (inner - outH) / 2, OUT_COL_W, layout);
 
   const inBoxes = layout.boxes.filter((b) => b.side === "in");
   const outBoxes = layout.boxes.filter((b) => b.side === "out");
@@ -458,11 +478,15 @@ function layoutVertical(
   max: number,
   expanded: ReadonlySet<DiagramGroupKey>,
 ): DiagramLayout {
-  const ins = spec.groups.filter((g) => g.side === "in").map((g) =>
-    blockOf(g, max, expanded)
+  const ins = blocksFor(
+    spec.groups.filter((g) => g.side === "in"),
+    max,
+    expanded,
   );
-  const outs = spec.groups.filter((g) => g.side === "out").map((g) =>
-    blockOf(g, max, expanded)
+  const outs = blocksFor(
+    spec.groups.filter((g) => g.side === "out"),
+    max,
+    expanded,
   );
   const hasFrame = spec.extension !== null;
   const width = V_WIDTH;

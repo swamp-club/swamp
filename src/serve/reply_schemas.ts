@@ -128,6 +128,7 @@ import type { ExtensionUpdateStatus } from "../domain/extensions/extension_updat
 
 import type { ModelCreateData } from "../libswamp/models/create.ts";
 import type { ModelDeleteData } from "../libswamp/models/delete.ts";
+import type { ModelLifecycleSetData } from "../libswamp/models/lifecycle_set.ts";
 import type { ModelEditData } from "../libswamp/models/edit.ts";
 import type {
   ModelEvaluateAllData,
@@ -419,12 +420,19 @@ export const DoctorExtensionsReplySchema = dataOf(
       winner: text.nullable(),
       losers: texts,
     })).nullish(),
+    // absent from an older serve
+    lifecycleRefusals: z.array(z.object({
+      type: text,
+      reason: text,
+      attachers: texts,
+    })).nullish(),
     rescanSkipped: z.object({ reason: text }).nullish(),
     recentTransitions: z.array(z.object({
       source: z.object({ canonicalPath: text }),
       fromState: optText,
       toState: text,
       reason: text,
+      previousError: optText,
     })),
     aggregateState: z.object({
       aggregates: z.array(z.object({
@@ -1859,6 +1867,18 @@ export const ModelDeleteReplySchema = dataOf(
     name: text,
     type: text,
     expiredDataAutoCollected: optNum,
+  })),
+);
+
+export const ModelLifecycleSetReplySchema = dataOf(
+  accepting<ModelLifecycleSetData>()(z.object({
+    modelId: text,
+    modelName: text,
+    modelType: text,
+    state: text,
+    previousState: z.string().nullable(),
+    settledRunId: optText,
+    clearedUnreadableIntent: flag,
   })),
 );
 

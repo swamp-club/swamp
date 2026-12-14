@@ -91,6 +91,9 @@ serve's (`client/workspace_path.ts`, `serverPath`). In local mode:
   own port) and strips it; `client/workspace_path.ts` offers it on every
   request. A workspace page with no token says to open it from `swamp start`
   or `swamp dashboard`.
+- The sidebar names the page's workspace from its `/w/<workspace>` segment,
+  even with no switcher to show; never its folder (`CurrentWorkspace` in
+  `components/WorkspaceSwitcher.tsx`).
 
 ## Actions
 

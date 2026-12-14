@@ -363,6 +363,49 @@ Deno.test("workflowSearch: a result carries the types of the definitions its ste
   );
 });
 
+Deno.test("workflowSearch: findDefinitions is asked once for the definitions steps reference, each once", async () => {
+  const again = workflowOf({
+    name: "rebuild",
+    jobs: [{
+      name: "main",
+      steps: ["builder", "packer"].map((model) => ({
+        name: model,
+        task: {
+          type: "model_method",
+          modelIdOrName: model,
+          methodName: "run",
+        },
+      })),
+    }],
+  });
+  const asked: (readonly string[])[] = [];
+  const data = await completedOf(
+    makeDeps({
+      findAllWorkflows: () => Promise.resolve([DEPLOY, again, TEST]),
+      findDefinitions: (references) => {
+        asked.push(references);
+        return Promise.resolve([
+          { id: crypto.randomUUID(), name: "packer", type: "command/shell" },
+        ]);
+      },
+    }),
+  );
+  const referenced = new Set(
+    data.results.flatMap((r) => r.references?.definitions ?? []),
+  );
+  assertEquals(asked.length, 1);
+  assertEquals([...asked[0]].sort(), [...referenced].sort());
+  assertEquals(asked[0].length, referenced.size);
+  assertEquals(
+    [...referenced].filter((r) => r === "builder" || r === "packer").sort(),
+    ["builder", "packer"],
+  );
+  assertEquals(
+    data.results.find((r) => r.name === "rebuild")?.typesFromDefinitions,
+    ["command/shell"],
+  );
+});
+
 Deno.test("workflowSearch: without findDefinitions a result has no typesFromDefinitions", async () => {
   const data = await completedOf(makeDeps());
   assertEquals(

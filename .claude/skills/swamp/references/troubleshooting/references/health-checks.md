@@ -401,3 +401,12 @@ Tier 1 cannot diagnose:
   [tracing.md](tracing.md).
 - A "how does X work internally" question, or a Tier-1-clean integration that
   still misbehaves → go to Tier 4: [source-reading.md](source-reading.md).
+
+When `recording-smoke-test` fails with "the swamp-club account check blocks
+audit hooks", the hook is not broken: in hook mode the account check never calls
+swamp-club, so it passes only on a cached sign-in proof, and without one every
+agent hook silently records nothing. `details.hookGate` names the proof state
+(`no_credential`, `missing`, `expired`, `invalid`) and `details.configDirOwned`
+whether the user owns the config dir. Follow the `hint` (usually
+`swamp auth login`, or fixing the config dir's ownership or permissions); do not
+edit the hook normalizer.

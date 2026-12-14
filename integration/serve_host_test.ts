@@ -321,12 +321,14 @@ async function start(
   supervisor?: ServeHostOptions["supervisor"],
   onWorkspaceChange?: ServeHostOptions["onWorkspaceChange"],
   rootWorkspace?: ServeHostOptions["rootWorkspace"],
+  hostRootOnly = false,
 ): Promise<ServeHost> {
   await Deno.writeTextFile(join(h.configDir, "host.yaml"), yaml);
   return await startServeHost({
     config: HostConfig.parse(
       yaml,
       hostLayout({ configDir: h.configDir, dataDir: h.dataDir }),
+      { hostRootOnly },
     ),
     processPort: port,
     childEnv: { PATH: "/usr/bin" },
@@ -2171,4 +2173,71 @@ Deno.test({
       await host.shutdown();
     }
   },
+});
+
+Deno.test("serve host: with host-root the only root, a host.yaml that sets root: is refused with the import command and the new address, and starts nothing", async () => {
+  await using h = await hostDirs();
+  const repo = join(h.configDir, "root-repo");
+  await makeRepo(repo);
+  const calls = { count: 0 };
+  const rootWorkspace = await rootWorkspaceOf(h, calls);
+  const port = new StandInPort();
+  const error = await assertRejects(
+    () =>
+      start(
+        h,
+        "address: https://serve.acme.internal\nlisten: {port: 0}\nroot: root-repo\n",
+        port,
+        undefined,
+        undefined,
+        rootWorkspace,
+        true,
+      ),
+    UserError,
+  );
+  assert(
+    error.message.includes(`swamp workspace import "${repo}" --name root-repo`),
+    error.message,
+  );
+  assert(
+    error.message.includes("https://serve.acme.internal/w/root-repo"),
+    error.message,
+  );
+  assertEquals(calls.count, 0);
+  assertEquals(port.children.length, 0);
+  assertEquals(await stateEntries(h), []);
+
+  // the refused start let go of the state lock
+  const host = await start(h, NO_ROOT, port);
+  await host.shutdown();
+});
+
+Deno.test("serve host: with host-root the only root, host-root answers at the address", async () => {
+  await using h = await hostDirs();
+  const calls = { count: 0 };
+  const rootWorkspace = await rootWorkspaceOf(h, calls);
+  const port = new StandInPort();
+  const host = await start(
+    h,
+    "address: https://serve.acme.internal\nlisten: {port: 0}\n",
+    port,
+    undefined,
+    undefined,
+    rootWorkspace,
+    true,
+  );
+  try {
+    assertEquals(calls.count, 1);
+    assertEquals(host.rootWorkspace?.name, "host-root");
+    await waitFor(
+      () => answers(`http://127.0.0.1:${host.port}/health`, "root"),
+      "host-root to answer",
+    );
+    assertEquals(
+      port.of("root")[0].spec.repoDir,
+      join(h.location, "host-root"),
+    );
+  } finally {
+    await host.shutdown();
+  }
 });

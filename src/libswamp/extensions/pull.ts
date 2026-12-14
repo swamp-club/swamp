@@ -27,6 +27,8 @@ import {
 } from "@std/path";
 import { join as posixJoin } from "@std/path/posix";
 import { errorPaths, markErrorPaths, UserError } from "../../domain/errors.ts";
+import { checkSwampSupports } from "../../domain/extensions/minimum_swamp_version.ts";
+import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { escapeControlCharacters } from "../../domain/control_characters.ts";
 import type {
   InstallChange,
@@ -273,6 +275,8 @@ export interface InstallContext {
    * this version is kept as it is, and an extension without one is refused
    */
   keepLockfileEntry?: boolean;
+  /** the binary checked against an extension's minSwampVersion; defaults to VERSION */
+  runningSwampVersion?: string;
 }
 
 export class RestoreUnpinnedRefusedError extends UserError {
@@ -1284,6 +1288,7 @@ export async function prepareInstall(
         knownChannels,
         logger,
         tempRoot: opts.tempRoot,
+        runningSwampVersion: ctx.runningSwampVersion ?? VERSION,
       }),
   );
   // stored only once the archive has passed extraction and the safety checks
@@ -1404,6 +1409,7 @@ async function extractArchive(args: {
   knownChannels: Map<string, string>;
   logger: Logger | undefined;
   tempRoot: string | undefined;
+  runningSwampVersion: string;
 }): Promise<PreparedInstall> {
   const {
     ref,
@@ -1522,6 +1528,12 @@ async function extractArchive(args: {
       );
     }
     const manifest = parseExtensionManifest(manifestContent);
+    checkSwampSupports({
+      extensionName: ref.name,
+      extensionVersion: version,
+      minSwampVersion: manifest.minSwampVersion,
+      runningSwampVersion: args.runningSwampVersion,
+    });
 
     const safetyWarnings: ExtensionSafetyWarning[] = [];
     const modelTsFiles = (await listFiles(join(extractDir, "models"))).filter(

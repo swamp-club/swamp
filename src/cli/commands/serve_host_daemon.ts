@@ -28,6 +28,10 @@ import {
   UserError,
   userErrorCode,
 } from "../../domain/errors.ts";
+import {
+  isServeViaHostEnabled,
+  SERVE_VIA_HOST_GATE_VARIABLE,
+} from "../../domain/serve/serve_via_host_gate.ts";
 import type { HostServiceConfig } from "../../domain/serve/service_config.ts";
 import type { ServiceScheduler } from "../../domain/serve/service_scheduler.ts";
 import { LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS } from "../../infrastructure/daemon/launchd_job.ts";
@@ -69,6 +73,7 @@ import {
   rootNoAuthRefusal,
 } from "../../serve/host/serve_host.ts";
 import { DEFAULT_STOP_GRACE_MS } from "../../serve/host/supervisor.ts";
+import { HOST_STARTED_BY_VARIABLE } from "../../domain/serve/host_record.ts";
 import {
   hostConfiguredParent,
   hostWorkspaceStore,
@@ -170,6 +175,8 @@ export interface EnableHostDaemonInput {
     "enable" | "disable"
   >;
   readonly lstat?: Lstat;
+  /** the gate is on: host-root is the only root, and the service runs gated too */
+  readonly hostRootOnly?: boolean;
 }
 
 // a host run by hand would make the service exit on every start
@@ -240,8 +247,9 @@ export async function enableHostDaemon(
     configDir,
     dataDir,
   });
-  const config = HostConfig.parse(text, layout);
-  await checkHostConfig(config);
+  const hostRootOnly = input.hostRootOnly ?? false;
+  const config = HostConfig.parse(text, layout, { hostRootOnly });
+  await checkHostConfig(config, hostWorkspaceStore({ dataDir, configDir }));
   const root = await hostRoot(config, dataDir, configDir);
   if (rootOnly !== null) {
     await requireRootOnlyWorkspaces(
@@ -288,6 +296,11 @@ export async function enableHostDaemon(
   const serviceEnv: Record<string, string> = { ...env };
   if (path !== null) serviceEnv.PATH = path;
   if (apiKeyFile !== null) serviceEnv[API_KEY_FILE_ENV] = apiKeyFile;
+  // the installed host must refuse what enable refused
+  if (hostRootOnly) {
+    serviceEnv[SERVE_VIA_HOST_GATE_VARIABLE] = "1";
+    serviceEnv[HOST_STARTED_BY_VARIABLE] = "daemon";
+  }
 
   await requireLockableStateDir(config.stateDir);
   await input.scheduler.disable();
@@ -327,12 +340,13 @@ async function hostRoot(
   dataDir: string,
   configDir: string,
 ): Promise<{ folder: string; workspace: boolean; exists: boolean }> {
-  if (config.root !== null) {
+  if (config.root !== null && !config.hostRootOnly) {
     return { folder: config.root, workspace: false, exists: true };
   }
   const plan = await planRootWorkspace({
     stateDir: config.stateDir,
     configSource: config.source,
+    hostRootOnly: config.hostRootOnly,
     store: hostWorkspaceStore({ dataDir, configDir }),
     location: rootWorkspaceLocation({
       dataDir,
@@ -378,6 +392,7 @@ const hostDaemonEnableCommand = new Command()
       shellPath: Deno.env.get("PATH"),
       clubApiKeyFile: options.clubApiKeyFile as string | undefined,
       scheduler,
+      hostRootOnly: isServeViaHostEnabled((name) => Deno.env.get(name)),
     });
     renderHostDaemonEnabled(enabled, ctx.outputMode);
   });

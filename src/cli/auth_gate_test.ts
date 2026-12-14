@@ -26,6 +26,7 @@ import {
   type AuthGateDeps,
   blockMessage,
   createGatePassKeeper,
+  diagnoseHookGate,
   type NestedGateDeps,
   nestedGatePassValue,
   orchestratorBlockedError,
@@ -1424,5 +1425,101 @@ Deno.test("gate passes: a dual-signed proof keeps its pq through the nested and 
       await verifyPostQuantumSignature(admission.handoff.proof, trusted),
       "verified",
     );
+  });
+});
+
+async function configDirEntries(dir: string): Promise<string[]> {
+  const names: string[] = [];
+  for await (const entry of Deno.readDir(dir)) names.push(entry.name);
+  return names.sort();
+}
+
+Deno.test("diagnoseHookGate: a valid cached proof passes", async () => {
+  await withHarness(async (h) => {
+    await saveProof(
+      h,
+      await mintTestProof(h.key, API_KEY, { iat: NOW - DAY, exp: NOW + DAY }),
+    );
+    const diagnosis = await diagnoseHookGate(
+      h.deps({ canWrite: false }),
+      h.dir,
+      true,
+    );
+    assertEquals(diagnosis, { kind: "pass" });
+    assertEquals(h.calls.length, 0);
+  });
+});
+
+Deno.test("diagnoseHookGate: no credential is blocked as no_credential", async () => {
+  await withHarness(async (h) => {
+    const diagnosis = await diagnoseHookGate(
+      h.deps({ credential: null, canWrite: false }),
+      h.dir,
+      true,
+    );
+    assertEquals(diagnosis, {
+      kind: "blocked",
+      proof: { kind: "no_credential" },
+      configDir: h.dir,
+      configDirOwned: true,
+    });
+  });
+});
+
+Deno.test("diagnoseHookGate: no cached proof is blocked as missing and writes nothing", async () => {
+  await withHarness(async (h) => {
+    const before = await configDirEntries(h.dir);
+    const diagnosis = await diagnoseHookGate(
+      h.deps({ canWrite: false }),
+      h.dir,
+      false,
+    );
+    assertEquals(diagnosis, {
+      kind: "blocked",
+      proof: { kind: "missing" },
+      configDir: h.dir,
+      configDirOwned: false,
+    });
+    assertEquals(await configDirEntries(h.dir), before);
+  });
+});
+
+Deno.test("diagnoseHookGate: an expired cached proof is blocked as expired", async () => {
+  await withHarness(async (h) => {
+    await saveProof(
+      h,
+      await mintTestProof(h.key, API_KEY, {
+        iat: NOW - 20 * DAY,
+        exp: NOW - DAY,
+      }),
+    );
+    const diagnosis = await diagnoseHookGate(
+      h.deps({ canWrite: false }),
+      h.dir,
+      true,
+    );
+    assertEquals(diagnosis.kind, "blocked");
+    if (diagnosis.kind === "blocked") {
+      assertEquals(diagnosis.proof, { kind: "expired" });
+    }
+  });
+});
+
+Deno.test("diagnoseHookGate: a proof signed by an unpinned key is blocked as invalid", async () => {
+  await withHarness(async (h) => {
+    const other = await generateTestSigningKey();
+    await saveProof(
+      h,
+      await mintTestProof(other, API_KEY, { iat: NOW - DAY, exp: NOW + DAY }),
+    );
+    const diagnosis = await diagnoseHookGate(
+      h.deps({ canWrite: false }),
+      h.dir,
+      true,
+    );
+    assertEquals(diagnosis.kind, "blocked");
+    if (diagnosis.kind === "blocked") {
+      assertEquals(diagnosis.proof.kind, "invalid");
+    }
   });
 });

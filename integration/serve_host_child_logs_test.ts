@@ -24,6 +24,10 @@ import {
   initializeLogging,
 } from "../src/infrastructure/logging/logger.ts";
 import { childOf } from "../src/serve/host/deno_serve_process.ts";
+import type {
+  ChildOutputLine,
+  ChildOutputSink,
+} from "../src/serve/host/serve_process.ts";
 
 const LISTENING =
   '{"status":"listening","host":"127.0.0.1","port":41001,"authMode":"token"}';
@@ -83,7 +87,11 @@ function fakeProcess(
 }
 
 /** a child that writes these and exits 1 */
-async function runChild(stdout: readonly string[], stderr: readonly string[]) {
+async function runChild(
+  stdout: readonly string[],
+  stderr: readonly string[],
+  output?: ChildOutputSink,
+) {
   const bytes = (lines: readonly string[]) =>
     ReadableStream.from([
       new TextEncoder().encode(lines.map((line) => `${line}\n`).join("")),
@@ -94,6 +102,7 @@ async function runChild(stdout: readonly string[], stderr: readonly string[]) {
       const child = childOf(
         fakeProcess(bytes(stdout), bytes(stderr)),
         "workspace:edge",
+        output,
       );
       const listened = await child.listening;
       const exit = await child.exited;
@@ -198,4 +207,26 @@ Deno.test("serve host child logs: an exit waits for the records a child wrote la
   );
   assertEquals(atExit.length, 1);
   assertEquals(atExit, host);
+});
+
+Deno.test("serve host child logs: a child's records and stderr lines also reach its output, at the levels the host logs them", async () => {
+  const stdout = await childStdout();
+  const lines: ChildOutputLine[] = [];
+  await capturing({ jsonMode: true, jsonLogLines: true }, async () => {
+    await runChild(stdout, ["crashed", "  "], (line) => lines.push(line));
+  });
+  assertEquals(
+    lines.filter((l) => l.source === "record").map((l) => [
+      l.level,
+      l.message,
+    ]),
+    [
+      ["warning", "before listening"],
+      ["error", 'could not reach "http://127.0.0.1:9"'],
+      ["info", "Startup complete"],
+    ],
+  );
+  assertEquals(lines.filter((l) => l.source === "stderr"), [
+    { source: "stderr", level: "info", message: "crashed" },
+  ]);
 });

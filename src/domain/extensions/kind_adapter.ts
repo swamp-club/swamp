@@ -23,6 +23,7 @@ import type {
   ExtensionKind,
   ExtensionTypeRow,
 } from "../../infrastructure/persistence/extension_catalog_store.ts";
+import type { ExpectedLifecycleAttacher } from "../models/model.ts";
 import type { DenoRuntime } from "../runtime/deno_runtime.ts";
 import type { FreshnessKind } from "./bundle_freshness.ts";
 import type { ExtensionContributor } from "./extension_precedence.ts";
@@ -75,10 +76,19 @@ export interface RegistrationContext {
 }
 
 /** an add-on's bundle is built from this only when a worker needs it */
-export type AddOnSource = Pick<
-  RegistrationContext,
-  "absolutePath" | "denoRuntime" | "pulled" | "extensionName" | "sourceSnapshot"
->;
+export type AddOnSource =
+  & Pick<
+    RegistrationContext,
+    | "absolutePath"
+    | "denoRuntime"
+    | "pulled"
+    | "extensionName"
+    | "sourceSnapshot"
+  >
+  & {
+    /** the pulled extension's name, else the repo-relative source path */
+    lifecycleOwner?: string;
+  };
 
 export interface KindAdapter {
   readonly kind: LoaderKind;
@@ -102,6 +112,17 @@ export interface KindAdapter {
   formatValidationError(error: z.ZodError): string;
 
   normalizeType(validated: Record<string, unknown>): string;
+
+  /** static: whether a file's add-on export has a lifecycle key, whatever its value */
+  attachesLifecycle?(source: string): boolean;
+
+  /** static: the types a file's add-on export lists, or its one type */
+  lifecycleTargets?(source: string): string[];
+
+  /** the catalog's attaching add-ons, replacing those recorded before */
+  recordExpectedLifecycleAttachers?(
+    attachers: readonly ExpectedLifecycleAttacher[],
+  ): void;
 
   extractTypeFromSource(
     source: string,

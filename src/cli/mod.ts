@@ -1326,6 +1326,7 @@ async function loadUserModels(
       repository,
       new ProcessBundleProber(),
       createDenoInfoModuleGraphReader,
+      VERSION,
     );
     const pulledDirs = await enumeratePulledExtensionDirs(
       lockfilePath,
@@ -1378,6 +1379,7 @@ async function loadUserModels(
           repository,
           undefined,
           createDenoInfoModuleGraphReader,
+          VERSION,
         ),
         absoluteModelsDir,
         [
@@ -1466,6 +1468,7 @@ async function loadUserVaults(
       repository,
       new ProcessBundleProber(),
       createDenoInfoModuleGraphReader,
+      VERSION,
     );
     const modelsDir = resolveModelsDir(marker);
     const lockfilePath = managedLockfilePath ?? join(
@@ -1556,6 +1559,7 @@ async function loadUserDatastores(
       repository,
       new ProcessBundleProber(),
       createDenoInfoModuleGraphReader,
+      VERSION,
     );
     const modelsDir = resolveModelsDir(marker);
     const lockfilePath = managedLockfilePath ?? join(
@@ -1652,6 +1656,7 @@ async function loadUserReports(
       repository,
       new ProcessBundleProber(),
       createDenoInfoModuleGraphReader,
+      VERSION,
     );
     const modelsDir = resolveModelsDir(marker);
     const lockfilePath = managedLockfilePath ?? join(
@@ -1743,6 +1748,7 @@ async function loadUserWebhooks(
       repository,
       new ProcessBundleProber(),
       createDenoInfoModuleGraphReader,
+      VERSION,
     );
     const modelsDir = resolveModelsDir(marker);
     const lockfilePath = managedLockfilePath ?? join(

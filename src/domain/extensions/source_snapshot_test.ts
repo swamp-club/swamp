@@ -111,5 +111,6 @@ Deno.test("StaleExtensionSourceError: names the type and extension and says how 
   assertEquals(error.name, "StaleExtensionSourceError");
   assertStringIncludes(error.message, "@acme/thing");
   assertStringIncludes(error.message, "@acme/ext");
-  assertStringIncludes(error.message, "swamp serve reload");
+  assertStringIncludes(error.message, "swamp serve reload --server <url>");
+  assertEquals(error.message.includes("--hot-reload"), false);
 });

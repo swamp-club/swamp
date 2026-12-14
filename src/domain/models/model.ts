@@ -35,6 +35,15 @@ import { assertModelSecretsMetadataValid } from "./secret_destinations.ts";
 import { assertNoDataGlobalArguments } from "./data_field_extractor.ts";
 import type { MethodExecutionEvent } from "./method_events.ts";
 import { CalVer } from "./calver.ts";
+import {
+  LIFECYCLE_ERROR_CODES,
+  type LifecycleDefinition,
+  type LifecycleSelect,
+  validateLifecycle,
+} from "./lifecycle.ts";
+import { isLifecycleTimersEnabled } from "./lifecycle_timers_gate.ts";
+import { isLifecycleTriggersEnabled } from "./lifecycle_triggers_gate.ts";
+import { UserError } from "../errors.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
 import type { DataQueryService } from "../data/data_query_service.ts";
 import {
@@ -182,6 +191,12 @@ export interface MethodContext {
   };
 
   methodName: string;
+
+  /**
+   * the behavior's lifecycle state when its type has a lifecycle: the latest
+   * record's state, or the initial state before the first; absent otherwise
+   */
+  readonly lifecycle?: { readonly state: string };
 
   /**
    * W3C trace headers for this execution; pass them to spawned subprocesses or
@@ -633,6 +648,8 @@ export interface ModelDefinition<
 
   reports?: string[];
 
+  lifecycle?: LifecycleDefinition;
+
   /**
    * ordered chronologically by toVersion; the last entry's toVersion must equal
    * version
@@ -678,6 +695,38 @@ export interface ExtensionMemberSet {
   resources?: Record<string, ResourceOutputSpec>;
 }
 
+/** a lifecycle an extension attaches to a type it does not own */
+export interface LifecycleAttachment {
+  sourcePath: string;
+  /** the pulled extension's name, else the repo-relative source path */
+  owner: string;
+  /** absent when the extension loaded and declares no lifecycle */
+  lifecycle?: LifecycleDefinition;
+  /** why the attached lifecycle cannot be used: it is invalid */
+  refusal?: string;
+  /** absent when it applies to every definition of the type */
+  select?: LifecycleSelect;
+}
+
+/** an extension the catalog says attaches a lifecycle, before it loads */
+export interface ExpectedLifecycleAttacher {
+  type: string;
+  sourcePath: string;
+  /** the row's own spelling, so a listed type's load can find the row */
+  catalogSourcePath?: string;
+  owner: string;
+}
+
+export interface LifecycleAttachments {
+  expected: ReadonlyMap<string, ExpectedLifecycleAttacher>;
+  applied: ReadonlyMap<string, LifecycleAttachment>;
+}
+
+const NO_ATTACHMENTS: LifecycleAttachments = {
+  expected: new Map(),
+  applied: new Map(),
+};
+
 export interface LazyModelEntry {
   type: ModelType;
   bundlePath: string;
@@ -703,6 +752,23 @@ export interface SourceRefreshOptions {
   force?: boolean;
 }
 
+function assertLifecycleDeclarable(model: ModelDefinition): void {
+  if (model.lifecycle === undefined) return;
+  const key = model.type.normalized;
+  const issues = validateLifecycle(model.lifecycle, {
+    timersEnabled: isLifecycleTimersEnabled((name) => Deno.env.get(name)),
+    triggersEnabled: isLifecycleTriggersEnabled((name) => Deno.env.get(name)),
+    ownTypes: [key],
+  });
+  if (issues.length > 0) {
+    throw new UserError(
+      `Behavior type "${key}" declares an invalid lifecycle:\n` +
+        issues.map((issue) => `  - ${issue.message}`).join("\n"),
+      LIFECYCLE_ERROR_CODES.lifecycleInvalid,
+    );
+  }
+}
+
 export class ModelRegistry {
   private models = new Map<string, ModelDefinition>();
   private lazyTypes = new Map<string, LazyModelEntry>();
@@ -724,6 +790,16 @@ export class ModelRegistry {
   private extensionAttacher: ((type: string) => Promise<void>) | null = null;
   private extensionsAttached = new Set<string>();
   private extensionAttachWarned = new Set<string>();
+  /** type -> source path; replaced whole from the catalog */
+  private expectedLifecycleAttachers = new Map<
+    string,
+    Map<string, ExpectedLifecycleAttacher>
+  >();
+  /** type -> source path; recorded as each extension attaches */
+  private lifecycleAttachments = new Map<
+    string,
+    Map<string, LifecycleAttachment>
+  >();
   private sourceRefresher:
     | ((options?: SourceRefreshOptions) => Promise<number>)
     | null = null;
@@ -867,6 +943,99 @@ export class ModelRegistry {
     this.typeLoadPromises.delete(key);
     this.extensionsAttached.delete(key);
     this.extensionAttachWarned.delete(key);
+    this.lifecycleAttachments.delete(key);
+  }
+
+  setExpectedLifecycleAttachers(
+    attachers: readonly ExpectedLifecycleAttacher[],
+  ): void {
+    const next = new Map<string, Map<string, ExpectedLifecycleAttacher>>();
+    for (const attacher of attachers) {
+      const key = ModelType.create(attacher.type).normalized;
+      const bySource = next.get(key) ?? new Map();
+      bySource.set(attacher.sourcePath, attacher);
+      next.set(key, bySource);
+    }
+    this.expectedLifecycleAttachers = next;
+  }
+
+  recordLifecycleAttachment(
+    type: string | ModelType,
+    attachment: LifecycleAttachment,
+  ): void {
+    const key = (typeof type === "string" ? ModelType.create(type) : type)
+      .normalized;
+    const bySource = this.lifecycleAttachments.get(key) ?? new Map();
+    bySource.set(attachment.sourcePath, attachment);
+    this.lifecycleAttachments.set(key, bySource);
+  }
+
+  /** drops what the matching sources attached; every source when none match */
+  removeLifecycleAttachments(
+    type: string | ModelType,
+    matches: (sourcePath: string) => boolean = () => true,
+  ): void {
+    const key = (typeof type === "string" ? ModelType.create(type) : type)
+      .normalized;
+    const bySource = this.lifecycleAttachments.get(key);
+    if (!bySource) return;
+    for (const sourcePath of [...bySource.keys()]) {
+      if (matches(sourcePath)) bySource.delete(sourcePath);
+    }
+    if (bySource.size === 0) this.lifecycleAttachments.delete(key);
+  }
+
+  /** a source listing several types attached to each, so it is removed from all */
+  removeLifecycleAttachmentsBySource(
+    matches: (sourcePath: string) => boolean,
+  ): void {
+    for (const type of [...this.lifecycleAttachments.keys()]) {
+      this.removeLifecycleAttachments(type, matches);
+    }
+  }
+
+  clearLifecycleAttachments(): void {
+    this.lifecycleAttachments.clear();
+  }
+
+  allExpectedLifecycleAttachers(): ExpectedLifecycleAttacher[] {
+    return [...this.expectedLifecycleAttachers.values()].flatMap((bySource) => [
+      ...bySource.values(),
+    ]);
+  }
+
+  /** every attached lifecycle that cannot be used, for doctor */
+  lifecycleAttachmentRefusals(): {
+    type: string;
+    sourcePath: string;
+    refusal: string;
+  }[] {
+    const out: { type: string; sourcePath: string; refusal: string }[] = [];
+    for (const [type, bySource] of this.lifecycleAttachments) {
+      for (const attachment of bySource.values()) {
+        if (attachment.refusal === undefined) continue;
+        out.push({
+          type,
+          sourcePath: attachment.sourcePath,
+          refusal: attachment.refusal,
+        });
+      }
+    }
+    return out.sort((a, b) =>
+      a.type === b.type
+        ? (a.sourcePath < b.sourcePath ? -1 : 1)
+        : (a.type < b.type ? -1 : 1)
+    );
+  }
+
+  /** two Map gets, so a type nothing attaches to costs no read */
+  lifecycleAttachmentsOf(type: string | ModelType): LifecycleAttachments {
+    const key = (typeof type === "string" ? ModelType.create(type) : type)
+      .normalized;
+    const expected = this.expectedLifecycleAttachers.get(key);
+    const applied = this.lifecycleAttachments.get(key);
+    if (!expected && !applied) return NO_ATTACHMENTS;
+    return { expected: expected ?? new Map(), applied: applied ?? new Map() };
   }
 
   async ensureTypeLoaded(type: string | ModelType): Promise<void> {
@@ -956,6 +1125,8 @@ export class ModelRegistry {
 
   promoteFromLazy(model: ModelDefinition): void {
     const key = model.type.normalized;
+    // refused before the lazy entry goes, so every later load repeats the reason
+    assertLifecycleDeclarable(model);
     this.lazyTypes.delete(key);
     if (!this.models.has(key)) {
       this.register(model);
@@ -967,6 +1138,8 @@ export class ModelRegistry {
     if (this.models.has(key)) {
       throw new Error(`Behavior type already registered: ${key}`);
     }
+
+    assertLifecycleDeclarable(model);
 
     if (!CalVer.isValid(model.version)) {
       throw new Error(

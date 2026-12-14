@@ -50,6 +50,7 @@ import { RpcChannel, RpcError } from "../domain/remote/rpc_channel.ts";
 import {
   CONTENT_REF_STAMPED,
   DataPlaneCapability,
+  DispatchExecutionSchema,
   type DispatchParams,
   type DispatchSecretLoadReference,
   LEGACY_PLAINTEXT_PROTOCOL_VERSION,
@@ -1459,4 +1460,34 @@ Deno.test("remote context: a spec-change warning the orchestrator returns is rai
     await writer.finalize();
     assertEquals(warnings(), ["resource replaced", "file replaced"]);
   });
+});
+
+Deno.test("remote context: context.lifecycle comes from the dispatch's lifecycle state, and is absent without one", async () => {
+  await withScratch((dir) => {
+    const gated = dispatch();
+    gated.execution.lifecycleState = "in_review";
+    assertEquals(
+      harness(dir, undefined, undefined, gated).context.lifecycle,
+      { state: "in_review" },
+    );
+    assertEquals(
+      harness(dir, undefined, undefined, dispatch()).context.lifecycle,
+      undefined,
+    );
+    return Promise.resolve();
+  });
+});
+
+Deno.test("DispatchExecutionSchema: parses a lifecycle state, and a dispatch without one has none", () => {
+  const params = dispatch();
+  params.execution.lifecycleState = "draft";
+  assertEquals(
+    DispatchExecutionSchema.parse(params.execution).lifecycleState,
+    "draft",
+  );
+  const { lifecycleState: _, ...older } = params.execution;
+  assertEquals(
+    "lifecycleState" in DispatchExecutionSchema.parse(older),
+    false,
+  );
 });

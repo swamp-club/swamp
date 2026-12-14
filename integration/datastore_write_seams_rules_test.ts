@@ -342,7 +342,7 @@ function hookReferencesOutsideSignalChange(
           );
           const after = source.slice(start + match[0].length);
           if (
-            /\b(?:signalChange|withChangeSignalled|removeSignalled|stageTyped|typedStagingActive|versionFloorSource|unitAdmitsKey|storedVersionOf|forwardsToServe)\(\s*$/
+            /\b(?:signalChange|withChangeSignalled|removeSignalled|stageTyped|typedStagingActive|requiresUnitOfWork|versionFloorSource|unitAdmitsKey|storedVersionOf|forwardsToServe)\(\s*$/
               .test(
                 before,
               ) &&
@@ -732,6 +732,7 @@ const PINNED_TRANSACTIONAL_USE_CASES: readonly string[] = [
   "src/libswamp/models/delete.ts: modelDelete",
   "src/libswamp/models/edit.ts: modelEdit",
   "src/libswamp/models/evaluate.ts: modelEvaluate",
+  "src/libswamp/models/lifecycle_set.ts: modelLifecycleSet",
   "src/libswamp/models/run.ts: modelMethodRun",
   "src/libswamp/vaults/create.ts: vaultCreate",
   "src/libswamp/vaults/edit.ts: vaultEdit",
@@ -793,6 +794,7 @@ const PINNED_CLI_ROOT_UNIT_COMMANDS: readonly string[] = [
   "src/cli/commands/model_delete.ts: createModelDeleteCommand",
   "src/cli/commands/model_edit.ts: createModelEditCommand",
   "src/cli/commands/model_evaluate.ts: createModelEvaluateCommand (x2)",
+  "src/cli/commands/model_lifecycle.ts: lifecycleSetAction",
   "src/cli/commands/model_method_run.ts: createModelMethodRunCommand",
   "src/cli/commands/model_reconnect.ts: createModelReconnectCommand",
   "src/cli/commands/model_validate.ts: createModelValidateCommand",
@@ -1263,7 +1265,8 @@ Deno.test("datastore write seams: repositories reference their hook only as sign
     "Datastore-tier repository hook references outside signalChange",
     "A repository reaches its mark hook only as the first argument of\n" +
       "signalChange(this.<hook>, change), stageTyped(this.<hook>, build) or\n" +
-      "typedStagingActive(this.<hook>), or looks up its unit's version floor\n" +
+      "typedStagingActive(this.<hook>), asks requiresUnitOfWork(this.<hook>),\n" +
+      "or looks up its unit's version floor\n" +
       "with versionFloorSource(this.<hook>), its filter with\n" +
       "unitAdmitsKey(this.<hook>, key), or reads a key's committed version\n" +
       "or whether it forwards with storedVersionOf(this.<hook>, …) or\n" +
@@ -1288,6 +1291,7 @@ Deno.test("datastore write seams: the hook reference scan catches calls and pass
     "    );",
     "    await stageTyped(this.markDirty, () => changes);",
     "    if (typedStagingActive(this.markDirty)) read();",
+    "    if (requiresUnitOfWork(this.markDirty)) return;",
     "    const floors = versionFloorSource(this.markDirty);",
     "    const kept = unitAdmitsKey(this.markDirty, key);",
     "    const stored = await storedVersionOf(this.markDirty, p, key);",

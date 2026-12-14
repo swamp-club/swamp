@@ -30,6 +30,7 @@ import {
   type BridgeFeature,
   CLIPBOARD_WRITE_FEATURE,
   isAppMessage,
+  isAppPath,
 } from "./bridge.ts";
 import { decideClipboardWrite } from "./clipboard.ts";
 import {
@@ -166,6 +167,15 @@ export interface MockHostOptions {
   /** Offers copying, as a dashboard does; leave unset to play an older host. */
   readonly clipboard?: MockClipboard;
   readonly theme?: AppTheme;
+  /** The app's path at start; `/` by default. */
+  readonly path?: string;
+  /** The app's root page on the dashboard; leave unset to play a host older than platform 1.11. */
+  readonly pageUrl?: string;
+  /**
+   * False plays a dashboard whose socket to swamp has not opened yet: requests
+   * wait until `setConnected(true)`. Unlike the dashboard, they never time out.
+   */
+  readonly connected?: boolean;
   /** Answers file.read and file.list with serve's rules, for an app given `files:read` and `files:`. */
   readonly files?: MockFiles;
   /** Replies by request type: a payload, or a function of the request. */
@@ -237,8 +247,12 @@ export function createMockHost(options: MockHostOptions = {}): {
   readonly port: BridgePort;
   sendTheme(theme: AppTheme): void;
   sendHealth(snapshot: unknown): void;
+  /** Opens or drops the socket: opening answers what waited, dropping ends open streams. */
+  setConnected(connected: boolean): void;
   /** Each text the mock host copied, oldest first. */
   readonly copied: readonly string[];
+  /** Each path the app moved to and the broker would accept, oldest first. */
+  readonly navigations: readonly string[];
 } {
   const [appPort, hostPort] = pair();
   const app: AppInfo = {
@@ -254,6 +268,10 @@ export function createMockHost(options: MockHostOptions = {}): {
   const post = (message: HostMessage) => hostPort.postMessage(message);
   const reply = (frame: BridgeFrame) => post({ kind: "frame", frame });
   const stopped = new Set<string>();
+  const streaming = new Set<string>();
+  let connected = options.connected ?? true;
+  /** In the order sent, as the dashboard sends them when its socket opens. */
+  const held: BridgeFrame[] = [];
 
   const play = async (
     type: string,
@@ -291,9 +309,14 @@ export function createMockHost(options: MockHostOptions = {}): {
   const recording = new Set<string>();
   const finishing = new Set<string>();
   const copied: string[] = [];
+  const navigations: string[] = [];
   hostPort.onmessage = (event) => {
     const message = event.data;
     if (!isAppMessage(message)) return;
+    if (message.kind === "navigate") {
+      if (isAppPath(message.path)) navigations.push(message.path);
+      return;
+    }
     if (message.kind === "clipboard-write") {
       const clipboard = options.clipboard;
       if (clipboard === undefined) return;
@@ -396,6 +419,8 @@ export function createMockHost(options: MockHostOptions = {}): {
     const { type, id, payload } = message.frame;
     if (type === CANCEL_REQUEST) {
       stopped.add(id);
+      const waiting = held.findIndex((frame) => frame.id === id);
+      if (waiting !== -1) held.splice(waiting, 1);
       return;
     }
     const decision = decideAppRequest(app, type, payload);
@@ -407,6 +432,14 @@ export function createMockHost(options: MockHostOptions = {}): {
       });
       return;
     }
+    if (!connected) {
+      held.push(message.frame);
+      return;
+    }
+    answer(message.frame);
+  };
+
+  const answer = ({ type, id, payload }: BridgeFrame) => {
     const files = options.files;
     if (
       files !== undefined &&
@@ -435,6 +468,7 @@ export function createMockHost(options: MockHostOptions = {}): {
     }
     const stream = options.streams?.[type];
     if (stream !== undefined) {
+      streaming.add(id);
       void play(type, id, payload, stream).catch((error: unknown) =>
         reply({
           type: "error",
@@ -444,7 +478,7 @@ export function createMockHost(options: MockHostOptions = {}): {
             message: error instanceof Error ? error.message : String(error),
           },
         })
-      );
+      ).finally(() => streaming.delete(id));
       return;
     }
     const response = options.responses?.[type];
@@ -462,13 +496,33 @@ export function createMockHost(options: MockHostOptions = {}): {
     reply({ type, id, payload: value });
   };
 
+  const setConnected = (next: boolean) => {
+    if (next === connected) return;
+    connected = next;
+    if (next) {
+      for (const frame of held.splice(0)) answer(frame);
+    } else {
+      for (const id of streaming) {
+        if (stopped.has(id)) continue;
+        stopped.add(id);
+        reply({
+          type: "error",
+          id,
+          error: { code: "disconnected", message: "WebSocket closed" },
+        });
+      }
+    }
+    post({ kind: "connection", connected: next });
+  };
+
   post({
     kind: "init",
     bridge: BRIDGE_VERSION,
     app,
     theme: options.theme ?? DEFAULT_THEME,
-    connected: true,
-    path: "/",
+    connected,
+    path: options.path ?? "/",
+    ...(options.pageUrl === undefined ? {} : { pageUrl: options.pageUrl }),
     features: [
       ...(options.audio === undefined ? [] : [AUDIO_RECORD_FEATURE] as const),
       ...(options.clipboard === undefined
@@ -482,6 +536,8 @@ export function createMockHost(options: MockHostOptions = {}): {
     sendTheme: (theme) => post({ kind: "theme", theme }),
     sendHealth: (snapshot) =>
       post({ kind: "health", snapshot: healthForGrant(app, snapshot) }),
+    setConnected,
     copied,
+    navigations,
   };
 }

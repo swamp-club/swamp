@@ -2332,3 +2332,84 @@ Deno.test("ExtensionApiClient.getVersion: a publishedAt that is not a string rea
   const entry = await client.getVersion("@test/ext", "2026.11.24.1");
   assertEquals(entry?.publishedAt, "");
 });
+
+async function downloadRefusal(
+  status: number,
+  body: Record<string, unknown>,
+): Promise<UserError> {
+  const server = Deno.serve(
+    { port: 0, onListen: () => {} },
+    () => Response.json(body, { status }),
+  );
+  try {
+    const client = new ExtensionApiClient(
+      `http://localhost:${server.addr.port}`,
+      {},
+      { sleep: noSleep },
+    );
+    return await assertRejects(
+      () => client.getDownloadUrl("@test/ext", "2026.12.13.1"),
+      UserError,
+    );
+  } finally {
+    await server.shutdown();
+  }
+}
+
+for (const status of [409, 422]) {
+  Deno.test(`ExtensionApiClient.checkResponse keeps the registry's code on a ${status}`, async () => {
+    const error = await downloadRefusal(status, {
+      error:
+        "Extension @test/ext@2026.12.13.1 requires swamp 20991231.000000.0 or newer",
+      code: "swamp_too_old",
+    });
+    assertEquals(error.code, "swamp_too_old");
+    assertEquals(error.message.includes("20991231.000000.0"), true);
+  });
+
+  Deno.test(`ExtensionApiClient.checkResponse leaves a ${status} without a code as before`, async () => {
+    const error = await downloadRefusal(status, { error: "conflict" });
+    assertEquals(error.code, undefined);
+    assertEquals(error.message, "conflict");
+  });
+
+  Deno.test(`ExtensionApiClient.checkResponse ignores a malformed code on a ${status}`, async () => {
+    for (
+      const code of ["Not A Code", "x".repeat(80), 42, "code\nwith newline"]
+    ) {
+      const error = await downloadRefusal(status, { error: "conflict", code });
+      assertEquals(error.code, undefined, String(code));
+    }
+  });
+}
+
+Deno.test("ExtensionApiClient.getLatestVersionDetail: keeps a well-formed minSwampVersion and drops an absent, null, blank or malformed one", async () => {
+  const kept = await latestDetailClient({
+    version: "2026.12.14.1",
+    publishedAt: "2026-12-14T10:00:00.000Z",
+    minSwampVersion: "20261213.121929.0",
+  }).getLatestVersionDetail("@test/ext");
+  assertEquals(kept?.minSwampVersion, "20261213.121929.0");
+  for (
+    const extra of [
+      {},
+      { minSwampVersion: null },
+      { minSwampVersion: "" },
+      { minSwampVersion: "  " },
+      { minSwampVersion: "latest" },
+      { minSwampVersion: "20261213.121929.0\u001b[31m" },
+      { minSwampVersion: 20261213 },
+    ]
+  ) {
+    const detail = await latestDetailClient({
+      version: "2026.12.14.1",
+      publishedAt: "2026-12-14T10:00:00.000Z",
+      ...extra,
+    }).getLatestVersionDetail("@test/ext");
+    assertEquals(
+      "minSwampVersion" in (detail ?? {}),
+      false,
+      JSON.stringify(extra),
+    );
+  }
+});

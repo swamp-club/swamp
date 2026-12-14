@@ -30,9 +30,11 @@ import type {
   ScheduledRunAuthorizer,
 } from "../libswamp/workflows/scheduled_execution.ts";
 import {
+  LIFECYCLE_TIMER_PRINCIPAL,
   SCHEDULER_PRINCIPAL,
   WEBHOOK_PRINCIPAL,
 } from "../domain/access/service_principal.ts";
+import type { TimerSkipReason } from "../domain/models/lifecycle_timer.ts";
 import type { WebhookEvent, WebhookRunAuthorizer } from "./webhook.ts";
 import type { WebhookRejectionCoalescer } from "./webhook_audit_coalescer.ts";
 import type {
@@ -53,6 +55,8 @@ export interface TriggerAudit {
   readonly principal: Principal;
   readonly action: string;
   readonly outcome: AuditOutcome;
+  /** absent for a schedule or a webhook, whose resource is the workflow */
+  readonly resourceKind?: string;
   readonly workflowName: string;
   readonly sourceIp: string;
   readonly detail: Readonly<
@@ -83,7 +87,7 @@ export function emitTriggerAuditEvent(
       stage: "response",
       outcome: audit.outcome,
       action: audit.action,
-      resourceKind: "workflow",
+      resourceKind: audit.resourceKind ?? "workflow",
       resourceName: audit.workflowName,
       principalKind: audit.principal.kind,
       principalId: audit.principal.id,
@@ -298,4 +302,76 @@ export function createWebhookRunAuthorizer(
     }
     return authorization;
   };
+}
+
+export type LifecycleTimerAuditEvent =
+  | {
+    readonly kind: "timer_fired";
+    readonly behaviorName: string;
+    readonly timer: string;
+    readonly in: string;
+    readonly run: string;
+    readonly anchorVersion: number;
+    readonly dueAt: string;
+    readonly lateMs: number;
+    readonly runId: string;
+  }
+  | {
+    readonly kind: "timer_skipped";
+    readonly behaviorName: string;
+    readonly timer: string;
+    readonly reason: TimerSkipReason;
+    readonly anchorVersion?: number;
+    readonly dueAt?: string;
+  };
+
+// a skip that loses nothing succeeds, as a schedule's dedup and paused skips
+// do; one where a due firing did not happen fails, as an overlap does
+const TIMER_SKIPS_THAT_LOSE_A_FIRING: ReadonlySet<TimerSkipReason> = new Set([
+  "transition_pending",
+  "too_late",
+  "remote_unsupported",
+]);
+
+/** a timer firing or skip, on the behavior, as the lifecycle timer service */
+export function auditLifecycleTimerEvent(
+  ctx: TriggerAuditContext,
+  event: LifecycleTimerAuditEvent,
+): void {
+  if (event.kind === "timer_fired") {
+    emitTriggerAuditEvent(ctx, {
+      principal: LIFECYCLE_TIMER_PRINCIPAL,
+      action: "behavior.lifecycle.timer.fire",
+      outcome: "success",
+      resourceKind: "model",
+      workflowName: event.behaviorName,
+      sourceIp: LOCAL_SOURCE_IP,
+      detail: {
+        timer: event.timer,
+        in: event.in,
+        run: event.run,
+        anchorVersion: event.anchorVersion,
+        dueAt: event.dueAt,
+        lateMs: event.lateMs,
+        runId: event.runId,
+      },
+    });
+    return;
+  }
+  emitTriggerAuditEvent(ctx, {
+    principal: LIFECYCLE_TIMER_PRINCIPAL,
+    action: "behavior.lifecycle.timer.skipped",
+    outcome: TIMER_SKIPS_THAT_LOSE_A_FIRING.has(event.reason)
+      ? "failure"
+      : "success",
+    resourceKind: "model",
+    workflowName: event.behaviorName,
+    sourceIp: LOCAL_SOURCE_IP,
+    detail: {
+      timer: event.timer,
+      reason: event.reason,
+      anchorVersion: event.anchorVersion,
+      dueAt: event.dueAt,
+    },
+  });
 }

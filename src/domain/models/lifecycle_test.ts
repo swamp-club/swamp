@@ -1,0 +1,648 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals } from "@std/assert";
+import {
+  allowedMethodsFrom,
+  decideTransition,
+  describeLifecycleSelect,
+  isUnrecordedIntent,
+  type LifecycleDefinition,
+  LifecycleDefinitionSchema,
+  lifecycleGraph,
+  type LifecycleRecord,
+  LifecycleRecordSchema,
+  lifecycleRefusal,
+  lifecycleSetCommand,
+  lifecycleView,
+  resolveLifecycle,
+  unreadableRecordRefusal,
+  validateLifecycle,
+} from "./lifecycle.ts";
+import { ModelType } from "./model_type.ts";
+
+const OWNER = "@acme/change";
+
+function change(): LifecycleDefinition {
+  return {
+    states: ["draft", "in_review", "approved"],
+    initial: "draft",
+    final: ["approved"],
+    transitions: {
+      submit: { from: ["draft"], to: "in_review" },
+      approve: { from: ["in_review"], to: "approved" },
+      reject: { from: ["in_review"], to: "draft" },
+      touch: { from: "*" },
+      reopen: { from: ["approved"], to: "draft" },
+    },
+  };
+}
+
+function record(
+  state: string,
+  owner = OWNER,
+  method: string | null = "submit",
+): LifecycleRecord {
+  return {
+    state,
+    previousState: null,
+    method,
+    lifecycleOwner: owner,
+    transitionedAt: "2026-12-11T00:00:00.000Z",
+  };
+}
+
+function codes(lifecycle: LifecycleDefinition): string[] {
+  return validateLifecycle(lifecycle).map((i) => i.code);
+}
+
+function gate(
+  method: string,
+  rec: LifecycleRecord | undefined,
+  kind: "action" | "read" | "list" | undefined = "action",
+  lifecycle = change(),
+) {
+  return decideTransition({
+    resolved: { lifecycle, owner: OWNER },
+    record: rec,
+    method,
+    kind,
+  });
+}
+
+Deno.test("validateLifecycle: a valid lifecycle has no issues", () => {
+  assertEquals(validateLifecycle(change()), []);
+});
+
+Deno.test("validateLifecycle: a duplicate state is refused", () => {
+  const l = change();
+  l.states = [...l.states, "draft"];
+  assertEquals(codes(l), ["duplicate_state"]);
+});
+
+Deno.test("validateLifecycle: an initial state outside states is refused", () => {
+  assertEquals(codes({ ...change(), initial: "new" }), [
+    "initial_not_in_states",
+  ]);
+});
+
+Deno.test("validateLifecycle: a final state outside states is refused", () => {
+  assertEquals(codes({ ...change(), final: ["approved", "gone"] }), [
+    "final_not_in_states",
+  ]);
+});
+
+Deno.test("validateLifecycle: an initial state that is final is refused", () => {
+  assertEquals(codes({ ...change(), final: ["approved", "draft"] }), [
+    "initial_is_final",
+  ]);
+});
+
+Deno.test("validateLifecycle: a from state outside states is refused", () => {
+  const l = change();
+  l.transitions = { ...l.transitions, x: { from: ["nowhere"], to: "draft" } };
+  assertEquals(codes(l), ["from_not_in_states"]);
+});
+
+Deno.test("validateLifecycle: a to state outside states is refused", () => {
+  const l = change();
+  l.transitions = { ...l.transitions, x: { from: ["draft"], to: "nowhere" } };
+  assertEquals(codes(l), ["to_not_in_states"]);
+});
+
+Deno.test("validateLifecycle: a non-final state with no way out is refused", () => {
+  assertEquals(
+    codes({
+      states: ["a", "b", "done"],
+      initial: "a",
+      final: ["done"],
+      transitions: { go: { from: ["a"], to: "done" } },
+    }),
+    ["no_way_out"],
+  );
+});
+
+Deno.test("validateLifecycle: a same-state or no-to transition is not a way out", () => {
+  assertEquals(
+    codes({
+      states: ["a", "done"],
+      initial: "a",
+      final: ["done"],
+      transitions: {
+        stay: { from: ["a"], to: "a" },
+        poke: { from: "*" },
+      },
+    }),
+    ["no_way_out"],
+  );
+});
+
+Deno.test("validateLifecycle: a star transition is a way out of every non-final state", () => {
+  assertEquals(
+    codes({
+      states: ["a", "b", "done"],
+      initial: "a",
+      final: ["done"],
+      transitions: { finish: { from: "*", to: "done" } },
+    }),
+    [],
+  );
+});
+
+Deno.test("validateLifecycle: reports every issue at once", () => {
+  assertEquals(
+    codes({
+      states: ["a", "a"],
+      initial: "z",
+      final: ["a"],
+      transitions: { go: { from: ["q"], to: "r" } },
+    }),
+    [
+      "duplicate_state",
+      "initial_not_in_states",
+      "from_not_in_states",
+      "to_not_in_states",
+    ],
+  );
+});
+
+Deno.test("LifecycleDefinitionSchema: parses a valid block", () => {
+  assertEquals(LifecycleDefinitionSchema.safeParse(change()).success, true);
+});
+
+Deno.test("LifecycleDefinitionSchema: refuses a from that is neither star nor a list", () => {
+  const l = { ...change(), transitions: { x: { from: "draft" } } };
+  assertEquals(LifecycleDefinitionSchema.safeParse(l).success, false);
+});
+
+Deno.test("LifecycleDefinitionSchema: refuses empty states and empty names", () => {
+  assertEquals(
+    LifecycleDefinitionSchema.safeParse({ ...change(), states: [] }).success,
+    false,
+  );
+  assertEquals(
+    LifecycleDefinitionSchema.safeParse({ ...change(), initial: "" }).success,
+    false,
+  );
+});
+
+Deno.test("decideTransition: allows a listed method and returns its target", () => {
+  assertEquals(gate("submit", record("draft")), {
+    outcome: "allowed",
+    from: "draft",
+    to: "in_review",
+  });
+});
+
+Deno.test("decideTransition: a transition with no to keeps the state", () => {
+  assertEquals(gate("touch", record("in_review")), {
+    outcome: "allowed",
+    from: "in_review",
+  });
+});
+
+Deno.test("decideTransition: no record means the initial state", () => {
+  assertEquals(gate("submit", undefined), {
+    outcome: "allowed",
+    from: "draft",
+    to: "in_review",
+  });
+  assertEquals(gate("approve", undefined).outcome, "wrong_state");
+});
+
+Deno.test("decideTransition: wrong_state for a from that does not hold the state", () => {
+  assertEquals(gate("approve", record("draft")), {
+    outcome: "wrong_state",
+    state: "draft",
+    allowedMethods: [
+      { method: "submit", to: "in_review" },
+      { method: "touch" },
+    ],
+  });
+});
+
+Deno.test("decideTransition: wrong_state for a mutating method with no transition", () => {
+  const d = gate("deploy", record("draft"));
+  assertEquals(d.outcome, "wrong_state");
+});
+
+Deno.test("decideTransition: a method with no kind is mutating", () => {
+  assertEquals(
+    gate("deploy", record("draft"), undefined).outcome,
+    "wrong_state",
+  );
+});
+
+Deno.test("decideTransition: inherited names never match a transition", () => {
+  assertEquals(gate("constructor", record("draft")).outcome, "wrong_state");
+  assertEquals(gate("toString", record("draft")).outcome, "wrong_state");
+});
+
+Deno.test("decideTransition: read and list always run and never move state", () => {
+  for (const kind of ["read", "list"] as const) {
+    assertEquals(gate("show", record("approved"), kind), {
+      outcome: "allowed",
+    });
+    assertEquals(gate("show", record("approved", "@other/type"), kind), {
+      outcome: "allowed",
+    });
+    assertEquals(gate("show", record("gone"), kind), { outcome: "allowed" });
+  }
+});
+
+Deno.test("decideTransition: star never runs from a final state", () => {
+  assertEquals(gate("touch", record("approved")), {
+    outcome: "wrong_state",
+    state: "approved",
+    allowedMethods: [{ method: "reopen", to: "draft" }],
+  });
+});
+
+Deno.test("decideTransition: a final state listed explicitly in from may run", () => {
+  assertEquals(gate("reopen", record("approved")), {
+    outcome: "allowed",
+    from: "approved",
+    to: "draft",
+  });
+});
+
+Deno.test("decideTransition: a record set by hand is read like any other", () => {
+  assertEquals(gate("approve", record("in_review", OWNER, null)), {
+    outcome: "allowed",
+    from: "in_review",
+    to: "approved",
+  });
+});
+
+Deno.test("decideTransition: lifecycle_changed when the recorded state is gone", () => {
+  assertEquals(gate("submit", record("archived")), {
+    outcome: "lifecycle_changed",
+    reason: "state_missing",
+    state: "archived",
+    recordedOwner: OWNER,
+    resolvedOwner: OWNER,
+  });
+});
+
+Deno.test("decideTransition: lifecycle_changed when the owner differs", () => {
+  assertEquals(gate("submit", record("draft", "@other/type")), {
+    outcome: "lifecycle_changed",
+    reason: "owner_changed",
+    state: "draft",
+    recordedOwner: "@other/type",
+    resolvedOwner: OWNER,
+  });
+});
+
+Deno.test("resolveLifecycle: undefined for a type without a lifecycle", () => {
+  assertEquals(
+    resolveLifecycle({ type: ModelType.create("@acme/plain") }),
+    undefined,
+  );
+});
+
+Deno.test("resolveLifecycle: the owner is the normalized type", () => {
+  const lifecycle = change();
+  const a = resolveLifecycle({
+    type: ModelType.create("@Acme/Change"),
+    lifecycle,
+  });
+  const b = resolveLifecycle({
+    type: ModelType.create("@acme/change"),
+    lifecycle,
+  });
+  if ((a && "invalid" in a) || (b && "invalid" in b)) {
+    throw new Error("invalid");
+  }
+  assertEquals(a?.owner, b?.owner);
+  assertEquals(a?.lifecycle, lifecycle);
+});
+
+Deno.test("allowedMethodsFrom: lists star and explicit transitions for a state", () => {
+  assertEquals(allowedMethodsFrom(change(), "in_review"), [
+    { method: "approve", to: "approved" },
+    { method: "reject", to: "draft" },
+    { method: "touch" },
+  ]);
+});
+
+const SUBJECT = { behavior: "my-change", method: "approve" };
+
+Deno.test("LifecycleRecordSchema: parses a record and refuses a malformed one", () => {
+  assertEquals(LifecycleRecordSchema.safeParse(record("draft")).success, true);
+  assertEquals(
+    LifecycleRecordSchema.safeParse({ ...record("draft"), state: 3 }).success,
+    false,
+  );
+  assertEquals(
+    LifecycleRecordSchema.safeParse({ state: "draft" }).success,
+    false,
+  );
+});
+
+Deno.test("lifecycleRefusal: none for an allowed decision", () => {
+  assertEquals(lifecycleRefusal({ outcome: "allowed" }, SUBJECT), undefined);
+});
+
+Deno.test("lifecycleRefusal: wrong_state names the state and the allowed methods", () => {
+  const error = lifecycleRefusal(gate("approve", record("draft")), SUBJECT);
+  assertEquals(error?.code, "wrong_state");
+  assertEquals(
+    error?.message,
+    'Method "approve" cannot run on "my-change" in state "draft". ' +
+      'Methods allowed from it: submit (to "in_review"), touch.',
+  );
+});
+
+Deno.test("lifecycleRefusal: wrong_state from a state nothing leaves says so", () => {
+  const lifecycle = change();
+  lifecycle.transitions = { submit: { from: ["draft"], to: "in_review" } };
+  const error = lifecycleRefusal(
+    gate("submit", record("approved"), "action", lifecycle),
+    SUBJECT,
+  );
+  assertEquals(
+    error?.message.endsWith("No method runs from this state."),
+    true,
+  );
+});
+
+Deno.test("lifecycleRefusal: lifecycle_changed for a missing state and a changed owner", () => {
+  const missing = lifecycleRefusal(gate("submit", record("gone")), SUBJECT);
+  assertEquals(missing?.code, "lifecycle_changed");
+  assertEquals(missing?.message.includes('state "gone"'), true);
+  const owner = lifecycleRefusal(
+    gate("submit", record("draft", "@other/type")),
+    SUBJECT,
+  );
+  assertEquals(owner?.code, "lifecycle_changed");
+  assertEquals(owner?.message.includes('"@other/type"'), true);
+});
+
+Deno.test("unreadableRecordRefusal: refuses with lifecycle_changed", () => {
+  assertEquals(unreadableRecordRefusal(SUBJECT).code, "lifecycle_changed");
+});
+
+Deno.test("lifecycleView: no record shows the initial state with no since", () => {
+  const view = lifecycleView(change(), undefined, undefined, [
+    "submit",
+    "touch",
+  ]);
+  assertEquals(view, {
+    state: "draft",
+    since: null,
+    isFinal: false,
+    allowedMethods: [
+      { method: "submit", to: ["in_review"] },
+      { method: "touch", to: [] },
+    ],
+  });
+});
+
+Deno.test("lifecycleView: a record gives the state, since and final flag, and lists only the type's methods", () => {
+  const rec = { ...record("approved"), runId: "r1" };
+  const view = lifecycleView(change(), rec, undefined, ["reopen"]);
+  assertEquals(view.state, "approved");
+  assertEquals(view.since, rec.transitionedAt);
+  assertEquals(view.isFinal, true);
+  assertEquals(view.allowedMethods, [{ method: "reopen", to: ["draft"] }]);
+});
+
+Deno.test("lifecycleView: an unsettled intent no record answers is a pending transition", () => {
+  const intent = {
+    runId: "r2",
+    method: "submit",
+    from: "draft",
+    to: "in_review",
+    startedAt: "2026-12-12T00:00:00.000Z",
+    settled: false,
+  };
+  const pending = lifecycleView(change(), undefined, intent, ["submit"])
+    .pendingTransition;
+  assertEquals(pending?.method, "submit");
+  assertEquals(pending?.note.includes("A run may be in progress"), true);
+
+  for (
+    const [rec, settled] of [
+      [{ ...record("in_review"), runId: "r2" }, false],
+      [undefined, true],
+    ] as const
+  ) {
+    assertEquals(
+      lifecycleView(change(), rec, { ...intent, settled }, ["submit"])
+        .pendingTransition,
+      undefined,
+    );
+  }
+});
+
+Deno.test("lifecycleGraph: undefined without a lifecycle", () => {
+  assertEquals(
+    lifecycleGraph({ type: ModelType.create("@acme/plain") }, {}),
+    undefined,
+  );
+});
+
+Deno.test("lifecycleGraph: the graph and both kinds of mismatch", () => {
+  const graph = lifecycleGraph(
+    { type: ModelType.create("@acme/change"), lifecycle: change() },
+    {
+      submit: {},
+      approve: {},
+      deploy: {},
+      show: { kind: "read" },
+      get: {},
+    },
+  );
+  if (graph && "error" in graph) throw new Error(graph.error);
+  assertEquals(graph?.owner, "@acme/change");
+  assertEquals(graph?.initial, "draft");
+  assertEquals(graph?.transitions[0], {
+    method: "submit",
+    from: ["draft"],
+    to: "in_review",
+  });
+  assertEquals(graph?.methodsWithoutTransition, ["deploy"]);
+  assertEquals(graph?.transitionsWithoutMethod, ["reject", "touch", "reopen"]);
+});
+
+Deno.test("lifecycleSetCommand: quotes a name that would read as a flag or holds spaces", () => {
+  assertEquals(
+    lifecycleSetCommand("my-change"),
+    "swamp behavior lifecycle set my-change <state>",
+  );
+  assertEquals(
+    lifecycleSetCommand("-rf"),
+    "swamp behavior lifecycle set '-rf' <state>",
+  );
+  assertEquals(
+    lifecycleSetCommand("it's here"),
+    "swamp behavior lifecycle set 'it'\\''s here' <state>",
+  );
+});
+
+Deno.test("decideTransition: with no record, the adopted state decides the run", () => {
+  const resolved = { lifecycle: change(), owner: OWNER };
+  assertEquals(
+    decideTransition({
+      resolved,
+      record: undefined,
+      adopted: "in_review",
+      method: "approve",
+      kind: undefined,
+    }),
+    { outcome: "allowed", from: "in_review", to: "approved" },
+  );
+  assertEquals(
+    decideTransition({
+      resolved,
+      record: undefined,
+      adopted: "in_review",
+      method: "submit",
+      kind: undefined,
+    }).outcome,
+    "wrong_state",
+  );
+});
+
+Deno.test("decideTransition: a record wins over an adopted state", () => {
+  assertEquals(
+    decideTransition({
+      resolved: { lifecycle: change(), owner: OWNER },
+      record: record("draft"),
+      adopted: "in_review",
+      method: "submit",
+      kind: undefined,
+    }),
+    { outcome: "allowed", from: "draft", to: "in_review" },
+  );
+});
+
+Deno.test("lifecycleView: an adopted state is shown and marked adopted", () => {
+  const view = lifecycleView(
+    change(),
+    undefined,
+    undefined,
+    ["approve", "reject", "touch"],
+    "legacy",
+    { kind: "adopted", state: "in_review" },
+  );
+  assertEquals(view.state, "in_review");
+  assertEquals(view.adopted, true);
+  assertEquals(view.since, null);
+  assertEquals(view.allowedMethods.map((m) => m.method).sort(), [
+    "approve",
+    "reject",
+    "touch",
+  ]);
+});
+
+Deno.test("lifecycleView: a failing adopt shows an error, never the initial state", () => {
+  const view = lifecycleView(
+    change(),
+    undefined,
+    undefined,
+    ["submit"],
+    "legacy",
+    { kind: "invalid", reason: "adopt threw: boom" },
+  );
+  assertEquals(view.state, null);
+  assertEquals(view.allowedMethods, []);
+  assertEquals(view.adopted, undefined);
+  assertEquals(view.error?.includes("adopt threw: boom"), true);
+  assertEquals(
+    view.error?.includes("swamp behavior lifecycle set legacy <state>"),
+    true,
+  );
+});
+
+Deno.test("lifecycleView: with a record, adopt's result is ignored", () => {
+  const view = lifecycleView(
+    change(),
+    record("approved"),
+    undefined,
+    [],
+    "legacy",
+    { kind: "invalid", reason: "adopt threw: boom" },
+  );
+  assertEquals([view.state, view.adopted, view.error], [
+    "approved",
+    undefined,
+    undefined,
+  ]);
+});
+
+Deno.test("isUnrecordedIntent: only an unsettled intent the latest record does not carry", () => {
+  const intent = {
+    runId: "run-1",
+    method: "submit",
+    from: "draft",
+    to: "review",
+    startedAt: "2026-12-12T00:00:00.000Z",
+    settled: false,
+  };
+  const record: LifecycleRecord = {
+    state: "review",
+    previousState: "draft",
+    method: "submit",
+    lifecycleOwner: "@test/x",
+    transitionedAt: "2026-12-12T00:00:01.000Z",
+    runId: "run-1",
+  };
+  assertEquals(isUnrecordedIntent(undefined, record), false);
+  assertEquals(
+    isUnrecordedIntent({ ...intent, settled: true }, undefined),
+    false,
+  );
+  assertEquals(isUnrecordedIntent(intent, record), false);
+  assertEquals(isUnrecordedIntent(intent, undefined), true);
+  assertEquals(isUnrecordedIntent(intent, { ...record, runId: "run-0" }), true);
+  const { runId: _set, ...byHand } = record;
+  assertEquals(isUnrecordedIntent(intent, { ...byHand, method: null }), true);
+});
+
+Deno.test("lifecycleView: a failing adopt's error names adopt once, with no doubled period", () => {
+  const view = lifecycleView(
+    change(),
+    undefined,
+    undefined,
+    ["submit"],
+    "legacy",
+    { kind: "invalid", reason: "adopt threw: boom." },
+  );
+  assertEquals(view.error?.includes("adopt cannot give"), false);
+  assertEquals(
+    view.error?.includes("cannot be adopted: adopt threw: boom. "),
+    true,
+  );
+  assertEquals(view.error?.includes(".."), false);
+  assertEquals(
+    view.error?.startsWith('the state of "legacy" cannot be adopted'),
+    true,
+  );
+});
+
+Deno.test("describeLifecycleSelect: an empty select reads any definition", () => {
+  assertEquals(describeLifecycleSelect({}), "any definition");
+  assertEquals(describeLifecycleSelect({ tags: {} }), "any definition");
+  assertEquals(
+    describeLifecycleSelect({ name: "prod-*", tags: { env: "prod" } }),
+    "name prod-*, tag env=prod",
+  );
+});

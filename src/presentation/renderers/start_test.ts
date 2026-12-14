@@ -46,6 +46,7 @@ Deno.test("taskDetail: when the task was created, and how far it got", () => {
     createdAt,
     launchedAt: null,
     briefFile: null,
+    closedAt: null,
   };
   assertEquals(
     taskDetail({ ...base, step: "agent" }),
@@ -221,5 +222,58 @@ Deno.test("stopHint: swamp start says its terminal keeps the page; swamp dashboa
   assertEquals(
     stopHint(true),
     "Press Ctrl-C to stop it. Closing this terminal leaves it running.",
+  );
+});
+
+Deno.test("taskDetail: a closed task says when it was closed", () => {
+  const createdAt = new Date(2026, 9, 12, 9, 30).toISOString();
+  const closedAt = new Date(2026, 9, 14, 17, 0).toISOString();
+  assertEquals(
+    taskDetail({
+      id: "t",
+      title: "List my pods",
+      step: "task",
+      harness: null,
+      harnessDisplayName: null,
+      createdAt,
+      launchedAt: null,
+      briefFile: null,
+      closedAt,
+    }),
+    "created 2026-10-12 09:30 · not started · closed 2026-10-14 17:00",
+  );
+});
+
+Deno.test("closureHandlers: log names the task and workspace; json prints the result", () => {
+  const data = {
+    taskId: "t-1",
+    workspace: "misty-heron",
+    workspacePath: "/w/misty-heron",
+    title: "Back up postgres",
+    closedAt: "2026-10-14T17:00:00.000Z",
+  };
+  const event = { kind: "completed" as const, data };
+  assertEquals(
+    captureStdout(() =>
+      createStartRenderer("log").closureHandlers("close").completed(event)
+    ),
+    ['✓ Closed "Back up postgres" in misty-heron.'],
+  );
+  assertEquals(
+    captureStdout(() =>
+      createStartRenderer("log").closureHandlers("reopen").completed({
+        kind: "completed",
+        data: { ...data, closedAt: null },
+      })
+    ),
+    ['✓ Reopened "Back up postgres" in misty-heron.'],
+  );
+  assertEquals(
+    JSON.parse(
+      captureStdout(() =>
+        createStartRenderer("json").closureHandlers("close").completed(event)
+      ).join("\n"),
+    ),
+    data,
   );
 });

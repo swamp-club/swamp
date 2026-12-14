@@ -31,6 +31,9 @@ export type LaunchMethod =
   | "linux_terminal"
   | "copy_command";
 
+/** a task id names its record file, so it never carries a path separator */
+export const START_TASK_ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
+
 export type StartStep = "task" | "agent" | "trust" | "launched";
 
 export interface StartLaunchRecord {
@@ -58,12 +61,23 @@ export interface StartSessionData {
   readonly launch?: StartLaunchRecord;
   /** assigned once, when the task is first saved, and never changed */
   readonly briefFile?: string;
+  /** orthogonal to the step, so reopening returns the task to where it was */
+  readonly closedAt?: string;
 }
 
 export class StartTransitionError extends UserError {
   constructor(command: string, step: StartStep) {
     super(`Can't ${command} at the "${step}" step. Reload the page.`);
     this.name = "StartTransitionError";
+  }
+}
+
+export class StartClosedError extends UserError {
+  constructor(command: string) {
+    super(
+      `Can't ${command}: this task is closed. Reopen it first.`,
+      "task_closed",
+    );
   }
 }
 
@@ -109,6 +123,11 @@ export class StartSession {
     }
     if (data.briefFile !== undefined && !isBriefFile(data.briefFile)) {
       throw invalid("its brief path isn't a tasks/<name>.md file");
+    }
+    if (
+      data.closedAt !== undefined && Number.isNaN(Date.parse(data.closedAt))
+    ) {
+      throw invalid("its closed time isn't a date");
     }
     return new StartSession({ ...data });
   }
@@ -158,6 +177,24 @@ export class StartSession {
 
   get briefFile(): string | undefined {
     return this.data.briefFile;
+  }
+
+  get closedAt(): string | undefined {
+    return this.data.closedAt;
+  }
+
+  get closed(): boolean {
+    return this.data.closedAt !== undefined;
+  }
+
+  close(now: Date): void {
+    if (this.closed) return;
+    this.data = { ...this.data, closedAt: now.toISOString() };
+  }
+
+  reopen(): void {
+    const { closedAt: _dropped, ...rest } = this.data;
+    this.data = rest;
   }
 
   assignBriefFile(briefFile: string): void {
@@ -233,6 +270,7 @@ export class StartSession {
   }
 
   private require(command: string, allowed: readonly StartStep[]): void {
+    if (this.closed) throw new StartClosedError(command);
     if (!allowed.includes(this.data.step)) {
       throw new StartTransitionError(command, this.data.step);
     }

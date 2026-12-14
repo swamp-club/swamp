@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { join, resolve } from "@std/path";
 import {
   type ObservedServeState,
@@ -29,7 +29,11 @@ import {
 } from "../../domain/serve/managed_serve.ts";
 import { HostConfig } from "./host_config.ts";
 import { hostLayout } from "./host_layout.ts";
-import { hostDirectory, noAuthAdmission } from "./serve_host.ts";
+import {
+  hostDirectory,
+  noAuthAdmission,
+  requireRootPlacement,
+} from "./serve_host.ts";
 import { ROOT_WORKSPACE_NAME } from "./root_workspace.ts";
 import type { ServeChildSpec } from "./serve_process.ts";
 import type { ServeStatus } from "./supervisor.ts";
@@ -42,10 +46,11 @@ const SPEC: ServeChildSpec = {
   env: {},
 };
 
-function config(yaml: string): HostConfig {
+function config(yaml: string, hostRootOnly = false): HostConfig {
   return HostConfig.parse(
     yaml,
     hostLayout({ configDir: resolve("config"), dataDir: resolve("data") }),
+    { hostRootOnly },
   );
 }
 
@@ -170,4 +175,30 @@ Deno.test("noAuthAdmission: an explicit root keeps the message every child gets"
     admit({ ...SPEC, id: ROOT_SERVE }, { port: 1, authMode: "none" }),
     admit(SPEC, { port: 1, authMode: "none" }),
   );
+});
+
+Deno.test("noAuthAdmission: with host-root the only root, the root workspace's refusal offers no root:", () => {
+  const folder = resolve("data", "workspaces", ROOT_WORKSPACE_NAME);
+  const admit = noAuthAdmission(
+    config("address: https://a\ntrust-proxy: true\n", true),
+    { name: ROOT_WORKSPACE_NAME, folder, created: true, leftFolder: null },
+  )!;
+  const rootSpec = { ...SPEC, id: ROOT_SERVE, repoDir: folder };
+  const refusal = admit(rootSpec, { port: 1, authMode: "none" }) ?? "";
+  assertStringIncludes(refusal, join(folder, ".swamp", "serve.yaml"));
+  assertStringIncludes(refusal, "set auth.mode there");
+  assertEquals(refusal.includes("root:"), false);
+});
+
+Deno.test("requireRootPlacement: offers root: only while a named root is allowed", () => {
+  const cfg = config("address: http://127.0.0.1:8080\n");
+  const folder = join(cfg.stateDir, ROOT_WORKSPACE_NAME);
+  const root = { name: ROOT_WORKSPACE_NAME, folder };
+  const allowed = assertThrows(() => requireRootPlacement(cfg, root));
+  assertStringIncludes(String(allowed), "Set root: in host.yaml");
+  const gated = assertThrows(() =>
+    requireRootPlacement(config("address: http://127.0.0.1:8080\n", true), root)
+  );
+  assertStringIncludes(String(gated), "cannot be the host's root");
+  assertEquals(String(gated).includes("Set root:"), false);
 });

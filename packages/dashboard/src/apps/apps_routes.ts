@@ -76,6 +76,15 @@ export function appPagePath(
   return path === "/" ? page : `${page}${path}`;
 }
 
+/** An app's root page as an absolute URL, which the app puts on its links. */
+export function appPageUrl(
+  name: string,
+  origin: string,
+  base = APPS_BASE,
+): string {
+  return `${origin}${appPagePath(name, "/", base)}`;
+}
+
 /** The dashboard page the viewer came from, or the dashboard's home. */
 export function dashboardReturnPath(
   referrer: string,

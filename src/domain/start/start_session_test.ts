@@ -21,6 +21,7 @@ import { assertEquals, assertThrows } from "@std/assert";
 import { UserError } from "../errors.ts";
 import { StartTask } from "./start_task.ts";
 import {
+  StartClosedError,
   StartSession,
   type StartSessionData,
   type StartStep,
@@ -325,4 +326,67 @@ Deno.test("StartSession.saveTask: keeps a swampify task's kind, and a plain task
   session.saveTask(StartTask.create("list my pods"));
   assertEquals("taskKind" in session.toData(), false);
   assertEquals(session.task?.kind, "task");
+});
+
+Deno.test("StartSession.close: marks the task closed at any step and keeps its step", () => {
+  for (const step of ["task", "agent", "trust", "launched"] as const) {
+    const session = sessionAt(step);
+    const before = session.toData();
+    session.close(LATER);
+    assertEquals(session.closed, true);
+    assertEquals(session.toData(), {
+      ...before,
+      closedAt: LATER.toISOString(),
+    });
+  }
+});
+
+Deno.test("StartSession.close: closing again keeps the first close time", () => {
+  const session = sessionAt("launched");
+  session.close(NOW);
+  session.close(LATER);
+  assertEquals(session.closedAt, NOW.toISOString());
+});
+
+Deno.test("StartSession.reopen: returns the task to where it was", () => {
+  const session = sessionAt("trust");
+  const before = session.toData();
+  session.close(LATER);
+  session.reopen();
+  assertEquals(session.closed, false);
+  assertEquals(session.toData(), before);
+  session.reopen();
+  assertEquals(session.toData(), before);
+});
+
+Deno.test("StartSession: a closed task refuses edits and launches until reopened", () => {
+  const session = sessionAt("trust");
+  session.close(LATER);
+  assertThrows(
+    () => session.saveTask(StartTask.create("other")),
+    StartClosedError,
+    "Reopen it first",
+  );
+  assertThrows(() => session.chooseHarness("codex"), StartClosedError);
+  assertThrows(() => session.back(), StartClosedError);
+  assertThrows(() => session.assertCanLaunch(), StartClosedError);
+  assertThrows(
+    () => session.confirmTrustAndRecordLaunch(LAUNCH, LATER),
+    StartClosedError,
+  );
+  session.reopen();
+  session.assertCanLaunch();
+});
+
+Deno.test("StartSession.fromData: reads a close time and refuses one that isn't a date", () => {
+  const data = {
+    ...sessionAt("launched").toData(),
+    closedAt: NOW.toISOString(),
+  };
+  assertEquals(StartSession.fromData(data).closedAt, NOW.toISOString());
+  assertThrows(
+    () => StartSession.fromData({ ...data, closedAt: "yesterday" }),
+    UserError,
+    "closed time",
+  );
 });

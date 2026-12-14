@@ -73,12 +73,22 @@ export interface RunLike {
   nestedWaits?: { runId: string; stepName: string; status?: string }[];
 }
 
-/** The parts of a `workflow.get` definition the graph reads. */
+/** A step's task as `workflow.get` returns it; a behavior step reads `model_method`. */
+export interface StepTaskLike {
+  type?: string;
+  modelIdOrName?: string;
+  modelName?: string;
+  methodName?: string;
+  inputs?: Record<string, unknown>;
+}
+
+/** The parts of a `workflow.get` definition the graph and panels read. */
 export interface WorkflowDefinitionLike {
   jobs?: Array<{
     name: string;
+    description?: string;
     dependsOn?: Array<{ job: string; condition?: ConditionData }>;
-    steps?: Array<{ name: string; task?: { type?: string } }>;
+    steps?: Array<{ name: string; description?: string; task?: StepTaskLike }>;
   }>;
 }
 
@@ -102,6 +112,8 @@ export interface NestedRunRef {
 
 export interface RunGraphJob {
   name: string;
+  /** The job's description in the workflow definition, when it has one. */
+  description?: string;
   status: DisplayStatus;
   /** The status as the run records it. */
   rawStatus: string;
@@ -333,7 +345,16 @@ export function buildRunGraph(
   run: RunLike,
   definition: WorkflowDefinitionLike | null,
 ): RunGraph {
-  const jobs = run.jobs.map((job) => jobOf(job, run));
+  const descriptions = new Map(
+    (definition?.jobs ?? []).flatMap((j) =>
+      j.description?.trim() ? [[j.name, j.description.trim()] as const] : []
+    ),
+  );
+  const jobs = run.jobs.map((job) => {
+    const node = jobOf(job, run);
+    const description = descriptions.get(job.name);
+    return description ? { ...node, description } : node;
+  });
   const byName = new Map(run.jobs.map((j) => [j.name, j]));
   const edges: RunGraphEdge[] = [];
   for (const defJob of definition?.jobs ?? []) {

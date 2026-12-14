@@ -54,6 +54,8 @@ const PINNED = [
   // Only when the run's lock pulled, which a v3 datastore never does; a first
   // integration register locks its id the same way.
   "src/serve/handlers/model_handlers.ts :: handleModelMethodRun (x3)",
+  // Only when the behavior's lock pulled, as for a run.
+  "src/serve/handlers/model_handlers.ts :: handleModelLifecycleSet",
   // pullModelsUnlocked returns false on anything but a v2 custom datastore.
   "src/serve/handlers/model_handlers.ts :: pullBeforeUnlockedRun",
   // Built only with a sync service.

@@ -55,6 +55,8 @@ import type {
   ResourceOutputSpec,
   ResourceWriteOverrides,
 } from "./model.ts";
+import { modelRegistry } from "./model.ts";
+import { lifecycleReservesName } from "./lifecycle.ts";
 import type { GarbageCollectionPolicy, Lifetime } from "../data/mod.ts";
 import type { VaultService } from "../vaults/vault_service.ts";
 import type { SecretReference } from "../vaults/secret_bag_registry.ts";
@@ -1319,6 +1321,23 @@ export function repoResourceSizePolicy(
       Promise.resolve(ResourceSizePolicy.DEFAULT);
 }
 
+/** swamp writes these itself for a behavior whose type has a lifecycle */
+function lifecycleReservedRefusal(
+  modelType: ModelType,
+  name: string,
+): Error | undefined {
+  const own = modelRegistry.get(modelType)?.lifecycle;
+  if (!lifecycleReservesName({ type: modelType, lifecycle: own }, name)) {
+    return undefined;
+  }
+  return wordedError(
+    wordedText((w) =>
+      `Data name '${name}' is reserved for the lifecycle of ${w.noun} '${modelType.normalized}': ` +
+      `swamp records transitions there itself. Use a different name.`
+    ),
+  );
+}
+
 export function createResourceWriter(
   repo: UnifiedDataRepository,
   modelType: ModelType,
@@ -1467,6 +1486,8 @@ export function createResourceWriter(
         ),
       );
     }
+    const lifecycleRefusal = lifecycleReservedRefusal(modelType, name);
+    if (lifecycleRefusal) throw lifecycleRefusal;
 
     let instanceName = name;
     let varySuffix: string | undefined;
@@ -2831,6 +2852,8 @@ export function createFileWriterFactory(
         ),
       );
     }
+    const lifecycleRefusal = lifecycleReservedRefusal(modelType, name);
+    if (lifecycleRefusal) throw lifecycleRefusal;
 
     let instanceName = name;
 

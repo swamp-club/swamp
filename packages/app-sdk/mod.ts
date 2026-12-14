@@ -129,6 +129,14 @@ export {
   createAppConnector,
 } from "./connect.ts";
 export {
+  appLink,
+  appLinkHref,
+  type AppLinkProps,
+  type AppLinkSource,
+  type ClickLike,
+  isPlainLeftClick,
+} from "./links.ts";
+export {
   createMockHost,
   type MockAudio,
   type MockClipboard,

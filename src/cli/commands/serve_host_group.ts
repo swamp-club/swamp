@@ -23,17 +23,22 @@ import {
   loadGroupRoutes,
   selectSubcommandWithRest,
 } from "../command_routes.ts";
-import { SERVE_HOST_ROUTES } from "./serve_routes.ts";
+import { SERVE_HOST_GATED_ROUTES, serveHostRoutes } from "./serve_routes.ts";
 
 /** a named subcommand does not import ./serve_host.ts */
 export async function createServeHostCommand(
   rest: readonly string[] = [],
 ): Promise<AnyCommand> {
-  const group: AnyCommand = selectSubcommandWithRest(SERVE_HOST_ROUTES, rest)
+  const routes = serveHostRoutes((name) => Deno.env.get(name));
+  const group: AnyCommand = selectSubcommandWithRest(routes, rest)
     ? new Command().name("host")
     : (await import("./serve_host.ts")).serveHostCommand;
-  const loaded = await loadGroupRoutes("serve host", SERVE_HOST_ROUTES, rest);
-  // a later build of the tree re-registers on the shared serveHostCommand
+  const loaded = await loadGroupRoutes("serve host", routes, rest);
+  // a later build of the tree re-registers on the shared serveHostCommand,
+  // and drops what an earlier build registered behind a gate now off
+  for (const { name } of SERVE_HOST_GATED_ROUTES) {
+    if (!routes.some((route) => route.name === name)) group.removeCommand(name);
+  }
   for (const { name, command } of loaded) {
     group.command(name, command, { override: true });
   }

@@ -32,7 +32,7 @@ import {
   type ReportSelection,
   ReportSelectionSchema,
 } from "../reports/report_selection.ts";
-import { Cron } from "croner";
+import { isValidCronExpression } from "../cron_expression.ts";
 import { type PlacementFields, PlacementFieldsSchema } from "./placement.ts";
 import { WorkflowSchemaError } from "./workflow_schema_error.ts";
 import {
@@ -107,18 +107,9 @@ export const WorkflowObjectSchema = z.object({
   /** for agents choosing and running the workflow; never evaluated */
   guidance: WorkflowGuidanceSchema.optional(),
   trigger: z.object({
-    schedule: z.string().refine(
-      (expr) => {
-        try {
-          const cron = new Cron(expr);
-          cron.stop();
-          return true;
-        } catch {
-          return false;
-        }
-      },
-      { message: "Invalid cron expression" },
-    ).optional(),
+    schedule: z.string().refine(isValidCronExpression, {
+      message: "Invalid cron expression",
+    }).optional(),
     inputs: z.record(z.string(), z.unknown()).optional(),
     catchUp: ScheduleCatchUpSchema.optional(),
   }).refine(

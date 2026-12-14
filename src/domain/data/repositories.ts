@@ -195,6 +195,17 @@ export interface UnifiedDataRepository {
   readonly namespace: Namespace;
 
   /**
+   * save, committed now as its own commit instead of joining the open unit;
+   * where writes are already durable or cannot commit early, an ordinary save
+   */
+  saveNow?(
+    type: ModelType,
+    modelId: string,
+    data: Data,
+    content: Uint8Array,
+  ): Promise<{ version: number; checksum?: string }>;
+
+  /**
    * not scoped to namespace and never touches local storage; absent when the
    * datastore has no remote to read from
    */

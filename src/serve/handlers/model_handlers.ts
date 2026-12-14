@@ -42,6 +42,10 @@ import {
   modelDeletePreview,
 } from "../../libswamp/models/delete.ts";
 import {
+  createModelLifecycleSetDeps,
+  modelLifecycleSet,
+} from "../../libswamp/models/lifecycle_set.ts";
+import {
   createModelEditDeps,
   modelEdit,
   type ModelEditTarget,
@@ -127,6 +131,7 @@ import type {
   ModelEditPayload,
   ModelEvaluatePayload,
   ModelGetPayload,
+  ModelLifecycleSetPayload,
   ModelMethodDescribePayload,
   ModelMethodHistoryGetPayload,
   ModelMethodHistoryLogsPayload,
@@ -149,6 +154,10 @@ import {
   findDefinitionByIdOrName,
   findDefinitionsByIdGlobal,
 } from "../../domain/models/model_lookup.ts";
+import {
+  behaviorRunResource,
+  methodRunCheck,
+} from "./method_run_authorization.ts";
 import type { AccessResource } from "../../domain/access/access_decision_service.ts";
 import type { Action } from "../../domain/access/action.ts";
 import {
@@ -581,10 +590,11 @@ async function resolveMethodRunTarget(
   );
   return {
     definition,
-    resource: {
-      ...resolution.resource,
-      fields: { ...resolution.resource.fields, methodName },
-    },
+    resource: behaviorRunResource(
+      definition,
+      payload.modelIdOrName,
+      methodName,
+    ),
     modelIdOrName: idOrName,
     byId,
     expectedName,
@@ -644,25 +654,34 @@ function authorizeMethodRun(
     // judged on the requested model's fields and, for a direct type execution,
     // on those of the definition it acts on, so a condition on the record's
     // name applies
-    return authorizeOrReject(socket, requestId, principal, "admin", {
-      kind: "access",
-      name: "*",
-      fields: target.resource.fields,
-    }, ctx).allowed &&
-      (!target.run ||
-        authorizeOrReject(socket, requestId, principal, "admin", {
-          kind: "access",
-          name: "*",
-          fields: target.run.resource.fields,
-        }, ctx).allowed);
+    const check = methodRunCheck(target.resource, true);
+    const runCheck = target.run && methodRunCheck(target.run.resource, true);
+    return authorizeOrReject(
+      socket,
+      requestId,
+      principal,
+      check.action,
+      check.resource,
+      ctx,
+    ).allowed &&
+      (!runCheck ||
+        authorizeOrReject(
+          socket,
+          requestId,
+          principal,
+          runCheck.action,
+          runCheck.resource,
+          ctx,
+        ).allowed);
   }
+  const check = methodRunCheck(target.resource, false);
   if (
     !authorizeOrReject(
       socket,
       requestId,
       principal,
-      "run",
-      target.resource,
+      check.action,
+      check.resource,
       ctx,
     )
       .allowed
@@ -1884,7 +1903,9 @@ export async function handleModelGet(
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
-    const deps = await createModelGetDeps(ctx.repoContext.definitionRepo);
+    const deps = await createModelGetDeps(ctx.repoContext.definitionRepo, {
+      dataRepo: ctx.repoContext.unifiedDataRepo,
+    });
 
     let result: Record<string, unknown> | undefined;
     await consumeStream(
@@ -2203,6 +2224,133 @@ export async function handleModelDelete(
       }
     },
   );
+}
+
+export async function handleModelLifecycleSet(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  payload: ModelLifecycleSetPayload,
+  principal: Principal | null,
+): Promise<void> {
+  const resolved = await resolveModelTarget(
+    ctx.repoContext.definitionRepo,
+    payload.modelIdOrName,
+  );
+  // it skips the gate, so it is a write on the behavior, never implied by run
+  const { action, resolution: target } = restrictedModelAuthorization(
+    resolved,
+    "write",
+    ctx.authConfig.restrictedModelTypes,
+  );
+  if (
+    !authorizeResolved(
+      socket,
+      requestId,
+      principal,
+      action,
+      target,
+      payload.modelIdOrName,
+      "model",
+      ctx,
+      "model_lifecycle_set_failed",
+    )
+  ) return;
+  const grantRefusal = grantHistoryRefusal(target);
+  if (grantRefusal) {
+    sendError(socket, requestId, "model_lifecycle_set_failed", grantRefusal);
+    return;
+  }
+  if (target.status !== "found" || target.modelType === undefined) {
+    sendError(
+      socket,
+      requestId,
+      "not_found",
+      `Behavior not found: ${payload.modelIdOrName}`,
+    );
+    return;
+  }
+
+  // libswamp writes under exactly the type authorized and locked here
+  const lockedType = ModelType.create(target.modelType);
+  // the same model lock a run takes, so a repair and a run never interleave
+  let modelLocks: ModelLockResult | undefined;
+  let lockPushFailure: { error: unknown } | undefined;
+  try {
+    modelLocks = await acquireModelLocks(
+      ctx.datastoreConfig,
+      [{ modelType: target.modelType, modelId: target.id }],
+      ctx.repoDir,
+      ctx.syncService,
+      ctx.repoContext.catalogStore,
+      undefined,
+      {
+        wrapSync: (fn, kind) => withRunSyncGate(ctx.syncGate, fn, kind),
+        repoContext: ctx.repoContext,
+      },
+    );
+    if (modelLocks.synced) ctx.repoContext.catalogStore.invalidate();
+    const locks = modelLocks;
+    await runInRootUnitOfWork(
+      ctx.repoContext,
+      {
+        flush: async () => {
+          try {
+            await locks.push();
+          } catch (error) {
+            lockPushFailure = { error };
+          }
+        },
+      },
+      () =>
+        runUnderModelLocks(locks, async () => {
+          let result: Record<string, unknown> | undefined;
+          let refusal: { code: string; message: string } | undefined;
+          await consumeStream(
+            modelLifecycleSet(
+              handlerLibSwampContext(ctx),
+              createModelLifecycleSetDeps(
+                ctx.repoContext.definitionRepo,
+                ctx.repoContext.unifiedDataRepo,
+              ),
+              {
+                modelType: lockedType,
+                modelId: target.id,
+                state: payload.state,
+              },
+            ),
+            {
+              setting: () => {},
+              completed: (e) => {
+                result = e.data as unknown as Record<string, unknown>;
+              },
+              error: (e) => {
+                refusal = e.error;
+              },
+            },
+          );
+          if (refusal) {
+            sendError(socket, requestId, refusal.code, refusal.message);
+            return;
+          }
+          send(socket, {
+            type: "model.lifecycle.set",
+            id: requestId,
+            payload: { data: result ?? {} },
+          });
+        }),
+    );
+  } catch (error) {
+    sendError(
+      socket,
+      requestId,
+      "model_lifecycle_set_failed",
+      sanitizeErrorForClient(error),
+      clientErrorDetails(error),
+    );
+  } finally {
+    if (modelLocks) await releaseModelLocks(modelLocks, lockPushFailure);
+  }
 }
 
 export async function handleModelOutputGet(

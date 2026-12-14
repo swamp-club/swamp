@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { getLogger } from "@logtape/logtape";
 import {
   basename as pathBasename,
@@ -113,6 +114,8 @@ export interface ReconcileTransition {
   readonly fromState: RowStateTag | null;
   readonly toState: RowStateTag;
   readonly reason: string;
+  /** the failure a re-indexed row had recorded, so doctor can say why it had failed */
+  readonly previousError?: string;
 }
 
 export interface ReconcileResult {
@@ -723,6 +726,10 @@ export class ReconcileFromDiskService {
         );
         const bundle = makeBundleLocation(out.bundlePath, fp);
         const fromState = existingSource?.state.tag ?? null;
+        const previousState = existingSource?.state;
+        const previousError = previousState && "lastError" in previousState
+          ? previousState.lastError
+          : "";
 
         ext = observeFreshSource(ext, {
           location: effectiveLoc,
@@ -747,6 +754,7 @@ export class ReconcileFromDiskService {
             reason: fromState === null
               ? "new source discovered on disk"
               : `re-indexed from ${fromState}`,
+            ...(previousError ? { previousError } : {}),
           });
         }
       } catch (error) {
@@ -877,6 +885,7 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "vaults":
         return new ExtensionLoader(
@@ -887,6 +896,7 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "datastores":
         return new ExtensionLoader(
@@ -897,6 +907,7 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "reports":
         return new ExtensionLoader(
@@ -907,6 +918,7 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
       case "webhooks":
         return new ExtensionLoader(
@@ -917,6 +929,7 @@ export class ReconcileFromDiskService {
           this.repository,
           this.bundleProber,
           createDenoInfoModuleGraphReader,
+          VERSION,
         );
     }
   }

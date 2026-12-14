@@ -326,6 +326,9 @@ function serializeManifestForHash(manifest: ExtensionManifest): string {
   if (manifest.visibility !== undefined) {
     lines.push(`visibility=${manifest.visibility}`);
   }
+  if (manifest.minSwampVersion !== undefined) {
+    lines.push(`minSwampVersion=${manifest.minSwampVersion}`);
+  }
   lines.push(`models=${JSON.stringify(manifest.models)}`);
   lines.push(`workflows=${JSON.stringify(manifest.workflows)}`);
   lines.push(`vaults=${JSON.stringify(manifest.vaults)}`);

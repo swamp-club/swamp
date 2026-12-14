@@ -17,10 +17,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { bold, cyan, dim, yellow } from "@std/fmt/colors";
+import { bold, cyan, dim, red, yellow } from "@std/fmt/colors";
 import type { EventHandlers } from "../../libswamp/stream.ts";
 import type { MethodDescribeData } from "../../libswamp/types/schema_helpers.ts";
 import type { ModelGetData, ModelGetEvent } from "../../libswamp/models/get.ts";
+import {
+  describeLifecycleSelect,
+  type LifecycleView,
+} from "../../domain/models/lifecycle.ts";
 import type { SwampError } from "../../libswamp/errors.ts";
 import type { Renderer } from "../renderer.ts";
 import type { OutputMode } from "../output/output.ts";
@@ -256,6 +260,14 @@ class LogModelGetRenderer implements Renderer<ModelGetEvent> {
           }
         }
 
+        for (
+          const line of data.lifecycle
+            ? formatLifecycle(data.lifecycle, data.type)
+            : []
+        ) {
+          lines.push(line);
+        }
+
         writeOutput(lines.join("\n"));
       },
       error: (e) => {
@@ -263,6 +275,62 @@ class LogModelGetRenderer implements Renderer<ModelGetEvent> {
       },
     };
   }
+}
+
+// an own lifecycle's owner is the type itself, so any other owner attached it
+function formatLifecycle(view: LifecycleView, type: string): string[] {
+  const lines = ["", bold(cyan("Lifecycle:"))];
+  if (view.owner !== undefined) {
+    lines.push(
+      `  ${bold(cyan("Owner:"))} ${esc(view.owner)}${
+        view.owner === type ? "" : ` ${dim("(attached)")}`
+      }`,
+    );
+  }
+  if (view.select !== undefined) {
+    lines.push(
+      `  ${bold(cyan("Select:"))} ${esc(describeLifecycleSelect(view.select))}`,
+    );
+  }
+  if (view.state === null) {
+    lines.push(`  ${bold(cyan("State:"))} ${red("unknown")}`);
+    if (view.error) {
+      lines.push(`    ${escapeControlCharactersInText(view.error)}`);
+    }
+    return lines;
+  }
+  lines.push(
+    `  ${bold(cyan("State:"))} ${bold(esc(view.state))}${
+      view.isFinal ? ` ${dim("(final)")}` : ""
+    }${view.adopted ? ` ${dim("(adopted)")}` : ""}`,
+  );
+  if (view.since !== null) {
+    lines.push(`  ${bold(cyan("Since:"))} ${esc(view.since)}`);
+  }
+  lines.push(`  ${cyan("Allowed methods:")}`);
+  if (view.allowedMethods.length === 0) {
+    lines.push(`    ${dim("none")}`);
+  }
+  for (const allowed of view.allowedMethods) {
+    const to = allowed.to.length === 0
+      ? dim("(keeps the state)")
+      : dim(`\u2192 ${allowed.to.map(esc).join(", ")}`);
+    lines.push(`    ${bold(esc(allowed.method))} ${to}`);
+  }
+  const pending = view.pendingTransition;
+  if (pending) {
+    lines.push(
+      `  ${yellow("Pending transition:")} ${bold(esc(pending.method))} ${
+        dim(
+          `${esc(pending.from)} \u2192 ${esc(pending.to)}, started ${
+            esc(pending.startedAt)
+          }`,
+        )
+      }`,
+    );
+    lines.push(`    ${dim(escapeControlCharactersInText(pending.note))}`);
+  }
+  return lines;
 }
 
 // only behavior_orphaned carries its code: the not-found envelope stays codeless

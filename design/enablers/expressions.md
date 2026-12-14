@@ -625,15 +625,53 @@ inputs:
 Its results have the same `DataRecord[]` shape as the shortcuts and can be
 used the same way.
 
+### data.lifecycleState(modelName)
+
+A behavior's lifecycle state (see [lifecycles](lifecycles.md)):
+
+- the latest `_lifecycle` record's `state`;
+- the lifecycle's `initial` state before the first transition, so a check for
+  the initial state needs no `null` case;
+- `null` when the behavior's type declares no lifecycle, and an evaluation
+  error naming the behavior and its type when that type cannot be loaded (its
+  extension is not installed), since `null` would claim it has none;
+- an evaluation error naming the record when it cannot be read, never a
+  guessed state;
+- the gate's `lifecycle_changed` refusal, as an evaluation error, for a record
+  the gate would refuse: a state the lifecycle no longer has, or a record
+  written by a different lifecycle, so a guard never branches on a state the
+  gate refuses as changed. A lost transition is still the gate's to refuse: the
+  function returns the state before it.
+
+```yaml
+steps:
+  - name: plan
+    guard: ${{ data.lifecycleState('change') != 'draft' }}  # skip once planned
+```
+
+The argument is a definition name in this repository, as for a plain
+`data.latest()` name; an id, a `namespace:` or `*:` name and an unknown name are
+errors. A name that several behaviors share across types resolves to the first
+one found, as the gate and `behavior get` resolve it. Unlike `data.latest()`, it
+finds behaviors made by direct type execution, which carry lifecycles too;
+control-plane behaviors are not found. It reads only when an expression calls
+it, one `_lifecycle` read per call, so building either expression context and
+evaluating expressions that do not call it read nothing more. It is
+asynchronous, like `data.latest`, so the synchronous evaluator (for example
+`forEach.in`) refuses it. Expression analysis treats it as `data.latest`:
+serve's step-target authorization counts `data.lifecycleState('x')` as a read of
+`x`'s data, and it orders a step after the steps that run `x`.
+
 ### Step-output deferral in workflows
 
 All `data.*` functions (`data.latest`, `data.version`, `data.listVersions`,
-`data.findBySpec`, `data.query`, `data.findByTag`) are step-output
-dependencies. In workflow step `task.inputs` and assert step `task.message`,
-they are **deferred** past workflow evaluation and resolve at step execution
-time, after upstream steps have written their data. So step 1 can produce
-ephemeral data that step 2 reads via `data.findBySpec()` or `data.query()`, and
-assert steps can put prior-step data in their failure messages.
+`data.findBySpec`, `data.query`, `data.findByTag`, `data.lifecycleState`) are
+step-output dependencies. In workflow step `task.inputs` and assert step
+`task.message`, they are **deferred** past workflow evaluation and resolve at
+step execution time, after upstream steps have written their data. So step 1 can
+produce ephemeral data that step 2 reads via `data.findBySpec()` or
+`data.query()`, and assert steps can put prior-step data in their failure
+messages.
 
 A guard or assert predicate is a predicate destination: a result
 that holds a secret is refused with `secret_destination_refused` before any

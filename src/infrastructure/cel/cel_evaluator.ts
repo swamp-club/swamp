@@ -677,6 +677,12 @@ export class CelDataNamespace {
     return [];
   }
 
+  lifecycleState(modelName: string): unknown {
+    const fn = this.delegate["lifecycleState"];
+    if (typeof fn !== "function") return null;
+    return (fn as (m: string) => unknown)(modelName);
+  }
+
   findBySpec(modelName: string, specName: string): unknown {
     const fn = this.delegate["findBySpec"];
     if (typeof fn === "function") {
@@ -1062,6 +1068,12 @@ function buildInternalEnvironment(mode: SecretMode): Environment {
         receiver.findBySpec(modelName, specName),
         "data.findBySpec",
       ),
+  );
+
+  env.registerFunction(
+    "CelDataNamespace.lifecycleState(string): dyn",
+    (receiver: CelDataNamespace, modelName: string) =>
+      receiver.lifecycleState(modelName),
   );
 
   // data.query records are adapted like every other accessor's; a projection

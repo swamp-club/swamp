@@ -32,6 +32,7 @@ import {
   startCheckSwampifyKickoff,
   startCheckWorkspaceLocation,
   startChooseHarness,
+  startCloseTask,
   type StartDeps,
   startHandOff,
   startImportWorkspace,
@@ -43,6 +44,7 @@ import {
   startOpenAgent,
   startOpenWorkspace,
   startPickFolder,
+  startReopenTask,
   startResume,
   startSaveSwampifyKickoff,
   startSaveTask,
@@ -51,6 +53,7 @@ import {
   type StartStatus,
   startStatus,
   type StartStatusEvent,
+  type StartTaskClosureEvent,
   type StartWorkspaceLocationInput,
 } from "../../libswamp/start/start.ts";
 import { MAX_WORKSPACE_PARENT_LENGTH } from "../../libswamp/workspace/workspace_store.ts";
@@ -163,6 +166,16 @@ const RequestSchema = z.discriminatedUnion("type", [
     payload: z.object({ text: z.string() }),
   }),
   z.object({ type: z.literal("start.back"), id: z.string() }),
+  z.object({
+    type: z.literal("start.task.close"),
+    id: z.string(),
+    payload: z.object({ id: z.string().max(64) }),
+  }),
+  z.object({
+    type: z.literal("start.task.reopen"),
+    id: z.string(),
+    payload: z.object({ id: z.string().max(64) }),
+  }),
   z.object({ type: z.literal("start.harness.list"), id: z.string() }),
   z.object({
     type: z.literal("start.harness.choose"),
@@ -315,6 +328,18 @@ async function lastStatus(
     return event.data;
   }
   throw new StartServerError("internal", "No status was produced.");
+}
+
+async function closureDone(
+  events: AsyncIterable<StartTaskClosureEvent>,
+): Promise<void> {
+  for await (const event of events) {
+    if (event.kind === "error") {
+      throw new StartServerError(event.error.code, event.error.message, {
+        cause: event.error.cause,
+      });
+    }
+  }
 }
 
 async function launchStatus(
@@ -493,6 +518,8 @@ export function startStartServer(
       ? { ...status, workspaceName: bound.name }
       : status;
     if (named.screen === "blocked" || named.screen === "sign_in") return named;
+    // A closed task can only be reopened, which happens on home.
+    if (named.task?.closedAt !== undefined) return { ...named, screen: "home" };
     if (view === "home" && (named.tasks?.length ?? 0) > 0) {
       return { ...named, screen: "home" };
     }
@@ -1102,6 +1129,26 @@ export function startStartServer(
             return present(await readStatus(path));
           }),
         );
+      case "start.task.close":
+      case "start.task.reopen": {
+        const close = request.type === "start.task.close";
+        return respond(
+          await inWorkspace(async (path) => {
+            const input = { taskId: request.payload.id, workspacePath: path };
+            await closureDone(
+              close
+                ? startCloseTask(ctx, deps, input)
+                : startReopenTask(ctx, deps, input),
+            );
+            selectedTask = request.payload.id;
+            previousTask = null;
+            handedOffHere.delete(request.payload.id);
+            reachedFrom.delete(request.payload.id);
+            view = "home";
+            return present(await readStatus(path));
+          }),
+        );
+      }
       case "start.back":
         if (selectedTask !== null) {
           handedOffHere.delete(selectedTask);

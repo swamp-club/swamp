@@ -85,6 +85,8 @@ export const SENT_ARGUMENTS: ReadonlySet<string> = new Set([
  * access groups and principals, and free-form pass-through arguments
  */
 export const REDACTED_ARGUMENTS: ReadonlySet<string> = new Set([
+  // `behavior lifecycle set <behavior> <state>`: a name a type author chose
+  "state",
   // The hidden shell-completion command's action, called by completion scripts.
   "action",
   "args",
@@ -103,6 +105,8 @@ export const REDACTED_ARGUMENTS: ReadonlySet<string> = new Set([
   "principal",
   // `daemon-supervisor <spec>`: a path under the user's profile.
   "spec",
+  // `swamp start close|reopen <task-id>`: a local task, of no use upstream.
+  "task-id",
   "unexpected",
   "url",
   "value",

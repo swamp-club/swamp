@@ -67,6 +67,8 @@ export type HostMessage =
     readonly theme: AppTheme;
     readonly connected: boolean;
     readonly path: string;
+    /** The app's root page on the dashboard, absolute; absent from hosts older than platform 1.11. */
+    readonly pageUrl?: string;
     /** What this host offers beyond serve frames; absent on older hosts. */
     readonly features?: readonly BridgeFeature[];
   }
@@ -179,6 +181,19 @@ export interface BridgePort {
   postMessage(message: unknown, transfer?: Transferable[]): void;
   onmessage: ((event: { data: unknown }) => void) | null;
   close(): void;
+}
+
+/** A path inside the app; anything else could leave its route. */
+export function isAppPath(path: string): boolean {
+  if (path.length > 2000) return false;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(path);
+  } catch {
+    return false;
+  }
+  return /^\/[^\\]*$/.test(decoded) && !decoded.startsWith("//") &&
+    !decoded.split("/").some((segment) => segment === "." || segment === "..");
 }
 
 export function isAppMessage(value: unknown): value is AppMessage {
