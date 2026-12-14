@@ -179,8 +179,9 @@ as soon as the host holds `.host-lock` and kept current through `starting`,
 `listening`, `stopping` and `stopped`, gives its pid, version, capabilities,
 address and state, and `logs/workspaces/<name>.log` holds each workspace's
 log, rolled at 10 MiB ([serve via a host](./serve-via-host.md#logs)).
-`stop-requested` asks the host to drain and exit, which `swamp serve host stop`
-writes.
+`stop-requested` asks the host to drain and exit, which a gated
+`swamp serve host stop` writes; the host takes it at its next rescan and
+removes one left from an earlier host before it writes its record.
 
 The host holds the listener and its TLS certificate. A request whose path
 starts with `/w/<name>/` goes to that workspace's serve with the prefix

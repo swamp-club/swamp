@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { CommandRoute } from "../command_routes.ts";
+import { isServeViaHostEnabled } from "../../domain/serve/serve_via_host_gate.ts";
 
 // each load is a literal import(): deno compile embeds only literal specifiers,
 // and the order is the group help's listing order
@@ -113,6 +114,36 @@ export const SERVE_HOST_ROUTES: readonly CommandRoute[] = [
       (await import("./serve_host_daemon.ts")).hostDaemonCommand,
   },
 ];
+
+// behind the serve-via-host gate: with it off they are not registered, hidden or not
+export const SERVE_HOST_GATED_ROUTES: readonly CommandRoute[] = [
+  {
+    name: "status",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_host_status.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./serve_host_status.ts")).serveHostStatusCommand,
+  },
+  {
+    name: "stop",
+    aliases: [],
+    hidden: false,
+    module: "src/cli/commands/serve_host_stop.ts",
+    needsFullTree: false,
+    load: async () =>
+      (await import("./serve_host_stop.ts")).serveHostStopCommand,
+  },
+];
+
+export function serveHostRoutes(
+  env: (name: string) => string | undefined,
+): readonly CommandRoute[] {
+  return isServeViaHostEnabled(env)
+    ? [...SERVE_HOST_ROUTES, ...SERVE_HOST_GATED_ROUTES]
+    : SERVE_HOST_ROUTES;
+}
 
 export const SERVE_WORKSPACE_ROUTES: readonly CommandRoute[] = [
   {

@@ -553,6 +553,9 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "Writes the serve host's own pid, process start time, swamp version, " +
       "capabilities, public address from host.yaml, how it was started and " +
       "its state; no expression or secret reaches it.",
+    "src/infrastructure/persistence/host_stop_request_file.ts: writeHostStopRequest":
+      "Writes the serve host stop request: the reason stop or restart, a " +
+      "fixed word; no expression or secret reaches it.",
     "src/serve/host/workspace_logs.ts: createWorkspaceLogs":
       "The write found here is a workspace log's owner file, which holds " +
       "only the folder the workspace serves from, already in its wanted " +
