@@ -100,6 +100,9 @@ function harness(options: {
   leadsNow?: () => boolean;
   fire?: (call: number, signal: AbortSignal) => Promise<TimerFireOutcome>;
   lifecycle?: typeof LIFECYCLE;
+  recordFor?: (
+    behavior: TimerBehavior,
+  ) => VersionedLifecycleRead | Error | undefined;
   every?: (fn: () => void, ms: number) => () => void;
   behaviorsList?: TimerBehavior[];
   authorization?: BehaviorRunAuthorization;
@@ -123,9 +126,11 @@ function harness(options: {
       return Promise.resolve(state.behaviors);
     },
     lifecycleOf: () => options.lifecycle ?? LIFECYCLE,
-    readRecord: () => {
+    readRecord: (behavior) => {
       state.reads++;
-      return Promise.resolve(state.record);
+      const read = options.recordFor?.(behavior);
+      if (read instanceof Error) return Promise.reject(read);
+      return Promise.resolve(read ?? state.record);
     },
   });
   const service = new LifecycleTimerService({
@@ -440,4 +445,47 @@ Deno.test("LifecycleTimerService: a sibling timer of a behavior the first firing
   await h.service.atLead();
   assertEquals(h.fired.length, 1);
   assertEquals(h.audits.map((a) => a.kind), ["timer_fired"]);
+});
+
+Deno.test("LifecycleTimerService: a tick that stops early does not forget a failed firing, so it is never fired again in this process", async () => {
+  const B2 = { ...B1, id: "b2", name: "change-2" };
+  const records: Record<string, VersionedLifecycleRead> = {
+    b2: read("escalated", 1),
+    b1: read("review", 3),
+  };
+  const script: boolean[] = [];
+  const h = harness({
+    behaviorsList: [B2, B1],
+    claim: () => Promise.resolve("unsupported"),
+    recordFor: (b) => records[b.id],
+    leadsNow: () => script.length > 0 ? script.shift()! : true,
+    outcome: { kind: "failed", errorCode: "method_execution_failed" },
+  });
+  await h.service.atLead();
+  assertEquals(h.fired, ["b1/review:escalate"]);
+  records.b2 = read("review", 2);
+  await h.index.rebuild();
+  // leads at the tick's start, then loses the lead before b2 fires
+  script.push(true, false);
+  await h.service.tick();
+  await h.service.tick();
+  assertEquals(h.fired, ["b1/review:escalate", "b2/review:escalate"]);
+});
+
+Deno.test("LifecycleTimerService: a rebuild that cannot read a behavior does not forget its failed firing", async () => {
+  let failRead = false;
+  const h = harness({
+    claim: () => Promise.resolve("unsupported"),
+    recordFor: () => failRead ? new Error("datastore hiccup") : undefined,
+    outcome: { kind: "failed", errorCode: "method_execution_failed" },
+  });
+  await h.service.atLead();
+  assertEquals(h.fired.length, 1);
+  failRead = true;
+  await h.index.rebuild();
+  await h.service.tick();
+  failRead = false;
+  await h.index.rebuild();
+  await h.service.tick();
+  assertEquals(h.fired.length, 1);
 });

@@ -120,8 +120,8 @@ const SKIPPED_BY_CODE: ReadonlyMap<string, TimerSkipReason> = new Map([
 ]);
 
 /**
- * what a timer's run came to, from the events it produced; with none, the run
- * never started (its lock or its setup failed), so it is tried again
+ * only a run with no events (its lock failed) or one aborted before it executed
+ * is tried again; any other setup failure is a failed firing a person repairs
  */
 export function timerFireOutcome(
   events: readonly ModelMethodRunEvent[],

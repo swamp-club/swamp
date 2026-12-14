@@ -21,6 +21,7 @@ import type { TimerSkipReason } from "../domain/models/lifecycle_timer.ts";
 import { isTooLate } from "../domain/models/lifecycle_timer_due.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
 import {
+  timerFireAnchorOf,
   type TimerFireClaimResult,
   timerFireKey,
 } from "./lifecycle_timer_claims.ts";
@@ -137,10 +138,8 @@ export class LifecycleTimerService {
       this.#built = true;
     }
     const due = this.deps.index.due(this.deps.now());
-    const dueKeys = new Set<string>();
     for (const timer of due) {
       const key = keyOf(timer);
-      dueKeys.add(key);
       if (this.#attempted.has(key)) continue;
       // a sibling firing moved the behavior since the tick began
       if (
@@ -154,8 +153,15 @@ export class LifecycleTimerService {
       this.#attempted.add(key);
       await this.#fireOne(timer, key);
     }
+    // forgotten only once superseded, so a read hiccup or an early break cannot re-fire a failed firing
     for (const key of this.#attempted) {
-      if (!dueKeys.has(key)) this.#attempted.delete(key);
+      const anchor = timerFireAnchorOf(key);
+      if (
+        anchor !== undefined &&
+        this.deps.index.knowsNewerThan(anchor.behaviorId, anchor.version)
+      ) {
+        this.#attempted.delete(key);
+      }
     }
     if (periodic) await this.#reap();
   }

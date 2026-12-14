@@ -164,12 +164,13 @@ below, makes a second attempt harmless.
 
 A firing whose method fails is not retried. Its claim is kept, so no serve fires
 that anchor again, and the failure is audited as a firing with outcome
-`failure`. A firing whose run never started, because its lock or its setup
-failed, gives its claim back and is tried again on the next tick. The service
-authorizes a firing before it claims it, so a refused firing holds no claim
-once its grant changes. The leader reaps a claim only once it is past the
-fire-claim TTL and the index has read a newer record for its behavior. A
-behavior the index does not know, or could not read, keeps its claim. The
+`failure`. Only a firing whose lock could not be taken, or one aborted before
+it executed, gives its claim back and is tried again on the next tick. Any other
+setup failure is a failed firing a person repairs with `behavior lifecycle
+set`. The service authorizes a firing before it claims it, so a refused firing
+holds no claim once its grant changes. The leader reaps a claim only once it is
+past the fire-claim TTL and the index has read a newer record for its behavior.
+A behavior the index does not know, or could not read, keeps its claim. The
 fire-record reaper lists only `fire-records/`, so it never touches a timer
 claim.
 
