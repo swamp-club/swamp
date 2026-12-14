@@ -528,6 +528,7 @@ export const WorkflowScheduleListReplySchema = dataOf(z.object({
     accepting<WorkflowScheduleListEntry>()(z.object({
       workflowName: text,
       schedule: text.nullable(),
+      timezone: optText,
       nextRun: text.nullable(),
       reason: text.optional(),
       pausedBy: text.optional(),
@@ -2516,17 +2517,20 @@ export const WorkflowTriggerGetReplySchema = accepting<
   workflowName: text,
   builtIn: z.object({
     schedule: optText,
+    timezone: optText,
     inputs: anyRecord,
     catchUp: workflowCatchUp,
   })
     .nullish(),
   override: z.object({
     schedule: optText,
+    timezone: optText,
     inputs: anyRecord.nullish(),
     catchUp: workflowCatchUp,
   }).nullish(),
   effective: z.object({
     schedule: optText,
+    timezone: optText,
     inputs: anyRecord,
     catchUp: workflowCatchUp,
   }),
@@ -2538,6 +2542,7 @@ export const WorkflowTriggerSetReplySchema = accepting<
   workflowName: text,
   entry: z.object({
     schedule: optText,
+    timezone: optText,
     inputs: anyRecord.nullish(),
     catchUp: workflowCatchUp,
   }),

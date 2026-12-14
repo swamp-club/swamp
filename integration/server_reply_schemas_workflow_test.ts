@@ -26,7 +26,10 @@ import {
   WorkflowApprovalsReplySchema,
   WorkflowApproveReplySchema,
   WorkflowGetReplySchema,
+  WorkflowScheduleListReplySchema,
   WorkflowSignalReplySchema,
+  WorkflowTriggerGetReplySchema,
+  WorkflowTriggerSetReplySchema,
   WorkflowWaitsReplySchema,
 } from "../src/serve/reply_schemas.ts";
 
@@ -149,4 +152,54 @@ Deno.test("reply schemas: a workflow get reply may hold the stored definition, a
       accepted,
     );
   }
+});
+
+Deno.test("reply schemas: a schedule's time zone survives the trigger and schedule list replies", () => {
+  const get = WorkflowTriggerGetReplySchema.parse({
+    data: {
+      workflowName: "w",
+      builtIn: { schedule: "0 7 * * *", timezone: "Asia/Tokyo", inputs: {} },
+      override: { schedule: "0 8 * * *", timezone: "Europe/Berlin" },
+      effective: {
+        schedule: "0 8 * * *",
+        timezone: "Europe/Berlin",
+        inputs: {},
+      },
+    },
+  });
+  assertEquals(get.data.builtIn?.timezone, "Asia/Tokyo");
+  assertEquals(get.data.override?.timezone, "Europe/Berlin");
+  assertEquals(get.data.effective.timezone, "Europe/Berlin");
+
+  const set = WorkflowTriggerSetReplySchema.parse({
+    data: {
+      workflowName: "w",
+      entry: { schedule: "0 8 * * *", timezone: "Europe/Berlin" },
+    },
+  });
+  assertEquals(set.data.entry.timezone, "Europe/Berlin");
+
+  const list = WorkflowScheduleListReplySchema.parse({
+    data: {
+      schedules: [{
+        workflowName: "w",
+        schedule: "0 8 * * *",
+        timezone: "Europe/Berlin",
+        nextRun: null,
+      }],
+    },
+  });
+  assertEquals(list.data.schedules[0].timezone, "Europe/Berlin");
+});
+
+Deno.test("reply schemas: a serve that predates time zones still parses, with none", () => {
+  const get = WorkflowTriggerGetReplySchema.parse({
+    data: {
+      workflowName: "w",
+      builtIn: null,
+      override: null,
+      effective: { schedule: "0 8 * * *", inputs: {} },
+    },
+  });
+  assertEquals(get.data.effective.timezone, undefined);
 });

@@ -22,6 +22,7 @@ import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RetentionPolicy } from "../../domain/retention/retention_policy.ts";
 import { shortensRunRetention } from "../../domain/retention/run_retention.ts";
 import { listWorkflows } from "../../domain/workflows/workflow_listing.ts";
+import { effectiveTimezone } from "../../domain/workflows/workflow_scheduler.ts";
 import { consumeStream } from "../../libswamp/stream.ts";
 import {
   createWorkflowApprovalsDeps,
@@ -3962,6 +3963,7 @@ export async function handleWorkflowTriggerSet(
   try {
     const entry: TriggerOverrideEntry = {
       schedule: payload.schedule,
+      ...(payload.timezone ? { timezone: payload.timezone } : {}),
       ...(payload.inputs && Object.keys(payload.inputs).length > 0
         ? { inputs: payload.inputs }
         : {}),
@@ -4044,6 +4046,7 @@ export async function handleWorkflowTriggerGet(
     if (workflow) {
       builtIn = {
         schedule: workflow.schedule ?? null,
+        timezone: workflow.timezone ?? null,
         inputs: workflow.triggerInputs ?? {},
         catchUp: workflow.catchUp ?? null,
       };
@@ -4051,6 +4054,10 @@ export async function handleWorkflowTriggerGet(
 
     const effective: EffectiveTrigger = {
       schedule: override?.schedule ?? builtIn?.schedule ?? null,
+      timezone: effectiveTimezone(
+        builtIn?.timezone ?? undefined,
+        override ?? undefined,
+      ) ?? null,
       inputs: {
         ...(builtIn?.inputs ?? {}),
         ...(override?.inputs ?? {}),
@@ -4165,6 +4172,7 @@ function scheduleDeps(ctx: ConnectionContext): WorkflowScheduleDeps | null {
           workflowId: entry.workflowId,
           workflowName: entry.workflowName,
           cronExpression: entry.cronExpression,
+          ...(entry.timezone ? { timezone: entry.timezone } : {}),
           nextRun: entry.nextRun,
         }))
       : undefined,

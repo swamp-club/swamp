@@ -46,6 +46,8 @@ export interface HealthSnapshotSchedule {
   readonly workflowId: string;
   readonly workflowName: string;
   readonly cronExpression: string;
+  /** the schedule's own zone, else the host zone it is read in */
+  readonly timezone: string;
   readonly nextRun: string | null;
   readonly running: boolean;
   readonly queued: number;
@@ -172,6 +174,7 @@ export interface ScheduleProvider {
     readonly workflowId: string;
     readonly workflowName: string;
     readonly cronExpression: string;
+    readonly timezone?: string;
     readonly nextRun: Date | null;
   }>;
   isRunning(workflowId: string): boolean;
@@ -327,11 +330,13 @@ export class HealthCollector {
 
     const workers = this.#deps.workerProvider?.workers() ?? [];
 
+    const hostZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const schedules: HealthSnapshotSchedule[] = this.#deps.scheduleProvider
       ? this.#deps.scheduleProvider.listSchedules().map((s) => ({
         workflowId: String(s.workflowId),
         workflowName: s.workflowName,
         cronExpression: s.cronExpression,
+        timezone: s.timezone ?? hostZone,
         nextRun: s.nextRun?.toISOString() ?? null,
         running: this.#deps.scheduleProvider!.isRunning(String(s.workflowId)),
         ...this.#deps.scheduleProvider!.queueStatus(String(s.workflowId)),
@@ -393,7 +398,7 @@ export class HealthCollector {
       scheduling: {
         enabled: this.#deps.scheduleEnabled,
         schedules,
-        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        timeZone: hostZone,
       },
       webhooks,
       components,

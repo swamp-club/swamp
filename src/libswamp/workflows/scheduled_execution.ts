@@ -35,6 +35,7 @@ import {
 } from "../../domain/workflows/schedule_pause.ts";
 import {
   effectiveSchedule,
+  effectiveTimezone,
   type ScheduleEntry,
   WorkflowScheduler,
 } from "../../domain/workflows/workflow_scheduler.ts";
@@ -128,6 +129,7 @@ export type ScheduledExecutionEvent =
     workflowId: WorkflowId;
     workflowName: string;
     cronExpression: string;
+    timezone?: string;
   }
   | {
     kind: "schedule_unregistered";
@@ -265,6 +267,8 @@ export type ScheduledRunAuthorizer = (
 
 export interface TriggerOverride {
   readonly schedule?: string;
+  /** read only with schedule: the zone that schedule is in */
+  readonly timezone?: string;
   readonly inputs?: Record<string, unknown>;
   readonly catchUp?: ScheduleCatchUp;
 }
@@ -440,6 +444,8 @@ export class ScheduledExecutionService {
    */
   private readonly lastPauseRead = new Map<WorkflowId, SchedulePause | null>();
   private readonly cronExpressions = new Map<WorkflowId, string>();
+  /** the zone each registered expression is read in; absent is the host's */
+  private readonly timezones = new Map<WorkflowId, string>();
   private readonly builtInCatchUp = new Map<WorkflowId, ScheduleCatchUp>();
   private readonly scheduleStates = new Map<WorkflowId, ScheduleState>();
   private readonly stateWrites = new Set<Promise<void>>();
@@ -482,12 +488,13 @@ export class ScheduledExecutionService {
     this.watcher = new WorkflowWatcher(
       workflowsDirFor(deps.repoDir),
       deps.workflowRepo,
-      (workflowId, schedule, workflowName, catchUp) =>
+      (workflowId, schedule, workflowName, catchUp, timezone) =>
         this.handleScheduleChange(
           workflowId,
           schedule,
           workflowName,
           catchUp,
+          timezone,
         ),
     );
   }
@@ -858,6 +865,16 @@ export class ScheduledExecutionService {
     );
   }
 
+  private resolveTimezone(
+    workflowName: string,
+    builtInTimezone: string | undefined,
+  ): string | undefined {
+    return effectiveTimezone(
+      builtInTimezone,
+      this.triggerOverrides.get(workflowName),
+    );
+  }
+
   private resolveCatchUp(
     workflowId: WorkflowId,
     workflowName: string,
@@ -871,17 +888,24 @@ export class ScheduledExecutionService {
     schedule: string | null,
     workflowName: string,
     catchUp?: ScheduleCatchUp,
+    timezone?: string,
   ): void {
     const effective = this.resolveSchedule(workflowName, schedule);
     if (catchUp) this.builtInCatchUp.set(workflowId, catchUp);
     else this.builtInCatchUp.delete(workflowId);
     if (effective) {
+      const zone = this.resolveTimezone(workflowName, timezone);
       const previous = this.cronExpressions.get(workflowId);
-      this.scheduler.register(workflowId, effective);
+      const previousZone = this.timezones.get(workflowId);
+      this.scheduler.register(workflowId, effective, zone);
       this.workflowNames.set(workflowId, workflowName);
       this.cronExpressions.set(workflowId, effective);
-      // time spent unscheduled, or on another expression, was never missed
-      if (this.started && previous !== effective) {
+      if (zone) this.timezones.set(workflowId, zone);
+      else this.timezones.delete(workflowId);
+      // time spent unscheduled, or on another expression or zone, was never missed
+      if (
+        this.started && (previous !== effective || previousZone !== zone)
+      ) {
         this.trackStateWrite(
           this.writeScheduleState(
             workflowId,
@@ -895,18 +919,20 @@ export class ScheduledExecutionService {
         workflowId,
         workflowName,
         cronExpression: effective,
+        ...(zone ? { timezone: zone } : {}),
       });
       const isOverride =
         this.triggerOverrides.get(workflowName)?.schedule !== undefined;
       logger.info(
         isOverride
-          ? "Registered schedule for workflow {name}: {schedule} (serve.yaml override)"
-          : "Registered schedule for workflow {name}: {schedule}",
-        { name: workflowName, schedule: effective },
+          ? "Registered schedule for workflow {name}: {schedule} in {zone} (serve.yaml override)"
+          : "Registered schedule for workflow {name}: {schedule} in {zone}",
+        { name: workflowName, schedule: effective, zone: zone ?? "host zone" },
       );
     } else {
       this.scheduler.unregister(workflowId);
       this.cronExpressions.delete(workflowId);
+      this.timezones.delete(workflowId);
       const name = this.workflowNames.get(workflowId) ?? workflowName;
       this.workflowNames.delete(workflowId);
       this.lastQueueDelayMs.delete(name);
@@ -952,6 +978,7 @@ export class ScheduledExecutionService {
         null,
         workflow.name,
         workflow.catchUp,
+        workflow.timezone,
       );
     }
   }
@@ -974,6 +1001,7 @@ export class ScheduledExecutionService {
           workflow?.schedule ?? null,
           workflowName,
           workflow?.catchUp,
+          workflow?.timezone,
         );
         changed++;
       }
@@ -984,6 +1012,7 @@ export class ScheduledExecutionService {
 
       if (
         oldOverride?.schedule === newOverride.schedule &&
+        oldOverride?.timezone === newOverride.timezone &&
         JSON.stringify(oldOverride?.inputs) ===
           JSON.stringify(newOverride.inputs) &&
         JSON.stringify(oldOverride?.catchUp) ===
@@ -1000,6 +1029,7 @@ export class ScheduledExecutionService {
           workflow?.schedule ?? null,
           workflowName,
           workflow?.catchUp,
+          workflow?.timezone,
         );
         changed++;
       } else if (newOverride.schedule) {
@@ -1010,6 +1040,7 @@ export class ScheduledExecutionService {
             null,
             workflow.name,
             workflow.catchUp,
+            workflow.timezone,
           );
           changed++;
         } else {
@@ -1182,7 +1213,11 @@ export class ScheduledExecutionService {
     if (pass.signal.aborted) return;
     // with nothing seen before, or measured on another expression, no slot of
     // this one can be called missed
-    if (!stored || stored.cronExpression !== cronExpression) {
+    const zone = this.timezones.get(workflowId);
+    if (
+      !stored || stored.cronExpression !== cronExpression ||
+      stored.timezone !== zone
+    ) {
       await this.writeScheduleState(workflowId, workflowName, now);
       return;
     }
@@ -1190,7 +1225,13 @@ export class ScheduledExecutionService {
 
     const catchUp = this.resolveCatchUp(workflowId, workflowName);
     const watermark = new Date(stored.lastEvaluatedFireTime);
-    let missed = evaluateMissedFires(cronExpression, watermark, now, catchUp);
+    let missed = evaluateMissedFires(
+      cronExpression,
+      watermark,
+      now,
+      catchUp,
+      zone,
+    );
     if (missed.missedCount === 0) return;
     let settled: Date | undefined;
     // history only stops a slot running twice; a miss nothing catches up is
@@ -1211,6 +1252,7 @@ export class ScheduledExecutionService {
           recorded,
           now,
           catchUp,
+          zone,
         );
         settled = recorded;
       }
@@ -1271,11 +1313,19 @@ export class ScheduledExecutionService {
     now: Date,
   ): Promise<void> {
     const own = this.firstOwnFire.get(workflowId)!;
-    if (!own.prior || own.prior.cronExpression !== cronExpression) return;
+    const zone = this.timezones.get(workflowId);
+    if (
+      !own.prior || own.prior.cronExpression !== cronExpression ||
+      own.prior.timezone !== zone
+    ) {
+      return;
+    }
     const missed = evaluateMissedFires(
       cronExpression,
       new Date(own.prior.lastEvaluatedFireTime),
       new Date(Math.min(own.slot.getTime() - 1, now.getTime())),
+      undefined,
+      zone,
     );
     await this.recordMissed(workflowId, workflowName, missed, now);
   }
@@ -1709,6 +1759,7 @@ export class ScheduledExecutionService {
       }
     }
     const cronExpression = this.cronExpressions.get(workflowId);
+    const timezone = this.timezones.get(workflowId);
     const next = batch.reduce<ScheduleState | null>(
       (state, request) => {
         if (
@@ -1726,6 +1777,7 @@ export class ScheduledExecutionService {
           {
             lastMissed: request.options.lastMissed,
             cronExpression,
+            timezone,
             fired: request.options.fired,
           },
         );

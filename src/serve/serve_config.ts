@@ -24,6 +24,10 @@ import {
   type ScheduleCatchUp,
   ScheduleCatchUpSchema,
 } from "../domain/workflows/schedule_catch_up.ts";
+import {
+  isValidScheduleTimeZone,
+  SCHEDULE_TIME_ZONE_MESSAGE,
+} from "../domain/workflows/schedule_time_zone.ts";
 import { atomicWriteTextFile } from "../infrastructure/persistence/atomic_write.ts";
 import { markErrorPaths, UserError } from "../domain/errors.ts";
 import { McpOAuthClientPolicy } from "../domain/access/mcp_oauth_client_policy.ts";
@@ -109,6 +113,7 @@ export interface WebhookConfigEntry {
 
 export interface TriggerOverrideEntry {
   readonly schedule?: string;
+  readonly timezone?: string;
   readonly inputs?: Record<string, unknown>;
   readonly catchUp?: ScheduleCatchUp;
 }
@@ -1303,7 +1308,12 @@ export function validateWebhookEntry(
   }
 }
 
-const KNOWN_TRIGGER_OVERRIDE_KEYS = new Set(["schedule", "inputs", "catchUp"]);
+const KNOWN_TRIGGER_OVERRIDE_KEYS = new Set([
+  "schedule",
+  "timezone",
+  "inputs",
+  "catchUp",
+]);
 
 export function validateTriggerOverrideEntry(
   entry: unknown,
@@ -1314,7 +1324,7 @@ export function validateTriggerOverrideEntry(
   if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
     throw configError(
       path,
-      `Invalid trigger override for '${workflowName}' in ${path}: expected object with optional 'schedule', 'inputs' and 'catchUp'`,
+      `Invalid trigger override for '${workflowName}' in ${path}: expected object with optional 'schedule', 'timezone', 'inputs' and 'catchUp'`,
     );
   }
   const obj = entry as Record<string, unknown>;
@@ -1354,6 +1364,24 @@ export function validateTriggerOverrideEntry(
       throw configError(
         path,
         `Invalid trigger override for '${workflowName}' in ${path}: invalid cron expression '${obj.schedule}'`,
+      );
+    }
+  }
+  if (obj.timezone !== undefined) {
+    if (
+      typeof obj.timezone !== "string" ||
+      !isValidScheduleTimeZone(obj.timezone)
+    ) {
+      throw configError(
+        path,
+        `Invalid trigger override for '${workflowName}' in ${path}: timezone ${SCHEDULE_TIME_ZONE_MESSAGE}`,
+      );
+    }
+    // a zone belongs to the schedule it was written for
+    if (obj.schedule === undefined) {
+      throw configError(
+        path,
+        `Invalid trigger override for '${workflowName}' in ${path}: timezone requires 'schedule' in the same override`,
       );
     }
   }

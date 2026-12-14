@@ -36,6 +36,9 @@ export function renderWorkflowTriggerSet(
     const logger = getSwampLogger(["workflow", "trigger", "set"]);
     logger
       .info`Set trigger override for ${data.workflowName}: schedule ${data.entry.schedule}`;
+    if (data.entry.timezone) {
+      logger.info`  time zone: ${data.entry.timezone}`;
+    }
     if (data.entry.inputs && Object.keys(data.entry.inputs).length > 0) {
       logger.info`  inputs: ${
         Object.entries(data.entry.inputs).map(([k, v]) => `${k}=${v}`).join(

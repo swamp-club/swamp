@@ -753,6 +753,8 @@ export interface TriggerCatchUp {
 
 export interface EffectiveTrigger {
   readonly schedule: string | null;
+  /** the zone schedule is read in; null is the serve host's zone */
+  readonly timezone: string | null;
   readonly inputs: Record<string, unknown>;
   readonly catchUp: TriggerCatchUp | null;
 }
@@ -762,6 +764,7 @@ export interface WorkflowTriggerGetResult {
   readonly builtIn: EffectiveTrigger | null;
   readonly override: {
     readonly schedule?: string;
+    readonly timezone?: string;
     readonly inputs?: Record<string, unknown>;
     readonly catchUp?: TriggerCatchUp;
   } | null;

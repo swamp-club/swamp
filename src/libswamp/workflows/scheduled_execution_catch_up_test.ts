@@ -63,6 +63,7 @@ function createWorkflow(
   name: string,
   schedule: string,
   catchUp?: ScheduleCatchUp,
+  timezone?: string,
 ): Workflow {
   const step = Step.fromData({
     name: "step1",
@@ -83,7 +84,11 @@ function createWorkflow(
   });
   return Workflow.create({
     name,
-    trigger: { schedule, ...(catchUp ? { catchUp } : {}) },
+    trigger: {
+      schedule,
+      ...(catchUp ? { catchUp } : {}),
+      ...(timezone ? { timezone } : {}),
+    },
     jobs: [job],
   });
 }
@@ -843,6 +848,77 @@ Deno.test("catchUpMissedFires: a watermark measured on another expression starts
   assertEquals(missedEvents(events), []);
   assertEquals(states.watermark(wf.id), now.toISOString());
   assertEquals(states.states.get(wf.id)?.cronExpression, MONTHLY);
+});
+
+Deno.test("catchUpMissedFires: a watermark measured in another zone starts afresh", async () => {
+  const { previous, missed } = slots();
+  const wf = createWorkflow(
+    "rezoned-wf",
+    MONTHLY,
+    { policy: "latest", maxDelay: "6h" },
+    "Pacific/Auckland",
+  );
+  const states = new MemoryStateRepo();
+  seed(states, wf, previous);
+  const now = new Date(missed.getTime() + HOUR);
+  const executor = recordingExecutor();
+  const events: ScheduledExecutionEvent[] = [];
+  const service = new ScheduledExecutionService({
+    workflowRepo: createRepo([wf]),
+    repoDir: "/tmp/nonexistent-test-repo",
+    executeWorkflow: executor.executeWorkflow,
+    scheduleState: states,
+    now: () => now.getTime(),
+  });
+
+  await service.start((e) => events.push(e));
+  await service.catchUpMissedFires();
+  await service.stop();
+
+  assertEquals(executor.inputs.length, 0);
+  assertEquals(missedEvents(events), []);
+  assertEquals(states.watermark(wf.id), now.toISOString());
+  assertEquals(states.states.get(wf.id)?.timezone, "Pacific/Auckland");
+});
+
+Deno.test("catchUpMissedFires: a zoned schedule catches up the slot it missed in its own zone", async () => {
+  const wf = createWorkflow(
+    "tokyo-wf",
+    MONTHLY,
+    { policy: "latest", maxDelay: "6h" },
+    "Asia/Tokyo",
+  );
+  // 09:00 on the 1st in Tokyo is midnight UTC, whatever the host zone
+  const previous = new Date("2026-07-01T00:00:00Z");
+  const missed = new Date("2026-08-01T00:00:00Z");
+  const states = new MemoryStateRepo();
+  states.states.set(wf.id, {
+    workflowId: wf.id,
+    workflowName: wf.name,
+    lastEvaluatedFireTime: previous.toISOString(),
+    cronExpression: MONTHLY,
+    timezone: "Asia/Tokyo",
+  });
+  const executor = recordingExecutor();
+  const service = new ScheduledExecutionService({
+    workflowRepo: createRepo([wf]),
+    repoDir: "/tmp/nonexistent-test-repo",
+    executeWorkflow: executor.executeWorkflow,
+    scheduleState: states,
+    now: () => missed.getTime() + HOUR,
+  });
+
+  await service.start();
+  await service.catchUpMissedFires();
+  await waitFor(() => executor.inputs.length === 1, "catch-up run");
+  await service.stop();
+
+  assertEquals(executor.inputs[0].runtimeTags, {
+    [CATCH_UP_TAG]: "true",
+    [SCHEDULED_FOR_TAG]: missed.toISOString(),
+  });
+  assertEquals(states.watermark(wf.id), missed.toISOString());
+  assertEquals(states.states.get(wf.id)?.timezone, "Asia/Tokyo");
 });
 
 Deno.test("catchUpMissedFires: a slot fired before the pass whose state write failed is not fired again", async () => {

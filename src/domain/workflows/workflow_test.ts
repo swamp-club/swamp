@@ -975,6 +975,56 @@ Deno.test("Workflow.fromData rejects an invalid trigger.catchUp", () => {
   );
 });
 
+Deno.test("Workflow.fromData parses trigger.timezone and exposes it as timezone", () => {
+  const workflow = Workflow.fromData({
+    ...createTestWorkflowData(),
+    inputs: undefined,
+    trigger: { schedule: "0 7 * * *", timezone: "Europe/Berlin" },
+  });
+  assertEquals(workflow.timezone, "Europe/Berlin");
+
+  const restored = Workflow.fromData(workflow.toData());
+  assertEquals(restored.timezone, "Europe/Berlin");
+});
+
+Deno.test("Workflow.timezone is undefined without trigger.timezone", () => {
+  const workflow = Workflow.fromData({
+    ...createTestWorkflowData(),
+    inputs: undefined,
+    trigger: { schedule: "0 7 * * *" },
+  });
+  assertEquals(workflow.timezone, undefined);
+});
+
+Deno.test("Workflow.fromData rejects trigger.timezone without trigger.schedule", () => {
+  const error = assertThrows(
+    () =>
+      Workflow.fromData({
+        ...createTestWorkflowData(),
+        inputs: undefined,
+        trigger: { timezone: "Europe/Berlin" },
+      }),
+    Error,
+  );
+  assertStringIncludes(
+    error.message,
+    "trigger.timezone requires trigger.schedule",
+  );
+});
+
+Deno.test("Workflow.fromData rejects an unknown trigger.timezone", () => {
+  const error = assertThrows(
+    () =>
+      Workflow.fromData({
+        ...createTestWorkflowData(),
+        inputs: undefined,
+        trigger: { schedule: "0 7 * * *", timezone: "+02:00" },
+      }),
+    Error,
+  );
+  assertStringIncludes(error.message, "IANA time zone name");
+});
+
 Deno.test("Workflow.create creates workflow with trigger.inputs", () => {
   const workflow = Workflow.create({
     name: "scheduled-with-inputs",

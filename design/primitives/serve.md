@@ -1623,9 +1623,12 @@ state (`queueStatus`): `queued` (fires waiting to start),
 visible) and `lastQueueDelayMs` (fire-to-start delay of the last run that
 started). `schedule_started` carries the same delay as `queueDelayMs`. Queue
 state is per schedule, so the per-token health view filters it with its
-schedule. `scheduling.timeZone` names the IANA zone the scheduler evaluates
-crons in; the per-token view includes it only for a reader who sees at least
-one schedule.
+schedule. `scheduling.timeZone` names the host's IANA zone, which a cron is
+evaluated in unless its trigger names a `timezone`; each schedule's `timezone`
+is the zone it is read in. The per-token view includes `scheduling.timeZone`
+only for a reader who sees at least one schedule. `workflow trigger set
+--timezone` is refused by a server that does not list the `schedule-timezone`
+capability.
 
 If the control-plane store supports `putIfAbsent`, each fire first races to
 create `fire-records/<workflowId>/<fireTime>` (ISO time truncated to the

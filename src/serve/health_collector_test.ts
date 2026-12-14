@@ -174,6 +174,40 @@ Deno.test("HealthCollector: includes schedule entries", async () => {
   assertEquals(snapshot.scheduling.schedules[0].running, false);
 });
 
+Deno.test("HealthCollector: names each schedule's zone, the host's when it sets none", async () => {
+  const deps = makeDeps({
+    scheduleEnabled: true,
+    scheduleProvider: {
+      listSchedules: () => [{
+        workflowId: "zoned",
+        workflowName: "zoned",
+        cronExpression: "0 7 * * *",
+        timezone: "Europe/Berlin",
+        nextRun: null,
+      }, {
+        workflowId: "host",
+        workflowName: "host",
+        cronExpression: "0 7 * * *",
+        nextRun: null,
+      }],
+      isRunning: () => false,
+      queueStatus: () => ({
+        queued: 0,
+        oldestQueuedAt: null,
+        lastQueueDelayMs: null,
+      }),
+      scheduleStatus: () => ({ catchUp: null, lastMissed: null }),
+    },
+  });
+
+  const snapshot = await new HealthCollector(deps).collect();
+
+  assertEquals(
+    snapshot.scheduling.schedules.map((s) => s.timezone),
+    ["Europe/Berlin", snapshot.scheduling.timeZone],
+  );
+});
+
 Deno.test("HealthCollector: reports each schedule's queue state", async () => {
   const deps = makeDeps({
     scheduleEnabled: true,
@@ -216,10 +250,12 @@ Deno.test("HealthCollector: reports each schedule's queue state", async () => {
 
   const snapshot = await new HealthCollector(deps).collect();
 
+  const hostZone = snapshot.scheduling.timeZone!;
   assertEquals(snapshot.scheduling.schedules, [{
     workflowId: "wf-1",
     workflowName: "busy",
     cronExpression: "* * * * *",
+    timezone: hostZone,
     nextRun: null,
     running: true,
     queued: 3,
@@ -237,6 +273,7 @@ Deno.test("HealthCollector: reports each schedule's queue state", async () => {
     workflowId: "wf-2",
     workflowName: "idle",
     cronExpression: "0 * * * *",
+    timezone: hostZone,
     nextRun: null,
     running: false,
     queued: 0,

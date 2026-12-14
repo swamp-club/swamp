@@ -113,7 +113,7 @@ Deno.test("ScheduleEditorForm: describes the schedule and previews five runs", (
   const html = renderForm();
   assertStringIncludes(html, "Every 5 minutes");
   assertStringIncludes(html, "Next 5 runs");
-  assertStringIncludes(html, "serve&#x27;s time zone (UTC)");
+  assertStringIncludes(html, "the schedule&#x27;s time zone (UTC)");
   assertEquals(html.includes("your time"), false);
   assertEquals(html.match(/<li>/g)?.length, 5);
   assertStringIncludes(html, "in 5m");
@@ -161,7 +161,10 @@ Deno.test("ScheduleEditorForm: previews in serve's zone and adds the viewer's ti
     timeZone: "America/New_York",
     viewerZone: "UTC",
   });
-  assertStringIncludes(html, "serve&#x27;s time zone (America/New_York)");
+  assertStringIncludes(
+    html,
+    "the schedule&#x27;s time zone (America/New_York)",
+  );
   // 09:00 in New York is 13:00 UTC on 2026-10-13.
   assertStringIncludes(html, 'dateTime="2026-10-13T13:00:00.000Z"');
   assertStringIncludes(html, "your time");

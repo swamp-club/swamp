@@ -128,8 +128,9 @@ export function ScheduleDetail(
   const now = Date.now();
   // Recomputed when the schedule fires (its next run moves), not per render.
   const firedAt = entry?.nextRun;
-  // Serve's scheduler reads the expression in its own time zone.
-  const serveZone = health?.scheduling?.timeZone;
+  // Serve reads the expression in the schedule's zone, else its host's.
+  const serveZone = entry?.timezone ?? info?.effective.timezone ??
+    health?.scheduling?.timeZone;
   const upcoming = useMemo(() => {
     if (!cron) return [];
     const parsed = parseCron(cron);
@@ -258,6 +259,12 @@ export function ScheduleDetail(
                           {description ?? "Custom schedule"}
                         </span>
                       </dd>
+                      {serveZone && (
+                        <>
+                          <dt>Time zone</dt>
+                          <dd>{serveZone}</dd>
+                        </>
+                      )}
                       <dt>Next run</dt>
                       <dd>
                         {entry?.nextRun
@@ -309,7 +316,7 @@ export function ScheduleDetail(
                       <>
                         <div className="trig-fire-head">
                           Upcoming · {serveZone
-                            ? `serve's time zone (${serveZone})`
+                            ? `the schedule's time zone (${serveZone})`
                             : "your time zone"}
                         </div>
                         <ol className="trig-fire-list">

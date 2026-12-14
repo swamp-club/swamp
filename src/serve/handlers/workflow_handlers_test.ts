@@ -3557,6 +3557,7 @@ async function saveScheduledWorkflow(
   name: string,
   trigger: {
     schedule: string;
+    timezone?: string;
     catchUp?: { policy: "none" | "latest"; maxDelay?: string };
   },
 ): Promise<Workflow> {
@@ -3685,6 +3686,69 @@ Deno.test("handleWorkflowTriggerSet: refuses an invalid catch-up policy and writ
       assertEquals(frames[0].error.code, "workflow_trigger_set_failed");
       assertEquals(await readServeConfigFile(dir), null);
     }
+  });
+});
+
+Deno.test("handleWorkflowTriggerSet: writes the time zone into serve.yaml and the response", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const frames = await triggerSet(workflowEditCtx(dir, repo), {
+      workflowName: "scan-cves",
+      schedule: "0 7 * * *",
+      timezone: "Europe/Berlin",
+    });
+
+    assertEquals(frames[0].type, "workflow.trigger.set");
+    assertEquals(frames[0].payload.data.entry, {
+      schedule: "0 7 * * *",
+      timezone: "Europe/Berlin",
+    });
+    const config = await readServeConfigFile(dir);
+    assertEquals(config?.triggers?.["scan-cves"], {
+      schedule: "0 7 * * *",
+      timezone: "Europe/Berlin",
+    });
+  });
+});
+
+Deno.test("handleWorkflowTriggerSet: refuses an unknown time zone and writes nothing", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const frames = await triggerSet(workflowEditCtx(dir, repo), {
+      workflowName: "scan-cves",
+      schedule: "0 7 * * *",
+      timezone: "Nowhere/Land",
+    });
+
+    assertEquals(frames[0].type, "error");
+    assertEquals(frames[0].error.code, "workflow_trigger_set_failed");
+    assertEquals(await readServeConfigFile(dir), null);
+  });
+});
+
+Deno.test("handleWorkflowTriggerGet: the zone resolves with the schedule it was written for", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    await saveScheduledWorkflow(repo, "zoned", {
+      schedule: "0 6 * * *",
+      timezone: "Asia/Tokyo",
+    });
+    await saveScheduledWorkflow(repo, "overridden", {
+      schedule: "0 6 * * *",
+      timezone: "Asia/Tokyo",
+    });
+    await writeServeConfigFile(dir, {
+      triggers: { overridden: { schedule: "0 3 * * *" } },
+    });
+
+    const [zoned] = await triggerGet(workflowEditCtx(dir, repo), "zoned");
+    assertEquals(zoned.payload.data.builtIn.timezone, "Asia/Tokyo");
+    assertEquals(zoned.payload.data.effective.timezone, "Asia/Tokyo");
+
+    const [overridden] = await triggerGet(
+      workflowEditCtx(dir, repo),
+      "overridden",
+    );
+    assertEquals(overridden.payload.data.builtIn.timezone, "Asia/Tokyo");
+    assertEquals(overridden.payload.data.effective.schedule, "0 3 * * *");
+    assertEquals(overridden.payload.data.effective.timezone, null);
   });
 });
 

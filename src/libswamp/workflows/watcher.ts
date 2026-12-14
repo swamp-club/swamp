@@ -33,6 +33,7 @@ export type ScheduleChangeCallback = (
   schedule: string | null,
   workflowName: string,
   catchUp?: ScheduleCatchUp,
+  timezone?: string,
 ) => void;
 
 export class WorkflowWatcher {
@@ -156,6 +157,7 @@ export class WorkflowWatcher {
         workflow.schedule ?? null,
         workflow.name,
         workflow.catchUp,
+        workflow.timezone,
       );
     } catch (error) {
       logger.warn(
@@ -180,6 +182,7 @@ export class WorkflowWatcher {
           workflow.schedule,
           workflow.name,
           workflow.catchUp,
+          workflow.timezone,
         );
       }
     }

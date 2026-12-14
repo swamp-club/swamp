@@ -81,6 +81,22 @@ jobs:
           methodName: execute
 ```
 
+The expression is read in the serve host's time zone unless `trigger.timezone`
+names an IANA zone, so it fires at the same time on every host:
+
+```yaml
+trigger:
+  schedule: "0 7 * * *"
+  timezone: Europe/Berlin # requires schedule; offsets like +02:00 are refused
+```
+
+An override
+(`swamp workflow trigger set <name> --schedule "<cron>" --timezone
+<zone>`, or
+`timezone` beside `schedule` in serve.yaml) carries its own zone: without one,
+the override's schedule is read in the host zone, not the workflow's. A serve
+older than this field ignores it and uses its host zone.
+
 When `swamp serve` starts, it scans all workflows and registers cron entries for
 any with `trigger.schedule`. A filesystem watcher monitors for changes — adding,
 modifying, or removing a schedule takes effect without restart.
@@ -104,7 +120,8 @@ modifying, or removing a schedule takes effect without restart.
 - Use `--no-schedule` on `swamp serve` to disable scheduled execution
 - The serve dashboard and `/api/v1/health` (needs a token unless auth mode is
   `none`) report scheduled workflows, next fire times and queue state per
-  schedule: `queued`, `oldestQueuedAt`, `lastQueueDelayMs`
+  schedule: `queued`, `oldestQueuedAt`, `lastQueueDelayMs`. Each schedule's
+  `timezone` is the zone it is read in; `scheduling.timeZone` is the host's
 
 ### Catch-up
 
@@ -126,7 +143,7 @@ first start after an upgrade only starts tracking, so nothing is caught up then.
 For an extension workflow, set it as an override:
 `swamp workflow trigger set <name> --schedule "<cron>" --catch-up latest --catch-up-max-delay 6h`.
 `trigger set` replaces the whole override, so repeat any `--input` (and
-`--catch-up`) you want to keep.
+`--catch-up`, `--timezone`) you want to keep.
 
 ### Trigger inputs
 

@@ -5697,6 +5697,7 @@ Deno.test("handleMessage: server.version lists its capabilities", async () => {
     "literal-inputs",
     "resume-from-job",
     "schedule-catch-up",
+    "schedule-timezone",
     "http-actions",
     "gate-attempt",
     "data-inputs",

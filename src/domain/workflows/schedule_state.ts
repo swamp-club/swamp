@@ -48,6 +48,8 @@ export const ScheduleStateSchema = z.object({
   lastEvaluatedFireTime: z.string().datetime(),
   /** the expression the watermark was measured on; another one starts afresh */
   cronExpression: z.string().optional(),
+  /** the zone that expression was read in; absent is the host zone */
+  timezone: z.string().optional(),
   lastMissed: MissedFireSchema.optional(),
 });
 
@@ -56,6 +58,8 @@ export type ScheduleState = z.infer<typeof ScheduleStateSchema>;
 export interface ScheduleStateAdvance {
   readonly lastMissed?: MissedFire;
   readonly cronExpression?: string;
+  /** read with cronExpression: the zone it is in, absent for the host zone */
+  readonly timezone?: string;
   /**
    * the slot started a run, so an earlier lost fire, or a report that this one
    * was missed, is no longer current
@@ -75,16 +79,18 @@ export function advanceScheduleState(
   fireTime: Date,
   options: ScheduleStateAdvance = {},
 ): ScheduleState {
-  const { cronExpression, fired } = options;
+  const { cronExpression, timezone, fired } = options;
   const fireIso = fireTime.toISOString();
   const watermark = current &&
       Date.parse(current.lastEvaluatedFireTime) > fireTime.getTime()
     ? current.lastEvaluatedFireTime
     : fireIso;
   let kept = current?.lastMissed;
-  // a miss measured on another expression says nothing about this one
+  // a miss measured on another expression or zone says nothing about this one
   if (
-    cronExpression !== undefined && current?.cronExpression !== cronExpression
+    cronExpression !== undefined &&
+    (current?.cronExpression !== cronExpression ||
+      current?.timezone !== timezone)
   ) {
     kept = undefined;
   }
@@ -98,11 +104,13 @@ export function advanceScheduleState(
   }
   const missed = mergeMissed(kept, options.lastMissed);
   const expression = cronExpression ?? current?.cronExpression;
+  const zone = cronExpression !== undefined ? timezone : current?.timezone;
   return {
     workflowId,
     workflowName,
     lastEvaluatedFireTime: watermark,
     ...(expression ? { cronExpression: expression } : {}),
+    ...(zone ? { timezone: zone } : {}),
     ...(missed ? { lastMissed: missed } : {}),
   };
 }

@@ -28,6 +28,7 @@ import {
   resolveRepoDir,
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
+import { effectiveTimezone } from "../../domain/workflows/workflow_scheduler.ts";
 import { renderWorkflowTriggerGet } from "../../presentation/renderers/workflow_trigger_get.ts";
 import {
   requestServerResponse,
@@ -106,6 +107,7 @@ export const workflowTriggerGetCommand = withRemoteOptions(
     if (workflow) {
       builtIn = {
         schedule: workflow.schedule ?? null,
+        timezone: workflow.timezone ?? null,
         inputs: workflow.triggerInputs ?? {},
         catchUp: workflow.catchUp ?? null,
       };
@@ -118,6 +120,10 @@ export const workflowTriggerGetCommand = withRemoteOptions(
 
   const effective: EffectiveTrigger = {
     schedule: override?.schedule ?? builtIn?.schedule ?? null,
+    timezone: effectiveTimezone(
+      builtIn?.timezone ?? undefined,
+      override ?? undefined,
+    ) ?? null,
     inputs: {
       ...(builtIn?.inputs ?? {}),
       ...(override?.inputs ?? {}),

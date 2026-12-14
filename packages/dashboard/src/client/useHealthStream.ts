@@ -57,6 +57,8 @@ export interface ScheduleEntry {
   workflowId: string;
   workflowName: string;
   cronExpression: string;
+  /** The zone the expression is read in. Unset on servers that predate it. */
+  timezone?: string;
   nextRun: string | null;
   running: boolean;
   /** Unset on servers that predate queue reporting (swamp-club#3046). */

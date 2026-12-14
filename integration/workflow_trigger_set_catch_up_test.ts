@@ -192,3 +192,44 @@ Deno.test({
     }
   },
 });
+
+Deno.test({
+  name:
+    "workflowTriggerSetCommand: --timezone is refused by a server that does not list schedule-timezone",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const server = versionedTriggerServer(["schedule-catch-up"]);
+    try {
+      await assertRejects(
+        () => triggerSetOverServer(server.url, ["--timezone", "Europe/Berlin"]),
+        UserError,
+        "does not support --timezone",
+      );
+      // an older serve would save the override and read it in its own zone
+      assertEquals(server.requests.map((r) => r.type), ["server.version"]);
+    } finally {
+      await server.shutdown();
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "workflowTriggerSetCommand: --timezone is sent to a server that lists schedule-timezone",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const server = versionedTriggerServer(["schedule-timezone"]);
+    try {
+      await triggerSetOverServer(server.url, ["--timezone", "Europe/Berlin"]);
+      assertEquals(server.requests.map((r) => r.type), [
+        "server.version",
+        "workflow.trigger.set",
+      ]);
+      assertEquals(server.requests[1].payload?.timezone, "Europe/Berlin");
+    } finally {
+      await server.shutdown();
+    }
+  },
+});

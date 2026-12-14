@@ -39,6 +39,7 @@ import {
   type ScheduleCatchUp,
   ScheduleCatchUpSchema,
 } from "./schedule_catch_up.ts";
+import { ScheduleTimeZoneSchema } from "./schedule_time_zone.ts";
 import {
   type WorkflowGuidance,
   WorkflowGuidanceSchema,
@@ -110,12 +111,21 @@ export const WorkflowObjectSchema = z.object({
     schedule: z.string().refine(isValidCronExpression, {
       message: "Invalid cron expression",
     }).optional(),
+    /** the zone the schedule is read in; the serve host's zone when absent */
+    timezone: ScheduleTimeZoneSchema.optional(),
     inputs: z.record(z.string(), z.unknown()).optional(),
     catchUp: ScheduleCatchUpSchema.optional(),
   }).refine(
     (trigger) =>
       trigger.catchUp === undefined || trigger.schedule !== undefined,
     { message: "trigger.catchUp requires trigger.schedule", path: ["catchUp"] },
+  ).refine(
+    (trigger) =>
+      trigger.timezone === undefined || trigger.schedule !== undefined,
+    {
+      message: "trigger.timezone requires trigger.schedule",
+      path: ["timezone"],
+    },
   ).optional(),
   tags: z.record(z.string(), z.string()).default({}),
   inputs: InputsSchemaSchema,
@@ -179,6 +189,7 @@ export type WorkflowSnapshot = WorkflowData & {
 
 export interface WorkflowTrigger {
   schedule?: string;
+  timezone?: string;
   inputs?: Record<string, unknown>;
   catchUp?: ScheduleCatchUp;
 }
@@ -365,6 +376,10 @@ export class Workflow {
 
   get schedule(): string | undefined {
     return this.trigger?.schedule;
+  }
+
+  get timezone(): string | undefined {
+    return this.trigger?.timezone;
   }
 
   get triggerInputs(): Record<string, unknown> | undefined {

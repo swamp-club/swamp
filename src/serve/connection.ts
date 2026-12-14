@@ -56,6 +56,7 @@ import {
   SERVE_CAPABILITY_RESUME_FROM_JOB,
   SERVE_CAPABILITY_RUN_GC_WORKFLOW,
   SERVE_CAPABILITY_SCHEDULE_CATCH_UP,
+  SERVE_CAPABILITY_SCHEDULE_TIMEZONE,
   type ServerRequest,
 } from "./protocol.ts";
 import {
@@ -89,6 +90,7 @@ import {
 } from "../domain/workflows/signal_wait.ts";
 import { SCHEDULE_PAUSE_REASON_MAX_LENGTH } from "../domain/workflows/schedule_pause.ts";
 import { ScheduleCatchUpSchema } from "../domain/workflows/schedule_catch_up.ts";
+import { ScheduleTimeZoneSchema } from "../domain/workflows/schedule_time_zone.ts";
 import { normalizeWaitId } from "../domain/workflows/signal_wait_records.ts";
 import { withSyncGate } from "./sync_gate.ts";
 import { AuditQueryService } from "../domain/serve_audit/audit_query_service.ts";
@@ -1589,6 +1591,7 @@ const WorkflowTriggerSetRequestSchema = z.object({
   payload: z.object({
     workflowName: z.string().min(1),
     schedule: z.string().min(1),
+    timezone: ScheduleTimeZoneSchema.optional(),
     inputs: z.record(z.string(), z.unknown()).optional(),
     catchUp: ScheduleCatchUpSchema.optional(),
   }),
@@ -2548,6 +2551,7 @@ export function handleMessage(
                 SERVE_CAPABILITY_LITERAL_INPUTS,
                 SERVE_CAPABILITY_RESUME_FROM_JOB,
                 SERVE_CAPABILITY_SCHEDULE_CATCH_UP,
+                SERVE_CAPABILITY_SCHEDULE_TIMEZONE,
                 SERVE_CAPABILITY_HTTP_ACTIONS,
                 SERVE_CAPABILITY_GATE_ATTEMPT,
                 SERVE_CAPABILITY_DATA_INPUTS,
