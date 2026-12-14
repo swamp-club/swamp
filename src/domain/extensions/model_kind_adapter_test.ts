@@ -2059,6 +2059,10 @@ Deno.test("modelKindAdapter.declaresLifecycle: a spread, a computed key or a non
       `export const model = { ...base, type: "@a/b" };`,
       `export const model = { type: "@a/b", ["life" + "cycle"]: {} };`,
       `export const model = makeModel();`,
+      `export const model = defineModel({ type: "@a/b", methods: {} });`,
+      `export const model = Object.freeze({ type: "@a/b" });`,
+      `export const model = flag ? { type: "@a/b" } : { type: "@a/c" };`,
+      `export const model = base\nconst other = { type: "@a/b" };`,
     ]
   ) {
     assertEquals(declares(source), "unknown", source);

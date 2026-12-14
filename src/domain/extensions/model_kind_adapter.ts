@@ -399,7 +399,8 @@ function topLevelObjectShape(
   const code = stripCommentsAndStrings(source);
   const assign = code.indexOf("=", declaration);
   const open = assign === -1 ? -1 : code.indexOf("{", assign);
-  if (open === -1 || code.slice(assign, open).includes(";")) {
+  // anything between = and { (a call, a ternary, a name) hides the real keys
+  if (open === -1 || code.slice(assign + 1, open).trim() !== "") {
     return { keys: [], opaque: true };
   }
   let depth = 0;
