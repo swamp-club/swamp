@@ -5586,3 +5586,185 @@ Deno.test("findByName: a v3 repository reads its marker without consulting the c
     }
   }
 });
+
+async function withTwoSpecName(
+  options: { garbageCollection: number | string; writeGc?: boolean },
+  fn: (ctx: {
+    repo: FileSystemUnifiedDataRepository;
+    write: (specName: string) => Promise<Data>;
+    versions: () => Promise<number[]>;
+    readBySpec: () => (string | number)[][];
+  }) => Promise<void>,
+): Promise<void> {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-test-" });
+  const catalogStore = new CatalogStore(join(dir, "_catalog.db"));
+  try {
+    const repo = new FileSystemUnifiedDataRepository(
+      dir,
+      undefined,
+      catalogStore,
+      undefined,
+      undefined,
+      SOLO_NAMESPACE,
+      options.writeGc ?? false,
+    );
+    const write = async (specName: string) => {
+      const saved = await repo.save(
+        testType,
+        "model-1",
+        Data.create({
+          name: "x",
+          contentType: "application/json",
+          lifetime: "infinite",
+          garbageCollection: options.garbageCollection,
+          tags: { type: "resource", specName },
+          ownerDefinition: owner,
+        }),
+        new TextEncoder().encode(`{"spec":"${specName}"}`),
+      );
+      return (await repo.findByName(testType, "model-1", "x", saved.version))!;
+    };
+    await fn({
+      repo,
+      write,
+      versions: () => repo.listVersions(testType, "model-1", "x"),
+      readBySpec: () =>
+        specVersions(repo.findSpecLatestForModelSync(testType, "model-1")),
+    });
+  } finally {
+    catalogStore.close();
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+}
+
+Deno.test("collectGarbage: keeps another spec's newest version that the N newest of the name push out", async () => {
+  await withTwoSpecName(
+    { garbageCollection: 3 },
+    async ({ repo, write, versions, readBySpec }) => {
+      await write("metrics");
+      for (let i = 0; i < 4; i++) await write("server");
+      const before = readBySpec();
+      assertEquals(before, [["x", 1, "metrics"], ["x", 5, "server"]]);
+
+      await repo.collectGarbage(testType, "model-1");
+
+      assertEquals(await versions(), [1, 3, 4, 5]);
+      assertEquals(readBySpec(), before);
+    },
+  );
+});
+
+Deno.test("collectDeclaredGarbageBatch: the swamp data gc pass keeps another spec's newest version", async () => {
+  await withTwoSpecName(
+    { garbageCollection: 3 },
+    async ({ repo, write, versions, readBySpec }) => {
+      await write("metrics");
+      for (let i = 0; i < 4; i++) await write("server");
+      const before = readBySpec();
+
+      const batch = await repo.collectDeclaredGarbageBatch({
+        limit: 100,
+        now: Date.now(),
+      });
+
+      assertEquals(batch.versionsRemoved, 1);
+      assertEquals(await versions(), [1, 3, 4, 5]);
+      assertEquals(readBySpec(), before);
+    },
+  );
+});
+
+Deno.test("collectDeclaredGarbageBatch: a duration limit keeps another spec's newest version past the cutoff", async () => {
+  await withTwoSpecName(
+    { garbageCollection: "1d" },
+    async ({ repo, write, versions, readBySpec }) => {
+      await write("metrics");
+      await write("server");
+      await write("server");
+      const before = readBySpec();
+
+      await repo.collectDeclaredGarbageBatch({
+        limit: 100,
+        now: Date.now() + 2 * 24 * 60 * 60 * 1000,
+      });
+
+      assertEquals(await versions(), [1, 3]);
+      assertEquals(readBySpec(), before);
+    },
+  );
+});
+
+Deno.test("save: write-time pruning keeps another spec's newest version until that spec writes again", async () => {
+  await withTwoSpecName(
+    { garbageCollection: 3, writeGc: true },
+    async ({ write, versions, readBySpec }) => {
+      await write("metrics");
+      for (let i = 0; i < 3; i++) await write("server");
+      assertEquals(await versions(), [1, 2, 3, 4]);
+
+      await write("server");
+      assertEquals(await versions(), [1, 3, 4, 5]);
+      assertEquals(readBySpec(), [["x", 1, "metrics"], ["x", 5, "server"]]);
+
+      await write("metrics");
+      assertEquals(await versions(), [4, 5, 6]);
+      assertEquals(readBySpec(), [["x", 5, "server"], ["x", 6, "metrics"]]);
+    },
+  );
+});
+
+Deno.test("collectGarbage: a deletion marker above lets an older spec's version go", async () => {
+  await withTwoSpecName(
+    { garbageCollection: 3 },
+    async ({ repo, write, versions, readBySpec }) => {
+      await write("metrics");
+      const server = await write("server");
+      await repo.save(
+        testType,
+        "model-1",
+        server.withDeletionMarker({ version: server.version + 1 }),
+        new TextEncoder().encode("{}"),
+      );
+      for (let i = 0; i < 3; i++) await write("server");
+
+      await repo.collectGarbage(testType, "model-1");
+
+      assertEquals(await versions(), [4, 5, 6]);
+      assertEquals(readBySpec(), [["x", 6, "server"]]);
+    },
+  );
+});
+
+Deno.test("advanceLatestMarkers: a deferred write releases its spec's previous version only once promoted", async () => {
+  await withTwoSpecName(
+    { garbageCollection: 3, writeGc: true },
+    async ({ repo, write, versions, readBySpec }) => {
+      await write("metrics");
+      await write("server");
+      await write("server");
+      const receipt = await repo.saveDeferred(
+        testType,
+        "model-1",
+        Data.create({
+          name: "x",
+          contentType: "application/json",
+          lifetime: "infinite",
+          garbageCollection: 3,
+          tags: { type: "resource", specName: "metrics" },
+          ownerDefinition: owner,
+        }),
+        new TextEncoder().encode("{}"),
+      );
+      assertEquals(readBySpec(), [["x", 1, "metrics"], ["x", 3, "server"]]);
+
+      await repo.advanceLatestMarkers([receipt]);
+
+      assertEquals(await versions(), [2, 3, 4]);
+      assertEquals(readBySpec(), [["x", 3, "server"], ["x", 4, "metrics"]]);
+    },
+  );
+});

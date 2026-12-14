@@ -52,8 +52,10 @@ import {
 import { maxOf } from "../../domain/array_extrema.ts";
 import { garbageCollectionToColumn } from "../../domain/data/data_metadata.ts";
 import {
-  isRestatement,
+  type VersionFacts,
+  versionFactsOf,
   versionsBeyondKeepSync,
+  type WrittenVersion,
 } from "../../domain/data/keep_last_versions.ts";
 
 const SEP = "\0";
@@ -200,16 +202,20 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     return Math.max(fromLatest, fromMap) + 1;
   }
 
-  private restatesIn(
+  private versionFactsIn(
     type: ModelType,
     modelId: string,
     dataName: string,
-  ): (version: number) => boolean {
-    return (version) =>
-      isRestatement(
-        this.dataMap.get(dataKey(type.normalized, modelId, dataName, version))
-          ?.tags,
-      );
+  ): (version: number) => VersionFacts {
+    return (version) => {
+      const key = dataKey(type.normalized, modelId, dataName, version);
+      const data = this.dataMap.get(key);
+      const facts = versionFactsOf(data?.tags, data?.isDeleted ?? false);
+      // a read by spec skips an unpromoted deferred version, so it hides nothing
+      return this.unpromoted.has(key)
+        ? { restates: facts.restates, marker: false }
+        : facts;
+    };
   }
 
   private pruneExcessVersions(
@@ -218,6 +224,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     dataName: string,
     priorVersions: number[],
     cap: number,
+    written?: WrittenVersion,
   ): void {
     if (priorVersions.length < cap) return;
     // Room for the version being written: cap - 1 prior observations stay,
@@ -225,7 +232,8 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     const toRemove = versionsBeyondKeepSync(
       priorVersions,
       cap - 1,
-      this.restatesIn(type, modelId, dataName),
+      this.versionFactsIn(type, modelId, dataName),
+      written,
     );
     for (const version of toRemove) {
       const key = dataKey(type.normalized, modelId, dataName, version);
@@ -289,7 +297,14 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     if (this.enableWriteGc) {
       const gc = data.garbageCollection;
       if (typeof gc === "number") {
-        this.pruneExcessVersions(type, modelId, data.name, priorVersions, gc);
+        this.pruneExcessVersions(
+          type,
+          modelId,
+          data.name,
+          priorVersions,
+          gc,
+          versionFactsOf(dataToSave.tags, dataToSave.isDeleted),
+        );
       }
     }
 
@@ -431,7 +446,14 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
 
     const gc = data.garbageCollection;
     if (typeof gc === "number" && priorVersions) {
-      this.pruneExcessVersions(type, modelId, data.name, priorVersions, gc);
+      this.pruneExcessVersions(
+        type,
+        modelId,
+        data.name,
+        priorVersions,
+        gc,
+        versionFactsOf(dataToSave.tags, dataToSave.isDeleted),
+      );
     }
 
     return { size, checksum };
@@ -904,7 +926,7 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
       const toRemove = versionsBeyondKeepSync(
         versions,
         keep,
-        this.restatesIn(type, modelId, dataName),
+        this.versionFactsIn(type, modelId, dataName),
       );
       for (const v of toRemove) {
         const key = dataKey(type.normalized, modelId, dataName, v);

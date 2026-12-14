@@ -174,7 +174,7 @@ like "output" or "state" across multiple behaviors.
 swamp data versions <model-name> <data-name> --json
 
 # Check the GC setting: a number keeps that many versions, a duration
-# keeps versions created within it
+# keeps versions created within it; each spec's newest version is kept too
 swamp data query 'modelName == "<model-name>" && name == "<data-name>"' --select garbageCollection
 ```
 
