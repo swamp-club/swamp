@@ -100,6 +100,10 @@ export interface AttachedSettingsInput {
   readonly hostYamlPath: string;
   /** the variable that names the collective key's file */
   readonly apiKeyFileVariable: string;
+  /** the variable that overrides a repo's datastore, which a host never gives a workspace */
+  readonly datastoreVariable: string;
+  /** the repo's marker file, where its datastore is set */
+  readonly repoMarkerPath: string;
 }
 
 /** every refusal at once, each naming where the setting belongs */
@@ -140,6 +144,14 @@ export function attachedSettingsRefusals(
     const spec = byName.get(option);
     const kind = spec === undefined ? "serve-yaml" : classifyServeOption(spec);
     refusals.push(variableRefusal(name, kind, input));
+  }
+  const datastore = Object.keys(input.env).find((name) =>
+    name.toUpperCase() === input.datastoreVariable.toUpperCase()
+  );
+  if (datastore !== undefined) {
+    refusals.push(
+      `${datastore} is set in this shell, but a workspace under a serve host always uses the datastore set in ${input.repoMarkerPath}, so the serve and this shell's commands would use different datastores: unset it, and set the repo's datastore with swamp datastore setup.`,
+    );
   }
   for (const refusal of serveYamlRefusals(input)) refusals.push(refusal);
   return refusals;

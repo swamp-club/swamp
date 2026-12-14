@@ -111,6 +111,8 @@ export async function attachedStartRefusals(input: {
     serveYamlPath,
     hostYamlPath: input.hostYamlPath,
     apiKeyFileVariable: API_KEY_FILE_ENV,
+    datastoreVariable: "SWAMP_DATASTORE",
+    repoMarkerPath: join(input.repoDir, ".swamp.yaml"),
   });
 }
 

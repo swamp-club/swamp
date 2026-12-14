@@ -117,6 +117,14 @@ Deno.test("attachedStartRefusals: general options pass, and each serve flag, ser
       env: { SWAMP_MCP: "1", SWAMP_CA_CERT: "/ca.pem", SWAMP_REUSE_PORT: "1" },
     });
     assertEquals(variables.length, 2);
+    const datastore = await attachedStartRefusals({
+      ...base,
+      args: ["serve"],
+      env: { SWAMP_DATASTORE: "filesystem:/elsewhere" },
+    });
+    assertEquals(datastore.length, 1);
+    assertStringIncludes(datastore[0], "SWAMP_DATASTORE");
+    assertStringIncludes(datastore[0], join(repoDir, ".swamp.yaml"));
     await Deno.mkdir(join(repoDir, ".swamp"));
     await Deno.writeTextFile(
       join(repoDir, ".swamp", "serve.yaml"),

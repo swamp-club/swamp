@@ -61,6 +61,8 @@ function input(over: Partial<AttachedSettingsInput>): AttachedSettingsInput {
     serveYamlPath: "/repo/.swamp/serve.yaml",
     hostYamlPath: "/home/u/.config/swamp/host.yaml",
     apiKeyFileVariable: "KEY_FILE_VARIABLE",
+    datastoreVariable: "DATASTORE_VARIABLE",
+    repoMarkerPath: "/repo/.swamp.yaml",
     ...over,
   };
 }
@@ -135,6 +137,18 @@ Deno.test("attachedSettingsRefusals: a serve variable set in the shell is refuse
   assertStringIncludes(refusals[1], "not supported");
   assertStringIncludes(refusals[2], "swamp_serve_address");
   assertStringIncludes(refusals[2], "host.yaml");
+});
+
+Deno.test("attachedSettingsRefusals: the datastore variable is refused in any case, naming the repo's marker file", () => {
+  for (const name of ["DATASTORE_VARIABLE", "datastore_variable"]) {
+    const refusals = attachedSettingsRefusals(input({
+      env: { [name]: "filesystem:/elsewhere", PATH: "/usr/bin" },
+    }));
+    assertEquals(refusals.length, 1);
+    assertStringIncludes(refusals[0], name);
+    assertStringIncludes(refusals[0], "/repo/.swamp.yaml");
+    assertStringIncludes(refusals[0], "swamp datastore setup");
+  }
 });
 
 Deno.test("attachedSettingsRefusals: listener keys in serve.yaml name host.yaml, unsupported ones are to be removed, and other keys pass", () => {

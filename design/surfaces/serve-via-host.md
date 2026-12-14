@@ -229,6 +229,10 @@ A repo's settings come from files only: `host.yaml` for the listener and
 - **Serve variables are refused.** A name in `SERVE_ENV_MAP` set in the
   invoking shell is refused, naming it (`src/serve/serve_env_map.ts`).
   `SWAMP_CA_CERT` is the exception, as the host already makes it.
+- **`SWAMP_DATASTORE` is refused.** The host drops it from every workspace's
+  environment, so a workspace always uses the datastore in its `.swamp.yaml`;
+  honouring it in the shell alone would split the serve and that shell's
+  commands across two datastores. The refusal names `swamp datastore setup`.
 - **Unsupported listener settings.** Among the refused flags,
   `--trusted-hosts` and `--reuse-port`, and their variables, get a message of
   their own: they are unsupported under a host, since `host.yaml` has no such
