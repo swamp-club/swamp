@@ -188,6 +188,13 @@ function attributedRoots(celExpression: string): Set<string> | undefined {
   return refs.roots;
 }
 
+/** every namespace root an expression reads, its functions' included; undefined when it does not parse */
+export function expressionRoots(
+  celExpression: string,
+): ReadonlySet<string> | undefined {
+  return attributedRoots(celExpression);
+}
+
 export function containsSwampExpression(value: unknown): boolean {
   return extractExpressions(value).some((expr) =>
     !isForeignExpression(expr.celExpression)
