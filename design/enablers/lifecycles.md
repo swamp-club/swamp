@@ -164,7 +164,9 @@ the intent. A `read` or `list` method reads the record and nothing else, and a
 type without a lifecycle reads and writes nothing extra.
 
 Timers and triggers that run a lifecycle's methods under serve are proposed in
-[lifecycle timers and triggers](./lifecycle-timers-triggers.md).
+[lifecycle timers and triggers](./lifecycle-timers-triggers.md). Finding
+behaviors by state is proposed in
+[finding behaviors by lifecycle state](./lifecycle-state-search.md).
 
 ## Known limits
 
