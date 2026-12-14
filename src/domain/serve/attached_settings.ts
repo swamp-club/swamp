@@ -94,7 +94,7 @@ export interface AttachedSettingsInput {
   readonly serveVariables: Readonly<Record<string, string>>;
   /** variables the host gives every child itself, so a shell may set them */
   readonly sharedVariables: ReadonlySet<string>;
-  /** .swamp/serve.yaml parsed; null when absent or not a mapping */
+  /** .swamp/serve.yaml parsed; null when absent or unparseable */
   readonly serveYaml: unknown;
   readonly serveYamlPath: string;
   readonly hostYamlPath: string;

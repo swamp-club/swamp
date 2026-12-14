@@ -23,10 +23,13 @@ import { parse as parseYaml } from "@std/yaml";
 import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
+  isSwampError,
+  userErrorFromSwampError,
+} from "../../libswamp/errors.ts";
+import {
   attachedSettingsRefusals,
   type ServeOptionSpec,
 } from "../../domain/serve/attached_settings.ts";
-import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { API_KEY_FILE_ENV } from "../../infrastructure/persistence/api_key_source.ts";
 import { probeHostProcess } from "../../infrastructure/persistence/host_record_file.ts";
 import { hostStateLockHeld } from "../../infrastructure/persistence/host_state_lock.ts";
@@ -66,8 +69,6 @@ import {
   type GlobalOptions,
   resolveRepoDir,
 } from "../context.ts";
-
-const logger = getSwampLogger(["serve", "attach"]);
 
 const SERVE_YAML = join(".swamp", "serve.yaml");
 // a create holds the per-name lock through its whole set-up; an attach does not wait that long
@@ -218,10 +219,7 @@ export function createAttachDeps(options: {
         );
         return data;
       } catch (error) {
-        if (error instanceof Error) throw error;
-        const swamp = error as { message?: string; cause?: unknown };
-        if (swamp.cause instanceof UserError) throw swamp.cause;
-        throw new UserError(swamp.message ?? String(error));
+        throw isSwampError(error) ? userErrorFromSwampError(error) : error;
       }
     },
     takeOwnerLock: (name, abortSignal) =>
@@ -273,7 +271,7 @@ export function createAttachDeps(options: {
       }),
     now: () => new Date(),
     warn: (message, error) =>
-      logger.warn("{message}: {error}", { message, error }),
+      options.logger.warn("{message}: {error}", { message, error }),
     signal,
   };
 }

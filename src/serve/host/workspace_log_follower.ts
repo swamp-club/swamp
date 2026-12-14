@@ -48,7 +48,7 @@ const LineSchema = z.object({
 // bounds what one poll holds, so a workspace writing fast cannot grow the owner's memory
 const MAX_READ_BYTES = 1024 * 1024;
 // a line the host never ends is dropped past this, as the host cuts its own
-const MAX_PENDING_BYTES = 1024 * 1024;
+const MAX_PENDING_CHARS = 1024 * 1024;
 
 /**
  * follows a log the host rolls by renaming it away: a file that shrinks or
@@ -100,7 +100,7 @@ export async function followWorkspaceLog(
       const parts = pending.split("\n");
       pending = parts.pop() ?? "";
       let skipped = 0;
-      if (pending.length > MAX_PENDING_BYTES) {
+      if (pending.length > MAX_PENDING_CHARS) {
         pending = "";
         skipped++;
       }

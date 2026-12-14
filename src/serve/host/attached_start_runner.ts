@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
+import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
 import {
   existingVerdict,
   type FollowVerdict,
@@ -140,12 +141,7 @@ interface Held {
   mine: string | null;
 }
 
-/**
- * the foreground of a gated swamp serve; completes for Ctrl-C, a report or
- * a replaced record, and throws for a refusal, a failed workspace or a host
- * that went away. Whatever ends it, the environment file it wrote is removed
- * and the owner lock released.
- */
+/** the env file and owner lock are released on every exit, including a throw */
 export async function* runAttachedStart(
   repoDir: string,
   deps: AttachedStartDeps,
@@ -155,7 +151,7 @@ export async function* runAttachedStart(
     try {
       yield* attachAndFollow(repoDir, deps, held);
     } catch (error) {
-      if (!deps.signal.aborted) throw error;
+      if (!deps.signal.aborted || error !== deps.signal.reason) throw error;
       yield* stopOnAbort(deps, held);
     }
   } finally {
@@ -216,7 +212,9 @@ async function* attachAndFollow(
     return;
   }
   yield { kind: "owning", name, takeover: verdict.takeover };
-  const readyBefore = status?.state === "ready" && status.wanted === "active";
+  // a just-detached record's ready status is about to go stopped
+  const readyBefore = record?.wanted === "active" &&
+    status?.state === "ready" && status.wanted === "active";
   const follower = await deps.followLog(name);
 
   deps.signal.throwIfAborted();
@@ -469,7 +467,7 @@ function hostRefusal(
       return detail === null
         ? markErrorPaths(
           new UserError(
-            `A serve host holds ${stateDir} but writes no host record, so it is too old to attach a repo to. ${HOST_STOP_HELP}.`,
+            `A serve host holds ${stateDir} but writes no host record: it predates the attached start or was started without ${SERVE_VIA_HOST_GATE_VARIABLE}=1. ${HOST_STOP_HELP}, with ${SERVE_VIA_HOST_GATE_VARIABLE}=1 set.`,
           ),
           [stateDir],
         )

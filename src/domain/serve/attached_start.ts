@@ -98,7 +98,7 @@ export function hostVerdict(input: HostVerdictInput): HostVerdict {
   }
   if (input.hostLockHeld === undefined) return { kind: "probe-lock" };
   if (!input.hostLockHeld) return { kind: "refuse", why: "none", detail: null };
-  // a gated host writes its record once it holds the lock; an older one never does
+  // a gated host writes its record once it holds the lock; an older or ungated one never does
   return input.waitedEnough
     ? { kind: "refuse", why: "old", detail: null }
     : { kind: "wait", why: "no-record-yet" };
@@ -109,12 +109,7 @@ export type ExistingVerdict =
   | { readonly kind: "report" }
   | { readonly kind: "refuse-deleted" };
 
-/**
- * decided while this process holds the owner lock; a lock it could not take
- * means a live owner, which is reported without calling this. A failed
- * workspace is not running, so swamp serve becomes its owner and its new
- * record takes it out of failed; one in backoff still runs.
- */
+/** a failed workspace is not running, so it is owned, not reported; one in backoff still runs */
 export function existingVerdict(
   record: HostedWorkspace | null,
   status: ObservedWorkspace | null,
@@ -156,12 +151,7 @@ export type FollowVerdict =
     readonly reason: string | null;
   };
 
-/**
- * ready is not final: a later status that is not ready puts the owner back
- * to waiting. The host writes a status only on a change, so a serve that was
- * ready before the owner's write, which never restarts a live serve, is ready
- * until a newer status says otherwise.
- */
+/** the host writes a status only on a change, so one older than the owner's write is ready when readyBefore */
 export function followVerdict(input: FollowInput): FollowVerdict {
   if (!input.hostLive) return { kind: "host-gone" };
   const { record, status } = input;

@@ -22,8 +22,10 @@ import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { UserError } from "../src/domain/errors.ts";
 import { serveIdKey } from "../src/domain/serve/managed_serve.ts";
-import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
-import { getSwampLogger } from "../src/infrastructure/logging/logger.ts";
+import {
+  getSwampLogger,
+  initializeLogging,
+} from "../src/infrastructure/logging/logger.ts";
 import { HostedWorkspaceFileRepository } from "../src/infrastructure/persistence/hosted_workspace_file_repository.ts";
 import { readHostedWorkspaceStatus } from "../src/infrastructure/persistence/hosted_workspace_status_file.ts";
 import { HostedWorkspace } from "../src/domain/serve/hosted_workspace.ts";
