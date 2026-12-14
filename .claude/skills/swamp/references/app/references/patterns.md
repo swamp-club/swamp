@@ -68,7 +68,8 @@ const hosts = data?.data.results.map((r) => r.content) ?? [];
 ```
 
 - A query returns each item's latest version unless the predicate names
-  `version`; add `version >= 0` for history. In predicates, fields of the
+  `version`; add `version >= 0` for history. With `specName == "<spec>"` it
+  returns each item's newest version of that spec. In predicates, fields of the
   written JSON are `attributes.<k>` (`attributes.status == "down"`).
 - In the reply, `content` is the parsed JSON a method wrote; validate its shape
   before use, since an older version of the behavior may have written something

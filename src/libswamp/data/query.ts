@@ -152,7 +152,8 @@ export function requireSingleResult(
     message: "No data artifact matched the predicate:\n" +
       `  ${data.predicate}\n` +
       "Check the names and values in it. Only each artifact's latest version " +
-      "is matched unless the predicate names version or isLatest." +
+      "(its newest of a spec the predicate names with specName ==) is " +
+      "matched unless the predicate names version or isLatest." +
       (data.specNameHint
         ? "\nNo data matched that instance name, but data with that spec " +
           `name exists. Match it with:\n  ${data.specNameHint.suggestedPredicate}` +

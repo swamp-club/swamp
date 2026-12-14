@@ -784,3 +784,82 @@ Deno.test("CompositeUnifiedDataRepository: carries the persistent repository's l
     ephemeralCatalog.close();
   }
 });
+
+function specData(
+  specName: string,
+  lifetime: "ephemeral" | "infinite",
+): Data {
+  return Data.create({
+    name: "x",
+    contentType: "application/json",
+    lifetime,
+    garbageCollection: 5,
+    tags: { type: "resource", specName, modelName: "test-model" },
+    ownerDefinition: { ownerType: "model-method", ownerRef: "test-ref" },
+  });
+}
+
+Deno.test("CompositeUnifiedDataRepository.findSpecLatestForModelSync: specs of one name in different stores each read their newest version, the ephemeral store winning a spec both hold", async () => {
+  const { composite } = createCompositeRepo();
+  await composite.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("metrics", "infinite"),
+    TEST_CONTENT,
+  );
+  await composite.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("server", "infinite"),
+    TEST_CONTENT,
+  );
+  await composite.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("server", "ephemeral"),
+    TEST_CONTENT,
+  );
+
+  const read = composite.findSpecLatestForModelSync(TEST_TYPE, TEST_MODEL_ID)
+    .map((d) => [d.tags["specName"], d.lifetime, d.version])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  assertEquals(read, [
+    ["metrics", "infinite", 1],
+    ["server", "ephemeral", 1],
+  ]);
+});
+
+Deno.test("CompositeUnifiedDataRepository: a write of another spec reports the spec it replaces once, against the latest a read by name sees across both stores", async () => {
+  const { composite } = createCompositeRepo();
+  const first = await composite.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("metrics", "infinite"),
+    TEST_CONTENT,
+  );
+  assertEquals(first.replacedSpec, undefined);
+
+  const toEphemeral = await composite.save(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("server", "ephemeral"),
+    TEST_CONTENT,
+  );
+  assertEquals(toEphemeral.replacedSpec, { specName: "metrics", version: 1 });
+
+  // the persistent store's own latest is metrics; the name's is ephemeral server
+  const receipt = await composite.saveDeferred(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("metrics", "infinite"),
+    TEST_CONTENT,
+  );
+  assertEquals(receipt.replacedSpec, { specName: "server", version: 1 });
+
+  const allocated = await composite.allocateVersion(
+    TEST_TYPE,
+    TEST_MODEL_ID,
+    specData("server", "ephemeral"),
+  );
+  assertEquals(allocated.replacedSpec, undefined);
+});

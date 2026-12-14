@@ -4720,6 +4720,202 @@ Deno.test("DataQueryService: latestPerStep with a history predicate returns ever
   catalog.close();
 });
 
+interface SpecVersion {
+  spec: string;
+  step?: string;
+  lifecycle?: string;
+}
+
+function writeSpecVersions(
+  catalog: CatalogStore,
+  versions: SpecVersion[],
+  dataName = "my-data",
+): void {
+  versions.forEach(({ spec, step = "", lifecycle = "active" }, i) => {
+    catalog.upsertNewVersion(makeRow({
+      data_name: dataName,
+      version: i + 1,
+      id: `00000000-0000-1000-8000-00000000020${i}`,
+      spec_name: spec,
+      step_name: step,
+      lifecycle,
+      tags: JSON.stringify({
+        type: "resource",
+        specName: spec,
+        modelName: "ingest",
+      }),
+    }));
+  });
+}
+
+function specVersions(
+  service: DataQueryService,
+  predicate: string,
+  options?: { latestPerStep?: boolean },
+): [string, number, boolean][] {
+  return (service.querySync(predicate, options) as DataRecord[])
+    .map((r): [string, number, boolean] => [r.specName, r.version, r.isLatest])
+    .sort((a, b) => a[1] - b[1]);
+}
+
+Deno.test("DataQueryService: a pinned spec returns that spec's newest version when another spec wrote the name later", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [{ spec: "metrics" }, { spec: "server" }]);
+
+  assertEquals(specVersions(service, 'specName == "metrics"'), [
+    ["metrics", 1, false],
+  ]);
+  assertEquals(specVersions(service, 'specName == "server"'), [
+    ["server", 2, true],
+  ]);
+  assertEquals(
+    specVersions(service, 'modelName == "ingest" && specName == "metrics"'),
+    [["metrics", 1, false]],
+  );
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a pinned spec returns one version per name, the newest of that spec", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [
+    { spec: "metrics" },
+    { spec: "server" },
+    { spec: "metrics" },
+  ]);
+
+  assertEquals(specVersions(service, 'specName == "metrics"'), [
+    ["metrics", 3, true],
+  ]);
+  assertEquals(specVersions(service, 'specName == "server"'), [
+    ["server", 2, false],
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a deletion marker hides the older version of every spec of the name", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [
+    { spec: "metrics" },
+    { spec: "server" },
+    { spec: "server", lifecycle: "deleted" },
+  ]);
+
+  assertEquals(specVersions(service, 'specName == "metrics"'), []);
+  assertEquals(specVersions(service, 'specName == "server"'), [
+    ["server", 3, true],
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a predicate that does not pin one spec still reads the latest version of the name", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [{ spec: "metrics" }, { spec: "server" }]);
+
+  const latestOnly: [string, number, boolean][] = [["server", 2, true]];
+  assertEquals(specVersions(service, 'modelName == "ingest"'), latestOnly);
+  assertEquals(
+    specVersions(service, 'specName == "metrics" || specName == "server"'),
+    latestOnly,
+  );
+  assertEquals(specVersions(service, 'specName != "none"'), latestOnly);
+  assertEquals(specVersions(service, 'specName == ""'), []);
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a pinned spec with version or isLatest in the predicate reads history as before", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [
+    { spec: "metrics" },
+    { spec: "metrics" },
+    { spec: "server" },
+  ]);
+
+  assertEquals(specVersions(service, 'specName == "metrics" && version >= 0'), [
+    ["metrics", 1, false],
+    ["metrics", 2, false],
+  ]);
+  assertEquals(
+    specVersions(service, 'specName == "metrics" && isLatest == true'),
+    [],
+  );
+  catalog.close();
+});
+
+Deno.test("DataQueryService: latestPerStep with a pinned spec returns each step's newest version of that spec", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [
+    { spec: "metrics", step: "s1" },
+    { spec: "server", step: "s1" },
+    { spec: "metrics", step: "s2" },
+    { spec: "server", step: "s1" },
+  ]);
+  const perStep = { latestPerStep: true };
+
+  assertEquals(specVersions(service, 'specName == "metrics"', perStep), [
+    ["metrics", 1, false],
+    ["metrics", 3, false],
+  ]);
+  assertEquals(specVersions(service, 'specName == "server"', perStep), [
+    ["server", 4, true],
+  ]);
+
+  catalog.upsertNewVersion(makeRow({
+    version: 5,
+    id: "00000000-0000-1000-8000-000000000205",
+    spec_name: "metrics",
+  }));
+  assertEquals(specVersions(service, 'specName == "metrics"', perStep), [
+    ["metrics", 5, true],
+  ]);
+  assertEquals(specVersions(service, 'specName == "server"', perStep), [
+    ["server", 4, false],
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService: a pinned spec neither returns a pending version nor lets it replace a published one", () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [{ spec: "metrics" }, { spec: "server" }]);
+  catalog.upsert(makeRow({
+    version: 3,
+    id: "00000000-0000-1000-8000-000000000203",
+    spec_name: "metrics",
+    is_latest: 0,
+    is_pending: 1,
+    pending_pid: 4242,
+  }));
+
+  assertEquals(specVersions(service, 'specName == "metrics"'), [
+    ["metrics", 1, false],
+  ]);
+  catalog.close();
+});
+
+Deno.test("DataQueryService.queryPage: a sorted, limited page with a pinned spec holds that spec's newest version of each name", async () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  writeSpecVersions(catalog, [{ spec: "metrics" }, { spec: "server" }], "a");
+  writeSpecVersions(catalog, [{ spec: "server" }, { spec: "metrics" }], "b");
+  writeSpecVersions(catalog, [{ spec: "server" }], "c");
+
+  const page = await service.queryPage('specName == "metrics"', {
+    sort: createQuerySort("createdAt", "asc"),
+    limit: 5,
+  });
+  assertEquals(
+    (page.results as DataRecord[]).map((r) => `${r.name}@${r.version}`).sort(),
+    ["a@1", "b@2"],
+  );
+  catalog.close();
+});
+
 Deno.test("DataQueryService.latestDataNamesForSpec: lists a name once when several steps wrote it", () => {
   using t = setupTest();
   const { catalog, service } = t;

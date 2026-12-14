@@ -138,6 +138,136 @@ Deno.test("property: upsertNewVersion in any promotion order matches computeLate
   }
 });
 
+function pinnedSpecVersions(
+  store: CatalogStore,
+  dir: string,
+  specName: string,
+  latestPerStep: boolean,
+): number[] {
+  const service = new DataQueryService(
+    store,
+    new FileSystemUnifiedDataRepository(dir, undefined, store),
+  );
+  return (service.querySync(`specName == ${JSON.stringify(specName)}`, {
+    select: "version",
+    latestPerStep,
+  }) as number[]).sort((a, b) => a - b);
+}
+
+function flaggedVersions(
+  rows: CatalogRow[],
+  flag: "is_latest" | "is_step_latest",
+  specName: string,
+): number[] {
+  return rows
+    .filter((r) => r[flag] === 1 && r.spec_name === specName)
+    .map((r) => r.version)
+    .sort((a, b) => a - b);
+}
+
+Deno.test("property: on a name whose versions share one spec, a pinned spec reads the rows the latest flags mark", () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-spec-latest-property-" });
+  try {
+    fc.assert(
+      fc.property(arbWritesInOrder, ([steps, order]) => {
+        const store = new CatalogStore(
+          join(dir, `${crypto.randomUUID()}.db`),
+        );
+        try {
+          store.markPopulated();
+          for (const version of order) {
+            store.upsertNewVersion(makeRow(version, steps[version - 1]));
+          }
+          const rows = [...store.iterate()];
+          assertEquals(
+            pinnedSpecVersions(store, dir, "result", false),
+            flaggedVersions(rows, "is_latest", "result"),
+          );
+          assertEquals(
+            pinnedSpecVersions(store, dir, "result", true),
+            flaggedVersions(rows, "is_step_latest", "result"),
+          );
+        } finally {
+          store.close();
+        }
+      }),
+    );
+  } finally {
+    try {
+      Deno.removeSync(dir, { recursive: true });
+    } catch {
+      // Windows can report EBUSY before SQLite handles are released.
+    }
+  }
+});
+
+const SPECS = ["a", "b", "c"] as const;
+
+const arbSpecWrites = fc.array(
+  fc.record({
+    step: fc.constantFrom("", "s1", "s2"),
+    spec: fc.constantFrom(...SPECS),
+    deleted: fc.oneof(
+      { weight: 4, arbitrary: fc.constant(false) },
+      { weight: 1, arbitrary: fc.constant(true) },
+    ),
+  }),
+  { minLength: 1, maxLength: 10 },
+);
+
+Deno.test("property: a pinned spec reads the rows the latest flags would mark if each spec were its own name, and never fewer than they mark now", () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-spec-latest-property-" });
+  try {
+    fc.assert(
+      fc.property(arbSpecWrites, (writes) => {
+        const store = new CatalogStore(
+          join(dir, `${crypto.randomUUID()}.db`),
+        );
+        try {
+          store.markPopulated();
+          const written = writes.map((write, i) => ({
+            ...makeRow(i + 1, write.step),
+            spec_name: write.spec,
+            lifecycle: write.deleted ? "deleted" : "active",
+          }));
+          for (const row of written) store.upsertNewVersion({ ...row });
+          const stored = [...store.iterate()];
+
+          for (const spec of SPECS) {
+            // a deletion marker ends the history of every spec of its name
+            const alone = written
+              .filter((r) => r.spec_name === spec || r.lifecycle === "deleted")
+              .map((r) => ({ ...r }));
+            computeLatestFlags(alone);
+
+            const latest = pinnedSpecVersions(store, dir, spec, false);
+            const perStep = pinnedSpecVersions(store, dir, spec, true);
+            assertEquals(latest, flaggedVersions(alone, "is_latest", spec));
+            assertEquals(
+              perStep,
+              flaggedVersions(alone, "is_step_latest", spec),
+            );
+            for (const v of flaggedVersions(stored, "is_latest", spec)) {
+              assert(latest.includes(v), `latest lost v${v} of ${spec}`);
+            }
+            for (const v of flaggedVersions(stored, "is_step_latest", spec)) {
+              assert(perStep.includes(v), `per step lost v${v} of ${spec}`);
+            }
+          }
+        } finally {
+          store.close();
+        }
+      }),
+    );
+  } finally {
+    try {
+      Deno.removeSync(dir, { recursive: true });
+    } catch {
+      // Windows can report EBUSY before SQLite handles are released.
+    }
+  }
+});
+
 const arbPromotionsAndRemovals = arbStepNames.chain((steps) =>
   fc.tuple(
     fc.constant(steps),

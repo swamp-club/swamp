@@ -291,6 +291,7 @@ function createMockDataRepo(): UnifiedDataRepository {
     getContentSync: () => null,
     getStoredContentSync: () => null,
     findAllForModelSync: () => [],
+    findSpecLatestForModelSync: () => [],
     findAllGlobalSync: () => [],
     findByTaggedName: () => Promise.resolve([]),
     rename: () => {

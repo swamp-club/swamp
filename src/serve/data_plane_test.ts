@@ -2590,3 +2590,67 @@ Deno.test("DataPlane: a content reference from a behavior other than command/she
     assertEquals(h.plane.openWriterCount, 0);
   });
 });
+
+Deno.test("DataPlane: the spec-change warning a write raises returns on the response that commits it, for a resource and a file", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-data-plane-test" });
+  try {
+    const { repo } = createInMemoryRepo(dir);
+    const replacedSpec = { specName: "earlier", version: 1 };
+    const save = repo.save.bind(repo);
+    repo.save = (async (...args: Parameters<typeof repo.save>) => ({
+      ...(await save(...args)),
+      replacedSpec,
+    })) as typeof repo.save;
+    const allocate = repo.allocateVersion.bind(repo);
+    repo.allocateVersion = (async (
+      ...args: Parameters<typeof repo.allocateVersion>
+    ) => ({
+      ...(await allocate(...args)),
+      replacedSpec,
+    })) as typeof repo.allocateVersion;
+
+    await withHarness(async (h) => {
+      h.dispatches.register(activeDispatch());
+
+      const resource = await h.plane.handle(
+        request("/data/resource", {
+          method: "POST",
+          body: JSON.stringify({
+            specName: "result",
+            name: "x",
+            data: { value: "x" },
+          }),
+        }),
+      );
+      assertEquals(resource?.status, 200);
+      const [warning] = (await resource!.json()).specChangeWarnings;
+      assertStringIncludes(warning, "version 1 of spec 'earlier'");
+      assertStringIncludes(warning, "this write of spec 'result'");
+
+      const open = await h.plane.handle(
+        request("/data/writers", {
+          method: "POST",
+          body: JSON.stringify({ specName: "log", name: "y" }),
+        }),
+      );
+      const { writerId } = await open!.json();
+      const content = await h.plane.handle(
+        request(`/data/writers/${writerId}/content`, {
+          method: "POST",
+          body: "streamed payload",
+        }),
+      );
+      assertEquals(content?.status, 200);
+      const [fileWarning] = (await content!.json()).specChangeWarnings;
+      assertStringIncludes(fileWarning, "this write of spec 'log'");
+    }, { repo });
+  } finally {
+    if (Deno.build.os === "windows") {
+      // Best-effort: EBUSY can fire when V8 hasn't GC'd native
+      // sqlite handles yet. Temp dir is ephemeral, OS reclaims.
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+});

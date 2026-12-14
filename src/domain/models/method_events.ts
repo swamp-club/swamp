@@ -57,6 +57,14 @@ export type MethodExecutionEvent =
     message: string;
   }
   | {
+    /**
+     * the write made a data name's latest version another spec than its
+     * previous latest; reads by spec still find the earlier one
+     */
+    type: "data_spec_change_warning";
+    message: string;
+  }
+  | {
     /** a tag source set a key the writer stamps itself, so its value was dropped */
     type: "stamped_tag_ignored";
     message: string;

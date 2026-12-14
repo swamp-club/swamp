@@ -38,6 +38,8 @@ import {
   MAX_OPEN_SNAPSHOTS,
   PENDING_ROWS_SQL,
   type RenameForwardRow,
+  SPEC_LATEST_ROWS,
+  SPEC_STEP_LATEST_ROWS,
 } from "./catalog_store.ts";
 import { computeLatestFlags } from "../../domain/data/data_query_service.ts";
 import { SharedDatastoreWriteTracker } from "./shared_datastore_write_tracker.ts";
@@ -3202,6 +3204,33 @@ Deno.test("CatalogStore: clearing an earlier version's flags seeks the flagged r
     );
     assertStringIncludes(plans[0], "idx_catalog_is_latest");
     assertStringIncludes(plans[1], "idx_catalog_group_step_latest_version");
+  } finally {
+    store.close();
+  }
+});
+
+Deno.test("CatalogStore: the spec-latest filters seek a row's newer versions by primary key, so a read by spec never scans the catalog once per row", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  try {
+    for (let version = 1; version <= 200; version++) {
+      store.upsertNewVersion(
+        makeRow({ version, spec_name: version % 2 ? "metrics" : "server" }),
+      );
+    }
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    for (const filter of [SPEC_LATEST_ROWS, SPEC_STEP_LATEST_ROWS]) {
+      const plan = (db.prepare(
+        `EXPLAIN QUERY PLAN SELECT * FROM catalog WHERE spec_name = ? AND ${filter}`,
+      ).all("metrics") as { detail: string }[]).map((row) => row.detail);
+      const newer = plan.filter((detail) => detail.includes("newer"));
+      assertEquals(newer.length, 1, plan.join(" | "));
+      assertStringIncludes(newer[0], "SEARCH newer USING");
+      assertStringIncludes(
+        newer[0],
+        "namespace=? AND type_normalized=? AND model_id=? AND data_name=? AND version>?",
+      );
+    }
   } finally {
     store.close();
   }

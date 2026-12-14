@@ -1035,6 +1035,7 @@ the CEL AST and pushes them into SQL WHERE clauses:
 | --------------------------- | ---------------------- | -------------------------------------------------------- |
 | implicit `isLatest == true` | `WHERE is_latest = 1`  | When the predicate doesn't reference `version` or `isLatest` |
 | implicit, with `latestPerStep` | `WHERE is_step_latest = 1` | `findBySpec`/`findByTag` only; no CEL `isLatest` term |
+| implicit, with `specName == "<literal>"` | `SPEC_LATEST_ROWS` (`SPEC_STEP_LATEST_ROWS` with `latestPerStep`) | Spec-latest: a row no newer version of its own spec, nor a newer deletion or rename marker, replaced; replaces the `is_latest` clause when the predicate doesn't reference `version` or `isLatest` |
 | `modelName == "<literal>"`  | `WHERE model_name = ?` | Top-level AND conjuncts only; `behaviorName` pushes down the same way |
 | `model("<literal>")` | `WHERE type_normalized = ? AND model_id = ?` | Top-level AND conjuncts only, with the resolved definition; `behavior("<literal>")` pushes down the same way |
 | `specName == "<literal>"`   | `WHERE spec_name = ?`  | Top-level AND conjuncts only                             |
@@ -1052,6 +1053,16 @@ All other predicates stay CEL-only and run per row on the narrowed set: OR
 expressions, comparisons, tag filters, `attributes` references, and complex
 expressions. Future versions may push down more patterns (tag equality via
 `json_extract`, comparisons on indexed columns).
+
+A data name's versions may carry several specs, and `isLatest` stays the
+name-wide flag, so a spec-latest row of an overwritten spec carries
+`isLatest: false`. Every read that names a spec takes the rule: `data query`,
+`readModelData`/`queryData`, `data.findBySpec`, serve and MCP queries, and the
+CEL `model.<def>.resource|file.<spec>.<name>` map, which the repositories build
+with `findSpecLatestForModelSync` (the name-wide latest from disk, plus each
+older spec's newest version from the catalog, confirmed on disk). Reads by name
+(`data.latest`, `data get`, `data list`) and the spec-name hints stay name-wide.
+Retention still counts versions per name.
 
 SQL pushdown must return a superset of matching rows. CEL can only narrow,
 never widen. If a translation is uncertain, the conjunct stays

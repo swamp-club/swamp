@@ -34,6 +34,11 @@ included. Unlike `data get --json` it has no `ownerDefinition`,
 `garbageCollection`, `checksum`, `contentPath`, or `contentEncoding`. With
 `--select`, a match whose projection fails prints `null`.
 
+A query matches each item's latest version unless the predicate names `version`
+or `isLatest`. A predicate with `specName == "<spec>"` matches each item's
+newest version of that spec instead, so an item a later run wrote under another
+spec still matches, with `isLatest: false`. A delete ends every spec's history.
+
 ## List Behavior Data
 
 View all data items for a behavior, grouped by tag type. Shortcut for

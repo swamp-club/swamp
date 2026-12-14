@@ -842,3 +842,40 @@ Deno.test("save: after a delete marker a name may be written as another kind (sw
   );
   assertEquals(version, 3);
 });
+
+function specData(specName: string): Data {
+  return Data.create({
+    name: "x",
+    contentType: "application/json",
+    lifetime: "infinite",
+    garbageCollection: 5,
+    tags: { type: "resource", specName, modelName: "test-model" },
+    ownerDefinition: { ownerType: "model-method", ownerRef: "test-ref" },
+  });
+}
+
+Deno.test("InMemoryUnifiedDataRepository.findSpecLatestForModelSync: each spec of a name reads its newest version, until a deletion marker", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  const type = ModelType.create("test/type");
+  const content = new TextEncoder().encode("{}");
+  const specVersions = () =>
+    repo.findSpecLatestForModelSync(type, "m").map((d) => [
+      d.version,
+      d.tags["specName"],
+    ]).sort((a, b) => Number(a[0]) - Number(b[0]));
+
+  await repo.save(type, "m", specData("metrics"), content);
+  await repo.save(type, "m", specData("metrics"), content);
+  await repo.save(type, "m", specData("server"), content);
+  assertEquals(specVersions(), [[2, "metrics"], [3, "server"]]);
+
+  const server = (await repo.findByName(type, "m", "x"))!;
+  await repo.save(
+    type,
+    "m",
+    server.withDeletionMarker({ version: 4 }),
+    content,
+  );
+  await repo.save(type, "m", specData("server"), content);
+  assertEquals(specVersions(), [[5, "server"]]);
+});

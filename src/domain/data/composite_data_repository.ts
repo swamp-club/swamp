@@ -18,7 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { Data } from "./data.ts";
-import { assertKindContinues } from "./data_kind.ts";
+import {
+  assertKindContinues,
+  type ReplacedSpec,
+  specChangeOf,
+} from "./data_kind.ts";
 import { dataNamesOf } from "./content_ref_pins.ts";
 import type { DataId } from "./data_id.ts";
 import type { ModelType, ModelTypeInput } from "../models/model_type.ts";
@@ -92,6 +96,26 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     );
   }
 
+  /**
+   * against the latest a read by name sees, the ephemeral store's when it
+   * holds the name, so a write warns once whichever store it lands in
+   */
+  private async specChangeAcrossStores(
+    type: ModelType,
+    modelId: string,
+    data: Data,
+  ): Promise<ReplacedSpec | undefined> {
+    for (const repo of [this.ephemeral, this.persistent]) {
+      const version = repo.getLatestVersionSync(type, modelId, data.name);
+      if (version === null) continue;
+      return specChangeOf(
+        await repo.findByName(type, modelId, data.name, version),
+        data,
+      );
+    }
+    return undefined;
+  }
+
   private recordDeferredIssuer(
     repo: UnifiedDataRepository,
     type: ModelType,
@@ -134,9 +158,16 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     modelId: string,
     data: Data,
     content: Uint8Array,
-  ): Promise<{ version: number }> {
+  ): Promise<{ version: number; replacedSpec?: ReplacedSpec }> {
     await this.assertKindAcrossStores(type, modelId, data);
-    return await this.routeWrite(data).save(type, modelId, data, content);
+    const replacedSpec = await this.specChangeAcrossStores(
+      type,
+      modelId,
+      data,
+    );
+    const { replacedSpec: _inner, ...saved } = await this.routeWrite(data)
+      .save(type, modelId, data, content);
+    return { ...saved, ...(replacedSpec ? { replacedSpec } : {}) };
   }
 
   append(
@@ -162,11 +193,22 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
       priorVersions: number[];
       durable?: boolean;
       syncContent?: (file: Deno.FsFile, temp?: string) => Promise<void>;
+      replacedSpec?: ReplacedSpec;
     }
   > {
     await this.assertKindAcrossStores(type, modelId, data);
+    const replacedSpec = await this.specChangeAcrossStores(
+      type,
+      modelId,
+      data,
+    );
     const repo = this.routeWrite(data);
-    const allocated = await repo.allocateVersion(type, modelId, data, options);
+    const { replacedSpec: _inner, ...allocated } = await repo.allocateVersion(
+      type,
+      modelId,
+      data,
+      options,
+    );
     if (options?.deferred) {
       this.recordDeferredIssuer(
         repo,
@@ -176,7 +218,7 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
         allocated.version,
       );
     }
-    return allocated;
+    return { ...allocated, ...(replacedSpec ? { replacedSpec } : {}) };
   }
 
   finalizeVersion(
@@ -674,6 +716,25 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     return merged;
   }
 
+  findSpecLatestForModelSync(type: ModelType, modelId: string): Data[] {
+    // the stores number versions apart, so a spec the ephemeral store holds
+    // wins, as findAllForModelSync prefers it for a name
+    const key = (data: Data) => `${data.name}\0${data.tags["specName"] ?? ""}`;
+    const merged = this.ephemeral.findSpecLatestForModelSync(type, modelId);
+    const seen = new Set(merged.map(key));
+    const ephemeralNames = new Set(merged.map((data) => data.name));
+    for (
+      const data of this.persistent.findSpecLatestForModelSync(type, modelId)
+    ) {
+      if (seen.has(key(data))) continue;
+      // a version without a spec stands for the name, which the ephemeral
+      // store already supplies
+      if (ephemeralNames.has(data.name) && !data.tags["specName"]) continue;
+      merged.push(data);
+    }
+    return merged;
+  }
+
   findAllGlobalSync(options?: FindAllGlobalOptions): Array<
     { data: Data; modelType: ModelType; modelId: string }
   > {
@@ -705,8 +766,18 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     content: Uint8Array,
   ): Promise<DeferredWriteReceipt> {
     await this.assertKindAcrossStores(type, modelId, data);
+    const replacedSpec = await this.specChangeAcrossStores(
+      type,
+      modelId,
+      data,
+    );
     const repo = this.routeWrite(data);
-    const receipt = await repo.saveDeferred(type, modelId, data, content);
+    const { replacedSpec: _inner, ...receipt } = await repo.saveDeferred(
+      type,
+      modelId,
+      data,
+      content,
+    );
     this.recordDeferredIssuer(
       repo,
       receipt.type,
@@ -714,7 +785,7 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
       receipt.dataName,
       receipt.version,
     );
-    return receipt;
+    return { ...receipt, ...(replacedSpec ? { replacedSpec } : {}) };
   }
 
   async finalizeVersionDeferred(

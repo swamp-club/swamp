@@ -635,7 +635,7 @@ export class ModelResolver {
           const allCoords = coordsMap.get(defName) ?? [];
 
           for (const { modelType: mt, modelId: mid } of allCoords) {
-            const items = dataRepo.findAllForModelSync(mt, mid);
+            const items = dataRepo.findSpecLatestForModelSync(mt, mid);
             populateFromItems(
               items,
               result,
@@ -655,6 +655,7 @@ export class ModelResolver {
             if (!orphanData) {
               orphanData = dataRepo.findAllGlobalSync();
             }
+            const owners = new Map<string, ModelCoordinates>();
             for (
               const { data, modelType: mt, modelId: mid } of orphanData
             ) {
@@ -664,8 +665,16 @@ export class ModelResolver {
               ) {
                 continue;
               }
+              owners.set(`${mt.normalized}\0${mid}`, {
+                modelType: mt,
+                modelId: mid,
+              });
+            }
+            for (const { modelType: mt, modelId: mid } of owners.values()) {
               populateFromItems(
-                [data],
+                dataRepo.findSpecLatestForModelSync(mt, mid).filter((data) =>
+                  !data.isRenamed && data.tags["modelName"] === defName
+                ),
                 result,
                 dataRepo,
                 boundDataToRecord,

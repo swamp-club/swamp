@@ -157,13 +157,23 @@ Data is validated against the resource's Zod schema (warns on mismatch, doesn't
 throw). The `instanceName` you pass here is used in CEL:
 `model.<defName>.resource.<specName>.<instanceName>.attributes.<field>`.
 
-**Instance name uniqueness:** Instance names map directly to storage paths on
-disk. If two different specs use the same instance name (e.g.,
-`writeResource("summary", "bixu", ...)` and
-`writeResource("repo", "bixu", ...)`), the second write overwrites the first.
-When a behavior has multiple resource specs, prefix instance names with the spec
-name or use another strategy to ensure uniqueness across all specs within a
-method execution.
+**Instance names across specs:** Data is stored by instance name, so two specs
+that write one name (e.g. `writeResource("summary", "bixu", ...)` and
+`writeResource("repo", "bixu", ...)`) share one version history:
+
+- Within one method execution the second write is refused.
+- In a later execution it is written, with a `data_spec_change_warning` in the
+  run output on every such write.
+- A read by name (`data.latest`, `swamp data get`, `swamp data list`) returns
+  the newest version of any spec, here `repo`.
+- A read by spec (`specName == "summary"` in a query, `readModelData` or
+  `queryData` with a spec, `data.findBySpec`,
+  `model.<def>.resource.summary.bixu`) returns the newest `summary` version.
+- Retention still counts versions per name, so later writes of one spec can
+  remove another spec's only version. Deleting the name ends every spec's
+  history.
+
+Give each spec its own instance names to avoid all of this.
 
 **Portable instance names:** Because instance names become directory names, keep
 them valid on Windows too: no `< > : " | ? *` or control characters, no reserved
@@ -172,11 +182,11 @@ about such a name on Linux and macOS and refuses one with a forbidden character
 on Windows. Join parts with `-`, not `:` (e.g. `owner-repo-branches`).
 
 ```typescript
-// Wrong — "bixu" collides across specs on disk
+// Avoid — "bixu" holds both specs' versions
 await context.writeResource("summary", "bixu", summaryData);
-await context.writeResource("repo", "bixu", repoData); // overwrites!
+await context.writeResource("repo", "bixu", repoData); // refused in one run; warns in a later one
 
-// Correct — prefix ensures unique storage paths
+// Correct — a prefix gives each spec its own names
 await context.writeResource("summary", `summary-${user}`, summaryData);
 await context.writeResource("repo", `repo-${repo}`, repoData);
 ```
@@ -456,7 +466,8 @@ const subnets = await context.queryData!(
   `(predicate: string, select?: string) => Promise<DataRecord[] | unknown[]>`
 - Same predicate language as `swamp data query` (see
   [data reference](../../../data/reference.md#query-data)). Latest versions
-  only, unless the predicate mentions `version` or `isLatest`.
+  only, unless the predicate mentions `version` or `isLatest`; with
+  `specName == "<spec>"` each name's newest version of that spec.
 - Without `select` it returns `DataRecord[]`; with `select` it returns the
   projected values.
 
