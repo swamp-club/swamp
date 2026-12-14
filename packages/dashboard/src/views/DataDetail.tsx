@@ -30,6 +30,7 @@ import {
   SkeletonText,
 } from "../components/Skeleton.tsx";
 import { useDocumentTitle } from "../hooks/useDocumentTitle.ts";
+import { currentBackTarget } from "../hooks/back_target.ts";
 import type { DetailView, RouteState } from "../routes.ts";
 import {
   contentBytes,
@@ -51,6 +52,9 @@ import {
   type VersionInfo,
 } from "./data_target.ts";
 import { reportDataName } from "./report_name.ts";
+import { StaleNotice } from "./StaleNotice.tsx";
+import { LoadingProgress } from "./LoadingProgress.tsx";
+import { type StaleNoticeText, staleNoticeText } from "./stale_notice.ts";
 import { loadState } from "../client/load_state.ts";
 import { BEHAVIORS_LABEL } from "../lib/behavior_labels.ts";
 import {
@@ -128,6 +132,15 @@ function DataItemPage(
   );
   const latest = latestVersion(versions);
   const isReport = item?.tags.type === "report";
+  const stale = version !== undefined && latest !== null && latest > version;
+  const latestReq = useRequest("data.get", {
+    modelIdOrName: modelName,
+    dataName,
+    includeContent: false,
+  }, { enabled: stale && isReport });
+  const latestItem = latestReq.error
+    ? null
+    : extractObject<DataItem>(latestReq.data);
 
   return (
     <ItemPage
@@ -168,9 +181,17 @@ function DataItemPage(
       onRetry={itemReq.refetch}
       item={item}
       json={json}
-      stale={version !== undefined && latest !== null && latest > version
+      stale={stale && item
         ? {
-          latest,
+          text: staleNoticeText(
+            isReport ? item.tags.reportName : undefined,
+            { version: item.version, methodName: item.tags.methodName },
+            latest,
+            latestItem && {
+              version: latestItem.version,
+              methodName: latestItem.tags.methodName,
+            },
+          ),
           to: {
             view: "models",
             detail: { kind: "data", modelName, dataName },
@@ -381,6 +402,9 @@ function RunReportPage(
         historyReq.refetch();
         mdReq.refetch();
       }}
+      loadingSubject={run
+        ? "the finished run's saved report"
+        : "the run and its saved report"}
       item={item}
       json={json}
     />
@@ -449,9 +473,11 @@ interface ItemPageProps {
   error: PageError | null;
   errorLinks: ReactNode;
   onRetry: () => void;
+  /** what the page is fetching, for the notice a slow read shows */
+  loadingSubject?: string;
   item: DataItem | null;
   json: DataItem | null;
-  stale?: { latest: number; to: RouteState };
+  stale?: { text: StaleNoticeText; to: RouteState };
   versions?: {
     list: VersionInfo[];
     current?: number;
@@ -466,6 +492,12 @@ interface ItemPageProps {
 
 function ItemPage(props: ItemPageProps) {
   const { title, kindLabel, item, error, loading } = props;
+  // a retry remounts the progress notice, so its elapsed time starts again
+  const [attempt, setAttempt] = useState(0);
+  const retry = () => {
+    setAttempt((n) => n + 1);
+    props.onRetry();
+  };
   useDocumentTitle(
     props.embedded ? null : documentTitle(title, props.context),
   );
@@ -490,7 +522,7 @@ function ItemPage(props: ItemPageProps) {
                   className="back-button"
                   onClick={props.onBack}
                 >
-                  &larr; Back
+                  &larr; {currentBackTarget(props.link.detail).label}
                 </button>
                 <h1 className="item-title">{title}</h1>
                 <span className="cron-badge">{kindLabel}</span>
@@ -509,10 +541,15 @@ function ItemPage(props: ItemPageProps) {
         )}
 
       {props.stale && item && (
-        <div className="notice notice-warning">
-          Viewing v{item.version} · latest is v{props.stale.latest}{" "}
-          <RouteLink to={props.stale.to}>View latest &rarr;</RouteLink>
-        </div>
+        <StaleNotice text={props.stale.text} to={props.stale.to} />
+      )}
+
+      {loading && !item && !error && (
+        <LoadingProgress
+          key={attempt}
+          subject={props.loadingSubject ?? `the saved ${kindLabel}`}
+          onRetry={retry}
+        />
       )}
 
       {loading && !item && !error && (
