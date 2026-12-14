@@ -1964,3 +1964,56 @@ Deno.test("processSecondaryExport: an attached lifecycle declaring triggers is r
     }
   }
 });
+
+Deno.test("processSecondaryExport: an attached lifecycle's trigger on any type it attaches to is checked for loops", () => {
+  const first = `@test/trigger-first-${crypto.randomUUID().slice(0, 8)}`;
+  const second = `@test/trigger-second-${crypto.randomUUID().slice(0, 8)}`;
+  registerTestModel(first, { escalate: true });
+  registerTestModel(second, { escalate: true });
+  try {
+    const result = {
+      loaded: [] as string[],
+      extended: [] as string[],
+      failed: [] as { file: string; error: string }[],
+    };
+    withMockedEnv(
+      { [LIFECYCLE_TRIGGERS_GATE_VARIABLE]: "1" },
+      () =>
+        modelKindAdapter.processSecondaryExport!(
+          "extensions/models/loop.ts",
+          {
+            type: [first, second],
+            lifecycle: {
+              states: ["review", "escalated"],
+              transitions: {
+                escalate: { from: ["review"], to: "escalated" },
+              },
+              triggers: [{
+                on: {
+                  transition: {
+                    type: second,
+                    to: "escalated",
+                    target: "${{ self.name }}",
+                  },
+                },
+                in: ["review"],
+                run: "escalate",
+              }],
+            },
+          },
+          result,
+          localContributor("/repo/extensions/models/loop.ts"),
+        ),
+    );
+    for (const type of [first, second]) {
+      const resolved = resolveLifecycle(modelRegistry.get(type)!);
+      if (resolved === undefined || !isInvalidLifecycle(resolved)) {
+        throw new Error(`${type}: not refused`);
+      }
+      assertStringIncludes(resolved.invalid, "would fire it again");
+    }
+  } finally {
+    modelRegistry.invalidateType(first);
+    modelRegistry.invalidateType(second);
+  }
+});

@@ -758,6 +758,7 @@ function assertLifecycleDeclarable(model: ModelDefinition): void {
   const issues = validateLifecycle(model.lifecycle, {
     timersEnabled: isLifecycleTimersEnabled((name) => Deno.env.get(name)),
     triggersEnabled: isLifecycleTriggersEnabled((name) => Deno.env.get(name)),
+    ownTypes: [key],
   });
   if (issues.length > 0) {
     throw new UserError(

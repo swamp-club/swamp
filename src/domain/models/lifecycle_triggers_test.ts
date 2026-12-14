@@ -260,3 +260,121 @@ Deno.test("register: a type declaring triggers is refused naming the flag unless
     modelRegistry.invalidateType(type);
   }
 });
+
+const SELF = "@acme/release";
+
+function selfTrigger(to: string, run: string) {
+  return {
+    on: {
+      transition: {
+        type: SELF,
+        to,
+        target: "${{ self.globalArguments.next }}",
+      },
+    },
+    run,
+  };
+}
+
+Deno.test("validateLifecycle: a trigger on a type the lifecycle applies to is checked for the loops a same-type trigger is", () => {
+  const options = { triggersEnabled: true, ownTypes: [SELF] };
+  const keeps = release([selfTrigger("approved", "approve")]);
+  assertEquals(
+    validateLifecycle(keeps, options).map((i) => i.code),
+    ["trigger_keeps_state"],
+  );
+  // without ownTypes it is another type's trigger, so the loop is not visible
+  assertEquals(codes(keeps), []);
+  assertEquals(
+    validateLifecycle(release([selfTrigger("approved", "ship")]), options),
+    [],
+  );
+  assertEquals(
+    validateLifecycle(release([selfTrigger("missing", "ship")]), options)
+      .map((i) => i.code),
+    ["trigger_state_unknown"],
+  );
+  const cycle = LifecycleDefinitionSchema.parse({
+    states: ["a", "b", "c"],
+    transitions: {
+      forward: { from: ["a"], to: "b" },
+      back: { from: ["b"], to: "a" },
+      finish: { from: ["b"], to: "c" },
+    },
+    triggers: [selfTrigger("a", "forward"), selfTrigger("b", "back")],
+  });
+  assertEquals(
+    validateLifecycle(cycle, options).map((i) => i.code),
+    ["trigger_cycle"],
+  );
+});
+
+Deno.test("validateLifecycle: triggers that differ only in the order of in or of their keys are duplicates", () => {
+  const scheduled = {
+    on: { schedule: "0 9 * * 1" },
+    in: ["review", "approved"],
+    run: "note",
+  };
+  assertEquals(
+    codes(release([scheduled, { ...scheduled, in: ["approved", "review"] }])),
+    ["duplicate_trigger"],
+  );
+  const lifecycle = release([]);
+  const a: LifecycleTrigger = {
+    on: {
+      transition: {
+        to: "shipped",
+        type: "@acme/release",
+        target: "${{ self.name }}",
+      },
+    },
+    run: "ship",
+  };
+  const b: LifecycleTrigger = {
+    on: {
+      transition: {
+        target: "${{ self.name }}",
+        type: "@acme/release",
+        to: "shipped",
+      },
+    },
+    run: "ship",
+  };
+  assertEquals(
+    validateLifecycle({ ...lifecycle, triggers: [a, b] }, {
+      triggersEnabled: true,
+    }).map((i) => i.code),
+    ["duplicate_trigger"],
+  );
+});
+
+Deno.test("register: an own lifecycle's trigger on its own type is refused when it loops", () => {
+  const type = typeName();
+  try {
+    const error = assertThrows(
+      () =>
+        withMockedEnv(
+          { [LIFECYCLE_TRIGGERS_GATE_VARIABLE]: "1" },
+          () =>
+            modelRegistry.register(model(
+              type,
+              release([{
+                on: {
+                  transition: {
+                    type,
+                    to: "approved",
+                    target: "${{ self.name }}",
+                  },
+                },
+                run: "approve",
+              }]),
+            )),
+        ),
+      UserError,
+    );
+    assertEquals((error as UserError).code, "lifecycle_invalid");
+    assertStringIncludes(error.message, "would fire it again");
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});

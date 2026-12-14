@@ -26,7 +26,7 @@ import {
   type ModelDefinition,
   modelRegistry,
 } from "./model.ts";
-import type { ModelType } from "./model_type.ts";
+import { ModelType } from "./model_type.ts";
 import { parseDataDuration } from "../data/duration.ts";
 import { LIFECYCLE_TIMERS_GATE_VARIABLE } from "./lifecycle_timers_gate.ts";
 import { LIFECYCLE_TRIGGERS_GATE_VARIABLE } from "./lifecycle_triggers_gate.ts";
@@ -406,10 +406,49 @@ function isTargetExpression(target: string): boolean {
   return span !== null && parsesAsCel(span.inner.trim());
 }
 
+function normalizedTypeName(type: string): string {
+  try {
+    return ModelType.create(type).normalized;
+  } catch {
+    return type;
+  }
+}
+
+/**
+ * a transition trigger whose `type` is one this lifecycle applies to: another
+ * behavior of that type reaching `to` runs `run` on the targets, so its loops
+ * are visible here too
+ */
+function isOwnTypeTrigger(
+  trigger: LifecycleTrigger,
+  ownTypes: ReadonlySet<string>,
+): boolean {
+  return "transition" in trigger.on &&
+    trigger.on.transition.type !== undefined &&
+    ownTypes.has(normalizedTypeName(trigger.on.transition.type));
+}
+
+// fields in a fixed order and in sorted, so two triggers that fire alike match
+function triggerKey(trigger: LifecycleTrigger): string {
+  const on = "schedule" in trigger.on
+    ? [trigger.on.schedule, null, null, null]
+    : [
+      null,
+      trigger.on.transition.to,
+      trigger.on.transition.type ?? null,
+      trigger.on.transition.target ?? null,
+    ];
+  const states = trigger.in === undefined
+    ? null
+    : [...new Set(trigger.in)].sort();
+  return JSON.stringify([...on, states, trigger.run]);
+}
+
 function triggerIssues(
   lifecycle: LifecycleDefinition,
   states: ReadonlySet<string>,
   finals: ReadonlySet<string>,
+  ownTypes: ReadonlySet<string>,
 ): LifecycleIssue[] {
   const issues: LifecycleIssue[] = [];
   const seen = new Set<string>();
@@ -484,6 +523,22 @@ function triggerIssues(
             `${label}: target "${target}" must be one \${{ }} expression.`,
         });
       }
+      if (isOwnTypeTrigger(trigger, ownTypes)) {
+        const { to } = trigger.on.transition;
+        if (!states.has(to)) {
+          issues.push({
+            code: "trigger_state_unknown",
+            message: `${label}: "${to}" is not in states.`,
+          });
+        }
+        if (transition?.to === to) {
+          issues.push({
+            code: "trigger_keeps_state",
+            message:
+              `${label}: "${trigger.run}" moves its targets into "${to}", so each run would fire it again.`,
+          });
+        }
+      }
     }
     if (!sameType && trigger.in !== undefined) {
       for (const state of trigger.in) {
@@ -502,7 +557,7 @@ function triggerIssues(
         }
       }
     }
-    const key = JSON.stringify([trigger.on, trigger.in ?? null, trigger.run]);
+    const key = triggerKey(trigger);
     if (seen.has(key)) {
       issues.push({
         code: "duplicate_trigger",
@@ -511,7 +566,7 @@ function triggerIssues(
     }
     seen.add(key);
   }
-  const cycle = sameTypeTriggerCycle(lifecycle);
+  const cycle = sameTypeTriggerCycle(lifecycle, ownTypes);
   if (cycle !== undefined) {
     issues.push({
       code: "trigger_cycle",
@@ -523,16 +578,18 @@ function triggerIssues(
   return issues;
 }
 
-// an edge from a trigger's `to` to the state its `run` reaches; an edge back to
-// the same state is trigger_keeps_state, reported on its own
+// an edge from a trigger's `to` to the state its `run` reaches, for triggers
+// on this type or one it applies to; an edge back to the same state is
+// trigger_keeps_state, reported on its own
 function sameTypeTriggerCycle(
   lifecycle: LifecycleDefinition,
+  ownTypes: ReadonlySet<string>,
 ): string[] | undefined {
   const edges = new Map<string, Set<string>>();
   for (const trigger of lifecycle.triggers ?? []) {
     if (!("transition" in trigger.on)) continue;
     const { to, type } = trigger.on.transition;
-    if (type !== undefined) continue;
+    if (type !== undefined && !isOwnTypeTrigger(trigger, ownTypes)) continue;
     const reaches = transitionFor(lifecycle, trigger.run)?.to;
     if (reaches === undefined || reaches === to) continue;
     const next = edges.get(to) ?? new Set<string>();
@@ -584,7 +641,12 @@ export function statesWithNoWayOut(
 /** returns every issue found; an empty list means the lifecycle is valid */
 export function validateLifecycle(
   lifecycle: LifecycleDefinition,
-  options: { timersEnabled?: boolean; triggersEnabled?: boolean } = {},
+  options: {
+    timersEnabled?: boolean;
+    triggersEnabled?: boolean;
+    /** the types the lifecycle applies to, so a trigger on one is checked for loops */
+    ownTypes?: readonly string[];
+  } = {},
 ): LifecycleIssue[] {
   const issues: LifecycleIssue[] = [];
   const states = new Set<string>();
@@ -671,7 +733,10 @@ export function validateLifecycle(
 
   if (lifecycle.triggers !== undefined) {
     if (options.triggersEnabled) {
-      for (const issue of triggerIssues(lifecycle, states, finals)) {
+      const ownTypes = new Set(
+        (options.ownTypes ?? []).map((type) => normalizedTypeName(type)),
+      );
+      for (const issue of triggerIssues(lifecycle, states, finals, ownTypes)) {
         issues.push(issue);
       }
     } else {

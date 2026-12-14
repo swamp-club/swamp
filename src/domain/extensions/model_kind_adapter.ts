@@ -475,6 +475,7 @@ function recordLifecycleAttachment(
   contributor: ExtensionContributor,
   owner: string,
   target: ModelDefinition | undefined,
+  ownTypes: readonly string[],
   select?: LifecycleSelect,
 ): void {
   const sourcePath = contributor.sourcePath;
@@ -501,6 +502,7 @@ function recordLifecycleAttachment(
   const issues = validateLifecycle(lifecycle, {
     timersEnabled: isLifecycleTimersEnabled((name) => Deno.env.get(name)),
     triggersEnabled: isLifecycleTriggersEnabled((name) => Deno.env.get(name)),
+    ownTypes,
   });
   if (issues.length > 0) {
     refusal = `Extension "${owner}" attaches an invalid lifecycle to ` +
@@ -585,6 +587,7 @@ function attachLifecycleToTypes(
       contributor,
       owner,
       modelRegistry.get(typeKey),
+      typeKeys,
       ext.select,
     );
     if (attach !== undefined) {
@@ -1389,6 +1392,7 @@ export const modelKindAdapter: KindAdapter = {
       contributor,
       source?.lifecycleOwner ?? contributor.sourcePath,
       targetModel,
+      [typeKey],
       ext.select,
     );
 
