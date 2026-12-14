@@ -760,11 +760,12 @@ function assertLifecycleDeclarable(model: ModelDefinition): ModelDefinition {
   const key = model.type.normalized;
   const parsed = LifecycleDefinitionSchema.safeParse(model.lifecycle);
   if (!parsed.success) {
+    const problems = parsed.error.issues.map((issue) =>
+      `  - ${issue.path.join(".") || "lifecycle"}: ${issue.message}`
+    );
     throw new UserError(
       `Behavior type "${key}" declares an invalid lifecycle:\n` +
-        parsed.error.issues.map((issue) =>
-          `  - ${issue.path.join(".") || "lifecycle"}: ${issue.message}`
-        ).join("\n"),
+        problems.join("\n"),
       LIFECYCLE_ERROR_CODES.lifecycleInvalid,
     );
   }
