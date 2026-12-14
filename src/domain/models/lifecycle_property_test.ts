@@ -276,3 +276,21 @@ Deno.test("LifecycleDefinitionSchema: a lifecycle without timers gains no timers
     }),
   );
 });
+
+Deno.test("LifecycleDefinitionSchema: a lifecycle without triggers gains no triggers key and validates the same whatever the triggers flag", () => {
+  fc.assert(
+    fc.property(fc.oneof(arbLifecycle, arbAnyExplicit, arbAnyGraph), (l) => {
+      const parsed = LifecycleDefinitionSchema.parse(l);
+      assertEquals(Object.hasOwn(parsed, "triggers"), false);
+      const issues = validateLifecycle(parsed);
+      assertEquals(
+        validateLifecycle(parsed, { triggersEnabled: true }),
+        issues,
+      );
+      assertEquals(
+        validateLifecycle(parsed, { triggersEnabled: false }),
+        issues,
+      );
+    }),
+  );
+});

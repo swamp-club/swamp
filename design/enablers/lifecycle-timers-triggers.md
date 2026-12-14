@@ -19,8 +19,11 @@ Partly built, behind `SWAMP_EXPERIMENTAL_LIFECYCLE_TIMERS`. The `timers` field
 and its load checks are built: a lifecycle may declare timers, registration
 validates them, and with the flag off it refuses them with `lifecycle_invalid`
 naming the flag (`validateLifecycle`, `src/domain/models/lifecycle.ts`; the
-gate is `src/domain/models/lifecycle_timers_gate.ts`). Nothing fires yet. The
-rest is proposed. The lifecycle gate, the serve scheduler and the claim records
+gate is `src/domain/models/lifecycle_timers_gate.ts`). The `triggers` field and
+its load checks are built the same way, behind
+`SWAMP_EXPERIMENTAL_LIFECYCLE_TRIGGERS` (the gate is
+`src/domain/models/lifecycle_triggers_gate.ts`). Nothing fires yet. The rest is
+proposed. The lifecycle gate, the serve scheduler and the claim records
 it builds on are shipped. The decisions, with their reasons, are under
 [Decided](#decided).
 
@@ -268,9 +271,14 @@ triggers: [
   reaches `to`. It runs the method on the definitions of this type that an
   expression over the source behavior names, such as a global argument holding
   the related definition's name, when they are in one of the `in` states. This
-  was [decided](#decided).
-- `in` limits the states a trigger fires from. It must name states whose
-  transitions allow `run`, checked at load like a timer.
+  was [decided](#decided). The expression is its `target`, one `${{ }}`
+  expression, as a workflow step's `guard` and `forEach.in` are. Load checks
+  only that it parses; it is never evaluated at load.
+- `in` is optional. Without it, a trigger fires from the states `run` may run
+  from, with `"*"` meaning every state that is not final, so it fires only where
+  the gate would allow the method. An explicit `in` narrows that and must be a
+  subset of those states. A same-type transition trigger takes no `in`: it fires
+  in its `to`.
 
 `type describe` shows triggers with the rest of the lifecycle.
 
@@ -281,6 +289,15 @@ its own `to`, or every run would reach `to` again and fire the trigger again:
 `run` reaches the next trigger's `to`, is refused as `trigger_cycle`. Both loops
 are visible inside one lifecycle, so load refuses them rather than leaving them
 to the depth limit.
+
+Load reports every trigger issue at once, as it does for timers:
+`trigger_state_unknown`, `trigger_method_unknown`, `trigger_not_from_state`,
+`trigger_keeps_state`, `trigger_cycle`, `trigger_schedule_invalid`,
+`trigger_target_missing`, `trigger_target_invalid`, `trigger_target_unexpected`,
+`trigger_in_unexpected` and `duplicate_trigger`. With the flag off, declared
+triggers are refused as `triggers_require_flag`, naming the flag
+(`validateLifecycle`, `src/domain/models/lifecycle.ts`). The cron check is the
+one a workflow schedule uses (`src/domain/cron_expression.ts`).
 
 ### How triggers relate to workflow triggers
 
@@ -365,7 +382,8 @@ Making a slice generally available removes its flag, as lifecycles did.
 
 A swamp from before the timers slice does not refuse a lifecycle that declares
 `timers`. Its lifecycle schema drops keys it does not know, so it accepts the
-lifecycle, gates its methods, and the timers silently never exist.
+lifecycle, gates its methods, and the timers silently never exist. A swamp
+from before the triggers slice does the same with `triggers`.
 
 Serve resolves types on demand, so the timer service cannot find every type
 with timers without importing every extension. The timer service slice adds an

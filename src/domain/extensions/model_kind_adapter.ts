@@ -33,6 +33,7 @@ import {
   validateLifecycle,
 } from "../models/lifecycle.ts";
 import { isLifecycleTimersEnabled } from "../models/lifecycle_timers_gate.ts";
+import { isLifecycleTriggersEnabled } from "../models/lifecycle_triggers_gate.ts";
 import {
   type CheckDefinition,
   type CheckResult,
@@ -499,6 +500,7 @@ function recordLifecycleAttachment(
   let refusal: string | undefined;
   const issues = validateLifecycle(lifecycle, {
     timersEnabled: isLifecycleTimersEnabled((name) => Deno.env.get(name)),
+    triggersEnabled: isLifecycleTriggersEnabled((name) => Deno.env.get(name)),
   });
   if (issues.length > 0) {
     refusal = `Extension "${owner}" attaches an invalid lifecycle to ` +
