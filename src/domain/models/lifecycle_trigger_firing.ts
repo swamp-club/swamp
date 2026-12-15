@@ -1,0 +1,73 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+import { type LifecycleTrigger, triggerKey } from "./lifecycle.ts";
+import { TIMER_SKIP_REASONS } from "./lifecycle_timer.ts";
+
+/** the trigger a trigger-started run fired for */
+export const TRIGGER_TAG = "swamp.lifecycle.trigger";
+
+/** the event it fired on: a schedule slot, or the source record's version */
+export const TRIGGER_EVENT_TAG = "swamp.lifecycle.trigger.event";
+
+export const TRIGGER_DEPTH_TAG = "swamp.lifecycle.trigger.depth";
+
+/** a run past this many trigger hops is refused, as nested workflows are */
+export const MAX_TRIGGER_DEPTH = 10;
+
+export const TRIGGER_SKIP_REASONS = [
+  ...TIMER_SKIP_REASONS,
+  "claim_failed",
+  "trigger_chain_too_deep",
+  "target_missing",
+  "target_invalid",
+  "target_failed",
+] as const;
+
+export type TriggerSkipReason = typeof TRIGGER_SKIP_REASONS[number];
+
+/** stable across loads while the trigger's declaration is unchanged */
+export function triggerId(trigger: LifecycleTrigger): string {
+  // FNV-1a: a short key component, not a security boundary
+  let hash = 0x811c9dc5;
+  for (const char of triggerKey(trigger)) {
+    hash ^= char.codePointAt(0)!;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+export function triggerLabel(trigger: LifecycleTrigger): string {
+  if ("schedule" in trigger.on) {
+    return `schedule ${trigger.on.schedule} -> ${trigger.run}`;
+  }
+  const { type, to } = trigger.on.transition;
+  return `${type ?? "self"} reaching ${to} -> ${trigger.run}`;
+}
+
+export function triggerRunTags(
+  trigger: LifecycleTrigger,
+  event: string,
+  depth: number,
+): Record<string, string> {
+  return {
+    [TRIGGER_TAG]: triggerLabel(trigger),
+    [TRIGGER_EVENT_TAG]: event,
+    [TRIGGER_DEPTH_TAG]: String(depth),
+  };
+}

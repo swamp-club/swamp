@@ -31,10 +31,12 @@ import type {
 } from "../libswamp/workflows/scheduled_execution.ts";
 import {
   LIFECYCLE_TIMER_PRINCIPAL,
+  LIFECYCLE_TRIGGER_PRINCIPAL,
   SCHEDULER_PRINCIPAL,
   WEBHOOK_PRINCIPAL,
 } from "../domain/access/service_principal.ts";
 import type { TimerSkipReason } from "../domain/models/lifecycle_timer.ts";
+import type { TriggerSkipReason } from "../domain/models/lifecycle_trigger_firing.ts";
 import type { WebhookEvent, WebhookRunAuthorizer } from "./webhook.ts";
 import type { WebhookRejectionCoalescer } from "./webhook_audit_coalescer.ts";
 import type {
@@ -376,6 +378,75 @@ export function auditLifecycleTimerEvent(
       reason: event.reason,
       anchorVersion: event.anchorVersion,
       dueAt: event.dueAt,
+    },
+  });
+}
+
+export type LifecycleTriggerAuditEvent =
+  | {
+    readonly kind: "trigger_fired";
+    readonly behaviorName: string;
+    readonly trigger: string;
+    /** the schedule slot, or the source record's version */
+    readonly event: string;
+    readonly run: string;
+    readonly depth: number;
+    readonly runId?: string;
+    readonly errorCode?: string;
+  }
+  | {
+    readonly kind: "trigger_skipped";
+    readonly behaviorName: string;
+    readonly trigger: string;
+    readonly event: string;
+    readonly reason: TriggerSkipReason;
+    readonly message?: string;
+  };
+
+// stale, wrong_state, claimed and paused lose nothing; every other skip is a
+// firing that did not happen
+const TRIGGER_SKIPS_THAT_LOSE_NOTHING: ReadonlySet<TriggerSkipReason> = new Set(
+  ["stale", "wrong_state", "claimed", "paused"],
+);
+
+/** a trigger firing or skip, on the behavior, as the lifecycle trigger service */
+export function auditLifecycleTriggerEvent(
+  ctx: TriggerAuditContext,
+  event: LifecycleTriggerAuditEvent,
+): void {
+  if (event.kind === "trigger_fired") {
+    emitTriggerAuditEvent(ctx, {
+      principal: LIFECYCLE_TRIGGER_PRINCIPAL,
+      action: "behavior.lifecycle.trigger.fire",
+      outcome: event.errorCode === undefined ? "success" : "failure",
+      resourceKind: "model",
+      workflowName: event.behaviorName,
+      sourceIp: LOCAL_SOURCE_IP,
+      detail: {
+        trigger: event.trigger,
+        event: event.event,
+        run: event.run,
+        depth: event.depth,
+        runId: event.runId,
+        errorCode: event.errorCode,
+      },
+    });
+    return;
+  }
+  emitTriggerAuditEvent(ctx, {
+    principal: LIFECYCLE_TRIGGER_PRINCIPAL,
+    action: "behavior.lifecycle.trigger.skipped",
+    outcome: TRIGGER_SKIPS_THAT_LOSE_NOTHING.has(event.reason)
+      ? "success"
+      : "failure",
+    resourceKind: "model",
+    workflowName: event.behaviorName,
+    sourceIp: LOCAL_SOURCE_IP,
+    detail: {
+      trigger: event.trigger,
+      event: event.event,
+      reason: event.reason,
+      message: event.message,
     },
   });
 }

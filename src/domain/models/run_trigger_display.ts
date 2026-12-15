@@ -18,9 +18,13 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { principalToString } from "../access/principal.ts";
-import { LIFECYCLE_TIMER_PRINCIPAL } from "../access/service_principal.ts";
+import {
+  LIFECYCLE_TIMER_PRINCIPAL,
+  LIFECYCLE_TRIGGER_PRINCIPAL,
+} from "../access/service_principal.ts";
 
 const TIMER = principalToString(LIFECYCLE_TIMER_PRINCIPAL);
+const TRIGGER = principalToString(LIFECYCLE_TRIGGER_PRINCIPAL);
 
 /**
  * what started a run, for display only: the stored triggeredBy is a strict
@@ -30,5 +34,7 @@ export function runTriggerDisplay(provenance: {
   triggeredBy: string;
   initiatedBy?: string;
 }): string {
-  return provenance.initiatedBy === TIMER ? "timer" : provenance.triggeredBy;
+  if (provenance.initiatedBy === TIMER) return "timer";
+  if (provenance.initiatedBy === TRIGGER) return "trigger";
+  return provenance.triggeredBy;
 }

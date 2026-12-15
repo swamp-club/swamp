@@ -302,8 +302,8 @@ export const SERVICE_TRIGGER_DEFAULT_GRANT_ID =
 
 /**
  * a service principal may run a workflow unless a deny matches; beyond that
- * only service:lifecycle-timer may run a behavior's method, so neither implies
- * approve or signal
+ * only the lifecycle timer and trigger principals may run a behavior's method,
+ * so neither implies approve or signal
  */
 function serviceTriggerDefault(
   accessPrincipal: AccessPrincipal,

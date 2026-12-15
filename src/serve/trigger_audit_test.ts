@@ -23,6 +23,7 @@ import type { AuditEmitter } from "../domain/serve_audit/audit_emitter.ts";
 import type { AuditEvent } from "../domain/serve_audit/audit_event.ts";
 import {
   auditLifecycleTimerEvent,
+  auditLifecycleTriggerEvent,
   auditScheduledEvent,
   auditWebhookEvent,
   createScheduledRunAuthorizer,
@@ -562,4 +563,48 @@ Deno.test("auditLifecycleTimerEvent: a firing that ran and failed is a fire even
   assertEquals(csv.includes("errorCode=method_execution_failed"), true, csv);
   const cef = formatCefLine(event);
   assertEquals(cef.includes("outcome=failure"), true, cef);
+});
+
+Deno.test("auditLifecycleTriggerEvent: a firing is a behavior.lifecycle.trigger.fire as the trigger service, and a skip that loses a firing fails", () => {
+  const fired = recorder();
+  auditLifecycleTriggerEvent({ auditEmitter: fired.emitter }, {
+    kind: "trigger_fired",
+    behaviorName: "change-1",
+    trigger: "self reaching review -> approve",
+    event: "v3",
+    run: "approve",
+    depth: 2,
+    runId: "run-1",
+  });
+  assertEquals(fired.events[0].action, "behavior.lifecycle.trigger.fire");
+  assertEquals(fired.events[0].initiatedBy, "service:lifecycle-trigger");
+  assertEquals(fired.events[0].resourceKind, "model");
+  const outcomes: Record<string, string> = {};
+  for (
+    const reason of [
+      "stale",
+      "claimed",
+      "claim_failed",
+      "trigger_chain_too_deep",
+      "target_missing",
+    ] as const
+  ) {
+    const { events, emitter } = recorder();
+    auditLifecycleTriggerEvent({ auditEmitter: emitter }, {
+      kind: "trigger_skipped",
+      behaviorName: "change-1",
+      trigger: "t",
+      event: "v3",
+      reason,
+    });
+    assertEquals(events[0].action, "behavior.lifecycle.trigger.skipped");
+    outcomes[reason] = events[0].outcome;
+  }
+  assertEquals(outcomes, {
+    stale: "success",
+    claimed: "success",
+    claim_failed: "failure",
+    trigger_chain_too_deep: "failure",
+    target_missing: "failure",
+  });
 });

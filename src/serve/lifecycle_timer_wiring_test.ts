@@ -26,6 +26,7 @@ import {
   fireAsRegisteredRun,
   registryTimerTypes,
   timerFireOutcome,
+  timerFiringSubject,
 } from "./lifecycle_timer_wiring.ts";
 import { ActiveRunRegistry } from "./active_run_registry.ts";
 
@@ -182,7 +183,7 @@ Deno.test("fireAsRegisteredRun: the firing is a registered run while it runs, so
   let seen: string[] = [];
   const outcome = await fireAsRegisteredRun(
     registry,
-    DUE,
+    timerFiringSubject(DUE),
     "service:lifecycle-timer",
     new AbortController().signal,
     (signal, onEvent) => {
@@ -213,7 +214,7 @@ Deno.test("fireAsRegisteredRun: a draining registry refuses the run, which never
   let ran = false;
   const outcome = await fireAsRegisteredRun(
     registry,
-    DUE,
+    timerFiringSubject(DUE),
     "service:lifecycle-timer",
     new AbortController().signal,
     () => {
@@ -229,7 +230,7 @@ Deno.test("fireAsRegisteredRun: the service's stop signal aborts the run; before
   const stop = new AbortController();
   const outcome = await fireAsRegisteredRun(
     new ActiveRunRegistry(),
-    DUE,
+    timerFiringSubject(DUE),
     "service:lifecycle-timer",
     stop.signal,
     (signal, onEvent) => {
