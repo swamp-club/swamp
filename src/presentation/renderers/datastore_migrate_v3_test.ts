@@ -208,7 +208,7 @@ Deno.test("datastoreMigrateV3Renderer log: cut-over, revert and started say what
   });
   assertEquals(stdout, "");
   assertEquals(messages.map((m) => m.message), [
-    "Cutting over migration run-1: v2 at /repo/.swamp is frozen until v3 at /repo/.swamp-v3 is verified and switched in",
+    "Cutting over migration run-1: v2 at /repo/.swamp to v3 at /repo/.swamp-v3; once the cut-over's checks pass, v2 is frozen until v3 is verified and switched in",
     "Switched to v3 at /repo/.swamp-v3: 3 data versions and 7 other records, 1 changed since the rehearsal",
     "Writes were frozen for 61.5s",
     "To switch back: swamp datastore migrate-v3 revert --run run-1",
@@ -256,6 +256,35 @@ Deno.test("datastoreMigrateV3Renderer log: a failed verify lists 20 mismatches, 
     ),
   );
   assert(!messages.some((m) => m.message.includes("holds everything")));
+});
+
+Deno.test("datastoreMigrateV3Renderer log: a cut-over refused before its freeze never says v2 is frozen", async () => {
+  const { messages } = await logged((handlers) => {
+    handlers.started({
+      kind: "started",
+      action: "cutover",
+      runId: "run-1",
+      v2Root: "/repo/.swamp",
+      targetPath: "/repo/.swamp-v3",
+    });
+    assertThrows(
+      () =>
+        handlers.error({
+          kind: "error",
+          error: {
+            code: "migration_refused",
+            message:
+              "Migration run run-1's last rehearsal was refused; fix what it reported and run rehearse again. Nothing was changed.",
+          },
+        }),
+      UserError,
+      "Nothing was changed",
+    );
+  });
+  assertEquals(messages.map((m) => m.message), [
+    "Cutting over migration run-1: v2 at /repo/.swamp to v3 at /repo/.swamp-v3; once the cut-over's checks pass, v2 is frozen until v3 is verified and switched in",
+  ]);
+  assert(!messages.some((m) => /v2 at \S+ is frozen/.test(m.message)));
 });
 
 Deno.test("datastoreMigrateV3Renderer: an error event is a user error in both modes", () => {
