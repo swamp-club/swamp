@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { HostRecordView } from "../../domain/serve/attached_start.ts";
+import { markErrorPaths } from "../../domain/errors.ts";
 import type { HostStopReason } from "../../domain/serve/host_record.ts";
 import type { DaemonRestartOutcome } from "../../infrastructure/update/daemon_restart.ts";
 import type { AttachedEnvRead } from "./attached_env_file.ts";
@@ -31,7 +32,7 @@ import {
 } from "../../infrastructure/persistence/paths.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { inAutoupdateUnit } from "../../infrastructure/update/systemd_scheduler.ts";
-import { isNewerCalVer } from "../../domain/update/update_notification_service.ts";
+import { isNewerCalVer } from "../../domain/update/calver.ts";
 import { checkFileNotBroadlyReadable } from "../../infrastructure/security/file_security_check.ts";
 import { launchDetachedHost } from "../detached_host_process.ts";
 import {
@@ -93,12 +94,14 @@ export async function restartDetachedHost(
     );
   }
   const kept = await deps.readLaunchEnv();
+  // a host started before hosts kept one is not a failure of this update
+  if (kept.kind === "none") return "not_running";
   if (kept.kind !== "found") {
-    const why = kept.kind === "none"
-      ? `it kept no launch environment in ${deps.launchEnvPath}`
-      : `its launch environment ${kept.path} is refused: ${kept.reason}`;
-    throw new Error(
-      `The serve host (pid ${pid}) started in the background was left running, since ${why}. Restart it with swamp serve host stop, then swamp serve.`,
+    throw markErrorPaths(
+      new Error(
+        `The serve host (pid ${pid}) started in the background was left running, since its launch environment ${kept.path} is refused: ${kept.reason}. Restart it with swamp serve host stop, then swamp serve.`,
+      ),
+      [kept.path],
     );
   }
   if (!await deps.execPathPresent()) {

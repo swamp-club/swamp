@@ -76,7 +76,7 @@ export async function stopHostAndWait(
   if (expectPid !== undefined && pid !== expectPid) {
     return { kind: "changed", pid };
   }
-  // a second request would outlive this drain and stop the host that follows
+  // the draining host reads requests again only as it ends, where a second restart adds nothing
   const restarting = first.record.state === "stopping" &&
     first.record.stopReason === "restart";
   if (!(reason === "restart" && restarting)) {

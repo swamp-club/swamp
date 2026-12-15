@@ -38,7 +38,7 @@ import {
   hostLossVerdict,
 } from "../../domain/serve/host_loss.ts";
 import type { HostStopReason } from "../../domain/serve/host_record.ts";
-import { isNewerCalVer } from "../../domain/update/update_notification_service.ts";
+import { isNewerCalVer } from "../../domain/update/calver.ts";
 import {
   HostedWorkspace,
   type HostedWorkspaceRepository,
@@ -75,8 +75,7 @@ export interface AttachedStartDeps {
   readonly startDetachedHost: () => Promise<DetachedStartOutcome>;
   /** names of workspaces other than host-root whose wanted file reads active or cannot be read */
   readonly activeWorkspacesBesideRoot: () => Promise<readonly string[]>;
-  /** writes a stop request with the reason and waits for the live host's drain */
-  /** stops only the host of expectPid; another live host is reported as changed */
+  /** asks the host of expectPid to stop and waits for its drain; another live host is reported as changed */
   readonly stopHost: (
     reason: HostStopReason,
     expectPid: number,
@@ -236,7 +235,8 @@ async function* attachAndFollow(
   const hostAddress = yield* findHost(deps);
   const registered = await deps.importRepo(repoDir);
   const name = registered.name;
-  const address = `${hostAddress.replace(/\/+$/, "")}/w/${name}`;
+  const addressOn = (host: string) => `${host.replace(/\/+$/, "")}/w/${name}`;
+  let address = addressOn(hostAddress);
   yield { kind: "registered", ...registered };
 
   const lock = await deps.takeOwnerLock(name, deps.signal);
@@ -328,9 +328,12 @@ async function* attachAndFollow(
     }
     if (verdict.kind === "host-gone") {
       const lostAt = deps.now().toISOString();
-      const goneAt = yield* awaitHost(deps, held, name, hostRecord);
+      const back = yield* awaitHost(deps, held, name, hostRecord);
+      address = addressOn(back.hostAddress);
       // a draining host still reports, and the next one may report before this owner sees it back
-      freshAfter = goneAt === null ? lostAt : new Date(goneAt).toISOString();
+      freshAfter = back.goneAt === null
+        ? lostAt
+        : new Date(back.goneAt).toISOString();
       shown = null;
       continue;
     }
@@ -344,7 +347,10 @@ async function* awaitHost(
   held: Held,
   name: string,
   lost: HostRecordView,
-): AsyncGenerator<AttachedStartEvent, number | null> {
+): AsyncGenerator<
+  AttachedStartEvent,
+  { readonly goneAt: number | null; readonly hostAddress: string }
+> {
   let downSince: number | null = null;
   let announced: string | null = null;
   /** when the old host was first seen gone, after which it reports nothing */
@@ -367,8 +373,7 @@ async function* awaitHost(
     switch (verdict.kind) {
       case "back":
         yield { kind: "host-back" };
-        yield* findHost(deps);
-        return goneAt;
+        return { goneAt, hostAddress: yield* findHost(deps) };
       case "wait":
         if (announced !== verdict.why) {
           announced = verdict.why;
@@ -383,8 +388,7 @@ async function* awaitHost(
       case "restart":
         held.deaths.push(now);
         yield { kind: "host-lost", why: "died", logPath: deps.hostLogPath };
-        yield* findHost(deps, downSince);
-        return goneAt;
+        return { goneAt, hostAddress: yield* findHost(deps, downSince) };
       case "exit":
         throw hostLost(
           verdict.why,

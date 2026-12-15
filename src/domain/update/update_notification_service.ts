@@ -22,6 +22,7 @@ import type { UpdateCheckCacheRepository } from "./update_check_cache.ts";
 import { isCacheStale } from "./update_check_cache.ts";
 import type { UpdateChecker } from "./update_service.ts";
 import { isDevBuild, parseVersionFromRedirectUrl } from "./update_service.ts";
+import { isNewerCalVer } from "./calver.ts";
 import {
   getVersionAgeDays,
   isVersionStale,
@@ -39,23 +40,6 @@ export type UpdateNotification =
     currentVersion: string;
     versionAgeDays: number;
   };
-
-const CALVER = /^(\d{8})\.(\d{6})\.(\d+)-sha\./;
-
-/** by date, time and patch as numbers; a dev build, a version that is not CalVer, or two builds of one patch are never ordered */
-export function isNewerCalVer(candidate: string, than: string): boolean {
-  const parts = (version: string) => {
-    const match = isDevBuild(version) ? null : CALVER.exec(version);
-    return match === null ? null : match.slice(1).map(Number);
-  };
-  const a = parts(candidate);
-  const b = parts(than);
-  if (a === null || b === null) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return a[i] > b[i];
-  }
-  return false;
-}
 
 export class UpdateNotificationService {
   private readonly currentVersion: string;

@@ -28,7 +28,7 @@ import type {
 } from "./hosted_workspace.ts";
 import type { ObservedServeState } from "./managed_serve.ts";
 import { HOST_LOSS_WAIT_MS } from "./host_loss.ts";
-import { isNewerCalVer } from "../update/update_notification_service.ts";
+import { isNewerCalVer } from "../update/calver.ts";
 
 /** what the host last wrote of a workspace, as an attached start reads it */
 export interface ObservedWorkspace {

@@ -17,11 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import type { HostRecordView } from "../src/domain/serve/attached_start.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { UserError } from "../src/domain/errors.ts";
+import type { HostRecordView } from "../src/domain/serve/attached_start.ts";
 import { serveIdKey } from "../src/domain/serve/managed_serve.ts";
 import {
   getSwampLogger,

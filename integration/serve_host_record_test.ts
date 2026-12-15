@@ -42,6 +42,7 @@ import {
 } from "../src/domain/serve/host_record.ts";
 import type { HostRecordRead } from "../src/infrastructure/persistence/host_record_file.ts";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
+import { writeHostStopRequest } from "../src/infrastructure/persistence/host_stop_request_file.ts";
 
 interface HostDirs extends AsyncDisposable {
   readonly configDir: string;
@@ -241,4 +242,18 @@ Deno.test("host record: a launch environment that cannot be kept leaves none beh
   } finally {
     await detached.shutdown();
   }
+});
+
+Deno.test("host record: a stop asked while the host drains for a restart is recorded as the reason, and a restart alone stays a restart", async () => {
+  await using h = await hostDirs();
+  const restarted = await startHost(h, { startedBy: "detached" });
+  await restarted.shutdown("restart");
+  assertEquals(
+    recordOf(await readHostRecord(h.stateDir)).stopReason,
+    "restart",
+  );
+  const stopped = await startHost(h, { startedBy: "detached" });
+  await writeHostStopRequest(h.stateDir, "stop");
+  await stopped.shutdown("restart");
+  assertEquals(recordOf(await readHostRecord(h.stateDir)).stopReason, "stop");
 });

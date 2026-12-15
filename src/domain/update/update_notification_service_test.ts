@@ -22,10 +22,7 @@ import type {
   UpdateCheckCacheData,
   UpdateCheckCacheRepository,
 } from "./update_check_cache.ts";
-import {
-  isNewerCalVer,
-  UpdateNotificationService,
-} from "./update_notification_service.ts";
+import { UpdateNotificationService } from "./update_notification_service.ts";
 import type { UpdateChecker } from "./update_service.ts";
 import { Platform } from "./platform.ts";
 
@@ -287,26 +284,4 @@ Deno.test("backgroundCheck writes cache with current version when redirect has n
     "20260228.200442.0-sha.abc123",
   );
   assertEquals(typeof cacheRepo.written?.checkedAt, "string");
-});
-
-Deno.test("isNewerCalVer: orders CalVer versions by date, time and patch, and never orders a version that is not CalVer or two builds of one patch", () => {
-  const older = "20261201.100000.0-sha.aaa";
-  const newer = "20261214.202158.0-sha.bbb";
-  assertEquals(isNewerCalVer(newer, older), true);
-  assertEquals(isNewerCalVer(older, newer), false);
-  assertEquals(isNewerCalVer(newer, newer), false);
-  assertEquals(
-    isNewerCalVer("20261214.202158.10-sha.a", "20261214.202158.9-sha.b"),
-    true,
-  );
-  assertEquals(
-    isNewerCalVer("20261214.202158.0-sha.fff", "20261214.202158.0-sha.aaa"),
-    false,
-  );
-  for (
-    const other of ["dev", "1.0.0", "", "2026.12.01", "20991231.000000.0-sha."]
-  ) {
-    assertEquals(isNewerCalVer(other, older), false);
-    assertEquals(isNewerCalVer(newer, other), false);
-  }
 });

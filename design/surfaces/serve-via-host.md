@@ -587,7 +587,9 @@ host. The update reads it back through the private-file checks and passes it
 through the launcher's allowlist again, so a file changed since cannot add a
 variable such as `LD_PRELOAD` to the new host. With no such file, a refused
 one, or no binary at the captured path, the running host is left alone and the
-update log says why. A host that cannot write the file starts anyway, removes
+update log says why, except for a host with no such file, as one started
+before hosts kept it is, which reads as not running. A host that cannot write
+the file starts anyway, removes
 any it left before and warns in its log. The update finds the state folder from its own
 `SWAMP_HOME` and `SWAMP_CONFIG_DIR`, so a host started from a shell that set
 another `SWAMP_HOME` is not found and reads as not running.
@@ -935,7 +937,7 @@ upgrade and the update target (swamp-club#5864):
   start with the owner's own environment and the key checks of any start.
 - `hostVerdict` waits on a record stopping or stopped for a restart, and gives
   `restart` for an older idle detached host. Versions are ordered by
-  `isNewerCalVer` in `src/domain/update/update_notification_service.ts`,
+  `isNewerCalVer` in `src/domain/update/calver.ts`,
   which the update notice also uses. The write-then-wait of
   `swamp serve host stop` is `stopHostAndWait` in
   `src/serve/host/host_stop.ts`, shared by the stop command, the attach and

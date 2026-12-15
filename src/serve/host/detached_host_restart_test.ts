@@ -141,16 +141,16 @@ Deno.test("restartDetachedHost: no host, a stopped one, one still starting or dr
   }
 });
 
-Deno.test("restartDetachedHost: a missing or refused launch environment, or a missing binary, leaves the running host alone", async () => {
+Deno.test("restartDetachedHost: a missing launch environment reads as not running, and a refused one or a missing binary leaves the host running with an error", async () => {
   const missing = new Fake();
   missing.kept = { kind: "none" };
-  const error = await assertRejects(() => restartDetachedHost(missing.deps()));
-  assertStringIncludes((error as Error).message, "left running");
+  assertEquals(await restartDetachedHost(missing.deps()), "not_running");
   assertEquals(missing.stops, []);
 
   const refused = new Fake();
   refused.kept = { kind: "refused", path: "/x", reason: "others can read it" };
-  await assertRejects(() => restartDetachedHost(refused.deps()));
+  const error = await assertRejects(() => restartDetachedHost(refused.deps()));
+  assertStringIncludes((error as Error).message, "left running");
   assertEquals(refused.stops, []);
 
   const noBinary = new Fake();

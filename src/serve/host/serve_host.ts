@@ -454,6 +454,7 @@ async function startLocked(
   const { promise: stopRequested, resolve: requestStop } = Promise
     .withResolvers<HostStopReason>();
   let stopAsked = false;
+  let stopTaken = false;
   // a rescan that finds a stop request, or follows one, starts no child
   const stopRequestTaken = async (): Promise<boolean> => {
     if (stopAsked) return true;
@@ -469,10 +470,23 @@ async function startLocked(
     if (reason === null) return false;
     logger.info("A stop request asks the host to {reason}", { reason });
     stopAsked = true;
+    if (reason === "stop") stopTaken = true;
     requestStop(reason);
     return true;
   };
   const stack: HostStack = {
+    // read as a restart's drain ends, since the host takes no request once it has taken one
+    stopAskedSince: async () => {
+      if (stopTaken) return true;
+      try {
+        return await takeHostStopRequest(config.stateDir) === "stop";
+      } catch (error) {
+        logger.error("Reading the host's stop request failed: {error}", {
+          error,
+        });
+        return false;
+      }
+    },
     lock,
     record,
     watcher: null,
@@ -565,6 +579,8 @@ async function startLocked(
 }
 
 interface HostStack {
+  /** whether a stop was asked of this host, which a restart then gives way to */
+  readonly stopAskedSince: () => Promise<boolean>;
   readonly lock: HostStateLock;
   readonly record: HostRecordWriter | null;
   watcher: WorkspaceWatcher | null;
@@ -597,7 +613,11 @@ async function stopAll(
     await stack.server.shutdown();
   } finally {
     try {
-      if (listened && recorded !== null) await record?.stopped(recorded);
+      // a stop asked during a restart's drain wins, so no restarter starts a host someone stopped
+      const final = recorded === "restart" && await stack.stopAskedSince()
+        ? "stop"
+        : recorded;
+      if (listened && final !== null) await record?.stopped(final);
     } finally {
       stack.lock.release();
     }
