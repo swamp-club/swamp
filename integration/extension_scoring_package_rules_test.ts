@@ -55,6 +55,7 @@ async function packageSourceFiles(): Promise<string[]> {
 const PACKAGE_DEPENDENCIES = new Set([
   "@std/semver",
   "@std/path",
+  "@std/path/posix",
   "@babel/parser",
 ]);
 

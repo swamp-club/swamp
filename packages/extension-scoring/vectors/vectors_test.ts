@@ -23,7 +23,10 @@ import secretDocs from "./secret_docs.json" with { type: "json" };
 import spdx from "./spdx.json" with { type: "json" };
 import documentation from "./documentation.json" with { type: "json" };
 import { measureDocumentation } from "../documentation/mod.ts";
+import * as posix from "@std/path/posix";
 import {
+  DOC_FILE_DIRS,
+  docFileLookup,
   EntrypointEscapesRootError,
   entrypointPaths,
   findManifestRoot,
@@ -64,6 +67,41 @@ for (const v of archive.docFiles) {
         v.listing,
       ),
       v.expect,
+    );
+  });
+}
+
+for (const v of archive.docFileLookup) {
+  Deno.test(`archive vectors: doc file lookup, ${v.name}`, () => {
+    const accepted = v.kind === "readme" ? README_FILENAMES : LICENSE_FILENAMES;
+    const lookup = docFileLookup(v.manifest, accepted);
+    assertEquals(
+      lookup.slice(0, DOC_FILE_DIRS.length),
+      DOC_FILE_DIRS.map((dir) => ({ dir, names: accepted })),
+    );
+    assertEquals(lookup.slice(DOC_FILE_DIRS.length), v.expectNested);
+  });
+}
+
+for (const v of archive.docFileArchives) {
+  Deno.test(`archive vectors: doc file archive, ${v.name}`, () => {
+    const listing = (dir: string) =>
+      v.files
+        .filter((f) => posix.dirname(f) === (dir === "" ? "." : dir))
+        .map((f) => posix.basename(f));
+    const found = (accepted: readonly string[]) =>
+      docFileLookup({ additionalFiles: v.additionalFiles }, accepted)
+        .flatMap(({ dir, names }) =>
+          presentInOrder(names, listing(dir)).map((name) =>
+            dir === "" ? name : `${dir}/${name}`
+          )
+        );
+    assertEquals(found(README_FILENAMES)[0] ?? null, v.expect.readme);
+    assertEquals(
+      found(LICENSE_FILENAMES).some((path) =>
+        !(v.empty as string[]).includes(path)
+      ),
+      v.expect.licenseFile,
     );
   });
 }
