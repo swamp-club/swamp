@@ -139,6 +139,7 @@ export function filterModelSearchItems(
 async function withStates(
   deps: ModelSearchDeps,
   items: readonly ModelSearchStateItem[],
+  every: readonly ModelSearchStateItem[],
   state: readonly string[],
   adopt: boolean | undefined,
 ): Promise<{ items: ModelSearchStateItem[]; undeclared: string[] }> {
@@ -152,7 +153,17 @@ async function withStates(
       type: item.type,
       tags: item.tags ?? {},
     })),
-    { states: state, ...(adopt === undefined ? {} : { adopt }) },
+    {
+      states: state,
+      ...(adopt === undefined ? {} : { adopt }),
+      // the undeclared-state warning speaks for the repo, not the query
+      allDefinitions: every.map((item) => ({
+        id: item.id,
+        name: item.name,
+        type: item.type,
+        tags: item.tags ?? {},
+      })),
+    },
   );
   return {
     items: items.flatMap((item) => {
@@ -201,6 +212,7 @@ export async function* modelSearch(
       const filtered = input.state === undefined ? undefined : await withStates(
         deps,
         filterModelSearchItems(matched, input.scopeQuery ?? input.query),
+        items,
         input.state,
         input.adopt,
       );

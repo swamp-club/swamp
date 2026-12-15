@@ -89,8 +89,9 @@ export interface LifecycleStatesResult {
   /** by definition id, only those whose state is one of the requested */
   states: Map<string, BehaviorLifecycleState>;
   /**
-   * requested states no loaded lifecycle declares; empty when a type failed
-   * to load, since its states are unknown
+   * requested states no behavior's lifecycle declares; empty whenever any
+   * type failed to load or any behavior's lifecycle could not be read, since
+   * the states it would declare are unknown
    */
   undeclared: string[];
 }
@@ -98,6 +99,11 @@ export interface LifecycleStatesResult {
 export interface LifecycleStatesInput {
   states: readonly string[];
   adopt?: boolean;
+  /**
+   * every behavior of the repo, for the declared states only; absent, the
+   * candidates themselves. Records are read for the candidates alone
+   */
+  allDefinitions?: readonly LifecycleStatesDefinition[];
 }
 
 function key(type: string, id: string): string {
@@ -126,8 +132,8 @@ export async function lookUpLifecycleStates(
   const { bearing, unverified } = deps.bearingTypes();
   const sources = new Map<string, ModelDefinition>();
   const unloaded = new Set<string>();
-  const declared = new Set<string>();
-  for (const type of new Set(definitions.map((d) => d.type))) {
+  const everyDefinition = input.allDefinitions ?? definitions;
+  for (const type of new Set(everyDefinition.map((d) => d.type))) {
     if (!bearing.has(type) && !unverified.has(type)) continue;
     let def: ModelDefinition | undefined;
     try {
@@ -138,17 +144,33 @@ export async function lookUpLifecycleStates(
       continue;
     }
     if (def === undefined) continue;
-    const resolved = resolveLifecycle({
-      type: def.type,
-      lifecycle: def.lifecycle,
-    });
-    if (resolved === undefined) continue;
-    if (!isInvalidLifecycle(resolved)) {
-      for (const state of resolved.lifecycle.states) declared.add(state);
+    if (
+      resolveLifecycle({ type: def.type, lifecycle: def.lifecycle }) ===
+        undefined
+    ) {
+      continue;
     }
     sources.set(type, def);
   }
-  const undeclared = unloaded.size > 0
+  // per behavior, as the gate resolves it: a type-level resolution ignores
+  // each attachment's select and reads two disjoint ones as invalid
+  const declared = new Set<string>();
+  let unreadable = unloaded.size > 0;
+  for (const definition of everyDefinition) {
+    const source = sources.get(definition.type);
+    if (source === undefined) continue;
+    const resolved = resolveLifecycle(
+      { type: source.type, lifecycle: source.lifecycle },
+      definition,
+    );
+    if (resolved === undefined) continue;
+    if (isInvalidLifecycle(resolved)) {
+      unreadable = true;
+      continue;
+    }
+    for (const state of resolved.lifecycle.states) declared.add(state);
+  }
+  const undeclared = unreadable
     ? []
     : [...wanted].filter((state) =>
       state !== UNKNOWN_LIFECYCLE_STATE && !declared.has(state)
@@ -163,8 +185,8 @@ export async function lookUpLifecycleStates(
       }
     }
   }
-  if (sources.size === 0) return { states: matches, undeclared };
   const candidates = definitions.filter((d) => sources.has(d.type));
+  if (candidates.length === 0) return { states: matches, undeclared };
   const types = anyOf("modelType", sources.keys());
   const recordName = `name == ${JSON.stringify(LIFECYCLE_RECORD_NAME)}`;
 

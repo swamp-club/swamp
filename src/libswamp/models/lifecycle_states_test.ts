@@ -339,3 +339,61 @@ Deno.test("lookUpLifecycleStates: every unknown reason is a lifecycle error code
     }
   });
 });
+
+Deno.test("lookUpLifecycleStates: a state an attached lifecycle declares is not undeclared when two attachments select different behaviors", async () => {
+  const type = newType("two-attached");
+  register(type);
+  const other: LifecycleDefinition = {
+    states: ["open", "closed"],
+    initial: "open",
+    final: ["closed"],
+    transitions: { submit: { from: ["open"], to: "closed" } },
+  };
+  modelRegistry.recordLifecycleAttachment(type, {
+    sourcePath: "/ext/a.ts",
+    owner: "@test/a",
+    lifecycle: LIFECYCLE,
+    select: { name: "a-*" },
+  });
+  modelRegistry.recordLifecycleAttachment(type, {
+    sourcePath: "/ext/b.ts",
+    owner: "@test/b",
+    lifecycle: other,
+    select: { name: "b-*" },
+  });
+  try {
+    const deps: LifecycleStatesDeps = {
+      bearingTypes: () => ({
+        bearing: new Set([type.normalized]),
+        unverified: new Set(),
+      }),
+      typeDefinition: () => Promise.resolve(modelRegistry.get(type)),
+      queryLatest: () => Promise.resolve([]),
+      adoptState: () => {
+        throw new Error("not asked");
+      },
+    };
+    const definitions: LifecycleStatesDefinition[] = [
+      { id: "a1", name: "a-1", type: type.normalized, tags: {} },
+      { id: "b1", name: "b-1", type: type.normalized, tags: {} },
+    ];
+    const found = await lookUpLifecycleStates(deps, definitions, {
+      states: ["review", "closed", "bogus"],
+    });
+    assertEquals(found.undeclared, ["bogus"]);
+  } finally {
+    modelRegistry.removeLifecycleAttachments(type);
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("lookUpLifecycleStates: undeclared states speak for every behavior given, not only the candidates a query kept", async () => {
+  const { deps, definitions } = brokenAndGood();
+  const good = definitions.filter((d) => d.id === "g1");
+  const narrowed = await lookUpLifecycleStates(deps, [], {
+    states: ["review"],
+    allDefinitions: good,
+  });
+  assertEquals(narrowed.undeclared, []);
+  assertEquals(narrowed.states.size, 0);
+});

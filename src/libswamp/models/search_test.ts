@@ -467,7 +467,12 @@ Deno.test("modelSearch: with state, only behaviors the lookup returns are kept, 
       createLibSwampContext(),
       makeDeps({
         lifecycleStates: (definitions, input) => {
-          asked.push({ ids: definitions.map((d) => d.id), input });
+          const { allDefinitions, ...filter } = input;
+          asked.push({
+            ids: definitions.map((d) => d.id),
+            input: filter,
+            every: allDefinitions?.map((d) => d.id).length,
+          });
           return Promise.resolve({
             states: new Map([["def-2", {
               state: "draft",
@@ -487,6 +492,7 @@ Deno.test("modelSearch: with state, only behaviors the lookup returns are kept, 
   assertEquals(asked, [{
     ids: ["def-1", "def-2"],
     input: { states: ["draft"], adopt: true },
+    every: 2,
   }]);
   assertEquals(
     completed.data.results.map((
