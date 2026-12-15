@@ -167,6 +167,9 @@ const PINNED_V3_IMPORTERS: readonly string[] = [
   // reader and the freeze's heartbeat rule; it writes nothing v3
   "src/libswamp/datastores/setup.ts -> src/infrastructure/datastore_v3/migration/bucket_freeze.ts",
   "src/libswamp/datastores/setup.ts -> src/infrastructure/datastore_v3/migration/v2_bucket_reader.ts",
+  // the v2 index damage repair refuses on the freeze's heartbeat rule; it
+  // writes nothing v3
+  "src/infrastructure/persistence/v2_index_damage_scan.ts -> src/infrastructure/datastore_v3/migration/bucket_freeze.ts",
   // swamp-club#3250, the shared typed staging route: type-only imports of
   // `TypedChange`, which a repository's builder returns and the commit-log
   // adapter's registered stager takes. Nothing runs v3 code through them

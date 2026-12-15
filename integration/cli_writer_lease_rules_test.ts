@@ -56,6 +56,9 @@ const PINNED = [
   // doctor datastores --repair -y on v2 rolls unreadable data versions back;
   // opened only when there are findings to repair
   "src/cli/commands/doctor_datastores.ts :: createUnreadableVersionsRepairDeps",
+  // doctor datastores --repair -y on v2 drops versions the index lists but
+  // cannot read and moves out-of-step latest markers; opened only to repair
+  "src/cli/commands/doctor_datastores.ts :: createV2IndexDamageRepairDeps",
   "src/cli/commands/model_cancel.ts :: createModelCancelCommand (x2)",
   "src/cli/commands/model_create.ts :: createModelCreateCommand",
   "src/cli/commands/model_delete.ts :: createModelDeleteCommand",

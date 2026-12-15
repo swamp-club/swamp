@@ -1,0 +1,373 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { walk } from "@std/fs";
+import { dirname, join, relative, SEPARATOR } from "@std/path";
+import { createInMemoryRemote } from "../packages/testing/in_memory_remote.ts";
+import type { DatastoreProvider } from "../src/domain/datastore/datastore_provider.ts";
+import type { DatastoreSyncService } from "../src/domain/datastore/datastore_sync_service.ts";
+import { V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION } from "../src/domain/datastore/v3_hosting.ts";
+import {
+  parseV2DataPath,
+  planV2IndexDamageRepairs,
+} from "../src/domain/datastore/v2_index_damage.ts";
+import { UserError } from "../src/domain/errors.ts";
+import { RepoPath } from "../src/domain/repo/repo_path.ts";
+import { RepoMarkerRepository } from "../src/infrastructure/persistence/repo_marker_repository.ts";
+import { FileLock } from "../src/infrastructure/persistence/file_lock.ts";
+import { CatalogStore } from "../src/infrastructure/persistence/catalog_store.ts";
+import { createUnifiedDataRepository } from "../src/infrastructure/persistence/repository_factory.ts";
+import {
+  readLocalMarker,
+  repairV2DataName,
+  scanV2BucketIndex,
+  scanV2LocalData,
+} from "../src/infrastructure/persistence/v2_index_damage_scan.ts";
+import { v2StoreFixture } from "../src/infrastructure/datastore_v3/migration/v2_store_fixture.ts";
+import {
+  type BucketCutOverDeps,
+  defaultMigrationVerify,
+  MISMATCHES_FILE,
+  rehearseBucketMigration,
+  rehearseMigration,
+  runDirOf,
+} from "../src/infrastructure/datastore_v3/migration/migration_runner.ts";
+import { createLibSwampContext } from "../src/libswamp/context.ts";
+import { repairV2IndexDamage } from "../src/libswamp/datastores/repair_v2_index_damage.ts";
+
+const encode = (text: string) => new TextEncoder().encode(text);
+const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+const signal = () => AbortSignal.timeout(120_000);
+
+function dataNamesOf(files: ReadonlyMap<string, Uint8Array>): string[] {
+  const dirs = new Set<string>();
+  for (const path of files.keys()) {
+    const parsed = parseV2DataPath(path);
+    if (parsed?.kind === "latest") dirs.add(dirname(path));
+  }
+  return [...dirs].sort();
+}
+
+Deno.test("v2 index damage: rehearse refuses a bucket's lagging marker, lost metadata and a marker naming an unindexed version; the doctor repair fixes them and rehearse passes with the orphans reported (swamp-club#5827)", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp-v2-damage-" });
+  try {
+    await using store = await v2StoreFixture(
+      [0, 1, 2].flatMap((model) =>
+        [100, 200, 300].map((bytes) => ({
+          kind: "save" as const,
+          model,
+          name: model,
+          bytes,
+          keep: 10,
+        }))
+      ),
+    );
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const writerCache = join(root, "writer");
+    const cacheRoot = join(root, "cache");
+    const lockRoot = join(root, "locks");
+    const repoDir = join(root, "repo");
+    for (const dir of [writerCache, cacheRoot, lockRoot, repoDir]) {
+      await Deno.mkdir(dir, { recursive: true });
+    }
+    for await (const entry of walk(join(store.datastoreRoot, "data"))) {
+      if (!entry.isFile || entry.name.startsWith("_catalog")) continue;
+      const rel = relative(store.datastoreRoot, entry.path);
+      await Deno.mkdir(dirname(join(writerCache, rel)), { recursive: true });
+      await Deno.copyFile(entry.path, join(writerCache, rel));
+    }
+    const writer = remote.connect(writerCache);
+    await writer.markDirty();
+    await writer.pushChanged();
+
+    const [lagging, lost, ahead] = dataNamesOf(remote.files());
+    // a push that lost its race left the marker one behind the index
+    await Deno.writeTextFile(join(writerCache, lagging, "latest"), "2");
+    // a commit that never ran left the marker naming a version the index lacks
+    await Deno.writeTextFile(join(writerCache, ahead, "latest"), "4");
+    await writer.markDirty();
+    await writer.pushChanged();
+    for (const file of ["metadata.yaml", "raw"]) {
+      remote.storeObject(
+        `${ahead}/4/${file}`,
+        remote.files().get(`${ahead}/3/${file}`)!,
+      );
+    }
+    remote.storeObject(`${ahead}/9/raw`, encode("half-deleted"));
+    remote.removeObject(`${lost}/2/metadata.yaml`);
+
+    const reader = remote.connect(cacheRoot);
+    await reader.pullChanged();
+    // the repairing cache holds no copy either
+    await Deno.remove(join(cacheRoot, lost, "2", "metadata.yaml"));
+    const service = reader as unknown as DatastoreSyncService;
+    const markerStore = remote.datastoreControlPlaneStore!();
+    const deps: BucketCutOverDeps = {
+      service,
+      source: {
+        kind: "bucket",
+        identity: {
+          datastoreType: "@swamp/s3-datastore",
+          datastorePath: lockRoot,
+          locator: { bucket: "bucket-x", region: "eu-west-1" },
+        },
+        read: "full-read",
+        cacheRoot,
+      },
+      provider: {
+        createLock: (_path: string, options?: Record<string, unknown>) =>
+          new FileLock(lockRoot, { ...options, sameHostPidCheck: false }),
+        datastoreWideLease: true,
+        datastoreControlPlaneStore: () => markerStore,
+      } as unknown as DatastoreProvider,
+      datastorePath: lockRoot,
+      markerStore,
+      extension: {
+        name: "@swamp/s3-datastore",
+        version: V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION,
+      },
+      writtenBy: "test",
+      verify: defaultMigrationVerify,
+      scanProcesses: () => Promise.resolve([]),
+    };
+    const setupOf = (runId: string) => ({
+      repoDir,
+      v2Root: cacheRoot,
+      layout: "bucket" as const,
+      targetPath: join(root, `target-${runId}`),
+      runId,
+    });
+
+    const refused = await assertRejects(
+      () =>
+        rehearseBucketMigration(setupOf("before"), deps, {
+          signal: signal(),
+          verify: defaultMigrationVerify,
+        }),
+      UserError,
+    );
+    assert(refused.message.includes("doctor datastores --repair"));
+    const listed = JSON.parse(
+      await Deno.readTextFile(
+        join(runDirOf(repoDir, "before"), MISMATCHES_FILE),
+      ),
+    ).mismatches as Array<{ path?: string; repair?: string }>;
+    for (const name of [lagging, lost, ahead]) {
+      assert(
+        listed.some((m) => m.path?.startsWith(name) && m.repair !== undefined),
+        `no repairable mismatch for ${name}`,
+      );
+    }
+
+    const catalog = new CatalogStore(join(root, "_catalog.db"));
+    try {
+      const dataRepo = createUnifiedDataRepository(
+        repoDir,
+        catalog,
+        join(cacheRoot, "data"),
+        (absPath?: string) =>
+          absPath === undefined ? reader.markDirty() : reader.markDirty({
+            relPath: relative(cacheRoot, absPath).split(SEPARATOR).join("/"),
+          }),
+      );
+      const scan = async () =>
+        planV2IndexDamageRepairs(
+          await scanV2BucketIndex(service, {
+            readLocal: (relPath) => readLocalMarker(join(cacheRoot, relPath)),
+            fetchRemote: async (relPath) => await reader.fetchContent!(relPath),
+          }),
+        );
+      const events = [];
+      for await (
+        const event of repairV2IndexDamage(createLibSwampContext(), {
+          scan,
+          writeRefusal: () => Promise.resolve(undefined),
+          underModelLocks: async (_models, fn) => {
+            const result = await fn({
+              scan,
+              repair: repairV2DataName(dataRepo, { root: cacheRoot }),
+            });
+            await reader.pushChanged();
+            return result;
+          },
+        }, { confirm: true })
+      ) events.push(event);
+      const completed = events.at(-1);
+      assertEquals(completed?.kind, "completed");
+      if (completed?.kind === "completed") {
+        assertEquals(
+          completed.result.repairs.map((r) => [
+            r.removeVersions,
+            r.latestFrom,
+            r.becomesLatest,
+          ]),
+          [[[], 2, 3], [[2], 3, 3], [[], 4, 3]],
+        );
+      }
+    } finally {
+      catalog.close();
+    }
+    assertEquals(decode(remote.files().get(`${lagging}/latest`)!), "3");
+    assertEquals(decode(remote.files().get(`${ahead}/latest`)!), "3");
+    assertEquals(remote.files().has(`${lost}/2/metadata.yaml`), false);
+    assertEquals(remote.files().has(`${lost}/2/raw`), false);
+
+    const passed = await rehearseBucketMigration(setupOf("after"), deps, {
+      signal: signal(),
+      verify: defaultMigrationVerify,
+    });
+    assertEquals(passed.refusals, []);
+    assertEquals(
+      passed.damage.orphans?.groups.map((g) => [g.prefix, g.count]),
+      [
+        ["data", 3],
+      ],
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("v2 index damage: a filesystem datastore's lagging marker refuses rehearse, and the repair moves it forward so rehearse passes (swamp-club#5827)", async () => {
+  await using store = await v2StoreFixture(
+    [100, 200, 300].map((bytes) => ({
+      kind: "save" as const,
+      model: 0,
+      name: 0,
+      bytes,
+      keep: 10,
+    })),
+  );
+  await new RepoMarkerRepository().write(RepoPath.create(store.repoDir), {
+    swampVersion: "test",
+    initializedAt: new Date(0).toISOString(),
+  });
+  const [name] = dataNamesOf(
+    new Map(
+      (await Array.fromAsync(walk(join(store.datastoreRoot, "data"))))
+        .filter((e) => e.isFile)
+        .map((e) => [
+          relative(store.datastoreRoot, e.path).split(SEPARATOR).join("/"),
+          new Uint8Array(),
+        ]),
+    ),
+  );
+  await Deno.writeTextFile(join(store.datastoreRoot, name, "latest"), "2");
+  const setupOf = (runId: string) => ({
+    repoDir: store.repoDir,
+    v2Root: store.datastoreRoot,
+    layout: "checkout" as const,
+    targetPath: join(store.repoDir, `v3-${runId}`),
+    runId,
+  });
+  const localFilesystem = () => Promise.resolve("apfs");
+  await assertRejects(
+    () =>
+      rehearseMigration(setupOf("before"), {
+        filesystemTypeOf: localFilesystem,
+        signal: signal(),
+      }),
+    UserError,
+    "doctor datastores --repair",
+  );
+  const plan = planV2IndexDamageRepairs(
+    await scanV2LocalData(store.datastoreRoot),
+  );
+  assertEquals(
+    plan.repairs.map((r) => [r.latestFrom, r.becomesLatest]),
+    [[2, 3]],
+  );
+  const catalog = new CatalogStore(join(store.repoDir, "_repair_catalog.db"));
+  try {
+    const repair = repairV2DataName(
+      createUnifiedDataRepository(
+        store.repoDir,
+        catalog,
+        join(store.datastoreRoot, "data"),
+      ),
+      { root: store.datastoreRoot },
+    );
+    assertEquals(await repair(plan.repairs[0]), 3);
+  } finally {
+    catalog.close();
+  }
+  await Deno.remove(join(store.repoDir, "_repair_catalog.db")).catch(() => {});
+  const passed = await rehearseMigration(setupOf("after"), {
+    filesystemTypeOf: localFilesystem,
+    signal: signal(),
+  });
+  assert(passed.versions > 0);
+});
+
+Deno.test("v2 index damage: a target version that cannot be downloaded fails the repair before anything is deleted", async () => {
+  await using store = await v2StoreFixture(
+    [100, 200, 300].map((bytes) => ({
+      kind: "save" as const,
+      model: 0,
+      name: 0,
+      bytes,
+      keep: 10,
+    })),
+  );
+  const files = new Map(
+    (await Array.fromAsync(walk(join(store.datastoreRoot, "data"))))
+      .filter((e) => e.isFile)
+      .map((e) => [
+        relative(store.datastoreRoot, e.path).split(SEPARATOR).join("/"),
+        new Uint8Array(),
+      ]),
+  );
+  const [name] = dataNamesOf(files);
+  await Deno.remove(join(store.datastoreRoot, name, "2"), { recursive: true });
+  const catalog = new CatalogStore(join(store.repoDir, "_repair_catalog.db"));
+  try {
+    const parsed = parseV2DataPath(`${name}/latest`)!;
+    const repair = repairV2DataName(
+      createUnifiedDataRepository(
+        store.repoDir,
+        catalog,
+        join(store.datastoreRoot, "data"),
+      ),
+      {
+        root: store.datastoreRoot,
+        hydrate: () => Promise.reject(new Error("offline")),
+      },
+    );
+    await assertRejects(
+      () =>
+        repair({
+          modelType: parsed.modelType,
+          modelId: parsed.modelId,
+          dataName: parsed.dataName,
+          removeVersions: [3],
+          latestFrom: 3,
+          becomesLatest: 2,
+        }),
+      Error,
+      "offline",
+    );
+    assertEquals(
+      (await Deno.stat(join(store.datastoreRoot, name, "3", "raw"))).isFile,
+      true,
+    );
+  } finally {
+    catalog.close();
+  }
+});

@@ -274,11 +274,18 @@ swamp datastore status --json
 
 On a format 2 datastore, `swamp doctor datastores --repair --json` (add `-y` to
 apply) prints one object with a key per repair stage: `unmigrated`,
-`unreadableVersions`, `catalog`, `duplicateLatest`, `unpushed` and
-`contamination`. Each holds that stage's `status` object, or `null` when the
-stage did not run (no namespace, or the datastore has no contamination repair).
-A `warnings` array appears when something about the run itself went wrong, such
-as a datastore lock it could not release.
+`v2IndexDamage`, `unreadableVersions`, `catalog`, `duplicateLatest`, `unpushed`
+and `contamination`. `v2IndexDamage` drops listed versions that cannot be read
+and moves each `latest` marker out of step to the newest readable version, as
+`migrate-v3` needs; on a bucket it judges both from the remote index. A version
+the bucket lost but this cache still holds is never dropped: it is listed under
+`cachedOnly`, to restore. With `-y` it refuses while a serve heartbeat is fresh,
+the cache holds unpushed writes, or a migration is in progress. An extension
+that cannot list its remote index records `v2_index_damage_skipped`. Each holds
+that stage's `status` object, or `null` when the stage did not run (no
+namespace, or the datastore has no contamination repair). A `warnings` array
+appears when something about the run itself went wrong, such as a datastore lock
+it could not release.
 
 ### Setting Up a Filesystem Datastore
 

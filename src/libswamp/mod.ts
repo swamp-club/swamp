@@ -450,6 +450,13 @@ export {
   type VaultMismatchFinding,
 } from "./datastores/doctor_datastores.ts";
 export {
+  repairV2IndexDamage,
+  type RepairV2IndexDamageDeps,
+  type RepairV2IndexDamageEvent,
+  type V2IndexDamageRepairOps,
+  type V2IndexDamageRepairResult,
+} from "./datastores/repair_v2_index_damage.ts";
+export {
   RETENTION_CHECK_ITEM_LIMIT,
   retentionCheckFailed,
   type RetentionCheckSummary,

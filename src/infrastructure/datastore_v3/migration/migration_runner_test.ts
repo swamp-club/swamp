@@ -36,6 +36,7 @@ import {
   cutOverMigration,
   CutoverStoppedForTesting,
   MigrationRefusedError,
+  MISMATCHES_FILE,
   rehearseMigration,
   revertMigration,
   runDirOf,
@@ -1855,5 +1856,85 @@ Deno.test("migration runner: a model whose every version lost its metadata refus
       assertStringIncludes(detail, "metadata.yaml");
     }
     assertEquals(await runStateOf(store.repoDir, "run-1"), "refused");
+  });
+});
+
+Deno.test("migration runner: a refusal lists 20 mismatches and writes every one, structured, to mismatches.json in the run directory (swamp-club#5827)", async () => {
+  await withRepo(async (store, setupFor) => {
+    const setup = setupFor("run-1", "v3");
+    const findings = Array.from({ length: 25 }, (_, i) => ({
+      check: "commit" as const,
+      path: `data/x/${i}`,
+      detail: "differs",
+    }));
+    const error = await assertRejects(
+      () =>
+        rehearseMigration(setup, {
+          filesystemTypeOf: localFilesystem,
+          signal: AbortSignal.timeout(120_000),
+          verify: () =>
+            Promise.resolve({
+              ok: false,
+              mismatches: findings.map((f) => `commit: differs ${f.path}`),
+              findings,
+              unlisted: 3,
+            }),
+        }),
+      MigrationRefusedError,
+    );
+    const file = join(runDirOf(store.repoDir, "run-1"), MISMATCHES_FILE);
+    assertStringIncludes(error.message, "… and 5 more");
+    assertStringIncludes(
+      error.message,
+      `The first 25 mismatches are listed in ${file}; 3 more were counted, not listed.`,
+    );
+    assertEquals(error.message.includes("doctor datastores --repair"), false);
+    assertEquals(JSON.parse(await Deno.readTextFile(file)), {
+      mismatches: findings,
+      unlisted: 3,
+    });
+  });
+});
+
+Deno.test("migration runner: a latest marker behind the newest version refuses, flagged for doctor datastores --repair (swamp-club#5827)", async () => {
+  await withRepo(async (store, setupFor) => {
+    const setup = setupFor("run-1", "v3");
+    let lagged: string | undefined;
+    for await (
+      const entry of walk(join(store.datastoreRoot, "data"), {
+        match: [/latest$/],
+      })
+    ) {
+      if (!entry.isFile) continue;
+      const latest = Number(await Deno.readTextFile(entry.path));
+      if (latest > 1) {
+        await Deno.writeTextFile(entry.path, String(latest - 1));
+        lagged = entry.path;
+        break;
+      }
+    }
+    assertEquals(lagged !== undefined, true);
+    const error = await assertRejects(
+      () =>
+        rehearseMigration(setup, {
+          filesystemTypeOf: localFilesystem,
+          signal: AbortSignal.timeout(120_000),
+        }),
+      MigrationRefusedError,
+      "the latest version differs",
+    );
+    assertStringIncludes(error.message, "'swamp doctor datastores --repair'");
+    const written = JSON.parse(
+      await Deno.readTextFile(
+        join(runDirOf(store.repoDir, "run-1"), MISMATCHES_FILE),
+      ),
+    );
+    assertEquals(
+      written.mismatches.some((m: { repair?: string; detail: string }) =>
+        m.repair === "v2_index_damage" &&
+        m.detail === "the latest version differs"
+      ),
+      true,
+    );
   });
 });

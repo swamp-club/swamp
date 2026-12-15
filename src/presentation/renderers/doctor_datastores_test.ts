@@ -40,6 +40,7 @@ import {
   createUnmigratedDataRepairRenderer,
   createUnpushedFilesRepairRenderer,
   createUnreadableVersionsRepairRenderer,
+  createV2IndexDamageRepairRenderer,
   DatastoreRepairJsonReport,
   unpushedFilesDetailLines,
   unreadableVersionsDetailLines,
@@ -463,6 +464,7 @@ Deno.test("DatastoreRepairJsonReport: the json repair renderers record their sta
       namespace: "team",
       directories: ["data"],
     },
+    v2IndexDamage: null,
     unreadableVersions: null,
     catalog: { status: "catalog_not_needed" },
     duplicateLatest: { status: "duplicate_latest_preview", duplicateCount: 2 },
@@ -480,6 +482,7 @@ Deno.test("DatastoreRepairJsonReport: log mode renderers leave the report empty 
   assertStringIncludes(stripAnsiCode(printed), "No namespace contamination");
   assertEquals(JSON.parse(captureStdout(() => report.print())), {
     unmigrated: null,
+    v2IndexDamage: null,
     unreadableVersions: null,
     catalog: null,
     duplicateLatest: null,
@@ -1245,5 +1248,131 @@ Deno.test("createCatalogIndexRepairRenderer: json mode carries the foreign-rows 
     JSON.parse(captureStdout(() => rebuildReport.print())).catalog
       .foreignRowsNotice,
     "swamp datastore catalog pull",
+  );
+});
+
+const INDEX_REPAIRS = [
+  {
+    modelType: "command/shell",
+    modelId: "m-1",
+    dataName: "result",
+    removeVersions: [4, 3],
+    latestFrom: 4,
+    becomesLatest: 2,
+  },
+  {
+    modelType: "command/shell",
+    modelId: "m-2",
+    dataName: "result",
+    removeVersions: [],
+    latestFrom: 2,
+    becomesLatest: 3,
+  },
+];
+const NOTHING_READABLE = [
+  { modelType: "command/shell", modelId: "m-3", dataName: "result" },
+];
+
+Deno.test("createV2IndexDamageRepairRenderer: log mode previews each name, then reports what it removed and moved (swamp-club#5827)", () => {
+  const renderer = createV2IndexDamageRepairRenderer(
+    "log",
+    new DatastoreRepairJsonReport(),
+  );
+  const preview = stripAnsiCode(
+    captureStdout(() =>
+      renderer.handlers().preview({
+        kind: "preview",
+        repairs: INDEX_REPAIRS,
+        unrepairable: NOTHING_READABLE,
+        cachedOnly: [{ ...NOTHING_READABLE[0], modelId: "m-4", version: 7 }],
+      })
+    ),
+  );
+  assertEquals(renderer.overallStatus, "preview");
+  assertStringIncludes(
+    preview,
+    "command/shell/m-1/result: remove unreadable version(s) 4, 3; move latest from version 4 to 2",
+  );
+  assertStringIncludes(
+    preview,
+    "command/shell/m-2/result: move latest from version 2 to 3",
+  );
+  assertStringIncludes(preview, "Stop any swamp serve");
+  assertStringIncludes(preview, "Run with -y to proceed.");
+  assertStringIncludes(preview, "command/shell/m-3/result");
+  assertStringIncludes(preview, "command/shell/m-4/result: version 7");
+  assertStringIncludes(preview, "Restore their objects to the bucket");
+
+  const done = stripAnsiCode(captureStdout(() =>
+    renderer.handlers().completed({
+      kind: "completed",
+      result: {
+        repairs: INDEX_REPAIRS,
+        versionsRemoved: 2,
+        markersMoved: 2,
+        unrepairable: [],
+        cachedOnly: [],
+      },
+    })
+  ));
+  assertEquals(renderer.overallStatus, "pass");
+  assertStringIncludes(done, "removed unreadable version(s) 4, 3");
+  assertStringIncludes(done, "Removed 2 version(s); moved 2 latest marker(s)");
+  const failed = stripAnsiCode(captureStdout(() =>
+    renderer.handlers().error({
+      kind: "error",
+      error: { code: "v2_index_damage_repair_refused", message: "serve" },
+    })
+  ));
+  assertEquals(renderer.overallStatus, "fail");
+  assertStringIncludes(failed, "v2 index damage repair: serve");
+  const skipped = stripAnsiCode(
+    captureStdout(() =>
+      renderer.handlers().skipped({ kind: "skipped", reason: "update it" })
+    ),
+  );
+  assertStringIncludes(skipped, "v2 index damage not checked: update it");
+});
+
+Deno.test("createV2IndexDamageRepairRenderer: json mode records its stage in the one repair document (swamp-club#5827)", () => {
+  const report = new DatastoreRepairJsonReport();
+  const renderer = createV2IndexDamageRepairRenderer("json", report);
+  const printed = captureStdout(() =>
+    renderer.handlers().preview({
+      kind: "preview",
+      repairs: INDEX_REPAIRS,
+      unrepairable: NOTHING_READABLE,
+      cachedOnly: [{ ...NOTHING_READABLE[0], modelId: "m-4", version: 7 }],
+    })
+  );
+  assertEquals(printed, "");
+  assertEquals(JSON.parse(captureStdout(() => report.print())).v2IndexDamage, {
+    status: "v2_index_damage_preview",
+    repairs: INDEX_REPAIRS,
+    unrepairable: NOTHING_READABLE,
+    cachedOnly: [{ ...NOTHING_READABLE[0], modelId: "m-4", version: 7 }],
+  });
+  const notNeeded = new DatastoreRepairJsonReport();
+  createV2IndexDamageRepairRenderer("json", notNeeded).handlers().not_needed({
+    kind: "not_needed",
+  });
+  assertEquals(
+    JSON.parse(captureStdout(() => notNeeded.print())).v2IndexDamage,
+    { status: "v2_index_damage_not_needed" },
+  );
+  const failed = new DatastoreRepairJsonReport();
+  const failing = createV2IndexDamageRepairRenderer("json", failed);
+  failing.handlers().error({
+    kind: "error",
+    error: { code: "v2_index_damage_repair_refused", message: "serve" },
+  });
+  assertEquals(failing.overallStatus, "fail");
+  assertEquals(
+    JSON.parse(captureStdout(() => failed.print())).v2IndexDamage,
+    {
+      status: "v2_index_damage_failed",
+      code: "v2_index_damage_repair_refused",
+      message: "serve",
+    },
   );
 });

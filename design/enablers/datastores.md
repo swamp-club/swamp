@@ -7472,11 +7472,16 @@ steps below use only shipped commands.
 6. The operator rehearses, as often as wanted, while v2 still serves:
    `swamp datastore migrate-v3 rehearse --target <dir>` (add `--full-read`
    when the operator's cache is not freshly pulled). Resolve any refusal it
-   lists before the window. Its damage report also counts versions over
-   their name's declared `garbageCollection` limit: v2 keeps them until its
-   own retention runs, but the first retention pass on v3 (claim's, or the
-   serve's) trims every name to its limit. Back them up, or raise the limit,
-   before the window if they matter.
+   lists before the window: every mismatch is in the run's `mismatches.json`,
+   and v2 damage it flags (a `latest` marker out of step, a listed version
+   whose object is gone) is repaired by `swamp doctor datastores --repair -y`
+   with serve stopped and the cache pushed, which drops the unreadable
+   versions through the data repository and moves `latest` to the newest
+   readable one. Its damage report also counts versions over their name's
+   declared `garbageCollection` limit: v2 keeps them until its own retention
+   runs, but the first retention pass on v3 (claim's, or the serve's) trims
+   every name to its limit. Back them up, or raise the limit, before the
+   window if they matter.
 
 **During the window**
 1. Stop every v2 serve. The freeze refuses while a fresh v2 serve heartbeat is

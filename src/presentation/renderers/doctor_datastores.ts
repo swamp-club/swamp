@@ -46,6 +46,12 @@ import {
 
 import type { UnpushedFilesSummary } from "../../domain/datastore/datastore_sync_service.ts";
 import type { EventHandlers } from "../../libswamp/stream.ts";
+import type { RepairV2IndexDamageEvent } from "../../libswamp/datastores/repair_v2_index_damage.ts";
+import type {
+  V2CachedOnlyVersion,
+  V2DataNameKey,
+  V2IndexDamageRepair,
+} from "../../domain/datastore/v2_index_damage.ts";
 import type { RetentionCheckSummary } from "../../libswamp/datastores/retention_check.ts";
 import { UserError } from "../../domain/errors.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
@@ -570,6 +576,7 @@ export function createDoctorDatastoresRenderer(
 
 export type DatastoreRepairStage =
   | "unmigrated"
+  | "v2IndexDamage"
   | "unreadableVersions"
   | "catalog"
   | "duplicateLatest"
@@ -587,6 +594,7 @@ export class DatastoreRepairJsonReport {
     Record<string, unknown> | null
   > = {
     unmigrated: null,
+    v2IndexDamage: null,
     unreadableVersions: null,
     catalog: null,
     duplicateLatest: null,
@@ -1212,6 +1220,215 @@ export function createUnreadableVersionsRepairRenderer(
       return new JsonUnreadableVersionsRepairRenderer(report);
     case "log":
       return new LogUnreadableVersionsRepairRenderer();
+  }
+}
+
+export type V2IndexDamageRepairStatus = "pass" | "fail" | "preview";
+
+export interface V2IndexDamageRepairRenderer {
+  handlers(): EventHandlers<RepairV2IndexDamageEvent>;
+  readonly overallStatus: V2IndexDamageRepairStatus;
+}
+
+function v2DataNameLabel(key: V2DataNameKey): string {
+  return bold(
+    `${escapeControlCharacters(key.modelType)}/${
+      escapeControlCharacters(key.modelId)
+    }/${escapeControlCharacters(key.dataName)}`,
+  );
+}
+
+export function v2IndexDamageLine(
+  repair: V2IndexDamageRepair,
+  verb: { remove: string; move: string },
+): string {
+  const parts: string[] = [];
+  if (repair.removeVersions.length > 0) {
+    parts.push(
+      `${verb.remove} unreadable version(s) ${
+        repair.removeVersions.join(", ")
+      }`,
+    );
+  }
+  if (repair.latestFrom !== repair.becomesLatest) {
+    const from = repair.latestFrom === undefined
+      ? "no marker"
+      : repair.latestFrom === "unreadable"
+      ? "an unreadable marker"
+      : `version ${repair.latestFrom}`;
+    parts.push(`${verb.move} latest from ${from} to ${repair.becomesLatest}`);
+  }
+  return `  ${v2DataNameLabel(repair)}: ${parts.join("; ")}`;
+}
+
+const V2_INDEX_DAMAGE_NOTICE =
+  "migrate-v3 refuses on these: a removed version cannot be read through the v2 index, and a marker moved forward names a complete version it never named before. Objects the index does not list are left in v2.";
+
+class LogV2IndexDamageRepairRenderer implements V2IndexDamageRepairRenderer {
+  overallStatus: V2IndexDamageRepairStatus = "pass";
+
+  handlers(): EventHandlers<RepairV2IndexDamageEvent> {
+    return {
+      scanning: () => {
+        writeOutput(
+          dim("Comparing the v2 index with its versions and latest markers…"),
+        );
+      },
+      preview: (e) => {
+        this.overallStatus = "preview";
+        if (e.repairs.length > 0) {
+          writeOutput(`\n${bold("v2 index damage repair:")}`);
+          for (const repair of e.repairs) {
+            writeOutput(
+              v2IndexDamageLine(repair, { remove: "remove", move: "move" }),
+            );
+          }
+          writeOutput(dim(`\n  ${V2_INDEX_DAMAGE_NOTICE}`));
+          writeOutput(
+            dim(
+              "\n  Stop any swamp serve on this datastore first. Run with -y to proceed.",
+            ),
+          );
+        }
+        this.#unrepairable(e.unrepairable);
+        this.#cachedOnly(e.cachedOnly);
+      },
+      step: (e) => {
+        writeOutput(`  ${escapeControlCharacters(e.description)}`);
+      },
+      completed: (e) => {
+        this.overallStatus = "pass";
+        writeOutput(`\n${green("✓")} ${bold("v2 index damage repaired:")}`);
+        for (const repair of e.result.repairs) {
+          writeOutput(
+            v2IndexDamageLine(repair, { remove: "removed", move: "moved" }),
+          );
+        }
+        writeOutput(
+          `  Removed ${e.result.versionsRemoved} version(s); moved ${e.result.markersMoved} latest marker(s)`,
+        );
+        this.#unrepairable(e.result.unrepairable);
+        this.#cachedOnly(e.result.cachedOnly);
+      },
+      not_needed: () => {
+        this.overallStatus = "pass";
+        writeOutput(dim("The v2 index and its latest markers agree."));
+      },
+      skipped: (e) => {
+        this.overallStatus = "pass";
+        writeOutput(
+          `${yellow("!")} v2 index damage not checked: ${
+            escapeControlCharacters(e.reason)
+          }`,
+        );
+      },
+      // recorded, not thrown: the later repair stages still run, and the command exits non-zero
+      error: (e) => {
+        this.overallStatus = "fail";
+        writeOutput(
+          `${red("✗")} ${bold("v2 index damage repair:")} ${
+            escapeControlCharacters(e.error.message)
+          }`,
+        );
+      },
+    };
+  }
+
+  #unrepairable(keys: readonly V2DataNameKey[]): void {
+    if (keys.length === 0) return;
+    writeOutput(
+      `\n${yellow("!")} ${
+        bold(
+          "No readable version is left at or below the target, so these were not repaired:",
+        )
+      }`,
+    );
+    for (const key of keys) writeOutput(`  ${v2DataNameLabel(key)}`);
+  }
+
+  #cachedOnly(versions: readonly V2CachedOnlyVersion[]): void {
+    if (versions.length === 0) return;
+    writeOutput(
+      `\n${yellow("!")} ${
+        bold(
+          "The bucket lost these versions' objects, but this cache still holds them; they are kept:",
+        )
+      }`,
+    );
+    for (const v of versions) {
+      writeOutput(`  ${v2DataNameLabel(v)}: version ${v.version}`);
+    }
+    writeOutput(
+      dim(
+        "  Restore their objects to the bucket from the cache, then rehearse again.",
+      ),
+    );
+  }
+}
+
+class JsonV2IndexDamageRepairRenderer implements V2IndexDamageRepairRenderer {
+  overallStatus: V2IndexDamageRepairStatus = "pass";
+
+  readonly #report: DatastoreRepairJsonReport;
+
+  constructor(report: DatastoreRepairJsonReport) {
+    this.#report = report;
+  }
+
+  handlers(): EventHandlers<RepairV2IndexDamageEvent> {
+    return {
+      scanning: () => {},
+      preview: (e) => {
+        this.overallStatus = "preview";
+        this.#report.record("v2IndexDamage", {
+          status: "v2_index_damage_preview",
+          repairs: e.repairs,
+          unrepairable: e.unrepairable,
+          cachedOnly: e.cachedOnly,
+        });
+      },
+      step: () => {},
+      completed: (e) => {
+        this.overallStatus = "pass";
+        this.#report.record("v2IndexDamage", {
+          status: "v2_index_damage_completed",
+          result: e.result,
+        });
+      },
+      not_needed: () => {
+        this.overallStatus = "pass";
+        this.#report.record("v2IndexDamage", {
+          status: "v2_index_damage_not_needed",
+        });
+      },
+      skipped: (e) => {
+        this.overallStatus = "pass";
+        this.#report.record("v2IndexDamage", {
+          status: "v2_index_damage_skipped",
+          message: e.reason,
+        });
+      },
+      error: (e) => {
+        this.overallStatus = "fail";
+        this.#report.record("v2IndexDamage", {
+          status: "v2_index_damage_failed",
+          code: e.error.code,
+          message: e.error.message,
+        });
+      },
+    };
+  }
+}
+
+export function createV2IndexDamageRepairRenderer(
+  mode: OutputMode,
+  report: DatastoreRepairJsonReport,
+): V2IndexDamageRepairRenderer {
+  switch (mode) {
+    case "json":
+      return new JsonV2IndexDamageRepairRenderer(report);
+    case "log":
+      return new LogV2IndexDamageRepairRenderer();
   }
 }
 
