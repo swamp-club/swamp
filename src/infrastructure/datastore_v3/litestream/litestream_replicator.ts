@@ -94,6 +94,7 @@ import {
   V3RestoredDatabaseCorruptError,
 } from "./litestream_restorer.ts";
 import type { LitestreamReplicaType } from "./sidecar_env.ts";
+import { selfExecutable } from "../../runtime/self_executable.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "replication"]);
 
@@ -227,10 +228,9 @@ export function sourceSupervisorCommand(): SupervisorCommand {
 }
 
 export function hostSupervisorCommand(): SupervisorCommand {
-  const execPath = Deno.execPath();
-  return /[\\/]deno(\.exe)?$/.test(execPath)
+  return /[\\/]deno(\.exe)?$/.test(Deno.execPath())
     ? sourceSupervisorCommand()
-    : { command: execPath, prefixArgs: [] };
+    : { command: selfExecutable(), prefixArgs: [] };
 }
 
 /**

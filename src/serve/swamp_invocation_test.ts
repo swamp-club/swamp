@@ -18,12 +18,14 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { selfExecutable } from "../infrastructure/runtime/self_executable.ts";
 import { swampInvocation } from "./swamp_invocation.ts";
 
 Deno.test("swampInvocation: from source it runs swamp's main module under deno", () => {
   // deno test runs this file under the deno binary, as the dev task runs swamp
   const cmd = swampInvocation(["serve", "--json"]);
-  assertEquals(cmd.execPath, Deno.execPath());
+  // the running image, so a child still starts after an update replaced the file
+  assertEquals(cmd.execPath, selfExecutable());
   assertEquals(cmd.args, [
     "run",
     "-A",

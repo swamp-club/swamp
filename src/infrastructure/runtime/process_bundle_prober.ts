@@ -29,6 +29,7 @@ import type {
 import { sanitizeDataUrlError } from "../../domain/models/bundle.ts";
 import { attachProcessJob } from "../process/windows_job.ts";
 import { findChildPids, isProcessAlive } from "../process/process_kill.ts";
+import { selfExecutable } from "./self_executable.ts";
 import {
   BUNDLE_PROBE_FRAME_ENV,
   BUNDLE_PROBE_HOST_MARKER,
@@ -64,14 +65,17 @@ export function sourceProbeHostCommand(
   };
 }
 
-export function probeHostCommandFor(execPath: string): ProbeHostCommand {
+export function probeHostCommandFor(
+  execPath: string,
+  command: string = execPath,
+): ProbeHostCommand {
   return /[\\/]deno(\.exe)?$/i.test(execPath)
     ? sourceProbeHostCommand(execPath)
-    : { command: execPath, args: [BUNDLE_PROBE_HOST_MARKER] };
+    : { command, args: [BUNDLE_PROBE_HOST_MARKER] };
 }
 
 export function hostProbeHostCommand(): ProbeHostCommand {
-  return probeHostCommandFor(Deno.execPath());
+  return probeHostCommandFor(Deno.execPath(), selfExecutable());
 }
 
 interface HostListener {

@@ -837,6 +837,13 @@ From item 3 of this plan, behind the gate, the detached start
   --headless`, as the Windows daemon task does. A launcher that is itself in a
   kill-on-close job without breakaway still takes the host with it; Deno cannot
   set `CREATE_BREAKAWAY_FROM_JOB`.
+- A long-lived serve process starts swamp itself through `selfExecutable`
+  (`src/infrastructure/runtime/self_executable.ts`): `/proc/self/exe` on Linux,
+  the binary's path elsewhere. That covers workspaces, host-root, provisioning,
+  the relay, the replication supervisor and the bundle-probe host. An update
+  replaces the binary in place, after which `Deno.execPath()` names
+  `<path> (deleted)` and every start would fail; through `/proc/self/exe` the
+  host and its workspaces keep running the version the host started with.
 - Not yet built (swamp-club#5864): what an owner does when the host dies, the
   restart on upgrade and the `update.restart-daemons` target. Until then, a
   detached host that dies ends its owners as before, naming
