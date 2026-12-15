@@ -1348,6 +1348,24 @@ export class InMemoryUnifiedDataRepository implements UnifiedDataRepository {
     });
   }
 
+  olderSpecLatestVersions(
+    type: ModelType,
+    modelId: string,
+  ): Promise<Array<{ dataName: string; version: number }>> {
+    this.ensureNotDisposed();
+    const latest = new Map(
+      this.findAllForModelSync(type, modelId).map((data) => [
+        data.name,
+        data.version,
+      ]),
+    );
+    return Promise.resolve(
+      this.findSpecLatestForModelSync(type, modelId)
+        .filter((data) => latest.get(data.name) !== data.version)
+        .map((data) => ({ dataName: data.name, version: data.version })),
+    );
+  }
+
   hasPendingVersions(
     type: ModelType,
     modelId: string,

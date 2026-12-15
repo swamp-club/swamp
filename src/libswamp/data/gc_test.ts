@@ -512,6 +512,72 @@ Deno.test("autoGc: deletes only the expired specs' versions and raises the floor
   assertEquals(calls, ["floor x 3", "delete x 1", "delete x 3"]);
 });
 
+Deno.test("autoGc: passes each name its older spec versions, read once for the model", async () => {
+  const repo = makeFakeDataRepo({ versionsRemoved: 0, bytesReclaimed: 0 });
+  let reads = 0;
+  const passed: Array<[string, readonly number[] | undefined]> = [];
+  const lifecycleDeps: AutoGcLifecycleDeps = {
+    dataRepo: {
+      listVersions: () => Promise.resolve([]),
+      findByName: () => Promise.resolve(null),
+      findAllForModel: () =>
+        Promise.resolve(
+          [{ name: "x", isDeleted: false }, {
+            name: "y",
+            isDeleted: false,
+          }] as unknown as Data[],
+        ),
+      delete: () => Promise.resolve(),
+      olderSpecLatestVersions: () => {
+        reads++;
+        return Promise.resolve([{ dataName: "x", version: 1 }]);
+      },
+    },
+    lifecycleService: {
+      expiryOf: (_type, _modelId, data, olderSpecLatest) => {
+        passed.push([data.name, olderSpecLatest]);
+        return Promise.resolve(null);
+      },
+    },
+  };
+
+  await autoGc(repo, ModelType.create("test/type"), "model-1", lifecycleDeps);
+
+  assertEquals(reads, 1);
+  assertEquals(passed, [["x", [1]], ["y", undefined]]);
+});
+
+Deno.test("autoGc: a failed older-spec read still checks every name", async () => {
+  const repo = makeFakeDataRepo({ versionsRemoved: 0, bytesReclaimed: 0 });
+  const checked: string[] = [];
+  const lifecycleDeps: AutoGcLifecycleDeps = {
+    dataRepo: {
+      listVersions: () => Promise.resolve([]),
+      findByName: () => Promise.resolve(null),
+      findAllForModel: () =>
+        Promise.resolve([{ name: "x", isDeleted: false }] as unknown as Data[]),
+      delete: () => Promise.resolve(),
+      olderSpecLatestVersions: () => Promise.reject(new Error("catalog down")),
+    },
+    lifecycleService: {
+      expiryOf: (_type, _modelId, data) => {
+        checked.push(data.name);
+        return Promise.resolve(null);
+      },
+    },
+  };
+
+  const result = await autoGc(
+    repo,
+    ModelType.create("test/type"),
+    "model-1",
+    lifecycleDeps,
+  );
+
+  assertEquals(checked, ["x"]);
+  assertEquals(result?.dataEntriesExpired, 0);
+});
+
 function completedOf(events: DataGcEvent[]) {
   const completed = events.find((e) => e.kind === "completed");
   if (completed?.kind !== "completed") throw new Error("no completed event");

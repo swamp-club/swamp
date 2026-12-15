@@ -334,6 +334,26 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
     );
   }
 
+  async olderSpecLatestVersions(
+    type: ModelType,
+    modelId: string,
+  ): Promise<Array<{ dataName: string; version: number }>> {
+    // a name the ephemeral store holds takes none of the persistent store's versions
+    const ephemeralNames = new Set(
+      this.ephemeral.findAllForModelSync(type, modelId).map((data) =>
+        data.name
+      ),
+    );
+    const ephemeral =
+      await this.ephemeral.olderSpecLatestVersions?.(type, modelId) ?? [];
+    const persistent =
+      await this.persistent.olderSpecLatestVersions?.(type, modelId) ?? [];
+    return [
+      ...ephemeral,
+      ...persistent.filter((row) => !ephemeralNames.has(row.dataName)),
+    ];
+  }
+
   hasPendingVersions(
     type: ModelType,
     modelId: string,

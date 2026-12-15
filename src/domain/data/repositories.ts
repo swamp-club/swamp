@@ -564,6 +564,15 @@ export interface UnifiedDataRepository {
     modelId: string,
     dataName: string,
   ): Promise<boolean>;
+
+  /**
+   * each tagged spec's newest live version that is not its name's latest; a
+   * nomination only, read the version itself before acting on it
+   */
+  olderSpecLatestVersions?(
+    type: ModelType,
+    modelId: string,
+  ): Promise<Array<{ dataName: string; version: number }>>;
 }
 
 /**

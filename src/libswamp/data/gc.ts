@@ -26,6 +26,7 @@ import {
   deleteExpiredVersions,
   type ExpiredDataInfo,
   type LifecycleGCResult,
+  olderSpecLatestByName,
   type PinnedVersionId,
   type VersionGcPreviewInfo,
 } from "../../domain/data/data_lifecycle_service.ts";
@@ -348,7 +349,7 @@ export interface AutoGcLifecycleDeps {
     >
     & Pick<
       Partial<UnifiedDataRepository>,
-      "listDataNames" | "raiseVersionFloor"
+      "listDataNames" | "raiseVersionFloor" | "olderSpecLatestVersions"
     >;
   lifecycleService: Pick<DataLifecycleService, "expiryOf">;
 }
@@ -379,6 +380,18 @@ export async function autoGc(
         type,
         modelId,
       );
+      // a failed read nominates nothing, so an expired latest still expires
+      const nominated = await olderSpecLatestByName(
+        lifecycleDeps.dataRepo,
+        type,
+        modelId,
+      ).catch((err) => {
+        logger
+          .warn`Auto-GC could not list older spec versions of ${type.normalized}/${modelId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`;
+        return new Map<string, number[]>();
+      });
       const pins = new ContentRefPins(lifecycleDeps.dataRepo);
       // a name kept for a log goes again after the rest, its log among them
       const kept: Array<{ expired: ExpiredDataInfo; pinned: number[] }> = [];
@@ -410,6 +423,7 @@ export async function autoGc(
             type,
             modelId,
             data,
+            nominated.get(data.name),
           );
         } catch (err) {
           logger

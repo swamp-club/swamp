@@ -64,7 +64,10 @@ async function withEnv(fn: (env: Env) => Promise<void>): Promise<void> {
         contentType: "application/json",
         lifetime: lifetime as never,
         garbageCollection: 10,
-        tags: { type: "resource", specName, modelName: "m" },
+        // an empty specName writes a version without one
+        tags: specName === ""
+          ? { type: "resource", modelName: "m" }
+          : { type: "resource", specName, modelName: "m" },
         ownerDefinition: { ownerType: "model-method", ownerRef: "m:run" },
       });
       const { version } = await repo.save(
@@ -141,15 +144,87 @@ Deno.test("lifetime expiry: interleaved writes lose every version of the expired
   });
 });
 
-Deno.test("lifetime expiry: a live newer spec over an expired older one expires nothing", async () => {
+Deno.test("lifetime expiry: an expired older spec under a live latest goes, and the latest stays", async () => {
   await withEnv(async (env) => {
     await env.write("server", "1h", { expired: true });
     await env.write("metrics", "infinite");
 
     const result = await env.service.deleteExpiredData();
 
+    assertEquals(
+      result.expiredEntries.map((e) => [e.specNames, e.reason]),
+      [[["server"], "duration-expired"]],
+    );
+    assertEquals(await env.versions(), [2]);
+    assertEquals(env.repo.getLatestVersionSync(TYPE, env.modelId, "x"), 2);
+    assertEquals(env.specLatest(), [{ spec: "metrics", version: 2 }]);
+    assertEquals(await env.write("server", "1h"), 3);
+  });
+});
+
+Deno.test("lifetime expiry: a live older spec under a live latest expires nothing", async () => {
+  await withEnv(async (env) => {
+    await env.write("server", "1h");
+    await env.write("metrics", "infinite");
+
+    const result = await env.service.deleteExpiredData();
+
     assertEquals(result.expiredEntries, []);
     assertEquals(await env.versions(), [1, 2]);
+  });
+});
+
+Deno.test("lifetime expiry: expired versions without a spec stay under a live latest", async () => {
+  await withEnv(async (env) => {
+    await env.write("", "1h", { expired: true });
+    await env.write("metrics", "infinite");
+
+    const result = await env.service.deleteExpiredData();
+
+    assertEquals(result.expiredEntries, []);
+    assertEquals(await env.versions(), [1, 2]);
+  });
+});
+
+Deno.test("lifetime expiry: under a live latest the preview and a dry run agree with the real pass", async () => {
+  await withEnv(async (env) => {
+    await env.write("server", "1h", { expired: true });
+    await env.write("metrics", "infinite");
+
+    const preview = await env.service.findExpiredData();
+    const dry = await env.service.deleteExpiredData({ dryRun: true });
+    assertEquals(await env.versions(), [1, 2]);
+    const real = await env.service.deleteExpiredData();
+
+    assertEquals(preview.map((item) => [item.versions, item.specNames]), [
+      [[1], ["server"]],
+    ]);
+    assertEquals(dry.expiredEntries, real.expiredEntries);
+    assertEquals(dry.versionsDeleted, real.versionsDeleted);
+    assertEquals(dry.bytesReclaimed, real.bytesReclaimed);
+  });
+});
+
+Deno.test("lifetime expiry: post-run autoGc through the composite expires an older spec under a live latest", async () => {
+  await withEnv(async (env) => {
+    await env.write("server", "1h", { expired: true });
+    await env.write("metrics", "infinite");
+    const composite = new CompositeUnifiedDataRepository(
+      env.repo,
+      new InMemoryUnifiedDataRepository(new CatalogStore(":memory:")),
+    );
+
+    const result = await autoGc(composite, TYPE, env.modelId, {
+      dataRepo: composite,
+      lifecycleService: new DefaultDataLifecycleService(
+        composite,
+        { findById: () => Promise.resolve(null) } as never,
+      ),
+    });
+
+    assertEquals(result?.dataEntriesExpired, 1);
+    assertEquals(await env.versions(), [2]);
+    assertEquals(env.specLatest(), [{ spec: "metrics", version: 2 }]);
   });
 });
 

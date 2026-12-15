@@ -82,12 +82,37 @@ Deno.test("nameExpiry: the name goes whole when every spec is expired", async ()
   assertEquals(await result, { kind: "whole" });
 });
 
-Deno.test("nameExpiry: a live latest expires nothing, even over an expired older spec", async () => {
+Deno.test("nameExpiry: an expired older spec goes under a live latest", async () => {
   const { result } = judge({
     1: { specName: "server", expired: true },
     2: { specName: "metrics" },
   });
+  assertEquals(await result, {
+    kind: "specs",
+    versions: [1],
+    specNames: ["server"],
+  });
+});
+
+Deno.test("nameExpiry: a live latest expires nothing when every older spec is live", async () => {
+  const { result } = judge({
+    1: { specName: "server" },
+    2: { specName: "metrics" },
+  });
   assertEquals(await result, { kind: "none" });
+});
+
+Deno.test("nameExpiry: expired untagged versions stay under a live latest", async () => {
+  const { result } = judge({
+    1: { expired: true },
+    2: { specName: "server", expired: true },
+    3: { specName: "metrics" },
+  });
+  assertEquals(await result, {
+    kind: "specs",
+    versions: [2],
+    specNames: ["server"],
+  });
 });
 
 Deno.test("nameExpiry: one spec expires whole by its latest version alone", async () => {

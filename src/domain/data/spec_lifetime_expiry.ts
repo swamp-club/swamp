@@ -59,8 +59,11 @@ export async function nameExpiry(
     }
     group.versions.push(version);
   }
-  if (latestGroupExpired !== true) return { kind: "none" };
-  const expired = [...groups].filter(([, group]) => group.expired);
+  // untagged versions are never nominated under a live latest, so they go only with it
+  const expired = [...groups].filter(([key, group]) =>
+    group.expired && (latestGroupExpired === true || key !== UNTAGGED)
+  );
+  if (expired.length === 0) return { kind: "none" };
   if (expired.length === groups.size) return { kind: "whole" };
   return {
     kind: "specs",

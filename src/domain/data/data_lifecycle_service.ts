@@ -190,11 +190,15 @@ export interface OrphanReclamationResult {
 export interface DataLifecycleService {
   findExpiredData(): Promise<ExpiredDataInfo[]>;
 
-  /** null when nothing of the name expired */
+  /**
+   * null when nothing of the name expired; olderSpecLatest is the name's
+   * entry from olderSpecLatestByName, the only way past a live latest
+   */
   expiryOf(
     type: ModelType,
     modelId: string,
     latest: Data,
+    olderSpecLatest?: readonly number[],
   ): Promise<ExpiredDataInfo | null>;
 
   previewVersionGarbage(): Promise<VersionGcPreviewInfo[]>;
@@ -312,15 +316,34 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
     type: ModelType,
     modelId: string,
     latest: Data,
+    olderSpecLatest: readonly number[] = [],
   ): Promise<ExpiredDataInfo | null> {
     // a tombstone keeps a deleted resource's final state until explicitly removed
     if (latest.isDeleted) return null;
-    if (!(await this.isExpired(latest))) return null;
-    const reason: ExpiredDataInfo["reason"] = latest.lifetime === "workflow"
-      ? "workflow-deleted"
-      : latest.lifetime === "job"
-      ? "job-deleted"
-      : "duration-expired";
+    const latestExpired = await this.isExpired(latest);
+    let expiredData: Data | null = latestExpired ? latest : null;
+    for (const version of latestExpired ? [] : olderSpecLatest) {
+      if (version >= latest.version) continue;
+      const data = await this.dataRepo.findByName(
+        type,
+        modelId,
+        latest.name,
+        version,
+      );
+      if (data === null || data.isDeleted || !(await this.isExpired(data))) {
+        continue;
+      }
+      if (expiredData === null || data.version > expiredData.version) {
+        expiredData = data;
+      }
+    }
+    if (expiredData === null) return null;
+    const reason: ExpiredDataInfo["reason"] =
+      expiredData.lifetime === "workflow"
+        ? "workflow-deleted"
+        : expiredData.lifetime === "job"
+        ? "job-deleted"
+        : "duration-expired";
     const whole: ExpiredDataInfo = {
       type,
       modelId,
@@ -334,7 +357,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       modelId,
       latest.name,
     )).filter((version) => version <= latest.version);
-    if (versions.length <= 1) return whole;
+    if (versions.length <= 1) return latestExpired ? whole : null;
     const read = new Map<number, Data | null>([[latest.version, latest]]);
     const versionData = async (version: number) => {
       if (!read.has(version)) {
@@ -352,7 +375,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
         return data === null ? null : versionFactsOf(data.tags, data.isDeleted);
       },
       async (version) => {
-        if (version === latest.version) return true;
+        if (version === latest.version) return latestExpired;
         const data = await versionData(version);
         return data !== null && await this.isExpired(data);
       },
@@ -372,13 +395,42 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
     };
   }
 
+  /** one repository read per model, kept for a single pass only */
+  private olderSpecLatestPass() {
+    const byModel = new Map<string, Promise<Map<string, number[]>>>();
+    return async (type: ModelType, modelId: string, dataName: string) => {
+      const key = `${type.normalized}/${modelId}`;
+      let found = byModel.get(key);
+      if (found === undefined) {
+        // a failed read nominates nothing, so an expired latest still expires
+        found = olderSpecLatestByName(this.dataRepo, type, modelId).catch(
+          (error) => {
+            logger.warn(
+              "Could not list older spec versions of {path}",
+              { path: key, error },
+            );
+            return new Map<string, number[]>();
+          },
+        );
+        byModel.set(key, found);
+      }
+      return (await found).get(dataName) ?? [];
+    };
+  }
+
   async findExpiredData(): Promise<ExpiredDataInfo[]> {
     const expired: ExpiredDataInfo[] = [];
 
     const allData = await this.dataRepo.findAllGlobal();
+    const nominated = this.olderSpecLatestPass();
     for (const { data, modelType, modelId } of allData) {
       try {
-        const found = await this.expiryOf(modelType, modelId, data);
+        const found = await this.expiryOf(
+          modelType,
+          modelId,
+          data,
+          await nominated(modelType, modelId, data.name),
+        );
         if (found) expired.push(found);
       } catch (error) {
         logger.error(
@@ -437,9 +489,15 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
     const allData = await this.dataRepo.findAllGlobal();
 
     const expiredData: ExpiredDataInfo[] = [];
+    const nominated = this.olderSpecLatestPass();
     for (const { data, modelType, modelId } of allData) {
       try {
-        const found = await this.expiryOf(modelType, modelId, data);
+        const found = await this.expiryOf(
+          modelType,
+          modelId,
+          data,
+          await nominated(modelType, modelId, data.name),
+        );
         if (found) expiredData.push(found);
       } catch (error) {
         console.error(
@@ -982,6 +1040,24 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       reclaimedModels,
     };
   }
+}
+
+/** each name's spec-latest versions below its latest, from one read of the model */
+export async function olderSpecLatestByName(
+  repo: Pick<UnifiedDataRepository, "olderSpecLatestVersions">,
+  type: ModelType,
+  modelId: string,
+): Promise<Map<string, number[]>> {
+  const byName = new Map<string, number[]>();
+  for (
+    const { dataName, version } of await repo.olderSpecLatestVersions?.(
+      type,
+      modelId,
+    ) ?? []
+  ) {
+    byName.set(dataName, [...byName.get(dataName) ?? [], version]);
+  }
+  return byName;
 }
 
 /**

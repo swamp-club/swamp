@@ -974,3 +974,25 @@ Deno.test("CompositeUnifiedDataRepository.raiseVersionFloor: reaches the persist
 
   assertEquals(raised, ["kept@4"]);
 });
+
+Deno.test("CompositeUnifiedDataRepository.olderSpecLatestVersions: the persistent store's nominations, never for a name the ephemeral store holds", async () => {
+  const { composite, persistent, ephemeral } = createCompositeRepo();
+  Object.assign(persistent, {
+    olderSpecLatestVersions: () =>
+      Promise.resolve([
+        { dataName: "kept", version: 1 },
+        { dataName: "scratch", version: 1 },
+      ]),
+  });
+  const type = ModelType.create("test/composite");
+  await ephemeral.save(
+    type,
+    "m1",
+    createTestData({ name: "scratch", lifetime: "ephemeral" }),
+    new TextEncoder().encode("{}"),
+  );
+
+  assertEquals(await composite.olderSpecLatestVersions(type, "m1"), [
+    { dataName: "kept", version: 1 },
+  ]);
+});
