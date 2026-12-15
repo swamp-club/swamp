@@ -47,6 +47,8 @@ export interface V2NameView {
   readonly modelId: string;
   readonly name: string;
   readonly latest: number | undefined;
+  /** the marker file's own version, as doctor reads it */
+  readonly latestMarker?: number;
   readonly latestPath: string;
   readonly versions: readonly V2VersionView[];
 }
@@ -114,6 +116,10 @@ export interface MigrationVerifierPorts {
   partitionOfModel?(type: string, modelId: string): string;
   /** the target's control plane keys, which the cut-over copies, not commits */
   v3ControlPlane?(signal: AbortSignal): AsyncIterable<V3ControlPlaneKey>;
+  /** paths the bucket lost whose file this checkout's cache still holds */
+  readonly cacheHeldLost?: ReadonlySet<string>;
+  /** the version each such latest marker's cache copy names, by its path */
+  readonly cacheHeldMarkers?: ReadonlyMap<string, number>;
 }
 
 export interface V3ControlPlaneKey {
@@ -141,9 +147,11 @@ export interface MigrationMismatch {
   readonly expected?: string;
   readonly actual?: string;
   readonly detail: string;
-  /** set when swamp doctor datastores --repair may fix this in v2 */
-  readonly repair?: "v2_index_damage";
+  /** the remedy: doctor datastores --repair, or a restore from the cache for a version that repair keeps */
+  readonly repair?: MigrationRepair;
 }
+
+export type MigrationRepair = "v2_index_damage" | "restore_from_cache";
 
 export interface MigrationVerdict {
   readonly ok: boolean;
@@ -424,11 +432,28 @@ export async function compareMigration(
   // v2 through its repositories: every version moved or excluded
   started = now();
   const seen = new Set<string>();
+  // by the name's directory: a version the bucket lost whole has no directory for the repositories to list
+  const heldByName = new Map<string, Set<number>>();
+  for (const path of ports.cacheHeldLost ?? []) {
+    const segments = path.split("/");
+    const version = segments.at(-2);
+    if (
+      segments.length < 3 || segments.at(-1) === "latest" ||
+      !/^[0-9]+$/.test(version ?? "")
+    ) continue;
+    const dir = segments.slice(0, -2).join("/");
+    const versions = heldByName.get(dir) ?? new Set<number>();
+    versions.add(Number(version));
+    heldByName.set(dir, versions);
+  }
+  const remedyOf = (held: boolean): MigrationRepair =>
+    held ? "restore_from_cache" : "v2_index_damage";
   const accounted = (
     path: string,
     sha256: string | undefined,
     kind: string,
     derived: V2ExclusionReason | undefined,
+    held = false,
   ): VerifiedManifestEntry | undefined => {
     seen.add(path);
     const entry = byPath.get(path);
@@ -440,7 +465,7 @@ export async function compareMigration(
         detail: sha256 === undefined
           ? `the v2 repositories list this ${kind}, but it is missing and the manifest does not account for it`
           : `the v2 repositories hold this ${kind}, which the manifest does not account for`,
-        ...(sha256 === undefined ? { repair: "v2_index_damage" as const } : {}),
+        ...(sha256 === undefined ? { repair: remedyOf(held) } : {}),
       });
       return undefined;
     }
@@ -497,6 +522,15 @@ export async function compareMigration(
     bump("v2.names");
     let partition: string | undefined;
     const moved: number[] = [];
+    // as doctor judges it: a version with any file the cache still holds waits for its restore
+    const heldVersions =
+      heldByName.get(name.latestPath.split("/").slice(0, -1).join("/")) ??
+        new Set<number>();
+    // doctor leaves the whole name whose marker names such a version for the restore
+    // a marker the bucket lost is read from its cache copy, as doctor reads it
+    const marker = name.latestMarker ??
+      ports.cacheHeldMarkers?.get(name.latestPath);
+    const markerHeld = marker !== undefined && heldVersions.has(marker);
     for (const version of name.versions) {
       bump("v2.versions");
       if (version.unreadable !== undefined) {
@@ -510,17 +544,20 @@ export async function compareMigration(
         });
         continue;
       }
+      const held = markerHeld || heldVersions.has(version.version);
       const raw = accounted(
         version.rawPath,
         version.rawSha256,
         "version's raw",
         version.exclusion,
+        held,
       );
       const metadata = accounted(
         version.metadataPath,
         version.metadataSha256,
         "version's metadata",
         version.exclusion,
+        held,
       );
       if (raw === undefined || metadata === undefined) continue;
       partition = raw.moved!.partition;
@@ -607,7 +644,7 @@ export async function compareMigration(
           detail: "latest names a version the migration does not move",
           ...(operatorExcluded(name.latest)
             ? {}
-            : { repair: "v2_index_damage" as const }),
+            : { repair: remedyOf(markerHeld) }),
         });
       }
       const v3Latest = latestOf.get(partition)?.get(name.name);
@@ -623,7 +660,7 @@ export async function compareMigration(
           // only a marker out of step with the versions v2 moves is v2 damage
           ...(name.latest !== v2Versions.at(-1) &&
               !(name.latest !== undefined && operatorExcluded(name.latest))
-            ? { repair: "v2_index_damage" as const }
+            ? { repair: remedyOf(markerHeld) }
             : {}),
         });
       }

@@ -44,6 +44,12 @@ export type RepairV2IndexDamageEvent =
     unrepairable: V2DataNameKey[];
     cachedOnly: V2CachedOnlyVersion[];
   }
+  /** nothing left to repair: only versions to restore from the cache, and names doctor cannot repair */
+  | {
+    kind: "restore_needed";
+    unrepairable: V2DataNameKey[];
+    cachedOnly: V2CachedOnlyVersion[];
+  }
   | { kind: "step"; description: string }
   | { kind: "completed"; result: V2IndexDamageRepairResult }
   | { kind: "not_needed" }
@@ -104,6 +110,14 @@ export async function* repairV2IndexDamage(
         cachedOnly.length === 0
       ) {
         yield { kind: "not_needed" };
+        return;
+      }
+      if (planned.repairs.length === 0 && cachedOnly.length > 0) {
+        yield {
+          kind: "restore_needed",
+          unrepairable: [...planned.unrepairable],
+          cachedOnly,
+        };
         return;
       }
       if (!options.confirm || planned.repairs.length === 0) {

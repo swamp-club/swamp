@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
 import { stripAnsiCode } from "@std/fmt/colors";
 import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import {
@@ -1375,4 +1380,42 @@ Deno.test("createV2IndexDamageRepairRenderer: json mode records its stage in the
       message: "serve",
     },
   );
+});
+
+Deno.test("createV2IndexDamageRepairRenderer: a restore that only the user can do is its own status in json, and lists what to restore in log mode, without the preview's -y prompt (swamp-club#5867)", () => {
+  const kept = [{ ...NOTHING_READABLE[0], modelId: "m-4", version: 7 }];
+  const report = new DatastoreRepairJsonReport();
+  const json = createV2IndexDamageRepairRenderer("json", report);
+  json.handlers().restore_needed({
+    kind: "restore_needed",
+    unrepairable: NOTHING_READABLE,
+    cachedOnly: kept,
+  });
+  assert(json.overallStatus !== "fail");
+  assertEquals(JSON.parse(captureStdout(() => report.print())).v2IndexDamage, {
+    status: "v2_index_damage_restore_needed",
+    repairs: [],
+    unrepairable: NOTHING_READABLE,
+    cachedOnly: kept,
+  });
+
+  const log = createV2IndexDamageRepairRenderer(
+    "log",
+    new DatastoreRepairJsonReport(),
+  );
+  const printed = stripAnsiCode(
+    captureStdout(() =>
+      log.handlers().restore_needed({
+        kind: "restore_needed",
+        unrepairable: NOTHING_READABLE,
+        cachedOnly: kept,
+      })
+    ),
+  );
+  assert(log.overallStatus !== "fail");
+  assertStringIncludes(printed, "nothing to repair until these are restored");
+  assertStringIncludes(printed, "command/shell/m-4/result: version 7");
+  assertStringIncludes(printed, "Restore their objects to the bucket");
+  assertStringIncludes(printed, "command/shell/m-3/result");
+  assert(!printed.includes("Run with -y"), printed);
 });

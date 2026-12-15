@@ -371,3 +371,180 @@ Deno.test("v2 index damage: a target version that cannot be downloaded fails the
     catalog.close();
   }
 });
+
+Deno.test("v2 index damage: on a namespaced bucket, a full-read rehearse sends doctor only the damage its repair plans, and a lost object this cache holds to a restore (swamp-club#5867)", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp-v2-damage-" });
+  const ns = "team";
+  try {
+    await using store = await v2StoreFixture(
+      [0, 1, 2, 3].flatMap((model) =>
+        [100, 200, 300].map((bytes) => ({
+          kind: "save" as const,
+          model,
+          name: model,
+          bytes,
+          keep: 10,
+        }))
+      ),
+    );
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const writerCache = join(root, "writer");
+    const cacheRoot = join(root, "cache");
+    const lockRoot = join(root, "locks");
+    const repoDir = join(root, "repo");
+    for (const dir of [writerCache, cacheRoot, lockRoot, repoDir]) {
+      await Deno.mkdir(dir, { recursive: true });
+    }
+    for await (const entry of walk(join(store.datastoreRoot, "data"))) {
+      if (!entry.isFile || entry.name.startsWith("_catalog")) continue;
+      const rel = relative(store.datastoreRoot, entry.path);
+      await Deno.mkdir(dirname(join(writerCache, ns, rel)), {
+        recursive: true,
+      });
+      await Deno.copyFile(entry.path, join(writerCache, ns, rel));
+    }
+    const writer = remote.connect(writerCache);
+    await writer.markDirty({ namespace: ns });
+    await writer.pushChanged({ namespace: ns });
+    const reader = remote.connect(cacheRoot);
+    await reader.pullChanged({ namespace: ns });
+
+    const names = dataNamesOf(
+      new Map(
+        [...remote.files()].filter(([key]) => key.startsWith(`${ns}/`))
+          .map(([key, bytes]) => [key.slice(ns.length + 1), bytes]),
+      ),
+    );
+    const [heldLatest, heldBelow, lostEverywhere, markerLost] = names;
+    remote.removeObject(`${ns}/${heldLatest}/3/metadata.yaml`);
+    // doctor leaves this whole name for the restore, version 1 included
+    remote.removeObject(`${ns}/${heldLatest}/1/metadata.yaml`);
+    await Deno.remove(join(cacheRoot, ns, heldLatest, "1", "metadata.yaml"));
+    remote.removeObject(`${ns}/${heldBelow}/2/raw`);
+    remote.removeObject(`${ns}/${lostEverywhere}/2/metadata.yaml`);
+    // the marker and the version it names are lost, both cached: doctor reads the marker from the cache
+    remote.removeObject(`${ns}/${markerLost}/latest`);
+    remote.removeObject(`${ns}/${markerLost}/3/raw`);
+    remote.removeObject(`${ns}/${markerLost}/1/metadata.yaml`);
+    await Deno.remove(join(cacheRoot, ns, markerLost, "1", "metadata.yaml"));
+    await Deno.remove(
+      join(cacheRoot, ns, lostEverywhere, "2", "metadata.yaml"),
+    );
+
+    const service = reader as unknown as DatastoreSyncService;
+    const markerStore = remote.datastoreControlPlaneStore!();
+    const deps: BucketCutOverDeps = {
+      service,
+      source: {
+        kind: "bucket",
+        identity: {
+          datastoreType: "@swamp/s3-datastore",
+          namespace: ns,
+          datastorePath: lockRoot,
+          locator: { bucket: "bucket-x", region: "eu-west-1" },
+        },
+        read: "full-read",
+        cacheRoot,
+      },
+      provider: {
+        createLock: (_path: string, options?: Record<string, unknown>) =>
+          new FileLock(lockRoot, { ...options, sameHostPidCheck: false }),
+        datastoreWideLease: true,
+        datastoreControlPlaneStore: () => markerStore,
+      } as unknown as DatastoreProvider,
+      datastorePath: lockRoot,
+      markerStore,
+      extension: {
+        name: "@swamp/s3-datastore",
+        version: V3_BUCKET_MIGRATION_MIN_EXTENSION_VERSION,
+      },
+      writtenBy: "test",
+      verify: defaultMigrationVerify,
+      scanProcesses: () => Promise.resolve([]),
+    };
+    await assertRejects(
+      () =>
+        rehearseBucketMigration(
+          {
+            repoDir,
+            v2Root: cacheRoot,
+            layout: "bucket",
+            targetPath: join(root, "target"),
+            runId: "run-1",
+          },
+          deps,
+          { signal: signal(), verify: defaultMigrationVerify },
+        ),
+      UserError,
+    );
+    const listed = (JSON.parse(
+      await Deno.readTextFile(
+        join(runDirOf(repoDir, "run-1"), MISMATCHES_FILE),
+      ),
+    ).mismatches as Array<{ path?: string; repair?: string }>)
+      .filter((m) => m.repair !== undefined);
+
+    // reads this namespace's cache as the CLI does
+    const plan = planV2IndexDamageRepairs(
+      await scanV2BucketIndex(service, {
+        namespace: ns,
+        readLocal: (relPath) =>
+          readLocalMarker(join(cacheRoot, ns, ...relPath.split("/"))),
+        fetchRemote: async (relPath) =>
+          await reader.fetchContent!(relPath, { namespace: ns }),
+      }),
+    );
+    const nameOf = (path: string) =>
+      names.find((name) => path.startsWith(`${name}/`));
+    const versionOf = (path: string) => {
+      const parsed = parseV2DataPath(path);
+      return parsed?.kind === "version" ? parsed.version : undefined;
+    };
+    const repaired = new Map(
+      plan.repairs.map((
+        r,
+      ) => [`data/${r.modelType}/${r.modelId}/${r.dataName}`, r]),
+    );
+    const kept = new Set(
+      (plan.cachedOnly ?? []).map((v) =>
+        `data/${v.modelType}/${v.modelId}/${v.dataName}/${v.version}`
+      ),
+    );
+    assert(listed.length > 0);
+    for (const m of listed) {
+      const name = nameOf(m.path!);
+      assert(name !== undefined, JSON.stringify(m));
+      const version = versionOf(m.path!);
+      if (m.repair === "v2_index_damage") {
+        const repair = repaired.get(name);
+        assert(
+          repair !== undefined,
+          `doctor plans nothing for ${JSON.stringify(m)}`,
+        );
+        if (version !== undefined) {
+          assert(repair.removeVersions.includes(version), JSON.stringify(m));
+        }
+      } else {
+        assertEquals(m.repair, "restore_from_cache");
+        // doctor keeps the version, or leaves its whole name for the restore
+        assert(
+          version !== undefined && kept.has(`${name}/${version}`) ||
+            [...kept].some((v) => v.startsWith(`${name}/`)) &&
+              !repaired.has(name),
+          `doctor does not wait on ${JSON.stringify(m)}`,
+        );
+      }
+    }
+    assertEquals(
+      new Set(listed.map((m) => `${nameOf(m.path!)}:${m.repair}`)),
+      new Set([
+        `${heldLatest}:restore_from_cache`,
+        `${heldBelow}:restore_from_cache`,
+        `${lostEverywhere}:v2_index_damage`,
+        `${markerLost}:restore_from_cache`,
+      ]),
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true }).catch(() => {});
+  }
+});
