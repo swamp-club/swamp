@@ -929,10 +929,19 @@ function recordingLogger(lines: string[]): Logger {
       ),
     );
   };
-  return { debug: () => {}, info: record, warn: () => {} } as unknown as Logger;
+  const ignore = () => {};
+  return {
+    trace: ignore,
+    debug: ignore,
+    info: record,
+    warn: ignore,
+    warning: ignore,
+    error: ignore,
+    fatal: ignore,
+  } as unknown as Logger;
 }
 
-Deno.test("datastoreSetupExtension: a large _audit plane is carried byte for byte at the datastore's pushConcurrency, saying how far it got", async () => {
+Deno.test("datastoreSetupExtension: a large _audit plane is carried byte for byte, and the log names the datastore's pushConcurrency and how far it got", async () => {
   await withTempDir(async (dir) => {
     const remote = createInMemoryRemote({ controlPlane: true });
     const { typeName, dispose } = registerTestDatastoreType(remote);

@@ -43,7 +43,10 @@ export async function runBounded<T>(
       }
     }
   };
-  const width = Math.max(1, Math.min(concurrency, items.length));
+  const limit = Number.isFinite(concurrency) && concurrency >= 1
+    ? Math.floor(concurrency)
+    : 1;
+  const width = Math.min(limit, items.length);
   await Promise.all(Array.from({ length: width }, worker));
   if (failure !== undefined) throw failure.error;
 }

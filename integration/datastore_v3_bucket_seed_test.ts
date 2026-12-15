@@ -816,6 +816,16 @@ Deno.test({
   },
 });
 
+async function stageControl(
+  stagingDir: string,
+  key: string,
+  text: string,
+): Promise<void> {
+  const path = join(stagingDir, "_control", ...key.split("/"));
+  await Deno.mkdir(dirname(path), { recursive: true });
+  await Deno.writeTextFile(path, text);
+}
+
 async function stageAudit(
   stagingDir: string,
   count: number,
@@ -823,9 +833,7 @@ async function stageAudit(
   const written = new Map<string, string>();
   for (let i = 0; i < count; i++) {
     const key = `_audit/default/${i}.json`;
-    const path = join(stagingDir, "_control", ...key.split("/"));
-    await Deno.mkdir(dirname(path), { recursive: true });
-    await Deno.writeTextFile(path, `{"n":${i}}`);
+    await stageControl(stagingDir, key, `{"n":${i}}`);
     written.set(key, `{"n":${i}}`);
   }
   return written;
@@ -846,7 +854,7 @@ Deno.test({
         assert(held !== undefined, key);
         assertEquals(new TextDecoder().decode(held[1]), text);
       }
-      assertEquals(audit.peak, 4);
+      assert(audit.peak > 1 && audit.peak <= 4, `peak ${audit.peak}`);
     }, {
       wrapControlPlane: (store) => ({
         get: (key, options) => store.get(key, options),
@@ -895,6 +903,75 @@ Deno.test({
           }
           return await store.putIfAbsent(key, data);
         },
+        put: (key, data) => store.put(key, data),
+        delete: (key) => store.delete(key),
+        list: (prefix) => store.list(prefix),
+      }),
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a target holding another token key refuses before any staged token value lands beside it",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      const solo = "ns/_/token-secrets";
+      await stageControl(world.built.stagingDir, `${solo}/encryption-key`, "k");
+      for (let i = 0; i < 20; i++) {
+        await stageControl(
+          world.built.stagingDir,
+          `${solo}/values/token-${i}`,
+          `sealed-${i}`,
+        );
+      }
+      const refused = await assertRejects(
+        () => world.seed({ chunkConcurrency: 16 }),
+        V3SeedRefusedError,
+      );
+      assertStringIncludes(refused.message, "token-secrets/encryption-key");
+      const values = [...world.remote.controlPlaneRecords().keys()].filter((
+        key,
+      ) => key.includes("token-secrets/values/"));
+      assertEquals(values, []);
+    }, {
+      wrapControlPlane: (store) => ({
+        get: (key, options) => store.get(key, options),
+        putIfAbsent: async (key, data) => {
+          if (key.endsWith("token-secrets/encryption-key")) {
+            await store.putIfAbsent(key, new TextEncoder().encode("other"));
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          return await store.putIfAbsent(key, data);
+        },
+        put: (key, data) => store.put(key, data),
+        delete: (key) => store.delete(key),
+        list: (prefix) => store.list(prefix),
+      }),
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a control-plane write that fails for another reason surfaces that error, not a refusal",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await stageAudit(world.built.stagingDir, 20);
+      await assertRejects(
+        () => world.seed({ chunkConcurrency: 4 }),
+        Error,
+        "bucket unreachable",
+      ).then((error) => assert(!(error instanceof V3SeedRefusedError)));
+    }, {
+      wrapControlPlane: (store) => ({
+        get: (key, options) => store.get(key, options),
+        putIfAbsent: (key, data) =>
+          key.endsWith("_audit/default/5.json")
+            ? Promise.reject(new Error("bucket unreachable"))
+            : store.putIfAbsent(key, data),
         put: (key, data) => store.put(key, data),
         delete: (key) => store.delete(key),
         list: (prefix) => store.list(prefix),

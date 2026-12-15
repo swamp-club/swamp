@@ -88,3 +88,20 @@ Deno.test("runBounded: an aborted signal stops new tasks and rejects with its re
   await assertRejects(() => run, Error, "stopped");
   assertEquals(started, [0, 1]);
 });
+
+Deno.test("runBounded: a concurrency that is not a positive number still runs every item, one at a time", async () => {
+  for (const concurrency of [Number.NaN, 0, -2, Number.POSITIVE_INFINITY]) {
+    const seen: number[] = [];
+    let inFlight = 0;
+    let peak = 0;
+    await runBounded([1, 2, 3], concurrency, async (item) => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await Promise.resolve();
+      seen.push(item);
+      inFlight--;
+    });
+    assertEquals(seen, [1, 2, 3], String(concurrency));
+    assertEquals(peak, 1, String(concurrency));
+  }
+});

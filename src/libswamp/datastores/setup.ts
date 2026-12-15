@@ -1837,7 +1837,9 @@ export async function* datastoreSetupExtension(
               } else {
                 try {
                   ctx.logger
-                    .info`Carrying ${controlKeys.length} control-plane keys to the ${input.type} datastore, ${carryConcurrency} at a time`;
+                    .info`Carrying ${controlKeys.length} control-plane keys to the ${input.type} datastore, ${
+                    Math.min(carryConcurrency, controlKeys.length)
+                  } at a time`;
                   const carried = await copyControlPlaneToStore(
                     store,
                     control!.source,

@@ -56,6 +56,7 @@ import { v3Replicator } from "../litestream/v3_replication.ts";
 import { getSwampLogger } from "../../logging/logger.ts";
 import { openGatedDatabase } from "../commits_db_gate.ts";
 import { runBounded } from "../../persistence/bounded_pool.ts";
+import { TOKEN_SECRETS_KEY } from "../../../domain/datastore/control_plane_carry.ts";
 import {
   CARRY_PROGRESS_STEP,
   progressEvery,
@@ -606,6 +607,8 @@ async function copyChunks(
   return { uploaded, present };
 }
 
+class StagedKeyConflict extends Error {}
+
 /** an equal key already there is this seed's own; a different one refuses */
 async function copyControlPlane(
   stagingDir: string,
@@ -617,40 +620,49 @@ async function copyControlPlane(
   signal: AbortSignal,
 ): Promise<void> {
   const root = join(stagingDir, "_control");
-  const files: string[] = [];
-  for await (const file of walk(root)) files.push(file);
-  if (files.length === 0) return;
-  logger
-    .info`Copying ${files.length} control-plane keys to the v3 target, ${concurrency} at a time`;
-  const conflicts: string[] = [];
+  const keys: string[] = [];
+  for await (const file of walk(root)) {
+    keys.push(file.slice(root.length + 1).split(SEPARATOR).join("/"));
+  }
+  if (keys.length === 0) return;
+  logger.info`Carrying ${keys.length} control-plane keys to the v3 target, ${
+    Math.min(concurrency, keys.length)
+  } at a time`;
   const report = progressEvery(
     CARRY_PROGRESS_STEP,
     ({ done, total }) =>
-      logger.info`Copied ${done} of ${total} control-plane keys`,
+      logger.info`Carried ${done} of ${total} control-plane keys`,
   );
   let done = 0;
-  try {
-    await runBounded(files, concurrency, async (file) => {
-      const key = file.slice(root.length + 1).split(SEPARATOR).join("/");
-      const bytes = await Deno.readFile(file);
-      if (!(await store.putIfAbsent(key, bytes))) {
-        const existing = await store.get(key);
-        if (existing === null || !equalBytes(existing, bytes)) {
-          conflicts.push(key);
-          throw new Error(`conflict at ${key}`);
-        }
+  const copy = async (key: string) => {
+    const bytes = await Deno.readFile(join(root, ...key.split("/")));
+    if (!(await store.putIfAbsent(key, bytes))) {
+      const existing = await store.get(key);
+      if (existing === null || !equalBytes(existing, bytes)) {
+        throw new StagedKeyConflict(key);
       }
-      report({ stage: "writing", done: ++done, total: files.length });
-    }, signal);
+    }
+    report({ stage: "writing", done: ++done, total: keys.length });
+  };
+  // staged keys sit under a namespace, so the token key is matched as a suffix
+  const isTokenKey = (key: string) =>
+    key === TOKEN_SECRETS_KEY || key.endsWith(`/${TOKEN_SECRETS_KEY}`);
+  try {
+    // the key alone first, so values never land beside another key
+    for (const key of keys.filter(isTokenKey)) await copy(key);
+    await runBounded(
+      keys.filter((key) => !isTokenKey(key)),
+      concurrency,
+      copy,
+      signal,
+    );
   } catch (error) {
-    if (conflicts.length === 0) throw error;
+    if (!(error instanceof StagedKeyConflict)) throw error;
     throw new V3SeedRefusedError(
-      `The target's control plane already holds ${
-        conflicts.sort()[0]
-      } with other content. Nothing was published.`,
+      `The target's control plane already holds ${error.message} with other content. Nothing was published.`,
     );
   }
-  logger.info`Copied ${files.length} control-plane keys`;
+  logger.info`Carried ${keys.length} control-plane keys`;
 }
 
 async function* walk(dir: string): AsyncGenerator<string> {
