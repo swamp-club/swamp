@@ -1830,6 +1830,10 @@ export interface ModelSearchItem {
 // unexported: a named export would grow the app platform's SDK surface
 type SearchScopeWarning =
   | {
+    readonly code: "undeclared_lifecycle_state";
+    readonly state: string;
+  }
+  | {
     readonly code: "contradictory_workspace_filters";
     readonly workspaces: readonly string[];
   }
@@ -1862,6 +1866,8 @@ export interface ModelSearchData {
   results: ModelSearchItem[];
   /** absent from an older serve's reply */
   warnings?: SearchScopeWarning[];
+  /** the --state filter applied, so an empty result can say so */
+  state?: string[];
 }
 
 export interface ModelSearchReply {
