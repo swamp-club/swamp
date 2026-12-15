@@ -562,6 +562,11 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       "gate or the OAuth client secret, user-only in the host's state folder " +
       "for the host to start the owner's workspace with; its values come " +
       "from the shell, never from an expression.",
+    "src/serve/host/host_launch_env_file.ts: writeHostLaunchEnv":
+      "Writes the environment a detached serve host was started with, the " +
+      "launcher's allowlist of the shell's, user-only in the host's state " +
+      "folder for an update to restart the host with; its values come from " +
+      "the shell, never from an expression.",
     "src/infrastructure/persistence/host_stop_request_file.ts: writeHostStopRequest":
       "Writes the serve host stop request: the reason stop or restart, a " +
       "fixed word; no expression or secret reaches it.",

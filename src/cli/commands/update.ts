@@ -416,13 +416,34 @@ async function orNotInstalled<T>(
   }
 }
 
+/** fires on a live record that says startedBy detached, not on the gate, which a background update runs without */
+export function detachedHostRestartTarget(
+  execPath: string,
+  version: string,
+  load: () => Promise<
+    {
+      realDetachedHostRestart: (
+        execPath: string,
+        version: string,
+      ) => () => Promise<DaemonRestartOutcome>;
+    }
+  > = () => import("../../serve/host/detached_host_restart.ts"),
+): DaemonRestartTarget {
+  return {
+    name: "serve host (background)",
+    scheduler: async () => ({
+      restart: (await load()).realDetachedHostRestart(execPath, version),
+    }),
+  };
+}
+
 async function daemonRestartScope(): Promise<
-  { mode: LaunchdMode } | { error: string } | null
+  { mode: LaunchdMode; execPath: string } | { error: string } | null
 > {
   try {
     const prefs = await new UpdatePreferencesFileRepository().read();
     if (!prefs.restartDaemons) return null;
-    return { mode: await resolveLaunchdMode() };
+    return { mode: await resolveLaunchdMode(), execPath: Deno.execPath() };
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) };
   }
@@ -476,9 +497,13 @@ async function runBackgroundUpdate(
     if (restartScope && "error" in restartScope) {
       entry.daemonRestartError = restartScope.error;
     } else if (restartScope) {
-      const result = await restartDaemonsAfterUpdate(
-        daemonRestartTargets(restartScope.mode),
-      );
+      const result = await restartDaemonsAfterUpdate([
+        ...daemonRestartTargets(restartScope.mode),
+        detachedHostRestartTarget(
+          restartScope.execPath,
+          entry.versionAfter ?? "",
+        ),
+      ]);
       entry.daemonsRestarted = result.restarted;
       if (result.error) entry.daemonRestartError = result.error;
     }

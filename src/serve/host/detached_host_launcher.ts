@@ -99,6 +99,9 @@ export async function startDetachedHost(
     if (host.kind === "probe-lock") {
       throw new Error("the host lock was probed and still asked for");
     }
+    if (host.kind === "restart") {
+      throw new Error("a launch wait asked for no restart and was given one");
+    }
     const verdict = launchWaitVerdict({
       host,
       launchedExited: launched.exited(),

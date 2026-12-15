@@ -22,7 +22,10 @@ import type {
   HostRecordFields,
   HostRecordLiveness,
 } from "../../domain/serve/host_record.ts";
-import { readHostRecord } from "../../infrastructure/persistence/host_record_file.ts";
+import {
+  hostRecordPath,
+  readHostRecord,
+} from "../../infrastructure/persistence/host_record_file.ts";
 import { scanWorkspaces } from "../../infrastructure/persistence/hosted_workspace_folder_scan.ts";
 import {
   type HostedWorkspaceStatus,
@@ -36,6 +39,8 @@ export type HostStatusRecord =
     readonly kind: "found";
     readonly record: HostRecordFields;
     readonly liveness: HostRecordLiveness;
+    /** the record file's mtime in ms, where it could be read */
+    readonly writtenAt?: number;
   };
 
 export type HostStatusWorkspace =
@@ -87,10 +92,17 @@ export async function readHostStatusRecord(
 ): Promise<HostStatusRecord> {
   const read = await readHostRecord(stateDir);
   if (read.kind !== "found") return read;
+  let writtenAt: number | undefined;
+  try {
+    writtenAt = (await Deno.stat(hostRecordPath(stateDir))).mtime?.getTime();
+  } catch {
+    writtenAt = undefined;
+  }
   return {
     kind: "found",
     record: read.record.fields,
     liveness: read.record.judge(probe),
+    ...(writtenAt !== undefined ? { writtenAt } : {}),
   };
 }
 

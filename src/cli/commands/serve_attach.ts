@@ -37,15 +37,20 @@ import {
 import { probeHostProcess } from "../../infrastructure/persistence/host_record_file.ts";
 import { hostStateLockHeld } from "../../infrastructure/persistence/host_state_lock.ts";
 import {
+  hostedWorkspaceFileOf,
   HostedWorkspaceFileRepository,
   hostedWorkspaceLock,
 } from "../../infrastructure/persistence/hosted_workspace_file_repository.ts";
+import { writeHostStopRequest } from "../../infrastructure/persistence/host_stop_request_file.ts";
 import { readHostedWorkspaceStatus } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import {
   getSwampConfigDir,
   getSwampDataDir,
 } from "../../infrastructure/persistence/paths.ts";
-import { takeWorkspaceOwnerLock } from "../../infrastructure/persistence/workspace_owner_lock.ts";
+import {
+  takeWorkspaceOwnerLock,
+  tryWorkspaceOwnerLock,
+} from "../../infrastructure/persistence/workspace_owner_lock.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import { result } from "../../libswamp/stream.ts";
@@ -79,7 +84,14 @@ import { isPidOneOnLinux } from "../../infrastructure/process/init_process.ts";
 import { executableReplacedOf } from "../../infrastructure/runtime/process_ancestry.ts";
 import { isTelemetryDisabled } from "../telemetry_integration.ts";
 import { readHostStatusRecord } from "../../serve/host/host_status.ts";
-import { recordedRootFolder } from "../../serve/host/root_workspace.ts";
+import {
+  HOST_RESTART_STOP_TIMEOUT_MS,
+  stopHostAndWait,
+} from "../../serve/host/host_stop.ts";
+import {
+  recordedRootFolder,
+  ROOT_WORKSPACE_NAME,
+} from "../../serve/host/root_workspace.ts";
 import { followWorkspaceLog } from "../../serve/host/workspace_log_follower.ts";
 import { parseExplicitFlags } from "../../serve/serve_config.ts";
 import { SERVE_ENV_MAP } from "../../serve/serve_env_map.ts";
@@ -206,6 +218,18 @@ export async function runServeAttach(
   }
 }
 
+/** whether another process holds the workspace's owner lock; an error reads as held */
+async function ownerAlive(stateDir: string, name: string): Promise<boolean> {
+  try {
+    const lock = await tryWorkspaceOwnerLock(stateDir, name);
+    if (lock === null) return true;
+    lock.release();
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** the real effects of an attached start, over the host's state folder */
 export function createAttachDeps(options: {
   readonly stateDir: string;
@@ -221,6 +245,8 @@ export function createAttachDeps(options: {
   readonly logger: Logger;
 }): AttachedStartDeps {
   const { stateDir, shellEnv, cwd, signal } = options;
+  // taken now: once an update renames a new binary over this one, Deno.execPath() names the deleted file
+  const execPath = Deno.execPath();
   const repository = new HostedWorkspaceFileRepository(stateDir);
   const readHostRecord = () => readHostStatusRecord(stateDir, probeHostProcess);
   const probeHostLock = () => hostStateLockHeld(stateDir);
@@ -261,6 +287,7 @@ export function createAttachDeps(options: {
         probeHostLock,
         launch: () =>
           launchDetachedHost({
+            execPath,
             env: detachedHostEnv(shellEnv, {
               os: Deno.build.os,
               cwd,
@@ -275,6 +302,39 @@ export function createAttachDeps(options: {
         now,
         signal,
       }),
+    activeWorkspacesBesideRoot: async () => {
+      const active: string[] = [];
+      try {
+        for await (const entry of Deno.readDir(stateDir)) {
+          const file = hostedWorkspaceFileOf(entry.name);
+          if (file?.kind !== "wanted" || file.name === ROOT_WORKSPACE_NAME) {
+            continue;
+          }
+          const read = await repository.findByName(file.name);
+          if (read.kind === "absent") continue;
+          // a wanted file that cannot be read may be active
+          if (read.kind === "found") {
+            if (read.workspace.wanted !== "active") continue;
+            // an attached workspace runs only while its owner lives, whose lock dies with it
+            if (
+              read.workspace.start === "attached" &&
+              !await ownerAlive(stateDir, file.name)
+            ) continue;
+          }
+          active.push(file.name);
+        }
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+      return active;
+    },
+    stopHost: (reason, expectPid) =>
+      stopHostAndWait(reason, HOST_RESTART_STOP_TIMEOUT_MS, {
+        readRecord: readHostRecord,
+        requestStop: (why) => writeHostStopRequest(stateDir, why),
+        sleep: (ms) => sleep(ms, signal),
+        now: () => Date.now(),
+      }, expectPid),
     hostLogPath,
     readHostLogTail: () => readLogTail(hostLogPath),
     rootFolder: async () => {

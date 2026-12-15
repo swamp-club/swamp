@@ -33,6 +33,8 @@ export interface DetachedLaunchOptions {
   /** never a repo: the host outlives whatever folder it was started from */
   readonly cwd: string;
   readonly os?: typeof Deno.build.os;
+  /** the swamp to start, captured before an update swapped the binary; this process's own when absent */
+  readonly execPath?: string;
 }
 
 /** the relay and the host it starts, in their own session, or under a console no one sees on Windows */
@@ -41,7 +43,7 @@ export function launchDetachedHost(
 ): LaunchedHost {
   // a fresh SWAMP_HOME may not exist yet, and a missing cwd fails the spawn
   Deno.mkdirSync(options.cwd, { recursive: true });
-  const self = swampInvocation([HOST_LOG_RELAY_MARKER]);
+  const self = swampInvocation([HOST_LOG_RELAY_MARKER], options.execPath);
   const windows = (options.os ?? Deno.build.os) === "windows";
   // a detached Windows process has no console, so every child it started would open a visible one
   const [command, args] = windows

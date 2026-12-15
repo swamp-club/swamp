@@ -213,10 +213,20 @@ An owner reads its host's record by one rule, whatever the state it was in:
 
 - **`stopReason: stop`**, live, `stopped` or stale: the host was stopped on
   purpose. The owner exits non-zero naming the stop, so a script waiting on
-  `swamp serve` sees it stopped serving, and never starts a host itself.
+  `swamp serve` sees it stopped serving, and never starts a host itself. A
+  host `startedBy: daemon` is the exception: its service manager stops it with
+  the same SIGTERM to restart it (`systemctl try-restart`, `launchctl
+  kickstart -k`, as `update.restart-daemons` does) and to stop it, so its
+  owners wait for it as for a death, below.
 - **`stopReason: restart`**, live, `stopped` or stale: someone is restarting
-  the host. The owner waits up to 30 s for a new record, and treats a host that
-  has not appeared by then as dead.
+  the host. The owner waits while it drains, then up to 30 s for a new record,
+  and treats a host that has not appeared by then as dead, by its `startedBy`
+  below; so a restarter that died mid-drain still gets one restart. A
+  `swamp serve` that attaches meanwhile waits the same way, rather than
+  refusing a stopping host or starting one that races the restarter, its 30 s
+  counted from the record file's mtime when that is earlier: a restart writes
+  its stopped record moments before the next host starts, so a record left by
+  an interrupted or failed restart is not waited on.
 - **Stale with no `stopReason`:** the host died. What the owner does depends
   on who started it, from the record's `startedBy`:
   - `detached`: the owner restarts it once, as a detached start, and keeps its
@@ -231,8 +241,14 @@ An owner reads its host's record by one rule, whatever the state it was in:
   - `foreground`: someone ran it in a terminal, and only they can start it
     again. The owner exits non-zero naming `swamp serve host`.
 
-Several owners restarting at once are settled as simultaneous first starts
-are.
+Each owner counts the deaths it has seen in memory, so a second death within
+10 minutes ends that owner whichever of them restarted the host. With several
+owners each may try its one restart; `.host-lock` and the launch wait settle
+them as simultaneous first starts are, and the losers attach to the winner's
+host. While an owner waits, Ctrl-C still suspends its workspace, removes its
+environment file and releases its owner lock. Once a host is back, a status
+written before the owner first saw the old host gone is the old host's, which
+reports while it drains, and is not read as the new one's.
 
 ## Settings
 
@@ -530,20 +546,72 @@ The attach reads the host record's `version` and `capabilities`:
   `starting`, so it is never taken for an old one. The attach waits for
   `listening`, as the launcher does.
 - **Same version:** attach.
-- **Another version, with the capability:** with no workspace but `host-root`
-  active and a host `startedBy: detached`, the attach restarts the host with a
-  stop request and then a detached start, and attaches to the new one.
-  Otherwise it attaches, warns and names `swamp serve host stop`. A workspace
-  is active here when its wanted file says `active`, whatever its observed
-  state: one in `backoff` or `failed` is still wanted, and a restart would
-  change its crash count and backoff without its owner asking.
+- **An older version, with the capability:** with no workspace but
+  `host-root` active and a host `startedBy: detached`, the attach restarts the
+  host with a stop request whose reason is `restart` and then a detached
+  start, and attaches to the new one. Otherwise it attaches, warns and names
+  `swamp serve host stop`. A workspace is active here when its wanted file
+  says `active`, whatever its observed state: one in `backoff` or `failed` is
+  still wanted, and a restart would change its crash count and backoff without
+  its owner asking. A wanted file that cannot be read counts as active. An
+  attached workspace counts only while its owner lock is held: an owner that
+  exited, on a lost host or killed, leaves its wanted file `active`, and the
+  host does not run it without an owner.
+- **A newer version, or one that cannot be ordered:** attach and warn. Only an
+  older host is restarted, since restarting a newer one would downgrade it to
+  the attaching binary. Versions are ordered as CalVer, by date, time and patch
+  as numbers; a build from source, whose version has no commit, is never older
+  or newer, and neither is another build of the same patch. A shell signed in with
+  a bare `SWAMP_API_KEY` could start no host to replace it, so it attaches.
 
-`update.restart-daemons` restarts scheduler-run daemons only
-(`restartDaemonsAfterUpdate` in `src/infrastructure/update/daemon_restart.ts`).
-It gains a target for the detached host: a stop request whose reason is
-`restart`, then a detached start. Owners wait through it, as
-[When the host dies](#when-the-host-dies) describes, and `.host-lock` settles
-the update and an owner both starting a host.
+The restart is decided before the refusal of a host whose binary an update
+replaced: an in-place update leaves the old host both replaced and older, so
+otherwise it would never fire on Linux. A replaced host that cannot be
+restarted is still refused. The restarter checks the key file the new host
+would be given before it stops the old one, and starts the new host straight
+after its own stop, without waiting on its own restart. It stops only the host
+it judged: if another host is live by then, it judges that one instead. If
+someone's `swamp serve host stop` overtakes its restart request, the host
+stays stopped and the attach exits saying so.
+
+`update.restart-daemons` restarts scheduler-run daemons
+(`restartDaemonsAfterUpdate` in `src/infrastructure/update/daemon_restart.ts`)
+and the detached host. Its target fires on a live record that says `startedBy:
+detached`, not on the gate: a background update runs under cron, systemd or
+launchd without the gate variable, and only a gated host writes a record. It
+leaves a host that is still starting, or draining for someone's
+`swamp serve host stop`, as it is, and one not older than the version it
+installed. Otherwise it writes a stop request whose reason is `restart`, then
+makes a detached start with the binary path captured before the update swapped
+it, unless a stop overtook the restart or another host came up meanwhile.
+
+On Linux the background update usually runs as the `swamp-autoupdate` systemd
+service, a oneshot unit: systemd stops every process left in the unit's cgroup
+when the update exits, and a new session does not leave the cgroup, so a host
+started there would die with it. An update that finds itself in that unit
+(`/proc/self/cgroup`) leaves the host running and the update log says why; the
+next `swamp serve` restarts it if it serves no other workspace. An installed
+unit is never rewritten, so changing its `KillMode` would not reach existing
+installs. Owners wait
+through it, as [When the host dies](#when-the-host-dies) describes, and
+`.host-lock` settles the update and an owner both starting a host.
+
+A background update has neither the shell's `PATH` nor its key file, so the
+new host is started with the environment the old one kept: a detached host
+writes the environment it was launched with to `host.launch-env.json` in its
+state folder, readable by its user only, once it holds `.host-lock`; any other
+host removes the file. The host writes it rather than the launcher, so two
+launchers racing cannot leave the loser's environment beside the winner's
+host. The update reads it back through the private-file checks and passes it
+through the launcher's allowlist again, so a file changed since cannot add a
+variable such as `LD_PRELOAD` to the new host. With no such file, a refused
+one, or no binary at the captured path, the running host is left alone and the
+update log says why, except for a host with no such file, as one started
+before hosts kept it is, which reads as not running. A host that cannot write
+the file starts anyway, removes
+any it left before and warns in its log. The update finds the state folder from its own
+`SWAMP_HOME` and `SWAMP_CONFIG_DIR`, so a host started from a shell that set
+another `SWAMP_HOME` is not found and reads as not running.
 
 ## Inspecting and stopping the host
 
@@ -734,9 +802,9 @@ Moving a repo from direct serve to the attached path:
   owner is gone.
 - A root admin's resume of an attached workspace makes its owner exit 0 without
   writing, and the workspace keeps running.
-- An owner exits on a record with `stopReason: stop` in any state, waits on
-  `restart`, restarts a stale detached host once, waits for a daemon-run one
-  and exits for a foreground one.
+- An owner exits on a record with `stopReason: stop` in any state unless a
+  daemon runs the host, waits on `restart`, restarts a stale detached host
+  once, waits for a daemon-run one and exits for a foreground one.
 - A host started while a launcher or an attach checks `.host-lock` starts
   anyway, after retrying its lock.
 - A detached host started from a shell with `SWAMP_API_KEY_FILE` and no
@@ -873,14 +941,36 @@ From item 3 of this plan, behind the gate, the detached start
   `Deno.execPath()` names `<path> (deleted)` and every workspace it starts
   fails. An attach reads that from the host's `/proc/<pid>/exe`
   (`executableReplacedOf` in `src/infrastructure/runtime/process_ancestry.ts`)
-  and refuses as `replaced` before registering, naming `swamp serve host stop`.
-  Spawning children as `/proc/self/exe` instead would keep such a host working,
+  and refuses as `replaced` before registering, naming `swamp serve host stop`,
+  unless the host can be restarted for the upgrade (below). Spawning children as `/proc/self/exe` instead would keep such a host working,
   but it makes `/proc/self/exe` their `argv[0]`, which the v2 freeze scan and
   the kill guard read to recognise swamp processes.
-- Not yet built (swamp-club#5864): what an owner does when the host dies, the
-  restart on upgrade and the `update.restart-daemons` target. Until then, a
-  detached host that dies ends its owners as before, naming
-  `swamp serve host`.
+
+From item 3 of this plan, behind the gate, the dead host, the restart on
+upgrade and the update target (swamp-club#5864):
+
+- What an owner does once its host is gone is `hostLossVerdict` in
+  `src/domain/serve/host_loss.ts`, run by the follow loop of
+  `runAttachedStart` once `followVerdict` says the host is gone. A restart or
+  a returning host goes back through `findHost`, so a restart is a detached
+  start with the owner's own environment and the key checks of any start. It
+  launches the binary path the owner read when it started: once an update
+  renames a new binary over it, `Deno.execPath()` names the deleted file.
+- `hostVerdict` waits on a record stopping or stopped for a restart, and gives
+  `restart` for an older idle detached host. Versions are ordered by
+  `isNewerCalVer` in `src/domain/update/calver.ts`,
+  which the update notice also uses. The write-then-wait of
+  `swamp serve host stop` is `stopHostAndWait` in
+  `src/serve/host/host_stop.ts`, shared by the stop command, the attach and
+  the update target; asked to restart a host already stopping for a restart,
+  it waits without writing a second request.
+- The kept environment is `src/serve/host/host_launch_env_file.ts`, written
+  by `startServeHost` from the environment `swamp serve host` read at its
+  start. The update target is `detachedHostRestartTarget` in
+  `src/cli/commands/update.ts`, which loads `restartDetachedHost`
+  (`src/serve/host/detached_host_restart.ts`) only when it runs; the binary
+  path is captured by `daemonRestartScope` before the swap, and
+  `launchDetachedHost` starts it in place of its own.
 - Not yet built: the foreground [OAuth approval](#first-time-oauth-approval).
   Until it is, a workspace's own serve asks for it, and its prompt reaches the
   owner's terminal through the followed log, within the host's ready deadline.
