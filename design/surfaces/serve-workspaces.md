@@ -842,8 +842,8 @@ needs no change. `swamp auth oauth-client register` refuses a login on purpose:
 it exists to put a client in a collective. Serve has always made personal
 clients, so registering with a login makes the same client without the grant.
 
-**A client per workspace.** The host owns no OAuth client and keeps no client
-secret. Each workspace registers its own once, with the credential above, into
+**A client per workspace.** The host registers no OAuth client of its own and
+keeps no client secret beyond a `host.yaml` `oauth-client`. Each workspace registers its own once, with the credential above, into
 its own `_token-secrets` vault, as plain serve does, and finds it there on later
 starts. A shared client would save no approval once none is needed, and would
 cost three things: a secret the host holds and passes to every child, every
