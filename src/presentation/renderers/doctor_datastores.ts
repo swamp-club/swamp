@@ -1293,6 +1293,11 @@ class LogV2IndexDamageRepairRenderer implements V2IndexDamageRepairRenderer {
         this.#unrepairable(e.unrepairable);
         this.#cachedOnly(e.cachedOnly);
       },
+      restore_needed: (e) => {
+        this.overallStatus = "preview";
+        this.#unrepairable(e.unrepairable);
+        this.#cachedOnly(e.cachedOnly);
+      },
       step: (e) => {
         writeOutput(`  ${escapeControlCharacters(e.description)}`);
       },
@@ -1383,6 +1388,14 @@ class JsonV2IndexDamageRepairRenderer implements V2IndexDamageRepairRenderer {
         this.#report.record("v2IndexDamage", {
           status: "v2_index_damage_preview",
           repairs: e.repairs,
+          unrepairable: e.unrepairable,
+          cachedOnly: e.cachedOnly,
+        });
+      },
+      restore_needed: (e) => {
+        this.overallStatus = "preview";
+        this.#report.record("v2IndexDamage", {
+          status: "v2_index_damage_restore_needed",
           unrepairable: e.unrepairable,
           cachedOnly: e.cachedOnly,
         });

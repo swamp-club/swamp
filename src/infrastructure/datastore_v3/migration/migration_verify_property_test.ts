@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals } from "@std/assert";
-import { join } from "@std/path";
+import { join, relative, SEPARATOR } from "@std/path";
 import { walk as walkFs } from "@std/fs";
 import fc from "fast-check";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
@@ -269,6 +269,7 @@ async function verifyFixture(
   steps: readonly V2StoreStep[],
   before?: (datastoreRoot: string) => Promise<void>,
   afterBuild?: (datastoreRoot: string) => Promise<void>,
+  cacheHeldLost?: ReadonlySet<string>,
 ) {
   await using store = await v2StoreFixture(steps);
   await before?.(store.datastoreRoot);
@@ -302,6 +303,7 @@ async function verifyFixture(
           namespace: "",
         },
         signal,
+        ...(cacheHeldLost !== undefined ? { cacheHeldLost } : {}),
       });
     } finally {
       await commitStore.close();
@@ -408,6 +410,176 @@ Deno.test("verifyMigration: a listed version whose metadata.yaml is gone is repo
         "the v2 repositories list this version's metadata, but it is missing and the manifest does not account for it" &&
       m.repair === "v2_index_damage" && m.actual === undefined
     ),
+    JSON.stringify(verdict.mismatches),
+  );
+});
+
+/** removes the files of data versions whose path ends in suffix; resolves to their datastore-relative paths */
+async function removeVersionFiles(
+  root: string,
+  suffix: string,
+): Promise<string[]> {
+  const removed: string[] = [];
+  for await (
+    const file of walkFs(join(root, "data"), { includeDirs: false })
+  ) {
+    if (file.path.endsWith(suffix)) {
+      await Deno.remove(file.path);
+      removed.push(relative(root, file.path).split(SEPARATOR).join("/"));
+    }
+  }
+  return removed;
+}
+
+Deno.test("verifyMigration: a missing metadata.yaml the cache still holds is tagged for a restore from the cache, not the doctor repair (swamp-club#5867)", async () => {
+  const held = new Set<string>();
+  const verdict = await verifyFixture(
+    [
+      { kind: "save", model: 0, name: 0, bytes: 10, keep: 5 },
+      { kind: "save", model: 0, name: 0, bytes: 20, keep: 5 },
+    ] as V2StoreStep[],
+    async (root) => {
+      for (
+        const path of await removeVersionFiles(root, join("1", "metadata.yaml"))
+      ) {
+        held.add(path);
+      }
+    },
+    undefined,
+    held,
+  );
+  assertEquals(held.size, 1);
+  const missing = verdict.mismatches.filter((m) =>
+    m.path !== undefined && held.has(m.path)
+  );
+  assert(missing.length > 0, JSON.stringify(verdict.mismatches));
+  assert(
+    missing.every((m) => m.repair === "restore_from_cache"),
+    JSON.stringify(missing),
+  );
+  assert(
+    !verdict.mismatches.some((m) => m.repair === "v2_index_damage"),
+    JSON.stringify(verdict.mismatches),
+  );
+});
+
+Deno.test("verifyMigration: a latest naming a version whose raw the cache still holds is tagged for a restore from the cache (swamp-club#5867)", async () => {
+  const held = new Set<string>();
+  const verdict = await verifyFixture(
+    [
+      { kind: "save", model: 0, name: 0, bytes: 10, keep: 5 },
+      { kind: "save", model: 0, name: 0, bytes: 20, keep: 5 },
+    ] as V2StoreStep[],
+    async (root) => {
+      for (const path of await removeVersionFiles(root, join("2", "raw"))) {
+        held.add(path);
+      }
+    },
+    undefined,
+    held,
+  );
+  assertEquals(held.size, 1);
+  assert(
+    verdict.mismatches.some((m) =>
+      m.detail === "latest names a version the migration does not move" &&
+      m.repair === "restore_from_cache"
+    ),
+    JSON.stringify(verdict.mismatches),
+  );
+  assert(
+    !verdict.mismatches.some((m) => m.repair === "v2_index_damage"),
+    JSON.stringify(verdict.mismatches),
+  );
+});
+
+Deno.test("verifyMigration: a latest naming the version whose metadata.yaml the cache still holds is tagged for a restore, though v2 cannot resolve it (swamp-club#5867)", async () => {
+  const held = new Set<string>();
+  const verdict = await verifyFixture(
+    [
+      { kind: "save", model: 0, name: 0, bytes: 10, keep: 5 },
+      { kind: "save", model: 0, name: 0, bytes: 20, keep: 5 },
+    ] as V2StoreStep[],
+    async (root) => {
+      for (
+        const path of await removeVersionFiles(
+          root,
+          join("2", "metadata.yaml"),
+        )
+      ) held.add(path);
+    },
+    undefined,
+    held,
+  );
+  assertEquals(held.size, 1);
+  assert(!verdict.ok);
+  assert(
+    verdict.mismatches.every((m) => m.repair !== "v2_index_damage"),
+    JSON.stringify(verdict.mismatches),
+  );
+  assert(
+    verdict.mismatches.some((m) =>
+      m.path?.endsWith("/latest") && m.repair === "restore_from_cache"
+    ),
+    JSON.stringify(verdict.mismatches),
+  );
+});
+
+Deno.test("verifyMigration: a latest marker that cannot be read as a file reads as no marker, as a missing one does, instead of throwing (swamp-club#5867)", async () => {
+  const verdictWith = (marker: (path: string) => Promise<void>) =>
+    verifyFixture(
+      [
+        { kind: "save", model: 0, name: 0, bytes: 10, keep: 5 },
+        { kind: "save", model: 0, name: 0, bytes: 20, keep: 5 },
+      ] as V2StoreStep[],
+      undefined,
+      async (root) => {
+        for await (
+          const file of walkFs(join(root, "data"), { includeDirs: false })
+        ) {
+          if (file.name === "latest") {
+            await Deno.remove(file.path);
+            await marker(file.path);
+          }
+        }
+      },
+    );
+  const unreadable = await verdictWith((path) => Deno.mkdir(path));
+  const missing = await verdictWith(() => Promise.resolve());
+  assertEquals(unreadable.ok, missing.ok);
+  assertEquals(unreadable.mismatches, missing.mismatches);
+});
+
+Deno.test("verifyMigration: a cache-held path of another version leaves a lost version's tag for the doctor repair (swamp-club#5867)", async () => {
+  const held = new Set<string>();
+  const verdict = await verifyFixture(
+    [
+      { kind: "save", model: 0, name: 0, bytes: 10, keep: 5 },
+      { kind: "save", model: 0, name: 0, bytes: 20, keep: 5 },
+      { kind: "save", model: 0, name: 0, bytes: 30, keep: 5 },
+    ] as V2StoreStep[],
+    async (root) => {
+      await removeVersionFiles(root, join("1", "metadata.yaml"));
+      for (
+        const path of await removeVersionFiles(root, join("2", "metadata.yaml"))
+      ) {
+        held.add(path);
+      }
+    },
+    undefined,
+    held,
+  );
+  const tags = new Map(
+    verdict.mismatches.filter((m) => m.path?.endsWith("metadata.yaml"))
+      .map((m) => [m.path!.split("/").at(-2), m.repair]),
+  );
+  assertEquals(
+    tags.get("1"),
+    "v2_index_damage",
+    JSON.stringify(verdict.mismatches),
+  );
+  assertEquals(
+    tags.get("2"),
+    "restore_from_cache",
     JSON.stringify(verdict.mismatches),
   );
 });

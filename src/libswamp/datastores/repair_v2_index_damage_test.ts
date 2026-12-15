@@ -212,25 +212,52 @@ Deno.test("repairV2IndexDamage: a name whose marker did not reach its target is 
   });
 });
 
-Deno.test("repairV2IndexDamage: versions only this cache holds are previewed even with confirm, and nothing is written", async () => {
+Deno.test("repairV2IndexDamage: with only versions this cache holds left, a restore is needed, with or without confirm, and nothing is written (swamp-club#5867)", async () => {
   const kept = {
     modelType: "command/shell",
     modelId: "m1",
     dataName: "result",
     version: 3,
   };
-  const { deps, locked } = depsOf({
-    repairs: [],
+  const nothingReadable = {
+    modelType: "command/shell",
+    modelId: "m2",
+    dataName: "result",
+  };
+  for (const confirm of [true, false]) {
+    const { deps, locked, written } = depsOf({
+      repairs: [],
+      unrepairable: [nothingReadable],
+      cachedOnly: [kept],
+    });
+    assertEquals((await collect(deps, confirm)).at(-1), {
+      kind: "restore_needed",
+      unrepairable: [nothingReadable],
+      cachedOnly: [kept],
+    });
+    assertEquals(locked, []);
+    assertEquals(written, []);
+  }
+});
+
+Deno.test("repairV2IndexDamage: a repair beside versions this cache holds is still previewed, carrying them (swamp-club#5867)", async () => {
+  const kept = {
+    modelType: "command/shell",
+    modelId: "m1",
+    dataName: "result",
+    version: 3,
+  };
+  const { deps } = depsOf({
+    repairs: [repair("m2", [4], 4, 3)],
     unrepairable: [],
     cachedOnly: [kept],
   });
-  assertEquals((await collect(deps, true)).at(-1), {
+  assertEquals((await collect(deps, false)).at(-1), {
     kind: "preview",
-    repairs: [],
+    repairs: [repair("m2", [4], 4, 3)],
     unrepairable: [],
     cachedOnly: [kept],
   });
-  assertEquals(locked, []);
 });
 
 Deno.test("repairV2IndexDamage: a repair left with nothing to do after the re-plan is not written", async () => {

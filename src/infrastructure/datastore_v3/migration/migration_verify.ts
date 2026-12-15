@@ -143,6 +143,8 @@ export interface MigrationVerifyInput {
   readonly afterSwitch?: AfterSwitch;
   /** the switch's time: a control plane key written later is the target's own */
   readonly switchedAtMs?: number;
+  /** paths the bucket lost whose file this checkout's cache still holds */
+  readonly cacheHeldLost?: ReadonlySet<string>;
 }
 
 /** the migration's verdict on v2, its manifest and the v3 log it built */
@@ -194,6 +196,9 @@ export async function verifyMigration(
             input.v2.datastoreRoot,
             signal,
           ),
+        ...(input.cacheHeldLost !== undefined
+          ? { cacheHeldLost: input.cacheHeldLost }
+          : {}),
       },
       input.signal,
       undefined,

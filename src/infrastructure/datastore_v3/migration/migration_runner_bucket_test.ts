@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { exists, walk } from "@std/fs";
 import { dirname, join, relative } from "@std/path";
 import {
@@ -687,4 +692,74 @@ Deno.test("rehearseBucketMigration: the import sentinel datastore setup leaves, 
     .map((l) => JSON.parse(l))
     .find((e) => e.path === `_control/${CHECKOUT_IMPORT_SENTINEL}`);
   assertEquals(entry?.excluded?.reason, "always_local");
+});
+
+Deno.test("rehearseBucketMigration: a full read sends a lost object this cache still holds to a restore, and one lost everywhere to the doctor repair (swamp-club#5867)", async () => {
+  for (const namespace of [undefined, NS]) {
+    await using w = await world(namespace);
+    const deps: BucketCutOverDeps = {
+      ...w.deps,
+      source: { ...w.deps.source, read: "full-read" },
+    };
+    const metadataOf = (modelId: string) =>
+      [...w.remote.files().keys()].filter((key) =>
+        key.includes(modelId) && key.endsWith("metadata.yaml")
+      );
+    const held = metadataOf("5f1e2d3c-4b5a-4968-8778-695a4b3c2d1e");
+    const gone = [...w.remote.files().keys()].filter((key) =>
+      key.endsWith("metadata.yaml") && !held.includes(key)
+    );
+    assert(held.length > 0 && gone.length > 0);
+    for (const key of held) w.remote.removeObject(key);
+    for (const key of gone) {
+      w.remote.removeObject(key);
+      // a namespaced key is the namespace's cache path under the cache root
+      await Deno.remove(join(deps.source.cacheRoot!, key));
+    }
+    const refused = await rehearseBucketMigration(w.setup, deps, {
+      signal: signal(),
+    }).catch((error) => error);
+    assert(refused instanceof MigrationRefusedError, Deno.inspect(refused));
+    assertStringIncludes(refused.message, "swamp doctor datastores --repair");
+    assertStringIncludes(refused.message, "restore them to the bucket");
+    const listed: { path?: string; repair?: string }[] = JSON.parse(
+      await Deno.readTextFile(
+        join(runDirOf(w.setup.repoDir, w.setup.runId), "mismatches.json"),
+      ),
+    ).mismatches;
+    const relOf = (key: string) =>
+      namespace === undefined ? key : key.slice(namespace.length + 1);
+    const tagOf = (key: string) =>
+      listed.find((m) => m.path === relOf(key))?.repair;
+    for (const key of held) {
+      assertEquals(tagOf(key), "restore_from_cache", JSON.stringify(listed));
+    }
+    for (const key of gone) {
+      assertEquals(tagOf(key), "v2_index_damage", JSON.stringify(listed));
+    }
+  }
+});
+
+Deno.test("rehearseBucketMigration: a full read whose every lost object this cache holds names no doctor repair (swamp-club#5867)", async () => {
+  await using w = await world();
+  const deps: BucketCutOverDeps = {
+    ...w.deps,
+    source: { ...w.deps.source, read: "full-read" },
+  };
+  for (
+    const key of [...w.remote.files().keys()].filter((k) =>
+      k.endsWith("metadata.yaml")
+    )
+  ) {
+    w.remote.removeObject(key);
+  }
+  const refused = await rehearseBucketMigration(w.setup, deps, {
+    signal: signal(),
+  }).catch((error) => error);
+  assert(refused instanceof MigrationRefusedError, Deno.inspect(refused));
+  assertStringIncludes(refused.message, "restore them to the bucket");
+  assert(
+    !refused.message.includes("doctor datastores --repair' repairs"),
+    refused.message,
+  );
 });

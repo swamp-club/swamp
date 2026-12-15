@@ -23,6 +23,8 @@ import { DatabaseSync } from "node:sqlite";
 import { parse as parseYaml } from "@std/yaml";
 import { DataMetadataSchema } from "../../../domain/data/data_metadata.ts";
 import type { V2NameView } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
+import { parseLatestMarker } from "../../../domain/datastore/v2_index_damage.ts";
+import { readLocalMarker } from "../../persistence/v2_index_damage_scan.ts";
 import type {
   V2ExclusionReason,
   V2Fingerprint,
@@ -228,16 +230,20 @@ export async function* v2NamesFromRepository(
         ...(exclusion === undefined ? {} : { exclusion }),
       });
     }
+    const latestFile = `${
+      repository.getDataNameDir(type, modelId, dataName)
+    }${SEPARATOR}latest`;
+    // a marker that cannot be read names no version, as findByName reads it
+    const marker = parseLatestMarker(
+      await readLocalMarker(latestFile).catch(() => null),
+    );
     return {
       type: type.normalized,
       modelId,
       name: dataName,
       latest: latest?.version,
-      latestPath: relativeOf(
-        `${
-          repository.getDataNameDir(type, modelId, dataName)
-        }${SEPARATOR}latest`,
-      ),
+      ...(typeof marker === "number" ? { latestMarker: marker } : {}),
+      latestPath: relativeOf(latestFile),
       versions,
     };
   };
