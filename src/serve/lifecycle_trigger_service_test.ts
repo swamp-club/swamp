@@ -17,8 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 import { assertEquals } from "@std/assert";
+import { Cron } from "croner";
 import { Definition } from "../domain/definitions/definition.ts";
 import { LifecycleDefinitionSchema } from "../domain/models/lifecycle.ts";
+import { nextSlotAfter } from "../domain/workflows/cron_slots.ts";
 import { claimTimerFire } from "./lifecycle_timer_claims.ts";
 import type {
   TimerBehavior,
@@ -76,8 +78,13 @@ const RELEASE_LIFECYCLE = LifecycleDefinitionSchema.parse({
 
 const B1: TimerBehavior = { id: "b1", name: "change-1", type: "@test/change" };
 const S1: TimerBehavior = { id: "s1", name: "rel-1", type: "@test/release" };
-const AT_0859 = new Date("2026-12-14T08:59:50.000Z");
-const AT_0900 = new Date("2026-12-14T09:00:10.000Z");
+// croner reads the schedule in the host's zone, so the slot comes from it too
+const SLOT = nextSlotAfter(
+  new Cron("0 9 * * *", { paused: true }),
+  new Date("2026-12-14T00:00:00.000Z"),
+)!;
+const AT_0859 = new Date(SLOT.getTime() - 10_000);
+const AT_0900 = new Date(SLOT.getTime() + 10_000);
 
 function watch(
   behavior: TimerBehavior,
@@ -210,7 +217,7 @@ Deno.test("LifecycleTriggerService: a schedule slot that comes due while leading
   assertEquals(
     state.fired.map((f) => [f.behavior.id, f.trigger.run, f.event]),
     [
-      ["b1", "remind", "2026-12-14T09:00:00.000Z"],
+      ["b1", "remind", SLOT.toISOString()],
     ],
   );
   assertEquals(state.fired[0].anchor, { state: "review", version: 1 });
