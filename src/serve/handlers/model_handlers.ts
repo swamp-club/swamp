@@ -1783,17 +1783,39 @@ export async function handleModelSearch(
       currentWorkspace: createCurrentWorkspaceLookup(ctx.repoDir),
       ...(state === undefined ? {} : {
         lifecycleStates: async (definitions, input) => {
-          // adopt runs extension code, which the gate runs only for a runner
+          // adopt runs extension code: decided as a method run is, with
+          // restricted and control-plane types needing admin rather than run
+          const adminOnly = (type: string) =>
+            isAdminOnlyModelType(
+              undefined,
+              type,
+              ctx.authConfig.restrictedModelTypes,
+            );
           const runnable = input.adopt === true
             ? new Set(
-              (await filterByResources(
-                [...definitions],
-                (d) => resourcesOf(d.id, d.name, d.type),
-                socket,
-                principal,
-                "run",
-                ctx,
-              )).map((d) => d.id),
+              [
+                ...await filterByResources(
+                  definitions.filter((d) => !adminOnly(d.type)),
+                  (d) => resourcesOf(d.id, d.name, d.type),
+                  socket,
+                  principal,
+                  "run",
+                  ctx,
+                ),
+                ...await filterByResources(
+                  definitions.filter((d) => adminOnly(d.type)),
+                  async (d) =>
+                    (await resourcesOf(d.id, d.name, d.type)).map((r) => ({
+                      kind: "access" as const,
+                      name: "*",
+                      fields: r.fields,
+                    })),
+                  socket,
+                  principal,
+                  "admin",
+                  ctx,
+                ),
+              ].map((d) => d.id),
             )
             : undefined;
           return await lookUpLifecycleStates(

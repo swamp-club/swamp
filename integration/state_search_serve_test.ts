@@ -98,7 +98,11 @@ function grant(actions: Grant["actions"], pattern: string): Grant {
   };
 }
 
-function serveCtx(opened: Opened, grants: Grant[] | "none"): ConnectionContext {
+function serveCtx(
+  opened: Opened,
+  grants: Grant[] | "none",
+  restrictedModelTypes: string[] = [],
+): ConnectionContext {
   return {
     repoDir: opened.repoDir,
     repoContext: opened.repoContext,
@@ -109,7 +113,7 @@ function serveCtx(opened: Opened, grants: Grant[] | "none"): ConnectionContext {
       allowedUsers: [],
       oauthProvider: "",
       groupsField: "collectives",
-      restrictedModelTypes: [],
+      restrictedModelTypes,
       restrictedCommands: [],
       approveRequiresExplicitGrant: false,
       signalRequiresExplicitGrant: false,
@@ -133,6 +137,7 @@ interface World {
     grants: Grant[] | "none",
     payload: { state?: string[]; adopt?: boolean },
     flag?: string,
+    restricted?: boolean,
   ): Promise<{ type: string; payload: Record<string, unknown> }>;
 }
 
@@ -195,7 +200,7 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
     await fn({
       opened,
       adopted,
-      search: async (grants, payload, flag = "1") => {
+      search: async (grants, payload, flag = "1", restricted = false) => {
         const sent: string[] = [];
         const socket = {
           readyState: WebSocket.OPEN,
@@ -207,7 +212,7 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
           () =>
             handleModelSearch(
               socket,
-              serveCtx(opened, grants),
+              serveCtx(opened, grants, restricted ? [open.normalized] : []),
               "req-1",
               new AbortController(),
               PRINCIPAL,
@@ -298,6 +303,26 @@ Deno.test("serve state search: --adopt with run on the behavior runs adopt and u
     const reply = await w.search(grants, { state: ["review"], adopt: true });
     assertEquals(names(reply), ["open-adopt", "open-review"]);
     assertEquals(w.adopted.includes("open-adopt"), true);
+  });
+});
+
+Deno.test("serve state search: --adopt on a restricted type needs admin, as running it does, not run", async () => {
+  await withWorld(async (w) => {
+    const grants = [...READ_OPEN, grant(["run"], "open-*")];
+    const reply = await w.search(
+      grants,
+      { state: ["draft"], adopt: true },
+      "1",
+      true,
+    );
+    const data = reply.payload.data as {
+      results: Array<{ name: string; lifecycle?: Record<string, unknown> }>;
+    };
+    assertEquals(
+      data.results.find((r) => r.name === "open-adopt")?.lifecycle?.reason,
+      "adopt_not_permitted",
+    );
+    assertEquals(w.adopted, []);
   });
 });
 
