@@ -16,9 +16,11 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { z } from "zod";
+import { modelSearchAction } from "../src/cli/commands/model_search.ts";
 import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
+import { UserError } from "../src/domain/errors.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { GrantBasedAccessDecisionService } from "../src/domain/access/grant_based_access_decision_service.ts";
 import { PolicySnapshot } from "../src/domain/access/policy_snapshot.ts";
@@ -335,4 +337,66 @@ Deno.test("serve state search: with the flag off, a state filter is refused", as
     assertEquals(reply.type, "error");
     assertEquals(JSON.stringify(reply).includes("state_search_disabled"), true);
   });
+});
+
+async function searchThroughServe(
+  data: Record<string, unknown>,
+): Promise<Array<{ type: string; payload?: Record<string, unknown> }>> {
+  const requests: Array<{ type: string; payload?: Record<string, unknown> }> =
+    [];
+  const server = Deno.serve(
+    { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+    (req) => {
+      const { socket, response } = Deno.upgradeWebSocket(req);
+      socket.onmessage = (event) => {
+        const request = JSON.parse(event.data as string);
+        requests.push(request);
+        socket.send(JSON.stringify({
+          type: request.type,
+          id: request.id,
+          payload: { data },
+        }));
+      };
+      return response;
+    },
+  );
+  try {
+    await withMockedEnv({
+      SWAMP_EXPERIMENTAL_STATE_SEARCH: "1",
+      SWAMP_SERVE_URL: `ws://127.0.0.1:${server.addr.port}`,
+      SWAMP_SERVER_URL: undefined,
+    }, () =>
+      modelSearchAction({
+        state: "review",
+        adopt: true,
+        token: "test-token",
+        json: true,
+      }));
+  } finally {
+    await server.shutdown();
+  }
+  return requests;
+}
+
+Deno.test("modelSearchAction: --state and --adopt go to a serve connection, and a reply echoing the state with no matches is an empty result", async () => {
+  const requests = await searchThroughServe({
+    query: "",
+    results: [],
+    state: ["review"],
+  });
+  const search = requests.find((r) => r.type === "model.search");
+  assertEquals(search?.payload?.state, ["review"]);
+  assertEquals(search?.payload?.adopt, true);
+});
+
+Deno.test("modelSearchAction: --state through a serve whose reply carries no state is refused, not shown unfiltered", async () => {
+  const error = await assertRejects(
+    () =>
+      searchThroughServe({
+        query: "",
+        results: [{ id: "id-1", name: "web", type: "command/shell" }],
+      }),
+    UserError,
+  );
+  assertStringIncludes(error.message, "does not support --state");
 });
