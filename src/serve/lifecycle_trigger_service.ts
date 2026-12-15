@@ -106,6 +106,7 @@ interface Observed {
 export class LifecycleTriggerService {
   #ticks = 0;
   #built = false;
+  #leadAt = 0;
   #stopping = false;
   #inFlight = false;
   #abort = new AbortController();
@@ -121,6 +122,7 @@ export class LifecycleTriggerService {
 
   async atLead(): Promise<void> {
     if (!this.deps.leads()) return;
+    this.#leadAt = this.deps.now().getTime();
     this.#built = false;
     this.#observed.clear();
     this.#nextSlot.clear();
@@ -226,10 +228,12 @@ export class LifecycleTriggerService {
     if (read.kind === "unreadable") return previous;
     if (read.kind === "absent") return { watch };
     const seen = { watch, version: read.version, state: read.value.state };
-    // a behavior first seen now has no earlier version to compare with
+    // a behavior first seen after the lead fires only if its record changed
+    // since then, so one created while leading is not taken for an old one
     if (
-      !this.#built || previous === undefined ||
-      previous.version === read.version
+      !this.#built || previous?.version === read.version ||
+      (previous === undefined &&
+        !(Date.parse(read.value.transitionedAt) >= this.#leadAt))
     ) {
       return seen;
     }
@@ -329,12 +333,23 @@ export class LifecycleTriggerService {
           ) {
             continue;
           }
+          const targetRead = await this.#readQuietly(watch);
+          if (targetRead === undefined) continue;
+          const state = targetRead.kind === "read"
+            ? targetRead.value.state
+            : watch.lifecycle.initial;
+          if (!triggerStates(watch.lifecycle, trigger).includes(state)) {
+            continue;
+          }
           firings.push({
             key: triggerFireKey(target.id, triggerId(trigger), sourceEvent),
             behavior: watch.behavior,
             trigger,
             event: sourceEvent,
             depth,
+            ...(targetRead.kind === "read"
+              ? { anchor: { state, version: targetRead.version } }
+              : {}),
           });
         }
       }
@@ -409,18 +424,27 @@ export class LifecycleTriggerService {
     return next;
   }
 
+  /** undefined when the record cannot be read, so the firing is not made */
+  async #readQuietly(
+    watch: TriggerWatch,
+  ): Promise<
+    Exclude<VersionedLifecycleRead, { kind: "unreadable" }> | undefined
+  > {
+    try {
+      const read = await this.deps.readRecord(watch.behavior);
+      return read.kind === "unreadable" ? undefined : read;
+    } catch {
+      return undefined;
+    }
+  }
+
   async #scheduleFiring(
     watch: TriggerWatch,
     trigger: LifecycleTrigger,
     slot: Date,
   ): Promise<TriggerFiring | undefined> {
-    let read: VersionedLifecycleRead;
-    try {
-      read = await this.deps.readRecord(watch.behavior);
-    } catch {
-      return undefined;
-    }
-    if (read.kind === "unreadable") return undefined;
+    const read = await this.#readQuietly(watch);
+    if (read === undefined) return undefined;
     const state = read.kind === "read"
       ? read.value.state
       : watch.lifecycle.initial;

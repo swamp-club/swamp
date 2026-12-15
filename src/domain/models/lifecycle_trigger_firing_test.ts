@@ -1,0 +1,52 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+import { assertEquals, assertNotEquals } from "@std/assert";
+import {
+  TRIGGER_DEPTH_TAG,
+  TRIGGER_EVENT_TAG,
+  TRIGGER_TAG,
+  triggerId,
+  triggerLabel,
+  triggerRunTags,
+} from "./lifecycle_trigger_firing.ts";
+
+Deno.test("triggerId: the same declaration gives the same id whatever the order of in, and another declaration another id", () => {
+  const a = { on: { schedule: "0 9 * * *" }, in: ["a", "b"], run: "remind" };
+  const reordered = { ...a, in: ["b", "a"] };
+  assertEquals(triggerId(a), triggerId(reordered));
+  assertNotEquals(triggerId(a), triggerId({ ...a, run: "other" }));
+  assertEquals(triggerId(a).length, 8);
+});
+
+Deno.test("triggerLabel and triggerRunTags: name the trigger, its event and its depth", () => {
+  const scheduled = { on: { schedule: "0 9 * * *" }, run: "remind" };
+  const same = { on: { transition: { to: "approved" } }, run: "close" };
+  const other = {
+    on: { transition: { type: "@acme/release", to: "shipped" } },
+    run: "close",
+  };
+  assertEquals(triggerLabel(scheduled), "schedule 0 9 * * * -> remind");
+  assertEquals(triggerLabel(same), "self reaching approved -> close");
+  assertEquals(triggerLabel(other), "@acme/release reaching shipped -> close");
+  assertEquals(triggerRunTags(same, "v3", 2), {
+    [TRIGGER_TAG]: "self reaching approved -> close",
+    [TRIGGER_EVENT_TAG]: "v3",
+    [TRIGGER_DEPTH_TAG]: "2",
+  });
+});

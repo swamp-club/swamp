@@ -94,6 +94,7 @@ function read(
   state: string,
   version: number,
   runId?: string,
+  transitionedAt = AT_0859,
 ): VersionedLifecycleRead {
   return {
     kind: "read",
@@ -103,7 +104,7 @@ function read(
       previousState: null,
       method: null,
       lifecycleOwner: "@test/change",
-      transitionedAt: AT_0859.toISOString(),
+      transitionedAt: transitionedAt.toISOString(),
       ...(runId !== undefined ? { runId } : {}),
     },
   };
@@ -405,4 +406,64 @@ Deno.test("LifecycleTriggerService: a refused target resolution is audited with 
   for (let i = 0; i < 10; i++) await service.tick();
   assertEquals(state.fired, []);
   assertEquals(skips(state.audits), ["target_failed"]);
+});
+
+Deno.test("LifecycleTriggerService: a behavior created after the lead and moved into a trigger's state fires, and one first seen with an older record does not", async () => {
+  const B2: TimerBehavior = {
+    id: "b2",
+    name: "change-2",
+    type: "@test/change",
+  };
+  const B3: TimerBehavior = {
+    id: "b3",
+    name: "change-3",
+    type: "@test/change",
+  };
+  const watches = [watch(B1)];
+  const records = new Map([["b1", read("review", 1)]]);
+  const { service, state } = harness({ watches, records });
+  await service.atLead();
+  watches.push(watch(B2), watch(B3));
+  records.set("b2", read("approved", 1, undefined, AT_0900));
+  records.set("b3", read("approved", 4, undefined, new Date(0)));
+  for (let i = 0; i < 10; i++) await service.tick();
+  assertEquals(state.fired.map((f) => [f.behavior.id, f.event]), [
+    ["b2", "v1"],
+  ]);
+});
+
+Deno.test("LifecycleTriggerService: another type's transition skips a resolved target outside the trigger's states and anchors one inside", async () => {
+  const B2: TimerBehavior = {
+    id: "b2",
+    name: "change-2",
+    type: "@test/change",
+  };
+  const records = new Map([
+    ["b1", read("review", 3)],
+    ["b2", read("draft", 1)],
+    ["s1", read("open", 1)],
+  ]);
+  const { service, state } = harness({
+    watches: [
+      watch(B1, ON_RELEASE),
+      watch(B2, ON_RELEASE),
+      watch(S1, RELEASE_LIFECYCLE),
+    ],
+    records,
+    resolveTargets: () =>
+      Promise.resolve({
+        kind: "targets",
+        targets: [{ id: "b1", name: "change-1" }, {
+          id: "b2",
+          name: "change-2",
+        }],
+        missing: [],
+      }),
+  });
+  await service.atLead();
+  records.set("s1", read("shipped", 2, undefined, AT_0900));
+  for (let i = 0; i < 10; i++) await service.tick();
+  assertEquals(state.fired.map((f) => [f.behavior.id, f.anchor]), [
+    ["b1", { state: "review", version: 3 }],
+  ]);
 });

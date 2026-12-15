@@ -34,3 +34,13 @@ Deno.test("runTriggerDisplay: a run the timer service initiated reads as timer; 
   );
   assertEquals(runTriggerDisplay({ triggeredBy: "workflow" }), "workflow");
 });
+
+Deno.test("runTriggerDisplay: a run the trigger service initiated reads as trigger", () => {
+  assertEquals(
+    runTriggerDisplay({
+      triggeredBy: "manual",
+      initiatedBy: "service:lifecycle-trigger",
+    }),
+    "trigger",
+  );
+});
