@@ -52,6 +52,7 @@ Deno.test("serveOptionSpecs: every option of swamp serve has the classification 
   assertEquals(byKind["host-only"], [
     "exit-on-stdin-close",
     "host-address",
+    "host-console",
     "host-workspaces-dir",
     "hosted-workspace",
     "json-log-lines",
@@ -90,6 +91,21 @@ Deno.test("serveOptionSpecs: no option of swamp serve has a short flag, which th
   const short = SPECS.flatMap((spec) => spec.flags)
     .filter((flag) => /^-[^-]/.test(flag));
   assertEquals(short, []);
+});
+
+Deno.test("attachedStartRefusals: the host console flag given by hand is refused as one only a host gives", async () => {
+  await withRepo(async (repoDir) => {
+    const refusals = await attachedStartRefusals({
+      options: SPECS,
+      env: {},
+      repoDir,
+      hostYamlPath: "/cfg/host.yaml",
+      args: ["serve", "--host-console"],
+    });
+    assertEquals(refusals.length, 1);
+    assertStringIncludes(refusals[0], "--host-console");
+    assertStringIncludes(refusals[0], "only by a serve host");
+  });
 });
 
 Deno.test("attachedStartRefusals: general options pass, and each serve flag, serve variable and serve.yaml listener key is refused", async () => {

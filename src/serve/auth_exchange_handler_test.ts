@@ -402,17 +402,35 @@ Deno.test("authInfoBody: names a host root only when asked, leaving every other 
     mode: "oauth",
     verificationBaseUri: "https://club.example",
   });
-  assertEquals(authInfoBody(oauth, true, true), {
+  assertEquals(authInfoBody(oauth, true, { hostRoot: true }), {
     mode: "oauth",
     verificationBaseUri: "https://club.example",
     exchange: true,
     hostRoot: true,
   });
   assertEquals(
-    authInfoBody({ mode: "token", oauthProvider: "" }, false, true),
+    authInfoBody({ mode: "token", oauthProvider: "" }, false, {
+      hostRoot: true,
+    }),
     {
       mode: "token",
       hostRoot: true,
     },
   );
+});
+
+Deno.test("authInfoBody: names the host console beside a host root, and never without one", () => {
+  const token = { mode: "token" as const, oauthProvider: "" };
+  assertEquals(
+    authInfoBody(token, false, { hostRoot: true, console: true }),
+    { mode: "token", hostRoot: true, console: true },
+  );
+  assertEquals(
+    authInfoBody(token, false, { hostRoot: true, console: false }),
+    { mode: "token", hostRoot: true },
+  );
+  assertEquals(authInfoBody(token, true, { console: true }), {
+    mode: "token",
+    exchange: true,
+  });
 });

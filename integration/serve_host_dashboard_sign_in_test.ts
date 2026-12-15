@@ -99,7 +99,7 @@ function serveHandler(spec: ServeSpec): Deno.ServeHandler<Deno.NetAddr> {
       return Response.json(authInfoBody(
         { mode: "token", oauthProvider: "https://club.example" },
         spec.hosted,
-        !spec.hosted,
+        { hostRoot: !spec.hosted },
       ));
     }
     if (spec.distDir !== undefined) {

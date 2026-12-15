@@ -45,6 +45,8 @@ export interface AuthInfo {
   exchange?: true;
   /** a serve host's root, which answers `workspace.list` */
   hostRoot?: true;
+  /** a gated serve host's root, whose root page is the host console */
+  console?: true;
 }
 
 /** Why a workspace page has no workspace to sign in to. */
@@ -354,8 +356,14 @@ export function socketProtocols(
 /** Validates an `/auth/info` body. */
 export function parseAuthInfo(value: unknown): AuthInfo | null {
   if (typeof value !== "object" || value === null) return null;
-  const { mode, verificationBaseUri, local, exchange, hostRoot } =
-    value as Record<string, unknown>;
+  const {
+    mode,
+    verificationBaseUri,
+    local,
+    exchange,
+    hostRoot,
+    console: hostConsole,
+  } = value as Record<string, unknown>;
   if (mode !== "none" && mode !== "token" && mode !== "oauth") return null;
   return {
     mode,
@@ -363,6 +371,7 @@ export function parseAuthInfo(value: unknown): AuthInfo | null {
     ...(local === true ? { local } : {}),
     ...(exchange === true ? { exchange } : {}),
     ...(hostRoot === true ? { hostRoot } : {}),
+    ...(hostConsole === true ? { console: hostConsole } : {}),
   };
 }
 

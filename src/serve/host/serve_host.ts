@@ -415,6 +415,8 @@ async function startLocked(
         hostWorkspaces: {
           dir: config.stateDir,
           address: config.address,
+          // hostRootOnly is the host's one reading of the gate, which the root cannot read
+          ...(config.hostRootOnly ? { console: true as const } : {}),
         },
       }
       // the root answers at the host's address

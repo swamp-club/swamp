@@ -84,6 +84,51 @@ Deno.test("hostRootWorkspaces: one flag without the other refuses to start", () 
   }
 });
 
+Deno.test("hostRootWorkspaces: the host console comes only with the root's two flags", () => {
+  assertThrows(
+    () => hostRootWorkspaces({ console: true }, {}, ACCESS, NEVER, NEVER),
+    UserError,
+    "--host-console",
+  );
+  assertEquals(
+    hostRootWorkspaces({ console: false }, {}, ACCESS, NEVER, NEVER),
+    undefined,
+  );
+});
+
+Deno.test("hostRootWorkspaces: a root given the host console says so, and one without it does not", () => {
+  const flags = { dir: "/host/workspaces", address: "https://serve.example" };
+  assertEquals(
+    hostRootWorkspaces(
+      { ...flags, console: true },
+      {},
+      ACCESS,
+      STORE,
+      PLACEMENT,
+    )?.console,
+    true,
+  );
+  assertEquals(
+    hostRootWorkspaces(flags, {}, ACCESS, STORE, PLACEMENT)?.console,
+    false,
+  );
+});
+
+Deno.test("hostRootWorkspaces: the host console does not excuse one flag without the other", () => {
+  assertThrows(
+    () =>
+      hostRootWorkspaces(
+        { dir: "/host/workspaces", console: true },
+        {},
+        ACCESS,
+        NEVER,
+        NEVER,
+      ),
+    UserError,
+    "together",
+  );
+});
+
 Deno.test("provisionEnv: drops the repo and datastore names, in any case, and keeps the rest", () => {
   assertEquals(
     provisionEnv({

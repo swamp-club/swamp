@@ -205,6 +205,43 @@ Deno.test("serveChildArgs: only a spec with the host's workspaces folder is give
   assertEquals(plain.includes("--host-address"), false);
 });
 
+Deno.test("serveChildArgs: a gated host's root is given the host console after its two flags, and no other serve is", () => {
+  const spec = {
+    id: ROOT_SERVE,
+    repoDir: "/host/root",
+    address: "https://serve.example",
+    trustedHost: "serve.example",
+    env: {},
+  };
+  const handle = { dir: "/host/workspaces", address: "https://serve.example" };
+  const console = serveChildArgs({
+    ...spec,
+    hostWorkspaces: { ...handle, console: true },
+  });
+  assertEquals(console.slice(-5), [
+    "--host-workspaces-dir",
+    "/host/workspaces",
+    "--host-address",
+    "https://serve.example",
+    "--host-console",
+  ]);
+  assertEquals(
+    serveChildArgs({ ...spec, hostWorkspaces: handle }).includes(
+      "--host-console",
+    ),
+    false,
+  );
+  assertEquals(serveChildArgs(spec).includes("--host-console"), false);
+  assertEquals(
+    serveChildArgs({
+      ...spec,
+      id: workspaceServe("edge-dns"),
+      rootAddress: "https://serve.example",
+    }).includes("--host-console"),
+    false,
+  );
+});
+
 Deno.test("serveChildArgs: a spec with the root's address is given it, and one without is not", () => {
   const spec = {
     id: workspaceServe("edge-dns"),
