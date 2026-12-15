@@ -55,6 +55,11 @@ import { v3ReplicaCheckOf } from "../litestream/v3_copy.ts";
 import { v3Replicator } from "../litestream/v3_replication.ts";
 import { getSwampLogger } from "../../logging/logger.ts";
 import { openGatedDatabase } from "../commits_db_gate.ts";
+import { runBounded } from "../../persistence/bounded_pool.ts";
+import {
+  CARRY_PROGRESS_STEP,
+  progressEvery,
+} from "../../persistence/control_plane_copy.ts";
 
 const logger = getSwampLogger(["datastore", "v3", "migration", "seed"]);
 
@@ -344,7 +349,12 @@ export async function seedV3BucketDatastore(
   const chunksMs = performance.now() - chunksStarted;
   await progress("chunks");
 
-  await copyControlPlane(input.built.stagingDir, binding.controlPlane);
+  await copyControlPlane(
+    input.built.stagingDir,
+    binding.controlPlane,
+    input.chunkConcurrency ?? CHUNK_CONCURRENCY,
+    signal,
+  );
   await progress("control_plane");
 
   const copyPath = v3CommitsDbPath(location.path, checkout);
@@ -603,19 +613,44 @@ async function copyControlPlane(
     putIfAbsent(key: string, data: Uint8Array): Promise<boolean>;
     get(key: string): Promise<Uint8Array | null>;
   },
+  concurrency: number,
+  signal: AbortSignal,
 ): Promise<void> {
   const root = join(stagingDir, "_control");
-  for await (const file of walk(root)) {
-    const key = file.slice(root.length + 1).split(SEPARATOR).join("/");
-    const bytes = await Deno.readFile(file);
-    if (await store.putIfAbsent(key, bytes)) continue;
-    const existing = await store.get(key);
-    if (existing === null || !equalBytes(existing, bytes)) {
-      throw new V3SeedRefusedError(
-        `The target's control plane already holds ${key} with other content. Nothing was published.`,
-      );
-    }
+  const files: string[] = [];
+  for await (const file of walk(root)) files.push(file);
+  if (files.length === 0) return;
+  logger
+    .info`Copying ${files.length} control-plane keys to the v3 target, ${concurrency} at a time`;
+  const conflicts: string[] = [];
+  const report = progressEvery(
+    CARRY_PROGRESS_STEP,
+    ({ done, total }) =>
+      logger.info`Copied ${done} of ${total} control-plane keys`,
+  );
+  let done = 0;
+  try {
+    await runBounded(files, concurrency, async (file) => {
+      const key = file.slice(root.length + 1).split(SEPARATOR).join("/");
+      const bytes = await Deno.readFile(file);
+      if (!(await store.putIfAbsent(key, bytes))) {
+        const existing = await store.get(key);
+        if (existing === null || !equalBytes(existing, bytes)) {
+          conflicts.push(key);
+          throw new Error(`conflict at ${key}`);
+        }
+      }
+      report({ stage: "writing", done: ++done, total: files.length });
+    }, signal);
+  } catch (error) {
+    if (conflicts.length === 0) throw error;
+    throw new V3SeedRefusedError(
+      `The target's control plane already holds ${
+        conflicts.sort()[0]
+      } with other content. Nothing was published.`,
+    );
   }
+  logger.info`Copied ${files.length} control-plane keys`;
 }
 
 async function* walk(dir: string): AsyncGenerator<string> {

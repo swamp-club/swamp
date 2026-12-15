@@ -104,13 +104,16 @@ import {
 } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { summarizeSyncError } from "../../infrastructure/persistence/sync_error_diagnostic.ts";
 import {
+  CARRY_PROGRESS_STEP,
   clearControlPlaneMoved,
+  controlPlaneCarryConcurrency,
   controlPlaneMovedTo,
   copyControlPlaneToStore,
   gatherControlPlane,
   leftBehindGroups,
   markControlPlaneMoved,
   preflightTokenSecrets,
+  progressEvery,
   sourceControlKeys,
   writeControlPlaneToFilesystem,
 } from "../../infrastructure/persistence/control_plane_copy.ts";
@@ -1380,6 +1383,7 @@ export async function* datastoreSetupExtension(
           }
         }
 
+        const carryConcurrency = controlPlaneCarryConcurrency(config);
         const provider = typeInfo.createProvider(config);
         const cachePath = provider.resolveCachePath?.(input.repoDir) ??
           join(getSwampDataDir(), "repos", input.repoId ?? "unknown");
@@ -1832,13 +1836,29 @@ export async function* datastoreSetupExtension(
                 failed(`${input.type} offers no control-plane store`);
               } else {
                 try {
-                  await copyControlPlaneToStore(
+                  ctx.logger
+                    .info`Carrying ${controlKeys.length} control-plane keys to the ${input.type} datastore, ${carryConcurrency} at a time`;
+                  const carried = await copyControlPlaneToStore(
                     store,
                     control!.source,
                     input.outgoingCachePath === undefined
                       ? swampPath(input.repoDir)
                       : undefined,
+                    {
+                      concurrency: carryConcurrency,
+                      onProgress: progressEvery(
+                        CARRY_PROGRESS_STEP,
+                        ({ stage, done, total }) =>
+                          stage === "checking"
+                            ? ctx.logger
+                              .info`Checked ${done} of ${total} control-plane keys`
+                            : ctx.logger
+                              .info`Carried ${done} of ${total} control-plane keys`,
+                      ),
+                    },
                   );
+                  ctx.logger
+                    .info`Carried ${carried.copied} control-plane keys, ${carried.present} already there`;
                   controlCarried = true;
                 } catch (error) {
                   failed(

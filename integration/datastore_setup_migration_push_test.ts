@@ -35,6 +35,7 @@ import {
 import { collect } from "../src/libswamp/testing.ts";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
 import { SyncTimeoutError } from "../src/domain/datastore/datastore_sync_service.ts";
+import type { Logger } from "@logtape/logtape";
 
 await initializeLogging({});
 
@@ -115,11 +116,14 @@ async function runSetup(
     skipMigration?: boolean;
     namespace?: string;
     format?: 2 | 3;
+    config?: Record<string, unknown>;
+    logger?: Logger;
   } = {},
 ): Promise<Extract<DatastoreSetupEvent, { kind: "completed" }>> {
+  const { logger, ...rest } = extra;
   const events = await collect<DatastoreSetupEvent>(
     datastoreSetupExtension(
-      createLibSwampContext(),
+      createLibSwampContext(logger ? { logger } : undefined),
       createDatastoreSetupDeps(
         repoDir,
         () => Promise.resolve(undefined),
@@ -132,7 +136,7 @@ async function runSetup(
         repoId: "repo-4100",
         skipMigration: false,
         namespace: NS,
-        ...extra,
+        ...rest,
       },
     ),
   );
@@ -904,6 +908,66 @@ Deno.test("datastoreSetupExtension: moving off an empty v3 datastore carries .sw
       assertStringIncludes(
         await Deno.readTextFile(join(repoDir, ".swamp.yaml")),
         typeName,
+      );
+    } finally {
+      dispose();
+    }
+  });
+});
+
+function recordingLogger(lines: string[]): Logger {
+  const record = (
+    strings: TemplateStringsArray | string,
+    ...values: unknown[]
+  ) => {
+    if (typeof strings === "string") return;
+    lines.push(
+      strings.reduce(
+        (text, part, i) =>
+          text + part + (i < values.length ? String(values[i]) : ""),
+        "",
+      ),
+    );
+  };
+  return { debug: () => {}, info: record, warn: () => {} } as unknown as Logger;
+}
+
+Deno.test("datastoreSetupExtension: a large _audit plane is carried byte for byte at the datastore's pushConcurrency, saying how far it got", async () => {
+  await withTempDir(async (dir) => {
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const { typeName, dispose } = registerTestDatastoreType(remote);
+    try {
+      const { repoDir } = await arrange(dir, remote, false);
+      const written = new Map<string, string>();
+      for (let i = 0; i < 120; i++) {
+        const key = `_audit/default/2026-12-01/${i}.json`;
+        written.set(key, `{"event":${i}}`);
+        await writeFile(
+          join(repoDir, ".swamp", "_control", key),
+          written.get(key)!,
+        );
+      }
+      const lines: string[] = [];
+      const completed = await runSetup(repoDir, typeName, {
+        config: { bucket: "test-bucket", pushConcurrency: 7 },
+        logger: recordingLogger(lines),
+      });
+      assertEquals(completed.data.errors, []);
+      const records = remote.controlPlaneRecords();
+      for (const [key, text] of written) {
+        const held = [...records].find(([k]) => k.endsWith(key));
+        assert(held !== undefined, key);
+        assertEquals(new TextDecoder().decode(held[1]), text);
+      }
+      assert(
+        lines.includes(
+          `Carrying 120 control-plane keys to the ${typeName} datastore, 7 at a time`,
+        ),
+        JSON.stringify(lines),
+      );
+      assert(
+        lines.includes("Carried 120 control-plane keys, 0 already there"),
+        JSON.stringify(lines),
       );
     } finally {
       dispose();

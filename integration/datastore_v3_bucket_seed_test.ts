@@ -24,7 +24,7 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 import "../src/domain/models/models.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { closeV3Datastores } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
@@ -813,5 +813,92 @@ Deno.test({
         "the inspected copy's sidecar still runs",
       );
     }, { idleMs: 60_000 });
+  },
+});
+
+async function stageAudit(
+  stagingDir: string,
+  count: number,
+): Promise<Map<string, string>> {
+  const written = new Map<string, string>();
+  for (let i = 0; i < count; i++) {
+    const key = `_audit/default/${i}.json`;
+    const path = join(stagingDir, "_control", ...key.split("/"));
+    await Deno.mkdir(dirname(path), { recursive: true });
+    await Deno.writeTextFile(path, `{"n":${i}}`);
+    written.set(key, `{"n":${i}}`);
+  }
+  return written;
+}
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a large staged _control is copied byte for byte, several keys at a time but never more than the seed's concurrency",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    const audit = { current: 0, peak: 0 };
+    await withWorld(async (world) => {
+      const written = await stageAudit(world.built.stagingDir, 60);
+      await world.seed({ chunkConcurrency: 4 });
+      const records = [...world.remote.controlPlaneRecords()];
+      for (const [key, text] of written) {
+        const held = records.find(([k]) => k.endsWith(key));
+        assert(held !== undefined, key);
+        assertEquals(new TextDecoder().decode(held[1]), text);
+      }
+      assertEquals(audit.peak, 4);
+    }, {
+      wrapControlPlane: (store) => ({
+        get: (key, options) => store.get(key, options),
+        putIfAbsent: async (key, data) => {
+          if (!key.includes("_audit/")) {
+            return await store.putIfAbsent(key, data);
+          }
+          audit.current++;
+          audit.peak = Math.max(audit.peak, audit.current);
+          try {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            return await store.putIfAbsent(key, data);
+          } finally {
+            audit.current--;
+          }
+        },
+        put: (key, data) => store.put(key, data),
+        delete: (key) => store.delete(key),
+        list: (prefix) => store.list(prefix),
+      }),
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a staged control-plane key the target holds with other content still refuses, naming it",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      await stageAudit(world.built.stagingDir, 40);
+      const refused = await assertRejects(
+        () => world.seed({ chunkConcurrency: 4 }),
+        V3SeedRefusedError,
+      );
+      assertStringIncludes(
+        refused.message,
+        "already holds _audit/default/17.json with other content",
+      );
+    }, {
+      wrapControlPlane: (store) => ({
+        get: (key, options) => store.get(key, options),
+        putIfAbsent: async (key, data) => {
+          if (key.endsWith("_audit/default/17.json")) {
+            await store.putIfAbsent(key, new TextEncoder().encode("other"));
+          }
+          return await store.putIfAbsent(key, data);
+        },
+        put: (key, data) => store.put(key, data),
+        delete: (key) => store.delete(key),
+        list: (prefix) => store.list(prefix),
+      }),
+    });
   },
 });

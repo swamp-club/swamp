@@ -20,6 +20,7 @@
 import { dirname, join, resolve, SEPARATOR } from "@std/path";
 import { UserError } from "../../domain/errors.ts";
 import { assertContainedPath } from "./safe_path.ts";
+import { runBounded } from "./bounded_pool.ts";
 import {
   WAIT_OUTCOME_PREFIX,
   WAIT_REGISTRATION_PREFIX,
@@ -127,6 +128,42 @@ export async function gatherControlPlane(
   };
 }
 
+/** the s3 extension's own push default */
+const DEFAULT_CARRY_CONCURRENCY = 25;
+
+/** pushConcurrency is an extension's key, read as a hint; without it, the default */
+export function controlPlaneCarryConcurrency(
+  config: Readonly<Record<string, unknown>>,
+): number {
+  const value = config.pushConcurrency;
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 &&
+      value <= 1000
+    ? value
+    : DEFAULT_CARRY_CONCURRENCY;
+}
+
+export interface ControlPlaneCopyProgress {
+  readonly stage: "checking" | "writing";
+  readonly done: number;
+  readonly total: number;
+}
+
+export const CARRY_PROGRESS_STEP = 5_000;
+
+export function progressEvery(
+  step: number,
+  emit: (progress: ControlPlaneCopyProgress) => void,
+): (progress: ControlPlaneCopyProgress) => void {
+  return (progress) => {
+    if (progress.done % step === 0) emit(progress);
+  };
+}
+
+export interface ControlPlaneCopyOptions {
+  readonly concurrency?: number;
+  readonly onProgress?: (progress: ControlPlaneCopyProgress) => void;
+}
+
 /**
  * every key is checked before any is written, so a conflict leaves the
  * target untouched; equal bytes are a resumed copy. Each write is read back
@@ -136,15 +173,21 @@ export async function copyControlPlaneToStore(
   source: ReadonlyMap<string, Uint8Array>,
   /** the local directory the plane came from; undefined for a remote one */
   removeFrom: string | undefined,
+  options: ControlPlaneCopyOptions = {},
 ): Promise<{ readonly copied: number; readonly present: number }> {
   preflightTokenSecrets(source, removeFrom);
+  const concurrency = options.concurrency ?? DEFAULT_CARRY_CONCURRENCY;
+  const report = options.onProgress ?? (() => {});
   const conflicts: string[] = [];
   const absent: string[] = [];
-  for (const [key, bytes] of source) {
+  let checked = 0;
+  await runBounded([...source.keys()], concurrency, async (key) => {
     const held = await store.get(key);
     if (held === null) absent.push(key);
-    else if (!equal(held, bytes)) conflicts.push(key);
-  }
+    else if (!equal(held, source.get(key)!)) conflicts.push(key);
+    report({ stage: "checking", done: ++checked, total: source.size });
+  });
+  conflicts.sort();
   if (conflicts.includes(TOKEN_SECRETS_KEY)) {
     throw new ControlPlaneCopyError(
       `The target already has another token secrets key, so this datastore's token secrets would be unreadable there. Nothing was copied. ${
@@ -169,11 +212,8 @@ export async function copyControlPlaneToStore(
       }`,
     );
   }
-  // the key first, so values never land beside another key
-  absent.sort((a, b) =>
-    a === TOKEN_SECRETS_KEY ? -1 : b === TOKEN_SECRETS_KEY ? 1 : 0
-  );
-  for (const key of absent) {
+  let written = 0;
+  const write = async (key: string) => {
     const bytes = source.get(key)!;
     const wrote = store.putIfAbsent !== undefined
       ? await store.putIfAbsent(key, bytes)
@@ -186,7 +226,12 @@ export async function copyControlPlaneToStore(
           : `The control-plane key ${key} was written by another setup while this one ran; run setup again`,
       );
     }
-  }
+    report({ stage: "writing", done: ++written, total: absent.length });
+  };
+  // the key alone first, so values never land beside another key
+  const rest = absent.filter((key) => key !== TOKEN_SECRETS_KEY).sort();
+  if (rest.length < absent.length) await write(TOKEN_SECRETS_KEY);
+  await runBounded(rest, concurrency, write);
   return { copied: absent.length, present: source.size - absent.length };
 }
 
