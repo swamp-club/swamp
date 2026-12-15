@@ -821,7 +821,9 @@ credential for two jobs, registering its OAuth client and looking up names:
    `.swamp/serve.env`.
 2. Otherwise the swamp-club login stored in the config dir serve runs with
    (`auth.json` under `SWAMP_CONFIG_DIR`, which the host pins for every child).
-3. Otherwise a device grant, as today.
+3. Otherwise none. At startup that is a device grant, as today. While serve
+   runs nothing can complete a grant, so a reload or a grant file that names a
+   new username holds it back until a restart, as it does today without a key.
 
 A credential goes only to the server that issued it, as
 `swamp serve check-config` already sends one
@@ -843,22 +845,25 @@ it exists to put a client in a collective. Serve has always made personal
 clients, so registering with a login makes the same client without the grant.
 
 **A client per workspace.** The host registers no OAuth client of its own and
-keeps no client secret beyond a `host.yaml` `oauth-client`. Each workspace registers its own once, with the credential above, into
-its own `_token-secrets` vault, as plain serve does, and finds it there on later
+keeps no client secret beyond a `host.yaml` `oauth-client`. Each workspace
+registers its own once, with the credential above, into its own
+`_token-secrets` vault, as plain serve does, and finds it there on later
 starts. A shared client would save no approval once none is needed, and would
 cost three things: a secret the host holds and passes to every child, every
 workspace losing its links at once when that secret is rotated or the client
 disabled, and a client to adopt from the root, which is now `host-root`, never
 a user repo. `host.yaml` `oauth-client` stays as the way to give every
 workspace one client, with the limits below. An attached repo keeps the client
-its vault already holds ([serve via a host](./serve-via-host.md#first-time-oauth-approval)).
+its vault already holds
+([serve via a host](./serve-via-host.md#first-time-oauth-approval)).
 
 **When the login lapses.** Serve reads the login when it makes a call, not once
 at startup, so a `swamp auth login` while the host runs reaches every
 workspace's next call. A login key lapses after 90 days without use, and each
-call extends it. With the login missing, expired or refused, a stored client
-and the cached names keep working, and only a new client or a new name falls to
-a grant, with a message naming `swamp auth login` and a collective key. Every
+call extends it. With the login missing, expired or refused, a stored client and
+the cached names keep working. A new client, or a new name at startup, falls to
+a grant, and a new name on reload or in a grant file is held back until a
+restart; each says so, naming `swamp auth login` and a collective key. Every
 workspace now calls swamp-club as one person, so a rate-limited registration or
 lookup is retried with backoff and the workspace shows as waiting, never as a
 crash. Serve logs which credential it used: the key's source, or the login and
@@ -1599,8 +1604,8 @@ Designed in [One approval for OAuth](#one-approval-for-oauth) (swamp-club#5618).
 Issues 16 and 17 need only the first two groups, so the dashboard can proceed
 beside the lifecycle. Issues 19 to 23, 26 and 27 run in order, after issue 10,
 issue 24 needs only issue 8, and issue 25 needs issue 22.
-Issues 28 to 30 run in order on what is built, issue 31 needs nothing new, and
-issue 32 follows them all.
+Issues 28 to 30 run in order on what is built, issue 31 needs nothing beyond
+today's device grant, and issue 32 follows them all.
 Promoting a local workspace builds on issues 13 and 15. See
 [workspace promotion](./workspace-promotion.md).
 
