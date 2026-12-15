@@ -912,7 +912,12 @@ waiting on a person, not crashed. Its serve reports the grant through a status
 line the host reads as it reads log lines (`src/serve/host/child_log_line.ts`),
 and the supervisor gains an observed state `needs-approval` that never counts
 as a crash or a backoff and ends at `ready` or at the grant's expiry, after
-which serve exits and backs off as any start that fails. Whoever approves the
+which serve exits and backs off as any start that fails. A grant waits on a
+person for longer than the supervisor's ready deadline
+(`DEFAULT_READY_TIMEOUT_MS`, 120 s, in `src/serve/host/supervisor.ts`), which
+would stop the child as a failed start. So when a child reports a grant, the
+supervisor cancels that deadline and sets one at the grant's expiry instead,
+and a new ready deadline starts once the grant ends. Whoever approves the
 code owns what it makes: the client is registered on their account and names
 are looked up with their token. So the URL and code go only where the operator
 or an admin reads them:
@@ -1592,7 +1597,9 @@ Designed in [One approval for OAuth](#one-approval-for-oauth) (swamp-club#5618).
 28. **Names are looked up with the operator's login** (swamp-club#5903). One
     selection for swamp-club calls, a collective key sent as today, else the
     stored login for its own server only, else none, moves out of
-    `src/cli/serve_check_config_token.ts` so serve and `check-config` share it;
+    `src/cli/serve_check_config_token.ts` into `src/domain/auth/`, beside
+    `auth_credentials.ts`, as a pure rule with no I/O, so serve and
+    `check-config` share it without `src/serve/` importing from `src/cli/`;
     `check-config` alone also refuses a key for another server. Startup, the
     `allowed-users` reload and the grant-file resolver take it, reading the
     login at each call, and serve logs which credential it used. Done when a
@@ -1615,10 +1622,12 @@ Designed in [One approval for OAuth](#one-approval-for-oauth) (swamp-club#5618).
     included, and enable never refuses for this. After 28 and 29.
 31. **A workspace waiting on a grant needs approval** (swamp-club#5906).
     `ObservedServeState` gains `needs-approval`, reported through a status line,
-    never a crash or backoff. The code goes to a user-only approval file, host
+    never a crash or backoff, and the grant's expiry replaces the 120 s ready
+    deadline while it lasts. The code goes to a user-only approval file, host
     status, an attached owner, and to admins of the workspace or root in
-    `workspace get` and the switcher. Done when an admin sees the code there and
-    a non-admin sees only the state.
+    `workspace get` and the switcher. Done when an admin sees the code there, a
+    non-admin sees only the state, and a child waiting on a grant longer than
+    120 s is not stopped before the grant expires.
 32. **The manual** (swamp-club#5907). The serve OAuth and host pages describe
     the credential order, `daemon enable`'s check and `needs-approval`. After
     28 to 31.
