@@ -1091,6 +1091,10 @@ in step with the file, as startup does: a removed name's records go, and admin
 records stay. Startup looks up only names with no record, so it needs a credential that can call
 `/api/auth/resolve-user` (a login token, or a collective API token with
 `oauth:manage`) only when a name is added; a refused lookup names that scope.
+Planned: startup, reload and grant files all take that credential from one
+rule, a collective key, else the operator's stored login, else a device grant
+([one approval for OAuth](../surfaces/serve-workspaces.md#one-approval-for-oauth)),
+so a reload resolves a new name with the login where today only the key can.
 An entry must be a plain username: admins, allowed-users and not-found records
 share that one key's map, so an entry containing a colon after the optional
 `user:` prefix (`allowed:bob`, `group:eng`) could spell another entry's record.
