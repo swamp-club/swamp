@@ -1635,6 +1635,13 @@ export async function* datastoreSetupExtension(
         } else if (
           await controlPlaneMovedTo(swampPath(input.repoDir)) === undefined
         ) {
+          ctx.logger.info`Reading the control plane in ${
+            join(swampPath(input.repoDir), "_control")
+          }${
+            sourceDir === swampPath(input.repoDir)
+              ? ""
+              : ` and ${join(sourceDir, "_control")}`
+          }`;
           control = await gatherControlPlane([
             swampPath(input.repoDir),
             sourceDir,

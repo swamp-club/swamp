@@ -978,6 +978,10 @@ Deno.test("datastoreSetupExtension: a large _audit plane is carried byte for byt
         lines.includes("Carried 120 control-plane keys, 0 already there"),
         JSON.stringify(lines),
       );
+      assert(
+        lines.some((line) => line.startsWith("Reading the control plane in ")),
+        JSON.stringify(lines),
+      );
     } finally {
       dispose();
     }

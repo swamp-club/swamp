@@ -94,6 +94,8 @@ export class ControlPlaneCopyError extends UserError {
 const equal = (a: Uint8Array, b: Uint8Array) =>
   a.byteLength === b.byteLength && a.every((byte, i) => byte === b[i]);
 
+const LOCAL_READ_CONCURRENCY = 32;
+
 /** what each carried key holds, from every directory a serve's plane lives in */
 export interface GatheredControlPlane {
   readonly source: ReadonlyMap<string, Uint8Array>;
@@ -114,8 +116,12 @@ export async function gatherControlPlane(
   for (const dir of new Set(dirs)) {
     const keys = await sourceControlKeys(dir);
     for (const key of keys.leftBehind) leftBehind.add(key);
+    const read = new Map<string, Uint8Array>();
+    await runBounded(keys.carried, LOCAL_READ_CONCURRENCY, async (key) => {
+      read.set(key, await Deno.readFile(join(dir, "_control", key)));
+    });
     for (const key of keys.carried) {
-      const bytes = await Deno.readFile(join(dir, "_control", key));
+      const bytes = read.get(key)!;
       const prior = source.get(key);
       if (prior !== undefined && !equal(prior, bytes)) conflicts.add(key);
       else source.set(key, bytes);
