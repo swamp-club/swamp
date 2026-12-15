@@ -51,6 +51,8 @@ import { withUnitOfWork } from "../unit_of_work.ts";
 import type { SwampError } from "../errors.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import type {
+  BehaviorDataGuard,
+  BehaviorRef,
   GarbageCollectionResult,
   UnifiedDataRepository,
 } from "../../domain/data/repositories.ts";
@@ -160,17 +162,33 @@ export interface DataGcDeps {
   }) => Promise<LifecycleGCResult>;
   deleteDataOlderThan?: (
     cutoff: Date,
-    opts: { dryRun: boolean; limit?: number; scan?: DataRetentionScan },
+    opts: {
+      dryRun: boolean;
+      limit?: number;
+      scan?: DataRetentionScan;
+      mayChange?: BehaviorDataGuard;
+      offered?: (modelType: string, modelId: string) => boolean;
+    },
   ) => Promise<DataRetentionResult>;
   deleteVersionsBeyondDeclaredLimits?: (opts: {
     limit: number;
     scan: DeclaredLimitScan;
     now: number;
+    mayChange?: BehaviorDataGuard;
+    offered?: (modelType: string, modelId: string) => boolean;
   }) => Promise<DeclaredLimitBatchResult>;
   compactCatalog?: () => {
     walPagesTotal: number;
     walPagesCheckpointed: number;
   };
+  declaredLimitCandidates?: (opts: {
+    limit: number;
+    scan: DeclaredLimitScan;
+  }) => Promise<BehaviorRef[]>;
+  dataOlderThanCandidates?: (
+    cutoff: Date,
+    opts: { limit?: number; scan?: DataRetentionScan },
+  ) => Promise<BehaviorRef[]>;
 }
 
 export function createDataGcDeps(
@@ -233,6 +251,13 @@ export function createDataGcDepsFrom(
       return await service.deleteVersionsBeyondDeclaredLimits(opts);
     },
     compactCatalog: () => catalogStore.checkpoint(),
+    declaredLimitCandidates: (opts) => service.declaredLimitCandidates(opts),
+    dataOlderThanCandidates: (cutoff, opts) =>
+      service.dataOlderThanCandidates(cutoff, {
+        ...opts,
+        isExempt: isRetentionExempt,
+        exemptTypes: [...RETENTION_EXEMPT_MODEL_TYPES],
+      }),
   };
 }
 

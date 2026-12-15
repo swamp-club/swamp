@@ -30,6 +30,7 @@ import { coerceModelType } from "../models/model_type.ts";
 import type { Namespace } from "./namespace.ts";
 import type {
   AgedDataVersionPage,
+  BehaviorRef,
   ContentAvailability,
   DeclaredGarbageBatchOptions,
   DeclaredGarbageBatchResult,
@@ -300,6 +301,13 @@ export class CompositeUnifiedDataRepository implements UnifiedDataRepository {
       return Promise.resolve({ versions: [] });
     }
     return this.persistent.findVersionsCreatedBefore(cutoff, options);
+  }
+
+  declaredGarbageCandidates(
+    options: { limit: number; cursor?: string },
+  ): Promise<BehaviorRef[]> {
+    return this.persistent.declaredGarbageCandidates?.(options) ??
+      Promise.resolve([]);
   }
 
   collectDeclaredGarbageBatch(

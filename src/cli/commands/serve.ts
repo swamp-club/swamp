@@ -145,6 +145,7 @@ import {
   resolveSignalWaitSupport,
   runRecordCurrencyOver,
   runsLiveInDatastore,
+  tryAcquireModelLock,
 } from "../repo_context.ts";
 import {
   createPinnedExtensionInstaller,
@@ -10932,6 +10933,13 @@ export const serveCommand = new Command()
             },
             watermarks: repoContext.retentionWatermarks,
             declaredLimitScan,
+            tryLockBehavior: (modelType, modelId) =>
+              tryAcquireModelLock(
+                datastoreConfig,
+                { modelType, modelId },
+                resolvedRepoDir,
+                repoContext.catalogStore,
+              ),
             autoDefinitions: serveAutoDefinitionRetentionSources(
               repoContext,
               datastoreConfig,

@@ -96,6 +96,7 @@ import type { CatalogStore } from "./catalog_store.ts";
 import { type Namespace, SOLO_NAMESPACE } from "../../domain/data/namespace.ts";
 import {
   type AgedDataVersionPage,
+  type BehaviorRef,
   type ContentAvailability,
   type DeclaredGarbageBatchOptions,
   type DeclaredGarbageBatchResult,
@@ -3452,6 +3453,44 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     return { versionsRemoved, bytesReclaimed, versionsPinned, pinnedVersions };
   }
 
+  declaredGarbageCandidates(
+    options: { limit: number; cursor?: string },
+  ): Promise<BehaviorRef[]> {
+    type NameKey = {
+      typeNormalized: string;
+      modelId: string;
+      dataName: string;
+    };
+    let after: NameKey | undefined = options.cursor === undefined
+      ? undefined
+      : (JSON.parse(options.cursor) as { after: NameKey | null }).after ??
+        undefined;
+    const behaviors = new Map<string, BehaviorRef>();
+    let examined = 0;
+    while (examined < options.limit) {
+      const page = this.catalogStore.namesOverDeclaredLimit(
+        this.namespace,
+        DECLARED_LIMIT_PAGE_SIZE,
+        after,
+      );
+      for (const row of page) {
+        if (examined >= options.limit) break;
+        examined++;
+        behaviors.set(`${row.type_normalized}\0${row.model_id}`, {
+          modelType: row.type_normalized,
+          modelId: row.model_id,
+        });
+        after = {
+          typeNormalized: row.type_normalized,
+          modelId: row.model_id,
+          dataName: row.data_name,
+        };
+      }
+      if (page.length < DECLARED_LIMIT_PAGE_SIZE) break;
+    }
+    return Promise.resolve([...behaviors.values()]);
+  }
+
   async collectDeclaredGarbageBatch(
     options: DeclaredGarbageBatchOptions,
   ): Promise<DeclaredGarbageBatchResult> {
@@ -3497,6 +3536,22 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
           dataName: row.data_name,
         };
         try {
+          if (
+            options.mayChange !== undefined &&
+            !(await options.mayChange(row.type_normalized, row.model_id))
+          ) {
+            // the next batch starts at this name and locks it first
+            if (
+              options.offered?.(row.type_normalized, row.model_id) === false
+            ) {
+              return { ...result, cursor: resumeAt() };
+            }
+            logger
+              .debug`Left ${row.data_name} of ${row.model_id} for a later pass: its behavior is busy`;
+            result.busy = (result.busy ?? 0) + 1;
+            after = key;
+            continue;
+          }
           const type = ModelType.create(row.type_normalized);
           const gc = declaredPolicy(row.garbage_collection);
           if (gc !== undefined) {

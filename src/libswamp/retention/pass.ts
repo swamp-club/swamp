@@ -60,6 +60,14 @@ export interface RetentionBatchResult {
 export interface RetentionCollector {
   kind: RetentionKind;
   collectBatch(cutoff: Date, limit: number): Promise<RetentionBatchResult>;
+  /**
+   * runs before runBatch, outside its gate; the release it returns runs after
+   * runBatch settles, so what it takes is held until the batch commits
+   */
+  prepareBatch?(
+    cutoff: Date,
+    limit: number,
+  ): Promise<(() => Promise<void>) | undefined>;
 }
 
 /**
@@ -264,7 +272,13 @@ export async function runRetentionPass(
                     "output_retention",
                     () => observeOutputBatch(deps.runBatch, collect, batchSize),
                   )
-                  : await deps.runBatch(collect);
+                  : await runPrepared(
+                    collector,
+                    cutoff,
+                    batchSize,
+                    deps,
+                    collect,
+                  );
                 batchSpan.setAttributes({
                   "retention.deleted": batch.deleted,
                   "retention.bytes_reclaimed": batch.bytesReclaimed,
@@ -401,4 +415,19 @@ function latestOf(isoTimes: readonly string[]): number {
   let latest = Number.NEGATIVE_INFINITY;
   for (const at of isoTimes) latest = Math.max(latest, Date.parse(at));
   return latest;
+}
+
+async function runPrepared(
+  collector: RetentionCollector,
+  cutoff: Date,
+  batchSize: number,
+  deps: Pick<RetentionPassDeps, "runBatch">,
+  collect: () => Promise<RetentionBatchResult>,
+): Promise<RetentionBatchResult> {
+  const release = await collector.prepareBatch?.(cutoff, batchSize);
+  try {
+    return await deps.runBatch(collect);
+  } finally {
+    await release?.();
+  }
 }
