@@ -45,6 +45,8 @@ export type HostRecordView =
     readonly kind: "found";
     readonly record: HostRecordFields;
     readonly liveness: HostRecordLiveness;
+    /** the record file's mtime in ms, where it could be read */
+    readonly writtenAt?: number;
   };
 
 export interface HostVerdictInput {

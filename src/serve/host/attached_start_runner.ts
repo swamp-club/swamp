@@ -439,7 +439,13 @@ async function* findHost(
       bareApiKey: deps.bareApiKey,
       hostReplaced,
       upgradeIdle,
-      restartSeenForMs: restartSeenAt === null ? 0 : now - restartSeenAt,
+      // a restart writes its stopped record moments before the next host starts, so an older one was abandoned
+      restartSeenForMs: restartSeenAt === null ? 0 : Math.max(
+        now - restartSeenAt,
+        record.kind === "found" && record.writtenAt !== undefined
+          ? now - record.writtenAt
+          : 0,
+      ),
     };
     let verdict = hostVerdict(input);
     if (verdict.kind === "probe-lock") {

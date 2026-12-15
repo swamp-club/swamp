@@ -223,7 +223,10 @@ An owner reads its host's record by one rule, whatever the state it was in:
   and treats a host that has not appeared by then as dead, by its `startedBy`
   below; so a restarter that died mid-drain still gets one restart. A
   `swamp serve` that attaches meanwhile waits the same way, rather than
-  refusing a stopping host or starting one that races the restarter.
+  refusing a stopping host or starting one that races the restarter, its 30 s
+  counted from the record file's mtime when that is earlier: a restart writes
+  its stopped record moments before the next host starts, so a record left by
+  an interrupted or failed restart is not waited on.
 - **Stale with no `stopReason`:** the host died. What the owner does depends
   on who started it, from the record's `startedBy`:
   - `detached`: the owner restarts it once, as a detached start, and keeps its

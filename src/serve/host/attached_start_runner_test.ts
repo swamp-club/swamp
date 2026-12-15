@@ -831,6 +831,25 @@ Deno.test("runAttachedStart: Ctrl-C between the upgrade's stop and its start say
   assertEquals(world.imports, 0);
 });
 
+Deno.test("runAttachedStart: a restart record written long ago was abandoned, so an attach starts a host without waiting on it", async () => {
+  const world = new World();
+  world.host = {
+    ...hostRecord("stopped", { state: "stopped", stopReason: "restart" }),
+    writtenAt: world.clock - 3_600_000,
+  } as HostRecordView;
+  world.launch = (w) => {
+    w.host = hostRecord("live", { pid: 8 });
+    return { kind: "listening" };
+  };
+  hostThatStartsThenCtrlC(world);
+  const events = await run(world);
+  assertEquals(
+    events.some((e) => e.kind === "waiting-host" && e.why === "restarting"),
+    false,
+  );
+  assertEquals(world.launches, 1);
+});
+
 Deno.test("runAttachedStart: an attach while the host restarts waits for the new host instead of being refused or starting one", async () => {
   const world = new World();
   world.host = hostRecord("live", { state: "stopping", stopReason: "restart" });
