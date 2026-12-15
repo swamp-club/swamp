@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { BehaviorDataGuard } from "../../domain/data/repositories.ts";
 import type { RetentionPolicy } from "../../domain/retention/retention_policy.ts";
 import type { DatastorePathResolver } from "../../domain/datastore/datastore_path_resolver.ts";
 import type { MarkDirtyHook } from "../../domain/datastore/datastore_sync_service.ts";
@@ -49,6 +50,7 @@ export const DECLARED_LIMIT_PASS_CAP = 10_000;
 
 export interface RetentionCollectorSources {
   repoDir: string;
+  mayChangeBehavior?: BehaviorDataGuard;
   datastoreResolver?: DatastorePathResolver;
   markDirty?: MarkDirtyHook;
   signalWaits?: SignalWaitSupport;
@@ -191,6 +193,9 @@ export function createRetentionCollectors(
           dryRun: false,
           limit,
           scan: dataScan,
+          ...(sources.mayChangeBehavior
+            ? { mayChange: sources.mayChangeBehavior }
+            : {}),
         });
         return {
           deleted: result.versionsDeleted,
@@ -222,6 +227,9 @@ export function createRetentionCollectors(
           limit: Math.min(limit, room),
           scan: declaredScan,
           now: now(),
+          ...(sources.mayChangeBehavior
+            ? { mayChange: sources.mayChangeBehavior }
+            : {}),
         });
         declaredRemoved += result.versionsDeleted;
         const before = declaredTouched.size;

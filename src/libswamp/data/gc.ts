@@ -51,6 +51,7 @@ import { withUnitOfWork } from "../unit_of_work.ts";
 import type { SwampError } from "../errors.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import type {
+  BehaviorDataGuard,
   GarbageCollectionResult,
   UnifiedDataRepository,
 } from "../../domain/data/repositories.ts";
@@ -160,12 +161,18 @@ export interface DataGcDeps {
   }) => Promise<LifecycleGCResult>;
   deleteDataOlderThan?: (
     cutoff: Date,
-    opts: { dryRun: boolean; limit?: number; scan?: DataRetentionScan },
+    opts: {
+      dryRun: boolean;
+      limit?: number;
+      scan?: DataRetentionScan;
+      mayChange?: BehaviorDataGuard;
+    },
   ) => Promise<DataRetentionResult>;
   deleteVersionsBeyondDeclaredLimits?: (opts: {
     limit: number;
     scan: DeclaredLimitScan;
     now: number;
+    mayChange?: BehaviorDataGuard;
   }) => Promise<DeclaredLimitBatchResult>;
   compactCatalog?: () => {
     walPagesTotal: number;

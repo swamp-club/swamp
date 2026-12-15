@@ -167,12 +167,22 @@ export interface FindVersionsCreatedBeforeOptions {
   excludeTypes?: readonly string[];
 }
 
+/**
+ * false leaves a behavior's data for a later pass: a writer may be changing it,
+ * and a latest marker rewritten under it would move backwards
+ */
+export type BehaviorDataGuard = (
+  modelType: string,
+  modelId: string,
+) => Promise<boolean>;
+
 export interface DeclaredGarbageBatchOptions {
   /** versions removed per call, and names examined, at most */
   limit: number;
   cursor?: string;
   /** the clock a duration limit is judged by */
   now: number;
+  mayChange?: BehaviorDataGuard;
 }
 
 export interface DeclaredGarbageBatchResult {

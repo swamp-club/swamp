@@ -3496,6 +3496,15 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
           modelId: row.model_id,
           dataName: row.data_name,
         };
+        if (
+          options.mayChange !== undefined &&
+          !(await options.mayChange(row.type_normalized, row.model_id))
+        ) {
+          logger
+            .debug`Left ${row.data_name} of ${row.model_id} for a later pass: its behavior is busy`;
+          after = key;
+          continue;
+        }
         try {
           const type = ModelType.create(row.type_normalized);
           const gc = declaredPolicy(row.garbage_collection);

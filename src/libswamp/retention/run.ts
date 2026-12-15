@@ -40,7 +40,17 @@ import {
 const logger = getLogger(["swamp", "retention"]);
 
 export interface RepoRetentionDeps
-  extends Omit<RetentionCollectorSources, "runOverrides"> {
+  extends
+    Omit<RetentionCollectorSources, "runOverrides" | "mayChangeBehavior"> {
+  /**
+   * a behavior's model lock, waited for only briefly, or undefined while a run
+   * holds it; held until the batch commits, so no run writes under a pending
+   * change
+   */
+  tryLockBehavior?(
+    modelType: string,
+    modelId: string,
+  ): Promise<(() => Promise<void>) | undefined>;
   watermarks?: RetentionWatermarkRepository;
   /** read for each workflow's own run retention; absent, none applies */
   workflowRepo?: WorkflowRepository;
@@ -91,8 +101,15 @@ export async function runRepoRetention(
     options = { ...options, kinds: ["workflowRuns", ...options.kinds] };
   }
   const runOverrides = runs === "skip-runs" ? undefined : runs;
+  const locks = deps.tryLockBehavior === undefined
+    ? undefined
+    : new BatchBehaviorLocks(deps.tryLockBehavior.bind(deps));
   const collectors = createRetentionCollectors(
-    { ...deps, runOverrides },
+    {
+      ...deps,
+      runOverrides,
+      ...(locks ? { mayChangeBehavior: locks.mayChange } : {}),
+    },
     options.policy,
   );
   options = { ...options, runOverrides };
@@ -100,7 +117,9 @@ export async function runRepoRetention(
     {
       collectors,
       watermarks: deps.watermarks ?? new DiscardedWatermarks(),
-      runBatch: deps.runBatch,
+      runBatch: locks === undefined
+        ? deps.runBatch
+        : <T>(fn: () => Promise<T>) => locks.around(deps.runBatch, fn),
       afterPass: deps.afterPass,
       now: () => new Date(deps.now?.() ?? Date.now()),
     },
@@ -131,5 +150,46 @@ async function runOverridesForPass(
       error instanceof Error ? error.message : String(error)
     }`;
     return "skip-runs";
+  }
+}
+
+/**
+ * the behaviors one batch may change: each locked at most once, and all
+ * released only after the batch, so its commit lands first
+ */
+class BatchBehaviorLocks {
+  #held = new Map<string, (() => Promise<void>) | undefined>();
+
+  constructor(
+    private readonly tryLock: NonNullable<RepoRetentionDeps["tryLockBehavior"]>,
+  ) {}
+
+  mayChange = async (modelType: string, modelId: string): Promise<boolean> => {
+    const key = `${modelType}\0${modelId}`;
+    if (!this.#held.has(key)) {
+      this.#held.set(key, await this.tryLock(modelType, modelId));
+    }
+    return this.#held.get(key) !== undefined;
+  };
+
+  async around<T>(
+    runBatch: RepoRetentionDeps["runBatch"],
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await runBatch(fn);
+    } finally {
+      const releases = [...this.#held.values()];
+      this.#held.clear();
+      for (const release of releases) {
+        try {
+          await release?.();
+        } catch (error) {
+          logger.warn`Releasing a retention batch's behavior lock failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`;
+        }
+      }
+    }
   }
 }

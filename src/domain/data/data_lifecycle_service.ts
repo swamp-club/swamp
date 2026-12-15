@@ -22,7 +22,10 @@ import { getLogger } from "@logtape/logtape";
 import type { Data } from "./data.ts";
 import type { Lifetime } from "./data_metadata.ts";
 import { parseDataDuration } from "./duration.ts";
-import type { UnifiedDataRepository } from "./repositories.ts";
+import type {
+  BehaviorDataGuard,
+  UnifiedDataRepository,
+} from "./repositories.ts";
 import {
   ContentRefPins,
   deleteNameKeepingPinned,
@@ -117,6 +120,7 @@ export interface DeleteDataOlderThanOptions {
    * still checked
    */
   exemptTypes?: readonly string[];
+  mayChange?: BehaviorDataGuard;
   /**
    * kept across the batches of one pass so each batch resumes where the last
    * stopped instead of re-reading every kept name; absent, the call scans from
@@ -225,6 +229,7 @@ export interface DataLifecycleService {
     limit: number;
     scan: DeclaredLimitScan;
     now: number;
+    mayChange?: BehaviorDataGuard;
   }): Promise<DeclaredLimitBatchResult>;
 
   findOrphanedData(isModelLive: IsModelLive): Promise<OrphanedDataInfo[]>;
@@ -721,6 +726,13 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
           result.more = true;
           return result;
         }
+        if (
+          options.mayChange !== undefined &&
+          !(await options.mayChange(type.normalized, modelId))
+        ) {
+          settledNames.add(nameKey);
+          continue;
+        }
         try {
           // An in-flight deferred write would be lost with its name, and
           // which version will be latest is not known until it settles.
@@ -885,6 +897,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
     limit: number;
     scan: DeclaredLimitScan;
     now: number;
+    mayChange?: BehaviorDataGuard;
   }): Promise<DeclaredLimitBatchResult> {
     if (!this.dataRepo.collectDeclaredGarbageBatch) {
       return {
@@ -899,6 +912,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       limit: options.limit,
       cursor: options.scan.cursor,
       now: options.now,
+      ...(options.mayChange ? { mayChange: options.mayChange } : {}),
     });
     options.scan.cursor = batch.cursor;
     return {

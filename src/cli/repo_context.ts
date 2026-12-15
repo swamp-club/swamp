@@ -2113,6 +2113,8 @@ export interface ServeLockHoldOptions {
   readonly onLost?: (error: Error) => void;
   /** the catch-up once held ignores the command's stop, as a publish must land */
   readonly ignoresStop?: boolean;
+  /** in place of the configured lock timeout */
+  readonly maxWaitMs?: number;
 }
 
 /**
@@ -2218,7 +2220,7 @@ export async function createModelLock(
 ): Promise<DistributedLock> {
   const config = lockingConfigOf(datastoreConfig);
   const lockKey = modelLockKey(config.namespace, modelType, modelId);
-  const maxWaitMs = resolveLockTimeoutMs();
+  const maxWaitMs = options?.maxWaitMs ?? resolveLockTimeoutMs();
   const atServe = serveLockOf(
     config,
     modelLockKey(undefined, modelType, modelId),
@@ -3242,6 +3244,8 @@ export interface AcquireModelLocksOptions {
    */
   pull?: boolean;
   failIfBusy?: boolean;
+  /** how long each behavior lock is waited for, in place of the configured timeout */
+  lockWaitMs?: number;
   /** a cancelled run still publishes what it produced */
   ignoresStop?: boolean;
   /** stops every lock wait; nothing taken so far stays held */
@@ -4512,6 +4516,33 @@ async function settleDetachedUploads(
   }
 }
 
+/**
+ * one behavior's model lock, never pulled and waited for only briefly:
+ * undefined while a run holds it, in this process or another
+ */
+export async function tryAcquireModelLock(
+  config: DatastoreConfig,
+  model: LockedModel,
+  repoDir: string,
+  catalogStore?: CatalogStore,
+): Promise<(() => Promise<void>) | undefined> {
+  try {
+    const locks = await acquireModelLocks(
+      config,
+      [model],
+      repoDir,
+      undefined,
+      catalogStore,
+      undefined,
+      { failIfBusy: true, pull: false, lockWaitMs: READ_PUBLISH_LOCK_WAIT_MS },
+    );
+    return () => locks.release();
+  } catch (error) {
+    if (error instanceof ModelLocksBusyError) return undefined;
+    throw error;
+  }
+}
+
 export async function acquireModelLocks(
   config: DatastoreConfig,
   models: LockedModel[],
@@ -4678,9 +4709,10 @@ export async function acquireModelLocks(
       const lock = customProvider && isCustomDatastoreConfig(config)
         ? customProvider.createLock(config.datastorePath, {
           lockKey: lockFileKey,
-          maxWaitMs: options?.failIfBusy
-            ? READ_PUBLISH_LOCK_WAIT_MS
-            : resolveLockTimeoutMs(),
+          maxWaitMs: options?.lockWaitMs ??
+            (options?.failIfBusy
+              ? READ_PUBLISH_LOCK_WAIT_MS
+              : resolveLockTimeoutMs()),
         })
         : await ownLockAfterAdoption(
           modelType,
@@ -4689,6 +4721,9 @@ export async function acquireModelLocks(
             createModelLock(config, modelType, modelId, {
               onLost: (error) => leaseLost.abort(error),
               ...(options?.ignoresStop === true ? { ignoresStop: true } : {}),
+              ...(options?.lockWaitMs !== undefined
+                ? { maxWaitMs: options.lockWaitMs }
+                : {}),
             }),
         );
       // unique coordinator key so parallel steps on the same model do not
