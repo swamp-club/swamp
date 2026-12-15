@@ -122,8 +122,10 @@ two serves never fire at once for long (`ServeLeadership`,
 A `LifecycleTimerService` is owned the way `ScheduledExecutionLifecycle` owns
 the scheduler. It is turned on when this serve starts to lead and turned off
 when it stops (`src/serve/scheduled_execution_lifecycle.ts`). `swamp serve
---no-schedule` turns off scheduled workflows today. A matching serve setting
-turns off lifecycle timers.
+--no-schedule` turns off scheduled workflows. `--no-lifecycle-timers` (or
+`lifecycle-timers: false` in `serve.yaml`) turns off lifecycle timers, and
+`--no-lifecycle-triggers` turns off triggers, under every auth mode: the
+service is never built.
 
 ### Finding due timers
 

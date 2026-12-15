@@ -162,6 +162,8 @@ export interface ServeConfigFile {
   webhooks?: WebhookConfigEntry[];
   triggers?: Record<string, TriggerOverrideEntry>;
   schedule?: boolean;
+  "lifecycle-timers"?: boolean;
+  "lifecycle-triggers"?: boolean;
   "hot-reload"?: boolean;
   "detach-runs"?: boolean;
   "trust-proxy"?: boolean;
@@ -299,6 +301,8 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
   "webhooks",
   "triggers",
   "schedule",
+  "lifecycle-timers",
+  "lifecycle-triggers",
   "hot-reload",
   "detach-runs",
   "trust-proxy",
@@ -821,6 +825,15 @@ function validateConfigValues(
       path,
       `Invalid host in ${path}: expected string, got ${typeof raw.host}`,
     );
+  }
+
+  for (const key of ["lifecycle-timers", "lifecycle-triggers"] as const) {
+    if (raw[key] !== undefined && typeof raw[key] !== "boolean") {
+      throw configError(
+        path,
+        `Invalid ${key} in ${path}: expected boolean, got ${typeof raw[key]}`,
+      );
+    }
   }
 
   if (raw.schedule !== undefined && typeof raw.schedule !== "boolean") {
@@ -1487,6 +1500,8 @@ export interface MergedServeOptions {
   port: number;
   host: string;
   schedule: boolean;
+  lifecycleTimers: boolean;
+  lifecycleTriggers: boolean;
   certFile?: string;
   keyFile?: string;
   caCert?: string;
@@ -1696,6 +1711,20 @@ export function mergeServeOptions(
     "schedule",
     cliOptions.schedule as boolean,
     config?.schedule,
+    true,
+  );
+
+  const lifecycleTimers = resolveBoolean(
+    "lifecycle-timers",
+    cliOptions.lifecycleTimers as boolean,
+    config?.["lifecycle-timers"],
+    true,
+  );
+
+  const lifecycleTriggers = resolveBoolean(
+    "lifecycle-triggers",
+    cliOptions.lifecycleTriggers as boolean,
+    config?.["lifecycle-triggers"],
     true,
   );
 
@@ -2146,6 +2175,8 @@ export function mergeServeOptions(
     port,
     host,
     schedule,
+    lifecycleTimers,
+    lifecycleTriggers,
     certFile,
     keyFile,
     grantsFile,
