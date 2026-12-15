@@ -73,11 +73,11 @@ function matchesRule(event: AuditEvent, match: AlertRuleMatch): boolean {
   if (match.category !== undefined && event.category !== match.category) {
     return false;
   }
-  // compares the rule's action in the stored spelling; the configured rule is
-  // left as written
+  // both sides canonical: events since the behavior rename are stored with
+  // either spelling; the configured rule and the event are left as written
   if (
     match.action !== undefined &&
-    event.action !== canonicalAuditAction(match.action)
+    canonicalAuditAction(event.action) !== canonicalAuditAction(match.action)
   ) {
     return false;
   }
