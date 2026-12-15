@@ -611,7 +611,12 @@ with cel-js's reason rather than failing on every row and matching nothing:
 
 ```
 Error: Invalid query predicate: found no matching overload for 'nosuchfn()'
+Functions: latestRun("<workflow>"), model("<model name or definition id>"),
+  behavior("<behavior name or definition id>")
 ```
+
+A `now()` call adds that a query cannot read the clock and should compare
+against a `timestamp("...")` literal.
 
 The list macros `all`, `exists`, `exists_one`, `filter` and `map` bind a name
 that is in scope only inside the macro body, so it is not checked as a field

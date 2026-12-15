@@ -473,6 +473,13 @@ Deno.test("assertTypeChecks: passes a dyn expression and names the part and the 
   );
   assertStringIncludes(predicate.message, "Invalid query predicate");
   assertStringIncludes(predicate.message, "'nosuchfn()'");
+  assertStringIncludes(predicate.message, 'Functions: latestRun("<workflow>")');
+  assertEquals(predicate.message.includes("cannot read the clock"), false);
+  const clock = assertThrows(
+    () => assertTypeChecks(env, "now() > createdAt", "query predicate"),
+    UserError,
+  );
+  assertStringIncludes(clock.message, "A query cannot read the clock");
   const select = assertThrows(
     () => assertTypeChecks(env, "name.nosuch()", "--select"),
     UserError,

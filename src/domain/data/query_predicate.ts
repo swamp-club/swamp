@@ -602,10 +602,12 @@ export function buildSpecNameFallback(ast: ASTNode): SpecNameFallback | null {
   };
 }
 
-/**
- * a call the environment does not define fails every row at evaluation, where
- * per-row failures are skipped; checked once here it fails the query instead
- */
+const QUERY_FUNCTIONS_HINT =
+  `Functions: ${LATEST_RUN_FUNCTION}("<workflow>"), ` +
+  `${MODEL_FUNCTION}("<model name or definition id>"), ` +
+  `${BEHAVIOR_FUNCTION}("<behavior name or definition id>")`;
+
+// an undefined call would only skip the rows that reach it, so fail the whole query here
 export function assertTypeChecks(
   env: Environment,
   expression: string,
@@ -613,8 +615,12 @@ export function assertTypeChecks(
 ): void {
   const result = env.check(expression);
   if (!result.valid) {
+    const reason = result.error?.message ?? "type check failed";
+    const clock = reason.includes("'now()'")
+      ? '\nA query cannot read the clock; compare against a timestamp("...") literal.'
+      : "";
     throw new UserError(
-      `Invalid ${part}: ${result.error?.message ?? "type check failed"}`,
+      `Invalid ${part}: ${reason}${clock}\n${QUERY_FUNCTIONS_HINT}`,
     );
   }
 }
@@ -630,9 +636,7 @@ export function validateFieldReferences(identifiers: string[]): void {
       `Unknown field${unique.length > 1 ? "s" : ""} ${
         unique.map((f) => `"${f}"`).join(", ")
       } in query predicate.\nAvailable: ${available}\n` +
-        `Functions: ${LATEST_RUN_FUNCTION}("<workflow>"), ` +
-        `${MODEL_FUNCTION}("<model name or definition id>"), ` +
-        `${BEHAVIOR_FUNCTION}("<behavior name or definition id>")`,
+        QUERY_FUNCTIONS_HINT,
     );
   }
 }
