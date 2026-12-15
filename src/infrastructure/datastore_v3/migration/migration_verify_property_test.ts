@@ -270,6 +270,7 @@ async function verifyFixture(
   before?: (datastoreRoot: string) => Promise<void>,
   afterBuild?: (datastoreRoot: string) => Promise<void>,
   cacheHeldLost?: ReadonlySet<string>,
+  cacheHeldMarkers?: ReadonlyMap<string, number>,
 ) {
   await using store = await v2StoreFixture(steps);
   await before?.(store.datastoreRoot);
@@ -304,6 +305,7 @@ async function verifyFixture(
         },
         signal,
         ...(cacheHeldLost !== undefined ? { cacheHeldLost } : {}),
+        ...(cacheHeldMarkers !== undefined ? { cacheHeldMarkers } : {}),
       });
     } finally {
       await commitStore.close();
@@ -657,6 +659,37 @@ Deno.test("verifyMigration: a latest naming a version the bucket lost whole, whi
     ),
     JSON.stringify(verdict.mismatches),
   );
+});
+
+Deno.test("verifyMigration: a latest marker the bucket lost is read from its cache copy, so its name waits for the restore as doctor leaves it (swamp-club#5867)", async () => {
+  const run = async (withMarker: boolean) => {
+    const held = new Set<string>();
+    const markers = new Map<string, number>();
+    const verdict = await verifyFixture(
+      [
+        { kind: "save", model: 0, name: 0, bytes: 10, keep: 5 },
+        { kind: "save", model: 0, name: 0, bytes: 20, keep: 5 },
+        { kind: "save", model: 0, name: 0, bytes: 30, keep: 5 },
+      ] as V2StoreStep[],
+      async (root) => {
+        await removeVersionFiles(root, join("1", "metadata.yaml"));
+        for (const path of await removeVersionFiles(root, join("3", "raw"))) {
+          held.add(path);
+        }
+        for (const path of await removeVersionFiles(root, "latest")) {
+          held.add(path);
+          if (withMarker) markers.set(path, 3);
+        }
+      },
+      undefined,
+      held,
+      markers,
+    );
+    return verdict.mismatches.find((m) => m.path?.endsWith("/1/metadata.yaml"))
+      ?.repair;
+  };
+  assertEquals(await run(true), "restore_from_cache");
+  assertEquals(await run(false), "v2_index_damage");
 });
 
 Deno.test("verifyMigration: a cache-held path of another version leaves a lost version's tag for the doctor repair (swamp-club#5867)", async () => {

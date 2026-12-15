@@ -377,7 +377,7 @@ Deno.test("v2 index damage: on a namespaced bucket, a full-read rehearse sends d
   const ns = "team";
   try {
     await using store = await v2StoreFixture(
-      [0, 1, 2].flatMap((model) =>
+      [0, 1, 2, 3].flatMap((model) =>
         [100, 200, 300].map((bytes) => ({
           kind: "save" as const,
           model,
@@ -415,13 +415,18 @@ Deno.test("v2 index damage: on a namespaced bucket, a full-read rehearse sends d
           .map(([key, bytes]) => [key.slice(ns.length + 1), bytes]),
       ),
     );
-    const [heldLatest, heldBelow, lostEverywhere] = names;
+    const [heldLatest, heldBelow, lostEverywhere, markerLost] = names;
     remote.removeObject(`${ns}/${heldLatest}/3/metadata.yaml`);
     // doctor leaves this whole name for the restore, version 1 included
     remote.removeObject(`${ns}/${heldLatest}/1/metadata.yaml`);
     await Deno.remove(join(cacheRoot, ns, heldLatest, "1", "metadata.yaml"));
     remote.removeObject(`${ns}/${heldBelow}/2/raw`);
     remote.removeObject(`${ns}/${lostEverywhere}/2/metadata.yaml`);
+    // the marker and the version it names are lost, both cached: doctor reads the marker from the cache
+    remote.removeObject(`${ns}/${markerLost}/latest`);
+    remote.removeObject(`${ns}/${markerLost}/3/raw`);
+    remote.removeObject(`${ns}/${markerLost}/1/metadata.yaml`);
+    await Deno.remove(join(cacheRoot, ns, markerLost, "1", "metadata.yaml"));
     await Deno.remove(
       join(cacheRoot, ns, lostEverywhere, "2", "metadata.yaml"),
     );
@@ -536,6 +541,7 @@ Deno.test("v2 index damage: on a namespaced bucket, a full-read rehearse sends d
         `${heldLatest}:restore_from_cache`,
         `${heldBelow}:restore_from_cache`,
         `${lostEverywhere}:v2_index_damage`,
+        `${markerLost}:restore_from_cache`,
       ]),
     );
   } finally {

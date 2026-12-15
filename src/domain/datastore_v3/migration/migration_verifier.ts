@@ -118,6 +118,8 @@ export interface MigrationVerifierPorts {
   v3ControlPlane?(signal: AbortSignal): AsyncIterable<V3ControlPlaneKey>;
   /** paths the bucket lost whose file this checkout's cache still holds */
   readonly cacheHeldLost?: ReadonlySet<string>;
+  /** the version each such latest marker's cache copy names, by its path */
+  readonly cacheHeldMarkers?: ReadonlyMap<string, number>;
 }
 
 export interface V3ControlPlaneKey {
@@ -435,7 +437,10 @@ export async function compareMigration(
   for (const path of ports.cacheHeldLost ?? []) {
     const segments = path.split("/");
     const version = segments.at(-2);
-    if (segments.length < 3 || !/^[0-9]+$/.test(version ?? "")) continue;
+    if (
+      segments.length < 3 || segments.at(-1) === "latest" ||
+      !/^[0-9]+$/.test(version ?? "")
+    ) continue;
     const dir = segments.slice(0, -2).join("/");
     const versions = heldByName.get(dir) ?? new Set<number>();
     versions.add(Number(version));
@@ -522,8 +527,10 @@ export async function compareMigration(
       heldByName.get(name.latestPath.split("/").slice(0, -1).join("/")) ??
         new Set<number>();
     // doctor leaves the whole name whose marker names such a version for the restore
-    const markerHeld = name.latestMarker !== undefined &&
-      heldVersions.has(name.latestMarker);
+    // a marker the bucket lost is read from its cache copy, as doctor reads it
+    const marker = name.latestMarker ??
+      ports.cacheHeldMarkers?.get(name.latestPath);
+    const markerHeld = marker !== undefined && heldVersions.has(marker);
     for (const version of name.versions) {
       bump("v2.versions");
       if (version.unreadable !== undefined) {

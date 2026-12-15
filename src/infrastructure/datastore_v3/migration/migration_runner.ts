@@ -34,7 +34,11 @@ import {
   type V2ManifestEntry,
 } from "../../../domain/datastore_v3/migration/v2_manifest.ts";
 import { RepoPath } from "../../../domain/repo/repo_path.ts";
-import { parseV2DataPath } from "../../../domain/datastore/v2_index_damage.ts";
+import {
+  parseLatestMarker,
+  parseV2DataPath,
+} from "../../../domain/datastore/v2_index_damage.ts";
+import { readLocalMarker } from "../../persistence/v2_index_damage_scan.ts";
 import { RepoMarkerRepository } from "../../persistence/repo_marker_repository.ts";
 import { writeDatastoreFormatMarker } from "../../persistence/datastore_format_marker_writer.ts";
 import {
@@ -141,6 +145,8 @@ export interface MigrationSetup {
   readonly source?: BucketSource;
   /** a full read's paths the bucket lost whose file the checkout's cache holds */
   readonly cacheHeldLost?: readonly string[];
+  /** the version each such latest marker's cache copy names, by its path */
+  readonly cacheHeldMarkers?: Readonly<Record<string, number>>;
 }
 
 /** what identifies a bucket source across commands; never credentials */
@@ -272,6 +278,7 @@ export type MigrationVerify = (input: {
   readonly signal: AbortSignal;
   readonly catalogPath?: string;
   readonly cacheHeldLost?: readonly string[];
+  readonly cacheHeldMarkers?: Readonly<Record<string, number>>;
 }) => Promise<{
   readonly ok: boolean;
   readonly mismatches: readonly string[];
@@ -572,6 +579,9 @@ export const defaultMigrationVerify: MigrationVerify = async (input) => {
       ...(input.cacheHeldLost !== undefined
         ? { cacheHeldLost: new Set(input.cacheHeldLost) }
         : {}),
+      ...(input.cacheHeldMarkers !== undefined
+        ? { cacheHeldMarkers: new Map(Object.entries(input.cacheHeldMarkers)) }
+        : {}),
     });
     return {
       ok: verdict.ok,
@@ -682,6 +692,9 @@ async function buildAndVerify(
         : {}),
       ...(setup.cacheHeldLost !== undefined
         ? { cacheHeldLost: setup.cacheHeldLost }
+        : {}),
+      ...(setup.cacheHeldMarkers !== undefined
+        ? { cacheHeldMarkers: setup.cacheHeldMarkers }
         : {}),
     });
     // a path the manifest already refuses is reported as a refusal: in a
@@ -2056,16 +2069,22 @@ async function readBucketTree(
   await mergeCheckoutPlane(setup.repoDir, scratchDir);
   const namespace = deps.source.identity.namespace || undefined;
   // a full read never looked at the cache, so it is checked here
-  const cacheHeldLost = deps.source.read === "full-read" &&
+  const cacheDir = deps.source.read === "full-read" &&
       deps.source.cacheRoot !== undefined
-    ? await cacheHeldLostOf(
-      namespace === undefined
-        ? deps.source.cacheRoot
-        : join(deps.source.cacheRoot, namespace),
-      tree.report.droppedNoObject,
-      signal,
-    )
-    : [];
+    ? namespace === undefined
+      ? deps.source.cacheRoot
+      : join(deps.source.cacheRoot, namespace)
+    : undefined;
+  const cacheHeldLost = cacheDir === undefined
+    ? []
+    : await cacheHeldLostOf(cacheDir, tree.report.droppedNoObject, signal);
+  const cacheHeldMarkers = cacheDir === undefined
+    ? {}
+    : await cacheHeldMarkersOf(
+      cacheDir,
+      cacheHeldLost,
+      new Map(tree.freezePoint.entries.map((e) => [e.relPath, e.sha256])),
+    );
   const treeSetup: MigrationSetup = {
     ...setup,
     v2Root: scratchDir,
@@ -2073,6 +2092,7 @@ async function readBucketTree(
     catalogPath: join(runDir, BUCKET_SCRATCH_CATALOG),
     source: deps.source,
     ...(cacheHeldLost.length > 0 ? { cacheHeldLost } : {}),
+    ...(Object.keys(cacheHeldMarkers).length > 0 ? { cacheHeldMarkers } : {}),
   };
   return { tree, treeSetup, scratchDir };
 }
@@ -2096,6 +2116,28 @@ async function cacheHeldLostOf(
     }
   }
   return held;
+}
+
+/** a lost marker's version from its cache copy, used only when that copy is the indexed bytes, as doctor reads it */
+async function cacheHeldMarkersOf(
+  cacheDir: string,
+  held: readonly string[],
+  indexSha: ReadonlyMap<string, string | undefined>,
+): Promise<Record<string, number>> {
+  const markers: Record<string, number> = {};
+  for (const relPath of held) {
+    if (parseV2DataPath(relPath)?.kind !== "latest") continue;
+    const bytes = await readLocalMarker(join(cacheDir, ...relPath.split("/")))
+      .catch(() => null);
+    const indexed = indexSha.get(relPath);
+    if (
+      bytes === null || indexed === undefined ||
+      await sha256Hex(bytes) !== indexed
+    ) continue;
+    const version = parseLatestMarker(bytes);
+    if (typeof version === "number") markers[relPath] = version;
+  }
+  return markers;
 }
 
 /**
