@@ -245,6 +245,134 @@ Deno.test("v2 index damage: rehearse refuses a bucket's lagging marker, lost met
   }
 });
 
+Deno.test("v2 index damage: on a bucket, --salvage downloads a version's surviving raw, checks it against the index, copies it aside and removes the version from the bucket with its number held and latest kept (swamp-club#5885)", async () => {
+  const root = await Deno.makeTempDir({ prefix: "swamp-v2-salvage-bucket-" });
+  try {
+    await using store = await v2StoreFixture(
+      [100, 200].map((bytes) => ({
+        kind: "save" as const,
+        model: 0,
+        name: 0,
+        bytes,
+        keep: 10,
+      })),
+    );
+    const remote = createInMemoryRemote({ controlPlane: true });
+    const writerCache = join(root, "writer");
+    const cacheRoot = join(root, "cache");
+    const repoDir = join(root, "repo");
+    for (const dir of [writerCache, cacheRoot, repoDir]) {
+      await Deno.mkdir(dir, { recursive: true });
+    }
+    for await (const entry of walk(join(store.datastoreRoot, "data"))) {
+      if (!entry.isFile || entry.name.startsWith("_catalog")) continue;
+      const rel = relative(store.datastoreRoot, entry.path);
+      await Deno.mkdir(dirname(join(writerCache, rel)), { recursive: true });
+      await Deno.copyFile(entry.path, join(writerCache, rel));
+    }
+    const writer = remote.connect(writerCache);
+    await writer.markDirty();
+    await writer.pushChanged();
+    const [name] = dataNamesOf(remote.files());
+    const rawBytes = remote.files().get(`${name}/1/raw`)!;
+    remote.removeObject(`${name}/1/metadata.yaml`);
+
+    const reader = remote.connect(cacheRoot);
+    await reader.pullChanged();
+    // nothing of version 1 is local: its raw must come from the bucket
+    await Deno.remove(join(cacheRoot, name, "1"), { recursive: true });
+    const service = reader as unknown as DatastoreSyncService;
+    const scan = async () =>
+      planV2IndexDamageRepairs(
+        await scanV2BucketIndex(service, {
+          readLocal: (relPath) => readLocalMarker(join(cacheRoot, relPath)),
+          fetchRemote: async (relPath) => await reader.fetchContent!(relPath),
+        }),
+        { salvage: true },
+      );
+    const planned = await scan();
+    assertEquals(planned.repairs.length, 1);
+    const indexedSha = planned.repairs[0].salvageVersions?.[0].rawSha256;
+    assert(indexedSha !== undefined, "the index's sha256 reaches the plan");
+
+    const salvageDir = join(repoDir, ".swamp", "salvaged-v2-data", "run-1");
+    const hydrated: string[] = [];
+    const catalog = new CatalogStore(join(root, "_catalog.db"));
+    const events = [];
+    try {
+      const dataRepo = createUnifiedDataRepository(
+        repoDir,
+        catalog,
+        join(cacheRoot, "data"),
+        (absPath?: string) =>
+          absPath === undefined ? reader.markDirty() : reader.markDirty({
+            relPath: relative(cacheRoot, absPath).split(SEPARATOR).join("/"),
+          }),
+      );
+      for await (
+        const event of repairV2IndexDamage(createLibSwampContext(), {
+          salvageDir,
+          scan,
+          writeRefusal: () => Promise.resolve(undefined),
+          underModelLocks: async (_models, fn) => {
+            const result = await fn({
+              scan,
+              repair: repairV2DataName(dataRepo, {
+                root: cacheRoot,
+                salvage: {
+                  dir: salvageDir,
+                  datastore: { type: "@swamp/s3-datastore" },
+                },
+                hydrate: async (path) => {
+                  const rel = relative(cacheRoot, path).split(SEPARATOR)
+                    .join("/");
+                  hydrated.push(rel);
+                  const bytes = await reader.fetchContent!(rel);
+                  if (bytes === null || bytes === undefined) {
+                    throw new Error(`${rel} is not in the bucket`);
+                  }
+                  await Deno.mkdir(dirname(path), { recursive: true });
+                  await Deno.writeFile(path, bytes);
+                },
+              }),
+            });
+            await reader.pushChanged();
+            return result;
+          },
+        }, { confirm: true })
+      ) events.push(event);
+    } finally {
+      catalog.close();
+    }
+    const completed = events.at(-1);
+    assert(completed?.kind === "completed", JSON.stringify(completed));
+    assert(hydrated.includes(`${name}/1/raw`), hydrated.join(", "));
+    const destination = completed.result.salvaged[0].destination;
+    assertEquals(await Deno.readFile(join(destination, "raw")), rawBytes);
+    const manifest = JSON.parse(
+      await Deno.readTextFile(join(destination, "manifest.json")),
+    );
+    assertEquals(manifest.metadata, "unknown");
+    assertEquals(manifest.datastore, { type: "@swamp/s3-datastore" });
+    assertEquals(manifest.files, [{
+      file: "raw",
+      sha256: indexedSha,
+      indexedSha256: indexedSha,
+    }]);
+
+    assertEquals(remote.files().has(`${name}/1/raw`), false);
+    assertEquals(remote.files().has(`${name}/1/metadata.yaml`), false);
+    assertEquals(decode(remote.files().get(`${name}/latest`)!).trim(), "2");
+    assertEquals(
+      decode(remote.files().get(`${name}..version-floor`)!).trim(),
+      "1",
+    );
+    assertEquals((await scan()).repairs, []);
+  } finally {
+    await Deno.remove(root, { recursive: true }).catch(() => {});
+  }
+});
+
 Deno.test("v2 index damage: a filesystem datastore's lagging marker refuses rehearse, and the repair moves it forward so rehearse passes (swamp-club#5827)", async () => {
   await using store = await v2StoreFixture(
     [100, 200, 300].map((bytes) => ({
