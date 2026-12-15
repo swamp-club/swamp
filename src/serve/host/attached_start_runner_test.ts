@@ -79,6 +79,10 @@ class World {
   warnings: string[] = [];
   lines: WorkspaceLogLine[] = [];
   pidOne = false;
+  bareApiKey = false;
+  /** what the pre-launch read of the host's key file throws; null when it reads */
+  keyFileError: Error | null = null;
+  keyFileChecks = 0;
   replacedPids: number[] = [];
   /** what a detached start does to the world, and what it reports */
   launch: (world: World) => DetachedStartOutcome = (w) => {
@@ -125,6 +129,11 @@ class World {
       readHostRecord: () => Promise.resolve(this.host),
       probeHostLock: () => Promise.resolve(this.hostLockHeld),
       pidOne: this.pidOne,
+      bareApiKey: this.bareApiKey,
+      checkHostKeyFile: () => {
+        this.keyFileChecks++;
+        if (this.keyFileError !== null) throw this.keyFileError;
+      },
       executableReplaced: (pid) => this.replacedPids.includes(pid),
       startDetachedHost: () => {
         this.launches++;
@@ -278,6 +287,46 @@ Deno.test("runAttachedStart: as PID 1 with no host it is refused naming swamp se
   assertStringIncludes(error.message, "swamp serve host");
   assertEquals(world.launches, 0);
   assertEquals(world.imports, 0);
+});
+
+Deno.test("runAttachedStart: with no host and a bare SWAMP_API_KEY it is refused naming SWAMP_API_KEY_FILE, starting and registering nothing", async () => {
+  const world = new World();
+  world.host = { kind: "absent" };
+  world.bareApiKey = true;
+  const error = await assertRejects(() => run(world), UserError);
+  assertStringIncludes(error.message, "SWAMP_API_KEY_FILE");
+  assertStringIncludes(error.message, "swamp auth login");
+  assertEquals(world.launches, 0);
+  assertEquals(world.imports, 0);
+});
+
+Deno.test("runAttachedStart: a key file the host could not read is reported before a host is launched or announced", async () => {
+  const world = new World();
+  world.host = { kind: "absent" };
+  world.keyFileError = new UserError(
+    "SWAMP_API_KEY_FILE file is empty: /run/key",
+  );
+  const events: AttachedStartEvent[] = [];
+  const error = await assertRejects(async () => {
+    for await (const event of runAttachedStart(FOLDER, world.deps())) {
+      events.push(event);
+    }
+  }, UserError);
+  assertStringIncludes(error.message, "SWAMP_API_KEY_FILE file is empty");
+  assertEquals(world.launches, 0);
+  assertEquals(world.imports, 0);
+  assertEquals(kinds(events).includes("starting-host"), false);
+});
+
+Deno.test("runAttachedStart: attaching to a running host neither checks the key file nor refuses a bare key", async () => {
+  const world = new World();
+  world.bareApiKey = true;
+  world.keyFileError = new UserError("unreadable");
+  hostThatStartsThenCtrlC(world);
+  const events = await run(world);
+  assert(kinds(events).includes("ready"));
+  assertEquals(world.keyFileChecks, 0);
+  assertEquals(world.launches, 0);
 });
 
 Deno.test("runAttachedStart: a host whose binary an update replaced is refused naming swamp serve host stop, starting and registering nothing", async () => {

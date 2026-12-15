@@ -17,11 +17,16 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { isAbsolute, resolve } from "@std/path";
 import {
   HOST_STARTED_BY_VARIABLE,
   type HostStartedBy,
 } from "../../domain/serve/host_record.ts";
 import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
+import {
+  API_KEY_ENV,
+  API_KEY_FILE_ENV,
+} from "../../infrastructure/persistence/api_key_source.ts";
 import { TELEMETRY_OPT_OUT_ENV_VARS } from "../../infrastructure/telemetry/telemetry_opt_out_env.ts";
 
 const PASSED_NAMES: readonly string[] = [
@@ -77,8 +82,39 @@ const WINDOWS_NAMES: readonly string[] = [
 
 const LOCALE_PREFIX = "LC_";
 
+/** how the owner's shell signs in, as a detached host can be told it */
+export type HostApiKeySource =
+  | { readonly kind: "none" }
+  | { readonly kind: "key-file"; readonly path: string }
+  | { readonly kind: "bare-key" };
+
+/** a relative key file is the owner's, since the host runs in SWAMP_HOME */
+export function hostApiKeySource(
+  shellEnv: Readonly<Record<string, string>>,
+  options: { readonly os: typeof Deno.build.os; readonly cwd: string },
+): HostApiKeySource {
+  let bareKey = false;
+  let keyFile = "";
+  for (const [name, value] of Object.entries(shellEnv)) {
+    if (value === "") continue;
+    // Windows reads variable names without case
+    const key = options.os === "windows" ? name.toUpperCase() : name;
+    if (key === API_KEY_ENV) bareKey = true;
+    if (key === API_KEY_FILE_ENV) keyFile = value;
+  }
+  // a bare key would put the secret itself in a process every workspace shares
+  if (bareKey) return { kind: "bare-key" };
+  if (keyFile === "") return { kind: "none" };
+  return {
+    kind: "key-file",
+    path: isAbsolute(keyFile) ? keyFile : resolve(options.cwd, keyFile),
+  };
+}
+
 export interface DetachedHostEnvOptions {
   readonly os: typeof Deno.build.os;
+  /** the owner's folder, which a relative SWAMP_API_KEY_FILE is read from */
+  readonly cwd: string;
   /** the launcher's resolved folders, so the host reads the same state folder */
   readonly swampHome: string;
   readonly configDir: string;
@@ -108,6 +144,9 @@ export function detachedHostEnv(
     if (allowed.has(key) || key.startsWith(LOCALE_PREFIX)) env[name] = value;
   }
   if (options.telemetryOff === true) env.SWAMP_NO_TELEMETRY = "1";
+  // only the path crosses into the host, never the key; a bare key is refused before launch
+  const keySource = hostApiKeySource(shellEnv, options);
+  if (keySource.kind === "key-file") env[API_KEY_FILE_ENV] = keySource.path;
   env.SWAMP_HOME = options.swampHome;
   env.SWAMP_CONFIG_DIR = options.configDir;
   env[SERVE_VIA_HOST_GATE_VARIABLE] = "1";

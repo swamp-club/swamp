@@ -30,7 +30,10 @@ import {
   attachedSettingsRefusals,
   type ServeOptionSpec,
 } from "../../domain/serve/attached_settings.ts";
-import { API_KEY_FILE_ENV } from "../../infrastructure/persistence/api_key_source.ts";
+import {
+  API_KEY_FILE_ENV,
+  readCredentialFile,
+} from "../../infrastructure/persistence/api_key_source.ts";
 import { probeHostProcess } from "../../infrastructure/persistence/host_record_file.ts";
 import { hostStateLockHeld } from "../../infrastructure/persistence/host_state_lock.ts";
 import {
@@ -68,7 +71,10 @@ import {
   startDetachedHost,
 } from "../../serve/host/detached_host_launcher.ts";
 import { launchDetachedHost } from "../../serve/detached_host_process.ts";
-import { detachedHostEnv } from "../../serve/host/detached_host_env.ts";
+import {
+  detachedHostEnv,
+  hostApiKeySource,
+} from "../../serve/host/detached_host_env.ts";
 import { isPidOneOnLinux } from "../../infrastructure/process/init_process.ts";
 import { executableReplacedOf } from "../../infrastructure/runtime/process_ancestry.ts";
 import { isTelemetryDisabled } from "../telemetry_integration.ts";
@@ -233,12 +239,20 @@ export function createAttachDeps(options: {
     });
   const now = () => new Date();
   const hostLogPath = hostLogFile(stateDir);
+  const keySource = hostApiKeySource(shellEnv, { os: Deno.build.os, cwd });
   return {
     stateDir,
     version: VERSION,
     readHostRecord,
     probeHostLock,
     pidOne: isPidOneOnLinux({ os: Deno.build.os, pid: Deno.pid }),
+    bareApiKey: keySource.kind === "bare-key",
+    checkHostKeyFile: () => {
+      // read only to refuse what the host's account gate would; the value is dropped
+      if (keySource.kind === "key-file") {
+        readCredentialFile(keySource.path, API_KEY_FILE_ENV);
+      }
+    },
     executableReplaced: (pid) => executableReplacedOf(pid) === true,
     startDetachedHost: () =>
       startDetachedHost({
@@ -249,6 +263,7 @@ export function createAttachDeps(options: {
           launchDetachedHost({
             env: detachedHostEnv(shellEnv, {
               os: Deno.build.os,
+              cwd,
               swampHome: options.swampHome,
               configDir: options.configDir,
               telemetryOff: options.telemetryOff,
