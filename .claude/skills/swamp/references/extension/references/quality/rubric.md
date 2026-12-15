@@ -1,6 +1,6 @@
 # Swamp Club scorecard rubric — complete reference
 
-Rubric v7: 12 factors, 16 points. The rubric lives in the
+Rubric v8: 12 factors, 16 points. The rubric lives in the
 `@swamp-club/extension-scoring` package, which `swamp extension quality`,
 `swamp extension push` and the Swamp Club registry all score with, so the CLI
 and the registry apply the same rules.
@@ -58,13 +58,14 @@ Rows appear in this order.
 ### `has-readme` (2 pts) — "Has README or module doc"
 
 Earned when the archive has a README, or every entrypoint has a module-level
-JSDoc (one carrying an `@module` tag line). The README is looked up at `<root>/`
-then `<root>/files/` (where `additionalFiles:` land) as `README.md`,
+JSDoc (one carrying an `@module` tag line). The README is named `README.md`,
 `README.MD`, `readme.md` or `Readme.md`, matched exactly against the directory
 listing on every platform: `ReadMe.md` does not count, even on macOS or Windows.
-Nested entries such as `additionalFiles: [docs/README.md]` land at
-`files/docs/README.md` and earn nothing; use a bare basename or
-`paths.base: manifest`. A module JSDoc counts only once every entrypoint parses.
+It is looked up at `<root>/`, then `<root>/files/` (where `additionalFiles:`
+land), then at each nested `additionalFiles:` entry with an accepted name, in
+manifest order: `additionalFiles: [jenkins/README.md]` lands at
+`files/jenkins/README.md` and counts, so several manifests in one folder can
+each list their own. A module JSDoc counts only once every entrypoint parses.
 
 ### `readme-example` (1 pt)
 
@@ -169,10 +170,11 @@ deprecated ids and lowercase operators earn nothing.
 
 ### `license-file` (1 pt) — "LICENSE file included"
 
-Earned by a non-empty file at `<root>/` or `<root>/files/` named exactly one of
-`LICENSE`, `LICENSE.md`, `LICENSE.txt`, `LICENSE.MD`, `LICENSE.TXT`, `License`,
-`License.md`, `License.txt`, `license`, `license.md`, `license.txt`, `COPYING`,
-`COPYING.md`, `COPYING.txt`.
+Earned by a non-empty file named exactly one of `LICENSE`, `LICENSE.md`,
+`LICENSE.txt`, `LICENSE.MD`, `LICENSE.TXT`, `License`, `License.md`,
+`License.txt`, `license`, `license.md`, `license.txt`, `COPYING`, `COPYING.md`,
+`COPYING.txt`, at `<root>/`, `<root>/files/`, or a nested `additionalFiles:`
+entry such as `jenkins/LICENSE`.
 
 ### `repository-verified` (2 pts) — "Verified public repository"
 

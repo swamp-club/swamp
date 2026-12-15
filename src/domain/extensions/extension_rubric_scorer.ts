@@ -40,7 +40,7 @@ import {
   type ScoreGrade,
 } from "@swamp-club/extension-scoring/rubric";
 import {
-  DOC_FILE_DIRS,
+  docFileLookup,
   EntrypointEscapesRootError,
   entrypointPaths,
   findManifestRoot as findManifestRootIn,
@@ -220,8 +220,14 @@ export async function scoreExtensionTarball(
     const rootAbs = resolve(logicalRoot);
     const entrypoints = collectEntrypoints(logicalRoot, rootAbs, manifest);
 
-    const readme = await findReadme(logicalRoot);
-    const hasLicenseFile = await findLicenseFile(logicalRoot);
+    const realRoot = await Deno.realPath(rootAbs);
+    const manifestFields = manifest as unknown as Record<string, unknown>;
+    const readme = await findReadme(logicalRoot, realRoot, manifestFields);
+    const hasLicenseFile = await findLicenseFile(
+      logicalRoot,
+      realRoot,
+      manifestFields,
+    );
 
     const documentation: DocumentationMeasurement = await measureDocumentation(
       entrypoints,
@@ -246,19 +252,34 @@ export async function scoreExtensionTarball(
   }
 }
 
-// the archive may hold symlinks: a read whose real path leaves the root's real
+// the archive may hold symlinks: a file whose real path leaves the root's real
 // path, or is not a regular file, answers null
+async function confinedFile(
+  realRoot: string,
+  path: string,
+): Promise<{ real: string; size: number } | null> {
+  try {
+    const real = await Deno.realPath(path);
+    if (!real.startsWith(realRoot + SEPARATOR)) return null;
+    const info = await Deno.stat(real);
+    return info.isFile ? { real, size: info.size } : null;
+  } catch {
+    return null;
+  }
+}
+
 async function confinedReader(
   rootAbs: string,
 ): Promise<(path: string) => Promise<string | null>> {
   const realRoot = await Deno.realPath(rootAbs);
   return async (path) => {
+    const file = await confinedFile(
+      realRoot,
+      join(rootAbs, ...path.split("/")),
+    );
+    if (file === null || file.size > MAX_SOURCE_BYTES) return null;
     try {
-      const real = await Deno.realPath(join(rootAbs, ...path.split("/")));
-      if (!real.startsWith(realRoot + SEPARATOR)) return null;
-      const info = await Deno.stat(real);
-      if (!info.isFile || info.size > MAX_SOURCE_BYTES) return null;
-      return await Deno.readTextFile(real);
+      return await Deno.readTextFile(file.real);
     } catch {
       return null;
     }
@@ -331,12 +352,18 @@ async function listNames(dir: string): Promise<string[]> {
   return names;
 }
 
-async function findReadme(root: string): Promise<string | null> {
-  for (const dir of DOC_FILE_DIRS) {
-    const abs = join(root, dir);
-    for (const name of presentInOrder(README_FILENAMES, await listNames(abs))) {
+async function findReadme(
+  root: string,
+  realRoot: string,
+  manifest: Record<string, unknown>,
+): Promise<string | null> {
+  for (const { dir, names } of docFileLookup(manifest, README_FILENAMES)) {
+    const abs = join(root, ...dir.split("/"));
+    for (const name of presentInOrder(names, await listNames(abs))) {
+      const file = await confinedFile(realRoot, join(abs, name));
+      if (file === null) continue;
       try {
-        return await Deno.readTextFile(join(abs, name));
+        return await Deno.readTextFile(file.real);
       } catch {
         // keep looking
       }
@@ -345,18 +372,16 @@ async function findReadme(root: string): Promise<string | null> {
   return null;
 }
 
-async function findLicenseFile(root: string): Promise<boolean> {
-  for (const dir of DOC_FILE_DIRS) {
-    const abs = join(root, dir);
-    for (
-      const name of presentInOrder(LICENSE_FILENAMES, await listNames(abs))
-    ) {
-      try {
-        const info = await Deno.stat(join(abs, name));
-        if (info.isFile && info.size > 0) return true;
-      } catch {
-        // keep looking
-      }
+async function findLicenseFile(
+  root: string,
+  realRoot: string,
+  manifest: Record<string, unknown>,
+): Promise<boolean> {
+  for (const { dir, names } of docFileLookup(manifest, LICENSE_FILENAMES)) {
+    const abs = join(root, ...dir.split("/"));
+    for (const name of presentInOrder(names, await listNames(abs))) {
+      const file = await confinedFile(realRoot, join(abs, name));
+      if (file !== null && file.size > 0) return true;
     }
   }
   return false;

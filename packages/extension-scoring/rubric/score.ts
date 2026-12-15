@@ -47,9 +47,10 @@ import {
  * that release are one version, and the registry rescores under it once
  * both are in (#3973, #3980). v7: documentation is measured by parsing the
  * archive's own source instead of `deno doc`, following re-exports only
- * inside the archive (swamp-club#5493).
+ * inside the archive (swamp-club#5493). v8: a README or LICENSE listed in
+ * `additionalFiles:` at a nested path counts (swamp-club#5892).
  */
-export const RUBRIC_VERSION = 7;
+export const RUBRIC_VERSION = 8;
 
 /**
  * Status of one scorecard row.
@@ -193,11 +194,9 @@ export function composeScore(inputs: RubricInputs): RubricScore {
       "Has README or module doc",
       2,
       a === null ? null : a.hasReadme,
-      "Add `README.md` to `additionalFiles:` as a bare basename — the " +
-        "entry is copied verbatim to `extension/files/<entry>` in the " +
-        "archive, so nested paths like `docs/README.md` won't earn the " +
-        "factor. For per-directory layouts (manifest beside README), opt " +
-        "in with `paths.base: manifest`. " +
+      "Add a README to `additionalFiles:`, at any path whose file name is " +
+        "`README.md`, `README.MD`, `readme.md` or `Readme.md` (for example " +
+        "`jenkins/README.md`). " +
         (inputs.docAnalysisError === null
           ? "Or add a module-level JSDoc with an `@module` tag to every " +
             "entrypoint file."
@@ -259,11 +258,9 @@ export function composeScore(inputs: RubricInputs): RubricScore {
       "LICENSE file included",
       1,
       a === null ? null : a.hasLicenseFile,
-      "Add a non-empty LICENSE / LICENSE.md / LICENSE.txt " +
-        "entry to `additionalFiles:` as a bare basename — entries are " +
-        "copied verbatim to `extension/files/<entry>` in the archive, so " +
-        "nested paths won't earn the factor. For per-directory layouts " +
-        "(manifest beside LICENSE), opt in with `paths.base: manifest`.",
+      "Add a non-empty LICENSE / LICENSE.md / LICENSE.txt / COPYING to " +
+        "`additionalFiles:`, at any path whose file name is one of those " +
+        "(for example `jenkins/LICENSE`).",
     ),
     repositoryVerifiedRow(inputs.repository),
   ];

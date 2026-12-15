@@ -91,8 +91,8 @@ refused without one. Each of these earns one quality point:
   canonical case, joined with `AND`/`OR`, `WITH` an SPDX exception, and
   parentheses (`has-license`, "License declared").
 - A non-empty `LICENSE`, `LICENSE.md` or `LICENSE.txt` listed in
-  `additionalFiles:` as a bare file name (`license-file`, "LICENSE file
-  included").
+  `additionalFiles:`, at the top level or nested such as `jenkins/LICENSE`
+  (`license-file`, "LICENSE file included").
 
 Only SPDX identifiers count. A malformed expression, an id not on the SPDX
 License List, a deprecated id (`GPL-2.0`, a trailing `+`), or any `LicenseRef-`

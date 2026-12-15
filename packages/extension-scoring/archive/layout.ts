@@ -25,6 +25,8 @@
  * @module
  */
 
+import { basename, dirname } from "@std/path/posix";
+
 /** README names the scorer accepts, in lookup order. */
 export const README_FILENAMES: readonly string[] = [
   "README.md",
@@ -68,6 +70,48 @@ export function presentInOrder(
 ): string[] {
   const names = new Set(listing);
   return accepted.filter((name) => names.has(name));
+}
+
+/** One directory to list, relative to the manifest root, and the names that count in it, in lookup order. */
+export interface DocFileLookup {
+  dir: string;
+  names: readonly string[];
+}
+
+/**
+ * Where the README or LICENSE is looked up, in order: every accepted name in
+ * each of {@link DOC_FILE_DIRS}, then each `additionalFiles:` entry whose file
+ * name is accepted, in the folder under `files/` push archives it to. Match
+ * each `names` against the listing of `dir` with {@link presentInOrder}.
+ */
+export function docFileLookup(
+  manifest: Readonly<Record<string, unknown>>,
+  accepted: readonly string[],
+): DocFileLookup[] {
+  const lookup: DocFileLookup[] = DOC_FILE_DIRS.map((dir) => ({
+    dir,
+    names: accepted,
+  }));
+  const entries = manifest.additionalFiles;
+  if (!Array.isArray(entries)) return lookup;
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (typeof entry !== "string") continue;
+    // push on Windows archives a backslash in an entry as a folder separator
+    const path = normalizePosix(entry.replaceAll("\\", "/"));
+    if (path === null) continue;
+    const parent = dirname(path);
+    // a bare entry lands in files/ itself, which the lookup already lists
+    if (parent === ".") continue;
+    const name = basename(path);
+    if (!accepted.includes(name)) continue;
+    const dir = `files/${parent}`;
+    const key = `${dir}/${name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    lookup.push({ dir, names: [name] });
+  }
+  return lookup;
 }
 
 /** Manifest fields whose entries the documentation measure reads. */

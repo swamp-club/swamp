@@ -34,6 +34,9 @@ import {
   type PrivateSourceStanding,
   RUBRIC_VERSION,
 } from "@swamp-club/extension-scoring/rubric";
+import archiveVectors from "@swamp-club/extension-scoring/vectors/archive-layout.json" with {
+  type: "json",
+};
 
 function makeManifest(
   overrides: Partial<ExtensionManifest> = {},
@@ -102,8 +105,8 @@ function composeScore(
   }, docAnalysisError);
 }
 
-Deno.test("RUBRIC_VERSION is 7 (documentation is measured from source, swamp-club#5493)", () => {
-  assertEquals(RUBRIC_VERSION, 7);
+Deno.test("RUBRIC_VERSION is 8 (a nested README or LICENSE in additionalFiles counts)", () => {
+  assertEquals(RUBRIC_VERSION, 8);
 });
 
 function factorsAllEarned(): LocalFactors {
@@ -369,7 +372,7 @@ Deno.test("composeScore: has-license remediation asks for an SPDX expression", (
   assertStringIncludes(f.remediation ?? "", "Only SPDX identifiers count");
 });
 
-Deno.test("composeScore: has-readme remediation names the archive path and bare-basename rule", () => {
+Deno.test("composeScore: has-readme remediation says a README at any path in additionalFiles counts", () => {
   const score = composeScore(
     { ...factorsAllEarned(), hasReadme: false },
     makeManifest(),
@@ -377,11 +380,12 @@ Deno.test("composeScore: has-readme remediation names the archive path and bare-
   const f = score.factors.find((f) => f.id === "has-readme")!;
   assertEquals(f.status, "missing");
   const remediation = f.remediation ?? "";
-  assertStringIncludes(remediation, "extension/files/");
-  assertStringIncludes(remediation, "bare basename");
+  assertStringIncludes(remediation, "at any path");
+  assertStringIncludes(remediation, "`jenkins/README.md`");
+  assertEquals(remediation.includes("bare basename"), false);
 });
 
-Deno.test("composeScore: license-file remediation names the archive path and bare-basename rule", () => {
+Deno.test("composeScore: license-file remediation says a LICENSE at any path in additionalFiles counts", () => {
   const score = composeScore(
     { ...factorsAllEarned(), hasLicenseFile: false },
     makeManifest(),
@@ -389,8 +393,9 @@ Deno.test("composeScore: license-file remediation names the archive path and bar
   const f = score.factors.find((f) => f.id === "license-file")!;
   assertEquals(f.status, "missing");
   const remediation = f.remediation ?? "";
-  assertStringIncludes(remediation, "extension/files/");
-  assertStringIncludes(remediation, "bare basename");
+  assertStringIncludes(remediation, "at any path");
+  assertStringIncludes(remediation, "`jenkins/LICENSE`");
+  assertEquals(remediation.includes("bare basename"), false);
 });
 
 Deno.test("composeScore: symbols-docs below 80% fails", () => {
@@ -491,7 +496,7 @@ Deno.test("[parity] composeScore: empty everything earns universal-platform only
   );
   assertEquals(score.earnedPoints, 3);
   assertEquals(score.percentage, Math.floor((3 * 100) / 16));
-  assertEquals(score.rubricVersion, 7);
+  assertEquals(score.rubricVersion, 8);
   assertEquals(score.factors.length, 12);
   const byId = new Map(score.factors.map((f) => [f.id, f]));
   assertEquals(byId.get("platforms")?.status, "earned");
@@ -677,7 +682,10 @@ Deno.test("composeScore: a documentation failure is named on symbols-docs and ha
   );
   const readme = failed.factors.find((f) => f.id === "has-readme")!;
   assertEquals(readme.earnedPoints, 0);
-  assertStringIncludes(readme.remediation ?? "", "Add `README.md`");
+  assertStringIncludes(
+    readme.remediation ?? "",
+    "Add a README to `additionalFiles:`",
+  );
   assertStringIncludes(
     readme.remediation ?? "",
     `A module-level JSDoc counts only once every entrypoint parses: ${error}`,
@@ -954,3 +962,110 @@ Deno.test("composeScore: repository-verified is provisional only for a URL namin
     );
   }
 });
+
+const FENCED_README = "# Chosen\n\n```sh\nswamp extension quality\n```\n";
+
+function docStatuses(score: RubricScore): Record<string, string | undefined> {
+  const byId = new Map(score.factors.map((f) => [f.id, f.status]));
+  return {
+    readme: byId.get("has-readme"),
+    example: byId.get("readme-example"),
+    license: byId.get("license-file"),
+  };
+}
+
+Deno.test("scoreExtensionTarball: a README and LICENSE listed in additionalFiles at a nested path count", async () => {
+  const score = await scoreExtensionTarball(
+    new Uint8Array(0),
+    makeManifest({
+      additionalFiles: ["jenkins/README.md", "jenkins/LICENSE"],
+    }),
+    fakeScoreDeps({
+      "manifest.yaml": "manifestVersion: 1\nname: '@test/jenkins'\n",
+      "files/jenkins/README.md": FENCED_README,
+      "files/jenkins/LICENSE": "MIT License",
+    }),
+  );
+  assertEquals(docStatuses(score), {
+    readme: "earned",
+    example: "earned",
+    license: "earned",
+  });
+});
+
+Deno.test("scoreExtensionTarball: a nested README the manifest does not list earns nothing", async () => {
+  const score = await scoreExtensionTarball(
+    new Uint8Array(0),
+    makeManifest({ additionalFiles: ["other/README.md"] }),
+    fakeScoreDeps({
+      "manifest.yaml": "manifestVersion: 1\nname: '@test/unlisted'\n",
+      "files/jenkins/README.md": FENCED_README,
+      "files/jenkins/LICENSE": "MIT License",
+    }),
+  );
+  assertEquals(docStatuses(score), {
+    readme: "missing",
+    example: "missing",
+    license: "missing",
+  });
+});
+
+Deno.test("scoreExtensionTarball: a nested README or LICENSE symlinked out of the archive is not read", async () => {
+  const outside = await Deno.makeTempFile({ suffix: ".md" });
+  try {
+    await Deno.writeTextFile(outside, FENCED_README);
+    const deps: RubricScoreDeps = {
+      extractTarball: async (_source, destDir) => {
+        await fakeExtractTarball({
+          "manifest.yaml": "manifestVersion: 1\nname: '@test/link'\n",
+        })(_source, destDir);
+        const dir = join(destDir, "extension", "files", "jenkins");
+        await Deno.mkdir(dir, { recursive: true });
+        for (const name of ["README.md", "LICENSE"]) {
+          await Deno.symlink(outside, join(dir, name), { type: "file" });
+        }
+      },
+    };
+    const score = await scoreExtensionTarball(
+      new Uint8Array(0),
+      makeManifest({
+        additionalFiles: ["jenkins/README.md", "jenkins/LICENSE"],
+      }),
+      deps,
+    );
+    assertEquals(docStatuses(score), {
+      readme: "missing",
+      example: "missing",
+      license: "missing",
+    });
+  } finally {
+    await Deno.remove(outside).catch(() => {});
+  }
+});
+
+for (const v of archiveVectors.docFileArchives) {
+  Deno.test(`scoreExtensionTarball: archive vectors, ${v.name}`, async () => {
+    const empty: string[] = v.empty;
+    const files: Record<string, string> = {
+      "manifest.yaml": "manifestVersion: 1\nname: '@test/vector'\n",
+    };
+    for (const path of v.files) {
+      files[path] = empty.includes(path)
+        ? ""
+        : path === v.expect.readme
+        ? FENCED_README
+        : "# Not chosen\n";
+    }
+    const score = await scoreExtensionTarball(
+      new Uint8Array(0),
+      makeManifest({ additionalFiles: v.additionalFiles }),
+      fakeScoreDeps(files),
+    );
+    const chosen = v.expect.readme === null ? "missing" : "earned";
+    assertEquals(docStatuses(score), {
+      readme: chosen,
+      example: chosen,
+      license: v.expect.licenseFile ? "earned" : "missing",
+    });
+  });
+}

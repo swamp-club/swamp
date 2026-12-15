@@ -78,6 +78,17 @@ reads inside the extracted archive (an archive may hold symlinks); the measure
 only ever asks for relative paths that stay under the root.
 `vectors/documentation.json` pins the rules.
 
+## README and LICENSE lookup
+
+`docFileLookup(manifest, README_FILENAMES)` (from `./archive`, and likewise with
+`LICENSE_FILENAMES`) lists the directories to search, relative to the manifest
+root, in order: the root, `files/`, then the folder under `files/` of each
+`additionalFiles:` entry with an accepted file name. Match each entry's `names`
+against the directory's listing with `presentInOrder`; the README is the first
+match, and a LICENSE counts when any match is non-empty. Keep the reads inside
+the extracted archive. The `docFileLookup` and `docFileArchives` sections of
+`vectors/archive_layout.json` pin the rules.
+
 ## Dependency audit record
 
 Push writes `dependency-audit.json` beside `manifest.yaml`. Since

@@ -1,5 +1,5 @@
 {
-  "about": "Shared vectors for what the scorer reads from an extension archive (swamp-club#3781): the entrypoints the documentation measure reads (paths relative to the manifest root), which README and LICENSE names count in a directory listing, and where the manifest is found (the directory relative to the extraction root, \"\" for the root, null for none).",
+  "about": "Shared vectors for what the scorer reads from an extension archive (swamp-club#3781): the entrypoints the documentation measure reads (paths relative to the manifest root), which README and LICENSE names count in a directory listing, and where the manifest is found (the directory relative to the extraction root, \"\" for the root, null for none). docFileLookup lists, for a manifest, the lookups after the root and files/ (expectNested: the folder under files/ each accepted additionalFiles entry lands in). docFileArchives gives archive files (relative to the manifest root; each holds 20 + its index characters, or nothing when listed in empty) and the README chosen and whether a non-empty LICENSE counts.",
   "entrypoints": [
     {
       "name": "a bare entry gets its field's directory",
@@ -204,6 +204,299 @@
         "c/d/manifest.yaml"
       ],
       "expect": "a"
+    }
+  ],
+  "docFileLookup": [
+    {
+      "name": "a nested README gets its own folder under files/",
+      "kind": "readme",
+      "manifest": {
+        "additionalFiles": [
+          "jenkins/README.md"
+        ]
+      },
+      "expectNested": [
+        {
+          "dir": "files/jenkins",
+          "names": [
+            "README.md"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a bare entry adds nothing, files/ is already listed",
+      "kind": "readme",
+      "manifest": {
+        "additionalFiles": [
+          "README.md"
+        ]
+      },
+      "expectNested": []
+    },
+    {
+      "name": "an entry whose file name is not accepted adds nothing",
+      "kind": "readme",
+      "manifest": {
+        "additionalFiles": [
+          "jenkins/readme.MD",
+          "docs/guide.md",
+          "jenkins/README.markdown"
+        ]
+      },
+      "expectNested": []
+    },
+    {
+      "name": "manifest order, each folder and name once",
+      "kind": "readme",
+      "manifest": {
+        "additionalFiles": [
+          "b/README.md",
+          "a/readme.md",
+          "b/README.md",
+          "./b/./README.md"
+        ]
+      },
+      "expectNested": [
+        {
+          "dir": "files/b",
+          "names": [
+            "README.md"
+          ]
+        },
+        {
+          "dir": "files/a",
+          "names": [
+            "readme.md"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "an entry that climbs out of the root or is absolute is skipped",
+      "kind": "readme",
+      "manifest": {
+        "additionalFiles": [
+          "../README.md",
+          "/abs/README.md",
+          "a/../../README.md",
+          "C:/x/README.md"
+        ]
+      },
+      "expectNested": []
+    },
+    {
+      "name": "an entry that resolves to files/ itself adds nothing",
+      "kind": "readme",
+      "manifest": {
+        "additionalFiles": [
+          "a/../README.md"
+        ]
+      },
+      "expectNested": []
+    },
+    {
+      "name": "backslashes separate folders, as push archives them",
+      "kind": "readme",
+      "manifest": {
+        "additionalFiles": [
+          "docs\\README.md",
+          "C:\\x\\README.md"
+        ]
+      },
+      "expectNested": [
+        {
+          "dir": "files/docs",
+          "names": [
+            "README.md"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a LICENSE entry for the license kind",
+      "kind": "license",
+      "manifest": {
+        "additionalFiles": [
+          "jenkins/LICENSE",
+          "jenkins/README.md",
+          "x/LICENSE.txt"
+        ]
+      },
+      "expectNested": [
+        {
+          "dir": "files/jenkins",
+          "names": [
+            "LICENSE"
+          ]
+        },
+        {
+          "dir": "files/x",
+          "names": [
+            "LICENSE.txt"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "no additionalFiles, or entries that are not strings",
+      "kind": "license",
+      "manifest": {
+        "additionalFiles": [
+          1,
+          null,
+          {
+            "a": "b/LICENSE"
+          }
+        ]
+      },
+      "expectNested": []
+    },
+    {
+      "name": "additionalFiles absent",
+      "kind": "readme",
+      "manifest": {},
+      "expectNested": []
+    }
+  ],
+  "docFileArchives": [
+    {
+      "name": "a nested README and LICENSE listed in additionalFiles count",
+      "additionalFiles": [
+        "jenkins/README.md",
+        "jenkins/LICENSE"
+      ],
+      "files": [
+        "files/jenkins/README.md",
+        "files/jenkins/LICENSE"
+      ],
+      "empty": [],
+      "expect": {
+        "readme": "files/jenkins/README.md",
+        "licenseFile": true
+      }
+    },
+    {
+      "name": "a README in files/ wins over a nested one",
+      "additionalFiles": [
+        "jenkins/README.md",
+        "README.md"
+      ],
+      "files": [
+        "files/jenkins/README.md",
+        "files/README.md"
+      ],
+      "empty": [],
+      "expect": {
+        "readme": "files/README.md",
+        "licenseFile": false
+      }
+    },
+    {
+      "name": "a README at the root wins over a nested one",
+      "additionalFiles": [
+        "jenkins/README.md"
+      ],
+      "files": [
+        "files/jenkins/README.md",
+        "README.md"
+      ],
+      "empty": [],
+      "expect": {
+        "readme": "README.md",
+        "licenseFile": false
+      }
+    },
+    {
+      "name": "two nested READMEs: the first in the manifest wins",
+      "additionalFiles": [
+        "b/README.md",
+        "a/README.md"
+      ],
+      "files": [
+        "files/a/README.md",
+        "files/b/README.md"
+      ],
+      "empty": [],
+      "expect": {
+        "readme": "files/b/README.md",
+        "licenseFile": false
+      }
+    },
+    {
+      "name": "a nested README the manifest does not list does not count",
+      "additionalFiles": [],
+      "files": [
+        "files/jenkins/README.md",
+        "files/jenkins/LICENSE"
+      ],
+      "empty": [],
+      "expect": {
+        "readme": null,
+        "licenseFile": false
+      }
+    },
+    {
+      "name": "a nested README in another case does not count",
+      "additionalFiles": [
+        "jenkins/ReadMe.md"
+      ],
+      "files": [
+        "files/jenkins/ReadMe.md"
+      ],
+      "empty": [],
+      "expect": {
+        "readme": null,
+        "licenseFile": false
+      }
+    },
+    {
+      "name": "an empty nested LICENSE does not count",
+      "additionalFiles": [
+        "jenkins/LICENSE"
+      ],
+      "files": [
+        "files/jenkins/LICENSE"
+      ],
+      "empty": [
+        "files/jenkins/LICENSE"
+      ],
+      "expect": {
+        "readme": null,
+        "licenseFile": false
+      }
+    },
+    {
+      "name": "an empty nested LICENSE falls through to the next one listed",
+      "additionalFiles": [
+        "a/LICENSE",
+        "b/LICENSE.txt"
+      ],
+      "files": [
+        "files/a/LICENSE",
+        "files/b/LICENSE.txt"
+      ],
+      "empty": [
+        "files/a/LICENSE"
+      ],
+      "expect": {
+        "readme": null,
+        "licenseFile": true
+      }
+    },
+    {
+      "name": "a backslash entry is found where push archives it",
+      "additionalFiles": [
+        "docs\\README.md"
+      ],
+      "files": [
+        "files/docs/README.md"
+      ],
+      "empty": [],
+      "expect": {
+        "readme": "files/docs/README.md",
+        "licenseFile": false
+      }
     }
   ]
 }
