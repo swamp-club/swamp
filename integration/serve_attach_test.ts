@@ -59,6 +59,9 @@ import {
   startDetachedHost,
 } from "../src/serve/host/detached_host_launcher.ts";
 import { hostLogFile } from "../src/serve/host/host_layout.ts";
+import { detachedHostEnv } from "../src/serve/host/detached_host_env.ts";
+import { hostChildEnv } from "../src/serve/host/child_env.ts";
+import { createAuthGateDeps } from "../src/cli/auth_gate.ts";
 import { startProcessHost } from "./process_host.ts";
 import type {
   ServeChild,
@@ -668,6 +671,101 @@ Deno.test("serve attach: an attach with --no-telemetry writes the opt-out into t
         await Deno.readTextFile(attachedEnvFile(dir, "edge-dns")),
       );
       assertEquals(env.SWAMP_NO_TELEMETRY, telemetryOff ? "1" : undefined);
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(
+      Deno.build.os === "windows" ? () => {} : undefined,
+    );
+  }
+});
+
+/** the credential the account gate would read in a process with exactly this env's key variables */
+function gateCredential(env: Record<string, string>) {
+  return withMockedEnv(
+    {
+      SWAMP_API_KEY: env.SWAMP_API_KEY,
+      SWAMP_API_KEY_FILE: env.SWAMP_API_KEY_FILE,
+      SWAMP_CONFIG_DIR: env.SWAMP_CONFIG_DIR,
+    },
+    () =>
+      createAuthGateDeps({ liveChecks: false, canWrite: false })
+        .loadCredential(),
+  );
+}
+
+Deno.test("serve attach: a detached host started from a shell with only a key file signs in with it, and so does host-root, while a bare key never reaches it", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-attach-key-" });
+  try {
+    const owner = join(dir, "owner");
+    const swampHome = join(dir, "home");
+    // empty, so a host that is not given the key finds no auth.json to fall back on
+    const configDir = join(dir, "config");
+    await Deno.mkdir(join(owner, "secrets"), { recursive: true });
+    await Deno.mkdir(swampHome);
+    await Deno.mkdir(configDir);
+    await Deno.writeTextFile(join(owner, "secrets", "key"), "swamp_k1\n");
+    const dirs = { os: Deno.build.os, swampHome, configDir, cwd: owner };
+
+    const hostEnv = detachedHostEnv(
+      { PATH: "/usr/bin", SWAMP_API_KEY_FILE: join("secrets", "key") },
+      dirs,
+    );
+    assertEquals((await gateCredential(hostEnv))?.apiKey, "swamp_k1");
+    const rootEnv = hostChildEnv(hostEnv, {
+      swampHome,
+      configDir,
+      cwd: swampHome,
+    });
+    assertEquals((await gateCredential(rootEnv))?.apiKey, "swamp_k1");
+
+    const bareEnv = detachedHostEnv(
+      { PATH: "/usr/bin", SWAMP_API_KEY: "swamp_k2" },
+      dirs,
+    );
+    assertEquals(await gateCredential(bareEnv), null);
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(
+      Deno.build.os === "windows" ? () => {} : undefined,
+    );
+  }
+});
+
+Deno.test("serve attach: with no host, a bare key and an empty or missing key file are refused before a host is launched", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-attach-key-refused-" });
+  try {
+    await Deno.writeTextFile(join(dir, "empty-key"), "\n");
+    const cases: [Record<string, string>, string][] = [
+      [{ SWAMP_API_KEY: "swamp_k" }, "SWAMP_API_KEY_FILE to it"],
+      [{ SWAMP_API_KEY_FILE: "empty-key" }, "file is empty"],
+      [{ SWAMP_API_KEY_FILE: "missing-key" }, "file not found"],
+    ];
+    for (const [shellEnv, message] of cases) {
+      const stateDir = await Deno.makeTempDir({ dir, prefix: "state-" });
+      let launches = 0;
+      const deps = {
+        ...createAttachDeps({
+          stateDir,
+          swampHome: dir,
+          configDir: dir,
+          shellEnv: { PATH: "/usr/bin", ...shellEnv },
+          cwd: dir,
+          signal: new AbortController().signal,
+          logger: getSwampLogger(["test", "serve", "attach"]),
+        }),
+        startDetachedHost: () => {
+          launches++;
+          return Promise.resolve({ kind: "listening" as const });
+        },
+      };
+      const events: AttachedStartEvent[] = [];
+      const error = await assertRejects(async () => {
+        for await (const event of runAttachedStart(dir, deps)) {
+          events.push(event);
+        }
+      }, UserError);
+      assert(error.message.includes(message), error.message);
+      assertEquals(launches, 0);
+      assertEquals(events, []);
     }
   } finally {
     await Deno.remove(dir, { recursive: true }).catch(
