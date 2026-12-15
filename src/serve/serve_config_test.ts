@@ -4069,3 +4069,57 @@ Deno.test("mergeServeOptions: allow-cleartext-advertise defaults to false, takes
     false,
   );
 });
+
+for (
+  const [key, field] of [
+    ["lifecycle-timers", "lifecycleTimers"],
+    ["lifecycle-triggers", "lifecycleTriggers"],
+  ] as const
+) {
+  Deno.test(`mergeServeOptions: ${key} is on by default`, () => {
+    const merged = mergeServeOptions(
+      null,
+      {},
+      new Set<string>(),
+      () => undefined,
+    );
+    assertEquals(merged[field], true);
+  });
+
+  Deno.test(`mergeServeOptions: --no-${key} and ${key}: false in serve.yaml both turn it off`, () => {
+    const fromFlag = mergeServeOptions(
+      null,
+      { [field]: false },
+      parseExplicitFlags([`--no-${key}`]),
+      () => undefined,
+    );
+    const fromFile = mergeServeOptions(
+      { [key]: false },
+      { [field]: true },
+      new Set<string>(),
+      () => undefined,
+    );
+    assertEquals([fromFlag[field], fromFile[field]], [false, false]);
+  });
+
+  Deno.test(`mergeServeOptions: an explicit --${key} flag wins over ${key}: false in serve.yaml`, () => {
+    const merged = mergeServeOptions(
+      { [key]: false },
+      { [field]: true },
+      parseExplicitFlags([`--${key}`]),
+      () => undefined,
+    );
+    assertEquals(merged[field], true);
+  });
+
+  Deno.test(`loadServeConfig: a non-boolean ${key} is refused`, () => {
+    withTempDir((dir) => {
+      writeConfig(dir, { [key]: "no" });
+      assertThrows(
+        () => loadServeConfig(undefined, dir),
+        Error,
+        `Invalid ${key}`,
+      );
+    });
+  });
+}

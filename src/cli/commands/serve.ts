@@ -189,8 +189,8 @@ import {
   createTriggerAuthorizer,
 } from "../../serve/trigger_authorizer.ts";
 import { isLifecycleTimersEnabled } from "../../domain/models/lifecycle_timers_gate.ts";
-import { timerRunTags } from "../../domain/models/lifecycle_timer.ts";
 import { isLifecycleTriggersEnabled } from "../../domain/models/lifecycle_triggers_gate.ts";
+import { timerRunTags } from "../../domain/models/lifecycle_timer.ts";
 import {
   triggerLabel,
   triggerRunTags,
@@ -2076,6 +2076,14 @@ export const serveCommand = new Command()
     `${SERVE_CA_CERT_DESCRIPTION} (env: SWAMP_CA_CERT)`,
   )
   .option("--no-schedule", "Disable scheduled workflow execution")
+  .option(
+    "--no-lifecycle-timers",
+    "Do not fire lifecycle timers (manual method runs are unaffected)",
+  )
+  .option(
+    "--no-lifecycle-triggers",
+    "Do not fire lifecycle triggers (manual method runs are unaffected)",
+  )
   .option(
     "--cert-file <path:string>",
     "Path to PEM-encoded TLS certificate (env: SWAMP_SERVE_CERT_FILE; a relative path resolves against the repository)",
@@ -6308,9 +6316,9 @@ export const serveCommand = new Command()
     );
     connectionCtx.retiringScheduled = () => scheduler.retiring();
 
-    const lifecycleTimers = isLifecycleTimersEnabled((name) =>
-        Deno.env.get(name)
-      )
+    if (!merged.lifecycleTimers) logger.info("Lifecycle timers are off");
+    const lifecycleTimers = merged.lifecycleTimers &&
+        isLifecycleTimersEnabled((name) => Deno.env.get(name))
       ? new LifecycleTimerService({
         index: new LifecycleTimerIndex(
           lifecycleTimerIndexDeps(modelRegistry, repoContext),
@@ -6322,9 +6330,7 @@ export const serveCommand = new Command()
             ? claimTimerFire(controlPlaneStore, key, instanceId)
             : Promise.resolve("unsupported"),
         release: (key) =>
-          controlPlaneStore
-            ? controlPlaneStore.delete(key)
-            : Promise.resolve(),
+          controlPlaneStore ? controlPlaneStore.delete(key) : Promise.resolve(),
         authorize: (due) =>
           createBehaviorRunAuthorizer({
             authMode: authConfig.mode,
@@ -6400,9 +6406,9 @@ export const serveCommand = new Command()
       : undefined;
     lifecycleTimers?.start();
 
-    const lifecycleTriggers = isLifecycleTriggersEnabled((name) =>
-        Deno.env.get(name)
-      )
+    if (!merged.lifecycleTriggers) logger.info("Lifecycle triggers are off");
+    const lifecycleTriggers = merged.lifecycleTriggers &&
+        isLifecycleTriggersEnabled((name) => Deno.env.get(name))
       ? new LifecycleTriggerService({
         leads: () => leaderWorkStarted && leadsScheduledFires(),
         now: () => new Date(),
@@ -6418,9 +6424,7 @@ export const serveCommand = new Command()
             ? claimTimerFire(controlPlaneStore, key, instanceId)
             : Promise.resolve("unsupported"),
         release: (key) =>
-          controlPlaneStore
-            ? controlPlaneStore.delete(key)
-            : Promise.resolve(),
+          controlPlaneStore ? controlPlaneStore.delete(key) : Promise.resolve(),
         authorize: (firing) =>
           createBehaviorRunAuthorizer({
             authMode: authConfig.mode,

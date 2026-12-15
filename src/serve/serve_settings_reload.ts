@@ -115,6 +115,16 @@ export const SETTING_CATALOGUE = {
     "keep-oauth-client-in-vault",
     `${NEW_PROCESS}: the OAuth client is set up with it`,
   ),
+  lifecycleTimers: restart(
+    "lifecycle-timers",
+    "lifecycle-timers",
+    `${NEW_PROCESS}: the timer service is built at startup or not at all`,
+  ),
+  lifecycleTriggers: restart(
+    "lifecycle-triggers",
+    "lifecycle-triggers",
+    `${NEW_PROCESS}: the trigger service is built at startup or not at all`,
+  ),
   hotReload: restart(
     "hot-reload",
     "hot-reload",
