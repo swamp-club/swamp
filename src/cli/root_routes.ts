@@ -211,11 +211,11 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
     load: async () =>
       (await import("./commands/invite_link.ts")).firstRuleCommand,
   },
-  // Started by a Windows daemon's scheduled task, never by hand.
+  // Started by a Windows daemon's scheduled task or service, never by hand.
   {
     name: "daemon-supervisor",
     shortDescription:
-      "Run a Windows daemon under its scheduled task (internal)",
+      "Run a Windows daemon under its scheduled task or service (internal)",
     arguments: "<spec:string>",
     aliases: [],
     hidden: true,

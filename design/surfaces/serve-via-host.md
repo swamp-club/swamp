@@ -552,7 +552,8 @@ with Ctrl-C or SIGTERM.
   daemon-run only when a gated `daemon enable` installed it, so stop says that
   a host that comes back is run by a service. The Windows supervisor's stop
   works the same way, with the file named in `daemonFiles`
-  (`src/infrastructure/daemon/windows_supervisor_spec.ts`).
+  (`src/infrastructure/daemon/windows_supervisor_spec.ts`), for the per-user
+  task and the system-wide service alike.
 
 ## Port
 

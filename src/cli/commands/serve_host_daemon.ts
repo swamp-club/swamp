@@ -37,6 +37,7 @@ import type { ServiceScheduler } from "../../domain/serve/service_scheduler.ts";
 import { LAUNCHD_MAX_EXIT_TIMEOUT_SECONDS } from "../../infrastructure/daemon/launchd_job.ts";
 import {
   createHostServiceScheduler,
+  otherKindAfterDisable,
   resolveServiceMode,
 } from "../../infrastructure/daemon/service_scheduler_factory.ts";
 import {
@@ -75,6 +76,16 @@ import {
 import { DEFAULT_STOP_GRACE_MS } from "../../serve/host/supervisor.ts";
 import { HOST_STARTED_BY_VARIABLE } from "../../domain/serve/host_record.ts";
 import {
+  defaultAdminOnlyPathDeps,
+  WindowsAdminOnlyPaths,
+} from "../../infrastructure/daemon/windows_admin_only_paths.ts";
+import {
+  isReparsePoint,
+  readLinkOwnerAndDaclSddl,
+  readOwnerAndDaclSddl,
+} from "../../infrastructure/daemon/windows_security.ts";
+import { currentUserSid } from "../../infrastructure/daemon/schtasks.ts";
+import {
   hostConfiguredParent,
   hostWorkspaceStore,
 } from "../../serve/host/workspace_registration.ts";
@@ -110,41 +121,48 @@ export function servicePath(shellPath: string | undefined): string | null {
   return entries.length === 0 ? null : entries.join(DELIMITER);
 }
 
+type SharedPathFinder = Pick<RootOnlyPaths, "findShared" | "findSharedInside">;
+
 // what another user can change or replace, a root service would run as root
 function requireRootOnly(
+  windows: boolean,
   what: string,
   shared: SharedPath | null,
   fix = "",
 ): void {
   if (shared === null) return;
-  throw markErrorPaths(
-    new UserError(
-      `A system-wide host runs as root, but ${what} is not root's alone: ${shared.path} ${shared.reason}. The host would run as root whatever another user can change there, or leave files there that user cannot change.${fix}\n\n` +
-        `  Option 1: Use --user to install a per-user service instead (on Linux, loginctl enable-linger starts it at boot)\n` +
-        `  Option 2: Run with sudo -H, and keep the binary, every folder the host uses, and the folders above them, owned and writable by root alone`,
-    ),
-    [shared.path],
-  );
+  const message = windows
+    ? `A system-wide host runs as LocalSystem, but ${what} is not administrators' alone: ${shared.path} ${shared.reason}. The host would run as SYSTEM whatever another user can change there.${fix}\n\n` +
+      `  Option 1: Use --user to install a per-user sign-in task instead\n` +
+      `  Option 2: Keep the binary, every folder the host uses, and the folders above them, changeable only by SYSTEM, Administrators and you`
+    : `A system-wide host runs as root, but ${what} is not root's alone: ${shared.path} ${shared.reason}. The host would run as root whatever another user can change there, or leave files there that user cannot change.${fix}\n\n` +
+      `  Option 1: Use --user to install a per-user service instead (on Linux, loginctl enable-linger starts it at boot)\n` +
+      `  Option 2: Run with sudo -H, and keep the binary, every folder the host uses, and the folders above them, owned and writable by root alone`;
+  throw markErrorPaths(new UserError(message), [shared.path]);
 }
 
 async function requireRootOnlyWorkspaces(
   rootFolder: string,
   config: HostConfig,
   dirs: { readonly dataDir: string; readonly configDir: string },
-  paths: RootOnlyPaths,
+  paths: SharedPathFinder,
+  windows: boolean,
 ): Promise<void> {
   requireRootOnly(
+    windows,
     `the state dir ${config.stateDir}`,
     await paths.findSharedInside(config.stateDir),
   );
   const parent = await hostConfiguredParent(dirs.configDir)();
   if (parent !== undefined) {
     requireRootOnly(
+      windows,
       `workspaces.dir ${parent}`,
       await paths.findShared(parent),
     );
   }
   requireRootOnly(
+    windows,
     `the host's root ${rootFolder}`,
     await paths.findSharedInside(rootFolder),
   );
@@ -157,6 +175,7 @@ async function requireRootOnlyWorkspaces(
   }
   for (const entry of read.registry?.list() ?? []) {
     requireRootOnly(
+      windows,
       `the registered workspace ${entry.name} at ${entry.path}`,
       await paths.findSharedInside(entry.path),
       ` To keep it out of this host, run swamp workspace remove ${entry.name}.`,
@@ -170,11 +189,11 @@ export interface EnableHostDaemonInput {
   readonly binaryPath: string;
   readonly shellPath: string | undefined;
   readonly clubApiKeyFile: string | undefined;
-  readonly scheduler: Pick<
-    ServiceScheduler<HostServiceConfig>,
-    "enable" | "disable"
-  >;
+  readonly scheduler:
+    & Pick<ServiceScheduler<HostServiceConfig>, "enable" | "disable">
+    & { assertCanEnable?(): Promise<void> };
   readonly lstat?: Lstat;
+  readonly adminOnlyPaths?: SharedPathFinder;
   /** the gate is on: host-root is the only root, and the service runs gated too */
   readonly hostRootOnly?: boolean;
 }
@@ -215,6 +234,8 @@ async function sayingWhatIsLeft(
 export async function enableHostDaemon(
   input: EnableHostDaemonInput,
 ): Promise<HostDaemonEnabledData> {
+  // before the earlier service is stopped or host.yaml is made
+  await input.scheduler.assertCanEnable?.();
   const env = buildServeDaemonEnv();
   const dataDir = env.SWAMP_HOME;
   const configDir = env.SWAMP_CONFIG_DIR;
@@ -226,18 +247,35 @@ export async function enableHostDaemon(
   if (apiKeyFile !== null) {
     readCredentialFile(apiKeyFile, CLUB_API_KEY_FILE_FLAG);
   }
-  const rootOnly = system ? new RootOnlyPaths(input.lstat) : null;
+  const windows = input.os === "windows";
+  const rootOnly = !system
+    ? null
+    : windows
+    ? input.adminOnlyPaths ?? new WindowsAdminOnlyPaths(
+      defaultAdminOnlyPathDeps(
+        {
+          readSddl: readOwnerAndDaclSddl,
+          readLinkSddl: readLinkOwnerAndDaclSddl,
+          isReparsePoint,
+        },
+        await currentUserSid(),
+      ),
+    )
+    : new RootOnlyPaths(input.lstat);
   // before host.yaml may be created in one of them
   if (rootOnly !== null) {
     requireRootOnly(
+      windows,
       `the swamp binary ${input.binaryPath}`,
       await rootOnly.findShared(input.binaryPath),
     );
     requireRootOnly(
+      windows,
       `the data dir ${dataDir}`,
       await rootOnly.findSharedInside(dataDir),
     );
     requireRootOnly(
+      windows,
       `the config dir ${configDir}`,
       await rootOnly.findSharedInside(configDir),
     );
@@ -257,6 +295,7 @@ export async function enableHostDaemon(
       config,
       { dataDir, configDir },
       rootOnly,
+      windows,
     );
   }
 
@@ -276,7 +315,7 @@ export async function enableHostDaemon(
     }
     warnings.push(
       `The host's root ${root.folder} is in auth mode none, so while the service runs anyone on this machine can create, resume and delete workspaces through it and run code as ${
-        system ? "root" : "this user"
+        !system ? "this user" : windows ? "SYSTEM" : "root"
       }. Set auth.mode (token or oauth) in ${
         join(root.folder, SERVE_CONFIG_PATH)
       }${
@@ -284,6 +323,11 @@ export async function enableHostDaemon(
           ? ""
           : " once the host's first start has made that workspace"
       }.`,
+    );
+  }
+  if (system && windows) {
+    warnings.push(
+      `The service runs as SYSTEM what your own account can change in ${dataDir}, ${configDir} and the workspaces, so any program you run, elevated or not, can act as SYSTEM through them.`,
     );
   }
   if (input.os === "darwin") {
@@ -323,7 +367,7 @@ export async function enableHostDaemon(
 
   return {
     serviceMode: toServiceMode(input.mode),
-    user: system ? "root" : null,
+    user: !system ? null : windows ? "LocalSystem" : "root",
     configFile: layout.configFile,
     configCreated: created,
     configDir,
@@ -361,13 +405,13 @@ async function hostRoot(
 const hostDaemonEnableCommand = new Command()
   .name("enable")
   .description(
-    "Enable swamp serve host as a system daemon (launchd/systemd, or a per-user sign-in task on Windows), beside any swamp serve daemon. " +
+    "Enable swamp serve host as a system daemon (launchd, systemd, or a Windows service or sign-in task), beside any swamp serve daemon. " +
       "It is started from host.yaml in the config dir, which is created with the defaults when there is none; a host that could not start from it is refused. " +
-      "A --user service keeps this shell's PATH; a system-wide one keeps the system's and serves root's own workspaces. Besides SWAMP_HOME and SWAMP_CONFIG_DIR, nothing else in this shell's environment is carried to the service.",
+      "A --user service keeps this shell's PATH; a system-wide one keeps the system's and serves root's own workspaces (on Windows, the enabling administrator's, run as LocalSystem). Besides SWAMP_HOME and SWAMP_CONFIG_DIR, nothing else in this shell's environment is carried to the service.",
   )
   .option(
     "--user",
-    "Install as a per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
+    "Install as a per-user service (systemd --user / launchd agent / Windows sign-in task)",
   )
   .option(
     `${CLUB_API_KEY_FILE_FLAG} <path:string>`,
@@ -402,7 +446,7 @@ const hostDaemonDisableCommand = new Command()
   .description("Disable and remove the swamp serve host daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task)",
   )
   .example("Disable the host daemon", `${DAEMON_COMMAND} disable --user`)
   .action(async function (options: AnyOptions) {
@@ -417,7 +461,12 @@ const hostDaemonDisableCommand = new Command()
     });
     const scheduler = await createHostServiceScheduler({ mode });
     await scheduler.disable();
-    renderDaemonDisabled(ctx.outputMode, toServiceMode(mode), DAEMON_LABEL);
+    renderDaemonDisabled(
+      ctx.outputMode,
+      toServiceMode(mode),
+      DAEMON_LABEL,
+      await otherKindAfterDisable(scheduler, DAEMON_COMMAND),
+    );
   });
 
 const hostDaemonStatusCommand = new Command()
@@ -425,7 +474,7 @@ const hostDaemonStatusCommand = new Command()
   .description("Show the status of the swamp serve host daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task)",
   )
   .example("Check the host daemon's status", `${DAEMON_COMMAND} status --user`)
   .action(async function (options: AnyOptions) {

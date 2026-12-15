@@ -25,6 +25,7 @@ import {
 } from "../context.ts";
 import {
   createServiceScheduler,
+  otherKindAfterDisable,
   resolveServiceMode,
 } from "../../infrastructure/daemon/service_scheduler_factory.ts";
 import {
@@ -34,6 +35,8 @@ import {
   toServiceMode,
 } from "../../presentation/output/serve_daemon_output.ts";
 import { CLUB_API_KEY_FILE_FLAG } from "../../infrastructure/persistence/api_key_source.ts";
+import { broadlyWritableRepoWarning } from "../../infrastructure/daemon/windows_binary_trust.ts";
+import { readOwnerAndDaclSddl } from "../../infrastructure/daemon/windows_security.ts";
 import { groupCommandAction } from "../group_action.ts";
 import { OAUTH_CLIENT_SECRET_FILE_FLAG } from "../../serve/oauth_client_secret_source.ts";
 import { requireAuthenticated, requireScope } from "../auth_context.ts";
@@ -60,14 +63,15 @@ type AnyOptions = any;
 const daemonEnableCommand = new Command()
   .name("enable")
   .description(
-    "Enable swamp serve as a system daemon (launchd/systemd, or a per-user sign-in task on Windows). The service " +
+    "Enable swamp serve as a system daemon (launchd, systemd, or a Windows service or sign-in task). A system-wide " +
+      "daemon runs the repository's behaviors, extensions and workflows as root, or as LocalSystem on Windows. The service " +
       "receives the flags given here and serve.yaml; the env: forms in the " +
       "option help are read by swamp serve itself and are not carried from " +
       "this shell.",
   )
   .option(
     "--user",
-    "Install as a per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
+    "Install as a per-user service (systemd --user / launchd agent / Windows sign-in task)",
   )
   .option(
     "--repo-dir <dir:string>",
@@ -432,6 +436,13 @@ const daemonEnableCommand = new Command()
     const mode = await resolveServiceMode({
       user: options.user as boolean | undefined,
     });
+    if (Deno.build.os === "windows" && mode === "daemon") {
+      const repoWarning = broadlyWritableRepoWarning(
+        repoDir,
+        readOwnerAndDaclSddl,
+      );
+      if (repoWarning !== undefined) warnings.push(repoWarning);
+    }
     const scheduler = await createServiceScheduler({ mode });
     const extraArgs = collectServeExtraArgs(options);
 
@@ -454,7 +465,7 @@ const daemonDisableCommand = new Command()
   .description("Disable and remove the swamp serve daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task)",
   )
   .example("Disable daemon", "swamp serve daemon disable")
   .action(async function (options: AnyOptions) {
@@ -470,7 +481,12 @@ const daemonDisableCommand = new Command()
 
     await scheduler.disable();
 
-    renderDaemonDisabled(ctx.outputMode, toServiceMode(mode));
+    renderDaemonDisabled(
+      ctx.outputMode,
+      toServiceMode(mode),
+      undefined,
+      await otherKindAfterDisable(scheduler, "swamp serve daemon"),
+    );
   });
 
 const daemonStatusCommand = new Command()
@@ -478,7 +494,7 @@ const daemonStatusCommand = new Command()
   .description("Show the status of the swamp serve daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task)",
   )
   .example("Check daemon status", "swamp serve daemon status")
   .action(async function (options: AnyOptions) {

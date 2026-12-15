@@ -23,9 +23,13 @@ import { createContext, type GlobalOptions } from "../context.ts";
 import { groupCommandAction } from "../group_action.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import { readTokenFile } from "../remote_run.ts";
-import { resolveServiceMode } from "../../infrastructure/daemon/service_scheduler_factory.ts";
+import {
+  otherKindAfterDisable,
+  resolveServiceMode,
+} from "../../infrastructure/daemon/service_scheduler_factory.ts";
 import type { LaunchdMode } from "../../infrastructure/update/launchd_scheduler.ts";
 import { createWorkerDaemonScheduler } from "../../infrastructure/daemon/worker_daemon_scheduler_factory.ts";
+import { windowsWorkerServiceCacheDir } from "../../infrastructure/daemon/windows_service_files.ts";
 import {
   renderWorkerDaemonDisabled,
   renderWorkerDaemonEnabled,
@@ -69,6 +73,7 @@ export function defaultDaemonCacheDir(
   os: typeof Deno.build.os = Deno.build.os,
 ): string {
   if (mode === "agent") return join(getSwampDataDir(), "worker-daemon-cache");
+  if (os === "windows") return windowsWorkerServiceCacheDir();
   return os === "darwin"
     ? join("/Library", "Application Support", "swamp-worker")
     : join("/var", "lib", "swamp-worker");
@@ -82,9 +87,13 @@ export async function resolveDaemonCacheDir(
   rawPath: string | undefined,
   mode: LaunchdMode,
   defaultDir: string = defaultDaemonCacheDir(mode),
+  os: typeof Deno.build.os = Deno.build.os,
 ): Promise<string> {
   if (rawPath) return await validateCacheDir(rawPath);
   const dir = defaultDir;
+  // Users can create folders in ProgramData, so the service makes this one
+  // itself once it has checked it runs elevated, owned by Administrators
+  if (mode === "daemon" && os === "windows") return dir;
   try {
     await Deno.mkdir(dir, { recursive: true, mode: 0o700 });
   } catch (err: unknown) {
@@ -293,12 +302,12 @@ export function collectWorkerEnv(options: AnyOptions): Record<string, string> {
 export const workerDaemonEnableCommand = new Command()
   .name("enable")
   .description(
-    "Enable swamp worker as a system daemon (launchd/systemd, or a per-user sign-in task on Windows). SWAMP_SERVE_EXTRA_HEADERS set in this shell is written into the service, as worker connect would read it; sudo drops it unless run as sudo -E or sudo --preserve-env=SWAMP_SERVE_EXTRA_HEADERS.",
+    "Enable swamp worker as a system daemon (launchd, systemd, or a Windows service or sign-in task). SWAMP_SERVE_EXTRA_HEADERS set in this shell is written into the service, as worker connect would read it; sudo drops it unless run as sudo -E or sudo --preserve-env=SWAMP_SERVE_EXTRA_HEADERS.",
   )
   .arguments("[url:string]")
   .option(
     "--user",
-    "Install as a per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
+    "Install as a per-user service (systemd --user / launchd agent / Windows sign-in task)",
   )
   .option(
     "--token <token:string>",
@@ -474,7 +483,7 @@ const daemonDisableCommand = new Command()
   .description("Disable and remove the swamp worker daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task)",
   )
   .example("Disable worker daemon", "swamp worker daemon disable")
   .action(async function (options: AnyOptions) {
@@ -490,7 +499,11 @@ const daemonDisableCommand = new Command()
 
     await scheduler.disable();
 
-    renderWorkerDaemonDisabled(ctx.outputMode, toServiceMode(mode));
+    renderWorkerDaemonDisabled(
+      ctx.outputMode,
+      toServiceMode(mode),
+      (await otherKindAfterDisable(scheduler, "swamp worker daemon"))?.as,
+    );
   });
 
 const daemonStatusCommand = new Command()
@@ -498,7 +511,7 @@ const daemonStatusCommand = new Command()
   .description("Show the status of the swamp worker daemon")
   .option(
     "--user",
-    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task; always per-user on Windows)",
+    "Target the per-user service (systemd --user / launchd agent / Windows sign-in task)",
   )
   .example("Check worker daemon status", "swamp worker daemon status")
   .action(async function (options: AnyOptions) {

@@ -22,10 +22,22 @@ import { UserError } from "../../domain/errors.ts";
 import { createWorkerDaemonScheduler } from "./worker_daemon_scheduler_factory.ts";
 import { LaunchdWorkerScheduler } from "./launchd_worker_scheduler.ts";
 import { WindowsTaskWorkerScheduler } from "./windows_task_worker_scheduler.ts";
+import { WindowsServiceWorkerScheduler } from "./windows_service_worker_scheduler.ts";
+import { WindowsExclusiveScheduler } from "./windows_service_scheduler.ts";
 
-Deno.test("createWorkerDaemonScheduler: windows returns the scheduled task scheduler", async () => {
-  const scheduler = await createWorkerDaemonScheduler({ os: "windows" });
-  assertInstanceOf(scheduler, WindowsTaskWorkerScheduler);
+Deno.test("createWorkerDaemonScheduler: windows installs the sign-in task per user and the service system-wide", async () => {
+  const user = await createWorkerDaemonScheduler({
+    os: "windows",
+    mode: "agent",
+  });
+  assertInstanceOf(user, WindowsExclusiveScheduler);
+  assertInstanceOf(user.primary, WindowsTaskWorkerScheduler);
+  const system = await createWorkerDaemonScheduler({
+    os: "windows",
+    mode: "daemon",
+  });
+  assertInstanceOf(system, WindowsExclusiveScheduler);
+  assertInstanceOf(system.primary, WindowsServiceWorkerScheduler);
 });
 
 Deno.test("createWorkerDaemonScheduler: an OS with no service manager reports not configured with the reason", async () => {
