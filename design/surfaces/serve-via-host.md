@@ -179,7 +179,9 @@ enable`'s, tries once.
   `SWAMP_API_KEY` set the launcher refuses to start a host, also when
   `auth.json` exists, so the host never runs as another identity from the
   shell's. With neither, the host reads `auth.json` from the pinned
-  `SWAMP_CONFIG_DIR`. Attaching to a running host checks none of this.
+  `SWAMP_CONFIG_DIR`. `SWAMP_SIGNIN_TOKEN` is passed too: it is a signed proof
+  for the key, useless without it, and a host that cannot reach swamp-club and
+  finds no proof file in `SWAMP_CONFIG_DIR` passes the gate only on it. Attaching to a running host checks none of this.
   `host-root` and ownerless workspaces inherit the key file through
   `hostChildEnv`, as they read the starter's `auth.json` before. As with
   `swamp serve host daemon enable --club-api-key-file`, the host runs as
@@ -729,7 +731,8 @@ Moving a repo from direct serve to the attached path:
 - A host started while a launcher or an attach checks `.host-lock` starts
   anyway, after retrying its lock.
 - A detached host started from a shell with `SWAMP_API_KEY_FILE` and no
-  `auth.json` passes the account gate; a shell with `SWAMP_API_KEY`, or an
+  `auth.json` passes the account gate, also with no network when the shell
+  holds `SWAMP_SIGNIN_TOKEN`; a shell with `SWAMP_API_KEY`, or an
   unreadable or empty key file, is refused before a host is launched.
 - Two hosts started at once leave one record, the loser's `host_state_locked`
   exit does not fail its launcher, and both launchers attach to it.
@@ -836,9 +839,10 @@ From item 3 of this plan, behind the gate, the detached start
   `SWAMP_CA_CERT` and the like), the telemetry opt-out (`SWAMP_NO_TELEMETRY`,
   `DO_NOT_TRACK`, and `--no-telemetry` on the launching command as
   `SWAMP_NO_TELEMETRY=1`, which the attach also writes into the workspace's
-  environment file), `SWAMP_TELEMETRY_ENDPOINT` and `SWAMP_CLUB_URL`. None
+  environment file), `SWAMP_TELEMETRY_ENDPOINT`, `SWAMP_CLUB_URL` and `SWAMP_SIGNIN_TOKEN`. None
   holds a cloud credential, and without them a host the user never started by
-  hand would ignore their opt-out or talk to a different swamp-club. It sets
+  hand would ignore their opt-out, talk to a different swamp-club, or fail the
+  account gate offline where its shell passed on a sign-in token. It sets
   `SWAMP_SERVE_HOST_STARTED_BY=detached`, which the record reports.
 - A child's stdio cannot be pointed at a file, so the launcher
   (`launchDetachedHost` in `src/serve/detached_host_process.ts`) starts a log

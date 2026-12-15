@@ -150,6 +150,21 @@ Deno.test("detachedHostEnv: keeps the user's telemetry opt-out, telemetry endpoi
   assertEquals(env.SWAMP_CLUB_URL, "https://staging.swamp-club.com");
 });
 
+Deno.test("detachedHostEnv: passes the shell's sign-in token, so a host with no network passes the account gate on it", () => {
+  const env = detachedHostEnv(
+    { SWAMP_API_KEY_FILE: "/run/secrets/key", SWAMP_SIGNIN_TOKEN: "proof.sig" },
+    { os: "linux", ...dirs },
+  );
+  assertEquals(env.SWAMP_SIGNIN_TOKEN, "proof.sig");
+  assertEquals(
+    detachedHostEnv({ swamp_signin_token: "proof.sig" }, {
+      os: "windows",
+      ...dirs,
+    }).swamp_signin_token,
+    "proof.sig",
+  );
+});
+
 Deno.test("detachedHostEnv: a launch with --no-telemetry turns telemetry off for the host it starts", () => {
   assertEquals(
     detachedHostEnv({}, { os: "linux", ...dirs, telemetryOff: true })

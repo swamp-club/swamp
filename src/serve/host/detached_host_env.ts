@@ -27,6 +27,7 @@ import {
   API_KEY_ENV,
   API_KEY_FILE_ENV,
 } from "../../infrastructure/persistence/api_key_source.ts";
+import { SIGNIN_TOKEN_ENV } from "../../infrastructure/persistence/auth_verification_repository.ts";
 import { TELEMETRY_OPT_OUT_ENV_VARS } from "../../infrastructure/telemetry/telemetry_opt_out_env.ts";
 
 const PASSED_NAMES: readonly string[] = [
@@ -65,6 +66,8 @@ const SWAMP_CLUB_NAMES: readonly string[] = [
   ...TELEMETRY_OPT_OUT_ENV_VARS,
   "SWAMP_TELEMETRY_ENDPOINT",
   "SWAMP_CLUB_URL",
+  // a proof bound to the key, so a host that cannot reach swamp-club passes the gate as its shell did
+  SIGNIN_TOKEN_ENV,
 ];
 
 /** what CreateProcess, Winsock and the user's folders need on Windows */
