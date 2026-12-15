@@ -361,9 +361,7 @@ function unloadablePackageImportsOf(json: unknown): UnloadablePackageImport[] {
   const modules = Array.isArray(raw) ? raw : [];
   const failed = new Map<string, string>();
   for (const m of modules) {
-    // a package Deno could not find keeps its old path: only a range it cannot
-    // parse is refused here, with advice that fits it; zod is the host's, and a
-    // type-only zod import with a range has always pushed
+    // only a range Deno cannot parse is refused; zod is the host's
     if (
       m.error && typeof m.specifier === "string" &&
       !/^npm:\/?zod(?:@|\/|$)/.test(m.specifier) &&

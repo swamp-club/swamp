@@ -1413,7 +1413,7 @@ async function refuseInputsFromAbove(options: {
           `${lines.join("\n")}\n` +
           `In an npm: or jsr: specifier Deno loads only an exact version ` +
           `(1.2.3), a caret (^1.2.3), a tilde (~1.2.3) or an x-range (1.x), ` +
-          `not a comparator (>=1.0.0, <2), hyphen (1.0.0 - 2.0.0) or || ` +
+          `not a comparator (=1.2.3, >=1.0.0, <2), hyphen (1.0.0 - 2.0.0) or || ` +
           `range. Rewrite each version in one of those forms.`,
       ),
       [...new Set(options.unloadablePackageImports.map((u) => u.importer))],
