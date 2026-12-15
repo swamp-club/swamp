@@ -167,6 +167,7 @@ export interface DataGcDeps {
       limit?: number;
       scan?: DataRetentionScan;
       mayChange?: BehaviorDataGuard;
+      offered?: (modelType: string, modelId: string) => boolean;
     },
   ) => Promise<DataRetentionResult>;
   deleteVersionsBeyondDeclaredLimits?: (opts: {
@@ -174,6 +175,7 @@ export interface DataGcDeps {
     scan: DeclaredLimitScan;
     now: number;
     mayChange?: BehaviorDataGuard;
+    offered?: (modelType: string, modelId: string) => boolean;
   }) => Promise<DeclaredLimitBatchResult>;
   compactCatalog?: () => {
     walPagesTotal: number;

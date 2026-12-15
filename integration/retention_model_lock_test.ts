@@ -37,6 +37,7 @@ import { FileSystemUnifiedDataRepository } from "../src/infrastructure/persisten
 import { YamlWorkflowRunRepository } from "../src/infrastructure/persistence/yaml_workflow_run_repository.ts";
 import {
   acquireModelLocks,
+  createDatastoreLock,
   createModelLock,
   requireInitializedRepoUnlocked,
   resolveDatastoreForRepo,
@@ -610,5 +611,109 @@ Deno.test("retention: a batch that throws still releases the locks taken for it"
     });
     assertEquals(released, [MODEL]);
     assertEquals(result.complete, false);
+  });
+});
+
+Deno.test("retention: an age batch that reaches a behavior it never locked ends there, and a later batch locks and collects it", async () => {
+  await withRepo(async (repo) => {
+    // a1's aged versions fill the candidate budget, yet its live latest keeps
+    // them, so the batch walks on to b2, which was never a candidate
+    await saveAgedDataVersions(
+      repo.data,
+      TYPE,
+      "a1",
+      "kept",
+      [3 * DAY_MS, 3 * DAY_MS, 3 * DAY_MS, 0],
+    );
+    await saveAgedDataVersions(
+      repo.data,
+      TYPE,
+      "b2",
+      "log",
+      [3 * DAY_MS, 2 * DAY_MS],
+    );
+    const tried: string[] = [];
+    const result = await runRepoRetention(
+      {
+        repoDir: repo.repoDir,
+        datastoreResolver: repo.resolver,
+        dataRepos: {
+          catalogStore: repo.catalog,
+          unifiedDataRepo: repo.data,
+          workflowRunRepo: repo.runs,
+        },
+        runBatch: (fn) => fn(),
+        tryLockBehavior: async (modelType, modelId) => {
+          tried.push(modelId);
+          return await tryAcquireModelLock(
+            repo.config,
+            { modelType, modelId },
+            repo.repoDir,
+            repo.catalog,
+          );
+        },
+      },
+      {
+        policy: RetentionPolicy.fromConfig({ data: "1d" }),
+        batchSize: 2,
+        kinds: ["data"],
+      },
+    );
+    assertEquals(await repo.data.listVersions(TYPE, "b2", "log"), []);
+    assertEquals(tried.includes("b2"), true);
+    assertEquals(result.complete, true);
+  });
+});
+
+Deno.test("tryAcquireModelLock: while a structural command holds the datastore's global lock every behavior is busy to retention", async () => {
+  await withRepo(async (repo) => {
+    const global = await createDatastoreLock(repo.config);
+    await global.acquire();
+    try {
+      assertEquals(
+        await tryAcquireModelLock(repo.config, BEHAVIOR, repo.repoDir),
+        undefined,
+      );
+    } finally {
+      await global.release();
+    }
+    const release = await tryAcquireModelLock(
+      repo.config,
+      BEHAVIOR,
+      repo.repoDir,
+    );
+    assert(release !== undefined, "free once the global lock is released");
+    await release();
+  });
+});
+
+Deno.test("tryAcquireModelLock: a global lock taken just after the behavior lock makes it give the behavior lock back", async () => {
+  await withRepo(async (repo) => {
+    const global = await createDatastoreLock(repo.config);
+    const original = FileLock.prototype.tryAcquire;
+    let globalTaken = false;
+    FileLock.prototype.tryAcquire = async function (
+      this: FileLock,
+      ...args: Parameters<typeof original>
+    ) {
+      const taken = await original.apply(this, args);
+      if (taken && !globalTaken) {
+        globalTaken = true;
+        await global.acquire();
+      }
+      return taken;
+    };
+    try {
+      assertEquals(
+        await tryAcquireModelLock(repo.config, BEHAVIOR, repo.repoDir),
+        undefined,
+      );
+    } finally {
+      FileLock.prototype.tryAcquire = original;
+      await global.release();
+    }
+    // the behavior lock it gave back is free for a run
+    const run = await holdLock(repo);
+    await run.release();
   });
 });

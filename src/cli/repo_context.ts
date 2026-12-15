@@ -4522,12 +4522,22 @@ export async function tryAcquireModelLock(
   repoDir: string,
   catalogStore?: CatalogStore,
 ): Promise<(() => Promise<void>) | undefined> {
+  await ensureSupportedDatastoreFormat(repoDir, config);
   const lock = await createModelLock(config, model.modelType, model.modelId);
   if (!(lock instanceof FileLock)) {
     // a provider's lock has no single attempt, so it waits its short bound
     return await boundedModelLock(config, model, repoDir, catalogStore);
   }
+  // a structural command's global lock makes every behavior busy, as for runs
+  const globalLock = await createDatastoreLock(config);
+  if (await liveGlobalLockHolder(globalLock, defaultLockWriter)) {
+    return undefined;
+  }
   if (!(await lock.tryAcquire({ yieldToQueue: true }))) return undefined;
+  if (await liveGlobalLockHolder(globalLock, defaultLockWriter)) {
+    await lock.release().catch(() => {});
+    return undefined;
+  }
   const lockConfig = lockingConfigOf(config);
   if (!isCustomDatastoreConfig(lockConfig) && lockConfig.format === 3) {
     // acquire catches a v3 checkout up once held; a single attempt must too

@@ -124,6 +124,7 @@ export interface DeleteDataOlderThanOptions {
    */
   exemptTypes?: readonly string[];
   mayChange?: BehaviorDataGuard;
+  offered?: (modelType: string, modelId: string) => boolean;
   /**
    * kept across the batches of one pass so each batch resumes where the last
    * stopped instead of re-reading every kept name; absent, the call scans from
@@ -235,6 +236,7 @@ export interface DataLifecycleService {
     scan: DeclaredLimitScan;
     now: number;
     mayChange?: BehaviorDataGuard;
+    offered?: (modelType: string, modelId: string) => boolean;
   }): Promise<DeclaredLimitBatchResult>;
 
   /** read-only: the behaviors the next declared-limit batch examines */
@@ -751,6 +753,12 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
             options.mayChange !== undefined &&
             !(await options.mayChange(type.normalized, modelId))
           ) {
+            // past the behaviors locked for this batch: the next batch, which
+            // re-reads this page, locks it first
+            if (options.offered?.(type.normalized, modelId) === false) {
+              result.more = true;
+              return result;
+            }
             settledNames.add(nameKey);
             result.busy = (result.busy ?? 0) + 1;
             continue;
@@ -970,6 +978,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
     scan: DeclaredLimitScan;
     now: number;
     mayChange?: BehaviorDataGuard;
+    offered?: (modelType: string, modelId: string) => boolean;
   }): Promise<DeclaredLimitBatchResult> {
     if (!this.dataRepo.collectDeclaredGarbageBatch) {
       return {
@@ -985,6 +994,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       cursor: options.scan.cursor,
       now: options.now,
       ...(options.mayChange ? { mayChange: options.mayChange } : {}),
+      ...(options.offered ? { offered: options.offered } : {}),
     });
     options.scan.cursor = batch.cursor;
     return {

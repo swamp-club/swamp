@@ -188,6 +188,11 @@ export interface DeclaredGarbageBatchOptions {
   /** the clock a duration limit is judged by */
   now: number;
   mayChange?: BehaviorDataGuard;
+  /**
+   * whether the guard was asked to lock the behavior before the batch; a
+   * refusal it was never offered ends the batch rather than counting as busy
+   */
+  offered?: (modelType: string, modelId: string) => boolean;
 }
 
 export interface DeclaredGarbageBatchResult {

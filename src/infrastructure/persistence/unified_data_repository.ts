@@ -3540,6 +3540,12 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
             options.mayChange !== undefined &&
             !(await options.mayChange(row.type_normalized, row.model_id))
           ) {
+            // the next batch starts at this name and locks it first
+            if (
+              options.offered?.(row.type_normalized, row.model_id) === false
+            ) {
+              return { ...result, cursor: resumeAt() };
+            }
             logger
               .debug`Left ${row.data_name} of ${row.model_id} for a later pass: its behavior is busy`;
             result.busy = (result.busy ?? 0) + 1;

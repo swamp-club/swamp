@@ -216,7 +216,9 @@ export function createRetentionCollectors(
           dryRun: false,
           limit,
           scan: dataScan,
-          ...(dataLocks ? { mayChange: dataLocks.holds } : {}),
+          ...(dataLocks
+            ? { mayChange: dataLocks.holds, offered: dataLocks.tried }
+            : {}),
         });
         return {
           deleted: result.versionsDeleted,
@@ -261,7 +263,9 @@ export function createRetentionCollectors(
           limit: Math.min(limit, room),
           scan: declaredScan,
           now: now(),
-          ...(declaredLocks ? { mayChange: declaredLocks.holds } : {}),
+          ...(declaredLocks
+            ? { mayChange: declaredLocks.holds, offered: declaredLocks.tried }
+            : {}),
         });
         declaredRemoved += result.versionsDeleted;
         const before = declaredTouched.size;
@@ -309,6 +313,7 @@ function autoDefinitionCollector(
  */
 export class BatchBehaviorLocks {
   #held = new Map<string, () => Promise<void>>();
+  #tried = new Set<string>();
 
   constructor(
     private readonly tryLock: (
@@ -320,7 +325,8 @@ export class BatchBehaviorLocks {
   async take(behaviors: readonly BehaviorRef[]): Promise<void> {
     for (const { modelType, modelId } of behaviors) {
       const key = `${modelType}\0${modelId}`;
-      if (this.#held.has(key)) continue;
+      if (this.#tried.has(key)) continue;
+      this.#tried.add(key);
       try {
         const release = await this.tryLock(modelType, modelId);
         if (release !== undefined) this.#held.set(key, release);
@@ -336,9 +342,13 @@ export class BatchBehaviorLocks {
   holds = (modelType: string, modelId: string): Promise<boolean> =>
     Promise.resolve(this.#held.has(`${modelType}\0${modelId}`));
 
+  tried = (modelType: string, modelId: string): boolean =>
+    this.#tried.has(`${modelType}\0${modelId}`);
+
   async releaseAll(): Promise<void> {
     const releases = [...this.#held.values()];
     this.#held.clear();
+    this.#tried.clear();
     for (const release of releases) {
       try {
         await release();
