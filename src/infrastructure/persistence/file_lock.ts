@@ -552,9 +552,18 @@ export class FileLock implements DistributedLock {
     }
   }
 
-  async tryAcquire(): Promise<boolean> {
+  /** yieldToQueue: with a fair queue, a waiter already queued keeps its turn */
+  async tryAcquire(options?: { yieldToQueue?: boolean }): Promise<boolean> {
     this.releasing = false;
     await this.ensureLockDir();
+    if (options?.yieldToQueue === true && this.fairQueue) {
+      const queue = new LockQueue(
+        await lockQueueDir(this.basePath, this.namespace, this.lockFile),
+        this.ticketTtlMs,
+        this.queueOps,
+      );
+      if (!(await queue.isEmpty())) return false;
+    }
     const nonce = crypto.randomUUID();
     if (await this.tryCreate(nonce)) return true;
     if (await this.clearStaleHolder() !== "cleared") return false;

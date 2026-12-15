@@ -100,6 +100,8 @@ export interface DataRetentionResult {
    * so a caller must not report the cutoff as applied
    */
   failed: number;
+  /** names left for a later pass because their behavior was busy */
+  busy?: number;
   dryRun: boolean;
 }
 
@@ -147,6 +149,8 @@ export interface DeclaredLimitBatchResult {
   bytesReclaimed: number;
   touched: string[];
   failed: number;
+  /** names left for a later pass because their behavior was busy */
+  busy?: number;
   /** kept for a surviving log; never counted as failed */
   versionsPinned?: number;
   more: boolean;
@@ -726,14 +730,15 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
           result.more = true;
           return result;
         }
-        if (
-          options.mayChange !== undefined &&
-          !(await options.mayChange(type.normalized, modelId))
-        ) {
-          settledNames.add(nameKey);
-          continue;
-        }
         try {
+          if (
+            options.mayChange !== undefined &&
+            !(await options.mayChange(type.normalized, modelId))
+          ) {
+            settledNames.add(nameKey);
+            result.busy = (result.busy ?? 0) + 1;
+            continue;
+          }
           // An in-flight deferred write would be lost with its name, and
           // which version will be latest is not known until it settles.
           if (await repo.hasPendingVersions?.(type, modelId, dataName)) {
@@ -921,6 +926,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       touched: batch.touched,
       failed: batch.failed,
       versionsPinned: batch.versionsPinned ?? 0,
+      busy: batch.busy ?? 0,
       more: batch.cursor !== undefined,
     };
   }

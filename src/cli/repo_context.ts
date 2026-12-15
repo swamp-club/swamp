@@ -2113,8 +2113,6 @@ export interface ServeLockHoldOptions {
   readonly onLost?: (error: Error) => void;
   /** the catch-up once held ignores the command's stop, as a publish must land */
   readonly ignoresStop?: boolean;
-  /** in place of the configured lock timeout */
-  readonly maxWaitMs?: number;
 }
 
 /**
@@ -2220,7 +2218,7 @@ export async function createModelLock(
 ): Promise<DistributedLock> {
   const config = lockingConfigOf(datastoreConfig);
   const lockKey = modelLockKey(config.namespace, modelType, modelId);
-  const maxWaitMs = options?.maxWaitMs ?? resolveLockTimeoutMs();
+  const maxWaitMs = resolveLockTimeoutMs();
   const atServe = serveLockOf(
     config,
     modelLockKey(undefined, modelType, modelId),
@@ -3244,8 +3242,6 @@ export interface AcquireModelLocksOptions {
    */
   pull?: boolean;
   failIfBusy?: boolean;
-  /** how long each behavior lock is waited for, in place of the configured timeout */
-  lockWaitMs?: number;
   /** a cancelled run still publishes what it produced */
   ignoresStop?: boolean;
   /** stops every lock wait; nothing taken so far stays held */
@@ -4517,10 +4513,39 @@ async function settleDetachedUploads(
 }
 
 /**
- * one behavior's model lock, never pulled and waited for only briefly:
- * undefined while a run holds it, in this process or another
+ * one behavior's model lock in a single attempt, never pulled and never queued
+ * behind: undefined while a run holds it, in this process or another
  */
 export async function tryAcquireModelLock(
+  config: DatastoreConfig,
+  model: LockedModel,
+  repoDir: string,
+  catalogStore?: CatalogStore,
+): Promise<(() => Promise<void>) | undefined> {
+  const lock = await createModelLock(config, model.modelType, model.modelId);
+  if (!(lock instanceof FileLock)) {
+    // a provider's lock has no single attempt, so it waits its short bound
+    return await boundedModelLock(config, model, repoDir, catalogStore);
+  }
+  if (!(await lock.tryAcquire({ yieldToQueue: true }))) return undefined;
+  const lockConfig = lockingConfigOf(config);
+  if (!isCustomDatastoreConfig(lockConfig) && lockConfig.format === 3) {
+    // acquire catches a v3 checkout up once held; a single attempt must too
+    try {
+      await catchUpV3AfterBehaviorLock(
+        lockConfig.path,
+        model.modelType,
+        model.modelId,
+      );
+    } catch (error) {
+      await lock.release().catch(() => {});
+      throw error;
+    }
+  }
+  return () => lock.release();
+}
+
+async function boundedModelLock(
   config: DatastoreConfig,
   model: LockedModel,
   repoDir: string,
@@ -4534,7 +4559,7 @@ export async function tryAcquireModelLock(
       undefined,
       catalogStore,
       undefined,
-      { failIfBusy: true, pull: false, lockWaitMs: READ_PUBLISH_LOCK_WAIT_MS },
+      { failIfBusy: true, pull: false },
     );
     return () => locks.release();
   } catch (error) {
@@ -4709,10 +4734,9 @@ export async function acquireModelLocks(
       const lock = customProvider && isCustomDatastoreConfig(config)
         ? customProvider.createLock(config.datastorePath, {
           lockKey: lockFileKey,
-          maxWaitMs: options?.lockWaitMs ??
-            (options?.failIfBusy
-              ? READ_PUBLISH_LOCK_WAIT_MS
-              : resolveLockTimeoutMs()),
+          maxWaitMs: options?.failIfBusy
+            ? READ_PUBLISH_LOCK_WAIT_MS
+            : resolveLockTimeoutMs(),
         })
         : await ownLockAfterAdoption(
           modelType,
@@ -4721,9 +4745,6 @@ export async function acquireModelLocks(
             createModelLock(config, modelType, modelId, {
               onLost: (error) => leaseLost.abort(error),
               ...(options?.ignoresStop === true ? { ignoresStop: true } : {}),
-              ...(options?.lockWaitMs !== undefined
-                ? { maxWaitMs: options.lockWaitMs }
-                : {}),
             }),
         );
       // unique coordinator key so parallel steps on the same model do not

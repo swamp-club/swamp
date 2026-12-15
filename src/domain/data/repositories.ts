@@ -191,6 +191,8 @@ export interface DeclaredGarbageBatchResult {
   /** names that lost versions, so a pass can count each name once */
   touched: string[];
   failed: number;
+  /** names left for a later pass because their behavior was busy */
+  busy?: number;
   /** versions past their limit kept because a surviving log still shows them */
   versionsPinned?: number;
   /** absent once every name has been examined */

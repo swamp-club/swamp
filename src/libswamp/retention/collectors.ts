@@ -201,7 +201,7 @@ export function createRetentionCollectors(
           deleted: result.versionsDeleted,
           bytesReclaimed: result.bytesReclaimed,
           more: result.more,
-          incomplete: result.failed > 0,
+          incomplete: result.failed > 0 || (result.busy ?? 0) > 0,
         };
       },
     },
@@ -239,7 +239,7 @@ export function createRetentionCollectors(
           bytesReclaimed: result.bytesReclaimed,
           names: declaredTouched.size - before,
           more: result.more,
-          incomplete: result.failed > 0,
+          incomplete: result.failed > 0 || (result.busy ?? 0) > 0,
         };
       },
     },

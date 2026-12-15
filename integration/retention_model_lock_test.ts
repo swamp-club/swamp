@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import "../src/domain/models/models.ts";
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { Data } from "../src/domain/data/data.ts";
 import { RepoPath } from "../src/domain/repo/repo_path.ts";
@@ -37,9 +37,17 @@ import { FileSystemUnifiedDataRepository } from "../src/infrastructure/persisten
 import { YamlWorkflowRunRepository } from "../src/infrastructure/persistence/yaml_workflow_run_repository.ts";
 import {
   acquireModelLocks,
+  createModelLock,
+  requireInitializedRepoUnlocked,
   resolveDatastoreForRepo,
   tryAcquireModelLock,
 } from "../src/cli/repo_context.ts";
+import {
+  asTryLock,
+  DatastoreLockLeases,
+} from "../src/serve/datastore_locks.ts";
+import { initializeV3Datastore } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
+import { FileLock } from "../src/infrastructure/persistence/file_lock.ts";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
 import { runRepoRetention } from "../src/libswamp/retention/run.ts";
 import {
@@ -224,8 +232,10 @@ Deno.test("retention: a behavior whose lock a run holds is skipped without waiti
     await save(repo, 2);
     const lock = await holdLock(repo);
     try {
+      // a skipped name leaves the pass incomplete, so its cutoff is not taken
+      // as done
       const result = await versionLimitPass(repo);
-      assertEquals(result.complete, true);
+      assertEquals(result.complete, false);
       assertEquals(await repo.data.listVersions(TYPE, MODEL, NAME), [1, 2]);
     } finally {
       await lock.release();
@@ -258,12 +268,250 @@ Deno.test("retention: the data age pass also leaves a behavior a run holds the l
     );
     const lock = await holdLock(repo);
     try {
-      await retentionPass(repo, { data: "1d" }, ["data"]);
+      const result = await retentionPass(repo, { data: "1d" }, ["data"]);
+      assertEquals(result.complete, false);
       assertEquals(await repo.data.listVersions(TYPE, MODEL, "log"), [1, 2]);
     } finally {
       await lock.release();
     }
     await retentionPass(repo, { data: "1d" }, ["data"]);
     assertEquals(await repo.data.listVersions(TYPE, MODEL, "log"), []);
+  });
+});
+
+const BEHAVIOR = { modelType: TYPE.normalized, modelId: MODEL };
+
+Deno.test("tryAcquireModelLock: a behavior leased to a member through serve's lease manager is busy to retention, and free once released", async () => {
+  await withRepo(async (repo) => {
+    const leases = new DatastoreLockLeases({
+      createLock: async (target) =>
+        asTryLock(
+          await createModelLock(
+            repo.config,
+            target.kind === "model" ? target.modelType : "",
+            target.kind === "model" ? target.modelId : "",
+          ),
+        ),
+    });
+    try {
+      const outcome = await leases.acquire({
+        principal: "user:member",
+        target: { kind: "model", ...BEHAVIOR },
+        ttlMs: 30_000,
+        waitMs: 0,
+        signal: new AbortController().signal,
+      });
+      assertEquals(outcome.kind, "acquired");
+      assertEquals(
+        await tryAcquireModelLock(repo.config, BEHAVIOR, repo.repoDir),
+        undefined,
+      );
+    } finally {
+      await leases.dispose();
+    }
+    const release = await tryAcquireModelLock(
+      repo.config,
+      BEHAVIOR,
+      repo.repoDir,
+    );
+    assert(release !== undefined, "free once the lease is gone");
+    await release();
+  });
+});
+
+Deno.test("tryAcquireModelLock: on a format 3 datastore one attempt finds a held behavior busy, leaves the queued run its turn, and takes it once free", async () => {
+  const dir = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-retention-lock-v3-" }),
+  );
+  const repoDir = join(dir, "repo");
+  const datastorePath = join(dir, "datastore");
+  try {
+    await initializeV3Datastore(datastorePath, "test");
+    await Deno.mkdir(repoDir, { recursive: true });
+    const homeDir = join(dir, "home");
+    await new RepoService(VERSION, {
+      homeDir,
+      configDir: join(homeDir, ".config", "swamp"),
+    }).init(RepoPath.create(repoDir), { tools: [] });
+    const markerPath = join(repoDir, ".swamp.yaml");
+    await Deno.writeTextFile(
+      markerPath,
+      (await Deno.readTextFile(markerPath)).trimEnd() +
+        `\ndatastore:\n  type: filesystem\n  path: ${
+          JSON.stringify(datastorePath)
+        }\n  format: 3\n`,
+    );
+    const ctx = await requireInitializedRepoUnlocked({
+      repoDir,
+      outputMode: "json",
+    });
+    try {
+      const { datastoreConfig } = await resolveDatastoreForRepo(repoDir);
+      const holder = await acquireModelLocks(
+        datastoreConfig,
+        [BEHAVIOR],
+        repoDir,
+      );
+      let waiterHolds = false;
+      const waiter = acquireModelLocks(datastoreConfig, [BEHAVIOR], repoDir)
+        .then((locks) => {
+          waiterHolds = true;
+          return locks;
+        });
+      assertEquals(
+        await tryAcquireModelLock(datastoreConfig, BEHAVIOR, repoDir),
+        undefined,
+      );
+      await holder.release();
+      const waiting = await waiter;
+      assert(waiterHolds, "the queued run took the lock after the holder");
+      assertEquals(
+        await tryAcquireModelLock(datastoreConfig, BEHAVIOR, repoDir),
+        undefined,
+      );
+      await waiting.release();
+      const release = await tryAcquireModelLock(
+        datastoreConfig,
+        BEHAVIOR,
+        repoDir,
+      );
+      assert(release !== undefined, "free once the run released it");
+      await release();
+    } finally {
+      ctx.repoContext.catalogStore.close();
+    }
+  } finally {
+    await flushDatastoreSync().catch(() => {});
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+});
+
+Deno.test("retention: a batch tries each behavior's lock once, and a release that throws still releases the rest", async () => {
+  await withRepo(async (repo) => {
+    for (const model of ["m1", "m2"]) {
+      for (const name of ["a", "b"]) {
+        for (let n = 1; n <= 2; n++) {
+          await repo.data.save(
+            TYPE,
+            model,
+            Data.create({
+              name,
+              contentType: "application/json",
+              lifetime: "infinite",
+              garbageCollection: 1,
+              tags: { type: "resource", specName: name },
+              ownerDefinition: { ownerType: "model-method", ownerRef: model },
+            }),
+            new TextEncoder().encode(`{"v":${n}}`),
+          );
+        }
+      }
+    }
+    const tried: string[] = [];
+    const released: string[] = [];
+    await runRepoRetention(
+      {
+        repoDir: repo.repoDir,
+        datastoreResolver: repo.resolver,
+        dataRepos: {
+          catalogStore: repo.catalog,
+          unifiedDataRepo: repo.data,
+          workflowRunRepo: repo.runs,
+        },
+        runBatch: (fn) => fn(),
+        tryLockBehavior: (_type, modelId) => {
+          tried.push(modelId);
+          return Promise.resolve(() => {
+            released.push(modelId);
+            return modelId === "m1"
+              ? Promise.reject(new Error("release failed"))
+              : Promise.resolve();
+          });
+        },
+      },
+      {
+        policy: RetentionPolicy.fromConfig({}),
+        batchSize: 100,
+        kinds: ["versionLimits"],
+      },
+    );
+    assertEquals(tried.sort(), ["m1", "m2"]);
+    assertEquals(released.sort(), ["m1", "m2"]);
+  });
+});
+
+Deno.test("retention: a lock that cannot be taken counts its behavior as failed and the pass goes on to the next", async () => {
+  await withRepo(async (repo) => {
+    for (const model of ["m1", "m2"]) {
+      for (let n = 1; n <= 2; n++) {
+        await repo.data.save(
+          TYPE,
+          model,
+          Data.create({
+            name: NAME,
+            contentType: "application/json",
+            lifetime: "infinite",
+            garbageCollection: 1,
+            tags: { type: "resource", specName: NAME },
+            ownerDefinition: { ownerType: "model-method", ownerRef: model },
+          }),
+          new TextEncoder().encode(`{"v":${n}}`),
+        );
+      }
+    }
+    const result = await runRepoRetention(
+      {
+        repoDir: repo.repoDir,
+        datastoreResolver: repo.resolver,
+        dataRepos: {
+          catalogStore: repo.catalog,
+          unifiedDataRepo: repo.data,
+          workflowRunRepo: repo.runs,
+        },
+        runBatch: (fn) => fn(),
+        tryLockBehavior: (_type, modelId) =>
+          modelId === "m1"
+            ? Promise.reject(new Error("lock backend down"))
+            : Promise.resolve(() => Promise.resolve()),
+      },
+      {
+        policy: RetentionPolicy.fromConfig({}),
+        batchSize: 100,
+        kinds: ["versionLimits"],
+      },
+    );
+    assertEquals(result.complete, false);
+    assertEquals(await repo.data.listVersions(TYPE, "m1", NAME), [1, 2]);
+    assertEquals(await repo.data.listVersions(TYPE, "m2", NAME), [2]);
+  });
+});
+
+Deno.test("tryAcquireModelLock: a busy filesystem behavior lock is tried once and never waited for", async () => {
+  await withRepo(async (repo) => {
+    const holder = await holdLock(repo);
+    const original = FileLock.prototype.acquire;
+    let waits = 0;
+    FileLock.prototype.acquire = function (
+      this: FileLock,
+      ...args: Parameters<typeof original>
+    ) {
+      waits++;
+      return original.apply(this, args);
+    };
+    try {
+      assertEquals(
+        await tryAcquireModelLock(repo.config, BEHAVIOR, repo.repoDir),
+        undefined,
+      );
+    } finally {
+      FileLock.prototype.acquire = original;
+      await holder.release();
+    }
+    // acquire is the only path that sleeps or joins a queue
+    assertEquals(waits, 0);
   });
 });
