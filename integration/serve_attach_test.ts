@@ -58,7 +58,17 @@ import {
   readLogTail,
   startDetachedHost,
 } from "../src/serve/host/detached_host_launcher.ts";
-import { hostLogFile } from "../src/serve/host/host_layout.ts";
+import {
+  hostLaunchEnvFile,
+  hostLogFile,
+} from "../src/serve/host/host_layout.ts";
+import { serveUntilStopped } from "../src/cli/commands/serve_host.ts";
+import { readHostLaunchEnv } from "../src/serve/host/host_launch_env_file.ts";
+import { readHostStatusRecord } from "../src/serve/host/host_status.ts";
+import { stopHostAndWait } from "../src/serve/host/host_stop.ts";
+import { restartDetachedHost } from "../src/serve/host/detached_host_restart.ts";
+import { writeHostStopRequest } from "../src/infrastructure/persistence/host_stop_request_file.ts";
+import { probeHostProcess } from "../src/infrastructure/persistence/host_record_file.ts";
 import { detachedHostEnv } from "../src/serve/host/detached_host_env.ts";
 import { hostChildEnv } from "../src/serve/host/child_env.ts";
 import { createAuthGateDeps } from "../src/cli/auth_gate.ts";
@@ -132,7 +142,9 @@ interface Fixture extends AsyncDisposable {
   readonly dataDir: string;
   readonly stateDir: string;
   repo(folderName: string): Promise<string>;
-  startHost(): Promise<{ host: ServeHost; port: Port }>;
+  startHost(
+    extra?: Partial<ServeHostOptions>,
+  ): Promise<{ host: ServeHost; port: Port }>;
   /** a detached start's host, played by a process of its own */
   launchHost(): LaunchedHostProcess;
   /** runs one attached start in this process, as swamp serve would */
@@ -175,7 +187,7 @@ async function fixture(): Promise<Fixture> {
       await Deno.writeTextFile(join(folder, ".swamp.yaml"), "repoId: r\n");
       return folder;
     },
-    async startHost() {
+    async startHost(extra = {}) {
       const port = new Port();
       const host = await startServeHost({
         config: HostConfig.fromValue(
@@ -190,6 +202,7 @@ async function fixture(): Promise<Fixture> {
         serveViaHost: true,
         pinnedDirs: { swampHome: dataDir, configDir, cwd: dir },
         checkEnvFilePrivate: () => Promise.resolve({ ok: true } as const),
+        ...extra,
       });
       hosts.push(host);
       return { host, port };
@@ -772,4 +785,147 @@ Deno.test("serve attach: with no host, a bare key and an empty or missing key fi
       Deno.build.os === "windows" ? () => {} : undefined,
     );
   }
+});
+
+const NO_SIGNALS = { onStop: () => () => {}, onReload: () => () => {} };
+
+/** the real stop-and-wait over the fixture's state folder */
+function stopHost(f: Fixture) {
+  const readRecord = () => readHostStatusRecord(f.stateDir, probeHostProcess);
+  return (reason: "stop" | "restart") =>
+    stopHostAndWait(reason, 10_000, {
+      readRecord,
+      requestStop: (why) => writeHostStopRequest(f.stateDir, why),
+      sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
+      now: () => Date.now(),
+    });
+}
+
+const readyCount = (attach: Attach) =>
+  attach.events.filter((e) => e.kind === "ready").length;
+
+Deno.test("serve attach: the update target restarts a detached host from its kept environment, and an owner following it keeps its lock and file and runs again on the new host", async () => {
+  await using f = await fixture();
+  const launchEnv = { PATH: "/opt/tools/bin:/usr/bin", LD_PRELOAD: "/x.so" };
+  const first = await f.startHost({ startedBy: "detached", launchEnv });
+  const serving = serveUntilStopped(first.host, NO_SIGNALS);
+  const folder = await f.repo("edge-dns");
+  const owner = f.attach(folder);
+  await waitFor(() => readyCount(owner) === 1, "the workspace to be ready");
+  const mine = (await wanted(f.stateDir, "edge-dns")).changedAt;
+
+  let second: { host: ServeHost; port: Port } | null = null;
+  const startedWith: Record<string, string>[] = [];
+  const readHost = () => readHostStatusRecord(f.stateDir, probeHostProcess);
+  const outcome = await restartDetachedHost({
+    os: Deno.build.os,
+    swampHome: f.dataDir,
+    configDir: f.configDir,
+    launchEnvPath: hostLaunchEnvFile(f.stateDir),
+    readHostRecord: readHost,
+    readLaunchEnv: () =>
+      readHostLaunchEnv(f.stateDir, {
+        checkPrivate: () => Promise.resolve({ ok: true } as const),
+      }),
+    execPathPresent: () => Promise.resolve(true),
+    stopHost: stopHost(f),
+    startHost: async (env) => {
+      startedWith.push(env);
+      await serving;
+      second = await f.startHost({ startedBy: "detached" });
+      return { kind: "listening" };
+    },
+  });
+  assertEquals(outcome, "restarted");
+  assertEquals(startedWith[0].PATH, "/opt/tools/bin:/usr/bin");
+  assertEquals("LD_PRELOAD" in startedWith[0], false);
+  await waitFor(() => readyCount(owner) === 2, "the workspace on the new host");
+  assert(owner.seen("host-lost") && owner.seen("host-back"));
+  assertEquals(second!.port.of("edge-dns").length, 1);
+  assert(await exists(attachedEnvFile(f.stateDir, "edge-dns")));
+  assertEquals((await wanted(f.stateDir, "edge-dns")).changedAt, mine);
+  owner.abort.abort();
+  await owner.done;
+  assertEquals(await exists(attachedEnvFile(f.stateDir, "edge-dns")), false);
+});
+
+Deno.test("serve attach: an attach while the host stops for a restart waits for the next host, neither refused nor starting one", async () => {
+  await using f = await fixture();
+  const first = await f.startHost();
+  const serving = serveUntilStopped(first.host, NO_SIGNALS);
+  const outcome = await stopHost(f)("restart");
+  await serving;
+  assertEquals(outcome.kind, "stopped");
+  const folder = await f.repo("edge-dns");
+  let launches = 0;
+  const attach = f.attach(folder, () => ({
+    startDetachedHost: () => {
+      launches++;
+      return Promise.resolve({ kind: "listening" as const });
+    },
+  }));
+  await waitFor(() => attach.seen("waiting-host"), "the attach to wait");
+  await f.startHost();
+  await waitFor(() => attach.seen("ready"), "the workspace to be ready");
+  assertEquals(attach.events[0], { kind: "waiting-host", why: "restarting" });
+  assertEquals(launches, 0);
+});
+
+const OLD_HOST = "20000101.000000.0-sha.0ld";
+// newer than any host, and not a dev build as this source's VERSION is
+const THIS_SWAMP = "99991231.000000.0-sha.1e4";
+
+/** a host record read as an older detached host's until the restart stops it */
+function olderHost(f: Fixture) {
+  let stopped = false;
+  return (deps: AttachedStartDeps, abort: AbortController) => ({
+    ...detachedStart(f)(deps, abort),
+    version: THIS_SWAMP,
+    readHostRecord: async () => {
+      const read = await deps.readHostRecord();
+      return read.kind === "found" && !stopped
+        ? {
+          ...read,
+          record: { ...read.record, version: OLD_HOST, startedBy: "detached" },
+        }
+        : read;
+    },
+    stopHost: (reason: "stop" | "restart") => {
+      stopped = true;
+      return deps.stopHost(reason);
+    },
+  } as Partial<AttachedStartDeps>);
+}
+
+Deno.test("serve attach: an older idle detached host is restarted with a restart request before the attach, and one serving another workspace is not", async () => {
+  await using f = await fixture();
+  const first = await f.startHost();
+  const serving = serveUntilStopped(first.host, NO_SIGNALS);
+  const billing = f.attach(await f.repo("billing"));
+  await waitFor(() => billing.seen("ready"), "billing to be ready");
+
+  const busy = f.attach(await f.repo("edge-dns"), olderHost(f));
+  await waitFor(() => busy.seen("ready"), "edge-dns beside billing");
+  assert(busy.seen("host-version"));
+  assertEquals(busy.seen("restarting-host"), false);
+  busy.abort.abort();
+  await busy.done;
+  billing.abort.abort();
+  await billing.done;
+
+  const idle = f.attach(await f.repo("dns-two"), olderHost(f));
+  await waitFor(() => idle.seen("ready"), "the attach on the new host");
+  await serving;
+  const read = await readHostRecord(f.stateDir);
+  assert(read.kind === "found");
+  assertEquals(read.record.state, "listening");
+  assertEquals(
+    idle.events.slice(0, 3).map((e) => e.kind),
+    ["restarting-host", "starting-host", "host-started"],
+  );
+  // the new host runs this source's dev version, which is attached to, never restarted again
+  assertEquals(
+    idle.events.filter((e) => e.kind === "restarting-host").length,
+    1,
+  );
 });

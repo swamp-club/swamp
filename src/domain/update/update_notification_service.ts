@@ -40,6 +40,15 @@ export type UpdateNotification =
     versionAgeDays: number;
   };
 
+const CALVER = /^\d{8}\.\d{6}\./;
+
+/** CalVer versions (YYYYMMDD.HHMMSS.patch-sha.hash) sort as text; a dev build or a version that is not CalVer is never newer or older */
+export function isNewerCalVer(candidate: string, than: string): boolean {
+  const ordered = (version: string) =>
+    CALVER.test(version) && !isDevBuild(version);
+  return ordered(candidate) && ordered(than) && candidate > than;
+}
+
 export class UpdateNotificationService {
   private readonly currentVersion: string;
   private readonly cacheRepository: UpdateCheckCacheRepository;
@@ -73,11 +82,8 @@ export class UpdateNotificationService {
       }
     }
 
-    // Check cache for a known newer version.
-    // Use lexicographic comparison: CalVer versions (YYYYMMDD.HHMMSS.patch-sha.hash)
-    // are naturally sortable, so "greater than" means "newer than".
     const cache = await this.cacheRepository.read();
-    if (cache && cache.latestVersion > this.currentVersion) {
+    if (cache && isNewerCalVer(cache.latestVersion, this.currentVersion)) {
       return {
         type: "update_available",
         currentVersion: this.currentVersion,

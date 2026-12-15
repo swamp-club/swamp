@@ -27,6 +27,8 @@ import type {
   HostedWorkspaceWanted,
 } from "./hosted_workspace.ts";
 import type { ObservedServeState } from "./managed_serve.ts";
+import { HOST_LOSS_WAIT_MS } from "./host_loss.ts";
+import { isNewerCalVer } from "../update/update_notification_service.ts";
 
 /** what the host last wrote of a workspace, as an attached start reads it */
 export interface ObservedWorkspace {
@@ -58,6 +60,10 @@ export interface HostVerdictInput {
   readonly hostReplaced?: boolean;
   /** the shell signs in with SWAMP_API_KEY, which a detached host is never given */
   readonly bareApiKey?: boolean;
+  /** how long a stopped or stale record with reason restart has been seen; unset is just now */
+  readonly restartSeenForMs?: number;
+  /** no wanted file but host-root's reads active; unset never restarts the host */
+  readonly upgradeIdle?: boolean;
 }
 
 export type HostVerdict =
@@ -70,7 +76,12 @@ export type HostVerdict =
   /** probe .host-lock and read again */
   | { readonly kind: "probe-lock" }
   | { readonly kind: "start" }
-  | { readonly kind: "wait"; readonly why: "starting" | "no-record-yet" }
+  | {
+    readonly kind: "wait";
+    readonly why: "starting" | "no-record-yet" | "restarting";
+  }
+  /** stop the older host with reason restart and start one of this version */
+  | { readonly kind: "restart"; readonly hostVersion: string }
   | {
     readonly kind: "refuse";
     readonly why:
@@ -93,11 +104,23 @@ export function hostVerdict(input: HostVerdictInput): HostVerdict {
   if (record.kind === "found" && record.liveness === "live") {
     const fields = record.record;
     if (fields.state === "stopping") {
-      return { kind: "refuse", why: "stopping", detail: null };
+      return fields.stopReason === "restart"
+        ? { kind: "wait", why: "restarting" }
+        : { kind: "refuse", why: "stopping", detail: null };
     }
     // a host from before the capability reads a start field as unreadable
     if (!fields.capabilities.includes(ATTACHED_START_CAPABILITY)) {
       return { kind: "refuse", why: "old", detail: fields.version };
+    }
+    // before the replaced refusal: an update leaves the old host both replaced and older
+    if (
+      // a bare key could start no host to replace it
+      input.upgradeIdle === true && input.bareApiKey !== true &&
+      fields.state === "listening" &&
+      fields.startedBy === "detached" &&
+      isNewerCalVer(input.version, fields.version)
+    ) {
+      return { kind: "restart", hostVersion: fields.version };
     }
     if (input.hostReplaced === true) {
       return { kind: "refuse", why: "replaced", detail: String(fields.pid) };
@@ -112,6 +135,13 @@ export function hostVerdict(input: HostVerdictInput): HostVerdict {
       address: fields.address,
       otherVersion: fields.version === input.version ? null : fields.version,
     };
+  }
+  // whoever restarts it starts the next host; starting another would race it
+  if (
+    record.kind === "found" && record.record.stopReason === "restart" &&
+    (input.restartSeenForMs ?? 0) < HOST_LOSS_WAIT_MS
+  ) {
+    return { kind: "wait", why: "restarting" };
   }
   if (input.hostLockHeld === undefined) return { kind: "probe-lock" };
   if (!input.hostLockHeld) {
@@ -158,6 +188,8 @@ export interface FollowInput {
   readonly mine: string;
   /** the status said ready, wanted active, when read under the lock before the owner's write */
   readonly readyBefore: boolean;
+  /** after a host was lost, a status written before the loss is the old host's */
+  readonly freshAfter?: string;
 }
 
 export type FollowVerdict =
@@ -187,7 +219,11 @@ export function followVerdict(input: FollowInput): FollowVerdict {
   if (status === undefined || status === null) {
     return { kind: "waiting", state: null, reason: null };
   }
-  if (!isAtOrAfter(status.updatedAt, input.mine)) {
+  if (input.freshAfter !== undefined) {
+    if (!isAtOrAfter(status.updatedAt, input.freshAfter)) {
+      return { kind: "waiting", state: null, reason: null };
+    }
+  } else if (!isAtOrAfter(status.updatedAt, input.mine)) {
     return input.readyBefore && status.state === "ready"
       ? { kind: "ready" }
       : { kind: "waiting", state: status.state, reason: null };

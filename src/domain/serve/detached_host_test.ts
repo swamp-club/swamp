@@ -93,3 +93,15 @@ Deno.test("launchWaitVerdict: a refusal hostVerdict reaches, such as a lock held
     refusal,
   );
 });
+
+Deno.test("launchWaitVerdict: a restart in progress is not a host on its way, so a launched host that exits fails at once", () => {
+  const host = { kind: "wait", why: "restarting" } as const;
+  assertEquals(
+    launchWaitVerdict({ host, launchedExited: false, elapsedMs: 1_000 }),
+    { kind: "wait" },
+  );
+  assertEquals(
+    launchWaitVerdict({ host, launchedExited: true, elapsedMs: 1_000 }),
+    { kind: "fail", why: "exited" },
+  );
+});

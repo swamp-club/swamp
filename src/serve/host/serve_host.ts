@@ -44,6 +44,10 @@ import type {
 } from "../../domain/serve/host_record.ts";
 import { takeHostStopRequest } from "../../infrastructure/persistence/host_stop_request_file.ts";
 import {
+  removeHostLaunchEnv,
+  writeHostLaunchEnv,
+} from "./host_launch_env_file.ts";
+import {
   beginHostRecord,
   type HostRecordWriter,
 } from "./host_record_writer.ts";
@@ -145,6 +149,8 @@ export interface ServeHostOptions {
   readonly pinnedDirs?: PinnedSwampDirs;
   /** foreground when absent */
   readonly startedBy?: HostStartedBy;
+  /** the environment the process was started with, kept for an update to restart a detached host with */
+  readonly launchEnv?: Readonly<Record<string, string>>;
   /** for tests: the wait between tries of .host-lock; a timer when absent */
   readonly lockRetry?: Pick<HostStateLockOptions, "sleep">;
 }
@@ -233,7 +239,15 @@ export async function startServeHost(
   const startup: { owners: OwnerCheck | null } = { owners: null };
   try {
     // an earlier host's request; stop writes one only once this host's record exists
-    if (options.serveViaHost) await takeHostStopRequest(config.stateDir);
+    if (options.serveViaHost) {
+      await takeHostStopRequest(config.stateDir);
+      // tied to the host that holds the lock, never to a launcher that lost the race
+      if (options.startedBy === "detached" && options.launchEnv !== undefined) {
+        await writeHostLaunchEnv(config.stateDir, options.launchEnv);
+      } else {
+        await removeHostLaunchEnv(config.stateDir);
+      }
+    }
     // before anything slow, so a held lock without a record means a host that keeps none
     const record = options.serveViaHost
       ? await beginHostRecord({

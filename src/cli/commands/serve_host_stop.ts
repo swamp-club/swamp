@@ -38,13 +38,13 @@ import {
   type HostStatusRecord,
   readHostStatusRecord,
 } from "../../serve/host/host_status.ts";
+import { stopHostAndWait } from "../../serve/host/host_stop.ts";
 import { hostStateDir } from "./serve_host_status.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
 
 export const DEFAULT_STOP_TIMEOUT_SECONDS = 120;
-const POLL_MS = 250;
 
 export interface HostStopDeps {
   readonly readRecord: () => Promise<HostStatusRecord>;
@@ -83,63 +83,48 @@ export async function runServeHostStop(
   timeoutSeconds: number,
   deps: HostStopDeps,
 ): Promise<HostStopData> {
-  const first = await deps.readRecord();
-  if (first.kind === "unreadable") {
-    const path = hostRecordPath(stateDir);
-    throw markErrorPaths(
-      new UserError(
-        `The host record ${path} cannot be read, so swamp cannot tell whether a host runs: ${first.reason}`,
-      ),
-      [path],
-    );
-  }
-  if (first.kind === "absent") {
-    return notRunning("none", stateDir);
-  }
-  if (first.liveness !== "live") return notRunning(first.liveness, stateDir);
-  const { pid, startedBy } = first.record;
-  if (startedBy === "daemon") {
-    throw new UserError(
-      `The host (pid ${pid}) is run by the swamp serve host daemon, which would start it again. Stop it with ${DAEMON_DISABLE_COMMAND}.`,
-    );
-  }
-  try {
-    await deps.requestStop();
-  } catch (error) {
-    const path = hostStopRequestPath(stateDir);
-    const reason = error instanceof Error ? error.message : String(error);
-    throw markErrorPaths(
-      new UserError(
-        `The stop request ${path} cannot be written, so the host (pid ${pid}) was not asked to stop: ${reason}`,
-      ),
-      [path],
-    );
-  }
-  const deadline = deps.now() + timeoutSeconds * 1000;
-  while (true) {
-    const read = await deps.readRecord();
-    if (read.kind === "found" && read.record.pid === pid) {
-      if (read.liveness === "stopped") {
-        return {
-          outcome: "stopped",
-          pid,
-          stopReason: read.record.stopReason ?? "stop",
-          stateDir,
-        };
-      }
-      if (read.liveness === "stale") {
-        return { outcome: "exited", pid, stateDir };
-      }
-    } else if (read.kind === "found" || read.kind === "absent") {
-      // another host's record, or none: this one is gone
-      return { outcome: "exited", pid, stateDir };
-    }
-    if (deps.now() >= deadline) {
-      throw new UserError(
-        `The host (pid ${pid}) is still draining after ${timeoutSeconds} s. It keeps stopping; wait with swamp serve host status, or raise --timeout.`,
+  const outcome = await stopHostAndWait("stop", timeoutSeconds * 1000, {
+    ...deps,
+    requestStop: () => deps.requestStop(),
+  });
+  switch (outcome.kind) {
+    case "unreadable": {
+      const path = hostRecordPath(stateDir);
+      throw markErrorPaths(
+        new UserError(
+          `The host record ${path} cannot be read, so swamp cannot tell whether a host runs: ${outcome.reason}`,
+        ),
+        [path],
       );
     }
-    await deps.sleep(POLL_MS);
+    case "not-running":
+      return notRunning(outcome.host, stateDir);
+    case "daemon-run":
+      throw new UserError(
+        `The host (pid ${outcome.pid}) is run by the swamp serve host daemon, which would start it again. Stop it with ${DAEMON_DISABLE_COMMAND}.`,
+      );
+    case "request-failed": {
+      const path = hostStopRequestPath(stateDir);
+      throw markErrorPaths(
+        new UserError(
+          `The stop request ${path} cannot be written, so the host (pid ${outcome.pid}) was not asked to stop: ${outcome.reason}`,
+        ),
+        [path],
+      );
+    }
+    case "stopped":
+      return {
+        outcome: "stopped",
+        pid: outcome.pid,
+        stopReason: outcome.stopReason,
+        stateDir,
+      };
+    case "exited":
+      return { outcome: "exited", pid: outcome.pid, stateDir };
+    case "still-draining":
+      throw new UserError(
+        `The host (pid ${outcome.pid}) is still draining after ${timeoutSeconds} s. It keeps stopping; wait with swamp serve host status, or raise --timeout.`,
+      );
   }
 }
 

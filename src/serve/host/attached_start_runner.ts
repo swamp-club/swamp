@@ -32,6 +32,14 @@ import {
 import { HOST_LOCK_RETRY_MS } from "../../infrastructure/persistence/host_state_lock.ts";
 import { DETACHED_START_WAIT_MS } from "../../domain/serve/detached_host.ts";
 import {
+  HOST_DEATH_WINDOW_MS,
+  HOST_LOSS_WAIT_MS,
+  type HostLossExit,
+  hostLossVerdict,
+} from "../../domain/serve/host_loss.ts";
+import type { HostStopReason } from "../../domain/serve/host_record.ts";
+import { isNewerCalVer } from "../../domain/update/update_notification_service.ts";
+import {
   HostedWorkspace,
   type HostedWorkspaceRepository,
   type HostedWorkspaceWanted,
@@ -43,6 +51,7 @@ import type {
   WorkspaceLogLine,
 } from "./workspace_log_follower.ts";
 import type { DetachedStartOutcome } from "./detached_host_launcher.ts";
+import type { HostStopOutcome } from "./host_stop.ts";
 
 export const HOST_START_WAIT_MS = 30_000;
 export const ATTACH_POLL_MS = 250;
@@ -64,6 +73,10 @@ export interface AttachedStartDeps {
   readonly executableReplaced: (pid: number) => boolean;
   /** starts swamp serve host detached and waits until a host listens */
   readonly startDetachedHost: () => Promise<DetachedStartOutcome>;
+  /** names of workspaces other than host-root whose wanted file reads active or cannot be read */
+  readonly activeWorkspacesBesideRoot: () => Promise<readonly string[]>;
+  /** writes a stop request with the reason and waits for the live host's drain */
+  readonly stopHost: (reason: HostStopReason) => Promise<HostStopOutcome>;
   /** where a detached host's stdout and stderr go */
   readonly hostLogPath: string;
   readonly readHostLogTail: () => Promise<readonly string[]>;
@@ -103,8 +116,23 @@ export type AttachedStartEvent =
   | { readonly kind: "host-started" }
   | {
     readonly kind: "waiting-host";
-    readonly why: "starting" | "no-record-yet";
+    readonly why: "starting" | "no-record-yet" | "restarting";
   }
+  /** an older, idle, detached host is stopped and one of this version started */
+  | {
+    readonly kind: "restarting-host";
+    readonly hostVersion: string;
+    readonly version: string;
+  }
+  /** interrupted between the upgrade's stop and its start: no host runs */
+  | { readonly kind: "restart-interrupted" }
+  /** the host this owner followed is gone, and it waits for one or starts one */
+  | {
+    readonly kind: "host-lost";
+    readonly why: "restart" | "daemon" | "died";
+    readonly logPath: string;
+  }
+  | { readonly kind: "host-back" }
   | {
     readonly kind: "host-version";
     readonly hostVersion: string;
@@ -158,6 +186,8 @@ interface Held {
   lock: WorkspaceOwnerLock | null;
   /** the changedAt of the record this owner wrote */
   mine: string | null;
+  /** when this owner restarted a detached host that died, in ms since the epoch */
+  deaths: number[];
 }
 
 /** the env file and owner lock are released on every exit, including a throw */
@@ -165,7 +195,13 @@ export async function* runAttachedStart(
   repoDir: string,
   deps: AttachedStartDeps,
 ): AsyncGenerator<AttachedStartEvent> {
-  const held: Held = { stage: "none", name: null, lock: null, mine: null };
+  const held: Held = {
+    stage: "none",
+    name: null,
+    lock: null,
+    mine: null,
+    deaths: [],
+  };
   try {
     try {
       yield* attachAndFollow(repoDir, deps, held);
@@ -256,6 +292,7 @@ async function* attachAndFollow(
   held.stage = "record-written";
 
   let shown: string | null = null;
+  let freshAfter: string | undefined;
   while (true) {
     for (const entry of await follower.poll()) {
       yield entry.kind === "line"
@@ -268,6 +305,7 @@ async function* attachAndFollow(
       hostLive: isLive(await deps.readHostRecord()),
       mine: held.mine!,
       readyBefore,
+      freshAfter,
     });
     const key = JSON.stringify(verdict);
     if (key !== shown) {
@@ -283,44 +321,115 @@ async function* attachAndFollow(
         }. Fix the cause, then run swamp serve again.`,
       );
     }
-    if (verdict.kind === "host-gone") throw hostGone(name);
+    if (verdict.kind === "host-gone") {
+      // the next host may report before this owner sees it back; the old one's last report came before the loss
+      const lostAt = deps.now().toISOString();
+      yield* awaitHost(deps, held, name);
+      freshAfter = lostAt;
+      shown = null;
+      continue;
+    }
     await deps.sleep(ATTACH_POLL_MS, deps.signal);
+  }
+}
+
+/** what a gone host's owner does until one runs again; returns once attached to it */
+async function* awaitHost(
+  deps: AttachedStartDeps,
+  held: Held,
+  name: string,
+): AsyncGenerator<AttachedStartEvent> {
+  let downSince: number | null = null;
+  let announced: string | null = null;
+  while (true) {
+    const record = await deps.readHostRecord();
+    const now = deps.now().getTime();
+    const down = record.kind !== "found" || record.liveness !== "live";
+    downSince = down ? downSince ?? now : null;
+    const verdict = hostLossVerdict({
+      record,
+      downForMs: downSince === null ? 0 : now - downSince,
+      deaths: held.deaths,
+      now,
+    });
+    switch (verdict.kind) {
+      case "back":
+        yield { kind: "host-back" };
+        yield* findHost(deps);
+        return;
+      case "wait":
+        if (announced !== verdict.why) {
+          announced = verdict.why;
+          yield {
+            kind: "host-lost",
+            why: verdict.why,
+            logPath: deps.hostLogPath,
+          };
+        }
+        await deps.sleep(ATTACH_POLL_MS, deps.signal);
+        continue;
+      case "restart":
+        held.deaths.push(now);
+        yield { kind: "host-lost", why: "died", logPath: deps.hostLogPath };
+        yield* findHost(deps, downSince);
+        return;
+      case "exit":
+        throw hostLost(
+          verdict.why,
+          verdict.detail,
+          name,
+          verdict.why === "second-death" ? await deps.readHostLogTail() : [],
+          deps.hostLogPath,
+          deps.stateDir,
+        );
+    }
   }
 }
 
 async function* findHost(
   deps: AttachedStartDeps,
+  /** when a record stopped for a restart was first seen, by a caller that already waited on it */
+  restartSeenSince: number | null = null,
 ): AsyncGenerator<AttachedStartEvent, string> {
   const started = deps.now().getTime();
-  let announced = false;
+  let announced: string | null = null;
   let launched = false;
+  let restartSeenAt = restartSeenSince;
   while (true) {
     const record = await deps.readHostRecord();
+    const now = deps.now().getTime();
     const starting = record.kind === "found" &&
       record.liveness === "live" && record.record.state === "starting";
-    const elapsed = deps.now().getTime() - started;
+    const elapsed = now - started;
     const waitedEnough = elapsed >=
       (starting ? HOST_START_WAIT_MS : HOST_LOCK_RETRY_MS);
-    const hostReplaced = record.kind === "found" &&
-      record.liveness === "live" &&
-      deps.executableReplaced(record.record.pid);
-    let verdict = hostVerdict({
+    const live = record.kind === "found" && record.liveness === "live";
+    const hostReplaced = live && deps.executableReplaced(record.record.pid);
+    const stoppedForRestart = record.kind === "found" && !live &&
+      record.record.stopReason === "restart";
+    restartSeenAt = stoppedForRestart ? restartSeenAt ?? now : null;
+    // the wanted files are read only for a host that could be restarted, and never after a start of its own
+    const upgradeIdle = !launched && live &&
+        record.record.state === "listening" &&
+        record.record.startedBy === "detached" &&
+        isNewerCalVer(deps.version, record.record.version)
+      ? (await deps.activeWorkspacesBesideRoot()).length === 0
+      : undefined;
+    const input = {
       record,
       waitedEnough,
       version: deps.version,
       pidOne: deps.pidOne,
       bareApiKey: deps.bareApiKey,
       hostReplaced,
-    });
+      upgradeIdle,
+      restartSeenForMs: restartSeenAt === null ? 0 : now - restartSeenAt,
+    };
+    let verdict = hostVerdict(input);
     if (verdict.kind === "probe-lock") {
       verdict = hostVerdict({
-        record,
+        ...input,
         hostLockHeld: await deps.probeHostLock(),
-        waitedEnough,
-        version: deps.version,
-        pidOne: deps.pidOne,
-        bareApiKey: deps.bareApiKey,
-        hostReplaced,
       });
     }
     switch (verdict.kind) {
@@ -334,13 +443,13 @@ async function* findHost(
         }
         return verdict.address;
       case "wait":
-        if (!announced) {
-          announced = true;
+        if (announced !== verdict.why) {
+          announced = verdict.why;
           yield { kind: "waiting-host", why: verdict.why };
         }
         await deps.sleep(ATTACH_POLL_MS, deps.signal);
         continue;
-      case "start": {
+      case "start":
         // the host it started listened and is already gone
         if (launched) {
           throw hostStartFailed(
@@ -349,26 +458,28 @@ async function* findHost(
             deps.hostLogPath,
           );
         }
-        // reported here, not at the bottom of host.log
-        deps.checkHostKeyFile();
         launched = true;
-        yield { kind: "starting-host", logPath: deps.hostLogPath };
-        const outcome = await deps.startDetachedHost();
-        if (outcome.kind === "refuse") {
-          throw hostRefusal(outcome.why, outcome.detail, deps.stateDir);
+        yield* startHost(deps);
+        continue;
+      case "restart": {
+        // refused here, before the running host is stopped
+        deps.checkHostKeyFile();
+        yield {
+          kind: "restarting-host",
+          hostVersion: verdict.hostVersion,
+          version: deps.version,
+        };
+        try {
+          await stopForRestart(deps);
+          launched = true;
+          // straight to the start: hostVerdict would read this restart as another's and wait
+          yield* startHost(deps);
+        } catch (error) {
+          if (deps.signal.aborted && error === deps.signal.reason) {
+            yield { kind: "restart-interrupted" };
+          }
+          throw error;
         }
-        if (outcome.kind === "unstarted") {
-          throw markErrorPaths(
-            new UserError(
-              `The serve host could not be started in the background: ${outcome.reason}. Run swamp serve host to start one, then run swamp serve again.`,
-            ),
-            [deps.hostLogPath],
-          );
-        }
-        if (outcome.kind === "fail") {
-          throw hostStartFailed(outcome.why, outcome.logTail, deps.hostLogPath);
-        }
-        yield { kind: "host-started" };
         continue;
       }
       case "refuse":
@@ -377,6 +488,57 @@ async function* findHost(
         throw new Error("the host lock was probed and still asked for");
     }
   }
+}
+
+async function stopForRestart(deps: AttachedStartDeps): Promise<void> {
+  const outcome = await deps.stopHost("restart");
+  switch (outcome.kind) {
+    case "stopped":
+    case "exited":
+    case "not-running":
+      return;
+    case "still-draining":
+      throw new UserError(
+        `The serve host (pid ${outcome.pid}) was asked to restart for this swamp's version and is still draining. Wait with swamp serve host status, then run swamp serve again.`,
+      );
+    case "daemon-run":
+      throw new UserError(
+        `The serve host (pid ${outcome.pid}) is run by the swamp serve host daemon, so swamp serve does not restart it. ${HOST_STOP_HELP}.`,
+      );
+    case "unreadable":
+      throw hostRefusal("unreadable", outcome.reason, deps.stateDir);
+    case "request-failed":
+      throw markErrorPaths(
+        new UserError(
+          `The serve host (pid ${outcome.pid}) could not be asked to restart for this swamp's version: ${outcome.reason}. ${HOST_STOP_HELP}.`,
+        ),
+        [deps.stateDir],
+      );
+  }
+}
+
+/** one detached start, its key file checked first so a bad one is reported here, not at the bottom of host.log */
+async function* startHost(
+  deps: AttachedStartDeps,
+): AsyncGenerator<AttachedStartEvent> {
+  deps.checkHostKeyFile();
+  yield { kind: "starting-host", logPath: deps.hostLogPath };
+  const outcome = await deps.startDetachedHost();
+  if (outcome.kind === "refuse") {
+    throw hostRefusal(outcome.why, outcome.detail, deps.stateDir);
+  }
+  if (outcome.kind === "unstarted") {
+    throw markErrorPaths(
+      new UserError(
+        `The serve host could not be started in the background: ${outcome.reason}. Run swamp serve host to start one, then run swamp serve again.`,
+      ),
+      [deps.hostLogPath],
+    );
+  }
+  if (outcome.kind === "fail") {
+    throw hostStartFailed(outcome.why, outcome.logTail, deps.hostLogPath);
+  }
+  yield { kind: "host-started" };
 }
 
 async function* stopOnAbort(
@@ -501,10 +663,51 @@ function beingDeleted(name: string): UserError {
   );
 }
 
-function hostGone(name: string): UserError {
-  return new UserError(
-    `The serve host stopped, so workspace ${name} no longer runs. Start the host again with swamp serve host, then run swamp serve again.`,
-  );
+function hostLost(
+  why: HostLossExit,
+  detail: string | null,
+  name: string,
+  logTail: readonly string[],
+  logPath: string,
+  stateDir: string,
+): UserError {
+  switch (why) {
+    case "stopped":
+      return new UserError(
+        `The serve host was stopped, so workspace ${name} no longer runs. Run swamp serve again to start a host and serve it.`,
+      );
+    case "second-death": {
+      const tail = logTail.length === 0
+        ? ` Its log ${logPath} is empty or missing.`
+        : ` The end of its log, ${logPath}:\n${
+          logTail.map((line) => `  ${line}`).join("\n")
+        }`;
+      return markErrorPaths(
+        new UserError(
+          `The serve host started in the background died again within ${
+            HOST_DEATH_WINDOW_MS / 60_000
+          } minutes of its restart, so workspace ${name} no longer runs and the host is not restarted again.${tail}`,
+        ),
+        [logPath],
+      );
+    }
+    case "daemon":
+      return new UserError(
+        `The serve host run by the swamp serve host daemon did not come back within ${
+          HOST_LOSS_WAIT_MS / 1000
+        } s, so workspace ${name} no longer runs. Check it with swamp serve host daemon status, then run swamp serve again.`,
+      );
+    case "foreground":
+      return new UserError(
+        `The serve host run in a terminal stopped, so workspace ${name} no longer runs. Start it again with swamp serve host, then run swamp serve again.`,
+      );
+    case "gone":
+      return new UserError(
+        `The serve host stopped, so workspace ${name} no longer runs. Run swamp serve again to start a host and serve it.`,
+      );
+    case "unreadable":
+      return hostRefusal("unreadable", detail, stateDir);
+  }
 }
 
 const HOST_STOP_HELP =

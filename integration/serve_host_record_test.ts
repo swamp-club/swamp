@@ -21,6 +21,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { UserError } from "../src/domain/errors.ts";
 import { HostConfig } from "../src/serve/host/host_config.ts";
+import { hostLaunchEnvFile } from "../src/serve/host/host_layout.ts";
 import {
   type ServeHost,
   type ServeHostOptions,
@@ -198,4 +199,28 @@ Deno.test("host record: a detached host whose log relay is gone drains without r
   assertEquals(left.stopReason, undefined);
   assertEquals(left.fields.startedBy, "detached");
   assertEquals(left.judge(() => ({ present: false })), "stale");
+});
+
+Deno.test("host record: a detached host keeps the environment it was launched with, readable by its user only, and any other host removes it", async () => {
+  await using h = await hostDirs();
+  const launchEnv = {
+    PATH: "/usr/bin",
+    SWAMP_API_KEY_FILE: "/run/keys/swamp",
+  };
+  const detached = await startHost(h, { startedBy: "detached", launchEnv });
+  const path = hostLaunchEnvFile(h.stateDir);
+  try {
+    assertEquals(JSON.parse(await Deno.readTextFile(path)), launchEnv);
+    if (Deno.build.os !== "windows") {
+      assertEquals((await Deno.stat(path)).mode! & 0o777, 0o600);
+    }
+  } finally {
+    await detached.shutdown();
+  }
+  const foreground = await startHost(h, { launchEnv });
+  try {
+    await assertRejects(() => Deno.stat(path), Deno.errors.NotFound);
+  } finally {
+    await foreground.shutdown();
+  }
 });

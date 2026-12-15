@@ -37,9 +37,11 @@ import {
 import { probeHostProcess } from "../../infrastructure/persistence/host_record_file.ts";
 import { hostStateLockHeld } from "../../infrastructure/persistence/host_state_lock.ts";
 import {
+  hostedWorkspaceFileOf,
   HostedWorkspaceFileRepository,
   hostedWorkspaceLock,
 } from "../../infrastructure/persistence/hosted_workspace_file_repository.ts";
+import { writeHostStopRequest } from "../../infrastructure/persistence/host_stop_request_file.ts";
 import { readHostedWorkspaceStatus } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import {
   getSwampConfigDir,
@@ -79,7 +81,14 @@ import { isPidOneOnLinux } from "../../infrastructure/process/init_process.ts";
 import { executableReplacedOf } from "../../infrastructure/runtime/process_ancestry.ts";
 import { isTelemetryDisabled } from "../telemetry_integration.ts";
 import { readHostStatusRecord } from "../../serve/host/host_status.ts";
-import { recordedRootFolder } from "../../serve/host/root_workspace.ts";
+import {
+  HOST_RESTART_STOP_TIMEOUT_MS,
+  stopHostAndWait,
+} from "../../serve/host/host_stop.ts";
+import {
+  recordedRootFolder,
+  ROOT_WORKSPACE_NAME,
+} from "../../serve/host/root_workspace.ts";
 import { followWorkspaceLog } from "../../serve/host/workspace_log_follower.ts";
 import { parseExplicitFlags } from "../../serve/serve_config.ts";
 import { SERVE_ENV_MAP } from "../../serve/serve_env_map.ts";
@@ -274,6 +283,32 @@ export function createAttachDeps(options: {
         sleep,
         now,
         signal,
+      }),
+    activeWorkspacesBesideRoot: async () => {
+      const active: string[] = [];
+      try {
+        for await (const entry of Deno.readDir(stateDir)) {
+          const file = hostedWorkspaceFileOf(entry.name);
+          if (file?.kind !== "wanted" || file.name === ROOT_WORKSPACE_NAME) {
+            continue;
+          }
+          const read = await repository.findByName(file.name);
+          // a wanted file that cannot be read may be active
+          if (read.kind !== "found" || read.workspace.wanted === "active") {
+            if (read.kind !== "absent") active.push(file.name);
+          }
+        }
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+      return active;
+    },
+    stopHost: (reason) =>
+      stopHostAndWait(reason, HOST_RESTART_STOP_TIMEOUT_MS, {
+        readRecord: readHostRecord,
+        requestStop: (why) => writeHostStopRequest(stateDir, why),
+        sleep: (ms) => sleep(ms, signal),
+        now: () => Date.now(),
       }),
     hostLogPath,
     readHostLogTail: () => readLogTail(hostLogPath),

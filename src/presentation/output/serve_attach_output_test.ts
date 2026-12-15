@@ -65,6 +65,17 @@ const EVENTS: AttachedStartEvent[] = [
   { kind: "stopped", name: "edge-dns", why: "stopped" },
   { kind: "starting-host", logPath: "/state/logs/host.log" },
   { kind: "host-started" },
+  { kind: "waiting-host", why: "restarting" },
+  {
+    kind: "restarting-host",
+    hostVersion: "20261201.100000.0-sha.a",
+    version: "20261215.100000.0-sha.b",
+  },
+  { kind: "restart-interrupted" },
+  { kind: "host-lost", why: "restart", logPath: "/state/logs/host.log" },
+  { kind: "host-lost", why: "daemon", logPath: "/state/logs/host.log" },
+  { kind: "host-lost", why: "died", logPath: "/state/logs/host.log" },
+  { kind: "host-back" },
 ];
 
 Deno.test("renderAttachedStartEvent: json mode writes one object a line, its kind as status and a log line's fields flat", () => {
@@ -150,4 +161,31 @@ Deno.test("renderAttachedStartEvent: control characters a workspace or host wrot
       },
     ),
   );
+});
+
+Deno.test("renderAttachedStartEvent: a host restart in log mode names both versions, and a dead detached host its log", () => {
+  const restart = stripAnsiCode(
+    captured(() =>
+      renderAttachedStartEvent(
+        {
+          kind: "restarting-host",
+          hostVersion: "20261201.100000.0-sha.a",
+          version: "20261215.100000.0-sha.b",
+        },
+        "log",
+      )
+    ),
+  );
+  assertStringIncludes(restart, "20261201.100000.0-sha.a");
+  assertStringIncludes(restart, "20261215.100000.0-sha.b");
+  const died = stripAnsiCode(
+    captured(() =>
+      renderAttachedStartEvent(
+        { kind: "host-lost", why: "died", logPath: "/state/logs/host.log" },
+        "log",
+      )
+    ),
+  );
+  assertStringIncludes(died, "starting it again");
+  assertStringIncludes(died, "/state/logs/host.log");
 });

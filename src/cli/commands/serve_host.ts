@@ -161,6 +161,7 @@ export async function runServeHost(
     serveViaHost: config.hostRootOnly,
     pinnedDirs,
     startedBy,
+    launchEnv: hostEnv,
   });
   if (host.rootWorkspace !== null) {
     renderer.rootWorkspace({
