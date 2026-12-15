@@ -22,6 +22,7 @@ import {
   type HostStartedBy,
 } from "../../domain/serve/host_record.ts";
 import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
+import { TELEMETRY_OPT_OUT_ENV_VARS } from "../../infrastructure/telemetry/telemetry_opt_out_env.ts";
 
 const PASSED_NAMES: readonly string[] = [
   "PATH",
@@ -52,6 +53,13 @@ const NETWORK_NAMES: readonly string[] = [
   "SWAMP_CA_CERT",
 ];
 
+/** the user's opt-out and which swamp-club to talk to, so a host they never started by hand honours both */
+const SWAMP_CLUB_NAMES: readonly string[] = [
+  ...TELEMETRY_OPT_OUT_ENV_VARS,
+  "SWAMP_TELEMETRY_ENDPOINT",
+  "SWAMP_CLUB_URL",
+];
+
 /** what CreateProcess, Winsock and the user's folders need on Windows */
 const WINDOWS_NAMES: readonly string[] = [
   "SYSTEMROOT",
@@ -71,6 +79,8 @@ export interface DetachedHostEnvOptions {
   /** the launcher's resolved folders, so the host reads the same state folder */
   readonly swampHome: string;
   readonly configDir: string;
+  /** the launching command ran with --no-telemetry */
+  readonly telemetryOff?: boolean;
 }
 
 /**
@@ -85,6 +95,7 @@ export function detachedHostEnv(
   const allowed = new Set([
     ...PASSED_NAMES,
     ...NETWORK_NAMES,
+    ...SWAMP_CLUB_NAMES,
     ...(windows ? WINDOWS_NAMES : []),
   ]);
   const env: Record<string, string> = {};
@@ -93,6 +104,7 @@ export function detachedHostEnv(
     const key = windows ? name.toUpperCase() : name;
     if (allowed.has(key) || key.startsWith(LOCALE_PREFIX)) env[name] = value;
   }
+  if (options.telemetryOff === true) env.SWAMP_NO_TELEMETRY = "1";
   env.SWAMP_HOME = options.swampHome;
   env.SWAMP_CONFIG_DIR = options.configDir;
   env[SERVE_VIA_HOST_GATE_VARIABLE] = "1";

@@ -279,10 +279,17 @@ function launchHostProcess(options: ServeHostOptions): LaunchedHostProcess {
         (cause) => post({ kind: "exited", error: cause }),
       );
       return () => {
+        // a shutdown that fails still ends the wait, so the test reports it rather than timing out
         starting.then(
           (host) => host.shutdown(),
           () => {},
-        ).then(() => post({ kind: "stopped" }));
+        ).then(
+          () => post({ kind: "stopped" }),
+          (cause) => {
+            post({ kind: "exited", error: cause });
+            post({ kind: "stopped" });
+          },
+        );
       };
     },
     (message) => {

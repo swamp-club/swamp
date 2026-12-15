@@ -70,6 +70,7 @@ import {
 import { launchDetachedHost } from "../../serve/detached_host_process.ts";
 import { detachedHostEnv } from "../../serve/host/detached_host_env.ts";
 import { isPidOneOnLinux } from "../../infrastructure/process/init_process.ts";
+import { isTelemetryDisabled } from "../telemetry_integration.ts";
 import { readHostStatusRecord } from "../../serve/host/host_status.ts";
 import { recordedRootFolder } from "../../serve/host/root_workspace.ts";
 import { followWorkspaceLog } from "../../serve/host/workspace_log_follower.ts";
@@ -245,6 +246,7 @@ export function createAttachDeps(options: {
               os: Deno.build.os,
               swampHome: options.swampHome,
               configDir: options.configDir,
+              telemetryOff: isTelemetryDisabled(Deno.args),
             }),
             cwd: options.swampHome,
           }),

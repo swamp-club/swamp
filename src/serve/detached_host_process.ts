@@ -39,6 +39,8 @@ export interface DetachedLaunchOptions {
 export function launchDetachedHost(
   options: DetachedLaunchOptions,
 ): LaunchedHost {
+  // a fresh SWAMP_HOME may not exist yet, and a missing cwd fails the spawn
+  Deno.mkdirSync(options.cwd, { recursive: true });
   const self = swampInvocation([HOST_LOG_RELAY_MARKER]);
   const windows = (options.os ?? Deno.build.os) === "windows";
   // a detached Windows process has no console, so every child it started would open a visible one

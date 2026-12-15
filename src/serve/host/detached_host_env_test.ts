@@ -134,6 +134,31 @@ Deno.test("detachedHostEnv: passes proxy and CA settings, which the host needs t
   }
 });
 
+Deno.test("detachedHostEnv: keeps the user's telemetry opt-out, telemetry endpoint and swamp-club address", () => {
+  const env = detachedHostEnv({
+    DO_NOT_TRACK: "1",
+    SWAMP_NO_TELEMETRY: "1",
+    SWAMP_TELEMETRY_ENDPOINT: "https://collector.example",
+    SWAMP_CLUB_URL: "https://staging.swamp-club.com",
+  }, { os: "linux", ...dirs });
+  assertEquals(env.DO_NOT_TRACK, "1");
+  assertEquals(env.SWAMP_NO_TELEMETRY, "1");
+  assertEquals(env.SWAMP_TELEMETRY_ENDPOINT, "https://collector.example");
+  assertEquals(env.SWAMP_CLUB_URL, "https://staging.swamp-club.com");
+});
+
+Deno.test("detachedHostEnv: a launch with --no-telemetry turns telemetry off for the host it starts", () => {
+  assertEquals(
+    detachedHostEnv({}, { os: "linux", ...dirs, telemetryOff: true })
+      .SWAMP_NO_TELEMETRY,
+    "1",
+  );
+  assertEquals(
+    detachedHostEnv({}, { os: "linux", ...dirs }).SWAMP_NO_TELEMETRY,
+    undefined,
+  );
+});
+
 Deno.test("detachedHostEnv: matches names with case on POSIX, where Path is not PATH", () => {
   const env = detachedHostEnv({ Path: "/usr/bin" }, { os: "linux", ...dirs });
   assertEquals(env.Path, undefined);
