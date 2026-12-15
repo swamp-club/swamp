@@ -1204,3 +1204,47 @@ Deno.test("DenoInfoModuleGraphReader: the second read never freezes the lock, ev
     assertEquals(graph.bareImports?.[0].target, "npm:zod@4");
   });
 });
+
+Deno.test("DenoInfoModuleGraphReader: an npm: or jsr: import whose range Deno cannot load is listed with its decoded target, value and type imports alike", async () => {
+  // only unloadable specifiers: deno info rejects them before any download
+  await withProject({
+    "deno.json": JSON.stringify({
+      imports: { "@std/path/": "jsr:/@std/path@>=1.0.0 <2/" },
+    }),
+    "extensions/models/m.ts": 'import { join } from "@std/path/join";\n' +
+      'import type { ParsedPath } from "@std/path/types";\n' +
+      'import ms from "npm:ms@^1 || ^2";\n' +
+      "export const m: [unknown, ParsedPath | undefined, unknown] = " +
+      "[join, undefined, ms];\n",
+  }, async (dir) => {
+    const graph = await new DenoInfoModuleGraphReader(Deno.execPath()).read(
+      join(dir, "extensions", "models", "m.ts"),
+      { denoConfigPath: join(dir, "deno.json") },
+    );
+    const importer = join(dir, "extensions", "models", "m.ts");
+    const found = (graph.unloadablePackageImports ?? [])
+      .map((u) => {
+        assertEquals(u.importer, importer);
+        assertStringIncludes(u.reason, u.target);
+        return [u.specifier, u.target];
+      })
+      .sort();
+    assertEquals(found, [
+      ["@std/path/join", "jsr:/@std/path@>=1.0.0 <2/join"],
+      ["@std/path/types", "jsr:/@std/path@>=1.0.0 <2/types"],
+      ["npm:ms@^1 || ^2", "npm:ms@^1 || ^2"],
+    ]);
+  });
+});
+
+Deno.test("DenoInfoModuleGraphReader: a graph whose package imports load lists none Deno cannot load", async () => {
+  await withProject({
+    "extensions/models/m.ts": 'import "node:path";\nexport const m = 1;\n',
+  }, async (dir) => {
+    const graph = await new DenoInfoModuleGraphReader(Deno.execPath()).read(
+      join(dir, "extensions", "models", "m.ts"),
+      {},
+    );
+    assertEquals(graph.unloadablePackageImports, undefined);
+  });
+});

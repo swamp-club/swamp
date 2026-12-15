@@ -59,7 +59,10 @@ import {
   nonRegistryDependencies,
   urlImportClosures,
 } from "../../domain/extensions/dependency_resolution/unaudited_code.ts";
-import { jsrDistTag } from "../../domain/extensions/dependency_resolution/specifier.ts";
+import {
+  decodePackageSpecifier,
+  jsrDistTag,
+} from "../../domain/extensions/dependency_resolution/specifier.ts";
 import type {
   DistTaggedJsrImport,
   InstalledPackage,
@@ -71,6 +74,7 @@ import type {
   ModuleGraphReaderFactory,
   SourceModuleGraph,
   SpecifierSpan,
+  UnloadablePackageImport,
 } from "../../domain/extensions/extension_source_graph.ts";
 
 const CODE_MEDIA_TYPES: ReadonlySet<string> = new Set([
@@ -345,6 +349,43 @@ function jsrDistTagsOf(
   }
   for (const b of bareImports) {
     if (b.target) add(b.importer, b.target);
+  }
+  return [...found.values()];
+}
+
+/** a value or type import of an npm: or jsr: module that deno info could not load */
+function unloadablePackageImportsOf(json: unknown): UnloadablePackageImport[] {
+  const rootDir = denoInfoRootDir(json);
+  const raw = (json as { modules?: DenoInfoModule[] })?.modules;
+  const modules = Array.isArray(raw) ? raw : [];
+  const failed = new Map<string, string>();
+  for (const m of modules) {
+    if (
+      m.error && typeof m.specifier === "string" &&
+      (m.specifier.startsWith("npm:") || m.specifier.startsWith("jsr:"))
+    ) {
+      failed.set(m.specifier, m.error);
+    }
+  }
+  if (failed.size === 0) return [];
+  const found = new Map<string, UnloadablePackageImport>();
+  for (const m of modules) {
+    if (!isLocalModuleSpecifier(m.specifier, rootDir)) continue;
+    const importer = fromFileUrl(m.specifier);
+    for (const dep of m.dependencies ?? []) {
+      for (const t of [dep.code, dep.type]) {
+        const error = t?.specifier ? failed.get(t.specifier) : undefined;
+        if (!t?.specifier || error === undefined) continue;
+        const target = decodePackageSpecifier(t.specifier);
+        const specifier = dep.specifier ?? target;
+        found.set(`${importer}\0${specifier}`, {
+          importer,
+          specifier,
+          target,
+          reason: error.replaceAll(t.specifier, target),
+        });
+      }
+    }
   }
   return [...found.values()];
 }
@@ -682,6 +723,8 @@ export class DenoInfoModuleGraphReader implements ModuleGraphReader {
     if (packageDirs.length > 0) graph.nodeModulesPackageDirs = packageDirs;
     const distTags = jsrDistTagsOf(json, graph.bareImports ?? []);
     if (distTags.length > 0) graph.jsrDistTags = distTags;
+    const unloadable = unloadablePackageImportsOf(json);
+    if (unloadable.length > 0) graph.unloadablePackageImports = unloadable;
     return graph;
   }
 

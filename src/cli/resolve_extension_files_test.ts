@@ -3622,3 +3622,108 @@ Deno.test("resolveExtensionFiles: a repository reached through a symlinked paren
     }
   });
 });
+
+function unloadableReader(
+  graph: Pick<
+    SourceModuleGraph,
+    "jsrDistTags" | "unloadablePackageImports"
+  >,
+): ModuleGraphReader {
+  return {
+    read(entryPoint) {
+      const stamp = <T extends { importer: string }>(xs?: T[]) =>
+        xs?.map((x) => ({ ...x, importer: entryPoint }));
+      return Promise.resolve({
+        modules: [{ path: entryPoint, kind: "code" as const }],
+        edges: [],
+        missing: [],
+        ...(graph.jsrDistTags ? { jsrDistTags: stamp(graph.jsrDistTags) } : {}),
+        ...(graph.unloadablePackageImports
+          ? { unloadablePackageImports: stamp(graph.unloadablePackageImports) }
+          : {}),
+      });
+    },
+  };
+}
+
+const COMPARATOR_IMPORT = {
+  importer: "",
+  specifier: "@std/path/types",
+  target: "jsr:/@std/path@>=1.0.0 <2/types",
+  reason: "Invalid package specifier 'jsr:/@std/path@>=1.0.0 <2/types'",
+};
+
+Deno.test("resolveExtensionFiles: an npm: or jsr: import whose range Deno cannot load is refused before bundling, with the forms Deno accepts", async () => {
+  await withTempRepo(async (dir) => {
+    const model = join(dir, "extensions", "models", "m.ts");
+    await Deno.writeTextFile(model, "export const m = 1;\n");
+    const manifestPath = await writeModelManifest(dir, ["m.ts"]);
+    const error = await assertRejects(
+      () =>
+        resolveExtensionFiles({
+          repoDir: dir,
+          manifestPath,
+          repoContext: stubRepoContext,
+          logger,
+          moduleGraphReader: unloadableReader({
+            unloadablePackageImports: [COMPARATOR_IMPORT],
+          }),
+        }),
+      UserError,
+    );
+    assertStringIncludes(
+      error.message,
+      `  @std/path/types (jsr:/@std/path@>=1.0.0 <2/types), imported from ${model}: Invalid package specifier`,
+    );
+    assertStringIncludes(error.message, "Deno cannot load these imports");
+    assertStringIncludes(error.message, "a caret (^1.2.3)");
+    assertEquals(error.message.includes("commit a lock"), false);
+  });
+});
+
+Deno.test("resolveExtensionFiles: a JSR dist-tag is refused ahead of a range Deno cannot load", async () => {
+  await withTempRepo(async (dir) => {
+    await Deno.writeTextFile(
+      join(dir, "extensions", "models", "m.ts"),
+      "export const m = 1;\n",
+    );
+    const manifestPath = await writeModelManifest(dir, ["m.ts"]);
+    const error = await assertRejects(
+      () =>
+        resolveExtensionFiles({
+          repoDir: dir,
+          manifestPath,
+          repoContext: stubRepoContext,
+          logger,
+          moduleGraphReader: unloadableReader({
+            jsrDistTags: [{
+              importer: "",
+              specifier: "jsr:@std/assert@latest",
+              tag: "latest",
+            }],
+            unloadablePackageImports: [COMPARATOR_IMPORT],
+          }),
+        }),
+      UserError,
+    );
+    assertStringIncludes(error.message, "JSR has no dist-tags");
+  });
+});
+
+Deno.test("resolveExtensionFiles: a lenient read does not refuse a range Deno cannot load", async () => {
+  await withTempRepo(async (dir) => {
+    const model = join(dir, "extensions", "models", "m.ts");
+    await Deno.writeTextFile(model, "export const m = 1;\n");
+    const result = await resolveExtensionFiles({
+      repoDir: dir,
+      manifestPath: await writeModelManifest(dir, ["m.ts"]),
+      repoContext: stubRepoContext,
+      logger,
+      moduleGraphReader: unloadableReader({
+        unloadablePackageImports: [COMPARATOR_IMPORT],
+      }),
+      lenientSources: true,
+    });
+    assertEquals(result.allModelFiles, [model]);
+  });
+});

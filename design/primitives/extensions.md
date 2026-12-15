@@ -1272,6 +1272,15 @@ extension loader, which never calls it, is unchanged.
   import-map target from the graph (`jsrDistTag` in `specifier.ts`) and
   refuses one naming a tag before bundling, with the fix: drop the tag (an
   unpinned `jsr:` import ships pinned exact) or pin a version.
+- **Ranges Deno cannot load.** In an `npm:` or `jsr:` specifier Deno loads an
+  exact version, a caret, a tilde or an x-range, but not a comparator
+  (`>=1.0.0 <2`), hyphen or `||` range: `deno info` records the target module
+  with an error. Push reads that error for every local import, value and
+  type-only alike (`unloadablePackageImportsOf` in the graph reader), and
+  refuses before bundling, naming the import with its target decoded and the
+  forms Deno accepts. Without it, a value import fails in the bundler on the
+  percent-encoded target, and a type-only import, which the bundler erases,
+  reaches pinning and is told to commit a lock that Deno would never write.
 - **deno.json beside package.json.** A Deno config wins, and the graph read
   that names the bundle's versions also reads `node_modules/` when Deno does,
   so a bare import that resolves to an installed copy ships, bundles and is

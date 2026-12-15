@@ -81,7 +81,10 @@ import {
   ancestorNodeModulesRefusal,
   nodeModulesAboveBoundary,
 } from "../domain/extensions/dependency_resolution/ancestor_config.ts";
-import type { DistTaggedJsrImport } from "../domain/extensions/extension_source_graph.ts";
+import type {
+  DistTaggedJsrImport,
+  UnloadablePackageImport,
+} from "../domain/extensions/extension_source_graph.ts";
 import type {
   ResolvedBareImport,
   StaleInstalledImport,
@@ -1266,6 +1269,7 @@ export async function resolveExtensionFiles(
       bareImports: sources.bareImports,
       nodeModulesPackageDirs: sources.nodeModulesPackageDirs,
       jsrDistTags: sources.jsrDistTags,
+      unloadablePackageImports: sources.unloadablePackageImports,
     });
   }
   const ignoredMemberLock = await ignoredMemberLockPath(project);
@@ -1343,7 +1347,8 @@ export async function resolveExtensionFiles(
 /**
  * refuses what Deno would take from above swamp's boundary: an ancestor config,
  * an ancestor workspace root, a node_modules above the repository; also a JSR
- * dist-tag, with the fix instead of the bundler's error
+ * dist-tag or a range Deno cannot load, with the fix instead of the bundler's
+ * error
  */
 async function refuseInputsFromAbove(options: {
   project: ExtensionProject;
@@ -1351,6 +1356,7 @@ async function refuseInputsFromAbove(options: {
   bareImports: readonly ResolvedBareImport[];
   nodeModulesPackageDirs: readonly string[];
   jsrDistTags: readonly DistTaggedJsrImport[];
+  unloadablePackageImports: readonly UnloadablePackageImport[];
 }): Promise<void> {
   const unresolved = options.bareImports
     .filter((b) => b.target === undefined && b.installedFile === undefined)
@@ -1394,6 +1400,24 @@ async function refuseInputsFromAbove(options: {
           `version, and push ships it pinned exact), or pin a version.`,
       ),
       options.jsrDistTags.map((j) => j.importer),
+    );
+  }
+  if (options.unloadablePackageImports.length > 0) {
+    const lines = options.unloadablePackageImports.map((u) =>
+      `  ${u.specifier}${
+        u.specifier === u.target ? "" : ` (${u.target})`
+      }, imported from ${u.importer}: ${u.reason}`
+    );
+    throw markErrorPaths(
+      new UserError(
+        `Deno cannot load these imports, so push cannot bundle them:\n` +
+          `${lines.join("\n")}\n` +
+          `An npm: or jsr: version must be an exact version (1.2.3), a ` +
+          `caret (^1.2.3), a tilde (~1.2.3) or an x-range (1.x); Deno does ` +
+          `not load a comparator (>=1.0.0, <2), hyphen (1.0.0 - 2.0.0) or ` +
+          `|| range. Rewrite the version in one of those forms.`,
+      ),
+      [...new Set(options.unloadablePackageImports.map((u) => u.importer))],
     );
   }
 }
@@ -1441,6 +1465,7 @@ interface ResolvedSourceModules {
   graphDependencies: GraphDependencies;
   nodeModulesPackageDirs: string[];
   jsrDistTags: DistTaggedJsrImport[];
+  unloadablePackageImports: UnloadablePackageImport[];
 }
 
 async function realPathOr(path: string): Promise<string> {
@@ -1659,6 +1684,8 @@ async function resolveSourceModules(options: {
   const jsrDistTags = (graph.jsrDistTags ?? []).filter((j) =>
     !outside.has(j.importer)
   );
+  const unloadablePackageImports = (graph.unloadablePackageImports ?? [])
+    .filter((u) => !outside.has(u.importer));
   if (options.lenient) {
     return {
       missing: graph.missing.filter((m) => !outside.has(m.path)),
@@ -1671,6 +1698,7 @@ async function resolveSourceModules(options: {
       graphDependencies,
       nodeModulesPackageDirs,
       jsrDistTags,
+      unloadablePackageImports,
     };
   }
   const staleInstalls = (graph.staleInstalls ?? []).filter((s) =>
@@ -1710,6 +1738,7 @@ async function resolveSourceModules(options: {
     graphDependencies,
     nodeModulesPackageDirs,
     jsrDistTags,
+    unloadablePackageImports,
   };
 }
 

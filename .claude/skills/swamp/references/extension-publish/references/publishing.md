@@ -630,6 +630,7 @@ never ships.
 | `package.json` + `node_modules/`                             | the installed version                                                            |
 | `deno.json` + `package.json`                                 | the installed copy: one graph read, so bundle, shipped specifier and audit agree |
 | JSR dist-tag (`jsr:@std/assert@latest`)                      | refused before bundling: JSR has no dist-tags; drop the tag or pin a version     |
+| range Deno cannot load (`npm:ms@>=1.0.0`, `^1 \|\| ^2`)      | refused before bundling; use an exact, caret, tilde or x-range version           |
 | URL import, git, `package.json` `file:`/`link:`/`workspace:` | as today; the bundle inlines it and the record lists it under `unaudited`        |
 
 - **Locks.** A non-exact spec costs the `loose-specifier` point only when no
