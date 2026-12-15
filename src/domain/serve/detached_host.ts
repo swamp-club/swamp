@@ -23,8 +23,7 @@ import type { HostVerdict } from "./attached_start.ts";
 export const DETACHED_START_WAIT_MS = 30_000;
 
 export interface LaunchWaitInput {
-  /** hostVerdict of this poll, with .host-lock already probed when it asked */
-  /** a launch wait never asks for a restart, so it is never given one */
+  /** hostVerdict of this poll, with .host-lock already probed; a launch wait never asks for a restart */
   readonly host: Exclude<HostVerdict, { kind: "probe-lock" | "restart" }>;
   readonly launchedExited: boolean;
   /** since the launcher started the process */

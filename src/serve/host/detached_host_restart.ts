@@ -63,17 +63,16 @@ export interface DetachedHostRestartDeps {
   ) => Promise<DetachedStartOutcome>;
 }
 
-/**
- * restarts a live detached host with the new binary and the environment it
- * kept; everything that could stop the restart is checked before the stop
- */
+/** the preconditions are checked before the stop, so a refusal leaves the host running */
 export async function restartDetachedHost(
   deps: DetachedHostRestartDeps,
 ): Promise<DaemonRestartOutcome> {
   const record = await deps.readHostRecord();
+  // a host draining for someone's stop stays stopped
   if (
     record.kind !== "found" || record.liveness !== "live" ||
-    record.record.startedBy !== "detached"
+    record.record.startedBy !== "detached" ||
+    record.record.state !== "listening"
   ) {
     return "not_running";
   }

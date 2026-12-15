@@ -54,7 +54,6 @@ export type HostLossVerdict =
     readonly detail: string | null;
   };
 
-/** what an owner does once the host it followed is no longer live */
 export function hostLossVerdict(input: HostLossInput): HostLossVerdict {
   const { record } = input;
   if (record.kind === "absent") {

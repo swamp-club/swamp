@@ -555,7 +555,9 @@ after its own stop, without waiting on its own restart.
 and the detached host. Its target fires on a live record that says `startedBy:
 detached`, not on the gate: a background update runs under cron, systemd or
 launchd without the gate variable, and only a gated host writes a record. It
-writes a stop request whose reason is `restart`, then makes a detached start
+leaves a host that is still starting, or draining for someone's
+`swamp serve host stop`, as it is. Otherwise it writes a stop request whose
+reason is `restart`, then makes a detached start
 with the binary path captured before the update swapped it. Owners wait
 through it, as [When the host dies](#when-the-host-dies) describes, and
 `.host-lock` settles the update and an owner both starting a host.

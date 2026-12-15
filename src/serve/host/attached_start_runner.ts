@@ -299,10 +299,11 @@ async function* attachAndFollow(
         ? { kind: "log", line: entry.line }
         : { kind: "log-skipped", count: entry.count };
     }
+    const hostRecord = await deps.readHostRecord();
     const verdict = followVerdict({
       record: readOrUndefined(await deps.repository.findByName(name)),
       status: await deps.readStatus(name),
-      hostLive: isLive(await deps.readHostRecord()),
+      hostLive: isLive(hostRecord),
       mine: held.mine!,
       readyBefore,
       freshAfter,
@@ -324,7 +325,7 @@ async function* attachAndFollow(
     if (verdict.kind === "host-gone") {
       // the next host may report before this owner sees it back; the old one's last report came before the loss
       const lostAt = deps.now().toISOString();
-      yield* awaitHost(deps, held, name);
+      yield* awaitHost(deps, held, name, hostRecord);
       freshAfter = lostAt;
       shown = null;
       continue;
@@ -338,11 +339,15 @@ async function* awaitHost(
   deps: AttachedStartDeps,
   held: Held,
   name: string,
+  lost: HostRecordView,
 ): AsyncGenerator<AttachedStartEvent> {
   let downSince: number | null = null;
   let announced: string | null = null;
+  // judged from the record that showed the loss, so a death another owner restarted still counts here
+  let next: HostRecordView | null = lost;
   while (true) {
-    const record = await deps.readHostRecord();
+    const record = next ?? await deps.readHostRecord();
+    next = null;
     const now = deps.now().getTime();
     const down = record.kind !== "found" || record.liveness !== "live";
     downSince = down ? downSince ?? now : null;

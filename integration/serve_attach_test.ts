@@ -789,7 +789,6 @@ Deno.test("serve attach: with no host, a bare key and an empty or missing key fi
 
 const NO_SIGNALS = { onStop: () => () => {}, onReload: () => () => {} };
 
-/** the real stop-and-wait over the fixture's state folder */
 function stopHost(f: Fixture) {
   const readRecord = () => readHostStatusRecord(f.stateDir, probeHostProcess);
   return (reason: "stop" | "restart") =>

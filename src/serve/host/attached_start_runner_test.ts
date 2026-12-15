@@ -922,6 +922,41 @@ Deno.test("runAttachedStart: an owner restarts a detached host that died once, a
   assertEquals(world.released, 1);
 });
 
+Deno.test("runAttachedStart: a death another owner restarted still counts, so a second one within 10 minutes exits rather than restarting again", async () => {
+  const world = new World();
+  world.host = hostRecord("live");
+  followThen(world, [
+    (w) => w.host = hostRecord("stale"),
+    (w) => w.status = w.statusAt("ready"),
+    (w) => w.host = hostRecord("stale", { pid: 8 }),
+  ]);
+  const deps = world.deps();
+  let reads = 0;
+  const error = await assertRejects(async () => {
+    for await (
+      const _ of runAttachedStart(FOLDER, {
+        ...deps,
+        readHostRecord: async () => {
+          const record = await deps.readHostRecord();
+          // another owner's restart lands right after this owner's follow loop saw the death
+          if (
+            record.kind === "found" && record.liveness === "stale" &&
+            reads++ === 0
+          ) {
+            world.host = hostRecord("live", { pid: 8 });
+          }
+          return record;
+        },
+      })
+    ) {
+      // drain
+    }
+  }, UserError);
+  assertEquals(world.launches, 0);
+  assertStringIncludes(error.message, "died again within 10 minutes");
+  assertEquals(world.released, 1);
+});
+
 Deno.test("runAttachedStart: an owner waits 30 s for a daemon-run host to come back, then exits naming swamp serve host daemon status", async () => {
   const world = new World();
   world.host = hostRecord("live", { startedBy: "daemon" });

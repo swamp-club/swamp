@@ -107,11 +107,22 @@ Deno.test("restartDetachedHost: a variable the launcher's allowlist refuses neve
   assertEquals("NODE_OPTIONS" in fake.startedWith[0], false);
 });
 
-Deno.test("restartDetachedHost: no host, a stopped one, or one a daemon or a terminal runs is not_running, and nothing is stopped", async () => {
+function draining(
+  state: "starting" | "stopping",
+  stopReason?: "stop",
+): HostRecordView {
+  const host = live();
+  if (host.kind !== "found") throw new Error("unreachable");
+  return { ...host, record: { ...host.record, state, stopReason } };
+}
+
+Deno.test("restartDetachedHost: no host, a stopped one, one still starting or draining for a stop, or one a daemon or a terminal runs is not_running, and nothing is stopped", async () => {
   for (
     const record of [
       { kind: "absent" } as HostRecordView,
       { ...live(), liveness: "stale" } as HostRecordView,
+      draining("stopping", "stop"),
+      draining("starting"),
       live("daemon"),
       live("foreground"),
     ]
