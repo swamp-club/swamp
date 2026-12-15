@@ -24,6 +24,7 @@ import {
   type FollowVerdict,
   followVerdict,
   type HostRecordView,
+  type HostVerdict,
   hostVerdict,
   type ObservedWorkspace,
   stopVerdict,
@@ -59,6 +60,7 @@ export interface AttachedStartDeps {
   readonly startDetachedHost: () => Promise<DetachedStartOutcome>;
   /** where a detached host's stdout and stderr go */
   readonly hostLogPath: string;
+  readonly readHostLogTail: () => Promise<readonly string[]>;
   /** host-root's folder by its real path; null when none is recorded */
   readonly rootFolder: () => Promise<string | null>;
   readonly realPath: (path: string) => Promise<string>;
@@ -327,12 +329,26 @@ async function* findHost(
         continue;
       case "start": {
         // the host it started listened and is already gone
-        if (launched) throw hostStartFailed("exited", [], deps.hostLogPath);
+        if (launched) {
+          throw hostStartFailed(
+            "gone",
+            await deps.readHostLogTail(),
+            deps.hostLogPath,
+          );
+        }
         launched = true;
         yield { kind: "starting-host", logPath: deps.hostLogPath };
         const outcome = await deps.startDetachedHost();
         if (outcome.kind === "refuse") {
           throw hostRefusal(outcome.why, outcome.detail, deps.stateDir);
+        }
+        if (outcome.kind === "unstarted") {
+          throw markErrorPaths(
+            new UserError(
+              `The serve host could not be started in the background: ${outcome.reason}. Run swamp serve host to start one, then run swamp serve again.`,
+            ),
+            [deps.hostLogPath],
+          );
         }
         if (outcome.kind === "fail") {
           throw hostStartFailed(outcome.why, outcome.logTail, deps.hostLogPath);
@@ -480,26 +496,30 @@ const HOST_STOP_HELP =
   "Stop it from its own terminal with Ctrl-C, with swamp serve host daemon disable if a daemon runs it, or with swamp serve host stop, then start it again with this swamp";
 
 function hostStartFailed(
-  why: "exited" | "timeout",
+  why: "exited" | "timeout" | "gone",
   logTail: readonly string[],
   logPath: string,
 ): UserError {
   const what = why === "exited"
-    ? "exited before it listened"
-    : `did not listen within ${DETACHED_START_WAIT_MS / 1000} s`;
+    ? "exited before it listened."
+    : why === "gone"
+    ? "listened, then stopped before this workspace could attach."
+    : `did not listen within ${
+      DETACHED_START_WAIT_MS / 1000
+    } s. It may still be starting: check it with swamp serve host status, and stop it with swamp serve host stop.`;
   const tail = logTail.length === 0
-    ? ` Its log ${logPath} has nothing to show.`
+    ? ` Its log ${logPath} is empty or missing; a missing log means its log relay could not create it.`
     : ` The end of its log, ${logPath}:\n${
       logTail.map((line) => `  ${line}`).join("\n")
     }`;
   return markErrorPaths(
-    new UserError(`The serve host started in the background ${what}.${tail}`),
+    new UserError(`The serve host started in the background ${what}${tail}`),
     [logPath],
   );
 }
 
 function hostRefusal(
-  why: "pid-one" | "old" | "stopping" | "still-starting" | "unreadable",
+  why: Extract<HostVerdict, { kind: "refuse" }>["why"],
   detail: string | null,
   stateDir: string,
 ): UserError {

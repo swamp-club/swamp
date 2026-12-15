@@ -25,7 +25,6 @@ export const DETACHED_START_WAIT_MS = 30_000;
 export interface LaunchWaitInput {
   /** hostVerdict of this poll, with .host-lock already probed when it asked */
   readonly host: Exclude<HostVerdict, { kind: "probe-lock" }>;
-  /** the process the launcher started has exited */
   readonly launchedExited: boolean;
   /** since the launcher started the process */
   readonly elapsedMs: number;

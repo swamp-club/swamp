@@ -19,6 +19,7 @@
 
 import {
   type HostRecordView,
+  type HostVerdict,
   hostVerdict,
 } from "../../domain/serve/attached_start.ts";
 import { launchWaitVerdict } from "../../domain/serve/detached_host.ts";
@@ -35,16 +36,9 @@ export interface LaunchedHost {
 
 export type DetachedStartOutcome =
   | { readonly kind: "listening" }
-  | {
-    readonly kind: "refuse";
-    readonly why:
-      | "pid-one"
-      | "old"
-      | "stopping"
-      | "still-starting"
-      | "unreadable";
-    readonly detail: string | null;
-  }
+  | Extract<HostVerdict, { kind: "refuse" }>
+  /** the process could not be started at all */
+  | { readonly kind: "unstarted"; readonly reason: string }
   | {
     readonly kind: "fail";
     readonly why: "exited" | "timeout";
@@ -68,7 +62,15 @@ export interface DetachedHostLauncherDeps {
 export async function startDetachedHost(
   deps: DetachedHostLauncherDeps,
 ): Promise<DetachedStartOutcome> {
-  const launched = deps.launch();
+  let launched: LaunchedHost;
+  try {
+    launched = deps.launch();
+  } catch (error) {
+    return {
+      kind: "unstarted",
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
   const started = deps.now().getTime();
   let heldSince: number | null = null;
   while (true) {
@@ -106,7 +108,7 @@ export async function startDetachedHost(
       case "attach":
         return { kind: "listening" };
       case "refuse":
-        return { kind: "refuse", why: verdict.why, detail: verdict.detail };
+        return verdict;
       case "fail":
         return {
           kind: "fail",

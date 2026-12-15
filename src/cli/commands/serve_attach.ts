@@ -254,6 +254,7 @@ export function createAttachDeps(options: {
         signal,
       }),
     hostLogPath,
+    readHostLogTail: () => readLogTail(hostLogPath),
     rootFolder: async () => {
       const folder = await recordedRootFolder(stateDir);
       if (folder === null) return null;

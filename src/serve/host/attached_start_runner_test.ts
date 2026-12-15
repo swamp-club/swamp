@@ -85,6 +85,7 @@ class World {
     return { kind: "listening" };
   };
   launches = 0;
+  logTail: string[] = [];
   readonly abort = new AbortController();
   /** runs at each sleep, as time passes */
   tick: (world: World) => void = () => {};
@@ -128,6 +129,7 @@ class World {
         return Promise.resolve(this.launch(this));
       },
       hostLogPath: "/state/logs/host.log",
+      readHostLogTail: () => Promise.resolve(this.logTail),
       rootFolder: () => Promise.resolve(this.rootFolder),
       realPath: (path) => Promise.resolve(path),
       importRepo: (path) => {
@@ -307,13 +309,39 @@ Deno.test("runAttachedStart: a detached start that finds an old host is refused 
   assertStringIncludes(error.message, "writes no host record");
 });
 
-Deno.test("runAttachedStart: a host that listened and is gone again is not started a second time", async () => {
+Deno.test("runAttachedStart: a host that listened and is gone again is not started a second time, and the end of its log is shown", async () => {
   const world = new World();
   world.host = { kind: "absent" };
   world.launch = () => ({ kind: "listening" });
+  world.logTail = ["panic: out of memory"];
   const error = await assertRejects(() => run(world), UserError);
-  assertStringIncludes(error.message, "exited before it listened");
+  assertStringIncludes(
+    error.message,
+    "listened, then stopped before this workspace could attach",
+  );
+  assertStringIncludes(error.message, "  panic: out of memory");
   assertEquals(world.launches, 1);
+});
+
+Deno.test("runAttachedStart: a host process that cannot be started at all is refused with the reason, naming swamp serve host", async () => {
+  const world = new World();
+  world.host = { kind: "absent" };
+  world.launch = () => ({ kind: "unstarted", reason: "conhost.exe not found" });
+  const error = await assertRejects(() => run(world), UserError);
+  assertStringIncludes(error.message, "conhost.exe not found");
+  assertStringIncludes(error.message, "swamp serve host");
+  assertEquals(world.imports, 0);
+});
+
+Deno.test("runAttachedStart: a timed-out start says the host may still be starting and how to stop it; an empty log says so", async () => {
+  const world = new World();
+  world.host = { kind: "absent" };
+  world.launch = () => ({ kind: "fail", why: "timeout", logTail: [] });
+  const error = await assertRejects(() => run(world), UserError);
+  assertStringIncludes(error.message, "may still be starting");
+  assertStringIncludes(error.message, "swamp serve host status");
+  assertStringIncludes(error.message, "swamp serve host stop");
+  assertStringIncludes(error.message, "is empty or missing");
 });
 
 Deno.test("runAttachedStart: Ctrl-C while the host starts leaves it running and stops with nothing to unwind", async () => {

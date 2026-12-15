@@ -812,7 +812,11 @@ From item 3 of this plan, behind the gate, the detached start
   which reads a lost race from the lock and the record, never the exit code.
   On a failure it prints the end of `logs/host.log`.
 - The environment is `detachedHostEnv` in `src/serve/host/detached_host_env.ts`.
-  It sets `SWAMP_SERVE_HOST_STARTED_BY=detached`, which the record reports.
+  Beside the list in [Starting a detached host](#starting-a-detached-host), it
+  passes the proxy and CA settings (`HTTPS_PROXY`, `SSL_CERT_FILE`,
+  `SWAMP_CA_CERT` and the like), which hold no cloud credentials and which the
+  host and `host-root` need to reach swamp-club. It sets
+  `SWAMP_SERVE_HOST_STARTED_BY=detached`, which the record reports.
 - A child's stdio cannot be pointed at a file, so the launcher
   (`launchDetachedHost` in `src/serve/detached_host_process.ts`) starts a log
   relay, a `main.ts` fast path like the telemetry sender's

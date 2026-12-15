@@ -255,7 +255,6 @@ async function fixture(): Promise<Fixture> {
 }
 
 interface LaunchedHostProcess extends LaunchedHost {
-  /** why the host exited, once it has */
   readonly exitedWith: () => unknown;
   stop(): Promise<void>;
 }

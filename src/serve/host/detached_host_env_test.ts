@@ -111,6 +111,29 @@ Deno.test("detachedHostEnv: on Windows passes what a process needs to start, mat
   assertEquals(env.AZURE_CLIENT_SECRET, undefined);
 });
 
+Deno.test("detachedHostEnv: passes proxy and CA settings, which the host needs to reach swamp-club and which hold no cloud credentials", () => {
+  const env = detachedHostEnv({
+    HTTPS_PROXY: "http://proxy:3128",
+    https_proxy: "http://proxy:3128",
+    NO_PROXY: "localhost",
+    SSL_CERT_FILE: "/etc/corp-ca.pem",
+    DENO_CERT: "/etc/corp-ca.pem",
+    SWAMP_CA_CERT: "/etc/corp-ca.pem",
+  }, { os: "linux", ...dirs });
+  for (
+    const name of [
+      "HTTPS_PROXY",
+      "https_proxy",
+      "NO_PROXY",
+      "SSL_CERT_FILE",
+      "DENO_CERT",
+      "SWAMP_CA_CERT",
+    ]
+  ) {
+    assertEquals(typeof env[name], "string", name);
+  }
+});
+
 Deno.test("detachedHostEnv: matches names with case on POSIX, where Path is not PATH", () => {
   const env = detachedHostEnv({ Path: "/usr/bin" }, { os: "linux", ...dirs });
   assertEquals(env.Path, undefined);

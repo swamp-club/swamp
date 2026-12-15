@@ -123,6 +123,20 @@ Deno.test("startDetachedHost: a race winner that crashes before listening fails 
   assertEquals(outcome.kind, "fail");
 });
 
+Deno.test("startDetachedHost: a process that cannot be started is reported with its reason, not thrown", async () => {
+  const f = fakeLaunch([{ record: { kind: "absent" } }]);
+  const deps = {
+    ...f.deps,
+    launch: () => {
+      throw new Deno.errors.NotFound("conhost.exe");
+    },
+  };
+  assertEquals(await startDetachedHost(deps), {
+    kind: "unstarted",
+    reason: "conhost.exe",
+  });
+});
+
 Deno.test("startDetachedHost: a host that never listens times out at 30 s", async () => {
   const f = fakeLaunch([{ record: live("starting") }]);
   const outcome = await startDetachedHost(f.deps);

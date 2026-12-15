@@ -65,7 +65,6 @@ export type HostVerdict =
   }
   /** probe .host-lock and read again */
   | { readonly kind: "probe-lock" }
-  /** no host runs: start one detached */
   | { readonly kind: "start" }
   | { readonly kind: "wait"; readonly why: "starting" | "no-record-yet" }
   | {

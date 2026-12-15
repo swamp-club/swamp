@@ -70,8 +70,8 @@ running host instead of on its own port: it registers the repo as a workspace
 follows the workspace's log until Ctrl-C, which stops the workspace.
 
 - With no host running, `swamp serve` starts one in the background and keeps it
-  running after Ctrl-C, until `swamp serve host stop`. Its output goes to
-  `<data dir>/host/logs/host.log`; a start that fails prints the end of that
+  running after Ctrl-C, until you run `swamp serve host stop`. Its output goes
+  to `<data dir>/host/logs/host.log`; a start that fails prints the end of that
   log. In a container where swamp is PID 1 it refuses instead: make
   `swamp serve host` the entrypoint.
 - Serve flags, serve environment variables and the listener keys of

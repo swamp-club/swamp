@@ -35,6 +35,23 @@ const PASSED_NAMES: readonly string[] = [
   "TEMP",
 ];
 
+/** outbound network trust, which the host and host-root need to reach swamp-club */
+const NETWORK_NAMES: readonly string[] = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "all_proxy",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "DENO_CERT",
+  "DENO_TLS_CA_STORE",
+  "SWAMP_CA_CERT",
+];
+
 /** what CreateProcess, Winsock and the user's folders need on Windows */
 const WINDOWS_NAMES: readonly string[] = [
   "SYSTEMROOT",
@@ -65,9 +82,11 @@ export function detachedHostEnv(
   options: DetachedHostEnvOptions,
 ): Record<string, string> {
   const windows = options.os === "windows";
-  const allowed = new Set(
-    windows ? [...PASSED_NAMES, ...WINDOWS_NAMES] : PASSED_NAMES,
-  );
+  const allowed = new Set([
+    ...PASSED_NAMES,
+    ...NETWORK_NAMES,
+    ...(windows ? WINDOWS_NAMES : []),
+  ]);
   const env: Record<string, string> = {};
   for (const [name, value] of Object.entries(shellEnv)) {
     // Windows reads variable names without case
