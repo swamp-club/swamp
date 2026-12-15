@@ -70,7 +70,7 @@ import {
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { initializeTestRepo } from "./test_helpers.ts";
 import { collect } from "../src/libswamp/testing.ts";
-import type { WorkflowRun } from "../src/domain/workflows/workflow_run.ts";
+import { WorkflowRun } from "../src/domain/workflows/workflow_run.ts";
 import { YamlEvaluatedWorkflowRepository } from "../src/infrastructure/persistence/yaml_evaluated_workflow_repository.ts";
 
 await initializeLogging({});
@@ -1123,9 +1123,24 @@ Deno.test("load at delivery (probe): a workflow step reads its vault before taki
             datastoreConfig,
             lockHook,
           );
+          const runRepo = new Proxy(deps.runRepo, {
+            get(target, prop, receiver) {
+              const value = Reflect.get(target, prop, receiver);
+              if (prop !== "save" || typeof value !== "function") return value;
+              return async (...args: unknown[]) => {
+                const run = args.find((a) => a instanceof WorkflowRun) as
+                  | WorkflowRun
+                  | undefined;
+                const status = run?.jobs[0]?.steps[0]?.status;
+                const saved = await value.apply(target, args);
+                events.push(`save ${status}`);
+                return saved;
+              };
+            },
+          });
           const service = deps.createExecutionService(
             deps.workflowRepo,
-            deps.runRepo,
+            runRepo,
             deps.repoDir,
             deps.catalogStore,
           );
@@ -1142,7 +1157,15 @@ Deno.test("load at delivery (probe): a workflow step reads its vault before taki
         );
         assertEquals(deliveries.length, 1);
         assertEquals(deliveries[0].globalArgs.token, "s3cret-value");
-        assertEquals(events, ["get token", "lock", "release"]);
+        // the step's start is recorded before its vault read, which comes
+        // before its lock
+        assertEquals(events.slice(0, events.indexOf("release") + 1), [
+          "save pending",
+          "save running",
+          "get token",
+          "lock",
+          "release",
+        ]);
 
         events.length = 0;
         assertEquals(
@@ -1150,7 +1173,8 @@ Deno.test("load at delivery (probe): a workflow step reads its vault before taki
           "failed",
         );
         assertEquals(deliveries.length, 1);
-        assertEquals(events, ["get absent"]);
+        assertEquals(events.includes("lock"), false);
+        assertEquals(events.filter((e) => e.startsWith("get")), ["get absent"]);
         assertEquals(vault.getOperationsByMethod("get").length, 2);
       } finally {
         modelRegistry.invalidateType(typeName);

@@ -1151,8 +1151,8 @@ export interface StepExecutionContext {
 export interface StepExecutor {
   execute(step: Step, ctx: StepExecutionContext): Promise<unknown>;
   /**
-   * awaits ctx.startRecorded itself, after sending its lock request and before
-   * any side effect; any other executor gets the start awaited before it runs
+   * awaits ctx.startRecorded itself, before any side effect (a vault read
+   * included); any other executor gets the start awaited before it runs
    */
   readonly awaitsStartRecorded?: boolean;
 }
@@ -2634,11 +2634,10 @@ export class DefaultStepExecutor implements StepExecutor {
       evaluatedDefinition.getMethodArguments(task.methodName),
     ) as Record<string, unknown>;
 
-    // vault secrets become sentinels the secretBag maps to values; the
-    // expression context lets dynamic vault.get() arguments be CEL-evaluated;
-    // scoped to the step's method, as every delivery's runtime pass is. Run
-    // before the step's lock, so a vault probe never extends the lock's hold.
+    // a vault read is a side effect, so it waits for the recorded start; it
+    // runs before the lock so a probe never extends the lock's hold
     ctx.signal.throwIfAborted();
+    await ctx.startRecorded?.();
     let runtimeResult: Awaited<
       ReturnType<
         ExpressionEvaluationService["resolveRuntimeExpressionsInDefinition"]
@@ -2718,9 +2717,6 @@ export class DefaultStepExecutor implements StepExecutor {
       // a step queued on a sibling's lock must not start its side effect once
       // the run is cancelled; inside the try so the finally still releases
       ctx.signal.throwIfAborted();
-      // the start was saved while the lock was requested; the method runs only
-      // once it is recorded, and an unrecorded one releases the lock here
-      await ctx.startRecorded?.();
       if (this.stepLockHook) {
         // removed or replaced between its lookup and this lock; by name first,
         // which reads one file, by id only when that misses
@@ -3695,7 +3691,7 @@ export class WorkflowExecutionService {
   /**
    * a step's start save, by run, job, step and forEach iteration: the step
    * makes the entry as it starts, the run's event loop gives it the save, and
-   * the step awaits it before its method, after sending its lock request
+   * the step awaits it before its vault reads and lock request
    */
   readonly #pendingStarts = new Map<string, PendingStart>();
   /** runs whose event loop has ended: a start made now is never saved */
@@ -7247,7 +7243,7 @@ export class WorkflowExecutionService {
       startDelivered = true;
 
       const task = step.task.data;
-      // a behavior's step awaits its start after sending its lock request
+      // a behavior's step awaits its start itself, before its vault reads
       if (task.type !== "model_method") {
         await this.#awaitStart(run.id, job.name, stepName, forEachIndex);
       }
@@ -9452,7 +9448,7 @@ export class WorkflowExecutionService {
     const saved = new Promise<void>((r) => {
       resolve = (save) => r(save);
     });
-    // the step awaits it once its lock request returns, maybe after it fails
+    // the step awaits it before its vault reads, unless it fails before then
     saved.catch(() => {});
     const entry: PendingStart = {
       workflowId: run.workflowId,
@@ -9506,8 +9502,8 @@ export class WorkflowExecutionService {
 
   /**
    * yields a step start once a save holding it landed, asking for the step's
-   * next event meanwhile so its lock request overlaps the save; each save is
-   * awaited before the next event, and a failed one stops the run here
+   * next event meanwhile so the step's evaluation overlaps the save; each save
+   * is awaited before the next event, and a failed one stops the run here
    */
   async *#savingStarts(
     events: AsyncIterable<WorkflowExecutionEvent>,

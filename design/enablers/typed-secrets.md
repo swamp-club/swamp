@@ -367,14 +367,17 @@ guard `vault.get('prod', 'MISSING') != null`. An existence check keeps it.
      today. This probe registers the value with the run's `SecretRedactor` and
      hands it to the reference's first load (the probe hand-off). The value is
      held in the run's `SecretBagRegistry` outside every entry, in process
-     memory only, never in CEL, a bag entry or a record. The first load takes
-     it (one-shot), authorizes the read again under the delivering step's
-     `RunVaultAccess` and records the load's audit entry, with no provider
-     call. A step discards any value still held when it ends, so a reference
-     that was checked but never delivered keeps nothing. A workflow step runs
-     this check before it takes its behavior's datastore lock, so a probe never
-     extends the lock's hold, and a value it delivers may predate the lock
-     wait.
+     memory only, never in CEL, a bag entry or a record. The first load of the
+     reference anywhere in the run tree takes it (one-shot), authorizes the
+     read again under the delivering step's `RunVaultAccess` and records the
+     load's audit entry, with no provider call. When a workflow step or a direct
+     method run ends it discards every value still held in its registry, a
+     parallel step's included, which then reads the vault as before; on other
+     paths (`context.runModel`, validation) a value lives no longer than that
+     run's registry. A workflow step records its start, then runs this check
+     before it takes its behavior's datastore lock, so a probe never extends
+     the lock's hold. A delivered value can therefore predate the lock wait, or
+     a parallel step's delivery that took it first.
 
   Only a positive answer is cached, for the run and per reference, on the run's
   `SecretBagRegistry`: a child workflow shares it, while a resume and
@@ -393,9 +396,10 @@ for this check. Read counts in exit criteria and tests count loads unless they
 say otherwise. A reference costs at most one probe per run, and none on a
 provider with `has`. A refusal before delivery makes zero loads, though a probe
 may already have run. The probe hand-off lets a provider without `has` serve
-its first delivery with the probe's read, so one delivery costs one provider
-read either way; later deliveries in the run (another step, a retry) read
-again. A load served by the hand-off is still counted and audited as a load.
+its first delivery with the probe's read, so a lone delivery costs one
+provider read either way; later deliveries in the run (another step, a retry)
+read again, and parallel steps may read again when a sibling's end discards
+the held value. A load served by the hand-off is still counted and audited as a load.
 
 The check runs wherever a `vault.get` call is evaluated
 (`checkSecretReference`, from `resolveVaultExpressions`): the runtime pass that
