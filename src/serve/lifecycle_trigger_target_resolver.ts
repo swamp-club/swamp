@@ -21,7 +21,6 @@ import type { z } from "zod";
 import { matchSingleExpression } from "../domain/expressions/expression_scanner.ts";
 import { expressionRoots } from "../domain/expressions/swamp_namespaces.ts";
 import { ExpressionEvaluationService } from "../domain/expressions/expression_evaluation_service.ts";
-import type { LifecycleTrigger } from "../domain/models/lifecycle.ts";
 import type { ModelRegistry } from "../domain/models/model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
@@ -130,7 +129,7 @@ export function createTriggerTargetResolver(
           `name or a list of them.`,
       );
     }
-    const wanted = [...new Set(names as string[])];
+    const wanted = [...new Set((names as string[]).map((name) => name.trim()))];
     const found = await deps.findDefinitions(targetType, wanted);
     const foundNames = new Set(found.map((d) => d.name));
     return {
@@ -146,16 +145,15 @@ export function lifecycleTriggerTargetResolver(
   repoContext: Pick<RepositoryContext, "definitionRepo">,
   repoDir: string,
 ): ResolveTriggerTargets {
-  const evaluation = new ExpressionEvaluationService(
+  const pass = new ExpressionEvaluationService(
     repoContext.definitionRepo,
     repoDir,
-  );
+  ).passEvaluatorFor(undefined, {
+    location: "lifecycle trigger target",
+    secretResult: "refuse",
+  });
   return createTriggerTargetResolver({
-    evaluate: (cel, context) =>
-      evaluation.passEvaluatorFor(undefined, {
-        location: "lifecycle trigger target",
-        secretResult: "refuse",
-      }).evaluateAsync(cel, context),
+    evaluate: (cel, context) => pass.evaluateAsync(cel, context),
     globalArgumentsSchema: (type) => registry.get(type)?.globalArguments,
     findDefinitions: async (type, names) => {
       const modelType = ModelType.create(type);

@@ -214,7 +214,7 @@ const PINNED: readonly { site: string; row: string }[] = [
   },
   {
     "site":
-      'src/serve/lifecycle_trigger_target_resolver.ts: lifecycleTriggerTargetResolver -> evaluation.passEvaluatorFor(undefined,{location:"lifecycletriggertarget",secretResult:"refuse",}).evaluateAsync',
+      "src/serve/lifecycle_trigger_target_resolver.ts: lifecycleTriggerTargetResolver -> pass.evaluateAsync",
     "row": "pass",
   },
   {

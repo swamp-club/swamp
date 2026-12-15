@@ -228,3 +228,11 @@ Deno.test("trigger target: text that is not one expression is refused as target_
     );
   }
 });
+
+Deno.test("trigger target: a name is looked up without the spaces around it", async () => {
+  assertEquals((await resolve('${{ " change-a " }}')).result, {
+    kind: "targets",
+    targets: [{ id: "id-change-a", name: "change-a" }],
+    missing: [],
+  });
+});
