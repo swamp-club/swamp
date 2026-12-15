@@ -24,13 +24,21 @@ import {
   type V2IndexDamagePlan,
   type V2IndexDamageRepair,
 } from "../../domain/datastore/v2_index_damage.ts";
+import { join } from "@std/path";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 
+export interface V2SalvagedVersion extends V2DataNameKey {
+  version: number;
+  destination: string;
+}
+
 export interface V2IndexDamageRepairResult {
   repairs: V2IndexDamageRepair[];
   versionsRemoved: number;
+  /** copied aside with a manifest before removal, metadata unknown */
+  salvaged: V2SalvagedVersion[];
   markersMoved: number;
   unrepairable: V2DataNameKey[];
   cachedOnly: V2CachedOnlyVersion[];
@@ -66,6 +74,8 @@ export interface V2IndexDamageRepairOps {
 export interface RepairV2IndexDamageDeps {
   /** why this datastore cannot be checked, when it cannot */
   unsupported?: string;
+  /** where salvaged versions go, when salvage was asked for */
+  salvageDir?: string;
   scan: () => Promise<V2IndexDamagePlan>;
   /** why nothing may be written now (a running serve, unpushed writes, a migration or move), else undefined */
   writeRefusal: () => Promise<string | undefined>;
@@ -151,6 +161,7 @@ export async function* repairV2IndexDamage(
         ).values(),
       ];
       let versionsRemoved = 0;
+      const salvaged: V2SalvagedVersion[] = [];
       try {
         const { done, unchanged } = await deps.underModelLocks(
           models,
@@ -165,11 +176,16 @@ export async function* repairV2IndexDamage(
               const current = now.get(keyOfV2DataName(previewed));
               if (current === undefined) continue;
               const listed = new Set(previewed.removeVersions);
-              const repair = {
-                ...current,
-                removeVersions: current.removeVersions.filter((v) =>
+              const { salvageVersions = [], ...rest } = current;
+              const salvage = salvageVersions.filter((s) =>
+                listed.has(s.version)
+              );
+              const repair: V2IndexDamageRepair = {
+                ...rest,
+                removeVersions: rest.removeVersions.filter((v) =>
                   listed.has(v)
                 ),
+                ...(salvage.length > 0 ? { salvageVersions: salvage } : {}),
               };
               if (
                 repair.removeVersions.length === 0 &&
@@ -177,6 +193,21 @@ export async function* repairV2IndexDamage(
               ) continue;
               // counted first: a repair that fails may have removed them already
               versionsRemoved += repair.removeVersions.length;
+              for (const s of salvage) {
+                salvaged.push({
+                  modelType: repair.modelType,
+                  modelId: repair.modelId,
+                  dataName: repair.dataName,
+                  version: s.version,
+                  destination: join(
+                    deps.salvageDir ?? "",
+                    ...repair.modelType.split("/"),
+                    repair.modelId,
+                    repair.dataName,
+                    String(s.version),
+                  ),
+                });
+              }
               const latest = await ops.repair(repair);
               if (latest === repair.becomesLatest) done.push(repair);
               else {
@@ -195,6 +226,7 @@ export async function* repairV2IndexDamage(
           result: {
             repairs: done,
             versionsRemoved,
+            salvaged,
             markersMoved: done.filter((r) => r.latestFrom !== r.becomesLatest)
               .length,
             unrepairable: [...planned.unrepairable, ...unchanged],
@@ -202,19 +234,30 @@ export async function* repairV2IndexDamage(
           },
         };
       } catch (err) {
-        yield { kind: "error", error: failure(err, versionsRemoved) };
+        yield {
+          kind: "error",
+          error: failure(err, versionsRemoved, salvaged.length),
+        };
       }
     })(),
   );
 }
 
-function failure(err: unknown, versionsRemoved: number): SwampError {
+function failure(
+  err: unknown,
+  versionsRemoved: number,
+  versionsSalvaged: number,
+): SwampError {
   const message = err instanceof Error ? err.message : String(err);
   return {
     code: "v2_index_damage_repair_failed",
     message: `Could not repair the v2 index damage: ${message}. Up to ` +
       `${versionsRemoved} unreadable version(s) were removed before the ` +
-      `failure. Run 'swamp doctor datastores --repair' again to preview ` +
+      `failure${
+        versionsSalvaged > 0
+          ? `, each of up to ${versionsSalvaged} salvaged one only after its copy was written`
+          : ""
+      }. Run 'swamp doctor datastores --repair' again to preview ` +
       `what is left.`,
     cause: err instanceof Error ? err : undefined,
   };

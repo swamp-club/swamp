@@ -24,6 +24,7 @@ import {
   isCatalogFileName,
   isRepoLocalStreamSubdir,
   isRunLogFile,
+  SALVAGED_V2_DATA_DIR,
 } from "../../datastore/datastore_config.ts";
 
 export const V2_MOVED_KINDS = [
@@ -585,6 +586,7 @@ const LOCAL_ROOT_DIRS = [
   "cache",
   "start",
   "pre-v3-records",
+  SALVAGED_V2_DATA_DIR,
   "managed-config-lockfile-unpublished",
   "repos",
   "deno",

@@ -30,6 +30,7 @@ import {
   type V2DataNameView,
   V2DataNameViewBuilder,
   type V2IndexDamageRepair,
+  type V2SalvageVersion,
 } from "../../domain/datastore/v2_index_damage.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { assertContainedPath } from "./safe_path.ts";
@@ -74,7 +75,7 @@ export async function scanV2BucketIndex(
     // any local copy of a lost object counts, as migrate-v3's own refusal treats it: it is never deleted
     const cached = !present && parseV2DataPath(entry.relPath) !== undefined &&
       await options.readLocal?.(entry.relPath) != null;
-    builder.add(entry.relPath, present, cached);
+    builder.add(entry.relPath, present, cached, entry.sha256);
     if (entry.relPath.endsWith("/latest")) {
       markerSha.set(entry.relPath, entry.sha256);
     }
@@ -163,6 +164,124 @@ export async function readLocalMarker(
   }
 }
 
+/** one salvage run's directory name: UTC time without separators Windows refuses, and a suffix */
+export function v2SalvageRunName(now: Date): string {
+  const stamp = now.toISOString().replace(/\.\d{3}/, "").replace(/[-:]/g, "");
+  return `${stamp}-${crypto.randomUUID().slice(0, 8)}`;
+}
+
+export interface V2SalvageTarget {
+  /** this run's own directory under the repository's salvaged-v2-data */
+  readonly dir: string;
+  readonly datastore: { readonly type: string; readonly namespace?: string };
+}
+
+const sha256Hex = (bytes: Uint8Array) =>
+  createHash("sha256").update(bytes).digest("hex");
+
+async function writeDurably(path: string, bytes: Uint8Array): Promise<void> {
+  const file = await Deno.open(path, {
+    write: true,
+    create: true,
+    truncate: true,
+  });
+  try {
+    let written = 0;
+    while (written < bytes.length) {
+      written += await file.write(bytes.subarray(written));
+    }
+    await file.sync();
+  } finally {
+    file.close();
+  }
+}
+
+/**
+ * copies what survives of a version aside with a manifest; the version is
+ * removed only after this returns, so a failure here removes nothing
+ */
+async function salvageV2Version(
+  repair: V2IndexDamageRepair,
+  salvage: V2SalvageVersion,
+  options: {
+    readonly root: string;
+    readonly target: V2SalvageTarget;
+    readonly hydrate?: (absPath: string) => Promise<void>;
+  },
+): Promise<string> {
+  const versionRel = [
+    "data",
+    ...repair.modelType.split("/"),
+    repair.modelId,
+    repair.dataName,
+    String(salvage.version),
+  ].join("/");
+  assertContainedPath(versionRel, options.root);
+  const versionDir = join(options.root, ...versionRel.split("/"));
+  const rawPath = join(versionDir, "raw");
+  if (options.hydrate !== undefined && !await exists(rawPath)) {
+    await options.hydrate(rawPath);
+  }
+  const files: Array<{ file: string; bytes: Uint8Array }> = [];
+  for await (const entry of Deno.readDir(versionDir)) {
+    if (!entry.isFile) continue;
+    files.push({
+      file: entry.name,
+      bytes: await Deno.readFile(join(versionDir, entry.name)),
+    });
+  }
+  const raw = files.find((f) => f.file === "raw");
+  if (raw === undefined) {
+    throw new UserError(
+      `${versionRel}/raw is not here to salvage; nothing was changed for its data name`,
+    );
+  }
+  if (
+    salvage.rawSha256 !== undefined &&
+    sha256Hex(raw.bytes) !== salvage.rawSha256
+  ) {
+    throw new UserError(
+      `${versionRel}/raw does not hold the bytes the index records, so it is not salvaged as that version; nothing was changed for its data name`,
+    );
+  }
+  const destRel = [
+    ...repair.modelType.split("/"),
+    repair.modelId,
+    repair.dataName,
+    String(salvage.version),
+  ].join("/");
+  assertContainedPath(destRel, options.target.dir);
+  const dest = join(options.target.dir, ...destRel.split("/"));
+  await Deno.mkdir(dest, { recursive: true, mode: 0o700 });
+  for (const { file, bytes } of files) {
+    await writeDurably(join(dest, file), bytes);
+  }
+  const manifest = {
+    v: 1,
+    modelType: repair.modelType,
+    modelId: repair.modelId,
+    dataName: repair.dataName,
+    version: salvage.version,
+    latestAtSalvage: repair.latestFrom ?? null,
+    datastore: options.target.datastore,
+    files: files.map(({ file, bytes }) => ({
+      file,
+      sha256: sha256Hex(bytes),
+      ...(file === "raw" && salvage.rawSha256 !== undefined
+        ? { indexedSha256: salvage.rawSha256 }
+        : {}),
+    })),
+    // never synthesized: what metadata.yaml held is not known
+    metadata: "unknown",
+    salvagedAt: new Date().toISOString(),
+  };
+  await writeDurably(
+    join(dest, "manifest.json"),
+    encode(JSON.stringify(manifest, null, 2) + "\n"),
+  );
+  return dest;
+}
+
 /** through the repository, so the catalog follows; the target caps the reset, which may land lower */
 export function repairV2DataName(
   dataRepo: FileSystemUnifiedDataRepository,
@@ -170,6 +289,8 @@ export function repairV2DataName(
     /** the directory holding data/, the cache's for a bucket */
     readonly root: string;
     readonly hydrate?: (absPath: string) => Promise<void>;
+    /** given, a repair's salvageVersions are copied aside before removal */
+    readonly salvage?: V2SalvageTarget;
   },
 ): (repair: V2IndexDamageRepair) => Promise<number | null> {
   return async (repair) => {
@@ -180,6 +301,29 @@ export function repairV2DataName(
       repair.modelId,
       repair.dataName,
     ].join("/");
+    const salvaged = repair.salvageVersions ?? [];
+    if (salvaged.length > 0 && options.salvage === undefined) {
+      throw new Error(
+        "Internal error: a repair names versions to salvage, but no salvage directory was given",
+      );
+    }
+    for (const version of salvaged) {
+      await salvageV2Version(repair, version, {
+        root: options.root,
+        target: options.salvage!,
+        ...(options.hydrate !== undefined ? { hydrate: options.hydrate } : {}),
+      });
+    }
+    // a salvaged number is never given out again: its bytes still exist
+    const top = maxOf(salvaged.map((s) => s.version));
+    if (top !== undefined) {
+      await dataRepo.raiseVersionFloor(
+        type,
+        repair.modelId,
+        repair.dataName,
+        top,
+      );
+    }
     // fetched before anything is deleted, so a failed download changes nothing
     if (options.hydrate !== undefined) {
       for (const file of ["metadata.yaml", "raw"]) {
