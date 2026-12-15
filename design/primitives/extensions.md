@@ -1283,7 +1283,9 @@ extension loader, which never calls it, is unchanged.
   left to the dynamic-import refusal). An import site the bundler erases, such
   as `import type`, reaches pinning, which names the range instead of asking
   for a lock that Deno would never write. A `/// <reference types>` directive,
-  a `@ts-types` pragma and a zod import are never pinned, and ship as written.
+  a `@ts-types` pragma and a zod import are never pinned, and ship as written;
+  a zod value import is left to the bundler, which externalizes a zod 4
+  range. An import from a remote module keeps the bundler's error.
 - **deno.json beside package.json.** A Deno config wins, and the graph read
   that names the bundle's versions also reads `node_modules/` when Deno does,
   so a bare import that resolves to an installed copy ships, bundles and is

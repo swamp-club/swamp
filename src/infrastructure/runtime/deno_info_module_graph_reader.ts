@@ -363,8 +363,10 @@ function unloadablePackageImportsOf(json: unknown): UnloadablePackageImport[] {
   const modules = Array.isArray(raw) ? raw : [];
   const failed = new Map<string, string>();
   for (const m of modules) {
+    // zod is the host's: the bundler externalizes a zod 4 range Deno rejects
     if (
       m.error && typeof m.specifier === "string" &&
+      !/^npm:\/?zod(?:@|\/|$)/.test(m.specifier) &&
       unloadableRangeVersion(m.specifier) !== undefined
     ) {
       failed.set(m.specifier, m.error);

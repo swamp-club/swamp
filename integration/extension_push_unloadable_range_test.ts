@@ -35,6 +35,9 @@ const logger = getLogger(["test"]);
 async function withRangeRepo(
   model: string,
   fn: (repoDir: string, manifestPath: string) => Promise<void>,
+  imports: Record<string, string> = {
+    "@std/path/": "jsr:/@std/path@>=1.0.0 <2/",
+  },
 ): Promise<void> {
   const repoDir = await Deno.makeTempDir({ prefix: "swamp-range-" });
   try {
@@ -51,9 +54,7 @@ async function withRangeRepo(
     // only unloadable package imports: deno info rejects them before any download
     await Deno.writeTextFile(
       join(repoDir, "deno.json"),
-      JSON.stringify({
-        imports: { "@std/path/": "jsr:/@std/path@>=1.0.0 <2/" },
-      }),
+      JSON.stringify({ imports }),
     );
     const modelsDir = join(repoDir, "extensions", "models");
     await Deno.mkdir(modelsDir, { recursive: true });
@@ -131,6 +132,15 @@ const resolving = [
       "export const m: ZodType | undefined = undefined;\n",
   },
   {
+    name: "a zod value import with a zod 4 range",
+    model: 'import { z } from "npm:zod@>=4.1 <5";\nexport const m = z;\n',
+  },
+  {
+    name: "a bare zod import mapped to a zod 4 range",
+    model: 'import { z } from "zod";\nexport const m = z;\n',
+    imports: { "zod": "npm:zod@>=4.1 <5" },
+  },
+  {
     name: "a reference types directive",
     model: '/// <reference types="npm:@types/ms@>=0.7.0" />\n' +
       "export const m = 1;\n",
@@ -142,7 +152,13 @@ const resolving = [
   },
 ];
 
-for (const { name, model } of resolving) {
+for (
+  const { name, model, imports } of resolving as {
+    name: string;
+    model: string;
+    imports?: Record<string, string>;
+  }[]
+) {
   Deno.test(`extension push and quality: ${name} with a range Deno cannot load is not refused before bundling`, async () => {
     await withRangeRepo(model, async (repoDir, manifestPath) => {
       const { repoContext } = await requireInitializedRepoReadOnly({
@@ -160,6 +176,6 @@ for (const { name, model } of resolving) {
       assertEquals(result.allModelFiles, [
         join(repoDir, "extensions", "models", "m.ts"),
       ]);
-    });
+    }, imports);
   });
 }
