@@ -51,13 +51,11 @@ export interface ModelSearchItem {
   tags?: Record<string, string>;
   /** the current repo's registered name; never its folder */
   workspace?: string;
-}
-
-/** kept off ModelSearchItem, the serve reply's shape, until serve filters by state */
-export interface ModelSearchStateItem extends ModelSearchItem {
   /** present only on a search filtered by state */
   lifecycle?: BehaviorLifecycleState;
 }
+
+export type ModelSearchStateItem = ModelSearchItem;
 
 export interface ModelSearchData {
   query: string;

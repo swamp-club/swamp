@@ -868,6 +868,22 @@ Deno.test("behavior_search: pages serve's full list itself", async () => {
   });
 });
 
+Deno.test("behavior_search: state and adopt reach serve's search, whose read and run rules apply", async () => {
+  const deps = depsAnswering({
+    ok: true,
+    payload: { data: { query: "", results: [] } },
+  });
+  await tool("behavior_search").run(
+    { state: ["draft"], adopt: true },
+    CALLER,
+    deps,
+  );
+  assertEquals(deps.sent, [{
+    type: "model.search",
+    payload: { state: ["draft"], adopt: true },
+  }]);
+});
+
 Deno.test("behavior_search: a warning names the other workspace's endpoint, not a CLI flag or the refused workspace argument", async () => {
   const deps = depsAnswering({
     ok: true,

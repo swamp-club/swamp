@@ -206,6 +206,10 @@ export interface ModelDeletePayload {
 export interface ModelSearchPayload {
   query?: string;
   includeInternal?: boolean;
+  /** only behaviors in one of these lifecycle states; experimental */
+  state?: string[];
+  /** with state, runs adopt where the caller may run the behavior */
+  adopt?: boolean;
 }
 
 export interface ModelMethodDescribePayload {
@@ -1824,7 +1828,19 @@ export interface ModelSearchItem {
   description?: string;
   tags?: Record<string, string>;
   /** the serve's repo's registered workspace name; never its folder */
-  workspace?: string;
+  workspace?: string; /** present only on a search filtered by state */
+  lifecycle?: {
+    /** null when the state cannot be determined; reason says why */
+    state: string | null;
+    noRecord?: true;
+    reason?:
+      | "lifecycle_changed"
+      | "lifecycle_invalid"
+      | "lifecycle_transition_lost"
+      | "lifecycle_not_selected"
+      | "lifecycle_type_unloaded"
+      | "adopt_not_permitted";
+  };
 }
 
 // unexported: a named export would grow the app platform's SDK surface

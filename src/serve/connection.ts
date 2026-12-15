@@ -580,6 +580,8 @@ const ModelSearchRequestSchema = z.object({
     // matching costs behaviors x terms x fields, so the term count is bounded here
     query: z.string().max(1024).optional(),
     includeInternal: z.boolean().optional(),
+    state: z.array(z.string().min(1).max(256)).min(1).max(32).optional(),
+    adopt: z.boolean().optional(),
   }).optional(),
 });
 

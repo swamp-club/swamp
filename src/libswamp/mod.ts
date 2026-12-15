@@ -348,6 +348,7 @@ export {
   type ModelLifecycleSetInput,
 } from "./models/lifecycle_set.ts";
 export {
+  ADOPT_NOT_PERMITTED,
   type BehaviorLifecycleState,
   createLifecycleStatesDeps,
   type LifecycleStateReason,
