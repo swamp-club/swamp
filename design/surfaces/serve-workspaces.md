@@ -800,6 +800,10 @@ the pinned lookup, and still leave the root's allowed-users to look up. A
 caller the root knows only by subject cannot create an `oauth` workspace,
 since serve skips an admin that is not a plain username.
 
+Names follow `parseWorkspaceName`. A name is the workspace's address, and its
+tokens, owner claim and checkouts' copies are keyed by that address, so a
+workspace is never renamed.
+
 ### One approval for OAuth
 
 **Status:** Planned (swamp-club#5618), items 28 to 32 of the
@@ -911,10 +915,6 @@ pinned config dir. Both follow from the host being one trust domain, and
 **Seeding stays as it is.** With the login, a registered or resumed workspace
 looks its names up with no approval, so the host seeds no `oauth-resolved-admins`
 beyond what `create` copies today.
-
-Names follow `parseWorkspaceName`. A name is the workspace's address, and its
-tokens, owner claim and checkouts' copies are keyed by that address, so a
-workspace is never renamed.
 
 ## Lifecycle
 
@@ -1583,7 +1583,8 @@ Designed in [One approval for OAuth](#one-approval-for-oauth) (swamp-club#5618).
 30. **The host checks its credential before starting** (swamp-club#5905).
     `swamp serve host` warns, and `swamp serve host daemon enable` refuses, an
     `oauth` host with neither a key nor a login, per-user and system-wide, as
-    [Before the host starts](#one-approval-for-oauth) says. Done when enable
+    [One approval for OAuth](#one-approval-for-oauth) says under Before the
+    host starts. Done when enable
     refuses with neither and installs with either. After 28 and 29.
 31. **A workspace waiting on a grant needs approval** (swamp-club#5906).
     `ObservedServeState` gains `needs-approval`, reported through a status line,
