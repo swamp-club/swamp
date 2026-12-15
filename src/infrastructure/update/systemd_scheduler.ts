@@ -29,6 +29,13 @@ import { atomicWriteTextFile } from "../persistence/atomic_write.ts";
 
 const UNIT_NAME = "swamp-autoupdate";
 
+/** whether /proc/self/cgroup places this process in the autoupdate's service unit */
+export function inAutoupdateUnit(cgroup: string): boolean {
+  return cgroup.split("\n").some((line) =>
+    line.trimEnd().endsWith(`/${UNIT_NAME}.service`)
+  );
+}
+
 const SYSTEM_UNIT_DIR = "/etc/systemd/system";
 
 function systemdUserDir(): string {

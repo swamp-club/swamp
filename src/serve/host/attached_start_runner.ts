@@ -76,7 +76,11 @@ export interface AttachedStartDeps {
   /** names of workspaces other than host-root whose wanted file reads active or cannot be read */
   readonly activeWorkspacesBesideRoot: () => Promise<readonly string[]>;
   /** writes a stop request with the reason and waits for the live host's drain */
-  readonly stopHost: (reason: HostStopReason) => Promise<HostStopOutcome>;
+  /** stops only the host of expectPid; another live host is reported as changed */
+  readonly stopHost: (
+    reason: HostStopReason,
+    expectPid: number,
+  ) => Promise<HostStopOutcome>;
   /** where a detached host's stdout and stderr go */
   readonly hostLogPath: string;
   readonly readHostLogTail: () => Promise<readonly string[]>;
@@ -323,10 +327,10 @@ async function* attachAndFollow(
       );
     }
     if (verdict.kind === "host-gone") {
-      // the next host may report before this owner sees it back; the old one's last report came before the loss
       const lostAt = deps.now().toISOString();
-      yield* awaitHost(deps, held, name, hostRecord);
-      freshAfter = lostAt;
+      const goneAt = yield* awaitHost(deps, held, name, hostRecord);
+      // a draining host still reports, and the next one may report before this owner sees it back
+      freshAfter = goneAt === null ? lostAt : new Date(goneAt).toISOString();
       shown = null;
       continue;
     }
@@ -340,9 +344,11 @@ async function* awaitHost(
   held: Held,
   name: string,
   lost: HostRecordView,
-): AsyncGenerator<AttachedStartEvent> {
+): AsyncGenerator<AttachedStartEvent, number | null> {
   let downSince: number | null = null;
   let announced: string | null = null;
+  /** when the old host was first seen gone, after which it reports nothing */
+  let goneAt: number | null = null;
   // judged from the record that showed the loss, so a death another owner restarted still counts here
   let next: HostRecordView | null = lost;
   while (true) {
@@ -351,6 +357,7 @@ async function* awaitHost(
     const now = deps.now().getTime();
     const down = record.kind !== "found" || record.liveness !== "live";
     downSince = down ? downSince ?? now : null;
+    if (down) goneAt ??= now;
     const verdict = hostLossVerdict({
       record,
       downForMs: downSince === null ? 0 : now - downSince,
@@ -361,7 +368,7 @@ async function* awaitHost(
       case "back":
         yield { kind: "host-back" };
         yield* findHost(deps);
-        return;
+        return goneAt;
       case "wait":
         if (announced !== verdict.why) {
           announced = verdict.why;
@@ -377,7 +384,7 @@ async function* awaitHost(
         held.deaths.push(now);
         yield { kind: "host-lost", why: "died", logPath: deps.hostLogPath };
         yield* findHost(deps, downSince);
-        return;
+        return goneAt;
       case "exit":
         throw hostLost(
           verdict.why,
@@ -475,7 +482,9 @@ async function* findHost(
           version: deps.version,
         };
         try {
-          await stopForRestart(deps);
+          const pid = record.kind === "found" ? record.record.pid : 0;
+          // another host is up since the verdict: judge that one instead
+          if (await stopForRestart(deps, pid) === "changed") continue;
           launched = true;
           // straight to the start: hostVerdict would read this restart as another's and wait
           yield* startHost(deps);
@@ -495,13 +504,24 @@ async function* findHost(
   }
 }
 
-async function stopForRestart(deps: AttachedStartDeps): Promise<void> {
-  const outcome = await deps.stopHost("restart");
+async function stopForRestart(
+  deps: AttachedStartDeps,
+  pid: number,
+): Promise<"stopped" | "changed"> {
+  const outcome = await deps.stopHost("restart", pid);
   switch (outcome.kind) {
     case "stopped":
+      if (outcome.stopReason === "stop") {
+        throw new UserError(
+          `The serve host (pid ${outcome.pid}) was stopped while swamp serve restarted it, so no host was started. Run swamp serve again to start one.`,
+        );
+      }
+      return "stopped";
     case "exited":
     case "not-running":
-      return;
+      return "stopped";
+    case "changed":
+      return "changed";
     case "still-draining":
       throw new UserError(
         `The serve host (pid ${outcome.pid}) was asked to restart for this swamp's version and is still draining. Wait with swamp serve host status, then run swamp serve again.`,

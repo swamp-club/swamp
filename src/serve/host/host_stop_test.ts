@@ -134,3 +134,12 @@ Deno.test("stopHostAndWait: a daemon-run host, no live host and a drain past the
     { kind: "still-draining", pid: 42 },
   );
 });
+
+Deno.test("stopHostAndWait: a live host other than the one expected is reported as changed and not asked to stop", async () => {
+  const { deps, requested } = fakeDeps([record("live", "listening")]);
+  assertEquals(await stopHostAndWait("restart", 10_000, deps, 7), {
+    kind: "changed",
+    pid: 42,
+  });
+  assertEquals(requested, []);
+});

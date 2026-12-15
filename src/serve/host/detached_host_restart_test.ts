@@ -59,7 +59,10 @@ class Fake {
     },
   };
   execPresent = true;
+  version = "20261214.000000.0-sha.b";
+  insideUnit = false;
   stops: HostStopReason[] = [];
+  stoppedPids: number[] = [];
   stopped: HostStopOutcome = {
     kind: "stopped",
     pid: 42,
@@ -71,14 +74,17 @@ class Fake {
   deps(): DetachedHostRestartDeps {
     return {
       os: "linux",
+      version: this.version,
+      insideUpdateUnit: () => Promise.resolve(this.insideUnit),
       swampHome: "/home/me/.swamp",
       configDir: "/home/me/.config/swamp",
       launchEnvPath: "/home/me/.swamp/host/host.launch-env.json",
       readHostRecord: () => Promise.resolve(this.record),
       readLaunchEnv: () => Promise.resolve(this.kept),
       execPathPresent: () => Promise.resolve(this.execPresent),
-      stopHost: (reason) => {
+      stopHost: (reason, expectPid) => {
         this.stops.push(reason);
+        this.stoppedPids.push(expectPid);
         return Promise.resolve(this.stopped);
       },
       startHost: (env) => {
@@ -93,6 +99,7 @@ Deno.test("restartDetachedHost: a live detached host is stopped with reason rest
   const fake = new Fake();
   assertEquals(await restartDetachedHost(fake.deps()), "restarted");
   assertEquals(fake.stops, ["restart"]);
+  assertEquals(fake.stoppedPids, [42]);
   const env = fake.startedWith[0];
   assertEquals(env.PATH, "/home/me/bin:/usr/bin");
   assertEquals(env.SWAMP_API_KEY_FILE, "/home/me/.swamp-key");
@@ -157,4 +164,43 @@ Deno.test("restartDetachedHost: a new host that exits is reported with the end o
   fake.started = { kind: "fail", why: "exited", logTail: ["port in use"] };
   const error = await assertRejects(() => restartDetachedHost(fake.deps()));
   assertStringIncludes((error as Error).message, "port in use");
+});
+
+Deno.test("restartDetachedHost: a host not older than the installed version, or a version that cannot be ordered, is left alone", async () => {
+  for (
+    const version of [
+      "20261201.100000.0-sha.a",
+      "20261101.000000.0-sha.c",
+      "20261214.000000.0-sha.",
+      "",
+    ]
+  ) {
+    const fake = new Fake();
+    fake.version = version;
+    assertEquals(await restartDetachedHost(fake.deps()), "not_running");
+    assertEquals(fake.stops, []);
+  }
+});
+
+Deno.test("restartDetachedHost: inside the autoupdate's systemd unit the host is left running, naming why", async () => {
+  const fake = new Fake();
+  fake.insideUnit = true;
+  const error = await assertRejects(() => restartDetachedHost(fake.deps()));
+  assertStringIncludes(String(error), "systemd unit");
+  assertEquals(fake.stops, []);
+  assertEquals(fake.startedWith, []);
+});
+
+Deno.test("restartDetachedHost: a host stopped by someone meanwhile, or replaced by another, is not started again", async () => {
+  for (
+    const stopped of [
+      { kind: "stopped", pid: 42, stopReason: "stop" },
+      { kind: "changed", pid: 43 },
+    ] as const
+  ) {
+    const fake = new Fake();
+    fake.stopped = stopped;
+    assertEquals(await restartDetachedHost(fake.deps()), "not_running");
+    assertEquals(fake.startedWith, []);
+  }
 });

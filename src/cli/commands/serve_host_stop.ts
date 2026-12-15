@@ -103,6 +103,10 @@ export async function runServeHostStop(
       throw new UserError(
         `The host (pid ${outcome.pid}) is run by the swamp serve host daemon, which would start it again. Stop it with ${DAEMON_DISABLE_COMMAND}.`,
       );
+    case "changed":
+      throw new Error(
+        "a stop that expects no pid is never told the host changed",
+      );
     case "request-failed": {
       const path = hostStopRequestPath(stateDir);
       throw markErrorPaths(

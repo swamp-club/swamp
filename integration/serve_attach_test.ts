@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { HostRecordView } from "../src/domain/serve/attached_start.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { waitFor } from "@swamp-club/swamp-testing";
@@ -791,13 +792,13 @@ const NO_SIGNALS = { onStop: () => () => {}, onReload: () => () => {} };
 
 function stopHost(f: Fixture) {
   const readRecord = () => readHostStatusRecord(f.stateDir, probeHostProcess);
-  return (reason: "stop" | "restart") =>
+  return (reason: "stop" | "restart", expectPid?: number) =>
     stopHostAndWait(reason, 10_000, {
       readRecord,
       requestStop: (why) => writeHostStopRequest(f.stateDir, why),
       sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
       now: () => Date.now(),
-    });
+    }, expectPid);
 }
 
 const readyCount = (attach: Attach) =>
@@ -815,9 +816,17 @@ Deno.test("serve attach: the update target restarts a detached host from its kep
 
   let second: { host: ServeHost; port: Port } | null = null;
   const startedWith: Record<string, string>[] = [];
-  const readHost = () => readHostStatusRecord(f.stateDir, probeHostProcess);
+  // the in-process host reports this build's version, which is not ordered
+  const readHost = async (): Promise<HostRecordView> => {
+    const read = await readHostStatusRecord(f.stateDir, probeHostProcess);
+    return read.kind === "found"
+      ? { ...read, record: { ...read.record, version: OLD_HOST } }
+      : read;
+  };
   const outcome = await restartDetachedHost({
     os: Deno.build.os,
+    version: THIS_SWAMP,
+    insideUpdateUnit: () => Promise.resolve(false),
     swampHome: f.dataDir,
     configDir: f.configDir,
     launchEnvPath: hostLaunchEnvFile(f.stateDir),
@@ -889,9 +898,9 @@ function olderHost(f: Fixture) {
         }
         : read;
     },
-    stopHost: (reason: "stop" | "restart") => {
+    stopHost: (reason: "stop" | "restart", expectPid: number) => {
       stopped = true;
-      return deps.stopHost(reason);
+      return deps.stopHost(reason, expectPid);
     },
   } as Partial<AttachedStartDeps>);
 }

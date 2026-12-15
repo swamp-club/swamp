@@ -242,10 +242,21 @@ export async function startServeHost(
     if (options.serveViaHost) {
       await takeHostStopRequest(config.stateDir);
       // tied to the host that holds the lock, never to a launcher that lost the race
-      if (options.startedBy === "detached" && options.launchEnv !== undefined) {
-        await writeHostLaunchEnv(config.stateDir, options.launchEnv);
-      } else {
-        await removeHostLaunchEnv(config.stateDir);
+      try {
+        if (
+          options.startedBy === "detached" && options.launchEnv !== undefined
+        ) {
+          await writeHostLaunchEnv(config.stateDir, options.launchEnv);
+        } else {
+          await removeHostLaunchEnv(config.stateDir);
+        }
+      } catch (error) {
+        // only an update's restart reads it, and without it that restart leaves the host running
+        logger
+          .warn`The environment this host was launched with was not kept, so an update will not restart it: ${
+          error instanceof Error ? error.message : String(error)
+        }`;
+        await removeHostLaunchEnv(config.stateDir).catch(() => {});
       }
     }
     // before anything slow, so a held lock without a record means a host that keeps none

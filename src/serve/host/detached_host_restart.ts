@@ -30,6 +30,8 @@ import {
   getSwampDataDir,
 } from "../../infrastructure/persistence/paths.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
+import { inAutoupdateUnit } from "../../infrastructure/update/systemd_scheduler.ts";
+import { isNewerCalVer } from "../../domain/update/update_notification_service.ts";
 import { checkFileNotBroadlyReadable } from "../../infrastructure/security/file_security_check.ts";
 import { launchDetachedHost } from "../detached_host_process.ts";
 import {
@@ -53,11 +55,18 @@ export interface DetachedHostRestartDeps {
   readonly swampHome: string;
   readonly configDir: string;
   readonly launchEnvPath: string;
+  /** the version the update installed */
+  readonly version: string;
+  /** a host started inside the autoupdate's systemd unit is killed when the unit ends */
+  readonly insideUpdateUnit: () => Promise<boolean>;
   readonly readHostRecord: () => Promise<HostRecordView>;
   readonly readLaunchEnv: () => Promise<AttachedEnvRead>;
   /** whether the swamp captured before the update's swap is still there to start */
   readonly execPathPresent: () => Promise<boolean>;
-  readonly stopHost: (reason: HostStopReason) => Promise<HostStopOutcome>;
+  readonly stopHost: (
+    reason: HostStopReason,
+    expectPid: number,
+  ) => Promise<HostStopOutcome>;
   readonly startHost: (
     env: Record<string, string>,
   ) => Promise<DetachedStartOutcome>;
@@ -72,11 +81,17 @@ export async function restartDetachedHost(
   if (
     record.kind !== "found" || record.liveness !== "live" ||
     record.record.startedBy !== "detached" ||
-    record.record.state !== "listening"
+    record.record.state !== "listening" ||
+    !isNewerCalVer(deps.version, record.record.version)
   ) {
     return "not_running";
   }
   const { pid } = record.record;
+  if (await deps.insideUpdateUnit()) {
+    throw new Error(
+      `The serve host (pid ${pid}) started in the background was left running, since this update runs in a systemd unit that stops every process it starts when it ends. The next swamp serve restarts it if it serves no other workspace; otherwise restart it with swamp serve host stop, then swamp serve.`,
+    );
+  }
   const kept = await deps.readLaunchEnv();
   if (kept.kind !== "found") {
     const why = kept.kind === "none"
@@ -98,13 +113,17 @@ export async function restartDetachedHost(
     swampHome: deps.swampHome,
     configDir: deps.configDir,
   });
-  const stopped = await deps.stopHost("restart");
+  const stopped = await deps.stopHost("restart", pid);
   switch (stopped.kind) {
     case "stopped":
+      // someone stopped the host meanwhile, and a stop is not undone
+      if (stopped.stopReason === "stop") return "not_running";
+      break;
     case "exited":
     case "not-running":
       break;
     case "daemon-run":
+    case "changed":
       return "not_running";
     case "still-draining":
       throw new Error(
@@ -149,6 +168,7 @@ export async function restartDetachedHost(
 /** the real effects, over this process's swamp folders; execPath is the binary the update installed */
 export function realDetachedHostRestart(
   execPath: string,
+  version: string,
 ): () => Promise<DaemonRestartOutcome> {
   return () => {
     const swampHome = resolve(getSwampDataDir());
@@ -161,6 +181,15 @@ export function realDetachedHostRestart(
     const hostLogPath = hostLogFile(stateDir);
     return restartDetachedHost({
       os: Deno.build.os,
+      version,
+      insideUpdateUnit: async () => {
+        if (Deno.build.os !== "linux") return false;
+        try {
+          return inAutoupdateUnit(await Deno.readTextFile("/proc/self/cgroup"));
+        } catch {
+          return false;
+        }
+      },
       swampHome,
       configDir,
       launchEnvPath: hostLaunchEnvFile(stateDir),
@@ -176,13 +205,13 @@ export function realDetachedHostRestart(
           return false;
         }
       },
-      stopHost: (reason) =>
+      stopHost: (reason, expectPid) =>
         stopHostAndWait(reason, HOST_RESTART_STOP_TIMEOUT_MS, {
           readRecord: readHostRecord,
           requestStop: (why) => writeHostStopRequest(stateDir, why),
           sleep,
           now: () => Date.now(),
-        }),
+        }, expectPid),
       startHost: (env) =>
         startDetachedHost({
           version: VERSION,

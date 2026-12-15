@@ -76,7 +76,7 @@ function logLine(event: AttachedStartEvent): string | null {
       );
     case "restart-interrupted":
       return yellow(
-        "Interrupted while the serve host restarted for this version, so no host may be running. Run swamp serve again to start one.",
+        "Interrupted while the serve host restarted for this version, so there may be no host running. Run swamp serve again to start one.",
       );
     case "host-lost":
       return yellow(

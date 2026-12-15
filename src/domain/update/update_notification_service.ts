@@ -40,13 +40,21 @@ export type UpdateNotification =
     versionAgeDays: number;
   };
 
-const CALVER = /^\d{8}\.\d{6}\./;
+const CALVER = /^(\d{8})\.(\d{6})\.(\d+)-sha\./;
 
-/** CalVer versions (YYYYMMDD.HHMMSS.patch-sha.hash) sort as text; a dev build or a version that is not CalVer is never newer or older */
+/** by date, time and patch as numbers; a dev build, a version that is not CalVer, or two builds of one patch are never ordered */
 export function isNewerCalVer(candidate: string, than: string): boolean {
-  const ordered = (version: string) =>
-    CALVER.test(version) && !isDevBuild(version);
-  return ordered(candidate) && ordered(than) && candidate > than;
+  const parts = (version: string) => {
+    const match = isDevBuild(version) ? null : CALVER.exec(version);
+    return match === null ? null : match.slice(1).map(Number);
+  };
+  const a = parts(candidate);
+  const b = parts(than);
+  if (a === null || b === null) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return false;
 }
 
 export class UpdateNotificationService {

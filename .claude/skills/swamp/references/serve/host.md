@@ -76,7 +76,8 @@ follows the workspace's log until Ctrl-C, which stops the workspace.
   `swamp serve host` the entrypoint.
 - After an update, `swamp serve` restarts an older background host that serves
   no other workspace, and with `update.restart-daemons` on a background update
-  restarts it too. An older host still serving workspaces is attached to with a
+  restarts it too, except under the systemd autoupdate unit, which would kill
+  the new host. An older host still serving workspaces is attached to with a
   warning, or refused if the update replaced its binary: run
   `swamp serve host stop`, then `swamp serve` again.
 - If the background host dies, `swamp serve` starts it again once and keeps

@@ -419,10 +419,12 @@ async function orNotInstalled<T>(
 /** fires on a live record that says startedBy detached, not on the gate, which a background update runs without */
 export function detachedHostRestartTarget(
   execPath: string,
+  version: string,
   load: () => Promise<
     {
       realDetachedHostRestart: (
         execPath: string,
+        version: string,
       ) => () => Promise<DaemonRestartOutcome>;
     }
   > = () => import("../../serve/host/detached_host_restart.ts"),
@@ -430,7 +432,7 @@ export function detachedHostRestartTarget(
   return {
     name: "serve host (background)",
     scheduler: async () => ({
-      restart: (await load()).realDetachedHostRestart(execPath),
+      restart: (await load()).realDetachedHostRestart(execPath, version),
     }),
   };
 }
@@ -497,7 +499,10 @@ async function runBackgroundUpdate(
     } else if (restartScope) {
       const result = await restartDaemonsAfterUpdate([
         ...daemonRestartTargets(restartScope.mode),
-        detachedHostRestartTarget(restartScope.execPath),
+        detachedHostRestartTarget(
+          restartScope.execPath,
+          entry.versionAfter ?? "",
+        ),
       ]);
       entry.daemonsRestarted = result.restarted;
       if (result.error) entry.daemonRestartError = result.error;

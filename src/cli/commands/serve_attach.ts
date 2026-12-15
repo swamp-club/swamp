@@ -303,13 +303,13 @@ export function createAttachDeps(options: {
       }
       return active;
     },
-    stopHost: (reason) =>
+    stopHost: (reason, expectPid) =>
       stopHostAndWait(reason, HOST_RESTART_STOP_TIMEOUT_MS, {
         readRecord: readHostRecord,
         requestStop: (why) => writeHostStopRequest(stateDir, why),
         sleep: (ms) => sleep(ms, signal),
         now: () => Date.now(),
-      }),
+      }, expectPid),
     hostLogPath,
     readHostLogTail: () => readLogTail(hostLogPath),
     rootFolder: async () => {

@@ -240,7 +240,8 @@ owners each may try its one restart; `.host-lock` and the launch wait settle
 them as simultaneous first starts are, and the losers attach to the winner's
 host. While an owner waits, Ctrl-C still suspends its workspace, removes its
 environment file and releases its owner lock. Once a host is back, a status
-written before the loss is the old host's and is not read as the new one's.
+written before the owner first saw the old host gone is the old host's, which
+reports while it drains, and is not read as the new one's.
 
 ## Settings
 
@@ -539,8 +540,9 @@ The attach reads the host record's `version` and `capabilities`:
   its owner asking. A wanted file that cannot be read counts as active.
 - **A newer version, or one that cannot be ordered:** attach and warn. Only an
   older host is restarted, since restarting a newer one would downgrade it to
-  the attaching binary. Versions are ordered as CalVer; a build from source,
-  whose version has no commit, is never older or newer. A shell signed in with
+  the attaching binary. Versions are ordered as CalVer, by date, time and patch
+  as numbers; a build from source, whose version has no commit, is never older
+  or newer, and neither is another build of the same patch. A shell signed in with
   a bare `SWAMP_API_KEY` could start no host to replace it, so it attaches.
 
 The restart is decided before the refusal of a host whose binary an update
@@ -548,7 +550,10 @@ replaced: an in-place update leaves the old host both replaced and older, so
 otherwise it would never fire on Linux. A replaced host that cannot be
 restarted is still refused. The restarter checks the key file the new host
 would be given before it stops the old one, and starts the new host straight
-after its own stop, without waiting on its own restart.
+after its own stop, without waiting on its own restart. It stops only the host
+it judged: if another host is live by then, it judges that one instead. If
+someone's `swamp serve host stop` overtakes its restart request, the host
+stays stopped and the attach exits saying so.
 
 `update.restart-daemons` restarts scheduler-run daemons
 (`restartDaemonsAfterUpdate` in `src/infrastructure/update/daemon_restart.ts`)
@@ -556,9 +561,19 @@ and the detached host. Its target fires on a live record that says `startedBy:
 detached`, not on the gate: a background update runs under cron, systemd or
 launchd without the gate variable, and only a gated host writes a record. It
 leaves a host that is still starting, or draining for someone's
-`swamp serve host stop`, as it is. Otherwise it writes a stop request whose
-reason is `restart`, then makes a detached start
-with the binary path captured before the update swapped it. Owners wait
+`swamp serve host stop`, as it is, and one not older than the version it
+installed. Otherwise it writes a stop request whose reason is `restart`, then
+makes a detached start with the binary path captured before the update swapped
+it, unless a stop overtook the restart or another host came up meanwhile.
+
+On Linux the background update usually runs as the `swamp-autoupdate` systemd
+service, a oneshot unit: systemd stops every process left in the unit's cgroup
+when the update exits, and a new session does not leave the cgroup, so a host
+started there would die with it. An update that finds itself in that unit
+(`/proc/self/cgroup`) leaves the host running and the update log says why; the
+next `swamp serve` restarts it if it serves no other workspace. An installed
+unit is never rewritten, so changing its `KillMode` would not reach existing
+installs. Owners wait
 through it, as [When the host dies](#when-the-host-dies) describes, and
 `.host-lock` settles the update and an owner both starting a host.
 
@@ -572,7 +587,8 @@ host. The update reads it back through the private-file checks and passes it
 through the launcher's allowlist again, so a file changed since cannot add a
 variable such as `LD_PRELOAD` to the new host. With no such file, a refused
 one, or no binary at the captured path, the running host is left alone and the
-update log says why. The update finds the state folder from its own
+update log says why. A host that cannot write the file starts anyway, removes
+any it left before and warns in its log. The update finds the state folder from its own
 `SWAMP_HOME` and `SWAMP_CONFIG_DIR`, so a host started from a shell that set
 another `SWAMP_HOME` is not found and reads as not running.
 

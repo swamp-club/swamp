@@ -224,3 +224,21 @@ Deno.test("host record: a detached host keeps the environment it was launched wi
     await foreground.shutdown();
   }
 });
+
+Deno.test("host record: a launch environment that cannot be kept leaves none behind and the detached host still starts", async () => {
+  await using h = await hostDirs();
+  const path = hostLaunchEnvFile(h.stateDir);
+  await Deno.mkdir(h.stateDir, { recursive: true, mode: 0o700 });
+  await Deno.writeTextFile(path, JSON.stringify({ PATH: "/old" }), {
+    mode: 0o600,
+  });
+  const detached = await startHost(h, {
+    startedBy: "detached",
+    launchEnv: { PATH: "x".repeat(512 * 1024) },
+  });
+  try {
+    await assertRejects(() => Deno.stat(path), Deno.errors.NotFound);
+  } finally {
+    await detached.shutdown();
+  }
+});

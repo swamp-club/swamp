@@ -429,15 +429,16 @@ Deno.test("detachedHostRestartTarget: names the background host and restarts it 
   const given: string[] = [];
   const target = detachedHostRestartTarget(
     "/usr/local/bin/swamp",
+    "20261214.000000.0-sha.b",
     () =>
       Promise.resolve({
-        realDetachedHostRestart: (execPath: string) => {
-          given.push(execPath);
+        realDetachedHostRestart: (execPath: string, version: string) => {
+          given.push(execPath, version);
           return () => Promise.resolve("restarted" as const);
         },
       }),
   );
   assertEquals(target.name, "serve host (background)");
   assertEquals(await (await target.scheduler()).restart(), "restarted");
-  assertEquals(given, ["/usr/local/bin/swamp"]);
+  assertEquals(given, ["/usr/local/bin/swamp", "20261214.000000.0-sha.b"]);
 });

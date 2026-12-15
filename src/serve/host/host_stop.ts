@@ -41,6 +41,8 @@ export type HostStopOutcome =
   }
   | { readonly kind: "unreadable"; readonly reason: string }
   | { readonly kind: "daemon-run"; readonly pid: number }
+  /** a host other than the one the caller judged is live, so nothing was asked */
+  | { readonly kind: "changed"; readonly pid: number }
   | {
     readonly kind: "request-failed";
     readonly pid: number;
@@ -59,6 +61,7 @@ export async function stopHostAndWait(
   reason: HostStopReason,
   timeoutMs: number,
   deps: HostStopDeps,
+  expectPid?: number,
 ): Promise<HostStopOutcome> {
   const first = await deps.readRecord();
   if (first.kind === "unreadable") {
@@ -70,6 +73,9 @@ export async function stopHostAndWait(
   }
   const { pid, startedBy } = first.record;
   if (startedBy === "daemon") return { kind: "daemon-run", pid };
+  if (expectPid !== undefined && pid !== expectPid) {
+    return { kind: "changed", pid };
+  }
   // a second request would outlive this drain and stop the host that follows
   const restarting = first.record.state === "stopping" &&
     first.record.stopReason === "restart";
