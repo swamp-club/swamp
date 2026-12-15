@@ -30,6 +30,7 @@ import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { ExtensionCatalogStore } from "../src/infrastructure/persistence/extension_catalog_store.ts";
 import { ExtensionRepository } from "../src/infrastructure/persistence/extension_repository.ts";
 import { LockfileRepository } from "../src/infrastructure/persistence/lockfile_repository.ts";
+import { extensionMemberDoctorDeps } from "../src/libswamp/extensions/doctor.ts";
 import { loadedTimerTypes } from "../src/serve/lifecycle_timer_wiring.ts";
 import { initializeTestRepo } from "./test_helpers.ts";
 import "../src/domain/models/models.ts";
@@ -220,5 +221,20 @@ Deno.test("timer declarations: a type the catalog has no timer answer for is unv
       bearing: [],
       unverified: ["plain", "timed", "untimed", "wrapped"],
     });
+  });
+});
+
+Deno.test("doctor extensions: a repo's own lazy type with an initial-state timer gets its finding, and a type without a lifecycle is not loaded", async () => {
+  await withTimerRepo(async (repo) => {
+    await openCommand(repo);
+    const deps = extensionMemberDoctorDeps({ findByKind: () => [] });
+    const ours = () =>
+      deps.getLifecycleFindings!().filter((f) =>
+        Object.values(repo.types).includes(f.type)
+      ).map((f) => [f.type, f.kind]);
+    assertEquals(ours(), []);
+    await deps.loadLifecycleTypes!();
+    assertEquals(ours(), [[repo.types.timed, "timer_never_armed"]]);
+    assertEquals(modelRegistry.get(repo.types.plain), undefined);
   });
 });

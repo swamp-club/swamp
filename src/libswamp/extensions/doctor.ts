@@ -210,6 +210,7 @@ export interface DoctorExtensionsDeps {
   getMemberCollisions?: () => readonly DoctorMemberCollision[];
   getLifecycleRefusals?: () => readonly DoctorLifecycleRefusal[];
   getLifecycleFindings?: () => readonly LifecycleFinding[];
+  loadLifecycleTypes?: () => Promise<void>;
   findMissingExtensions?: () => Promise<DoctorMissingExtensionsResult>;
   rescanSkipped?: DoctorRescanSkipped;
 }
@@ -403,6 +404,7 @@ export async function* doctorExtensions(
     ...(deps.getLifecycleRefusals?.() ?? []),
   ];
 
+  if (!deps.abortSignal.aborted) await deps.loadLifecycleTypes?.();
   const findings = deps.getLifecycleFindings?.() ?? [];
 
   const results: DoctorRegistryResult[] = DOCTOR_REGISTRY_ORDER.map((name) => ({
@@ -460,6 +462,7 @@ export function extensionMemberDoctorDeps(
   | "getMemberCollisions"
   | "getLifecycleRefusals"
   | "getLifecycleFindings"
+  | "loadLifecycleTypes"
 > {
   return {
     attachExtensionMembers: async () => {
@@ -485,6 +488,17 @@ export function extensionMemberDoctorDeps(
       return failures;
     },
     getMemberCollisions: () => getExtensionMemberCollisions(),
+    loadLifecycleTypes: async () => {
+      const { bearing, unverified } = modelRegistry.lifecycleBearingTypes();
+      for (const type of [...bearing, ...unverified]) {
+        if (modelRegistry.get(type) !== undefined) continue;
+        try {
+          await modelRegistry.getOrLoad(type);
+        } catch {
+          // advisory: doctor's loader check reports a type that will not load
+        }
+      }
+    },
     getLifecycleFindings: () =>
       lifecycleFindings(
         lifecyclesWithTimersOrTriggers(
