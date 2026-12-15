@@ -80,7 +80,8 @@ record's `_swamp.sensitiveFields` tag names.
    results carry `Secret` values or sentinels.
 2. Swamp loads plaintext only to deliver it at a boundary that Section 7.1
    allows. Each load runs under the run's vault access scope. The one other read
-   is the existence probe in Section 3.4, which discards the value at once.
+   is the existence probe in Section 3.4, whose value no evaluation sees: it is
+   kept outside every bag entry only for the reference's first load.
 3. Evaluated caches, run records, run indexes, output records, reports, events,
    logs and dispatch records hold references, sentinels or masks. They never
    hold secret plaintext. Swamp decides this from the sentinel, not by searching
@@ -364,7 +365,16 @@ guard `vault.get('prod', 'MISSING') != null`. An existence check keeps it.
      API can answer it without reading the value.
   2. Any other provider gets one keyed `get`, the read the eager read does
      today. This probe registers the value with the run's `SecretRedactor` and
-     drops it. The value never enters a bag, CEL or a delivery.
+     hands it to the reference's first load (the probe hand-off). The value is
+     held in the run's `SecretBagRegistry` outside every entry, in process
+     memory only, never in CEL, a bag entry or a record. The first load takes
+     it (one-shot), authorizes the read again under the delivering step's
+     `RunVaultAccess` and records the load's audit entry, with no provider
+     call. A step discards any value still held when it ends, so a reference
+     that was checked but never delivered keeps nothing. A workflow step runs
+     this check before it takes its behavior's datastore lock, so a probe never
+     extends the lock's hold, and a value it delivers may predate the lock
+     wait.
 
   Only a positive answer is cached, for the run and per reference, on the run's
   `SecretBagRegistry`: a child workflow shares it, while a resume and
@@ -382,10 +392,10 @@ A **load** reads a value for delivery (Section 3.3). A **probe** reads one only
 for this check. Read counts in exit criteria and tests count loads unless they
 say otherwise. A reference costs at most one probe per run, and none on a
 provider with `has`. A refusal before delivery makes zero loads, though a probe
-may already have run. Today one eager read serves both purposes, so a provider
-without `has` sees one extra read per delivered reference per run. That matters
-when a read has an effect, such as minting a dynamic credential. Such a provider
-should implement `has`, and the release notes say so (Section 10.3).
+may already have run. The probe hand-off lets a provider without `has` serve
+its first delivery with the probe's read, so one delivery costs one provider
+read either way; later deliveries in the run (another step, a retry) read
+again. A load served by the hand-off is still counted and audited as a load.
 
 The check runs wherever a `vault.get` call is evaluated
 (`checkSecretReference`, from `resolveVaultExpressions`): the runtime pass that
@@ -1428,8 +1438,9 @@ get-only store that throws a plain error for a missing key cannot be told apart
 from a broken one, so its missing key is reported as unchecked and fails at run
 time. Other failures stop delivery and produce one delivery finding.
 Static findings carry `code` and `location` in JSON. Plain expressions initialize
-no vault scope. Providers without `has` still perform one probe per reference at
-evaluation plus a load at delivery. Remote transport remains the Phase 5 baseline.
+no vault scope. Providers without `has` perform one probe per reference at
+evaluation, which serves the first delivery's load through the probe hand-off
+(Section 3.4). Remote transport remains the Phase 5 baseline.
 
 ## 11. Delivery phases
 
@@ -1934,7 +1945,7 @@ deleted.
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | CEL conformance         | Every exposed operator, function and macro class on single and composed secrets. Both operand orders, nesting, selected and unselected branches, and absorption. Each container comparison the fact 2 pins list, and the over-refusal case in Section 4.3. |
 | Value properties        | Composition, the boundary conversion round trip, Optional, failing clone and stringify, and sentinel uniqueness.                                                                                                                                           |
-| Access and loading      | Principal grants, the workflow `vaults:` list, one read per reference per attempt, refresh, retry and rotation. The existence check through `has` and through a probe, with loads and probes counted separately, a revoked grant, and no value in any bag. |
+| Access and loading      | Principal grants, the workflow `vaults:` list, one read per reference per attempt, refresh, retry and rotation. The existence check through `has` and through a probe, with loads and probes counted separately, a revoked grant, and no value in any bag. The probe hand-off serves one load with no second provider read, before the step's lock. |
 | Accessor integration    | Full records, selected scalars, nested lists and maps, wildcard and cross-namespace reads, set reads, live and reconstructed outputs, child outputs and malformed tags.                                                                                    |
 | Delivery integration    | Exact method, check and shell inputs on both shell strategies, refusals before any load, and both output modes.                                                                                                                                            |
 | Persistence             | Every cache, run, index, output and checkpoint seam round-trips through `writtenReferences`. Existing files read back. Sentinel-shaped input text from another prefix persists as data.                                                                    |

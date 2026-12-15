@@ -40,6 +40,8 @@ import { JsonlVaultAuditRepository } from "../src/infrastructure/persistence/jso
 import { VaultConfig } from "../src/domain/vaults/vault_config.ts";
 import { VaultService } from "../src/domain/vaults/vault_service.ts";
 import { vaultTypeRegistry } from "../src/domain/vaults/vault_type_registry.ts";
+import type { VaultProvider } from "../src/domain/vaults/vault_provider.ts";
+import type { StepLockHook } from "../src/domain/workflows/execution_service.ts";
 import {
   holdsValue,
   isIssuedEntry,
@@ -87,6 +89,7 @@ interface Fixture {
 async function withFixture(
   options: VaultTestContextOptions,
   fn: (f: Fixture) => Promise<void>,
+  wrap?: (provider: VaultTestContextResult["vault"]) => VaultProvider,
 ): Promise<void> {
   const type = `@test/load-at-delivery-${crypto.randomUUID()}`;
   const vault = createVaultTestContext({ name: VAULT, ...options });
@@ -95,7 +98,7 @@ async function withFixture(
     name: "Load-at-delivery test vault",
     description: "In-memory vault for typed-secrets 2.3 tests",
     isBuiltIn: false,
-    createProvider: () => vault.vault,
+    createProvider: () => wrap ? wrap(vault.vault) : vault.vault,
   });
   const repoDir = await Deno.makeTempDir({ prefix: "swamp-3562-" });
   try {
@@ -1017,4 +1020,150 @@ Deno.test("load at delivery: a local_encryption secret its vault cannot decrypt 
       await Deno.remove(repoDir, { recursive: true });
     }
   }
+});
+
+Deno.test("load at delivery (probe): a workflow step's existence probe serves its load, so a vault without has() reads each value once", async () => {
+  await withFixture(
+    { withExistence: false, secrets: { token: "s3cret-value" } },
+    async ({ repoDir, vault }) => {
+      const deliveries: Delivery[] = [];
+      const type = registerRecorder(deliveries);
+      try {
+        const { status, errors } = await runWorkflow(
+          repoDir,
+          workflowOf([recorderStep(type, "once", "token")]),
+        );
+        assertEquals(status, "succeeded", errors.join("\n"));
+        assertEquals(deliveries.length, 1);
+        assertEquals(deliveries[0].globalArgs.token, "s3cret-value");
+        assertEquals(deliveries[0].args.note, "uses s3cret-value");
+        assertEquals(deliveries[0].registryHeldVaultValue, false);
+        assertEquals(vault.getOperationsByMethod("get").length, 1);
+        assertEquals(await auditedReads(repoDir), {
+          loads: ["token"],
+          probes: ["token"],
+        });
+      } finally {
+        modelRegistry.invalidateType(type);
+      }
+    },
+  );
+});
+
+Deno.test("load at delivery (probe): a direct behavior run's existence probe serves its load, so a vault without has() reads each value once", async () => {
+  await withFixture(
+    { withExistence: false, secrets: { token: "s3cret-value" } },
+    async ({ repoDir, vault }) => {
+      const deliveries: Delivery[] = [];
+      const typeName = registerRecorder(deliveries);
+      try {
+        const { repoContext } = await requireInitializedRepoUnlocked({
+          repoDir,
+          outputMode: "log",
+        });
+        const definition = Definition.create({
+          name: "direct",
+          globalArguments: { token: ref("token") },
+          methods: { run: { arguments: { note: `uses ${ref("token")}` } } },
+        });
+        await repoContext.definitionRepo.save(
+          ModelType.create(typeName),
+          definition,
+        );
+        const runDeps = await createModelMethodRunDeps(repoDir, repoContext, {
+          defaultVault: VAULT,
+        });
+        const events = await collect(
+          modelMethodRun(createLibSwampContext(), runDeps, {
+            modelIdOrName: definition.name,
+            methodName: "run",
+            inputs: {},
+            lastEvaluated: false,
+          }),
+        );
+        assertEquals(events.filter((event) => event.kind === "error"), []);
+        assertEquals(deliveries.length, 1);
+        assertEquals(deliveries[0].globalArgs.token, "s3cret-value");
+        assertEquals(deliveries[0].args.note, "uses s3cret-value");
+        assertEquals(vault.getOperationsByMethod("get").length, 1);
+      } finally {
+        modelRegistry.invalidateType(typeName);
+      }
+    },
+  );
+});
+
+Deno.test("load at delivery (probe): a workflow step reads its vault before taking the behavior's lock, and a missing key fails it there", async () => {
+  const events: string[] = [];
+  await withFixture(
+    { withExistence: false, secrets: { token: "s3cret-value" } },
+    async ({ repoDir, vault }) => {
+      const deliveries: Delivery[] = [];
+      const typeName = registerRecorder(deliveries);
+      try {
+        const lockHook: StepLockHook = () => {
+          events.push("lock");
+          return Promise.resolve({
+            flush: () => {
+              events.push("release");
+              return Promise.resolve();
+            },
+          });
+        };
+        const run = async (workflow: Workflow): Promise<string | undefined> => {
+          await new YamlWorkflowRepository(repoDir).save(workflow);
+          const { repoDir: resolved, repoContext, datastoreConfig } =
+            await requireInitializedRepoUnlocked({
+              repoDir,
+              outputMode: "log",
+            });
+          const deps = await createWorkflowRunDeps(
+            resolved,
+            repoContext,
+            datastoreConfig,
+            lockHook,
+          );
+          const service = deps.createExecutionService(
+            deps.workflowRepo,
+            deps.runRepo,
+            deps.repoDir,
+            deps.catalogStore,
+          );
+          let status: string | undefined;
+          for await (const event of service.run(workflow.name, {})) {
+            if (event.kind === "completed") status = event.run.status;
+          }
+          return status;
+        };
+
+        assertEquals(
+          await run(workflowOf([recorderStep(typeName, "locked", "token")])),
+          "succeeded",
+        );
+        assertEquals(deliveries.length, 1);
+        assertEquals(deliveries[0].globalArgs.token, "s3cret-value");
+        assertEquals(events, ["get token", "lock", "release"]);
+
+        events.length = 0;
+        assertEquals(
+          await run(workflowOf([recorderStep(typeName, "missing", "absent")])),
+          "failed",
+        );
+        assertEquals(deliveries.length, 1);
+        assertEquals(events, ["get absent"]);
+        assertEquals(vault.getOperationsByMethod("get").length, 2);
+      } finally {
+        modelRegistry.invalidateType(typeName);
+      }
+    },
+    (provider) => ({
+      getName: () => provider.getName(),
+      put: (key: string, value: string) => provider.put(key, value),
+      list: () => provider.list(),
+      get: (key: string) => {
+        events.push(`get ${key}`);
+        return provider.get(key);
+      },
+    }),
+  );
 });

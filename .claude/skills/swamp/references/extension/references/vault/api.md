@@ -84,9 +84,12 @@ A provider that can answer whether a secret exists without reading its value
 also implements `VaultExistenceProvider`. swamp detects it at run time. swamp
 reads a `vault.get()` value only when it delivers it, and checks each reference
 exists when the expression is evaluated. A provider without `has` still works:
-the check makes one probe read per reference per run, in addition to the read
-that delivers the value, so implement `has` when a read has a cost or an effect
-(such as minting a dynamic credential).
+the check makes one probe read per reference per run, and that value serves the
+reference's first delivery in the same process, so a single delivery costs one
+read. Later deliveries (another step, a retry) read again. In a workflow step
+the probe runs before the step takes its behavior's lock, so the value a step
+receives may predate its lock wait. Implement `has` when reading the value
+during evaluation is unwanted.
 
 ```typescript
 interface VaultExistenceProvider {

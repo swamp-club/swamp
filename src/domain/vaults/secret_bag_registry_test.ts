@@ -29,6 +29,7 @@ import {
   SecretBagRegistry,
   SENTINEL_EXACT,
 } from "./secret_bag_registry.ts";
+import { VaultSecretBag } from "./vault_secret_bag.ts";
 
 const PREFIX = "0123456789abcdef".repeat(2);
 const sentinel = (n: number, prefix = PREFIX) =>
@@ -256,4 +257,37 @@ Deno.test("deliveredJsonValue: the number or boolean canonical JSON text holds, 
   ) {
     assertEquals(deliveredJsonValue(text), text, text);
   }
+});
+
+Deno.test("SecretBagRegistry.takeProbedValue: a held probe value is taken once, and no entry or serialization carries it", () => {
+  const registry = new SecretBagRegistry();
+  const reference = { vaultName: "v", key: "a" };
+  const bag = new VaultSecretBag(registry);
+  bag.addSecret(reference, "loc");
+  registry.holdProbedValue(reference, "probed-value");
+
+  assertEquals(
+    [...registry.all()].some((entry) =>
+      JSON.stringify(entry).includes("probed-value")
+    ),
+    false,
+  );
+  assertEquals(JSON.stringify(registry).includes("probed-value"), false);
+  assertEquals(registry.takeProbedValue(reference), "probed-value");
+  assertEquals(registry.takeProbedValue(reference), undefined);
+});
+
+Deno.test("SecretBagRegistry.discardProbedValues: drops every held value", () => {
+  const registry = new SecretBagRegistry();
+  registry.holdProbedValue({ vaultName: "v", key: "a" }, "value-a");
+  registry.holdProbedValue({ vaultName: "w", key: "a" }, "value-w");
+  registry.discardProbedValues();
+  assertEquals(
+    registry.takeProbedValue({ vaultName: "v", key: "a" }),
+    undefined,
+  );
+  assertEquals(
+    registry.takeProbedValue({ vaultName: "w", key: "a" }),
+    undefined,
+  );
 });

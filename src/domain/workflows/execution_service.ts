@@ -2625,6 +2625,50 @@ export class DefaultStepExecutor implements StepExecutor {
       failedExpressions,
     );
 
+    // reports and the completed event show arguments to the user and are
+    // persisted with report output, so sensitive values are masked there
+    const reportGlobalArgs = ctx.sensitiveValues.masked(
+      evaluatedDefinition.globalArguments,
+    ) as Record<string, unknown>;
+    const reportMethodArgs = ctx.sensitiveValues.masked(
+      evaluatedDefinition.getMethodArguments(task.methodName),
+    ) as Record<string, unknown>;
+
+    // vault secrets become sentinels the secretBag maps to values; the
+    // expression context lets dynamic vault.get() arguments be CEL-evaluated;
+    // scoped to the step's method, as every delivery's runtime pass is. Run
+    // before the step's lock, so a vault probe never extends the lock's hold.
+    ctx.signal.throwIfAborted();
+    let runtimeResult: Awaited<
+      ReturnType<
+        ExpressionEvaluationService["resolveRuntimeExpressionsInDefinition"]
+      >
+    >;
+    try {
+      runtimeResult = await expressionEvaluator
+        .resolveRuntimeExpressionsInDefinition(
+          executedDefinition,
+          ctx.secretRedactor,
+          ctx.expressionContext,
+          authoredExpressions,
+          {
+            secretBag: stepSecretBag,
+            rawGlobalArguments: evaluatedDefinition.globalArguments,
+            provenance: definitionProvenance.sanitized,
+            methodName: task.methodName,
+          },
+        );
+    } catch (error) {
+      stepSecretBag.registry.discardProbedValues();
+      throw error;
+    }
+    evaluatedDefinition = runtimeResult.definition;
+    const secretBag = runtimeResult.secretBag;
+    // Definition tags reach data artifacts and the catalog as they are, so a
+    // sensitive value in one becomes its placeholder (after the runtime pass,
+    // which can also splice one into a tag).
+    withTagPlaceholders(evaluatedDefinition, ctx.sensitiveValues);
+
     // the lock covers every write of the step so one flush pushes everything;
     // taking it first means a lock timeout fails the step before any record is
     // left at running
@@ -2652,12 +2696,21 @@ export class DefaultStepExecutor implements StepExecutor {
     // Undefined when a hook took locks without naming them.
     let heldLockIds: readonly string[] | LentLocks | undefined = [];
     if (this.stepLockHook) {
-      const lockResult = await this.stepLockHook(
-        modelType.normalized,
-        originalDefinition.id,
-        { methodName: task.methodName, behaviorName: originalDefinition.name },
-        ctx.signal,
-      );
+      let lockResult;
+      try {
+        lockResult = await this.stepLockHook(
+          modelType.normalized,
+          originalDefinition.id,
+          {
+            methodName: task.methodName,
+            behaviorName: originalDefinition.name,
+          },
+          ctx.signal,
+        );
+      } catch (error) {
+        stepSecretBag.registry.discardProbedValues();
+        throw error;
+      }
       flushLock = lockResult.flush;
       heldLockIds = lockResult.lentLocks ?? lockResult.heldLockIds;
     }
@@ -2716,38 +2769,6 @@ export class DefaultStepExecutor implements StepExecutor {
         persisted.maskedPaths,
         persisted.persistedProvenance,
       );
-
-      // reports and the completed event show arguments to the user and are
-      // persisted with report output, so sensitive values are masked there
-      const reportGlobalArgs = ctx.sensitiveValues.masked(
-        evaluatedDefinition.globalArguments,
-      ) as Record<string, unknown>;
-      const reportMethodArgs = ctx.sensitiveValues.masked(
-        evaluatedDefinition.getMethodArguments(task.methodName),
-      ) as Record<string, unknown>;
-
-      // vault secrets become sentinels the secretBag maps to values; the
-      // expression context lets dynamic vault.get() arguments be CEL-evaluated;
-      // scoped to the step's method, as every delivery's runtime pass is
-      const runtimeResult = await expressionEvaluator
-        .resolveRuntimeExpressionsInDefinition(
-          executedDefinition,
-          ctx.secretRedactor,
-          ctx.expressionContext,
-          authoredExpressions,
-          {
-            secretBag: stepSecretBag,
-            rawGlobalArguments: evaluatedDefinition.globalArguments,
-            provenance: definitionProvenance.sanitized,
-            methodName: task.methodName,
-          },
-        );
-      evaluatedDefinition = runtimeResult.definition;
-      const secretBag = runtimeResult.secretBag;
-      // Definition tags reach data artifacts and the catalog as they are, so a
-      // sensitive value in one becomes its placeholder (after the runtime pass,
-      // which can also splice one into a tag).
-      withTagPlaceholders(evaluatedDefinition, ctx.sensitiveValues);
 
       const method = modelDef.methods[task.methodName];
       if (!method) {
@@ -2931,6 +2952,8 @@ export class DefaultStepExecutor implements StepExecutor {
         throw redactedError(error, ctx.secretRedactor);
       }
     } finally {
+      // a reference checked but never delivered keeps no value past its step
+      stepSecretBag.registry.discardProbedValues();
       if (flushLock) {
         const written: WrittenVersion[] = [
           ...savedArtifacts.filter((artifact) =>
