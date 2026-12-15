@@ -1650,7 +1650,13 @@ async function appendGroupIn(
     );
     if (ops.length === 0) {
       const gone = isWithdrawn(group);
-      if (gone) await discardEntries(options, unitOutbox, [group]);
+      // an earlier attempt's prepared entry still holds the dropped version
+      const removedAll = group.changes.some((change) =>
+        "put" in change && removed?.puts.has(change.put)
+      );
+      if (gone || removedAll) {
+        await discardEntries(options, unitOutbox, [group]);
+      }
       return gone;
     }
     await withSpan(

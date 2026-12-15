@@ -70,6 +70,7 @@ import {
   AT,
   contextHook,
   MemorySink,
+  OutboxMemorySink,
   RUN_ID,
   runIntent,
   runPartition,
@@ -2220,4 +2221,30 @@ Deno.test("createCommitLogUnitOfWork: a version directory another unit tree allo
   assertEquals(held(other), false);
   await other.abandon();
   await elsewhere.abandon();
+});
+
+Deno.test("createCommitLogUnitOfWork: a retry that drops every op of a removed version discards the entry its first attempt prepared (swamp-club#5874)", async () => {
+  const sink = new OutboxMemorySink();
+  const storage = memory();
+  const run = createCommitLogUnitOfWork(
+    contextHook(),
+    unitOptions(sink, storage, removalLookup(sink)),
+  );
+  const raw = prunable(bytesOf(20_000));
+  await stageVersion(run, "a", 1, raw.source);
+  let failures = 1;
+  sink.beforeAppend = () => {
+    if (failures-- > 0) throw new Error("append failed");
+  };
+  await assertRejects(() => run.checkpoint(), Error, "append failed");
+  assertEquals(sink.entries.size, 1);
+  raw.prune();
+  storage.chunks.clear();
+  await removeVersionElsewhere(sink, "a", 1);
+  await run.commit();
+  assertEquals(sink.entries.size, 0);
+  assertEquals(
+    sink.commitsOf(MODEL).flatMap((commit) => commit.ops.map((op) => op.kind)),
+    ["tombstone", "tombstone"],
+  );
 });
