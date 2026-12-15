@@ -27,7 +27,12 @@ export type PrincipalKind = z.infer<typeof PrincipalKindSchema>;
  * no other service: id exists, so a misspelt one is refused rather than
  * silently matching nothing
  */
-export const SERVICE_PRINCIPAL_IDS = ["scheduler", "webhook"] as const;
+export const SERVICE_PRINCIPAL_IDS = [
+  "scheduler",
+  "webhook",
+  "lifecycle-timer",
+  "lifecycle-trigger",
+] as const;
 
 export function isServicePrincipalId(id: string): boolean {
   return (SERVICE_PRINCIPAL_IDS as readonly string[]).includes(id);
