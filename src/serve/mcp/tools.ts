@@ -703,7 +703,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
       ),
       state: z.array(z.string().min(1).max(256)).min(1).max(32).optional()
         .describe(
-          "Only behaviors in one of these lifecycle states, or unknown; experimental, and refused unless the server enables it.",
+          "Only behaviors in one of these lifecycle states, or unknown.",
         ),
       adopt: z.boolean().optional().describe(
         "With state, a behavior with no record takes the state its lifecycle's adopt reports, where your token may run it.",

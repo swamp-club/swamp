@@ -60,10 +60,6 @@ import {
 } from "../../libswamp/workspace/current_workspace.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import {
-  isStateSearchEnabled,
-  STATE_SEARCH_GATE_VARIABLE,
-} from "../../domain/models/state_search_gate.ts";
-import {
   createLifecycleStatesDeps,
   lookUpLifecycleStates,
 } from "../../libswamp/models/lifecycle_states.ts";
@@ -182,16 +178,10 @@ async function crossWorkspaceSearchAction(
 /** the requested states, or undefined for a search not filtered by state */
 export function stateSearchInput(
   options: AnyOptions,
-  env: (name: string) => string | undefined,
 ): { state: string[]; adopt: boolean } | undefined {
   const state = options.state as string | undefined;
   const adopt = options.adopt === true;
   if (state === undefined && !adopt) return undefined;
-  if (!isStateSearchEnabled(env)) {
-    throw new UserError(
-      `--state and --adopt are experimental: set ${STATE_SEARCH_GATE_VARIABLE}=1 to use them.`,
-    );
-  }
   if (state === undefined) {
     throw new UserError(
       "--adopt requires --state, e.g. --state draft --adopt.",
@@ -216,7 +206,7 @@ export async function modelSearchAction(
   query?: string,
   surface: CommandSurface = DEFAULT_COMMAND_SURFACE,
 ): Promise<void> {
-  const stateFilter = stateSearchInput(options, (name) => Deno.env.get(name));
+  const stateFilter = stateSearchInput(options);
   if (options.allWorkspaces === true || options.workspace !== undefined) {
     await crossWorkspaceSearchAction(options, query, surface);
     return;
@@ -373,13 +363,11 @@ export function createModelSearchCommand(syntax: CommandSyntax) {
       )
       .option(
         "--state <states:string>",
-        `Keep only ${syntax.surface}s in these lifecycle states, comma-separated; unknown selects those whose state cannot be determined (experimental)`,
-        { hidden: true },
+        `Keep only ${syntax.surface}s in these lifecycle states, comma-separated; unknown selects those whose state cannot be determined`,
       )
       .option(
         "--adopt",
-        `With --state, run adopt for ${syntax.surface}s with no lifecycle record, one call each (experimental)`,
-        { hidden: true },
+        `With --state, run adopt for ${syntax.surface}s with no lifecycle record, one call each`,
       ),
     syntax,
   )).action((options: AnyOptions, query?: string) =>

@@ -116,10 +116,6 @@ import {
   createLifecycleStatesDeps,
   lookUpLifecycleStates,
 } from "../../libswamp/models/lifecycle_states.ts";
-import {
-  isStateSearchEnabled,
-  STATE_SEARCH_GATE_VARIABLE,
-} from "../../domain/models/state_search_gate.ts";
 import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import {
   resolveOutputIdReference,
@@ -1743,17 +1739,6 @@ export async function handleModelSearch(
   ) return;
 
   const state = payload?.state;
-  if (
-    state !== undefined && !isStateSearchEnabled((name) => Deno.env.get(name))
-  ) {
-    sendError(
-      socket,
-      requestId,
-      "state_search_disabled",
-      `A state filter is experimental: this server needs ${STATE_SEARCH_GATE_VARIABLE}=1.`,
-    );
-    return;
-  }
 
   try {
     const libCtx = handlerLibSwampContext(ctx);
