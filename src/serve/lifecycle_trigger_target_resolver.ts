@@ -18,42 +18,18 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { z } from "zod";
-import type { Definition } from "../domain/definitions/definition.ts";
 import { matchSingleExpression } from "../domain/expressions/expression_scanner.ts";
 import { expressionRoots } from "../domain/expressions/swamp_namespaces.ts";
-import type {
-  LifecycleRecord,
-  LifecycleTrigger,
-} from "../domain/models/lifecycle.ts";
+import { ExpressionEvaluationService } from "../domain/expressions/expression_evaluation_service.ts";
+import type { LifecycleTrigger } from "../domain/models/lifecycle.ts";
+import type { ModelRegistry } from "../domain/models/model.ts";
+import { ModelType } from "../domain/models/model_type.ts";
+import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
 import { sensitiveGlobalArgPaths } from "../domain/models/sensitive_field_extractor.ts";
-
-export type TriggerTargetResolution =
-  | {
-    kind: "targets";
-    targets: ReadonlyArray<{ id: string; name: string }>;
-    /** names the target gave that match no definition of the type */
-    missing: readonly string[];
-  }
-  | {
-    kind: "refused";
-    reason: "target_invalid" | "target_failed";
-    message: string;
-  };
-
-export interface TriggerTargetSource {
-  id: string;
-  name: string;
-  type: string;
-  version: number;
-  record: LifecycleRecord;
-  definition: Definition;
-}
-
-export type ResolveTriggerTargets = (args: {
-  trigger: LifecycleTrigger;
-  targetType: string;
-  source: TriggerTargetSource;
-}) => Promise<TriggerTargetResolution>;
+import type {
+  ResolveTriggerTargets,
+  TriggerTargetResolution,
+} from "./lifecycle_trigger_target.ts";
 
 export interface TriggerTargetResolverDeps {
   /** the pass evaluator with secretResult "refuse", so a result holding a secret is refused */
@@ -163,4 +139,37 @@ export function createTriggerTargetResolver(
       missing: wanted.filter((name) => !foundNames.has(name)),
     };
   };
+}
+
+export function lifecycleTriggerTargetResolver(
+  registry: Pick<ModelRegistry, "get">,
+  repoContext: Pick<RepositoryContext, "definitionRepo">,
+  repoDir: string,
+): ResolveTriggerTargets {
+  const evaluation = new ExpressionEvaluationService(
+    repoContext.definitionRepo,
+    repoDir,
+  );
+  return createTriggerTargetResolver({
+    evaluate: (cel, context) =>
+      evaluation.passEvaluatorFor(undefined, {
+        location: "lifecycle trigger target",
+        secretResult: "refuse",
+      }).evaluateAsync(cel, context),
+    globalArgumentsSchema: (type) => registry.get(type)?.globalArguments,
+    findDefinitions: async (type, names) => {
+      const modelType = ModelType.create(type);
+      const found: Array<{ id: string; name: string }> = [];
+      for (const name of names) {
+        const definition = await repoContext.definitionRepo.findByName(
+          modelType,
+          name,
+        );
+        if (definition) {
+          found.push({ id: definition.id, name: definition.name });
+        }
+      }
+      return found;
+    },
+  });
 }

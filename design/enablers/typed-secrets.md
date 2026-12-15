@@ -778,6 +778,11 @@ splices the results into text, and leaves the rest for a later pass. `vault` and
   bag. That evaluation binds no `vault` and refuses a `Secret` result with
   `secret_destination_refused`, so no sentinel is persisted as orphan run-input
   text.
+- A lifecycle trigger's `target` (`lifecycle_trigger_target_resolver.ts`) is
+  evaluated over its source behavior alone. An expression reading any root but
+  `self`, `vault` included, is refused before it is evaluated. `self` holds no
+  global argument with a sensitive part, and a result holding a `Secret` is
+  refused, so a target names definitions and nothing else.
 
 The run-start pass reads data for steps that a guard may later skip. Those reads
 now return references and load nothing.

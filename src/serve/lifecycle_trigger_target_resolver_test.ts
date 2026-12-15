@@ -23,10 +23,8 @@ import { Definition } from "../domain/definitions/definition.ts";
 import { ExpressionEvaluationService } from "../domain/expressions/expression_evaluation_service.ts";
 import type { LifecycleTrigger } from "../domain/models/lifecycle.ts";
 import { YamlDefinitionRepository } from "../infrastructure/persistence/yaml_definition_repository.ts";
-import {
-  createTriggerTargetResolver,
-  type TriggerTargetResolution,
-} from "./lifecycle_trigger_target_resolver.ts";
+import { createTriggerTargetResolver } from "./lifecycle_trigger_target_resolver.ts";
+import type { TriggerTargetResolution } from "./lifecycle_trigger_target.ts";
 
 const SOURCE_TYPE = "@acme/release";
 const TARGET_TYPE = "@acme/change";
