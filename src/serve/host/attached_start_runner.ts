@@ -24,11 +24,13 @@ import {
   type FollowVerdict,
   followVerdict,
   type HostRecordView,
+  type HostVerdict,
   hostVerdict,
   type ObservedWorkspace,
   stopVerdict,
 } from "../../domain/serve/attached_start.ts";
 import { HOST_LOCK_RETRY_MS } from "../../infrastructure/persistence/host_state_lock.ts";
+import { DETACHED_START_WAIT_MS } from "../../domain/serve/detached_host.ts";
 import {
   HostedWorkspace,
   type HostedWorkspaceRepository,
@@ -40,6 +42,7 @@ import type {
   WorkspaceLogFollower,
   WorkspaceLogLine,
 } from "./workspace_log_follower.ts";
+import type { DetachedStartOutcome } from "./detached_host_launcher.ts";
 
 export const HOST_START_WAIT_MS = 30_000;
 export const ATTACH_POLL_MS = 250;
@@ -51,6 +54,15 @@ export interface AttachedStartDeps {
   readonly readHostRecord: () => Promise<HostRecordView>;
   /** one tryLock of .host-lock, released at once; true while another process holds it */
   readonly probeHostLock: () => Promise<boolean>;
+  /** nothing would reap a detached host started by an init process */
+  readonly pidOne: boolean;
+  /** whether the file a host process was started from has since been replaced */
+  readonly executableReplaced: (pid: number) => boolean;
+  /** starts swamp serve host detached and waits until a host listens */
+  readonly startDetachedHost: () => Promise<DetachedStartOutcome>;
+  /** where a detached host's stdout and stderr go */
+  readonly hostLogPath: string;
+  readonly readHostLogTail: () => Promise<readonly string[]>;
   /** host-root's folder by its real path; null when none is recorded */
   readonly rootFolder: () => Promise<string | null>;
   readonly realPath: (path: string) => Promise<string>;
@@ -82,6 +94,9 @@ export interface AttachedStartDeps {
 }
 
 export type AttachedStartEvent =
+  /** a detached host keeps running after this command ends, Ctrl-C included */
+  | { readonly kind: "starting-host"; readonly logPath: string }
+  | { readonly kind: "host-started" }
   | {
     readonly kind: "waiting-host";
     readonly why: "starting" | "no-record-yet";
@@ -274,6 +289,7 @@ async function* findHost(
 ): AsyncGenerator<AttachedStartEvent, string> {
   const started = deps.now().getTime();
   let announced = false;
+  let launched = false;
   while (true) {
     const record = await deps.readHostRecord();
     const starting = record.kind === "found" &&
@@ -281,10 +297,15 @@ async function* findHost(
     const elapsed = deps.now().getTime() - started;
     const waitedEnough = elapsed >=
       (starting ? HOST_START_WAIT_MS : HOST_LOCK_RETRY_MS);
+    const hostReplaced = record.kind === "found" &&
+      record.liveness === "live" &&
+      deps.executableReplaced(record.record.pid);
     let verdict = hostVerdict({
       record,
       waitedEnough,
       version: deps.version,
+      pidOne: deps.pidOne,
+      hostReplaced,
     });
     if (verdict.kind === "probe-lock") {
       verdict = hostVerdict({
@@ -292,6 +313,8 @@ async function* findHost(
         hostLockHeld: await deps.probeHostLock(),
         waitedEnough,
         version: deps.version,
+        pidOne: deps.pidOne,
+        hostReplaced,
       });
     }
     switch (verdict.kind) {
@@ -311,6 +334,35 @@ async function* findHost(
         }
         await deps.sleep(ATTACH_POLL_MS, deps.signal);
         continue;
+      case "start": {
+        // the host it started listened and is already gone
+        if (launched) {
+          throw hostStartFailed(
+            "gone",
+            await deps.readHostLogTail(),
+            deps.hostLogPath,
+          );
+        }
+        launched = true;
+        yield { kind: "starting-host", logPath: deps.hostLogPath };
+        const outcome = await deps.startDetachedHost();
+        if (outcome.kind === "refuse") {
+          throw hostRefusal(outcome.why, outcome.detail, deps.stateDir);
+        }
+        if (outcome.kind === "unstarted") {
+          throw markErrorPaths(
+            new UserError(
+              `The serve host could not be started in the background: ${outcome.reason}. Run swamp serve host to start one, then run swamp serve again.`,
+            ),
+            [deps.hostLogPath],
+          );
+        }
+        if (outcome.kind === "fail") {
+          throw hostStartFailed(outcome.why, outcome.logTail, deps.hostLogPath);
+        }
+        yield { kind: "host-started" };
+        continue;
+      }
       case "refuse":
         throw hostRefusal(verdict.why, verdict.detail, deps.stateDir);
       case "probe-lock":
@@ -450,18 +502,42 @@ function hostGone(name: string): UserError {
 const HOST_STOP_HELP =
   "Stop it from its own terminal with Ctrl-C, with swamp serve host daemon disable if a daemon runs it, or with swamp serve host stop, then start it again with this swamp";
 
+function hostStartFailed(
+  why: "exited" | "timeout" | "gone",
+  logTail: readonly string[],
+  logPath: string,
+): UserError {
+  const what = why === "exited"
+    ? "exited before it listened."
+    : why === "gone"
+    ? "listened, then stopped before this workspace could attach."
+    : `did not listen within ${
+      DETACHED_START_WAIT_MS / 1000
+    } s. It may still be starting: check it with swamp serve host status, and stop it with swamp serve host stop.`;
+  const tail = logTail.length === 0
+    ? ` Its log ${logPath} is empty or missing; a missing log means its log relay could not create it.`
+    : ` The end of its log, ${logPath}:\n${
+      logTail.map((line) => `  ${line}`).join("\n")
+    }`;
+  return markErrorPaths(
+    new UserError(`The serve host started in the background ${what}${tail}`),
+    [logPath],
+  );
+}
+
 function hostRefusal(
-  why: "none" | "old" | "stopping" | "still-starting" | "unreadable",
+  why: Extract<HostVerdict, { kind: "refuse" }>["why"],
   detail: string | null,
   stateDir: string,
 ): UserError {
   switch (why) {
-    case "none":
-      return markErrorPaths(
-        new UserError(
-          `No swamp serve host is running on the state folder ${stateDir}. Start one with swamp serve host, then run swamp serve again.`,
-        ),
-        [stateDir],
+    case "pid-one":
+      return new UserError(
+        "No serve host is running, and swamp is running as PID 1, where nothing would reap a host started in the background. Run swamp serve host as the container's entrypoint, then run swamp serve in it.",
+      );
+    case "replaced":
+      return new UserError(
+        `The serve host (pid ${detail}) runs a swamp binary that has since been replaced, as an update does, so it can start no workspace. Run swamp serve host stop, then run swamp serve again to start a host with this swamp.`,
       );
     case "old":
       return detail === null

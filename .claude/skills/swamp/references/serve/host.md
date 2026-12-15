@@ -69,8 +69,14 @@ running host instead of on its own port: it registers the repo as a workspace
 (as `swamp workspace import` would), prints `<address>/w/<name>` once ready and
 follows the workspace's log until Ctrl-C, which stops the workspace.
 
-- Start the host first; without one, `swamp serve` refuses and names
-  `swamp serve host`.
+- With no host running, `swamp serve` starts one in the background and keeps it
+  running after Ctrl-C, until you run `swamp serve host stop`. Its output goes
+  to `<data dir>/host/logs/host.log`; a start that fails prints the end of that
+  log. In a container where swamp is PID 1 it refuses instead: make
+  `swamp serve host` the entrypoint.
+- After an update replaces the swamp binary, `swamp serve` refuses a host that
+  was started before it, since that host can no longer start workspaces: run
+  `swamp serve host stop`, then `swamp serve` again.
 - Serve flags, serve environment variables and the listener keys of
   `.swamp/serve.yaml` (`port`, `host`, `address`, `tls`, `trust-proxy`, ...) are
   refused, each naming where the setting goes instead: usually `host.yaml`.

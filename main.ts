@@ -59,6 +59,8 @@ import {
 } from "./src/infrastructure/runtime/bundle_probe_host.ts";
 import { isTelemetrySenderInvocation } from "./src/infrastructure/telemetry/telemetry_sender_process.ts";
 import { runTelemetrySenderMain } from "./src/infrastructure/telemetry/telemetry_sender_main.ts";
+import { isHostLogRelayInvocation } from "./src/serve/host/host_log_relay.ts";
+import { runHostLogRelayMain } from "./src/serve/detached_host_process.ts";
 
 if (import.meta.main) {
   // A v3 writer's Litestream supervisor (swamp-club#3416) runs none of the
@@ -75,6 +77,10 @@ if (import.meta.main) {
   // The detached telemetry sender a command starts: no tracing, no CLI.
   if (isTelemetrySenderInvocation(Deno.args)) {
     Deno.exit(await runTelemetrySenderMain(Deno.args));
+  }
+  // A detached serve host's log relay: no tracing, no CLI.
+  if (isHostLogRelayInvocation(Deno.args)) {
+    Deno.exit(await runHostLogRelayMain());
   }
   Deno.env.set("SWAMP_BUILD_VERSION", VERSION);
   // The dispatch runner's stdout is an RPC frame stream; nothing, including

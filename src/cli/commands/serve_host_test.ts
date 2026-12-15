@@ -28,6 +28,7 @@ import {
   withMockedEnv,
 } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { DEFAULT_HOST_YAML } from "../../serve/host/default_host_yaml.ts";
+import type { HostShutdownReason } from "../../serve/host/serve_host.ts";
 import {
   listeningUrl,
   locateHostConfig,
@@ -95,7 +96,7 @@ class FakeHost {
   readonly stopRequested = this.#stopRequested.promise;
   shutdowns = 0;
   reloads = 0;
-  readonly reasons: (HostStopReason | undefined)[] = [];
+  readonly reasons: (HostShutdownReason | undefined)[] = [];
 
   constructor(events: string[]) {
     this.events = events;
@@ -105,7 +106,7 @@ class FakeHost {
     this.reloads++;
   }
 
-  shutdown(reason?: HostStopReason): Promise<void> {
+  shutdown(reason?: HostShutdownReason): Promise<void> {
     this.shutdowns++;
     this.reasons.push(reason);
     this.events.push("shutdown started");
@@ -231,6 +232,16 @@ Deno.test("serveUntilStopped: a stop request file drains the host with its reaso
   await serving;
   assertEquals(host.shutdowns, 1);
   assertEquals(host.reasons, ["restart"]);
+  assertEquals(signals.events.at(-1), "unregistered");
+});
+
+Deno.test("serveUntilStopped: a detached host whose relay is gone drains as lost, which records no stop", async () => {
+  const signals = new FakeSignals();
+  const host = new FakeHost(signals.events);
+  host.drain();
+  const serving = serveUntilStopped(host, signals, Promise.resolve());
+  assertEquals(await serving, "lost");
+  assertEquals(host.reasons, ["lost"]);
   assertEquals(signals.events.at(-1), "unregistered");
 });
 

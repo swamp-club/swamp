@@ -103,13 +103,14 @@ Deno.test("beginHostRecord: a later write that fails is not thrown, and listened
   assertEquals(written.map((r) => r.state), ["starting"]);
 });
 
-Deno.test("startedByFromEnv: only the exact value daemon is daemon", () => {
+Deno.test("startedByFromEnv: only the exact values daemon and detached are read, anything else is foreground", () => {
   const of = (value: string | undefined) =>
     startedByFromEnv((name) =>
       name === HOST_STARTED_BY_VARIABLE ? value : undefined
     );
   assertEquals(of("daemon"), "daemon");
-  for (const value of [undefined, "", "Daemon", "detached", "daemon "]) {
+  assertEquals(of("detached"), "detached");
+  for (const value of [undefined, "", "Daemon", "Detached", "daemon "]) {
     assertEquals(of(value), "foreground", String(value));
   }
 });

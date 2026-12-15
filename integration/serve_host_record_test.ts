@@ -188,3 +188,14 @@ Deno.test("host record: without the serve-via-host gate the host writes none", a
   }
   assertEquals((await readHostRecord(h.stateDir)).kind, "absent");
 });
+
+Deno.test("host record: a detached host whose log relay is gone drains without recording a stop, so its record reads stale once it exits", async () => {
+  await using h = await hostDirs();
+  const host = await startHost(h, { startedBy: "detached" });
+  await host.shutdown("lost");
+  const left = recordOf(await readHostRecord(h.stateDir));
+  assertEquals(left.state, "listening");
+  assertEquals(left.stopReason, undefined);
+  assertEquals(left.fields.startedBy, "detached");
+  assertEquals(left.judge(() => ({ present: false })), "stale");
+});

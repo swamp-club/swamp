@@ -63,6 +63,8 @@ const EVENTS: AttachedStartEvent[] = [
   { kind: "replaced", name: "edge-dns", wanted: "active" },
   { kind: "stopping", name: "edge-dns" },
   { kind: "stopped", name: "edge-dns", why: "stopped" },
+  { kind: "starting-host", logPath: "/state/logs/host.log" },
+  { kind: "host-started" },
 ];
 
 Deno.test("renderAttachedStartEvent: json mode writes one object a line, its kind as status and a log line's fields flat", () => {
@@ -99,6 +101,20 @@ Deno.test("renderAttachedStartEvent: log mode prints the address on ready and on
   for (const event of EVENTS) {
     assert(captured(() => renderAttachedStartEvent(event, "log")).length > 0);
   }
+});
+
+Deno.test("renderAttachedStartEvent: starting a host in log mode says it keeps running, how to stop it, and where its log is", () => {
+  const out = stripAnsiCode(
+    captured(() =>
+      renderAttachedStartEvent(
+        { kind: "starting-host", logPath: "/state/logs/host.log" },
+        "log",
+      )
+    ),
+  );
+  assertStringIncludes(out, "keeps running after this command ends");
+  assertStringIncludes(out, "swamp serve host stop");
+  assertStringIncludes(out, "/state/logs/host.log");
 });
 
 const CONTROL = fc.constantFrom("\x1b[31m", "\x07", "\x1b]0;title\x07", "\x9b");

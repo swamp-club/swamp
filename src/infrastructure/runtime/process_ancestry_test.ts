@@ -22,7 +22,9 @@ import {
   commandLineOf,
   environmentOf,
   executablePathOf,
+  executableReplacedOf,
   findAncestor,
+  isReplacedExecutableLink,
   isSameExecutable,
   parentPidOf,
   parseProcBootTime,
@@ -90,6 +92,26 @@ Deno.test("stripDeletedSuffix: strips the marker Linux adds to a replaced binary
     stripDeletedSuffix("/usr/local/bin/swamp"),
     "/usr/local/bin/swamp",
   );
+});
+
+Deno.test("isReplacedExecutableLink: only the marker Linux adds once the file was replaced counts", () => {
+  assertEquals(
+    isReplacedExecutableLink("/usr/local/bin/swamp (deleted)"),
+    true,
+  );
+  assertEquals(isReplacedExecutableLink("/usr/local/bin/swamp"), false);
+  assertEquals(isReplacedExecutableLink("/opt/(deleted)/swamp"), false);
+});
+
+Deno.test({
+  name:
+    "executableReplacedOf: this process's own binary is in place on Linux, and cannot be told elsewhere",
+  fn: () => {
+    assertEquals(
+      executableReplacedOf(Deno.pid),
+      Deno.build.os === "linux" ? false : undefined,
+    );
+  },
 });
 
 Deno.test("isSameExecutable: compares resolved paths, and missing paths as written", () => {

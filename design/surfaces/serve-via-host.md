@@ -166,8 +166,9 @@ A host without the gate, and a check such as `swamp serve host daemon
 enable`'s, tries once.
 
 - **A minimal environment.** The launcher gives the host `PATH`, `HOME` or
-  `USERPROFILE`, `SWAMP_HOME`, `SWAMP_CONFIG_DIR`, the locale and temp-folder
-  variables, and the names Windows needs to start a process. It gives nothing
+  `USERPROFILE`, `USER` or `USERNAME`, `SWAMP_HOME`, `SWAMP_CONFIG_DIR`, the
+  locale and temp-folder variables, and the names Windows needs to start a
+  process. It gives nothing
   else, so no shell's cloud credentials reach other workspaces through the
   host. A workspace gets its own owner's environment ([Environment](#environment)).
 - **Waiting for the record.** The launcher waits for a live record in state
@@ -631,6 +632,11 @@ issues are filed once this doc merges.
    [Inspecting and stopping the host](#inspecting-and-stopping-the-host), behind
    the gate. Done when the remaining acceptance tests pass. After 2.
 
+   Item 3 is filed as two issues: the detached start, `logs/host.log` and
+   simultaneous first starts (swamp-club#5700); then what an owner does when
+   the host dies, the restart on upgrade and the `update.restart-daemons`
+   target (swamp-club#5864).
+
 ## Migration
 
 Moving a repo from direct serve to the attached path:
@@ -796,9 +802,55 @@ retries no lock and keeps no workspace log:
   steps over injected effects, removing the environment file and releasing
   the owner lock on every way out. The owner writes its file with
   `writeAttachedEnvFile`, beside the host's reader, and follows the
-  workspace's log with `src/serve/host/workspace_log_follower.ts`. Without a
-  running host it refuses and names `swamp serve host`; the detached start is
-  item 3.
+  workspace's log with `src/serve/host/workspace_log_follower.ts`.
+
+From item 3 of this plan, behind the gate, the detached start
+(swamp-club#5700):
+
+- With no live record and `.host-lock` free, `hostVerdict` in
+  `src/domain/serve/attached_start.ts` says start, and as PID 1 refuses.
+  `startDetachedHost` in `src/serve/host/detached_host_launcher.ts` launches
+  the host and waits by `launchWaitVerdict` (`src/domain/serve/detached_host.ts`),
+  which reads a lost race from the lock and the record, never the exit code.
+  On a failure it prints the end of `logs/host.log`.
+- The environment is `detachedHostEnv` in `src/serve/host/detached_host_env.ts`.
+  Beside the list in [Starting a detached host](#starting-a-detached-host), it
+  passes the proxy and CA settings (`HTTPS_PROXY`, `SSL_CERT_FILE`,
+  `SWAMP_CA_CERT` and the like), the telemetry opt-out (`SWAMP_NO_TELEMETRY`,
+  `DO_NOT_TRACK`, and `--no-telemetry` on the launching command as
+  `SWAMP_NO_TELEMETRY=1`, which the attach also writes into the workspace's
+  environment file), `SWAMP_TELEMETRY_ENDPOINT` and `SWAMP_CLUB_URL`. None
+  holds a cloud credential, and without them a host the user never started by
+  hand would ignore their opt-out or talk to a different swamp-club. It sets
+  `SWAMP_SERVE_HOST_STARTED_BY=detached`, which the record reports.
+- A child's stdio cannot be pointed at a file, so the launcher
+  (`launchDetachedHost` in `src/serve/detached_host_process.ts`) starts a log
+  relay, a `main.ts` fast path like the telemetry sender's
+  (`src/serve/host/host_log_relay.ts`). The relay starts `swamp serve host`
+  with piped output and writes it to `logs/host.log`, 0600 on POSIX, rolled at
+  10 MiB. The relay never writes the host's stdin. A detached host reads end
+  of file there as a lost relay: it drains without recording a stop, so its
+  record reads stale.
+- On Unix the relay runs in its own session (`setsid`, from Deno's `detached`).
+  On Windows Deno's `detached` sets `DETACHED_PROCESS` and
+  `CREATE_NEW_PROCESS_GROUP`, so no console is created and the launcher's
+  Ctrl-C never reaches it. Every console child of such a process would open a
+  visible window, so the launcher runs the relay under `conhost.exe
+  --headless`, as the Windows daemon task does. A launcher that is itself in a
+  kill-on-close job without breakaway still takes the host with it; Deno cannot
+  set `CREATE_BREAKAWAY_FROM_JOB`.
+- An update replaces the binary in place, after which a running host's
+  `Deno.execPath()` names `<path> (deleted)` and every workspace it starts
+  fails. An attach reads that from the host's `/proc/<pid>/exe`
+  (`executableReplacedOf` in `src/infrastructure/runtime/process_ancestry.ts`)
+  and refuses as `replaced` before registering, naming `swamp serve host stop`.
+  Spawning children as `/proc/self/exe` instead would keep such a host working,
+  but it makes `/proc/self/exe` their `argv[0]`, which the v2 freeze scan and
+  the kill guard read to recognise swamp processes.
+- Not yet built (swamp-club#5864): what an owner does when the host dies, the
+  restart on upgrade and the `update.restart-daemons` target. Until then, a
+  detached host that dies ends its owners as before, naming
+  `swamp serve host`.
 - Not yet built: the foreground [OAuth approval](#first-time-oauth-approval).
   Until it is, a workspace's own serve asks for it, and its prompt reaches the
   owner's terminal through the followed log, within the host's ready deadline.

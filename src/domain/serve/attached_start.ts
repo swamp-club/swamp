@@ -52,6 +52,10 @@ export interface HostVerdictInput {
   /** the wait for a starting host, or for a record behind a held lock, is over */
   readonly waitedEnough: boolean;
   readonly version: string;
+  /** nothing would reap a detached host started by an init process */
+  readonly pidOne?: boolean;
+  /** an update replaced the live host's binary, so it can start no workspace */
+  readonly hostReplaced?: boolean;
 }
 
 export type HostVerdict =
@@ -63,10 +67,17 @@ export type HostVerdict =
   }
   /** probe .host-lock and read again */
   | { readonly kind: "probe-lock" }
+  | { readonly kind: "start" }
   | { readonly kind: "wait"; readonly why: "starting" | "no-record-yet" }
   | {
     readonly kind: "refuse";
-    readonly why: "none" | "old" | "stopping" | "still-starting" | "unreadable";
+    readonly why:
+      | "pid-one"
+      | "replaced"
+      | "old"
+      | "stopping"
+      | "still-starting"
+      | "unreadable";
     readonly detail: string | null;
   };
 
@@ -85,6 +96,9 @@ export function hostVerdict(input: HostVerdictInput): HostVerdict {
     if (!fields.capabilities.includes(ATTACHED_START_CAPABILITY)) {
       return { kind: "refuse", why: "old", detail: fields.version };
     }
+    if (input.hostReplaced === true) {
+      return { kind: "refuse", why: "replaced", detail: String(fields.pid) };
+    }
     if (fields.state === "starting") {
       return input.waitedEnough
         ? { kind: "refuse", why: "still-starting", detail: null }
@@ -97,7 +111,11 @@ export function hostVerdict(input: HostVerdictInput): HostVerdict {
     };
   }
   if (input.hostLockHeld === undefined) return { kind: "probe-lock" };
-  if (!input.hostLockHeld) return { kind: "refuse", why: "none", detail: null };
+  if (!input.hostLockHeld) {
+    return input.pidOne === true
+      ? { kind: "refuse", why: "pid-one", detail: null }
+      : { kind: "start" };
+  }
   // a gated host writes its record once it holds the lock; an older or ungated one never does
   return input.waitedEnough
     ? { kind: "refuse", why: "old", detail: null }
