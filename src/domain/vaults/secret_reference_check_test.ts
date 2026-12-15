@@ -315,3 +315,31 @@ Deno.test("checkSecretReference: an unknown vault fails with the vault service's
   assertEquals(error.message.includes("\n"), false);
   assertEquals(error instanceof SecretReferenceUncheckedError, false);
 });
+
+Deno.test("checkSecretReference: a probe keeps its value for the reference's first load, and has() keeps none", async () => {
+  await withTestVault(
+    "erp",
+    { secrets: { token: "s3cret" } },
+    async (service) => {
+      const registry = new SecretBagRegistry();
+      await check(service, registry, "token");
+      // a confirmed reference is not probed again, so nothing new is held
+      await check(service, registry, "token");
+      const reference = { vaultName: "erp", key: "token" };
+      assertEquals(registry.takeProbedValue(reference), "s3cret");
+      assertEquals(registry.takeProbedValue(reference), undefined);
+    },
+  );
+  await withTestVault(
+    "erp",
+    { withExistence: true, secrets: { token: "s3cret" } },
+    async (service) => {
+      const registry = new SecretBagRegistry();
+      await check(service, registry, "token");
+      assertEquals(
+        registry.takeProbedValue({ vaultName: "erp", key: "token" }),
+        undefined,
+      );
+    },
+  );
+});

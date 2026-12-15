@@ -1803,6 +1803,9 @@ export async function* modelMethodRun(
                   error: methodExecutionFailed(error, redactor),
                 };
                 return;
+              } finally {
+                // a reference checked but never delivered keeps no value
+                stepSecretBag.registry.discardProbedValues();
               }
 
               const postExecSpan = getTracer().startSpan(

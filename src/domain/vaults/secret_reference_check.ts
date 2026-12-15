@@ -40,7 +40,8 @@ export interface ProbeRedactor {
 /**
  * every call authorizes a read under the run's vault access; the provider is
  * asked once per run tree via the registry memo, with has() where offered so no
- * value is read, else one probe whose value goes to the redactor
+ * value is read, else one probe whose value goes to the redactor and is kept
+ * for the reference's first load
  */
 export async function checkSecretReference(
   vaultService: VaultService,
@@ -72,6 +73,7 @@ export async function checkSecretReference(
         }
         const probed = await vaultService.get(vaultName, key, PROBE_PURPOSE);
         options.redactor?.addSecret(probed);
+        options.registry.holdProbedValue(reference, probed);
       } catch (error) {
         // A store's not-found is an answer; only a provider failing to answer is unchecked.
         if (

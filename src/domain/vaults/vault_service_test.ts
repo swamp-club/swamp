@@ -45,6 +45,7 @@ import {
 } from "./run_vault_access.ts";
 import { VaultAnnotation } from "./vault_annotation.ts";
 import { RefreshHook } from "./refresh_hook.ts";
+import { createVaultTestContext } from "@swamp-club/swamp-testing";
 
 Deno.test("VaultService - missing vault configuration error handling", async (t) => {
   await t.step(
@@ -1528,4 +1529,72 @@ Deno.test("requireExistenceProvider: names the vault's configured type, not its 
   } finally {
     vaultTypeRegistry.invalidateType(type);
   }
+});
+
+Deno.test("VaultService.recordDelivery: audits a get with the caller's purpose and reads no provider", async () => {
+  const type = `@test/record-delivery-${crypto.randomUUID()}`;
+  const ctx = createVaultTestContext({
+    name: "audited-vault",
+    secrets: { key: "val" },
+  });
+  vaultTypeRegistry.register({
+    type,
+    name: "Record delivery test vault",
+    description: "In-memory vault for recordDelivery tests",
+    isBuiltIn: false,
+    createProvider: () => ctx.vault,
+  });
+  try {
+    const svc = new VaultService();
+    const auditRepo = new InMemoryVaultAuditRepository();
+    svc.setAuditRepository(auditRepo);
+    svc.registerVault({
+      name: "audited-vault",
+      type,
+      config: {},
+      auditReads: true,
+    });
+
+    await svc.recordDelivery("audited-vault", "key", "test-caller");
+
+    assertEquals(ctx.getOperations(), []);
+    assertEquals(auditRepo.entries.length, 1);
+    assertEquals(auditRepo.entries[0].action, "get");
+    assertEquals(auditRepo.entries[0].secretKey, "key");
+    assertEquals(auditRepo.entries[0].callerContext, "test-caller");
+  } finally {
+    vaultTypeRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("VaultService.recordDelivery: a refusal by the run's vault access fails before any audit entry", async () => {
+  const svc = new VaultService();
+  const auditRepo = new InMemoryVaultAuditRepository();
+  svc.setAuditRepository(auditRepo);
+  svc.registerVault({
+    name: "audited-vault",
+    type: "mock",
+    config: { key: "val" },
+    auditReads: true,
+  });
+  const narrowed = RunVaultAccess.create({
+    allowedVaults: ["elsewhere"],
+    allowListSource: "deploy",
+  });
+  await runWithVaultAccess(narrowed, async () => {
+    await assertRejects(
+      () => svc.recordDelivery("audited-vault", "key", "test-caller"),
+      VaultAccessDeniedError,
+    );
+  });
+  assertEquals(auditRepo.entries, []);
+});
+
+Deno.test("VaultService.recordDelivery: an unknown vault fails as a read of it would", async () => {
+  const svc = new VaultService();
+  await assertRejects(
+    () => svc.recordDelivery("aws", "key", "test-caller"),
+    Error,
+    "Vault 'aws' not found. No vaults are configured.",
+  );
 });

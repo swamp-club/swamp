@@ -80,6 +80,8 @@ function vaultServiceSource(
  */
 export class SecretLoader {
   #source: SecretValueSource;
+  // Unset for a loader over another source, which reads every value itself.
+  #vaultService?: () => Promise<VaultService>;
   readonly #redactor?: ProbeRedactor;
 
   constructor(
@@ -87,6 +89,7 @@ export class SecretLoader {
     redactor?: ProbeRedactor,
   ) {
     this.#source = vaultServiceSource(vaultService);
+    this.#vaultService = vaultService;
     this.#redactor = redactor;
   }
 
@@ -99,6 +102,7 @@ export class SecretLoader {
       redactor,
     );
     loader.#source = source;
+    loader.#vaultService = undefined;
     return loader;
   }
 
@@ -130,7 +134,39 @@ export class SecretLoader {
       const id = secretReadKey(reference);
       if (!reads.has(id)) reads.set(id, { reference, location });
     }
-    const read = await this.#source.read([...reads.values()]);
+    const read = new Map<string, string>();
+    if (this.#vaultService !== undefined) {
+      const probed = new Map<string, string>();
+      for (const [id, { reference }] of reads) {
+        const value = bag.registry.takeProbedValue(reference);
+        if (value !== undefined) probed.set(id, value);
+      }
+      if (probed.size > 0) {
+        const service = await this.#vaultService();
+        for (const [id, value] of probed) {
+          const { reference, location } = reads.get(id)!;
+          const { vaultName, key } = reference;
+          try {
+            await service.recordDelivery(vaultName, key, LOAD_PURPOSE);
+          } catch (error) {
+            throw secretReferenceError(
+              `Failed to load secret '${key}' from vault '${vaultName}' (at ${location})`,
+              error,
+              reference,
+            );
+          }
+          read.set(id, value);
+        }
+      }
+    }
+    const unread = [...reads].filter(([id]) => !read.has(id));
+    if (unread.length > 0) {
+      const values = await this.#source.read(unread.map(([, r]) => r));
+      for (const [id] of unread) {
+        const value = values.get(id);
+        if (value !== undefined) read.set(id, value);
+      }
+    }
     const values = new Map<string, string>();
     for (const id of reads.keys()) {
       const value = read.get(id);

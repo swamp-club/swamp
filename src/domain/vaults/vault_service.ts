@@ -479,6 +479,20 @@ export class VaultService {
     await authorizeVaultAction(vaultName, "read", "get", secretKey);
   }
 
+  /**
+   * a delivery of a value the existence probe already read: authorized and
+   * audited as a get, with no provider call and no refresh hook
+   */
+  async recordDelivery(
+    vaultName: string,
+    secretKey: string,
+    callerContext: string,
+  ): Promise<void> {
+    await authorizeVaultAction(vaultName, "read", "get", secretKey);
+    this.requireProvider(vaultName);
+    await this.recordAuditEntry("get", vaultName, secretKey, callerContext);
+  }
+
   supportsExistenceCheck(vaultName: string): boolean {
     const provider = this.providers.get(vaultName);
     if (!provider) return false;

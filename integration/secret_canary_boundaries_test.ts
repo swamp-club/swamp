@@ -329,15 +329,15 @@ Deno.test(
         globalsOf(canaries, "plaintext"),
       );
       // each step's attempt loads each referenced key once and the run probes
-      // each key once, as this vault has no has(); stored fields load only in
-      // the trusted readResource call
+      // each key once, as this vault has no has(); the probe's read serves the
+      // first load, and stored fields load only in the trusted readResource call
       assertEquals(
         readCounts(vault),
         Object.fromEntries([
           ...canaries.map((
             c,
             i,
-          ) => [keyOf(i), NOT_GLOBAL.has(c.class) ? 2 : 3]),
+          ) => [keyOf(i), NOT_GLOBAL.has(c.class) ? 1 : 2]),
           ...canaries.map((_, i) => [`stored-s${i}`, 1]),
         ]),
       );

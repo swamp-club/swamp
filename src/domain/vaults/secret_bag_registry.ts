@@ -152,6 +152,9 @@ export class SecretBagRegistry {
   private readonly sequence = new Map<string, number>();
   private readonly prefixes = new Set<string>();
   private readonly existence = new Map<string, Promise<void>>();
+  // A probe's value kept for the first load of its reference; a true private
+  // field so no serialization or clone of the registry can carry it.
+  readonly #probed = new Map<string, string>();
 
   independent(): SecretBagRegistry {
     return new SecretBagRegistry();
@@ -180,6 +183,22 @@ export class SecretBagRegistry {
       this.existence.set(id, answer);
     }
     return answer;
+  }
+
+  holdProbedValue(reference: SecretReference, value: string): void {
+    this.#probed.set(`${reference.vaultName}\u0000${reference.key}`, value);
+  }
+
+  /** one-shot: the next load of the reference reads the vault again */
+  takeProbedValue(reference: SecretReference): string | undefined {
+    const id = `${reference.vaultName}\u0000${reference.key}`;
+    const value = this.#probed.get(id);
+    this.#probed.delete(id);
+    return value;
+  }
+
+  discardProbedValues(): void {
+    this.#probed.clear();
   }
 
   register(entry: RegistryEntry): void {
