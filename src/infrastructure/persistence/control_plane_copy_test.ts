@@ -22,12 +22,15 @@ import { dirname, join } from "@std/path";
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import {
   clearControlPlaneMoved,
+  controlPlaneCarryConcurrency,
   ControlPlaneCopyError,
+  type ControlPlaneCopyProgress,
   controlPlaneMovedTo,
   copyControlPlaneToStore,
   gatherControlPlane,
   leftBehindGroups,
   markControlPlaneMoved,
+  progressEvery,
   sourceControlKeys,
   writeControlPlaneToFilesystem,
 } from "./control_plane_copy.ts";
@@ -378,4 +381,181 @@ Deno.test("writeControlPlaneToFilesystem: an outside target's existing plane is 
       await Deno.remove(ds, { recursive: true });
     }
   });
+});
+
+const encode = (text: string) => new TextEncoder().encode(text);
+
+function auditSource(count: number): Map<string, Uint8Array> {
+  const source = new Map<string, Uint8Array>();
+  for (let i = 0; i < count; i++) {
+    const key = `_audit/default/${String(i).padStart(5, "0")}.json`;
+    source.set(key, encode(`{"n":${i}}`));
+  }
+  return source;
+}
+
+/** every call yields first, so calls overlap whenever the caller lets them */
+function trackedStore(
+  options: { failPutOn?: string } = {},
+): ControlPlaneStore & {
+  held: Map<string, Uint8Array>;
+  peak: { get: number; put: number };
+  inFlight: () => number;
+  putOrder: string[];
+  calls: string[];
+} {
+  const held = new Map<string, Uint8Array>();
+  const peak = { get: 0, put: 0 };
+  const current = { get: 0, put: 0 };
+  const putOrder: string[] = [];
+  const calls: string[] = [];
+  const track = async <T>(
+    kind: "get" | "put",
+    body: () => T,
+  ): Promise<T> => {
+    current[kind]++;
+    peak[kind] = Math.max(peak[kind], current[kind]);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      return body();
+    } finally {
+      current[kind]--;
+    }
+  };
+  return {
+    held,
+    peak,
+    putOrder,
+    calls,
+    inFlight: () => current.get + current.put,
+    put: (key, data) =>
+      track("put", () => {
+        held.set(key, data);
+      }),
+    putIfAbsent: (key, data) => {
+      calls.push(`put ${key}`);
+      return track("put", () => {
+        if (key === options.failPutOn) throw new Error(`put failed: ${key}`);
+        if (held.has(key)) return false;
+        putOrder.push(key);
+        held.set(key, data);
+        return true;
+      });
+    },
+    get: (key) => {
+      calls.push(`get ${key}`);
+      return track("get", () => held.get(key) ?? null);
+    },
+    delete: (key) => Promise.resolve(void held.delete(key)),
+    list: (prefix) =>
+      Promise.resolve([...held.keys()].filter((k) => k.startsWith(prefix))),
+  };
+}
+
+Deno.test("copyControlPlaneToStore: checks and writes keys concurrently, never more than the concurrency at once", async () => {
+  const store = trackedStore();
+  const source = auditSource(200);
+  assertEquals(
+    await copyControlPlaneToStore(store, source, undefined, {
+      concurrency: 8,
+    }),
+    { copied: 200, present: 0 },
+  );
+  assertEquals(store.peak.get, 8);
+  assertEquals(store.peak.put, 8);
+  for (const [key, bytes] of source) assertEquals(store.held.get(key), bytes);
+});
+
+Deno.test("copyControlPlaneToStore: the token key is written and read back before any other key starts", async () => {
+  const store = trackedStore();
+  const source = auditSource(40);
+  source.set("token-secrets/encryption-key", encode("key"));
+  source.set("token-secrets/values/worker", encode("value"));
+  await copyControlPlaneToStore(store, source, undefined, { concurrency: 8 });
+  const writes = store.calls.slice(
+    store.calls.indexOf("put token-secrets/encryption-key"),
+  );
+  assertEquals(writes.slice(0, 2), [
+    "put token-secrets/encryption-key",
+    "get token-secrets/encryption-key",
+  ]);
+  assertEquals(store.putOrder.length, 42);
+});
+
+Deno.test("copyControlPlaneToStore: a conflict on a late key writes nothing, however wide the check runs", async () => {
+  const store = trackedStore();
+  const source = auditSource(300);
+  store.held.set("_audit/default/00299.json", encode("other"));
+  await assertRejects(
+    () =>
+      copyControlPlaneToStore(store, source, undefined, { concurrency: 25 }),
+    ControlPlaneCopyError,
+    "1 control-plane keys with other content: _audit/default/00299.json",
+  );
+  assertEquals([...store.held.keys()], ["_audit/default/00299.json"]);
+});
+
+Deno.test("copyControlPlaneToStore: a failed write stops the copy, and no call is still running when it rejects", async () => {
+  const store = trackedStore({ failPutOn: "_audit/default/00010.json" });
+  await assertRejects(
+    () =>
+      copyControlPlaneToStore(store, auditSource(500), undefined, {
+        concurrency: 4,
+      }),
+    Error,
+    "put failed: _audit/default/00010.json",
+  );
+  assertEquals(store.inFlight(), 0);
+  assertEquals(store.held.size < 500, true);
+});
+
+Deno.test("copyControlPlaneToStore: reports each stage's progress up to its total, and a resumed copy writes nothing again", async () => {
+  const store = trackedStore();
+  const source = auditSource(30);
+  const seen: ControlPlaneCopyProgress[] = [];
+  await copyControlPlaneToStore(store, source, undefined, {
+    concurrency: 5,
+    onProgress: (progress) => seen.push(progress),
+  });
+  for (const stage of ["checking", "writing"] as const) {
+    assertEquals(
+      seen.filter((p) => p.stage === stage).map((p) => p.done),
+      Array.from({ length: 30 }, (_, i) => i + 1),
+    );
+  }
+  const again: ControlPlaneCopyProgress[] = [];
+  assertEquals(
+    await copyControlPlaneToStore(store, source, undefined, {
+      onProgress: (progress) => again.push(progress),
+    }),
+    { copied: 0, present: 30 },
+  );
+  assertEquals(again.every((p) => p.stage === "checking"), true);
+});
+
+Deno.test("progressEvery: passes on every step-th key of a stage but not its last, which the caller summarises", () => {
+  const passed: number[] = [];
+  const report = progressEvery(3, (p) => passed.push(p.done));
+  for (let done = 1; done <= 10; done++) {
+    report({ stage: "writing", done, total: 10 });
+  }
+  assertEquals(passed, [3, 6, 9]);
+  const atEnd: number[] = [];
+  const reportEnd = progressEvery(3, (p) => atEnd.push(p.done));
+  for (let done = 1; done <= 6; done++) {
+    reportEnd({ stage: "writing", done, total: 6 });
+  }
+  assertEquals(atEnd, [3]);
+});
+
+Deno.test("controlPlaneCarryConcurrency: takes the datastore's pushConcurrency from 1 to 1000, and 25 otherwise", () => {
+  assertEquals(controlPlaneCarryConcurrency({ pushConcurrency: 1 }), 1);
+  assertEquals(controlPlaneCarryConcurrency({ pushConcurrency: 100 }), 100);
+  assertEquals(controlPlaneCarryConcurrency({ pushConcurrency: 1000 }), 1000);
+  for (
+    const value of [undefined, 0, -3, 2.5, 1001, "50", null, Number.NaN]
+  ) {
+    assertEquals(controlPlaneCarryConcurrency({ pushConcurrency: value }), 25);
+  }
+  assertEquals(controlPlaneCarryConcurrency({}), 25);
 });

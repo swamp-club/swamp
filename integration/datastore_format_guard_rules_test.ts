@@ -130,7 +130,7 @@ const GUARDED_PINNED = [
   // frees only the v2 locks a switch recorded under its own nonces
   "src/infrastructure/datastore_v3/migration/bucket_switch.ts:releaseRecorded",
   // reads only the format marker, inside a push the caller already guarded
-  "src/infrastructure/persistence/v2_push_format_guard.ts:readMarkerFresh (x2)",
+  "src/infrastructure/persistence/v2_push_format_guard.ts:guardV2Pushes (x2)",
   "src/infrastructure/datastore_v3/v3_config_adoption.ts:planV3ConfigAdoption",
   "src/serve/handlers/admin_handlers.ts:handleDatastoreStatus",
   "src/cli/commands/datastore_lock.ts:datastoreLockReleaseCommand (x2)",

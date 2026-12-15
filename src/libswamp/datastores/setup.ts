@@ -104,13 +104,16 @@ import {
 } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { summarizeSyncError } from "../../infrastructure/persistence/sync_error_diagnostic.ts";
 import {
+  CARRY_PROGRESS_STEP,
   clearControlPlaneMoved,
+  controlPlaneCarryConcurrency,
   controlPlaneMovedTo,
   copyControlPlaneToStore,
   gatherControlPlane,
   leftBehindGroups,
   markControlPlaneMoved,
   preflightTokenSecrets,
+  progressEvery,
   sourceControlKeys,
   writeControlPlaneToFilesystem,
 } from "../../infrastructure/persistence/control_plane_copy.ts";
@@ -1365,8 +1368,10 @@ export async function* datastoreSetupExtension(
           return;
         }
 
+        let parsedConfig: unknown = config;
         if (typeInfo.configSchema) {
           const result = typeInfo.configSchema.safeParse(config);
+          parsedConfig = result.data;
           if (!result.success) {
             yield {
               kind: "error",
@@ -1380,6 +1385,12 @@ export async function* datastoreSetupExtension(
           }
         }
 
+        // read after parsing, so a schema that coerces the value is honoured
+        const carryConcurrency = controlPlaneCarryConcurrency(
+          typeof parsedConfig === "object" && parsedConfig !== null
+            ? parsedConfig as Record<string, unknown>
+            : config,
+        );
         const provider = typeInfo.createProvider(config);
         const cachePath = provider.resolveCachePath?.(input.repoDir) ??
           join(getSwampDataDir(), "repos", input.repoId ?? "unknown");
@@ -1624,6 +1635,13 @@ export async function* datastoreSetupExtension(
         } else if (
           await controlPlaneMovedTo(swampPath(input.repoDir)) === undefined
         ) {
+          ctx.logger.info`Reading the control plane in ${
+            join(swampPath(input.repoDir), "_control")
+          }${
+            sourceDir === swampPath(input.repoDir)
+              ? ""
+              : ` and ${join(sourceDir, "_control")}`
+          }`;
           control = await gatherControlPlane([
             swampPath(input.repoDir),
             sourceDir,
@@ -1832,13 +1850,31 @@ export async function* datastoreSetupExtension(
                 failed(`${input.type} offers no control-plane store`);
               } else {
                 try {
-                  await copyControlPlaneToStore(
+                  ctx.logger
+                    .info`Carrying ${controlKeys.length} control-plane keys to the ${input.type} datastore, ${
+                    Math.min(carryConcurrency, controlKeys.length)
+                  } at a time`;
+                  const carried = await copyControlPlaneToStore(
                     store,
                     control!.source,
                     input.outgoingCachePath === undefined
                       ? swampPath(input.repoDir)
                       : undefined,
+                    {
+                      concurrency: carryConcurrency,
+                      onProgress: progressEvery(
+                        CARRY_PROGRESS_STEP,
+                        ({ stage, done, total }) =>
+                          stage === "checking"
+                            ? ctx.logger
+                              .info`Checked ${done} of ${total} control-plane keys`
+                            : ctx.logger
+                              .info`Carried ${done} of the ${total} control-plane keys the datastore lacked`,
+                      ),
+                    },
                   );
+                  ctx.logger
+                    .info`Carried ${carried.copied} control-plane keys, ${carried.present} already there`;
                   controlCarried = true;
                 } catch (error) {
                   failed(

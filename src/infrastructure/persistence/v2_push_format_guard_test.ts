@@ -297,3 +297,44 @@ Deno.test("guardV2Pushes: a refused push says where the datastore moved, or that
     assertStringIncludes(error.message, text);
   }
 });
+
+Deno.test("guardV2Pushes: control-plane writes read the marker every time through one store, never a new store per write", async () => {
+  let stores = 0;
+  let reads = 0;
+  const written: string[] = [];
+  const service = {
+    controlPlaneStore: () => ({
+      get: () => Promise.resolve(null),
+      putIfAbsent: (key: string) => {
+        written.push(key);
+        return Promise.resolve(true);
+      },
+    }),
+  };
+  const provider = guardV2Pushes({
+    createLock: () => {
+      throw new Error("unused");
+    },
+    createSyncService: () => service,
+    datastoreControlPlaneStore: () => {
+      stores++;
+      return {
+        get: () => {
+          reads++;
+          return Promise.resolve(null);
+        },
+      };
+    },
+  } as unknown as DatastoreProvider);
+  const plane = (provider.createSyncService!("/repo", "/cache") as unknown as {
+    controlPlaneStore: () => {
+      putIfAbsent: (key: string, data: Uint8Array) => Promise<boolean>;
+    };
+  }).controlPlaneStore();
+  for (let i = 0; i < 5; i++) {
+    await plane.putIfAbsent(`_audit/${i}`, new Uint8Array([i]));
+  }
+  assertEquals(written.length, 5);
+  assertEquals(reads, 5);
+  assertEquals(stores, 1);
+});
