@@ -100,7 +100,8 @@ export const DEFAULT_START_SERVER_TIMEOUTS: StartServerTimeouts = {
 
 export type StartServerEnd =
   | { readonly kind: "launched"; readonly displayName: string }
-  | { readonly kind: "paused" };
+  /** idleMs is set when it stopped because no page was open for that long */
+  | { readonly kind: "paused"; readonly idleMs?: number };
 
 export interface StartWorkspaceClaims {
   claim<T>(
@@ -482,13 +483,13 @@ export function startStartServer(
           () =>
             finish(
               copyFallback
-                ? { kind: "paused" }
+                ? { kind: "paused", idleMs: timeouts.afterLaunchIdleMs }
                 : { kind: "launched", displayName: launchedName! },
             ),
           timeouts.afterLaunchIdleMs,
         )
         : setTimeout(
-          () => finish({ kind: "paused" }),
+          () => finish({ kind: "paused", idleMs: timeouts.beforeLaunchIdleMs }),
           timeouts.beforeLaunchIdleMs,
         );
     } else if (copyFallback) {
