@@ -233,7 +233,7 @@ export async function* v2NamesFromRepository(
     const latestFile = `${
       repository.getDataNameDir(type, modelId, dataName)
     }${SEPARATOR}latest`;
-    // a marker that cannot be read names no version, as findByName reads it
+    // an unreadable marker names no version here; latest may still resolve through findByName
     const marker = parseLatestMarker(
       await readLocalMarker(latestFile).catch(() => null),
     );

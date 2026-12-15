@@ -72,9 +72,10 @@ and keep v2 until they've checked v3.
   cache.
 - Each mismatch in `mismatches.json` carries its remedy as `repair`:
   `v2_index_damage` for the doctor repair, or `restore_from_cache` for an object
-  the bucket lost that this cache still holds (a `--full-read` rehearse checks
-  the cache for each lost object). Restore those to the bucket, then rehearse
-  again; the doctor repair keeps them, and with nothing else to repair reports
+  the bucket lost that this cache still holds, and for the rest of a name whose
+  `latest` names such a version (a `--full-read` rehearse checks the cache for
+  each lost object). Restore those to the bucket, then rehearse again; the
+  doctor repair keeps them, and with nothing else to repair reports
   `v2_index_damage_restore_needed`.
 - Objects the index does not list are orphans: reported in `damage.json`, left
   in v2, never refused.

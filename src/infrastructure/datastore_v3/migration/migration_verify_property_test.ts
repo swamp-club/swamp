@@ -414,7 +414,7 @@ Deno.test("verifyMigration: a listed version whose metadata.yaml is gone is repo
   );
 });
 
-/** removes the files of data versions whose path ends in suffix; resolves to their datastore-relative paths */
+/** resolves to the removed files' datastore-relative paths */
 async function removeVersionFiles(
   root: string,
   suffix: string,
@@ -547,6 +547,39 @@ Deno.test("verifyMigration: a latest marker that cannot be read as a file reads 
   const missing = await verdictWith(() => Promise.resolve());
   assertEquals(unreadable.ok, missing.ok);
   assertEquals(unreadable.mismatches, missing.mismatches);
+});
+
+Deno.test("verifyMigration: a version lost everywhere under a latest naming a cache-held version waits for the restore too, as doctor leaves the whole name (swamp-club#5867)", async () => {
+  const held = new Set<string>();
+  const verdict = await verifyFixture(
+    [
+      { kind: "save", model: 0, name: 0, bytes: 10, keep: 5 },
+      { kind: "save", model: 0, name: 0, bytes: 20, keep: 5 },
+      { kind: "save", model: 0, name: 0, bytes: 30, keep: 5 },
+    ] as V2StoreStep[],
+    async (root) => {
+      await removeVersionFiles(root, join("2", "metadata.yaml"));
+      for (
+        const path of await removeVersionFiles(
+          root,
+          join("3", "metadata.yaml"),
+        )
+      ) held.add(path);
+    },
+    undefined,
+    held,
+  );
+  assert(!verdict.ok);
+  assert(
+    verdict.mismatches.some((m) =>
+      m.path?.endsWith(`/2/metadata.yaml`) && m.repair === "restore_from_cache"
+    ),
+    JSON.stringify(verdict.mismatches),
+  );
+  assert(
+    verdict.mismatches.every((m) => m.repair !== "v2_index_damage"),
+    JSON.stringify(verdict.mismatches),
+  );
 });
 
 Deno.test("verifyMigration: a cache-held path of another version leaves a lost version's tag for the doctor repair (swamp-club#5867)", async () => {

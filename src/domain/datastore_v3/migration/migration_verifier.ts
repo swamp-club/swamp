@@ -513,7 +513,7 @@ export async function compareMigration(
         cacheHeld.has(v.rawPath) || cacheHeld.has(v.metadataPath)
       ).map((v) => v.version),
     );
-    // doctor leaves a name whose marker names such a version for the restore
+    // doctor leaves the whole name whose marker names such a version for the restore
     const markerHeld = [name.latest, name.latestMarker].some((v) =>
       v !== undefined && heldVersions.has(v)
     );
@@ -530,7 +530,7 @@ export async function compareMigration(
         });
         continue;
       }
-      const held = heldVersions.has(version.version);
+      const held = markerHeld || heldVersions.has(version.version);
       const raw = accounted(
         version.rawPath,
         version.rawSha256,

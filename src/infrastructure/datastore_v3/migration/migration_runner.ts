@@ -734,7 +734,7 @@ async function buildAndVerify(
       ? "Some are v2 damage that 'swamp doctor datastores --repair' repairs: preview it, run it with -y while serve is stopped, then rehearse again."
       : "";
     const restore = restorable
-      ? "Some are objects the bucket lost that this cache still holds, which 'swamp doctor datastores --repair' keeps: restore them to the bucket from the cache, then rehearse again."
+      ? "Some are objects the bucket lost that this cache still holds: restore them to the bucket from the cache, then rehearse again ('swamp doctor datastores --repair' keeps these versions)."
       : "";
     const footer = [where, hint, restore].filter((part) => part !== "").join(
       " ",
@@ -2076,7 +2076,7 @@ async function readBucketTree(
   return { tree, treeSetup, scratchDir };
 }
 
-/** any local copy counts, as doctor's v2 index damage scan counts it */
+/** a file or symlink counts, as doctor's v2 index damage scan reads one */
 async function cacheHeldLostOf(
   cacheDir: string,
   lost: readonly string[],
@@ -2086,8 +2086,8 @@ async function cacheHeldLostOf(
     // the paths come from the bucket's index: only a data path is looked up
     if (parseV2DataPath(relPath) === undefined) continue;
     try {
-      await Deno.lstat(join(cacheDir, ...relPath.split("/")));
-      held.push(relPath);
+      const info = await Deno.lstat(join(cacheDir, ...relPath.split("/")));
+      if (info.isFile || info.isSymlink) held.push(relPath);
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }

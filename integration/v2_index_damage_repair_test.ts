@@ -416,10 +416,11 @@ Deno.test("v2 index damage: on a namespaced bucket, a full-read rehearse sends d
       ),
     );
     const [heldLatest, heldBelow, lostEverywhere] = names;
-    // the bucket lost these; the cache kept them
     remote.removeObject(`${ns}/${heldLatest}/3/metadata.yaml`);
+    // doctor leaves this whole name for the restore, version 1 included
+    remote.removeObject(`${ns}/${heldLatest}/1/metadata.yaml`);
+    await Deno.remove(join(cacheRoot, ns, heldLatest, "1", "metadata.yaml"));
     remote.removeObject(`${ns}/${heldBelow}/2/raw`);
-    // lost from the bucket and from this cache
     remote.removeObject(`${ns}/${lostEverywhere}/2/metadata.yaml`);
     await Deno.remove(
       join(cacheRoot, ns, lostEverywhere, "2", "metadata.yaml"),
@@ -478,7 +479,7 @@ Deno.test("v2 index damage: on a namespaced bucket, a full-read rehearse sends d
     ).mismatches as Array<{ path?: string; repair?: string }>)
       .filter((m) => m.repair !== undefined);
 
-    // the doctor's plan over the same bucket, reading this namespace's cache as the CLI does
+    // reads this namespace's cache as the CLI does
     const plan = planV2IndexDamageRepairs(
       await scanV2BucketIndex(service, {
         namespace: ns,
@@ -520,11 +521,12 @@ Deno.test("v2 index damage: on a namespaced bucket, a full-read rehearse sends d
         }
       } else {
         assertEquals(m.repair, "restore_from_cache");
+        // doctor keeps the version, or leaves its whole name for the restore
         assert(
-          version === undefined
-            ? [...kept].some((v) => v.startsWith(`${name}/`))
-            : kept.has(`${name}/${version}`),
-          `doctor does not keep ${JSON.stringify(m)}`,
+          version !== undefined && kept.has(`${name}/${version}`) ||
+            [...kept].some((v) => v.startsWith(`${name}/`)) &&
+              !repaired.has(name),
+          `doctor does not wait on ${JSON.stringify(m)}`,
         );
       }
     }
