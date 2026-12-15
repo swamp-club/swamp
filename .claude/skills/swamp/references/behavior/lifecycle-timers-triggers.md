@@ -96,9 +96,10 @@ listing every issue:
 - Only the leading serve fires; the CLI and follower serves never do. A serve
   checks every 30 seconds.
 - A timer runs as `service:lifecycle-timer` and a trigger as
-  `service:lifecycle-trigger`. With token auth, the timer principal may run a
-  behavior's method by default (`builtin:lifecycle-timer-default`), except on a
-  restricted type; the trigger principal needs a grant.
+  `service:lifecycle-trigger`. With token auth, both may run a behavior's method
+  with no grant (`builtin:lifecycle-timer-default`,
+  `builtin:lifecycle-trigger-default`), except on an admin-only type. A deny
+  grant overrides either.
 - A timer fires at most once per entry into its state: the firing is claimed,
   then runs under the behavior lock, and is skipped as stale if the behavior
   moved on. A firing that ran and failed is never retried; repair the behavior
@@ -114,11 +115,15 @@ listing every issue:
 - Off for a serve: `swamp serve --no-lifecycle-timers` and
   `--no-lifecycle-triggers`, or `lifecycle-timers: false` and
   `lifecycle-triggers: false` in `serve.yaml`. Restart serve to change them.
-- Deny in a grants file, which also stops a restricted scope:
+- Deny in a grants file; narrow `resource` to stop only some behaviors:
 
   ```yaml
   grants:
     - subject: "service:lifecycle-timer"
+      effect: deny
+      actions: [run]
+      resource: "model:*"
+    - subject: "service:lifecycle-trigger"
       effect: deny
       actions: [run]
       resource: "model:*"

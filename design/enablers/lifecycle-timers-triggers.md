@@ -22,8 +22,8 @@ Generally available; no environment flag. A lifecycle may declare `timers` and
 `src/serve/lifecycle_timer_index.ts`) and `LifecycleTriggerService`
 (`src/serve/lifecycle_trigger_service.ts`), each method run under the behavior
 lock (`executeMethodRunWithLock`, `src/serve/deps.ts`), with claims, audit
-events and the timer's default grant. `type describe` shows both, and `doctor
-extensions` reports their cycles.
+events and a default grant for each service principal. `type describe` shows
+both, and `doctor extensions` reports their cycles.
 
 An operator stops them with `swamp serve --no-lifecycle-timers` and
 `--no-lifecycle-triggers` (or `lifecycle-timers: false` and
@@ -249,12 +249,14 @@ the run starts executing, against current policy, so a replayed firing is
 checked again. It allows everything under `authMode: none`, and otherwise asks
 the decision service for the same action on the behavior that a person running
 the method through serve needs. A lookup error refuses
-(`src/serve/trigger_authorizer.ts`). A built-in default lets
-`service:lifecycle-timer` run any behavior's method with no grant, so under
-token auth a timer fires where a person without a grant could not. A deny on
-the principal overrides it, scoped to the behaviors an operator chooses, and an
-admin-only type still needs `admin` on `access`, which the default never covers
-(`builtin:lifecycle-timer-default` in [access control](./access-control.md)).
+(`src/serve/trigger_authorizer.ts`). Built-in defaults let
+`service:lifecycle-timer` and `service:lifecycle-trigger` run any behavior's
+method with no grant, so under token auth a timer or trigger fires where a
+person without a grant could not. A deny on the principal overrides its
+default, scoped to the behaviors an operator chooses, and an admin-only type
+still needs `admin` on `access`, which neither default covers
+(`builtin:lifecycle-timer-default` and `builtin:lifecycle-trigger-default` in
+[access control](./access-control.md)).
 
 The run records `initiatedBy` as the service principal and carries runtime tags
 naming the timer and its due time, as scheduled runs carry
