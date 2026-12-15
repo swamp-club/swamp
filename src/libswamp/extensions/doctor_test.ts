@@ -1154,3 +1154,19 @@ Deno.test("extensionMemberDoctorDeps: lifecycle findings come from each register
     modelRegistry.invalidateType(type);
   }
 });
+
+Deno.test("doctorExtensions: lifecycle types are loaded before findings are read, so a lazy type's findings are reported", async () => {
+  resetExtensionLoadWarnings();
+  const { deps } = buildDeps({ aggregateState: emptyAggregateReport() });
+  let loaded = false;
+  deps.loadLifecycleTypes = () => {
+    loaded = true;
+    return Promise.resolve();
+  };
+  deps.getLifecycleFindings = () =>
+    loaded
+      ? [{ kind: "timer_never_armed", type: "@x/lazy", message: "never arms" }]
+      : [];
+  const report = await completedReport(deps);
+  assertEquals(report.lifecycleFindings?.map((f) => f.type), ["@x/lazy"]);
+});
