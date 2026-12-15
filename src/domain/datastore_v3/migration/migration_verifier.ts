@@ -47,7 +47,7 @@ export interface V2NameView {
   readonly modelId: string;
   readonly name: string;
   readonly latest: number | undefined;
-  /** the marker file's own version, which doctor judges by; latest may resolve elsewhere or stay undefined */
+  /** the marker file's own version, as doctor reads it */
   readonly latestMarker?: number;
   readonly latestPath: string;
   readonly versions: readonly V2VersionView[];

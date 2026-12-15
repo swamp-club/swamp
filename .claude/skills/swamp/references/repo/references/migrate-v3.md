@@ -70,7 +70,7 @@ and keep v2 until they've checked v3.
   name with no readable version is reported and left alone, and a version the
   bucket lost but this cache still holds is kept and listed, to restore from the
   cache.
-- Each mismatch in `mismatches.json` carries its remedy as `repair`:
+- A mismatch in `mismatches.json` with a known remedy carries it as `repair`:
   `v2_index_damage` for the doctor repair, or `restore_from_cache` for an object
   the bucket lost that this cache still holds, and for the rest of a name whose
   `latest` names such a version (a `--full-read` rehearse checks the cache for

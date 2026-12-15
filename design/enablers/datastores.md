@@ -7480,11 +7480,10 @@ steps below use only shipped commands.
    readable one. A `--full-read` rehearse marks an object the bucket lost but
    the operator's cache still holds as `restore_from_cache` instead: the repair
    keeps that version, so the object is restored from the cache. Its damage
-   report also counts versions over their name's
-   declared `garbageCollection` limit: v2 keeps them until its own retention
-   runs, but the first retention pass on v3 (claim's, or the serve's) trims
-   every name to its limit. Back them up, or raise the limit, before the
-   window if they matter.
+   report also counts versions over their name's declared `garbageCollection`
+   limit: v2 keeps them until its own retention runs, but the first retention
+   pass on v3 (claim's, or the serve's) trims every name to its limit. Back them
+   up, or raise the limit, before the window if they matter.
 
 **During the window**
 1. Stop every v2 serve. The freeze refuses while a fresh v2 serve heartbeat is
