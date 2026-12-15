@@ -69,8 +69,8 @@ const exit = (
   detail: string | null = null,
 ): HostLossVerdict => ({ kind: "exit", why, detail });
 
-Deno.test("hostLossVerdict: a stop exits the owner in any state, whoever started the host", () => {
-  for (const startedBy of ["detached", "daemon", "foreground"] as const) {
+Deno.test("hostLossVerdict: a stop exits the owner in any state, for a host not run by a daemon", () => {
+  for (const startedBy of ["detached", "foreground"] as const) {
     assertEquals(
       verdict(found("live", "stopping", { stopReason: "stop", startedBy })),
       exit("stopped"),
@@ -82,6 +82,25 @@ Deno.test("hostLossVerdict: a stop exits the owner in any state, whoever started
     assertEquals(
       verdict(found("stale", "stopping", { stopReason: "stop", startedBy })),
       exit("stopped"),
+    );
+  }
+});
+
+Deno.test("hostLossVerdict: a daemon-run host's stop, which its service manager also sends to restart it, is waited on for 30 s", () => {
+  const daemon = { stopReason: "stop", startedBy: "daemon" } as const;
+  assertEquals(verdict(found("live", "stopping", daemon)), {
+    kind: "wait",
+    why: "daemon",
+  });
+  for (const liveness of ["stopped", "stale"] as const) {
+    const state = liveness === "stopped" ? "stopped" : "stopping";
+    assertEquals(verdict(found(liveness, state, daemon), 29_999), {
+      kind: "wait",
+      why: "daemon",
+    });
+    assertEquals(
+      verdict(found(liveness, state, daemon), HOST_LOSS_WAIT_MS),
+      exit("daemon"),
     );
   }
 });

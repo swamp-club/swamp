@@ -213,7 +213,11 @@ An owner reads its host's record by one rule, whatever the state it was in:
 
 - **`stopReason: stop`**, live, `stopped` or stale: the host was stopped on
   purpose. The owner exits non-zero naming the stop, so a script waiting on
-  `swamp serve` sees it stopped serving, and never starts a host itself.
+  `swamp serve` sees it stopped serving, and never starts a host itself. A
+  host `startedBy: daemon` is the exception: its service manager stops it with
+  the same SIGTERM to restart it (`systemctl try-restart`, `launchctl
+  kickstart -k`, as `update.restart-daemons` does) and to stop it, so its
+  owners wait for it as for a death, below.
 - **`stopReason: restart`**, live, `stopped` or stale: someone is restarting
   the host. The owner waits while it drains, then up to 30 s for a new record,
   and treats a host that has not appeared by then as dead, by its `startedBy`
@@ -537,7 +541,10 @@ The attach reads the host record's `version` and `capabilities`:
   `swamp serve host stop`. A workspace is active here when its wanted file
   says `active`, whatever its observed state: one in `backoff` or `failed` is
   still wanted, and a restart would change its crash count and backoff without
-  its owner asking. A wanted file that cannot be read counts as active.
+  its owner asking. A wanted file that cannot be read counts as active. An
+  attached workspace counts only while its owner lock is held: an owner that
+  exited, on a lost host or killed, leaves its wanted file `active`, and the
+  host does not run it without an owner.
 - **A newer version, or one that cannot be ordered:** attach and warn. Only an
   older host is restarted, since restarting a newer one would downgrade it to
   the attaching binary. Versions are ordered as CalVer, by date, time and patch
@@ -783,9 +790,9 @@ Moving a repo from direct serve to the attached path:
   owner is gone.
 - A root admin's resume of an attached workspace makes its owner exit 0 without
   writing, and the workspace keeps running.
-- An owner exits on a record with `stopReason: stop` in any state, waits on
-  `restart`, restarts a stale detached host once, waits for a daemon-run one
-  and exits for a foreground one.
+- An owner exits on a record with `stopReason: stop` in any state unless a
+  daemon runs the host, waits on `restart`, restarts a stale detached host
+  once, waits for a daemon-run one and exits for a foreground one.
 - A host started while a launcher or an attach checks `.host-lock` starts
   anyway, after retrying its lock.
 - A detached host started from a shell with `SWAMP_API_KEY_FILE` and no
@@ -934,7 +941,9 @@ upgrade and the update target (swamp-club#5864):
   `src/domain/serve/host_loss.ts`, run by the follow loop of
   `runAttachedStart` once `followVerdict` says the host is gone. A restart or
   a returning host goes back through `findHost`, so a restart is a detached
-  start with the owner's own environment and the key checks of any start.
+  start with the owner's own environment and the key checks of any start. It
+  launches the binary path the owner read when it started: once an update
+  renames a new binary over it, `Deno.execPath()` names the deleted file.
 - `hostVerdict` waits on a record stopping or stopped for a restart, and gives
   `restart` for an older idle detached host. Versions are ordered by
   `isNewerCalVer` in `src/domain/update/calver.ts`,

@@ -905,7 +905,7 @@ function olderHost(f: Fixture) {
   } as Partial<AttachedStartDeps>);
 }
 
-Deno.test("serve attach: an older idle detached host is restarted with a restart request before the attach, and one serving another workspace is not", async () => {
+Deno.test("serve attach: an older idle detached host is restarted with a restart request before the attach, also beside a workspace whose owner is gone, and one serving another workspace is not", async () => {
   await using f = await fixture();
   const first = await f.startHost();
   const serving = serveUntilStopped(first.host, NO_SIGNALS);
@@ -920,6 +920,13 @@ Deno.test("serve attach: an older idle detached host is restarted with a restart
   await busy.done;
   billing.abort.abort();
   await billing.done;
+  // an owner that exited on a lost host leaves its workspace wanted, with no owner to run it
+  await new HostedWorkspaceFileRepository(f.stateDir).save(
+    HostedWorkspace.active("left-behind").attach(
+      await f.repo("left-behind"),
+      new Date(),
+    ),
+  );
 
   const idle = f.attach(await f.repo("dns-two"), olderHost(f));
   await waitFor(() => idle.seen("ready"), "the attach on the new host");

@@ -83,8 +83,8 @@ follows the workspace's log until Ctrl-C, which stops the workspace.
 - If the background host dies, `swamp serve` starts it again once and keeps
   serving; a second death within 10 minutes exits with the end of
   `logs/host.log`. It waits through a restart, exits on `swamp serve host stop`,
-  waits 30 s for a daemon-run host that crashed, and exits for one run in a
-  terminal.
+  waits 30 s for a daemon-run host that crashed or was restarted, and exits for
+  one run in a terminal.
 - Serve flags, serve environment variables and the listener keys of
   `.swamp/serve.yaml` (`port`, `host`, `address`, `tls`, `trust-proxy`, ...) are
   refused, each naming where the setting goes instead: usually `host.yaml`.

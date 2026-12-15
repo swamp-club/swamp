@@ -24,6 +24,7 @@ import { HOST_LOSS_WAIT_MS, hostLossVerdict } from "./host_loss.ts";
 import {
   ATTACHED_START_CAPABILITY,
   HOST_STARTED_BY,
+  type HostStartedBy,
   type HostStopReason,
 } from "./host_record.ts";
 
@@ -31,6 +32,7 @@ const NOW = Date.parse("2026-12-15T12:00:00.000Z");
 
 const arbStopped = (
   stopReason: HostStopReason,
+  startedBy: readonly HostStartedBy[] = HOST_STARTED_BY,
 ): fc.Arbitrary<HostRecordView> =>
   fc.record({
     liveness: fc.constantFrom(
@@ -38,7 +40,7 @@ const arbStopped = (
       "stopped" as const,
       "stale" as const,
     ),
-    startedBy: fc.constantFrom(...HOST_STARTED_BY),
+    startedBy: fc.constantFrom(...startedBy),
   }).map(({ liveness, startedBy }) => ({
     kind: "found" as const,
     liveness,
@@ -57,10 +59,10 @@ const arbDeaths = fc.array(fc.integer({ min: NOW - 3_600_000, max: NOW }), {
   maxLength: 3,
 });
 
-Deno.test("hostLossVerdict: a stop never restarts a host or waits for one", () => {
+Deno.test("hostLossVerdict: a stop of a host no daemon runs never restarts it or waits for it", () => {
   fc.assert(
     fc.property(
-      arbStopped("stop"),
+      arbStopped("stop", ["detached", "foreground"]),
       fc.nat(),
       arbDeaths,
       (record, downForMs, deaths) => {

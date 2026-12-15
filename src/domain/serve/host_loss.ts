@@ -66,11 +66,14 @@ export function hostLossVerdict(input: HostLossInput): HostLossVerdict {
   if (record.liveness === "live") {
     if (fields.state !== "stopping") return { kind: "back" };
     // a drain takes as long as its children do; the wait starts once it ends
-    return fields.stopReason === "restart"
-      ? { kind: "wait", why: "restart" }
-      : { kind: "exit", why: "stopped", detail: null };
+    if (fields.stopReason === "restart") {
+      return { kind: "wait", why: "restart" };
+    }
+    if (fields.startedBy === "daemon") return { kind: "wait", why: "daemon" };
+    return { kind: "exit", why: "stopped", detail: null };
   }
-  if (fields.stopReason === "stop") {
+  // a service manager stops its host with the same SIGTERM for a restart as for a stop
+  if (fields.stopReason === "stop" && fields.startedBy !== "daemon") {
     return { kind: "exit", why: "stopped", detail: null };
   }
   const waited = input.downForMs >= HOST_LOSS_WAIT_MS;

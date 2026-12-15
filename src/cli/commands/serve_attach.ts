@@ -47,7 +47,10 @@ import {
   getSwampConfigDir,
   getSwampDataDir,
 } from "../../infrastructure/persistence/paths.ts";
-import { takeWorkspaceOwnerLock } from "../../infrastructure/persistence/workspace_owner_lock.ts";
+import {
+  takeWorkspaceOwnerLock,
+  tryWorkspaceOwnerLock,
+} from "../../infrastructure/persistence/workspace_owner_lock.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { createLibSwampContext } from "../../libswamp/context.ts";
 import { result } from "../../libswamp/stream.ts";
@@ -216,6 +219,18 @@ export async function runServeAttach(
 }
 
 /** the real effects of an attached start, over the host's state folder */
+/** whether another process holds the workspace's owner lock; an error reads as held */
+async function ownerAlive(stateDir: string, name: string): Promise<boolean> {
+  try {
+    const lock = await tryWorkspaceOwnerLock(stateDir, name);
+    if (lock === null) return true;
+    lock.release();
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 export function createAttachDeps(options: {
   readonly stateDir: string;
   /** the resolved folders a detached host is pinned to */
@@ -230,6 +245,8 @@ export function createAttachDeps(options: {
   readonly logger: Logger;
 }): AttachedStartDeps {
   const { stateDir, shellEnv, cwd, signal } = options;
+  // taken now: once an update renames a new binary over this one, Deno.execPath() names the deleted file
+  const execPath = Deno.execPath();
   const repository = new HostedWorkspaceFileRepository(stateDir);
   const readHostRecord = () => readHostStatusRecord(stateDir, probeHostProcess);
   const probeHostLock = () => hostStateLockHeld(stateDir);
@@ -270,6 +287,7 @@ export function createAttachDeps(options: {
         probeHostLock,
         launch: () =>
           launchDetachedHost({
+            execPath,
             env: detachedHostEnv(shellEnv, {
               os: Deno.build.os,
               cwd,
@@ -293,10 +311,17 @@ export function createAttachDeps(options: {
             continue;
           }
           const read = await repository.findByName(file.name);
+          if (read.kind === "absent") continue;
           // a wanted file that cannot be read may be active
-          if (read.kind !== "found" || read.workspace.wanted === "active") {
-            if (read.kind !== "absent") active.push(file.name);
+          if (read.kind === "found") {
+            if (read.workspace.wanted !== "active") continue;
+            // an attached workspace runs only while its owner lives, whose lock dies with it
+            if (
+              read.workspace.start === "attached" &&
+              !await ownerAlive(stateDir, file.name)
+            ) continue;
           }
+          active.push(file.name);
         }
       } catch (error) {
         if (!(error instanceof Deno.errors.NotFound)) throw error;
