@@ -242,6 +242,12 @@ export async function modelSearchAction(
       },
       ModelSearchReplySchema,
     );
+    // a serve that ignores the filter returns every behavior; it echoes state when it applied one
+    if (stateFilter !== undefined && response.data.state === undefined) {
+      throw new UserError(
+        `The server at ${server} does not support --state: upgrade its swamp.`,
+      );
+    }
     // a remote search prints a plain list and never starts the picker.
     const renderer = createModelSearchRenderer(
       searchOutputMode(ctx).mode,

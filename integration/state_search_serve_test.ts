@@ -278,6 +278,9 @@ Deno.test("serve state search: readable behaviors are found by state, as a local
     assertEquals(names(await w.search(READ_OPEN, { state: ["review"] })), [
       "open-review",
     ]);
+    const none = await w.search(READ_OPEN, { state: ["done"] });
+    assertEquals(names(none), []);
+    assertEquals((none.payload.data as { state?: string[] }).state, ["done"]);
   });
 });
 

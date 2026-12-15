@@ -82,7 +82,9 @@ interface World {
   states(
     states: string[],
     adopt?: boolean,
+    mayAdopt?: (name: string) => boolean,
   ): Promise<Record<string, BehaviorLifecycleState>>;
+  adopted: string[];
 }
 
 /** every state class in one repo; ids are mapped back to names */
@@ -93,6 +95,7 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
   const attached = newType("attached");
   const refused = newType("refused");
   const adopting = newType("adopt");
+  const adopted: string[] = [];
   register(own, LIFECYCLE);
   register(plain);
   register(attached);
@@ -100,6 +103,7 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
   register(adopting, {
     ...LIFECYCLE,
     adopt: (context) => {
+      adopted.push(context.behavior.name);
       if (context.behavior.name === "d-adopted") return "review";
       if (context.behavior.name === "d-broken") throw new Error("no access");
       return undefined;
@@ -183,10 +187,12 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
       dataRepo,
     );
     await fn({
-      states: async (states, adopt) => {
+      adopted,
+      states: async (states, adopt, mayAdopt) => {
         const found = await lookUpLifecycleStates(deps, definitions, {
           states,
           ...(adopt === undefined ? {} : { adopt }),
+          ...(mayAdopt ? { mayAdopt: (id) => mayAdopt(names.get(id)!) } : {}),
         });
         return Object.fromEntries(
           [...found.states].map(([id, state]) => [names.get(id)!, state]),
@@ -256,6 +262,40 @@ Deno.test("lookUpLifecycleStates: with adopt, adopt gives a behavior with no rec
       "d-broken": { state: null, reason: "lifecycle_invalid" },
       "d-none": { state: "draft", noRecord: true },
     });
+  });
+});
+
+Deno.test("lookUpLifecycleStates: with adopt, a behavior mayAdopt refuses keeps its initial state marked adopt_not_permitted, and its adopt never runs", async () => {
+  await withWorld(async (w) => {
+    const found = await w.states(
+      ["review", "draft"],
+      true,
+      (name) => name !== "d-adopted",
+    );
+    assertEquals(found["d-adopted"], {
+      state: "draft",
+      noRecord: true,
+      reason: "adopt_not_permitted",
+    });
+    assertEquals(found["d-none"], { state: "draft", noRecord: true });
+    assertEquals(w.adopted.includes("d-adopted"), false);
+    assertEquals(w.adopted.includes("d-none"), true);
+  });
+});
+
+Deno.test("lookUpLifecycleStates: mayAdopt allowing a behavior lets adopt give its state", async () => {
+  await withWorld(async (w) => {
+    const found = await w.states(["review"], true, () => true);
+    assertEquals(found["d-adopted"], { state: "review", noRecord: true });
+  });
+});
+
+Deno.test("lookUpLifecycleStates: without adopt, mayAdopt changes nothing and no adopt runs", async () => {
+  await withWorld(async (w) => {
+    const found = await w.states(["draft"], false, () => false);
+    assertEquals(found["d-adopted"], { state: "draft", noRecord: true });
+    assertEquals(found["a-norecord"], { state: "draft", noRecord: true });
+    assertEquals(w.adopted, []);
   });
 });
 

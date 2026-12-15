@@ -278,9 +278,12 @@ Deno.test("modelSearchCommand: --state and --adopt are hidden options", async ()
   }
 });
 
-Deno.test("modelSearchAction: --state and --adopt go to a serve connection in the search request", async () => {
+async function searchThroughServe(
+  data: Record<string, unknown>,
+): Promise<Array<{ type: string; payload?: Record<string, unknown> }>> {
   const { modelSearchAction } = await import("./model_search.ts");
-  const requests: Array<{ type: string; payload?: unknown }> = [];
+  const requests: Array<{ type: string; payload?: Record<string, unknown> }> =
+    [];
   const server = Deno.serve(
     { port: 0, hostname: "127.0.0.1", onListen: () => {} },
     (req) => {
@@ -291,7 +294,7 @@ Deno.test("modelSearchAction: --state and --adopt go to a serve connection in th
         socket.send(JSON.stringify({
           type: request.type,
           id: request.id,
-          payload: { data: { query: "", results: [], state: ["review"] } },
+          payload: { data },
         }));
       };
       return response;
@@ -312,10 +315,28 @@ Deno.test("modelSearchAction: --state and --adopt go to a serve connection in th
   } finally {
     await server.shutdown();
   }
+  return requests;
+}
+
+Deno.test("modelSearchAction: --state and --adopt go to a serve connection, and a reply echoing the state with no matches is an empty result", async () => {
+  const requests = await searchThroughServe({
+    query: "",
+    results: [],
+    state: ["review"],
+  });
   const search = requests.find((r) => r.type === "model.search");
-  assertEquals(
-    (search?.payload as Record<string, unknown>)?.state,
-    ["review"],
+  assertEquals(search?.payload?.state, ["review"]);
+  assertEquals(search?.payload?.adopt, true);
+});
+
+Deno.test("modelSearchAction: --state through a serve whose reply carries no state is refused, not shown unfiltered", async () => {
+  const error = await assertRejects(
+    () =>
+      searchThroughServe({
+        query: "",
+        results: [{ id: "id-1", name: "web", type: "command/shell" }],
+      }),
+    UserError,
   );
-  assertEquals((search?.payload as Record<string, unknown>)?.adopt, true);
+  assertStringIncludes(error.message, "does not support --state");
 });

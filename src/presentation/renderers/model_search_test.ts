@@ -1188,6 +1188,22 @@ Deno.test("createModelSearchRenderer: a search filtered by state lists each row'
   );
 });
 
+Deno.test("modelSearchStateText: names a behavior --adopt was not permitted to adopt", () => {
+  assertEquals(
+    modelSearchStateText({
+      id: "id-1",
+      name: "web",
+      type: "command/shell",
+      lifecycle: {
+        state: "draft",
+        noRecord: true,
+        reason: "adopt_not_permitted",
+      },
+    }),
+    "state: draft (no record; not adopted: run is not permitted)",
+  );
+});
+
 Deno.test("modelSearchStateText: empty for a search not filtered by state", () => {
   assertEquals(
     modelSearchStateText({ id: "id-1", name: "web", type: "command/shell" }),
