@@ -932,6 +932,94 @@ for (const emptied of [false, true]) {
   );
 }
 
+/** a repository without write-time pruning, as on a serve with autoGc off */
+function unpruned(writer: V3Writer): FileSystemUnifiedDataRepository {
+  return new FileSystemUnifiedDataRepository(
+    writer.dir,
+    join(writer.root, "data"),
+    writer.catalog,
+    writer.hook,
+    undefined,
+    writer.namespace,
+    false,
+  );
+}
+
+Deno.test("v3 staging: a declared-limit batch leaves the versions an open unit wrote, so the unit commits them (swamp-club#5874)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const repo = unpruned(writer);
+    const save = (n: number) =>
+      repo.save(
+        MODEL_TYPE,
+        MODEL_ID,
+        data("log", { garbageCollection: 3 }),
+        large(`log${n}`),
+      );
+    for (let n = 1; n <= 5; n++) await writer.run(() => save(n));
+
+    let wrote!: () => void;
+    const written = new Promise<void>((resolve) => wrote = resolve);
+    let collected!: () => void;
+    const afterBatch = new Promise<void>((resolve) => collected = resolve);
+    const run = writer.run(async () => {
+      for (let n = 6; n <= 10; n++) await save(n);
+      wrote();
+      await afterBatch;
+    });
+    await written;
+    const batch = await writer.run(() =>
+      repo.collectDeclaredGarbageBatch({ limit: 100, now: Date.now() })
+    );
+    collected();
+    await run;
+
+    assertEquals(batch.versionsRemoved, 5);
+    assertEquals(batch.busy, 1);
+    assertEquals(
+      await repo.listVersions(MODEL_TYPE, MODEL_ID, "log"),
+      [6, 7, 8, 9, 10],
+    );
+    const later = await writer.run(() =>
+      repo.collectDeclaredGarbageBatch({ limit: 100, now: Date.now() })
+    );
+    assertEquals(later.versionsRemoved, 2);
+    assertEquals(
+      await repo.listVersions(MODEL_TYPE, MODEL_ID, "log"),
+      [8, 9, 10],
+    );
+    await assertMatches(writer);
+  });
+});
+
+Deno.test("v3 staging: a declared-limit batch in the unit that wrote the versions still collects them", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const repo = unpruned(writer);
+    const batch = await writer.run(async () => {
+      for (let n = 1; n <= 5; n++) {
+        await repo.save(
+          MODEL_TYPE,
+          MODEL_ID,
+          data("log", { garbageCollection: 3 }),
+          large(`log${n}`),
+        );
+      }
+      return await repo.collectDeclaredGarbageBatch({
+        limit: 100,
+        now: Date.now(),
+      });
+    });
+    assertEquals(batch.versionsRemoved, 2);
+    assertEquals(batch.busy ?? 0, 0);
+    assertEquals(
+      await repo.listVersions(MODEL_TYPE, MODEL_ID, "log"),
+      [3, 4, 5],
+    );
+    await assertMatches(writer);
+  });
+});
+
 Deno.test("v3 staging: declared-limit batches commit their removals, and the read model a follower replays matches", async () => {
   await withAuditedV3Env(async (env) => {
     const writer = new V3Writer(env, "");

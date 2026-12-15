@@ -299,6 +299,10 @@ garbageCollection:
   A pass that applies only declared limits never compacts v3 history before a
   cutoff (`appliesCutoffs`): that would drop the newest-commits floor, which a
   declared limit does not imply; the maintenance timer folds the removals.
+  On v3 it leaves a version that another unit of work in the process
+  allocated and has not ended, whose content may still be read for its commit;
+  the name counts as busy, so the pass is incomplete and a later one collects
+  it (swamp-club#5874).
 
 - **Units**: as `--older-than`: `m` is minutes and `mo` months, so
   `data: 6m` keeps six minutes of data, not six months. Leave a key unset

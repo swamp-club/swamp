@@ -184,6 +184,18 @@ export class CommitNotTriedError extends Error {
  */
 const claimedVersions = new WeakMap<CommitSink, Map<string, number>>();
 
+/** per sink, the version directories each unit tree not yet ended allocated */
+const allocatedVersions = new WeakMap<CommitSink, Map<string, Set<string>>>();
+
+function allocationsOf(sink: CommitSink): Map<string, Set<string>> {
+  let byJournal = allocatedVersions.get(sink);
+  if (byJournal === undefined) {
+    byJournal = new Map();
+    allocatedVersions.set(sink, byJournal);
+  }
+  return byJournal;
+}
+
 /**
  * A unit's version-floor source: the floor is the greater of the name's
  * committed high-water mark and the greatest version this process gave it.
@@ -324,6 +336,16 @@ export interface CommitLogUnitOptions {
     partition: PartitionKey,
     key: string,
   ) => Promise<RecordLastChange>;
+  /**
+   * whether another writer's tombstone is the key's last change since
+   * `sinceMs`: a staged version whose content file is gone is then dropped
+   * rather than retried
+   */
+  readonly tombstonedSince?: (
+    partition: PartitionKey,
+    key: string,
+    sinceMs: number,
+  ) => Promise<boolean>;
   /**
    * undefined when never measured; when given, each commit records when it ran
    * and the offset, so a commit queued offline is judged on reconnect by when
@@ -570,6 +592,7 @@ export function createCommitLogUnitOfWork(
    * finds chunks missing, instead of reading the source again
    */
   const supersededInFlight = new WeakSet<PendingPut>();
+  const removed: RemovedElsewhere = { since: openedAt, puts: new WeakSet() };
   const streamPuts = new Map<
     string,
     { readonly batch: TypedChange[]; readonly change: TypedChange }
@@ -752,6 +775,7 @@ export function createCommitLogUnitOfWork(
                   queuedAny = true;
                 },
                 batch === undefined ? undefined : { batch, slot },
+                removed,
               )
             ),
           );
@@ -896,6 +920,8 @@ export function createCommitLogUnitOfWork(
     try {
       await finish(as);
     } finally {
+      // a root's end settles every version its tree allocated, landed or not
+      if (parent === undefined) allocationsOf(options.sink).delete(journalId);
       options.tracker?.ended();
     }
   };
@@ -1171,6 +1197,20 @@ export function createCommitLogUnitOfWork(
       // A created version directory is a write into the checkout.
       touched = true;
       versionDirs.push(dir);
+      const byJournal = allocationsOf(options.sink);
+      let dirs = byJournal.get(journalId);
+      if (dirs === undefined) {
+        dirs = new Set();
+        byJournal.set(journalId, dirs);
+      }
+      dirs.add(`${options.namespace}\0${dir}`);
+    },
+    allocatedElsewhere(dir) {
+      const key = `${options.namespace}\0${dir}`;
+      for (const [journal, dirs] of allocationsOf(options.sink)) {
+        if (journal !== journalId && dirs.has(key)) return true;
+      }
+      return false;
     },
   });
   typedStagers.register(
@@ -1523,6 +1563,7 @@ function appendGroup(
   unitOutbox: UnitOutbox,
   onQueued?: () => void,
   batched?: BatchSlot,
+  removed?: RemovedElsewhere,
 ): Promise<boolean> {
   return withSpan(
     "swamp.datastore.v3.commit.append_group",
@@ -1543,6 +1584,7 @@ function appendGroup(
           unitOutbox,
           onQueued,
           slot,
+          removed,
         );
       } finally {
         if (slot !== undefined && !slot.used) {
@@ -1563,6 +1605,7 @@ async function appendGroupIn(
   unitOutbox: UnitOutbox,
   onQueued?: () => void,
   batched?: BatchSlot & { used: boolean },
+  removed?: RemovedElsewhere,
 ): Promise<boolean> {
   if (clock().getTime() - group.formedAt > OUTBOX_RETRY_BOUND_MS) {
     // The store may have pruned a landed first attempt's txnId: appending
@@ -1602,11 +1645,18 @@ async function appendGroupIn(
           chunks,
           ops,
           stored,
+          removed,
         ),
     );
     if (ops.length === 0) {
       const gone = isWithdrawn(group);
-      if (gone) await discardEntries(options, unitOutbox, [group]);
+      // an earlier attempt's prepared entry still holds the dropped version
+      const removedAll = group.changes.some((change) =>
+        "put" in change && removed?.puts.has(change.put)
+      );
+      if (gone || removedAll) {
+        await discardEntries(options, unitOutbox, [group]);
+      }
       return gone;
     }
     await withSpan(
@@ -1837,7 +1887,22 @@ async function storeGroup(
   chunks: ChunkBatch,
   ops: Op[],
   stored: StoredContent[],
+  removed?: RemovedElsewhere,
 ): Promise<void> {
+  const gone = new Set<string>();
+  const removedVersion = async (
+    change: { readonly partition: PartitionKey; readonly put: PendingPut },
+    error: unknown,
+  ): Promise<boolean> => {
+    if (removed?.puts.has(change.put)) return true;
+    if (!(error instanceof Deno.errors.NotFound)) return false;
+    if (!await removedElsewhere(change, options, removed)) return false;
+    removed!.puts.add(change.put);
+    superseded.add(change.put);
+    logger
+      .warn`A staged version's content ${change.put.key.toString()} was removed by another writer before it committed; the version is left out of this commit`;
+    return true;
+  };
   for (const change of group.changes) {
     if ("op" in change) {
       ops.push(change.op);
@@ -1847,6 +1912,10 @@ async function storeGroup(
     // owner's bytes by now, and a failed store would fail a commit with nothing
     // to land. The check under the partition's lock is the one that decides.
     if (change.put.withdrawn?.()) continue;
+    if (removed?.puts.has(change.put)) {
+      gone.add(versionDirOfRawKey(change.put.key.toString())!);
+      continue;
+    }
     let op = storedOps.get(change.put);
     if (op === undefined) {
       if (superseded.has(change.put)) continue;
@@ -1856,6 +1925,10 @@ async function storeGroup(
         // Superseded while this group was being stored: its file may be
         // gone, and a later change records what the key ends as.
         if (superseded.has(change.put)) continue;
+        if (await removedVersion(change, error)) {
+          gone.add(versionDirOfRawKey(change.put.key.toString())!);
+          continue;
+        }
         throw error;
       }
       storedOps.set(change.put, op);
@@ -1871,13 +1944,21 @@ async function storeGroup(
         // Superseded since it was stored: its source may be gone, and a
         // later change records what the key ends as, as for a first store.
         if (superseded.has(change.put)) continue;
-        await storeAgain(
-          change.put.content,
-          op.content.blob,
-          missing,
-          options,
-          chunks,
-        );
+        try {
+          await storeAgain(
+            change.put.content,
+            op.content.blob,
+            missing,
+            options,
+            chunks,
+          );
+        } catch (error) {
+          if (await removedVersion(change, error)) {
+            gone.add(versionDirOfRawKey(change.put.key.toString())!);
+            continue;
+          }
+          throw error;
+        }
       }
     }
     // Every blob the commit names gets the barrier and the post-commit
@@ -1888,6 +1969,60 @@ async function storeGroup(
       stored.push({ source: change.put.content, blob: op.content.blob });
     }
     ops.push(op);
+  }
+  if (gone.size === 0) return;
+  // the version's metadata and record go with its content, so no later put
+  // brings back a version another writer removed
+  let kept = 0;
+  for (const op of ops) {
+    const key = "key" in op ? op.key.toString() : undefined;
+    if (
+      key !== undefined && [...gone].some((dir) => key.startsWith(`${dir}/`))
+    ) {
+      continue;
+    }
+    ops[kept++] = op;
+  }
+  ops.length = kept;
+}
+
+interface RemovedElsewhere {
+  /** the unit's open time: a removal before it cannot be of its versions */
+  readonly since: number;
+  readonly puts: WeakSet<PendingPut>;
+}
+
+function versionDirOfRawKey(key: string): string | undefined {
+  if (dataNameOfKey(key) === undefined || !key.endsWith("/raw")) {
+    return undefined;
+  }
+  const dir = key.slice(0, -"/raw".length);
+  return /\/\d+$/.test(dir) ? dir : undefined;
+}
+
+async function removedElsewhere(
+  change: { readonly partition: PartitionKey; readonly put: PendingPut },
+  options: CommitLogUnitOptions,
+  removed: RemovedElsewhere | undefined,
+): Promise<boolean> {
+  if (
+    removed === undefined || options.tombstonedSince === undefined ||
+    change.put.expect !== undefined ||
+    typeof change.put.content !== "function" ||
+    versionDirOfRawKey(change.put.key.toString()) === undefined
+  ) {
+    return false;
+  }
+  try {
+    return await options.tombstonedSince(
+      change.partition,
+      change.put.key.toString(),
+      removed.since,
+    );
+  } catch (lookupError) {
+    logger
+      .warn`Looking up whether another writer removed ${change.put.key.toString()} failed: ${lookupError}`;
+    return false;
   }
 }
 

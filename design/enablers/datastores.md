@@ -3461,7 +3461,12 @@ appended cannot leave that group; the append skips it, also when its stream
 fails because the file is gone, and commits nothing when no op is left. So a
 repository may rewrite or remove a file it staged
 as a stream, provided it stages the change that does so; until then the file
-must stay readable and unchanged. `stage(StagedChange)`, the
+must stay readable and unchanged. Another unit's removal is not seen by these
+checks. A stream put of a data version's `raw` whose file is gone is dropped
+with the rest of that version (its `metadata.yaml` put and `data-version` op)
+when the commit log shows another writer's tombstone as the key's last change
+since the unit opened; any other missing file still fails the commit
+(swamp-club#5874). `stage(StagedChange)`, the
 path-only form, is refused with `PathOnlyChangeRefusedError`: there is no
 path-to-op guessing. Changes are checked where they are staged (the
 partition matches the intent, a pending put's key and `expect` build a valid

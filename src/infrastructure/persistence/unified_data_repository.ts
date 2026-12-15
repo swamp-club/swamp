@@ -3587,6 +3587,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
             result.bytesReclaimed += named.bytesReclaimed;
             result.versionsPinned = (result.versionsPinned ?? 0) +
               named.versionsPinned;
+            if (named.versionsHeld > 0) result.busy = (result.busy ?? 0) + 1;
             if (named.versionsRemoved > 0) {
               result.touched.push(
                 [row.type_normalized, row.model_id, row.data_name].join("\0"),
@@ -3633,6 +3634,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     GarbageCollectionResult & {
       finished: boolean;
       versionsPinned: number;
+      /** versions another open unit allocated, left for a later pass */
+      versionsHeld: number;
       pinned: number[];
       removed: number[];
     }
@@ -3642,6 +3645,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       versionsRemoved: 0,
       bytesReclaimed: 0,
       versionsPinned: 0,
+      versionsHeld: 0,
       pinned: [] as number[],
       removed: [] as number[],
     };
@@ -3719,6 +3723,25 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         versionsToRemove,
       );
     versionsToRemove = versionsToRemove.filter((v) => !pinned.has(v));
+    // another open unit's version may be uncommitted, its content still to be
+    // read from the directory a removal would delete
+    const allocatedElsewhere = versionFloorSource(this.markDirty)
+      ?.allocatedElsewhere;
+    const held = new Set<number>();
+    if (allocatedElsewhere !== undefined && versionsToRemove.length > 0) {
+      const keys = new ModelChanges(type, modelId);
+      for (const version of versionsToRemove) {
+        const dir = posixDirname(
+          keys.dataKey(dataName, version, "raw").toString(),
+        );
+        if (allocatedElsewhere(dir)) held.add(version);
+      }
+    }
+    if (held.size > 0) {
+      logger
+        .debug`Left ${held.size} version(s) of ${dataName} of ${modelId} for a later pass: another unit has not committed them`;
+      versionsToRemove = versionsToRemove.filter((v) => !held.has(v));
+    }
 
     versionsToRemove.sort((a, b) => a - b);
     const finished = options.maxRemove === undefined ||
@@ -3846,6 +3869,7 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
       bytesReclaimed,
       finished,
       versionsPinned: pinned.size,
+      versionsHeld: held.size,
       pinned: [...pinned.keys()],
       removed: counted,
     };
