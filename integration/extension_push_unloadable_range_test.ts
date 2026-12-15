@@ -124,3 +124,27 @@ for (const { name, model, line } of cases) {
     });
   });
 }
+
+Deno.test("extension push and quality: a type-only zod import with a range Deno cannot load resolves as it always has", async () => {
+  await withRangeRepo(
+    'import type { ZodType } from "npm:zod@>=4.0.0";\n' +
+      "export const m: ZodType | undefined = undefined;\n",
+    async (repoDir, manifestPath) => {
+      const { repoContext } = await requireInitializedRepoReadOnly({
+        repoDir,
+        outputMode: "log",
+      });
+      const result = await resolveExtensionFiles({
+        repoDir,
+        manifestPath,
+        repoContext,
+        logger,
+        extensionsDir: undefined,
+        moduleGraphReader: graphReader,
+      });
+      assertEquals(result.allModelFiles, [
+        join(repoDir, "extensions", "models", "m.ts"),
+      ]);
+    },
+  );
+});

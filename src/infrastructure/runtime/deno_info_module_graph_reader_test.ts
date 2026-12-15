@@ -1249,7 +1249,7 @@ Deno.test("DenoInfoModuleGraphReader: a graph whose package imports load lists n
   });
 });
 
-Deno.test("DenoInfoModuleGraphReader: a package Deno could not find is not listed as a range it cannot load", async () => {
+Deno.test("DenoInfoModuleGraphReader: a package Deno could not find, or a zod range, is not listed as a range it cannot load", async () => {
   await withProject({
     "extensions/models/m.ts": "export const m = 1;\n",
   }, async (dir) => {
@@ -1270,7 +1270,12 @@ Deno.test("DenoInfoModuleGraphReader: a package Deno could not find is not liste
               dependencies: [
                 dep("jsr:@swamp/types@0.1.0", 0),
                 dep("npm:ms@<2", 1),
+                dep("npm:zod@>=4.0.0", 2),
               ],
+            },
+            {
+              specifier: "npm:zod@>=4.0.0",
+              error: "Invalid package specifier 'npm:zod@>=4.0.0'",
             },
             {
               specifier: "jsr:@swamp/types@0.1.0",

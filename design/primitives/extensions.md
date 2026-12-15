@@ -1278,8 +1278,9 @@ extension loader, which never calls it, is unchanged.
   with an error. Push reads that error for every local import, value and
   type-only alike (`unloadablePackageImportsOf` in the graph reader), and when
   the version is such a range (`unloadableRangeVersion` in `specifier.ts`; any
-  other load error keeps its old path) refuses before bundling, naming the import with its target decoded and the
-  forms Deno accepts. Without it, a value import fails in the bundler on the
+  other load error keeps its old path, and zod, the host's, is left out as
+  pinning leaves it out) refuses before bundling, naming the import with its
+  target decoded and the forms Deno accepts. Without it, a value import fails in the bundler on the
   percent-encoded target, and a type-only import, which the bundler erases,
   reaches pinning and is told to commit a lock that Deno would never write.
 - **deno.json beside package.json.** A Deno config wins, and the graph read
