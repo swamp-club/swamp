@@ -41,6 +41,8 @@ const ALLOWED = new Set([
   "APPDATA",
   "LOCALAPPDATA",
   "PROGRAMDATA",
+  "USER",
+  "USERNAME",
   "HTTP_PROXY",
   "HTTPS_PROXY",
   "NO_PROXY",

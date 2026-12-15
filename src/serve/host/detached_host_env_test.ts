@@ -159,6 +159,17 @@ Deno.test("detachedHostEnv: a launch with --no-telemetry turns telemetry off for
   );
 });
 
+Deno.test("detachedHostEnv: keeps the user name, so a lock the host takes names who holds it", () => {
+  assertEquals(
+    detachedHostEnv({ USER: "ada" }, { os: "linux", ...dirs }).USER,
+    "ada",
+  );
+  assertEquals(
+    detachedHostEnv({ USERNAME: "ada" }, { os: "windows", ...dirs }).USERNAME,
+    "ada",
+  );
+});
+
 Deno.test("detachedHostEnv: matches names with case on POSIX, where Path is not PATH", () => {
   const env = detachedHostEnv({ Path: "/usr/bin" }, { os: "linux", ...dirs });
   assertEquals(env.Path, undefined);

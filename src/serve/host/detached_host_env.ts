@@ -27,6 +27,8 @@ import { TELEMETRY_OPT_OUT_ENV_VARS } from "../../infrastructure/telemetry/telem
 const PASSED_NAMES: readonly string[] = [
   "PATH",
   "HOME",
+  // who holds a lock the host takes, which lockHolderName reads
+  "USER",
   "USERPROFILE",
   "LANG",
   "LANGUAGE",
@@ -70,6 +72,7 @@ const WINDOWS_NAMES: readonly string[] = [
   "APPDATA",
   "LOCALAPPDATA",
   "PROGRAMDATA",
+  "USERNAME",
 ];
 
 const LOCALE_PREFIX = "LC_";

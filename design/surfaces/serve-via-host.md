@@ -166,8 +166,9 @@ A host without the gate, and a check such as `swamp serve host daemon
 enable`'s, tries once.
 
 - **A minimal environment.** The launcher gives the host `PATH`, `HOME` or
-  `USERPROFILE`, `SWAMP_HOME`, `SWAMP_CONFIG_DIR`, the locale and temp-folder
-  variables, and the names Windows needs to start a process. It gives nothing
+  `USERPROFILE`, `USER` or `USERNAME`, `SWAMP_HOME`, `SWAMP_CONFIG_DIR`, the
+  locale and temp-folder variables, and the names Windows needs to start a
+  process. It gives nothing
   else, so no shell's cloud credentials reach other workspaces through the
   host. A workspace gets its own owner's environment ([Environment](#environment)).
 - **Waiting for the record.** The launcher waits for a live record in state
