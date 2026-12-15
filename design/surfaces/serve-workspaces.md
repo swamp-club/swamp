@@ -885,14 +885,20 @@ a collective key, or a stored login whose server is the root's provider, and
 with neither says so and names `swamp auth login`. A key passes whatever the
 provider, as serve accepts it today. It runs no grant itself: each workspace
 can name its own provider, and a grant run for one would serve none of the
-others. `swamp serve host daemon enable` refuses with neither, beside its
-auth-mode `none` check, since a service cannot complete a grant. The service
+others. `swamp serve host daemon enable` warns with neither, beside its
+auth-mode `none` check, since a service cannot complete a grant, and installs.
+It does not refuse: a host whose workspaces already hold their clients and
+resolved names, from grants approved before, runs with no credential, and
+telling which workspace would need one means reading every workspace's vault,
+as root for a system-wide service, for an answer the next create or new name
+changes. A workspace that does end up needing a grant shows as
+`needs-approval` (below). The service
 gets the enabling user's `SWAMP_CONFIG_DIR` and `SWAMP_API_KEY_FILE` from
 `--club-api-key-file` ([Running it as a service](#running-it-as-a-service)), so
 its credential is that key or the login in that config dir. A system-wide
 service requires that dir to be administrators' alone, so the login it reads is
 root's on Unix, enabled with `sudo`, and the enabling administrator's on
-Windows, run as LocalSystem. Its refusal names `--club-api-key-file` and a
+Windows, run as LocalSystem. Its warning names `--club-api-key-file` and a
 `swamp auth login` run as that account. A key in one workspace's
 `.swamp/serve.env` serves that workspace only, and never `host-root`, whose
 key is `--club-api-key-file`'s. A gated `swamp serve` runs its
@@ -1600,12 +1606,13 @@ Designed in [One approval for OAuth](#one-approval-for-oauth) (swamp-club#5618).
     a host's workspace with a stored login, no key and no stored client register
     with no grant and reuse that client on the next start. After 28.
 30. **The host checks its credential before starting** (swamp-club#5905).
-    `swamp serve host` warns, and `swamp serve host daemon enable` refuses, an
+    `swamp serve host` and `swamp serve host daemon enable` warn about an
     `oauth` host with neither a key nor a login for the root's provider,
-    per-user and system-wide, as [One approval for OAuth](#one-approval-for-oauth)
-    says under Before the host starts. A key passes whatever the provider. Done
-    when enable refuses with neither and installs with either, a key for a
-    self-hosted provider included. After 28 and 29.
+    per-user and system-wide, and start or install it anyway, as
+    [One approval for OAuth](#one-approval-for-oauth) says under Before the
+    host starts. A key passes whatever the provider. Done when both warn with
+    neither and stay quiet with either, a key for a self-hosted provider
+    included, and enable never refuses for this. After 28 and 29.
 31. **A workspace waiting on a grant needs approval** (swamp-club#5906).
     `ObservedServeState` gains `needs-approval`, reported through a status line,
     never a crash or backoff. The code goes to a user-only approval file, host
