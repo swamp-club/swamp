@@ -425,7 +425,7 @@ async function* findHost(
       record.record.stopReason === "restart";
     restartSeenAt = stoppedForRestart ? restartSeenAt ?? now : null;
     // the wanted files are read only for a host that could be restarted, and never after a start of its own
-    const upgradeIdle = !launched && live &&
+    const upgradeIdle = !launched && !deps.bareApiKey && live &&
         record.record.state === "listening" &&
         record.record.startedBy === "detached" &&
         isNewerCalVer(deps.version, record.record.version)

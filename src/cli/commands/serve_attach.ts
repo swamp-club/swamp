@@ -218,7 +218,6 @@ export async function runServeAttach(
   }
 }
 
-/** the real effects of an attached start, over the host's state folder */
 /** whether another process holds the workspace's owner lock; an error reads as held */
 async function ownerAlive(stateDir: string, name: string): Promise<boolean> {
   try {
@@ -231,6 +230,7 @@ async function ownerAlive(stateDir: string, name: string): Promise<boolean> {
   }
 }
 
+/** the real effects of an attached start, over the host's state folder */
 export function createAttachDeps(options: {
   readonly stateDir: string;
   /** the resolved folders a detached host is pinned to */

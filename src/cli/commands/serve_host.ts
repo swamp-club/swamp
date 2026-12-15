@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { detachedHostEnv } from "../../serve/host/detached_host_env.ts";
 import { Command } from "@cliffy/command";
 import type { Logger } from "@logtape/logtape";
 import { join, resolve } from "@std/path";
@@ -161,7 +162,15 @@ export async function runServeHost(
     serveViaHost: config.hostRootOnly,
     pinnedDirs,
     startedBy,
-    launchEnv: hostEnv,
+    // through the launcher's allowlist, so a shell that set the started-by marker by hand keeps no credentials
+    launchEnv: startedBy === "detached"
+      ? detachedHostEnv(hostEnv, {
+        os: Deno.build.os,
+        cwd: Deno.cwd(),
+        swampHome,
+        configDir,
+      })
+      : undefined,
   });
   if (host.rootWorkspace !== null) {
     renderer.rootWorkspace({

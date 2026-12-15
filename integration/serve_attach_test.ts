@@ -849,7 +849,8 @@ Deno.test("serve attach: the update target restarts a detached host from its kep
   assertEquals("LD_PRELOAD" in startedWith[0], false);
   await waitFor(() => readyCount(owner) === 2, "the workspace on the new host");
   assert(owner.seen("host-lost") && owner.seen("host-back"));
-  assertEquals(second!.port.of("edge-dns").length, 1);
+  const next = second as { host: ServeHost; port: Port } | null;
+  assertEquals(next!.port.of("edge-dns").length, 1);
   assert(await exists(attachedEnvFile(f.stateDir, "edge-dns")));
   assertEquals((await wanted(f.stateDir, "edge-dns")).changedAt, mine);
   owner.abort.abort();
