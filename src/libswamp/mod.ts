@@ -354,6 +354,7 @@ export {
   type LifecycleStatesDefinition,
   type LifecycleStatesDeps,
   type LifecycleStatesInput,
+  type LifecycleStatesResult,
   lookUpLifecycleStates,
   UNKNOWN_LIFECYCLE_STATE,
 } from "./models/lifecycle_states.ts";

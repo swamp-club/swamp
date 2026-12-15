@@ -30,6 +30,7 @@ import {
   resolveLifecycle,
 } from "../../domain/models/lifecycle.ts";
 import { adoptState } from "../../domain/models/lifecycle_adopt.ts";
+import { LIFECYCLE_TYPE_UNLOADED_CODE } from "../../domain/expressions/lifecycle_namespace.ts";
 import type { ModelDefinition } from "../../domain/models/model.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
@@ -44,7 +45,8 @@ export type LifecycleStateReason =
   | typeof LIFECYCLE_ERROR_CODES.lifecycleChanged
   | typeof LIFECYCLE_ERROR_CODES.lifecycleInvalid
   | typeof LIFECYCLE_ERROR_CODES.transitionLost
-  | "not_selected";
+  | typeof LIFECYCLE_ERROR_CODES.notSelected
+  | typeof LIFECYCLE_TYPE_UNLOADED_CODE;
 
 export interface BehaviorLifecycleState {
   /** null when the state cannot be determined; reason says why */
@@ -83,9 +85,25 @@ export interface LifecycleStatesDeps {
   ): ReturnType<typeof adoptState>;
 }
 
+export interface LifecycleStatesResult {
+  /** by definition id, only those whose state is one of the requested */
+  states: Map<string, BehaviorLifecycleState>;
+  /**
+   * requested states no behavior's lifecycle declares; empty whenever any
+   * type failed to load or any behavior's lifecycle could not be read, since
+   * the states it would declare are unknown
+   */
+  undeclared: string[];
+}
+
 export interface LifecycleStatesInput {
   states: readonly string[];
   adopt?: boolean;
+  /**
+   * every behavior of the repo, for the declared states only; absent, the
+   * candidates themselves. Records are read for the candidates alone
+   */
+  allDefinitions?: readonly LifecycleStatesDefinition[];
 }
 
 function key(type: string, id: string): string {
@@ -106,16 +124,25 @@ export async function lookUpLifecycleStates(
   deps: LifecycleStatesDeps,
   definitions: readonly LifecycleStatesDefinition[],
   input: LifecycleStatesInput,
-): Promise<Map<string, BehaviorLifecycleState>> {
+): Promise<LifecycleStatesResult> {
   const wanted = new Set(input.states);
   const wantUnknown = wanted.has(UNKNOWN_LIFECYCLE_STATE);
   const matches = new Map<string, BehaviorLifecycleState>();
 
   const { bearing, unverified } = deps.bearingTypes();
   const sources = new Map<string, ModelDefinition>();
-  for (const type of new Set(definitions.map((d) => d.type))) {
+  const unloaded = new Set<string>();
+  const everyDefinition = input.allDefinitions ?? definitions;
+  for (const type of new Set(everyDefinition.map((d) => d.type))) {
     if (!bearing.has(type) && !unverified.has(type)) continue;
-    const def = await deps.typeDefinition(type);
+    let def: ModelDefinition | undefined;
+    try {
+      def = await deps.typeDefinition(type);
+    } catch {
+      // one broken extension leaves its own behaviors unknown, not the search
+      unloaded.add(type);
+      continue;
+    }
     if (def === undefined) continue;
     if (
       resolveLifecycle({ type: def.type, lifecycle: def.lifecycle }) ===
@@ -125,8 +152,41 @@ export async function lookUpLifecycleStates(
     }
     sources.set(type, def);
   }
-  if (sources.size === 0) return matches;
+  // per behavior, as the gate resolves it: a type-level resolution ignores
+  // each attachment's select and reads two disjoint ones as invalid
+  const declared = new Set<string>();
+  let unreadable = unloaded.size > 0;
+  for (const definition of everyDefinition) {
+    const source = sources.get(definition.type);
+    if (source === undefined) continue;
+    const resolved = resolveLifecycle(
+      { type: source.type, lifecycle: source.lifecycle },
+      definition,
+    );
+    if (resolved === undefined) continue;
+    if (isInvalidLifecycle(resolved)) {
+      unreadable = true;
+      continue;
+    }
+    for (const state of resolved.lifecycle.states) declared.add(state);
+  }
+  const undeclared = unreadable
+    ? []
+    : [...wanted].filter((state) =>
+      state !== UNKNOWN_LIFECYCLE_STATE && !declared.has(state)
+    );
+  if (wantUnknown) {
+    for (const definition of definitions) {
+      if (unloaded.has(definition.type)) {
+        matches.set(definition.id, {
+          state: null,
+          reason: LIFECYCLE_TYPE_UNLOADED_CODE,
+        });
+      }
+    }
+  }
   const candidates = definitions.filter((d) => sources.has(d.type));
+  if (candidates.length === 0) return { states: matches, undeclared };
   const types = anyOf("modelType", sources.keys());
   const recordName = `name == ${JSON.stringify(LIFECYCLE_RECORD_NAME)}`;
 
@@ -185,7 +245,9 @@ export async function lookUpLifecycleStates(
       definition,
     );
     if (resolved === undefined) {
-      if (hasRecord) keep(definition.id, unknown("not_selected"));
+      if (hasRecord) {
+        keep(definition.id, unknown(LIFECYCLE_ERROR_CODES.notSelected));
+      }
       continue;
     }
     if (isInvalidLifecycle(resolved)) {
@@ -228,7 +290,7 @@ export async function lookUpLifecycleStates(
     }
     keep(definition.id, { state: resolved.lifecycle.initial, noRecord: true });
   }
-  return matches;
+  return { states: matches, undeclared };
 }
 
 export function createLifecycleStatesDeps(

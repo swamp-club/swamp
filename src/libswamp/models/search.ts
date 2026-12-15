@@ -35,6 +35,7 @@ import type {
   BehaviorLifecycleState,
   LifecycleStatesDefinition,
   LifecycleStatesInput,
+  LifecycleStatesResult,
 } from "./lifecycle_states.ts";
 import {
   BEHAVIOR_SEARCH_FOREIGN_FILTERS,
@@ -63,6 +64,8 @@ export interface ModelSearchData {
   results: ModelSearchItem[];
   /** absent from an older serve's reply */
   warnings?: SearchScopeWarning[];
+  /** the --state filter applied, so an empty result can say so */
+  state?: string[];
 }
 
 export type ModelSearchEvent =
@@ -90,7 +93,7 @@ export interface ModelSearchDeps {
   lifecycleStates?: (
     definitions: readonly LifecycleStatesDefinition[],
     input: LifecycleStatesInput,
-  ) => Promise<Map<string, BehaviorLifecycleState>>;
+  ) => Promise<LifecycleStatesResult>;
 }
 
 export interface ModelSearchInput {
@@ -136,25 +139,39 @@ export function filterModelSearchItems(
 async function withStates(
   deps: ModelSearchDeps,
   items: readonly ModelSearchStateItem[],
+  every: readonly ModelSearchStateItem[],
   state: readonly string[],
   adopt: boolean | undefined,
-): Promise<ModelSearchStateItem[]> {
+): Promise<{ items: ModelSearchStateItem[]; undeclared: string[] }> {
   if (deps.lifecycleStates === undefined) {
     throw new Error("a search filtered by state needs lifecycleStates");
   }
-  const states = await deps.lifecycleStates(
+  const { states, undeclared } = await deps.lifecycleStates(
     items.map((item) => ({
       id: item.id,
       name: item.name,
       type: item.type,
       tags: item.tags ?? {},
     })),
-    { states: state, ...(adopt === undefined ? {} : { adopt }) },
+    {
+      states: state,
+      ...(adopt === undefined ? {} : { adopt }),
+      // the undeclared-state warning speaks for the repo, not the query
+      allDefinitions: every.map((item) => ({
+        id: item.id,
+        name: item.name,
+        type: item.type,
+        tags: item.tags ?? {},
+      })),
+    },
   );
-  return items.flatMap((item) => {
-    const lifecycle = states.get(item.id);
-    return lifecycle === undefined ? [] : [{ ...item, lifecycle }];
-  });
+  return {
+    items: items.flatMap((item) => {
+      const lifecycle = states.get(item.id);
+      return lifecycle === undefined ? [] : [{ ...item, lifecycle }];
+    }),
+    undeclared,
+  };
 }
 
 export async function* modelSearch(
@@ -192,28 +209,39 @@ export async function* modelSearch(
       const matched = filterModelSearchItems(items, input.query);
       // over the typed query's matches even for the picker, which gets no
       // query, so adopt runs only for behaviors the query keeps
-      const results = input.state === undefined ? matched : await withStates(
+      const filtered = input.state === undefined ? undefined : await withStates(
         deps,
         filterModelSearchItems(matched, input.scopeQuery ?? input.query),
+        items,
         input.state,
         input.adopt,
       );
+      const results = filtered?.items ?? matched;
 
       yield {
         kind: "completed",
         data: {
           query: input.query ?? "",
           results,
-          warnings: searchScopeWarnings({
-            workspaceFilters: scope.workspaces,
-            terms: scope.terms,
-            foreignFilters: BEHAVIOR_SEARCH_FOREIGN_FILTERS,
-            registered,
-            searched: {
-              kind: "current_repo",
-              ...(workspace !== undefined ? { workspace: workspace.name } : {}),
-            },
-          }),
+          warnings: [
+            ...(filtered?.undeclared ?? []).map((state) => ({
+              code: "undeclared_lifecycle_state" as const,
+              state,
+            })),
+            ...searchScopeWarnings({
+              workspaceFilters: scope.workspaces,
+              terms: scope.terms,
+              foreignFilters: BEHAVIOR_SEARCH_FOREIGN_FILTERS,
+              registered,
+              searched: {
+                kind: "current_repo",
+                ...(workspace !== undefined
+                  ? { workspace: workspace.name }
+                  : {}),
+              },
+            }),
+          ],
+          ...(input.state === undefined ? {} : { state: [...input.state] }),
         },
       };
     })(),
