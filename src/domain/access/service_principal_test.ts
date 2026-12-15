@@ -19,10 +19,12 @@
 
 import { assertEquals, assertThrows } from "@std/assert";
 import { parsePrincipal, principalToString } from "./principal.ts";
+import { parseSubject } from "./subject.ts";
 import {
   assertAuthenticatablePrincipal,
   isServicePrincipal,
   LIFECYCLE_TIMER_PRINCIPAL,
+  LIFECYCLE_TRIGGER_PRINCIPAL,
   parseCredentialPrincipal,
   SCHEDULER_PRINCIPAL,
   WEBHOOK_PRINCIPAL,
@@ -96,4 +98,22 @@ Deno.test("LIFECYCLE_TIMER_PRINCIPAL: renders as service:lifecycle-timer and can
     Error,
     "cannot hold a credential",
   );
+});
+
+Deno.test("service principals: every one serve acts as can be named as a grant subject and parsed back", () => {
+  for (
+    const principal of [
+      SCHEDULER_PRINCIPAL,
+      WEBHOOK_PRINCIPAL,
+      LIFECYCLE_TIMER_PRINCIPAL,
+      LIFECYCLE_TRIGGER_PRINCIPAL,
+    ]
+  ) {
+    const text = principalToString(principal);
+    assertEquals(parsePrincipal(text), principal);
+    assertEquals(parseSubject(text), {
+      kind: "service",
+      name: principal.id,
+    });
+  }
 });
