@@ -29,7 +29,7 @@ export interface HostLossInput {
   readonly record: HostRecordView;
   /** since the record first read stopped, stale or absent in this loss; 0 while it reads live */
   readonly downForMs: number;
-  /** when this owner restarted a detached host that died, in ms since the epoch */
+  /** when this owner saw a detached host die, in ms since the epoch */
   readonly deaths: readonly number[];
   readonly now: number;
 }

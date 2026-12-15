@@ -885,7 +885,6 @@ Deno.test("runAttachedStart: an owner waits through a restart and follows its wo
     why: "restart",
     logPath: "/state/logs/host.log",
   });
-  // the old host's ready status is not taken as the new one's
   assertEquals(order[back + 1], "waiting");
   assertEquals(order.lastIndexOf("ready") > back + 1, true);
   assertEquals(world.envFile, false);

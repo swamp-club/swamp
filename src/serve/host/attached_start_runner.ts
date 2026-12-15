@@ -186,7 +186,7 @@ interface Held {
   lock: WorkspaceOwnerLock | null;
   /** the changedAt of the record this owner wrote */
   mine: string | null;
-  /** when this owner restarted a detached host that died, in ms since the epoch */
+  /** when this owner saw a detached host die, in ms since the epoch */
   deaths: number[];
 }
 
