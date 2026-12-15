@@ -21,6 +21,7 @@ import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { Environment } from "cel-js";
 import { UserError } from "../errors.ts";
 import {
+  assertTypeChecks,
   type ASTNode,
   buildSpecNameFallback,
   calledModelFunctions,
@@ -458,6 +459,40 @@ Deno.test("extractModelCall: top-level and AND-nested model() only", () => {
   assertEquals(extractModelCall(ast('model("a") || model("b")')), null);
   assertEquals(extractModelCall(ast('!model("a")')), null);
   assertEquals(extractModelCall(ast('name == "x"')), null);
+});
+
+Deno.test("assertTypeChecks: passes a dyn expression and names the part and the overload of one calling an undefined function", () => {
+  assertTypeChecks(
+    env,
+    "attributes.a.b == 1 && size(name) > 0",
+    "query predicate",
+  );
+  const predicate = assertThrows(
+    () => assertTypeChecks(env, "nosuchfn() == 1", "query predicate"),
+    UserError,
+  );
+  assertStringIncludes(predicate.message, "Invalid query predicate");
+  assertStringIncludes(predicate.message, "'nosuchfn()'");
+  assertStringIncludes(predicate.message, 'Functions: latestRun("<workflow>")');
+  assertEquals(predicate.message.includes("cannot read the clock"), false);
+  const clock = assertThrows(
+    () => assertTypeChecks(env, "now() > createdAt", "query predicate"),
+    UserError,
+  );
+  assertStringIncludes(clock.message, "A query cannot read the clock");
+  assertStringIncludes(
+    assertThrows(
+      () => assertTypeChecks(env, "now(1) == 1", "query predicate"),
+      UserError,
+    ).message,
+    "A query cannot read the clock",
+  );
+  const select = assertThrows(
+    () => assertTypeChecks(env, "name.nosuch()", "--select"),
+    UserError,
+  );
+  assertStringIncludes(select.message, "Invalid --select");
+  assertStringIncludes(select.message, "'dyn.nosuch()'");
 });
 
 Deno.test("validateFieldReferences: unknown-field error names the query functions", () => {

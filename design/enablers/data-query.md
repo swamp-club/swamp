@@ -603,6 +603,21 @@ Functions: latestRun("<workflow>"), model("<model name or definition id>"),
   behavior("<behavior name or definition id>")
 ```
 
+The predicate and `--select` are then type-checked against the environment the
+query evaluates in: the view's, with `latestRun()`, `model()` and `behavior()`
+registered (`assertTypeChecks`). A call that environment does not define, such
+as a typo or `now()`, which the query environment leaves out, fails the query
+with cel-js's reason rather than failing on every row and matching nothing:
+
+```
+Error: Invalid query predicate: found no matching overload for 'nosuchfn()'
+Functions: latestRun("<workflow>"), model("<model name or definition id>"),
+  behavior("<behavior name or definition id>")
+```
+
+A `now()` call adds that a query cannot read the clock and should compare
+against a `timestamp("...")` literal.
+
 The list macros `all`, `exists`, `exists_one`, `filter` and `map` bind a name
 that is in scope only inside the macro body, so it is not checked as a field
 there. The macro's receiver and every other identifier in the body are still
@@ -1073,7 +1088,8 @@ in CEL.
 
 ```
 1. Parse predicate into AST
-2. Validate field references
+2. Validate field references, then type-check the predicate and select
+   in the query's final environment
 3. Extract SQL pushdown clauses (isLatest, modelName, specName, modelType,
    modelId, workflowRunId, jobName, stepName and type tag equality, model(),
    and in history mode name and version equality); resolve rename forwards

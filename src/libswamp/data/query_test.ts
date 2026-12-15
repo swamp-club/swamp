@@ -29,7 +29,11 @@ import {
   requireSingleResult,
 } from "./query.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
-import type { SpecNameFallback } from "../../domain/data/query_predicate.ts";
+import {
+  assertTypeChecks,
+  type SpecNameFallback,
+} from "../../domain/data/query_predicate.ts";
+import { createQueryEnvironment } from "../../domain/data/data_query_service.ts";
 import {
   decodeQueryCursor,
   encodeQueryCursor,
@@ -302,6 +306,28 @@ Deno.test("dataQuery: yields QUERY_FAILED error when the repository query throws
     kind: "error",
     error: { code: "QUERY_FAILED", message: "predicate parse error" },
   });
+});
+
+Deno.test("dataQuery: a predicate that fails its type check is a QUERY_FAILED error naming the overload", async () => {
+  const deps: DataQueryDeps = {
+    query: (predicate) => {
+      assertTypeChecks(createQueryEnvironment(), predicate, "query predicate");
+      return Promise.resolve([]);
+    },
+  };
+
+  const events = await collect<DataQueryEvent>(
+    dataQuery(createLibSwampContext(), deps, {
+      predicate: 'name != "" && nosuchfn() == 1',
+    }),
+  );
+
+  const last = events[events.length - 1];
+  assertEquals(last.kind, "error");
+  const { error } = last as Extract<DataQueryEvent, { kind: "error" }>;
+  assertEquals(error.code, "QUERY_FAILED");
+  assertStringIncludes(error.message, "Invalid query predicate");
+  assertStringIncludes(error.message, "'nosuchfn()'");
 });
 
 Deno.test("dataQuery: an unreadable record's error keeps its code (swamp-club#3617)", async () => {

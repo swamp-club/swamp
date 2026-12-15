@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { Environment } from "cel-js";
 import { UserError } from "../errors.ts";
 import { celString } from "./data_query_command.ts";
 import {
@@ -601,6 +602,29 @@ export function buildSpecNameFallback(ast: ASTNode): SpecNameFallback | null {
   };
 }
 
+const QUERY_FUNCTIONS_HINT =
+  `Functions: ${LATEST_RUN_FUNCTION}("<workflow>"), ` +
+  `${MODEL_FUNCTION}("<model name or definition id>"), ` +
+  `${BEHAVIOR_FUNCTION}("<behavior name or definition id>")`;
+
+// an undefined call fails only where reached, skipping a predicate's row or nulling a select's value
+export function assertTypeChecks(
+  env: Environment,
+  expression: string,
+  part: "query predicate" | "--select",
+): void {
+  const result = env.check(expression);
+  if (!result.valid) {
+    const reason = result.error?.message ?? "type check failed";
+    const clock = reason.includes("'now(")
+      ? '\nA query cannot read the clock; compare against a timestamp("...") literal.'
+      : "";
+    throw new UserError(
+      `Invalid ${part}: ${reason}${clock}\n${QUERY_FUNCTIONS_HINT}`,
+    );
+  }
+}
+
 export function validateFieldReferences(identifiers: string[]): void {
   const unknown = identifiers.filter(
     (id) => !QUERY_FIELDS.has(id) && !CEL_BUILTINS.has(id),
@@ -612,9 +636,7 @@ export function validateFieldReferences(identifiers: string[]): void {
       `Unknown field${unique.length > 1 ? "s" : ""} ${
         unique.map((f) => `"${f}"`).join(", ")
       } in query predicate.\nAvailable: ${available}\n` +
-        `Functions: ${LATEST_RUN_FUNCTION}("<workflow>"), ` +
-        `${MODEL_FUNCTION}("<model name or definition id>"), ` +
-        `${BEHAVIOR_FUNCTION}("<behavior name or definition id>")`,
+        QUERY_FUNCTIONS_HINT,
     );
   }
 }

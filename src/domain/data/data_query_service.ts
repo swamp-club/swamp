@@ -54,6 +54,7 @@ import {
 export type { ForeignContentFetcher };
 import type { DataRecord } from "./data_record.ts";
 import {
+  assertTypeChecks,
   type ASTNode,
   buildSpecNameFallback,
   calledModelFunctions,
@@ -1722,6 +1723,9 @@ export class DataQueryService {
       }
       userParsed = env.parse(predicate);
     }
+
+    assertTypeChecks(env, predicate, "query predicate");
+    if (options?.select) assertTypeChecks(env, options.select, "--select");
 
     // unless the predicate references version or isLatest at root, restrict to
     // latest rows; the AST walk means string literals do not opt out.

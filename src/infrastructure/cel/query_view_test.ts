@@ -33,6 +33,8 @@ import {
   QueryViewRefusal,
 } from "../../domain/data/data_query_service.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
+import { assertTypeChecks } from "../../domain/data/query_predicate.ts";
+import { UserError } from "../../domain/errors.ts";
 import {
   SECRET_OPERATION_UNSUPPORTED,
   SECRET_REFERENCE_INVALID,
@@ -200,6 +202,40 @@ Deno.test("expressionQueryView.predicate: a Secret reaching latestRun, model or 
       assertEquals(error.expression, expression);
     }
   }
+});
+
+Deno.test("assertTypeChecks: a predicate the view refuses at evaluation type-checks in the view environment, and an unknown function does not", () => {
+  const perQuery = env.clone()
+    .registerFunction("latestRun(string): dyn", (w: string) => `run-${w}`)
+    .registerFunction("model(string): bool", () => true)
+    .registerFunction("behavior(string): bool", () => true);
+  for (
+    const expression of [
+      "attributes.password == 'x'",
+      "attributes.password + '-x'",
+      "attributes.password == null",
+      "has(attributes.password)",
+      "attributes.user == 'u' && attributes.nested.plain == 'p'",
+      "size(attributes) == 3",
+      "attributes.password in ['x']",
+      "latestRun(attributes.password) == null",
+      "model(attributes.password) || behavior('db')",
+      "cel.bind(p, attributes.password, p == null)",
+      "[attributes.password].exists(x, x == 'y')",
+    ]
+  ) {
+    assertTypeChecks(perQuery, expression, "query predicate");
+  }
+  const error = assertThrows(
+    () =>
+      assertTypeChecks(
+        perQuery,
+        "attributes.password.nosuch() == 1",
+        "query predicate",
+      ),
+    UserError,
+  );
+  assertStringIncludes(error.message, "dyn.nosuch()");
 });
 
 function assertStringStartsWith(actual: string, prefix: string): void {
