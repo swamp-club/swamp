@@ -23,6 +23,7 @@ import {
   agentsToggleLabel,
   allTasksLabel,
   backRequest,
+  checkStartToken,
   closedLabel,
   contentsLabel,
   contentsNames,
@@ -1324,4 +1325,25 @@ Deno.test("splitClosedTasks: open and closed tasks, each in the order given", ()
   const { open, closed } = splitClosedTasks([a, b, c, d]);
   assertEquals(open.map((t) => t.id), ["a", "c"]);
   assertEquals(closed.map((t) => t.id), ["b", "d"]);
+});
+
+Deno.test("checkStartToken: 204 is accepted, 401 refused, and anything else or no answer unreachable", async () => {
+  const signal = new AbortController().signal;
+  const offered: Array<string | null> = [];
+  const answer = (status: number | "down"): typeof fetch => (_input, init) => {
+    offered.push(new Headers(init?.headers).get("x-swamp-start-token"));
+    return status === "down"
+      ? Promise.reject(new TypeError("Failed to fetch"))
+      : Promise.resolve(
+        new Response(status === 204 ? null : "x", { status }),
+      );
+  };
+  assertEquals(await checkStartToken(answer(204), "t", signal), "accepted");
+  assertEquals(await checkStartToken(answer(401), "t", signal), "refused");
+  assertEquals(await checkStartToken(answer(421), "t", signal), "unreachable");
+  assertEquals(
+    await checkStartToken(answer("down"), "t", signal),
+    "unreachable",
+  );
+  assertEquals(offered, ["t", "t", "t", "t"]);
 });

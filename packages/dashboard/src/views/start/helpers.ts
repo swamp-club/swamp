@@ -35,6 +35,37 @@ import type {
 /** The sessionStorage key that keeps the token across reloads. */
 export const START_TOKEN_KEY = "swamp-start-token";
 
+/** The header `/start/ping` reads the token from. */
+export const START_PING_TOKEN_HEADER = "x-swamp-start-token";
+
+/** How long the page waits for `/start/ping` before calling it stopped. */
+export const START_PING_TIMEOUT_MS = 5_000;
+
+export type StartTokenCheck = "accepted" | "refused" | "unreachable";
+
+/**
+ * Asks `/start/ping` about `token`. A 401 is a swamp start on this port
+ * with another token, i.e. another run; any other failure counts as gone.
+ */
+export async function checkStartToken(
+  fetchFn: typeof fetch,
+  token: string,
+  signal: AbortSignal,
+): Promise<StartTokenCheck> {
+  try {
+    const response = await fetchFn("/start/ping", {
+      headers: { [START_PING_TOKEN_HEADER]: token },
+      cache: "no-store",
+      signal,
+    });
+    await response.body?.cancel();
+    if (response.status === 401) return "refused";
+    return response.ok ? "accepted" : "unreachable";
+  } catch {
+    return "unreachable";
+  }
+}
+
 /** The longest task title, before the ellipsis. */
 export const TITLE_MAX = 120;
 

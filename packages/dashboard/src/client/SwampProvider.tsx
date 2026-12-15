@@ -43,7 +43,6 @@ import {
 import {
   browserTimers as timers,
   fetchAuthAnswer,
-  fetchAuthInfo,
   openServeSocket,
   probeToken,
 } from "./serve_socket.ts";
@@ -128,6 +127,8 @@ export function SwampProvider({ children }: { children: ReactNode }) {
     WorkspaceAbsence | null
   >(null);
   const socketRef = useRef<WebSocket | null>(null);
+  // the connection is built once, so it reads local mode through a ref
+  const localRef = useRef(false);
   const sessionGenerationRef = useRef(0);
   const sessionSourceIdRef = useRef(randomId());
   const httpReadsRef = useRef(new HttpReads());
@@ -148,6 +149,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
     setAuthMode(info.mode);
     setVerificationBaseUri(info.verificationBaseUri ?? null);
     setLocal(info.local === true);
+    localRef.current = info.local === true;
     setHostRoot(info.hostRoot === true);
   }, []);
 
@@ -254,7 +256,10 @@ export function SwampProvider({ children }: { children: ReactNode }) {
       ...timers,
       createSocket: openServeSocket,
       probe: probeToken,
-      fetchAuthInfo,
+      fetchAuthAnswer: async (signal) => {
+        const answer = await fetchAuthAnswer(signal);
+        return answer?.kind === "refused" && !localRef.current ? null : answer;
+      },
       onOpen: (ws) => {
         socketRef.current = ws;
         setConnectionGeneration((generation) => generation + 1);
@@ -272,6 +277,8 @@ export function SwampProvider({ children }: { children: ReactNode }) {
       },
       onReauth: clearToken,
       onAuthModeChanged: applyAuthInfo,
+      onRefused: () =>
+        setWorkspaceAbsence({ kind: "refused", tokenOffered: true }),
     });
   }
 

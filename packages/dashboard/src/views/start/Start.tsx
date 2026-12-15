@@ -77,6 +77,7 @@ import {
   allTasksLabel,
   type BackRequest,
   backRequest,
+  checkStartToken,
   closedLabel,
   contentsLabel,
   contentsNames,
@@ -124,6 +125,7 @@ import {
   splitHarnesses,
   splitTask,
   START_EXAMPLES,
+  START_PING_TIMEOUT_MS,
   START_TOKEN_KEY,
   taskCreatedLabel,
   taskStatusLabel,
@@ -152,6 +154,8 @@ import type {
 
 const STOPPED_MESSAGE =
   "This page has stopped. Run `swamp start` to come back.";
+const RESTARTED_MESSAGE =
+  "The `swamp start` serving this page restarted, so this link no longer works. Open the new link it printed.";
 
 interface PageToken {
   token: string | null;
@@ -209,7 +213,9 @@ export function Start() {
       <StartFrame>
         <div className="login-card start-card">
           <p className="start-lead">
-            {withCode("This page is only available from `swamp start`.")}
+            {withCode(
+              "This page is only available from `swamp start`. Open it from the link it prints.",
+            )}
           </p>
         </div>
       </StartFrame>
@@ -219,7 +225,17 @@ export function Start() {
   return <StartSession token={token} />;
 }
 
-type Phase = "connecting" | "ready" | "stopped";
+type Phase = "connecting" | "ready" | "stopped" | "restarted";
+
+/** stopped, or restarted when another swamp start on this port refuses the token */
+async function endPhase(token: string): Promise<"stopped" | "restarted"> {
+  const check = await checkStartToken(
+    fetch,
+    token,
+    AbortSignal.timeout(START_PING_TIMEOUT_MS),
+  );
+  return check === "refused" ? "restarted" : "stopped";
+}
 
 function StartSession({ token }: { token: string }) {
   const [phase, setPhase] = useState<Phase>("connecting");
@@ -227,6 +243,19 @@ function StartSession({ token }: { token: string }) {
   const [client, setClient] = useState<StartClient | null>(null);
 
   useEffect(() => {
+    let active = true;
+    let ending = false;
+    const end = () => {
+      if (ending) return;
+      ending = true;
+      endPhase(token)
+        .then((next) => {
+          if (active) setPhase(next);
+        })
+        .catch(() => {
+          if (active) setPhase("stopped");
+        });
+    };
     const c = new StartClient(StartClient.urlFor(location), token, {
       onReconnect: () => {
         c.request<StartStatus>("start.status")
@@ -237,10 +266,9 @@ function StartSession({ token }: { token: string }) {
       },
       onStopped: () => {
         forgetLocalToken(token);
-        setPhase("stopped");
+        end();
       },
     });
-    let active = true;
     c.connect()
       .catch((err) => {
         // The socket was refused (a stale token) or swamp start is gone.
@@ -255,7 +283,7 @@ function StartSession({ token }: { token: string }) {
         setPhase("ready");
       })
       .catch(() => {
-        if (active) setPhase("stopped");
+        if (active) end();
       });
     return () => {
       active = false;
@@ -263,11 +291,42 @@ function StartSession({ token }: { token: string }) {
     };
   }, [token]);
 
-  if (phase === "stopped") {
+  // A supervisor can bring a new run up after the page gave up, so a
+  // stopped page asks again when the user comes back to it.
+  useEffect(() => {
+    if (phase !== "stopped") return;
+    let live = true;
+    let checking = false;
+    const recheck = () => {
+      if (checking || document.visibilityState !== "visible") return;
+      checking = true;
+      endPhase(token)
+        .then((next) => {
+          if (live && next === "restarted") setPhase(next);
+        })
+        .catch(() => {})
+        .finally(() => {
+          checking = false;
+        });
+    };
+    document.addEventListener("visibilitychange", recheck);
+    globalThis.addEventListener("focus", recheck);
+    return () => {
+      live = false;
+      document.removeEventListener("visibilitychange", recheck);
+      globalThis.removeEventListener("focus", recheck);
+    };
+  }, [phase, token]);
+
+  if (phase === "stopped" || phase === "restarted") {
     return (
       <StartFrame>
         <div className="login-card start-card">
-          <p className="start-lead">{withCode(STOPPED_MESSAGE)}</p>
+          <p className="start-lead">
+            {withCode(
+              phase === "restarted" ? RESTARTED_MESSAGE : STOPPED_MESSAGE,
+            )}
+          </p>
         </div>
       </StartFrame>
     );

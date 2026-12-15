@@ -90,7 +90,10 @@ serve's (`client/workspace_path.ts`, `serverPath`). In local mode:
   tabs work, the origin's `localStorage`, which is per hub since each binds its
   own port) and strips it; `client/workspace_path.ts` offers it on every
   request. A workspace page with no token says to open it from `swamp start`
-  or `swamp dashboard`.
+  or `swamp dashboard`. One whose token the hub refuses, at load or when a
+  reconnect finds a newer run on the port, says the page restarted and to
+  open the new link, and stops reconnecting; a hub that is down or stopping is
+  still retried.
 - Every dashboard's expanded sidebar shows the workspace switcher, named from
   the page's `/w/<workspace>` segment and never its folder. Where it cannot
   switch, it is disabled and offers only that workspace: a fixed repo's

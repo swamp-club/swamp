@@ -28,6 +28,7 @@ import type {
 } from "../../libswamp/start/start.ts";
 import type { OutputMode } from "../output/output.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
+import { formatTimestamp } from "../output/console_writer.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
   escapeControlCharacters,
@@ -55,7 +56,8 @@ export interface StartRenderer {
     reach?: PageReach,
   ): void;
   launchedEnd(displayName: string): void;
-  paused(dashboard?: boolean): void;
+  /** idleMs: it stopped because no page was open for that long */
+  paused(dashboard?: boolean, idleMs?: number): void;
   /**
    * `workspaceName` is the `--workspace` filter; when given, an empty result
    * says no workspace by that name
@@ -67,6 +69,8 @@ export interface StartRenderer {
 }
 
 class LogStartRenderer implements StartRenderer {
+  constructor(private readonly now: () => Date) {}
+
   prepareHandlers(): EventHandlers<StartPrepareEvent> {
     return {
       signed_in_checked: (e) => {
@@ -139,12 +143,10 @@ class LogStartRenderer implements StartRenderer {
     );
   }
 
-  paused(dashboard = false): void {
+  paused(dashboard = false, idleMs?: number): void {
     writeOutput("");
     writeOutput(
-      dashboard
-        ? "Stopped. Run `swamp dashboard` to open it again."
-        : "Stopped. Run `swamp start` to get back to your workspaces.",
+      `${dim(formatTimestamp(this.now()))} ${stoppedLine(dashboard, idleMs)}`,
     );
   }
 
@@ -245,7 +247,11 @@ class LogStartRenderer implements StartRenderer {
   }
 
   private urlLine(url: string, opened: boolean, dashboard: boolean): void {
-    writeOutput(pageReadyLine(opened, dashboard, bold));
+    writeOutput(
+      `${dim(formatTimestamp(this.now()))} ${
+        pageReadyLine(opened, dashboard, bold)
+      }`,
+    );
     writeOutput(`  ${cyan(url)}`);
   }
 }
@@ -324,13 +330,36 @@ class JsonStartRenderer implements StartRenderer {
   }
 }
 
-export function createStartRenderer(mode: OutputMode): StartRenderer {
+export function createStartRenderer(
+  mode: OutputMode,
+  now: () => Date = () => new Date(),
+): StartRenderer {
   switch (mode) {
     case "json":
       return new JsonStartRenderer();
     case "log":
-      return new LogStartRenderer();
+      return new LogStartRenderer(now);
   }
+}
+
+/** A wait in words, rounded to whole minutes from a minute up. */
+export function idleWait(ms: number): string {
+  if (ms < 1000) return "under a second";
+  if (ms < 60_000) {
+    const seconds = Math.floor(ms / 1000);
+    return `${seconds} second${seconds === 1 ? "" : "s"}`;
+  }
+  const minutes = Math.round(ms / 60_000);
+  return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+}
+
+export function stoppedLine(dashboard: boolean, idleMs?: number): string {
+  const cause = idleMs === undefined
+    ? ""
+    : ` after ${idleWait(idleMs)} with no page open`;
+  return dashboard
+    ? `Stopped${cause}. Run \`swamp dashboard\` to open it again.`
+    : `Stopped${cause}. Run \`swamp start\` to get back to your workspaces.`;
 }
 
 export function pageReadyLine(

@@ -143,6 +143,25 @@ function LocalTokenMissing() {
   );
 }
 
+/**
+ * A local dashboard page whose token the hub refused, as another run of it
+ * does. The hub refuses before saying which command serves it, so the
+ * notice names both.
+ */
+function LocalPageRestarted() {
+  return (
+    <div className="login-container">
+      <div className="login-card" role="status">
+        <p>
+          The <code>swamp start</code> or <code>swamp dashboard</code>{" "}
+          serving this page restarted, so this link no longer works. Open the
+          new link it printed.
+        </p>
+      </div>
+    </div>
+  );
+}
+
 /** `/apps` shares the dashboard's sign-in, connection and broker, not its chrome. */
 function AppShell({ area }: { area: "apps" | "dashboard" }) {
   const {
@@ -158,7 +177,11 @@ function AppShell({ area }: { area: "apps" | "dashboard" }) {
 
   // The local hub refuses a page without its token; a host says when a
   // workspace is not there or not running. Either replaces the sign-in.
-  if (workspaceAbsence?.kind === "refused") return <LocalTokenMissing />;
+  if (workspaceAbsence?.kind === "refused") {
+    return workspaceAbsence.tokenOffered
+      ? <LocalPageRestarted />
+      : <LocalTokenMissing />;
+  }
   if (workspaceAbsence !== null && PAGE_WORKSPACE !== null) {
     return (
       <WorkspaceUnavailable
