@@ -66,6 +66,7 @@ import {
 } from "../../serve/host_root_workspaces.ts";
 import {
   HOST_ADDRESS_FLAG,
+  HOST_CONSOLE_FLAG,
   HOST_WORKSPACES_DIR_FLAG,
   HOSTED_WORKSPACE_FLAG,
   JSON_LOG_LINES_FLAG,
@@ -2396,6 +2397,11 @@ export const serveCommand = new Command()
     "The host's public address, under which each workspace is reached",
     { hidden: true },
   )
+  .option(
+    HOST_CONSOLE_FLAG,
+    "This root's page is the host console",
+    { hidden: true },
+  )
   // the host gives this to its workspaces: no serve.yaml key or env var
   .option(
     `${ROOT_ADDRESS_FLAG} <url:string>`,
@@ -2533,6 +2539,7 @@ export const serveCommand = new Command()
       {
         dir: options.hostWorkspacesDir as string | undefined,
         address: options.hostAddress as string | undefined,
+        console: options.hostConsole as boolean | undefined,
         repoDir,
       },
       Deno.env.toObject(),
@@ -9389,7 +9396,10 @@ export const serveCommand = new Command()
           const authInfo = authInfoBody(
             authConfig,
             exchangeOffered(signInExchange, authConfig.mode),
-            connectionCtx.hostedWorkspaces !== undefined,
+            {
+              hostRoot: connectionCtx.hostedWorkspaces !== undefined,
+              console: connectionCtx.hostedWorkspaces?.console === true,
+            },
           );
           return new Response(JSON.stringify(authInfo), {
             headers: { "content-type": "application/json" },

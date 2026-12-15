@@ -27,6 +27,7 @@ import {
 } from "../libswamp/hosted_workspace/deps.ts";
 import {
   HOST_ADDRESS_FLAG,
+  HOST_CONSOLE_FLAG,
   HOST_WORKSPACES_DIR_FLAG,
 } from "./host/serve_process.ts";
 import { hostedWorkspaceAddress } from "./host/workspace_path.ts";
@@ -42,6 +43,8 @@ export interface HostRootWorkspaces {
   readonly rootAccess: () => HostedWorkspaceRootAccess;
   /** in this process alone: only it holds the folder, and the root's address routes here */
   readonly signInCodes: SignInCodeStore;
+  /** a gated host's root, whose page is the host console */
+  readonly console: boolean;
 }
 
 // a hand-started root may carry these; they would point the provisioner at another repo
@@ -58,6 +61,7 @@ export function hostRootWorkspaces(
   flags: {
     readonly dir?: string;
     readonly address?: string;
+    readonly console?: boolean;
     /** the root's own repo, never listed as one of its workspaces */
     readonly repoDir?: string;
   },
@@ -68,7 +72,14 @@ export function hostRootWorkspaces(
   placement: () => HostedWorkspacePlacement,
 ): HostRootWorkspaces | undefined {
   const { dir, address } = flags;
-  if (dir === undefined && address === undefined) return undefined;
+  if (dir === undefined && address === undefined) {
+    if (flags.console) {
+      throw new UserError(
+        `${HOST_CONSOLE_FLAG} is given with ${HOST_WORKSPACES_DIR_FLAG} and ${HOST_ADDRESS_FLAG}, by the host to its root.`,
+      );
+    }
+    return undefined;
+  }
   if (!dir || !address) {
     throw new UserError(
       `${HOST_WORKSPACES_DIR_FLAG} and ${HOST_ADDRESS_FLAG} are given together, by the host to its root.`,
@@ -85,6 +96,7 @@ export function hostRootWorkspaces(
     }),
     rootAccess,
     signInCodes: new SignInCodeStore(),
+    console: flags.console === true,
   };
 }
 

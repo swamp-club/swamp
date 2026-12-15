@@ -2237,6 +2237,11 @@ Deno.test("serve host: with host-root the only root, host-root answers at the ad
       port.of("root")[0].spec.repoDir,
       join(h.location, "host-root"),
     );
+    assertEquals(port.of("root")[0].spec.hostWorkspaces, {
+      dir: h.stateDir,
+      address: "https://serve.acme.internal",
+      console: true,
+    });
   } finally {
     await host.shutdown();
   }

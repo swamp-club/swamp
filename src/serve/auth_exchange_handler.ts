@@ -99,11 +99,17 @@ export function exchangeOffered(
   return target !== undefined && mode !== "none";
 }
 
-/** hostRoot tells the dashboard it may ask this serve for workspace.list */
+export interface AuthInfoRole {
+  /** tells the dashboard it may ask this serve for workspace.list */
+  readonly hostRoot?: boolean;
+  /** a gated host's root, whose page is the host console; never without hostRoot */
+  readonly console?: boolean;
+}
+
 export function authInfoBody(
   authConfig: Pick<ServeAuthConfig, "mode" | "oauthProvider">,
   offersExchange: boolean,
-  hostRoot = false,
+  role: AuthInfoRole = {},
 ): Record<string, string | boolean> {
   return {
     mode: authConfig.mode,
@@ -111,7 +117,8 @@ export function authInfoBody(
       ? { verificationBaseUri: authConfig.oauthProvider }
       : {}),
     ...(offersExchange ? { exchange: true } : {}),
-    ...(hostRoot ? { hostRoot: true } : {}),
+    ...(role.hostRoot ? { hostRoot: true } : {}),
+    ...(role.hostRoot && role.console ? { console: true } : {}),
   };
 }
 

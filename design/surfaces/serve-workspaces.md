@@ -304,7 +304,10 @@ export on, a child exports its records itself and the host does not export them
 again. The root alone is also given
 the state folder and the host's address, as the hidden
 `--host-workspaces-dir` and `--host-address`, which make it the serve that
-takes the [lifecycle requests](#lifecycle). A workspace is also given the
+takes the [lifecycle requests](#lifecycle). A host started with
+`SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1` also gives its root the hidden
+`--host-console`, which makes its page the [host console](./host-console.md).
+A workspace is also given the
 root's address, as the hidden `--root-address`, which [Sign-in](#sign-in) uses;
 a host with no root gives none. When the host's listener is plain HTTP, the
 workspace is given that too, as the hidden `--root-listener`. The child inherits

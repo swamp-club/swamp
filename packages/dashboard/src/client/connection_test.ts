@@ -513,6 +513,14 @@ Deno.test("parseAuthInfo: accepts known modes only", () => {
   assertEquals(parseAuthInfo({ mode: "token", hostRoot: "yes" }), {
     mode: "token",
   });
+  assertEquals(
+    parseAuthInfo({ mode: "token", hostRoot: true, console: true }),
+    { mode: "token", hostRoot: true, console: true },
+  );
+  assertEquals(
+    parseAuthInfo({ mode: "token", hostRoot: true, console: "yes" }),
+    { mode: "token", hostRoot: true },
+  );
   assertEquals(parseAuthInfo({ mode: "magic" }), null);
   assertEquals(parseAuthInfo(null), null);
   assertEquals(parseAuthInfo("none"), null);
