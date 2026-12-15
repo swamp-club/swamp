@@ -5799,3 +5799,31 @@ Deno.test("advanceLatestMarkers: a deferred write releases its spec's previous v
     },
   );
 });
+
+Deno.test("olderSpecLatestVersions: each other spec's newest version below its name's latest, never the latest's own spec", async () => {
+  await withSpecRepo(async (repo, _dir, write) => {
+    await write("x", "server");
+    await write("x", "server");
+    await write("x", "metrics");
+    await write("y", "metrics");
+
+    assertEquals(await repo.olderSpecLatestVersions(testType, "model-1"), [
+      { dataName: "x", version: 2 },
+    ]);
+  });
+});
+
+Deno.test("olderSpecLatestVersions: nothing below a deletion marker is nominated", async () => {
+  await withSpecRepo(async (repo, _dir, write) => {
+    const server = await write("x", "server");
+    await repo.save(
+      testType,
+      "model-1",
+      server.withDeletionMarker({ version: server.version + 1 }),
+      new TextEncoder().encode("{}"),
+    );
+    await write("x", "metrics");
+
+    assertEquals(await repo.olderSpecLatestVersions(testType, "model-1"), []);
+  });
+});

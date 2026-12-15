@@ -853,6 +853,44 @@ Deno.test("v3 staging: lifetime expiry of one spec keeps another spec's version 
   });
 });
 
+Deno.test("v3 staging: lifetime expiry of an older spec under a live latest keeps the latest", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const repo = writer.data;
+    const save = (specName: string, lifetime: "infinite" | "workflow") =>
+      repo.save(
+        MODEL_TYPE,
+        MODEL_ID,
+        Data.create({
+          name: "mixed",
+          contentType: "application/json",
+          lifetime,
+          garbageCollection: 10,
+          tags: { type: "resource", modelName: "vpc", specName },
+          // a workflow lifetime whose run record is gone has expired
+          ownerDefinition: {
+            ownerType: "manual",
+            ownerRef: "test",
+            workflowId: crypto.randomUUID(),
+            workflowRunId: crypto.randomUUID(),
+          },
+        }),
+        text(specName),
+      );
+    await writer.run(() => save("server", "workflow"));
+    await writer.run(() => save("metrics", "infinite"));
+    const result = await writer.run(() =>
+      new DefaultDataLifecycleService(
+        repo,
+        { findById: () => Promise.resolve(null) } as never,
+      ).deleteExpiredData()
+    );
+    assertEquals(result.expiredEntries.map((e) => e.specNames), [["server"]]);
+    assertEquals(await repo.listVersions(MODEL_TYPE, MODEL_ID, "mixed"), [2]);
+    await assertMatches(writer);
+  });
+});
+
 for (const emptied of [false, true]) {
   Deno.test(
     `v3 staging: a second checkout whose files are behind writes above the first's versions${

@@ -4825,6 +4825,19 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     });
   }
 
+  olderSpecLatestVersions(
+    type: ModelType,
+    modelId: string,
+  ): Promise<Array<{ dataName: string; version: number }>> {
+    return Promise.resolve(
+      this.catalogStore.olderSpecLatestVersions(
+        type.normalized,
+        modelId,
+        this.namespace,
+      ).map((row) => ({ dataName: row.data_name, version: row.version })),
+    );
+  }
+
   hasPendingVersions(
     type: ModelType,
     modelId: string,

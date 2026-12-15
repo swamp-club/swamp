@@ -291,8 +291,9 @@ full output shape.
 
 **GC output shape:** Returns `dataEntriesExpired`, `versionsDeleted`,
 `bytesReclaimed`, and `expiredEntries`. When specs with different lifetimes
-write one data name, only the expired specs' versions go and the entry carries
-`specNames`; the name stays, its newest live spec's version becoming latest. See
+write one data name, each spec expires by its own newest version, older or newer
+than the latest: only the expired specs' versions go and the entry carries
+`specNames`; the name stays, with a live spec's newest version as latest. See
 [references/output-shapes.md](references/output-shapes.md#gc-run) for the full
 output shape.
 

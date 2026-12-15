@@ -513,19 +513,23 @@ at `createdAt + duration`; `infinite` never; `workflow` and `job` when the
 owning workflow run record is gone; `ephemeral` never reaches the persistent
 store. Lifetime expiry (phase 1, `data_lifecycle_service.ts`) skips tombstones
 (`lifecycle: deleted`), so a deleted resource's final state stays until it is
-explicitly removed. It looks past the latest version only when that version
-has expired: then each spec of the name is judged by its own newest version
-above the newest marker, the version a read by spec returns
-(`spec_lifetime_expiry.ts`). Every version of an expired spec goes, untagged
-versions counting as one group; the name goes whole only when no spec is left
-unexpired, so a name one spec writes expires by its latest. A partial expiry's
+explicitly removed. It looks past the latest version when that version has
+expired, or when the repository's `olderSpecLatestVersions` (the catalog's
+spec-latest rows below a name's latest, one read per model) nominates an older
+spec's newest version that, read from disk, has expired. Then each spec of the
+name is judged by its own newest version above the newest marker, the version a
+read by spec returns (`spec_lifetime_expiry.ts`); the catalog only nominates,
+and every decision is made from versions read from disk. Every version of an
+expired spec goes; the name goes whole only when no spec is left unexpired, so
+a name one spec writes expires by its latest. Untagged versions count as one
+group, judged only once the latest has expired: the catalog never nominates
+them, so under a live latest they are left to version GC. A partial expiry's
 entry names the expired specs in `specNames`, empty when only versions written
-without a spec expired. After a partial expiry the newest version of a live
-spec becomes the name's latest, and the version floor is raised first so a
-later write never reuses a deleted number. A name with an in-flight deferred
-write is left for a later pass. An expired older spec under a live latest is
-not expired: the latest decides whether the name is looked at. Phase 2
-`collectGarbage` still prunes older versions under a tombstoned name.
+without a spec expired. After a partial expiry that deletes the latest, the
+newest version of a live spec becomes the name's latest, and the version floor
+is raised first so a later write never reuses a deleted number. A name with an
+in-flight deferred write is left for a later pass. Phase 2 `collectGarbage`
+still prunes older versions under a tombstoned name.
 
 What each removal keeps:
 

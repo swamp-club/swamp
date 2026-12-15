@@ -999,3 +999,17 @@ Deno.test("save: write-time pruning keeps another spec's newest version until th
     [4, 5, 6],
   );
 });
+
+Deno.test("InMemoryUnifiedDataRepository.olderSpecLatestVersions: each other spec's newest version below its name's latest", async () => {
+  const repo = new InMemoryUnifiedDataRepository(new CatalogStore(":memory:"));
+  const type = ModelType.create("test/type");
+  const content = new TextEncoder().encode("{}");
+
+  await repo.save(type, "m", specData("server"), content);
+  await repo.save(type, "m", specData("server"), content);
+  await repo.save(type, "m", specData("metrics"), content);
+
+  assertEquals(await repo.olderSpecLatestVersions(type, "m"), [
+    { dataName: "x", version: 2 },
+  ]);
+});

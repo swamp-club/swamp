@@ -120,3 +120,20 @@ Deno.test("nameExpiry property: the name goes whole only when every spec's newes
     }),
   );
 });
+
+Deno.test("nameExpiry property: under a live latest the latest's spec and untagged versions stay", async () => {
+  await fc.assert(
+    fc.asyncProperty(historyArb(["a", "b", "c"]), async (history) => {
+      const latest = history.get(highest(history))!;
+      if (latest.marker || latest.expired) return;
+      const result = await run(history);
+      assert(result.kind !== "whole");
+      if (result.kind !== "specs") return;
+      for (const version of result.versions) {
+        const row = history.get(version)!;
+        assert(row.specName !== undefined);
+        assert(row.specName !== latest.specName);
+      }
+    }),
+  );
+});
