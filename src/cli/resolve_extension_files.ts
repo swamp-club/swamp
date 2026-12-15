@@ -1347,8 +1347,7 @@ export async function resolveExtensionFiles(
 /**
  * refuses what Deno would take from above swamp's boundary: an ancestor config,
  * an ancestor workspace root, a node_modules above the repository; also a JSR
- * dist-tag or a range Deno cannot load, with the fix instead of the bundler's
- * error
+ * dist-tag or a range Deno cannot load, with the fix, not the bundler's error
  */
 async function refuseInputsFromAbove(options: {
   project: ExtensionProject;
@@ -1412,10 +1411,10 @@ async function refuseInputsFromAbove(options: {
       new UserError(
         `Deno cannot load these imports, so push cannot bundle them:\n` +
           `${lines.join("\n")}\n` +
-          `An npm: or jsr: version must be an exact version (1.2.3), a ` +
-          `caret (^1.2.3), a tilde (~1.2.3) or an x-range (1.x); Deno does ` +
-          `not load a comparator (>=1.0.0, <2), hyphen (1.0.0 - 2.0.0) or ` +
-          `|| range. Rewrite the version in one of those forms.`,
+          `In an npm: or jsr: specifier Deno loads only an exact version ` +
+          `(1.2.3), a caret (^1.2.3), a tilde (~1.2.3) or an x-range (1.x), ` +
+          `not a comparator (>=1.0.0, <2), hyphen (1.0.0 - 2.0.0) or || ` +
+          `range. Rewrite each version in one of those forms.`,
       ),
       [...new Set(options.unloadablePackageImports.map((u) => u.importer))],
     );

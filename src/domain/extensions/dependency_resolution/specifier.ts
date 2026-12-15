@@ -56,3 +56,16 @@ export function decodePackageSpecifier(specifier: string): string {
     return specifier;
   }
 }
+
+/**
+ * the version of an npm: or jsr: specifier written as a comparator, hyphen or
+ * || range, which Deno does not accept in a specifier
+ */
+export function unloadableRangeVersion(specifier: string): string | undefined {
+  const match = /^(?:npm|jsr):\/?(?:@[^/@]+\/)?[^/@]+@([^/]+)/.exec(
+    decodePackageSpecifier(specifier),
+  );
+  const version = match?.[1];
+  if (!version) return undefined;
+  return /[<>=\s]|\|\|/.test(version) ? version : undefined;
+}

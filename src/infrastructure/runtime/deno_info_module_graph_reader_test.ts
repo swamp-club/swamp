@@ -1248,3 +1248,54 @@ Deno.test("DenoInfoModuleGraphReader: a graph whose package imports load lists n
     assertEquals(graph.unloadablePackageImports, undefined);
   });
 });
+
+Deno.test("DenoInfoModuleGraphReader: a package Deno could not find is not listed as a range it cannot load", async () => {
+  await withProject({
+    "extensions/models/m.ts": "export const m = 1;\n",
+  }, async (dir) => {
+    const entry = join(dir, "extensions", "models", "m.ts");
+    const dep = (specifier: string, line: number) => ({
+      specifier,
+      code: { specifier, span: span(line, 7, 7 + specifier.length + 2) },
+    });
+    await withMockedCommand(
+      [{
+        stdout: JSON.stringify({
+          roots: [toFileUrl(entry).href],
+          modules: [
+            {
+              kind: "esm",
+              mediaType: "TypeScript",
+              specifier: toFileUrl(entry).href,
+              dependencies: [
+                dep("jsr:@swamp/types@0.1.0", 0),
+                dep("npm:ms@<2", 1),
+              ],
+            },
+            {
+              specifier: "jsr:@swamp/types@0.1.0",
+              error: "JSR package not found: @swamp/types",
+            },
+            {
+              specifier: "npm:ms@<2",
+              error: "Invalid package specifier 'npm:ms@<2'",
+            },
+          ],
+        }),
+        code: 0,
+      }],
+      async () => {
+        const graph = await new DenoInfoModuleGraphReader("deno").read(
+          entry,
+          {},
+        );
+        assertEquals(graph.unloadablePackageImports, [{
+          importer: entry,
+          specifier: "npm:ms@<2",
+          target: "npm:ms@<2",
+          reason: "Invalid package specifier 'npm:ms@<2'",
+        }]);
+      },
+    );
+  });
+});

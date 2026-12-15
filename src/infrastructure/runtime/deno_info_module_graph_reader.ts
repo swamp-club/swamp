@@ -62,6 +62,7 @@ import {
 import {
   decodePackageSpecifier,
   jsrDistTag,
+  unloadableRangeVersion,
 } from "../../domain/extensions/dependency_resolution/specifier.ts";
 import type {
   DistTaggedJsrImport,
@@ -353,16 +354,18 @@ function jsrDistTagsOf(
   return [...found.values()];
 }
 
-/** a value or type import of an npm: or jsr: module that deno info could not load */
+// type imports count too: the bundler erases them, so it never reports one
 function unloadablePackageImportsOf(json: unknown): UnloadablePackageImport[] {
   const rootDir = denoInfoRootDir(json);
   const raw = (json as { modules?: DenoInfoModule[] })?.modules;
   const modules = Array.isArray(raw) ? raw : [];
   const failed = new Map<string, string>();
   for (const m of modules) {
+    // a package Deno could not find keeps its old path: only a range it cannot
+    // parse is refused here, with advice that fits it
     if (
       m.error && typeof m.specifier === "string" &&
-      (m.specifier.startsWith("npm:") || m.specifier.startsWith("jsr:"))
+      unloadableRangeVersion(m.specifier) !== undefined
     ) {
       failed.set(m.specifier, m.error);
     }

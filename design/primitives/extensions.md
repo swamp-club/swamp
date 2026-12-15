@@ -1276,8 +1276,9 @@ extension loader, which never calls it, is unchanged.
   exact version, a caret, a tilde or an x-range, but not a comparator
   (`>=1.0.0 <2`), hyphen or `||` range: `deno info` records the target module
   with an error. Push reads that error for every local import, value and
-  type-only alike (`unloadablePackageImportsOf` in the graph reader), and
-  refuses before bundling, naming the import with its target decoded and the
+  type-only alike (`unloadablePackageImportsOf` in the graph reader), and when
+  the version is such a range (`unloadableRangeVersion` in `specifier.ts`; any
+  other load error keeps its old path) refuses before bundling, naming the import with its target decoded and the
   forms Deno accepts. Without it, a value import fails in the bundler on the
   percent-encoded target, and a type-only import, which the bundler erases,
   reaches pinning and is told to commit a lock that Deno would never write.
