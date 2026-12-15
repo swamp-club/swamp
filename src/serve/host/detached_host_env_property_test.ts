@@ -17,7 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
+import { isAbsolute, resolve } from "@std/path";
 import fc from "fast-check";
 import { HOST_STARTED_BY_VARIABLE } from "../../domain/serve/host_record.ts";
 import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
@@ -56,11 +57,46 @@ const ALLOWED = new Set([
   "DO_NOT_TRACK",
   "SWAMP_TELEMETRY_ENDPOINT",
   "SWAMP_CLUB_URL",
+  "SWAMP_SIGNIN_TOKEN",
   "SWAMP_HOME",
   "SWAMP_CONFIG_DIR",
   SERVE_VIA_HOST_GATE_VARIABLE,
   HOST_STARTED_BY_VARIABLE,
+  // emitted from the shell's key file, resolved, never copied
+  "SWAMP_API_KEY_FILE",
 ]);
+
+const OWNER_CWD = resolve("owner-cwd");
+
+/** shell envs that mix both key names, in any case, with empty, relative and absolute values */
+const keyedShellEnv = fc.tuple(
+  fc.dictionary(
+    fc.string({ minLength: 1, maxLength: 24 }),
+    fc.string({ maxLength: 8 }),
+  ),
+  fc.array(
+    fc.tuple(
+      fc.constantFrom(
+        "SWAMP_API_KEY",
+        "SWAMP_API_KEY_FILE",
+        "swamp_api_key",
+        "Swamp_Api_Key_File",
+      ),
+      fc.constantFrom("", "swamp_k", "key", "secrets/key", resolve("/abs/key")),
+    ),
+    { maxLength: 4 },
+  ),
+).map(([base, keys]) => {
+  const env: Record<string, string> = { ...base };
+  for (const [name, value] of keys) env[name] = value;
+  return env;
+});
+
+const anyOs = fc.constantFrom(
+  "linux" as const,
+  "darwin" as const,
+  "windows" as const,
+);
 
 Deno.test("detachedHostEnv: never passes a name outside its allowlist", () => {
   fc.assert(
@@ -75,6 +111,7 @@ Deno.test("detachedHostEnv: never passes a name outside its allowlist", () => {
           os,
           swampHome: "/h",
           configDir: "/c",
+          cwd: OWNER_CWD,
         });
         for (const name of Object.keys(env)) {
           const key = name.toUpperCase();
@@ -85,5 +122,38 @@ Deno.test("detachedHostEnv: never passes a name outside its allowlist", () => {
         }
       },
     ),
+  );
+});
+
+Deno.test("detachedHostEnv: never passes a bare key, and passes a key file only as an absolute path from a shell without one", () => {
+  fc.assert(
+    fc.property(keyedShellEnv, anyOs, (shellEnv, os) => {
+      const env = detachedHostEnv(shellEnv, {
+        os,
+        swampHome: "/h",
+        configDir: "/c",
+        cwd: OWNER_CWD,
+      });
+      const fold = (name: string) =>
+        os === "windows" ? name.toUpperCase() : name;
+      // the last spelling wins, as it does where a Windows env is read without case
+      const shellValue = (wanted: string) =>
+        Object.entries(shellEnv).filter(([name, value]) =>
+          fold(name) === wanted && value !== ""
+        ).at(-1)?.[1];
+      for (const name of Object.keys(env)) {
+        assert(name.toUpperCase() !== "SWAMP_API_KEY", `${name} passed`);
+        if (name.toUpperCase() === "SWAMP_API_KEY_FILE") {
+          assertEquals(name, "SWAMP_API_KEY_FILE");
+        }
+      }
+      const keyFile = shellValue("SWAMP_API_KEY_FILE");
+      if (shellValue("SWAMP_API_KEY") !== undefined || keyFile === undefined) {
+        assertEquals(env.SWAMP_API_KEY_FILE, undefined);
+      } else {
+        assert(isAbsolute(env.SWAMP_API_KEY_FILE));
+        assertEquals(env.SWAMP_API_KEY_FILE, resolve(OWNER_CWD, keyFile));
+      }
+    }),
   );
 });

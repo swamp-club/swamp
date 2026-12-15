@@ -136,6 +136,44 @@ Deno.test("hostVerdict: as PID 1, no host is refused rather than started, and a 
   );
 });
 
+Deno.test("hostVerdict: a shell signed in with a bare key starts no host, but still attaches to or waits for one", () => {
+  assertEquals(
+    hostVerdict({
+      ...base,
+      record: { kind: "absent" },
+      hostLockHeld: false,
+      bareApiKey: true,
+    }),
+    { kind: "refuse", why: "api-key", detail: null },
+  );
+  assertEquals(
+    hostVerdict({ ...base, record: live("listening"), bareApiKey: true }).kind,
+    "attach",
+  );
+  assertEquals(
+    hostVerdict({
+      ...base,
+      record: { kind: "absent" },
+      hostLockHeld: true,
+      bareApiKey: true,
+    }),
+    { kind: "wait", why: "no-record-yet" },
+  );
+});
+
+Deno.test("hostVerdict: as PID 1 with a bare key, the PID 1 refusal is the one given", () => {
+  assertEquals(
+    hostVerdict({
+      ...base,
+      record: { kind: "absent" },
+      hostLockHeld: false,
+      pidOne: true,
+      bareApiKey: true,
+    }),
+    { kind: "refuse", why: "pid-one", detail: null },
+  );
+});
+
 Deno.test("hostVerdict: a live host whose binary an update replaced is refused with its pid, starting or listening", () => {
   for (const state of ["starting", "listening"] as const) {
     assertEquals(

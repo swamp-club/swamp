@@ -171,6 +171,22 @@ enable`'s, tries once.
   process. It gives nothing
   else, so no shell's cloud credentials reach other workspaces through the
   host. A workspace gets its own owner's environment ([Environment](#environment)).
+- **The account credential.** The host passes the account gate as the shell
+  that started it. With `SWAMP_API_KEY_FILE` set, the launcher reads the file
+  as the gate would, refuses an unreadable or empty one, and gives the host
+  the file's absolute path, resolved against the owner's folder since the
+  host runs in `SWAMP_HOME`. The key itself never crosses: with
+  `SWAMP_API_KEY` set the launcher refuses to start a host, also when
+  `auth.json` exists, so the host never runs as another identity from the
+  shell's. With neither, the host reads `auth.json` from the pinned
+  `SWAMP_CONFIG_DIR`. `SWAMP_SIGNIN_TOKEN` is passed too: it is a signed proof
+  for the key, useless without it, and a host that cannot reach swamp-club and
+  finds no proof file in `SWAMP_CONFIG_DIR` passes the gate only on it. Attaching to a running host checks none of this.
+  `host-root` and ownerless workspaces inherit the key file through
+  `hostChildEnv`, as they read the starter's `auth.json` before. As with
+  `swamp serve host daemon enable --club-api-key-file`, the host runs as
+  whoever started it: a second owner with another key attaches to a host
+  signed in as the first.
 - **Waiting for the record.** The launcher waits for a live record in state
   `listening`. If the host exits first, or none appears within 30 s, it prints
   the last lines of the host's log and exits non-zero, as when the port is
@@ -714,6 +730,10 @@ Moving a repo from direct serve to the attached path:
   and exits for a foreground one.
 - A host started while a launcher or an attach checks `.host-lock` starts
   anyway, after retrying its lock.
+- A detached host started from a shell with `SWAMP_API_KEY_FILE` and no
+  `auth.json` passes the account gate, also with no network when the shell
+  holds `SWAMP_SIGNIN_TOKEN`; a shell with `SWAMP_API_KEY`, or an
+  unreadable or empty key file, is refused before a host is launched.
 - Two hosts started at once leave one record, the loser's `host_state_locked`
   exit does not fail its launcher, and both launchers attach to it.
 - A stop request drains every child, and a daemon-run host refuses it.
@@ -819,9 +839,10 @@ From item 3 of this plan, behind the gate, the detached start
   `SWAMP_CA_CERT` and the like), the telemetry opt-out (`SWAMP_NO_TELEMETRY`,
   `DO_NOT_TRACK`, and `--no-telemetry` on the launching command as
   `SWAMP_NO_TELEMETRY=1`, which the attach also writes into the workspace's
-  environment file), `SWAMP_TELEMETRY_ENDPOINT` and `SWAMP_CLUB_URL`. None
+  environment file), `SWAMP_TELEMETRY_ENDPOINT`, `SWAMP_CLUB_URL` and `SWAMP_SIGNIN_TOKEN`. None
   holds a cloud credential, and without them a host the user never started by
-  hand would ignore their opt-out or talk to a different swamp-club. It sets
+  hand would ignore their opt-out, talk to a different swamp-club, or fail the
+  account gate offline where its shell passed on a sign-in token. It sets
   `SWAMP_SERVE_HOST_STARTED_BY=detached`, which the record reports.
 - A child's stdio cannot be pointed at a file, so the launcher
   (`launchDetachedHost` in `src/serve/detached_host_process.ts`) starts a log

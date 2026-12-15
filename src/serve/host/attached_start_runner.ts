@@ -56,6 +56,10 @@ export interface AttachedStartDeps {
   readonly probeHostLock: () => Promise<boolean>;
   /** nothing would reap a detached host started by an init process */
   readonly pidOne: boolean;
+  /** the shell signs in with SWAMP_API_KEY, which a detached host is never given */
+  readonly bareApiKey: boolean;
+  /** throws when the SWAMP_API_KEY_FILE a detached host would be given cannot be read */
+  readonly checkHostKeyFile: () => void;
   /** whether the file a host process was started from has since been replaced */
   readonly executableReplaced: (pid: number) => boolean;
   /** starts swamp serve host detached and waits until a host listens */
@@ -305,6 +309,7 @@ async function* findHost(
       waitedEnough,
       version: deps.version,
       pidOne: deps.pidOne,
+      bareApiKey: deps.bareApiKey,
       hostReplaced,
     });
     if (verdict.kind === "probe-lock") {
@@ -314,6 +319,7 @@ async function* findHost(
         waitedEnough,
         version: deps.version,
         pidOne: deps.pidOne,
+        bareApiKey: deps.bareApiKey,
         hostReplaced,
       });
     }
@@ -343,6 +349,8 @@ async function* findHost(
             deps.hostLogPath,
           );
         }
+        // reported here, not at the bottom of host.log
+        deps.checkHostKeyFile();
         launched = true;
         yield { kind: "starting-host", logPath: deps.hostLogPath };
         const outcome = await deps.startDetachedHost();
@@ -534,6 +542,10 @@ function hostRefusal(
     case "pid-one":
       return new UserError(
         "No serve host is running, and swamp is running as PID 1, where nothing would reap a host started in the background. Run swamp serve host as the container's entrypoint, then run swamp serve in it.",
+      );
+    case "api-key":
+      return new UserError(
+        "No serve host is running, and a serve host started in the background can't take SWAMP_API_KEY, which holds the key itself. Put the key in a file and set SWAMP_API_KEY_FILE to it, or unset SWAMP_API_KEY and run swamp auth login.",
       );
     case "replaced":
       return new UserError(

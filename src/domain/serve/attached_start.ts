@@ -56,6 +56,8 @@ export interface HostVerdictInput {
   readonly pidOne?: boolean;
   /** an update replaced the live host's binary, so it can start no workspace */
   readonly hostReplaced?: boolean;
+  /** the shell signs in with SWAMP_API_KEY, which a detached host is never given */
+  readonly bareApiKey?: boolean;
 }
 
 export type HostVerdict =
@@ -73,6 +75,7 @@ export type HostVerdict =
     readonly kind: "refuse";
     readonly why:
       | "pid-one"
+      | "api-key"
       | "replaced"
       | "old"
       | "stopping"
@@ -112,8 +115,11 @@ export function hostVerdict(input: HostVerdictInput): HostVerdict {
   }
   if (input.hostLockHeld === undefined) return { kind: "probe-lock" };
   if (!input.hostLockHeld) {
-    return input.pidOne === true
-      ? { kind: "refuse", why: "pid-one", detail: null }
+    if (input.pidOne === true) {
+      return { kind: "refuse", why: "pid-one", detail: null };
+    }
+    return input.bareApiKey === true
+      ? { kind: "refuse", why: "api-key", detail: null }
       : { kind: "start" };
   }
   // a gated host writes its record once it holds the lock; an older or ungated one never does
