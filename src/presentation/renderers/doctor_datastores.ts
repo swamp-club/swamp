@@ -1396,6 +1396,7 @@ class JsonV2IndexDamageRepairRenderer implements V2IndexDamageRepairRenderer {
         this.overallStatus = "preview";
         this.#report.record("v2IndexDamage", {
           status: "v2_index_damage_restore_needed",
+          repairs: [],
           unrepairable: e.unrepairable,
           cachedOnly: e.cachedOnly,
         });

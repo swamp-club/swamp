@@ -47,7 +47,7 @@ export interface V2NameView {
   readonly modelId: string;
   readonly name: string;
   readonly latest: number | undefined;
-  /** the version the marker file names, which latest leaves undefined when that version cannot be read */
+  /** the marker file's own version, which doctor judges by; latest may resolve elsewhere or stay undefined */
   readonly latestMarker?: number;
   readonly latestPath: string;
   readonly versions: readonly V2VersionView[];
@@ -514,9 +514,8 @@ export async function compareMigration(
       ).map((v) => v.version),
     );
     // doctor leaves the whole name whose marker names such a version for the restore
-    const markerHeld = [name.latest, name.latestMarker].some((v) =>
-      v !== undefined && heldVersions.has(v)
-    );
+    const markerHeld = name.latestMarker !== undefined &&
+      heldVersions.has(name.latestMarker);
     for (const version of name.versions) {
       bump("v2.versions");
       if (version.unreadable !== undefined) {

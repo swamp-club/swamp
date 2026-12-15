@@ -1394,6 +1394,7 @@ Deno.test("createV2IndexDamageRepairRenderer: a restore that only the user can d
   assert(json.overallStatus !== "fail");
   assertEquals(JSON.parse(captureStdout(() => report.print())).v2IndexDamage, {
     status: "v2_index_damage_restore_needed",
+    repairs: [],
     unrepairable: NOTHING_READABLE,
     cachedOnly: kept,
   });

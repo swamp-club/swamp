@@ -582,6 +582,47 @@ Deno.test("verifyMigration: a version lost everywhere under a latest naming a ca
   );
 });
 
+Deno.test("verifyMigration: under a latest marker that names no version, a version lost everywhere stays the doctor's, beside a newer one the cache holds (swamp-club#5867)", async () => {
+  const held = new Set<string>();
+  const verdict = await verifyFixture(
+    [
+      { kind: "save", model: 0, name: 0, bytes: 10, keep: 5 },
+      { kind: "save", model: 0, name: 0, bytes: 20, keep: 5 },
+      { kind: "save", model: 0, name: 0, bytes: 30, keep: 5 },
+    ] as V2StoreStep[],
+    async (root) => {
+      for await (
+        const file of walkFs(join(root, "data"), { includeDirs: false })
+      ) {
+        if (file.name === "latest") {
+          await Deno.writeTextFile(file.path, "garbage");
+        }
+      }
+      await removeVersionFiles(root, join("2", "raw"));
+      for (
+        const path of await removeVersionFiles(
+          root,
+          join("3", "raw"),
+        )
+      ) held.add(path);
+    },
+    undefined,
+    held,
+  );
+  const tagOf = (version: string) =>
+    verdict.mismatches.find((m) => m.path?.endsWith(`/${version}/raw`))?.repair;
+  assertEquals(
+    tagOf("2"),
+    "v2_index_damage",
+    JSON.stringify(verdict.mismatches),
+  );
+  assertEquals(
+    tagOf("3"),
+    "restore_from_cache",
+    JSON.stringify(verdict.mismatches),
+  );
+});
+
 Deno.test("verifyMigration: a cache-held path of another version leaves a lost version's tag for the doctor repair (swamp-club#5867)", async () => {
   const held = new Set<string>();
   const verdict = await verifyFixture(

@@ -2063,6 +2063,7 @@ async function readBucketTree(
         ? deps.source.cacheRoot
         : join(deps.source.cacheRoot, namespace),
       tree.report.droppedNoObject,
+      signal,
     )
     : [];
   const treeSetup: MigrationSetup = {
@@ -2080,16 +2081,18 @@ async function readBucketTree(
 async function cacheHeldLostOf(
   cacheDir: string,
   lost: readonly string[],
+  signal: AbortSignal,
 ): Promise<string[]> {
   const held: string[] = [];
   for (const relPath of lost) {
+    signal.throwIfAborted();
     // the paths come from the bucket's index: only a data path is looked up
     if (parseV2DataPath(relPath) === undefined) continue;
     try {
       const info = await Deno.lstat(join(cacheDir, ...relPath.split("/")));
       if (info.isFile || info.isSymlink) held.push(relPath);
-    } catch (error) {
-      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    } catch {
+      // only the hint depends on it: a path that cannot be checked is not held
     }
   }
   return held;
