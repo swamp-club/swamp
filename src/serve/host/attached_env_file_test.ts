@@ -206,6 +206,15 @@ Deno.test("attachedEnvFileOf: names the workspace of an environment file and not
   assertEquals(hostedWorkspaceFileOf("edge-dns.env.json"), null);
 });
 
+Deno.test("attachedEnvOf: an attach with --no-telemetry turns telemetry off for the workspace, and the shell's own opt-out is kept", () => {
+  assertEquals(
+    attachedEnvOf({}, "/repo", { telemetryOff: true }).SWAMP_NO_TELEMETRY,
+    "1",
+  );
+  assertEquals(attachedEnvOf({}, "/repo").SWAMP_NO_TELEMETRY, undefined);
+  assertEquals(attachedEnvOf({ DO_NOT_TRACK: "1" }, "/repo").DO_NOT_TRACK, "1");
+});
+
 Deno.test("attachedEnvOf: leaves out the gate, every serve setting but SWAMP_CA_CERT and the OAuth client secret, in any case", () => {
   const shell: Record<string, string> = {
     PATH: "/usr/bin",

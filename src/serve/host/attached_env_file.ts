@@ -135,6 +135,7 @@ const OWNER_RELATIVE_PATH_NAMES: ReadonlySet<string> = new Set([
 export function attachedEnvOf(
   shellEnv: Readonly<Record<string, string>>,
   cwd: string,
+  options: { readonly telemetryOff?: boolean } = {},
 ): Record<string, string> {
   // no prototype, so a variable named __proto__ is kept as a variable
   const env: Record<string, string> = Object.create(null);
@@ -147,6 +148,8 @@ export function attachedEnvOf(
       ? resolve(cwd, value)
       : value;
   }
+  // --no-telemetry reaches the workspace only as the variable it reads
+  if (options.telemetryOff === true) env.SWAMP_NO_TELEMETRY = "1";
   return env;
 }
 

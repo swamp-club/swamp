@@ -817,7 +817,8 @@ From item 3 of this plan, behind the gate, the detached start
   passes the proxy and CA settings (`HTTPS_PROXY`, `SSL_CERT_FILE`,
   `SWAMP_CA_CERT` and the like), the telemetry opt-out (`SWAMP_NO_TELEMETRY`,
   `DO_NOT_TRACK`, and `--no-telemetry` on the launching command as
-  `SWAMP_NO_TELEMETRY=1`), `SWAMP_TELEMETRY_ENDPOINT` and `SWAMP_CLUB_URL`. None
+  `SWAMP_NO_TELEMETRY=1`, which the attach also writes into the workspace's
+  environment file), `SWAMP_TELEMETRY_ENDPOINT` and `SWAMP_CLUB_URL`. None
   holds a cloud credential, and without them a host the user never started by
   hand would ignore their opt-out or talk to a different swamp-club. It sets
   `SWAMP_SERVE_HOST_STARTED_BY=detached`, which the record reports.

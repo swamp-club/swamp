@@ -648,3 +648,30 @@ Deno.test("serve attach: a launched host that exits before listening fails the a
   assert(error.message.includes("address in use"));
   assertEquals(attach.events.map((e) => e.kind), ["starting-host"]);
 });
+
+Deno.test("serve attach: an attach with --no-telemetry writes the opt-out into the workspace's environment file", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "swamp-attach-telemetry-" });
+  try {
+    for (const telemetryOff of [true, false]) {
+      const deps = createAttachDeps({
+        stateDir: dir,
+        swampHome: dir,
+        configDir: dir,
+        shellEnv: { PATH: "/usr/bin" },
+        cwd: dir,
+        telemetryOff,
+        signal: new AbortController().signal,
+        logger: getSwampLogger(["test", "serve", "attach"]),
+      });
+      await deps.writeEnvFile("edge-dns");
+      const env = JSON.parse(
+        await Deno.readTextFile(attachedEnvFile(dir, "edge-dns")),
+      );
+      assertEquals(env.SWAMP_NO_TELEMETRY, telemetryOff ? "1" : undefined);
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true }).catch(
+      Deno.build.os === "windows" ? () => {} : undefined,
+    );
+  }
+});

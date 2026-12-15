@@ -188,6 +188,7 @@ export async function runServeAttach(
       configDir,
       shellEnv,
       cwd: Deno.cwd(),
+      telemetryOff: isTelemetryDisabled(Deno.args),
       signal: abort.signal,
       logger: ctx.logger,
     });
@@ -208,6 +209,8 @@ export function createAttachDeps(options: {
   readonly shellEnv: Readonly<Record<string, string>>;
   /** what a relative path in the shell's environment is taken from */
   readonly cwd: string;
+  /** the command ran with --no-telemetry, which the host and the workspace keep */
+  readonly telemetryOff?: boolean;
   readonly signal: AbortSignal;
   readonly logger: Logger;
 }): AttachedStartDeps {
@@ -248,7 +251,7 @@ export function createAttachDeps(options: {
               os: Deno.build.os,
               swampHome: options.swampHome,
               configDir: options.configDir,
-              telemetryOff: isTelemetryDisabled(Deno.args),
+              telemetryOff: options.telemetryOff,
             }),
             cwd: options.swampHome,
           }),
@@ -313,7 +316,11 @@ export function createAttachDeps(options: {
         : undefined;
     },
     writeEnvFile: (name) =>
-      writeAttachedEnvFile(stateDir, name, attachedEnvOf(shellEnv, cwd)),
+      writeAttachedEnvFile(
+        stateDir,
+        name,
+        attachedEnvOf(shellEnv, cwd, { telemetryOff: options.telemetryOff }),
+      ),
     removeEnvFile: (name) => removeAttachedEnvFile(stateDir, name),
     followLog: (name) =>
       followWorkspaceLog(workspaceLogFile(stateDir, name), { fromEnd: true }),
