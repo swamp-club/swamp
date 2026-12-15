@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals } from "@std/assert";
-import { join, relative, SEPARATOR } from "@std/path";
+import { dirname, join, relative, SEPARATOR } from "@std/path";
 import { walk as walkFs } from "@std/fs";
 import fc from "fast-check";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
@@ -619,6 +619,42 @@ Deno.test("verifyMigration: under a latest marker that names no version, a versi
   assertEquals(
     tagOf("3"),
     "restore_from_cache",
+    JSON.stringify(verdict.mismatches),
+  );
+});
+
+Deno.test("verifyMigration: a latest naming a version the bucket lost whole, which the cache holds, waits for the restore with its name (swamp-club#5867)", async () => {
+  const held = new Set<string>();
+  const verdict = await verifyFixture(
+    [
+      { kind: "save", model: 0, name: 0, bytes: 10, keep: 5 },
+      { kind: "save", model: 0, name: 0, bytes: 20, keep: 5 },
+    ] as V2StoreStep[],
+    async (root) => {
+      await removeVersionFiles(root, join("1", "metadata.yaml"));
+      for (const file of ["metadata.yaml", "raw"]) {
+        for (
+          const path of await removeVersionFiles(root, join("2", file))
+        ) held.add(path);
+      }
+      for (const path of held) {
+        await Deno.remove(join(root, dirname(path)));
+        break;
+      }
+    },
+    undefined,
+    held,
+  );
+  assertEquals(held.size, 2);
+  assert(!verdict.ok);
+  assert(
+    verdict.mismatches.every((m) => m.repair !== "v2_index_damage"),
+    JSON.stringify(verdict.mismatches),
+  );
+  assert(
+    verdict.mismatches.some((m) =>
+      m.path?.endsWith("/1/metadata.yaml") && m.repair === "restore_from_cache"
+    ),
     JSON.stringify(verdict.mismatches),
   );
 });

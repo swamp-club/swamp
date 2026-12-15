@@ -1413,6 +1413,7 @@ Deno.test("createV2IndexDamageRepairRenderer: a restore that only the user can d
     ),
   );
   assert(log.overallStatus !== "fail");
+  assertStringIncludes(printed, "nothing to repair until these are restored");
   assertStringIncludes(printed, "command/shell/m-4/result: version 7");
   assertStringIncludes(printed, "Restore their objects to the bucket");
   assertStringIncludes(printed, "command/shell/m-3/result");

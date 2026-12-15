@@ -1295,6 +1295,11 @@ class LogV2IndexDamageRepairRenderer implements V2IndexDamageRepairRenderer {
       },
       restore_needed: (e) => {
         this.overallStatus = "preview";
+        writeOutput(
+          `\n${
+            bold("v2 index damage:")
+          } nothing to repair until these are restored`,
+        );
         this.#unrepairable(e.unrepairable);
         this.#cachedOnly(e.cachedOnly);
       },

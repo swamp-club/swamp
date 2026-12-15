@@ -430,7 +430,17 @@ export async function compareMigration(
   // v2 through its repositories: every version moved or excluded
   started = now();
   const seen = new Set<string>();
-  const cacheHeld = ports.cacheHeldLost ?? new Set<string>();
+  // by the name's directory: a version the bucket lost whole has no directory for the repositories to list
+  const heldByName = new Map<string, Set<number>>();
+  for (const path of ports.cacheHeldLost ?? []) {
+    const segments = path.split("/");
+    const version = segments.at(-2);
+    if (segments.length < 3 || !/^[0-9]+$/.test(version ?? "")) continue;
+    const dir = segments.slice(0, -2).join("/");
+    const versions = heldByName.get(dir) ?? new Set<number>();
+    versions.add(Number(version));
+    heldByName.set(dir, versions);
+  }
   const remedyOf = (held: boolean): MigrationRepair =>
     held ? "restore_from_cache" : "v2_index_damage";
   const accounted = (
@@ -508,11 +518,9 @@ export async function compareMigration(
     let partition: string | undefined;
     const moved: number[] = [];
     // as doctor judges it: a version with any file the cache still holds waits for its restore
-    const heldVersions = new Set(
-      name.versions.filter((v) =>
-        cacheHeld.has(v.rawPath) || cacheHeld.has(v.metadataPath)
-      ).map((v) => v.version),
-    );
+    const heldVersions =
+      heldByName.get(name.latestPath.split("/").slice(0, -1).join("/")) ??
+        new Set<number>();
     // doctor leaves the whole name whose marker names such a version for the restore
     const markerHeld = name.latestMarker !== undefined &&
       heldVersions.has(name.latestMarker);
