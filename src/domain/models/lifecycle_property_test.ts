@@ -259,37 +259,27 @@ Deno.test("LifecycleDefinitionSchema: an omitted final holds exactly the states 
   );
 });
 
-Deno.test("LifecycleDefinitionSchema: a lifecycle without timers gains no timers key and validates the same whatever the timers flag", () => {
+Deno.test("LifecycleDefinitionSchema: a lifecycle without timers gains no timers key and no timer issue", () => {
   fc.assert(
     fc.property(fc.oneof(arbLifecycle, arbAnyExplicit, arbAnyGraph), (l) => {
       const parsed = LifecycleDefinitionSchema.parse(l);
       assertEquals(Object.hasOwn(parsed, "timers"), false);
-      const issues = validateLifecycle(parsed);
       assertEquals(
-        validateLifecycle(parsed, { timersEnabled: true }),
-        issues,
-      );
-      assertEquals(
-        validateLifecycle(parsed, { timersEnabled: false }),
-        issues,
+        validateLifecycle(parsed).filter((i) => i.code.startsWith("timer")),
+        [],
       );
     }),
   );
 });
 
-Deno.test("LifecycleDefinitionSchema: a lifecycle without triggers gains no triggers key and validates the same whatever the triggers flag", () => {
+Deno.test("LifecycleDefinitionSchema: a lifecycle without triggers gains no triggers key and no trigger issue", () => {
   fc.assert(
     fc.property(fc.oneof(arbLifecycle, arbAnyExplicit, arbAnyGraph), (l) => {
       const parsed = LifecycleDefinitionSchema.parse(l);
       assertEquals(Object.hasOwn(parsed, "triggers"), false);
-      const issues = validateLifecycle(parsed);
       assertEquals(
-        validateLifecycle(parsed, { triggersEnabled: true }),
-        issues,
-      );
-      assertEquals(
-        validateLifecycle(parsed, { triggersEnabled: false }),
-        issues,
+        validateLifecycle(parsed).filter((i) => i.code.startsWith("trigger")),
+        [],
       );
     }),
   );

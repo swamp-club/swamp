@@ -42,8 +42,6 @@ import {
   type LifecycleSelect,
   validateLifecycle,
 } from "./lifecycle.ts";
-import { isLifecycleTimersEnabled } from "./lifecycle_timers_gate.ts";
-import { isLifecycleTriggersEnabled } from "./lifecycle_triggers_gate.ts";
 import { UserError } from "../errors.ts";
 import type { DefinitionRepository } from "../definitions/repositories.ts";
 import type { DataQueryService } from "../data/data_query_service.ts";
@@ -771,8 +769,6 @@ function assertLifecycleDeclarable(model: ModelDefinition): ModelDefinition {
   }
   const lifecycle = parsed.data;
   const issues = validateLifecycle(lifecycle, {
-    timersEnabled: isLifecycleTimersEnabled((name) => Deno.env.get(name)),
-    triggersEnabled: isLifecycleTriggersEnabled((name) => Deno.env.get(name)),
     ownTypes: [key],
   });
   if (issues.length > 0) {

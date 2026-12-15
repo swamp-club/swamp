@@ -31,8 +31,6 @@ import {
   type LifecycleDefinition,
   LifecycleDefinitionSchema,
 } from "./lifecycle.ts";
-import { LIFECYCLE_TIMERS_GATE_VARIABLE } from "./lifecycle_timers_gate.ts";
-import { LIFECYCLE_TRIGGERS_GATE_VARIABLE } from "./lifecycle_triggers_gate.ts";
 import { type ModelDefinition, modelRegistry } from "./model.ts";
 import { ModelType } from "./model_type.ts";
 
@@ -155,11 +153,6 @@ Deno.test("promoteFromLazy: a refused lifecycle keeps the lazy entry and repeats
   }
 });
 
-const FLAGS_ON = {
-  [LIFECYCLE_TIMERS_GATE_VARIABLE]: "1",
-  [LIFECYCLE_TRIGGERS_GATE_VARIABLE]: "1",
-};
-
 const ADOPT_CONTEXT: AdoptContext = {
   behavior: { id: "id-1", name: "one" },
   readResource: () => Promise.resolve(null),
@@ -173,7 +166,7 @@ Deno.test("register: an in-process lifecycle with a malformed trigger is refused
   } as unknown as LifecycleDefinition;
   try {
     const error = assertThrows(
-      () => registerIn(FLAGS_ON, model(type, lifecycle)),
+      () => registerIn({}, model(type, lifecycle)),
       UserError,
     );
     assertEquals((error as UserError).code, "lifecycle_invalid");
@@ -192,7 +185,7 @@ Deno.test("register: an in-process lifecycle with a malformed timer is refused a
   } as unknown as LifecycleDefinition;
   try {
     const error = assertThrows(
-      () => registerIn(FLAGS_ON, model(type, lifecycle)),
+      () => registerIn({}, model(type, lifecycle)),
       UserError,
     );
     assertEquals((error as UserError).code, "lifecycle_invalid");

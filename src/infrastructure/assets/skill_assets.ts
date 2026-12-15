@@ -74,6 +74,10 @@ const BUNDLED_SKILLS: SkillInfo[] = [
   { relativePath: "swamp/references/behavior/reference.md", name: "swamp" },
   { relativePath: "swamp/references/behavior/lifecycles.md", name: "swamp" },
   {
+    relativePath: "swamp/references/behavior/lifecycle-timers-triggers.md",
+    name: "swamp",
+  },
+  {
     relativePath: "swamp/references/behavior/references/concurrency.md",
     name: "swamp",
   },

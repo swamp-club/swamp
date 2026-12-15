@@ -25,13 +25,9 @@ const SERVE = fromFileUrl(
 );
 
 for (
-  const [service, setting, gate] of [
-    ["LifecycleTimerService", "lifecycleTimers", "isLifecycleTimersEnabled"],
-    [
-      "LifecycleTriggerService",
-      "lifecycleTriggers",
-      "isLifecycleTriggersEnabled",
-    ],
+  const [service, setting] of [
+    ["LifecycleTimerService", "lifecycleTimers"],
+    ["LifecycleTriggerService", "lifecycleTriggers"],
   ] as const
 ) {
   Deno.test(`serve: ${service} is built only when merged.${setting} is on, so the off switch leaves no service to do work`, async () => {
@@ -45,9 +41,8 @@ for (
       constructions[0].index!,
     );
     assert(
-      new RegExp(`merged\\.${setting} &&\\s*${gate}\\([\\s\\S]*\\)\\s*\\?\\s*$`)
-        .test(before),
-      `the construction is the true branch of merged.${setting} && ${gate}(...)`,
+      new RegExp(`merged\\.${setting}\\s*\\?\\s*$`).test(before),
+      `the construction is the true branch of merged.${setting}`,
     );
   });
 }

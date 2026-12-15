@@ -3,7 +3,8 @@
 A lifecycle is a state machine on a behavior type: its states, and which method
 moves a behavior from one state to the next. Swamp refuses a mutating method run
 from the wrong state and records each transition as the behavior's `_lifecycle`
-data.
+data. To act on a state without a person, add timers or triggers: see
+[lifecycle-timers-triggers.md](lifecycle-timers-triggers.md).
 
 ## Contents
 

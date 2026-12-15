@@ -451,8 +451,7 @@ workflow as the resource:
   (`resourceKind: "model"`). Detail carries `timer`, `in`, `run`,
   `anchorVersion`, `dueAt`, `lateMs` and `runId`. A firing whose method failed
   has outcome `failure` and an `errorCode`, and no `runId` when the run reported
-  none. Emitted by the leading serve when `SWAMP_EXPERIMENTAL_LIFECYCLE_TIMERS`
-  is set.
+  none. Emitted by the leading serve.
 - `behavior.lifecycle.timer.skipped`: a timer firing did not run. Outcome
   `success` for `reason=stale`, `wrong_state`, `claimed` or `paused`, and
   `failure` for `transition_pending`, `too_late` or `remote_unsupported`,
@@ -460,8 +459,7 @@ workflow as the resource:
 - `behavior.lifecycle.trigger.fire`: a lifecycle trigger started a run, as
   `service:lifecycle-trigger`, with the behavior as the resource. Detail
   carries `trigger`, `event` (the schedule slot or the source record),
-  `run`, `depth` and `runId`. Emitted by the leading serve when
-  `SWAMP_EXPERIMENTAL_LIFECYCLE_TRIGGERS` is set.
+  `run`, `depth` and `runId`. Emitted by the leading serve.
 - `behavior.lifecycle.trigger.skipped`: a trigger firing did not run. Outcome
   `success` for `reason=stale`, `wrong_state`, `claimed` or `paused`, and
   `failure` for every other reason, including `claim_failed`,

@@ -19,7 +19,6 @@
 
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { z } from "zod";
-import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { UserError } from "../errors.ts";
 import {
   allowedMethodsFrom,
@@ -29,10 +28,6 @@ import {
   triggerStates,
   validateLifecycle,
 } from "./lifecycle.ts";
-import {
-  isLifecycleTriggersEnabled,
-  LIFECYCLE_TRIGGERS_GATE_VARIABLE,
-} from "./lifecycle_triggers_gate.ts";
 import { type ModelDefinition, modelRegistry } from "./model.ts";
 import { ModelType } from "./model_type.ts";
 
@@ -51,9 +46,7 @@ function release(triggers: unknown[]): LifecycleDefinition {
 }
 
 function codes(lifecycle: LifecycleDefinition): string[] {
-  return validateLifecycle(lifecycle, { triggersEnabled: true }).map((i) =>
-    i.code
-  );
+  return validateLifecycle(lifecycle).map((i) => i.code);
 }
 
 const WEEKLY = { on: { schedule: "0 9 * * 1" }, in: ["review"], run: "remind" };
@@ -70,25 +63,12 @@ const ON_OTHER = {
   run: "ship",
 };
 
-Deno.test("isLifecycleTriggersEnabled: only 1 turns triggers on", () => {
-  for (const value of [undefined, "", "0", "true", "yes", " 1"]) {
-    assertEquals(isLifecycleTriggersEnabled(() => value), false, String(value));
-  }
-  assertEquals(isLifecycleTriggersEnabled(() => "1"), true);
-});
-
 Deno.test("validateLifecycle: each trigger form, with and without in, has no issues", () => {
   assertEquals(codes(release([WEEKLY])), []);
   assertEquals(codes(release([{ ...WEEKLY, in: undefined }])), []);
   assertEquals(codes(release([ON_APPROVED])), []);
   assertEquals(codes(release([ON_OTHER])), []);
   assertEquals(codes(release([{ ...ON_OTHER, in: undefined }])), []);
-});
-
-Deno.test("validateLifecycle: with the flag off, declared triggers are refused naming the flag", () => {
-  const issues = validateLifecycle(release([WEEKLY]));
-  assertEquals(issues.map((i) => i.code), ["triggers_require_flag"]);
-  assertStringIncludes(issues[0].message, LIFECYCLE_TRIGGERS_GATE_VARIABLE);
 });
 
 Deno.test("validateLifecycle: each trigger check reports its own code", () => {
@@ -145,7 +125,7 @@ Deno.test("validateLifecycle: triggers on reaching a state that lead back to it 
       { on: { transition: { to: "b" } }, run: "back" },
     ],
   });
-  const issues = validateLifecycle(lifecycle, { triggersEnabled: true });
+  const issues = validateLifecycle(lifecycle);
   assertEquals(issues.map((i) => i.code), ["trigger_cycle"]);
   assertStringIncludes(issues[0].message, '"a" → "b" → "a"');
 });
@@ -230,31 +210,10 @@ function model(type: string, lifecycle: LifecycleDefinition): ModelDefinition {
   };
 }
 
-Deno.test("register: a type declaring triggers is refused naming the flag unless the flag is 1, and registers with it", () => {
-  for (const value of [undefined, "", "0", "true"]) {
-    const type = typeName();
-    try {
-      const error = assertThrows(
-        () =>
-          withMockedEnv(
-            { [LIFECYCLE_TRIGGERS_GATE_VARIABLE]: value },
-            () => modelRegistry.register(model(type, release([WEEKLY]))),
-          ),
-        UserError,
-      );
-      assertEquals((error as UserError).code, "lifecycle_invalid");
-      assertStringIncludes(error.message, LIFECYCLE_TRIGGERS_GATE_VARIABLE);
-      assertEquals(modelRegistry.has(type), false, String(value));
-    } finally {
-      modelRegistry.invalidateType(type);
-    }
-  }
+Deno.test("register: a type declaring triggers registers with no environment flag set", () => {
   const type = typeName();
   try {
-    withMockedEnv(
-      { [LIFECYCLE_TRIGGERS_GATE_VARIABLE]: "1" },
-      () => modelRegistry.register(model(type, release([WEEKLY]))),
-    );
+    modelRegistry.register(model(type, release([WEEKLY])));
     assertEquals(modelRegistry.get(type)?.lifecycle?.triggers?.length, 1);
   } finally {
     modelRegistry.invalidateType(type);
@@ -277,7 +236,7 @@ function selfTrigger(to: string, run: string) {
 }
 
 Deno.test("validateLifecycle: a trigger on a type the lifecycle applies to is checked for the loops a same-type trigger is", () => {
-  const options = { triggersEnabled: true, ownTypes: [SELF] };
+  const options = { ownTypes: [SELF] };
   const keeps = release([selfTrigger("approved", "approve")]);
   assertEquals(
     validateLifecycle(keeps, options).map((i) => i.code),
@@ -341,9 +300,7 @@ Deno.test("validateLifecycle: triggers that differ only in the order of in or of
     run: "ship",
   };
   assertEquals(
-    validateLifecycle({ ...lifecycle, triggers: [a, b] }, {
-      triggersEnabled: true,
-    }).map((i) => i.code),
+    validateLifecycle({ ...lifecycle, triggers: [a, b] }).map((i) => i.code),
     ["duplicate_trigger"],
   );
 });
@@ -353,23 +310,19 @@ Deno.test("register: an own lifecycle's trigger on its own type is refused when 
   try {
     const error = assertThrows(
       () =>
-        withMockedEnv(
-          { [LIFECYCLE_TRIGGERS_GATE_VARIABLE]: "1" },
-          () =>
-            modelRegistry.register(model(
-              type,
-              release([{
-                on: {
-                  transition: {
-                    type,
-                    to: "approved",
-                    target: "${{ self.name }}",
-                  },
-                },
-                run: "approve",
-              }]),
-            )),
-        ),
+        modelRegistry.register(model(
+          type,
+          release([{
+            on: {
+              transition: {
+                type,
+                to: "approved",
+                target: "${{ self.name }}",
+              },
+            },
+            run: "approve",
+          }]),
+        )),
       UserError,
     );
     assertEquals((error as UserError).code, "lifecycle_invalid");

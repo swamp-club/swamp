@@ -188,8 +188,6 @@ import {
   createBehaviorRunAuthorizer,
   createTriggerAuthorizer,
 } from "../../serve/trigger_authorizer.ts";
-import { isLifecycleTimersEnabled } from "../../domain/models/lifecycle_timers_gate.ts";
-import { isLifecycleTriggersEnabled } from "../../domain/models/lifecycle_triggers_gate.ts";
 import { timerRunTags } from "../../domain/models/lifecycle_timer.ts";
 import {
   triggerLabel,
@@ -6317,8 +6315,7 @@ export const serveCommand = new Command()
     connectionCtx.retiringScheduled = () => scheduler.retiring();
 
     if (!merged.lifecycleTimers) logger.info("Lifecycle timers are off");
-    const lifecycleTimers = merged.lifecycleTimers &&
-        isLifecycleTimersEnabled((name) => Deno.env.get(name))
+    const lifecycleTimers = merged.lifecycleTimers
       ? new LifecycleTimerService({
         index: new LifecycleTimerIndex(
           lifecycleTimerIndexDeps(modelRegistry, repoContext),
@@ -6407,8 +6404,7 @@ export const serveCommand = new Command()
     lifecycleTimers?.start();
 
     if (!merged.lifecycleTriggers) logger.info("Lifecycle triggers are off");
-    const lifecycleTriggers = merged.lifecycleTriggers &&
-        isLifecycleTriggersEnabled((name) => Deno.env.get(name))
+    const lifecycleTriggers = merged.lifecycleTriggers
       ? new LifecycleTriggerService({
         leads: () => leaderWorkStarted && leadsScheduledFires(),
         now: () => new Date(),

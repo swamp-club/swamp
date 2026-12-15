@@ -21,7 +21,6 @@ import { z } from "zod";
 import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { LifecycleDefinitionSchema } from "../src/domain/models/lifecycle.ts";
-import { LIFECYCLE_TRIGGERS_GATE_VARIABLE } from "../src/domain/models/lifecycle_triggers_gate.ts";
 import { runTriggerDisplay } from "../src/domain/models/run_trigger_display.ts";
 import {
   type MethodResult,
@@ -30,7 +29,6 @@ import {
 } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
-import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import type { ModelMethodRunEvent } from "../src/libswamp/models/run.ts";
 import { executeMethodRunWithLock } from "../src/serve/deps.ts";
 import type { TimerFireOutcome } from "../src/serve/lifecycle_timer_service.ts";
@@ -122,18 +120,13 @@ async function withTriggeredRepo(
     outputMode: "json",
   });
   try {
-    await withMockedEnv(
-      { [LIFECYCLE_TRIGGERS_GATE_VARIABLE]: "1" },
-      async () => {
-        modelRegistry.register(triggeredModel(type));
-        const definition = Definition.create({
-          name: "triggered",
-          globalArguments: {},
-        });
-        await ctx.repoContext.definitionRepo.save(type, definition);
-        await fn(ctx, type, definition);
-      },
-    );
+    modelRegistry.register(triggeredModel(type));
+    const definition = Definition.create({
+      name: "triggered",
+      globalArguments: {},
+    });
+    await ctx.repoContext.definitionRepo.save(type, definition);
+    await fn(ctx, type, definition);
   } finally {
     modelRegistry.invalidateType(type);
     ctx.repoContext.catalogStore.close();
