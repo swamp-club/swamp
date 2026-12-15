@@ -515,3 +515,100 @@ Deno.test("tryAcquireModelLock: a busy filesystem behavior lock is tried once an
     assertEquals(waits, 0);
   });
 });
+
+function fakeRetention(
+  repo: Repo,
+  options: {
+    tryLock: (
+      modelType: string,
+      modelId: string,
+    ) => Promise<(() => Promise<void>) | undefined>;
+    runBatch?: <T>(fn: () => Promise<T>) => Promise<T>;
+  },
+) {
+  return runRepoRetention(
+    {
+      repoDir: repo.repoDir,
+      datastoreResolver: repo.resolver,
+      dataRepos: {
+        catalogStore: repo.catalog,
+        unifiedDataRepo: repo.data,
+        workflowRunRepo: repo.runs,
+      },
+      runBatch: options.runBatch ?? ((fn) => fn()),
+      tryLockBehavior: options.tryLock,
+    },
+    {
+      policy: RetentionPolicy.fromConfig({}),
+      batchSize: 100,
+      kinds: ["versionLimits"],
+    },
+  );
+}
+
+Deno.test("retention: a provider lock that waits is tried before the batch's gate, never inside it", async () => {
+  await withRepo(async (repo) => {
+    await save(repo, 1);
+    await save(repo, 2);
+    const events: string[] = [];
+    let inGate = false;
+    await fakeRetention(repo, {
+      tryLock: async (_type, modelId) => {
+        events.push(inGate ? `tried ${modelId} inside the gate` : "tried");
+        // a provider's bounded wait, which must not hold the gate
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return () => Promise.resolve();
+      },
+      runBatch: async (fn) => {
+        inGate = true;
+        events.push("gate");
+        try {
+          return await fn();
+        } finally {
+          inGate = false;
+        }
+      },
+    });
+    assertEquals(events, ["tried", "gate"]);
+    assertEquals(await repo.data.listVersions(TYPE, MODEL, NAME), [2]);
+  });
+});
+
+Deno.test("retention: a version a run writes after the candidates are read and before the lock is taken is kept as latest", async () => {
+  await withRepo(async (repo) => {
+    await save(repo, 1);
+    await save(repo, 2);
+    await fakeRetention(repo, {
+      tryLock: async (modelType, modelId) => {
+        // the run finishes and lets go just before retention takes the lock
+        await save(repo, 3);
+        return await tryAcquireModelLock(
+          repo.config,
+          { modelType, modelId },
+          repo.repoDir,
+          repo.catalog,
+        );
+      },
+    });
+    assertEquals(await repo.data.listVersions(TYPE, MODEL, NAME), [3]);
+    assertEquals(await latestMarker(repo), "3");
+  });
+});
+
+Deno.test("retention: a batch that throws still releases the locks taken for it", async () => {
+  await withRepo(async (repo) => {
+    await save(repo, 1);
+    await save(repo, 2);
+    const released: string[] = [];
+    const result = await fakeRetention(repo, {
+      tryLock: (_type, modelId) =>
+        Promise.resolve(() => {
+          released.push(modelId);
+          return Promise.resolve();
+        }),
+      runBatch: () => Promise.reject(new Error("commit failed")),
+    });
+    assertEquals(released, [MODEL]);
+    assertEquals(result.complete, false);
+  });
+});

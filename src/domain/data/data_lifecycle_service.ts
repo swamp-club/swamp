@@ -24,6 +24,7 @@ import type { Lifetime } from "./data_metadata.ts";
 import { parseDataDuration } from "./duration.ts";
 import type {
   BehaviorDataGuard,
+  BehaviorRef,
   UnifiedDataRepository,
 } from "./repositories.ts";
 import {
@@ -235,6 +236,21 @@ export interface DataLifecycleService {
     now: number;
     mayChange?: BehaviorDataGuard;
   }): Promise<DeclaredLimitBatchResult>;
+
+  /** read-only: the behaviors the next declared-limit batch examines */
+  declaredLimitCandidates(options: {
+    limit: number;
+    scan: DeclaredLimitScan;
+  }): Promise<BehaviorRef[]>;
+
+  /** read-only: the behaviors the next age batch examines */
+  dataOlderThanCandidates(
+    cutoff: Date,
+    options: Pick<
+      DeleteDataOlderThanOptions,
+      "limit" | "scan" | "isExempt" | "exemptTypes"
+    >,
+  ): Promise<BehaviorRef[]>;
 
   findOrphanedData(isModelLive: IsModelLive): Promise<OrphanedDataInfo[]>;
 
@@ -896,6 +912,57 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       (holdsLogs ? first : rest).push(entry);
     }
     return [...first, ...rest];
+  }
+
+  declaredLimitCandidates(options: {
+    limit: number;
+    scan: DeclaredLimitScan;
+  }): Promise<BehaviorRef[]> {
+    return this.dataRepo.declaredGarbageCandidates?.({
+      limit: options.limit,
+      ...(options.scan.cursor !== undefined
+        ? { cursor: options.scan.cursor }
+        : {}),
+    }) ?? Promise.resolve([]);
+  }
+
+  async dataOlderThanCandidates(
+    cutoff: Date,
+    options: Pick<
+      DeleteDataOlderThanOptions,
+      "limit" | "scan" | "isExempt" | "exemptTypes"
+    >,
+  ): Promise<BehaviorRef[]> {
+    const repo = this.dataRepo;
+    if (!repo.findVersionsCreatedBefore) return [];
+    const settled = options.scan?.settledNames ?? new Set<string>();
+    const behaviors = new Map<string, BehaviorRef>();
+    let cursor = options.scan?.cursor;
+    let versions = 0;
+    do {
+      const page = await repo.findVersionsCreatedBefore(cutoff, {
+        limit: RETENTION_PAGE_SIZE,
+        cursor,
+        excludeTypes: options.exemptTypes,
+      });
+      cursor = page.cursor;
+      for (const aged of page.versions) {
+        const type = aged.type.normalized;
+        if (options.isExempt(type)) continue;
+        if (settled.has([type, aged.modelId, aged.dataName].join("\0"))) {
+          continue;
+        }
+        behaviors.set(`${type}\0${aged.modelId}`, {
+          modelType: type,
+          modelId: aged.modelId,
+        });
+        versions++;
+      }
+    } while (
+      cursor !== undefined &&
+      (options.limit === undefined || versions < options.limit)
+    );
+    return [...behaviors.values()];
   }
 
   async deleteVersionsBeyondDeclaredLimits(options: {

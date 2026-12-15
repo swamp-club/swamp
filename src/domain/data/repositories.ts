@@ -167,6 +167,11 @@ export interface FindVersionsCreatedBeforeOptions {
   excludeTypes?: readonly string[];
 }
 
+export interface BehaviorRef {
+  modelType: string;
+  modelId: string;
+}
+
 /**
  * false leaves a behavior's data for a later pass: a writer may be changing it,
  * and a latest marker rewritten under it would move backwards
@@ -566,6 +571,14 @@ export interface UnifiedDataRepository {
   collectDeclaredGarbageBatch?(
     options: DeclaredGarbageBatchOptions,
   ): Promise<DeclaredGarbageBatchResult>;
+
+  /**
+   * read-only: the behaviors of the names the next declared-limit batch from
+   * cursor examines, at most limit names
+   */
+  declaredGarbageCandidates?(
+    options: { limit: number; cursor?: string },
+  ): Promise<BehaviorRef[]>;
 
   /**
    * a version written but not yet promoted or rolled back; deleting the name
