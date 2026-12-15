@@ -105,8 +105,8 @@ function composeScore(
   }, docAnalysisError);
 }
 
-Deno.test("RUBRIC_VERSION is 8 (a nested README or LICENSE in additionalFiles counts)", () => {
-  assertEquals(RUBRIC_VERSION, 8);
+Deno.test("RUBRIC_VERSION is 7 (documentation is measured from source, swamp-club#5493)", () => {
+  assertEquals(RUBRIC_VERSION, 7);
 });
 
 function factorsAllEarned(): LocalFactors {
@@ -496,7 +496,7 @@ Deno.test("[parity] composeScore: empty everything earns universal-platform only
   );
   assertEquals(score.earnedPoints, 3);
   assertEquals(score.percentage, Math.floor((3 * 100) / 16));
-  assertEquals(score.rubricVersion, 8);
+  assertEquals(score.rubricVersion, 7);
   assertEquals(score.factors.length, 12);
   const byId = new Map(score.factors.map((f) => [f.id, f]));
   assertEquals(byId.get("platforms")?.status, "earned");

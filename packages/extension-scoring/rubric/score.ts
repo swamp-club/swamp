@@ -47,10 +47,9 @@ import {
  * that release are one version, and the registry rescores under it once
  * both are in (#3973, #3980). v7: documentation is measured by parsing the
  * archive's own source instead of `deno doc`, following re-exports only
- * inside the archive (swamp-club#5493). v8: a README or LICENSE listed in
- * `additionalFiles:` at a nested path counts (swamp-club#5892).
+ * inside the archive (swamp-club#5493).
  */
-export const RUBRIC_VERSION = 8;
+export const RUBRIC_VERSION = 7;
 
 /**
  * Status of one scorecard row.

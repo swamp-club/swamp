@@ -1,6 +1,6 @@
 # Swamp Club scorecard rubric — complete reference
 
-Rubric v8: 12 factors, 16 points. The rubric lives in the
+Rubric v7: 12 factors, 16 points. The rubric lives in the
 `@swamp-club/extension-scoring` package, which `swamp extension quality`,
 `swamp extension push` and the Swamp Club registry all score with, so the CLI
 and the registry apply the same rules.
