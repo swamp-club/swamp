@@ -1196,6 +1196,9 @@ or not (`packages/dashboard/src/client/host_workspace_list.ts`,
 host's root or workspace, shows the switcher disabled with its one workspace,
 named by its registered workspace name or else `default`, and a note to run
 `swamp serve host` to serve several.
+With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the root page is the host console
+instead, and the switcher's root entry opens it
+([Host console](./host-console.md)).
 
 - **Reaching the root.** A workspace page's connection goes to the workspace,
   and `workspace.list` is a host folder request, never answered on the HTTP

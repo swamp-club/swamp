@@ -100,6 +100,8 @@ workspace at `/w/<name>`.
 - Everything else about the root stays as built: it takes the `workspace.*`
   requests, it is never listed and has no address under `/w/`, and no
   workspace request can suspend or delete it.
+- **Its page is the host console.** The root's `/dashboard/` shows the host and
+  its workspaces instead of repo views ([Host console](./host-console.md)).
 
 ## The host's lifetime
 
