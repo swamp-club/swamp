@@ -16,6 +16,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+import { join } from "@std/path";
 import { maxOf } from "../array_extrema.ts";
 
 /** a v2 data file named by its namespace-relative path */
@@ -85,6 +86,8 @@ export interface V2VersionFile {
   readonly present: boolean;
   /** the object is gone but this cache holds a copy, not checked against the index */
   readonly cached?: boolean;
+  /** the bytes' sha256 as the index records them, when it records one */
+  readonly sha256?: string;
 }
 
 export interface V2DataNameView extends V2DataNameKey {
@@ -93,9 +96,33 @@ export interface V2DataNameView extends V2DataNameKey {
   readonly latest?: number | "unreadable";
 }
 
+/** a version whose raw survives, copied aside before it is removed */
+export interface V2SalvageVersion {
+  readonly version: number;
+  /** the raw's sha256 as the index records it; the copy must match it */
+  readonly rawSha256?: string;
+}
+
+/** where a salvage run keeps a version: its type, model, name and number under the run's directory */
+export function v2SalvageDestination(
+  dir: string,
+  key: V2DataNameKey,
+  version: number,
+): string {
+  return join(
+    dir,
+    ...key.modelType.split("/"),
+    key.modelId,
+    key.dataName,
+    String(version),
+  );
+}
+
 export interface V2IndexDamageRepair extends V2DataNameKey {
   /** listed versions that cannot be read: a file's object is gone, or metadata.yaml or raw is not listed */
   readonly removeVersions: readonly number[];
+  /** of removeVersions, those salvaged first; only when salvage was asked for */
+  readonly salvageVersions?: readonly V2SalvageVersion[];
   readonly latestFrom?: number | "unreadable";
   /** the highest readable version left, which the marker is moved to */
   readonly becomesLatest: number;
@@ -121,6 +148,7 @@ export function isReadableV2Version(files: readonly V2VersionFile[]): boolean {
 
 export function planV2IndexDamageRepairs(
   views: Iterable<V2DataNameView>,
+  options: { readonly salvage?: boolean } = {},
 ): V2IndexDamagePlan {
   const repairs: V2IndexDamageRepair[] = [];
   const unrepairable: V2DataNameKey[] = [];
@@ -128,6 +156,7 @@ export function planV2IndexDamageRepairs(
   for (const view of views) {
     const readable: number[] = [];
     const removeVersions: number[] = [];
+    const salvageVersions: V2SalvageVersion[] = [];
     const key = {
       modelType: view.modelType,
       modelId: view.modelId,
@@ -140,7 +169,25 @@ export function planV2IndexDamageRepairs(
         cachedOnly.push({ ...key, version });
         cached.add(version);
       } else if (isReadableV2Version(files)) readable.push(version);
-      else removeVersions.push(version);
+      else {
+        removeVersions.push(version);
+        const raw = files.find((f) => f.file === "raw" && f.present);
+        if (options.salvage === true && raw !== undefined) {
+          salvageVersions.push(
+            raw.sha256 === undefined
+              ? { version }
+              : { version, rawSha256: raw.sha256 },
+          );
+        }
+      }
+    }
+    // salvage never moves latest: a marker naming what it would set aside waits
+    if (
+      typeof view.latest === "number" &&
+      salvageVersions.some((s) => s.version === view.latest)
+    ) {
+      unrepairable.push(key);
+      continue;
     }
     // the name waits for that version's restore: moving its marker now would only lag it
     if (typeof view.latest === "number" && cached.has(view.latest)) continue;
@@ -155,6 +202,13 @@ export function planV2IndexDamageRepairs(
     repairs.push({
       ...key,
       removeVersions: removeVersions.sort((a, b) => b - a),
+      ...(salvageVersions.length > 0
+        ? {
+          salvageVersions: salvageVersions.sort((a, b) =>
+            b.version - a.version
+          ),
+        }
+        : {}),
       ...(view.latest !== undefined ? { latestFrom: view.latest } : {}),
       becomesLatest,
     });
@@ -183,7 +237,12 @@ export class V2DataNameViewBuilder {
     }
   >();
 
-  add(relPath: string, present: boolean, cached = false): void {
+  add(
+    relPath: string,
+    present: boolean,
+    cached = false,
+    sha256?: string,
+  ): void {
     const parsed = parseV2DataPath(relPath);
     if (parsed === undefined) return;
     const view = this.#viewOf(parsed);
@@ -192,9 +251,12 @@ export class V2DataNameViewBuilder {
       return;
     }
     const files = view.versions.get(parsed.version);
-    const file = cached
-      ? { file: parsed.file, present, cached }
-      : { file: parsed.file, present };
+    const file = {
+      file: parsed.file,
+      present,
+      ...(cached ? { cached } : {}),
+      ...(sha256 !== undefined ? { sha256 } : {}),
+    };
     if (files) files.push(file);
     else view.versions.set(parsed.version, [file]);
   }

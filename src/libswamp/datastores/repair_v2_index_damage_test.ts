@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import { join } from "@std/path";
 import type {
   V2IndexDamagePlan,
   V2IndexDamageRepair,
@@ -133,6 +134,7 @@ Deno.test("repairV2IndexDamage: under the locks it re-plans and writes only what
     result: {
       repairs: [repair("m1", [4, 3], 4, 2)],
       versionsRemoved: 2,
+      salvaged: [],
       markersMoved: 1,
       unrepairable: [],
       cachedOnly: [],
@@ -202,6 +204,7 @@ Deno.test("repairV2IndexDamage: a name whose marker did not reach its target is 
     result: {
       repairs: [],
       versionsRemoved: 2,
+      salvaged: [],
       markersMoved: 0,
       unrepairable: [
         { modelType: "command/shell", modelId: "m1", dataName: "result" },
@@ -291,5 +294,26 @@ Deno.test("repairV2IndexDamage: an index that cannot be read skips the stage, so
   assertEquals(
     last?.kind === "skipped" && last.reason.includes("index_shard_missing"),
     true,
+  );
+});
+
+Deno.test("repairV2IndexDamage: salvage previewed is repaired under the locks only for versions still listed, and each is reported with where it went", async () => {
+  const salvaging = (versions: number[]): V2IndexDamageRepair => ({
+    ...repair("m1", versions, 3, 3),
+    salvageVersions: versions.map((version) => ({ version })),
+  });
+  const { deps, written } = depsOf(
+    { repairs: [salvaging([2])], unrepairable: [] },
+    { repairs: [salvaging([2, 1])], unrepairable: [] },
+  );
+  const last = (await collect({ ...deps, salvageDir: "salvage-run" }, true))
+    .at(-1);
+  assertEquals(written.map((r) => r.salvageVersions), [[{ version: 2 }]]);
+  assertEquals(last?.kind, "completed");
+  if (last?.kind !== "completed") return;
+  assertEquals(last.result.salvaged.map((s) => s.version), [2]);
+  assertEquals(
+    last.result.salvaged[0].destination,
+    join("salvage-run", "command", "shell", "m1", "result", "2"),
   );
 });

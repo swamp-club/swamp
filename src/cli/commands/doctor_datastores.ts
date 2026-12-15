@@ -113,6 +113,7 @@ import {
   isCustomDatastoreConfig,
   resolveLockTimeoutMs,
   resolveSyncTimeoutMs,
+  SALVAGED_V2_DATA_DIR,
 } from "../../domain/datastore/datastore_config.ts";
 import { datastoreTypeRegistry } from "../../domain/datastore/datastore_type_registry.ts";
 import { namespaceCollidesWithLayout } from "../../domain/data/namespace.ts";
@@ -191,6 +192,7 @@ import {
   scanV2BucketIndex,
   scanV2LocalData,
   v2BucketWriteRefusal,
+  v2SalvageRunName,
 } from "../../infrastructure/persistence/v2_index_damage_scan.ts";
 import {
   repairV2IndexDamage,
@@ -804,6 +806,7 @@ function createUnreadableVersionsRepairDeps(
 export async function createV2IndexDamageRepairDeps(
   repoDir: string,
   cliCtx: CommandContext,
+  options: { readonly salvage?: boolean } = {},
 ): Promise<RepairV2IndexDamageDeps> {
   const marker = await new RepoMarkerRepository().read(
     RepoPath.create(repoDir),
@@ -827,6 +830,12 @@ export async function createV2IndexDamageRepairDeps(
     const service = provider.createSyncService?.(repoDir, cacheRoot);
     if (service) bucket = { service, cacheRoot, provider };
   }
+  const salvage = options.salvage === true;
+  const salvageDir = salvage
+    ? swampPath(repoDir, SALVAGED_V2_DATA_DIR, v2SalvageRunName(new Date()))
+    : undefined;
+  const plan = (views: V2DataNameView[]) =>
+    planV2IndexDamageRepairs(views, { salvage });
   // every remote call is bounded: with -y one runs under the datastore lock, which a hung call would hold
   const timeoutMs = resolveSyncTimeoutMs(config);
   const bounded = <T>(op: (signal: AbortSignal) => Promise<T>) =>
@@ -863,7 +872,8 @@ export async function createV2IndexDamageRepairDeps(
     };
   }
   return {
-    scan: async () => planV2IndexDamageRepairs(await scanWith(bucket?.service)),
+    ...(salvageDir !== undefined ? { salvageDir } : {}),
+    scan: async () => plan(await scanWith(bucket?.service)),
     writeRefusal: async () => {
       const markerStore = bucket?.provider.datastoreControlPlaneStore?.() ??
         (isCustomDatastoreConfig(config)
@@ -946,19 +956,30 @@ export async function createV2IndexDamageRepairDeps(
             return fn({
               scan: async () => {
                 if (service === undefined) {
-                  return planV2IndexDamageRepairs(await scanWith(undefined));
+                  return plan(await scanWith(undefined));
                 }
                 // taken after the model locks, as a push takes it
                 const lock = datastoreGlobalLock(datastoreConfig);
                 await lock.acquire();
                 try {
-                  return planV2IndexDamageRepairs(await scanWith(service));
+                  return plan(await scanWith(service));
                 } finally {
                   await lock.release();
                 }
               },
               repair: repairV2DataName(dataRepo, {
                 root: localRoot,
+                ...(salvageDir !== undefined
+                  ? {
+                    salvage: {
+                      dir: salvageDir,
+                      datastore: {
+                        type: config.type,
+                        ...(namespace !== undefined ? { namespace } : {}),
+                      },
+                    },
+                  }
+                  : {}),
                 ...(service?.hydrateFile && bucket !== undefined
                   ? {
                     hydrate: async (path: string) => {
@@ -1288,6 +1309,7 @@ async function runDatastoreRepairs(
   report: DatastoreRepairJsonReport,
   confirm: boolean,
   v2Filesystem: boolean,
+  salvage = false,
 ): Promise<boolean> {
   let failed = false;
   let unmigratedFailed = false;
@@ -1344,7 +1366,9 @@ async function runDatastoreRepairs(
   );
   let indexDamageDeps: RepairV2IndexDamageDeps;
   try {
-    indexDamageDeps = await createV2IndexDamageRepairDeps(repoDir, cliCtx);
+    indexDamageDeps = await createV2IndexDamageRepairDeps(repoDir, cliCtx, {
+      salvage,
+    });
   } catch (error) {
     const fail = () => Promise.reject(error);
     indexDamageDeps = {
@@ -1560,6 +1584,10 @@ export const doctorDatastoresCommand = withRemoteOptions(
       "Execute the repair (without this, --repair shows a preview).",
     )
     .option(
+      "--salvage",
+      "With --repair: copy each unreadable v2 version whose raw survives to .swamp/salvaged-v2-data with a manifest (its metadata marked unknown) before it is removed, and keep its number from being given out again.",
+    )
+    .option(
       "--retention",
       "Also scan storage for workflow runs, snapshots, outputs, data versions and audit logs older than the garbageCollection retention in .swamp.yaml, and show each kind's last retention pass.",
     ),
@@ -1577,8 +1605,16 @@ export const doctorDatastoresCommand = withRemoteOptions(
       "--retention is a check and cannot be combined with --repair.",
     );
   }
+  if (options.salvage && !options.repair) {
+    throw new UserError("The --salvage flag requires --repair.");
+  }
 
   const server = resolveServeUrl(options.server as string | undefined);
+  if (server && options.salvage) {
+    throw new UserError(
+      "--salvage writes to this repository's own .swamp, so it runs only against a local datastore, not through a server. Nothing was changed.",
+    );
+  }
   // a member's own checkout routed to serve implicitly: moving its own pre-v3
   // records aside is local, and nothing here writes the shared datastore
   if (server && options.repair && options.server === undefined) {
@@ -1686,6 +1722,7 @@ export const doctorDatastoresCommand = withRemoteOptions(
         report,
         Boolean(options.yes),
         v2Filesystem,
+        Boolean(options.salvage),
       );
     } finally {
       if (cliCtx.outputMode === "json") report.print();

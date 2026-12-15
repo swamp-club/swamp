@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join, SEPARATOR } from "@std/path";
 import {
   V2_RECORD_STEP_KINDS,
@@ -25,7 +25,7 @@ import {
   v2StoreFixture,
 } from "./v2_store_fixture.ts";
 import { walkV2Datastore } from "./v2_filesystem_source.ts";
-import { buildV3Target } from "./v3_target_builder.ts";
+import { buildV3Target, MigrationBuildError } from "./v3_target_builder.ts";
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { PartitionKey } from "../../../domain/datastore_v3/partition_key.ts";
 import { RecordKey } from "../../../domain/datastore_v3/record_key.ts";
@@ -72,6 +72,34 @@ Deno.test("buildV3Target: every live v2 version lands in v3 with v2's bytes, ver
 const MODEL = "0b6c4bb4-9d61-4f0c-9a43-6f0c1f7b2a11";
 const WF = "5f1e2d3c-4b5a-4968-8778-695a4b3c2d1e";
 const RUN = "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d";
+
+Deno.test("buildV3Target: metadata that names another name or version than its path refuses the build, naming both, instead of committing a duplicate", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+  ]);
+  // a manifest taken before the metadata changed, as a walk racing an edit has
+  const manifest = (await walkV2Datastore(store.datastoreRoot)).manifest;
+  const metadata = manifest.moved().find((e) =>
+    e.moved!.kind === "data_metadata"
+  )!;
+  const path = join(store.datastoreRoot, metadata.path);
+  await Deno.writeTextFile(
+    path,
+    (await Deno.readTextFile(path)).replace(/^name: .*$/m, "name: other"),
+  );
+  const refused = await assertRejects(
+    () =>
+      buildV3Target({
+        v2Root: store.datastoreRoot,
+        manifest,
+        stagingDir: join(store.repoDir, "staging"),
+        signal: AbortSignal.timeout(60_000),
+      }),
+    MigrationBuildError,
+  );
+  assertStringIncludes(refused.message, '"other"');
+  assertStringIncludes(refused.message, `"${metadata.data!.name}" version 1`);
+});
 
 Deno.test("buildV3Target: outputs, runs, evaluated records, auto-definitions, the config tier and the lockfile land in v3 with v2's bytes", async () => {
   await using store = await v2StoreFixture([

@@ -773,6 +773,31 @@ Deno.test("repairLostV3FormatMarker: leaves every other refusal to be rethrown u
   });
 });
 
+Deno.test("doctor datastores: --salvage is refused without --repair, and against a server, before anything runs (swamp-club#5885)", async () => {
+  await initializeLogging({});
+  const doctor = (...args: string[]) =>
+    new Command()
+      .throwErrors()
+      .command("datastores", doctorDatastoresCommand)
+      .parse(["datastores", ...args]);
+  await assertRejects(
+    () => doctor("--salvage"),
+    UserError,
+    "The --salvage flag requires --repair.",
+  );
+  await assertRejects(
+    () =>
+      doctor(
+        "--repair",
+        "--salvage",
+        "--server",
+        "http://127.0.0.1:1",
+      ),
+    UserError,
+    "not through a server",
+  );
+});
+
 Deno.test("doctor datastores --repair: a v3 datastore whose marker was lost is refused, previewed under --repair, and restored with -y, in log and json modes (swamp-club#3617)", async () => {
   await initializeLogging({});
   for (const json of [false, true]) {

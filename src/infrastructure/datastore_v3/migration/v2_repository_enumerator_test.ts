@@ -125,6 +125,54 @@ Deno.test("v2NamesFromRepository: every version v2's writers left is listed with
   );
 });
 
+Deno.test("v2NamesFromRepository: a version whose metadata gives another name or version is excluded as metadata_name_mismatch, as the walk excludes it", async () => {
+  await using store = await v2StoreFixture([
+    { kind: "save", model: 0, name: 0, bytes: 10, keep: 10 },
+    { kind: "save", model: 0, name: 0, bytes: 20, keep: 10 },
+  ]);
+  const scratch = await Deno.makeTempDir({ prefix: "swamp-enum-test-" });
+  const catalog = new CatalogStore(join(scratch, "catalog.db"));
+  try {
+    const repository = new FileSystemUnifiedDataRepository(
+      store.repoDir,
+      join(store.datastoreRoot, "data"),
+      catalog,
+    );
+    const list = async () => {
+      const all = [];
+      for await (
+        const name of v2NamesFromRepository(
+          repository,
+          store.datastoreRoot,
+          new Set(),
+          AbortSignal.timeout(30_000),
+        )
+      ) all.push(name);
+      return all;
+    };
+    const [before] = await list();
+    const [one, two] = before.versions.map((v) =>
+      join(store.datastoreRoot, ...v.metadataPath.split("/"))
+    );
+    await Deno.writeTextFile(
+      one,
+      (await Deno.readTextFile(one)).replace(/^name: .*$/m, "name: other"),
+    );
+    await Deno.writeTextFile(
+      two,
+      (await Deno.readTextFile(two)).replace(/^version: .*$/m, "version: 9"),
+    );
+    const [after] = await list();
+    assertEquals(
+      after.versions.map((v) => v.exclusion),
+      ["metadata_name_mismatch", "metadata_name_mismatch"],
+    );
+  } finally {
+    catalog.close();
+    await Deno.remove(scratch, { recursive: true });
+  }
+});
+
 Deno.test("v2PendingVersions: a catalog an older swamp wrote, with no is_pending column, holds no pending versions rather than failing", async () => {
   const dir = await Deno.makeTempDir({ prefix: "swamp-v2-pending-" });
   try {

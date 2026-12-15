@@ -48,7 +48,13 @@ async function sha256Of(path: string): Promise<string | undefined> {
 
 /** the migration's legacy rule: the bytes parse as YAML the schema accepts */
 function parsedMetadata(bytes: Uint8Array):
-  | { checksum?: string; createdAt: string; tags: Record<string, string> }
+  | {
+    name: string;
+    version: number;
+    checksum?: string;
+    createdAt: string;
+    tags: Record<string, string>;
+  }
   | undefined {
   let parsed: unknown;
   try {
@@ -218,6 +224,10 @@ export async function* v2NamesFromRepository(
         exclusion = "incomplete_version";
       } else if (metadata === undefined) {
         exclusion = "legacy_metadata";
+      } else if (
+        metadata.name !== dataName || metadata.version !== version
+      ) {
+        exclusion = "metadata_name_mismatch";
       }
       versions.push({
         rawPath: relativeOf(rawPath),

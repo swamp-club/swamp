@@ -7220,6 +7220,15 @@ so v3 never reuses a deleted version number; a floor in a model that holds no
 data cannot be carried, the rehearsal lists it, and the cut-over refuses until
 `--accept-dropped-floors`. Commit times are the migration's. Run records live in `.swamp/migrate-v3/<run>/`.
 
+A version whose `metadata.yaml` names another name or version than its path
+is excluded whole as `metadata_name_mismatch`, a refusing exclusion: v3 keys a
+version by the name its metadata gives (`pairsWithPut`), so it would land on
+another path's record. v2 damage the verifier tags `v2_index_damage` is
+repaired by `swamp doctor datastores --repair`; with `--salvage`, a removed
+version whose raw survives is first copied to the repository's own
+`.swamp/salvaged-v2-data/<run>/` with a manifest (metadata `unknown`) and its
+number held with the version floor.
+
 The verifier reads v2 only through its own repositories and v3 only through its
 commit log and chunk store; a rehearsal also materialises a fresh read model
 from the built log and compares the trees. A file v2's repository hides behind
@@ -7363,6 +7372,11 @@ that file. The seed id is the run id with a random part, kept across retries
 in the run's seed progress, so two clones never resume each other's seed; a
 seed resumed against a different build refuses. A prefix an abandoned seed
 marked stays refused to other runs: migrate to a new prefix, or remove it.
+The seed confirms its first replica with the cut-over's own sync deadline
+(`--timeout`, else the datastore's sync timeout), never serve's per-request
+one, through `confirmV3ReplicatedWithin`. A cut-over retried on a run whose
+seed installed a copy that never published refuses before the freeze: a
+rebuild is another log, which that copy refuses.
 
 **The switch,** under the freeze:
 1. `assertHeld`, then the late-write check. A late write refuses with v2

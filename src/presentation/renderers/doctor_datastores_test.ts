@@ -1314,6 +1314,7 @@ Deno.test("createV2IndexDamageRepairRenderer: log mode previews each name, then 
       result: {
         repairs: INDEX_REPAIRS,
         versionsRemoved: 2,
+        salvaged: [],
         markersMoved: 2,
         unrepairable: [],
         cachedOnly: [],
@@ -1380,6 +1381,79 @@ Deno.test("createV2IndexDamageRepairRenderer: json mode records its stage in the
       message: "serve",
     },
   );
+});
+
+Deno.test("createV2IndexDamageRepairRenderer: salvage is previewed per name and each salvaged version is reported with where it went, in log and json (swamp-club#5885)", () => {
+  const salvaging = {
+    modelType: "command/shell",
+    modelId: "m-5",
+    dataName: "result",
+    removeVersions: [1],
+    salvageVersions: [{ version: 1, rawSha256: "a".repeat(64) }],
+    latestFrom: 2,
+    becomesLatest: 2,
+  };
+  const salvaged = [{
+    modelType: "command/shell",
+    modelId: "m-5",
+    dataName: "result",
+    version: 1,
+    destination: "/repo/.swamp/salvaged-v2-data/run/command/shell/m-5/result/1",
+  }];
+  const log = createV2IndexDamageRepairRenderer(
+    "log",
+    new DatastoreRepairJsonReport(),
+  );
+  const preview = stripAnsiCode(captureStdout(() =>
+    log.handlers().preview({
+      kind: "preview",
+      repairs: [salvaging],
+      unrepairable: [],
+      cachedOnly: [],
+    })
+  ));
+  assertStringIncludes(
+    preview,
+    "command/shell/m-5/result: salvage version(s) 1 to .swamp/salvaged-v2-data first (metadata unknown); remove unreadable version(s) 1",
+  );
+  const done = stripAnsiCode(captureStdout(() =>
+    log.handlers().completed({
+      kind: "completed",
+      result: {
+        repairs: [salvaging],
+        versionsRemoved: 1,
+        salvaged,
+        markersMoved: 0,
+        unrepairable: [],
+        cachedOnly: [],
+      },
+    })
+  ));
+  assertStringIncludes(
+    done,
+    `Salvaged command/shell/m-5/result version 1 to ${
+      salvaged[0].destination
+    } (metadata unknown)`,
+  );
+  const report = new DatastoreRepairJsonReport();
+  createV2IndexDamageRepairRenderer("json", report).handlers().completed({
+    kind: "completed",
+    result: {
+      repairs: [salvaging],
+      versionsRemoved: 1,
+      salvaged,
+      markersMoved: 0,
+      unrepairable: [],
+      cachedOnly: [],
+    },
+  });
+  const recorded = JSON.parse(captureStdout(() => report.print()))
+    .v2IndexDamage;
+  assertEquals(recorded.status, "v2_index_damage_completed");
+  assertEquals(recorded.result.salvaged, salvaged);
+  assertEquals(recorded.result.repairs[0].salvageVersions, [
+    { version: 1, rawSha256: "a".repeat(64) },
+  ]);
 });
 
 Deno.test("createV2IndexDamageRepairRenderer: a restore that only the user can do is its own status in json, and lists what to restore in log mode, without the preview's -y prompt (swamp-club#5867)", () => {

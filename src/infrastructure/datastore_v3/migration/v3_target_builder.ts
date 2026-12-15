@@ -223,6 +223,20 @@ async function changesForName(
     const metadataBytes = await Deno.readFile(join(v2Root, metadata.path));
     const rawPath = join(v2Root, raw.path);
     newestMetadata = parseYaml(new TextDecoder().decode(metadataBytes));
+    // the staged log never authorizes its commits, so a key the metadata does
+    // not describe would surface only as another version's duplicate
+    const described = newestMetadata as
+      | { readonly name?: unknown; readonly version?: unknown }
+      | null;
+    if (
+      described?.name !== records.name || described?.version !== version
+    ) {
+      throw new MigrationBuildError(
+        `${metadata.path} names ${JSON.stringify(described?.name)} version ${
+          String(described?.version)
+        }, but its path is ${JSON.stringify(records.name)} version ${version}`,
+      );
+    }
     const written = changes.writeVersion(MIGRATION_WRITE, {
       name: records.name,
       version,

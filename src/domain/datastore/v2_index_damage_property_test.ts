@@ -91,3 +91,41 @@ Deno.test("planV2IndexDamageRepairs (property): never drops a readable version, 
     }),
   );
 });
+
+Deno.test("planV2IndexDamageRepairs (property): salvage only sets aside versions the plain plan removes whose raw survives, and never moves a marker the plain plan would not", () => {
+  fc.assert(
+    fc.property(fc.array(viewArb, { maxLength: 5 }), (views) => {
+      const plain = planV2IndexDamageRepairs(views);
+      const salvaging = planV2IndexDamageRepairs(views, { salvage: true });
+      const plainById = new Map(plain.repairs.map((r) => [r.modelId, r]));
+      const byId = new Map(views.map((v) => [v.modelId, v]));
+      for (const repair of salvaging.repairs) {
+        const before = plainById.get(repair.modelId)!;
+        assert(before !== undefined);
+        assert(repair.becomesLatest === before.becomesLatest);
+        assert(
+          JSON.stringify(repair.removeVersions) ===
+            JSON.stringify(before.removeVersions),
+        );
+        const view = byId.get(repair.modelId)!;
+        for (const salvaged of repair.salvageVersions ?? []) {
+          assert(repair.removeVersions.includes(salvaged.version));
+          assert(
+            view.versions.get(salvaged.version)!.some((f) =>
+              f.file === "raw" && f.present
+            ),
+          );
+          assert(view.latest !== salvaged.version);
+        }
+      }
+      for (const repair of plain.repairs) {
+        if (salvaging.repairs.some((r) => r.modelId === repair.modelId)) {
+          continue;
+        }
+        assert(
+          salvaging.unrepairable.some((k) => k.modelId === repair.modelId),
+        );
+      }
+    }),
+  );
+});
