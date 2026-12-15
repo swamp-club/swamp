@@ -23,8 +23,8 @@ import {
   type V2DataNameKey,
   type V2IndexDamagePlan,
   type V2IndexDamageRepair,
+  v2SalvageDestination,
 } from "../../domain/datastore/v2_index_damage.ts";
-import { join } from "@std/path";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
@@ -193,18 +193,21 @@ export async function* repairV2IndexDamage(
               ) continue;
               // counted first: a repair that fails may have removed them already
               versionsRemoved += repair.removeVersions.length;
+              if (salvage.length > 0 && deps.salvageDir === undefined) {
+                throw new Error(
+                  "Internal error: a repair names versions to salvage, but no salvage directory was given",
+                );
+              }
               for (const s of salvage) {
                 salvaged.push({
                   modelType: repair.modelType,
                   modelId: repair.modelId,
                   dataName: repair.dataName,
                   version: s.version,
-                  destination: join(
-                    deps.salvageDir ?? "",
-                    ...repair.modelType.split("/"),
-                    repair.modelId,
-                    repair.dataName,
-                    String(s.version),
+                  destination: v2SalvageDestination(
+                    deps.salvageDir!,
+                    repair,
+                    s.version,
                   ),
                 });
               }

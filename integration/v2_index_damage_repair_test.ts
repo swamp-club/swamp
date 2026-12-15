@@ -407,7 +407,6 @@ Deno.test("v2 index damage: --salvage copies a version whose metadata is gone an
   assertEquals(manifest.latestAtSalvage, 2);
   assertEquals(manifest.files.map((f: { file: string }) => f.file), ["raw"]);
 
-  // removed from v2 only after the copy, its number held, latest untouched
   assertEquals(
     await Array.fromAsync(walk(join(nameDir, "1"))).catch(() => []),
     [],
@@ -418,7 +417,6 @@ Deno.test("v2 index damage: --salvage copies a version whose metadata is gone an
     "1",
   );
 
-  // the salvage directory is the repository's own, never moved by the migration
   const passed = await rehearseMigration(setupOf("after"), {
     filesystemTypeOf: localFilesystem,
     signal: signal(),

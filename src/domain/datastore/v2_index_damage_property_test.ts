@@ -118,7 +118,6 @@ Deno.test("planV2IndexDamageRepairs (property): salvage only sets aside versions
           assert(view.latest !== salvaged.version);
         }
       }
-      // a name salvage leaves alone is one whose marker names what it would set aside
       for (const repair of plain.repairs) {
         if (salvaging.repairs.some((r) => r.modelId === repair.modelId)) {
           continue;

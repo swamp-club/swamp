@@ -30,6 +30,7 @@ import {
   type V2DataNameView,
   V2DataNameViewBuilder,
   type V2IndexDamageRepair,
+  v2SalvageDestination,
   type V2SalvageVersion,
 } from "../../domain/datastore/v2_index_damage.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
@@ -244,14 +245,12 @@ async function salvageV2Version(
       `${versionRel}/raw does not hold the bytes the index records, so it is not salvaged as that version; nothing was changed for its data name`,
     );
   }
-  const destRel = [
-    ...repair.modelType.split("/"),
-    repair.modelId,
-    repair.dataName,
-    String(salvage.version),
-  ].join("/");
-  assertContainedPath(destRel, options.target.dir);
-  const dest = join(options.target.dir, ...destRel.split("/"));
+  const dest = v2SalvageDestination(
+    options.target.dir,
+    repair,
+    salvage.version,
+  );
+  assertContainedPath(relative(options.target.dir, dest), options.target.dir);
   await Deno.mkdir(dest, { recursive: true, mode: 0o700 });
   for (const { file, bytes } of files) {
     await writeDurably(join(dest, file), bytes);
@@ -301,6 +300,15 @@ export function repairV2DataName(
       repair.modelId,
       repair.dataName,
     ].join("/");
+    // fetched before anything is deleted, or salvaged, so a failed download changes nothing
+    if (options.hydrate !== undefined) {
+      for (const file of ["metadata.yaml", "raw"]) {
+        const rel = `${nameDir}/${repair.becomesLatest}/${file}`;
+        assertContainedPath(rel, options.root);
+        const path = join(options.root, ...rel.split("/"));
+        if (!await exists(path)) await options.hydrate(path);
+      }
+    }
     const salvaged = repair.salvageVersions ?? [];
     if (salvaged.length > 0 && options.salvage === undefined) {
       throw new Error(
@@ -323,15 +331,6 @@ export function repairV2DataName(
         repair.dataName,
         top,
       );
-    }
-    // fetched before anything is deleted, so a failed download changes nothing
-    if (options.hydrate !== undefined) {
-      for (const file of ["metadata.yaml", "raw"]) {
-        const rel = `${nameDir}/${repair.becomesLatest}/${file}`;
-        assertContainedPath(rel, options.root);
-        const path = join(options.root, ...rel.split("/"));
-        if (!await exists(path)) await options.hydrate(path);
-      }
     }
     for (const version of repair.removeVersions) {
       await dataRepo.delete(type, repair.modelId, repair.dataName, version);

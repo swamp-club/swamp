@@ -1610,6 +1610,11 @@ export const doctorDatastoresCommand = withRemoteOptions(
   }
 
   const server = resolveServeUrl(options.server as string | undefined);
+  if (server && options.salvage) {
+    throw new UserError(
+      "--salvage writes to this repository's own .swamp, so it runs only against a local datastore, not through a server. Nothing was changed.",
+    );
+  }
   // a member's own checkout routed to serve implicitly: moving its own pre-v3
   // records aside is local, and nothing here writes the shared datastore
   if (server && options.repair && options.server === undefined) {
@@ -1619,11 +1624,6 @@ export const doctorDatastoresCommand = withRemoteOptions(
       Boolean(options.yes),
     );
     if (local) return;
-  }
-  if (server && options.salvage) {
-    throw new UserError(
-      "--salvage writes to this repository's own .swamp, so it runs only against a local datastore, not through a server. Nothing was changed.",
-    );
   }
   if (server) {
     const token = await resolveServerTokenFromOptions(

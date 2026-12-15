@@ -156,7 +156,6 @@ Deno.test("walkV2Datastore: a path whose metadata gives another existing path's 
     refused?.detail ?? "",
     `collides with ${dirname(metadata.path)}`,
   );
-  // the version it collides with still moves
   assertEquals(manifest.get(metadata.path)!.moved?.kind, "data_metadata");
 });
 

@@ -642,6 +642,18 @@ Deno.test("bucketCutOver: a retry of a run whose seed installed a copy that was 
   assertEquals((await w.repoConfig()).config?.prefix, "v2");
 });
 
+Deno.test("bucketCutOver: a retry of a run whose seed published but failed its check refuses before the freeze, without blaming the timeout", async () => {
+  await using w = await world();
+  await rehearse(w);
+  const calls = await seedStoppedAfter(w, "published");
+  const refused = await assertRejects(() => cutOver(w), Error);
+  assertStringIncludes(refused.message, "published but its check failed");
+  assertStringIncludes(refused.message, "a new --run and a new --to prefix");
+  assertEquals(refused.message.includes("--timeout"), false);
+  assertEquals(calls(), 1);
+  assertEquals(await w.lockFree(), true);
+});
+
 Deno.test("bucketCutOver: a retry of a run whose seed stopped before it installed a copy seeds again", async () => {
   await using w = await world();
   await rehearse(w);

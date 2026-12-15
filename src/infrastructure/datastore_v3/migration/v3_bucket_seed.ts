@@ -385,7 +385,7 @@ export async function seedV3BucketDatastore(
           new V3SeedRefusedError(
             `The first v3 image did not reach ${where} within ${
               Math.round(input.syncTimeoutMs / 1000)
-            }s: ${error.detail}. Nothing was switched. That target now holds part of this run's upload, so cut over again with a new --run, a new --to prefix and a longer --timeout.`,
+            }s: ${error.detail}. Nothing was switched. That target may hold part of this run's upload, so cut over again with a new --run, a new --to prefix and a longer --timeout.`,
           ),
           [input.seedDir],
         );

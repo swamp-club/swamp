@@ -914,13 +914,16 @@ export async function bucketCutOver(
   const seedDir = join(runDirOf(setup.repoDir, setup.runId), "seed");
   const prior = await readV3SeedProgress(seedDir);
   // before the freeze: the rebuild is another log, which the copy this seed
-  // installed refuses, and its upload may already be in the target
+  // installed refuses
   if (prior?.step === "installed" || prior?.step === "published") {
+    const why = prior.step === "installed"
+      ? "that copy was never confirmed to reach the target, so this run cannot seed it again. Cut over with a new --run, a new --to prefix and a longer --timeout"
+      : "it was published but its check failed, and a rebuild is another log, so this run cannot seed it again. Cut over with a new --run and a new --to prefix";
     throw markErrorPaths(
       new UserError(
         `Migration run ${setup.runId} already installed its v3 copy for ${
           JSON.stringify(input.to)
-        } and that copy was never confirmed, so this run cannot seed it again. Cut over with a new --run, a new --to prefix and a longer --timeout. Nothing was changed.`,
+        }; ${why}. Nothing was changed.`,
       ),
       [seedDir],
     );

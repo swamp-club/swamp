@@ -315,8 +315,8 @@ async function linkOrText(
 interface VersionRefusal {
   readonly reason: "legacy_metadata" | "metadata_name_mismatch";
   readonly detail: string;
-  /** the name the metadata gives, when it is not the path's */
-  readonly embeddedName?: string;
+  /** the name and number the metadata gives, when either is not the path's */
+  readonly embedded?: { readonly name: string; readonly version: number };
 }
 
 /**
@@ -352,7 +352,7 @@ function metadataRefusal(
       detail: `metadata names ${JSON.stringify(name)}, its path names ${
         JSON.stringify(data.name)
       }`,
-      embeddedName: name,
+      embedded: { name, version },
     };
   }
   if (version !== data.version) {
@@ -360,6 +360,7 @@ function metadataRefusal(
       reason: "metadata_name_mismatch",
       detail:
         `metadata names version ${version}, its path names version ${data.version}`,
+      embedded: { name, version },
     };
   }
   return undefined;
@@ -640,9 +641,9 @@ export async function walkV2Datastore(
       ? refusedVersions.get(versionKey(entry.data))
       : undefined;
     if (refusal === undefined) return entry;
-    const other = refusal.embeddedName === undefined
+    const other = refusal.embedded === undefined
       ? undefined
-      : { ...entry.data!, name: refusal.embeddedName };
+      : { ...entry.data!, ...refusal.embedded };
     const collides = other !== undefined && versions.has(versionKey(other));
     return {
       path: entry.path,

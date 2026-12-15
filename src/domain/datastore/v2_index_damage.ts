@@ -16,6 +16,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+import { join } from "@std/path";
 import { maxOf } from "../array_extrema.ts";
 
 /** a v2 data file named by its namespace-relative path */
@@ -100,6 +101,21 @@ export interface V2SalvageVersion {
   readonly version: number;
   /** the raw's sha256 as the index records it; the copy must match it */
   readonly rawSha256?: string;
+}
+
+/** where a salvage run keeps a version: its type, model, name and number under the run's directory */
+export function v2SalvageDestination(
+  dir: string,
+  key: V2DataNameKey,
+  version: number,
+): string {
+  return join(
+    dir,
+    ...key.modelType.split("/"),
+    key.modelId,
+    key.dataName,
+    String(version),
+  );
 }
 
 export interface V2IndexDamageRepair extends V2DataNameKey {
