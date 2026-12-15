@@ -822,7 +822,9 @@ credential for two jobs, registering its OAuth client and looking up names:
    the host's environment, so its key comes only from there. A workspace's
    file that sets either variable replaces both inherited ones, so a team's
    key overrides the host's instead of meeting it as two key sources, which
-   serve refuses as mutually exclusive.
+   serve refuses as mutually exclusive. A file that sets `SWAMP_CLUB_URL` and
+   no key drops both inherited ones too, so an inherited key always runs
+   beside the host's `SWAMP_CLUB_URL`, where it was verified.
 2. Otherwise the swamp-club login stored in the config dir serve runs with
    (`auth.json` under `SWAMP_CONFIG_DIR`, which the host pins for every child).
 3. Otherwise none. At startup that is a device grant, as today. While serve
@@ -834,7 +836,10 @@ that belongs elsewhere. A login belongs to the server `auth.json` records. A
 key belongs to `SWAMP_CLUB_URL`, else the default server: that is where the
 account gate verified it (`src/cli/auth_gate.ts`), and serve does not start
 with a key that server refused, so another provider could only ever have
-refused it, and skipping it there breaks nothing that works today. Servers compare as `canonicalServerUrl` spells them
+refused it, and skipping it there breaks nothing that works today. A
+workspace cannot move the host's key to its own provider by naming that
+provider in its `SWAMP_CLUB_URL`, since doing so drops the key (item 1).
+Servers compare as `canonicalServerUrl` spells them
 (`src/libswamp/auth/oauth_client_register.ts`), so an `oauth-provider` still
 naming the old `https://swamp.club` matches a login or key for the current
 default. This is what lets one workspace name another `oauth-provider`: the
@@ -934,7 +939,8 @@ or an admin reads them:
 - a user-only `<name>.approval.yaml` beside the status file, removed when the
   grant ends;
 - `swamp serve host status`, and an attached owner's terminal, which follows the
-  status file;
+  status file and reads the approval file beside it, as the user who writes
+  the wanted file in that folder;
 - `swamp serve workspace get` and the dashboard switcher, for a caller with
   `admin` on `workspace:<name>` or on the root.
 
@@ -1618,15 +1624,17 @@ Designed in [One approval for OAuth](#one-approval-for-oauth) (swamp-club#5618).
     Servers compare through `canonicalServerUrl`, which moves there too.
     `check-config` keeps refusing where serve skips. A workspace's
     `.swamp/serve.env` that sets `SWAMP_API_KEY` or `SWAMP_API_KEY_FILE`
-    replaces both inherited names. Startup, the
+    replaces both inherited names, and one that sets `SWAMP_CLUB_URL` and no
+    key drops both. Startup, the
     `allowed-users` reload and the grant-file resolver take it, reading the
     login at each call, and serve logs which credential it used. Done when a
     serve with a stored login and no key resolves new names at startup, on
     reload and in grant files with no device grant; neither the host's key nor
     the login is sent to a workspace whose `oauth-provider` is another server;
     an `oauth-provider` of `https://swamp.club` matches a login for the
-    default server; and a workspace key in either variable overrides a host
-    key in the other.
+    default server; a workspace key in either variable overrides a host
+    key in the other; and a workspace setting only `SWAMP_CLUB_URL` to its own
+    provider gets no host key.
 29. **The client is registered with the operator's login** (swamp-club#5904).
     Registration takes the same credential, falls to a device grant only when
     there is none, and retries a rate limit with backoff. A login is not held
@@ -1650,9 +1658,11 @@ Designed in [One approval for OAuth](#one-approval-for-oauth) (swamp-club#5618).
     never a crash or backoff, and the grant's expiry replaces the 120 s ready
     deadline while it lasts. The status file keeps `starting` and its schema is
     unchanged; the approval file is the only sign of a grant. The code goes to
-    a user-only approval file, host status, an attached owner, and to admins of
-    the workspace or root in `workspace get` and the switcher. Done when an
-    admin sees the code there, a non-admin sees only the state, a child waiting
+    a user-only approval file, host status, an attached owner's terminal
+    (which reads the approval file as well as the status file), and to admins
+    of the workspace or root in `workspace get` and the switcher. Done when an
+    admin and an attached owner see the code there, a non-admin sees only the
+    state, a child waiting
     on a grant longer than 120 s is not stopped before the grant expires, and
     the previous release's reader parses the status file of a workspace
     waiting on a grant.
