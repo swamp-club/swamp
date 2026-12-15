@@ -808,10 +808,10 @@ workspace is never renamed.
 
 **Status:** Planned (swamp-club#5618), items 28 to 32 of the
 [execution plan](#execution-plan). Today a host in `oauth` mode takes one
-device grant per workspace without a collective key, and each grant's URL and
-code reach only that workspace's log. With this, an operator who has run
-`swamp auth login` approves nothing, and a grant is left only where no
-credential can do the job.
+device grant per workspace without a collective key, and on a detached or
+service host each grant's URL and code reach only that workspace's log. With
+this, an operator who has run `swamp auth login` approves nothing, and a grant
+is left only where no credential can do the job.
 
 **The credential.** Serve, and so `host-root` and every workspace, picks one
 credential for two jobs, registering its OAuth client and looking up names:
