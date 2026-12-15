@@ -83,13 +83,6 @@ const cases = [
     line: "@std/path/join (jsr:/@std/path@>=1.0.0 <2/join)",
   },
   {
-    // the bundler erases a type-only import, so only this refusal names it
-    name: "a type-only import through the import map",
-    model: 'import type { ParsedPath } from "@std/path/types";\n' +
-      "export const m: ParsedPath | undefined = undefined;\n",
-    line: "@std/path/types (jsr:/@std/path@>=1.0.0 <2/types)",
-  },
-  {
     name: "an npm: import written with a comparator range",
     model: 'import ms from "npm:ms@>=1.0.0";\nexport const m = ms;\n',
     line: "npm:ms@>=1.0.0, imported from",
@@ -125,11 +118,33 @@ for (const { name, model, line } of cases) {
   });
 }
 
-Deno.test("extension push and quality: a type-only zod import with a range Deno cannot load resolves as it always has", async () => {
-  await withRangeRepo(
-    'import type { ZodType } from "npm:zod@>=4.0.0";\n' +
+// each of these is left to pinning, which ships it or names the range itself
+const resolving = [
+  {
+    name: "a type-only import through the import map",
+    model: 'import type { ParsedPath } from "@std/path/types";\n' +
+      "export const m: ParsedPath | undefined = undefined;\n",
+  },
+  {
+    name: "a type-only zod import",
+    model: 'import type { ZodType } from "npm:zod@>=4.0.0";\n' +
       "export const m: ZodType | undefined = undefined;\n",
-    async (repoDir, manifestPath) => {
+  },
+  {
+    name: "a reference types directive",
+    model: '/// <reference types="npm:@types/ms@>=0.7.0" />\n' +
+      "export const m = 1;\n",
+  },
+  {
+    name: "a ts-types pragma",
+    model: '// @ts-types="npm:@types/ms@>=0.7.0"\n' +
+      'import ms from "node:path";\nexport const m = ms;\n',
+  },
+];
+
+for (const { name, model } of resolving) {
+  Deno.test(`extension push and quality: ${name} with a range Deno cannot load is not refused before bundling`, async () => {
+    await withRangeRepo(model, async (repoDir, manifestPath) => {
       const { repoContext } = await requireInitializedRepoReadOnly({
         repoDir,
         outputMode: "log",
@@ -145,6 +160,6 @@ Deno.test("extension push and quality: a type-only zod import with a range Deno 
       assertEquals(result.allModelFiles, [
         join(repoDir, "extensions", "models", "m.ts"),
       ]);
-    },
-  );
-});
+    });
+  });
+}

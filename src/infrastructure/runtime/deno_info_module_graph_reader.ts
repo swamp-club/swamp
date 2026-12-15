@@ -101,6 +101,7 @@ interface DenoInfoDependency {
   specifier?: string;
   code?: DenoInfoDependencyTarget;
   type?: DenoInfoDependencyTarget;
+  isDynamic?: boolean;
 }
 
 interface DenoInfoModule {
@@ -354,17 +355,16 @@ function jsrDistTagsOf(
   return [...found.values()];
 }
 
-// type imports count too: the bundler erases them, so it never reports one
+// only static value imports: the bundler fails on each, while a type import is
+// left to pinning and a dynamic import to the dynamic-import refusal
 function unloadablePackageImportsOf(json: unknown): UnloadablePackageImport[] {
   const rootDir = denoInfoRootDir(json);
   const raw = (json as { modules?: DenoInfoModule[] })?.modules;
   const modules = Array.isArray(raw) ? raw : [];
   const failed = new Map<string, string>();
   for (const m of modules) {
-    // only a range Deno cannot parse is refused; zod is the host's
     if (
       m.error && typeof m.specifier === "string" &&
-      !/^npm:\/?zod(?:@|\/|$)/.test(m.specifier) &&
       unloadableRangeVersion(m.specifier) !== undefined
     ) {
       failed.set(m.specifier, m.error);
@@ -376,18 +376,17 @@ function unloadablePackageImportsOf(json: unknown): UnloadablePackageImport[] {
     if (!isLocalModuleSpecifier(m.specifier, rootDir)) continue;
     const importer = fromFileUrl(m.specifier);
     for (const dep of m.dependencies ?? []) {
-      for (const t of [dep.code, dep.type]) {
-        const error = t?.specifier ? failed.get(t.specifier) : undefined;
-        if (!t?.specifier || error === undefined) continue;
-        const target = decodePackageSpecifier(t.specifier);
-        const specifier = dep.specifier ?? target;
-        found.set(`${importer}\0${specifier}`, {
-          importer,
-          specifier,
-          target,
-          reason: error.replaceAll(t.specifier, target),
-        });
-      }
+      const raw = dep.code?.specifier;
+      const error = raw ? failed.get(raw) : undefined;
+      if (dep.isDynamic || !raw || error === undefined) continue;
+      const target = decodePackageSpecifier(raw);
+      const specifier = dep.specifier ?? target;
+      found.set(`${importer}\0${specifier}`, {
+        importer,
+        specifier,
+        target,
+        reason: error.replaceAll(raw, target),
+      });
     }
   }
   return [...found.values()];

@@ -69,3 +69,9 @@ export function unloadableRangeVersion(specifier: string): string | undefined {
   if (!version) return undefined;
   return /[<>=\s]|\|\|/.test(version) ? version : undefined;
 }
+
+export const UNLOADABLE_RANGE_ADVICE =
+  "In an npm: or jsr: specifier Deno loads only an exact version (1.2.3), " +
+  "a caret (^1.2.3), a tilde (~1.2.3) or an x-range (1.x), not a comparator " +
+  "(=1.2.3, >=1.0.0, <2), hyphen (1.0.0 - 2.0.0) or || range. Rewrite the " +
+  "version in one of those forms.";

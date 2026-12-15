@@ -85,6 +85,7 @@ import type {
   DistTaggedJsrImport,
   UnloadablePackageImport,
 } from "../domain/extensions/extension_source_graph.ts";
+import { UNLOADABLE_RANGE_ADVICE } from "../domain/extensions/dependency_resolution/specifier.ts";
 import type {
   ResolvedBareImport,
   StaleInstalledImport,
@@ -1411,10 +1412,7 @@ async function refuseInputsFromAbove(options: {
       new UserError(
         `Deno cannot load these imports, so push cannot bundle them:\n` +
           `${lines.join("\n")}\n` +
-          `In an npm: or jsr: specifier Deno loads only an exact version ` +
-          `(1.2.3), a caret (^1.2.3), a tilde (~1.2.3) or an x-range (1.x), ` +
-          `not a comparator (=1.2.3, >=1.0.0, <2), hyphen (1.0.0 - 2.0.0) or || ` +
-          `range. Rewrite each version in one of those forms.`,
+          UNLOADABLE_RANGE_ADVICE,
       ),
       [...new Set(options.unloadablePackageImports.map((u) => u.importer))],
     );
