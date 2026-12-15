@@ -514,7 +514,8 @@ stored login, so with a login stored this foreground grant is reached only when
 the workspace's provider is not the login's server or the login is refused.
 The attached repo keeps the client its vault already holds, and a repo with
 none registers its own, unless `host.yaml` names an `oauth-client`, which
-replaces it as [Migration](#migration) says.
+replaces it as [Migration](#migration) says; with that client's `provider`
+set, only for a repo on that server.
 
 ## Upgrades
 

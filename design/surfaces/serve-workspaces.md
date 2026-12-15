@@ -819,25 +819,27 @@ credential for two jobs, registering its OAuth client and looking up names:
 1. A collective API key, when one reaches the process: `SWAMP_API_KEY`,
    `SWAMP_API_KEY_FILE`, `--club-api-key-file`, or a workspace's own
    `.swamp/serve.env`. `host-root` ignores a `.swamp/serve.env` and runs with
-   the host's environment, so its key comes only from there.
+   the host's environment, so its key comes only from there. A workspace's
+   file that sets either variable replaces both inherited ones, so a team's
+   key overrides the host's instead of meeting it as two key sources, which
+   serve refuses as mutually exclusive.
 2. Otherwise the swamp-club login stored in the config dir serve runs with
-   (`auth.json` under `SWAMP_CONFIG_DIR`, which the host pins for every child),
-   when that login's server is the workspace's `oauth-provider`.
+   (`auth.json` under `SWAMP_CONFIG_DIR`, which the host pins for every child).
 3. Otherwise none. At startup that is a device grant, as today. While serve
    runs nothing can complete a grant, so a reload or a grant file that names a
    new username holds it back until a restart, as it does today without a key.
 
-The issuer rule binds the login only. `auth.json` records the server the login
-came from, so serve sends it to that server and nowhere else, and a workspace
-whose `oauth-provider` is another server falls past it. A key is sent as
-today, to whatever `oauth-provider` names, with no check. Its issuer is only
-inferred, from `SWAMP_CLUB_URL` or else the default server, and a service gets
-no `SWAMP_CLUB_URL` and `host-root` has no way to set one: holding a key to
-`swamp serve check-config`'s rule (`src/cli/serve_check_config_token.ts`)
-would refuse a working self-hosted provider's key after an upgrade, send its
-service to a grant nobody can complete, and hold back every name a reload adds.
-`check-config` keeps its stricter rule for keys, since it runs on configs the
-user did not write.
+Each credential goes only to the server it belongs to, and serve skips one
+that belongs elsewhere. A login belongs to the server `auth.json` records. A
+key belongs to `SWAMP_CLUB_URL`, else the default server: that is where the
+account gate verified it (`src/cli/auth_gate.ts`), and serve does not start
+with a key that server refused, so another provider could only ever have
+refused it, and skipping it there breaks nothing that works today. Servers compare as `canonicalServerUrl` spells them
+(`src/libswamp/auth/oauth_client_register.ts`), so an `oauth-provider` still
+naming the old `https://swamp.club` matches a login or key for the current
+default. This is what lets one workspace name another `oauth-provider`: the
+host's key and the operator's login never reach that provider, and the
+workspace's own key or a device grant does the job there.
 
 The rule covers every lookup: `admins` and `allowed-users` at startup,
 `allowed-users` on reload, and grant-file usernames after startup, which today
@@ -867,6 +869,14 @@ workspace one client, with the limits below. An attached repo keeps the client
 its vault already holds
 ([serve via a host](./serve-via-host.md#first-time-oauth-approval)).
 
+A client exists only at the provider that registered it, and the host passes
+its client as flags, which outrank a workspace's `serve.yaml`. So
+`oauth-client` gains an optional `provider`. When it is set, the host reads
+each workspace's `auth.oauth-provider` at each start and passes the client
+only to a workspace on that server, compared as above; a workspace on another
+provider registers its own there. Unset, every child gets the client as today,
+since the host cannot tell where an existing client was registered.
+
 **When the login lapses.** Serve reads the login when it makes a call, not once
 at startup, so a `swamp auth login` while the host runs reaches every
 workspace's next call. A login key lapses after 90 days without use, and each
@@ -881,10 +891,9 @@ its username. A serve that asked for a grant before and now registers without
 one says so.
 
 **Before the host starts.** `swamp serve host` in a terminal checks that it has
-a collective key, or a stored login whose server is the root's provider, and
-with neither says so and names `swamp auth login`. A key passes whatever the
-provider, as serve accepts it today. It runs no grant itself: each workspace
-can name its own provider, and a grant run for one would serve none of the
+a collective key or a stored login belonging to the root's provider, and with
+neither says so and names `swamp auth login`. It runs no grant itself: each
+workspace can name its own provider, and a grant run for one would serve none of the
 others. `swamp serve host daemon enable` warns with neither, beside its
 auth-mode `none` check, since a service cannot complete a grant, and installs.
 It does not refuse: a host whose workspaces already hold their clients and
@@ -906,8 +915,8 @@ own check before it attaches
 ([First-time OAuth approval](./serve-via-host.md#first-time-oauth-approval)),
 and with a stored login reaches its foreground grant only on the fallback.
 
-**Needs approval.** A workspace that still needs a grant (no key and no login,
-no key and a provider the login was not issued by, or a refused credential) is
+**Needs approval.** A workspace that still needs a grant (no credential, none
+belonging to its provider, or a refused one) is
 waiting on a person, not crashed. Its serve reports the grant through a status
 line the host reads as it reads log lines (`src/serve/host/child_log_line.ts`),
 and the supervisor gains an observed state `needs-approval` that never counts
@@ -923,12 +932,18 @@ are looked up with their token. So the URL and code go only where the operator
 or an admin reads them:
 
 - a user-only `<name>.approval.yaml` beside the status file, removed when the
-  grant ends; the status file says `needs-approval` and where the code is,
-  never the code;
+  grant ends;
 - `swamp serve host status`, and an attached owner's terminal, which follows the
   status file;
 - `swamp serve workspace get` and the dashboard switcher, for a caller with
   `admin` on `workspace:<name>` or on the root.
+
+The status file is not changed. Its schema is strict
+(`src/infrastructure/persistence/hosted_workspace_status_file.ts`), so a new
+state or field would make every older swamp reading a newer host's file call
+it unreadable. While a grant waits, the status file says `starting`, which is
+true, and the approval file is the only sign. A reader that knows it shows
+`needs-approval`; an older one shows a workspace still starting.
 
 Anyone else sees `needs-approval` with no code. A root in auth mode `none`
 treats every caller as an admin, so there anyone who reaches it sees the code,
@@ -1595,39 +1610,52 @@ After 7 an operator who sets each workspace up has a multi-workspace host.
 Designed in [One approval for OAuth](#one-approval-for-oauth) (swamp-club#5618).
 
 28. **Names are looked up with the operator's login** (swamp-club#5903). One
-    selection for swamp-club calls, a collective key sent as today, else the
-    stored login for its own server only, else none, moves out of
+    selection for swamp-club calls, a collective key, else the stored login,
+    else none, each only for the server it belongs to, moves out of
     `src/cli/serve_check_config_token.ts` into `src/domain/auth/`, beside
     `auth_credentials.ts`, as a pure rule with no I/O, so serve and
-    `check-config` share it without `src/serve/` importing from `src/cli/`;
-    `check-config` alone also refuses a key for another server. Startup, the
+    `check-config` share it without `src/serve/` importing from `src/cli/`.
+    Servers compare through `canonicalServerUrl`, which moves there too.
+    `check-config` keeps refusing where serve skips. A workspace's
+    `.swamp/serve.env` that sets `SWAMP_API_KEY` or `SWAMP_API_KEY_FILE`
+    replaces both inherited names. Startup, the
     `allowed-users` reload and the grant-file resolver take it, reading the
     login at each call, and serve logs which credential it used. Done when a
     serve with a stored login and no key resolves new names at startup, on
-    reload and in grant files with no device grant, a login for another server
-    is never sent, and a key for a self-hosted provider with no `SWAMP_CLUB_URL`
-    still works as it does today.
+    reload and in grant files with no device grant; neither the host's key nor
+    the login is sent to a workspace whose `oauth-provider` is another server;
+    an `oauth-provider` of `https://swamp.club` matches a login for the
+    default server; and a workspace key in either variable overrides a host
+    key in the other.
 29. **The client is registered with the operator's login** (swamp-club#5904).
     Registration takes the same credential, falls to a device grant only when
-    there is none, and retries a rate limit with backoff. Done when a serve and
-    a host's workspace with a stored login, no key and no stored client register
-    with no grant and reuse that client on the next start. After 28.
+    there is none, and retries a rate limit with backoff. A login is not held
+    to `registerClientWithApiKey`'s `oauth:manage` check: swamp-club's whoami
+    lists scopes only for a collective token, so a person's key would always
+    fail it. `host.yaml` `oauth-client` gains an optional `provider`, and the
+    host passes the client only to workspaces on that server. Done when a serve
+    and a host's workspace with a stored login, no key and no stored client
+    register with no grant and reuse that client on the next start, and, with
+    `provider` set, a workspace on another provider registers its own there
+    while one with `provider` unset still gets the host's client. After 28.
 30. **The host checks its credential before starting** (swamp-club#5905).
     `swamp serve host` and `swamp serve host daemon enable` warn about an
     `oauth` host with neither a key nor a login for the root's provider,
     per-user and system-wide, and start or install it anyway, as
     [One approval for OAuth](#one-approval-for-oauth) says under Before the
-    host starts. A key passes whatever the provider. Done when both warn with
-    neither and stay quiet with either, a key for a self-hosted provider
-    included, and enable never refuses for this. After 28 and 29.
+    host starts. Done when both warn with neither and stay quiet with either,
+    and enable never refuses for this. After 28 and 29.
 31. **A workspace waiting on a grant needs approval** (swamp-club#5906).
     `ObservedServeState` gains `needs-approval`, reported through a status line,
     never a crash or backoff, and the grant's expiry replaces the 120 s ready
-    deadline while it lasts. The code goes to a user-only approval file, host
-    status, an attached owner, and to admins of the workspace or root in
-    `workspace get` and the switcher. Done when an admin sees the code there, a
-    non-admin sees only the state, and a child waiting on a grant longer than
-    120 s is not stopped before the grant expires.
+    deadline while it lasts. The status file keeps `starting` and its schema is
+    unchanged; the approval file is the only sign of a grant. The code goes to
+    a user-only approval file, host status, an attached owner, and to admins of
+    the workspace or root in `workspace get` and the switcher. Done when an
+    admin sees the code there, a non-admin sees only the state, a child waiting
+    on a grant longer than 120 s is not stopped before the grant expires, and
+    the previous release's reader parses the status file of a workspace
+    waiting on a grant.
 32. **The manual** (swamp-club#5907). The serve OAuth and host pages describe
     the credential order, `daemon enable`'s check and `needs-approval`. After
     28 to 31.
@@ -1662,7 +1690,15 @@ Promoting a local workspace builds on issues 13 and 15. See
 - **One OAuth client for every workspace, when `host.yaml` names one.**
   Disabling that client, or replacing its secret, which ends every link held
   under it, reaches every workspace at once. A workspace that registers its own
-  ([One approval for OAuth](#one-approval-for-oauth)) is not affected.
+  ([One approval for OAuth](#one-approval-for-oauth)) is not affected. Planned:
+  with `oauth-client.provider` set, a workspace on another provider registers
+  its own and is not affected either.
+- **A workspace on another provider approves its own grants.** Planned: a key
+  in its `.swamp/serve.env` must still pass the account gate at
+  `SWAMP_CLUB_URL`, so only a provider that is that server can take one. A
+  workspace whose `oauth-provider` is outside swamp-club gets no host key and
+  no operator login, and needs a device grant for its client and for new names
+  at startup, while a reload holds new names back until a restart.
 - **Clients and lookups belong to the operator's account.** Planned: without a
   collective key, every workspace registers its OAuth client and looks names
   up with the operator's swamp-club login, whoever created the workspace.
