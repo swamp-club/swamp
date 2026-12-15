@@ -100,6 +100,20 @@ export function executablePathOf(pid: number): string | undefined {
   }
 }
 
+/**
+ * whether the file `pid` was started from has since been replaced or removed,
+ * as an in-place update does; undefined when it cannot be told
+ */
+export function executableReplacedOf(pid: number): boolean | undefined {
+  if (Deno.build.os !== "linux") return undefined;
+  const link = withLibc((lib) => linuxExecutableLink(lib, pid));
+  return link === undefined ? undefined : isReplacedExecutableLink(link);
+}
+
+export function isReplacedExecutableLink(link: string): boolean {
+  return link.endsWith(DELETED_SUFFIX);
+}
+
 export function startTimeOf(pid: number): number | undefined {
   switch (Deno.build.os) {
     case "linux":
@@ -342,6 +356,11 @@ function linuxProcessState(lib: Libc, pid: number): ProcessState | undefined {
 }
 
 function linuxExecutablePath(lib: Libc, pid: number): string | undefined {
+  const link = linuxExecutableLink(lib, pid);
+  return link === undefined ? undefined : stripDeletedSuffix(link);
+}
+
+function linuxExecutableLink(lib: Libc, pid: number): string | undefined {
   const buffer = new Uint8Array(PATH_MAXSIZE);
   const length = Number(
     lib.symbols.readlink(
@@ -352,9 +371,7 @@ function linuxExecutablePath(lib: Libc, pid: number): string | undefined {
   );
   // A full buffer may be a truncated path; treat it as unreadable.
   if (length <= 0 || length >= PATH_MAXSIZE) return undefined;
-  return stripDeletedSuffix(
-    new TextDecoder().decode(buffer.subarray(0, length)),
-  );
+  return new TextDecoder().decode(buffer.subarray(0, length));
 }
 
 // libproc (macOS): <libproc.h> and <sys/proc_info.h>. The short BSD info

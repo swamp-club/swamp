@@ -79,6 +79,7 @@ class World {
   warnings: string[] = [];
   lines: WorkspaceLogLine[] = [];
   pidOne = false;
+  replacedPids: number[] = [];
   /** what a detached start does to the world, and what it reports */
   launch: (world: World) => DetachedStartOutcome = (w) => {
     w.host = liveHost();
@@ -124,6 +125,7 @@ class World {
       readHostRecord: () => Promise.resolve(this.host),
       probeHostLock: () => Promise.resolve(this.hostLockHeld),
       pidOne: this.pidOne,
+      executableReplaced: (pid) => this.replacedPids.includes(pid),
       startDetachedHost: () => {
         this.launches++;
         return Promise.resolve(this.launch(this));
@@ -276,6 +278,18 @@ Deno.test("runAttachedStart: as PID 1 with no host it is refused naming swamp se
   assertStringIncludes(error.message, "swamp serve host");
   assertEquals(world.launches, 0);
   assertEquals(world.imports, 0);
+});
+
+Deno.test("runAttachedStart: a host whose binary an update replaced is refused naming swamp serve host stop, starting and registering nothing", async () => {
+  const world = new World();
+  world.replacedPids = [7];
+  const error = await assertRejects(() => run(world), UserError);
+  assertStringIncludes(error.message, "pid 7");
+  assertStringIncludes(error.message, "replaced");
+  assertStringIncludes(error.message, "swamp serve host stop");
+  assertEquals(world.launches, 0);
+  assertEquals(world.imports, 0);
+  assertEquals(world.saves.length, 0);
 });
 
 Deno.test("runAttachedStart: a detached start that fails is refused with the end of the host's log, registering nothing", async () => {

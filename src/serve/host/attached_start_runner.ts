@@ -56,6 +56,8 @@ export interface AttachedStartDeps {
   readonly probeHostLock: () => Promise<boolean>;
   /** nothing would reap a detached host started by an init process */
   readonly pidOne: boolean;
+  /** whether the file a host process was started from has since been replaced */
+  readonly executableReplaced: (pid: number) => boolean;
   /** starts swamp serve host detached and waits until a host listens */
   readonly startDetachedHost: () => Promise<DetachedStartOutcome>;
   /** where a detached host's stdout and stderr go */
@@ -295,11 +297,15 @@ async function* findHost(
     const elapsed = deps.now().getTime() - started;
     const waitedEnough = elapsed >=
       (starting ? HOST_START_WAIT_MS : HOST_LOCK_RETRY_MS);
+    const hostReplaced = record.kind === "found" &&
+      record.liveness === "live" &&
+      deps.executableReplaced(record.record.pid);
     let verdict = hostVerdict({
       record,
       waitedEnough,
       version: deps.version,
       pidOne: deps.pidOne,
+      hostReplaced,
     });
     if (verdict.kind === "probe-lock") {
       verdict = hostVerdict({
@@ -308,6 +314,7 @@ async function* findHost(
         waitedEnough,
         version: deps.version,
         pidOne: deps.pidOne,
+        hostReplaced,
       });
     }
     switch (verdict.kind) {
@@ -527,6 +534,10 @@ function hostRefusal(
     case "pid-one":
       return new UserError(
         "No serve host is running, and swamp is running as PID 1, where nothing would reap a host started in the background. Run swamp serve host as the container's entrypoint, then run swamp serve in it.",
+      );
+    case "replaced":
+      return new UserError(
+        `The serve host (pid ${detail}) runs a swamp binary that has since been replaced, as an update does, so it can start no workspace. Run swamp serve host stop, then run swamp serve again to start a host with this swamp.`,
       );
     case "old":
       return detail === null

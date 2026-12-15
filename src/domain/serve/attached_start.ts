@@ -54,6 +54,8 @@ export interface HostVerdictInput {
   readonly version: string;
   /** nothing would reap a detached host started by an init process */
   readonly pidOne?: boolean;
+  /** an update replaced the live host's binary, so it can start no workspace */
+  readonly hostReplaced?: boolean;
 }
 
 export type HostVerdict =
@@ -71,6 +73,7 @@ export type HostVerdict =
     readonly kind: "refuse";
     readonly why:
       | "pid-one"
+      | "replaced"
       | "old"
       | "stopping"
       | "still-starting"
@@ -92,6 +95,9 @@ export function hostVerdict(input: HostVerdictInput): HostVerdict {
     // a host from before the capability reads a start field as unreadable
     if (!fields.capabilities.includes(ATTACHED_START_CAPABILITY)) {
       return { kind: "refuse", why: "old", detail: fields.version };
+    }
+    if (input.hostReplaced === true) {
+      return { kind: "refuse", why: "replaced", detail: String(fields.pid) };
     }
     if (fields.state === "starting") {
       return input.waitedEnough

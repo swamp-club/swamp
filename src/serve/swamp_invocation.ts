@@ -18,18 +18,16 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { basename } from "@std/path";
-import { selfExecutable } from "../infrastructure/runtime/self_executable.ts";
 
 export function swampInvocation(args: readonly string[]): {
   execPath: string;
   args: string[];
 } {
+  const execPath = Deno.execPath();
   // From source, Deno.execPath() is deno and Deno.mainModule is swamp.
-  const runningFromSource = /^deno(\.exe)?$/i.test(
-    basename(Deno.execPath()),
-  );
+  const runningFromSource = /^deno(\.exe)?$/i.test(basename(execPath));
   return {
-    execPath: selfExecutable(),
+    execPath,
     // From source, as the `dev` task runs it.
     args: runningFromSource
       ? ["run", "-A", "--unstable-bundle", Deno.mainModule, ...args]

@@ -136,6 +136,30 @@ Deno.test("hostVerdict: as PID 1, no host is refused rather than started, and a 
   );
 });
 
+Deno.test("hostVerdict: a live host whose binary an update replaced is refused with its pid, starting or listening", () => {
+  for (const state of ["starting", "listening"] as const) {
+    assertEquals(
+      hostVerdict({ ...base, record: live(state), hostReplaced: true }),
+      { kind: "refuse", why: "replaced", detail: "42" },
+    );
+  }
+});
+
+Deno.test("hostVerdict: a stopping or too-old host is refused for that, not as replaced", () => {
+  assertEquals(
+    hostVerdict({ ...base, record: live("stopping"), hostReplaced: true }),
+    { kind: "refuse", why: "stopping", detail: null },
+  );
+  assertEquals(
+    hostVerdict({
+      ...base,
+      record: live("listening", { capabilities: [] }),
+      hostReplaced: true,
+    }),
+    { kind: "refuse", why: "old", detail: "1.0.0" },
+  );
+});
+
 Deno.test("hostVerdict: an unreadable record is refused with its reason", () => {
   assertEquals(
     hostVerdict({ ...base, record: { kind: "unreadable", reason: "bad" } }),

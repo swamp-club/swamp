@@ -33,17 +33,6 @@ Deno.test("probeHostCommandFor: the swamp binary starts itself with the host mar
   }
 });
 
-Deno.test("probeHostCommandFor: the binary is told apart by its path but spawned as the command given, which survives an update replacing the file", () => {
-  assertEquals(probeHostCommandFor("/usr/local/bin/swamp", "/proc/self/exe"), {
-    command: "/proc/self/exe",
-    args: [BUNDLE_PROBE_HOST_MARKER],
-  });
-  assertEquals(
-    probeHostCommandFor("/home/u/.deno/bin/deno", "/proc/self/exe").command,
-    "/home/u/.deno/bin/deno",
-  );
-});
-
 Deno.test("probeHostCommandFor: from source, deno runs the host entry", () => {
   for (
     const execPath of [

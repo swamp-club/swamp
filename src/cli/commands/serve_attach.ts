@@ -70,6 +70,7 @@ import {
 import { launchDetachedHost } from "../../serve/detached_host_process.ts";
 import { detachedHostEnv } from "../../serve/host/detached_host_env.ts";
 import { isPidOneOnLinux } from "../../infrastructure/process/init_process.ts";
+import { executableReplacedOf } from "../../infrastructure/runtime/process_ancestry.ts";
 import { isTelemetryDisabled } from "../telemetry_integration.ts";
 import { readHostStatusRecord } from "../../serve/host/host_status.ts";
 import { recordedRootFolder } from "../../serve/host/root_workspace.ts";
@@ -235,6 +236,7 @@ export function createAttachDeps(options: {
     readHostRecord,
     probeHostLock,
     pidOne: isPidOneOnLinux({ os: Deno.build.os, pid: Deno.pid }),
+    executableReplaced: (pid) => executableReplacedOf(pid) === true,
     startDetachedHost: () =>
       startDetachedHost({
         version: VERSION,
