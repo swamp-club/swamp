@@ -278,16 +278,44 @@ Deno.test("modelSearchCommand: --state and --adopt are hidden options", async ()
   }
 });
 
-Deno.test("modelSearchAction: --state with a server from SWAMP_SERVE_URL is refused before anything is sent", async () => {
+Deno.test("modelSearchAction: --state and --adopt go to a serve connection in the search request", async () => {
   const { modelSearchAction } = await import("./model_search.ts");
-  const error = await withMockedEnv({
-    SWAMP_EXPERIMENTAL_STATE_SEARCH: "1",
-    SWAMP_SERVE_URL: "ws://127.0.0.1:1",
-    SWAMP_SERVER_URL: undefined,
-  }, () =>
-    assertRejects(
-      () => modelSearchAction({ state: "review" }),
-      UserError,
-    ));
-  assertStringIncludes(error.message, "serve connection");
+  const requests: Array<{ type: string; payload?: unknown }> = [];
+  const server = Deno.serve(
+    { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+    (req) => {
+      const { socket, response } = Deno.upgradeWebSocket(req);
+      socket.onmessage = (event) => {
+        const request = JSON.parse(event.data as string);
+        requests.push(request);
+        socket.send(JSON.stringify({
+          type: request.type,
+          id: request.id,
+          payload: { data: { query: "", results: [], state: ["review"] } },
+        }));
+      };
+      return response;
+    },
+  );
+  try {
+    await withMockedEnv({
+      SWAMP_EXPERIMENTAL_STATE_SEARCH: "1",
+      SWAMP_SERVE_URL: `ws://127.0.0.1:${server.addr.port}`,
+      SWAMP_SERVER_URL: undefined,
+    }, () =>
+      modelSearchAction({
+        state: "review",
+        adopt: true,
+        token: "test-token",
+        json: true,
+      }));
+  } finally {
+    await server.shutdown();
+  }
+  const search = requests.find((r) => r.type === "model.search");
+  assertEquals(
+    (search?.payload as Record<string, unknown>)?.state,
+    ["review"],
+  );
+  assertEquals((search?.payload as Record<string, unknown>)?.adopt, true);
 });
