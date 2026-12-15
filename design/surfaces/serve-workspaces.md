@@ -818,17 +818,27 @@ credential for two jobs, registering its OAuth client and looking up names:
 
 1. A collective API key, when one reaches the process: `SWAMP_API_KEY`,
    `SWAMP_API_KEY_FILE`, `--club-api-key-file`, or a workspace's own
-   `.swamp/serve.env`.
+   `.swamp/serve.env`. `host-root` ignores a `.swamp/serve.env` and runs with
+   the host's environment, so its key comes only from there.
 2. Otherwise the swamp-club login stored in the config dir serve runs with
-   (`auth.json` under `SWAMP_CONFIG_DIR`, which the host pins for every child).
+   (`auth.json` under `SWAMP_CONFIG_DIR`, which the host pins for every child),
+   when that login's server is the workspace's `oauth-provider`.
 3. Otherwise none. At startup that is a device grant, as today. While serve
    runs nothing can complete a grant, so a reload or a grant file that names a
    new username holds it back until a restart, as it does today without a key.
 
-A credential goes only to the server that issued it, as
-`swamp serve check-config` already sends one
-(`src/cli/serve_check_config_token.ts`), so a workspace whose `oauth-provider`
-is another server falls through to a grant.
+The issuer rule binds the login only. `auth.json` records the server the login
+came from, so serve sends it to that server and nowhere else, and a workspace
+whose `oauth-provider` is another server falls past it. A key is sent as
+today, to whatever `oauth-provider` names, with no check. Its issuer is only
+inferred, from `SWAMP_CLUB_URL` or else the default server, and a service gets
+no `SWAMP_CLUB_URL` and `host-root` has no way to set one: holding a key to
+`swamp serve check-config`'s rule (`src/cli/serve_check_config_token.ts`)
+would refuse a working self-hosted provider's key after an upgrade, send its
+service to a grant nobody can complete, and hold back every name a reload adds.
+`check-config` keeps its stricter rule for keys, since it runs on configs the
+user did not write.
+
 The rule covers every lookup: `admins` and `allowed-users` at startup,
 `allowed-users` on reload, and grant-file usernames after startup, which today
 resolve only with a collective key once serve is running
@@ -871,8 +881,9 @@ its username. A serve that asked for a grant before and now registers without
 one says so.
 
 **Before the host starts.** `swamp serve host` in a terminal checks that it has
-a collective key or a stored login for the root's provider, and with neither
-says so and names `swamp auth login`. It runs no grant itself: each workspace
+a collective key, or a stored login whose server is the root's provider, and
+with neither says so and names `swamp auth login`. A key passes whatever the
+provider, as serve accepts it today. It runs no grant itself: each workspace
 can name its own provider, and a grant run for one would serve none of the
 others. `swamp serve host daemon enable` refuses with neither, beside its
 auth-mode `none` check, since a service cannot complete a grant. The service
@@ -883,13 +894,14 @@ service requires that dir to be administrators' alone, so the login it reads is
 root's on Unix, enabled with `sudo`, and the enabling administrator's on
 Windows, run as LocalSystem. Its refusal names `--club-api-key-file` and a
 `swamp auth login` run as that account. A key in one workspace's
-`.swamp/serve.env` serves that workspace only. A gated `swamp serve` runs its
+`.swamp/serve.env` serves that workspace only, and never `host-root`, whose
+key is `--club-api-key-file`'s. A gated `swamp serve` runs its
 own check before it attaches
 ([First-time OAuth approval](./serve-via-host.md#first-time-oauth-approval)),
 and with a stored login reaches its foreground grant only on the fallback.
 
 **Needs approval.** A workspace that still needs a grant (no key and no login,
-a provider the credential was not issued by, or a refused credential) is
+no key and a provider the login was not issued by, or a refused credential) is
 waiting on a person, not crashed. Its serve reports the grant through a status
 line the host reads as it reads log lines (`src/serve/host/child_log_line.ts`),
 and the supervisor gains an observed state `needs-approval` that never counts
@@ -1572,14 +1584,16 @@ After 7 an operator who sets each workspace up has a multi-workspace host.
 Designed in [One approval for OAuth](#one-approval-for-oauth) (swamp-club#5618).
 
 28. **Names are looked up with the operator's login** (swamp-club#5903). One
-    selection for swamp-club calls, a collective key, else the stored login for
-    its own server, else none, moves out of
-    `src/cli/serve_check_config_token.ts` so serve and `check-config` share it.
-    Startup, the `allowed-users` reload and the grant-file resolver take it,
-    reading the login at each call, and serve logs which credential it used.
-    Done when a serve with a stored login and no key resolves new names at
-    startup, on reload and in grant files with no device grant, and a login for
-    another server is never sent.
+    selection for swamp-club calls, a collective key sent as today, else the
+    stored login for its own server only, else none, moves out of
+    `src/cli/serve_check_config_token.ts` so serve and `check-config` share it;
+    `check-config` alone also refuses a key for another server. Startup, the
+    `allowed-users` reload and the grant-file resolver take it, reading the
+    login at each call, and serve logs which credential it used. Done when a
+    serve with a stored login and no key resolves new names at startup, on
+    reload and in grant files with no device grant, a login for another server
+    is never sent, and a key for a self-hosted provider with no `SWAMP_CLUB_URL`
+    still works as it does today.
 29. **The client is registered with the operator's login** (swamp-club#5904).
     Registration takes the same credential, falls to a device grant only when
     there is none, and retries a rate limit with backoff. Done when a serve and
@@ -1587,10 +1601,11 @@ Designed in [One approval for OAuth](#one-approval-for-oauth) (swamp-club#5618).
     with no grant and reuse that client on the next start. After 28.
 30. **The host checks its credential before starting** (swamp-club#5905).
     `swamp serve host` warns, and `swamp serve host daemon enable` refuses, an
-    `oauth` host with neither a key nor a login, per-user and system-wide, as
-    [One approval for OAuth](#one-approval-for-oauth) says under Before the
-    host starts. Done when enable
-    refuses with neither and installs with either. After 28 and 29.
+    `oauth` host with neither a key nor a login for the root's provider,
+    per-user and system-wide, as [One approval for OAuth](#one-approval-for-oauth)
+    says under Before the host starts. A key passes whatever the provider. Done
+    when enable refuses with neither and installs with either, a key for a
+    self-hosted provider included. After 28 and 29.
 31. **A workspace waiting on a grant needs approval** (swamp-club#5906).
     `ObservedServeState` gains `needs-approval`, reported through a status line,
     never a crash or backoff. The code goes to a user-only approval file, host
@@ -1633,13 +1648,13 @@ Promoting a local workspace builds on issues 13 and 15. See
   under it, reaches every workspace at once. A workspace that registers its own
   ([One approval for OAuth](#one-approval-for-oauth)) is not affected.
 - **Clients and lookups belong to the operator's account.** Planned: without a
-  collective key, every workspace registers its OAuth client and looks names up
-  with the operator's swamp-club login, whoever created the workspace. Those
-  clients are the operator's, listed under no collective; removing the
+  collective key, every workspace registers its OAuth client and looks names
+  up with the operator's swamp-club login, whoever created the workspace.
+  Those clients are the operator's, listed under no collective; removing the
   operator's account or login stops new registrations and lookups on every
   workspace. A collective key, on the host or in one workspace's
-  `.swamp/serve.env`, registers under the collective and looks names up as it
-  instead.
+  `.swamp/serve.env` (never `host-root`'s), registers under the collective and
+  looks names up as it instead.
 - **Two hosts run by one user share one registry.** Each lists every entry,
   the other host's workspaces included, and a name is unique across both, since
   the registry keeps names unique. Run a second host under its own `SWAMP_HOME`.
