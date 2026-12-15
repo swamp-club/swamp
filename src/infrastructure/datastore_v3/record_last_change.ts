@@ -61,3 +61,43 @@ export async function recordLastChange(
   }
   return { seq: head.seq };
 }
+
+// a commit stamped by another writer's clock may read a little early
+const TOMBSTONE_SCAN_SKEW_MS = 10 * 60 * 1000;
+
+/**
+ * whether the key's newest change committed since `sinceMs` is a tombstone;
+ * false when that history is compacted or holds no change of the key
+ */
+export async function tombstonedSince(
+  commitStore: Pick<CommitStore, "head" | "readPartition">,
+  namespace: string,
+  partition: PartitionKey,
+  key: string,
+  sinceMs: number,
+): Promise<boolean> {
+  const head = await commitStore.head(namespace, partition);
+  const floor = sinceMs - TOMBSTONE_SCAN_SKEW_MS;
+  try {
+    for (let to = head.seq; to >= 1; to -= CHANGED_BY_SCAN) {
+      const from = Math.max(1, to - CHANGED_BY_SCAN + 1);
+      const page = await commitStore.readPartition(
+        namespace,
+        partition,
+        from,
+        to - from + 1,
+      );
+      for (const { commit } of [...page].reverse()) {
+        if (Date.parse(commit.at) < floor) return false;
+        const op = commit.ops.findLast((op) =>
+          (op.kind === "put" || op.kind === "tombstone") &&
+          op.key.toString() === key
+        );
+        if (op !== undefined) return op.kind === "tombstone";
+      }
+    }
+  } catch (readError) {
+    if (!(readError instanceof CommitsCompactedError)) throw readError;
+  }
+  return false;
+}

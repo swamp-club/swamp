@@ -25,11 +25,12 @@ import {
 } from "../../domain/datastore_v3/commit_store.ts";
 import {
   dataKey,
+  deleteVersion,
   modelCommit,
   modelPartition,
   savePut,
 } from "../../domain/datastore_v3/v3_test_helpers.ts";
-import { recordLastChange } from "./record_last_change.ts";
+import { recordLastChange, tombstonedSince } from "./record_last_change.ts";
 
 function storeOf(commits: readonly Commit[], compacted = false) {
   return {
@@ -92,4 +93,72 @@ Deno.test("recordLastChange: a key no recent commit touched, or compacted histor
     ),
     { seq: 1 },
   );
+});
+
+const AT = Date.parse("2026-10-11T00:00:00.000Z");
+
+/** a store that serves each page as asked, from fromSeq for at most limit */
+function pagedStoreOf(commits: readonly Commit[], compacted = false) {
+  return {
+    head: () =>
+      Promise.resolve({ seq: commits.length, highestFence: undefined }),
+    readPartition: (
+      _namespace: string,
+      _partition: unknown,
+      fromSeq: number,
+      limit: number,
+    ): Promise<readonly CommitChange[]> =>
+      compacted
+        ? Promise.reject(new CommitsCompactedError(5, "read"))
+        : Promise.resolve(
+          commits.slice(fromSeq - 1, fromSeq - 1 + limit).map((commit) => ({
+            cursor: commit.seq,
+            commit,
+          })),
+        ),
+  };
+}
+
+function tombstoned(
+  commits: readonly Commit[],
+  sinceMs = AT,
+  compacted = false,
+) {
+  return tombstonedSince(
+    pagedStoreOf(commits, compacted),
+    "",
+    modelPartition(),
+    dataKey("a", 1).toString(),
+    sinceMs,
+  );
+}
+
+Deno.test("tombstonedSince: true when the key's newest change is a tombstone, false once a put follows it", async () => {
+  const removed = [
+    modelCommit(1, [await savePut("a", 1)]),
+    modelCommit(2, [deleteVersion("a", 1)]),
+  ];
+  assertEquals(await tombstoned(removed), true);
+  assertEquals(
+    await tombstoned([...removed, modelCommit(3, [await savePut("a", 1)])]),
+    false,
+  );
+  assertEquals(
+    await tombstoned([modelCommit(1, [await savePut("b", 1)])]),
+    false,
+  );
+});
+
+Deno.test("tombstonedSince: finds the tombstone behind more than a page of later commits", async () => {
+  const commits = [modelCommit(1, [deleteVersion("a", 1)])];
+  for (let seq = 2; seq <= 450; seq++) {
+    commits.push(modelCommit(seq, [await savePut("b", seq)]));
+  }
+  assertEquals(await tombstoned(commits), true);
+});
+
+Deno.test("tombstonedSince: a tombstone committed well before sinceMs, or compacted history, is not taken", async () => {
+  const commits = [modelCommit(1, [deleteVersion("a", 1)])];
+  assertEquals(await tombstoned(commits, AT + 60 * 60 * 1000), false);
+  assertEquals(await tombstoned(commits, AT, true), false);
 });

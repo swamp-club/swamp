@@ -227,7 +227,7 @@ import {
 import { writerInstance } from "./writer_instance.ts";
 import { dataNameOfKey } from "../../domain/datastore_v3/recovery_scope.ts";
 import { commandStopSignal } from "../process/shutdown_handlers.ts";
-import { recordLastChange } from "./record_last_change.ts";
+import { recordLastChange, tombstonedSince } from "./record_last_change.ts";
 import {
   type HeldPartitionLocks,
   partitionLocksOf,
@@ -2572,6 +2572,18 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             unitNamespace.toString(),
             partition,
             key,
+          ),
+        tombstonedSince: (
+          partition: PartitionKey,
+          key: string,
+          sinceMs: number,
+        ) =>
+          tombstonedSince(
+            commitStore,
+            unitNamespace.toString(),
+            partition,
+            key,
+            sinceMs,
           ),
         // a serve-mode commit records when it ran and serve's clock then, so
         // one queued offline is judged by when it ran
