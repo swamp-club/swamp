@@ -26,6 +26,7 @@ import { dirname, join, SEPARATOR } from "@std/path";
 import type { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { markErrorPaths, UserError } from "../../../domain/errors.ts";
+import { V3ReplicationError } from "../../../domain/datastore_v3/litestream_replication.ts";
 import type { CustomDatastoreConfig } from "../../../domain/datastore/datastore_config.ts";
 import type { DatastoreStorage } from "../../../domain/datastore/datastore_storage.ts";
 import { UNNAMESPACED_STORAGE_NAMESPACE } from "../../../domain/datastore_v3/chunk_store.ts";
@@ -42,7 +43,7 @@ import {
 import { v3CommitsDbPath } from "../v3_datastore.ts";
 import {
   closeV3Datastores,
-  confirmV3Replicated,
+  confirmV3ReplicatedWithin,
   ensureV3CopyCurrent,
   holdV3Writer,
   v3DatastoreConfigOf,
@@ -129,6 +130,8 @@ export interface V3SeedInput {
   readonly signal: AbortSignal;
   /** the freeze's check; refuses once the v2 lock was lost */
   readonly assertHeld: (step: string) => Promise<void>;
+  /** how long the first image may take to reach the replica */
+  readonly syncTimeoutMs: number;
   readonly chunkConcurrency?: number;
   readonly stopAfterForTesting?: V3SeedStep;
   /** runs once the hold has published, given the seed checkout's copy */
@@ -372,7 +375,21 @@ export async function seedV3BucketDatastore(
       await holdV3Writer(location, checkout);
       v3DatastoreFor(checkout, location);
       await input.afterHoldForTesting?.(copyPath);
-      await confirmV3Replicated(location.path);
+      try {
+        await confirmV3ReplicatedWithin(location.path, input.syncTimeoutMs);
+      } catch (error) {
+        if (!(error instanceof V3ReplicationError)) throw error;
+        const where = migrationLocatorOf(provider, target.type)?.display ??
+          "the v3 target";
+        throw markErrorPaths(
+          new V3SeedRefusedError(
+            `The first v3 image did not reach ${where} within ${
+              Math.round(input.syncTimeoutMs / 1000)
+            }s: ${error.detail}. Nothing was switched. That target now holds part of this run's upload, so cut over again with a new --run, a new --to prefix and a longer --timeout.`,
+          ),
+          [input.seedDir],
+        );
+      }
       writerFence = v3WriterFence(location.path);
       lineageFence = (await v3ReplicaCheckOf({
         datastorePath: location.path,
@@ -380,10 +397,14 @@ export async function seedV3BucketDatastore(
         commitsDb: copyPath,
       }))?.lineageFence;
     }
-  } finally {
-    await closeV3Datastores({ skipCompaction: true });
+  } catch (error) {
+    // the close's own sync fails the same way and would hide why it stopped
+    await closeV3Datastores({ skipCompaction: true }).catch(() => {});
     await stopSidecarOf(copyPath);
+    throw error;
   }
+  await closeV3Datastores({ skipCompaction: true });
+  await stopSidecarOf(copyPath);
   const publishMs = performance.now() - publishStarted;
   // a freeze lost while the hold published must not end in a verified seed
   await input.assertHeld("seed:published");

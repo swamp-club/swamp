@@ -57,6 +57,8 @@ interface World {
   repoDatastore(): Promise<Record<string, unknown>>;
   /** the swamp namespace of each target the seed was given */
   seededNamespaces: (string | undefined)[];
+  /** the sync timeout each seed was given */
+  seedTimeouts: number[];
 }
 
 async function withWorld(
@@ -200,6 +202,7 @@ async function withWorld(
     const w = {} as World;
     Object.assign(w, {
       seededNamespaces: [],
+      seedTimeouts: [],
       repoDir,
       typeName,
       remotes,
@@ -226,6 +229,7 @@ async function withWorld(
           w.seededNamespaces.push(
             (input.target as { namespace?: string }).namespace,
           );
+          w.seedTimeouts.push(input.syncTimeoutMs);
           await initializeV3BucketDatastore(
             await resolveCustomProvider(input.target),
             input.target.type,
@@ -309,6 +313,22 @@ Deno.test("datastore migrate-v3: a bucket datastore cuts over to a sibling prefi
     };
     assertEquals(finished.outcome, "finished");
     assertEquals(finished.cursor, 3);
+  }, { prefix: "v2" });
+});
+
+Deno.test("datastore migrate-v3: cutover --timeout gives the seed's first image that long to reach the replica, and without it the seed gets the sync timeout", async () => {
+  await withWorld(async (w) => {
+    await migrateV3(w, ["rehearse"]);
+    await migrateV3(w, ["cutover", "--to-prefix", "v3", "--timeout", "900"]);
+    assertEquals(w.seedTimeouts, [900_000]);
+  }, { prefix: "v2" });
+  await withWorld(async (w) => {
+    await migrateV3(w, ["rehearse"]);
+    await withMockedEnv(
+      { SWAMP_DATASTORE_SYNC_TIMEOUT_MS: undefined },
+      () => migrateV3(w, ["cutover", "--to-prefix", "v3"]),
+    );
+    assertEquals(w.seedTimeouts, [300_000]);
   }, { prefix: "v2" });
 });
 

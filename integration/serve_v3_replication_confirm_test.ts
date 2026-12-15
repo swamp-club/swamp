@@ -22,6 +22,7 @@ import { join } from "@std/path";
 import {
   closeV3Datastores,
   confirmV3Replicated,
+  confirmV3ReplicatedWithin,
   holdV3Writer,
   v3CommitMark,
   v3DatastoreFor,
@@ -292,6 +293,43 @@ Deno.test({
       assertEquals(replies[1].message.type, "done");
       assert(replies[1].published >= replies[1].committed);
       assertEquals(state.syncs - before, 2);
+      await closeV3Datastores();
+    }, { deps: { control } });
+  },
+});
+
+Deno.test({
+  name:
+    "confirmV3ReplicatedWithin: a command's first publish syncs with its own deadline, not serve's request deadline",
+  ignore,
+  async fn() {
+    const deadlines: number[] = [];
+    const control = {
+      info: unixLitestreamControl.info,
+      sync: (
+        socket: string,
+        db: string,
+        deadline: number,
+        signal?: AbortSignal,
+      ) => {
+        deadlines.push(deadline);
+        return unixLitestreamControl.sync(socket, db, deadline, signal);
+      },
+    };
+    await withReplicationEnv(async (env) => {
+      await holdV3Writer(env.config, env.repoDir, { retakeLost: true });
+      await commitIn(env, 1);
+      await confirmV3ReplicatedWithin(env.datastorePath, 600_000);
+      assert(deadlines.length > 0);
+      assert(
+        deadlines.every((deadline) => deadline > 10_000),
+        `deadlines: ${deadlines}`,
+      );
+      assert(
+        publishedCursor(env) >=
+          v3DatastoreFor(env.repoDir, env.config).commitStore.highWaterMark()
+            .cursor,
+      );
       await closeV3Datastores();
     }, { deps: { control } });
   },

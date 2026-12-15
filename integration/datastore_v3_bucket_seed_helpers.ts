@@ -45,6 +45,7 @@ import { v3CommitsDbPath } from "../src/infrastructure/datastore_v3/v3_datastore
 import { V3_REPLICA_ENV } from "../src/infrastructure/datastore_v3/litestream/replica_setting.ts";
 import { setV3ReplicationForTesting } from "../src/infrastructure/datastore_v3/litestream/v3_replication.ts";
 import { hostLitestreamProcesses } from "../src/infrastructure/datastore_v3/litestream/litestream_processes.ts";
+import type { ReplicatorDeps } from "../src/infrastructure/datastore_v3/litestream/litestream_replicator.ts";
 import { SqliteCommitStore } from "../src/infrastructure/datastore_v3/sqlite_commit_store.ts";
 import { PartitionKey } from "../src/domain/datastore_v3/partition_key.ts";
 import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
@@ -96,6 +97,8 @@ export async function withWorld(
     readonly wrapControlPlane?: (
       store: WritableDatastoreControlPlaneStore,
     ) => WritableDatastoreControlPlaneStore;
+    /** stands in for the sidecar's control socket */
+    readonly control?: ReplicatorDeps["control"];
   } = {},
 ): Promise<void> {
   const root = await Deno.realPath(
@@ -133,6 +136,7 @@ export async function withWorld(
       },
     },
     privateRoot: join(root, "priv"),
+    ...(options.control !== undefined ? { control: options.control } : {}),
     timings: options.idleMs === undefined
       ? TEST_TIMINGS
       : { ...TEST_TIMINGS, idleMs: options.idleMs },
@@ -198,6 +202,7 @@ export async function withWorld(
           seedId: SEED_ID,
           writtenBy: "test",
           signal: AbortSignal.timeout(120_000),
+          syncTimeoutMs: 60_000,
           ...overrides,
           assertHeld: overrides.assertHeld ?? (() => Promise.resolve()),
         }),

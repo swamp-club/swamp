@@ -38,7 +38,11 @@ import {
   SERVED_DATASTORE_MOVE_CODE,
   SERVED_DATASTORE_MOVE_REFUSAL,
 } from "../../domain/datastore/served_datastore_move.ts";
-import { isCustomDatastoreConfig } from "../../domain/datastore/datastore_config.ts";
+import {
+  isCustomDatastoreConfig,
+  resolveSyncTimeoutMs,
+} from "../../domain/datastore/datastore_config.ts";
+import { parseTimeoutFlag } from "./datastore_sync.ts";
 import { DATASTORE_FORMAT_MARKER_FILE } from "../../domain/datastore/datastore_format.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
@@ -618,6 +622,9 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
       "--to-prefix <prefix:string>",
       "For a bucket datastore: the prefix the v3 datastore is published to, beside v2's own (the same as --to prefix=<prefix>)",
     ).option(
+      "--timeout <seconds:integer>",
+      "For a bucket or extension datastore: how long the first v3 image may take to upload (seconds, max 21600). Wins over SWAMP_DATASTORE_SYNC_TIMEOUT_MS and the datastore's syncTimeoutMs; the default is 300",
+    ).option(
       "--to-bucket <name:string>",
       "For a bucket datastore: publish v3 to this bucket instead of v2's own (the same as --to bucket=<name>; required when v2 has no prefix)",
     );
@@ -710,6 +717,17 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
               "--to, --to-prefix and --to-bucket are for an extension datastore; this repository's datastore is a filesystem one. Nothing was changed.",
             );
           }
+          if (
+            options.timeout !== undefined &&
+            (setup!.source === undefined || bucket === undefined)
+          ) {
+            throw new UserError(
+              "--timeout is for a bucket or extension datastore, whose first v3 image is uploaded; this repository's datastore is a filesystem one. Nothing was changed.",
+            );
+          }
+          const timeoutMs = options.timeout !== undefined
+            ? parseTimeoutFlag(options.timeout)
+            : undefined;
           const grantWarnings = await grantWarningsBeforeCutover(repoDir);
           if (setup!.source !== undefined && bucket !== undefined && to) {
             const config = await customConfigOf(repoDir);
@@ -755,6 +773,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
                 recheckScope: async (nonce) => {
                   await refuseOtherNamespaces(bucket, config, nonce);
                 },
+                syncTimeoutMs: resolveSyncTimeoutMs(config, timeoutMs),
                 ...(seams.seedForTesting !== undefined
                   ? { seedForTesting: seams.seedForTesting }
                   : {}),

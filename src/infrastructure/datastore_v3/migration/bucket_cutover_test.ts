@@ -51,7 +51,11 @@ import {
   rehearseBucketMigration,
   revertMigration,
 } from "./migration_runner.ts";
-import type { seedV3BucketDatastore } from "./v3_bucket_seed.ts";
+import {
+  seedProgressPath,
+  type seedV3BucketDatastore,
+  type V3SeedStep,
+} from "./v3_bucket_seed.ts";
 import { v2StoreFixture } from "./v2_store_fixture.ts";
 
 const okVerify: MigrationVerify = () =>
@@ -284,6 +288,7 @@ function cutOver(
       to,
       v3Provider: w.v3Provider,
       recheckScope,
+      syncTimeoutMs: 60_000,
       seedForTesting: w.seed,
       platform,
     },
@@ -600,4 +605,49 @@ Deno.test("bucketCutOver: where v3 cannot be hosted, the cut-over refuses before
   assertEquals(await w.v2Marker(), marker);
   assertEquals(await w.lockFree(), true);
   assertEquals((await w.repoConfig()).format, undefined);
+});
+
+async function seedStoppedAfter(w: World, step: V3SeedStep) {
+  const real = w.seed;
+  let calls = 0;
+  w.seed = (async (input) => {
+    calls++;
+    if (calls > 1) return await real(input);
+    await Deno.mkdir(input.seedDir, { recursive: true });
+    await Deno.writeTextFile(
+      seedProgressPath(input.seedDir),
+      JSON.stringify({
+        v: 1,
+        seedId: input.seedId,
+        target: { type: V2_CONFIG.type, configSha256: "sha" },
+        step,
+      }),
+    );
+    throw new Error(`the seed stopped after ${step}`);
+  }) as typeof seedV3BucketDatastore;
+  await assertRejects(() => cutOver(w), Error, `stopped after ${step}`);
+  return () => calls;
+}
+
+Deno.test("bucketCutOver: a retry of a run whose seed installed a copy that was never confirmed refuses before the freeze and names a new run and prefix", async () => {
+  await using w = await world();
+  await rehearse(w);
+  const calls = await seedStoppedAfter(w, "installed");
+  const refused = await assertRejects(() => cutOver(w), Error);
+  assertStringIncludes(refused.message, "already installed its v3 copy");
+  assertStringIncludes(refused.message, "a new --run, a new --to prefix");
+  assertStringIncludes(refused.message, "--timeout");
+  assertEquals(calls(), 1);
+  assertEquals(await w.lockFree(), true);
+  assertEquals((await w.repoConfig()).config?.prefix, "v2");
+});
+
+Deno.test("bucketCutOver: a retry of a run whose seed stopped before it installed a copy seeds again", async () => {
+  await using w = await world();
+  await rehearse(w);
+  const calls = await seedStoppedAfter(w, "chunks");
+  await rehearse(w);
+  const report = await cutOver(w);
+  assertEquals(calls(), 2);
+  assertEquals(report.movedTo, "s3://bucket-x/v3");
 });

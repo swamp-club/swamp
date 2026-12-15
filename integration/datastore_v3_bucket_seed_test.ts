@@ -51,6 +51,7 @@ import {
   commitCount,
   SIDECAR_TESTS_IGNORED,
 } from "./datastore_v3_litestream_helpers.ts";
+import { unixLitestreamControl } from "../src/infrastructure/datastore_v3/litestream/litestream_control_client.ts";
 import {
   member,
   recordShas,
@@ -977,6 +978,32 @@ Deno.test({
         delete: (key) => store.delete(key),
         list: (prefix) => store.list(prefix),
       }),
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "seedV3BucketDatastore: a first image that does not reach the replica in time refuses with the timeout and a new run, prefix and --timeout as the way out",
+  ignore: SIDECAR_TESTS_IGNORED,
+  async fn() {
+    await withWorld(async (world) => {
+      const refused = await assertRejects(
+        () => world.seed({ syncTimeoutMs: 42_000 }),
+        V3SeedRefusedError,
+      );
+      assertStringIncludes(refused.message, "did not reach");
+      assertStringIncludes(refused.message, "within 42s");
+      assertStringIncludes(refused.message, "a longer --timeout");
+      assertEquals(
+        (await readV3SeedProgress(join(world.root, "seed")))?.step,
+        "installed",
+      );
+    }, {
+      control: {
+        info: unixLitestreamControl.info,
+        sync: () => Promise.reject(new Error("the upload is still running")),
+      },
     });
   },
 });

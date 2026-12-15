@@ -105,6 +105,7 @@ import {
 import { hostnameOf, localProcess } from "./process_identity.ts";
 import {
   acquireV3Replication,
+  MAX_SYNC_DEADLINE_MS,
   type ReplicationHandle,
   setV3ClosingDeadline,
   v3ClosingDeadline,
@@ -3856,16 +3857,11 @@ export async function confirmV3CommandReplicated(): Promise<void> {
   repoState().commandConfirmed = true;
 }
 
-/**
- * concurrent requests share syncs; one whose commits a published head already
- * covers does not sync; unconfirmed commits stay in commits.db and ship with
- * the next sync
- */
-export async function confirmV3Replicated(
+/** undefined when nothing needs confirming: no replica, or a head covers it */
+function unconfirmedMarkOf(
   datastorePath: string,
-  deadlineAt?: number,
-): Promise<void> {
-  if (!v3ReplicatesAt(datastorePath)) return;
+): { readonly datastore: string; readonly mark: number } | undefined {
+  if (!v3ReplicatesAt(datastorePath)) return undefined;
   const datastore = resolve(datastorePath);
   const handle = [...repoState().opened.values()].find((h) =>
     resolve(h.datastorePath) === datastore
@@ -3877,7 +3873,54 @@ export async function confirmV3Replicated(
   }
   // Read after the request's commits landed: a later mark only covers more.
   const mark = handle.commitStore.highWaterMark().cursor;
-  if (mark <= (repoState().publishedMarks.get(datastore) ?? -1)) return;
+  if (mark <= (repoState().publishedMarks.get(datastore) ?? -1)) {
+    return undefined;
+  }
+  return { datastore, mark };
+}
+
+/**
+ * for a one-off command such as a migration's first publish, whose image can
+ * take far longer than serve's request deadline to upload
+ */
+export async function confirmV3ReplicatedWithin(
+  datastorePath: string,
+  syncDeadlineMs: number,
+): Promise<void> {
+  const unconfirmed = unconfirmedMarkOf(datastorePath);
+  if (unconfirmed === undefined) return;
+  const { datastore, mark } = unconfirmed;
+  const use = repoState().replications.get(datastore)?.[0];
+  if (use === undefined) {
+    throw new V3ReplicationError(
+      `no Litestream sidecar is held for the v3 datastore at ${datastore}`,
+    );
+  }
+  const published = await syncAndPublish(
+    datastore,
+    use,
+    [...repoState().opened.values()],
+    Math.min(syncDeadlineMs, MAX_SYNC_DEADLINE_MS),
+  );
+  if (published === undefined || published < mark) {
+    throw new V3ReplicationError(
+      `no published head covered commit ${mark}`,
+    );
+  }
+}
+
+/**
+ * concurrent requests share syncs; one whose commits a published head already
+ * covers does not sync; unconfirmed commits stay in commits.db and ship with
+ * the next sync
+ */
+export async function confirmV3Replicated(
+  datastorePath: string,
+  deadlineAt?: number,
+): Promise<void> {
+  const unconfirmed = unconfirmedMarkOf(datastorePath);
+  if (unconfirmed === undefined) return;
+  const { datastore, mark } = unconfirmed;
   let group = repoState().groupCommits.get(datastore);
   if (group === undefined) {
     group = new ReplicationGroupCommit((covering) =>
