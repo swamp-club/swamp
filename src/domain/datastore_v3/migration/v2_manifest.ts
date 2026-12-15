@@ -52,6 +52,7 @@ export const V2_EXCLUSION_REASONS = [
   "pending_version",
   "incomplete_version",
   "legacy_metadata",
+  "metadata_name_mismatch",
   "version_floor",
   "lock",
   "temp",
@@ -70,6 +71,7 @@ export type V2ExclusionReason = typeof V2_EXCLUSION_REASONS[number];
 /** a migration refuses while any entry carries one of these */
 export const REFUSING_EXCLUSIONS: ReadonlySet<V2ExclusionReason> = new Set([
   "legacy_metadata",
+  "metadata_name_mismatch",
   "unrecognised",
 ]);
 
