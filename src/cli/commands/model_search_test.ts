@@ -214,9 +214,9 @@ Deno.test("modelSearchAction: an unknown --workspace name is a UserError that na
 
 Deno.test("stateSearchInput: a search without --state or --adopt is not filtered, flag or not", async () => {
   const { stateSearchInput } = await import("./model_search.ts");
-  assertEquals(stateSearchInput({}, () => undefined, undefined), undefined);
+  assertEquals(stateSearchInput({}, () => undefined), undefined);
   assertEquals(
-    stateSearchInput({ all: true }, () => "1", undefined),
+    stateSearchInput({ all: true }, () => "1"),
     undefined,
   );
 });
@@ -226,7 +226,7 @@ Deno.test("stateSearchInput: --state and --adopt are refused naming the flag whi
   for (const options of [{ state: "draft" }, { adopt: true }]) {
     const error = (() => {
       try {
-        stateSearchInput(options, () => undefined, undefined);
+        stateSearchInput(options, () => undefined);
       } catch (e) {
         return e as Error;
       }
@@ -240,14 +240,14 @@ Deno.test("stateSearchInput: with the flag, states are split and de-duplicated, 
   const { stateSearchInput } = await import("./model_search.ts");
   const on = () => "1";
   assertEquals(
-    stateSearchInput({ state: " draft, review,draft" }, on, undefined),
+    stateSearchInput({ state: " draft, review,draft" }, on),
     {
       state: ["draft", "review"],
       adopt: false,
     },
   );
   assertEquals(
-    stateSearchInput({ state: "draft", adopt: true }, on, undefined),
+    stateSearchInput({ state: "draft", adopt: true }, on),
     { state: ["draft"], adopt: true },
   );
   for (
@@ -260,7 +260,7 @@ Deno.test("stateSearchInput: with the flag, states are split and de-duplicated, 
   ) {
     const error = (() => {
       try {
-        stateSearchInput(options, on, undefined);
+        stateSearchInput(options, on);
       } catch (e) {
         return e as Error;
       }
@@ -276,19 +276,6 @@ Deno.test("modelSearchCommand: --state and --adopt are hidden options", async ()
     const option = modelSearchCommand.getOption(name, true);
     assertEquals(option?.hidden, true, name);
   }
-});
-
-Deno.test("stateSearchInput: --state is refused with any serve connection, however it was chosen", async () => {
-  const { stateSearchInput } = await import("./model_search.ts");
-  const error = (() => {
-    try {
-      stateSearchInput({ state: "draft" }, () => "1", "ws://127.0.0.1:1");
-    } catch (e) {
-      return e as Error;
-    }
-  })();
-  assertEquals(error instanceof UserError, true);
-  assertStringIncludes(error!.message, "SWAMP_SERVE_URL");
 });
 
 Deno.test("modelSearchAction: --state with a server from SWAMP_SERVE_URL is refused before anything is sent", async () => {

@@ -41,12 +41,16 @@ import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
 /** the state a filter asks for when a behavior's state cannot be determined */
 export const UNKNOWN_LIFECYCLE_STATE = "unknown";
 
+/** an initial state --adopt was asked for but not allowed to run adopt on */
+export const ADOPT_NOT_PERMITTED = "adopt_not_permitted";
+
 export type LifecycleStateReason =
   | typeof LIFECYCLE_ERROR_CODES.lifecycleChanged
   | typeof LIFECYCLE_ERROR_CODES.lifecycleInvalid
   | typeof LIFECYCLE_ERROR_CODES.transitionLost
   | typeof LIFECYCLE_ERROR_CODES.notSelected
-  | typeof LIFECYCLE_TYPE_UNLOADED_CODE;
+  | typeof LIFECYCLE_TYPE_UNLOADED_CODE
+  | typeof ADOPT_NOT_PERMITTED;
 
 export interface BehaviorLifecycleState {
   /** null when the state cannot be determined; reason says why */
@@ -104,6 +108,8 @@ export interface LifecycleStatesInput {
    * candidates themselves. Records are read for the candidates alone
    */
   allDefinitions?: readonly LifecycleStatesDefinition[];
+  /** absent, adopt runs for every candidate; serve allows it only where run is */
+  mayAdopt?: (definitionId: string) => boolean;
 }
 
 function key(type: string, id: string): string {
@@ -272,6 +278,17 @@ export async function lookUpLifecycleStates(
       } else {
         keep(definition.id, { state: record.state });
       }
+      continue;
+    }
+    if (
+      input.adopt === true && resolved.lifecycle.adopt !== undefined &&
+      input.mayAdopt?.(definition.id) === false
+    ) {
+      keep(definition.id, {
+        state: resolved.lifecycle.initial,
+        noRecord: true,
+        reason: ADOPT_NOT_PERMITTED,
+      });
       continue;
     }
     if (input.adopt === true && resolved.lifecycle.adopt !== undefined) {

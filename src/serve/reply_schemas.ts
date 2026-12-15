@@ -2008,9 +2008,22 @@ export const ModelSearchReplySchema = dataOf(
       description: z.string().optional(),
       tags: textMap.optional(),
       workspace: z.string().optional(),
+      lifecycle: z.object({
+        state: z.string().nullable(),
+        noRecord: z.literal(true).optional(),
+        reason: z.enum([
+          "lifecycle_changed",
+          "lifecycle_invalid",
+          "lifecycle_transition_lost",
+          "lifecycle_not_selected",
+          "lifecycle_type_unloaded",
+          "adopt_not_permitted",
+        ]).optional(),
+      }).optional(),
     })),
     // each entry is read on its own, so a newer serve's code never fails the reply
     warnings: z.array(z.unknown()).optional(),
+    state: z.array(z.string()).optional(),
   })),
 );
 

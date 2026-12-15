@@ -344,7 +344,11 @@ export function modelSearchStateText(item: ModelSearchStateItem): string {
     return `state: unknown (${esc(lifecycle.reason ?? "")})`;
   }
   return `state: ${esc(lifecycle.state)}` +
-    (lifecycle.noRecord ? " (no record)" : "");
+    (lifecycle.reason === "adopt_not_permitted"
+      ? " (no record; not adopted: run is not permitted)"
+      : lifecycle.noRecord
+      ? " (no record)"
+      : "");
 }
 
 export function renderModelResultLine(

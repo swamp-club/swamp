@@ -183,7 +183,6 @@ async function crossWorkspaceSearchAction(
 export function stateSearchInput(
   options: AnyOptions,
   env: (name: string) => string | undefined,
-  server: string | undefined,
 ): { state: string[]; adopt: boolean } | undefined {
   const state = options.state as string | undefined;
   const adopt = options.adopt === true;
@@ -209,12 +208,6 @@ export function stateSearchInput(
       "--state cannot be combined with --all-workspaces or --workspace yet: it searches this repo only.",
     );
   }
-  // the server may come from SWAMP_SERVE_URL or the repo marker, not only the flag
-  if (server !== undefined) {
-    throw new UserError(
-      "--state cannot be used with a serve connection yet (--server, SWAMP_SERVE_URL or the repo's server address): it searches this repo only.",
-    );
-  }
   return { state: states, adopt };
 }
 
@@ -223,11 +216,7 @@ export async function modelSearchAction(
   query?: string,
   surface: CommandSurface = DEFAULT_COMMAND_SURFACE,
 ): Promise<void> {
-  const stateFilter = stateSearchInput(
-    options,
-    (name) => Deno.env.get(name),
-    resolveServeUrl(options.server as string | undefined),
-  );
+  const stateFilter = stateSearchInput(options, (name) => Deno.env.get(name));
   if (options.allWorkspaces === true || options.workspace !== undefined) {
     await crossWorkspaceSearchAction(options, query, surface);
     return;
@@ -245,7 +234,11 @@ export async function modelSearchAction(
       { server, token },
       {
         type: "model.search",
-        payload: { query, includeInternal },
+        payload: {
+          query,
+          includeInternal,
+          ...(stateFilter === undefined ? {} : stateFilter),
+        },
       },
       ModelSearchReplySchema,
     );

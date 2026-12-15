@@ -357,6 +357,10 @@ export interface DataListPayload {
 export interface ModelSearchPayload {
   query?: string;
   includeInternal?: boolean;
+  /** only behaviors in one of these lifecycle states; experimental */
+  state?: string[];
+  /** with state, runs adopt where the caller may run the behavior */
+  adopt?: boolean;
 }
 
 export interface ModelMethodDescribePayload {
