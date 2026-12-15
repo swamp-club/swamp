@@ -135,7 +135,9 @@ function matchesFilters(
     return false;
   }
   if (filters.category && event.category !== filters.category) return false;
-  if (filters.action && event.action !== filters.action) return false;
+  if (
+    filters.action && canonicalAuditAction(event.action) !== filters.action
+  ) return false;
   if (filters.outcome && event.outcome !== filters.outcome) return false;
   if (
     filters.resource &&

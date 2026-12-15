@@ -85,9 +85,10 @@ export class AuditPolicy {
 
   evaluate(category: AuditCategory, action: string): AuditLevel {
     const tier = classifyTier(action, category);
+    const canonical = canonicalAuditAction(action);
     for (const rule of this.#matchRules) {
       if (rule.category !== undefined && rule.category !== category) continue;
-      if (rule.action !== undefined && rule.action !== action) continue;
+      if (rule.action !== undefined && rule.action !== canonical) continue;
       if (rule.tier !== undefined && rule.tier !== tier) continue;
       return rule.level;
     }
@@ -96,9 +97,10 @@ export class AuditPolicy {
 
   shouldHmac(category: AuditCategory, action: string): boolean {
     const tier = classifyTier(action, category);
+    const canonical = canonicalAuditAction(action);
     for (const rule of this.#matchRules) {
       if (rule.category !== undefined && rule.category !== category) continue;
-      if (rule.action !== undefined && rule.action !== action) continue;
+      if (rule.action !== undefined && rule.action !== canonical) continue;
       if (rule.tier !== undefined && rule.tier !== tier) continue;
       return rule.hmac !== false;
     }
