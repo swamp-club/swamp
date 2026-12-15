@@ -15,22 +15,39 @@ so the lifecycle stays the one place that decides what may happen next.
 
 ## Status
 
-Partly built, behind `SWAMP_EXPERIMENTAL_LIFECYCLE_TIMERS`. The `timers` field
-and its load checks are built: a lifecycle may declare timers, registration
-validates them, and with the flag off it refuses them with `lifecycle_invalid`
-naming the flag (`validateLifecycle`, `src/domain/models/lifecycle.ts`; the
-gate is `src/domain/models/lifecycle_timers_gate.ts`). With the flag set, the
-leading serve fires due timers: `LifecycleTimerService` and its index
-(`src/serve/lifecycle_timer_service.ts`, `src/serve/lifecycle_timer_index.ts`),
-the method run under the behavior lock (`executeMethodRunWithLock`,
-`src/serve/deps.ts`), claims, audit and a default grant. Draining at shutdown,
-the serve setting and the per-type pause are not built yet. The `triggers`
-field and its load checks are built the same way, behind
-`SWAMP_EXPERIMENTAL_LIFECYCLE_TRIGGERS` (the gate is
-`src/domain/models/lifecycle_triggers_gate.ts`); no trigger fires yet. The
-rest is proposed. The lifecycle gate, the serve scheduler and the claim records
-it builds on are shipped. The decisions, with their reasons, are under
-[Decided](#decided).
+Generally available; no environment flag. A lifecycle may declare `timers` and
+`triggers`, and registration validates them (`validateLifecycle`,
+`src/domain/models/lifecycle.ts`). The leading serve fires them:
+`LifecycleTimerService` with its index (`src/serve/lifecycle_timer_service.ts`,
+`src/serve/lifecycle_timer_index.ts`) and `LifecycleTriggerService`
+(`src/serve/lifecycle_trigger_service.ts`), each method run under the behavior
+lock (`executeMethodRunWithLock`, `src/serve/deps.ts`), with claims, audit
+events and a default grant for each service principal. `type describe` shows
+both, and `doctor extensions` reports their cycles.
+
+An operator stops them with `swamp serve --no-lifecycle-timers` and
+`--no-lifecycle-triggers` (or `lifecycle-timers: false` and
+`lifecycle-triggers: false` in `serve.yaml`), or with a deny grant on
+`service:lifecycle-timer` or `service:lifecycle-trigger`.
+
+### Known limits
+
+- Only the leading serve fires, one firing at a time, so a slow method delays
+  the rest.
+- A transition made by a person's run is noticed on the next rebuild, so a
+  timer or a transition trigger it arms can fire up to about five minutes late.
+- A timer that executed is never retried: its claim stays while its anchor is
+  current. Only a firing whose lock could not be taken, or one aborted before it
+  executed, is tried again; another setup failure is repaired with `behavior
+  lifecycle set`. Without a control plane that can claim, this holds only
+  within one process.
+- Triggers are at most once. A schedule slot missed while no serve led is not
+  caught up, and a lead starts from now, so a slot between taking the lead and
+  the first tick is skipped.
+- Each new leader audits a `too_late` skip again.
+- Not built: a per-type pause, a timers block in `behavior get`, draining at
+  shutdown (stop aborts a firing that has not executed), and remote
+  transitions.
 
 ## Optional, and free when absent
 
@@ -232,12 +249,14 @@ the run starts executing, against current policy, so a replayed firing is
 checked again. It allows everything under `authMode: none`, and otherwise asks
 the decision service for the same action on the behavior that a person running
 the method through serve needs. A lookup error refuses
-(`src/serve/trigger_authorizer.ts`). A built-in default lets
-`service:lifecycle-timer` run any behavior's method with no grant, so under
-token auth a timer fires where a person without a grant could not. A deny on
-the principal overrides it, scoped to the behaviors an operator chooses, and an
-admin-only type still needs `admin` on `access`, which the default never covers
-(`builtin:lifecycle-timer-default` in [access control](./access-control.md)).
+(`src/serve/trigger_authorizer.ts`). Built-in defaults let
+`service:lifecycle-timer` and `service:lifecycle-trigger` run any behavior's
+method with no grant, so under token auth a timer or trigger fires where a
+person without a grant could not. A deny on the principal overrides its
+default, scoped to the behaviors an operator chooses, and an admin-only type
+still needs `admin` on `access`, which neither default covers
+(`builtin:lifecycle-timer-default` and `builtin:lifecycle-trigger-default` in
+[access control](./access-control.md)).
 
 The run records `initiatedBy` as the service principal and carries runtime tags
 naming the timer and its due time, as scheduled runs carry
@@ -327,10 +346,9 @@ Load reports every trigger issue at once, as it does for timers:
 `trigger_state_unknown`, `trigger_method_unknown`, `trigger_not_from_state`,
 `trigger_keeps_state`, `trigger_cycle`, `trigger_schedule_invalid`,
 `trigger_target_missing`, `trigger_target_invalid`, `trigger_target_unexpected`,
-`trigger_in_unexpected` and `duplicate_trigger`. With the flag off, declared
-triggers are refused as `triggers_require_flag`, naming the flag
-(`validateLifecycle`, `src/domain/models/lifecycle.ts`). The cron check is the
-one a workflow schedule uses (`src/domain/cron_expression.ts`).
+`trigger_in_unexpected` and `duplicate_trigger` (`validateLifecycle`,
+`src/domain/models/lifecycle.ts`). The cron check is the one a workflow
+schedule uses (`src/domain/cron_expression.ts`).
 
 ### How triggers relate to workflow triggers
 
@@ -401,22 +419,9 @@ changes only if remote transitions are supported first
 
 ## Delivery
 
-Each slice ships behind its own gate module, with one exported variable, one
-predicate that is true only for `"1"`, and a fitness test that it is the only
-reader. This is the `SWAMP_EXPERIMENTAL_PROMOTION` pattern
-(`src/domain/promotion/promotion_gate.ts`). With a slice's flag off, a lifecycle
-that declares what the slice adds is refused with `lifecycle_invalid`, naming
-the flag. A declared timer is never silently ignored.
-
-1. **Timers** (`SWAMP_EXPERIMENTAL_LIFECYCLE_TIMERS`): declaration and load
-   checks, the leader-only timer service, compare-and-run, the service
-   principal and the audit events.
-2. **Surfaces**: `behavior get`, `type describe` and `doctor extensions`, behind
-   the same flag.
-3. **Triggers** (`SWAMP_EXPERIMENTAL_LIFECYCLE_TRIGGERS`): schedule and
-   transition triggers, the trigger depth limit and their surfaces.
-
-Making a slice generally available removes its flag, as lifecycles did.
+Timers and triggers shipped behind one experimental environment flag each, and
+general availability removed both, as it did for lifecycles. A lifecycle
+without timers or triggers loads and prints exactly as before.
 
 A swamp from before the timers slice does not refuse a lifecycle that declares
 `timers`. Its lifecycle schema drops keys it does not know, so it accepts the

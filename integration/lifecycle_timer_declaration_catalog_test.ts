@@ -23,7 +23,6 @@ import { join } from "@std/path";
 import { withMockedCommand } from "@swamp-club/swamp-testing";
 import { ExtensionLoader } from "../src/domain/extensions/extension_loader.ts";
 import { modelKindAdapter } from "../src/domain/extensions/model_kind_adapter.ts";
-import { LIFECYCLE_TIMERS_GATE_VARIABLE } from "../src/domain/models/lifecycle_timers_gate.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import type { DenoRuntime } from "../src/domain/runtime/deno_runtime.ts";
@@ -31,7 +30,6 @@ import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { ExtensionCatalogStore } from "../src/infrastructure/persistence/extension_catalog_store.ts";
 import { ExtensionRepository } from "../src/infrastructure/persistence/extension_repository.ts";
 import { LockfileRepository } from "../src/infrastructure/persistence/lockfile_repository.ts";
-import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { loadedTimerTypes } from "../src/serve/lifecycle_timer_wiring.ts";
 import { initializeTestRepo } from "./test_helpers.ts";
 import "../src/domain/models/models.ts";
@@ -141,13 +139,9 @@ async function withTimerRepo(fn: (repo: Repo) => Promise<void>) {
     join(dir, ".swamp", "_extension_catalog.db"),
   );
   try {
-    await withMockedEnv(
-      { [LIFECYCLE_TIMERS_GATE_VARIABLE]: "1" },
-      () =>
-        withMockedCommand(
-          copyingBundler,
-          () => fn({ dir, modelsDir, catalog, types }),
-        ),
+    await withMockedCommand(
+      copyingBundler,
+      () => fn({ dir, modelsDir, catalog, types }),
     );
   } finally {
     for (const type of Object.values(types)) {

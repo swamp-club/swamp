@@ -28,8 +28,6 @@ import {
 } from "./model.ts";
 import { ModelType } from "./model_type.ts";
 import { parseDataDuration } from "../data/duration.ts";
-import { LIFECYCLE_TIMERS_GATE_VARIABLE } from "./lifecycle_timers_gate.ts";
-import { LIFECYCLE_TRIGGERS_GATE_VARIABLE } from "./lifecycle_triggers_gate.ts";
 import { isValidCronExpression } from "../cron_expression.ts";
 import { matchSingleExpression } from "../expressions/expression_scanner.ts";
 import { parsesAsCel } from "../expressions/cel_grammar.ts";
@@ -255,7 +253,6 @@ export type LifecycleIssueCode =
   | "from_not_in_states"
   | "to_not_in_states"
   | "no_way_out"
-  | "timers_require_flag"
   | "timer_state_unknown"
   | "timer_method_unknown"
   | "timer_not_from_state"
@@ -263,7 +260,6 @@ export type LifecycleIssueCode =
   | "timer_after_invalid"
   | "timer_max_late_invalid"
   | "duplicate_timer"
-  | "triggers_require_flag"
   | "trigger_state_unknown"
   | "trigger_method_unknown"
   | "trigger_not_from_state"
@@ -643,8 +639,6 @@ export function statesWithNoWayOut(
 export function validateLifecycle(
   lifecycle: LifecycleDefinition,
   options: {
-    timersEnabled?: boolean;
-    triggersEnabled?: boolean;
     /** the types the lifecycle applies to, so a trigger on one is checked for loops */
     ownTypes?: readonly string[];
   } = {},
@@ -719,33 +713,17 @@ export function validateLifecycle(
   }
 
   if (lifecycle.timers !== undefined) {
-    if (options.timersEnabled) {
-      for (const issue of timerIssues(lifecycle, states, finals)) {
-        issues.push(issue);
-      }
-    } else {
-      issues.push({
-        code: "timers_require_flag",
-        message:
-          `Timers are experimental: set ${LIFECYCLE_TIMERS_GATE_VARIABLE}=1 to declare them.`,
-      });
+    for (const issue of timerIssues(lifecycle, states, finals)) {
+      issues.push(issue);
     }
   }
 
   if (lifecycle.triggers !== undefined) {
-    if (options.triggersEnabled) {
-      const ownTypes = new Set(
-        (options.ownTypes ?? []).map((type) => normalizedTypeName(type)),
-      );
-      for (const issue of triggerIssues(lifecycle, states, finals, ownTypes)) {
-        issues.push(issue);
-      }
-    } else {
-      issues.push({
-        code: "triggers_require_flag",
-        message:
-          `Triggers are experimental: set ${LIFECYCLE_TRIGGERS_GATE_VARIABLE}=1 to declare them.`,
-      });
+    const ownTypes = new Set(
+      (options.ownTypes ?? []).map((type) => normalizedTypeName(type)),
+    );
+    for (const issue of triggerIssues(lifecycle, states, finals, ownTypes)) {
+      issues.push(issue);
     }
   }
 

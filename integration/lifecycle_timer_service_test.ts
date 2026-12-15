@@ -23,7 +23,6 @@ import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { LifecycleDefinitionSchema } from "../src/domain/models/lifecycle.ts";
 import { readLifecycleRecordVersioned } from "../src/domain/models/lifecycle_store.ts";
-import { LIFECYCLE_TIMERS_GATE_VARIABLE } from "../src/domain/models/lifecycle_timers_gate.ts";
 import {
   type MethodResult,
   type ModelDefinition,
@@ -31,7 +30,6 @@ import {
 } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
-import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import type { ModelMethodRunEvent } from "../src/libswamp/models/run.ts";
 import { executeMethodRunWithLock } from "../src/serve/deps.ts";
 import { LifecycleTimerIndex } from "../src/serve/lifecycle_timer_index.ts";
@@ -122,18 +120,13 @@ async function withTimedRepo(
     outputMode: "json",
   });
   try {
-    await withMockedEnv(
-      { [LIFECYCLE_TIMERS_GATE_VARIABLE]: "1" },
-      async () => {
-        modelRegistry.register(timedModel(type));
-        const definition = Definition.create({
-          name: "timed",
-          globalArguments: {},
-        });
-        await ctx.repoContext.definitionRepo.save(type, definition);
-        await fn(ctx, type, definition);
-      },
-    );
+    modelRegistry.register(timedModel(type));
+    const definition = Definition.create({
+      name: "timed",
+      globalArguments: {},
+    });
+    await ctx.repoContext.definitionRepo.save(type, definition);
+    await fn(ctx, type, definition);
   } finally {
     modelRegistry.invalidateType(type);
     ctx.repoContext.catalogStore.close();

@@ -19,7 +19,6 @@
 
 import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { z } from "zod";
-import { withMockedEnv } from "../../infrastructure/persistence/path_test_helpers.ts";
 import { UserError } from "../errors.ts";
 import {
   type LifecycleDefinition,
@@ -27,10 +26,6 @@ import {
   type LifecycleTimer,
   validateLifecycle,
 } from "./lifecycle.ts";
-import {
-  isLifecycleTimersEnabled,
-  LIFECYCLE_TIMERS_GATE_VARIABLE,
-} from "./lifecycle_timers_gate.ts";
 import { type ModelDefinition, modelRegistry } from "./model.ts";
 import { ModelType } from "./model_type.ts";
 
@@ -49,29 +44,14 @@ function review(timers: LifecycleTimer[]): LifecycleDefinition {
 }
 
 function codes(lifecycle: LifecycleDefinition): string[] {
-  return validateLifecycle(lifecycle, { timersEnabled: true }).map((i) =>
-    i.code
-  );
+  return validateLifecycle(lifecycle).map((i) => i.code);
 }
 
 const ESCALATE = { in: "review", after: "72h", run: "escalate" };
 
-Deno.test("isLifecycleTimersEnabled: only 1 turns timers on", () => {
-  for (const value of [undefined, "", "0", "true", "yes", " 1"]) {
-    assertEquals(isLifecycleTimersEnabled(() => value), false, String(value));
-  }
-  assertEquals(isLifecycleTimersEnabled(() => "1"), true);
-});
-
 Deno.test("validateLifecycle: a valid timer, with or without maxLate, has no issues", () => {
   assertEquals(codes(review([ESCALATE])), []);
   assertEquals(codes(review([{ ...ESCALATE, maxLate: "1d" }])), []);
-});
-
-Deno.test("validateLifecycle: with the flag off, declared timers are refused naming the flag", () => {
-  const issues = validateLifecycle(review([ESCALATE]));
-  assertEquals(issues.map((i) => i.code), ["timers_require_flag"]);
-  assertStringIncludes(issues[0].message, LIFECYCLE_TIMERS_GATE_VARIABLE);
 });
 
 Deno.test("validateLifecycle: each timer check reports its own code", () => {
@@ -135,48 +115,23 @@ function model(type: string, lifecycle: LifecycleDefinition): ModelDefinition {
   };
 }
 
-Deno.test("register: a type declaring timers is refused naming the flag unless the flag is 1, and registers with it", () => {
-  for (const value of [undefined, "", "0", "true"]) {
-    const type = typeName();
-    try {
-      const error = assertThrows(
-        () =>
-          withMockedEnv(
-            { [LIFECYCLE_TIMERS_GATE_VARIABLE]: value },
-            () => modelRegistry.register(model(type, review([ESCALATE]))),
-          ),
-        UserError,
-      );
-      assertEquals((error as UserError).code, "lifecycle_invalid");
-      assertStringIncludes(error.message, LIFECYCLE_TIMERS_GATE_VARIABLE);
-      assertEquals(modelRegistry.has(type), false, String(value));
-    } finally {
-      modelRegistry.invalidateType(type);
-    }
-  }
+Deno.test("register: a type declaring timers registers with no environment flag set", () => {
   const type = typeName();
   try {
-    withMockedEnv(
-      { [LIFECYCLE_TIMERS_GATE_VARIABLE]: "1" },
-      () => modelRegistry.register(model(type, review([ESCALATE]))),
-    );
+    modelRegistry.register(model(type, review([ESCALATE])));
     assertEquals(modelRegistry.get(type)?.lifecycle?.timers, [ESCALATE]);
   } finally {
     modelRegistry.invalidateType(type);
   }
 });
 
-Deno.test("register: with the flag on, an invalid timer is refused listing its issue", () => {
+Deno.test("register: an invalid timer is refused listing its issue", () => {
   const type = typeName();
   try {
     const error = assertThrows(
       () =>
-        withMockedEnv(
-          { [LIFECYCLE_TIMERS_GATE_VARIABLE]: "1" },
-          () =>
-            modelRegistry.register(
-              model(type, review([{ ...ESCALATE, after: "5s" }])),
-            ),
+        modelRegistry.register(
+          model(type, review([{ ...ESCALATE, after: "5s" }])),
         ),
       UserError,
     );
