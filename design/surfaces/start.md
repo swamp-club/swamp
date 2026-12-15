@@ -80,6 +80,8 @@ or gives up: a 401 means a newer run serves the port, and the page says it
 restarted and to open the new link, instead of that it stopped. A stopped page
 asks again when the tab regains focus, since a supervisor may bring the new run
 up after the page gave up.
+On stopping, the server waits a few seconds for open requests, then exits even
+if a connection is still half-open, so a supervisor sees the process end.
 
 Sign-in comes first: until the user is signed in the page shows only the
 sign-in step, and the server refuses every workspace-changing operation (repo
