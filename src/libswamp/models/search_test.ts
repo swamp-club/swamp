@@ -443,7 +443,7 @@ Deno.test("modelSearch: without state, the lifecycle lookup is never called and 
       makeDeps({
         lifecycleStates: () => {
           called++;
-          return Promise.resolve(new Map());
+          return Promise.resolve({ states: new Map(), undeclared: [] });
         },
       }),
       {},
@@ -468,9 +468,13 @@ Deno.test("modelSearch: with state, only behaviors the lookup returns are kept, 
       makeDeps({
         lifecycleStates: (definitions, input) => {
           asked.push({ ids: definitions.map((d) => d.id), input });
-          return Promise.resolve(
-            new Map([["def-2", { state: "draft", noRecord: true as const }]]),
-          );
+          return Promise.resolve({
+            states: new Map([["def-2", {
+              state: "draft",
+              noRecord: true as const,
+            }]]),
+            undeclared: [],
+          });
         },
       }),
       { state: ["draft"], adopt: true },
@@ -502,7 +506,7 @@ Deno.test("modelSearch: with state and a query, the lifecycle lookup sees only t
       makeDeps({
         lifecycleStates: (definitions) => {
           asked.push(definitions.map((d) => d.id));
-          return Promise.resolve(new Map());
+          return Promise.resolve({ states: new Map(), undeclared: [] });
         },
       }),
       { query: "my-bucket", state: ["draft"], adopt: true },
@@ -519,11 +523,44 @@ Deno.test("modelSearch: with state, the picker's search, with no query but a sco
       makeDeps({
         lifecycleStates: (definitions) => {
           asked.push(definitions.map((d) => d.id));
-          return Promise.resolve(new Map());
+          return Promise.resolve({ states: new Map(), undeclared: [] });
         },
       }),
       { scopeQuery: "my-bucket", state: ["draft"], adopt: true },
     ),
   );
   assertEquals(asked, [["def-2"]]);
+});
+
+Deno.test("modelSearch: with state, an undeclared requested state is a warning and the applied filter is carried", async () => {
+  const events = await collect<ModelSearchEvent>(
+    modelSearch(
+      createLibSwampContext(),
+      makeDeps({
+        lifecycleStates: () =>
+          Promise.resolve({ states: new Map(), undeclared: ["bogus"] }),
+      }),
+      { state: ["draft", "bogus"] },
+    ),
+  );
+  const done = events.find((e) => e.kind === "completed");
+  if (done?.kind !== "completed") throw new Error("no completed event");
+  assertEquals(done.data.state, ["draft", "bogus"]);
+  assertEquals(
+    done.data.warnings?.filter((w) => w.code === "undeclared_lifecycle_state"),
+    [{ code: "undeclared_lifecycle_state", state: "bogus" }],
+  );
+});
+
+Deno.test("modelSearch: without state, the data carries no state and no lifecycle warning", async () => {
+  const events = await collect<ModelSearchEvent>(
+    modelSearch(createLibSwampContext(), makeDeps({}), {}),
+  );
+  const done = events.find((e) => e.kind === "completed");
+  if (done?.kind !== "completed") throw new Error("no completed event");
+  assertEquals(done.data.state, undefined);
+  assertEquals(
+    done.data.warnings?.some((w) => w.code === "undeclared_lifecycle_state"),
+    false,
+  );
 });

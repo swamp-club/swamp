@@ -148,7 +148,7 @@ Deno.test("lookUpLifecycleStates: lifecycle-less behaviors cost no reads or type
         states,
       });
       return {
-        matched: found.size,
+        matched: found.states.size,
         reads: reads.length,
         plainReads: reads.filter((id) => plainIds.has(id)).length,
         loaded: [...loaded],

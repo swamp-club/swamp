@@ -1175,6 +1175,8 @@ function mcpScopeWarningText(
   deps: McpToolDeps,
 ): string {
   switch (warning.code) {
+    case "undeclared_lifecycle_state":
+      return `No lifecycle this endpoint answers for declares the state "${warning.state}", so no behavior can be in it`;
     case "contradictory_workspace_filters":
       return `${
         warning.workspaces.map((w) => `workspace:${w}`).join(" and ")
