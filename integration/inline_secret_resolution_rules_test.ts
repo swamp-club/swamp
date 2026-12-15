@@ -214,6 +214,11 @@ const PINNED: readonly { site: string; row: string }[] = [
   },
   {
     "site":
+      "src/serve/lifecycle_trigger_target_resolver.ts: lifecycleTriggerTargetResolver -> pass.evaluateAsync",
+    "row": "pass",
+  },
+  {
+    "site":
       "src/domain/workflows/trigger_input_resolver.ts: TriggerInputResolver.resolveString -> this.celEvaluator.evaluateAsync (x2)",
     "row": "pass",
   },

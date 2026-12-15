@@ -196,6 +196,7 @@ import {
   triggerRunTags,
 } from "../../domain/models/lifecycle_trigger_firing.ts";
 import { LifecycleTriggerService } from "../../serve/lifecycle_trigger_service.ts";
+import { lifecycleTriggerTargetResolver } from "../../serve/lifecycle_trigger_target_resolver.ts";
 import {
   lifecycleTriggerRecordReader,
   lifecycleTriggerWatches,
@@ -6406,6 +6407,11 @@ export const serveCommand = new Command()
         leads: () => leaderWorkStarted && leadsScheduledFires(),
         now: () => new Date(),
         watched: lifecycleTriggerWatches(modelRegistry, repoContext),
+        resolveTargets: lifecycleTriggerTargetResolver(
+          modelRegistry,
+          repoContext,
+          resolvedRepoDir,
+        ),
         readRecord: lifecycleTriggerRecordReader(repoContext),
         claim: (key) =>
           controlPlaneStore
