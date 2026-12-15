@@ -25,6 +25,7 @@ import {
 } from "../../domain/datastore/datastore_format.ts";
 import type { DatastoreProvider } from "../../domain/datastore/datastore_provider.ts";
 import type { DatastoreSyncService } from "../../domain/datastore/datastore_sync_service.ts";
+import type { DatastoreControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import { UserError } from "../../domain/errors.ts";
 import { getSwampLogger } from "../logging/logger.ts";
 
@@ -54,9 +55,16 @@ export function guardV2Pushes(provider: DatastoreProvider): DatastoreProvider {
     if (typeof service !== "object" || service === null) return service;
     let guarded = wrapped.get(service);
     if (guarded === undefined) {
+      // one store per service: each new store may open its own connections
+      let store: DatastoreControlPlaneStore | undefined;
       guarded = guardService(
         service,
-        () => readMarkerFresh(provider, repoDir, cachePath),
+        () =>
+          readMarkerFresh(() =>
+            store ??= provider.datastoreControlPlaneStore?.() ??
+              provider.createSyncService?.(repoDir, cachePath)
+                .controlPlaneStore?.()
+          ),
       );
       wrapped.set(service, guarded);
     }
@@ -162,13 +170,10 @@ function guardMethods<T extends object>(
 }
 
 async function readMarkerFresh(
-  provider: DatastoreProvider,
-  repoDir: string,
-  cachePath: string,
+  storeOf: () => DatastoreControlPlaneStore | undefined,
 ): Promise<Uint8Array | null | "unreadable"> {
   try {
-    const store = provider.datastoreControlPlaneStore?.() ??
-      provider.createSyncService?.(repoDir, cachePath).controlPlaneStore?.();
+    const store = storeOf();
     if (store === undefined) return "unreadable";
     const signal = AbortSignal.timeout(PUSH_MARKER_READ_TIMEOUT_MS);
     return await store.get(DATASTORE_FORMAT_MARKER_KEY, { signal });
