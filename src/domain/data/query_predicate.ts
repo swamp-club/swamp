@@ -607,7 +607,7 @@ const QUERY_FUNCTIONS_HINT =
   `${MODEL_FUNCTION}("<model name or definition id>"), ` +
   `${BEHAVIOR_FUNCTION}("<behavior name or definition id>")`;
 
-// an undefined call would only skip the rows that reach it, so fail the whole query here
+// an undefined call fails only where reached, skipping a predicate's row or nulling a select's value
 export function assertTypeChecks(
   env: Environment,
   expression: string,
@@ -616,7 +616,7 @@ export function assertTypeChecks(
   const result = env.check(expression);
   if (!result.valid) {
     const reason = result.error?.message ?? "type check failed";
-    const clock = reason.includes("'now()'")
+    const clock = reason.includes("'now(")
       ? '\nA query cannot read the clock; compare against a timestamp("...") literal.'
       : "";
     throw new UserError(

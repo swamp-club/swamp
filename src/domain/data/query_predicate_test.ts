@@ -480,6 +480,13 @@ Deno.test("assertTypeChecks: passes a dyn expression and names the part and the 
     UserError,
   );
   assertStringIncludes(clock.message, "A query cannot read the clock");
+  assertStringIncludes(
+    assertThrows(
+      () => assertTypeChecks(env, "now(1) == 1", "query predicate"),
+      UserError,
+    ).message,
+    "A query cannot read the clock",
+  );
   const select = assertThrows(
     () => assertTypeChecks(env, "name.nosuch()", "--select"),
     UserError,
