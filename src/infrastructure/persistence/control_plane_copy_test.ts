@@ -402,11 +402,13 @@ function trackedStore(
   peak: { get: number; put: number };
   inFlight: () => number;
   putOrder: string[];
+  calls: string[];
 } {
   const held = new Map<string, Uint8Array>();
   const peak = { get: 0, put: 0 };
   const current = { get: 0, put: 0 };
   const putOrder: string[] = [];
+  const calls: string[] = [];
   const track = async <T>(
     kind: "get" | "put",
     body: () => T,
@@ -424,20 +426,26 @@ function trackedStore(
     held,
     peak,
     putOrder,
+    calls,
     inFlight: () => current.get + current.put,
     put: (key, data) =>
       track("put", () => {
         held.set(key, data);
       }),
-    putIfAbsent: (key, data) =>
-      track("put", () => {
+    putIfAbsent: (key, data) => {
+      calls.push(`put ${key}`);
+      return track("put", () => {
         if (key === options.failPutOn) throw new Error(`put failed: ${key}`);
         if (held.has(key)) return false;
         putOrder.push(key);
         held.set(key, data);
         return true;
-      }),
-    get: (key) => track("get", () => held.get(key) ?? null),
+      });
+    },
+    get: (key) => {
+      calls.push(`get ${key}`);
+      return track("get", () => held.get(key) ?? null);
+    },
     delete: (key) => Promise.resolve(void held.delete(key)),
     list: (prefix) =>
       Promise.resolve([...held.keys()].filter((k) => k.startsWith(prefix))),
@@ -464,7 +472,13 @@ Deno.test("copyControlPlaneToStore: the token key is written and read back befor
   source.set("token-secrets/encryption-key", encode("key"));
   source.set("token-secrets/values/worker", encode("value"));
   await copyControlPlaneToStore(store, source, undefined, { concurrency: 8 });
-  assertEquals(store.putOrder[0], "token-secrets/encryption-key");
+  const writes = store.calls.slice(
+    store.calls.indexOf("put token-secrets/encryption-key"),
+  );
+  assertEquals(writes.slice(0, 2), [
+    "put token-secrets/encryption-key",
+    "get token-secrets/encryption-key",
+  ]);
   assertEquals(store.putOrder.length, 42);
 });
 
@@ -519,13 +533,19 @@ Deno.test("copyControlPlaneToStore: reports each stage's progress up to its tota
   assertEquals(again.every((p) => p.stage === "checking"), true);
 });
 
-Deno.test("progressEvery: passes on only every step-th key of a stage", () => {
+Deno.test("progressEvery: passes on every step-th key of a stage but not its last, which the caller summarises", () => {
   const passed: number[] = [];
   const report = progressEvery(3, (p) => passed.push(p.done));
   for (let done = 1; done <= 10; done++) {
     report({ stage: "writing", done, total: 10 });
   }
   assertEquals(passed, [3, 6, 9]);
+  const atEnd: number[] = [];
+  const reportEnd = progressEvery(3, (p) => atEnd.push(p.done));
+  for (let done = 1; done <= 6; done++) {
+    reportEnd({ stage: "writing", done, total: 6 });
+  }
+  assertEquals(atEnd, [3]);
 });
 
 Deno.test("controlPlaneCarryConcurrency: takes the datastore's pushConcurrency from 1 to 1000, and 25 otherwise", () => {

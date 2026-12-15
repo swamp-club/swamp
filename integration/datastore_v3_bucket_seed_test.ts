@@ -941,6 +941,7 @@ Deno.test({
         putIfAbsent: async (key, data) => {
           if (key.endsWith("token-secrets/encryption-key")) {
             await store.putIfAbsent(key, new TextEncoder().encode("other"));
+            // holds the refused key open so values started beside it would land
             await new Promise((resolve) => setTimeout(resolve, 20));
           }
           return await store.putIfAbsent(key, data);

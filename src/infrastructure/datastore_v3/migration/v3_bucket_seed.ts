@@ -649,7 +649,10 @@ async function copyControlPlane(
     key === TOKEN_SECRETS_KEY || key.endsWith(`/${TOKEN_SECRETS_KEY}`);
   try {
     // the key alone first, so values never land beside another key
-    for (const key of keys.filter(isTokenKey)) await copy(key);
+    for (const key of keys.filter(isTokenKey)) {
+      signal.throwIfAborted();
+      await copy(key);
+    }
     await runBounded(
       keys.filter((key) => !isTokenKey(key)),
       concurrency,

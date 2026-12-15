@@ -155,7 +155,10 @@ export function progressEvery(
   emit: (progress: ControlPlaneCopyProgress) => void,
 ): (progress: ControlPlaneCopyProgress) => void {
   return (progress) => {
-    if (progress.done % step === 0) emit(progress);
+    // a stage's end is the caller's own summary line
+    if (progress.done % step === 0 && progress.done < progress.total) {
+      emit(progress);
+    }
   };
 }
 

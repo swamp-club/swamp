@@ -1368,8 +1368,10 @@ export async function* datastoreSetupExtension(
           return;
         }
 
+        let parsedConfig: unknown = config;
         if (typeInfo.configSchema) {
           const result = typeInfo.configSchema.safeParse(config);
+          parsedConfig = result.data;
           if (!result.success) {
             yield {
               kind: "error",
@@ -1383,7 +1385,12 @@ export async function* datastoreSetupExtension(
           }
         }
 
-        const carryConcurrency = controlPlaneCarryConcurrency(config);
+        // read after parsing, so a schema that coerces the value is honoured
+        const carryConcurrency = controlPlaneCarryConcurrency(
+          typeof parsedConfig === "object" && parsedConfig !== null
+            ? parsedConfig as Record<string, unknown>
+            : config,
+        );
         const provider = typeInfo.createProvider(config);
         const cachePath = provider.resolveCachePath?.(input.repoDir) ??
           join(getSwampDataDir(), "repos", input.repoId ?? "unknown");
@@ -1855,7 +1862,7 @@ export async function* datastoreSetupExtension(
                             ? ctx.logger
                               .info`Checked ${done} of ${total} control-plane keys`
                             : ctx.logger
-                              .info`Carried ${done} of ${total} control-plane keys`,
+                              .info`Carried ${done} of the ${total} control-plane keys the datastore lacked`,
                       ),
                     },
                   );
