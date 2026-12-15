@@ -1096,6 +1096,14 @@ share that one key's map, so an entry containing a colon after the optional
 `user:` prefix (`allowed:bob`, `group:eng`) could spell another entry's record.
 It is skipped with an ERROR, without a lookup, and records nothing.
 
+Planned, not built: startup, reload and grant files all take the lookup
+credential from one rule, a collective key, else the operator's stored login,
+each only when it belongs to the workspace's `oauth-provider`
+([one approval for OAuth](../surfaces/serve-workspaces.md#one-approval-for-oauth)),
+so a reload resolves a new name with the login where today only the key can.
+With neither usable, startup still falls to a device grant and a reload or
+grant file still holds the name back until a restart.
+
 `swamp access grant list` shows the username beside the `sub`, and audit
 records name an actor resolved this way by username;
 `swamp access can-i` reports the matching grant as `user:<sub>`.
