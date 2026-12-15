@@ -1272,6 +1272,20 @@ extension loader, which never calls it, is unchanged.
   import-map target from the graph (`jsrDistTag` in `specifier.ts`) and
   refuses one naming a tag before bundling, with the fix: drop the tag (an
   unpinned `jsr:` import ships pinned exact) or pin a version.
+- **Ranges Deno cannot load.** In an `npm:` or `jsr:` specifier Deno loads an
+  exact version, a caret, a tilde or an x-range, but not a comparator
+  (`=1.2.3`, `>=1.0.0 <2`), hyphen or `||` range (`unloadableRangeVersion` in
+  `specifier.ts`). Push names the range and the forms Deno accepts at the two
+  places such an import already failed, and nowhere else. A static value
+  import, which the bundler would fail on its percent-encoded target, is
+  refused before bundling (`unloadablePackageImportsOf` in the graph reader
+  lists the `deno info` module errors of `code` targets; a dynamic import is
+  left to the dynamic-import refusal). An import site the bundler erases, such
+  as `import type`, reaches pinning, which names the range instead of asking
+  for a lock that Deno would never write. A `/// <reference types>` directive,
+  a `@ts-types` pragma and a zod import are never pinned, and ship as written;
+  a zod value import is left to the bundler, which externalizes a zod 4
+  range. An import from a remote module keeps the bundler's error.
 - **deno.json beside package.json.** A Deno config wins, and the graph read
   that names the bundle's versions also reads `node_modules/` when Deno does,
   so a bare import that resolves to an installed copy ships, bundles and is

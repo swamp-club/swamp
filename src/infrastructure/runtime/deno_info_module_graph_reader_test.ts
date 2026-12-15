@@ -1204,3 +1204,113 @@ Deno.test("DenoInfoModuleGraphReader: the second read never freezes the lock, ev
     assertEquals(graph.bareImports?.[0].target, "npm:zod@4");
   });
 });
+
+Deno.test("DenoInfoModuleGraphReader: a static value import whose range Deno cannot load is listed with its decoded target; type, reference and dynamic imports are not", async () => {
+  // only unloadable specifiers: deno info rejects them before any download
+  await withProject({
+    "deno.json": JSON.stringify({
+      imports: { "@std/path/": "jsr:/@std/path@>=1.0.0 <2/" },
+    }),
+    "extensions/models/m.ts": 'import { join } from "@std/path/join";\n' +
+      'import type { ParsedPath } from "@std/path/types";\n' +
+      'import ms from "npm:ms@^1 || ^2";\n' +
+      '/// <reference types="npm:@types/ms@>=0.7.0" />\n' +
+      "export const m: [unknown, ParsedPath | undefined, unknown] = " +
+      "[join, undefined, ms];\n" +
+      'export const l = () => import("npm:other@<2");\n',
+  }, async (dir) => {
+    const graph = await new DenoInfoModuleGraphReader(Deno.execPath()).read(
+      join(dir, "extensions", "models", "m.ts"),
+      { denoConfigPath: join(dir, "deno.json") },
+    );
+    const importer = join(dir, "extensions", "models", "m.ts");
+    const found = (graph.unloadablePackageImports ?? [])
+      .map((u) => {
+        assertEquals(u.importer, importer);
+        assertStringIncludes(u.reason, u.target);
+        return [u.specifier, u.target];
+      })
+      .sort();
+    assertEquals(found, [
+      ["@std/path/join", "jsr:/@std/path@>=1.0.0 <2/join"],
+      ["npm:ms@^1 || ^2", "npm:ms@^1 || ^2"],
+    ]);
+  });
+});
+
+Deno.test("DenoInfoModuleGraphReader: a graph whose package imports load lists none Deno cannot load", async () => {
+  await withProject({
+    "extensions/models/m.ts": 'import "node:path";\nexport const m = 1;\n',
+  }, async (dir) => {
+    const graph = await new DenoInfoModuleGraphReader(Deno.execPath()).read(
+      join(dir, "extensions", "models", "m.ts"),
+      {},
+    );
+    assertEquals(graph.unloadablePackageImports, undefined);
+  });
+});
+
+Deno.test("DenoInfoModuleGraphReader: a package Deno could not find, a type-only range or a dynamic range is not listed", async () => {
+  await withProject({
+    "extensions/models/m.ts": "export const m = 1;\n",
+  }, async (dir) => {
+    const entry = join(dir, "extensions", "models", "m.ts");
+    const at = (specifier: string, line: number) => ({
+      specifier,
+      span: span(line, 7, 7 + specifier.length + 2),
+    });
+    const dep = (specifier: string, line: number) => ({
+      specifier,
+      code: at(specifier, line),
+    });
+    await withMockedCommand(
+      [{
+        stdout: JSON.stringify({
+          roots: [toFileUrl(entry).href],
+          modules: [
+            {
+              kind: "esm",
+              mediaType: "TypeScript",
+              specifier: toFileUrl(entry).href,
+              dependencies: [
+                dep("jsr:@swamp/types@0.1.0", 0),
+                dep("npm:ms@<2", 1),
+                { specifier: "npm:t@<2", type: at("npm:t@<2", 2) },
+                { ...dep("npm:d@<2", 3), isDynamic: true },
+              ],
+            },
+            {
+              specifier: "npm:t@<2",
+              error: "Invalid package specifier 'npm:t@<2'",
+            },
+            {
+              specifier: "npm:d@<2",
+              error: "Invalid package specifier 'npm:d@<2'",
+            },
+            {
+              specifier: "jsr:@swamp/types@0.1.0",
+              error: "JSR package not found: @swamp/types",
+            },
+            {
+              specifier: "npm:ms@<2",
+              error: "Invalid package specifier 'npm:ms@<2'",
+            },
+          ],
+        }),
+        code: 0,
+      }],
+      async () => {
+        const graph = await new DenoInfoModuleGraphReader("deno").read(
+          entry,
+          {},
+        );
+        assertEquals(graph.unloadablePackageImports, [{
+          importer: entry,
+          specifier: "npm:ms@<2",
+          target: "npm:ms@<2",
+          reason: "Invalid package specifier 'npm:ms@<2'",
+        }]);
+      },
+    );
+  });
+});

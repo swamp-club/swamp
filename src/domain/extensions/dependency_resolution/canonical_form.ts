@@ -21,6 +21,10 @@ import { exactVersion } from "@swamp-club/extension-scoring/dependency-audit";
 import { markErrorPaths, UserError } from "../../errors.ts";
 import type { SpecifierRewrite } from "../source_archive_plan.ts";
 import { scanImportSites } from "./import_sites.ts";
+import {
+  UNLOADABLE_RANGE_ADVICE,
+  unloadableRangeVersion,
+} from "./specifier.ts";
 import type { PackageVersions } from "./package_versions.ts";
 
 const PACKAGE_SPECIFIER_RE =
@@ -59,6 +63,17 @@ function unresolvedError(
   specifier: string,
   sourcePath: string,
 ): UserError {
+  // a lock cannot help a range Deno never resolves
+  if (unloadableRangeVersion(specifier) !== undefined) {
+    return markErrorPaths(
+      new UserError(
+        `Deno cannot load ${JSON.stringify(specifier)} (imported from ` +
+          `${sourcePath}), so push cannot pin it in the archive's source. ` +
+          UNLOADABLE_RANGE_ADVICE,
+      ),
+      [sourcePath],
+    );
+  }
   return markErrorPaths(
     new UserError(
       `Push could not tell which version of ${JSON.stringify(specifier)} ` +
