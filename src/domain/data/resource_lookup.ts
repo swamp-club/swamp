@@ -75,6 +75,12 @@ export interface FindResourcePorts {
 }
 
 export function findResourcePredicate(query: FindResourceQuery): string {
+  return lookupOf(query).predicate;
+}
+
+function lookupOf(
+  query: FindResourceQuery,
+): { predicate: string; modelType: string } {
   for (const field of ["modelType", "spec", "name"] as const) {
     const value = (query as unknown as Record<string, unknown>)?.[field];
     if (typeof value !== "string" || value.trim() === "") {
@@ -92,23 +98,22 @@ export function findResourcePredicate(query: FindResourceQuery): string {
       `findResource: the lookup's query is ${predicate.length} characters, over the ${MAX_CAPABILITY_PREDICATE_LENGTH}-character limit; shorten the model type, spec or name`,
     );
   }
-  return predicate;
+  return { predicate, modelType };
 }
 
-/**
- * stored data never makes the lookup fail: a record of the caller's own type
- * that does not check out is reported in invalid; only the query itself throws
- */
+/** bad stored records go to invalid and never throw */
 export async function findResources(
   query: FindResourceQuery,
   ports: FindResourcePorts,
 ): Promise<FindResourceResult> {
-  const predicate = findResourcePredicate(query);
-  const ownType = ModelType.create(query.modelType).normalized ===
-    ports.callerModelType.normalized;
-  const spec = ownType ? ports.callerResources?.[query.spec] : undefined;
+  const { predicate, modelType } = lookupOf(query);
+  const ownType = modelType === ports.callerModelType.normalized;
+  const resources = ports.callerResources ?? {};
+  const spec = ownType && Object.hasOwn(resources, query.spec)
+    ? resources[query.spec]
+    : undefined;
   if (ownType && !spec) {
-    const declared = Object.keys(ports.callerResources ?? {}).join(", ");
+    const declared = Object.keys(resources).join(", ");
     throw new UserError(
       `findResource: spec '${query.spec}' is not a resource spec of '${ports.callerModelType.normalized}'. Declared resource specs: ${
         declared || "(none)"

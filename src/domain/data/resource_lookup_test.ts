@@ -233,6 +233,18 @@ Deno.test("findResources: refuses a spec the caller's own type does not declare"
   );
 });
 
+Deno.test("findResources: refuses an inherited object key as a spec name", async () => {
+  await assertRejects(
+    () =>
+      findResources(
+        { modelType: OWN, spec: "constructor", name: "run-1" },
+        ports([], RUN),
+      ),
+    UserError,
+    "is not a resource spec",
+  );
+});
+
 Deno.test("findResources: returns another type's records as stored, unchecked", async () => {
   const result = await findResources(
     { modelType: "@test/other", spec: "anything", name: "run-1" },
