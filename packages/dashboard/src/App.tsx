@@ -251,8 +251,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
   // Only gates that can still be decided: expired ones are not pending.
   const approvalCount = pendingApprovals(approvals.data).length;
 
-  // Deep-linked items step up to their model or run on Escape; other
-  // details close to their list view as before.
+  // Escape steps a deep-linked item up to its model or run
   const {
     drawerOpen,
     openDrawer,

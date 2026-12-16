@@ -128,12 +128,7 @@ export function HostWorkspaceSelect(
   );
 }
 
-/**
- * A serve host's workspace picker: the root and every workspace
- * `workspace.list` on the root returns. Switching loads the other
- * workspace's dashboard, which asks for its own sign-in. Given a list, as the
- * host console passes its own, it reads nothing itself.
- */
+/** Given a list, it reads none of its own. */
 export function HostWorkspaceSwitcher(
   { current, listed }: { current: string | null; listed?: RootListView },
 ) {

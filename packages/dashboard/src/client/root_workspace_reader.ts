@@ -28,11 +28,7 @@ import { closeAction } from "./reconnect.ts";
 import { settleRequest, type WireFrame } from "./stream.ts";
 import { randomId } from "../../../client/random_id.ts";
 
-/**
- * What the host switcher shows: nothing read yet, a sign-in link, or the last
- * list (null when it could not be read). rootConsole is set once the root has
- * said it is a host console.
- */
+/** workspaces is null for a list that could not be read; rootConsole once the root said it is a console */
 export type RootListView =
   | { readonly kind: "loading"; readonly rootConsole?: true }
   | { readonly kind: "sign-in"; readonly rootConsole?: true }
@@ -42,7 +38,6 @@ export type RootListView =
     readonly rootConsole?: true;
   };
 
-/** The host console re-reads its list this often while the tab is visible. */
 export const CONSOLE_LIST_INTERVAL_MS = 5_000;
 
 export interface PageVisibility {
@@ -139,7 +134,6 @@ export interface ConsoleListReaderDeps {
   readonly onReply: (payload: unknown) => void;
 }
 
-/** The host console's reader: the root page's own list, read more often than the switcher's. */
 export function startConsoleListReader(deps: ConsoleListReaderDeps): Reader {
   return startListReader(deps, CONSOLE_LIST_INTERVAL_MS, deps.onReply);
 }

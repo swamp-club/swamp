@@ -26,7 +26,6 @@ const WORKSPACES_SEGMENT = "workspaces";
 // the rule parseWorkspaceName applies on the server
 const WORKSPACE_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
-/** Each repo view's title, as its panel on the console names it. */
 const VIEW_TITLES: Readonly<Record<View, string>> = {
   overview: "Dashboard",
   workflows: "Workflows",
@@ -55,7 +54,6 @@ export type ConsoleRoute =
     readonly rest: string;
   };
 
-/** The host console replaces the dashboard only on a gated host's root page. */
 export function rendersHostConsole(page: {
   area: "apps" | "dashboard";
   hostRoot: boolean;
@@ -99,7 +97,6 @@ export function consolePath(selected: string | null): string {
     : `${BASE}/${WORKSPACES_SEGMENT}/${encodeURIComponent(selected)}`;
 }
 
-/** The same repo view, in the named workspace. */
 export function workspaceViewHref(name: string, rest: string): string {
   return `${dashboardBaseFor(name)}${rest === "" ? "/" : rest}`;
 }

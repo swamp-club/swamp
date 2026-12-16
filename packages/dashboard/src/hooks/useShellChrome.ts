@@ -41,10 +41,7 @@ export interface ShellChrome {
   appClass: string;
 }
 
-/**
- * The sidebar's drawer and collapse state, and Escape: it closes the mobile
- * drawer first, then leaves the open detail.
- */
+/** Escape closes the mobile drawer first, then leaves the open detail. */
 export function useShellChrome(
   { hasDetail, onLeaveDetail }: {
     hasDetail: boolean;

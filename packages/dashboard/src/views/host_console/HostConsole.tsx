@@ -106,7 +106,6 @@ function useSelectedCreator(
   return answer !== null && answer.name === selected ? answer.creator : null;
 }
 
-/** The root page of a gated serve host: its workspaces, not a repo. */
 export function HostConsole({ onLogout }: { onLogout: () => void }) {
   const { request, authMode, local, hostRoot } = useSwamp();
   const { route, select } = useConsoleRoute();
@@ -143,7 +142,7 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
     [read],
   );
 
-  // a failed read keeps the last known whose, so it neither hides the creator nor asks again
+  // a failed read keeps the last known whose, so the creator is not fetched again
   const lastListed = read.kind === "read" ? read.lastListed : null;
   const whose = lastListed?.find((w) => w.name === selected)?.whose ?? null;
   const creator = useSelectedCreator(selected, whose);

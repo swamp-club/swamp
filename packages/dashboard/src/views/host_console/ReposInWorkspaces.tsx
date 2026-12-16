@@ -26,7 +26,6 @@ import {
 import { workspaceViewHref } from "../../client/console_route.ts";
 import { EmptyState } from "../../components/EmptyState.tsx";
 
-/** A link to a repo view on the root: the view lives in each workspace instead. */
 export function ReposInWorkspaces(
   { title, rest, workspaces }: {
     title: string;

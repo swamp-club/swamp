@@ -29,7 +29,6 @@ import {
 import { WorkspaceDetails } from "./WorkspaceDetails.tsx";
 import { WorkspaceTable } from "./WorkspaceTable.tsx";
 
-/** What the Workspaces view shows, given the list as last read. */
 export function WorkspacesView(
   {
     list,

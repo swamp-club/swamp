@@ -104,11 +104,7 @@ function dataOf(payload: unknown): unknown {
   return (payload as { data?: unknown } | null | undefined)?.data;
 }
 
-/**
- * Reads a `workspace.list` reply into the console's rows, by name. Null for a
- * reply it cannot read; an entry without a name is dropped, and a field it
- * cannot read is null.
- */
+/** Sorted by name; an entry without a name is dropped, and a field it cannot read is null. */
 export function parseConsoleWorkspaceList(
   payload: unknown,
 ): ConsoleWorkspace[] | null {
@@ -124,7 +120,6 @@ export function parseConsoleWorkspaceList(
   return listed;
 }
 
-/** Reads a `workspace.get` reply; null for one it cannot read. */
 export function parseConsoleWorkspaceDetail(
   payload: unknown,
 ): ConsoleWorkspaceDetail | null {

@@ -21,7 +21,6 @@ import type { RefObject } from "react";
 import { Logo } from "./Logo.tsx";
 import { SIDEBAR_ID } from "./Sidebar.tsx";
 
-/** The bar that opens the sidebar drawer on a narrow screen. */
 export function MobileTopbar(
   { drawerOpen, onOpen, buttonRef }: {
     drawerOpen: boolean;
