@@ -731,22 +731,26 @@ Deno.test("workspace router: a path outside /w/ answers 404 when there is no roo
   }, { root: false });
 });
 
-Deno.test("workspace router: a running workspace with nothing on its port answers 502 naming no internals", async () => {
+Deno.test("workspace router: a running workspace whose port drops the connection answers 502 naming no internals", async () => {
+  // held for the whole test: a freed port could be bound by a parallel test
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  const deadPort = (listener.addr as Deno.NetAddr).port;
-  listener.close();
+  const accepting = (async () => {
+    for await (const conn of listener) conn.close();
+  })();
   const router = startRouter({
-    workspace: () => ({ kind: "running", port: deadPort }),
+    workspace: () => ({ kind: "running", port: listener.addr.port }),
     root: () => undefined,
   });
   try {
     const reply = await fetch(`http://127.0.0.1:${router.port}/w/gone/api`);
     assertEquals(reply.status, 502);
-    const body = await reply.text();
-    assert(!body.includes(String(deadPort)), body);
-    assert(!body.toLowerCase().includes("econnrefused"), body);
+    assertEquals(await reply.json(), {
+      error: "The workspace could not be reached.",
+    });
   } finally {
     await router.shutdown();
+    listener.close();
+    await accepting;
   }
 });
 
