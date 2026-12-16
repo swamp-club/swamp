@@ -496,7 +496,24 @@ Deno.test("startRootWorkspaceReader: a console root's sign-in view is marked too
   plain.reader.stop();
 });
 
-Deno.test("startConsoleListReader: a tick while a read is still out sends no second read, so an older reply never lands after a newer one", async () => {
+Deno.test("startConsoleListReader: a read that never answers does not stop the next tick from reading", () => {
+  const timers = fakeTimers();
+  let reads = 0;
+  const reader = startConsoleListReader({
+    read: () => {
+      reads++;
+      return new Promise(() => {});
+    },
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: () => {},
+  });
+  for (let tick = 0; tick < 10; tick++) timers.fire();
+  assertEquals(reads, 11);
+  reader.stop();
+});
+
+Deno.test("startConsoleListReader: a reply older than one already shown is dropped", async () => {
   const timers = fakeTimers();
   const replies: unknown[] = [];
   const answers: Array<(value: unknown) => void> = [];
@@ -506,12 +523,14 @@ Deno.test("startConsoleListReader: a tick while a read is still out sends no sec
     visibility: fakeVisibility().api,
     onReply: (payload) => replies.push(payload),
   });
-  assertEquals(answers.length, 1);
-  timers.fire();
-  assertEquals(answers.length, 1);
-  answers[0](LISTED);
-  await waitFor(() => replies.length === 1, "replies.length === 1");
   timers.fire();
   assertEquals(answers.length, 2);
+  const newer = { data: { workspaces: [{ name: "newer" }] } };
+  answers[1](newer);
+  await waitFor(() => replies.length === 1, "replies.length === 1");
+  answers[0](LISTED);
+  await Promise.resolve();
+  await Promise.resolve();
+  assertEquals(replies, [newer]);
   reader.stop();
 });

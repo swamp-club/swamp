@@ -218,11 +218,12 @@ All are small and additive. None of them touch an ungated host.
 The switcher reads `workspace.list` every 30 s (`HOST_LIST_INTERVAL_MS`), which
 is too slow for a console. While the tab is visible, the console reads it every
 5 s (`CONSOLE_LIST_INTERVAL_MS`), and the switcher on the console shows that
-list rather than reading its own. A read waits for the one before it, so an
-older reply never replaces a newer one. After one of its own actions it reads
-every 1 s until the state settles, or until 120 s pass, the host's ready
-deadline (`DEFAULT_READY_TIMEOUT_MS` in `src/serve/host/supervisor.ts`). A
-pushed `workspace.watch` stream can come later if polling proves heavy.
+list rather than reading its own. Every tick reads, since a read may never be
+answered, and a reply older than one already shown is dropped. After one of its
+own actions it reads every 1 s until the state settles, or until 120 s pass,
+the host's ready deadline (`DEFAULT_READY_TIMEOUT_MS` in
+`src/serve/host/supervisor.ts`). A pushed `workspace.watch` stream can come
+later if polling proves heavy.
 
 ## Why
 

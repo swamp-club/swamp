@@ -154,23 +154,22 @@ function startListReader(
   onReply: (payload: unknown) => void,
 ): Reader {
   let stopped = false;
-  // one read at a time, so a slow reply never lands after a newer one
-  let reading = false;
+  // a read may never settle, so every tick reads; a reply older than one shown is dropped
+  let sent = 0;
+  let shown = 0;
+  const settle = (seq: number, payload: unknown) => {
+    if (stopped || seq < shown) return;
+    shown = seq;
+    onReply(payload);
+  };
   const ticker = visibleTicker(
     deps.timers,
     deps.visibility,
     () => {
-      if (reading) return;
-      reading = true;
+      const seq = ++sent;
       deps.read().then(
-        (payload) => {
-          reading = false;
-          if (!stopped) onReply(payload ?? null);
-        },
-        () => {
-          reading = false;
-          if (!stopped) onReply(null);
-        },
+        (payload) => settle(seq, payload ?? null),
+        () => settle(seq, null),
       );
     },
     undefined,
