@@ -48,7 +48,7 @@ export type TimerFireOutcome =
     kind: "failed";
     errorCode: string;
     runId?: string;
-    /** failed before its method executed, so the method did nothing */
+    /** the method did nothing, so the firing may be tried again */
     beforeExecuting?: true;
   }
   | { kind: "skipped"; reason: TimerSkipReason }
@@ -76,9 +76,8 @@ export interface LifecycleTimerServiceDeps {
 
 /**
  * fires due lifecycle timers on the leading serve, one at a time; a firing
- * whose method executed and failed is never retried, here or by another
- * serve, since its claim is kept while its anchor is the behavior's latest
- * record; one that failed before executing is retried a bounded number of times
+ * that executed and failed is never retried, one that failed before executing
+ * is retried a bounded number of times
  */
 export class LifecycleTimerService {
   #ticks = 0;
@@ -286,7 +285,7 @@ export class LifecycleTimerService {
     await this.deps.index.refresh(due.entry.behavior);
   }
 
-  /** the wait before the next attempt, or undefined once attempts are spent */
+  /** undefined once every attempt is spent */
   #nextSetupRetry(key: string, now: Date): number | undefined {
     const count = (this.#setupFailures.get(key)?.count ?? 0) + 1;
     const delay = LIFECYCLE_TIMER_SETUP_RETRY_DELAYS_MS[count - 1];
