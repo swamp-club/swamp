@@ -877,6 +877,22 @@ const workflowRunRows: Row[] = [
   },
   {
     repo: "WorkflowRun",
+    method: "deleteByIds",
+    prepare: async (h) => {
+      const workflow = makeWorkflow(crypto.randomUUID(), "probe");
+      const run = makeTerminalRun(workflow);
+      await h.ctx.workflowRunRepo.save(workflow.id, run);
+      await h.ctx.workflowRunRepo.save(workflow.id, makeTerminalRun(workflow));
+      return async () => {
+        assertEquals(
+          await h.ctx.workflowRunRepo.deleteByIds(workflow.id, [run.id]),
+          [run.id],
+        );
+      };
+    },
+  },
+  {
+    repo: "WorkflowRun",
     method: "deleteOlderThan(terminal)",
     prepare: async (h) => {
       const workflow = makeWorkflow(crypto.randomUUID(), "probe");

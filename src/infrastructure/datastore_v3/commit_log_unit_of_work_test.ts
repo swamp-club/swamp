@@ -2248,3 +2248,52 @@ Deno.test("createCommitLogUnitOfWork: a retry that drops every op of a removed v
     ["tombstone", "tombstone"],
   );
 });
+
+Deno.test("createCommitLogUnitOfWork: a sink that cannot batch commits G partitions with work linear in G, one append each", async () => {
+  const sink = new MemorySink();
+  const uow = createCommitLogUnitOfWork(
+    contextHook(),
+    unitOptions(sink, memory()),
+  );
+  const count = 600;
+  const partitions: PartitionKey[] = [];
+  for (let i = 0; i < count; i++) {
+    const name = `deploy-${i}`;
+    const partition = partitionOf({
+      kind: "config",
+      definitionKind: "workflow",
+      name,
+    });
+    partitions.push(partition);
+    await uow.stageOp({
+      partition,
+      op: tombstoneOp({
+        intent: createIntent({
+          kind: "definition.delete",
+          definition: { kind: "workflow", name },
+        }),
+        key: dataKey(name, 1),
+      }),
+    });
+  }
+  const prototype = Object.getPrototypeOf(partitions[0]) as {
+    equals: (other: PartitionKey) => boolean;
+  };
+  const equals = prototype.equals;
+  let compared = 0;
+  prototype.equals = function (this: PartitionKey, other: PartitionKey) {
+    compared++;
+    return equals.call(this, other);
+  };
+  try {
+    await uow.commit();
+  } finally {
+    prototype.equals = equals;
+  }
+  assertEquals(
+    sink.appendCalls,
+    partitions.map((partition) => partition.toString()),
+  );
+  // the quadratic scans it replaced made about count cubed / 6 comparisons
+  assert(compared <= 10 * count, `${compared} partition comparisons`);
+});

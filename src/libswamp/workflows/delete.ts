@@ -63,6 +63,7 @@ export interface WorkflowDeleteData {
 
 export type WorkflowDeleteEvent =
   | { kind: "deleting" }
+  | { kind: "runs_deleted"; deleted: number; total: number }
   | { kind: "completed"; data: WorkflowDeleteData }
   | { kind: "error"; error: SwampError };
 
@@ -83,7 +84,12 @@ export interface WorkflowDeleteInput {
    * span as `auth.principal.id` and is never used to authorize the delete.
    */
   principalId?: string;
+  /** checked between run batches; an abort keeps the workflow */
+  signal?: AbortSignal;
 }
+
+/** the runs one batch removes, each its own v3 partition and commit */
+export const WORKFLOW_DELETE_RUN_BATCH = 50;
 
 export interface WorkflowDeleteDeps {
   findById: (id: WorkflowId) => Promise<Workflow | null>;
@@ -92,6 +98,10 @@ export interface WorkflowDeleteDeps {
   pathExists: (path: string) => Promise<boolean>;
   countRuns: (workflowId: WorkflowId) => Promise<number>;
   deleteRuns: (workflowId: WorkflowId) => Promise<number>;
+  deleteRunsByIds: (
+    workflowId: WorkflowId,
+    runIds: readonly string[],
+  ) => Promise<string[]>;
   listRunIds: (workflowId: WorkflowId) => Promise<string[]>;
   deleteRunSnapshots: (runIds: readonly string[]) => Promise<void>;
   /**
@@ -103,8 +113,20 @@ export interface WorkflowDeleteDeps {
     runIds: readonly string[],
     workflowId: WorkflowId,
   ) => Promise<void>;
+  /**
+   * Removes the signal wait records and continuation claims of the given
+   * runs only, leaving the workflow's key records. Absent where neither
+   * store exists.
+   */
+  deleteRunWaitRecords?: (runIds: readonly string[]) => Promise<void>;
   deleteEvaluated: (workflowId: WorkflowId) => Promise<void>;
   deleteWorkflow: (workflowId: WorkflowId, name?: string) => Promise<void>;
+  /**
+   * Runs one batch of the delete; each batch commits before the next starts.
+   * Absent, a batch runs inline in the caller's unit of work.
+   */
+  runBatch?: <T>(fn: () => Promise<T>) => Promise<T>;
+  batchSize?: number;
 }
 
 export function createWorkflowDeleteDeps(
@@ -156,6 +178,19 @@ export function createWorkflowDeleteDeps(
       workflowRunRepo.deleteAllByWorkflowId(workflowId),
     listRunIds: (workflowId) =>
       workflowRunRepo.listRunIdsForWorkflow(workflowId),
+    deleteRunsByIds: (workflowId, runIds) =>
+      workflowRunRepo.deleteByIds(workflowId, runIds),
+    deleteRunWaitRecords: signalWaits?.supported || continuationClaims
+      ? async (runIds) => {
+        if (signalWaits?.supported) {
+          await removeWaitRecordsOfRuns(signalWaits.store, new Set(runIds));
+        }
+        await removeClaimsOfRuns(
+          continuationClaims,
+          runIds.filter((runId) => isSinglePathSegment(runId)),
+        );
+      }
+      : undefined,
     deleteWaitRecords: signalWaits?.supported || continuationClaims
       ? async (runIds, workflowId) => {
         if (signalWaits?.supported) {
@@ -234,7 +269,7 @@ export async function* workflowDelete(
   deps: WorkflowDeleteDeps,
   input: WorkflowDeleteInput,
 ): AsyncIterable<WorkflowDeleteEvent> {
-  yield* withUnitOfWork(ctx, () =>
+  const run = (): AsyncIterable<WorkflowDeleteEvent> =>
     withGeneratorSpan(
       "swamp.workflow.delete",
       {
@@ -243,7 +278,7 @@ export async function* workflowDelete(
           ? { "auth.principal.id": input.principalId }
           : {}),
       },
-      (async function* () {
+      (async function* (): AsyncGenerator<WorkflowDeleteEvent> {
         yield { kind: "deleting" };
 
         const workflow = await findWorkflow(deps, input);
@@ -260,39 +295,87 @@ export async function* workflowDelete(
         });
 
         const workflowPath = deps.getPath(workflow.id);
+        const runBatch = deps.runBatch ?? (<T>(fn: () => Promise<T>) => fn());
+        const batchSize = deps.batchSize ?? WORKFLOW_DELETE_RUN_BATCH;
 
-        // Collect the run IDs (from the run filenames) before the runs are
-        // deleted; the snapshots go after the runs, so a failed run delete
-        // never leaves surviving runs without their snapshots.
+        // The definition outlives its runs: the runs go a batch at a time,
+        // each committed before the next, and the definition only after them,
+        // so a delete that stops part way leaves a workflow that still works.
+        // every record must load before any is removed: a record that does
+        // not fails the delete with nothing deleted
+        await deps.countRuns(workflow.id);
         const runIds = await deps.listRunIds(workflow.id);
-
-        ctx.logger.debug`Deleting workflow runs`;
-        const runsDeleted = await deps.deleteRuns(workflow.id);
-
-        ctx.logger.debug`Deleting run snapshots`;
-        await deps.deleteRunSnapshots(runIds);
-
-        // After the runs, like the snapshots: records a failure leaves
-        // behind are swept later, and no run is left without its records.
-        if (deps.deleteWaitRecords) {
-          ctx.logger.debug`Deleting signal wait records`;
-          // The runs are gone by now. A store that cannot be reached must
-          // not leave the workflow half deleted, so the delete goes on.
-          try {
-            await deps.deleteWaitRecords(runIds, workflow.id);
-          } catch (error) {
-            ctx.logger
-              .warn`Could not remove the signal wait records and continuation claims of the deleted runs: ${
-              error instanceof Error ? error.message : String(error)
-            }`;
+        const total = runIds.length;
+        let runsDeleted = 0;
+        for (let start = 0; start < total; start += batchSize) {
+          if (input.signal?.aborted) {
+            yield {
+              kind: "error",
+              error: incomplete(workflow.name, runsDeleted, total),
+            };
+            return;
           }
+          const batch = runIds.slice(start, start + batchSize);
+          try {
+            runsDeleted += await runBatch(async () => {
+              const removed = await deps.deleteRunsByIds(workflow.id, batch);
+              await deps.deleteRunSnapshots(removed);
+              if (deps.deleteRunWaitRecords) {
+                await removeRecordsQuietly(
+                  ctx,
+                  () => deps.deleteRunWaitRecords!(removed),
+                );
+              }
+              return removed.length;
+            });
+          } catch (error) {
+            yield {
+              kind: "error",
+              error: incomplete(workflow.name, runsDeleted, total, error),
+            };
+            return;
+          }
+          yield { kind: "runs_deleted", deleted: runsDeleted, total };
+        }
+        if (input.signal?.aborted) {
+          yield {
+            kind: "error",
+            error: incomplete(workflow.name, runsDeleted, total),
+          };
+          return;
         }
 
-        ctx.logger.debug`Deleting evaluated workflow`;
-        await deps.deleteEvaluated(workflow.id);
-
-        ctx.logger.debug`Deleting workflow: ${workflow.id}`;
-        await deps.deleteWorkflow(workflow.id, workflow.name);
+        try {
+          runsDeleted += await runBatch(async () => {
+            // runs started since the listing, and starts that outlived their
+            // record, go with the definition
+            const lateIds = await deps.listRunIds(workflow.id);
+            ctx.logger.debug`Deleting workflow runs`;
+            const late = await deps.deleteRuns(workflow.id);
+            ctx.logger.debug`Deleting run snapshots`;
+            await deps.deleteRunSnapshots(lateIds);
+            // After the runs, like the snapshots: records a failure leaves
+            // behind are swept later, and no run is left without its records.
+            if (deps.deleteWaitRecords) {
+              ctx.logger.debug`Deleting signal wait records`;
+              await removeRecordsQuietly(
+                ctx,
+                () => deps.deleteWaitRecords!(lateIds, workflow.id),
+              );
+            }
+            ctx.logger.debug`Deleting evaluated workflow`;
+            await deps.deleteEvaluated(workflow.id);
+            ctx.logger.debug`Deleting workflow: ${workflow.id}`;
+            await deps.deleteWorkflow(workflow.id, workflow.name);
+            return late;
+          });
+        } catch (error) {
+          yield {
+            kind: "error",
+            error: incomplete(workflow.name, runsDeleted, total, error),
+          };
+          return;
+        }
 
         yield {
           kind: "completed",
@@ -304,5 +387,44 @@ export async function* workflowDelete(
           },
         };
       })(),
-    ));
+    );
+  // with runBatch each batch is a root of its own, so no unit spans them
+  if (deps.runBatch !== undefined) {
+    yield* run();
+    return;
+  }
+  yield* withUnitOfWork(ctx, run);
+}
+
+/** a store that cannot be reached must not leave the workflow half deleted */
+async function removeRecordsQuietly(
+  ctx: LibSwampContext,
+  remove: () => Promise<void>,
+): Promise<void> {
+  try {
+    await remove();
+  } catch (error) {
+    ctx.logger
+      .warn`Could not remove the signal wait records and continuation claims of the deleted runs: ${
+      error instanceof Error ? error.message : String(error)
+    }`;
+  }
+}
+
+function incomplete(
+  name: string,
+  deleted: number,
+  total: number,
+  cause?: unknown,
+): SwampError {
+  const reason = cause === undefined
+    ? "it was cancelled"
+    : `it failed: ${cause instanceof Error ? cause.message : String(cause)}`;
+  return {
+    code: "workflow_delete_incomplete",
+    message:
+      `Deleting workflow '${name}' stopped after ${deleted} of ${total} runs, because ${reason}. ` +
+      `The workflow and its remaining runs are kept; run the command again to finish the delete.`,
+    ...(cause instanceof Error ? { cause } : {}),
+  };
 }

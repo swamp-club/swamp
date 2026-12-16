@@ -1728,38 +1728,17 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
               const data = parseYaml(content) as WorkflowRunData | null;
               if (!data) {
                 if (limitReached()) break scan;
-                let fileBytes = stat.size ?? 0;
-                if (!options?.dryRun) {
-                  await withChangeSignalled(
-                    this.markDirty,
-                    {
-                      kind: "remove",
-                      path: yamlPath,
-                    },
-                    { typed: true },
-                    async () => {
-                      try {
-                        await Deno.remove(yamlPath);
-                      } catch (error) {
-                        if (!(error instanceof Deno.errors.NotFound)) {
-                          throw error;
-                        }
-                      }
-                    },
-                  );
-                }
-                fileBytes += await this.removeRunLogs(
-                  workflowId,
-                  yamlPath,
-                  options?.dryRun ?? false,
-                  localLogDirs,
-                );
                 const fileRunId = runIdFromFileName(fileEntry.name);
-                if (!options?.dryRun) {
-                  await cleanupEmptyParentDirs(yamlPath, this.baseDir);
-                  noteRemoved(dir, workflowId, fileRunId);
-                  await this.stageRunRemoval(workflowId, fileRunId, dir);
-                }
+                const fileBytes = (stat.size ?? 0) +
+                  await this.removeRunFile(
+                    workflowId,
+                    dir,
+                    yamlPath,
+                    fileRunId,
+                    options?.dryRun ?? false,
+                    localLogDirs,
+                  );
+                if (!options?.dryRun) noteRemoved(dir, workflowId, fileRunId);
                 deleted++;
                 bytesReclaimed += fileBytes;
                 if (isSinglePathSegment(fileRunId)) {
@@ -1785,39 +1764,20 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
               if (await keepForChild(data)) continue;
               if (limitReached()) break scan;
 
-              let fileBytes = stat.size ?? 0;
-              if (!options?.dryRun) {
-                await withChangeSignalled(
-                  this.markDirty,
-                  {
-                    kind: "remove",
-                    path: yamlPath,
-                  },
-                  { typed: true },
-                  async () => {
-                    try {
-                      await Deno.remove(yamlPath);
-                    } catch (error) {
-                      if (!(error instanceof Deno.errors.NotFound)) throw error;
-                    }
-                  },
-                );
-              }
-              fileBytes += await this.removeRunLogs(
-                workflowId,
-                yamlPath,
-                options?.dryRun ?? false,
-                localLogDirs,
-              );
               // report the id of the file actually deleted (its name, as save()
               // writes it), not the body's id, which could name a live run;
               // only a single safe path segment may name a snapshot directory
               const runId = runIdFromFileName(fileEntry.name);
-              if (!options?.dryRun) {
-                await cleanupEmptyParentDirs(yamlPath, this.baseDir);
-                noteRemoved(dir, workflowId, runId);
-                await this.stageRunRemoval(workflowId, runId, dir);
-              }
+              const fileBytes = (stat.size ?? 0) +
+                await this.removeRunFile(
+                  workflowId,
+                  dir,
+                  yamlPath,
+                  runId,
+                  options?.dryRun ?? false,
+                  localLogDirs,
+                );
+              if (!options?.dryRun) noteRemoved(dir, workflowId, runId);
 
               deleted++;
               bytesReclaimed += fileBytes;
@@ -1865,6 +1825,80 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     }
 
     return { deleted, bytesReclaimed, deletedRunIds, more };
+  }
+
+  async deleteByIds(
+    workflowId: WorkflowId,
+    runIds: readonly string[],
+  ): Promise<string[]> {
+    const dir = this.getRunsDir(workflowId);
+    const localLogDirs = new Map<string, string>();
+    const removed: string[] = [];
+    for (const runId of runIds) {
+      if (!isSinglePathSegment(runId)) continue;
+      const yamlPath = join(dir, `workflow-run-${runId}.yaml`);
+      try {
+        await Deno.lstat(yamlPath);
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) continue;
+        throw error;
+      }
+      await this.removeRunFile(
+        workflowId,
+        dir,
+        yamlPath,
+        runId,
+        false,
+        localLogDirs,
+      );
+      removed.push(runId);
+    }
+    if (removed.length > 0) {
+      if (resolve(dir) !== resolve(this.getLocalIndexDir(workflowId))) {
+        await deleteRunIndex(dir);
+      }
+      await this.dropRemovedIndexEntries(workflowId, dir, removed);
+    }
+    for (const logPath of localLogDirs.values()) {
+      await cleanupEmptyParentDirs(logPath, this.getLocalRunsDir());
+    }
+    return removed;
+  }
+
+  /** removes one run's record, logs and starts, and stages its tombstones */
+  private async removeRunFile(
+    workflowId: WorkflowId,
+    dir: string,
+    yamlPath: string,
+    runId: string,
+    dryRun: boolean,
+    localLogDirs: Map<string, string>,
+  ): Promise<number> {
+    if (!dryRun) {
+      await withChangeSignalled(
+        this.markDirty,
+        { kind: "remove", path: yamlPath },
+        { typed: true },
+        async () => {
+          try {
+            await Deno.remove(yamlPath);
+          } catch (error) {
+            if (!(error instanceof Deno.errors.NotFound)) throw error;
+          }
+        },
+      );
+    }
+    const logBytes = await this.removeRunLogs(
+      workflowId,
+      yamlPath,
+      dryRun,
+      localLogDirs,
+    );
+    if (!dryRun) {
+      await cleanupEmptyParentDirs(yamlPath, this.baseDir);
+      await this.stageRunRemoval(workflowId, runId, dir);
+    }
+    return logBytes;
   }
 
   /**

@@ -226,7 +226,7 @@ handles `.swamp/data/` (versioned data with lifetime/version policies).
   workflow-run retention and one hour (`MIN_ORPHAN_SNAPSHOT_AGE_MS`); the age
   guard exists because the snapshot is written before the run record's first
   save. `swamp workflow delete` removes the snapshots of the runs it deletes,
-  after the runs. Run IDs always come from the `workflow-run-{run-id}.yaml`
+  after the runs, a batch of runs at a time, and the definition last. Run IDs always come from the `workflow-run-{run-id}.yaml`
   filenames, never from a record's body, and must be a single path segment.
   Orphan detection compares against the run records in the same datastore, so
   `workflow-runs` and `workflows-evaluated` must resolve to the same datastore

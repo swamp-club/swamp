@@ -281,6 +281,11 @@ Delete a workflow and all its run history.
 swamp workflow delete my-workflow --json
 ```
 
+Runs are deleted in batches, and the definition only after every run is gone.
+Log mode prints progress per batch (`Deleted 50 of 1100 runs`). A delete that is
+cancelled or fails part way, including a `--server` request that times out,
+keeps the workflow and its remaining runs; run the same command again to finish.
+
 **Output shape:**
 
 ```json

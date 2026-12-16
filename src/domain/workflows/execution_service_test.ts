@@ -331,6 +331,13 @@ class InMemoryWorkflowRunRepository implements WorkflowRunRepository {
     return Promise.resolve(count);
   }
 
+  deleteByIds(
+    _workflowId: WorkflowId,
+    _runIds: readonly string[],
+  ): Promise<string[]> {
+    return Promise.resolve([]);
+  }
+
   deleteOlderThan(
     _cutoff: Date,
     _options?: { dryRun?: boolean },
@@ -5163,6 +5170,13 @@ class TrackingRunRepository implements WorkflowRunRepository {
 
   deleteAllByWorkflowId(workflowId: WorkflowId): Promise<number> {
     return this.inner.deleteAllByWorkflowId(workflowId);
+  }
+
+  deleteByIds(
+    workflowId: WorkflowId,
+    runIds: readonly string[],
+  ): Promise<string[]> {
+    return this.inner.deleteByIds(workflowId, runIds);
   }
 
   deleteOlderThan(

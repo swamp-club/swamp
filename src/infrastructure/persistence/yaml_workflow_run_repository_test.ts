@@ -6981,3 +6981,49 @@ Deno.test("YamlWorkflowRunRepository.deleteOlderThan: a scoped call leaves anoth
     await assertRejects(() => Deno.stat(orphanLog), Deno.errors.NotFound);
   });
 });
+
+Deno.test("YamlWorkflowRunRepository.deleteByIds removes only the named runs and skips ids with no record", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const runs = [];
+    for (let i = 0; i < 3; i++) {
+      const run = WorkflowRun.create(workflow);
+      run.start();
+      await repo.save(workflow.id, run);
+      runs.push(run);
+    }
+    const missing = crypto.randomUUID();
+
+    const removed = await repo.deleteByIds(workflow.id, [
+      runs[0].id,
+      missing,
+      "../escape",
+      runs[2].id,
+    ]);
+
+    assertEquals(removed, [runs[0].id, runs[2].id]);
+    const left = await repo.findAllByWorkflowId(workflow.id);
+    assertEquals(left.map((run) => run.id), [runs[1].id]);
+  });
+});
+
+Deno.test("runIndexSnapshot: deleteByIds drops the removed runs and keeps the rest", async () => {
+  await withTempDir(async (dir) => {
+    const repo = keepingRepo(dir);
+    const workflow = createTestWorkflow();
+    const kept = WorkflowRun.create(workflow);
+    kept.start();
+    await repo.save(workflow.id, kept);
+    const gone = WorkflowRun.create(workflow);
+    gone.start();
+    await repo.save(workflow.id, gone);
+    await settleRunIndex(dir, workflow.id);
+    assertEquals((await repo.runIndexSnapshot(workflow.id)).size, 2);
+
+    await repo.deleteByIds(workflow.id, [gone.id]);
+
+    const snapshot = await repo.runIndexSnapshot(workflow.id);
+    assertEquals(snapshot.runs.map((r) => r.summary.id), [kept.id]);
+  });
+});

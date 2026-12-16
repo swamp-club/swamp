@@ -2590,7 +2590,7 @@ function deliver(
       return undefined;
     }
   } else {
-    if (held !== undefined) {
+    if (held !== undefined && !STREAMED_PARTS.has(message.type)) {
       held.replies.push(message);
       return undefined;
     }
@@ -2711,6 +2711,9 @@ interface HeldReplies {
 }
 
 const heldReplies = new WeakMap<WebSocket, Map<string, HeldReplies>>();
+
+/** progress parts stream past the hold; only the final reply waits for it */
+const STREAMED_PARTS: ReadonlySet<string> = new Set(["workflow.delete.part"]);
 
 const answeredByError = new WeakMap<WebSocket, Set<string>>();
 

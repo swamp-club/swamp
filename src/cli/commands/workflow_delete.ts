@@ -50,7 +50,10 @@ import {
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { WorkflowDeleteResponse } from "../../serve/protocol.ts";
-import { WorkflowDeleteReplySchema } from "../../serve/reply_schemas.ts";
+import {
+  WorkflowDeletePartSchema,
+  WorkflowDeleteReplySchema,
+} from "../../serve/reply_schemas.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -83,16 +86,29 @@ export const workflowDeleteCommand = withRemoteOptions(
         server,
         options,
       );
+      const renderer = createWorkflowDeleteRenderer(cliCtx.outputMode);
+      const handlers = renderer.handlers();
       const response = await requestServerResponse<WorkflowDeleteResponse>(
-        { server, token },
+        {
+          server,
+          token,
+          onPart: (part) => {
+            const progress = WorkflowDeletePartSchema.safeParse(part);
+            if (!progress.success) return;
+            handlers.runs_deleted({
+              kind: "runs_deleted",
+              deleted: progress.data.deleted,
+              total: progress.data.total,
+            });
+          },
+        },
         {
           type: "workflow.delete",
           payload: { workflowIdOrName },
         },
         WorkflowDeleteReplySchema,
       );
-      const renderer = createWorkflowDeleteRenderer(cliCtx.outputMode);
-      renderer.handlers().completed({
+      handlers.completed({
         kind: "completed",
         data: response.data as unknown as WorkflowDeleteData,
       });
