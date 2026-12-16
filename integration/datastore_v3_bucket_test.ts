@@ -37,6 +37,7 @@ import {
   type InMemoryRemote,
 } from "../packages/testing/in_memory_remote.ts";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
+import { waitFor } from "@swamp-club/swamp-testing";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { withSpan } from "../src/infrastructure/tracing/tracer.ts";
 import {
@@ -110,6 +111,7 @@ import {
 } from "../src/infrastructure/datastore_v3/v3_datastore_binding.ts";
 import {
   closeV3Datastores,
+  confirmV3CommandReplicated,
   confirmV3Replicated,
   holdV3Writer,
   v3DatastoreConfigOf,
@@ -1261,16 +1263,35 @@ Deno.test({
   },
 });
 
-async function bridgeVerdictOf(root: string, repoDir: string) {
-  await requireInitializedRepoReadOnly({ repoDir, outputMode: "json" });
-  const { datastoreConfig } = await resolveDatastoreForRepo(repoDir);
-  const location = await v3DatastoreConfigOf(repoDir, datastoreConfig);
-  await closeV3Datastores();
-  const paths = await replicationPathsFor(
-    v3CommitsDbPath(location.path, repoDir),
-    join(root, "priv"),
-  );
-  return await readEffectiveReplicaVerification(paths);
+/**
+ * a write that syncs while it still holds the datastore and keeps it until the
+ * bridge's check has a verdict: a close stops a check still running
+ */
+async function writeUntilBridgeVerdict(root: string, repoDir: string) {
+  await requireInitializedRepo({ repoDir, outputMode: "json" });
+  try {
+    const { datastoreConfig } = await resolveDatastoreForRepo(repoDir);
+    const location = await v3DatastoreConfigOf(repoDir, datastoreConfig);
+    await commitThrough(repoDir, location, 1);
+    await flushDatastoreSync();
+    const paths = await replicationPathsFor(
+      v3CommitsDbPath(location.path, repoDir),
+      join(root, "priv"),
+    );
+    await confirmV3CommandReplicated();
+    let verdict: Awaited<ReturnType<typeof readEffectiveReplicaVerification>>;
+    await waitFor(
+      async () => {
+        verdict = await readEffectiveReplicaVerification(paths);
+        return verdict?.ok === false;
+      },
+      "the bridge's check to find the damage",
+      { timeoutMs: 30_000 },
+    );
+    return verdict;
+  } finally {
+    await closeV3Datastores();
+  }
 }
 
 for (
@@ -1307,8 +1328,7 @@ for (
             }
             break;
           }
-          await writeIn(first, 1);
-          const verdict = await bridgeVerdictOf(root, first);
+          const verdict = await writeUntilBridgeVerdict(root, first);
           assertEquals(verdict?.ok, false, JSON.stringify(verdict));
           assertStringIncludes(verdict?.error ?? "", found);
           await writeIn(first, 1);
