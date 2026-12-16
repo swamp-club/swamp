@@ -554,8 +554,11 @@ export class ModelInvocationService {
         methodName,
         initiatedBy: inheritedTagOverrides?.initiatedBy,
       });
+      let result: Awaited<
+        ReturnType<MethodExecutionService["executeWorkflow"]>
+      >;
       try {
-        const result = await this.#deps.executionService.executeWorkflow(
+        result = await this.#deps.executionService.executeWorkflow(
           childDefinition,
           modelDef,
           methodName,
@@ -566,8 +569,6 @@ export class ModelInvocationService {
             argumentProvenance,
           },
         );
-        row.complete("completed");
-        return result;
       } catch (error) {
         if (signal.aborted) {
           row.complete("cancelled", cancelCause(signal));
@@ -576,6 +577,8 @@ export class ModelInvocationService {
         }
         throw error;
       }
+      row.complete("completed");
+      return result;
     };
     if (lock === undefined) {
       try {
@@ -654,7 +657,15 @@ export class ModelInvocationService {
       complete(status, reason) {
         clearInterval(heartbeat);
         if (tracker === undefined || rowId === undefined) return;
-        tracker.complete(rowId, status, reason);
+        // the run's own outcome stands; a row left running is settled once its process is gone
+        try {
+          tracker.complete(rowId, status, reason);
+        } catch (error) {
+          logger.warn("Could not complete nested run {runId}: {error}", {
+            runId: rowId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
       },
     };
   }

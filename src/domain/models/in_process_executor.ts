@@ -330,10 +330,20 @@ export class InProcessExecutor {
     };
 
     const nestedRuns = new Set<Promise<unknown>>();
+    let callerEnded = false;
     if (this.modelInvocationService?.invoke) {
       const svc = this.modelInvocationService;
       const callerCtx = this.contextWithWriters;
       this.contextWithWriters.runModel = (options) => {
+        if (callerEnded) {
+          return Promise.resolve({
+            ok: false,
+            error: {
+              message:
+                `runModel was called after ${this.definition.name} ${this.methodName} ended; start nested runs before the method returns`,
+            },
+          });
+        }
         const nested = svc.invoke(options, callerCtx);
         const settled = () => void nestedRuns.delete(nested);
         nestedRuns.add(nested);
@@ -374,6 +384,7 @@ export class InProcessExecutor {
                 while (nestedRuns.size > 0) {
                   await Promise.allSettled(nestedRuns);
                 }
+                callerEnded = true;
               }
             },
             logs,

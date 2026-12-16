@@ -644,13 +644,14 @@ the step's `source` tag: nested data is not the step's own output. The caller's
 runtime tags and the workflow's own tags pass down with them, and nested data
 with a `workflow` or `job` lifetime expires with the caller's run. A caller's
 run ends only after every nested run it started has ended, awaited or not, so a
-nested run never outlives its caller. Each nested run that saves a record also
-has a tracker row of its own, under the process it runs in, completed with how
-it ended: when that process dies, the orphaned-run cleanup (`run doctor --fix`,
-a cancel, serve's boot) settles the nested record from its own row as it does
-any other method run, whatever became of its caller's row, and `run doctor`
-counts it. A `model cancel` that picks a nested run's row stops the process it
-runs in, so its caller stops with it.
+nested run never outlives its caller; a `runModel` call made after the caller
+ended is refused. Each nested run that saves a record also has a tracker row of
+its own, under the process it runs in, completed with how it ended: when that
+process dies, the orphaned-run cleanup (`run doctor --fix`, a cancel, serve's
+boot) settles the nested record from its own row as it does any other method
+run, whatever became of its caller's row, and `run doctor` counts it. A `model
+cancel` that picks a nested run's row stops the process it runs in, so its
+caller stops with it.
 
 ### Execution Identity
 

@@ -1838,11 +1838,12 @@ export class DefaultStepExecutor implements StepExecutor {
       const { ModelInvocationService } = await import(
         "../models/model_invocation_service.ts"
       );
+      // nested runs save their own record; the step context gets no
+      // outputRepository because the step path already saves its record, and
+      // nested rows carry the serve instance driving this workflow run
       executionService.modelInvocationService = new ModelInvocationService({
         executionService,
         nestedRunLock: this.stepLockHook,
-        // nested runs save their own record; the step's context gets no
-        // outputRepository because the step path already saves its record
         commonDeps: {
           dataRepository: unifiedDataRepo,
           definitionRepository: definitionRepo,
@@ -1852,7 +1853,6 @@ export class DefaultStepExecutor implements StepExecutor {
           createCelEnvironment: createExtensionCelEnvironment,
         },
         runTracker: allDeps.runTracker,
-        // a step runs in the process driving its workflow run, as its nested runs do
         instanceId: ctx.workflowRun?.instanceId,
         evaluationService: invocationEvaluator,
         repoDir: ctx.repoDir,

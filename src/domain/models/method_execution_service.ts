@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { StepWithdrawnError } from "../remote/remote_dispatch.ts";
+import { cancelCause } from "./cancel_cause.ts";
 import { basename } from "@std/path";
 import type { z } from "zod";
 import {
@@ -2652,6 +2653,8 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           // a step a planned restart withdrew never ran, so nothing failed
           if (error instanceof StepWithdrawnError) {
             output.markCancelled(error.message);
+          } else if (context.signal.aborted) {
+            output.markCancelled(cancelCause(context.signal) ?? "aborted");
           } else {
             // the record holds the error with every delivered value and, in a
             // typed run, every sentinel, masked

@@ -451,7 +451,6 @@ Deno.test("runModel lineage: in a custom datastore the nested record reaches the
   });
 });
 
-/** a fresh tracker in the fixture's repo, closed when fn returns */
 async function withTracker(
   fx: Fixture,
   fn: (tracker: RunTrackerStore) => Promise<void>,

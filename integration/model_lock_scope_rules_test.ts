@@ -264,7 +264,14 @@ Deno.test("every site that builds a ModelInvocationService hands nested runs an 
     const site = repoRelative(filePath);
     sites.push(site);
     const [deps = ""] = callArguments(source, call.index + call[0].length);
-    const recorded = /\boutputRepository\s*:/.test(source) &&
+    const declared = source.lastIndexOf("const commonDeps", call.index);
+    // commonDeps is written inline or, as shorthand, declared just above the call
+    const commonDeps = /\bcommonDeps\s*:/.test(deps)
+      ? deps
+      : declared === -1
+      ? ""
+      : source.slice(declared, call.index);
+    const recorded = /\boutputRepository\s*:/.test(commonDeps) &&
       /\brunTracker\s*:/.test(deps);
     if (!recorded) unrecorded.push(site);
   }

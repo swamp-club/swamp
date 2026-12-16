@@ -9834,3 +9834,35 @@ Deno.test("executeWorkflow: a lost transition is refused whatever adopt does, an
     assertEquals(versions("_lifecycle"), []);
   }
 });
+
+Deno.test(
+  "executeWorkflow: a nested run stopped by its signal saves its record cancelled, with the cause",
+  async () => {
+    const service = new DefaultMethodExecutionService();
+    const controller = new AbortController();
+    const model = createTestModel({
+      executeImpl: () => {
+        controller.abort(new Error("stopped by test"));
+        return Promise.reject(new DOMException("aborted", "AbortError"));
+      },
+    });
+    const definition = Definition.create({
+      name: "test-nested-cancel-model",
+      globalArguments: { value: "test" },
+    });
+    const { repo, saved } = createMockOutputRepo();
+    const { context } = createTestContext({
+      modelType: model.type,
+      outputRepository: repo,
+      signal: controller.signal,
+      _invocationProvenance: { triggeredBy: "model" },
+    });
+
+    await assertRejects(() =>
+      service.executeWorkflow(definition, model, "start", context)
+    );
+
+    const lastSave = saved[saved.length - 1];
+    assertEquals(lastSave.output.status, "cancelled");
+  },
+);

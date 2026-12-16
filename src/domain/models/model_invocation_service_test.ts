@@ -2311,3 +2311,20 @@ Deno.test("ModelInvocationService: a nested run's record gets a tracker row of i
     );
   }
 });
+
+Deno.test("ModelInvocationService: a tracker that cannot complete the row leaves the nested run's outcome as it was", async () => {
+  const svc = trackedRunSvc({
+    register: () => {},
+    heartbeat: () => {},
+    complete: () => {
+      throw new Error("database is locked");
+    },
+  }, (ctx) => Promise.resolve(ctx._registerNestedRun?.("out-4")));
+
+  const result = await svc.invoke(
+    { definition: "tracked-target", method: "greet" },
+    makeStubContext(),
+  );
+
+  assertEquals(result.ok, true);
+});

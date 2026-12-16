@@ -1489,8 +1489,8 @@ Deno.test("InProcessExecutor: a caller ends only after the runModel calls it did
     return result;
   });
   await returned;
-  // a macrotask lets an executor that does not wait run to its end
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  // the mocks do no I/O, so an executor that did not wait ends within these turns
+  for (let turn = 0; turn < 200; turn++) await Promise.resolve();
   events.push("released");
   releaseFirst();
 
@@ -1502,4 +1502,34 @@ Deno.test("InProcessExecutor: a caller ends only after the runModel calls it did
     "second settled",
     "executed",
   ]);
+});
+
+Deno.test("InProcessExecutor: a runModel call made after the caller ended is refused", async () => {
+  let invoked = 0;
+  let runModel: MethodContext["runModel"];
+  const executor: MethodExecutor = {
+    execute: (_definition, _method, context) => {
+      runModel = context.runModel;
+      return Promise.resolve({});
+    },
+  };
+
+  await new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    testModelDef,
+    createMockContext(),
+    "test",
+    {
+      invoke: () => {
+        invoked++;
+        return Promise.resolve({ ok: true as const, resources: [] });
+      },
+    },
+  ).execute(createMockRequest());
+  const late = await runModel!({ definition: "child", method: "test" });
+
+  assertEquals(late.ok, false);
+  assertEquals(invoked, 0);
 });
