@@ -170,9 +170,9 @@ The creator comes from `workspace.get`, which a console root answers with
 `creator` for a workspace created here. `workspace.list` never sends it: any
 authenticated principal may list, while `get` needs `read` on
 `workspace:<name>`. A refused `get` leaves the creator out. In `oauth` mode the
-creator is a subject, so `get` also sends `creatorName`, the username the root
-resolved for that subject from its own access lists, or null when it has none;
-the panel then shows the subject.
+creator is a subject, so `get` also sends `creatorName`, the username serve has
+learned for that subject from its access lists, OAuth logins or server tokens,
+or null when it has none; the panel then shows the subject.
 
 No host path, folder or raw stderr reaches the page except through the log. The
 log has its own permission ([open question 1](#open-questions)).

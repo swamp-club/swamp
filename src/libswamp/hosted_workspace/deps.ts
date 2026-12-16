@@ -272,7 +272,6 @@ export interface HostedWorkspaceSummary {
   readonly changedAt?: string | null;
 }
 
-/** one workspace as get shows it: a gated root also names who created one created here */
 export interface HostedWorkspaceDetail extends HostedWorkspaceSummary {
   /** sent by a gated host's root only; null unless a request created it and its wanted file names who */
   readonly creator?: string | null;

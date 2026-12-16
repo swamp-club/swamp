@@ -223,7 +223,7 @@ export async function handleWorkspaceList(
   });
 }
 
-// the root knows a username only for the subjects its own access lists resolved
+// null for a subject serve has not learned a username for
 function creatorNameOf(
   creator: string | null,
   ctx: ConnectionContext,
