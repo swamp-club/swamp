@@ -206,3 +206,22 @@ Deno.test("hostedWorkspaceList: a gated root says who holds each workspace, and 
     }
   }
 });
+
+Deno.test("hostedWorkspaceList: never names a creator, which only get sends", async () => {
+  await using host = await testHost();
+  const gated = host.deps({ attachedStart: true });
+  await collect(hostedWorkspaceCreate(ctx, gated, {
+    name: "edge-dns",
+    caller: ALICE,
+    access: OAUTH_ACCESS,
+  }));
+  for (const deps of [gated, host.deps()]) {
+    const events = await collect(hostedWorkspaceList(ctx, deps));
+    const last = events.at(-1);
+    assert(last?.kind === "completed");
+    assertEquals(last.data.workspaces.length, 1);
+    for (const summary of last.data.workspaces) {
+      assert(!("creator" in summary), "creator is sent");
+    }
+  }
+});

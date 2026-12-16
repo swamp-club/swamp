@@ -42,6 +42,8 @@ import {
   nextLogoutStep,
 } from "./logout_confirm.ts";
 import { PAGE_WORKSPACE } from "../client/workspace_path.ts";
+import { consolePath } from "../client/console_route.ts";
+import type { RootListView } from "../client/root_workspace_reader.ts";
 import { APPS_BASE } from "../apps/apps_routes.ts";
 import {
   type ServerVersion,
@@ -158,28 +160,11 @@ function flyoutAnchorFor(button: HTMLElement): FlyoutAnchor {
   };
 }
 
-interface SidebarProps {
-  activeView: View;
-  onNavigate: (view: View) => void;
-  health: HealthSnapshot | null;
+export type ConsoleView = "workspaces";
+
+interface SidebarChromeProps {
   /** The serve's `server.version` reply, or null when it gave none. */
   serverVersion?: ServerVersion | null;
-  approvalCount: number;
-  /**
-   * True when the viewer can read at least one agent session. The Agent
-   * sessions item shows only then; see the comment on the item.
-   */
-  agentSessionsVisible?: boolean;
-  /** True when the viewer can read a Swampify candidate set; hidden like Agent sessions. */
-  swampifyVisible?: boolean;
-  /** False once serve said it runs without an audit log. */
-  auditEnabled?: boolean;
-  /** How many apps the viewer can open, under `/apps`. */
-  appCount?: number;
-  /** True for a manager, or a reviewer who sees the catalog read-only. */
-  canReviewApps?: boolean;
-  /** Apps waiting for approval; only a manager or reviewer is told. */
-  pendingAppCount?: number;
   /**
    * True on the local dashboard: no serve behind it, so schedules and
    * webhooks are off and there is no login to leave.
@@ -205,6 +190,43 @@ interface SidebarProps {
   workspace?: string | null;
 }
 
+interface RepoNavProps {
+  activeView: View;
+  onNavigate: (view: View) => void;
+  approvalCount: number;
+  /**
+   * True when the viewer can read at least one agent session. The Agent
+   * sessions item shows only then; see the comment on the item.
+   */
+  agentSessionsVisible?: boolean;
+  /** True when the viewer can read a Swampify candidate set; hidden like Agent sessions. */
+  swampifyVisible?: boolean;
+  /** False once serve said it runs without an audit log. */
+  auditEnabled?: boolean;
+  /** How many apps the viewer can open, under `/apps`. */
+  appCount?: number;
+  /** True for a manager, or a reviewer who sees the catalog read-only. */
+  canReviewApps?: boolean;
+  /** Apps waiting for approval; only a manager or reviewer is told. */
+  pendingAppCount?: number;
+  local?: boolean;
+}
+
+interface RepoSidebarProps extends SidebarChromeProps, RepoNavProps {
+  variant?: "repo";
+  health: HealthSnapshot | null;
+}
+
+interface ConsoleSidebarProps extends SidebarChromeProps {
+  variant: "console";
+  activeView: ConsoleView;
+  onNavigate: (view: ConsoleView) => void;
+  /** the console's own read of the root's list, so the switcher reads nothing itself */
+  hostList: RootListView;
+}
+
+type SidebarProps = RepoSidebarProps | ConsoleSidebarProps;
+
 /** The switcher's name for a plain serve whose repo is not a registered workspace. */
 export const DEFAULT_WORKSPACE_NAME = "default";
 
@@ -229,35 +251,26 @@ export function workspaceSwitcherKind(
   return workspace !== null || hostRoot ? "host" : "single";
 }
 
-export function Sidebar({
-  activeView,
-  appCount = 0,
-  canReviewApps = false,
-  pendingAppCount = 0,
-  onNavigate,
-  health,
-  serverVersion = null,
-  approvalCount,
-  agentSessionsVisible = false,
-  swampifyVisible = false,
-  auditEnabled = true,
-  local = false,
-  hostRoot = false,
-  authMode = null,
-  onLogout,
-  collapsed,
-  onToggleCollapsed,
-  drawerOpen,
-  onCloseDrawer,
-  initialLogoutStep = "idle",
-  themeStorage,
-  workspace = PAGE_WORKSPACE,
-}: SidebarProps) {
+export function Sidebar(props: SidebarProps) {
+  const {
+    serverVersion = null,
+    local = false,
+    hostRoot = false,
+    authMode = null,
+    onLogout,
+    collapsed,
+    onToggleCollapsed,
+    drawerOpen,
+    onCloseDrawer,
+    initialLogoutStep = "idle",
+    themeStorage,
+    workspace = PAGE_WORKSPACE,
+  } = props;
+  const health = props.variant === "console" ? null : props.health;
   const brand = useBrandName();
   const [tooltip, setTooltip] = useState<RailTooltip | null>(null);
   const [logoutStep, setLogoutStep] = useState<LogoutStep>(initialLogoutStep);
   const [flyout, setFlyout] = useState<FlyoutAnchor | null>(null);
-  const off = operationsOff({ auditEnabled, local });
   const switcher = workspaceSwitcherKind({
     workspace,
     local,
@@ -396,9 +409,162 @@ export function Sidebar({
         />
       )}
       {!collapsed && switcher === "host" && (
-        <HostWorkspaceSwitcher current={workspace} />
+        <HostWorkspaceSwitcher
+          current={workspace}
+          listed={props.variant === "console" ? props.hostList : undefined}
+        />
       )}
 
+      {props.variant === "console"
+        ? (
+          <ConsoleNav
+            activeView={props.activeView}
+            onNavigate={props.onNavigate}
+          />
+        )
+        : <RepoNav {...props} local={local} />}
+
+      <ThemePicker />
+      <ThemeToggle storage={themeStorage} />
+
+      <div
+        ref={footerRef}
+        className="sidebar-footer"
+      >
+        {health && (
+          <>
+            <div className="sidebar-health">
+              <span
+                className={`sidebar-health-dot ${
+                  health.ready ? "is-ready" : "is-degraded"
+                }`}
+              />
+              <span className="sidebar-health-text">
+                {health.ready ? "Instance healthy" : "Degraded"}
+              </span>
+            </div>
+            <div className="sidebar-health-text sidebar-health-meta">
+              <span className="sidebar-meta-label">instance:</span>{" "}
+              {health.instanceId.slice(0, 8)}
+            </div>
+            <div className="sidebar-health-text sidebar-health-meta sidebar-meta-line">
+              <span className="sidebar-meta-label">up:</span>{" "}
+              {formatDuration(health.uptimeMs)}
+            </div>
+          </>
+        )}
+        {serverVersion && (
+          <div
+            className="sidebar-health-text sidebar-health-meta sidebar-meta-line sidebar-version"
+            title={serverVersionTitle(
+              serverVersion,
+              health?.uptimeMs ?? null,
+            )}
+          >
+            <span className="sidebar-meta-label">version:</span>{" "}
+            {serverVersion.shortVersion}
+          </div>
+        )}
+        {/* The local dashboard has no login to leave. */}
+        {showsLogout(local, authMode) && (
+          <button
+            ref={logoutButtonRef}
+            type="button"
+            className={`sidebar-logout${
+              logoutStep === "confirming" ? " confirming" : ""
+            }`}
+            onClick={(e) => {
+              setTooltip(null);
+              setFlyout(flyoutAnchorFor(e.currentTarget));
+              sendLogout("ask");
+            }}
+            aria-label="Logout"
+            aria-expanded={logoutStep === "confirming"}
+            title="Logout"
+            data-tooltip={logoutStep === "idle" ? "Logout" : undefined}
+          >
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="sidebar-logout-icon"
+            >
+              {/* A power symbol: an arrow here read as "expand sidebar". */}
+              <path d="M4.5 4.5a5 5 0 1 0 7 0M8 2v6" />
+            </svg>
+            <span className="sidebar-logout-text">Logout</span>
+          </button>
+        )}
+        {showsLogout(local, authMode) && logoutStep === "confirming" && (
+          <div
+            ref={confirmRef}
+            className="sidebar-logout-confirm"
+            role="group"
+            aria-label="Confirm logout"
+            style={flyout ?? undefined}
+            onKeyDown={(e) => {
+              if (e.key !== "Escape") return;
+              // Back out of the confirm only; the page's Escape (close the
+              // drawer, leave a detail view) must not run.
+              e.preventDefault();
+              e.stopPropagation();
+              sendLogout("keep");
+            }}
+          >
+            <span className="sidebar-logout-confirm-prompt">
+              Log out of the dashboard?
+            </span>
+            <button
+              ref={keepButtonRef}
+              type="button"
+              className="sidebar-logout-keep"
+              onClick={() => sendLogout("keep")}
+            >
+              Keep
+            </button>
+            <button
+              type="button"
+              className="sidebar-logout-confirm-button"
+              onClick={() => sendLogout("confirm")}
+            >
+              Log out
+            </button>
+          </div>
+        )}
+      </div>
+      {collapsed && tooltip && (
+        <div
+          className="rail-tooltip"
+          role="presentation"
+          style={{ top: tooltip.top, left: tooltip.left }}
+        >
+          {tooltip.label}
+        </div>
+      )}
+    </nav>
+  );
+}
+
+function RepoNav({
+  activeView,
+  appCount = 0,
+  canReviewApps = false,
+  pendingAppCount = 0,
+  onNavigate,
+  approvalCount,
+  agentSessionsVisible = false,
+  swampifyVisible = false,
+  auditEnabled = true,
+  local = false,
+}: RepoNavProps) {
+  const off = operationsOff({ auditEnabled, local });
+  return (
+    <>
       <div className="sidebar-section">
         <SectionLabel text="Overview" />
         <NavItem
@@ -542,130 +708,35 @@ export function Sidebar({
           onClick={onNavigate}
         />
       </div>
+    </>
+  );
+}
 
-      <ThemePicker />
-      <ThemeToggle storage={themeStorage} />
-
-      <div
-        ref={footerRef}
-        className="sidebar-footer"
+function ConsoleNav(
+  { activeView, onNavigate }: {
+    activeView: ConsoleView;
+    onNavigate: (view: ConsoleView) => void;
+  },
+) {
+  const active = activeView === "workspaces";
+  return (
+    <div className="sidebar-section">
+      <SectionLabel text="Host" />
+      <a
+        href={consolePath(null)}
+        className={`nav-item sidebar-nav-item${active ? " active" : ""}`}
+        aria-current={active ? "page" : undefined}
+        onClick={(e) => {
+          if (!isPlainLeftClick(e)) return;
+          e.preventDefault();
+          onNavigate("workspaces");
+        }}
       >
-        {health && (
-          <>
-            <div className="sidebar-health">
-              <span
-                className={`sidebar-health-dot ${
-                  health.ready ? "is-ready" : "is-degraded"
-                }`}
-              />
-              <span className="sidebar-health-text">
-                {health.ready ? "Instance healthy" : "Degraded"}
-              </span>
-            </div>
-            <div className="sidebar-health-text sidebar-health-meta">
-              <span className="sidebar-meta-label">instance:</span>{" "}
-              {health.instanceId.slice(0, 8)}
-            </div>
-            <div className="sidebar-health-text sidebar-health-meta sidebar-meta-line">
-              <span className="sidebar-meta-label">up:</span>{" "}
-              {formatDuration(health.uptimeMs)}
-            </div>
-          </>
-        )}
-        {serverVersion && (
-          <div
-            className="sidebar-health-text sidebar-health-meta sidebar-meta-line sidebar-version"
-            title={serverVersionTitle(
-              serverVersion,
-              health?.uptimeMs ?? null,
-            )}
-          >
-            <span className="sidebar-meta-label">version:</span>{" "}
-            {serverVersion.shortVersion}
-          </div>
-        )}
-        {/* The local dashboard has no login to leave. */}
-        {showsLogout(local, authMode) && (
-          <button
-            ref={logoutButtonRef}
-            type="button"
-            className={`sidebar-logout${
-              logoutStep === "confirming" ? " confirming" : ""
-            }`}
-            onClick={(e) => {
-              setTooltip(null);
-              setFlyout(flyoutAnchorFor(e.currentTarget));
-              sendLogout("ask");
-            }}
-            aria-label="Logout"
-            aria-expanded={logoutStep === "confirming"}
-            title="Logout"
-            data-tooltip={logoutStep === "idle" ? "Logout" : undefined}
-          >
-            <svg
-              width="12"
-              height="12"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className="sidebar-logout-icon"
-            >
-              {/* A power symbol: an arrow here read as "expand sidebar". */}
-              <path d="M4.5 4.5a5 5 0 1 0 7 0M8 2v6" />
-            </svg>
-            <span className="sidebar-logout-text">Logout</span>
-          </button>
-        )}
-        {showsLogout(local, authMode) && logoutStep === "confirming" && (
-          <div
-            ref={confirmRef}
-            className="sidebar-logout-confirm"
-            role="group"
-            aria-label="Confirm logout"
-            style={flyout ?? undefined}
-            onKeyDown={(e) => {
-              if (e.key !== "Escape") return;
-              // Back out of the confirm only; the page's Escape (close the
-              // drawer, leave a detail view) must not run.
-              e.preventDefault();
-              e.stopPropagation();
-              sendLogout("keep");
-            }}
-          >
-            <span className="sidebar-logout-confirm-prompt">
-              Log out of the dashboard?
-            </span>
-            <button
-              ref={keepButtonRef}
-              type="button"
-              className="sidebar-logout-keep"
-              onClick={() => sendLogout("keep")}
-            >
-              Keep
-            </button>
-            <button
-              type="button"
-              className="sidebar-logout-confirm-button"
-              onClick={() => sendLogout("confirm")}
-            >
-              Log out
-            </button>
-          </div>
-        )}
-      </div>
-      {collapsed && tooltip && (
-        <div
-          className="rail-tooltip"
-          role="presentation"
-          style={{ top: tooltip.top, left: tooltip.left }}
-        >
-          {tooltip.label}
-        </div>
-      )}
-    </nav>
+        {active && <span className="sidebar-nav-indicator" />}
+        <NavIcon name="workspaces" className="sidebar-nav-icon" />
+        <span className="nav-label">Workspaces</span>
+      </a>
+    </div>
   );
 }
 

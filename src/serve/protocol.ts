@@ -2277,7 +2277,12 @@ export interface WorkspaceListResponse {
 }
 
 export interface WorkspaceGetResponse {
-  data: HostedWorkspaceSummaryData;
+  data: HostedWorkspaceSummaryData & {
+    /** sent by a gated host's root only; null unless a request created it */
+    creator?: string | null;
+    /** sent with creator: the username the root knows for an oauth creator */
+    creatorName?: string | null;
+  };
 }
 
 export interface WorkspaceChangeResponse {

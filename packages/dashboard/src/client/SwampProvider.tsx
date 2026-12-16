@@ -74,6 +74,8 @@ interface SwampContextValue {
   local: boolean;
   /** this page's serve is a host's root, which answers `workspace.list` */
   hostRoot: boolean;
+  /** this page's serve is a gated host's root, whose root page is the host console */
+  hostConsole: boolean;
   /** Why a workspace page has no workspace to sign in to, or null. */
   workspaceAbsence: WorkspaceAbsence | null;
   login: (token: string) => Promise<void>;
@@ -123,6 +125,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
   );
   const [local, setLocal] = useState(false);
   const [hostRoot, setHostRoot] = useState(false);
+  const [hostConsole, setHostConsole] = useState(false);
   const [workspaceAbsence, setWorkspaceAbsence] = useState<
     WorkspaceAbsence | null
   >(null);
@@ -151,6 +154,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
     setLocal(info.local === true);
     localRef.current = info.local === true;
     setHostRoot(info.hostRoot === true);
+    setHostConsole(info.hostRoot === true && info.console === true);
   }, []);
 
   const restoreSession = useCallback(async (signal?: AbortSignal) => {
@@ -425,6 +429,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
         verificationBaseUri,
         local,
         hostRoot,
+        hostConsole,
         workspaceAbsence,
         login,
         completeLogin,

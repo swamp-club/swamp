@@ -1,0 +1,99 @@
+/* Host console: the root page of a gated serve host. */
+
+.host-console-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.host-console-layout.has-details {
+  grid-template-columns: minmax(0, 3fr) minmax(280px, 2fr);
+}
+
+@media (max-width: 900px) {
+  .host-console-layout.has-details {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.host-console-table tr.is-selected td {
+  background: var(--accent-subtle);
+}
+
+.host-console-name {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.host-console-name:hover {
+  text-decoration: underline;
+}
+
+.host-console-state {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.host-console-reason {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-details {
+  padding-bottom: 16px;
+}
+
+.host-console-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px 16px;
+  margin: 0 0 16px;
+  padding: 0 16px;
+}
+
+.host-console-facts dt {
+  color: var(--text-3);
+}
+
+.host-console-facts dd {
+  margin: 0;
+}
+
+.host-console-details .act-snippet {
+  margin: 0 16px;
+}
+
+.host-console-gone {
+  padding: 0 16px;
+  color: var(--text-3);
+}
+
+.host-console-banner {
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--warning);
+  border-radius: calc(6px * var(--radius-scale));
+  background: var(--warning-bg);
+}
+
+.host-console-empty .act-snippet,
+.host-console-repo-view .host-console-picker {
+  margin: 0 16px 16px;
+}
+
+.host-console-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+  list-style: none;
+}
+
+.host-console-picker li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}

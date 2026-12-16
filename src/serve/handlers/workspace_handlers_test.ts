@@ -28,6 +28,7 @@ import {
 } from "../../domain/access/policy_snapshot_loader.ts";
 import type { SignInCodeStore } from "../../domain/access/sign_in_code.ts";
 import type { ServeAuthConfig } from "../../domain/access/serve_auth_config.ts";
+import { HostedWorkspace } from "../../domain/serve/hosted_workspace.ts";
 import { HostedWorkspaceFileRepository } from "../../infrastructure/persistence/hosted_workspace_file_repository.ts";
 import type {
   HostedWorkspaceProvisionSpec,
@@ -107,12 +108,14 @@ interface Folder extends AsyncDisposable {
   ctx(mode?: ServeAuthConfig["mode"]): ConnectionContext;
 }
 
-async function folder(): Promise<Folder> {
+async function folder(
+  options: { console?: boolean } = {},
+): Promise<Folder> {
   const root = await Deno.makeTempDir({ prefix: "swamp-workspace-handlers-" });
   const dir = join(root, "state");
   const specs: HostedWorkspaceProvisionSpec[] = [];
   const host = hostRootWorkspaces(
-    { dir, address: "https://host.example" },
+    { dir, address: "https://host.example", console: options.console },
     {},
     () => NONE_ACCESS,
     () =>
@@ -353,6 +356,61 @@ Deno.test("handleWorkspaceGet: each request needs its own action on workspace:<n
       `${need}: ${admitted.sent[0]}`,
     );
   }
+});
+
+Deno.test("handleWorkspaceGet: on a console root, an oauth creator comes with the username the root resolved for it, if any", async () => {
+  await using f = await folder({ console: true });
+  const alice = { kind: "user" as const, id: "alice" };
+  await handleWorkspaceCreate(
+    createMockSocket(),
+    f.ctx(),
+    "r0",
+    { name: "data-y" },
+    null,
+  );
+  const repository = new HostedWorkspaceFileRepository(f.dir);
+  const created = await repository.findByName("data-y");
+  if (created.kind !== "found") throw new Error(created.kind);
+  await repository.save(HostedWorkspace.fromRecord({
+    ...created.workspace.toRecord(),
+    creator: "user:0f9c-sub",
+  }));
+  const get = async (names: Record<string, string>) => {
+    const socket = createMockSocket();
+    await handleWorkspaceGet(
+      socket,
+      { ...grantedCtx(f.ctx("oauth"), ["read"]), resolvedUserNames: names },
+      "r",
+      { name: "data-y" },
+      alice,
+    );
+    return frames(socket)[0].payload?.data;
+  };
+  const named = await get({ "0f9c-sub": "alice" });
+  assertEquals([named?.creator, named?.creatorName], [
+    "user:0f9c-sub",
+    "alice",
+  ]);
+  const unnamed = await get({});
+  assertEquals([unnamed?.creator, unnamed?.creatorName], [
+    "user:0f9c-sub",
+    null,
+  ]);
+});
+
+Deno.test("handleWorkspaceGet: a root that is not a console sends neither creator nor creatorName", async () => {
+  await using f = await folder();
+  await handleWorkspaceCreate(
+    createMockSocket(),
+    f.ctx(),
+    "r0",
+    { name: "edge-dns" },
+    null,
+  );
+  const socket = createMockSocket();
+  await handleWorkspaceGet(socket, f.ctx(), "r", { name: "edge-dns" }, null);
+  const data = frames(socket)[0].payload?.data ?? {};
+  assertEquals(["creator" in data, "creatorName" in data], [false, false]);
 });
 
 Deno.test("handleWorkspaceSignIn: a caller past their cap of unused codes is told so, and nothing more is issued", async () => {
