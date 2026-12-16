@@ -181,9 +181,7 @@ Deno.test("composeScore: spec-scoped-queries is worth 1 point, earned only when 
     { ...factorsAllEarned(), specScopedQueries: false },
     makeManifest(),
   );
-  const missing = unscoped.factors.find((f) =>
-    f.id === "spec-scoped-queries"
-  )!;
+  const missing = unscoped.factors.find((f) => f.id === "spec-scoped-queries")!;
   assertEquals([missing.earnedPoints, missing.status], [0, "missing"]);
   assertStringIncludes(missing.remediation ?? "", "specName");
   assertEquals(unscoped.allPassed, false);
