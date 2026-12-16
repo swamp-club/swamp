@@ -123,6 +123,11 @@ Deno.test("workspaceActions: enabled from allowed, with Keep running read from r
   }
   const operator = workspaceActions(ws({ whose: "operator", allowed: NONE }));
   assert(operator.buttons[0].why?.includes("root's admins"));
+  // whose unknown, or a refusal from state, blames neither the root's admins nor grants alone
+  for (const whose of [null, "host"] as const) {
+    const why = workspaceActions(ws({ whose, allowed: NONE })).buttons[0].why;
+    assert(why?.includes("refuse this right now"), why ?? "");
+  }
 });
 
 Deno.test("actionConfirmation: Keep running and a terminal's Suspend say the terminal exits; Delete needs the name; Resume asks nothing", () => {

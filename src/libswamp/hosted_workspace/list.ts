@@ -42,7 +42,7 @@ export type HostedWorkspaceListEvent =
 export async function* hostedWorkspaceList(
   ctx: LibSwampContext,
   deps: HostedWorkspaceDeps,
-  /** caller: only a gated host's root says what the caller may change */
+  /** caller is ignored unless the root is gated */
   input: { caller?: HostedWorkspaceActionCaller } = {},
 ): AsyncIterable<HostedWorkspaceListEvent> {
   yield* withGeneratorSpan(

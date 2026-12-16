@@ -280,7 +280,6 @@ export interface HostedWorkspaceAllowed {
   readonly delete: boolean;
 }
 
-/** the caller as the request handler decided it */
 export interface HostedWorkspaceActionCaller {
   readonly rootAdmin: boolean;
   /** admin on workspace:<name> */

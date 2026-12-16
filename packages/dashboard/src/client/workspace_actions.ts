@@ -56,10 +56,10 @@ function why(workspace: ConsoleWorkspace, action: WorkspaceAction): string {
   if (workspace.allowed === null) {
     return "The host did not say what you may change here.";
   }
-  if (action !== "delete" && workspace.whose !== "host") {
+  if (action !== "delete" && workspace.whose === "operator") {
     return "Only the root's admins may suspend or resume a repo the host's user registered.";
   }
-  return "Your grants on this workspace do not allow it.";
+  return "The host would refuse this right now: your grants or the workspace's state do not allow it.";
 }
 
 function button(
