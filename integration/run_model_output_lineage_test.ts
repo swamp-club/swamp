@@ -14,6 +14,8 @@
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Affero General Public License for more details.
 //
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import "../src/domain/models/models.ts";
 import { assertEquals } from "@std/assert";
@@ -63,7 +65,7 @@ interface Fixture {
   dir: string;
   repo: Repo;
   config: FilesystemDatastoreConfig;
-  /** names a fresh type for this run, registered until the fixture ends */
+  /** a fresh type name, invalidated when the fixture ends */
   type: (name: string) => ModelType;
   define: (type: ModelType, name: string) => Promise<Definition>;
 }
@@ -168,7 +170,6 @@ function assertCompleted(events: ReadonlyArray<{ kind: string }>) {
 
 const Report = z.object({ status: z.string() });
 
-/** check writes a report resource; fail throws */
 function registerTarget(type: ModelType) {
   modelRegistry.register({
     type,
@@ -200,7 +201,6 @@ function registerTarget(type: ModelType) {
   });
 }
 
-/** go calls each target in turn and passes when every result matches okay */
 function registerCaller(
   type: ModelType,
   calls: ReadonlyArray<{ definition: string; method: string; ok: boolean }>,

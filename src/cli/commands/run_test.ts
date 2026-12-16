@@ -991,3 +991,41 @@ Deno.test(
     }
   }),
 );
+
+Deno.test(
+  "diagnoseLocalRuns: a failed nested scan is reported, keeping the dead method runs counted, with and without fix",
+  withTracker(async (tracker, dir) => {
+    const outputRepo = new YamlOutputRepository(dir);
+    const parent = await saveRunningOutput(outputRepo, DEAD_PID);
+    tracker.register(trackerRow(parent.id, DEAD_PID, "model_method"));
+    const { runRepo } = runRepoOf([]);
+    const unscannable = {
+      findByIds: outputRepo.findByIds.bind(outputRepo),
+      save: outputRepo.save.bind(outputRepo),
+      findAllGlobalSince: () => Promise.reject(new Error("permission denied")),
+    };
+
+    const report = await diagnoseLocalRuns(
+      tracker,
+      runRepo,
+      workflowRepo,
+      unscannable,
+      localOwnerLiveness(),
+      false,
+    );
+    assertEquals(report.orphanedMethodRuns, 1);
+    assertEquals(report.orphanedMethodError, "permission denied");
+
+    const fixed = await diagnoseLocalRuns(
+      tracker,
+      runRepo,
+      workflowRepo,
+      unscannable,
+      localOwnerLiveness(),
+      true,
+    );
+    assertEquals(fixed.orphanedMethodReaped, 1);
+    assertEquals(fixed.orphanedMethodError, "permission denied");
+    assertEquals(tracker.findById(parent.id)?.settled, false);
+  }),
+);

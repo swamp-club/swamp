@@ -311,23 +311,29 @@ export async function diagnoseLocalRuns(
   let orphanedMethodError: string | undefined;
   try {
     if (fix) {
-      const { running, nested } = await settleDeadOwnerMethodRuns(
+      const { running, nested, nestedErrors } = await settleDeadOwnerMethodRuns(
         outputRepo,
         tracker,
         liveness,
       );
       orphanedMethods = running.length + nested.length;
+      const [nestedError] = nestedErrors;
+      if (nestedError !== undefined) {
+        orphanedMethodError = nestedError instanceof Error
+          ? nestedError.message
+          : String(nestedError);
+      }
     } else {
       const { running, done } = await findDeadOwnerMethodRuns(
         outputRepo,
         tracker,
         liveness,
       );
-      const nested = await findOrphanedNestedRuns(outputRepo, [
+      orphanedMethods = running.length;
+      orphanedMethods += (await findOrphanedNestedRuns(outputRepo, [
         ...done,
         ...running.map(({ row }) => row),
-      ]);
-      orphanedMethods = running.length + nested.length;
+      ])).length;
     }
   } catch (error) {
     orphanedMethodError = error instanceof Error

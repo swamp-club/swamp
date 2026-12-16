@@ -1175,7 +1175,7 @@ Deno.test("settleDeadOwnerMethodRuns: leaves rows whose owner is alive, remote, 
     4242,
   );
 
-  assertEquals(settled, { running: [], nested: [] });
+  assertEquals(settled, { running: [], nested: [], nestedErrors: [] });
   assertEquals(outputs.map((o) => o.status), ["running", "running", "running"]);
   assertEquals(recorded.writes, []);
 });
@@ -1194,7 +1194,7 @@ Deno.test("settleDeadOwnerMethodRuns: settles a dead owner's row with no output 
     liveness([4242]),
   );
 
-  assertEquals(settled, { running: [], nested: [] });
+  assertEquals(settled, { running: [], nested: [], nestedErrors: [] });
   assertEquals(done.status, "failed");
   // rows settle only after the sweep of their nested runs
   assertEquals(recorded.writes, [
@@ -1695,7 +1695,6 @@ function nestedOutput(parentId: string, pid: number): ModelOutput {
   return output;
 }
 
-/** parents are stored under MODEL_TYPE's execute, nested runs under check */
 function nestedStore(
   parents: ModelOutput[],
   nested: ModelOutput[],
@@ -2002,4 +2001,57 @@ Deno.test("settleDeadOwnerMethodRuns: a failed nested scan leaves the row unsett
   assertEquals(child.status, "cancelled");
   assertEquals(second.nested.map((o) => o.output.id), [child.id]);
   assertEquals(settledRows, [row.id]);
+});
+
+Deno.test("settleDeadOwnerMethodRuns: a record that cannot be saved holds back only its own row, and the error is rethrown", async () => {
+  const bad = methodRow({ pid: 4242 });
+  const good = methodRow({ pid: 4242 });
+  const badOutput = runningOutput(bad);
+  const goodOutput = runningOutput(good);
+  const child = nestedOutput(good.id, 4242);
+  const settledRows: string[] = [];
+  const { runTracker } = stubs([], [bad, good]);
+  const tracker = {
+    ...runTracker,
+    complete: () => {},
+    markSettled: (runId: string) => void settledRows.push(runId),
+  } as unknown as RunTrackerRepository;
+  const { outputRepo } = nestedStore(
+    [badOutput, goodOutput],
+    [child],
+    new Set([badOutput.id]),
+  );
+
+  await assertRejects(
+    () => settleDeadOwnerMethodRuns(outputRepo, tracker, liveness([4242])),
+    Error,
+    "disk full",
+  );
+
+  assertEquals(goodOutput.status, "cancelled");
+  assertEquals(child.status, "cancelled");
+  assertEquals(settledRows, [good.id]);
+});
+
+Deno.test("settleOrphanedNestedRuns: with no nested run still running, no record is read in full", async () => {
+  const row = methodRow({ pid: 4242 });
+  const settled = nestedOutput(row.id, 4242);
+  settled.markSucceeded();
+  const { outputRepo } = nestedStore([], [settled]);
+  let fullReads = 0;
+
+  const result = await settleOrphanedNestedRuns(
+    {
+      ...outputRepo,
+      findByIds: (...args) => {
+        fullReads++;
+        return outputRepo.findByIds(...args);
+      },
+    },
+    [row],
+    () => "stopped",
+  );
+
+  assertEquals(result.settled, []);
+  assertEquals(fullReads, 0);
 });
