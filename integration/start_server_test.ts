@@ -965,6 +965,71 @@ Deno.test("startStartServer: a dashboard tab keeps the server up after a launch,
   assertEquals(hub.shutdowns, 1);
 });
 
+function stuckHub(): WorkspaceHub & {
+  entered: boolean;
+  release: () => void;
+} {
+  let release = () => {};
+  const answered = new Promise<Response>((resolve) => {
+    release = () => resolve(new Response("late"));
+  });
+  const hub = {
+    entered: false,
+    release: () => release(),
+    handle: (req: Request) => {
+      if (new URL(req.url).pathname !== "/api/local/workspaces") {
+        return Promise.resolve(null);
+      }
+      hub.entered = true;
+      return answered;
+    },
+    shutdown: () => Promise.resolve(),
+  };
+  return hub;
+}
+
+Deno.test("startStartServer: shutdown stops waiting on a request that never finishes, and still releases the workspace", async () => {
+  const hub = stuckHub();
+  const logs = await captureLogs(() =>
+    withStartServer(
+      async ({ handle, claims, shutdown }) => {
+        await handle.openWorkspace("first-workspace");
+        const client = new AbortController();
+        const pending = fetch(
+          `http://127.0.0.1:${handle.port}/api/local/workspaces`,
+          { signal: client.signal },
+        ).catch(() => null);
+        try {
+          await waitFor(() => hub.entered, "the stuck handler is entered");
+          client.abort();
+          await pending;
+          await shutdown();
+          assertEquals(claims.released.length, 1);
+        } finally {
+          hub.release();
+        }
+      },
+      { ...LONG, shutdownGraceMs: 50 },
+      hub,
+    )
+  );
+  assertEquals(
+    logs.filter((l) => l.text.includes("never finished")).map((l) => l.level),
+    ["warning"],
+  );
+});
+
+Deno.test("startStartServer: shutdown with no open request waits for the server and warns of nothing", async () => {
+  const logs = await captureLogs(() =>
+    withStartServer(async ({ handle, claims, shutdown }) => {
+      await handle.openWorkspace("first-workspace");
+      await shutdown();
+      assertEquals(claims.released.length, 1);
+    }, { ...LONG, shutdownGraceMs: 60_000 })
+  );
+  assertEquals(logs.filter((l) => l.text.includes("never finished")), []);
+});
+
 Deno.test("startStartServer: Back from a hand-off returns to the agent step, and choosing again does not show the prompt", async () => {
   await withStartServer(async ({ handle }) => {
     const client = await Client.open(handle.port);
