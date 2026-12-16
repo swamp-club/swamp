@@ -85,11 +85,16 @@ function rootSessionEvents(
 
 /** The select and the sign-in link, from what the reader last saw. */
 export function HostWorkspaceSelect(
-  { current, view }: { current: string | null; view: RootListView },
+  { current, view, rootConsole = view.rootConsole === true }: {
+    current: string | null;
+    view: RootListView;
+    rootConsole?: boolean;
+  },
 ) {
   const entries = hostSwitcherEntries(
     current,
     view.kind === "listed" ? view.workspaces : null,
+    rootConsole,
   );
   const selected = current ?? ROOT_ENTRY_VALUE;
   return (
@@ -126,14 +131,17 @@ export function HostWorkspaceSelect(
 /**
  * A serve host's workspace picker: the root and every workspace
  * `workspace.list` on the root returns. Switching loads the other
- * workspace's dashboard, which asks for its own sign-in.
+ * workspace's dashboard, which asks for its own sign-in. Given a list, as the
+ * host console passes its own, it reads nothing itself.
  */
-export function HostWorkspaceSwitcher({ current }: { current: string | null }) {
-  const { connected, request } = useSwamp();
+export function HostWorkspaceSwitcher(
+  { current, listed }: { current: string | null; listed?: RootListView },
+) {
+  const { connected, request, hostConsole } = useSwamp();
   const [view, setView] = useState<RootListView>({ kind: "loading" });
   const ownConnection = current === null;
   // a workspace page's reader has its own socket, so the page's connection never restarts it
-  const ready = ownConnection ? connected : true;
+  const ready = listed === undefined && (ownConnection ? connected : true);
   const ownRequest = ownConnection ? request : null;
 
   useEffect(() => {
@@ -161,5 +169,12 @@ export function HostWorkspaceSwitcher({ current }: { current: string | null }) {
     return () => reader.stop();
   }, [ready, ownRequest]);
 
-  return <HostWorkspaceSelect current={current} view={view} />;
+  const shown = listed ?? view;
+  return (
+    <HostWorkspaceSelect
+      current={current}
+      view={shown}
+      rootConsole={ownConnection ? hostConsole : shown.rootConsole === true}
+    />
+  );
 }

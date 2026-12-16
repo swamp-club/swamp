@@ -17,15 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import {
-  lazy,
-  type ReactNode,
-  Suspense,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { lazy, type ReactNode, Suspense, useCallback, useEffect } from "react";
 import { SwampProvider, useSwamp } from "./client/SwampProvider.tsx";
 import { useAuditStream } from "./client/useAuditStream.ts";
 import { auditEnabled } from "./client/audit_state.ts";
@@ -38,20 +30,17 @@ import { appPagePath, isAppsPath } from "./apps/apps_routes.ts";
 import { ManageApps } from "./views/ManageApps.tsx";
 import { useApprovals } from "./client/useApprovals.ts";
 import { pendingApprovals } from "./client/approvals.ts";
-import { Logo } from "./components/Logo.tsx";
 import { PAGE_WORKSPACE } from "./client/workspace_path.ts";
 import { WorkspaceUnavailable } from "./views/WorkspaceUnavailable.tsx";
+import { rendersHostConsole } from "./client/console_route.ts";
+import { HostConsole } from "./views/host_console/HostConsole.tsx";
 import {
   AppShellSkeleton,
   connectingLabel,
 } from "./components/AppShellSkeleton.tsx";
-import { Sidebar, SIDEBAR_ID, type View } from "./components/Sidebar.tsx";
-import {
-  MOBILE_MEDIA_QUERY,
-  parseCollapsed,
-  resolveEscape,
-  SIDEBAR_COLLAPSED_KEY,
-} from "./components/sidebar_state.ts";
+import { Sidebar, type View } from "./components/Sidebar.tsx";
+import { MobileTopbar } from "./components/MobileTopbar.tsx";
+import { useShellChrome } from "./hooks/useShellChrome.ts";
 import { useRouter } from "./hooks/useRouter.ts";
 import { TimeRangeProvider } from "./client/time_range.ts";
 import {
@@ -172,6 +161,8 @@ function AppShell({ area }: { area: "apps" | "dashboard" }) {
     sessionReady,
     logout,
     local,
+    hostRoot,
+    hostConsole,
     workspaceAbsence,
   } = useSwamp();
 
@@ -205,6 +196,17 @@ function AppShell({ area }: { area: "apps" | "dashboard" }) {
 
   if (area === "apps") {
     return <AppsArea key={connectionGeneration} onLogout={logout} />;
+  }
+
+  if (
+    rendersHostConsole({
+      area,
+      hostRoot,
+      hostConsole,
+      pageWorkspace: PAGE_WORKSPACE,
+    })
+  ) {
+    return <HostConsole key={connectionGeneration} onLogout={logout} />;
   }
 
   return (
@@ -249,62 +251,26 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
   // Only gates that can still be decided: expired ones are not pending.
   const approvalCount = pendingApprovals(approvals.data).length;
 
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [collapsed, setCollapsed] = useState(readCollapsed);
-
-  const toggleCollapsed = useCallback(() => {
-    const next = !collapsed;
-    writeCollapsed(next);
-    setCollapsed(next);
-  }, [collapsed]);
-
-  const closeDrawer = useCallback(() => setDrawerOpen(false), []);
-
-  // Return focus to the menu button when the drawer closes, but only while
-  // the mobile layout is showing it.
-  const menuButtonRef = useRef<HTMLButtonElement>(null);
-  const wasDrawerOpen = useRef(false);
-  useEffect(() => {
-    if (
-      wasDrawerOpen.current && !drawerOpen &&
-      globalThis.matchMedia(MOBILE_MEDIA_QUERY).matches
-    ) {
-      menuButtonRef.current?.focus();
-    }
-    wasDrawerOpen.current = drawerOpen;
-  }, [drawerOpen]);
+  // Deep-linked items step up to their model or run on Escape; other
+  // details close to their list view as before.
+  const {
+    drawerOpen,
+    openDrawer,
+    closeDrawer,
+    collapsed,
+    toggleCollapsed,
+    menuButtonRef,
+    appClass,
+  } = useShellChrome({ hasDetail: detail !== null, onLeaveDetail: goUp });
 
   const navigateAndClose = useCallback((next: View) => {
-    setDrawerOpen(false);
+    closeDrawer();
     navigate(next);
-  }, [navigate]);
-
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      const isMobile = globalThis.matchMedia(MOBILE_MEDIA_QUERY).matches;
-      const action = resolveEscape(drawerOpen && isMobile, detail !== null);
-      if (action === "close-drawer") {
-        e.preventDefault();
-        setDrawerOpen(false);
-      } else if (action === "leave-detail") {
-        e.preventDefault();
-        // Deep-linked items step up to their model or run; other details
-        // close to their list view as before.
-        goUp();
-      }
-    };
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, [drawerOpen, detail, goUp]);
+  }, [navigate, closeDrawer]);
 
   const showTimeRange = detail
     ? TIMED_DETAILS.has(detail.kind)
     : TIMED_VIEWS.has(view);
-
-  const appClass = `app${drawerOpen ? " drawer-open" : ""}${
-    collapsed ? " sidebar-collapsed" : ""
-  }`;
 
   const shell = (
     <div className={appClass}>
@@ -331,30 +297,11 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
       />
       <div className="sidebar-backdrop" onClick={closeDrawer} />
       <main className="main">
-        <div className="mobile-topbar">
-          <button
-            type="button"
-            ref={menuButtonRef}
-            className="mobile-menu-button"
-            aria-label="Open navigation"
-            aria-expanded={drawerOpen}
-            aria-controls={SIDEBAR_ID}
-            onClick={() => setDrawerOpen(true)}
-          >
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 20 20"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-            >
-              <path d="M3 5h14M3 10h14M3 15h14" />
-            </svg>
-          </button>
-          <Logo size="sm" />
-        </div>
+        <MobileTopbar
+          drawerOpen={drawerOpen}
+          onOpen={openDrawer}
+          buttonRef={menuButtonRef}
+        />
         {showTimeRange && (
           <div className="shell-topbar">
             <TimeRangePicker />
@@ -479,22 +426,6 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
       {shell}
     </RunActivityProvider>
   );
-}
-
-function readCollapsed(): boolean {
-  try {
-    return parseCollapsed(localStorage.getItem(SIDEBAR_COLLAPSED_KEY));
-  } catch {
-    return false;
-  }
-}
-
-function writeCollapsed(value: boolean): void {
-  try {
-    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(value));
-  } catch {
-    // Storage blocked: the preference lasts for this page load only.
-  }
 }
 
 /**

@@ -980,7 +980,7 @@ delete refuses it and only the root's admins may suspend or resume it.
 | ------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------- |
 | `workspace.create`  | Makes the folder in the workspace location, sets up the repo, writes its `serve.yaml` with the caller as its first admin | `write` on `workspace:<name>`    |
 | `workspace.list`    | Names, addresses and states                                                                    | any authenticated principal      |
-| `workspace.get`     | One workspace: state, restarts, and why it is not ready, described by state. A console root also sends `start`, `heldBy` and `changedAt` ([host console](./host-console.md#the-workspace-table)) | `read` on `workspace:<name>`     |
+| `workspace.get`     | One workspace: state, restarts, and why it is not ready, described by state. A console root also sends `start`, `heldBy` and `changedAt` ([host console](./host-console.md#the-workspace-table)), and `creator` for one a request created ([details panel](./host-console.md#the-details-panel)) | `read` on `workspace:<name>`     |
 | `workspace.suspend` | Stops its serve and keeps everything; `resume` starts it again                                 | `admin` on `workspace:<name>`    |
 | `workspace.delete`  | Stops its serve and removes its folder and its registry entry; refuses the operator's own      | `admin` on `workspace:<name>`    |
 | `workspace.sign-in` | A single-use code the named workspace redeems for a token of its own (see [Sign-in](#sign-in)) | any person signed in to the root |
@@ -1364,8 +1364,10 @@ host's root or workspace, shows the switcher disabled with its one workspace,
 named by its registered workspace name or else `default`, and a note to run
 `swamp serve host` to serve several.
 With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the root page is the host console
-instead, and the switcher's root entry opens it
-([Host console](./host-console.md)).
+instead, and the switcher's root entry, named "All workspaces" once the root's
+`/auth/info` says `console: true`, opens it ([Host console](./host-console.md)).
+On the console the switcher shows the console's own list and reads none
+itself.
 
 - **Reaching the root.** A workspace page's connection goes to the workspace,
   and `workspace.list` is a host folder request, never answered on the HTTP

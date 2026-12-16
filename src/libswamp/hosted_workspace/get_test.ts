@@ -309,7 +309,7 @@ Deno.test("hostedWorkspaceGet: a gated root sends a null holder for a file it ca
   );
 });
 
-Deno.test("hostedWorkspaceGet: an ungated root sends no start, holder or change time", async () => {
+Deno.test("hostedWorkspaceGet: an ungated root sends no start, holder, change time or creator", async () => {
   await using host = await testHost();
   const deps = host.deps();
   await collect(hostedWorkspaceCreate(ctx, deps, {
@@ -325,7 +325,7 @@ Deno.test("hostedWorkspaceGet: an ungated root sends no start, holder or change 
     start: "attached",
   }));
   const data = await getData(deps, "edge-dns");
-  for (const key of ["start", "heldBy", "changedAt"]) {
+  for (const key of ["start", "heldBy", "changedAt", "creator"]) {
     assert(!(key in data), `${key} is sent`);
   }
 });
@@ -347,4 +347,51 @@ Deno.test("hostedWorkspaceGet: a gated root holds a registered repo with no want
     { start: data.start, heldBy: data.heldBy, changedAt: data.changedAt },
     { start: null, heldBy: "background", changedAt: null },
   );
+});
+
+Deno.test("hostedWorkspaceGet: a gated root names who created a workspace created here", async () => {
+  await using host = await testHost();
+  const deps = host.deps({ attachedStart: true });
+  await collect(hostedWorkspaceCreate(ctx, deps, {
+    name: "edge-dns",
+    caller: ALICE,
+    access: OAUTH_ACCESS,
+  }));
+  const data = await getData(deps, "edge-dns");
+  assertEquals({ owner: data.owner, creator: data.creator }, {
+    owner: "host",
+    creator: ALICE.principal,
+  });
+});
+
+Deno.test("hostedWorkspaceGet: a gated root names no creator for the operator's own repo", async () => {
+  await using host = await testHost();
+  const outside = join(host.dir, "..", "projects", "outside");
+  await Deno.mkdir(outside, { recursive: true });
+  await Deno.writeTextFile(join(outside, ".swamp.yaml"), "");
+  await host.store.registry.update((registry) => {
+    registry.register({
+      name: "outside",
+      path: outside,
+      createdAt: "2026-11-17T10:00:00.000Z",
+    });
+  });
+  const data = await getData(host.deps({ attachedStart: true }), "outside");
+  assertEquals({ owner: data.owner, creator: data.creator }, {
+    owner: "operator",
+    creator: null,
+  });
+});
+
+Deno.test("hostedWorkspaceGet: a gated root names no creator when the wanted file cannot be read", async () => {
+  await using host = await testHost();
+  const deps = host.deps({ attachedStart: true });
+  await collect(hostedWorkspaceCreate(ctx, deps, {
+    name: "edge-dns",
+    caller: ALICE,
+    access: OAUTH_ACCESS,
+  }));
+  await Deno.writeTextFile(join(host.dir, wantedFileName("edge-dns")), "[");
+  const data = await getData(deps, "edge-dns");
+  assertEquals(data.creator, null);
 });

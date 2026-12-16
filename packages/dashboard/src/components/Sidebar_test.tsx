@@ -291,3 +291,46 @@ Deno.test("Sidebar: the collapsed rail hides the workspace name", () => {
   const html = render({ workspace: "demo-shop" });
   assert(!html.includes("demo-shop"));
 });
+
+Deno.test("Sidebar: the console variant shows Workspaces and Logout, and none of the repo's views", () => {
+  const html = renderToStaticMarkup(
+    <Sidebar
+      variant="console"
+      activeView="workspaces"
+      onNavigate={() => {}}
+      hostList={{ kind: "loading" }}
+      hostRoot
+      authMode="oauth"
+      onLogout={() => {}}
+      collapsed
+      onToggleCollapsed={() => {}}
+      drawerOpen={false}
+      onCloseDrawer={() => {}}
+      themeStorage={() => new MemoryStorage()}
+      workspace={null}
+    />,
+  );
+  assertStringIncludes(html, ">Workspaces<");
+  assertStringIncludes(html, 'href="/dashboard/"');
+  assertStringIncludes(html, 'aria-current="page"');
+  assertStringIncludes(html, 'aria-label="Logout"');
+  assertStringIncludes(html, NAV_ICONS.workspaces);
+  for (
+    const repoView of [
+      ">Workflows<",
+      ">Executions<",
+      ">Schedules<",
+      ">Data<",
+      ">Vaults<",
+      ">System<",
+    ]
+  ) {
+    assert(!html.includes(repoView), `${repoView} is listed`);
+  }
+});
+
+Deno.test("Sidebar: the repo variant lists no Workspaces entry", () => {
+  const html = render({ expanded: true });
+  assertStringIncludes(html, ">Workflows<");
+  assert(!html.includes(">Workspaces<"));
+});

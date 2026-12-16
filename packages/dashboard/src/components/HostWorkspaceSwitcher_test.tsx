@@ -88,3 +88,23 @@ Deno.test("HostWorkspaceSelect: before the list arrives, or when it cannot be re
     assert(!html.includes("Sign in to the host"));
   }
 });
+
+Deno.test("HostWorkspaceSelect: a console root's entry reads All workspaces", () => {
+  const fromView = renderToStaticMarkup(
+    <HostWorkspaceSelect
+      current="edge-dns"
+      view={{ ...LISTED, rootConsole: true }}
+    />,
+  );
+  assert(
+    options(fromView).includes("=All workspaces"),
+    options(fromView).join(", "),
+  );
+  const onRoot = renderToStaticMarkup(
+    <HostWorkspaceSelect current={null} view={LISTED} rootConsole />,
+  );
+  assertStringIncludes(
+    onRoot,
+    '<option value="" selected="">All workspaces</option>',
+  );
+});

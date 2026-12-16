@@ -1,16 +1,17 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-15 @ 7e1ffb201
+last-verified: 2026-12-16 @ 4b96e9cd2
 ---
 
 # Host console
 
-**Status:** Planned. Nothing here is built. Behind
-`SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the root page of a
-[serve host](./serve-workspaces.md#the-host) becomes the host console: one
-screen for the host and its workspaces, with no repo views.
-[Execution plan](#execution-plan) lists the work.
+**Status:** Partly built. Behind `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the
+root page of a [serve host](./serve-workspaces.md#the-host) becomes the host
+console: one screen for the host and its workspaces, with no repo views. Items
+1 to 3 of the [execution plan](#execution-plan) are built: the read-only
+Workspaces view (`packages/dashboard/src/views/host_console/`). The actions,
+the Activity, Access and Host views, and the log tail are planned.
 
 ## Outcome
 
@@ -72,7 +73,8 @@ is then enough.
 
 ## Layout
 
-The sidebar has four views in place of the repo views:
+The sidebar has four views in place of the repo views. Each entry arrives with
+its view, so the sidebar never links to one that is not built:
 
 1. **Workspaces**, the default. A table, and a details panel for the selected
    workspace.
@@ -163,6 +165,11 @@ terminal's own Ctrl-C does not undo it
 The panel shows wanted and observed state, restarts, the last change, Held by,
 Whose, the creator of a workspace created here, the address and a log tail.
 
+The creator comes from `workspace.get`, which a console root answers with
+`creator` for a workspace created here. `workspace.list` never sends it: any
+authenticated principal may list, while `get` needs `read` on
+`workspace:<name>`. A refused `get` leaves the creator out.
+
 No host path, folder or raw stderr reaches the page except through the log. The
 log has its own permission ([open question 1](#open-questions)).
 
@@ -210,7 +217,8 @@ All are small and additive. None of them touch an ungated host.
 
 The switcher reads `workspace.list` every 30 s (`HOST_LIST_INTERVAL_MS`), which
 is too slow for a console. While the tab is visible, the console reads it every
-5 s. After one of its own actions it reads every 1 s until the state settles, or
+5 s (`CONSOLE_LIST_INTERVAL_MS`), and the switcher on the console shows that
+list rather than reading its own. After one of its own actions it reads every 1 s until the state settles, or
 until 120 s pass, the host's ready deadline (`DEFAULT_READY_TIMEOUT_MS` in
 `src/serve/host/supervisor.ts`). A pushed `workspace.watch` stream can come
 later if polling proves heavy.

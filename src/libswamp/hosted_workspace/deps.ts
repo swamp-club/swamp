@@ -272,11 +272,25 @@ export interface HostedWorkspaceSummary {
   readonly changedAt?: string | null;
 }
 
+/** one workspace as get shows it: a gated root also names who created one created here */
+export interface HostedWorkspaceDetail extends HostedWorkspaceSummary {
+  /** sent by a gated host's root only; null unless a request created it and its wanted file names who */
+  readonly creator?: string | null;
+}
+
 export async function summarizeHostedWorkspace(
   deps: HostedWorkspaceDeps,
   name: string,
   owner?: HostedWorkspaceOwner,
 ): Promise<HostedWorkspaceSummary> {
+  return (await readHostedWorkspace(deps, name, owner)).summary;
+}
+
+async function readHostedWorkspace(
+  deps: HostedWorkspaceDeps,
+  name: string,
+  owner: HostedWorkspaceOwner | undefined,
+): Promise<{ summary: HostedWorkspaceSummary; wanted: HostedWorkspaceRead }> {
   const [wanted, status] = await Promise.all([
     deps.repository.findByName(name),
     readHostedWorkspaceStatus(deps.workspacesDir, name),
@@ -289,7 +303,7 @@ export async function summarizeHostedWorkspace(
     : found === null
     ? null
     : reasonShown(found);
-  return {
+  const summary: HostedWorkspaceSummary = {
     name,
     address: deps.addressOf(name),
     wanted: wanted.kind === "found"
@@ -304,6 +318,7 @@ export async function summarizeHostedWorkspace(
     ...(owner === undefined ? {} : { owner }),
     ...(deps.attachedStart ? holderOf(wanted, status) : {}),
   };
+  return { summary, wanted };
 }
 
 function holderOf(
@@ -354,6 +369,21 @@ export async function summarizeListedName(
     name,
     names.workspaces.get(name)?.owner,
   );
+}
+
+// list is open to any authenticated principal, so only get, which needs read on the workspace, names a creator
+export async function describeListedName(
+  deps: HostedWorkspaceDeps,
+  names: { workspaces: ReadonlyMap<string, HostedWorkspaceFolder> },
+  name: string,
+): Promise<HostedWorkspaceDetail> {
+  const owner = names.workspaces.get(name)?.owner;
+  const { summary, wanted } = await readHostedWorkspace(deps, name, owner);
+  if (!deps.attachedStart) return summary;
+  const creator = owner === "host" && wanted.kind === "found"
+    ? wanted.workspace.creator
+    : null;
+  return { ...summary, creator };
 }
 
 /** a workspace the host would run, or a wanted file with or without one */
