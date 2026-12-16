@@ -271,10 +271,20 @@ export async function settleStoppedMethodRuns(
     return { run, status: tracker.findById(run.id)?.status ?? "cancelled" };
   });
   for (const run of leftBehind) {
-    if (left.has(run.id) || unsettled.has(run.id)) continue;
-    tracker.complete(run.id, "cancelled", reason);
-    if (reason !== undefined) tracker.recordCancelReason(run.id, reason);
-    outcomes.push({ run, status: "cancelled", alongside: true });
+    if (left.has(run.id)) {
+      outcomes.push({
+        run,
+        status: "running",
+        deferred: true,
+        alongside: true,
+      });
+    } else if (unsettled.has(run.id)) {
+      outcomes.push({ run, status: "interrupted", alongside: true });
+    } else {
+      tracker.complete(run.id, "cancelled", reason);
+      if (reason !== undefined) tracker.recordCancelReason(run.id, reason);
+      outcomes.push({ run, status: "cancelled", alongside: true });
+    }
   }
   if (errors.length > 0) throw errors[0];
   return outcomes;
@@ -513,19 +523,79 @@ function warnSameProcess(
   }
 }
 
-function infoAlongside(
+/** a dead process's workflow runs, which a method run cancel does not settle */
+function deadSameProcessWorkflows(
+  runs: readonly ActiveRun[],
+  runningRows: readonly ActiveRun[],
+): ActiveRun[] {
+  return sameProcessRuns(runs, runningRows).filter((row) =>
+    row.runKind === "workflow" && row.hostname === hostname() &&
+    !isProcessAlive(row.pid)
+  );
+}
+
+type LeftBecause = "lock_held" | "not_settled" | "workflow_run";
+
+/** what a cancel found in a dead process and left for run doctor --fix */
+function leftAlongside(
+  outcomes: readonly MethodRunCancelOutcome[],
+  workflows: readonly ActiveRun[],
+): Array<{ run: ActiveRun; because: LeftBecause }> {
+  const left: Array<{ run: ActiveRun; because: LeftBecause }> = [];
+  for (const { run, status, deferred, alongside } of outcomes) {
+    if (alongside !== true || status === "cancelled") continue;
+    left.push({
+      run,
+      because: deferred === true ? "lock_held" : "not_settled",
+    });
+  }
+  for (const run of workflows) left.push({ run, because: "workflow_run" });
+  return left;
+}
+
+function leftFields(
+  { run, because }: { run: ActiveRun; because: LeftBecause },
+) {
+  return { ...sharedRunFields(run), leftBecause: because };
+}
+
+function reportAlongside(
   logger: ReturnType<typeof createContext>["logger"],
   outcomes: readonly MethodRunCancelOutcome[],
+  workflows: readonly ActiveRun[],
 ): void {
-  const alongside = outcomes.filter((o) => o.alongside === true);
-  if (alongside.length === 0) return;
-  logger
-    .info`Also cancelled ${alongside.length} method run(s) its dead process left running:`;
-  for (const { run } of alongside) {
+  const cancelled = outcomes.filter((o) =>
+    o.alongside === true && o.status === "cancelled"
+  );
+  if (cancelled.length > 0) {
     logger
-      .info`  ${run.modelType ?? "unknown"}/${
-      run.methodName ?? "unknown"
-    } (${run.id})`;
+      .info`Also cancelled ${cancelled.length} method run(s) its dead process left running:`;
+    for (const { run } of cancelled) {
+      const type = run.modelType ?? "unknown";
+      const method = run.methodName ?? "unknown";
+      logger.info`  ${type}/${method} (${run.id})`;
+    }
+  }
+  const left = leftAlongside(outcomes, workflows);
+  if (left.length === 0) return;
+  logger
+    .warn`Left ${left.length} run(s) its dead process was running; once no other process holds their locks, run 'swamp run doctor --fix' to settle them:`;
+  for (const { run, because } of left) {
+    if (because === "workflow_run") {
+      const name = run.workflowName ?? "unknown";
+      logger
+        .warn`  workflow ${name} (${run.id}): a method run cancel does not settle a workflow run`;
+      continue;
+    }
+    const type = run.modelType ?? "unknown";
+    const method = run.methodName ?? "unknown";
+    if (because === "lock_held") {
+      logger
+        .warn`  ${type}/${method} (${run.id}): another process holds its behavior's lock`;
+    } else {
+      logger
+        .warn`  ${type}/${method} (${run.id}): its record could not be settled`;
+    }
   }
 }
 
@@ -714,7 +784,14 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
           if (cancellable.length === 0) {
             if (cliCtx.outputMode === "json") {
               console.log(
-                JSON.stringify({ cancelled: [], finished: [], skipped }),
+                JSON.stringify({
+                  cancelled: [],
+                  finished: [],
+                  skipped,
+                  alsoStopped: [],
+                  alsoCancelled: [],
+                  alsoLeft: [],
+                }),
               );
             } else if (serveOwned.length === 0) {
               cliCtx.logger.info(`No running ${methodNoun} runs to cancel.`);
@@ -725,6 +802,10 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
           }
 
           const alsoStopped = liveSameProcessRuns(cancellable, runningRows);
+          const deadWorkflows = deadSameProcessWorkflows(
+            cancellable,
+            runningRows,
+          );
           if (cliCtx.outputMode !== "json") {
             warnSameProcess(cliCtx.logger, alsoStopped);
           }
@@ -739,15 +820,16 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
             cliCtx.logger
               .info`Stopping ${count} method run(s); waiting up to ${waiting.seconds}s for them to stop (cancel again to stop immediately)`;
           });
-          const cancelled = outcomes.filter((o) =>
-            o.status === "cancelled" && o.alongside !== true
-          ).map(({ run }) => methodRunFields(run));
-          const alsoCancelled = outcomes.filter((o) => o.alongside === true)
+          const asked = outcomes.filter((o) => o.alongside !== true);
+          const cancelled = asked.filter((o) => o.status === "cancelled")
             .map(({ run }) => methodRunFields(run));
-          const finished = outcomes.filter((o) =>
+          const alsoCancelled = outcomes.filter((o) =>
+            o.alongside === true && o.status === "cancelled"
+          ).map(({ run }) => methodRunFields(run));
+          const finished = asked.filter((o) =>
             o.status !== "cancelled" && o.deferred !== true
           ).map(({ run, status }) => ({ ...methodRunFields(run), status }));
-          const deferred = outcomes.filter((o) => o.deferred === true)
+          const deferred = asked.filter((o) => o.deferred === true)
             .map(({ run }) => methodRunFields(run));
 
           if (cliCtx.outputMode === "json") {
@@ -758,11 +840,12 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
               deferred,
               alsoStopped: alsoStopped.map(sharedRunFields),
               alsoCancelled,
+              alsoLeft: leftAlongside(outcomes, deadWorkflows).map(leftFields),
               reason: reason ?? null,
             }));
           } else {
             warnDeferred(cliCtx.logger, deferred.length);
-            infoAlongside(cliCtx.logger, outcomes);
+            reportAlongside(cliCtx.logger, outcomes, deadWorkflows);
             if (cancelled.length > 0) {
               // Tagged templates, so a count renders as before; the noun is
               // literal text, not an interpolated (quoted) value.
@@ -844,6 +927,7 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
         }
 
         const alsoStopped = liveSameProcessRuns([latest], runningRows);
+        const deadWorkflows = deadSameProcessWorkflows([latest], runningRows);
         if (cliCtx.outputMode !== "json") {
           warnSameProcess(cliCtx.logger, alsoStopped);
         }
@@ -866,8 +950,10 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
             reason: status === "cancelled" ? reason ?? null : null,
             skipped: skipped.map(skippedFields),
             alsoStopped: alsoStopped.map(sharedRunFields),
-            alsoCancelled: outcomes.filter((o) => o.alongside === true)
-              .map(({ run }) => methodRunFields(run)),
+            alsoCancelled: outcomes.filter((o) =>
+              o.alongside === true && o.status === "cancelled"
+            ).map(({ run }) => methodRunFields(run)),
+            alsoLeft: leftAlongside(outcomes, deadWorkflows).map(leftFields),
           }));
         } else if (deferred === true) {
           warnDeferred(cliCtx.logger, 1);
@@ -893,7 +979,7 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
           } for behavior ${definition.name} (${latest.id}) finished as ${status} before the cancel took effect`;
         }
         if (cliCtx.outputMode !== "json") {
-          infoAlongside(cliCtx.logger, outcomes);
+          reportAlongside(cliCtx.logger, outcomes, deadWorkflows);
           warnServeOwnedSkipped(cliCtx.logger, skipped);
         }
       } finally {

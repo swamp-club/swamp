@@ -1059,3 +1059,49 @@ Deno.test("settleStoppedMethodRuns: a live owner's other runs are left to it", a
     assertEquals(tracker.findById(nested.id)?.status, "running");
   });
 });
+
+Deno.test("settleStoppedMethodRuns: a dead process's run whose behavior lock is held, or whose record cannot be saved, is reported left, not dropped", async () => {
+  await withTracker(async (tracker) => {
+    const caller = methodRun(OWNER_PID);
+    const held = methodRun(OWNER_PID);
+    const unsaved = methodRun(OWNER_PID);
+    for (const run of [caller, held, unsaved]) tracker.register(run);
+    const [callerOutput, heldOutput, unsavedOutput] = [caller, held, unsaved]
+      .map(runningOutput);
+    const records = recordsOf([callerOutput, heldOutput, unsavedOutput]);
+
+    const outcomes = await settleStoppedMethodRuns(
+      { stopped: [caller], errors: [] },
+      undefined,
+      {
+        tracker,
+        outputRepo: {
+          findByIds: records.findByIds,
+          save: (_type, _method, output) =>
+            output.id === unsavedOutput.id
+              ? Promise.reject(new Error("disk full"))
+              : Promise.resolve(),
+        },
+        tryBehaviorLock: (_type, definitionId) =>
+          Promise.resolve(
+            definitionId === heldOutput.definitionId
+              ? null
+              : { release: () => Promise.resolve() },
+          ),
+        liveness: { hostname: "test-host", isDead: () => true },
+      },
+    );
+
+    assertEquals(
+      outcomes.map((o) => [o.run.id, o.status, o.deferred === true]),
+      [
+        [caller.id, "cancelled", false],
+        [held.id, "running", true],
+        [unsaved.id, "interrupted", false],
+      ],
+    );
+    assertEquals(outcomes.slice(1).every((o) => o.alongside === true), true);
+    assertEquals(tracker.findById(held.id)?.status, "running");
+    assertEquals(tracker.findById(unsaved.id)?.status, "interrupted");
+  });
+});

@@ -654,7 +654,9 @@ cancel` that picks a nested run's row stops the process it runs in, so its
 caller, and any workflow run that process drives, stops with it; the command
 names each run it stops alongside (`alsoStopped` in JSON). Cancelling a run
 whose process is already dead also cancels every method run that process left
-running, its nested runs among them (`alsoCancelled`).
+running, its nested runs among them (`alsoCancelled`); one whose behavior lock
+another process holds, one whose record cannot be saved, and the process's
+workflow runs are named as left for `run doctor --fix` (`alsoLeft`).
 
 ### Execution Identity
 
