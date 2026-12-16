@@ -38,6 +38,7 @@ import {
 } from "./trigger_condition.ts";
 import type { Workflow } from "./workflow.ts";
 import type { StepStart } from "./step_start.ts";
+import { selectFailedStep } from "./failed_step_selection.ts";
 import type { RunTriggeringPrincipal } from "../vaults/run_vault_access.ts";
 import { DataArtifactRefSchema } from "../models/model_output.ts";
 import type { DataArtifactRef } from "../models/model_output.ts";
@@ -2871,37 +2872,14 @@ export class WorkflowRun implements TriggerEvaluationContext {
       this.findSignalWaits().length === 0;
   }
 
-  /**
-   * a step settled by the run's end without running reports the end, not why it
-   * ended, so it is named only when no other step failed
-   */
   failureInfo(): {
     failedStep: string | undefined;
     failureReason: string | undefined;
   } {
-    let settled: StepRun | undefined;
-    for (const job of this._jobs) {
-      for (const step of job.steps) {
-        // a step detached when the run ended reports the run's end, not why it
-        // ended
-        if (
-          step.status !== "failed" || step.allowedFailure ||
-          step.detachedNestedRun
-        ) {
-          continue;
-        }
-        if (!step.settledByAbort) {
-          return {
-            failedStep: step.stepName,
-            failureReason: step.error,
-          };
-        }
-        settled ??= step;
-      }
-    }
+    const step = selectFailedStep(this._jobs.flatMap((job) => job.steps));
     return {
-      failedStep: settled?.stepName,
-      failureReason: settled?.error,
+      failedStep: step?.stepName,
+      failureReason: step?.error,
     };
   }
 

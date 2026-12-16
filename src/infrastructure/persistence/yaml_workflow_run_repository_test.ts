@@ -1238,6 +1238,82 @@ Deno.test("save: index entry includes triggerSource from run", async () => {
   });
 });
 
+function rejectedRun(workflow: Workflow): WorkflowRun {
+  const run = WorkflowRun.create(workflow);
+  run.start();
+  const step = run.getJob("job1")!.getStep("step1")!;
+  step.recordApprovalDecision({
+    approved: false,
+    decidedAt: new Date().toISOString(),
+  });
+  step.fail("Approval rejected");
+  run.getJob("job1")!.fail();
+  run.complete();
+  return run;
+}
+
+Deno.test("save: index entry marks a run stopped by a rejected approval, and only that run", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const rejected = rejectedRun(workflow);
+    await repo.save(workflow.id, rejected);
+    const errored = WorkflowRun.create(workflow);
+    errored.start();
+    errored.getJob("job1")!.getStep("step1")!.fail("boom");
+    errored.getJob("job1")!.fail();
+    errored.complete();
+    await repo.save(workflow.id, errored);
+
+    const runsDir = join(dir, ".swamp", "workflow-runs", workflow.id);
+    const index = await readRunIndex(runsDir);
+    assertEquals(index!.entries[rejected.id]?.status, "failed");
+    assertEquals(index!.entries[rejected.id]?.approvalRejected, true);
+    assertEquals(index!.entries[errored.id]?.status, "failed");
+    assert(!("approvalRejected" in index!.entries[errored.id]!));
+
+    const summaries = await repo.findAllSummariesFromIndex(workflow.id);
+    const byId = new Map(summaries.map((s) => [s.id, s]));
+    assertEquals(byId.get(rejected.id)?.approvalRejected, true);
+    assertEquals(byId.get(errored.id)?.approvalRejected, undefined);
+  });
+});
+
+Deno.test("findAllSummariesFromIndex: reads approvalRejected only when it is exactly true", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const run = rejectedRun(workflow);
+    await repo.save(workflow.id, run);
+
+    const runsDir = join(dir, ".swamp", "workflow-runs", workflow.id);
+    const index = await readRunIndex(runsDir);
+    await writeRunIndex(runsDir, {
+      [run.id]: { ...index!.entries[run.id]!, approvalRejected: "yes" },
+    });
+
+    const summaries = await repo.findAllSummariesFromIndex(workflow.id);
+    assertEquals(summaries.length, 1);
+    assertEquals(summaries[0].approvalRejected, undefined);
+  });
+});
+
+Deno.test("findAllSummariesFromIndex: a rebuild from records marks a rejected run an older entry left unmarked", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const run = rejectedRun(workflow);
+    await repo.save(workflow.id, run);
+
+    const runsDir = join(dir, ".swamp", "workflow-runs", workflow.id);
+    await Deno.remove(getIndexPath(runsDir));
+
+    const summaries = await repo.findAllSummariesFromIndex(workflow.id);
+    assertEquals(summaries.length, 1);
+    assertEquals(summaries[0].approvalRejected, true);
+  });
+});
+
 Deno.test("save: updates index entry on status change", async () => {
   await withTempDir(async (dir) => {
     const repo = new YamlWorkflowRunRepository(dir);

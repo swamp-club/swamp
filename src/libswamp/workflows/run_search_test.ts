@@ -366,6 +366,51 @@ Deno.test("workflowRunSearch: surfaces awaitingResume and workflowHasInputs", as
   assertEquals(gated?.workflowHasInputs, undefined);
 });
 
+Deno.test("workflowRunSearch: surfaces approvalRejected on a run stopped by a rejected approval", async () => {
+  const deps = makeDeps({
+    findAllRunsByWorkflowId: (id: string) =>
+      Promise.resolve(
+        id === "wf-1"
+          ? [
+            {
+              ...makeRun({
+                id: "run-rejected",
+                workflowId: "wf-1",
+                workflowName: "deploy",
+                status: "failed",
+                startedAt: new Date(now - 1000),
+              }),
+              failedStep: "approve",
+              approvalRejected: true,
+            },
+            {
+              ...makeRun({
+                id: "run-errored",
+                workflowId: "wf-1",
+                workflowName: "deploy",
+                status: "failed",
+                startedAt: new Date(now - 2000),
+              }),
+              failedStep: "lookup",
+            },
+          ]
+          : [],
+      ),
+  });
+
+  const events = await collect<WorkflowRunSearchEvent>(
+    workflowRunSearch(createLibSwampContext(), deps, { status: "failed" }),
+  );
+  const completed = events.find((e) => e.kind === "completed");
+  assertEquals(completed?.kind, "completed");
+  if (completed?.kind !== "completed") return;
+
+  const byId = new Map(completed.data.results.map((r) => [r.runId, r]));
+  assertEquals(byId.get("run-rejected")?.approvalRejected, true);
+  assertEquals(byId.get("run-rejected")?.status, "failed");
+  assertEquals(byId.get("run-errored")?.approvalRejected, undefined);
+});
+
 function completedRunIds(events: WorkflowRunSearchEvent[]): string[] {
   const completed = events.find((e) => e.kind === "completed") as Extract<
     WorkflowRunSearchEvent,

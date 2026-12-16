@@ -58,6 +58,9 @@ export interface WorkflowRunIndexEntry {
   triggerSource?: string;
   failedStep?: string;
   failureReason?: string;
+  // no version bump, as for startKeyLookup: an older entry reads as not
+  // rejected until the index is rebuilt from its records
+  approvalRejected?: unknown;
   stepProgress?: { completed: number; total: number };
   awaitingResume?: boolean;
   // read back leniently: the index file is not trusted, so a malformed value is

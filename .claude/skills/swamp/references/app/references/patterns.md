@@ -46,7 +46,8 @@ const t = data?.data.totals; // runs, succeeded, failed, cancelled, running…
 
 Recent runs: `useRequest("workflow.run.search", { since: "24h", limit: 50 })`
 gives `data.results[]` with `runId`, `workflowName`, `status`, `startedAt`,
-`duration`, `failedStep`, `failureReason`, `stepProgress`.
+`duration`, `failedStep`, `failureReason`, `approvalRejected` (a failed run
+stopped by a rejected approval), `parentRun` (on a nested run), `stepProgress`.
 
 ## Live data view
 

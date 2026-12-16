@@ -448,19 +448,28 @@ The `--filter` flag accepts a
 [CEL expression](https://github.com/google/cel-spec) evaluated against each
 run's metadata. Available fields:
 
-| Field           | Type              | Description                         |
-| --------------- | ----------------- | ----------------------------------- |
-| `workflowName`  | string            | Workflow name                       |
-| `status`        | string            | `succeeded`, `failed`, `running`, … |
-| `startedAt`     | string (ISO 8601) | Run start time                      |
-| `completedAt`   | string (ISO 8601) | Run completion time                 |
-| `duration`      | double (ms)       | Elapsed time in milliseconds        |
-| `inputs`        | map               | Workflow input values               |
-| `tags`          | map               | Run tags                            |
-| `instanceId`    | string            | Instance identifier                 |
-| `triggerSource` | string            | What triggered the run              |
-| `failedStep`    | string            | Name of the failed step (if any)    |
-| `failureReason` | string            | Failure message (if any)            |
+| Field              | Type              | Description                                                                    |
+| ------------------ | ----------------- | ------------------------------------------------------------------------------ |
+| `workflowName`     | string            | Workflow name                                                                  |
+| `status`           | string            | `succeeded`, `failed`, `running`, …                                            |
+| `startedAt`        | string (ISO 8601) | Run start time                                                                 |
+| `completedAt`      | string (ISO 8601) | Run completion time                                                            |
+| `duration`         | double (ms)       | Elapsed time in milliseconds                                                   |
+| `inputs`           | map               | Workflow input values                                                          |
+| `tags`             | map               | Run tags                                                                       |
+| `instanceId`       | string            | Instance identifier                                                            |
+| `triggerSource`    | string            | What triggered the run                                                         |
+| `failedStep`       | string            | Name of the failed step (if any)                                               |
+| `failureReason`    | string            | Failure message (if any)                                                       |
+| `approvalRejected` | bool              | The run failed because a manual approval was rejected; `status` stays `failed` |
+
+Count execution errors apart from deliberate rejections with
+`--filter 'status == "failed" && !approvalRejected'`. Runs recorded before the
+upgrade read as not rejected, because their run index entries are kept, until
+that workflow's index is rebuilt from its records: a new or recovered v3
+checkout does that, and on any datastore removing
+`.swamp/workflow-runs/<workflow-id>/.runs-index.json` rebuilds it on the next
+read. `swamp run doctor` does not.
 
 Timestamps are ISO 8601 strings — lexicographic comparison works (e.g.
 `startedAt > "2026-08-01"`). Duration is milliseconds as a double. Missing map

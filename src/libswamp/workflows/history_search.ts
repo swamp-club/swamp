@@ -79,6 +79,7 @@ export interface WorkflowHistorySearchDeps {
       triggerSource?: string;
       failedStep?: string;
       failureReason?: string;
+      approvalRejected?: boolean;
       stepProgress?: { completed: number; total: number };
     }>
   >;
@@ -212,6 +213,7 @@ export async function* workflowHistorySearch(
           triggerSource: run.triggerSource,
           failedStep: run.failedStep,
           failureReason: run.failureReason,
+          approvalRejected: run.approvalRejected ? true : undefined,
           stepProgress: run.stepProgress,
         };
         owners.set(item, run.ownerId);
@@ -257,6 +259,7 @@ export async function* workflowHistorySearch(
           triggerSource: r.triggerSource,
           failedStep: r.failedStep,
           failureReason: r.failureReason,
+          approvalRejected: r.approvalRejected,
         }));
       const needsRecord = (r: WorkflowHistorySearchItem) =>
         r.inputsOmitted !== undefined &&

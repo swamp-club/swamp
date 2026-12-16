@@ -26,6 +26,7 @@ import {
   INDEXED_INPUTS_MAX_BYTES,
   parseWorkflowRunSummary,
 } from "./workflow_run_summary.ts";
+import { WorkflowRun } from "./workflow_run.ts";
 
 Deno.test("parseWorkflowRunSummary: projects the displayed fields", () => {
   const summary = parseWorkflowRunSummary({
@@ -101,6 +102,7 @@ Deno.test("parseWorkflowRunSummary: never retains the heavy jobs/output subtree"
     "triggerSource",
     "failedStep",
     "failureReason",
+    "approvalRejected",
     "stepProgress",
     "awaitingResume",
     "parentRun",
@@ -451,4 +453,175 @@ Deno.test("boundSummaryInputs: lists the omitted keys and returns a small summar
   assertEquals(bounded.inputsOmitted, ["body"]);
   const small = { ...summary, inputs: { region: "eu" } };
   assertEquals(boundSummaryInputs(small), small);
+});
+
+const REJECTED = {
+  approved: false,
+  decidedAt: "2026-12-01T00:00:00.000Z",
+};
+const APPROVED = { ...REJECTED, approved: true };
+
+function runRecord(
+  status: string,
+  steps: unknown[],
+  job: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    id: crypto.randomUUID(),
+    workflowId: crypto.randomUUID(),
+    workflowName: "release",
+    status,
+    jobs: [{ jobName: "release", status, steps, ...job }],
+  };
+}
+
+Deno.test("parseWorkflowRunSummary: marks a failed run whose gate was rejected", () => {
+  const summary = parseWorkflowRunSummary(runRecord("failed", [
+    { stepName: "build", status: "succeeded" },
+    { stepName: "approve", status: "failed", approvalDecision: REJECTED },
+    { stepName: "ship", status: "skipped" },
+  ]));
+
+  assertEquals(summary.approvalRejected, true);
+});
+
+Deno.test("parseWorkflowRunSummary: marks a run whose fan-out gate was rejected", () => {
+  const summary = parseWorkflowRunSummary(runRecord("failed", [
+    {
+      stepName: "release[approve-plan]",
+      status: "failed",
+      approvalDecision: REJECTED,
+    },
+    { stepName: "release[w1]", status: "skipped" },
+  ], { fanOutPlan: { lanes: [{ worker: "w1" }] } }));
+
+  assertEquals(summary.approvalRejected, true);
+});
+
+Deno.test("parseWorkflowRunSummary: marks a parent failed by a rejected nested run", () => {
+  const summary = parseWorkflowRunSummary(runRecord("failed", [{
+    stepName: "call-child",
+    status: "failed",
+    approvalDecision: REJECTED,
+    nestedRun: {
+      workflowId: "11111111-1111-4111-8111-111111111111",
+      workflowName: "child",
+      runId: "22222222-2222-4222-8222-222222222222",
+    },
+  }]));
+
+  assertEquals(summary.approvalRejected, true);
+});
+
+Deno.test("parseWorkflowRunSummary: a run that failed on an error is not marked rejected", () => {
+  const summary = parseWorkflowRunSummary(runRecord("failed", [
+    { stepName: "lookup", status: "failed", error: "not found" },
+  ]));
+
+  assertEquals(summary.approvalRejected, undefined);
+});
+
+Deno.test("parseWorkflowRunSummary: a rejection on an allowed failure leaves the run's own failure", () => {
+  const summary = parseWorkflowRunSummary(runRecord("failed", [
+    {
+      stepName: "optional-gate",
+      status: "failed",
+      allowedFailure: true,
+      approvalDecision: REJECTED,
+    },
+    { stepName: "lookup", status: "failed", error: "not found" },
+  ]));
+
+  assertEquals(summary.approvalRejected, undefined);
+});
+
+Deno.test("parseWorkflowRunSummary: a gate the abort settled is not the failure when another step failed", () => {
+  const summary = parseWorkflowRunSummary(runRecord("failed", [
+    {
+      stepName: "approve",
+      status: "failed",
+      settledByAbort: true,
+      approvalDecision: REJECTED,
+    },
+    { stepName: "lookup", status: "failed", error: "not found" },
+  ]));
+
+  assertEquals(summary.approvalRejected, undefined);
+});
+
+Deno.test("parseWorkflowRunSummary: only a failed run is marked rejected", () => {
+  const rejectedGate = {
+    stepName: "approve",
+    status: "failed",
+    approvalDecision: REJECTED,
+  };
+  for (const status of ["cancelled", "succeeded", "running", "suspended"]) {
+    const summary = parseWorkflowRunSummary(runRecord(status, [rejectedGate]));
+    assertEquals(summary.approvalRejected, undefined, status);
+  }
+});
+
+Deno.test("parseWorkflowRunSummary: an approved or undecided gate is not a rejection", () => {
+  const approved = parseWorkflowRunSummary(runRecord("failed", [
+    { stepName: "approve", status: "failed", approvalDecision: APPROVED },
+  ]));
+  const undecided = parseWorkflowRunSummary(runRecord("failed", [
+    { stepName: "approve", status: "failed" },
+  ]));
+  const malformed = parseWorkflowRunSummary(runRecord("failed", [
+    { stepName: "approve", status: "failed", approvalDecision: "no" },
+    null,
+  ]));
+
+  assertEquals(approved.approvalRejected, undefined);
+  assertEquals(undecided.approvalRejected, undefined);
+  assertEquals(malformed.approvalRejected, undefined);
+});
+
+Deno.test("parseWorkflowRunSummary: approvalRejected describes the step failureInfo names", () => {
+  const fixtures: Record<string, unknown>[][] = [
+    [{ stepName: "a", status: "failed", approvalDecision: REJECTED }],
+    [
+      { stepName: "a", status: "failed", error: "boom" },
+      { stepName: "b", status: "failed", approvalDecision: REJECTED },
+    ],
+    [
+      { stepName: "a", status: "failed", allowedFailure: true, error: "x" },
+      { stepName: "b", status: "failed", approvalDecision: REJECTED },
+    ],
+    [
+      {
+        stepName: "a",
+        status: "failed",
+        settledByAbort: true,
+        approvalDecision: REJECTED,
+      },
+      { stepName: "b", status: "failed", error: "boom" },
+    ],
+    [
+      {
+        stepName: "a",
+        status: "failed",
+        settledByAbort: true,
+        approvalDecision: REJECTED,
+      },
+    ],
+  ];
+  for (const steps of fixtures) {
+    const run = WorkflowRun.fromData(
+      runRecord("failed", steps) as Parameters<typeof WorkflowRun.fromData>[0],
+    );
+    const named = run.failureInfo().failedStep;
+    const step = run.jobs.flatMap((job) => job.steps).find((s) =>
+      s.stepName === named
+    );
+    const summary = parseWorkflowRunSummary(run.toPersistedData());
+
+    assertEquals(summary.failedStep, named);
+    assertEquals(
+      summary.approvalRejected === true,
+      step?.approvalDecision?.approved === false,
+      JSON.stringify(steps),
+    );
+  }
 });

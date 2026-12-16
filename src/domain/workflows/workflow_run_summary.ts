@@ -24,6 +24,7 @@ import {
   type ParentRunRef,
   ParentRunRefSchema,
 } from "./nested_run_ref.ts";
+import { selectFailedStep } from "./failed_step_selection.ts";
 
 /**
  * listing paths must not reconstruct the aggregate: step outputs are unbounded,
@@ -43,6 +44,8 @@ export interface WorkflowRunSummary {
   triggerSource?: string;
   failedStep?: string;
   failureReason?: string;
+  /** the step failedStep names failed because its approval was rejected */
+  approvalRejected?: boolean;
   stepProgress?: { completed: number; total: number };
   awaitingResume?: boolean;
   parentRun?: ParentRunRef;
@@ -170,6 +173,43 @@ function deriveAwaitingResume(
   return true;
 }
 
+/**
+ * only a failed run is marked: a cancelled or resumed run can keep a rejected
+ * gate step in its record
+ */
+function deriveApprovalRejected(
+  data: unknown,
+  status: string,
+): true | undefined {
+  if (status !== "failed") return undefined;
+  const jobs = (data as { jobs?: unknown }).jobs;
+  if (!Array.isArray(jobs)) return undefined;
+  const steps: {
+    status: string;
+    allowedFailure: boolean;
+    settledByAbort: boolean;
+    detachedNestedRun: boolean;
+    rejected: boolean;
+  }[] = [];
+  for (const job of jobs) {
+    const jobSteps = (job as { steps?: unknown } | null)?.steps;
+    if (!Array.isArray(jobSteps)) continue;
+    for (const step of jobSteps) {
+      const s = step as Record<string, unknown> | null;
+      if (s === null || typeof s !== "object") continue;
+      const decision = s.approvalDecision as { approved?: unknown } | null;
+      steps.push({
+        status: typeof s.status === "string" ? s.status : "",
+        allowedFailure: s.allowedFailure === true,
+        settledByAbort: s.settledByAbort === true,
+        detachedNestedRun: s.detachedNestedRun === true,
+        rejected: decision?.approved === false,
+      });
+    }
+  }
+  return selectFailedStep(steps)?.rejected ? true : undefined;
+}
+
 function deriveWaitingOnRun(
   data: unknown,
 ): { waitingOnRun?: NestedRunRef[]; waitsOnlyOnNestedRuns?: true } {
@@ -263,6 +303,7 @@ export function parseWorkflowRunSummary(data: unknown): WorkflowRunSummary {
     triggerSource: detached.triggerSource,
     failedStep: detached.failedStep,
     failureReason: detached.failureReason,
+    approvalRejected: deriveApprovalRejected(data, v.status),
     stepProgress: detached.stepProgress,
     awaitingResume: v.awaitingResume ?? deriveAwaitingResume(data, v.status),
     parentRun: detached.parentRun,

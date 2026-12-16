@@ -658,3 +658,50 @@ Deno.test("workflowHistorySearch: a workflow with an unreadable record is left o
   if (other?.kind !== "completed") throw new Error("not completed");
   assertEquals(other.data.skippedWorkflows, undefined);
 });
+
+Deno.test("workflowHistorySearch: approvalRejected filters rejected runs apart from errors and is carried on each item", async () => {
+  const run = (id: string, approvalRejected?: boolean) => ({
+    id,
+    workflowId: "wf-1",
+    workflowName: "release",
+    status: "failed",
+    startedAt: new Date(now - 1000),
+    completedAt: new Date(now),
+    tags: {},
+    inputs: {},
+    failedStep: "approve",
+    ...(approvalRejected ? { approvalRejected } : {}),
+  });
+  const deps: WorkflowHistorySearchDeps = {
+    runInputsOf: () => Promise.resolve(undefined),
+    findAllWorkflows: () => Promise.resolve([{ id: "wf-1", name: "release" }]),
+    findAllRunsByWorkflowId: () =>
+      Promise.resolve([run("run-rejected", true), run("run-errored")]),
+  };
+  const search = async (filter?: string) => {
+    const events = await collect<WorkflowHistorySearchEvent>(
+      workflowHistorySearch(createLibSwampContext(), deps, { filter }),
+    );
+    return (events[1] as Extract<
+      WorkflowHistorySearchEvent,
+      { kind: "completed" }
+    >).data.results;
+  };
+
+  const all = await search();
+  const byId = new Map(all.map((r) => [r.runId, r]));
+  assertEquals(byId.get("run-rejected")?.approvalRejected, true);
+  assertEquals(byId.get("run-rejected")?.status, "failed");
+  assertEquals(byId.get("run-errored")?.approvalRejected, undefined);
+
+  assertEquals(
+    (await search("approvalRejected")).map((r) => r.runId),
+    ["run-rejected"],
+  );
+  assertEquals(
+    (await search('status == "failed" && !approvalRejected')).map((r) =>
+      r.runId
+    ),
+    ["run-errored"],
+  );
+});
