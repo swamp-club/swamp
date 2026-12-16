@@ -135,11 +135,21 @@ export type RunArtifactCheck = (
   run: WorkflowRun,
 ) => Promise<boolean>;
 
+/**
+ * the owners an index records a data name under for the behavior name a run
+ * artifact was written by; a nomination only, checked against stored data
+ */
+export type RunArtifactOwnerLookup = (
+  modelName: string,
+  dataName: string,
+) => Promise<Array<{ modelType: ModelType; modelId: string }>>;
+
 export class WorkflowDataService {
   constructor(
     private readonly definitionRepo: YamlDefinitionRepository,
     private readonly dataRepo: UnifiedDataRepository,
     private readonly checkArtifact?: RunArtifactCheck,
+    private readonly findRunArtifactOwners?: RunArtifactOwnerLookup,
   ) {}
 
   /**
@@ -178,8 +188,11 @@ export class WorkflowDataService {
         if (resolved) results.push(resolved);
         continue;
       }
-      const owners = (await ownersByName()).get(entry.artifact.name) ?? [];
-      const resolved = await this.resolveArtifact(entry.artifact, run, owners);
+      const resolved = await this.resolveStepArtifact(
+        entry.artifact,
+        run,
+        ownersByName,
+      );
       if (!resolved) continue;
       results.push({
         ...resolved,
@@ -188,6 +201,35 @@ export class WorkflowDataService {
       });
     }
     return results;
+  }
+
+  private async resolveStepArtifact(
+    artifact: DataArtifactRef,
+    run: WorkflowRun,
+    ownersByName: () => Promise<Map<string, DataOwner[]>>,
+  ): Promise<Omit<WorkflowDataItem, "jobName" | "stepName"> | null> {
+    const modelName = artifact.tags["modelName"];
+    if (this.findRunArtifactOwners && modelName) {
+      let nominees: DataOwner[] = [];
+      try {
+        nominees = await this.findRunArtifactOwners(modelName, artifact.name);
+      } catch (error) {
+        // the index only speeds the read up; the walk below still answers it
+        logger
+          .debug`Owner lookup failed for ${artifact.name} by ${modelName}, walking the repository: ${error}`;
+      }
+      // only an exact id is taken from nominees: the run-id-only rule must
+      // see every owner of the name to tell an unambiguous match
+      const resolved = await this.resolveArtifact(artifact, run, nominees, {
+        exactIdOnly: true,
+      });
+      if (resolved) return resolved;
+    }
+    return await this.resolveArtifact(
+      artifact,
+      run,
+      (await ownersByName()).get(artifact.name) ?? [],
+    );
   }
 
   /** walks every data name in the repo, so it loads at most once per call */
@@ -218,6 +260,7 @@ export class WorkflowDataService {
     artifact: DataArtifactRef,
     run: WorkflowRun,
     owners: DataOwner[],
+    options?: { exactIdOnly?: boolean },
   ): Promise<Omit<WorkflowDataItem, "jobName" | "stepName"> | null> {
     const runId = run.id;
     let found: { data: Data; owner: DataOwner } | undefined;
@@ -250,7 +293,7 @@ export class WorkflowDataService {
     // A run-id-only match is trusted only when it is unambiguous: several
     // models can write the same name in one run, and picking one of them
     // would return another model's data.
-    if (!found && runMatches.length === 1) {
+    if (!found && !options?.exactIdOnly && runMatches.length === 1) {
       found = runMatches[0];
     }
     if (!found) return null;

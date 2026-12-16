@@ -36,6 +36,7 @@ import {
   ITERATE_PAGE_SIZE,
   MAX_IDLE_SNAPSHOTS,
   MAX_OPEN_SNAPSHOTS,
+  OWNERS_BY_MODEL_NAME_SQL,
   PENDING_ROWS_SQL,
   type RenameForwardRow,
   SPEC_LATEST_ROWS,
@@ -4284,3 +4285,77 @@ Deno.test("CatalogStore.pendingRows: one behavior's pending rows, read through t
     store.close();
   }
 });
+
+Deno.test(
+  "CatalogStore: ownersByModelName finds a data name's owners under a behavior name, any version",
+  () => {
+    using tempDb = makeTempDb();
+    const store = new CatalogStore(tempDb.path);
+    store.upsert(
+      makeRow({
+        model_name: "build",
+        model_id: "id-a",
+        data_name: "result",
+        version: 1,
+        is_latest: 0,
+      }),
+    );
+    store.upsert(
+      makeRow({
+        model_name: "renamed",
+        model_id: "id-a",
+        data_name: "result",
+        version: 2,
+      }),
+    );
+    store.upsert(
+      makeRow({ model_name: "build", model_id: "id-b", data_name: "result" }),
+    );
+    store.upsert(
+      makeRow({ model_name: "build", model_id: "id-c", data_name: "log" }),
+    );
+    store.upsert(
+      makeRow({
+        model_name: "build",
+        model_id: "id-d",
+        data_name: "result",
+        namespace: "peer",
+      }),
+    );
+    store.upsert(
+      makeRow({ model_name: "other", model_id: "id-e", data_name: "result" }),
+    );
+
+    assertEquals(store.ownersByModelName("build", "result", ""), [
+      { type_normalized: "test-model", model_id: "id-a" },
+      { type_normalized: "test-model", model_id: "id-b" },
+    ]);
+    assertEquals(store.ownersByModelName("build", "missing", ""), []);
+    assertEquals(
+      store.ownersByModelName("build", "result", "peer").map((o) => o.model_id),
+      ["id-d"],
+    );
+
+    store.close();
+  },
+);
+
+Deno.test(
+  "CatalogStore: ownersByModelName searches by behavior and data name, never scanning a namespace",
+  () => {
+    using tempDb = makeTempDb();
+    const store = new CatalogStore(tempDb.path);
+    try {
+      const db = (store as unknown as { db: DatabaseSync }).db;
+      const plan = (db.prepare(`EXPLAIN QUERY PLAN ${OWNERS_BY_MODEL_NAME_SQL}`)
+        .all("build", "result", "") as { detail: string }[])
+        .map((row) => row.detail).join(" | ");
+      assertStringIncludes(
+        plan,
+        "idx_catalog_latest_lookup (model_name=? AND data_name=?)",
+      );
+    } finally {
+      store.close();
+    }
+  },
+);

@@ -556,6 +556,19 @@ export class DataQueryService {
     }));
   }
 
+  /** backfills an unpopulated catalog first; reads only this repository's namespace */
+  async findRunArtifactOwners(
+    modelName: string,
+    dataName: string,
+  ): Promise<Array<{ modelType: string; modelId: string }>> {
+    await this.ensurePopulated();
+    return this.catalogStore.ownersByModelName(
+      modelName,
+      dataName,
+      this.dataRepo.namespace,
+    ).map((row) => ({ modelType: row.type_normalized, modelId: row.model_id }));
+  }
+
   /**
    * recorded owners a query would still return data for: where stale rows are
    * filtered, an owner whose files a clone sharing the datastore deleted is

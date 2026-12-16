@@ -347,6 +347,8 @@ export async function handleDataGet(
         ctx.repoContext.unifiedDataRepo,
         ctx.repoContext.workflowRepo,
         ctx.repoContext.definitionRepo,
+        undefined,
+        { runArtifactCatalog: ctx.repoContext.catalogStore },
       ),
       retentionWatermarks: ctx.repoContext.retentionWatermarks,
     };
@@ -875,6 +877,8 @@ export async function handleDataList(
       undefined,
       ctx.repoContext.workflowRepo,
       ctx.repoContext.definitionRepo,
+      undefined,
+      { runArtifactCatalog: ctx.repoContext.catalogStore },
     );
 
     let result: Record<string, unknown> | undefined;

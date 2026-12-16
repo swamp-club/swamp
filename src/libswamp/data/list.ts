@@ -41,6 +41,7 @@ import {
   type RecordedDataOwner,
   recordedOwnerFinder,
   resolveDataOwner,
+  runArtifactOwnerLookup,
 } from "./recorded_owner.ts";
 import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import type { LibSwampContext } from "../context.ts";
@@ -185,6 +186,12 @@ export function createDataListDeps(
   injectedWorkflowRepo?: WorkflowRepository,
   injectedDefinitionRepo?: YamlDefinitionRepository,
   injectedCatalogStore?: CatalogStore,
+  /**
+   * a catalog used only to find run artifacts' owners; serve passes its own
+   * here and not as injectedCatalogStore, which would also resolve recorded
+   * owners outside serve's authorization
+   */
+  options?: { runArtifactCatalog?: CatalogStore },
 ): DataListDeps {
   const dsPath = (subdir: string): string | undefined =>
     datastoreResolver?.resolvePath(subdir);
@@ -227,6 +234,10 @@ export function createDataListDeps(
     definitionRepo,
     dataRepo,
     v3RunArtifactCheck(datastoreResolver, dataRepo),
+    runArtifactOwnerLookup(
+      options?.runArtifactCatalog ?? injectedCatalogStore ?? ownCatalog,
+      dataRepo,
+    ),
   );
   return {
     namespace,
