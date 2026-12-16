@@ -122,6 +122,19 @@ Deno.test("HostedWorkspace.markDeleted: deleted is never left", () => {
   assertThrows(() => deleted.suspend(T2), UserError, "being deleted");
 });
 
+Deno.test("HostedWorkspace.markDeleted: a delete ends an owner's hold, keeping the folder", () => {
+  const attached = HostedWorkspace.create("edge-dns", "alice", T1).attach(
+    "/srv/repos/edge-dns",
+    T2,
+  );
+  assertEquals(attached.start, "attached");
+  const deleted = attached.markDeleted(T3);
+  assertEquals(deleted.start, null);
+  assertEquals(deleted.toRecord().start, undefined);
+  assertEquals(deleted.folder, "/srv/repos/edge-dns");
+  assert(!deleted.heldBy(T2.toISOString()));
+});
+
 Deno.test("serveWantedOf: active is the supervisor's running, and hostedWantedOf maps it back", () => {
   assertEquals(serveWantedOf("active"), "running");
   assertEquals(serveWantedOf("suspended"), "suspended");
@@ -259,7 +272,7 @@ Deno.test("HostedWorkspace.needsOwner: only an active record with an attached st
   assert(!of("deleted", "attached"));
 });
 
-Deno.test("HostedWorkspace.resume: a resume or suspend writes no start, and a delete keeps it", () => {
+Deno.test("HostedWorkspace.resume: a resume, suspend or delete writes no start", () => {
   const attached = HostedWorkspace.fromRecord({
     name: "edge-dns",
     creator: null,
@@ -269,7 +282,7 @@ Deno.test("HostedWorkspace.resume: a resume or suspend writes no start, and a de
   });
   assertEquals(attached.resume(T2).start, null);
   assertEquals(attached.suspend(T2).start, null);
-  assertEquals(attached.markDeleted(T2).start, "attached");
+  assertEquals(attached.markDeleted(T2).start, null);
 });
 
 Deno.test("HostedWorkspace.attach: an active record with start attached, the folder and a new time", () => {
