@@ -20,15 +20,22 @@
 import { assertEquals } from "@std/assert";
 import { heldByOf, NO_OWNER_REASON } from "./workspace_held_by.ts";
 
-Deno.test("heldByOf: a record with no start runs in the background", () => {
-  assertEquals(
-    heldByOf({ start: null, wanted: "active", statusReason: NO_OWNER_REASON }),
-    "background",
-  );
-  assertEquals(
-    heldByOf({ start: null, wanted: "suspended", statusReason: undefined }),
-    "background",
-  );
+Deno.test("heldByOf: a record with no start wanted active runs in the background", () => {
+  for (const statusReason of [undefined, null, NO_OWNER_REASON, "exited 1"]) {
+    assertEquals(
+      heldByOf({ start: null, wanted: "active", statusReason }),
+      "background",
+    );
+  }
+});
+
+Deno.test("heldByOf: a record with no start wanted suspended is not running", () => {
+  for (const statusReason of [undefined, null, "exited 1"]) {
+    assertEquals(
+      heldByOf({ start: null, wanted: "suspended", statusReason }),
+      "not_running",
+    );
+  }
 });
 
 Deno.test("heldByOf: an attached start the host has not written a status for is not running", () => {
@@ -75,9 +82,13 @@ Deno.test("heldByOf: any other attached start is held by its terminal", () => {
   }
 });
 
-Deno.test("heldByOf: a hand-edited attached record wanted deleted falls through to terminal", () => {
-  assertEquals(
-    heldByOf({ start: "attached", wanted: "deleted", statusReason: null }),
-    "terminal",
-  );
+Deno.test("heldByOf: a record wanted deleted is not running, with or without a start", () => {
+  for (const start of [null, "attached"] as const) {
+    for (const statusReason of [undefined, null, NO_OWNER_REASON, "exited 1"]) {
+      assertEquals(
+        heldByOf({ start, wanted: "deleted", statusReason }),
+        "not_running",
+      );
+    }
+  }
 });

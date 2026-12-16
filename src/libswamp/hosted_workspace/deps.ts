@@ -302,37 +302,38 @@ async function readHostedWorkspace(
     : found === null
     ? null
     : reasonShown(found);
+  const wantedShown = wanted.kind === "found"
+    ? wanted.workspace.wanted
+    : wanted.kind === "absent"
+    // the host starts no registered repo without a wanted file
+    ? owner === "operator" ? "suspended" : "active"
+    : null;
   const summary: HostedWorkspaceSummary = {
     name,
     address: deps.addressOf(name),
-    wanted: wanted.kind === "found"
-      ? wanted.workspace.wanted
-      : wanted.kind === "absent"
-      // the host starts no registered repo without a wanted file
-      ? owner === "operator" ? "suspended" : "active"
-      : null,
+    wanted: wantedShown,
     state: found?.state ?? null,
     restarts: found?.restarts ?? null,
     reason,
     ...(owner === undefined ? {} : { owner }),
-    ...(deps.attachedStart ? holderOf(wanted, status) : {}),
+    ...(deps.attachedStart ? holderOf(wanted, wantedShown, status) : {}),
   };
   return { summary, wanted };
 }
 
 function holderOf(
   wanted: HostedWorkspaceRead,
+  wantedShown: HostedWorkspaceWanted | null,
   status: HostedWorkspaceStatusRead,
 ): Pick<HostedWorkspaceSummary, "start" | "heldBy" | "changedAt"> {
-  if (wanted.kind === "unreadable") {
+  if (wanted.kind === "unreadable" || wantedShown === null) {
     return { start: null, heldBy: null, changedAt: null };
   }
   const record = wanted.kind === "found" ? wanted.workspace : null;
   const start = record?.start ?? null;
   const heldBy = status.kind === "unreadable" ? null : heldByOf({
     start,
-    // an absent wanted file has no start, so its wanted never decides
-    wanted: record?.wanted ?? "active",
+    wanted: wantedShown,
     statusReason: status.kind === "found" ? status.status.reason : undefined,
   });
   return { start, heldBy, changedAt: record?.changedAt ?? null };
@@ -342,14 +343,15 @@ function holderOf(
 // lifecycle caller may not read, so only the state it came with is described
 function reasonShown(status: HostedWorkspaceStatus): string | null {
   if (status.reason === null) return null;
-  if (status.reason === NO_OWNER_REASON) {
-    return "Its terminal closed, so the host stopped it.";
-  }
   if (status.wanted === "deleted") {
     return "Removing it failed, and the host tries again at every rescan. The host's status file for it has the details.";
   }
+  // the host writes no owner over the serve's own reason, so a serve that kept exiting is told by its state
   if (status.state === "failed") {
     return "Its serve kept exiting, so the host stopped restarting it. Resume it to try again; the host's status file for it has the details.";
+  }
+  if (status.reason === NO_OWNER_REASON) {
+    return "Its terminal closed, so the host stopped it.";
   }
   if (status.state === "backoff") {
     return "Its serve exited, and the host starts it again shortly.";

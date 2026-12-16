@@ -116,15 +116,20 @@ from what it already reads: the wanted file's `start` field and the status
 file's reason. It adds no field to the status file and never tries the owner
 lock.
 
-| Wanted file                            | Status file       | Shown as                | Meaning                                          |
-| -------------------------------------- | ----------------- | ----------------------- | ------------------------------------------------ |
-| No `start`                             | Any               | Background              | Runs until suspended                             |
-| `start: attached`                      | None written yet  | Not running             | The host has not acted on it yet                 |
-| `start: attached`, `wanted: suspended` | Any               | Stopped by its terminal | Its `swamp serve` was stopped with Ctrl-C        |
-| `start: attached`                      | Reason `no owner` | Terminal closed         | The host stopped it because no terminal holds it |
-| `start: attached`                      | Anything else     | Terminal                | Ctrl-C in that terminal stops it                 |
+| Wanted file                            | Status file       | Shown as                | Meaning                                                    |
+| -------------------------------------- | ----------------- | ----------------------- | ---------------------------------------------------------- |
+| `wanted: deleted`                      | Any               | Not running             | It is being removed, and nothing holds it                  |
+| No `start`, `wanted: active`           | Any               | Background              | Runs until suspended                                       |
+| No `start`, not `wanted: active`       | Any               | Not running             | Suspended, so the host does not run it until it is resumed |
+| `start: attached`                      | None written yet  | Not running             | The host has not acted on it yet                           |
+| `start: attached`, `wanted: suspended` | Any               | Stopped by its terminal | Its `swamp serve` was stopped with Ctrl-C                  |
+| `start: attached`                      | Reason `no owner` | Terminal closed         | The host stopped it because no terminal holds it           |
+| `start: attached`                      | Anything else     | Terminal                | Ctrl-C in that terminal stops it                           |
 
-The first row that matches applies.
+The first row that matches applies. A registered repo with no wanted file is
+read as `wanted: suspended`, since the host never starts it. A delete drops
+`start` as a resume or suspend by anyone else does; the first row also covers a
+deleted record written before that.
 
 A closed terminal still shows as Terminal until the host's next rescan, at most
 5 s later, when the host writes the reason `no owner`
@@ -189,7 +194,10 @@ All are small and additive. None of them touch an ungated host.
    constant in `src/domain/serve/`, which the reconciler's `heldReason`
    (`src/serve/host/workspace_reconciler.ts`) writes and the summary compares
    against, since libswamp imports nothing from `src/serve/`. `reasonShown`
-   gains a case for it, "Its terminal closed, so the host stopped it."
+   gains a case for it, "Its terminal closed, so the host stopped it." A
+   `failed` workspace keeps the failed text whatever its reason, since the host
+   writes `no owner` over the reason of a serve that kept exiting once its
+   terminal gives up.
    `parseHostWorkspaceList` drops fields it does not know, so the switcher is
    unaffected. Only a root started with `--host-console` sends the three
    fields, so an ungated root's replies are unchanged. `heldBy` is one of

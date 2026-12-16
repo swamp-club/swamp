@@ -39,7 +39,10 @@ export function heldByOf(read: {
   /** undefined before the host has written a status */
   readonly statusReason: string | null | undefined;
 }): HostedWorkspaceHeldBy {
-  if (read.start === null) return "background";
+  if (read.wanted === "deleted") return "not_running";
+  if (read.start === null) {
+    return read.wanted === "active" ? "background" : "not_running";
+  }
   if (read.statusReason === undefined) return "not_running";
   if (read.wanted === "suspended") return "stopped_by_terminal";
   if (read.statusReason === NO_OWNER_REASON) return "terminal_closed";

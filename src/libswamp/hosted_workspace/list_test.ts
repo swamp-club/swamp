@@ -196,7 +196,7 @@ Deno.test("hostedWorkspaceList: a gated root says who holds each workspace, and 
     [{
       name: "edge-dns",
       start: null,
-      heldBy: "background",
+      heldBy: "not_running",
       changedAt: "2026-11-17T10:00:01.000Z",
     }],
   );

@@ -224,6 +224,14 @@ Deno.test("hostedWorkspaceGet: a gated root says who holds the workspace, from i
       heldBy: "terminal_closed",
     },
     { start: "attached", wanted: "active", reason: null, heldBy: "terminal" },
+    { start: null, wanted: "suspended", reason: null, heldBy: "not_running" },
+    { start: null, wanted: "deleted", reason: null, heldBy: "not_running" },
+    {
+      start: "attached",
+      wanted: "deleted",
+      reason: null,
+      heldBy: "not_running",
+    },
   ];
   for (const { start, wanted, reason, heldBy } of cases) {
     await deps.repository.save(HostedWorkspace.fromRecord({
@@ -269,6 +277,36 @@ Deno.test("hostedWorkspaceGet: a status of no owner is described as a closed ter
   });
   const data = await getData(deps, "edge-dns");
   assertEquals(data.reason, "Its terminal closed, so the host stopped it.");
+});
+
+Deno.test("hostedWorkspaceGet: a failed workspace whose reason became no owner is described as one that kept exiting", async () => {
+  await using host = await testHost();
+  const deps = host.deps({ attachedStart: true });
+  await collect(hostedWorkspaceCreate(ctx, deps, {
+    name: "edge-dns",
+    caller: ALICE,
+    access: OAUTH_ACCESS,
+  }));
+  await deps.repository.save(HostedWorkspace.fromRecord({
+    name: "edge-dns",
+    creator: ALICE.principal,
+    wanted: "active",
+    changedAt: CHANGED_AT,
+    start: "attached",
+  }));
+  await writeHostedWorkspaceStatus(host.dir, "edge-dns", {
+    state: "failed",
+    wanted: "active",
+    restarts: 5,
+    reason: NO_OWNER_REASON,
+    updatedAt: "2026-11-17T10:00:00.000Z",
+  });
+  const data = await getData(deps, "edge-dns");
+  assertEquals(
+    data.reason,
+    "Its serve kept exiting, so the host stopped restarting it. Resume it to try again; the host's status file for it has the details.",
+  );
+  assertEquals(data.heldBy, "terminal_closed");
 });
 
 Deno.test("hostedWorkspaceGet: a gated root sends a null holder for a file it cannot read", async () => {
@@ -330,7 +368,7 @@ Deno.test("hostedWorkspaceGet: an ungated root sends no start, holder, change ti
   }
 });
 
-Deno.test("hostedWorkspaceGet: a gated root holds a registered repo with no wanted file in the background", async () => {
+Deno.test("hostedWorkspaceGet: a gated root says a registered repo with no wanted file is not running", async () => {
   await using host = await testHost();
   const outside = join(host.dir, "..", "projects", "outside");
   await Deno.mkdir(outside, { recursive: true });
@@ -345,8 +383,9 @@ Deno.test("hostedWorkspaceGet: a gated root holds a registered repo with no want
   const data = await getData(host.deps({ attachedStart: true }), "outside");
   assertEquals(
     { start: data.start, heldBy: data.heldBy, changedAt: data.changedAt },
-    { start: null, heldBy: "background", changedAt: null },
+    { start: null, heldBy: "not_running", changedAt: null },
   );
+  assertEquals(data.wanted, "suspended");
 });
 
 Deno.test("hostedWorkspaceGet: a gated root names who created a workspace created here", async () => {
