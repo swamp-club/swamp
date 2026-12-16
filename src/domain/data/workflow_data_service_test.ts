@@ -1107,3 +1107,104 @@ Deno.test("WorkflowDataService.matchByNameInWorkflowRun: one model writing the n
     "build-a",
   ]);
 });
+
+function countingDataRepo(repo: FileSystemUnifiedDataRepository) {
+  const calls = { findAllGlobal: 0, findByName: [] as string[] };
+  const counted = {
+    ...repo,
+    findAllGlobal: () => {
+      calls.findAllGlobal++;
+      return repo.findAllGlobal();
+    },
+    findByName: (
+      type: ModelType,
+      modelId: string,
+      dataName: string,
+      version?: number,
+    ) => {
+      calls.findByName.push(dataName);
+      return repo.findByName(type, modelId, dataName, version);
+    },
+  } as unknown as FileSystemUnifiedDataRepository;
+  return { repo: counted, calls };
+}
+
+Deno.test("WorkflowDataService.matchByNameInWorkflowRun: a workflow-scope report is found without walking the repo's data", async () => {
+  const stepType = ModelType.create("command/shell");
+  const stepData = await createRunData("result", TEST_RUN_ID, 1);
+  const report = await createRunData(
+    "report-swamp-workflow-summary",
+    TEST_RUN_ID,
+    1,
+    { type: "report", reportScope: "workflow" },
+  );
+  const global = [
+    { data: stepData, modelType: stepType, modelId: TEST_MODEL_ID },
+    {
+      data: report,
+      modelType: ModelType.create("workflow"),
+      modelId: TEST_WORKFLOW_ID,
+    },
+  ];
+  const run = WorkflowRun.fromData({
+    ...createTestRun([{ stepName: "build", artifacts: [refFor(stepData)] }])
+      .toData(),
+    workflowDataArtifacts: [refFor(report)],
+  });
+  const { repo, calls } = countingDataRepo(createMockDataRepo(global));
+  const service = new WorkflowDataService(createMockDefinitionRepo(), repo);
+
+  const match = await service.matchByNameInWorkflowRun(
+    run,
+    "report-swamp-workflow-summary",
+  );
+  assertEquals(match?.item.data.id, report.id);
+  assertEquals(match?.item.modelName, "test-workflow");
+  assertEquals(match?.otherProducers, []);
+  assertEquals(calls.findAllGlobal, 0);
+  assertEquals(calls.findByName, ["report-swamp-workflow-summary"]);
+});
+
+Deno.test("WorkflowDataService.matchByNameInWorkflowRun: only the run's refs of the asked name are looked up", async () => {
+  const modelType = ModelType.create("command/shell");
+  const wanted = await createRunData("wanted", TEST_RUN_ID, 1);
+  const other = await createRunData("other", TEST_RUN_ID, 1);
+  const third = await createRunData("third", TEST_RUN_ID, 1);
+  const global = [wanted, other, third].map((data) => ({
+    data,
+    modelType,
+    modelId: TEST_MODEL_ID,
+  }));
+  const run = createTestRun([
+    { stepName: "a", artifacts: [refFor(other)] },
+    { stepName: "b", artifacts: [refFor(wanted), refFor(third)] },
+  ]);
+  const { repo, calls } = countingDataRepo(createMockDataRepo(global));
+  const service = new WorkflowDataService(createMockDefinitionRepo(), repo);
+
+  const match = await service.matchByNameInWorkflowRun(run, "wanted");
+  assertEquals(match?.item.data.id, wanted.id);
+  assertEquals(match?.item.stepName, "b");
+  assertEquals(calls.findByName, ["wanted"]);
+  assertEquals(calls.findAllGlobal, 1);
+});
+
+Deno.test("WorkflowDataService.matchByNameInWorkflowRun: the specName fallback walks the repo's data once", async () => {
+  const modelType = ModelType.create("command/shell");
+  const gone = await createRunData("classification", TEST_RUN_ID, 1);
+  const bySpec = await createRunData("classification-main", TEST_RUN_ID, 1, {
+    specName: "classification",
+  });
+  const global = [{ data: bySpec, modelType, modelId: TEST_MODEL_ID }];
+  const run = createTestRun([
+    { stepName: "first", artifacts: [refFor(gone)] },
+    { stepName: "second", artifacts: [refFor(bySpec)] },
+  ]);
+  const { repo, calls } = countingDataRepo(createMockDataRepo(global));
+  const service = new WorkflowDataService(createMockDefinitionRepo(), repo);
+
+  const match = await service.matchByNameInWorkflowRun(run, "classification");
+  assertEquals(match?.item.data.id, bySpec.id);
+  assertEquals(match?.item.stepName, "second");
+  assertEquals(calls.findAllGlobal, 1);
+});
