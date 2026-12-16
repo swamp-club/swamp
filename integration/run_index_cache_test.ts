@@ -95,16 +95,16 @@ function workflowNamed(name: string): Workflow {
 /**
  * its run index cache judges file times by a clock a minute ahead: settle sets
  * mtimes back, but Deno.utime moves ctimes to now, and a recent ctime is not
- * trusted
+ * trusted; an aheadMs of 0 judges them as production does
  */
-function processOn(dir: string) {
+function processOn(dir: string, clock = { aheadMs: 60_000 }) {
   const workflowRepo = new YamlWorkflowRepository(dir);
   const runRepo = new YamlWorkflowRunRepository(
     dir,
     undefined,
     undefined,
     undefined,
-    () => Date.now() + 60_000,
+    () => Date.now() + clock.aheadMs,
   );
   const deps: WorkflowRunSearchDeps = {
     findAllWorkflows: () => workflowRepo.findAllListings(),
@@ -271,7 +271,8 @@ Deno.test("run index cache: after another process appends, the reader applies on
 Deno.test("run index cache: suspended lookups read no index when nothing changed, see another process suspend and resume, and find a hand-copied suspended record at once", async () => {
   await withRepoDir(async (dir) => {
     const writer = processOn(dir);
-    const reader = processOn(dir);
+    const readerClock = { aheadMs: 60_000 };
+    const reader = processOn(dir, readerClock);
     const deploy = workflowNamed("deploy");
     await writer.workflowRepo.save(deploy);
     const gated = WorkflowRun.create(deploy);
@@ -300,6 +301,9 @@ Deno.test("run index cache: suspended lookups read no index when nothing changed
     );
     assertEquals(found, [gated.id, second.id].sort());
 
+    // a copy in the tick of the last save leaves the stamp unchanged, which
+    // only the racy window of a real clock catches
+    readerClock.aheadMs = 0;
     gated.resumeFromSuspended({ pid: 1 });
     await writer.runRepo.save(deploy.id, gated);
     assertEquals(await suspended(), [second.id]);
