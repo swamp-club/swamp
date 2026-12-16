@@ -150,6 +150,7 @@ import {
 } from "../repo_context.ts";
 import {
   createPinnedExtensionInstaller,
+  POLLER_RESTORE_REMEDY,
   pullManagedConfigAtBoot,
   restorePinnedExtensions,
 } from "../managed_config_sync.ts";
@@ -3164,7 +3165,11 @@ export const serveCommand = new Command()
 
     // boot and the config poller fetch pinned extensions by one rule
     const restorePinned = (
-      options: { signal?: AbortSignal; logFailures?: boolean } = {},
+      options: {
+        signal?: AbortSignal;
+        logFailures?: boolean;
+        remedy?: string;
+      } = {},
     ) =>
       withSpan(
         "swamp.serve.extension_restore",
@@ -3550,7 +3555,14 @@ export const serveCommand = new Command()
           computeFileContentHashIfExists(extensionLockfilePath),
         baselineLockfileHash: bootLockfileHash,
         extensionReloader: createManagedConfigExtensionReloader({
-          restore: (signal) => restorePinned({ signal, logFailures: false }),
+          // a follower cannot be reached by extension install --server, which
+          // lands on the leader
+          restore: (signal) =>
+            restorePinned({
+              signal,
+              logFailures: false,
+              remedy: POLLER_RESTORE_REMEDY,
+            }),
           reload: async () => {
             // the shared options exist once serve is listening; a poll before
             // then reloads extensions only

@@ -32,6 +32,7 @@ import {
   createManagedLockfileTransaction,
   ManagedConfigUnpublishedError,
   ManagedLockfileUnavailableError,
+  POLLER_RESTORE_REMEDY,
   pullManagedConfigAtBoot,
   pushManagedConfigChanges,
   reportManagedConfigCleanupError,
@@ -1160,6 +1161,25 @@ Deno.test("restorePinnedExtensions: a failed install is a warning, not a failed 
       "@t/absent@2026.09.25.1: checksum mismatch",
     );
     assertStringIncludes(failed.failures[0], "swamp extension install");
+  });
+});
+
+Deno.test("restorePinnedExtensions: a caller's remedy replaces the boot remedy in its failures", async () => {
+  await withTempDir(async (repoDir) => {
+    const { lockfilePath } = await seedRestoreRepo(repoDir);
+
+    const result = await restorePinnedExtensions({
+      repoDir,
+      lockfilePath,
+      localLockfilePath: undefined,
+      logFailures: false,
+      remedy: POLLER_RESTORE_REMEDY,
+      install: () => Promise.reject(new Error("registry unreachable")),
+    });
+
+    assertEquals(result.failures.length, 1);
+    assertStringIncludes(result.failures[0], POLLER_RESTORE_REMEDY);
+    assertEquals(result.failures[0].includes("extension install"), false);
   });
 });
 

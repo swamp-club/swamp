@@ -533,7 +533,12 @@ export interface RestorePinnedExtensionsDeps {
   signal?: AbortSignal;
   /** false when the caller reports the returned failures itself */
   logFailures?: boolean;
+  /** what a failure message tells the reader to do; defaults to the boot remedy */
+  remedy?: string;
 }
+
+export const POLLER_RESTORE_REMEDY =
+  "The config poller retries it, up to three times for this lockfile version; restarting this node also fetches it.";
 
 export interface PinnedRestoreResult {
   tried: string[];
@@ -579,7 +584,8 @@ export async function restorePinnedExtensions(
     .info`Restoring ${names.length} pinned extension(s) missing on disk or at another version: ${
     names.join(", ")
   }`;
-  const remedy = "Run 'swamp extension install --server <url>' to retry.";
+  const remedy = deps.remedy ??
+    "Run 'swamp extension install --server <url>' to retry.";
   let data: ExtensionInstallData;
   try {
     data = await deps.install(new Set(names), deps.signal);

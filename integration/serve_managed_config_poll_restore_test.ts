@@ -32,6 +32,7 @@ import {
 } from "../src/cli/repo_context.ts";
 import {
   createPinnedExtensionInstaller,
+  POLLER_RESTORE_REMEDY,
   restorePinnedExtensions,
 } from "../src/cli/managed_config_sync.ts";
 import { ExtensionWorkflowRepository } from "../src/infrastructure/persistence/extension_workflow_repository.ts";
@@ -179,6 +180,7 @@ function followerReloader(repos: RowRepos) {
         install: createPinnedExtensionInstaller(repos.repoB, lockfilePath),
         signal,
         logFailures: false,
+        remedy: POLLER_RESTORE_REMEDY,
       }),
     reload: async (): Promise<ExtensionReloadResult> => {
       await refreshExtensionWorkflowDirs(workflows, repos.repoB, lockfilePath);
@@ -278,6 +280,7 @@ Deno.test({
 
       assertEquals(result.status, "failed");
       assertStringIncludes(result.errors.join("\n"), `${EXTENSION}@${V2}`);
+      assertStringIncludes(result.errors.join("\n"), POLLER_RESTORE_REMEDY);
       assertStringIncludes(
         await Deno.readTextFile(manifestPath(repos.repoB)),
         V1,

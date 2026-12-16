@@ -2101,9 +2101,12 @@ so each instance fetches a peer's new or changed extension from the registry
 before its reload. A fetch that fails (registry unreachable, checksum mismatch)
 fails that reload, which the poller retries like any failed reload, up to three
 times per lockfile version; what is on disk still loads, and an older version
-stays in place until the pinned one arrives or, once the retries are spent, until
-the next lockfile change or a restart. The restore holds the extension mutation chain while it downloads, so
-an auto-install or source refresh on that instance waits for it.
+stays in place until the pinned one arrives or, once the retries are spent,
+until the next lockfile change or a restart. The failure's remedy
+(`POLLER_RESTORE_REMEDY`) names those two ways, not `extension install
+--server`, which lands on the leader and never reaches a follower's tree. The
+restore holds the extension mutation chain while it downloads, so an
+auto-install or source refresh on that instance waits for it.
 
 **Boot restore.** An instance that starts on an empty disk gets the config-tier
 lockfile from the boot config pull but none of the pulled sources. Between that
