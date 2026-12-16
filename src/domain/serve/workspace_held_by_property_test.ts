@@ -34,12 +34,23 @@ const arbReason = fc.oneof(
   fc.string(),
 );
 
-Deno.test("heldByOf: a record with no start is background whatever the status", () => {
+Deno.test("heldByOf: a record with no start is background exactly when it is wanted active", () => {
   fc.assert(
     fc.property(arbWanted, arbReason, (wanted, statusReason) => {
       assertEquals(
         heldByOf({ start: null, wanted, statusReason }),
-        "background",
+        wanted === "active" ? "background" : "not_running",
+      );
+    }),
+  );
+});
+
+Deno.test("heldByOf: a record wanted deleted is never held", () => {
+  fc.assert(
+    fc.property(arbStart, arbReason, (start, statusReason) => {
+      assertEquals(
+        heldByOf({ start, wanted: "deleted", statusReason }),
+        "not_running",
       );
     }),
   );

@@ -211,11 +211,14 @@ export class HostedWorkspace {
 
   markDeleted(at: Date): HostedWorkspace {
     if (this.wanted === "deleted") return this;
-    return new HostedWorkspace({
-      ...this.record,
-      wanted: "deleted",
-      changedAt: at.toISOString(),
-    });
+    // a delete by anyone else ends the ownership as a resume or suspend does
+    return new HostedWorkspace(
+      recordWithStart({
+        ...this.record,
+        wanted: "deleted",
+        changedAt: at.toISOString(),
+      }, null),
+    );
   }
 
   #change(wanted: HostedWorkspaceWanted, at: Date): HostedWorkspace {
