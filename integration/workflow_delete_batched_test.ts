@@ -213,8 +213,7 @@ Deno.test("workflow delete on v3: serve commits one tombstone per run, a batch a
       [50, 100, 120],
     );
 
-    // one commit per run, as before batching; a repo-local definition is a
-    // file, not a commit
+    // one commit per run; a repo-local definition is a file, not a commit
     const changes = await store.changesSince(before, 100_000);
     assertEquals(changes.length, RUNS);
     assertEquals(

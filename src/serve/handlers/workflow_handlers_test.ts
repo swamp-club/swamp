@@ -2746,6 +2746,57 @@ Deno.test("handleWorkflowDelete: a cancel between batches keeps the workflow and
   });
 });
 
+Deno.test("handleWorkflowDelete: where members forward records, a run serve starts driving during a write-only delete stops it with the workflow kept", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const workflow = await saveEditWorkflow(repo, "turns-guarded-wf");
+    const runRepo = await saveRuns(dir, workflow, 60);
+    const ids = (await runRepo.findAllByWorkflowId(workflow.id))
+      .map((run) => run.id).sort();
+    const syncGate = createSyncGate();
+    const ctx = {
+      ...workflowEditCtx(dir, repo, [workflowGrant({ actions: ["write"] })]),
+      datastoreResolver: {
+        resolvePath: (subdir: string) => join(dir, ".swamp", subdir),
+      },
+      syncGate,
+    } as unknown as Record<string, unknown>;
+    ctx.repoContext = {
+      workflowRepo: repo,
+      workflowRunRepo: runRepo,
+      takesForwardedRunRecords: true,
+    };
+    const frames: { type: string; error?: { message: string } }[] = [];
+    let guarding: Promise<void> | undefined;
+    const socket = deleteSocket((frame) => {
+      frames.push(frame as { type: string; error?: { message: string } });
+      // queued behind the gate before the second batch asks for it
+      guarding ??= withSyncGate(syncGate, async () => {
+        const run = await runRepo.findById(workflow.id, ids[55]);
+        run!.start(1, "serve-node");
+        await runRepo.save(workflow.id, run!);
+      });
+    });
+
+    await handleWorkflowDelete(
+      socket,
+      ctx as unknown as ConnectionContext,
+      "req-delete-turns-guarded",
+      { workflowIdOrName: workflow.id },
+      new AbortController(),
+      WORKFLOW_EDITOR,
+    );
+    await guarding;
+
+    assertEquals(frames.map((frame) => frame.type), [
+      "workflow.delete.part",
+      "error",
+    ]);
+    assertStringIncludes(frames[1].error!.message, "needs admin");
+    assertEquals((await repo.findById(workflow.id))?.name, workflow.name);
+    assertEquals((await runRepo.findAllByWorkflowId(workflow.id)).length, 10);
+  });
+});
+
 function tracedRequest(
   type: string,
   socket: WebSocket,

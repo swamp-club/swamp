@@ -3457,6 +3457,30 @@ async function holdsGuardedRun(
   }
 }
 
+async function refuseGuardedRuns(
+  ctx: ConnectionContext,
+  workflowId: WorkflowId,
+  runIds: readonly string[],
+): Promise<void> {
+  for (const runId of runIds) {
+    let guarded: boolean;
+    try {
+      const run = await ctx.repoContext.workflowRunRepo.findById(
+        workflowId,
+        createWorkflowRunId(runId),
+      );
+      guarded = run !== null && isGuardedRunRecord(run.toData());
+    } catch {
+      guarded = true;
+    }
+    if (guarded) {
+      throw new Error(
+        `run ${runId} is driven by serve or holds a decision, and deleting it needs admin`,
+      );
+    }
+  }
+}
+
 export async function handleWorkflowDelete(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -3482,9 +3506,12 @@ export async function handleWorkflowDelete(
   const workflow = targetArgument(target, payload.workflowIdOrName);
   // Deleting a run serve drives, or one holding a decision, would let a member
   // forward a first record under its id that drops the marker or decision.
+  const guards = ctx.repoContext.takesForwardedRunRecords === true &&
+    workflow.byId;
+  const guardedAtStart = guards &&
+    await holdsGuardedRun(ctx, workflow.idOrName);
   if (
-    ctx.repoContext.takesForwardedRunRecords === true && workflow.byId &&
-    await holdsGuardedRun(ctx, workflow.idOrName) &&
+    guardedAtStart &&
     !authorizeResolved(
       socket,
       requestId,
@@ -3528,6 +3555,16 @@ export async function handleWorkflowDelete(
         ctx.repoContext.continuationClaims?.store,
       ),
       runBatch,
+      // the gate is released between batches, so a guarded run can arrive
+      // after the check above; each batch looks again while it holds the gate
+      ...(guards && !guardedAtStart
+        ? {
+          assertRunsDeletable: (
+            workflowId: WorkflowId,
+            runIds: readonly string[],
+          ) => refuseGuardedRuns(ctx, workflowId, runIds),
+        }
+        : {}),
     };
 
     let result: Record<string, unknown> | undefined;

@@ -3928,10 +3928,15 @@ one batch rather than the whole delete, and a `workflow.delete.part` frame
 reports progress past the v3 reply hold. The evaluated workflow and the
 definition go in a last unit after every run batch has committed, so a
 delete that is cancelled or fails part way keeps a working workflow with its
-remaining runs, and running it again finishes. Every run record is read
+remaining runs, and running it again finishes. Because the gate is released
+between batches, each batch rereads the runs it removes and the last unit
+rereads the definition while they hold it: a run serve now drives or that
+holds a decision stops a delete that did not need `admin` at its start, and a
+rename stops it before the definition goes. Every run record is read
 before the first batch, so a record that does not load fails the delete
 with nothing removed. A unit's flush appends one group per pass on a sink
-that cannot batch, so a unit of G partitions costs work linear in G. So
+that cannot batch and checks distinct partitions against a set, so a unit of
+G partitions makes partition comparisons linear in G. So
 every user delete, and every edit whose content came on stdin, first
 checks its target (`assertConfigEditCurrent`, `startConfigEdit`,
 `CommitLogEngine.staleConfigEdits`): a base of

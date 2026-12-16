@@ -113,11 +113,7 @@ export interface WorkflowDeleteDeps {
     runIds: readonly string[],
     workflowId: WorkflowId,
   ) => Promise<void>;
-  /**
-   * Removes the signal wait records and continuation claims of the given
-   * runs only, leaving the workflow's key records. Absent where neither
-   * store exists.
-   */
+  /** the given runs' wait records and claims, never the workflow's key records */
   deleteRunWaitRecords?: (runIds: readonly string[]) => Promise<void>;
   deleteEvaluated: (workflowId: WorkflowId) => Promise<void>;
   deleteWorkflow: (workflowId: WorkflowId, name?: string) => Promise<void>;
@@ -126,6 +122,11 @@ export interface WorkflowDeleteDeps {
    * Absent, a batch runs inline in the caller's unit of work.
    */
   runBatch?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** throws when a run the batch is about to remove may not be deleted */
+  assertRunsDeletable?: (
+    workflowId: WorkflowId,
+    runIds: readonly string[],
+  ) => Promise<void>;
   batchSize?: number;
 }
 
@@ -298,11 +299,9 @@ export async function* workflowDelete(
         const runBatch = deps.runBatch ?? (<T>(fn: () => Promise<T>) => fn());
         const batchSize = deps.batchSize ?? WORKFLOW_DELETE_RUN_BATCH;
 
-        // The definition outlives its runs: the runs go a batch at a time,
-        // each committed before the next, and the definition only after them,
-        // so a delete that stops part way leaves a workflow that still works.
-        // every record must load before any is removed: a record that does
-        // not fails the delete with nothing deleted
+        // runs go a committed batch at a time and the definition last, so a
+        // stopped delete keeps a working workflow; countRuns loads every
+        // record, so one that does not load fails before anything is removed
         await deps.countRuns(workflow.id);
         const runIds = await deps.listRunIds(workflow.id);
         const total = runIds.length;
@@ -318,6 +317,7 @@ export async function* workflowDelete(
           const batch = runIds.slice(start, start + batchSize);
           try {
             runsDeleted += await runBatch(async () => {
+              await deps.assertRunsDeletable?.(workflow.id, batch);
               const removed = await deps.deleteRunsByIds(workflow.id, batch);
               await deps.deleteRunSnapshots(removed);
               if (deps.deleteRunWaitRecords) {
@@ -349,7 +349,14 @@ export async function* workflowDelete(
           runsDeleted += await runBatch(async () => {
             // runs started since the listing, and starts that outlived their
             // record, go with the definition
+            const current = await deps.findById(workflow.id);
+            if (current?.name !== workflow.name) {
+              throw new Error(
+                "the workflow was renamed or removed while its runs were deleted",
+              );
+            }
             const lateIds = await deps.listRunIds(workflow.id);
+            await deps.assertRunsDeletable?.(workflow.id, lateIds);
             ctx.logger.debug`Deleting workflow runs`;
             const late = await deps.deleteRuns(workflow.id);
             ctx.logger.debug`Deleting run snapshots`;
