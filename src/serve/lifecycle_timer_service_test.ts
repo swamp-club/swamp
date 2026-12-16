@@ -33,6 +33,7 @@ import {
 } from "./lifecycle_timer_index.ts";
 import {
   LIFECYCLE_TIMER_REBUILD_TICKS,
+  LIFECYCLE_TIMER_SETUP_RETRY_DELAYS_MS,
   LifecycleTimerService,
   type TimerFireOutcome,
 } from "./lifecycle_timer_service.ts";
@@ -328,6 +329,65 @@ Deno.test("LifecycleTimerService: a firing whose run never started gives its cla
   assertEquals(h.fired.length, 2);
   assertEquals(h.store.records.size, 1);
   assertEquals(h.audits.map((a) => a.kind), ["timer_fired"]);
+});
+
+Deno.test("LifecycleTimerService: a firing that failed before executing gives its claim back and is tried again after its backoff, once", async () => {
+  const h = harness({
+    fire: (call) =>
+      Promise.resolve(
+        call === 1
+          ? {
+            kind: "failed",
+            errorCode: "method_execution_failed",
+            beforeExecuting: true,
+          }
+          : { kind: "ran", runId: "r2" },
+      ),
+  });
+  await h.service.atLead();
+  assertEquals(h.fired.length, 1);
+  assertEquals(h.store.records.size, 0, "the claim was given back");
+  h.state.now = new Date(
+    h.state.now.getTime() + LIFECYCLE_TIMER_SETUP_RETRY_DELAYS_MS[0] - 1,
+  );
+  await h.service.tick();
+  assertEquals(h.fired.length, 1, "not before the backoff");
+  h.state.now = new Date(h.state.now.getTime() + 1);
+  await h.service.tick();
+  assertEquals(h.fired.length, 2);
+  await h.service.tick();
+  assertEquals(h.fired.length, 2, "a firing that ran is not fired again");
+  assertEquals(h.store.records.size, 1);
+  assertEquals(
+    h.audits.map((a) =>
+      a.kind === "timer_fired" ? a.errorCode ?? "ran" : a.kind
+    ),
+    ["method_execution_failed", "ran"],
+  );
+});
+
+Deno.test("LifecycleTimerService: a firing that keeps failing before executing stops after its last attempt, keeping its claim", async () => {
+  const h = harness({
+    outcome: {
+      kind: "failed",
+      errorCode: "method_execution_failed",
+      beforeExecuting: true,
+    },
+  });
+  await h.service.atLead();
+  for (const delay of LIFECYCLE_TIMER_SETUP_RETRY_DELAYS_MS) {
+    h.state.now = new Date(h.state.now.getTime() + delay);
+    await h.service.tick();
+  }
+  const attempts = LIFECYCLE_TIMER_SETUP_RETRY_DELAYS_MS.length + 1;
+  assertEquals(h.fired.length, attempts);
+  assertEquals(h.audits.length, attempts, "each attempt audited once");
+  assertEquals(h.store.records.size, 1, "the last attempt keeps its claim");
+  for (let i = 0; i < LIFECYCLE_TIMER_REBUILD_TICKS; i++) {
+    h.state.now = new Date(h.state.now.getTime() + 10 * 60_000);
+    await h.service.tick();
+  }
+  assertEquals(h.fired.length, attempts, "never fired again");
 });
 
 Deno.test("LifecycleTimerService: a refused run takes no claim, so a later grant lets another serve fire it", async () => {

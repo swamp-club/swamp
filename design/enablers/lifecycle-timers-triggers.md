@@ -37,10 +37,12 @@ An operator stops them with `swamp serve --no-lifecycle-timers` and
 - A transition made by a person's run is noticed on the next rebuild, so a
   timer or a transition trigger it arms can fire up to about five minutes late.
 - A timer that executed is never retried: its claim stays while its anchor is
-  current. Only a firing whose lock could not be taken, or one aborted before it
-  executed, is tried again; another setup failure is repaired with `behavior
-  lifecycle set`. Without a control plane that can claim, this holds only
-  within one process.
+  current. A firing whose lock could not be taken, or one aborted before it
+  executed, is tried again on the next tick. Any other failure before it
+  executed is tried twice more, after one and then two minutes, and then is a
+  failed firing repaired with `behavior lifecycle set`. The attempt count is
+  kept in memory, so a restart or a new leader starts it again. Without a
+  control plane that can claim, this holds only within one process.
 - Triggers are at most once. A schedule slot missed while no serve led is not
   caught up, and a lead starts from now, so a slot between taking the lead and
   the first tick is skipped.
@@ -183,10 +185,13 @@ below, makes a second attempt harmless.
 
 A firing whose method fails is not retried. Its claim is kept, so no serve fires
 that anchor again, and the failure is audited as a firing with outcome
-`failure`. Only a firing whose lock could not be taken, or one aborted before
-it executed, gives its claim back and is tried again on the next tick. Any other
-setup failure is a failed firing a person repairs with `behavior lifecycle
-set`. The service authorizes a firing before it claims it, so a refused firing
+`failure`. A firing whose lock could not be taken, or one aborted before it
+executed, gives its claim back and is tried again on the next tick. Any other
+failure before the method executed, such as a datastore read that failed, gives
+its claim back and is tried again after `LIFECYCLE_TIMER_SETUP_RETRY_DELAYS_MS`
+(one minute, then two), each attempt audited as a failed firing. After the last
+attempt it keeps its claim, a failed firing a person repairs with `behavior
+lifecycle set`. The service authorizes a firing before it claims it, so a refused firing
 holds no claim once its grant changes. The leader reaps a claim only once it is
 past the fire-claim TTL and the index has read a newer record for its behavior.
 A behavior the index does not know, or could not read, keeps its claim. The

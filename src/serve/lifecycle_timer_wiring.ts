@@ -121,7 +121,8 @@ const SKIPPED_BY_CODE: ReadonlyMap<string, TimerSkipReason> = new Map([
 
 /**
  * only a run with no events (its lock failed) or one aborted before it executed
- * is tried again; any other setup failure is a failed firing a person repairs
+ * is tried again at once; any other failure before executing is marked
+ * beforeExecuting, which the timer service retries a bounded number of times
  */
 export function timerFireOutcome(
   events: readonly ModelMethodRunEvent[],
@@ -151,12 +152,19 @@ export function timerFireOutcome(
     }
     if (event.kind === "error") {
       const reason = SKIPPED_BY_CODE.get(event.error.code);
-      return reason !== undefined
-        ? { kind: "skipped", reason }
-        : { kind: "failed", errorCode: event.error.code };
+      if (reason !== undefined) return { kind: "skipped", reason };
+      return executed ? { kind: "failed", errorCode: event.error.code } : {
+        kind: "failed",
+        errorCode: event.error.code,
+        beforeExecuting: true,
+      };
     }
   }
-  return { kind: "failed", errorCode: "method_execution_failed" };
+  return executed ? { kind: "failed", errorCode: "method_execution_failed" } : {
+    kind: "failed",
+    errorCode: "method_execution_failed",
+    beforeExecuting: true,
+  };
 }
 
 const TIMER_RUN_BUFFER_CAPACITY = 1_000;

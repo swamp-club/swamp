@@ -134,7 +134,9 @@ listing every issue:
 - Firings run one at a time, so a slow method delays the others.
 - A transition made by a person's run is noticed within about five minutes, so a
   timer or transition trigger it arms can fire that late.
-- A setup failure other than a busy lock fails the firing; it is not retried.
+- A timer firing that fails before its method executes is tried at most three
+  times (then after one and two minutes), each attempt audited; after that it is
+  a failed firing to repair with `swamp behavior lifecycle set`.
 - No per-type pause yet; use the switches or a deny.
 - A transitioning method placed on a remote worker is refused, so a firing
   always runs on the serve.
