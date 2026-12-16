@@ -4427,7 +4427,9 @@ record's steps with `selectFailedStep`
 names, and only for a run whose status is `failed`. The entry holds the key
 only when true and is read back only when exactly true. Adding it needed no
 schema version, so an entry written before it reads as not rejected until its
-index is rebuilt from records.
+index is rebuilt from records: a fresh checkout, a v3 recovery or view change,
+or a removed `.runs-index.json`. `verifyIndexes` re-reads only records whose
+file changed, so it never marks an older run.
 
 **Inputs a summary may carry.** A run's inputs are unbounded, so an entry
 keeps only values whose JSON encoding is at most 1 KiB, in key order until the

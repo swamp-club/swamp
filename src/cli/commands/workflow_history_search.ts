@@ -237,6 +237,10 @@ export const workflowHistorySearchCommand = withRemoteOptions(
       "Filter failed runs",
       "swamp workflow history search --filter 'status == \"failed\"'",
     )
+    .example(
+      "Failed runs that no approval rejected",
+      "swamp workflow history search --filter 'status == \"failed\" && !approvalRejected'",
+    )
     .arguments("[query:string]")
     .option(
       "--repo-dir <dir:string>",
@@ -253,7 +257,7 @@ export const workflowHistorySearchCommand = withRemoteOptions(
     )
     .option(
       "--filter <expression:string>",
-      "Filter results with a CEL expression over run metadata (inputs, tags, status, timing)",
+      "Filter results with a CEL expression over run metadata (inputs, tags, status, timing, approvalRejected)",
     ),
 ).action(workflowHistorySearchAction);
 

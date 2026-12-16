@@ -19,7 +19,11 @@
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { stripAnsiCode } from "@std/fmt/colors";
-import { createWorkflowHistorySearchRenderer } from "./workflow_history_search.tsx";
+import {
+  createWorkflowHistorySearchRenderer,
+  historyStatusLabel,
+} from "./workflow_history_search.tsx";
+import type { WorkflowRunView } from "../../libswamp/workflows/workflow_run_view.ts";
 import { reapedRunsLine } from "./workflow_run_search.tsx";
 import { captureLog } from "./search_list_test_helpers.ts";
 
@@ -163,4 +167,68 @@ Deno.test("createWorkflowHistorySearchRenderer: the rejected marker follows a ru
   );
   const output = stripAnsiCode(lines.join("\n"));
   assertStringIncludes(output, "deploy [succeeded]\nrun: r1");
+});
+
+function detailWith(
+  steps: WorkflowRunView["jobs"][number]["steps"],
+): WorkflowRunView {
+  return {
+    id: "r1",
+    workflowId: "w1",
+    workflowName: "deploy",
+    status: "failed",
+    jobs: [{ name: "main", status: "failed", steps }],
+  };
+}
+
+Deno.test("historyStatusLabel: the loaded detail keeps the mark while the gate is still rejected", () => {
+  const detail = detailWith([{
+    name: "approve",
+    status: "failed",
+    approval: { status: "rejected" },
+  }]);
+  assertEquals(
+    historyStatusLabel("failed", REJECTED_RESULTS[0], detail),
+    "failed (rejected)",
+  );
+});
+
+Deno.test("historyStatusLabel: a detail newer than the row clears the mark once no rejected gate failed", () => {
+  // asked again with --from: the gate was approved and a later step failed
+  const detail = detailWith([
+    { name: "approve", status: "succeeded", approval: { status: "approved" } },
+    { name: "ship", status: "failed", error: "boom" },
+  ]);
+  assertEquals(
+    historyStatusLabel("failed", REJECTED_RESULTS[0], detail),
+    "failed",
+  );
+});
+
+Deno.test("historyStatusLabel: the detail never adds a mark the row does not carry", () => {
+  const detail = detailWith([{
+    name: "approve",
+    status: "failed",
+    approval: { status: "rejected" },
+  }]);
+  assertEquals(
+    historyStatusLabel("failed", REJECTED_RESULTS[1], detail),
+    "failed",
+  );
+});
+
+Deno.test("historyStatusLabel: a rejection on an allowed failure does not keep the mark", () => {
+  const detail = detailWith([
+    {
+      name: "optional",
+      status: "failed",
+      allowedFailure: true,
+      approval: { status: "rejected" },
+    },
+    { name: "ship", status: "failed", error: "boom" },
+  ]);
+  assertEquals(
+    historyStatusLabel("failed", REJECTED_RESULTS[0], detail),
+    "failed",
+  );
 });

@@ -219,9 +219,23 @@ export function createWorkflowHistorySearchRenderer(
   }
 }
 
-/** only a failed status is marked: the detail can be newer than the search row */
-function statusLabel(status: string, item: WorkflowHistorySearchItem): string {
-  return item.approvalRejected && status === "failed"
+/**
+ * the loaded detail can be newer than the search row (a run asked again with
+ * --from), so it can only clear the row's mark, never add one
+ */
+export function historyStatusLabel(
+  status: string,
+  item: WorkflowHistorySearchItem,
+  detail?: WorkflowRunView,
+): string {
+  const stillRejected = detail === undefined ||
+    detail.jobs.some((job) =>
+      job.steps.some((step) =>
+        step.status === "failed" && !step.allowedFailure &&
+        step.approval?.status === "rejected"
+      )
+    );
+  return item.approvalRejected && status === "failed" && stillRejected
     ? `${esc(status)} (rejected)`
     : esc(status);
 }
@@ -246,7 +260,9 @@ function renderHistoryResultLine(
   return (
     <Text>
       {`${esc(item.workflowName)} `}
-      <Text color={statusColor}>{`[${statusLabel(item.status, item)}]`}</Text>
+      <Text color={statusColor}>
+        {`[${historyStatusLabel(item.status, item)}]`}
+      </Text>
       {` ${dateStr}`}
       {durationStr ? ` ${durationStr}` : ""}
       {tagStr ? <Text color="cyan">{` [${tagStr}]`}</Text> : null}
@@ -286,7 +302,7 @@ function renderHistoryPreview(
       </Text>,
       <Text key="status" wrap="truncate-end">
         status:{" "}
-        <Text color={statusColor}>{statusLabel(item.status, item)}</Text>
+        <Text color={statusColor}>{historyStatusLabel(item.status, item)}</Text>
       </Text>,
       <Text key="started" dimColor wrap="truncate-end">
         started: {dateStr}
@@ -337,7 +353,7 @@ function renderHistoryPreview(
     <Text key="status" wrap="truncate-end">
       status:{" "}
       <Text color={statusColor}>
-        {statusLabel(detail.status, item)}
+        {historyStatusLabel(detail.status, item, detail)}
       </Text>
     </Text>,
   ];
@@ -418,7 +434,7 @@ function renderHistoryScrollback(
       : "";
 
     const lines: string[] = [
-      `${esc(item.workflowName)} [${statusLabel(item.status, item)}]`,
+      `${esc(item.workflowName)} [${historyStatusLabel(item.status, item)}]`,
       `run: ${esc(item.runId)}`,
       `started: ${dateStr}`,
     ];
@@ -445,7 +461,9 @@ function renderHistoryScrollback(
     : "";
 
   const lines: string[] = [
-    `${esc(detail.workflowName)} [${statusLabel(detail.status, item)}]`,
+    `${esc(detail.workflowName)} [${
+      historyStatusLabel(detail.status, item, detail)
+    }]`,
     `run: ${esc(detail.id)}`,
   ];
 
