@@ -2099,9 +2099,10 @@ The reload re-bundles from the instance's own pulled root. Extension sources are
 not pushed (each repo keeps them in its own pulled root until swamp-club#2612),
 so each instance fetches a peer's new or changed extension from the registry
 before its reload. A fetch that fails (registry unreachable, checksum mismatch)
-fails that reload, which the poller retries like any failed reload; what is on
-disk still loads, and an older version stays in place until the pinned one
-arrives. The restore holds the extension mutation chain while it downloads, so
+fails that reload, which the poller retries like any failed reload, up to three
+times per lockfile version; what is on disk still loads, and an older version
+stays in place until the pinned one arrives or, once the retries are spent, until
+the next lockfile change or a restart. The restore holds the extension mutation chain while it downloads, so
 an auto-install or source refresh on that instance waits for it.
 
 **Boot restore.** An instance that starts on an empty disk gets the config-tier
@@ -3028,9 +3029,10 @@ gone. After a crash, the reconciliation loop handles the dead instance once
 - Extension sources stay in each repo (swamp-club#2612), so each instance
   fetches a peer's new or changed extension from the registry when the
   config-tier lockfile changes, before it reloads
-  (`src/serve/managed_config_extension_reloader.ts`). A registry outage leaves
-  that instance on what it has until a later poll or a restart fetches it. After
-  a successful
+  (`src/serve/managed_config_extension_reloader.ts`). The fetch is retried at
+  most three times per lockfile version, so a registry outage longer than three
+  poll intervals leaves that instance on what it has, older versions included,
+  until the next lockfile change or a restart. After a successful
   `--server` operation, state-modifying extension commands (`pull`, `install`,
   `rm`, `update`) warn that `swamp serve reload` is needed
   (`src/cli/remote_run.ts`, `warnServerReloadNeeded`). The client cannot tell

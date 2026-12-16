@@ -13860,8 +13860,11 @@ running, and serve's `Reload already in progress` response maps to it. A busy
 reload stays pending and is retried on the next poll. A restore that fails makes
 the result `failed` even when the reload itself succeeded, with the restore's
 messages first, so the missing extension is fetched again on the next attempts;
-a busy reload stays `busy`. A failed reload is retried
-up to three times per lockfile version, then waits for the next change. The
+a busy reload stays `busy`. A stop that lands during the restore skips the
+reload and reports `busy`, so shutdown never waits on a re-bundle. A failed
+reload is retried up to three times per lockfile version, then waits for the
+next change, so a fetch that fails three times leaves the pod on what it has
+until the next lockfile change or a restart. The
 poller logs a failed reload's errors itself: as warnings on the first and last
 attempt, and at debug level in between.
 

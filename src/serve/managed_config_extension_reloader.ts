@@ -23,7 +23,7 @@ import {
 } from "./extension_reload.ts";
 
 export interface ManagedConfigExtensionReloaderDeps {
-  /** fetches the pinned extensions this node lacks; returns one message per failure */
+  /** returns one message per extension it could not fetch */
   restore: (signal: AbortSignal) => Promise<{ failures: readonly string[] }>;
   reload: () => Promise<ExtensionReloadResult>;
 }
@@ -48,6 +48,9 @@ export function createManagedConfigExtensionReloader(
         }`,
       ];
     }
+    // stopping: a re-bundle would only hold up shutdown, and busy keeps the
+    // change pending without warning about a failure nobody can act on
+    if (signal.aborted) return { status: "busy", errors: [] };
     // what did restore, and what was already on disk, loads now either way
     const result = await deps.reload();
     if (failures.length === 0 || result.status === "busy") return result;

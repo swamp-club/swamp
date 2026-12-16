@@ -113,3 +113,24 @@ Deno.test("createManagedConfigExtensionReloader: a busy reload stays busy whatev
 
   assertEquals((await reloader(new AbortController().signal)).status, "busy");
 });
+
+Deno.test("createManagedConfigExtensionReloader: a stop during the restore skips the reload and reports busy", async () => {
+  const controller = new AbortController();
+  let reloads = 0;
+  const reloader = createManagedConfigExtensionReloader({
+    restore: () => {
+      controller.abort();
+      return Promise.resolve({ failures: ["Could not restore @t/a: aborted"] });
+    },
+    reload: () => {
+      reloads++;
+      return Promise.resolve(OK);
+    },
+  });
+
+  assertEquals(await reloader(controller.signal), {
+    status: "busy",
+    errors: [],
+  });
+  assertEquals(reloads, 0);
+});

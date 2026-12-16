@@ -3162,9 +3162,6 @@ export const serveCommand = new Command()
       dataPlane.writtenVersions(dispatchId, DISPATCH_WRITES_SETTLE_TIMEOUT_MS)
     );
 
-    // pull config/ and auto-definitions/ before loading extensions: loaders scan
-    // managed dirs, and model resolution needs definitions prior serve instances
-    // created. v3 has no sync service but still restores pulled sources here.
     // boot and the config poller fetch pinned extensions by one rule
     const restorePinned = (
       options: { signal?: AbortSignal; logFailures?: boolean } = {},
@@ -3188,6 +3185,9 @@ export const serveCommand = new Command()
             ...options,
           }),
       );
+    // pull config/ and auto-definitions/ before loading extensions: loaders scan
+    // managed dirs, and model resolution needs definitions prior serve instances
+    // created. v3 has no sync service but still restores pulled sources here.
     if (repoMarker?.datastore?.managedConfig) {
       await pullManagedConfigAtBoot({
         syncService,
