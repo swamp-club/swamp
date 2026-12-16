@@ -93,7 +93,6 @@ export function logSpecCollisionWarning(
   logger.warn(escapeLogTemplate(formatSpecCollisionWarning(collisions)));
 }
 
-/** the union of collisions found over separate record sets */
 export function mergeSpecCollisions(
   ...sets: readonly (readonly SpecCollision[] | undefined)[]
 ): SpecCollision[] {
@@ -121,7 +120,6 @@ const predicateEnvironment = new Environment({
   homogeneousAggregateLiterals: false,
 });
 
-// an unparseable predicate reports nothing, and malformed records are skipped
 export function specCollisionsForPredicate(
   predicate: string,
   records: readonly unknown[],

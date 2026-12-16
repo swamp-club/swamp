@@ -128,8 +128,6 @@ export class CompositeDataQueryService extends DataQueryService {
     );
   }
 
-  // a projection cannot be deduplicated, so a collision split across the two
-  // stores is found only for whole records
   override async queryPage(
     predicate: string,
     options?: DataQueryOptions,
@@ -144,6 +142,8 @@ export class CompositeDataQueryService extends DataQueryService {
       super.queryPage(predicate, options),
       this.ephemeralQueryService.queryPage(predicate, options),
     ]);
+    // a projection cannot be deduplicated, so a collision split across the
+    // two stores is found only for whole records
     if (options?.select) {
       const specCollisions = mergeSpecCollisions(
         ephemeral.specCollisions,
