@@ -88,12 +88,13 @@ export interface LocalScoreOptions {
   dependencyNotAuditedFixes?: readonly NotAuditedFix[];
   dependencyLooseCount?: number;
   secretSafeDocs?: boolean;
+  specScopedQueries?: boolean;
   privateSource?: PrivateSourceStanding;
 }
 
 /**
- * without a dependency audit or secret-docs check those two factors are
- * unearned, as nothing vouched for them
+ * without a dependency audit, secret-docs or data-query check those factors
+ * are unearned, as nothing vouched for them
  */
 export function composeLocalScore(
   analysis: AnalysisFactors,
@@ -118,6 +119,7 @@ export function composeLocalScore(
       notAuditedFixes: options.dependencyNotAuditedFixes ?? [],
     },
     secretSafeDocs: options.secretSafeDocs ?? false,
+    specScopedQueries: options.specScopedQueries ?? false,
     description: manifest.description,
     platforms: manifest.platforms,
     repository: {

@@ -75,6 +75,7 @@ type LocalFactors = AnalysisFactors & {
   dependencyNotAuditedFixes?: readonly NotAuditedFix[];
   dependencyLooseCount?: number;
   secretSafeDocs?: boolean;
+  specScopedQueries?: boolean;
 };
 
 function composeScore(
@@ -90,6 +91,7 @@ function composeScore(
     dependencyNotAuditedFixes,
     dependencyLooseCount,
     secretSafeDocs,
+    specScopedQueries,
     ...analysis
   } = factors;
   return composeLocalScore(analysis, manifest, {
@@ -101,12 +103,13 @@ function composeScore(
     dependencyNotAuditedFixes,
     dependencyLooseCount,
     secretSafeDocs,
+    specScopedQueries,
     privateSource,
   }, docAnalysisError);
 }
 
-Deno.test("RUBRIC_VERSION is 7 (documentation is measured from source, swamp-club#5493)", () => {
-  assertEquals(RUBRIC_VERSION, 7);
+Deno.test("RUBRIC_VERSION is 8 (data queries name their spec, swamp-club#5979)", () => {
+  assertEquals(RUBRIC_VERSION, 8);
 });
 
 function factorsAllEarned(): LocalFactors {
@@ -125,16 +128,17 @@ function factorsAllEarned(): LocalFactors {
     dependencyNotAuditedFixes: [],
     dependencyLooseCount: 0,
     secretSafeDocs: true,
+    specScopedQueries: true,
   };
 }
 
-Deno.test("composeScore: perfect extension earns 14/16 (87%, B) and 100% (A) once the registry verifies the repository", () => {
+Deno.test("composeScore: perfect extension earns 15/17 (88%, B) and 100% (A) once the registry verifies the repository", () => {
   const score = composeScore(factorsAllEarned(), makeManifest());
-  assertEquals(score.earnedPoints, 14);
-  assertEquals(score.maxEarnablePoints, 16);
-  assertEquals(score.maxClientEarnablePoints, 14);
+  assertEquals(score.earnedPoints, 15);
+  assertEquals(score.maxEarnablePoints, 17);
+  assertEquals(score.maxClientEarnablePoints, 15);
   assertEquals(score.provisionalPoints, 2);
-  assertEquals(score.percentage, 87);
+  assertEquals(score.percentage, 88);
   assertEquals(score.grade, "B");
   assertEquals(score.ifProvisionalEarned, { percentage: 100, grade: "A" });
   assertEquals(score.allPassed, true);
@@ -146,7 +150,7 @@ Deno.test("composeScore: nothing provisional has no raise to show", () => {
     makeManifest({ repository: undefined }),
   );
   assertEquals(score.provisionalPoints, 0);
-  assertEquals([score.percentage, score.grade], [87, "B"]);
+  assertEquals([score.percentage, score.grade], [88, "B"]);
   assertEquals(score.ifProvisionalEarned, null);
 });
 
@@ -163,8 +167,35 @@ Deno.test("composeScore: secret-safe-docs is worth 1 point, earned only when the
   const missing = leaky.factors.find((f) => f.id === "secret-safe-docs")!;
   assertEquals([missing.earnedPoints, missing.status], [0, "missing"]);
   assertStringIncludes(missing.remediation ?? "", "vault.get");
-  assertEquals(leaky.percentage, Math.floor((13 * 100) / 16));
+  assertEquals(leaky.percentage, Math.floor((14 * 100) / 17));
   assertEquals(leaky.allPassed, false);
+});
+
+Deno.test("composeScore: spec-scoped-queries is worth 1 point, earned only when every data query names its spec", () => {
+  const clean = composeScore(factorsAllEarned(), makeManifest());
+  const earned = clean.factors.find((f) => f.id === "spec-scoped-queries")!;
+  assertEquals([earned.maxPoints, earned.earnedPoints], [1, 1]);
+  assertEquals(earned.status, "earned");
+
+  const unscoped = composeScore(
+    { ...factorsAllEarned(), specScopedQueries: false },
+    makeManifest(),
+  );
+  const missing = unscoped.factors.find((f) =>
+    f.id === "spec-scoped-queries"
+  )!;
+  assertEquals([missing.earnedPoints, missing.status], [0, "missing"]);
+  assertStringIncludes(missing.remediation ?? "", "specName");
+  assertEquals(unscoped.allPassed, false);
+
+  const unchecked = composeScore(
+    { ...factorsAllEarned(), specScopedQueries: undefined },
+    makeManifest(),
+  );
+  assertEquals(
+    unchecked.factors.find((f) => f.id === "spec-scoped-queries")!.status,
+    "missing",
+  );
 });
 
 Deno.test("composeScore: has-readme is worth 2 points", () => {
@@ -455,6 +486,7 @@ Deno.test("composeScore: factor IDs and order match server", () => {
     "fast-check",
     "dependency-trust",
     "secret-safe-docs",
+    "spec-scoped-queries",
     "description",
     "platforms",
     "has-license",
@@ -465,8 +497,8 @@ Deno.test("composeScore: factor IDs and order match server", () => {
 
 Deno.test("composeScore: percentage floors (not rounds)", () => {
   const score = composeScore(factorsAllEarned(), makeManifest());
-  assertEquals(score.earnedPoints, 14);
-  assertEquals(score.percentage, 87);
+  assertEquals(score.earnedPoints, 15);
+  assertEquals(score.percentage, 88);
 });
 
 Deno.test("[parity] composeScore: empty everything earns universal-platform only", () => {
@@ -486,6 +518,7 @@ Deno.test("[parity] composeScore: empty everything earns universal-platform only
       dependencyNotAuditedFixes: [],
       dependencyLooseCount: 0,
       secretSafeDocs: false,
+      specScopedQueries: false,
     },
     makeManifest({
       description: "",
@@ -495,9 +528,9 @@ Deno.test("[parity] composeScore: empty everything earns universal-platform only
     }),
   );
   assertEquals(score.earnedPoints, 3);
-  assertEquals(score.percentage, Math.floor((3 * 100) / 16));
-  assertEquals(score.rubricVersion, 7);
-  assertEquals(score.factors.length, 12);
+  assertEquals(score.percentage, Math.floor((3 * 100) / 17));
+  assertEquals(score.rubricVersion, 8);
+  assertEquals(score.factors.length, 13);
   const byId = new Map(score.factors.map((f) => [f.id, f]));
   assertEquals(byId.get("platforms")?.status, "earned");
   assertEquals(byId.get("platforms")?.earnedPoints, 2);
@@ -508,22 +541,22 @@ Deno.test("[parity] composeScore: empty everything earns universal-platform only
 
 Deno.test("[parity] composeScore: perfect score hits 100% once the registry awards repository-verified", () => {
   const score = composeScore(factorsAllEarned(), makeManifest());
-  assertEquals(score.earnedPoints, 14);
-  assertEquals(score.maxClientEarnablePoints, 14);
+  assertEquals(score.earnedPoints, 15);
+  assertEquals(score.maxClientEarnablePoints, 15);
   assertEquals(score.provisionalPoints, 2);
-  assertEquals(score.percentage, 87);
+  assertEquals(score.percentage, 88);
   assertEquals(score.ifProvisionalEarned?.percentage, 100);
   assertEquals(score.allPassed, true);
 });
 
-Deno.test("[parity] composeScore: percentage floors (13/16 → 81, 15/16 → 93)", () => {
+Deno.test("[parity] composeScore: percentage floors (14/17 → 82, 16/17 → 94)", () => {
   const score = composeScore(
     { ...factorsAllEarned(), hasLicenseFile: false },
     makeManifest(),
   );
-  assertEquals(score.earnedPoints, 13);
-  assertEquals(score.percentage, 81);
-  assertEquals(score.ifProvisionalEarned, { percentage: 93, grade: "A" });
+  assertEquals(score.earnedPoints, 14);
+  assertEquals(score.percentage, 82);
+  assertEquals(score.ifProvisionalEarned, { percentage: 94, grade: "A" });
 });
 
 Deno.test("[parity] composeScore: platforms factor earns 2 for any count", () => {

@@ -624,6 +624,14 @@ import {
   SECRET_UNSAFE_DOCS_RULE,
   secretDocsTargets,
 } from "@swamp-club/extension-scoring/secret-docs";
+import {
+  dataQueryTargets,
+  detectUnscopedDataQueries,
+  MAX_DATA_QUERY_FILE_BYTES,
+  MAX_DATA_QUERY_FILES,
+  MAX_SCANNED_DATA_QUERY_FINDINGS,
+  UNSCOPED_DATA_QUERY_RULE,
+} from "@swamp-club/extension-scoring/data-queries";
 import { isAuditedCodeFile } from "@swamp-club/extension-scoring/dependency-audit";
 import { parseExtensionModule } from "@swamp-club/extension-scoring/source";
 import { declaresExport } from "../../domain/extensions/export_declaration.ts";
@@ -2031,15 +2039,13 @@ async function behaviorSpellingUses(
 }
 
 /**
- * symlinks are never read. Documentation a cap leaves unread is reported as one
- * finding no acceptance can cover, since the registry fails the factor while
- * any is unchecked.
+ * the archive path of every packaged file, mapped back to the author's file;
+ * symlinks and unreadable entries are left out
  */
-async function secretUnsafeDocs(
+async function archiveListing(
   input: ExtensionPushPrepareInput,
   files: string[],
-  schemas: ArgumentSchemas | undefined,
-): Promise<ReviewFinding[]> {
+): Promise<{ authorOf: Map<string, string>; listing: ArchiveFile[] }> {
   const candidates = new Set([
     ...files,
     ...input.sourcePlan.entries.map((e) => e.sourcePath),
@@ -2060,6 +2066,78 @@ async function secretUnsafeDocs(
     authorOf.set(archivePath, file);
     listing.push({ path: archivePath, size });
   }
+  return { authorOf, listing };
+}
+
+/**
+ * symlinks are never read. Source a cap leaves unscanned is reported as one
+ * finding no acceptance can cover, since the registry fails the factor while
+ * any is unchecked.
+ */
+async function unscopedDataQueries(
+  input: ExtensionPushPrepareInput,
+  files: string[],
+): Promise<ReviewFinding[]> {
+  const { authorOf, listing } = await archiveListing(input, files);
+  const { targets, unread } = dataQueryTargets(listing);
+  const findings: ReviewFinding[] = [];
+  let capped = false;
+  for (const path of targets) {
+    const file = authorOf.get(path)!;
+    const content = await readUnlessSymlink(file);
+    if (content === undefined) continue;
+    for (const f of detectUnscopedDataQueries(path, content)) {
+      if (findings.length >= MAX_SCANNED_DATA_QUERY_FINDINGS) {
+        capped = true;
+        break;
+      }
+      findings.push({
+        ruleId: UNSCOPED_DATA_QUERY_RULE,
+        dimension: "Data access",
+        severity: "medium",
+        file,
+        line: f.line,
+        message: f.message,
+        remediation: remediationFor(UNSCOPED_DATA_QUERY_RULE),
+      });
+    }
+    if (capped) break;
+  }
+  if (unread.length > 0 || capped) {
+    findings.push({
+      ruleId: UNSCOPED_DATA_QUERY_RULE,
+      dimension: "Data access",
+      severity: "medium",
+      file: "(extension)",
+      message: capped
+        ? `Source not fully checked for unscoped data queries: the scan ` +
+          `stops after ${MAX_SCANNED_DATA_QUERY_FINDINGS} findings, and the ` +
+          "registry scores unchecked source as unscoped."
+        : `Source not checked for unscoped data queries: ${
+          unread.slice(0, 3).join(", ")
+        }${unread.length > 3 ? ` and ${unread.length - 3} more` : ""}. ` +
+          `Files over ${MAX_DATA_QUERY_FILE_BYTES / (1024 * 1024)} MiB, or ` +
+          `past ${MAX_DATA_QUERY_FILES} files, are not read, and the ` +
+          "registry scores unchecked source as unscoped.",
+      remediation: capped
+        ? "Scope the flagged queries by specName."
+        : "Split or shrink the listed files.",
+    });
+  }
+  return findings;
+}
+
+/**
+ * symlinks are never read. Documentation a cap leaves unread is reported as one
+ * finding no acceptance can cover, since the registry fails the factor while
+ * any is unchecked.
+ */
+async function secretUnsafeDocs(
+  input: ExtensionPushPrepareInput,
+  files: string[],
+  schemas: ArgumentSchemas | undefined,
+): Promise<ReviewFinding[]> {
+  const { authorOf, listing } = await archiveListing(input, files);
 
   const importedMarkdown = new Set<string>();
   for (const { path } of listing) {
@@ -2340,6 +2418,9 @@ export async function runQualityFindings(
   for (const finding of await secretUnsafeDocs(input, files, schemas)) {
     reviewRulesResult.warnings.push(finding);
   }
+  for (const finding of await unscopedDataQueries(input, files)) {
+    reviewRulesResult.warnings.push(finding);
+  }
 
   const directives: AcceptanceDirective[] = [];
   const invalid: InvalidAcceptance[] = [];
@@ -2388,9 +2469,10 @@ export async function runQualityFindings(
     [...safetyWarnings, ...reviewRulesResult.warnings],
     directives,
   );
-  // Unread documentation is unknown, not accepted: no directive covers it.
+  // Unread documentation or source is unknown, not accepted: no directive covers it.
   const unread = applied.accepted.filter((a) =>
-    a.finding.ruleId === SECRET_UNSAFE_DOCS_RULE &&
+    (a.finding.ruleId === SECRET_UNSAFE_DOCS_RULE ||
+      a.finding.ruleId === UNSCOPED_DATA_QUERY_RULE) &&
     a.finding.file === "(extension)"
   );
   if (unread.length > 0) {

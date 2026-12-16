@@ -20,6 +20,7 @@
 import { assertEquals } from "@std/assert";
 import archive from "./archive_layout.json" with { type: "json" };
 import secretDocs from "./secret_docs.json" with { type: "json" };
+import dataQueries from "./data_queries.json" with { type: "json" };
 import spdx from "./spdx.json" with { type: "json" };
 import documentation from "./documentation.json" with { type: "json" };
 import { measureDocumentation } from "../documentation/mod.ts";
@@ -43,6 +44,12 @@ import {
   type SecretDocsForm,
   secretDocsTargets,
 } from "../secret_docs/mod.ts";
+import {
+  type DataQueryAcceptance,
+  dataQueryAcceptanceMatcher,
+  dataQueryTargets,
+  detectUnscopedDataQueries,
+} from "../data_queries/mod.ts";
 import { isValidManifestLicense } from "../licensing/mod.ts";
 import { licenseAllowed } from "../dependency_audit/mod.ts";
 
@@ -199,6 +206,33 @@ for (const v of secretDocs.acceptance) {
       (v.findings as { file?: string; line: number }[]).map((f) =>
         accepted({ ...f, message: "" })
       ),
+      v.expectAccepted,
+    );
+  });
+}
+
+for (const v of dataQueries.detection) {
+  Deno.test(`data-queries vectors: detects ${v.name}`, () => {
+    assertEquals(
+      detectUnscopedDataQueries(v.path, v.source).map((f) => f.line),
+      v.expectLines,
+    );
+  });
+}
+
+for (const v of dataQueries.selection) {
+  Deno.test(`data-queries vectors: selects ${v.name}`, () => {
+    assertEquals(dataQueryTargets(v.files as ArchiveFile[]), v.expect);
+  });
+}
+
+for (const v of dataQueries.acceptance) {
+  Deno.test(`data-queries vectors: acceptance, ${v.name}`, () => {
+    const accepted = dataQueryAcceptanceMatcher(
+      v.acceptances as DataQueryAcceptance[],
+    );
+    assertEquals(
+      v.findings.map((f) => accepted({ ...f, message: "" })),
       v.expectAccepted,
     );
   });

@@ -47,9 +47,11 @@ import {
  * that release are one version, and the registry rescores under it once
  * both are in (#3973, #3980). v7: documentation is measured by parsing the
  * archive's own source instead of `deno doc`, following re-exports only
- * inside the archive (swamp-club#5493).
+ * inside the archive (swamp-club#5493). v8: `spec-scoped-queries`, a
+ * `queryData` predicate on `modelType` and `name` must name its spec
+ * (swamp-club#5979).
  */
-export const RUBRIC_VERSION = 7;
+export const RUBRIC_VERSION = 8;
 
 /**
  * Status of one scorecard row.
@@ -115,6 +117,8 @@ export interface RubricInputs {
   dependencyTrust: DependencyTrustInput | null;
   /** No secret-unsafe-docs finding is left unaccepted. */
   secretSafeDocs: boolean | null;
+  /** No unscoped-data-query finding is left unaccepted. */
+  specScopedQueries: boolean | null;
   description: string | undefined;
   platforms: readonly string[];
   repository: RepositoryEvidence;
@@ -184,6 +188,13 @@ export const SECRET_SAFE_DOCS_REMEDIATION =
   "`swamp vault put <vault> <key>` (it prompts for the value) and pass them " +
   "as `${{ vault.get(<vault>, <key>) }}`.";
 
+/** How to earn `spec-scoped-queries`. */
+export const SPEC_SCOPED_QUERIES_REMEDIATION =
+  "Fix or accept each unscoped-data-query warning: a `queryData` predicate " +
+  "that picks records by `modelType` and `name` should also say " +
+  '`specName == "<spec>"`, so a second spec of the same type writing the ' +
+  "same data name cannot leak into the result.";
+
 /** Compose the rubric score. */
 export function composeScore(inputs: RubricInputs): RubricScore {
   const a = inputs.analysis;
@@ -223,6 +234,17 @@ export function composeScore(inputs: RubricInputs): RubricScore {
           1,
           inputs.secretSafeDocs,
           SECRET_SAFE_DOCS_REMEDIATION,
+        ),
+      ]
+      : []),
+    ...(inputs.scoredWith >= 8
+      ? [
+        versionRow(
+          "spec-scoped-queries",
+          "Data queries name their spec",
+          1,
+          inputs.specScopedQueries,
+          SPEC_SCOPED_QUERIES_REMEDIATION,
         ),
       ]
       : []),

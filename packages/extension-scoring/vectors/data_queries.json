@@ -1,0 +1,210 @@
+{
+  "about": "Shared vectors for the spec-scoped-queries check (swamp-club#5979): which lines of a module are flagged as a queryData call whose literal predicate picks records by modelType and name without specName, which archive files are read (unread files fail the factor), and which findings an acceptance covers.",
+  "detection": [
+    {
+      "name": "template predicate on modelType and name",
+      "path": "models/m.ts",
+      "source": "export async function run(context, id) {\n  return await context.queryData(`modelType == \"@ns/t\" && name == \"${id}\"`);\n}\n",
+      "expectLines": [
+        2
+      ]
+    },
+    {
+      "name": "the same predicate naming its spec",
+      "path": "models/m.ts",
+      "source": "export async function run(context, id) {\n  return await context.queryData(`modelType == \"@ns/t\" && name == \"${id}\" && specName == \"run\"`);\n}\n",
+      "expectLines": []
+    },
+    {
+      "name": "a predicate held in a variable",
+      "path": "models/m.ts",
+      "source": "export async function run(context, id) {\n  const p = `modelType == \"@ns/t\" && name == \"${id}\"`;\n  return await context.queryData(p);\n}\n",
+      "expectLines": []
+    },
+    {
+      "name": "a predicate built by a function",
+      "path": "models/m.ts",
+      "source": "const byName = (id) => `modelType == \"@ns/t\" && name == \"${id}\"`;\nexport async function run(context, id) {\n  return await context.queryData(byName(id));\n}\n",
+      "expectLines": []
+    },
+    {
+      "name": "a predicate on modelType alone",
+      "path": "models/m.ts",
+      "source": "export async function run(context) {\n  return await context.queryData('modelType == \"@ns/t\"');\n}\n",
+      "expectLines": []
+    },
+    {
+      "name": "a plain string predicate with name in a list",
+      "path": "models/m.ts",
+      "source": "export async function run(context) {\n  return await context.queryData(\n    'modelType == \"@ns/t\" && name in [\"a\", \"b\"]',\n  );\n}\n",
+      "expectLines": [
+        2
+      ]
+    },
+    {
+      "name": "an optional call and an as-const argument",
+      "path": "models/m.ts",
+      "source": "export async function run(context) {\n  return await context.queryData?.(\n    'modelType == \"@ns/t\" && name == \"a\"' as const,\n  );\n}\n",
+      "expectLines": [
+        2
+      ]
+    },
+    {
+      "name": "a bare queryData identifier and a parenthesised argument",
+      "path": "models/m.ts",
+      "source": "export async function run({ queryData }) {\n  return await queryData(('modelType == \"@ns/t\" && name == \"a\"'));\n}\n",
+      "expectLines": [
+        2
+      ]
+    },
+    {
+      "name": "specName via tags counts as scoped",
+      "path": "models/m.ts",
+      "source": "export async function run(context) {\n  return await context.queryData('modelType == \"@ns/t\" && name == \"a\" && tags.specName == \"run\"');\n}\n",
+      "expectLines": []
+    },
+    {
+      "name": "a negated specName clause counts as scoped",
+      "path": "models/m.ts",
+      "source": "export async function run(context) {\n  return await context.queryData('modelType == \"@ns/t\" && name == \"a\" && specName != \"old\"');\n}\n",
+      "expectLines": []
+    },
+    {
+      "name": "modelName is not name",
+      "path": "models/m.ts",
+      "source": "export async function run(context) {\n  return await context.queryData('modelType == \"@ns/t\" && modelName == \"a\"');\n}\n",
+      "expectLines": []
+    },
+    {
+      "name": "a field only a placeholder names is not read",
+      "path": "models/m.ts",
+      "source": "export async function run(context, field) {\n  return await context.queryData(`modelType == \"@ns/t\" && ${field} == \"a\"`);\n}\n",
+      "expectLines": []
+    },
+    {
+      "name": "a module that does not parse",
+      "path": "models/m.ts",
+      "source": "export async function run(context) {\n  return await context.queryData('modelType == \"@ns/t\" && name == \"a\"'\n",
+      "expectLines": []
+    },
+    {
+      "name": "a JavaScript module",
+      "path": "models/m.js",
+      "source": "export async function run(context) {\n  return await context.queryData('modelType == \"@ns/t\" && name == \"a\"');\n}\n",
+      "expectLines": [
+        2
+      ]
+    },
+    {
+      "name": "another method of the same name",
+      "path": "models/m.ts",
+      "source": "export async function run(client) {\n  return await client.queryDataset('modelType == \"@ns/t\" && name == \"a\"');\n}\n",
+      "expectLines": []
+    }
+  ],
+  "selection": [
+    {
+      "name": "source modules, not tests, bundles or docs",
+      "files": [
+        {
+          "path": "models/m.ts",
+          "size": 10
+        },
+        {
+          "path": "models/m_test.ts",
+          "size": 10
+        },
+        {
+          "path": "bundles/m.js",
+          "size": 10
+        },
+        {
+          "path": "vault-bundles/v.js",
+          "size": 10
+        },
+        {
+          "path": "README.md",
+          "size": 10
+        },
+        {
+          "path": "files/helper.js",
+          "size": 10
+        },
+        {
+          "path": "vaults/v.ts",
+          "size": 10
+        }
+      ],
+      "expect": {
+        "targets": [
+          "files/helper.js",
+          "models/m.ts",
+          "vaults/v.ts"
+        ],
+        "truncated": false,
+        "unread": []
+      }
+    },
+    {
+      "name": "a module over the size cap is unread and truncates",
+      "files": [
+        {
+          "path": "models/big.ts",
+          "size": 1048577
+        },
+        {
+          "path": "models/m.ts",
+          "size": 10
+        }
+      ],
+      "expect": {
+        "targets": [
+          "models/m.ts"
+        ],
+        "truncated": true,
+        "unread": [
+          "models/big.ts"
+        ]
+      }
+    }
+  ],
+  "acceptance": [
+    {
+      "name": "an acceptance covers its file and line only",
+      "acceptances": [
+        {
+          "rule": "unscoped-data-query",
+          "file": "models/m.ts",
+          "line": 2
+        },
+        {
+          "rule": "secret-unsafe-docs",
+          "file": "models/m.ts",
+          "line": 5
+        },
+        {
+          "rule": "unscoped-data-query"
+        }
+      ],
+      "findings": [
+        {
+          "file": "models/m.ts",
+          "line": 2
+        },
+        {
+          "file": "models/m.ts",
+          "line": 5
+        },
+        {
+          "file": "models/n.ts",
+          "line": 2
+        }
+      ],
+      "expectAccepted": [
+        true,
+        false,
+        false
+      ]
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 # Swamp Club scorecard rubric — complete reference
 
-Rubric v7: 12 factors, 16 points. The rubric lives in the
+Rubric v8: 13 factors, 17 points. The rubric lives in the
 `@swamp-club/extension-scoring` package, which `swamp extension quality`,
 `swamp extension push` and the Swamp Club registry all score with, so the CLI
 and the registry apply the same rules.
@@ -15,7 +15,7 @@ and the registry apply the same rules.
 
 ## Score and grade
 
-`percentage = floor(earned × 100 / 16)`, and the grade comes from the
+`percentage = floor(earned × 100 / 17)`, and the grade comes from the
 percentage. `swamp extension quality` and the registry use the same formula, so
 the local percentage and grade are the registry's for the points already
 confirmed.
@@ -24,7 +24,7 @@ Before publish, `swamp extension quality` cannot confirm a public repository.
 When the registry is expected to verify one, `repository-verified`'s 2 points
 are provisional: not earned yet, reported in `provisionalPoints`, and still in
 the divisor. The text output names what they would raise the score to, e.g.
-`14/16 points (87%, grade B, +2 pending server verification: 100% (A) if the registry verifies them, ...)`.
+`15/17 points (88%, grade B, +2 pending server verification: 100% (A) if the registry verifies them, ...)`.
 In `--json`, `percentage` and `grade` count confirmed points only, and
 `ifProvisionalEarned` (right after `grade`) gives the registry's
 `{percentage, grade}` once it verifies the repository, or `null` when nothing is
@@ -154,6 +154,19 @@ to anything but `${{ … }}`; `swamp vault put` with the value on the command li
 (unless `--server` or a shell variable); full-length credential shapes. In
 Markdown, all but credential shapes count only inside fenced code blocks.
 
+### `spec-scoped-queries` (1 pt) — "Data queries name their spec"
+
+Earned when no `unscoped-data-query` finding is left unaccepted and every
+non-test code module (bundles excepted) was read. Flagged: a `queryData` call
+whose predicate is a string or template literal with `modelType ==` and
+`name ==` (or `name in [...]`) but no `specName`, e.g.
+``queryData(`modelType == "@ns/t" && name == "${id}"`)``. Add
+`&& specName == "<spec>"`. A predicate held in a variable or built by a function
+is not read; a predicate on `modelType` alone is not flagged. To read every spec
+on purpose, accept the call with
+`// swamp-quality-ignore unscoped-data-query: <reason>` on the line above. A
+file over 1 MiB, or more than 10,000 files, is not read; the factor then fails.
+
 ### `description` (1 pt)
 
 Earned when `description:` is non-empty after trimming whitespace.
@@ -233,12 +246,13 @@ behaviors:
 | fast-check          | 1/1    | Deprecated; always earned                      |
 | dependency-trust    | 2/2    | Pinned or locked, nothing blocked or unaudited |
 | secret-safe-docs    | 1/1    | No unaccepted findings                         |
+| spec-scoped-queries | 1/1    | Every `queryData` names its spec               |
 | description         | 1/1    | Non-empty                                      |
 | platforms           | 2/2    | Universal                                      |
 | has-license         | 1/1    | `license: MIT`                                 |
 | license-file        | 1/1    | LICENSE in additionalFiles                     |
 | repository-verified | 2/2    | Public github.com repository                   |
 
-Registry: 16/16 = 100% (A). Before publish, `swamp extension quality` shows
-14/16 = 87% (B) with 2 points pending server verification, and 100% (A) if the
+Registry: 17/17 = 100% (A). Before publish, `swamp extension quality` shows
+15/17 = 88% (B) with 2 points pending server verification, and 100% (A) if the
 registry verifies them.

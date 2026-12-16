@@ -324,7 +324,8 @@ the vectors both sides test against (`vectors/*.json`) and stays pure TypeScript
 with no runtime APIs, which `integration/extension_scoring_package_rules_test.ts`
 enforces. A rule change that can move a score bumps `RUBRIC_VERSION` (v5 is the
 first shared rubric; v6, swamp-club#3970, frees a locked range of the loose
-point; v7, swamp-club#5493, measures documentation from source).
+point; v7, swamp-club#5493, measures documentation from source; v8,
+swamp-club#5979, adds `spec-scoped-queries`).
 `swamp extension quality --isolated` is accepted and has no effect.
 
 The package cache (`.swamp/cache/packages/<hash>/`) records the swamp
@@ -2488,6 +2489,15 @@ acceptable on its own (see Declared acceptances):
   documentation fails the factor and cannot be accepted), since the registry
   runs the same check on archives it did not author. An unaccepted finding
   loses the `secret-safe-docs` point (swamp-club#3757)
+- `unscoped-data-query` (`@swamp-club/extension-scoring/data-queries`, appended
+  in `runQualityFindings`): a `queryData` call whose first argument is a string
+  or template literal picking records by `modelType` and `name` (`==` or `in`)
+  with no `specName`, which reads another spec's records once a second spec of
+  the type writes the same data name. Every non-test code module outside the
+  `*bundles/` directories is parsed; a predicate built at runtime is not read.
+  Same caps as `secret-unsafe-docs` (1 MiB, 10,000 files; unscanned source
+  fails the factor and cannot be accepted). An unaccepted finding loses the
+  `spec-scoped-queries` point (swamp-club#5979)
 
 ### Binaries
 

@@ -9,11 +9,13 @@
     "./archive": "./archive/layout.ts",
     "./documentation": "./documentation/mod.ts",
     "./secret-docs": "./secret_docs/mod.ts",
+    "./data-queries": "./data_queries/mod.ts",
     "./dependency-audit": "./dependency_audit/mod.ts",
     "./source": "./source/imports.ts",
     "./vectors/rubric.json": "./vectors/rubric.json",
     "./vectors/archive-layout.json": "./vectors/archive_layout.json",
     "./vectors/secret-docs.json": "./vectors/secret_docs.json",
+    "./vectors/data-queries.json": "./vectors/data_queries.json",
     "./vectors/spdx.json": "./vectors/spdx.json",
     "./vectors/dependency-audit.json": "./vectors/dependency_audit.json",
     "./vectors/documentation.json": "./vectors/documentation.json"

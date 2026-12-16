@@ -305,6 +305,76 @@ Deno.test("quality and push agree: a bare import that ships as written is the sa
   });
 });
 
+const UNSCOPED_QUERY_MODEL = [
+  "export const model = {",
+  "  async run(context: { queryData(p: string): Promise<unknown[]> }) {",
+  "    return await context.queryData(",
+  `      'modelType == "@acme/agree" && name == "main"',`,
+  "    );",
+  "  },",
+  "};",
+  "",
+].join("\n");
+
+Deno.test("quality and push agree: an unscoped queryData predicate is the same warning, and costs spec-scoped-queries", async () => {
+  await withExtension({ model: UNSCOPED_QUERY_MODEL }, async (fixture) => {
+    const pushed = await extensionPushPrepare(
+      ctx,
+      prepareDeps(),
+      fixture.prepareInput,
+    );
+    const pushUnscoped = pushed.reviewRulesResult.warnings.filter((w) =>
+      w.ruleId === "unscoped-data-query"
+    );
+    const quality = await runQuality(fixture);
+    const qualityUnscoped = quality.findings.reviewRulesResult.warnings
+      .filter((w) => w.ruleId === "unscoped-data-query");
+
+    assertEquals(pushUnscoped.map((w) => [w.file, w.line]), [
+      [join(fixture.root, "models", "model.ts"), 3],
+    ]);
+    assertEquals(qualityUnscoped, pushUnscoped);
+    assertEquals(quality.gateFailures, []);
+    assertEquals(
+      quality.score.factors.find((f) => f.id === "spec-scoped-queries")
+        ?.status,
+      "missing",
+    );
+  });
+});
+
+Deno.test("quality and push agree: an accepted unscoped queryData predicate warns in neither, and earns spec-scoped-queries", async () => {
+  const model = UNSCOPED_QUERY_MODEL.replace(
+    "    return await context.queryData(",
+    "    // swamp-quality-ignore unscoped-data-query: reads every spec on purpose\n" +
+      "    return await context.queryData(",
+  );
+  await withExtension({ model }, async (fixture) => {
+    const pushed = await extensionPushPrepare(
+      ctx,
+      prepareDeps(),
+      fixture.prepareInput,
+    );
+    const quality = await runQuality(fixture);
+    for (
+      const warnings of [
+        pushed.reviewRulesResult.warnings,
+        quality.findings.reviewRulesResult.warnings,
+      ]
+    ) {
+      assertEquals(
+        warnings.filter((w) => w.ruleId === "unscoped-data-query"),
+        [],
+      );
+    }
+    assertEquals(
+      quality.score.factors.find((f) => f.id === "spec-scoped-queries")
+        ?.status,
+      "earned",
+    );
+  });
+});
+
 Deno.test("quality and push agree: a hidden packaged file is the same safety error, and quality still scores", async () => {
   await withExtension({
     model:

@@ -12,6 +12,7 @@ the same score on both sides.
 | `./documentation`    | Module docs and documented exports, read from the archive's source     |
 | `./licensing`        | SPDX expressions and the manifest license policy                       |
 | `./secret-docs`      | Documentation that handles a secret in plaintext, and which files      |
+| `./data-queries`     | `queryData` predicates on `modelType` and `name` without `specName`    |
 | `./dependency-audit` | The `npm:` and `jsr:` dependency trust audit and its 2/1/0 points      |
 | `./source`           | Parsing extension source, and the import specifiers a module writes    |
 | `./vectors/*.json`   | Shared test vectors: every consumer runs them and must get the results |

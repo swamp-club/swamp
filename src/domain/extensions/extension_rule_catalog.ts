@@ -225,6 +225,16 @@ export const RULE_CATALOG: readonly RuleCatalogEntry[] = [
     remediation:
       "Show secrets going through a vault: store them with swamp vault put <vault> <key>, which prompts for the value, and pass them as ${{ vault.get(<vault>, <key>) }}. If the line shows the wrong form on purpose, accept it with an HTML comment on the line above, or, inside a code block, with a quality.yaml entry naming the file and line (that entry needs this swamp release or later).",
   },
+  // acceptable: reading one data name across every spec of a type can be
+  // intended; a finding costs the spec-scoped-queries rubric point until fixed or accepted
+  {
+    id: "unscoped-data-query",
+    severity: "warning",
+    scope: "site",
+    acceptable: true,
+    remediation:
+      'Add specName == "<spec>" to the queryData predicate, so a second spec of the same model type writing the same data name cannot leak into the result. If the query means to read every spec, accept it with a // swamp-quality-ignore unscoped-data-query: <reason> comment on the line above the call.',
+  },
   {
     id: "adversarial-review-report",
     severity: "warning",

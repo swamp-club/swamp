@@ -33,6 +33,7 @@ import {
   type PrivateSourceStanding,
   RUBRIC_VERSION,
 } from "@swamp-club/extension-scoring/rubric";
+import { UNSCOPED_DATA_QUERY_RULE } from "@swamp-club/extension-scoring/data-queries";
 import type { ExtensionManifest } from "../../domain/extensions/extension_manifest.ts";
 import { collectiveOf } from "../../domain/extensions/extension_publish_checks.ts";
 import type { ClientIdentity } from "../../infrastructure/http/client_identity.ts";
@@ -313,6 +314,9 @@ export async function* extensionQuality(
           // findings no comment or quality.yaml entry covers.
           secretSafeDocs: !prepared.reviewRulesResult.warnings.some((w) =>
             w.ruleId === "secret-unsafe-docs"
+          ),
+          specScopedQueries: !prepared.reviewRulesResult.warnings.some((w) =>
+            w.ruleId === UNSCOPED_DATA_QUERY_RULE
           ),
           privateSource,
         },

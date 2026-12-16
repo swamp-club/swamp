@@ -50,6 +50,7 @@ export {
   type RubricScore,
   type ScoreGrade,
   SECRET_SAFE_DOCS_REMEDIATION,
+  SPEC_SCOPED_QUERIES_REMEDIATION,
   type VersionAnalysis,
 } from "./score.ts";
 export {

@@ -55,6 +55,7 @@ function inputs(overrides: Partial<RubricInputs> = {}): RubricInputs {
       looseCount: 0,
     },
     secretSafeDocs: true,
+    specScopedQueries: true,
     description: "An extension",
     platforms: [],
     repository: {
@@ -71,10 +72,10 @@ function byId(score: ReturnType<typeof composeScore>) {
   return new Map(score.factors.map((f) => [f.id, f]));
 }
 
-Deno.test("composeScore: a confirmed perfect version earns 16 of 16 in the registry's row order", () => {
+Deno.test("composeScore: a confirmed perfect version earns 17 of 17 in the registry's row order", () => {
   const score = composeScore(inputs());
   assertEquals(score.rubricVersion, RUBRIC_VERSION);
-  assertEquals([score.earnedPoints, score.maxPoints], [16, 16]);
+  assertEquals([score.earnedPoints, score.maxPoints], [17, 17]);
   assertEquals(score.provisionalPoints, 0);
   assertEquals(score.percentage, 100);
   assertEquals(score.factors.map((f) => f.id), [
@@ -85,6 +86,7 @@ Deno.test("composeScore: a confirmed perfect version earns 16 of 16 in the regis
     "fast-check",
     "dependency-trust",
     "secret-safe-docs",
+    "spec-scoped-queries",
     "description",
     "platforms",
     "has-license",
@@ -104,6 +106,7 @@ Deno.test("composeScore: an unanalysed version reads pending on every per-versio
       licenseDeclared: null,
       dependencyTrust: null,
       secretSafeDocs: null,
+      specScopedQueries: null,
     }),
   );
   const rows = byId(score);
@@ -116,6 +119,7 @@ Deno.test("composeScore: an unanalysed version reads pending on every per-versio
       "fast-check",
       "dependency-trust",
       "secret-safe-docs",
+      "spec-scoped-queries",
       "has-license",
       "license-file",
     ]
@@ -125,7 +129,7 @@ Deno.test("composeScore: an unanalysed version reads pending on every per-versio
   }
   // description 1 + platforms 2 + repository 2
   assertEquals(score.earnedPoints, 5);
-  assertEquals(score.percentage, Math.floor(500 / 16));
+  assertEquals(score.percentage, Math.floor(500 / 17));
 });
 
 Deno.test("composeScore: a version scored before v3 or v4 keeps the rows and maximum of its rubric", () => {
@@ -138,6 +142,20 @@ Deno.test("composeScore: a version scored before v3 or v4 keeps the rows and max
   assertEquals(byId(v3).has("secret-safe-docs"), false);
   assertEquals(v3.maxPoints, 15);
   assertEquals(composeScore(inputs({ scoredWith: 4 })).maxPoints, 16);
+  const v7 = composeScore(inputs({ scoredWith: 7 }));
+  assertEquals(byId(v7).has("spec-scoped-queries"), false);
+  assertEquals(v7.maxPoints, 16);
+  assertEquals(composeScore(inputs({ scoredWith: 8 })).maxPoints, 17);
+});
+
+Deno.test("composeScore: an unaccepted unscoped data query misses spec-scoped-queries and says how to earn it", () => {
+  const row = byId(composeScore(inputs({ specScopedQueries: false })))
+    .get("spec-scoped-queries")!;
+  assertEquals(
+    [row.status, row.earnedPoints, row.maxPoints, row.category],
+    ["missing", 0, 1, "per-version"],
+  );
+  assertStringIncludes(row.remediation ?? "", "specName");
 });
 
 Deno.test("composeScore: a version with no README scores rich-readme missing, not pending", () => {
@@ -265,9 +283,9 @@ Deno.test("composeScore: a predicted repository is provisional and counts as not
   );
   assertEquals(byId(score).get("repository-verified")?.status, "provisional");
   assertEquals(score.provisionalPoints, 2);
-  assertEquals([score.earnedPoints, score.maxPoints], [14, 16]);
-  // the registry divides by every row's points, so the divisor stays 16
-  assertEquals(score.percentage, 87);
+  assertEquals([score.earnedPoints, score.maxPoints], [15, 17]);
+  // the registry divides by every row's points, so the divisor stays 17
+  assertEquals(score.percentage, 88);
   assertEquals(percentageIfProvisionalEarned(score), 100);
 });
 
@@ -287,7 +305,7 @@ Deno.test("composeScore: a predicted attested private source is earned, as the r
     ["earned", "Private repository (collective attested)", 2, undefined],
   );
   assertEquals(score.provisionalPoints, 0);
-  assertEquals([score.earnedPoints, score.maxPoints], [16, 16]);
+  assertEquals([score.earnedPoints, score.maxPoints], [17, 17]);
   assertEquals(score.percentage, 100);
 });
 
@@ -314,7 +332,7 @@ Deno.test("composeScore: the percentage floors", () => {
   const score = composeScore(
     inputs({ analysis: analysis({ hasLicenseFile: false }) }),
   );
-  assertEquals(score.percentage, Math.floor((15 * 100) / 16));
+  assertEquals(score.percentage, Math.floor((16 * 100) / 17));
 });
 
 Deno.test("dependencyTrustEarnedPoints: 2, 1 for loose specifiers, 0 for a blocker or an unaudited dependency", () => {
