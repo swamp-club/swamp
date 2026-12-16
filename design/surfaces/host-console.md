@@ -180,7 +180,12 @@ All are small and additive. None of them touch an ungated host.
    against, since libswamp imports nothing from `src/serve/`. `reasonShown`
    gains a case for it, "Its terminal closed, so the host stopped it."
    `parseHostWorkspaceList` drops fields it does not know, so the switcher is
-   unaffected.
+   unaffected. Only a root started with `--host-console` sends the three
+   fields, so an ungated root's replies are unchanged. `heldBy` is one of
+   `background`, `not_running`, `stopped_by_terminal`, `terminal_closed` or
+   `terminal` (`heldByOf` in `src/domain/serve/workspace_held_by.ts`); it is
+   null when either file cannot be read, and all three are null when the wanted
+   file cannot be read.
 3. **`host.get`** on the root reads the host record
    (`src/domain/serve/host_record.ts`). It returns the address, version,
    `startedBy`, state, uptime from `processStart`, and whether the record is

@@ -114,6 +114,25 @@ Deno.test("hostRootWorkspaces: a root given the host console says so, and one wi
   );
 });
 
+Deno.test("hostRootWorkspaces: only a console root's summaries say who holds a workspace", () => {
+  const flags = { dir: "/host/workspaces", address: "https://serve.example" };
+  assertEquals(
+    hostRootWorkspaces(
+      { ...flags, console: true },
+      {},
+      ACCESS,
+      STORE,
+      PLACEMENT,
+    )?.services.attachedStart,
+    true,
+  );
+  assertEquals(
+    hostRootWorkspaces(flags, {}, ACCESS, STORE, PLACEMENT)?.services
+      .attachedStart,
+    false,
+  );
+});
+
 Deno.test("hostRootWorkspaces: the host console does not excuse one flag without the other", () => {
   assertThrows(
     () =>
