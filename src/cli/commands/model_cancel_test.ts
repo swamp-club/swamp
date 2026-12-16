@@ -58,7 +58,6 @@ await initializeLogging({});
 const OWNER_PID = Deno.pid + 1;
 
 const noOutputs: MethodRunOutputs = {
-  findAllGlobalSince: () => Promise.resolve([]),
   findByIds: () => Promise.resolve(new Map()),
   save: () => Promise.reject(new Error("unexpected output save")),
 };
@@ -618,7 +617,6 @@ Deno.test("cancelModelMethodRuns: an unwritable method-run record leaves its row
     const outcomes = await cancelModelMethodRuns([stuck, other], "Stop it", {
       tracker,
       outputRepo: {
-        findAllGlobalSince: () => Promise.resolve([]),
         findByIds: (type, method, ids) =>
           outputRepo.findByIds(type, method, ids),
         save: () => Promise.reject(new Error("disk full")),

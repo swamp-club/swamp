@@ -34,6 +34,7 @@ import { ActiveRun } from "../src/domain/models/active_run.ts";
 import { ModelOutput } from "../src/domain/models/model_output.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import type { RunTrackerRepository } from "../src/domain/models/run_tracker_repository.ts";
+import { RunTrackerStore } from "../src/infrastructure/persistence/run_tracker_store.ts";
 import { RepoPath } from "../src/domain/repo/repo_path.ts";
 import { WorkflowExecutionService } from "../src/domain/workflows/execution_service.ts";
 import { Job } from "../src/domain/workflows/job.ts";
@@ -124,6 +125,7 @@ async function runLocked(
   type: ModelType,
   definition: Definition,
   methodName: string,
+  runTracker?: RunTrackerRepository,
 ) {
   const locks = await acquireModelLocks(
     fx.config,
@@ -135,7 +137,9 @@ async function runLocked(
     { repoContext: fx.repo },
   );
   try {
-    const deps = await createModelMethodRunDeps(fx.dir, fx.repo, {});
+    const deps = await createModelMethodRunDeps(fx.dir, fx.repo, {
+      runTracker,
+    });
     return await runUnderModelLocks(locks, () =>
       collect(
         modelMethodRun(
@@ -269,7 +273,6 @@ Deno.test("runModel lineage: a nested run saves its record, linked to the caller
     const nested = await onlyRecordOf(fx, targetType, target);
     assertEquals(nested.status, "succeeded");
     assertEquals(nested.methodName, "check");
-    assertEquals(nested.pid, Deno.pid);
     assertEquals(nested.provenance.triggeredBy, "model");
     assertEquals(nested.provenance.parentOutputId, parent.id);
     assertEquals(nested.provenance.callerExtension, "@test/lineage-ext");
@@ -448,71 +451,183 @@ Deno.test("runModel lineage: in a custom datastore the nested record reaches the
   });
 });
 
-Deno.test("runModel lineage: a dead run's cleanup cancels its running nested chain, never one under a live pid", async () => {
+/** a fresh tracker in the fixture's repo, closed when fn returns */
+async function withTracker(
+  fx: Fixture,
+  fn: (tracker: RunTrackerStore) => Promise<void>,
+) {
+  const tracker = new RunTrackerStore(join(fx.dir, "runs.db"));
+  try {
+    await fn(tracker);
+  } finally {
+    tracker.close();
+  }
+}
+
+Deno.test("runModel lineage: a nested run is tracked under a row of its own, completed when it ends", async () => {
   await withFixture(async (fx) => {
-    const callerType = fx.type("lineage-dead-caller");
-    const targetType = fx.type("lineage-dead-target");
-    // the global scan walks registered types, as a real run's are
+    const targetType = fx.type("lineage-row-target");
+    const callerType = fx.type("lineage-row-caller");
     registerTarget(targetType);
-    registerCaller(callerType, []);
-    const deadPid = 999_999_001;
-    const livePid = 999_999_002;
-    const row = ActiveRun.createModelMethodRun({
-      id: crypto.randomUUID(),
-      modelType: callerType.normalized,
-      definitionId: crypto.randomUUID(),
-      methodName: "go",
-      pid: deadPid,
-      hostname: "lineage-host",
+    registerCaller(callerType, [
+      { definition: "swamp-image", method: "check", ok: true },
+      { definition: "swamp-image", method: "fail", ok: false },
+    ]);
+    const target = await fx.define(targetType, "swamp-image");
+    const caller = await fx.define(callerType, "picture-audit");
+
+    await withTracker(fx, async (tracker) => {
+      assertCompleted(await runLocked(fx, callerType, caller, "go", tracker));
+
+      const callerRecord = await onlyRecordOf(fx, callerType, caller);
+      const nested = await recordsOf(fx, targetType, target);
+      assertEquals(nested.length, 2);
+      for (const record of nested) {
+        const row = tracker.findById(record.id);
+        assertEquals(row?.runKind, "model_method");
+        assertEquals(row?.modelType, targetType.normalized);
+        assertEquals(row?.definitionId, target.id);
+        assertEquals(row?.methodName, record.methodName);
+        assertEquals(row?.pid, Deno.pid);
+        assertEquals(
+          row?.status,
+          record.methodName === "check" ? "completed" : "failed",
+        );
+      }
+      assertEquals(tracker.findById(callerRecord.id)?.status, "completed");
     });
-    const running = (
-      id: string | undefined,
-      parentOutputId: string | undefined,
-      pid: number,
-    ) => {
-      const output = ModelOutput.create({
-        ...(id !== undefined && { id }),
-        definitionId: createDefinitionId(crypto.randomUUID()),
-        methodName: parentOutputId === undefined ? "go" : "check",
-        provenance: {
-          definitionHash: "abc",
-          modelVersion: "1",
-          triggeredBy: parentOutputId === undefined ? "manual" : "model",
-          ...(parentOutputId !== undefined && { parentOutputId }),
+  });
+});
+
+Deno.test("runModel lineage: a runModel call the caller does not await ends before the caller's run does", async () => {
+  await withFixture(async (fx) => {
+    const targetType = fx.type("lineage-unawaited-target");
+    const callerType = fx.type("lineage-unawaited-caller");
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => release = resolve);
+    modelRegistry.register({
+      type: targetType,
+      version: "2026.12.16.1",
+      resources: {
+        report: {
+          description: "report",
+          schema: Report,
+          lifetime: "infinite",
+          garbageCollection: 20,
         },
-      });
-      output.markRunning(pid);
-      return output;
-    };
-    const parent = running(row.id, undefined, deadPid);
-    const child = running(undefined, parent.id, deadPid);
-    const grandchild = running(undefined, child.id, deadPid);
-    const live = running(undefined, parent.id, livePid);
-    await fx.repo.outputRepo.save(callerType, "go", parent);
-    for (const output of [child, grandchild, live]) {
-      await fx.repo.outputRepo.save(targetType, "check", output);
-    }
-    const tracker = {
-      findAll: () => [row],
-      complete: () => {},
-      markSettled: () => {},
-    } as unknown as RunTrackerRepository;
-
-    await settleDeadOwnerMethodRuns(fx.repo.outputRepo, tracker, {
-      hostname: "lineage-host",
-      isDead: (pid) => pid === deadPid,
+      },
+      methods: {
+        check: {
+          description: "write a report once released",
+          arguments: z.object({}),
+          execute: async (_args, context) => {
+            await gate;
+            return {
+              dataHandles: [
+                await context.writeResource!("report", "report", {
+                  status: "ok",
+                }),
+              ],
+            };
+          },
+        },
+      },
     });
+    modelRegistry.register({
+      type: callerType,
+      version: "2026.12.16.1",
+      methods: {
+        go: {
+          description: "start the target and return at once",
+          arguments: z.object({}),
+          execute: (_args: unknown, context: MethodContext) => {
+            void context.runModel!({
+              definition: "swamp-image",
+              method: "check",
+            });
+            setTimeout(release, 0);
+            return Promise.resolve({ dataHandles: [] });
+          },
+        },
+      },
+    });
+    const target = await fx.define(targetType, "swamp-image");
+    const caller = await fx.define(callerType, "picture-audit");
 
-    const statusOf = async (type: ModelType, method: string, id: string) =>
-      (await fx.repo.outputRepo.findByIds(type, method, new Set([id]))).get(
-        id,
-      )?.status;
-    assertEquals(await statusOf(callerType, "go", parent.id), "cancelled");
-    assertEquals(await statusOf(targetType, "check", child.id), "cancelled");
-    assertEquals(
-      await statusOf(targetType, "check", grandchild.id),
-      "cancelled",
-    );
-    assertEquals(await statusOf(targetType, "check", live.id), "running");
+    await withTracker(fx, async (tracker) => {
+      assertCompleted(await runLocked(fx, callerType, caller, "go", tracker));
+
+      const nested = await onlyRecordOf(fx, targetType, target);
+      assertEquals(nested.status, "succeeded");
+      assertEquals(tracker.findById(nested.id)?.status, "completed");
+      const report = await fx.repo.unifiedDataRepo.findAllForModel(
+        targetType,
+        target.id,
+      );
+      assertEquals(report.length, 1);
+    });
+  });
+});
+
+Deno.test("runModel lineage: a dead process's cleanup settles a nested run through its own row, even once the caller's row is settled", async () => {
+  await withFixture(async (fx) => {
+    const targetType = fx.type("lineage-dead-target");
+    const callerType = fx.type("lineage-dead-caller");
+    const deadPid = 999_999_001;
+    await withTracker(fx, async (tracker) => {
+      const runningRecord = (
+        methodName: string,
+        triggeredBy: "manual" | "model",
+        parentOutputId?: string,
+      ) => {
+        const output = ModelOutput.create({
+          definitionId: createDefinitionId(crypto.randomUUID()),
+          methodName,
+          status: "running",
+          provenance: {
+            definitionHash: "abc",
+            modelVersion: "1",
+            triggeredBy,
+            ...(parentOutputId !== undefined && { parentOutputId }),
+          },
+        });
+        return output;
+      };
+      const parent = runningRecord("go", "manual");
+      const child = runningRecord("check", "model", parent.id);
+      parent.markCancelled("stopped");
+      await fx.repo.outputRepo.save(callerType, "go", parent);
+      await fx.repo.outputRepo.save(targetType, "check", child);
+      const rowOf = (
+        output: ModelOutput,
+        type: ModelType,
+        methodName: string,
+      ) =>
+        ActiveRun.createModelMethodRun({
+          id: output.id,
+          modelType: type.normalized,
+          definitionId: output.definitionId,
+          methodName,
+          pid: deadPid,
+          hostname: "lineage-host",
+        });
+      tracker.register(rowOf(parent, callerType, "go"));
+      tracker.complete(parent.id, "interrupted");
+      tracker.markSettled(parent.id, "record_settled");
+      tracker.register(rowOf(child, targetType, "check"));
+
+      await settleDeadOwnerMethodRuns(fx.repo.outputRepo, tracker, {
+        hostname: "lineage-host",
+        isDead: (pid) => pid === deadPid,
+      });
+
+      const settled = (await fx.repo.outputRepo.findByIds(
+        targetType,
+        "check",
+        new Set([child.id]),
+      )).get(child.id);
+      assertEquals(settled?.status, "cancelled");
+      assertEquals(tracker.findById(child.id)?.settled, true);
+    });
   });
 });

@@ -1851,6 +1851,9 @@ export class DefaultStepExecutor implements StepExecutor {
           dataQueryService,
           createCelEnvironment: createExtensionCelEnvironment,
         },
+        runTracker: allDeps.runTracker,
+        // a step runs in the process driving its workflow run, as its nested runs do
+        instanceId: ctx.workflowRun?.instanceId,
         evaluationService: invocationEvaluator,
         repoDir: ctx.repoDir,
       });

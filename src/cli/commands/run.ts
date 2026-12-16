@@ -39,8 +39,8 @@ import {
 } from "../../infrastructure/persistence/run_tracker_store.ts";
 import {
   findDeadOwnerMethodRuns,
-  findOrphanedNestedRuns,
   type MethodRunOutputs,
+  type OrphanedMethodRun,
   type OwnerLiveness,
   runHasDeadOwner,
   runRecordFinder,
@@ -306,35 +306,12 @@ export async function diagnoseLocalRuns(
   // Method runs first, so the step method runs a settled workflow run takes
   // with it are counted here too. A failure is reported, not thrown, so the
   // workflow runs are still diagnosed.
-  // a dead run's nested runs have no tracker row, so they are counted beside it
-  let orphanedMethods = 0;
+  let orphanedMethods: OrphanedMethodRun[] = [];
   let orphanedMethodError: string | undefined;
   try {
-    if (fix) {
-      const { running, nested, nestedErrors } = await settleDeadOwnerMethodRuns(
-        outputRepo,
-        tracker,
-        liveness,
-      );
-      orphanedMethods = running.length + nested.length;
-      const [nestedError] = nestedErrors;
-      if (nestedError !== undefined) {
-        orphanedMethodError = nestedError instanceof Error
-          ? nestedError.message
-          : String(nestedError);
-      }
-    } else {
-      const { running, done } = await findDeadOwnerMethodRuns(
-        outputRepo,
-        tracker,
-        liveness,
-      );
-      orphanedMethods = running.length;
-      orphanedMethods += (await findOrphanedNestedRuns(outputRepo, [
-        ...done,
-        ...running.map(({ row }) => row),
-      ])).length;
-    }
+    orphanedMethods = fix
+      ? await settleDeadOwnerMethodRuns(outputRepo, tracker, liveness)
+      : (await findDeadOwnerMethodRuns(outputRepo, tracker, liveness)).running;
   } catch (error) {
     orphanedMethodError = error instanceof Error
       ? error.message
@@ -412,8 +389,8 @@ export async function diagnoseLocalRuns(
     reaped,
     orphanedWorkflowRuns,
     orphanedReaped,
-    orphanedMethodRuns: orphanedMethods,
-    orphanedMethodReaped: fix ? orphanedMethods : 0,
+    orphanedMethodRuns: orphanedMethods.length,
+    orphanedMethodReaped: fix ? orphanedMethods.length : 0,
     ...(orphanedMethodError !== undefined ? { orphanedMethodError } : {}),
   };
 }

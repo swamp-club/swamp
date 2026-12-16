@@ -520,6 +520,8 @@ for (const r of [result, created]) {
   (`swamp behavior output get <target>`) with `triggeredBy: "model"` and a
   `parentOutputId` naming the caller's record. It and the target's data carry
   the caller's workflow run and step; a call refused before it runs saves none.
+- The calling method finishes only after every `runModel` call it started has
+  ended, awaited or not, so an unawaited call never outlives its caller.
 - **Other extensions:** any installed behavior type can be called, from any
   extension. List the target's extension under `dependencies` in your
   `manifest.yaml` so pulling yours installs it; a type that is not installed

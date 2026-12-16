@@ -343,6 +343,9 @@ export interface MethodContext {
 
   _currentOutputId?: string;
 
+  /** registers a nested run's tracker row before its record is first saved */
+  _registerNestedRun?: (outputId: string) => void;
+
   _invocationProvenance?: {
     triggeredBy: "model";
     parentOutputId?: string;

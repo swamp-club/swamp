@@ -27,6 +27,7 @@ import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import {
   assertPinnedSet,
+  callArguments,
   isCommentLine,
   productionSourceFiles,
   repoRelative,
@@ -247,34 +248,39 @@ Deno.test("every site that starts a method run hands its nested runs a target lo
   assertEquals(unlocked, [], "these sites must pass nestedRunLock");
 });
 
-/** a site without outputRepository saves no record for nested runs and nothing fails */
+/** a site without outputRepository or runTracker leaves nested runs unrecorded or untracked, and nothing fails */
 const NESTED_RUN_RECORDED = [
   "src/domain/workflows/execution_service.ts",
   "src/libswamp/models/run.ts",
 ];
 
-Deno.test("every site that builds a ModelInvocationService hands nested runs an output repository", async () => {
+Deno.test("every site that builds a ModelInvocationService hands nested runs an output repository and a run tracker", async () => {
   const sites: string[] = [];
   const unrecorded: string[] = [];
   for await (const filePath of productionSourceFiles(SRC_DIR)) {
     const source = await Deno.readTextFile(filePath);
-    if (!/\bnew ModelInvocationService\s*\(/.test(source)) continue;
+    const call = /\bnew ModelInvocationService\s*\(/.exec(source);
+    if (call === null) continue;
     const site = repoRelative(filePath);
     sites.push(site);
-    if (!/\boutputRepository\s*:/.test(source)) unrecorded.push(site);
+    const [deps = ""] = callArguments(source, call.index + call[0].length);
+    const recorded = /\boutputRepository\s*:/.test(source) &&
+      /\brunTracker\s*:/.test(deps);
+    if (!recorded) unrecorded.push(site);
   }
 
   assertPinnedSet(
     sites.sort(),
     [...NESTED_RUN_RECORDED].sort(),
     "files that build a ModelInvocationService",
-    "Pass outputRepository in its commonDeps so each context.runModel run " +
-      "saves its record, then add the file to NESTED_RUN_RECORDED.",
+    "Pass outputRepository in its commonDeps and a runTracker so each " +
+      "context.runModel run saves its record under a tracker row of its own, " +
+      "then add the file to NESTED_RUN_RECORDED.",
   );
   assertEquals(
     unrecorded,
     [],
-    "these sites must pass outputRepository in commonDeps",
+    "these sites must pass outputRepository in commonDeps and a runTracker",
   );
 });
 

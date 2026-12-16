@@ -4507,7 +4507,7 @@ Deno.test(
 );
 
 Deno.test(
-  "executeWorkflow: a nested record carries the caller's workflow context and this process's pid",
+  "executeWorkflow: a nested record carries the caller's workflow context, its tracker row registered before the record is first saved",
   async () => {
     const service = new DefaultMethodExecutionService();
     const model = createTestModel({});
@@ -4529,12 +4529,15 @@ Deno.test(
         stepName: "audit",
       },
     });
+    const registered: Array<{ id: string; savesBefore: number }> = [];
+    context._registerNestedRun = (id) =>
+      void registered.push({ id, savesBefore: saved.length });
 
     await service.executeWorkflow(definition, model, "start", context);
 
     const lastSave = saved[saved.length - 1];
     assertEquals(lastSave.output.status, "succeeded");
-    assertEquals(lastSave.output.pid, Deno.pid);
+    assertEquals(registered, [{ id: lastSave.output.id, savesBefore: 0 }]);
     assertEquals(lastSave.output.provenance.initiatedBy, "user:alice");
     assertEquals(lastSave.output.provenance.workflowId, "wf-1");
     assertEquals(lastSave.output.provenance.workflowRunId, "run-1");

@@ -2486,11 +2486,10 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         output = ModelOutput.create({
           definitionId: currentDefinition.id,
           methodName,
+          status: "running",
           provenance,
         });
-        // a nested record runs in its caller's process; the orphan cleanup
-        // settles it with its parent only under that same pid
-        output.markRunning(nested ? Deno.pid : undefined);
+        context._registerNestedRun?.(output.id);
         context._currentOutputId = output.id;
         await context.outputRepository.save(modelDef.type, methodName, output);
       }

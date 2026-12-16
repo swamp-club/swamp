@@ -1522,6 +1522,8 @@ export async function* modelMethodRun(
                     executionService,
                     nestedRunLock: deps.nestedRunLock,
                     commonDeps,
+                    runTracker: deps.runTracker,
+                    instanceId: input.instanceId,
                     evaluationService,
                     repoDir: deps.repoDir,
                   });

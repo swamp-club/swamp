@@ -642,15 +642,15 @@ caller's `initiatedBy` and, under a workflow step, its workflow, run, job and
 step, so nested data is found with the run that produced it. They do not carry
 the step's `source` tag: nested data is not the step's own output. The caller's
 runtime tags and the workflow's own tags pass down with them, and nested data
-with a `workflow` or `job` lifetime expires with the caller's run. A nested
-record runs in its caller's process and has no tracker row of its own. On a v2
-datastore, where records are written as they change, the orphaned-run cleanup
-that settles a dead caller (`run doctor --fix`, a cancel, serve's boot) also
-cancels the running records linked to it under that same pid, down the whole
-chain and through records already settled, and keeps the caller's tracker row
-open until every one of them is settled; `run doctor` counts them with their
-caller. On v3 a killed run's uncommitted records, its own and its nested runs',
-are discarded with its unit of work, so none is left running to clean up.
+with a `workflow` or `job` lifetime expires with the caller's run. A caller's
+run ends only after every nested run it started has ended, awaited or not, so a
+nested run never outlives its caller. Each nested run that saves a record also
+has a tracker row of its own, under the process it runs in, completed with how
+it ended: when that process dies, the orphaned-run cleanup (`run doctor --fix`,
+a cancel, serve's boot) settles the nested record from its own row as it does
+any other method run, whatever became of its caller's row, and `run doctor`
+counts it. A `model cancel` that picks a nested run's row stops the process it
+runs in, so its caller stops with it.
 
 ### Execution Identity
 

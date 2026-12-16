@@ -329,11 +329,17 @@ export class InProcessExecutor {
         ),
     };
 
+    const nestedRuns = new Set<Promise<unknown>>();
     if (this.modelInvocationService?.invoke) {
       const svc = this.modelInvocationService;
       const callerCtx = this.contextWithWriters;
-      this.contextWithWriters.runModel = (options) =>
-        svc.invoke(options, callerCtx);
+      this.contextWithWriters.runModel = (options) => {
+        const nested = svc.invoke(options, callerCtx);
+        const settled = () => void nestedRuns.delete(nested);
+        nestedRuns.add(nested);
+        nested.then(settled, settled);
+        return nested;
+      };
     }
 
     if (this.workflowGateService) {
@@ -356,12 +362,20 @@ export class InProcessExecutor {
         request.traceHeaders,
         () =>
           withConsoleGuard(
-            () =>
-              this.executor.execute(
-                this.definition,
-                this.method,
-                this.contextWithWriters!,
-              ),
+            async () => {
+              try {
+                return await this.executor.execute(
+                  this.definition,
+                  this.method,
+                  this.contextWithWriters!,
+                );
+              } finally {
+                // a runModel call the method did not await still ends inside its caller
+                while (nestedRuns.size > 0) {
+                  await Promise.allSettled(nestedRuns);
+                }
+              }
+            },
             logs,
           ),
       );

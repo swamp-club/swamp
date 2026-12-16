@@ -49,6 +49,7 @@ import type {
   MethodContext,
   MethodDefinition,
   ModelDefinition,
+  RunModelResult,
   WorkflowGateApproveOptions,
   WorkflowGateRejectOptions,
   WorkflowGateResult,
@@ -1439,4 +1440,66 @@ Deno.test("InProcessExecutor: a method's file writer keeps the content reference
     "test",
   ).execute(createMockRequest());
   assertEquals(stamps, true);
+});
+
+Deno.test("InProcessExecutor: a caller ends only after the runModel calls it did not await, including one they start", async () => {
+  const events: string[] = [];
+  let releaseFirst!: () => void;
+  let bodyReturned!: () => void;
+  const returned = new Promise<void>((resolve) => bodyReturned = resolve);
+  let calls = 0;
+  const modelInvocationService = {
+    invoke: (): Promise<RunModelResult> => {
+      calls++;
+      if (calls === 1) {
+        return new Promise((resolve) => {
+          releaseFirst = () => {
+            events.push("first settled");
+            resolve({ ok: true, resources: [] });
+          };
+        });
+      }
+      events.push("second settled");
+      return Promise.reject(new Error("second failed"));
+    },
+  };
+  const executor: MethodExecutor = {
+    execute: (_definition, _method, context) => {
+      void context.runModel!({ definition: "child", method: "test" }).then(
+        () => {
+          void context.runModel!({ definition: "child", method: "test" });
+        },
+      );
+      events.push("body returned");
+      bodyReturned();
+      return Promise.resolve({});
+    },
+  };
+
+  const executed = new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    testModelDef,
+    createMockContext(),
+    "test",
+    modelInvocationService,
+  ).execute(createMockRequest()).then((result) => {
+    events.push("executed");
+    return result;
+  });
+  await returned;
+  // a macrotask lets an executor that does not wait run to its end
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  events.push("released");
+  releaseFirst();
+
+  assertEquals((await executed).status, "success");
+  assertEquals(events, [
+    "body returned",
+    "released",
+    "first settled",
+    "second settled",
+    "executed",
+  ]);
 });

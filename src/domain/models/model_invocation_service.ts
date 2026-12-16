@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { getLogger } from "@logtape/logtape";
+import { hostname } from "node:os";
 import { Definition } from "../definitions/definition.ts";
 import type {
   DataHandle,
@@ -45,6 +46,9 @@ import { modelRegistry } from "./model.ts";
 import { resolveModelType } from "../extensions/extension_auto_resolver.ts";
 import { getAutoResolver } from "../extensions/auto_resolver_context.ts";
 import { buildMethodContext } from "./method_context.ts";
+import { ActiveRun } from "./active_run.ts";
+import { cancelCause } from "./cancel_cause.ts";
+import type { RunTrackerRepository } from "./run_tracker_repository.ts";
 import type { CommonMethodContextDeps } from "./method_context.ts";
 import { getObjectShape, isRecordSchema } from "./zod_type_coercion.ts";
 import {
@@ -133,6 +137,16 @@ export interface ModelInvocationServiceDeps {
   nestedRunLock?: NestedRunLock;
   lockHolderMarker?: Pick<LockHolderMarker, "holdsModel" | "runHolding">;
   commonDeps: CommonMethodContextDeps;
+  /**
+   * gives each nested run a tracker row of its own, so the cleanup of a dead
+   * process settles a nested record as it does any other run
+   */
+  runTracker?: Pick<
+    RunTrackerRepository,
+    "register" | "heartbeat" | "complete"
+  >;
+  /** the serve instance driving the caller, carried on its nested runs' rows */
+  instanceId?: string;
   evaluationService: Pick<
     ExpressionEvaluationService,
     | "hasDefinitionExpressions"
@@ -490,7 +504,7 @@ export class ModelInvocationService {
     );
 
     // built inside the run so nothing can throw between the lock and its flush
-    const run = () => {
+    const run = async () => {
       const childContext = buildMethodContext(
         // buildMethodContext takes the redactor only from the common deps.
         { ...this.#deps.commonDeps, redactor },
@@ -534,17 +548,34 @@ export class ModelInvocationService {
         stepName: inheritedTagOverrides?.step,
       };
 
-      return this.#deps.executionService.executeWorkflow(
-        childDefinition,
-        modelDef,
+      const row = this.#trackNestedRun(childContext, {
+        modelType: modelDef.type.normalized,
+        definitionId: childDefinition.id,
         methodName,
-        childContext,
-        {
-          secretLoader: this.#deps.evaluationService.secretLoader(redactor),
-          unreadReferences: sensitiveValues,
-          argumentProvenance,
-        },
-      );
+        initiatedBy: inheritedTagOverrides?.initiatedBy,
+      });
+      try {
+        const result = await this.#deps.executionService.executeWorkflow(
+          childDefinition,
+          modelDef,
+          methodName,
+          childContext,
+          {
+            secretLoader: this.#deps.evaluationService.secretLoader(redactor),
+            unreadReferences: sensitiveValues,
+            argumentProvenance,
+          },
+        );
+        row.complete("completed");
+        return result;
+      } catch (error) {
+        if (signal.aborted) {
+          row.complete("cancelled", cancelCause(signal));
+        } else {
+          row.complete("failed");
+        }
+        throw error;
+      }
     };
     if (lock === undefined) {
       try {
@@ -581,6 +612,51 @@ export class ModelInvocationService {
       });
     }
     return outcome;
+  }
+
+  #trackNestedRun(
+    childContext: MethodContext,
+    run: {
+      modelType: string;
+      definitionId: string;
+      methodName: string;
+      initiatedBy?: string;
+    },
+  ): {
+    complete(
+      status: "completed" | "failed" | "cancelled",
+      reason?: string,
+    ): void;
+  } {
+    const tracker = this.#deps.runTracker;
+    let rowId: string | undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    if (tracker !== undefined) {
+      childContext._registerNestedRun = (outputId) => {
+        tracker.register(ActiveRun.createModelMethodRun({
+          ...run,
+          id: outputId,
+          pid: Deno.pid,
+          hostname: hostname(),
+          instanceId: this.#deps.instanceId,
+        }));
+        rowId = outputId;
+        heartbeat = setInterval(() => {
+          try {
+            tracker.heartbeat(outputId);
+          } catch {
+            // a missed heartbeat is not fatal
+          }
+        }, 30_000);
+      };
+    }
+    return {
+      complete(status, reason) {
+        clearInterval(heartbeat);
+        if (tracker === undefined || rowId === undefined) return;
+        tracker.complete(rowId, status, reason);
+      },
+    };
   }
 
   /**
