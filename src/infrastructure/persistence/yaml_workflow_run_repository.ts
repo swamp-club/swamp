@@ -1519,7 +1519,9 @@ export class YamlWorkflowRunRepository implements WorkflowRunRepository {
     const runs = await this.readAllByWorkflowId(workflowId);
     const count = runs.length;
 
-    if (count === 0) {
+    // a directory with no record can still hold starts that outlived theirs,
+    // and its index, so only a missing directory has nothing to sweep
+    if (count === 0 && (await listDirEntries(dir)).length === 0) {
       return 0;
     }
 

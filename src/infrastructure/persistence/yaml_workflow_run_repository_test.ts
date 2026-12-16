@@ -7027,3 +7027,22 @@ Deno.test("runIndexSnapshot: deleteByIds drops the removed runs and keeps the re
     assertEquals(snapshot.runs.map((r) => r.summary.id), [kept.id]);
   });
 });
+
+Deno.test("YamlWorkflowRunRepository.deleteAllByWorkflowId sweeps starts that outlived their records once every record is gone", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new YamlWorkflowRunRepository(dir);
+    const workflow = createTestWorkflow();
+    const run = WorkflowRun.create(workflow);
+    run.start();
+    await repo.save(workflow.id, run);
+    const runsDir = join(dir, ".swamp", "workflow-runs", workflow.id);
+    const strayStarts = join(runsDir, "starts", crypto.randomUUID());
+    await Deno.mkdir(strayStarts, { recursive: true });
+    await Deno.writeTextFile(join(strayStarts, "step.yaml"), "step: s1\n");
+    await repo.deleteByIds(workflow.id, [run.id]);
+
+    assertEquals(await repo.deleteAllByWorkflowId(workflow.id), 0);
+
+    await assertRejects(() => Deno.stat(runsDir), Deno.errors.NotFound);
+  });
+});

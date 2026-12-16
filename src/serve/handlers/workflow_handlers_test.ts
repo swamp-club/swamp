@@ -2803,6 +2803,55 @@ Deno.test("handleWorkflowDelete: where members forward records, a run serve star
   });
 });
 
+Deno.test("handleWorkflowDelete: where members forward records, a run that cannot be read during a write-only delete stops it and says why", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const workflow = await saveEditWorkflow(repo, "turns-unreadable-wf");
+    const runRepo = await saveRuns(dir, workflow, 60);
+    const ids = (await runRepo.findAllByWorkflowId(workflow.id))
+      .map((run) => run.id).sort();
+    const syncGate = createSyncGate();
+    const ctx = {
+      ...workflowEditCtx(dir, repo, [workflowGrant({ actions: ["write"] })]),
+      datastoreResolver: {
+        resolvePath: (subdir: string) => join(dir, ".swamp", subdir),
+      },
+      syncGate,
+    } as unknown as Record<string, unknown>;
+    ctx.repoContext = {
+      workflowRepo: repo,
+      workflowRunRepo: runRepo,
+      takesForwardedRunRecords: true,
+    };
+    const frames: { type: string; error?: { message: string } }[] = [];
+    let breaking: Promise<void> | undefined;
+    const socket = deleteSocket((frame) => {
+      frames.push(frame as { type: string; error?: { message: string } });
+      breaking ??= withSyncGate(syncGate, () =>
+        Deno.writeTextFile(
+          runRepo.getPath(workflow.id, ids[55]),
+          "id: [not a run\n",
+        ));
+    });
+
+    await handleWorkflowDelete(
+      socket,
+      ctx as unknown as ConnectionContext,
+      "req-delete-turns-unreadable",
+      { workflowIdOrName: workflow.id },
+      new AbortController(),
+      WORKFLOW_EDITOR,
+    );
+    await breaking;
+
+    assertEquals(frames.map((frame) => frame.type), [
+      "workflow.delete.part",
+      "error",
+    ]);
+    assertStringIncludes(frames[1].error!.message, "could not be read");
+    assertEquals((await repo.findById(workflow.id))?.name, workflow.name);
+  });
+});
+
 function tracedRequest(
   type: string,
   socket: WebSocket,

@@ -3463,17 +3463,22 @@ async function refuseGuardedRuns(
   runIds: readonly string[],
 ): Promise<void> {
   for (const runId of runIds) {
-    let guarded: boolean;
+    let run;
     try {
-      const run = await ctx.repoContext.workflowRunRepo.findById(
+      run = await ctx.repoContext.workflowRunRepo.findById(
         workflowId,
         createWorkflowRunId(runId),
       );
-      guarded = run !== null && isGuardedRunRecord(run.toData());
-    } catch {
-      guarded = true;
+    } catch (error) {
+      // unreadable counts as guarded, as at the start; its detail names paths,
+      // so it goes to the log and the client hears the run
+      logger.warn("Run {runId} could not be read during a delete: {error}", {
+        runId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      throw new Error(`run ${runId} could not be read during the delete`);
     }
-    if (guarded) {
+    if (run !== null && isGuardedRunRecord(run.toData())) {
       throw new Error(
         `run ${runId} came to be driven by serve or to hold a decision during the delete; run the command again, which asks for admin`,
       );
