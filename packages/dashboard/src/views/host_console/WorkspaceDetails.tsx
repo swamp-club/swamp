@@ -22,7 +22,6 @@
 import type { ReactNode } from "react";
 import {
   type ConsoleWorkspace,
-  creatorLabel,
   heldByLabel,
   wantedLabel,
   whoseLabel,
@@ -40,10 +39,7 @@ function Row({ term, children }: { term: string; children: ReactNode }) {
   );
 }
 
-/**
- * The selected workspace. creator is shown only for one created here, and is
- * null until workspace.get answers or when the caller may not read it.
- */
+/** creator is null until workspace.get answers, or when the caller may not read it */
 export function WorkspaceDetails(
   { name, workspace, creator, onClose, copy }: {
     name: string;
@@ -82,7 +78,7 @@ export function WorkspaceDetails(
               <Row term="State">
                 <WorkspaceState workspace={workspace} />
               </Row>
-              <Row term="Wanted">{wantedLabel(workspace.wanted)}</Row>
+              <Row term="Should be">{wantedLabel(workspace.wanted)}</Row>
               <Row term="Restarts">
                 {workspace.restarts === null ? "—" : workspace.restarts}
               </Row>
@@ -100,7 +96,7 @@ export function WorkspaceDetails(
               <Row term="Whose">{whoseLabel(workspace.whose)}</Row>
               {workspace.whose === "host" && creator !== null && (
                 <Row term="Created by">
-                  <span className="mono">{creatorLabel(creator)}</span>
+                  <span className="mono">{creator}</span>
                 </Row>
               )}
             </dl>

@@ -93,7 +93,7 @@ its view, so the sidebar never links to one that is not built:
 
 A deep link to a repo view on the root, such as `/dashboard/workflows`, shows a
 "This page lives in each workspace" panel that links to the same view in each
-workspace, instead of an empty list.
+workspace, query and hash included, instead of an empty list.
 
 When the root's auth mode is `none`, a banner says that anyone on the machine
 can manage these workspaces. It names where to set an auth mode: `host-root`'s
@@ -162,13 +162,17 @@ terminal's own Ctrl-C does not undo it
 
 ## The details panel
 
-The panel shows wanted and observed state, restarts, the last change, Held by,
-Whose, the creator of a workspace created here, the address and a log tail.
+The panel shows the observed state, what the host should keep it at ("Should
+be"), restarts, the last change, Held by, Whose, the creator of a workspace
+created here, the address and a log tail.
 
 The creator comes from `workspace.get`, which a console root answers with
 `creator` for a workspace created here. `workspace.list` never sends it: any
 authenticated principal may list, while `get` needs `read` on
-`workspace:<name>`. A refused `get` leaves the creator out.
+`workspace:<name>`. A refused `get` leaves the creator out. In `oauth` mode the
+creator is a subject, so `get` also sends `creatorName`, the username the root
+resolved for that subject from its own access lists, or null when it has none;
+the panel then shows the subject.
 
 No host path, folder or raw stderr reaches the page except through the log. The
 log has its own permission ([open question 1](#open-questions)).
@@ -219,11 +223,13 @@ The switcher reads `workspace.list` every 30 s (`HOST_LIST_INTERVAL_MS`), which
 is too slow for a console. While the tab is visible, the console reads it every
 5 s (`CONSOLE_LIST_INTERVAL_MS`), and the switcher on the console shows that
 list rather than reading its own. Every tick reads, since a read may never be
-answered, and a reply older than one already shown is dropped. After one of its
-own actions it reads every 1 s until the state settles, or until 120 s pass,
-the host's ready deadline (`DEFAULT_READY_TIMEOUT_MS` in
-`src/serve/host/supervisor.ts`). A pushed `workspace.watch` stream can come
-later if polling proves heavy.
+answered: one still unanswered when the next is sent counts as failed, and a
+reply older than one already shown is dropped. A failed read keeps the last list
+on screen under a notice that it could not be read just now; only a root never
+read shows the error in its place. After one of its own actions it reads every
+1 s until the state settles, or until 120 s pass, the host's ready deadline
+(`DEFAULT_READY_TIMEOUT_MS` in `src/serve/host/supervisor.ts`). A pushed
+`workspace.watch` stream can come later if polling proves heavy.
 
 ## Why
 

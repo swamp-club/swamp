@@ -223,6 +223,18 @@ export async function handleWorkspaceList(
   });
 }
 
+// the root knows a username only for the subjects its own access lists resolved
+function creatorNameOf(
+  creator: string | null,
+  ctx: ConnectionContext,
+): string | null {
+  if (ctx.authConfig.mode !== "oauth" || creator === null) return null;
+  if (!creator.startsWith("user:")) return null;
+  const names = ctx.resolvedUserNames ?? {};
+  const subject = creator.slice("user:".length);
+  return Object.hasOwn(names, subject) ? names[subject] : null;
+}
+
 export async function handleWorkspaceGet(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -246,7 +258,11 @@ export async function handleWorkspaceGet(
   send(socket, {
     type: "workspace.get",
     id: requestId,
-    payload: { data: { ...data } },
+    payload: {
+      data: data.creator === undefined
+        ? { ...data }
+        : { ...data, creatorName: creatorNameOf(data.creator, ctx) },
+    },
   });
 }
 

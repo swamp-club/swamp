@@ -24,6 +24,7 @@ import type { CopyFn } from "../AuditStates.tsx";
 import {
   AuthNoneBanner,
   EmptyWorkspaces,
+  ListStale,
   ListUnreadable,
 } from "./ConsoleNotices.tsx";
 import { WorkspaceDetails } from "./WorkspaceDetails.tsx";
@@ -32,14 +33,17 @@ import { WorkspaceTable } from "./WorkspaceTable.tsx";
 export function WorkspacesView(
   {
     list,
+    unreadable,
     selected,
     selectedCreator,
     authMode,
     onSelect,
     copy,
   }: {
-    /** undefined while unread; null when the list could not be read */
+    /** the last list read: undefined while unread; null when none could be read */
     list: readonly ConsoleWorkspace[] | null | undefined;
+    /** the newest read failed, so list is an older one */
+    unreadable: boolean;
     selected: string | null;
     selectedCreator: string | null;
     authMode: string | null;
@@ -56,6 +60,7 @@ export function WorkspacesView(
         <h1>Workspaces</h1>
       </div>
       {authMode === "none" && <AuthNoneBanner />}
+      {unreadable && list && <ListStale />}
       {list === undefined
         ? <div className="loading">Loading workspaces…</div>
         : list === null

@@ -26,6 +26,7 @@ import { serverVersionFrom } from "../../client/server_version.ts";
 import {
   type ConsoleWhose,
   type ConsoleWorkspace,
+  creatorLabel,
   parseConsoleWorkspaceDetail,
   parseConsoleWorkspaceList,
 } from "../../client/host_console_workspaces.ts";
@@ -53,24 +54,22 @@ const pageVisibility: PageVisibility = {
   },
 };
 
-/** The last reply to workspace.list: unread, or what came back (null for a failed read). */
+/** payload and list are the last that could be read, kept through a failed read */
 type ListRead = { readonly kind: "loading" } | {
   readonly kind: "read";
+  readonly failed: boolean;
   readonly payload: unknown;
   readonly list: ConsoleWorkspace[] | null;
-  /** the last list that could be read, kept through a failed read */
-  readonly lastListed: ConsoleWorkspace[] | null;
 };
 
 function nextRead(previous: ListRead, payload: unknown): ListRead {
   const list = payload === null ? null : parseConsoleWorkspaceList(payload);
-  return {
-    kind: "read",
-    payload,
-    list,
-    lastListed: list ??
-      (previous.kind === "read" ? previous.lastListed : null),
-  };
+  if (list === null) {
+    return previous.kind === "read"
+      ? { ...previous, failed: true }
+      : { kind: "read", failed: true, payload: null, list: null };
+  }
+  return { kind: "read", failed: false, payload, list };
 }
 
 /**
@@ -92,9 +91,12 @@ function useSelectedCreator(
     request("workspace.get", { name: selected }).then(
       (payload) => {
         if (!current) return;
+        const detail = parseConsoleWorkspaceDetail(payload);
         setAnswer({
           name: selected,
-          creator: parseConsoleWorkspaceDetail(payload)?.creator ?? null,
+          creator: detail?.creator == null
+            ? null
+            : creatorLabel(detail.creator, detail.creatorName),
         });
       },
       () => {},
@@ -130,6 +132,7 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
   }, [request]);
 
   const list = read.kind === "loading" ? undefined : read.list;
+  const unreadable = read.kind === "read" && read.failed;
   const hostList = useMemo<RootListView>(
     () =>
       read.kind === "loading" ? { kind: "loading", rootConsole: true } : {
@@ -143,8 +146,7 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
   );
 
   // a failed read keeps the last known whose, so the creator is not fetched again
-  const lastListed = read.kind === "read" ? read.lastListed : null;
-  const whose = lastListed?.find((w) => w.name === selected)?.whose ?? null;
+  const whose = list?.find((w) => w.name === selected)?.whose ?? null;
   const creator = useSelectedCreator(selected, whose);
 
   const onSelect = useCallback((name: string | null) => {
@@ -187,6 +189,7 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
           : (
             <WorkspacesView
               list={list}
+              unreadable={unreadable}
               selected={selected}
               selectedCreator={creator}
               authMode={authMode}

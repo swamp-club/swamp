@@ -45,6 +45,8 @@ export interface ConsoleWorkspace {
 
 export interface ConsoleWorkspaceDetail extends ConsoleWorkspace {
   readonly creator: string | null;
+  /** the username the root knows for an oauth creator */
+  readonly creatorName: string | null;
 }
 
 const WANTED: ReadonlySet<unknown> = new Set([
@@ -129,6 +131,7 @@ export function parseConsoleWorkspaceDetail(
   return {
     ...workspace,
     creator: text((data as Record<string, unknown>).creator),
+    creatorName: text((data as Record<string, unknown>).creatorName),
   };
 }
 
@@ -171,14 +174,18 @@ export function wantedLabel(wanted: ConsoleWanted | null): string {
     case "suspended":
       return "suspended";
     case "deleted":
-      return "being removed";
+      return "removed";
     case null:
       return "unknown";
   }
 }
 
-// a creator is user:<name> in token mode and user:<sub> in oauth mode; the sub is shown as is
-export function creatorLabel(creator: string): string {
+// a creator is user:<name> in token mode and user:<sub> in oauth mode, where a sub the root has no name for is shown as is
+export function creatorLabel(
+  creator: string,
+  creatorName: string | null = null,
+): string {
+  if (creatorName !== null) return creatorName;
   return creator.startsWith("user:") && creator.length > "user:".length
     ? creator.slice("user:".length)
     : creator;

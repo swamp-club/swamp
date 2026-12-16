@@ -496,8 +496,9 @@ Deno.test("startRootWorkspaceReader: a console root's sign-in view is marked too
   plain.reader.stop();
 });
 
-Deno.test("startConsoleListReader: a read that never answers does not stop the next tick from reading", () => {
+Deno.test("startConsoleListReader: a read still unanswered at the next tick counts as failed, and the next tick reads again", () => {
   const timers = fakeTimers();
+  const replies: unknown[] = [];
   let reads = 0;
   const reader = startConsoleListReader({
     read: () => {
@@ -506,10 +507,30 @@ Deno.test("startConsoleListReader: a read that never answers does not stop the n
     },
     timers: timers.api,
     visibility: fakeVisibility().api,
-    onReply: () => {},
+    onReply: (payload) => replies.push(payload),
   });
+  assertEquals(replies, []);
   for (let tick = 0; tick < 10; tick++) timers.fire();
   assertEquals(reads, 11);
+  assertEquals(replies, Array(10).fill(null));
+  reader.stop();
+});
+
+Deno.test("startConsoleListReader: a reply that lands after its read was counted as failed is still shown, if nothing newer was", async () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  const answers: Array<(value: unknown) => void> = [];
+  const reader = startConsoleListReader({
+    read: () => new Promise((resolve) => answers.push(resolve)),
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  timers.fire();
+  assertEquals(replies, [null]);
+  answers[0](LISTED);
+  await waitFor(() => replies.length === 2, "replies.length === 2");
+  assertEquals(replies, [null, LISTED]);
   reader.stop();
 });
 
@@ -527,10 +548,10 @@ Deno.test("startConsoleListReader: a reply older than one already shown is dropp
   assertEquals(answers.length, 2);
   const newer = { data: { workspaces: [{ name: "newer" }] } };
   answers[1](newer);
-  await waitFor(() => replies.length === 1, "replies.length === 1");
+  await waitFor(() => replies.length === 2, "replies.length === 2");
   answers[0](LISTED);
   await Promise.resolve();
   await Promise.resolve();
-  assertEquals(replies, [newer]);
+  assertEquals(replies, [null, newer]);
   reader.stop();
 });

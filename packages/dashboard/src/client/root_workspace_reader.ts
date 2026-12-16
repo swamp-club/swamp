@@ -148,7 +148,6 @@ function startListReader(
   onReply: (payload: unknown) => void,
 ): Reader {
   let stopped = false;
-  // a read may never settle, so every tick reads; a reply older than one shown is dropped
   let sent = 0;
   let shown = 0;
   const settle = (seq: number, payload: unknown) => {
@@ -160,6 +159,8 @@ function startListReader(
     deps.timers,
     deps.visibility,
     () => {
+      // a read may never be answered: one still out when the next is sent counts as failed
+      if (sent > shown) settle(sent, null);
       const seq = ++sent;
       deps.read().then(
         (payload) => settle(seq, payload ?? null),

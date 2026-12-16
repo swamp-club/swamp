@@ -119,6 +119,13 @@ Deno.test("parseConsoleWorkspaceDetail: reads the creator beside the summary", (
     "user:alice",
   );
   assertEquals(parseConsoleWorkspaceDetail({ data: EDGE })?.creator, null);
+  assertEquals(
+    parseConsoleWorkspaceDetail({
+      data: { ...EDGE, creator: "user:sub-1", creatorName: "alice" },
+    })?.creatorName,
+    "alice",
+  );
+  assertEquals(parseConsoleWorkspaceDetail({ data: EDGE })?.creatorName, null);
   assertEquals(parseConsoleWorkspaceDetail({ data: { creator: "x" } }), null);
   assertEquals(parseConsoleWorkspaceDetail(undefined), null);
 });
@@ -155,6 +162,7 @@ Deno.test("stateLabel and wantedLabel: not running before the host wrote a state
   assertEquals(stateLabel(null), "not running");
   assertEquals(stateLabel("backoff"), "backoff");
   assertEquals(wantedLabel("active"), "running");
+  assertEquals(wantedLabel("deleted"), "removed");
   assertEquals(wantedLabel(null), "unknown");
 });
 
@@ -162,4 +170,9 @@ Deno.test("creatorLabel: drops the user: prefix and keeps anything else as sent"
   assertEquals(creatorLabel("user:alice"), "alice");
   assertEquals(creatorLabel("user:"), "user:");
   assertEquals(creatorLabel("service:ci"), "service:ci");
+});
+
+Deno.test("creatorLabel: an oauth creator shows the username the root sent for it", () => {
+  assertEquals(creatorLabel("user:0f9c-sub", "alice"), "alice");
+  assertEquals(creatorLabel("user:0f9c-sub", null), "0f9c-sub");
 });

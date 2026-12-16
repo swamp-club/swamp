@@ -110,6 +110,23 @@ Deno.test("consolePath: the root page, or a selected workspace", () => {
   );
 });
 
+Deno.test("consoleRoute: a repo view keeps its query and hash for the link into a workspace", () => {
+  const route = consoleRoute("/dashboard/executions", "?status=failed#top");
+  assertEquals(route, {
+    kind: "repoView",
+    title: "Executions",
+    rest: "/executions?status=failed#top",
+  });
+  assertEquals(
+    workspaceViewHref("edge-dns", route.kind === "repoView" ? route.rest : ""),
+    "/dashboard/w/edge-dns/executions?status=failed#top",
+  );
+  assertEquals(consoleRoute("/dashboard/workspaces/edge-dns", "?x=1"), {
+    kind: "workspaces",
+    selected: "edge-dns",
+  });
+});
+
 Deno.test("workspaceViewHref: the same view under the named workspace", () => {
   assertEquals(
     workspaceViewHref("edge-dns", "/workflows/deploy"),

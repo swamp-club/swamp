@@ -47,7 +47,7 @@ const VIEW_TITLES: Readonly<Record<View, string>> = {
 
 export type ConsoleRoute =
   | { readonly kind: "workspaces"; readonly selected: string | null }
-  /** a repo view linked on the root; rest is the path below /dashboard, kept as sent */
+  /** a repo view linked on the root; rest is the path below /dashboard with its query and hash, kept as sent */
   | {
     readonly kind: "repoView";
     readonly title: string;
@@ -64,7 +64,7 @@ export function rendersHostConsole(page: {
     page.pageWorkspace === null;
 }
 
-export function consoleRoute(pathname: string): ConsoleRoute {
+export function consoleRoute(pathname: string, search = ""): ConsoleRoute {
   if (pathname !== BASE && !pathname.startsWith(`${BASE}/`)) {
     return { kind: "workspaces", selected: null };
   }
@@ -77,7 +77,7 @@ export function consoleRoute(pathname: string): ConsoleRoute {
   const { view, detail } = parseRoute(pathname);
   const shown = detail === null ? view : viewForDetail(detail);
   if (shown === "overview") return { kind: "workspaces", selected: null };
-  return { kind: "repoView", title: VIEW_TITLES[shown], rest };
+  return { kind: "repoView", title: VIEW_TITLES[shown], rest: rest + search };
 }
 
 function selectedName(segment: string | undefined): string | null {

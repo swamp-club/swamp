@@ -58,6 +58,7 @@ function render(
   return renderToStaticMarkup(
     <WorkspacesView
       list={[COST, EDGE]}
+      unreadable={false}
       selected={null}
       selectedCreator={null}
       authMode="oauth"
@@ -93,12 +94,12 @@ Deno.test("WorkspacesView: the table shows each workspace's state with its reaso
 });
 
 Deno.test("WorkspacesView: the page never says owner on its own", () => {
-  const html = render({ selected: "edge-dns", selectedCreator: "user:alice" });
+  const html = render({ selected: "edge-dns", selectedCreator: "alice" });
   assert(!/\bowners?\b/i.test(text(html)), text(html));
 });
 
 Deno.test("WorkspacesView: the selected workspace's details, with its creator when it was created here", () => {
-  const html = render({ selected: "edge-dns", selectedCreator: "user:alice" });
+  const html = render({ selected: "edge-dns", selectedCreator: "alice" });
   assertStringIncludes(html, 'aria-selected="true"');
   assertStringIncludes(html, "Workspace edge-dns");
   assertStringIncludes(text(html), "Created by alice");
@@ -107,7 +108,7 @@ Deno.test("WorkspacesView: the selected workspace's details, with its creator wh
 });
 
 Deno.test("WorkspacesView: no creator for the operator's own repo, and no change time says so", () => {
-  const html = render({ selected: "cost", selectedCreator: "user:alice" });
+  const html = render({ selected: "cost", selectedCreator: "alice" });
   assert(!html.includes("Created by"));
   assertStringIncludes(html, "Not recorded");
 });
@@ -125,9 +126,23 @@ Deno.test("WorkspacesView: no workspaces shows the empty state with swamp serve 
 });
 
 Deno.test("WorkspacesView: a list that could not be read is an error, not the empty state", () => {
-  const html = render({ list: null });
+  const html = render({ list: null, unreadable: true });
   assertStringIncludes(html, "could not be read");
   assert(!html.includes("No workspaces yet"));
+});
+
+Deno.test("WorkspacesView: a failed read keeps the last list on screen and says it is the last one read", () => {
+  const html = render({ unreadable: true, selected: "edge-dns" });
+  assertStringIncludes(text(html), "could not be read just now");
+  assertStringIncludes(html, "<table");
+  assertStringIncludes(html, "Workspace edge-dns");
+  assert(!render().includes("could not be read"));
+});
+
+Deno.test("WorkspacesView: the details say what the host should keep the workspace at", () => {
+  const html = render({ selected: "cost" });
+  assertStringIncludes(text(html), "Should be running");
+  assert(!html.includes(">Wanted<"));
 });
 
 Deno.test("WorkspacesView: nothing read yet shows loading", () => {

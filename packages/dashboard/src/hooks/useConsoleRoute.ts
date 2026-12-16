@@ -32,10 +32,15 @@ export interface ConsoleRouter {
 
 /** The console's place in history: back and forward move between the table and a selection. */
 export function useConsoleRoute(): ConsoleRouter {
-  const [route, setRoute] = useState(() => consoleRoute(location.pathname));
+  const [route, setRoute] = useState(() =>
+    consoleRoute(location.pathname, location.search + location.hash)
+  );
 
   useEffect(() => {
-    const onPopState = () => setRoute(consoleRoute(location.pathname));
+    const onPopState = () =>
+      setRoute(
+        consoleRoute(location.pathname, location.search + location.hash),
+      );
     globalThis.addEventListener("popstate", onPopState);
     return () => globalThis.removeEventListener("popstate", onPopState);
   }, []);
