@@ -67,6 +67,13 @@ import { VaultConfig } from "../../domain/vaults/vault_config.ts";
 import { YamlVaultConfigRepository } from "../../infrastructure/persistence/yaml_vault_config_repository.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 
+// setup reads these paths for real, so no test may create them: a fixed shared
+// path would hand each test whatever another process left there
+const FIXTURE_ROOT = `/tmp/swamp-setup-test-${crypto.randomUUID()}`;
+const REPO_DIR = `${FIXTURE_ROOT}/repo`;
+const DATASTORE_DIR = `${FIXTURE_ROOT}/datastore`;
+const CACHE_DIR = `${FIXTURE_ROOT}/cache`;
+
 function makeDeps(
   overrides: Partial<DatastoreSetupDeps> = {},
 ): DatastoreSetupDeps {
@@ -118,8 +125,8 @@ function makeFilesystemInput(
   overrides: Partial<DatastoreSetupFilesystemInput> = {},
 ): DatastoreSetupFilesystemInput {
   return {
-    datastorePath: "/tmp/datastore",
-    repoDir: "/tmp/repo",
+    datastorePath: DATASTORE_DIR,
+    repoDir: REPO_DIR,
     skipMigration: false,
     ...overrides,
   };
@@ -142,13 +149,13 @@ Deno.test("datastoreSetupFilesystem: completes with migration", async () => {
   >;
   assertEquals(completed.kind, "completed");
   assertEquals(completed.data.type, "filesystem");
-  assertEquals(completed.data.path, "/tmp/datastore");
+  assertEquals(completed.data.path, DATASTORE_DIR);
   assertEquals(completed.data.filesCopied, 5);
   assertEquals(completed.data.bytesCopied, 1024);
   assertEquals(completed.data.directoriesMigrated, ["data", "outputs"]);
   assertEquals(completed.data.errors, []);
-  assertPathEquals(completed.data.sourcePath, "/tmp/repo/.swamp");
-  assertEquals(completed.data.destinationPath, "/tmp/datastore");
+  assertPathEquals(completed.data.sourcePath, `${REPO_DIR}/.swamp`);
+  assertEquals(completed.data.destinationPath, DATASTORE_DIR);
   assertEquals(completed.data.sourceKept, undefined);
 });
 
@@ -277,7 +284,7 @@ Deno.test("datastoreSetupFilesystem: falls back to .swamp/ when outgoing cache p
 
   assertPathEquals(
     capturedSourceDir,
-    "/tmp/repo/.swamp",
+    `${REPO_DIR}/.swamp`,
     "migrateData should fall back to .swamp/ when cache path does not exist",
   );
   const completed = events[events.length - 1] as Extract<
@@ -309,7 +316,7 @@ Deno.test("datastoreSetupFilesystem: uses .swamp/ when no outgoing cache path pr
 
   assertPathEquals(
     capturedSourceDir,
-    "/tmp/repo/.swamp",
+    `${REPO_DIR}/.swamp`,
     "migrateData should use .swamp/ when no outgoing cache path is set",
   );
 });
@@ -417,7 +424,7 @@ function makeExtensionInput(
   return {
     type: "test-ext-setup",
     config: { bucket: "my-bucket" },
-    repoDir: "/tmp/repo",
+    repoDir: REPO_DIR,
     repoId: "test-repo",
     skipMigration: false,
     ...overrides,
@@ -445,8 +452,8 @@ Deno.test("datastoreSetupExtension: completes with valid config", async () => {
   assertEquals(completed.data.type, "test-ext-setup");
   assertEquals(completed.data.directoriesMigrated, ["data", "outputs"]);
   assertEquals(completed.data.bytesCopied, 1024);
-  assertPathEquals(completed.data.sourcePath, "/tmp/repo/.swamp");
-  assertEquals(completed.data.destinationPath, "/tmp/repo/.custom-cache");
+  assertPathEquals(completed.data.sourcePath, `${REPO_DIR}/.swamp`);
+  assertEquals(completed.data.destinationPath, `${REPO_DIR}/.custom-cache`);
 });
 
 Deno.test("datastoreSetupExtension: completes with skip migration", async () => {
@@ -1163,7 +1170,7 @@ Deno.test("datastoreSetupExtension: migrates to namespace-scoped cache path when
     datastoreSetupExtension(createLibSwampContext(), deps, input),
   );
 
-  assertPathEquals(capturedDestPath, join("/tmp/repo", ".cache", "infra"));
+  assertPathEquals(capturedDestPath, join(REPO_DIR, ".cache", "infra"));
 });
 
 Deno.test("datastoreSetupExtension: migrates to bare cache path when no namespace is set", async () => {
@@ -1187,7 +1194,7 @@ Deno.test("datastoreSetupExtension: migrates to bare cache path when no namespac
     datastoreSetupExtension(createLibSwampContext(), deps, input),
   );
 
-  assertPathEquals(capturedDestPath, join("/tmp/repo", ".cache"));
+  assertPathEquals(capturedDestPath, join(REPO_DIR, ".cache"));
 });
 
 Deno.test("datastoreSetupExtension: threads namespace on skip-migration pull-only path", async () => {
@@ -1278,21 +1285,24 @@ Deno.test("datastoreSetupExtension: calls registerNamespace when provider suppor
   });
 
   try {
-    const deps = makeDeps();
-    const input = makeExtensionInput({
-      type: NS_REG_TYPE,
-      namespace: "infra",
-      repoId: "repo-123",
-      skipMigration: true,
+    await withSetupTempDir(async (repoDir) => {
+      const deps = makeDeps();
+      const input = makeExtensionInput({
+        type: NS_REG_TYPE,
+        repoDir,
+        namespace: "infra",
+        repoId: "repo-123",
+        skipMigration: true,
+      });
+
+      await collect<DatastoreSetupEvent>(
+        datastoreSetupExtension(createLibSwampContext(), deps, input),
+      );
+
+      assertEquals(registered?.namespace, "infra");
+      assertEquals(registered?.repoId, "repo-123");
+      assertEquals(registered?.datastorePath, `${repoDir}/.custom-store`);
     });
-
-    await collect<DatastoreSetupEvent>(
-      datastoreSetupExtension(createLibSwampContext(), deps, input),
-    );
-
-    assertEquals(registered?.namespace, "infra");
-    assertEquals(registered?.repoId, "repo-123");
-    assertEquals(registered?.datastorePath, "/tmp/repo/.custom-store");
   } finally {
     datastoreTypeRegistry.invalidateType(NS_REG_TYPE);
   }
@@ -2308,7 +2318,7 @@ Deno.test("datastoreSetupFilesystem: migration errors skip the config tier check
 Deno.test("datastoreSetupExtension: warns when the managed config tier is empty", async () => {
   ensureTestExtensionType("test-ext-empty-tier");
   const deps = makeDeps({
-    inspectManagedConfigTier: emptyTier("/tmp/repo/.custom-cache/config"),
+    inspectManagedConfigTier: emptyTier(`${REPO_DIR}/.custom-cache/config`),
   });
 
   const events = await collect<DatastoreSetupEvent>(
@@ -2331,7 +2341,7 @@ Deno.test("datastoreSetupExtension: no warning when the managed config tier is p
     inspectManagedConfigTier: () =>
       Promise.resolve({
         managed: true,
-        tierPath: "/tmp/repo/.custom-cache/config",
+        tierPath: `${REPO_DIR}/.custom-cache/config`,
         populated: true,
       }),
   });
@@ -2369,7 +2379,7 @@ Deno.test("datastoreSetupExtension: a hydrated sentinel suppresses the warning",
   try {
     const deps = makeDeps({
       inspectManagedConfigTier: emptyTier(
-        join("/tmp/repo", ".custom-cache", "config"),
+        join(REPO_DIR, ".custom-cache", "config"),
       ),
     });
 
@@ -2394,7 +2404,7 @@ Deno.test("datastoreSetupExtension: hydrates the namespaced sentinel path", asyn
   try {
     const deps = makeDeps({
       inspectManagedConfigTier: emptyTier(
-        join("/tmp/repo", ".custom-cache", "infra", "config"),
+        join(REPO_DIR, ".custom-cache", "infra", "config"),
       ),
     });
 
@@ -2422,7 +2432,7 @@ Deno.test("datastoreSetupExtension: warns when the sentinel is not on the remote
   try {
     const deps = makeDeps({
       inspectManagedConfigTier: emptyTier(
-        join("/tmp/repo", ".custom-cache", "config"),
+        join(REPO_DIR, ".custom-cache", "config"),
       ),
     });
 
@@ -2448,7 +2458,7 @@ Deno.test("datastoreSetupExtension: a failed sentinel hydration still warns", as
   try {
     const deps = makeDeps({
       inspectManagedConfigTier: emptyTier(
-        join("/tmp/repo", ".custom-cache", "config"),
+        join(REPO_DIR, ".custom-cache", "config"),
       ),
     });
 
@@ -2476,7 +2486,7 @@ Deno.test("datastoreSetupExtension: never hydrates a config tier outside the cac
   try {
     const deps = makeDeps({
       inspectManagedConfigTier: emptyTier(
-        join("/tmp/repo", ".swamp", "config"),
+        join(REPO_DIR, ".swamp", "config"),
       ),
     });
 
@@ -2500,7 +2510,7 @@ Deno.test("datastoreSetupExtension: full hydration never fetches the sentinel", 
   try {
     const deps = makeDeps({
       inspectManagedConfigTier: emptyTier(
-        join("/tmp/repo", ".custom-cache", "config"),
+        join(REPO_DIR, ".custom-cache", "config"),
       ),
     });
 
@@ -2525,7 +2535,7 @@ Deno.test("datastoreSetupExtension: a stalled sentinel fetch times out and warns
   try {
     const deps = makeDeps({
       inspectManagedConfigTier: emptyTier(
-        join("/tmp/repo", ".custom-cache", "config"),
+        join(REPO_DIR, ".custom-cache", "config"),
       ),
     });
 
@@ -2554,7 +2564,7 @@ Deno.test("datastoreSetupExtension: hydrates a tier under a cache child whose na
   try {
     const deps = makeDeps({
       inspectManagedConfigTier: emptyTier(
-        join("/tmp/repo", ".custom-cache", "..ns", "config"),
+        join(REPO_DIR, ".custom-cache", "..ns", "config"),
       ),
     });
 
@@ -3267,7 +3277,7 @@ Deno.test("datastoreSetupFilesystem: refuses a target with a newer format before
   const error = events[1] as Extract<DatastoreSetupEvent, { kind: "error" }>;
   assertEquals(error.error.code, DATASTORE_FORMAT_UNSUPPORTED_CODE);
   assertStringIncludes(error.error.message, "Nothing was changed.");
-  assertEquals(checked, [{ type: "filesystem", path: "/tmp/datastore" }]);
+  assertEquals(checked, [{ type: "filesystem", path: DATASTORE_DIR }]);
   assertEquals(ensured, []);
 });
 
@@ -3977,7 +3987,7 @@ Deno.test("datastoreSetupFilesystem: format 3 creates a v3 datastore and records
     { kind: "completed" }
   >;
   assertEquals(completed.data.format, 3);
-  assertEquals(created, ["/tmp/datastore"]);
+  assertEquals(created, [DATASTORE_DIR]);
   assertEquals(saved[0].format, 3);
   assertEquals(migrated, false);
 });
@@ -4601,7 +4611,7 @@ Deno.test("datastoreSetupExtension: --format 3 checks the host, the bucket and t
         type: "test-ext-v3-setup",
         format: 3,
         namespace: "team-a",
-        outgoingCachePath: "/tmp/cache",
+        outgoingCachePath: CACHE_DIR,
       }),
     ),
   );
@@ -4614,7 +4624,7 @@ Deno.test("datastoreSetupExtension: --format 3 checks the host, the bucket and t
   assertEquals(completed.data.namespace, "team-a");
   assertEquals(calls.slice(0, 3), [
     "assertV3BucketHost",
-    "assertV3ExtensionVersion test-ext-v3-setup /tmp/repo",
+    `assertV3ExtensionVersion test-ext-v3-setup ${REPO_DIR}`,
     "inspectV3BucketTarget",
   ]);
   assertEquals(calls.slice(-3), [
@@ -4771,7 +4781,7 @@ Deno.test("datastoreSetupFilesystem: --format 3 completes a fresh skeleton whose
       ),
     );
     assertEquals(events.map((e) => e.kind), ["validating", "completed"]);
-    assertEquals(created, ["/tmp/datastore"]);
+    assertEquals(created, [DATASTORE_DIR]);
   }
 });
 
@@ -5340,19 +5350,27 @@ Deno.test("datastoreSetup: with no --format, a current datastore holding control
       leftAtRoot: [],
       heartbeats: new Map(),
     });
-  const filesystem = await collect<DatastoreSetupEvent>(
-    datastoreSetupFilesystem(
-      createLibSwampContext(),
-      recordingV3Deps({ readOutgoingControlPlane: plane }).deps,
-      makeFilesystemInput({ defaultV3: true, outgoingCachePath: "/tmp/cache" }),
-    ),
-  );
-  assertStringIncludes(defaultWarnings(filesystem)[0] ?? "", "control-plane");
-  assertEquals(completedFormat(filesystem), 2);
+  await withSetupTempDir(async (dir) => {
+    const paths = {
+      repoDir: join(dir, "repo"),
+      datastorePath: join(dir, "datastore"),
+      outgoingCachePath: join(dir, "cache"),
+    };
+    const filesystem = await collect<DatastoreSetupEvent>(
+      datastoreSetupFilesystem(
+        createLibSwampContext(),
+        recordingV3Deps({ readOutgoingControlPlane: plane }).deps,
+        makeFilesystemInput({ defaultV3: true, ...paths }),
+      ),
+    );
+    assertStringIncludes(
+      defaultWarnings(filesystem)[0] ?? "",
+      "control-plane",
+    );
+    assertEquals(completedFormat(filesystem), 2);
 
-  ensureTestExtensionType("test-ext-default-plane");
-  const outside = await Deno.makeTempDir({ prefix: "swamp-default-plane-" });
-  try {
+    ensureTestExtensionType("test-ext-default-plane");
+    const outside = join(dir, "outside");
     await Deno.mkdir(join(outside, "_control", "approvals"), {
       recursive: true,
     });
@@ -5367,6 +5385,7 @@ Deno.test("datastoreSetup: with no --format, a current datastore holding control
         deps,
         makeExtensionInput({
           type: "test-ext-default-plane",
+          repoDir: paths.repoDir,
           defaultV3: true,
           outgoingDatastorePath: outside,
         }),
@@ -5382,7 +5401,7 @@ Deno.test("datastoreSetup: with no --format, a current datastore holding control
         recordingV3Deps({ readOutgoingControlPlane: plane }).deps,
         makeFilesystemInput({
           defaultV3: true,
-          outgoingCachePath: "/tmp/cache",
+          ...paths,
           skipMigration: true,
         }),
       ),
@@ -5391,9 +5410,7 @@ Deno.test("datastoreSetup: with no --format, a current datastore holding control
       defaultWarnings(skipped).filter((w) => w.includes("control-plane")),
       [],
     );
-  } finally {
-    await Deno.remove(outside, { recursive: true });
-  }
+  });
 });
 
 Deno.test("datastoreSetupExtension: a move off a bucket refuses while another serve beats its heartbeat there; only the asking serve's own heartbeat is set aside (swamp-club#5707)", async () => {
@@ -5416,7 +5433,7 @@ Deno.test("datastoreSetupExtension: a move off a bucket refuses while another se
         deps,
         makeExtensionInput({
           type: "test-ext-v2-own-heartbeat",
-          outgoingCachePath: "/tmp/cache",
+          outgoingCachePath: CACHE_DIR,
           ...(ownHeartbeatId ? { ownHeartbeatId } : {}),
         }),
       ),
@@ -5429,4 +5446,13 @@ Deno.test("datastoreSetupExtension: a move off a bucket refuses while another se
   assertEquals(await run(["self"]), "datastore_serve_running");
   assertEquals(await run(["self"], "self") !== "datastore_serve_running", true);
   assertEquals(await run(["self", "other"], "self"), "datastore_serve_running");
+});
+
+Deno.test("setup_test: no test writes under the shared fixture paths", async () => {
+  // runs last in the file, so any earlier test that wrote there is caught
+  const created = await Deno.lstat(FIXTURE_ROOT).then(() => true, (error) => {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw error;
+  });
+  assertEquals(created, false, `${FIXTURE_ROOT} was created by a test`);
 });
