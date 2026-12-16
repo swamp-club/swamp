@@ -2463,13 +2463,18 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
       // as parentOutputId for nested runModel() invocations.
       let output: ModelOutput | undefined;
       if (context.outputRepository) {
-        const provenance = context._invocationProvenance
+        const nested = context._invocationProvenance;
+        const provenance = nested
           ? {
             definitionHash,
             modelVersion: modelDef.version,
-            triggeredBy: context._invocationProvenance.triggeredBy,
-            parentOutputId: context._invocationProvenance.parentOutputId,
-            callerExtension: context._invocationProvenance.callerExtension,
+            triggeredBy: nested.triggeredBy,
+            parentOutputId: nested.parentOutputId,
+            callerExtension: nested.callerExtension,
+            workflowId: nested.workflowId,
+            workflowRunId: nested.workflowRunId,
+            stepName: nested.stepName,
+            initiatedBy: nested.initiatedBy,
             bundleFingerprint: modelDef.sourceFingerprint,
           }
           : {
@@ -2481,9 +2486,11 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         output = ModelOutput.create({
           definitionId: currentDefinition.id,
           methodName,
-          status: "running",
           provenance,
         });
+        // a nested record runs in its caller's process; the orphan cleanup
+        // settles it with its parent only under that same pid
+        output.markRunning(nested ? Deno.pid : undefined);
         context._currentOutputId = output.id;
         await context.outputRepository.save(modelDef.type, methodName, output);
       }

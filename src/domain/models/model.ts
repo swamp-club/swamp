@@ -347,6 +347,10 @@ export interface MethodContext {
     triggeredBy: "model";
     parentOutputId?: string;
     callerExtension?: string;
+    initiatedBy?: string;
+    workflowId?: string;
+    workflowRunId?: string;
+    stepName?: string;
   };
 }
 

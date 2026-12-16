@@ -5253,10 +5253,12 @@ export const serveCommand = new Command()
               localOwnerLiveness(instanceId),
             ),
         );
-        if (settledMethodRuns.length > 0) {
+        const settledCount = settledMethodRuns.running.length +
+          settledMethodRuns.nested.length;
+        if (settledCount > 0) {
           logger.warn(
             "Boot: cancelled {count} method run(s) whose owning process is gone",
-            { count: settledMethodRuns.length },
+            { count: settledCount },
           );
         }
       } catch (error) {

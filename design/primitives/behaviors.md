@@ -633,9 +633,22 @@ returns `{ ok: false }` with a hint to install it and declare it.
 **Remote execution:** `context.runModel()` is not available on remote workers.
 Behaviors that need it should run locally or use a workflow for orchestration.
 
-**Output lineage:** Nested invocations produce `ModelOutput` records with
-`triggeredBy: "model"`, a `parentOutputId` pointing to the caller's output, and
-`callerExtension` for provenance tracking.
+**Output lineage:** A nested invocation that starts saves a `ModelOutput` record
+for its target with `triggeredBy: "model"`, a `parentOutputId` pointing to the
+caller's output, and `callerExtension` for provenance tracking; a call refused
+before the run starts (an unknown target, a failed expression, a lock timeout, a
+depth or cycle limit) saves none. The record and the target's data carry the
+caller's `initiatedBy` and, under a workflow step, its workflow, run, job and
+step, so nested data is found with the run that produced it. They do not carry
+the step's `source` tag: nested data is not the step's own output. A nested
+record runs in its caller's process and has no tracker row of its own. On a v2
+datastore, where records are written as they change, the orphaned-run cleanup
+that settles a dead caller (`run doctor --fix`, a cancel, serve's boot) also
+cancels the running records linked to it under that same pid, down the whole
+chain and through records already settled, and keeps the caller's tracker row
+open until every one of them is settled; `run doctor` counts them with their
+caller. On v3 a killed run's uncommitted records, its own and its nested runs',
+are discarded with its unit of work, so none is left running to clean up.
 
 ### Execution Identity
 

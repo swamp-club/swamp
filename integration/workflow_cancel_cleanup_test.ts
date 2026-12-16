@@ -54,6 +54,7 @@ const untracked = {
     findById: () => null,
   } as unknown as RunTrackerRepository,
   outputRepo: {
+    findAllGlobalSince: () => Promise.resolve([]),
     findByIds: () => Promise.resolve(new Map()),
     save: () => Promise.reject(new Error("unexpected output save")),
   } as MethodRunOutputs,

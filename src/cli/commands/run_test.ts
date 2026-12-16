@@ -177,6 +177,7 @@ function runRepoOf(
 }
 
 const noOutputs: MethodRunOutputs = {
+  findAllGlobalSince: () => Promise.resolve([]),
   findByIds: () => Promise.resolve(new Map()),
   save: () => Promise.reject(new Error("unexpected output save")),
 };
@@ -550,6 +551,7 @@ Deno.test(
       runRepo,
       workflowRepo,
       {
+        findAllGlobalSince: () => Promise.resolve([]),
         findByIds: () => Promise.reject(new Error("permission denied")),
         save: () => Promise.reject(new Error("unexpected output save")),
       },
@@ -928,3 +930,64 @@ Deno.test("run doctor: --fix still opens as a writer, and serve's lease refuses 
     assert(error.message.includes("add --server <url>"), error.message);
   });
 });
+
+Deno.test(
+  "diagnoseLocalRuns: counts a dead method run's running nested runs with it, and fix cancels them all",
+  withTracker(async (tracker, dir) => {
+    const outputRepo = new YamlOutputRepository(dir);
+    const type = ModelType.create("command/shell");
+    const parent = await saveRunningOutput(outputRepo, DEAD_PID);
+    // registered before the body runs, as a real run's row is
+    tracker.register(trackerRow(parent.id, DEAD_PID, "model_method"));
+    const nested = async (parentOutputId: string) => {
+      const output = ModelOutput.create({
+        definitionId: createDefinitionId(crypto.randomUUID()),
+        methodName: "execute",
+        provenance: {
+          definitionHash: "abc",
+          modelVersion: "1",
+          triggeredBy: "model",
+          parentOutputId,
+        },
+      });
+      output.markRunning(DEAD_PID);
+      await outputRepo.save(type, "execute", output);
+      return output;
+    };
+    const child = await nested(parent.id);
+    const grandchild = await nested(child.id);
+    const { runRepo } = runRepoOf([]);
+
+    const report = await diagnoseLocalRuns(
+      tracker,
+      runRepo,
+      workflowRepo,
+      outputRepo,
+      localOwnerLiveness(),
+      false,
+    );
+    assertEquals(report.orphanedMethodRuns, 3);
+    assertEquals(report.orphanedMethodReaped, 0);
+    assertEquals(
+      (await outputRepo.findById(type, "execute", grandchild.id))?.status,
+      "running",
+    );
+
+    const fixed = await diagnoseLocalRuns(
+      tracker,
+      runRepo,
+      workflowRepo,
+      outputRepo,
+      localOwnerLiveness(),
+      true,
+    );
+    assertEquals(fixed.orphanedMethodRuns, 3);
+    assertEquals(fixed.orphanedMethodReaped, 3);
+    for (const output of [parent, child, grandchild]) {
+      assertEquals(
+        (await outputRepo.findById(type, "execute", output.id))?.status,
+        "cancelled",
+      );
+    }
+  }),
+);

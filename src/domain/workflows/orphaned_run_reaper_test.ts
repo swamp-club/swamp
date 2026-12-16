@@ -33,6 +33,7 @@ import {
   settleDeadOwnerMethodRuns,
   settleDeadOwnerRun,
   settleInterruptedWorkflowRows,
+  settleOrphanedNestedRuns,
   suspendedRunOwnerStillRuns,
   trackerShowsDeadOwner,
 } from "./orphaned_run_reaper.ts";
@@ -43,7 +44,8 @@ import type { RunTrackerRepository } from "../models/run_tracker_repository.ts";
 import { ActiveRun, type ActiveRunStatus } from "../models/active_run.ts";
 import type { WorkflowId, WorkflowRunId } from "./workflow_id.ts";
 import { ModelOutput } from "../models/model_output.ts";
-import type { ModelType } from "../models/model_type.ts";
+import { ModelType } from "../models/model_type.ts";
+import { outputSummaryOf } from "../models/output_summary.ts";
 import { createDefinitionId } from "../definitions/definition.ts";
 
 const WORKFLOW_ID = "96968218-50aa-4b91-8161-a6995ce96cae" as WorkflowId;
@@ -97,6 +99,7 @@ const unexpectedPidCheck = (pid: number): boolean => {
 };
 
 const noOutputs: MethodRunOutputs = {
+  findAllGlobalSince: () => Promise.resolve([]),
   findByIds: () => Promise.resolve(new Map()),
   save: () => Promise.reject(new Error("unexpected output save")),
 };
@@ -1065,6 +1068,7 @@ function outputStub(outputs: ModelOutput[], writes: string[] = []): {
   const reads: string[] = [];
   return {
     outputRepo: {
+      findAllGlobalSince: () => Promise.resolve([]),
       findByIds: (type: ModelType, method: string, ids) => {
         reads.push(`${type.normalized}:${method}`);
         return Promise.resolve(
@@ -1140,7 +1144,7 @@ Deno.test("settleDeadOwnerMethodRuns: cancels a dead owner's running output, the
     liveness([4242]),
   );
 
-  assertEquals(settled.map((s) => s.row.id), [row.id]);
+  assertEquals(settled.running.map((s) => s.row.id), [row.id]);
   assertEquals(output.status, "cancelled");
   assertEquals(output.completedAt !== undefined, true);
   assertEquals(output.error?.message, ownerExitedReason(4242));
@@ -1171,7 +1175,7 @@ Deno.test("settleDeadOwnerMethodRuns: leaves rows whose owner is alive, remote, 
     4242,
   );
 
-  assertEquals(settled, []);
+  assertEquals(settled, { running: [], nested: [] });
   assertEquals(outputs.map((o) => o.status), ["running", "running", "running"]);
   assertEquals(recorded.writes, []);
 });
@@ -1190,12 +1194,13 @@ Deno.test("settleDeadOwnerMethodRuns: settles a dead owner's row with no output 
     liveness([4242]),
   );
 
-  assertEquals(settled, []);
+  assertEquals(settled, { running: [], nested: [] });
   assertEquals(done.status, "failed");
+  // rows settle only after the sweep of their nested runs
   assertEquals(recorded.writes, [
     "complete:interrupted",
-    "settled:record_settled",
     "complete:interrupted",
+    "settled:record_settled",
     "settled:record_settled",
   ]);
 });
@@ -1204,6 +1209,7 @@ Deno.test("settleDeadOwnerMethodRuns: leaves the row unsettled when saving the o
   const row = methodRow();
   const { runTracker, recorded } = stubs([], [row]);
   const outputRepo: MethodRunOutputs = {
+    findAllGlobalSince: () => Promise.resolve([]),
     findByIds: () => Promise.resolve(new Map([[row.id, runningOutput(row)]])),
     save: () => Promise.reject(new Error("disk full")),
   };
@@ -1295,6 +1301,7 @@ Deno.test("settleDeadOwnerRun: a method-run settlement failure does not fail the
     [trackerRow(run.id, { pid: 4242 }), step],
   );
   const outputRepo: MethodRunOutputs = {
+    findAllGlobalSince: () => Promise.resolve([]),
     findByIds: () => Promise.reject(new Error("permission denied")),
     save: () => Promise.reject(new Error("unexpected output save")),
   };
@@ -1326,6 +1333,7 @@ Deno.test("cancelOrphanedMethodRuns: collects a failed save instead of throwing"
   done.markSucceeded();
   const outputs = [runningOutput(ok), runningOutput(bad), done];
   const outputRepo: MethodRunOutputs = {
+    findAllGlobalSince: () => Promise.resolve([]),
     findByIds: (_type, _method, ids) =>
       Promise.resolve(
         new Map(outputs.filter((o) => ids.has(o.id)).map((o) => [o.id, o])),
@@ -1351,6 +1359,7 @@ Deno.test("cancelOrphanedMethodRuns: a failed read leaves every row failed", asy
   const row = methodRow();
   const { failed, closed } = await cancelOrphanedMethodRuns(
     {
+      findAllGlobalSince: () => Promise.resolve([]),
       findByIds: () => Promise.reject(new Error("permission denied")),
       save: () => Promise.resolve(),
     },
@@ -1632,6 +1641,7 @@ Deno.test("cancelOrphanedMethodRuns: a run whose behavior lock another process h
   const outputs = [runningOutput(held), runningOutput(settledMeanwhile)];
   const saved: string[] = [];
   const outputRepo: MethodRunOutputs = {
+    findAllGlobalSince: () => Promise.resolve([]),
     findByIds: (_type, _method, ids) =>
       Promise.resolve(
         new Map(outputs.filter((o) => ids.has(o.id)).map((o) => [o.id, o])),
@@ -1666,4 +1676,330 @@ Deno.test("cancelOrphanedMethodRuns: a run whose behavior lock another process h
   assertEquals(outputs[0].status, "running", "the deferred run stays running");
   assertEquals(closed.map((r) => r.id), [settledMeanwhile.id]);
   assertEquals(released, 1);
+});
+
+const NESTED_TYPE = ModelType.create("test/nested-target");
+
+function nestedOutput(parentId: string, pid: number): ModelOutput {
+  const output = ModelOutput.create({
+    definitionId: createDefinitionId(crypto.randomUUID()),
+    methodName: "check",
+    provenance: {
+      definitionHash: "abc",
+      modelVersion: "1",
+      triggeredBy: "model",
+      parentOutputId: parentId,
+    },
+  });
+  output.markRunning(pid);
+  return output;
+}
+
+/** parents are stored under MODEL_TYPE's execute, nested runs under check */
+function nestedStore(
+  parents: ModelOutput[],
+  nested: ModelOutput[],
+  failSave: ReadonlySet<string> = new Set(),
+): { outputRepo: MethodRunOutputs; saved: string[]; scans: number[] } {
+  const saved: string[] = [];
+  const scans: number[] = [];
+  const parentType = ModelType.create(MODEL_TYPE);
+  const all = [
+    ...parents.map((output) => ({
+      type: parentType,
+      method: "execute",
+      output,
+    })),
+    ...nested.map((output) => ({ type: NESTED_TYPE, method: "check", output })),
+  ];
+  return {
+    outputRepo: {
+      findAllGlobalSince: (cutoff: Date) => {
+        scans.push(cutoff.getTime());
+        return Promise.resolve(
+          all.filter(({ output }) => output.startedAt >= cutoff).map((
+            { type, method, output },
+          ) => ({ type, method, output: outputSummaryOf(output) })),
+        );
+      },
+      findByIds: (type: ModelType, method: string, ids) =>
+        Promise.resolve(
+          new Map(
+            all.filter((entry) =>
+              entry.type.normalized === type.normalized &&
+              entry.method === method && ids.has(entry.output.id)
+            ).map(({ output }) => [output.id, output]),
+          ),
+        ),
+      save: (_type: ModelType, _method: string, output: ModelOutput) => {
+        if (failSave.has(output.id)) {
+          return Promise.reject(new Error("disk full"));
+        }
+        saved.push(output.id);
+        return Promise.resolve();
+      },
+    },
+    saved,
+    scans,
+  };
+}
+
+Deno.test("settleDeadOwnerMethodRuns: cancels the running nested chain under a dead run, never one under another pid", async () => {
+  const row = methodRow({ pid: 4242 });
+  const parent = runningOutput(row);
+  const child = nestedOutput(row.id, 4242);
+  const grandchild = nestedOutput(child.id, 4242);
+  const otherPid = nestedOutput(row.id, 5151);
+  const unlinked = nestedOutput(crypto.randomUUID(), 4242);
+  const { runTracker } = stubs([], [row]);
+  const { outputRepo, saved } = nestedStore(
+    [parent],
+    [grandchild, child, otherPid, unlinked],
+  );
+
+  await settleDeadOwnerMethodRuns(outputRepo, runTracker, liveness([4242]));
+
+  assertEquals(parent.status, "cancelled");
+  assertEquals(child.status, "cancelled");
+  assertEquals(grandchild.status, "cancelled");
+  assertEquals(otherPid.status, "running");
+  assertEquals(unlinked.status, "running");
+  assertEquals(new Set(saved), new Set([parent.id, child.id, grandchild.id]));
+});
+
+Deno.test("settleDeadOwnerMethodRuns: sweeps the nested runs of a parent whose record was already settled", async () => {
+  const row = methodRow({ pid: 4242 });
+  const parent = runningOutput(row);
+  parent.markFailed({ message: "boom" });
+  const child = nestedOutput(row.id, 4242);
+  const { runTracker } = stubs([], [row]);
+  const { outputRepo } = nestedStore([parent], [child]);
+
+  await settleDeadOwnerMethodRuns(outputRepo, runTracker, liveness([4242]));
+
+  assertEquals(parent.status, "failed");
+  assertEquals(child.status, "cancelled");
+});
+
+Deno.test("cancelOrphanedMethodRuns: a nested run whose behavior another process holds keeps its parent's row deferred", async () => {
+  const row = methodRow({ pid: 4242 });
+  const parent = runningOutput(row);
+  const child = nestedOutput(row.id, 4242);
+  const grandchild = nestedOutput(child.id, 4242);
+  const { outputRepo } = nestedStore([parent], [child, grandchild]);
+  const released: string[] = [];
+
+  const result = await cancelOrphanedMethodRuns(
+    outputRepo,
+    [row],
+    "stopped",
+    (type, modelId) =>
+      Promise.resolve(
+        type.normalized === NESTED_TYPE.normalized
+          ? null
+          : { release: () => Promise.resolve(void released.push(modelId)) },
+      ),
+  );
+
+  assertEquals(parent.status, "cancelled");
+  assertEquals(child.status, "running");
+  assertEquals(grandchild.status, "running");
+  assertEquals(result.closed, []);
+  assertEquals(result.deferred.map((r) => r.id), [row.id]);
+  assertEquals(released, [parent.definitionId]);
+});
+
+Deno.test("cancelOrphanedMethodRuns: a nested run is settled under its own behavior's lock", async () => {
+  const row = methodRow({ pid: 4242 });
+  const parent = runningOutput(row);
+  const child = nestedOutput(row.id, 4242);
+  const { outputRepo } = nestedStore([parent], [child]);
+  const locked: string[] = [];
+
+  const result = await cancelOrphanedMethodRuns(
+    outputRepo,
+    [row],
+    "stopped",
+    (_type, modelId) => {
+      locked.push(modelId);
+      return Promise.resolve({ release: () => Promise.resolve() });
+    },
+  );
+
+  assertEquals(child.status, "cancelled");
+  assertEquals(locked, [parent.definitionId, child.definitionId]);
+  assertEquals(result.closed.map((r) => r.id), [row.id]);
+  assertEquals(result.deferred, []);
+});
+
+Deno.test("settleOrphanedNestedRuns: a nested record that cannot be saved does not stop the chain below it, and keeps the parent open", async () => {
+  const row = methodRow({ pid: 4242 });
+  const parent = runningOutput(row);
+  const child = nestedOutput(row.id, 4242);
+  const grandchild = nestedOutput(child.id, 4242);
+  const { outputRepo, saved } = nestedStore(
+    [parent],
+    [child, grandchild],
+    new Set([child.id]),
+  );
+
+  const result = await settleOrphanedNestedRuns(
+    outputRepo,
+    [row],
+    () => "stopped",
+  );
+
+  assertEquals(saved, [grandchild.id]);
+  assertEquals(result.settled.map((o) => o.output.id), [grandchild.id]);
+  assertEquals([...result.unfinished], [row.id]);
+  assertEquals(result.deferred.size, 0);
+});
+
+Deno.test("settleOrphanedNestedRuns: no parents means no scan", async () => {
+  const { outputRepo, scans } = nestedStore([], []);
+
+  const result = await settleOrphanedNestedRuns(outputRepo, [], () => "x");
+
+  assertEquals(result.settled, []);
+  assertEquals(scans, []);
+});
+
+Deno.test("settleOrphanedNestedRuns: a failed scan is reported, not thrown, and keeps the parent open", async () => {
+  const row = methodRow({ pid: 4242 });
+  const result = await settleOrphanedNestedRuns(
+    {
+      findAllGlobalSince: () => Promise.reject(new Error("permission denied")),
+      findByIds: () => Promise.resolve(new Map()),
+      save: () => Promise.reject(new Error("unexpected output save")),
+    },
+    [row],
+    () => "stopped",
+  );
+
+  assertEquals(result.settled, []);
+  assertEquals([...result.unfinished], [row.id]);
+  assertEquals(result.errors.length, 1);
+});
+
+Deno.test("settleOrphanedNestedRuns: a running record is linked to its dead root through a settled middle record", async () => {
+  const row = methodRow({ pid: 4242 });
+  const middle = nestedOutput(row.id, 4242);
+  middle.markCancelled("settled by an earlier sweep");
+  const leaf = nestedOutput(middle.id, 4242);
+  const { outputRepo, saved } = nestedStore([], [middle, leaf]);
+
+  const result = await settleOrphanedNestedRuns(
+    outputRepo,
+    [row],
+    () => "stopped",
+  );
+
+  assertEquals(leaf.status, "cancelled");
+  assertEquals(saved, [leaf.id]);
+  assertEquals(result.settled.map((o) => o.output.id), [leaf.id]);
+  assertEquals(result.unfinished.size, 0);
+});
+
+Deno.test("cancelOrphanedMethodRuns: a nested run deferred by a held lock is settled by a later cancel once the lock is free", async () => {
+  const row = methodRow({ pid: 4242 });
+  const parent = runningOutput(row);
+  const middle = nestedOutput(row.id, 4242);
+  const leaf = nestedOutput(middle.id, 4242);
+  const { outputRepo } = nestedStore([parent], [middle, leaf]);
+  let leafHeld = true;
+  const tryLock = (_type: ModelType, modelId: string) =>
+    Promise.resolve(
+      leafHeld && modelId === leaf.definitionId
+        ? null
+        : { release: () => Promise.resolve() },
+    );
+
+  const first = await cancelOrphanedMethodRuns(
+    outputRepo,
+    [row],
+    "stopped",
+    tryLock,
+  );
+  assertEquals(middle.status, "cancelled");
+  assertEquals(leaf.status, "running");
+  assertEquals(first.deferred.map((r) => r.id), [row.id]);
+
+  const second = await cancelOrphanedMethodRuns(
+    outputRepo,
+    [row],
+    "stopped",
+    tryLock,
+  );
+  assertEquals(leaf.status, "running");
+  assertEquals(second.closed, []);
+  assertEquals(second.deferred.map((r) => r.id), [row.id]);
+
+  leafHeld = false;
+  const third = await cancelOrphanedMethodRuns(
+    outputRepo,
+    [row],
+    "stopped",
+    tryLock,
+  );
+  assertEquals(leaf.status, "cancelled");
+  assertEquals(third.closed.map((r) => r.id), [row.id]);
+  assertEquals(third.deferred, []);
+});
+
+Deno.test("cancelOrphanedMethodRuns: a nested run that cannot be read leaves its parent's row failed, not closed", async () => {
+  const row = methodRow({ pid: 4242 });
+  const parent = runningOutput(row);
+  const { outputRepo } = nestedStore([parent], []);
+
+  const result = await cancelOrphanedMethodRuns(
+    {
+      ...outputRepo,
+      findAllGlobalSince: () => Promise.reject(new Error("permission denied")),
+    },
+    [row],
+    "stopped",
+  );
+
+  assertEquals(parent.status, "cancelled");
+  assertEquals(result.closed, []);
+  assertEquals(result.failed.map((r) => r.id), [row.id]);
+  assertEquals(result.errors.length, 1);
+});
+
+Deno.test("settleDeadOwnerMethodRuns: a failed nested scan leaves the row unsettled, and the next pass settles its nested runs", async () => {
+  const row = methodRow({ pid: 4242 });
+  const parent = runningOutput(row);
+  const child = nestedOutput(row.id, 4242);
+  const settledRows: string[] = [];
+  const { runTracker } = stubs([], [row]);
+  const tracker = {
+    ...runTracker,
+    findAll: () => settledRows.includes(row.id) ? [] : [row],
+    complete: () => {},
+    markSettled: (runId: string) => void settledRows.push(runId),
+  } as unknown as RunTrackerRepository;
+  const { outputRepo } = nestedStore([parent], [child]);
+  let scanFails = true;
+  const flaky: MethodRunOutputs = {
+    ...outputRepo,
+    findAllGlobalSince: (...args) =>
+      scanFails
+        ? Promise.reject(new Error("permission denied"))
+        : outputRepo.findAllGlobalSince(...args),
+  };
+
+  await settleDeadOwnerMethodRuns(flaky, tracker, liveness([4242]));
+  assertEquals(parent.status, "cancelled");
+  assertEquals(child.status, "running");
+  assertEquals(settledRows, []);
+
+  scanFails = false;
+  const second = await settleDeadOwnerMethodRuns(
+    flaky,
+    tracker,
+    liveness([4242]),
+  );
+  assertEquals(child.status, "cancelled");
+  assertEquals(second.nested.map((o) => o.output.id), [child.id]);
+  assertEquals(settledRows, [row.id]);
 });

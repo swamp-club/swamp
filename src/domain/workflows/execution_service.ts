@@ -1841,9 +1841,12 @@ export class DefaultStepExecutor implements StepExecutor {
       executionService.modelInvocationService = new ModelInvocationService({
         executionService,
         nestedRunLock: this.stepLockHook,
+        // nested runs save their own record; the step's context gets no
+        // outputRepository because the step path already saves its record
         commonDeps: {
           dataRepository: unifiedDataRepo,
           definitionRepository: definitionRepo,
+          outputRepository: outputRepo,
           vaultService,
           dataQueryService,
           createCelEnvironment: createExtensionCelEnvironment,
@@ -2838,6 +2841,7 @@ export class DefaultStepExecutor implements StepExecutor {
             argumentProvenance: runtimeResult.provenance,
             resolvedPlacement,
             clearedPlacement,
+            outputId: output.id,
           });
         const result = heldLockIds === undefined
           ? await invoke()
@@ -3005,6 +3009,7 @@ export class DefaultStepExecutor implements StepExecutor {
       affinityKey?: string;
     };
     clearedPlacement: readonly string[];
+    outputId: string;
   }): Promise<MethodResult> {
     const {
       task,
@@ -3024,6 +3029,7 @@ export class DefaultStepExecutor implements StepExecutor {
       argumentProvenance,
       resolvedPlacement,
       clearedPlacement,
+      outputId,
     } = args;
 
     runLogger.debug("Executing method {method}", { method: task.methodName });
@@ -3156,6 +3162,7 @@ export class DefaultStepExecutor implements StepExecutor {
           },
           methodName: task.methodName,
           logger: runLogger,
+          outputId,
           tagOverrides: workflowTagOverrides,
           runtimeTags: ctx.runtimeTags,
           dataOutputOverrides: mergeDataOutputOverrides(

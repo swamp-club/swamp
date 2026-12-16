@@ -247,6 +247,37 @@ Deno.test("every site that starts a method run hands its nested runs a target lo
   assertEquals(unlocked, [], "these sites must pass nestedRunLock");
 });
 
+/** a site without outputRepository saves no record for nested runs and nothing fails */
+const NESTED_RUN_RECORDED = [
+  "src/domain/workflows/execution_service.ts",
+  "src/libswamp/models/run.ts",
+];
+
+Deno.test("every site that builds a ModelInvocationService hands nested runs an output repository", async () => {
+  const sites: string[] = [];
+  const unrecorded: string[] = [];
+  for await (const filePath of productionSourceFiles(SRC_DIR)) {
+    const source = await Deno.readTextFile(filePath);
+    if (!/\bnew ModelInvocationService\s*\(/.test(source)) continue;
+    const site = repoRelative(filePath);
+    sites.push(site);
+    if (!/\boutputRepository\s*:/.test(source)) unrecorded.push(site);
+  }
+
+  assertPinnedSet(
+    sites.sort(),
+    [...NESTED_RUN_RECORDED].sort(),
+    "files that build a ModelInvocationService",
+    "Pass outputRepository in its commonDeps so each context.runModel run " +
+      "saves its record, then add the file to NESTED_RUN_RECORDED.",
+  );
+  assertEquals(
+    unrecorded,
+    [],
+    "these sites must pass outputRepository in commonDeps",
+  );
+});
+
 function replacesDenoCommand(source: string): boolean {
   const code = source.split("\n").filter((line) => !isCommentLine(line))
     .join("\n");

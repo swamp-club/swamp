@@ -1506,9 +1506,12 @@ export async function* modelMethodRun(
                 const { ModelInvocationService } = await import(
                   "../../domain/models/model_invocation_service.ts"
                 );
+                // nested runs save their own record; the top-level context gets
+                // no outputRepository because this run already saves its record
                 const commonDeps: CommonMethodContextDeps = {
                   dataRepository: deps.dataRepo,
                   definitionRepository: deps.definitionRepo,
+                  outputRepository: deps.outputRepo,
                   vaultService,
                   redactor,
                   dataQueryService: deps.dataQueryService,
@@ -1576,6 +1579,7 @@ export async function* modelMethodRun(
                             },
                             methodName: input.methodName,
                             logger: runLogger,
+                            outputId: output.id,
                             runtimeTags: input.runtimeTags,
                             tagOverrides: input.initiatedBy
                               ? { initiatedBy: input.initiatedBy }

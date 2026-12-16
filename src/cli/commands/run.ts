@@ -39,8 +39,8 @@ import {
 } from "../../infrastructure/persistence/run_tracker_store.ts";
 import {
   findDeadOwnerMethodRuns,
+  findOrphanedNestedRuns,
   type MethodRunOutputs,
-  type OrphanedMethodRun,
   type OwnerLiveness,
   runHasDeadOwner,
   runRecordFinder,
@@ -306,12 +306,29 @@ export async function diagnoseLocalRuns(
   // Method runs first, so the step method runs a settled workflow run takes
   // with it are counted here too. A failure is reported, not thrown, so the
   // workflow runs are still diagnosed.
-  let orphanedMethods: OrphanedMethodRun[] = [];
+  // a dead run's nested runs have no tracker row, so they are counted beside it
+  let orphanedMethods = 0;
   let orphanedMethodError: string | undefined;
   try {
-    orphanedMethods = fix
-      ? await settleDeadOwnerMethodRuns(outputRepo, tracker, liveness)
-      : (await findDeadOwnerMethodRuns(outputRepo, tracker, liveness)).running;
+    if (fix) {
+      const { running, nested } = await settleDeadOwnerMethodRuns(
+        outputRepo,
+        tracker,
+        liveness,
+      );
+      orphanedMethods = running.length + nested.length;
+    } else {
+      const { running, done } = await findDeadOwnerMethodRuns(
+        outputRepo,
+        tracker,
+        liveness,
+      );
+      const nested = await findOrphanedNestedRuns(outputRepo, [
+        ...done,
+        ...running.map(({ row }) => row),
+      ]);
+      orphanedMethods = running.length + nested.length;
+    }
   } catch (error) {
     orphanedMethodError = error instanceof Error
       ? error.message
@@ -389,8 +406,8 @@ export async function diagnoseLocalRuns(
     reaped,
     orphanedWorkflowRuns,
     orphanedReaped,
-    orphanedMethodRuns: orphanedMethods.length,
-    orphanedMethodReaped: fix ? orphanedMethods.length : 0,
+    orphanedMethodRuns: orphanedMethods,
+    orphanedMethodReaped: fix ? orphanedMethods : 0,
     ...(orphanedMethodError !== undefined ? { orphanedMethodError } : {}),
   };
 }

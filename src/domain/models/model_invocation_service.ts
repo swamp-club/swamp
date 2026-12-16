@@ -192,6 +192,15 @@ function failureOf(error: unknown): RunModelResult {
   };
 }
 
+/** source marks the caller's step output, which a nested run's data is not */
+function nestedTagOverrides(
+  callerTags: Readonly<Record<string, string>> | undefined,
+): Record<string, string> | undefined {
+  if (callerTags === undefined) return undefined;
+  const { source: _source, ...inherited } = callerTags;
+  return inherited;
+}
+
 function ancestorKey(modelType: string, method: string): string {
   return `${modelType}::${method}`;
 }
@@ -476,6 +485,10 @@ export class ModelInvocationService {
       ? callerContext.signal
       : AbortSignal.any([callerContext.signal, lock.leaseLost]);
 
+    const inheritedTagOverrides = nestedTagOverrides(
+      callerContext.tagOverrides,
+    );
+
     // built inside the run so nothing can throw between the lock and its flush
     const run = () => {
       const childContext = buildMethodContext(
@@ -504,6 +517,8 @@ export class ModelInvocationService {
           extensionFilesRoot: modelDef.extensionFilesRoot,
           // The nested run's own vault values; the caller's bag is never passed.
           vaultSecrets: secretBag,
+          runtimeTags: callerContext.runtimeTags,
+          tagOverrides: inheritedTagOverrides,
         },
       );
       childContext._invocationTracking = childTracking;
@@ -513,6 +528,10 @@ export class ModelInvocationService {
         triggeredBy: "model",
         parentOutputId: callerContext._currentOutputId,
         callerExtension: callerModelDef?.extensionName,
+        initiatedBy: inheritedTagOverrides?.initiatedBy,
+        workflowId: inheritedTagOverrides?.workflowId,
+        workflowRunId: inheritedTagOverrides?.workflowRunId,
+        stepName: inheritedTagOverrides?.step,
       };
 
       return this.#deps.executionService.executeWorkflow(

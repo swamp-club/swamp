@@ -106,6 +106,7 @@ const untracked = {
     findById: () => null,
   } as unknown as RunTrackerRepository,
   outputRepo: {
+    findAllGlobalSince: () => Promise.resolve([]),
     findByIds: () => Promise.resolve(new Map()),
     save: () => Promise.reject(new Error("unexpected output save")),
   } as MethodRunOutputs,
@@ -1699,6 +1700,7 @@ Deno.test("cancelLocalRun: keeps the row of another run the killed owner drove, 
 
 /** An output repository whose reads fail, as an unreadable directory does. */
 const unreadableOutputs = {
+  findAllGlobalSince: () => Promise.resolve([]),
   findByIds: () => Promise.reject(new Error("permission denied")),
   save: () => Promise.reject(new Error("unexpected output save")),
 } as MethodRunOutputs;

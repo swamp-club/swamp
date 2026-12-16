@@ -425,6 +425,95 @@ Deno.test("ModelInvocationService: parentOutputId is undefined when caller has n
   );
 });
 
+Deno.test("ModelInvocationService: the child inherits the caller's run tags and workflow context, but not source", async () => {
+  let capturedContext: MethodContext | undefined;
+
+  const targetDef = Definition.create({
+    name: "target-def-3",
+    type: "test/provenance-target",
+    globalArguments: {},
+  });
+
+  const svc = makeProvenanceSvc({
+    captureContext: (ctx) => {
+      capturedContext = ctx;
+    },
+    targetDefName: "target-def-3",
+    targetDef,
+  });
+
+  const callerCtx = makeStubContext({
+    _currentOutputId: "parent-output-456",
+    runtimeTags: { env: "prod" },
+    tagOverrides: {
+      team: "infra",
+      source: "step-output",
+      workflow: "deploy",
+      workflowId: "wf-1",
+      workflowRunId: "run-1",
+      job: "main",
+      step: "audit",
+      initiatedBy: "user:alice",
+    },
+  });
+  const result = await svc.invoke(
+    { definition: "target-def-3", method: "greet" },
+    callerCtx,
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(capturedContext?.runtimeTags, { env: "prod" });
+  assertEquals(capturedContext?.tagOverrides, {
+    team: "infra",
+    workflow: "deploy",
+    workflowId: "wf-1",
+    workflowRunId: "run-1",
+    job: "main",
+    step: "audit",
+    initiatedBy: "user:alice",
+  });
+  assertEquals(capturedContext?._invocationProvenance, {
+    triggeredBy: "model",
+    parentOutputId: "parent-output-456",
+    callerExtension: undefined,
+    initiatedBy: "user:alice",
+    workflowId: "wf-1",
+    workflowRunId: "run-1",
+    stepName: "audit",
+  });
+});
+
+Deno.test("ModelInvocationService: a caller with no tag overrides gives the child none", async () => {
+  let capturedContext: MethodContext | undefined;
+
+  const targetDef = Definition.create({
+    name: "target-def-4",
+    type: "test/provenance-target",
+    globalArguments: {},
+  });
+
+  const svc = makeProvenanceSvc({
+    captureContext: (ctx) => {
+      capturedContext = ctx;
+    },
+    targetDefName: "target-def-4",
+    targetDef,
+  });
+
+  const result = await svc.invoke(
+    { definition: "target-def-4", method: "greet" },
+    makeStubContext(),
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(capturedContext?.tagOverrides, undefined);
+  assertEquals(capturedContext?._invocationProvenance?.initiatedBy, undefined);
+  assertEquals(
+    capturedContext?._invocationProvenance?.workflowRunId,
+    undefined,
+  );
+});
+
 const ARG_ROUTING_TYPE = ModelType.create("test/arg-routing-target");
 if (!modelRegistry.get(ARG_ROUTING_TYPE)) {
   const targetModel: ModelDefinition = {

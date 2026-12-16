@@ -1615,6 +1615,7 @@ function methodOutputs(
 } {
   const cancelled: Array<{ id: string; reason?: string }> = [];
   const repo = {
+    findAllGlobalSince: () => Promise.resolve([]),
     findByIds: (_type: unknown, _method: string, ids: Set<string>) =>
       Promise.resolve(
         new Map(

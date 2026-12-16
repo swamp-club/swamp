@@ -503,7 +503,10 @@ export async function settleInterruptedWorkflowRows(
   return settled;
 }
 
-export type MethodRunOutputs = Pick<OutputRepository, "findByIds" | "save">;
+export type MethodRunOutputs = Pick<
+  OutputRepository,
+  "findByIds" | "save" | "findAllGlobalSince"
+>;
 
 export function ownerExitedReason(pid: number): string {
   return `cancelled: the process running this method run (pid ${pid}) exited before it finished`;
@@ -605,22 +608,25 @@ export async function findDeadOwnerMethodRuns(
   return await matchMethodRunOutputs(outputRepo, rows);
 }
 
+export interface DeadOwnerSettlement {
+  readonly running: OrphanedMethodRun[];
+  readonly nested: readonly NestedOrphan[];
+}
+
+/** a row is settled only once its nested runs are, or the next pass skips them */
 export async function settleDeadOwnerMethodRuns(
   outputRepo: MethodRunOutputs,
   runTracker: RunTrackerRepository,
   liveness: OwnerLiveness,
   pid?: number,
-): Promise<OrphanedMethodRun[]> {
+): Promise<DeadOwnerSettlement> {
   const { running, done } = await findDeadOwnerMethodRuns(
     outputRepo,
     runTracker,
     liveness,
     pid,
   );
-  for (const row of done) {
-    runTracker.complete(row.id, "interrupted");
-    runTracker.markSettled(row.id, "record_settled");
-  }
+  for (const row of done) runTracker.complete(row.id, "interrupted");
   for (const orphan of running) {
     const { row } = orphan;
     logger.warn(
@@ -638,9 +644,23 @@ export async function settleDeadOwnerMethodRuns(
       orphan,
       ownerExitedReason(row.pid),
     );
-    runTracker.markSettled(row.id, "owner_process_dead");
   }
-  return running;
+  const { settled, unfinished } = await settleOrphanedNestedRuns(
+    outputRepo,
+    [...done, ...running.map(({ row }) => row)],
+    (row) => ownerExitedReason(row.pid),
+  );
+  for (const row of done) {
+    if (!unfinished.has(row.id)) {
+      runTracker.markSettled(row.id, "record_settled");
+    }
+  }
+  for (const { row } of running) {
+    if (!unfinished.has(row.id)) {
+      runTracker.markSettled(row.id, "owner_process_dead");
+    }
+  }
+  return { running, nested: settled };
 }
 
 export interface MethodRunCancellation {
@@ -707,7 +727,24 @@ export async function cancelOrphanedMethodRuns(
       errors.push(error);
     }
   }
-  return { closed, failed, errors, deferred };
+  const nested = await settleOrphanedNestedRuns(
+    outputRepo,
+    closed,
+    () => reason,
+    tryBehaviorLock,
+  );
+  // a row left open is swept again: deferred stays running for the next cancel,
+  // failed is left interrupted for run doctor --fix
+  const deferredNested = closed.filter((row) => nested.deferred.has(row.id));
+  const failedNested = closed.filter((row) =>
+    nested.unfinished.has(row.id) && !nested.deferred.has(row.id)
+  );
+  return {
+    closed: closed.filter((row) => !nested.unfinished.has(row.id)),
+    failed: [...failed, ...failedNested],
+    errors: [...errors, ...nested.errors],
+    deferred: [...deferred, ...deferredNested],
+  };
 }
 
 export function warnDeferredMethodRuns(rows: readonly ActiveRun[]): void {
@@ -731,4 +768,180 @@ export function warnUnsettledMethodRuns(
       error: first instanceof Error ? first.message : String(first),
     },
   );
+}
+
+interface NestedOutput {
+  readonly type: ModelType;
+  readonly method: string;
+  readonly output: ModelOutput;
+}
+
+export interface NestedOrphan extends NestedOutput {
+  /** the dead run's tracker row at the root of this record's chain */
+  readonly root: ActiveRun;
+}
+
+/**
+ * a nested record runs in its caller's process and has no tracker row, so it is
+ * orphaned when the root of its parent chain is a dead run and its pid is unset
+ * or that run's; the chain may pass through records already settled
+ */
+export async function findOrphanedNestedRuns(
+  outputRepo: MethodRunOutputs,
+  parents: readonly ActiveRun[],
+): Promise<NestedOrphan[]> {
+  if (parents.length === 0) return [];
+  const since = new Date(
+    parents.reduce(
+      (earliest, row) => Math.min(earliest, row.startedAt.getTime()),
+      Infinity,
+    ),
+  );
+  const nested = await findNestedOutputs(outputRepo, since);
+  const parentOf = new Map(
+    nested.map(({ output }) => [output.id, output.provenance.parentOutputId]),
+  );
+  const roots = new Map(parents.map((row) => [row.id, row]));
+  const orphans: NestedOrphan[] = [];
+  for (const entry of nested) {
+    if (entry.output.status !== "running") continue;
+    const root = rootOf(entry.output.id, parentOf, roots);
+    if (root === undefined) continue;
+    const pid = entry.output.pid;
+    if (pid !== undefined && pid !== root.pid) continue;
+    orphans.push({ ...entry, root });
+  }
+  return orphans;
+}
+
+function rootOf(
+  id: string,
+  parentOf: ReadonlyMap<string, string | undefined>,
+  roots: ReadonlyMap<string, ActiveRun>,
+): ActiveRun | undefined {
+  const seen = new Set<string>();
+  let current: string | undefined = parentOf.get(id);
+  while (current !== undefined && !seen.has(current)) {
+    const root = roots.get(current);
+    if (root !== undefined) return root;
+    seen.add(current);
+    current = parentOf.get(current);
+  }
+  return undefined;
+}
+
+export interface NestedRunSettlement {
+  readonly settled: NestedOrphan[];
+  /** dead runs whose nested runs are not all settled, so their rows stay open */
+  readonly unfinished: ReadonlySet<string>;
+  /** the unfinished whose nested run another process holds locked */
+  readonly deferred: ReadonlySet<string>;
+  readonly errors: unknown[];
+}
+
+/** a failed read or save is reported, never undoing the parent's settlement */
+export async function settleOrphanedNestedRuns(
+  outputRepo: MethodRunOutputs,
+  parents: readonly ActiveRun[],
+  reasonFor: (parent: ActiveRun) => string | undefined,
+  tryBehaviorLock?: TryBehaviorLock,
+): Promise<NestedRunSettlement> {
+  const settled: NestedOrphan[] = [];
+  const unfinished = new Set<string>();
+  const deferred = new Set<string>();
+  const errors: unknown[] = [];
+  let orphans: NestedOrphan[];
+  try {
+    orphans = await findOrphanedNestedRuns(outputRepo, parents);
+  } catch (error) {
+    logger.warn("Could not look for the nested runs of dead runs: {error}", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return {
+      settled,
+      unfinished: new Set(parents.map((row) => row.id)),
+      deferred,
+      errors: [error],
+    };
+  }
+  for (const orphan of orphans) {
+    try {
+      const outcome = await settleNestedOutput(
+        outputRepo,
+        orphan,
+        reasonFor(orphan.root),
+        tryBehaviorLock,
+      );
+      if (outcome === "settled") settled.push(orphan);
+      if (outcome === "deferred") {
+        unfinished.add(orphan.root.id);
+        deferred.add(orphan.root.id);
+      }
+    } catch (error) {
+      logger.warn(
+        "Could not cancel nested method run {runId} of dead run {parentId}: {error}",
+        {
+          runId: orphan.output.id,
+          parentId: orphan.root.id,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
+      unfinished.add(orphan.root.id);
+      errors.push(error);
+    }
+  }
+  return { settled, unfinished, deferred, errors };
+}
+
+/** every model-triggered record since the cutoff, settled or not, read in full */
+async function findNestedOutputs(
+  outputRepo: MethodRunOutputs,
+  since: Date,
+): Promise<NestedOutput[]> {
+  const groups = new Map<
+    string,
+    { type: ModelType; method: string; ids: Set<string> }
+  >();
+  for (
+    const { output, type, method } of await outputRepo.findAllGlobalSince(since)
+  ) {
+    if (output.provenance.triggeredBy !== "model") continue;
+    const key = `${type.normalized}\0${method}`;
+    const group = groups.get(key) ?? { type, method, ids: new Set<string>() };
+    group.ids.add(output.id);
+    groups.set(key, group);
+  }
+  const found: NestedOutput[] = [];
+  for (const { type, method, ids } of groups.values()) {
+    const outputs = await outputRepo.findByIds(type, method, ids);
+    for (const output of outputs.values()) found.push({ type, method, output });
+  }
+  return found;
+}
+
+async function settleNestedOutput(
+  outputRepo: MethodRunOutputs,
+  { type, method, output }: NestedOutput,
+  reason: string | undefined,
+  tryBehaviorLock: TryBehaviorLock | undefined,
+): Promise<"settled" | "deferred" | "gone"> {
+  if (tryBehaviorLock === undefined) {
+    output.markCancelled(reason);
+    await outputRepo.save(type, method, output);
+    return "settled";
+  }
+  const lock = await tryBehaviorLock(type, output.definitionId);
+  if (lock === null) return "deferred";
+  try {
+    // read again under the lock: another process may have settled it since
+    const current =
+      (await outputRepo.findByIds(type, method, new Set([output.id])))
+        .get(output.id);
+    if (current?.status !== "running") return "gone";
+    current.markCancelled(reason);
+    await outputRepo.save(type, method, current);
+    return "settled";
+  } finally {
+    await lock.release();
+  }
 }
