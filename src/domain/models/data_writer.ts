@@ -2446,7 +2446,7 @@ function placeId(keys: readonly (string | number)[]): string {
   return JSON.stringify(keys.map(String));
 }
 
-function placeKeysOf(place: SensitiveFieldPath): (string | number)[] {
+export function placeKeysOf(place: SensitiveFieldPath): (string | number)[] {
   return typeof place === "string" ? place.split(".") : placeKeys(place);
 }
 

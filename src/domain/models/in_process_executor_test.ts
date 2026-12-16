@@ -654,6 +654,102 @@ Deno.test("InProcessExecutor: explicit queryData wins over dataQueryService deri
   assertEquals(usedDerived, false);
 });
 
+Deno.test("InProcessExecutor: findResource loads attributes and checks the caller's own specs", async () => {
+  const calls: { predicate: string; loadAttributes?: boolean }[] = [];
+  let result:
+    | Awaited<
+      ReturnType<NonNullable<MethodContext["findResource"]>>
+    >
+    | undefined;
+
+  const executor: MethodExecutor = {
+    execute: async (_def, _method, context) => {
+      result = await context.findResource!({
+        modelType: TEST_MODEL_TYPE.normalized,
+        spec: "output",
+        name: "run-1",
+      });
+      return {};
+    },
+  };
+
+  const context = createMockContext();
+  context.dataQueryService = {
+    query: (predicate: string, opts?: { loadAttributes?: boolean }) => {
+      calls.push({ predicate, loadAttributes: opts?.loadAttributes });
+      return Promise.resolve([
+        {
+          modelName: "a",
+          modelId: "id-a",
+          modelType: TEST_MODEL_TYPE.normalized,
+          namespace: "",
+          name: "run-1",
+          version: 1,
+          specName: "output",
+          tags: {},
+          attributes: { value: 7 },
+        },
+      ]);
+    },
+  } as unknown as DataQueryService;
+
+  const inProcessExecutor = new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    testModelDef,
+    context,
+    "test",
+  );
+
+  await inProcessExecutor.execute(createMockRequest());
+
+  assertEquals(calls, [{
+    predicate: `modelType == ${
+      JSON.stringify(TEST_MODEL_TYPE.normalized)
+    } && specName == "output" && name == "run-1"`,
+    loadAttributes: true,
+  }]);
+  assertEquals(result?.records, []);
+  assertEquals(result?.invalid.map((r) => r.modelId), ["id-a"]);
+});
+
+Deno.test("InProcessExecutor: explicit findResource wins over dataQueryService derivation", async () => {
+  let usedDerived = false;
+  const stub = () => Promise.resolve({ records: [], invalid: [] });
+  let seen: MethodContext["findResource"];
+
+  const executor: MethodExecutor = {
+    execute: (_def, _method, context) => {
+      seen = context.findResource;
+      return Promise.resolve({});
+    },
+  };
+
+  const context = createMockContext();
+  context.findResource = stub;
+  context.dataQueryService = {
+    query: () => {
+      usedDerived = true;
+      return Promise.resolve([]);
+    },
+  } as unknown as DataQueryService;
+
+  const inProcessExecutor = new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    testModelDef,
+    context,
+    "test",
+  );
+
+  await inProcessExecutor.execute(createMockRequest());
+
+  assertEquals(seen, stub);
+  assertEquals(usedDerived, false);
+});
+
 Deno.test("InProcessExecutor: exposes request traceHeaders on the method context", async () => {
   let captured: MethodContext["traceHeaders"];
 

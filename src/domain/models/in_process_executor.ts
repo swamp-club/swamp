@@ -56,6 +56,10 @@ import type { DataQueryService } from "../data/data_query_service.ts";
 import type { DataRecord } from "../data/data_record.ts";
 import { logSpecCollisionWarning } from "../data/spec_collision.ts";
 import {
+  type FindResourceQuery,
+  findResources,
+} from "../data/resource_lookup.ts";
+import {
   type InFlightDataWrites,
   processDataWrites,
 } from "../data/in_flight_data_writes.ts";
@@ -326,6 +330,18 @@ export class InProcessExecutor {
             select,
           )
         : undefined);
+    const findResource = this.context.findResource ??
+      (dataQueryService
+        ? (query: FindResourceQuery) =>
+          findResources(query, {
+            query: (predicate) =>
+              dataQueryService.query(predicate, {
+                loadAttributes: true,
+              }) as Promise<DataRecord[]>,
+            callerModelType: this.context.modelType,
+            callerResources: this.modelDef.resources,
+          })
+        : undefined);
 
     const dataWrites = this.context.inFlightDataWrites ?? processDataWrites;
 
@@ -347,6 +363,7 @@ export class InProcessExecutor {
       deleteResource,
       readModelData,
       queryData,
+      findResource,
       createFileWriter: (specName, name, overrides) =>
         trackedDataWriter(
           createFileWriter(specName, name, overrides),

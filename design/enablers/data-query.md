@@ -450,10 +450,11 @@ To scope results to one workflow run, write the predicate yourself:
 modelName == "dedup" && specName == "episode" && workflowRunId == "run-uuid"
 ```
 
-No data access function scopes by workflow run. Only `data.query()` and
-`context.queryData()` are fully unscoped. The behavior-name helpers and
-`context.readModelData()` add an own-namespace filter (see above) and nothing
-else. Any other scoping must be written into the predicate.
+No data access function scopes by workflow run. Only `data.query()`,
+`context.queryData()` and `context.findResource()` are fully unscoped. The
+behavior-name helpers and `context.readModelData()` add an own-namespace filter
+(see above) and nothing else. Any other scoping must be written into the
+predicate.
 
 **Step-aware versioning:** the catalog keeps two latest flags per row
 (`CatalogStore.upsertNewVersion`, `computeLatestFlags`):

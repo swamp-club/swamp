@@ -357,6 +357,15 @@ the hard form and removes every version.
   the old UUID: first by `modelName` tag, then, only when the type has a single
   definition, by that definition. This "orphan recovery" is a read-time
   convenience, never a delete.
+- **Lookup by spec in a method**: `context.findResource({ modelType, spec,
+  name })` returns the latest record of one spec under one data name in every
+  instance of a type, unscoped like `queryData`, with `namespace` on each entry
+  (`src/domain/data/resource_lookup.ts`). The spec is required so a later spec
+  written under the same name never matches. Records of the caller's own type
+  are checked against the spec's schema, ignoring vault references at sensitive
+  places; one that fails is returned in `invalid`, never thrown, since the
+  writer only warns on a mismatch. The in-process executor binds it to
+  `DataQueryService`, and a worker to the `queryData` data-plane call.
 - **CLI**: `swamp data query '<predicate>' [--select] [--limit]` is the read
   path, e.g. `model("<m>") && name == "<n>"` with `--select content` for
   one item's content, or `workflowRunId`, `jobName` and `stepName` to pick one
