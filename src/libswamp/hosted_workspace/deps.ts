@@ -270,6 +270,20 @@ export interface HostedWorkspaceSummary {
   readonly heldBy?: HostedWorkspaceHeldBy | null;
   /** sent by a gated host's root only; null when the wanted file names no time or cannot be read */
   readonly changedAt?: string | null;
+  /** sent by a gated host's root on list only: what this caller may change */
+  readonly allowed?: HostedWorkspaceAllowed;
+}
+
+export interface HostedWorkspaceAllowed {
+  readonly suspend: boolean;
+  readonly resume: boolean;
+  readonly delete: boolean;
+}
+
+export interface HostedWorkspaceActionCaller {
+  readonly rootAdmin: boolean;
+  /** admin on workspace:<name> */
+  readonly adminOn: (name: string) => boolean;
 }
 
 export interface HostedWorkspaceDetail extends HostedWorkspaceSummary {
@@ -372,6 +386,37 @@ export async function summarizeListedName(
   );
 }
 
+// read without the lock, so it is a hint: each request decides again under it
+export async function summarizeForCaller(
+  deps: HostedWorkspaceDeps,
+  names: {
+    workspaces: ReadonlyMap<string, HostedWorkspaceFolder>;
+    registryRead: boolean;
+  },
+  name: string,
+  caller: HostedWorkspaceActionCaller,
+): Promise<HostedWorkspaceSummary> {
+  const listing = names.workspaces.get(name);
+  const { summary, wanted } = await readHostedWorkspace(
+    deps,
+    name,
+    listing?.owner,
+  );
+  const admin = caller.adminOn(name);
+  const may = (change: HostedWorkspaceChange) =>
+    admin &&
+    changeOutcome(name, change, listing, names, wanted, deps.now).kind ===
+      "changed";
+  return {
+    ...summary,
+    allowed: {
+      suspend: may(suspendChange(caller.rootAdmin)),
+      resume: may(resumeChange(caller.rootAdmin)),
+      delete: may(deleteChange),
+    },
+  };
+}
+
 // list is open to any authenticated principal, so only get, which needs read on the workspace, names a creator
 export async function describeListedName(
   deps: HostedWorkspaceDeps,
@@ -466,6 +511,87 @@ export interface HostedWorkspaceChange {
   readonly refuse: (name: string, whose: WorkspaceWhose) => UserError | null;
 }
 
+export function suspendChange(
+  rootAdmin: boolean | undefined,
+): HostedWorkspaceChange {
+  return {
+    apply: (current, at) => current.suspend(at),
+    refuse: (name, whose) => adminOnlyRefusal(name, whose, rootAdmin),
+  };
+}
+
+export function resumeChange(
+  rootAdmin: boolean | undefined,
+): HostedWorkspaceChange {
+  return {
+    apply: (current, at) => current.resume(at),
+    refuse: (name, whose) => adminOnlyRefusal(name, whose, rootAdmin),
+  };
+}
+
+export const deleteChange: HostedWorkspaceChange = {
+  apply: (current, at) => current.markDeleted(at),
+  // without the registry no clash can be seen, so nothing is deleted
+  refuse: (name, whose) =>
+    !whose.registryRead
+      ? registryUnreadableUndeletable(name)
+      : whose.owner === "operator"
+      ? operatorWorkspaceUndeletable(name)
+      : null,
+};
+
+type ChangeOutcome =
+  | { readonly kind: "refused"; readonly error: UserError }
+  | {
+    readonly kind: "changed";
+    readonly current: HostedWorkspace;
+    readonly next: HostedWorkspace;
+  };
+
+/** the change applied, or its refusal; writes and logs nothing */
+function changeOutcome(
+  name: string,
+  change: HostedWorkspaceChange,
+  listing: HostedWorkspaceFolder | undefined,
+  names: { registryRead: boolean },
+  read: HostedWorkspaceRead,
+  now: () => Date,
+): ChangeOutcome {
+  const refusal = change.refuse(name, whoseOf(listing, names, read));
+  if (refusal !== null) return { kind: "refused", error: refusal };
+  let current: HostedWorkspace;
+  if (read.kind === "found") {
+    current = read.workspace;
+  } else if (read.kind === "unreadable") {
+    return {
+      kind: "refused",
+      error: new UserError(
+        `The wanted file of workspace ${name} cannot be read, so it is left as it is. Fix or remove it on the host, then retry.`,
+        "wanted_unreadable",
+      ),
+    };
+  } else if (listing !== undefined) {
+    current = HostedWorkspace.active(name);
+  } else {
+    return { kind: "refused", error: hostedWorkspaceNotFound(name) };
+  }
+  // deleted is final only for the host's own: nothing was removed for a registered repo
+  if (listing?.owner === "operator" && current.wanted === "deleted") {
+    current = HostedWorkspace.fromRecord({
+      ...current.toRecord(),
+      wanted: "suspended",
+    });
+  }
+  let next: HostedWorkspace;
+  try {
+    next = change.apply(current, now());
+  } catch (error) {
+    if (error instanceof UserError) return { kind: "refused", error };
+    throw error;
+  }
+  return { kind: "changed", current, next };
+}
+
 /**
  * every change writes a new changedAt and names the folder it was written for;
  * an unreadable wanted file is left for the operator
@@ -481,30 +607,24 @@ export async function changeHostedWorkspace(
     const names = await hostedWorkspaceNames(deps);
     const listing = names.workspaces.get(name);
     const read = await deps.repository.findByName(name);
-    const refusal = change.refuse(name, whoseOf(listing, names, read));
-    if (refusal !== null) throw refusal;
-    let current: HostedWorkspace;
-    if (read.kind === "found") {
-      current = read.workspace;
-    } else if (read.kind === "unreadable") {
-      ctx.logger.warn`${read.reason}; workspace ${name} is left as it is`;
-      throw new UserError(
-        `The wanted file of workspace ${name} cannot be read, so it is left as it is. Fix or remove it on the host, then retry.`,
-        "wanted_unreadable",
-      );
-    } else if (listing !== undefined) {
-      current = HostedWorkspace.active(name);
-    } else {
-      throw hostedWorkspaceNotFound(name);
+    const outcome = changeOutcome(
+      name,
+      change,
+      listing,
+      names,
+      read,
+      deps.now,
+    );
+    if (outcome.kind === "refused") {
+      if (
+        outcome.error.code === "wanted_unreadable" && read.kind === "unreadable"
+      ) {
+        ctx.logger.warn`${read.reason}; workspace ${name} is left as it is`;
+      }
+      throw outcome.error;
     }
-    // deleted is final only for the host's own: nothing was removed for a registered repo
-    if (listing?.owner === "operator" && current.wanted === "deleted") {
-      current = HostedWorkspace.fromRecord({
-        ...current.toRecord(),
-        wanted: "suspended",
-      });
-    }
-    let next = change.apply(current, deps.now());
+    const { current } = outcome;
+    let next = outcome.next;
     // a creator makes ownership, which only create writes;
     // one listed from its wanted file has an owner the registry cannot confirm, so it is kept
     if (listing?.owner === "operator" && !listing.fromWantedFile) {

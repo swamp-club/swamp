@@ -22,10 +22,10 @@ import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import {
-  adminOnlyRefusal,
   changeHostedWorkspace,
   type HostedWorkspaceDeps,
   hostedWorkspaceErrorEvent,
+  suspendChange,
 } from "./deps.ts";
 
 export interface HostedWorkspaceSuspendData {
@@ -50,11 +50,12 @@ export async function* hostedWorkspaceSuspend(
     {},
     (async function* () {
       try {
-        const workspace = await changeHostedWorkspace(ctx, deps, input.name, {
-          apply: (current, at) => current.suspend(at),
-          refuse: (name, whose) =>
-            adminOnlyRefusal(name, whose, input.rootAdmin),
-        });
+        const workspace = await changeHostedWorkspace(
+          ctx,
+          deps,
+          input.name,
+          suspendChange(input.rootAdmin),
+        );
         yield {
           kind: "completed" as const,
           data: {

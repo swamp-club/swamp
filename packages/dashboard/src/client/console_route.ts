@@ -80,6 +80,10 @@ export function consoleRoute(pathname: string, search = ""): ConsoleRoute {
   return { kind: "repoView", title: VIEW_TITLES[shown], rest: rest + search };
 }
 
+export function isWorkspaceName(name: string): boolean {
+  return WORKSPACE_NAME.test(name);
+}
+
 function selectedName(segment: string | undefined): string | null {
   if (segment === undefined) return null;
   let name: string;

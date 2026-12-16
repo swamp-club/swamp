@@ -1,0 +1,142 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+/** @jsxRuntime automatic */
+/** @jsxImportSource react */
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { ConsoleWorkspace } from "../../client/host_console_workspaces.ts";
+import {
+  actionConfirmation,
+  type ActionStep,
+  IDLE,
+} from "../../client/workspace_actions.ts";
+import { WorkspaceActions } from "./WorkspaceActions.tsx";
+
+const copy = () => Promise.resolve(true);
+
+const EDGE: ConsoleWorkspace = {
+  name: "edge-dns",
+  address: "https://host.example/w/edge-dns",
+  wanted: "active",
+  state: "ready",
+  restarts: 0,
+  reason: null,
+  whose: "host",
+  heldBy: "terminal",
+  changedAt: null,
+  allowed: { suspend: true, resume: true, delete: true },
+};
+
+function render(workspace: ConsoleWorkspace, step: ActionStep = IDLE): string {
+  return renderToStaticMarkup(
+    <WorkspaceActions
+      workspace={workspace}
+      step={step}
+      onEvent={() => {}}
+      copy={copy}
+    />,
+  );
+}
+
+function button(html: string, label: string): string {
+  const found = html.match(new RegExp(`<button[^>]*>${label}</button>`));
+  assert(found, `no ${label} button in ${html}`);
+  return found[0];
+}
+
+Deno.test("WorkspaceActions: a ready workspace a terminal holds offers Open, both copies, Keep running, Suspend and Delete", () => {
+  const html = render(EDGE);
+  assertStringIncludes(html, 'href="/dashboard/w/edge-dns/"');
+  for (
+    const label of [
+      "Copy address",
+      "Copy CLI flag",
+      "Keep running",
+      "Suspend",
+      "Delete",
+    ]
+  ) {
+    assert(!button(html, label).includes("disabled"), label);
+  }
+  assert(!html.includes(">Resume<"));
+});
+
+Deno.test("WorkspaceActions: an action the caller may not take is disabled and says why; the operator's repo names the remove command", () => {
+  const html = render({
+    ...EDGE,
+    state: "stopped",
+    heldBy: "terminal_closed",
+    whose: "operator",
+    allowed: { suspend: false, resume: false, delete: false },
+  });
+  const resume = button(html, "Resume");
+  assertStringIncludes(resume, "disabled");
+  assertStringIncludes(resume, "root&#x27;s admins");
+  assert(!html.includes(">Open<"), "not ready, so no Open");
+  assert(!html.includes(">Delete<"));
+  assertStringIncludes(html, "swamp workspace remove edge-dns");
+});
+
+Deno.test("WorkspaceActions: while sending every action is disabled, and a refusal is shown", () => {
+  const sending = render(EDGE, { kind: "sending", action: "suspend" });
+  assertStringIncludes(button(sending, "Suspend…"), "disabled");
+  assertStringIncludes(button(sending, "Delete"), "disabled");
+  const refused = render(EDGE, {
+    kind: "refused",
+    action: "suspend",
+    message: "You may not suspend edge-dns.",
+  });
+  assertStringIncludes(refused, 'role="alert"');
+  assertStringIncludes(refused, "You may not suspend edge-dns.");
+});
+
+Deno.test("WorkspaceActions: Delete's confirmation waits for the name typed exactly", () => {
+  const confirmation = actionConfirmation("delete", EDGE);
+  assert(confirmation);
+  const typed = (text: string) =>
+    render(EDGE, {
+      kind: "confirming",
+      action: "delete",
+      typeName: true,
+      typed: text,
+    });
+  const html = typed("edge");
+  assertStringIncludes(html, "Delete edge-dns?");
+  assertStringIncludes(
+    html,
+    'Type <span class="mono">edge-dns</span> to confirm.',
+  );
+  const submit = (markup: string) =>
+    markup.match(/<button type="submit"[^>]*>/)?.[0] ?? "";
+  assertStringIncludes(submit(html), "disabled");
+  assertEquals(submit(typed("edge-dns")).includes("disabled"), false);
+});
+
+Deno.test("WorkspaceActions: Keep running's confirmation says the terminal's swamp serve exits", () => {
+  const html = render(EDGE, {
+    kind: "confirming",
+    action: "keep-running",
+    typeName: false,
+    typed: "",
+  });
+  assertStringIncludes(html, "Keep edge-dns running?");
+  assertStringIncludes(html, "and exits");
+  assert(!html.includes("to confirm."));
+});

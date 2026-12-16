@@ -193,10 +193,26 @@ export async function handleWorkspaceList(
 ): Promise<void> {
   const root = admitted(socket, requestId, principal, ctx, "list");
   if (root === undefined) return;
+  // the caller's own reach, which a refused request would tell it anyway
+  const actionCaller = root.console
+    ? {
+      rootAdmin: isRootAdmin(socket, principal, ctx),
+      adminOn: (name: string) =>
+        wouldAuthorize(
+          socket,
+          principal,
+          "admin",
+          workspaceAccessResource(name),
+          ctx,
+        ),
+    }
+    : undefined;
   const data = await outcome(
     socket,
     requestId,
-    hostedWorkspaceList(handlerLibSwampContext(ctx), root.services),
+    hostedWorkspaceList(handlerLibSwampContext(ctx), root.services, {
+      caller: actionCaller,
+    }),
   );
   if (data === undefined) return;
   const caller = accessCallerOf(socket, principal);

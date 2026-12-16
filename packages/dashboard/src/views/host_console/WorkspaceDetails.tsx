@@ -26,8 +26,13 @@ import {
   wantedLabel,
   whoseLabel,
 } from "../../client/host_console_workspaces.ts";
+import type {
+  ActionEvent,
+  ActionStep,
+} from "../../client/workspace_actions.ts";
 import { formatAbsoluteTime, formatRelativeTime } from "../../lib/format.ts";
-import { CopyableSnippet, type CopyFn } from "../AuditStates.tsx";
+import type { CopyFn } from "../AuditStates.tsx";
+import { WorkspaceActions } from "./WorkspaceActions.tsx";
 import { WorkspaceState } from "./WorkspaceTable.tsx";
 
 function Row({ term, children }: { term: string; children: ReactNode }) {
@@ -41,13 +46,15 @@ function Row({ term, children }: { term: string; children: ReactNode }) {
 
 /** creator is null until workspace.get answers, or when the caller may not read it */
 export function WorkspaceDetails(
-  { name, workspace, creator, onClose, copy }: {
+  { name, workspace, creator, onClose, copy, actionStep, onAction }: {
     name: string;
     /** null once the list no longer has the selected name */
     workspace: ConsoleWorkspace | null;
     creator: string | null;
     onClose: () => void;
     copy: CopyFn;
+    actionStep: ActionStep;
+    onAction: (event: ActionEvent) => void;
   },
 ) {
   return (
@@ -94,19 +101,23 @@ export function WorkspaceDetails(
               </Row>
               <Row term="Held by">{heldByLabel(workspace.heldBy)}</Row>
               <Row term="Whose">{whoseLabel(workspace.whose)}</Row>
+              {workspace.address !== null && (
+                <Row term="Address">
+                  <span className="mono">{workspace.address}</span>
+                </Row>
+              )}
               {workspace.whose === "host" && creator !== null && (
                 <Row term="Created by">
                   <span className="mono">{creator}</span>
                 </Row>
               )}
             </dl>
-            {workspace.address !== null && (
-              <CopyableSnippet
-                code={workspace.address}
-                label="Address"
-                copy={copy}
-              />
-            )}
+            <WorkspaceActions
+              workspace={workspace}
+              step={actionStep}
+              onEvent={onAction}
+              copy={copy}
+            />
           </>
         )}
     </section>

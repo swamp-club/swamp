@@ -38,6 +38,7 @@ import {
   type TestHost,
   testHost,
 } from "./hosted_workspace_test_helpers.ts";
+import { hostedWorkspaceList } from "./list.ts";
 import {
   hostedWorkspaceResume,
   type HostedWorkspaceResumeEvent,
@@ -459,4 +460,183 @@ Deno.test("hostedWorkspaceSuspend/Resume: a stray wanted file with no folder is 
   );
   assertEquals(refused.code, OPERATOR_WORKSPACE_CODE);
   assertEquals((await wantedFile(host.dir, "stray")).wanted, "suspended");
+});
+
+interface ActionScenario {
+  readonly label: string;
+  readonly name: string;
+  readonly setUp: (host: TestHost) => Promise<void>;
+}
+
+const corruptRegistry = (host: TestHost) =>
+  Deno.writeTextFile(
+    join(host.dir, "..", "config", "workspaces.json"),
+    "{not json",
+  );
+
+const createdHere = (host: TestHost, name: string) =>
+  collect(hostedWorkspaceCreate(ctx, host.deps(), {
+    name,
+    caller: ALICE,
+    access: OAUTH_ACCESS,
+  }));
+
+const ACTION_SCENARIOS: readonly ActionScenario[] = [
+  {
+    label: "created here",
+    name: "edge-dns",
+    setUp: async (host) => {
+      await createdHere(host, "edge-dns");
+    },
+  },
+  {
+    label: "registered repo",
+    name: "outside",
+    setUp: async (host) => {
+      await registerOutside(host, "outside");
+    },
+  },
+  {
+    label: "registered repo whose wanted file says deleted",
+    name: "outside",
+    setUp: async (host) => {
+      const folder = await registerOutside(host, "outside");
+      await Deno.writeTextFile(
+        join(host.dir, "outside.wanted.yaml"),
+        `wanted: deleted\nfolder: ${folder}\n`,
+      );
+    },
+  },
+  {
+    label: "created here and being deleted",
+    name: "going",
+    setUp: async (host) => {
+      await createdHere(host, "going");
+      await collect(hostedWorkspaceDelete(ctx, host.deps(), { name: "going" }));
+    },
+  },
+  {
+    label: "created here with an unreadable wanted file",
+    name: "broken",
+    setUp: async (host) => {
+      await createdHere(host, "broken");
+      await Deno.writeTextFile(join(host.dir, "broken.wanted.yaml"), "{");
+    },
+  },
+  {
+    label: "created here while the registry cannot be read",
+    name: "delta",
+    setUp: async (host) => {
+      await createdHere(host, "delta");
+      await corruptRegistry(host);
+    },
+  },
+  {
+    label: "registered repo while the registry cannot be read",
+    name: "personal",
+    setUp: async (host) => {
+      await registerOutside(host, "personal");
+      await collect(
+        hostedWorkspaceSuspend(ctx, host.deps(), {
+          name: "personal",
+          rootAdmin: true,
+        }),
+      );
+      await corruptRegistry(host);
+    },
+  },
+];
+
+const ACTIONS = ["suspend", "resume", "delete"] as const;
+
+async function allowedListed(
+  host: TestHost,
+  name: string,
+  caller: { rootAdmin: boolean; adminOn: (name: string) => boolean },
+) {
+  const events = await collect(
+    hostedWorkspaceList(ctx, host.deps({ attachedStart: true }), { caller }),
+  );
+  const last = events.at(-1);
+  assert(last?.kind === "completed");
+  return last.data.workspaces.find((w) => w.name === name)?.allowed;
+}
+
+async function requestSucceeds(
+  host: TestHost,
+  action: typeof ACTIONS[number],
+  name: string,
+  rootAdmin: boolean,
+): Promise<boolean> {
+  const deps = host.deps({ attachedStart: true });
+  const events = action === "suspend"
+    ? await collect(hostedWorkspaceSuspend(ctx, deps, { name, rootAdmin }))
+    : action === "resume"
+    ? await collect(hostedWorkspaceResume(ctx, deps, { name, rootAdmin }))
+    : await collect(hostedWorkspaceDelete(ctx, deps, { name }));
+  return events.at(-1)?.kind === "completed";
+}
+
+Deno.test("hostedWorkspaceList: a gated root's allowed is what each request would do for the caller", async () => {
+  const seen = new Map<string, Set<boolean>>();
+  for (const scenario of ACTION_SCENARIOS) {
+    for (const rootAdmin of [true, false]) {
+      let allowed;
+      {
+        await using host = await testHost();
+        await scenario.setUp(host);
+        allowed = await allowedListed(host, scenario.name, {
+          rootAdmin,
+          adminOn: () => true,
+        });
+      }
+      assert(allowed !== undefined, `${scenario.label}: no allowed`);
+      for (const action of ACTIONS) {
+        await using host = await testHost();
+        await scenario.setUp(host);
+        const did = await requestSucceeds(
+          host,
+          action,
+          scenario.name,
+          rootAdmin,
+        );
+        assertEquals(
+          allowed[action],
+          did,
+          `${scenario.label}, ${action}, rootAdmin ${rootAdmin}`,
+        );
+        seen.set(action, (seen.get(action) ?? new Set()).add(did));
+      }
+    }
+  }
+  for (const action of ACTIONS) {
+    assertEquals(seen.get(action)?.size, 2, `${action} is never both`);
+  }
+});
+
+Deno.test("hostedWorkspaceList: allowed is false without admin on the workspace, and only a gated root with a caller sends it", async () => {
+  await using host = await testHost();
+  await createdHere(host, "edge-dns");
+  assertEquals(
+    await allowedListed(host, "edge-dns", {
+      rootAdmin: true,
+      adminOn: (name) => name !== "edge-dns",
+    }),
+    { suspend: false, resume: false, delete: false },
+  );
+  const caller = { rootAdmin: true, adminOn: () => true };
+  for (
+    const events of [
+      await collect(hostedWorkspaceList(ctx, host.deps(), { caller })),
+      await collect(
+        hostedWorkspaceList(ctx, host.deps({ attachedStart: true })),
+      ),
+    ]
+  ) {
+    const last = events.at(-1);
+    assert(last?.kind === "completed");
+    for (const summary of last.data.workspaces) {
+      assert(!("allowed" in summary), "allowed is sent");
+    }
+  }
 });

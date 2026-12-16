@@ -20,6 +20,7 @@
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import type { Action } from "../../domain/access/action.ts";
+import type { Principal } from "../../domain/access/principal.ts";
 import { GrantBasedAccessDecisionService } from "../../domain/access/grant_based_access_decision_service.ts";
 import { PolicySnapshot } from "../../domain/access/policy_snapshot.ts";
 import {
@@ -442,4 +443,45 @@ Deno.test("handleWorkspaceSignIn: a caller past their cap of unused codes is tol
   );
   assertEquals(sent.at(-1)?.error?.code, TOO_MANY_SIGN_IN_CODES_CODE);
   assertEquals(f.signInCodes.size, 20);
+});
+
+Deno.test("handleWorkspaceList: on a console root each workspace says what the caller may change, from admin alone, and a root that is not a console says nothing", async () => {
+  await using f = await folder({ console: true });
+  for (const name of ["data-y", "other"]) {
+    await handleWorkspaceCreate(
+      createMockSocket(),
+      f.ctx(),
+      "r0",
+      { name },
+      null,
+    );
+  }
+  const allowedOf = async (
+    ctx: ConnectionContext,
+    principal: Principal | null,
+  ) => {
+    const socket = createMockSocket();
+    await handleWorkspaceList(socket, ctx, "r", principal);
+    const listed = frames(socket)[0].payload?.data.workspaces as
+      | { name: string; allowed?: unknown }[]
+      | undefined;
+    return Object.fromEntries((listed ?? []).map((w) => [w.name, w.allowed]));
+  };
+  const all = { suspend: true, resume: true, delete: true };
+  const none = { suspend: false, resume: false, delete: false };
+  assertEquals(await allowedOf(f.ctx(), null), { "data-y": all, other: all });
+  // admin on data-* with no read: list needs none, and allowed reads admin alone
+  assertEquals(
+    await allowedOf(grantedCtx(f.ctx("oauth"), ["admin"]), {
+      kind: "user",
+      id: "alice",
+    }),
+    { "data-y": all, other: none },
+  );
+
+  await using plain = await folder();
+  await handleWorkspaceCreate(createMockSocket(), plain.ctx(), "r0", {
+    name: "data-y",
+  }, null);
+  assertEquals(await allowedOf(plain.ctx(), null), { "data-y": undefined });
 });

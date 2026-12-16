@@ -30,6 +30,13 @@ export type ConsoleHeldBy =
   | "terminal_closed"
   | "terminal";
 
+/** what the caller may change; a flag the root did not send as true is false */
+export interface ConsoleAllowed {
+  readonly suspend: boolean;
+  readonly resume: boolean;
+  readonly delete: boolean;
+}
+
 /** One workspace as the host console shows it; null where the root sent nothing it could read. */
 export interface ConsoleWorkspace {
   readonly name: string;
@@ -41,6 +48,8 @@ export interface ConsoleWorkspace {
   readonly whose: ConsoleWhose | null;
   readonly heldBy: ConsoleHeldBy | null;
   readonly changedAt: string | null;
+  /** null when the root sent none, so no action is enabled */
+  readonly allowed: ConsoleAllowed | null;
 }
 
 export interface ConsoleWorkspaceDetail extends ConsoleWorkspace {
@@ -85,6 +94,16 @@ function count(value: unknown): number | null {
     : null;
 }
 
+function allowedOf(value: unknown): ConsoleAllowed | null {
+  if (typeof value !== "object" || value === null) return null;
+  const flags = value as Record<string, unknown>;
+  return {
+    suspend: flags.suspend === true,
+    resume: flags.resume === true,
+    delete: flags.delete === true,
+  };
+}
+
 function workspaceOf(entry: unknown): ConsoleWorkspace | null {
   const fields = (entry ?? {}) as Record<string, unknown>;
   const name = text(fields.name);
@@ -99,6 +118,7 @@ function workspaceOf(entry: unknown): ConsoleWorkspace | null {
     whose: oneOf<ConsoleWhose>(WHOSE, fields.owner),
     heldBy: oneOf<ConsoleHeldBy>(HELD_BY, fields.heldBy),
     changedAt: text(fields.changedAt),
+    allowed: allowedOf(fields.allowed),
   };
 }
 

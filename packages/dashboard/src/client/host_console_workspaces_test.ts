@@ -39,6 +39,8 @@ const EDGE = {
   start: "attached",
   heldBy: "terminal",
   changedAt: "2026-11-17T10:00:00.000Z",
+  // a flag that is not true is read as not allowed
+  allowed: { suspend: true, resume: false, delete: "yes" },
 };
 
 Deno.test("parseConsoleWorkspaceList: keeps every field the console shows, sorted by name", () => {
@@ -58,6 +60,7 @@ Deno.test("parseConsoleWorkspaceList: keeps every field the console shows, sorte
       whose: "operator",
       heldBy: null,
       changedAt: null,
+      allowed: null,
     },
     {
       name: "edge-dns",
@@ -69,6 +72,7 @@ Deno.test("parseConsoleWorkspaceList: keeps every field the console shows, sorte
       whose: "host",
       heldBy: "terminal",
       changedAt: "2026-11-17T10:00:00.000Z",
+      allowed: { suspend: true, resume: false, delete: false },
     },
   ]);
 });
@@ -102,6 +106,7 @@ Deno.test("parseConsoleWorkspaceList: drops an entry without a name and reads an
     whose: null,
     heldBy: null,
     changedAt: null,
+    allowed: null,
   }]);
   assertEquals(Object.keys(listed?.[0] ?? {}).includes("secret"), false);
 });
