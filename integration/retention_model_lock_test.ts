@@ -384,6 +384,7 @@ Deno.test("tryAcquireModelLock: on a format 3 datastore one attempt finds a held
       ctx.repoContext.catalogStore.close();
     }
   } finally {
+    await closeV3Datastores();
     await flushDatastoreSync().catch(() => {});
     if (Deno.build.os === "windows") {
       await Deno.remove(dir, { recursive: true }).catch(() => {});
