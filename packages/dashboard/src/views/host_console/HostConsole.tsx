@@ -143,7 +143,7 @@ function hurryFor(
   });
 }
 
-/** one action at a time for the selected workspace; a new selection starts idle */
+/** each workspace keeps its own step, so a request still out or refused survives a change of selection */
 function useWorkspaceAction(
   selected: string | null,
   request: (
@@ -153,38 +153,34 @@ function useWorkspaceAction(
   reader: { readonly current: ConsoleReader | null },
   list: { readonly current: readonly ConsoleWorkspace[] | null },
 ): [ActionStep, (event: ActionEvent) => void] {
-  const [held, setHeld] = useState<{ name: string | null; step: ActionStep }>(
-    { name: selected, step: IDLE },
+  const [steps, setSteps] = useState<Readonly<Record<string, ActionStep>>>(
+    {},
   );
-  const current = useRef(held);
-  current.current = held;
-  const step = held.name === selected ? held.step : IDLE;
+  const current = useRef(steps);
+  current.current = steps;
+  const step = selected === null ? IDLE : steps[selected] ?? IDLE;
   const onEvent = useCallback((event: ActionEvent) => {
     if (selected === null) return;
-    const was = current.current.name === selected ? current.current.step : IDLE;
-    const next = nextActionStep(was, event, selected);
-    current.current = { name: selected, step: next };
-    setHeld(current.current);
-    if (next.kind !== "sending" || was.kind === "sending") return;
-    const settle = (after: ActionEvent) => {
-      if (current.current.name !== selected) return;
-      current.current = {
-        name: selected,
-        step: nextActionStep(current.current.step, after, selected),
-      };
-      setHeld(current.current);
+    const name = selected;
+    const move = (to: ActionEvent): [ActionStep, ActionStep] => {
+      const was = current.current[name] ?? IDLE;
+      const next = nextActionStep(was, to, name);
+      const rest = { ...current.current };
+      if (next.kind === "idle") delete rest[name];
+      else rest[name] = next;
+      current.current = rest;
+      setSteps(rest);
+      return [was, next];
     };
+    const [was, next] = move(event);
+    if (next.kind !== "sending" || was.kind === "sending") return;
     const before = list.current;
-    request(ACTION_REQUEST[next.action], { name: selected }).then(
+    request(ACTION_REQUEST[next.action], { name }).then(
       () => {
-        settle({ type: "done" });
-        hurryFor(
-          reader.current,
-          { action: next.action, name: selected },
-          before,
-        );
+        move({ type: "done" });
+        hurryFor(reader.current, { action: next.action, name }, before);
       },
-      (error) => settle({ type: "failed", message: messageOf(error) }),
+      (error) => move({ type: "failed", message: messageOf(error) }),
     );
   }, [selected, request, reader, list]);
   return [step, onEvent];

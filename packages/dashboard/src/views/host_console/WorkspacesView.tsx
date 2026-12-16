@@ -58,7 +58,6 @@ export function WorkspacesView(
     copy: CopyFn;
     actionStep: ActionStep;
     onAction: (event: ActionEvent) => void;
-    /** opens the New workspace dialog */
     onNewWorkspace: () => void;
   },
 ) {

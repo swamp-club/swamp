@@ -549,7 +549,7 @@ type ChangeOutcome =
     readonly next: HostedWorkspace;
   };
 
-/** what a change would write, or the refusal it meets; it writes and logs nothing */
+/** the change applied, or its refusal; writes and logs nothing */
 function changeOutcome(
   name: string,
   change: HostedWorkspaceChange,

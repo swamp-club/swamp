@@ -28,7 +28,7 @@ const SERVER_RULE = join(
   "workspace",
   "workspace_name.ts",
 );
-// the dashboard cannot import core, so these copy the rule
+// the dashboard may not import this from core, so these copy the rule
 const DASHBOARD_COPIES = [
   join(ROOT, "packages", "dashboard", "src", "client", "console_route.ts"),
   join(ROOT, "packages", "dashboard", "src", "views", "start", "helpers.ts"),

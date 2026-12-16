@@ -651,3 +651,59 @@ Deno.test("startConsoleListReader: a newer hurry replaces an older one, a failed
   reader.stop();
   assertEquals(timers.pending(), []);
 });
+
+Deno.test("startConsoleListReader: while hurried, a read still out is waited on at 1 s ticks and counted as failed only after 5 s", async () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  let reads = 0;
+  let answer: (payload: unknown) => void = () => {};
+  const reader = startConsoleListReader({
+    read: () => {
+      reads++;
+      return reads === 1
+        ? Promise.resolve("first")
+        : new Promise((resolve) => (answer = resolve));
+    },
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  await waitFor(() => replies.length === 1, "first read");
+  reader.hurry(() => false);
+  assertEquals(reads, 2);
+  for (let tick = 1; tick < 5; tick++) {
+    timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+    assertEquals([reads, replies.length], [2, 1], `tick ${tick}`);
+  }
+  timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+  assertEquals(replies, ["first", null]);
+  assertEquals(reads, 3);
+  answer("late");
+  reader.stop();
+});
+
+Deno.test("startConsoleListReader: a slow read answered within 5 s while hurried shows no failure", async () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  let reads = 0;
+  let answer: (payload: unknown) => void = () => {};
+  const reader = startConsoleListReader({
+    read: () => {
+      reads++;
+      return reads === 1
+        ? Promise.resolve("first")
+        : new Promise((resolve) => (answer = resolve));
+    },
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  await waitFor(() => replies.length === 1, "first read");
+  reader.hurry(() => false);
+  timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+  timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+  answer("slow");
+  await waitFor(() => replies.length === 2, "slow reply");
+  assertEquals(replies, ["first", "slow"]);
+  reader.stop();
+});

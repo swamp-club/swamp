@@ -62,10 +62,6 @@
   margin: 0;
 }
 
-.host-console-details .act-snippet {
-  margin: 0 16px;
-}
-
 .host-console-gone {
   padding: 0 16px;
   color: var(--text-3);

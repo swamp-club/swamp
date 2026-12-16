@@ -31,7 +31,7 @@ import type {
   ActionStep,
 } from "../../client/workspace_actions.ts";
 import { formatAbsoluteTime, formatRelativeTime } from "../../lib/format.ts";
-import { CopyableSnippet, type CopyFn } from "../AuditStates.tsx";
+import type { CopyFn } from "../AuditStates.tsx";
 import { WorkspaceActions } from "./WorkspaceActions.tsx";
 import { WorkspaceState } from "./WorkspaceTable.tsx";
 
@@ -101,6 +101,11 @@ export function WorkspaceDetails(
               </Row>
               <Row term="Held by">{heldByLabel(workspace.heldBy)}</Row>
               <Row term="Whose">{whoseLabel(workspace.whose)}</Row>
+              {workspace.address !== null && (
+                <Row term="Address">
+                  <span className="mono">{workspace.address}</span>
+                </Row>
+              )}
               {workspace.whose === "host" && creator !== null && (
                 <Row term="Created by">
                   <span className="mono">{creator}</span>
@@ -113,13 +118,6 @@ export function WorkspaceDetails(
               onEvent={onAction}
               copy={copy}
             />
-            {workspace.address !== null && (
-              <CopyableSnippet
-                code={workspace.address}
-                label="Address"
-                copy={copy}
-              />
-            )}
           </>
         )}
     </section>

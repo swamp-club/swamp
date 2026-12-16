@@ -121,12 +121,17 @@ export interface OwnConnectionReaderDeps {
 export function startOwnConnectionReader(
   deps: OwnConnectionReaderDeps,
 ): Reader {
-  return startListReader(deps, () => HOST_LIST_INTERVAL_MS, (payload) => {
-    deps.onChange({
-      kind: "listed",
-      workspaces: payload === null ? null : parseHostWorkspaceList(payload),
-    });
-  });
+  return startListReader(
+    deps,
+    () => HOST_LIST_INTERVAL_MS,
+    HOST_LIST_INTERVAL_MS,
+    (payload) => {
+      deps.onChange({
+        kind: "listed",
+        workspaces: payload === null ? null : parseHostWorkspaceList(payload),
+      });
+    },
+  );
 }
 
 export interface ConsoleListReaderDeps {
@@ -157,6 +162,7 @@ export function startConsoleListReader(
     deps,
     () =>
       settled === null ? CONSOLE_LIST_INTERVAL_MS : CONSOLE_SETTLE_INTERVAL_MS,
+    CONSOLE_LIST_INTERVAL_MS,
     (payload) => {
       if (settled !== null && payload !== null && settled(payload)) calm();
       deps.onReply(payload);
@@ -176,6 +182,7 @@ export function startConsoleListReader(
   };
 }
 
+/** a read still out after patienceMs counts as failed, whatever the cadence */
 function startListReader(
   deps: {
     readonly read: () => Promise<unknown>;
@@ -183,11 +190,15 @@ function startListReader(
     readonly visibility: PageVisibility;
   },
   intervalMs: () => number,
+  patienceMs: number,
   onReply: (payload: unknown) => void,
 ): Reader & { readNow(): void } {
   let stopped = false;
   let sent = 0;
   let shown = 0;
+  let wait = 0;
+  let early = false;
+  let outFor = 0;
   const settle = (seq: number, payload: unknown) => {
     if (stopped || seq < shown) return;
     shown = seq;
@@ -197,8 +208,15 @@ function startListReader(
     deps.timers,
     deps.visibility,
     () => {
-      // a read may never be answered: one still out when the next is sent counts as failed
-      if (sent > shown) settle(sent, null);
+      // a read may never be answered: one still out past its patience counts as failed
+      const elapsed = early ? 0 : wait;
+      early = false;
+      if (sent > shown) {
+        outFor += elapsed;
+        if (outFor < patienceMs) return;
+        settle(sent, null);
+      }
+      outFor = 0;
       const seq = ++sent;
       deps.read().then(
         (payload) => settle(seq, payload ?? null),
@@ -206,11 +224,14 @@ function startListReader(
       );
     },
     undefined,
-    intervalMs,
+    () => (wait = intervalMs()),
   );
   ticker.start();
   return {
-    readNow: () => ticker.runNow(),
+    readNow() {
+      early = true;
+      ticker.runNow();
+    },
     stop() {
       stopped = true;
       ticker.stop();

@@ -82,13 +82,6 @@ export function NewWorkspaceDialog(
               was created, but could not be started: {step.message}
             </div>
           )
-          : step.kind === "done"
-          ? (
-            <p role="status">
-              <span className="mono">{step.name}</span>{" "}
-              was created{step.start ? " and is starting" : ""}.
-            </p>
-          )
           : (
             <>
               <p>
