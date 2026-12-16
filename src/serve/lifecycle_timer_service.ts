@@ -36,9 +36,21 @@ export const LIFECYCLE_TIMER_TICK_MS = 30_000;
 /** ticks between index rebuilds; a transition made outside serve waits at most this long */
 export const LIFECYCLE_TIMER_REBUILD_TICKS = 10;
 
+/** waits before each further attempt at a firing that failed before executing; attempts = length + 1 */
+export const LIFECYCLE_TIMER_SETUP_RETRY_DELAYS_MS: readonly number[] = [
+  60_000,
+  120_000,
+];
+
 export type TimerFireOutcome =
   | { kind: "ran"; runId: string }
-  | { kind: "failed"; errorCode: string; runId?: string }
+  | {
+    kind: "failed";
+    errorCode: string;
+    runId?: string;
+    /** the method did nothing, so the firing may be tried again */
+    beforeExecuting?: true;
+  }
   | { kind: "skipped"; reason: TimerSkipReason }
   /** the run never started, so the firing is tried again */
   | { kind: "retry"; error: string };
@@ -64,8 +76,8 @@ export interface LifecycleTimerServiceDeps {
 
 /**
  * fires due lifecycle timers on the leading serve, one at a time; a firing
- * whose method fails is never retried, here or by another serve, since its
- * claim is kept while its anchor is the behavior's latest record
+ * that executed and failed is never retried, one that failed before executing
+ * is retried a bounded number of times
  */
 export class LifecycleTimerService {
   #ticks = 0;
@@ -75,6 +87,8 @@ export class LifecycleTimerService {
   #deniedAudited = new Set<string>();
   #inFlight = false;
   #attempted = new Set<string>();
+  // in memory only: a restart or a new leader starts the count again
+  #setupFailures = new Map<string, { count: number; retryAt: number }>();
   #cancelEvery: (() => void) | undefined;
   #tick: Promise<void> = Promise.resolve();
 
@@ -141,6 +155,11 @@ export class LifecycleTimerService {
     for (const timer of due) {
       const key = keyOf(timer);
       if (this.#attempted.has(key)) continue;
+      const failures = this.#setupFailures.get(key);
+      if (
+        failures !== undefined &&
+        failures.retryAt > this.deps.now().getTime()
+      ) continue;
       // a sibling firing moved the behavior since the tick began
       if (
         this.deps.index.versionOf(timer.entry.behavior.id) !==
@@ -161,6 +180,15 @@ export class LifecycleTimerService {
         this.deps.index.knowsNewerThan(anchor.behaviorId, anchor.version)
       ) {
         this.#attempted.delete(key);
+      }
+    }
+    for (const key of this.#setupFailures.keys()) {
+      const anchor = timerFireAnchorOf(key);
+      if (
+        anchor !== undefined &&
+        this.deps.index.knowsNewerThan(anchor.behaviorId, anchor.version)
+      ) {
+        this.#setupFailures.delete(key);
       }
     }
     if (periodic) await this.#reap();
@@ -217,6 +245,23 @@ export class LifecycleTimerService {
       this.#attempted.delete(key);
       return;
     }
+    const retryAfter = outcome.kind === "failed" && outcome.beforeExecuting
+      ? this.#nextSetupRetry(key, this.deps.now())
+      : undefined;
+    if (retryAfter !== undefined) {
+      logger
+        .warn`Lifecycle timer ${key} failed before its method ran, trying again in ${retryAfter} ms`;
+      if (claim === "claimed") {
+        try {
+          await this.deps.release(key);
+        } catch (error) {
+          logger.warn`Releasing lifecycle timer claim ${key} failed: ${error}`;
+        }
+      }
+      this.#attempted.delete(key);
+    } else {
+      this.#setupFailures.delete(key);
+    }
     if (outcome.kind !== "skipped") {
       this.deps.audit({
         kind: "timer_fired",
@@ -238,6 +283,15 @@ export class LifecycleTimerService {
       });
     }
     await this.deps.index.refresh(due.entry.behavior);
+  }
+
+  /** undefined once every attempt is spent */
+  #nextSetupRetry(key: string, now: Date): number | undefined {
+    const count = (this.#setupFailures.get(key)?.count ?? 0) + 1;
+    const delay = LIFECYCLE_TIMER_SETUP_RETRY_DELAYS_MS[count - 1];
+    if (delay === undefined) return undefined;
+    this.#setupFailures.set(key, { count, retryAt: now.getTime() + delay });
+    return delay;
   }
 
   async #reap(): Promise<void> {
