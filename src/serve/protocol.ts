@@ -2260,6 +2260,8 @@ export interface HostedWorkspaceSummaryData {
     | "terminal"
     | null;
   changedAt?: string | null;
+  /** sent by a gated host's root on list only: what this caller may change */
+  allowed?: { suspend: boolean; resume: boolean; delete: boolean };
 }
 
 export interface HostedWorkspaceChangeData {

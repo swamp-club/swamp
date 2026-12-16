@@ -979,7 +979,7 @@ delete refuses it and only the root's admins may suspend or resume it.
 | Request             | Does                                                                                           | Needs on the root                |
 | ------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------- |
 | `workspace.create`  | Makes the folder in the workspace location, sets up the repo, writes its `serve.yaml` with the caller as its first admin | `write` on `workspace:<name>`    |
-| `workspace.list`    | Names, addresses and states                                                                    | any authenticated principal      |
+| `workspace.list`    | Names, addresses and states. A console root also sends, on each, `allowed`: whether this caller may suspend, resume or delete it ([host console](./host-console.md#actions)) | any authenticated principal      |
 | `workspace.get`     | One workspace: state, restarts, and why it is not ready, described by state. A console root also sends `start`, `heldBy` and `changedAt` ([host console](./host-console.md#the-workspace-table)), and `creator` for one a request created, with `creatorName` beside it ([details panel](./host-console.md#the-details-panel)) | `read` on `workspace:<name>`     |
 | `workspace.suspend` | Stops its serve and keeps everything; `resume` starts it again                                 | `admin` on `workspace:<name>`    |
 | `workspace.delete`  | Stops its serve and removes its folder and its registry entry; refuses the operator's own      | `admin` on `workspace:<name>`    |

@@ -39,6 +39,10 @@ export type RootListView =
   };
 
 export const CONSOLE_LIST_INTERVAL_MS = 5_000;
+/** after one of the console's own actions, until it settles */
+export const CONSOLE_SETTLE_INTERVAL_MS = 1_000;
+/** the host's ready deadline, DEFAULT_READY_TIMEOUT_MS in src/serve/host/supervisor.ts */
+export const CONSOLE_SETTLE_LIMIT_MS = 120_000;
 
 export interface PageVisibility {
   visible(): boolean;
@@ -65,7 +69,7 @@ function visibleTicker(
   visibility: PageVisibility,
   tick: () => void,
   onHidden: () => void = () => {},
-  intervalMs: number = HOST_LIST_INTERVAL_MS,
+  intervalMs: () => number = () => HOST_LIST_INTERVAL_MS,
 ): VisibleTicker {
   let timer: number | null = null;
   let running = false;
@@ -77,7 +81,7 @@ function visibleTicker(
     clear();
     if (!running || !visibility.visible()) return;
     tick();
-    timer = timers.setTimer(run, intervalMs);
+    timer = timers.setTimer(run, intervalMs());
   };
   let unsubscribe = () => {};
   return {
@@ -117,7 +121,7 @@ export interface OwnConnectionReaderDeps {
 export function startOwnConnectionReader(
   deps: OwnConnectionReaderDeps,
 ): Reader {
-  return startListReader(deps, HOST_LIST_INTERVAL_MS, (payload) => {
+  return startListReader(deps, () => HOST_LIST_INTERVAL_MS, (payload) => {
     deps.onChange({
       kind: "listed",
       workspaces: payload === null ? null : parseHostWorkspaceList(payload),
@@ -134,8 +138,42 @@ export interface ConsoleListReaderDeps {
   readonly onReply: (payload: unknown) => void;
 }
 
-export function startConsoleListReader(deps: ConsoleListReaderDeps): Reader {
-  return startListReader(deps, CONSOLE_LIST_INTERVAL_MS, deps.onReply);
+export interface ConsoleReader extends Reader {
+  /** reads now and every second until a reply is settled or the limit, counted from now even while hidden, passes */
+  hurry(settled: (payload: unknown) => boolean): void;
+}
+
+export function startConsoleListReader(
+  deps: ConsoleListReaderDeps,
+): ConsoleReader {
+  let settled: ((payload: unknown) => boolean) | null = null;
+  let limit: number | null = null;
+  const calm = () => {
+    settled = null;
+    if (limit !== null) deps.timers.clearTimer(limit);
+    limit = null;
+  };
+  const reader = startListReader(
+    deps,
+    () =>
+      settled === null ? CONSOLE_LIST_INTERVAL_MS : CONSOLE_SETTLE_INTERVAL_MS,
+    (payload) => {
+      if (settled !== null && payload !== null && settled(payload)) calm();
+      deps.onReply(payload);
+    },
+  );
+  return {
+    hurry(next) {
+      calm();
+      settled = next;
+      limit = deps.timers.setTimer(calm, CONSOLE_SETTLE_LIMIT_MS);
+      reader.readNow();
+    },
+    stop() {
+      calm();
+      reader.stop();
+    },
+  };
 }
 
 function startListReader(
@@ -144,9 +182,9 @@ function startListReader(
     readonly timers: Timers;
     readonly visibility: PageVisibility;
   },
-  intervalMs: number,
+  intervalMs: () => number,
   onReply: (payload: unknown) => void,
-): Reader {
+): Reader & { readNow(): void } {
   let stopped = false;
   let sent = 0;
   let shown = 0;
@@ -172,6 +210,7 @@ function startListReader(
   );
   ticker.start();
   return {
+    readNow: () => ticker.runNow(),
     stop() {
       stopped = true;
       ticker.stop();

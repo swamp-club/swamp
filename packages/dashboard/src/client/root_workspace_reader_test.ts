@@ -24,6 +24,8 @@ import { HOST_LIST_INTERVAL_MS } from "./host_workspace_list.ts";
 import { PRINCIPAL_REVOKED_CLOSE_CODE } from "./reconnect.ts";
 import {
   CONSOLE_LIST_INTERVAL_MS,
+  CONSOLE_SETTLE_INTERVAL_MS,
+  CONSOLE_SETTLE_LIMIT_MS,
   type PageVisibility,
   type RootListView,
   type RootSessionEvent,
@@ -53,6 +55,13 @@ function fakeTimers() {
       const [[id, timer]] = timers;
       timers.delete(id);
       timer.fn();
+    },
+    /** fires the first timer set for `ms` */
+    fireAfter(ms: number) {
+      const found = [...timers].find(([, t]) => t.ms === ms);
+      if (found === undefined) throw new Error(`no ${ms} ms timer`);
+      timers.delete(found[0]);
+      found[1].fn();
     },
   };
 }
@@ -554,4 +563,91 @@ Deno.test("startConsoleListReader: a reply older than one already shown is dropp
   await Promise.resolve();
   assertEquals(replies, [null, newer]);
   reader.stop();
+});
+
+Deno.test("startConsoleListReader: hurry reads at once and every second until a reply settles it, then every 5 s again", async () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  let answer: unknown = "moving";
+  const reader = startConsoleListReader({
+    read: () => Promise.resolve(answer),
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  await waitFor(() => replies.length === 1, "first read");
+  reader.hurry((payload) => payload === "settled");
+  await waitFor(() => replies.length === 2, "read at once");
+  assertEquals(
+    timers.pending().sort((a, b) => a - b),
+    [CONSOLE_SETTLE_INTERVAL_MS, CONSOLE_SETTLE_LIMIT_MS],
+  );
+  assertEquals([CONSOLE_SETTLE_INTERVAL_MS, CONSOLE_SETTLE_LIMIT_MS], [
+    1_000,
+    120_000,
+  ]);
+  timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+  await waitFor(() => replies.length === 3, "still moving");
+  answer = "settled";
+  timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+  await waitFor(() => replies.length === 4, "settled");
+  assertEquals(replies.at(-1), "settled");
+  // the second already set runs once more, then the cadence is 5 s
+  assertEquals(timers.pending(), [CONSOLE_SETTLE_INTERVAL_MS]);
+  timers.fire();
+  await waitFor(() => replies.length === 5, "after settling");
+  assertEquals(timers.pending(), [CONSOLE_LIST_INTERVAL_MS]);
+  reader.stop();
+});
+
+Deno.test("startConsoleListReader: hurry ends at the settle limit counted from the action, also while the tab is hidden", async () => {
+  const timers = fakeTimers();
+  const visibility = fakeVisibility();
+  const replies: unknown[] = [];
+  const reader = startConsoleListReader({
+    read: () => Promise.resolve("moving"),
+    timers: timers.api,
+    visibility: visibility.api,
+    onReply: (payload) => replies.push(payload),
+  });
+  await waitFor(() => replies.length === 1, "first read");
+  reader.hurry(() => false);
+  await waitFor(() => replies.length === 2, "read at once");
+  visibility.set(false);
+  assertEquals(timers.pending(), [CONSOLE_SETTLE_LIMIT_MS]);
+  timers.fireAfter(CONSOLE_SETTLE_LIMIT_MS);
+  assertEquals(timers.pending(), []);
+  visibility.set(true);
+  await waitFor(() => replies.length === 3, "read on coming back");
+  assertEquals(timers.pending(), [CONSOLE_LIST_INTERVAL_MS]);
+  reader.stop();
+});
+
+Deno.test("startConsoleListReader: a newer hurry replaces an older one, a failed read settles nothing, and stop clears the limit", async () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  let fail = false;
+  const reader = startConsoleListReader({
+    read: () => fail ? Promise.reject(new Error("no")) : Promise.resolve("x"),
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  await waitFor(() => replies.length === 1, "first read");
+  fail = true;
+  let asked = 0;
+  reader.hurry(() => {
+    asked++;
+    return true;
+  });
+  await waitFor(() => replies.length === 2, "failed read");
+  assertEquals(asked, 0, "a failed read is not offered to settled");
+  reader.hurry(() => false);
+  await waitFor(() => replies.length === 3, "second hurry reads");
+  assertEquals(
+    timers.pending().filter((ms) => ms === CONSOLE_SETTLE_LIMIT_MS).length,
+    1,
+  );
+  reader.stop();
+  assertEquals(timers.pending(), []);
 });

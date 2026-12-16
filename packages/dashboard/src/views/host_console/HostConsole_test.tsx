@@ -22,6 +22,7 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ConsoleWorkspace } from "../../client/host_console_workspaces.ts";
+import { IDLE } from "../../client/workspace_actions.ts";
 import { WorkspacesView } from "./WorkspacesView.tsx";
 import { ReposInWorkspaces } from "./ReposInWorkspaces.tsx";
 import { statePill } from "./WorkspaceTable.tsx";
@@ -38,6 +39,7 @@ const EDGE: ConsoleWorkspace = {
   whose: "host",
   heldBy: "terminal",
   changedAt: "2026-11-17T10:00:00.000Z",
+  allowed: { suspend: true, resume: true, delete: true },
 };
 
 const COST: ConsoleWorkspace = {
@@ -50,6 +52,7 @@ const COST: ConsoleWorkspace = {
   whose: "operator",
   heldBy: "terminal_closed",
   changedAt: null,
+  allowed: { suspend: false, resume: false, delete: false },
 };
 
 function render(
@@ -64,6 +67,9 @@ function render(
       authMode="oauth"
       onSelect={() => {}}
       copy={copy}
+      actionStep={IDLE}
+      onAction={() => {}}
+      onNewWorkspace={() => {}}
       {...props}
     />,
   );
@@ -189,4 +195,11 @@ Deno.test("statePill: each state's colour, with not running drawn idle", () => {
     ),
     ["healthy", "pending", "pending", "failed", "suspended", "idle"],
   );
+});
+
+Deno.test("WorkspacesView: the page header offers New workspace, and the details panel carries the actions", () => {
+  assertStringIncludes(render(), ">New workspace</button>");
+  const html = render({ selected: "edge-dns" });
+  assertStringIncludes(html, ">Keep running</button>");
+  assertStringIncludes(html, 'aria-label="Actions"');
 });

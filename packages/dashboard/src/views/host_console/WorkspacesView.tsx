@@ -20,6 +20,10 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
 import type { ConsoleWorkspace } from "../../client/host_console_workspaces.ts";
+import type {
+  ActionEvent,
+  ActionStep,
+} from "../../client/workspace_actions.ts";
 import type { CopyFn } from "../AuditStates.tsx";
 import {
   AuthNoneBanner,
@@ -39,6 +43,9 @@ export function WorkspacesView(
     authMode,
     onSelect,
     copy,
+    actionStep,
+    onAction,
+    onNewWorkspace,
   }: {
     /** the last list read: undefined while unread; null when none could be read */
     list: readonly ConsoleWorkspace[] | null | undefined;
@@ -49,6 +56,10 @@ export function WorkspacesView(
     authMode: string | null;
     onSelect: (name: string | null) => void;
     copy: CopyFn;
+    actionStep: ActionStep;
+    onAction: (event: ActionEvent) => void;
+    /** opens the New workspace dialog */
+    onNewWorkspace: () => void;
   },
 ) {
   const selectedWorkspace = selected === null || !list
@@ -58,6 +69,9 @@ export function WorkspacesView(
     <>
       <div className="page-header">
         <h1>Workspaces</h1>
+        <button type="button" className="btn-sm" onClick={onNewWorkspace}>
+          New workspace
+        </button>
       </div>
       {authMode === "none" && <AuthNoneBanner />}
       {unreadable && list && <ListStale />}
@@ -92,6 +106,8 @@ export function WorkspacesView(
                 creator={selectedCreator}
                 onClose={() => onSelect(null)}
                 copy={copy}
+                actionStep={actionStep}
+                onAction={onAction}
               />
             )}
           </div>

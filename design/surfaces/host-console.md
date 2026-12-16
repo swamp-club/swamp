@@ -9,9 +9,9 @@ last-verified: 2026-12-16 @ 4b96e9cd2
 **Status:** Partly built. Behind `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the
 root page of a [serve host](./serve-workspaces.md#the-host) becomes the host
 console: one screen for the host and its workspaces, with no repo views. Items
-1 to 3 of the [execution plan](#execution-plan) are built: the read-only
-Workspaces view (`packages/dashboard/src/views/host_console/`). The actions,
-the Activity, Access and Host views, and the log tail are planned.
+1 to 4 of the [execution plan](#execution-plan) are built: the Workspaces view
+and its actions (`packages/dashboard/src/views/host_console/`). The Activity,
+Access and Host views, and the log tail are planned.
 
 ## Outcome
 
@@ -159,6 +159,23 @@ grants allow it.
 | Delete                      | `workspace.delete`                                     | Created here                     | Needs the name typed to confirm. Not shown for Your repo or Unknown. For Your repo, the panel names `swamp workspace remove <name>`, which keeps the folder                                                              |
 | New workspace               | `workspace.create`, then optionally `workspace.resume` | The toolbar                      | The name is checked with the rule `parseWorkspaceName` applies. "Start it now" is ticked by default                                                                                                                      |
 
+The actions sit in the details panel, and New workspace in the page header.
+Resume is also shown for a workspace created without starting it, which has no
+status yet. No action is shown for a workspace being removed.
+
+Whether an action is enabled comes from the root: a console root's
+`workspace.list` sends, on each workspace, `allowed`, saying whether this
+caller may suspend, resume or delete it. Keep running reads `resume`. The
+page never works out grants for itself. A disabled action says why in its
+tooltip, and a refusal the server still sends is shown in the panel. New
+workspace is always enabled, since `write` on `workspace:<name>` depends on the
+name typed; a refused create is shown beside the name, and a create whose
+start is refused says the workspace was created.
+
+Delete's confirmation needs the name typed exactly. Keep running's says the
+terminal's `swamp serve` reports its record changed by someone else and exits;
+it does not name who.
+
 On Your repo, only the root's admins may suspend or resume (`adminOnlyRefusal`
 in `src/libswamp/hosted_workspace/deps.ts`). A workspace a terminal holds is
 almost always Your repo, so Keep running is in practice a root admin's action. A
@@ -212,7 +229,16 @@ All are small and additive. None of them touch an ungated host.
    only to someone who can already reach the process on the machine, and the
    page has no way to act on it. The rest is what `swamp serve host status`
    already shows to the OS user, and the caller already knows the address.
-4. **`workspace.log`** returns the last lines of `logs/workspaces/<name>.log`
+4. **`allowed` on each workspace in a console root's `workspace.list`**:
+   `suspend`, `resume` and `delete`, each true when the caller holds `admin` on
+   `workspace:<name>` and the request's own pre-write decision would let it
+   through (`changeOutcome` in `src/libswamp/hosted_workspace/deps.ts`, which
+   `changeHostedWorkspace` runs under its lock). It is on list, not get, because
+   `admin` does not imply `read`, and the console already polls list. List may
+   carry it while it may not carry `creator`: it is the caller's own reach, which
+   a refused request would tell them anyway. It is read without the lock, so it
+   is a hint the request decides again.
+5. **`workspace.log`** returns the last lines of `logs/workspaces/<name>.log`
    ([Logs](./serve-via-host.md#logs)), with an optional follow over the socket.
    It needs `admin` on `workspace:<name>` and is audited. Whatever
    [open question 1](#open-questions) decides, it keeps these limits:
@@ -236,7 +262,13 @@ reply older than one already shown is dropped. A failed read keeps the last list
 on screen under a notice that it could not be read just now; only a root never
 read shows the error in its place. After one of its own actions it reads every
 1 s until the state settles, or until 120 s pass, the host's ready deadline
-(`DEFAULT_READY_TIMEOUT_MS` in `src/serve/host/supervisor.ts`). A pushed
+(`DEFAULT_READY_TIMEOUT_MS` in `src/serve/host/supervisor.ts`), counted from the
+action even while the tab is hidden. Settled means: Suspend, stopped or not
+running; Resume, ready or failed; Keep running, no longer held by its terminal;
+Delete, gone from the list; New workspace, listed, and ready or failed when
+started. A workspace already in that state when the action was sent, such as a
+failed one resumed, settles only after a read shows it leave it
+(`settleWatch` in `packages/dashboard/src/client/workspace_actions.ts`). A pushed
 `workspace.watch` stream can come later if polling proves heavy.
 
 ## Why

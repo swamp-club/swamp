@@ -97,3 +97,80 @@
   align-items: baseline;
   gap: 8px;
 }
+
+.host-console-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0 16px 16px;
+}
+
+.host-console-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.host-console-action-row a.btn-sm {
+  text-decoration: none;
+}
+
+.host-console-note {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-dialog {
+  margin: auto;
+  width: min(480px, calc(100vw - 32px));
+  padding: 18px 20px;
+  border: 1px solid var(--border);
+  border-radius: calc(10px * var(--radius-scale));
+  background: var(--surface);
+  color: var(--text-1);
+  box-shadow: 0 24px 64px -12px rgb(0 0 0 / 0.35);
+}
+
+.host-console-dialog::backdrop {
+  background: color-mix(in srgb, var(--bg) 40%, rgb(0 0 0 / 0.55));
+}
+
+.host-console-dialog h2 {
+  margin: 0 0 12px;
+  font-size: 1rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.host-console-dialog p {
+  margin: 0 0 12px;
+}
+
+.host-console-dialog label {
+  display: block;
+}
+
+.host-console-dialog input:not([type="checkbox"]) {
+  width: 100%;
+  margin-top: 6px;
+  font: inherit;
+}
+
+.host-console-dialog label:has(input[type="checkbox"]) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.host-console-field-problem {
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.host-console-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}

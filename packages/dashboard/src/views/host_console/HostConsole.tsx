@@ -19,7 +19,7 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSwamp } from "../../client/SwampProvider.tsx";
 import { useRequest } from "../../client/useRequest.ts";
 import { serverVersionFrom } from "../../client/server_version.ts";
@@ -32,16 +32,32 @@ import {
 } from "../../client/host_console_workspaces.ts";
 import { parseHostWorkspaceList } from "../../client/host_workspace_list.ts";
 import {
+  type ConsoleReader,
   type PageVisibility,
   type RootListView,
   startConsoleListReader,
 } from "../../client/root_workspace_reader.ts";
+import {
+  ACTION_REQUEST,
+  type ActionEvent,
+  type ActionStep,
+  type CreateEvent,
+  type CreateStep,
+  IDLE,
+  newCreateStep,
+  newWorkspaceProblem,
+  nextActionStep,
+  nextCreateStep,
+  type SettleTarget,
+  settleWatch,
+} from "../../client/workspace_actions.ts";
 import { browserTimers } from "../../client/serve_socket.ts";
 import { copyText } from "../../components/clipboard.ts";
 import { MobileTopbar } from "../../components/MobileTopbar.tsx";
 import { Sidebar } from "../../components/Sidebar.tsx";
 import { useConsoleRoute } from "../../hooks/useConsoleRoute.ts";
 import { useShellChrome } from "../../hooks/useShellChrome.ts";
+import { NewWorkspaceDialog } from "./NewWorkspaceDialog.tsx";
 import { ReposInWorkspaces } from "./ReposInWorkspaces.tsx";
 import { WorkspacesView } from "./WorkspacesView.tsx";
 import "../../styles/host_console.css";
@@ -108,6 +124,123 @@ function useSelectedCreator(
   return answer !== null && answer.name === selected ? answer.creator : null;
 }
 
+function messageOf(error: unknown): string {
+  return error instanceof Error && error.message !== ""
+    ? error.message
+    : "The request failed.";
+}
+
+/** reads every second until the list shows the target settled */
+function hurryFor(
+  reader: ConsoleReader | null,
+  target: SettleTarget,
+  before: readonly ConsoleWorkspace[] | null,
+): void {
+  const watch = settleWatch(target, before);
+  reader?.hurry((payload) => {
+    const list = parseConsoleWorkspaceList(payload);
+    return list !== null && watch(list);
+  });
+}
+
+/** one action at a time for the selected workspace; a new selection starts idle */
+function useWorkspaceAction(
+  selected: string | null,
+  request: (
+    type: string,
+    payload?: Record<string, unknown>,
+  ) => Promise<unknown>,
+  reader: { readonly current: ConsoleReader | null },
+  list: { readonly current: readonly ConsoleWorkspace[] | null },
+): [ActionStep, (event: ActionEvent) => void] {
+  const [held, setHeld] = useState<{ name: string | null; step: ActionStep }>(
+    { name: selected, step: IDLE },
+  );
+  const current = useRef(held);
+  current.current = held;
+  const step = held.name === selected ? held.step : IDLE;
+  const onEvent = useCallback((event: ActionEvent) => {
+    if (selected === null) return;
+    const was = current.current.name === selected ? current.current.step : IDLE;
+    const next = nextActionStep(was, event, selected);
+    current.current = { name: selected, step: next };
+    setHeld(current.current);
+    if (next.kind !== "sending" || was.kind === "sending") return;
+    const settle = (after: ActionEvent) => {
+      if (current.current.name !== selected) return;
+      current.current = {
+        name: selected,
+        step: nextActionStep(current.current.step, after, selected),
+      };
+      setHeld(current.current);
+    };
+    const before = list.current;
+    request(ACTION_REQUEST[next.action], { name: selected }).then(
+      () => {
+        settle({ type: "done" });
+        hurryFor(
+          reader.current,
+          { action: next.action, name: selected },
+          before,
+        );
+      },
+      (error) => settle({ type: "failed", message: messageOf(error) }),
+    );
+  }, [selected, request, reader, list]);
+  return [step, onEvent];
+}
+
+/** the New workspace dialog's flow; null while it is closed */
+function useNewWorkspace(
+  request: (
+    type: string,
+    payload?: Record<string, unknown>,
+  ) => Promise<unknown>,
+  reader: { readonly current: ConsoleReader | null },
+  onDone: (name: string) => void,
+): [CreateStep | null, (event: CreateEvent) => void, (open: boolean) => void] {
+  const [step, setStep] = useState<CreateStep | null>(null);
+  const current = useRef(step);
+  current.current = step;
+  const move = useCallback((event: CreateEvent) => {
+    const was = current.current;
+    if (was === null) return;
+    const next = nextCreateStep(was, event);
+    current.current = next;
+    setStep(next);
+    if (next.kind === "creating" && was.kind !== "creating") {
+      request("workspace.create", { name: next.name }).then(
+        () => move({ type: "created" }),
+        (error) => move({ type: "failed", message: messageOf(error) }),
+      );
+    } else if (next.kind === "starting" && was.kind !== "starting") {
+      hurryFor(reader.current, {
+        action: "create",
+        name: next.name,
+        start: false,
+      }, null);
+      request("workspace.resume", { name: next.name }).then(
+        () => move({ type: "started" }),
+        (error) => move({ type: "failed", message: messageOf(error) }),
+      );
+    } else if (next.kind === "done" && was.kind !== "done") {
+      hurryFor(reader.current, {
+        action: "create",
+        name: next.name,
+        start: next.start,
+      }, null);
+      current.current = null;
+      setStep(null);
+      onDone(next.name);
+    }
+  }, [request, reader, onDone]);
+  const setOpen = useCallback((open: boolean) => {
+    current.current = open ? newCreateStep() : null;
+    setStep(current.current);
+  }, []);
+  return [step, move, setOpen];
+}
+
 export function HostConsole({ onLogout }: { onLogout: () => void }) {
   const { request, authMode, local, hostRoot } = useSwamp();
   const { route, select } = useConsoleRoute();
@@ -121,6 +254,7 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
   const serverVersion = serverVersionFrom(useRequest("server.version").data);
 
   const [read, setRead] = useState<ListRead>({ kind: "loading" });
+  const readerRef = useRef<ConsoleReader | null>(null);
   useEffect(() => {
     const reader = startConsoleListReader({
       read: () => request("workspace.list"),
@@ -128,10 +262,16 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
       visibility: pageVisibility,
       onReply: (payload) => setRead((previous) => nextRead(previous, payload)),
     });
-    return () => reader.stop();
+    readerRef.current = reader;
+    return () => {
+      readerRef.current = null;
+      reader.stop();
+    };
   }, [request]);
 
   const list = read.kind === "loading" ? undefined : read.list;
+  const listRef = useRef<readonly ConsoleWorkspace[] | null>(null);
+  listRef.current = list ?? null;
   const unreadable = read.kind === "read" && read.failed;
   const hostList = useMemo<RootListView>(
     () =>
@@ -153,6 +293,17 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
     chrome.closeDrawer();
     select(name);
   }, [select, chrome.closeDrawer]);
+  const [actionStep, onAction] = useWorkspaceAction(
+    selected,
+    request,
+    readerRef,
+    listRef,
+  );
+  const [createStep, onCreate, setCreating] = useNewWorkspace(
+    request,
+    readerRef,
+    onSelect,
+  );
 
   return (
     <div className={chrome.appClass}>
@@ -195,8 +346,21 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
               authMode={authMode}
               onSelect={onSelect}
               copy={copyText}
+              actionStep={actionStep}
+              onAction={onAction}
+              onNewWorkspace={() => setCreating(true)}
             />
           )}
+        {createStep !== null && (
+          <NewWorkspaceDialog
+            step={createStep}
+            problem={createStep.kind === "editing"
+              ? newWorkspaceProblem(createStep.name, list ?? null)
+              : null}
+            onEvent={onCreate}
+            onClose={() => setCreating(false)}
+          />
+        )}
       </main>
     </div>
   );
