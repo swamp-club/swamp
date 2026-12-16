@@ -495,24 +495,38 @@ Deno.test({
       await Deno.writeTextFile(stalling, stub("exec sleep 3600"));
       for (const file of [failing, stalling]) await Deno.chmod(file, 0o755);
 
-      for (
-        const [binary, deadlineMs] of [[failing, 30_000], [
-          stalling,
-          500,
-        ]] as const
-      ) {
+      for (const binary of [failing, stalling]) {
         await Deno.remove(recorded).catch(() => {});
-        await assertRejects(() =>
+        const cancel = new AbortController();
+        const verifying = assertRejects(() =>
           verifyReplica({
             paths,
             lineageFence: 2,
             replicaType: "file",
             binary,
             now: () => Date.now(),
-            signal: new AbortController().signal,
-            deadlineMs,
+            signal: cancel.signal,
+            deadlineMs: 30_000,
           })
         );
+        if (binary === stalling) {
+          // cancelled once the restore has made its files, however long its
+          // start took
+          await waitFor(
+            async () => {
+              const made = await Deno.readTextFile(recorded).catch(() => "");
+              return made.trim() !== "" &&
+                await Deno.stat(`${made.trim()}-shm`).then(
+                  () => true,
+                  () => false,
+                );
+            },
+            "the stalling restore to make its files",
+            { timeoutMs: 30_000 },
+          );
+          cancel.abort();
+        }
+        await verifying;
         const target = (await Deno.readTextFile(recorded)).trim();
         assertEquals(dirname(target), paths.sharedDir);
         assertEquals(await verifyLeftovers(paths), []);
