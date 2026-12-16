@@ -1366,8 +1366,7 @@ named by its registered workspace name or else `default`, and a note to run
 With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the root page is the host console
 instead, and the switcher's root entry, named "All workspaces" once the root's
 `/auth/info` says `console: true`, opens it ([Host console](./host-console.md)).
-On the console the switcher shows the console's own list and reads none
-itself.
+On the console the switcher shows the console's own list and reads none itself.
 
 - **Reaching the root.** A workspace page's connection goes to the workspace,
   and `workspace.list` is a host folder request, never answered on the HTTP

@@ -24,6 +24,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { ConsoleWorkspace } from "../../client/host_console_workspaces.ts";
 import { WorkspacesView } from "./WorkspacesView.tsx";
 import { ReposInWorkspaces } from "./ReposInWorkspaces.tsx";
+import { statePill } from "./WorkspaceTable.tsx";
 
 const copy = () => Promise.resolve(true);
 
@@ -151,7 +152,8 @@ Deno.test("ReposInWorkspaces: names the view and links each workspace to the sam
       workspaces={[COST, EDGE]}
     />,
   );
-  assertStringIncludes(html, "Workflows live in workspaces");
+  assertStringIncludes(html, "This page lives in each workspace");
+  assertStringIncludes(text(html), "Open Workflows in one of its workspaces");
   assertStringIncludes(html, 'href="/dashboard/w/cost/workflows/deploy"');
   assertStringIncludes(html, 'href="/dashboard/w/edge-dns/workflows/deploy"');
   assertEquals((html.match(/host-console-reason/g) ?? []).length, 1);
@@ -161,6 +163,15 @@ Deno.test("ReposInWorkspaces: an unread list shows the panel without a picker", 
   const html = renderToStaticMarkup(
     <ReposInWorkspaces title="Data" rest="/data" workspaces={null} />,
   );
-  assertStringIncludes(html, "Data live in workspaces");
+  assertStringIncludes(text(html), "Open Data in one of its workspaces");
   assert(!html.includes("host-console-picker"));
+});
+
+Deno.test("statePill: each state's colour, with not running drawn idle", () => {
+  assertEquals(
+    (["ready", "starting", "backoff", "failed", "stopped", null] as const).map(
+      statePill,
+    ),
+    ["healthy", "pending", "pending", "failed", "suspended", "idle"],
+  );
 });

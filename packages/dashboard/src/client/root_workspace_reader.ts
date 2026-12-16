@@ -154,15 +154,21 @@ function startListReader(
   onReply: (payload: unknown) => void,
 ): Reader {
   let stopped = false;
+  // one read at a time, so a slow reply never lands after a newer one
+  let reading = false;
   const ticker = visibleTicker(
     deps.timers,
     deps.visibility,
     () => {
+      if (reading) return;
+      reading = true;
       deps.read().then(
         (payload) => {
+          reading = false;
           if (!stopped) onReply(payload ?? null);
         },
         () => {
+          reading = false;
           if (!stopped) onReply(null);
         },
       );

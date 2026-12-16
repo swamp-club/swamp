@@ -19,10 +19,12 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import type { ConsoleWorkspace } from "../../client/host_console_workspaces.ts";
+import {
+  type ConsoleWorkspace,
+  stateLabel,
+} from "../../client/host_console_workspaces.ts";
 import { workspaceViewHref } from "../../client/console_route.ts";
 import { EmptyState } from "../../components/EmptyState.tsx";
-import { stateLabel } from "../../client/host_console_workspaces.ts";
 
 /** A link to a repo view on the root: the view lives in each workspace instead. */
 export function ReposInWorkspaces(
@@ -39,9 +41,10 @@ export function ReposInWorkspaces(
         <h1>{title}</h1>
       </div>
       <div className="panel host-console-repo-view">
-        <EmptyState title={`${title} live in workspaces`}>
-          This is the host's root, which serves no repo of its own. Open{" "}
-          {title.toLowerCase()} in one of its workspaces.
+        <EmptyState title="This page lives in each workspace">
+          This is the host's root, which serves no repo of its own. Open {title}
+          {" "}
+          in one of its workspaces.
         </EmptyState>
         {workspaces !== null && workspaces.length > 0 && (
           <ul className="host-console-picker">

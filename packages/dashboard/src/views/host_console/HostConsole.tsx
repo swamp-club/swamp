@@ -25,6 +25,7 @@ import { useRequest } from "../../client/useRequest.ts";
 import { serverVersionFrom } from "../../client/server_version.ts";
 import {
   type ConsoleWhose,
+  type ConsoleWorkspace,
   parseConsoleWorkspaceDetail,
   parseConsoleWorkspaceList,
 } from "../../client/host_console_workspaces.ts";
@@ -56,7 +57,21 @@ const pageVisibility: PageVisibility = {
 type ListRead = { readonly kind: "loading" } | {
   readonly kind: "read";
   readonly payload: unknown;
+  readonly list: ConsoleWorkspace[] | null;
+  /** the last list that could be read, kept through a failed read */
+  readonly lastListed: ConsoleWorkspace[] | null;
 };
+
+function nextRead(previous: ListRead, payload: unknown): ListRead {
+  const list = payload === null ? null : parseConsoleWorkspaceList(payload);
+  return {
+    kind: "read",
+    payload,
+    list,
+    lastListed: list ??
+      (previous.kind === "read" ? previous.lastListed : null),
+  };
+}
 
 /**
  * Asks workspace.get for the creator of a workspace created here. A reply for
@@ -110,20 +125,12 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
       read: () => request("workspace.list"),
       timers: browserTimers,
       visibility: pageVisibility,
-      onReply: (payload) => setRead({ kind: "read", payload }),
+      onReply: (payload) => setRead((previous) => nextRead(previous, payload)),
     });
     return () => reader.stop();
   }, [request]);
 
-  const list = useMemo(
-    () =>
-      read.kind === "loading"
-        ? undefined
-        : read.payload === null
-        ? null
-        : parseConsoleWorkspaceList(read.payload),
-    [read],
-  );
+  const list = read.kind === "loading" ? undefined : read.list;
   const hostList = useMemo<RootListView>(
     () =>
       read.kind === "loading" ? { kind: "loading", rootConsole: true } : {
@@ -136,7 +143,9 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
     [read],
   );
 
-  const whose = list?.find((w) => w.name === selected)?.whose ?? null;
+  // a failed read keeps the last known whose, so it neither hides the creator nor asks again
+  const lastListed = read.kind === "read" ? read.lastListed : null;
+  const whose = lastListed?.find((w) => w.name === selected)?.whose ?? null;
   const creator = useSelectedCreator(selected, whose);
 
   const onSelect = useCallback((name: string | null) => {

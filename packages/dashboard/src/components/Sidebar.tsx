@@ -160,7 +160,6 @@ function flyoutAnchorFor(button: HTMLElement): FlyoutAnchor {
   };
 }
 
-/** The host console's views. */
 export type ConsoleView = "workspaces";
 
 interface SidebarChromeProps {
@@ -551,7 +550,6 @@ export function Sidebar(props: SidebarProps) {
   );
 }
 
-/** The repo dashboard's views, in sections. */
 function RepoNav({
   activeView,
   appCount = 0,

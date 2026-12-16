@@ -92,8 +92,8 @@ its view, so the sidebar never links to one that is not built:
    with it.
 
 A deep link to a repo view on the root, such as `/dashboard/workflows`, shows a
-"Workflows live in workspaces" panel with the workspace picker instead of an
-empty list.
+"This page lives in each workspace" panel that links to the same view in each
+workspace, instead of an empty list.
 
 When the root's auth mode is `none`, a banner says that anyone on the machine
 can manage these workspaces. It names where to set an auth mode: `host-root`'s
@@ -218,10 +218,11 @@ All are small and additive. None of them touch an ungated host.
 The switcher reads `workspace.list` every 30 s (`HOST_LIST_INTERVAL_MS`), which
 is too slow for a console. While the tab is visible, the console reads it every
 5 s (`CONSOLE_LIST_INTERVAL_MS`), and the switcher on the console shows that
-list rather than reading its own. After one of its own actions it reads every 1 s until the state settles, or
-until 120 s pass, the host's ready deadline (`DEFAULT_READY_TIMEOUT_MS` in
-`src/serve/host/supervisor.ts`). A pushed `workspace.watch` stream can come
-later if polling proves heavy.
+list rather than reading its own. A read waits for the one before it, so an
+older reply never replaces a newer one. After one of its own actions it reads
+every 1 s until the state settles, or until 120 s pass, the host's ready
+deadline (`DEFAULT_READY_TIMEOUT_MS` in `src/serve/host/supervisor.ts`). A
+pushed `workspace.watch` stream can come later if polling proves heavy.
 
 ## Why
 

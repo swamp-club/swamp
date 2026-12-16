@@ -495,3 +495,23 @@ Deno.test("startRootWorkspaceReader: a console root's sign-in view is marked too
   assertEquals("rootConsole" in plain.last(), false);
   plain.reader.stop();
 });
+
+Deno.test("startConsoleListReader: a tick while a read is still out sends no second read, so an older reply never lands after a newer one", async () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  const answers: Array<(value: unknown) => void> = [];
+  const reader = startConsoleListReader({
+    read: () => new Promise((resolve) => answers.push(resolve)),
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  assertEquals(answers.length, 1);
+  timers.fire();
+  assertEquals(answers.length, 1);
+  answers[0](LISTED);
+  await waitFor(() => replies.length === 1, "replies.length === 1");
+  timers.fire();
+  assertEquals(answers.length, 2);
+  reader.stop();
+});
