@@ -22,6 +22,7 @@ import { stripAnsiCode } from "@std/fmt/colors";
 import type { DataQueryData } from "../../libswamp/data/query.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
 import { UserError } from "../../domain/errors.ts";
+import { initializeLogging } from "../../infrastructure/logging/logger.ts";
 import {
   createDataQueryRenderer,
   renderQueryResultsMarkdown,
@@ -874,4 +875,72 @@ Deno.test("createDataQueryRenderer: a string row longer than V8 can enumerate pr
   const flat = '{\n  "exitCode": 0\n}\n\n';
   assertEquals(text.slice(0, flat.length + 3), flat + "xxx");
   assertEquals(text.length, flat.length + log.length + 1);
+});
+
+// noColor: true selects LogTape's text formatter, so a captured record is
+// one pre-rendered string.
+await initializeLogging({ noColor: true });
+
+async function captureLog(fn: () => unknown): Promise<string> {
+  const lines: string[] = [];
+  const methods = ["log", "info", "warn", "error", "debug"] as const;
+  const originals = methods.map((m) => [m, console[m]] as const);
+  for (const [m] of originals) {
+    console[m] = (...args: unknown[]) => {
+      lines.push(
+        args.map((a) => typeof a === "string" ? a : String(a)).join(" "),
+      );
+    };
+  }
+  try {
+    await fn();
+  } finally {
+    for (const [m, orig] of originals) {
+      console[m] = orig;
+    }
+  }
+  return stripAnsiCode(lines.join("\n"));
+}
+
+const collisionWarning =
+  'The query matched records of more than one spec under one data name: "run-{1}" has specs "host" (from "b"), "run" (from "a").';
+
+const collisionData: DataQueryData = {
+  predicate: 'name == "run-{1}"',
+  results: [
+    makeRecord({ name: "run-{1}", specName: "run", modelName: "a" }),
+    makeRecord({ name: "run-{1}", specName: "host", modelName: "b" }),
+  ],
+  total: 2,
+  limited: false,
+  warnings: [collisionWarning],
+};
+
+Deno.test("createDataQueryRenderer: log mode logs each warning, braces included, and keeps it out of the results", async () => {
+  let output = "";
+  const logged = await captureLog(async () => {
+    output = await renderLog(collisionData);
+  });
+
+  assertStringIncludes(logged, collisionWarning);
+  assertEquals(output.includes("more than one spec"), false);
+});
+
+Deno.test("renderJson: warnings are included only when present", async () => {
+  const withWarning = await renderJsonOutput(collisionData);
+  assertEquals(withWarning.warnings, [collisionWarning]);
+
+  const projected = await renderJsonOutput({
+    ...collisionData,
+    results: [],
+    select: "name",
+    projected: { shape: "scalar", values: ["run-{1}", "run-{1}"] },
+  });
+  assertEquals(projected.warnings, [collisionWarning]);
+
+  const without = await renderJsonOutput({
+    ...collisionData,
+    warnings: undefined,
+  });
+  assertEquals("warnings" in without, false);
 });

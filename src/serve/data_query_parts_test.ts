@@ -29,6 +29,7 @@ import {
   queryPartBatches,
   withQueryItems,
 } from "./data_query_parts.ts";
+import { DataQueryReplySchema } from "./reply_schemas.ts";
 
 function record(name: string): DataRecord {
   return {
@@ -71,6 +72,22 @@ for (const [shape, data] of Object.entries(shapes)) {
     assertEquals(assembleQueryReply(summary, parts, items.length), data);
   });
 }
+
+Deno.test("assembleQueryReply: a reply sent in parts keeps its warnings, and the reply schema accepts them", () => {
+  const data: DataQueryData = {
+    ...shapes.scalar,
+    warnings: ["The query matched records of more than one spec"],
+  };
+  const items = [...queryItems(data)];
+  const assembled = assembleQueryReply(
+    withQueryItems(data, []),
+    [{ items }],
+    items.length,
+  );
+  assertEquals(assembled.warnings, data.warnings);
+  const parsed = DataQueryReplySchema.parse({ data: assembled });
+  assertEquals(parsed.data.warnings, data.warnings);
+});
 
 Deno.test("withQueryItems: leaves the reply it copies unchanged", () => {
   const data = shapes.map;

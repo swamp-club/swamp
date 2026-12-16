@@ -602,6 +602,51 @@ export function buildSpecNameFallback(ast: ASTNode): SpecNameFallback | null {
   };
 }
 
+function isSpecNameTagReference(node: ASTNode): boolean {
+  if (node.op !== "." && node.op !== "[]") return false;
+  const [object, key] = node.args as [ASTNode, unknown];
+  if (object?.op !== "id" || object.args !== "tags") return false;
+  if (node.op === ".") return key === "specName";
+  const keyNode = key as ASTNode;
+  return keyNode?.op === "value" && keyNode.args === "specName";
+}
+
+function referencesSpecNameTag(node: ASTNode): boolean {
+  if (!node || typeof node !== "object" || !("op" in node)) return false;
+  if (isSpecNameTagReference(node)) return true;
+  return childNodes(node).some(referencesSpecNameTag);
+}
+
+function isNameListMembership(node: ASTNode): boolean {
+  if (node.op !== "in") return false;
+  const [field, list] = node.args as [ASTNode, ASTNode];
+  return field?.op === "id" && field.args === "name" && list?.op === "list" &&
+    (list.args as ASTNode[]).every((item) =>
+      item?.op === "value" && typeof item.args === "string"
+    );
+}
+
+/**
+ * true when every match must carry one of the named data names and nothing
+ * pins the spec; a history read is excluded, since one item's versions may
+ * differ in spec without any ambiguity
+ */
+export function predicateConstrainsName(ast: ASTNode): boolean {
+  const roots = collectRootIdentifiers(ast);
+  if (
+    roots.includes("specName") ||
+    roots.some((id) => HISTORY_OPT_IN_FIELDS.has(id))
+  ) {
+    return false;
+  }
+  if (roots.includes("tags") && referencesSpecNameTag(ast)) return false;
+  return topLevelConjuncts(ast).some((conjunct) => {
+    const eq = equalityOperands(conjunct);
+    if (eq?.field === "name") return typeof eq.value === "string";
+    return isNameListMembership(conjunct);
+  });
+}
+
 const QUERY_FUNCTIONS_HINT =
   `Functions: ${LATEST_RUN_FUNCTION}("<workflow>"), ` +
   `${MODEL_FUNCTION}("<model name or definition id>"), ` +

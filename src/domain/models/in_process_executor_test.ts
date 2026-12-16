@@ -548,6 +548,69 @@ Deno.test("InProcessExecutor: derives queryData from dataQueryService when not s
   assertEquals(capturedSelect, "attributes.foo");
 });
 
+Deno.test("InProcessExecutor: derived queryData logs a spec collision once on the method logger and returns the page results", async () => {
+  const warned: string[] = [];
+  const records = [{ name: "run-1" }, { name: "run-1" }];
+  let returned: unknown;
+
+  const executor: MethodExecutor = {
+    execute: async (_def, _method, context) => {
+      returned = await context.queryData!('name == "run-1"', "name");
+      return {};
+    },
+  };
+
+  const context = createMockContext();
+  const baseLogger = context.logger;
+  context.logger = new Proxy(baseLogger, {
+    get(target, prop, receiver) {
+      if (prop === "warn") {
+        return (message: string) => {
+          warned.push(message);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  context.definitionRepository = {
+    findByNameGlobal: () => Promise.resolve(null),
+    findAll: () => Promise.resolve([]),
+    findAllGlobal: () => Promise.resolve([]),
+  } as unknown as DefinitionRepository;
+  context.dataQueryService = {
+    query: () => Promise.reject(new Error("query should not be called")),
+    queryPage: (_predicate: string, opts?: { select?: string }) => {
+      assertEquals(opts?.select, "name");
+      return Promise.resolve({
+        results: records,
+        specCollisions: [{
+          name: "run-{1}",
+          specs: [
+            { specName: "host", modelNames: ["b"] },
+            { specName: "run", modelNames: ["a"] },
+          ],
+        }],
+      });
+    },
+  } as unknown as DataQueryService;
+
+  const inProcessExecutor = new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    testModelDef,
+    context,
+    "test",
+  );
+
+  await inProcessExecutor.execute(createMockRequest());
+
+  assertEquals(returned, records);
+  assertEquals(warned.length, 1);
+  assertStringIncludes(warned[0], '"run-{{1}}" has specs "host"');
+  assertStringIncludes(warned[0], 'specName == "host"');
+});
+
 Deno.test("InProcessExecutor: explicit queryData wins over dataQueryService derivation", async () => {
   let usedExplicit = false;
   let usedDerived = false;

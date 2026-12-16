@@ -1458,6 +1458,7 @@ export const DataQueryReplySchema = z.object({
       suggestedPredicate: text,
       otherFiltersDropped: flag,
     }).nullish(),
+    warnings: texts.optional(),
     nextCursor: optText,
   })),
   partItems: num.optional(),

@@ -200,6 +200,12 @@ function harness(
       if (params.predicate.startsWith("modelType == ")) {
         return Promise.resolve([{ name: "by-identity", version: 1 }]);
       }
+      if (params.predicate.startsWith('name == "run-1"')) {
+        return Promise.resolve([
+          { name: "run-1", specName: "run", modelName: "workers-a" },
+          { name: "run-1", specName: "host", modelName: "workers-b" },
+        ]);
+      }
       return Promise.resolve([{ modelName: "thing" }]);
     },
     readOutputList: (params: Record<string, unknown>) => {
@@ -915,6 +921,43 @@ Deno.test("remote context: logger.warn fires onEvent with stderr output event", 
     assertEquals(events[0].stream, "stderr");
     assertEquals(events[0].line, "something went wrong");
     return Promise.resolve();
+  });
+});
+
+Deno.test("remote context: queryData by name over records of two specs warns once in the method's log", async () => {
+  await withScratch(async (dir) => {
+    const events: Record<string, unknown>[] = [];
+    const h = harness(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      (e) => events.push(e),
+    );
+    const records = await h.context.queryData!('name == "run-1"');
+    assertEquals(records.length, 2);
+    const warnings = events.filter((e) => e.stream === "stderr");
+    assertEquals(warnings.length, 1);
+    assertStringIncludes(
+      String(warnings[0].line),
+      '"run-1" has specs "host" (from "workers-b"), "run" (from "workers-a")',
+    );
+    assertStringIncludes(String(warnings[0].line), 'specName == "host"');
+  });
+});
+
+Deno.test("remote context: queryData with a spec condition does not warn", async () => {
+  await withScratch(async (dir) => {
+    const events: Record<string, unknown>[] = [];
+    const h = harness(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      (e) => events.push(e),
+    );
+    await h.context.queryData!('name == "run-1" && specName == "run"');
+    assertEquals(events.filter((e) => e.stream === "stderr"), []);
   });
 });
 
