@@ -128,6 +128,20 @@ export interface MethodRunCancelOutcome {
   status: ActiveRunStatus;
   /** its behavior's lock was held, so its output was left for the holder */
   deferred?: boolean;
+  /** not asked for: left running by a process this cancel found dead */
+  alongside?: boolean;
+}
+
+/** the other running rows a stop takes down, as the stopped runs' process runs them too */
+export function sameProcessRuns(
+  runs: readonly ActiveRun[],
+  runningRows: readonly ActiveRun[],
+): ActiveRun[] {
+  const selected = new Set(runs.map((run) => run.id));
+  return runningRows.filter((row) =>
+    !selected.has(row.id) && row.pid !== Deno.pid &&
+    runs.some((run) => run.pid === row.pid && run.hostname === row.hostname)
+  );
 }
 
 /**
@@ -226,12 +240,19 @@ export async function settleStoppedMethodRuns(
   >,
 ): Promise<MethodRunCancelOutcome[]> {
   const abandoned = abandonedMethodRuns(stopped, { tracker, liveness });
+  // nothing is left in a dead process to settle its other method runs, its
+  // nested runs among them
+  const leftBehind = sameProcessRuns(abandoned, tracker.findAllRunning())
+    .filter((row) =>
+      row.runKind === "model_method" &&
+      !stopped.some((run) => run.id === row.id)
+    );
   // A record that cannot be read or saved does not stop the cancel: its row
   // is marked interrupted, so run doctor --fix settles it later.
   const { failed, errors: outputErrors, deferred } =
     await cancelOrphanedMethodRuns(
       outputRepo,
-      abandoned,
+      [...abandoned, ...leftBehind],
       OWNER_STOPPED_STEP_ERROR,
       tryBehaviorLock,
     );
@@ -239,6 +260,7 @@ export async function settleStoppedMethodRuns(
   for (const run of failed) tracker.complete(run.id, "interrupted");
   const left = new Set(deferred.map((run) => run.id));
 
+  const unsettled = new Set(failed.map((run) => run.id));
   const outcomes = stopped.map((run): MethodRunCancelOutcome => {
     // its row stays running, so the next cancel finds it again
     if (left.has(run.id)) return { run, status: "running", deferred: true };
@@ -248,6 +270,12 @@ export async function settleStoppedMethodRuns(
     // there; the fallback is the status just written.
     return { run, status: tracker.findById(run.id)?.status ?? "cancelled" };
   });
+  for (const run of leftBehind) {
+    if (left.has(run.id) || unsettled.has(run.id)) continue;
+    tracker.complete(run.id, "cancelled", reason);
+    if (reason !== undefined) tracker.recordCancelReason(run.id, reason);
+    outcomes.push({ run, status: "cancelled", alongside: true });
+  }
   if (errors.length > 0) throw errors[0];
   return outcomes;
 }
@@ -450,6 +478,57 @@ function methodRunFields(run: ActiveRun) {
   };
 }
 
+function sharedRunFields(run: ActiveRun) {
+  return run.runKind === "workflow"
+    ? { id: run.id, kind: "workflow", workflow: run.workflowName ?? "unknown" }
+    : { kind: "method", ...methodRunFields(run) };
+}
+
+/** runs a live owner's stop also ends; a dead owner's are settled, not stopped */
+function liveSameProcessRuns(
+  runs: readonly ActiveRun[],
+  runningRows: readonly ActiveRun[],
+): ActiveRun[] {
+  return sameProcessRuns(runs, runningRows).filter((row) =>
+    row.hostname !== hostname() || isProcessAlive(row.pid)
+  );
+}
+
+function warnSameProcess(
+  logger: ReturnType<typeof createContext>["logger"],
+  runs: readonly ActiveRun[],
+): void {
+  if (runs.length === 0) return;
+  logger
+    .warn`The process being stopped also runs ${runs.length} other run(s), which stop with it:`;
+  for (const run of runs) {
+    if (run.runKind === "workflow") {
+      logger.warn`  workflow ${run.workflowName ?? "unknown"} (${run.id})`;
+    } else {
+      logger
+        .warn`  ${run.modelType ?? "unknown"}/${
+        run.methodName ?? "unknown"
+      } (${run.id})`;
+    }
+  }
+}
+
+function infoAlongside(
+  logger: ReturnType<typeof createContext>["logger"],
+  outcomes: readonly MethodRunCancelOutcome[],
+): void {
+  const alongside = outcomes.filter((o) => o.alongside === true);
+  if (alongside.length === 0) return;
+  logger
+    .info`Also cancelled ${alongside.length} method run(s) its dead process left running:`;
+  for (const { run } of alongside) {
+    logger
+      .info`  ${run.modelType ?? "unknown"}/${
+      run.methodName ?? "unknown"
+    } (${run.id})`;
+  }
+}
+
 function skippedFields({ run, instanceId }: ServeOwnedMethodRun) {
   return { ...methodRunFields(run), instanceId };
 }
@@ -645,6 +724,10 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
             return;
           }
 
+          const alsoStopped = liveSameProcessRuns(cancellable, runningRows);
+          if (cliCtx.outputMode !== "json") {
+            warnSameProcess(cliCtx.logger, alsoStopped);
+          }
           const outcomes = await cancelRuns(cancellable, (stops) => {
             const waiting = liveStops(stops);
             if (!waiting || cliCtx.outputMode === "json") return;
@@ -656,7 +739,10 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
             cliCtx.logger
               .info`Stopping ${count} method run(s); waiting up to ${waiting.seconds}s for them to stop (cancel again to stop immediately)`;
           });
-          const cancelled = outcomes.filter((o) => o.status === "cancelled")
+          const cancelled = outcomes.filter((o) =>
+            o.status === "cancelled" && o.alongside !== true
+          ).map(({ run }) => methodRunFields(run));
+          const alsoCancelled = outcomes.filter((o) => o.alongside === true)
             .map(({ run }) => methodRunFields(run));
           const finished = outcomes.filter((o) =>
             o.status !== "cancelled" && o.deferred !== true
@@ -670,10 +756,13 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
               finished,
               skipped,
               deferred,
+              alsoStopped: alsoStopped.map(sharedRunFields),
+              alsoCancelled,
               reason: reason ?? null,
             }));
           } else {
             warnDeferred(cliCtx.logger, deferred.length);
+            infoAlongside(cliCtx.logger, outcomes);
             if (cancelled.length > 0) {
               // Tagged templates, so a count renders as before; the noun is
               // literal text, not an interpolated (quoted) value.
@@ -754,12 +843,17 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
           );
         }
 
-        const [{ status, deferred }] = await cancelRuns([latest], (stops) => {
+        const alsoStopped = liveSameProcessRuns([latest], runningRows);
+        if (cliCtx.outputMode !== "json") {
+          warnSameProcess(cliCtx.logger, alsoStopped);
+        }
+        const outcomes = await cancelRuns([latest], (stops) => {
           const waiting = liveStops(stops);
           if (!waiting || cliCtx.outputMode === "json") return;
           cliCtx.logger
             .info`Stopping method run ${latest.id}; waiting up to ${waiting.seconds}s for it to stop (cancel again to stop immediately)`;
         });
+        const [{ status, deferred }] = outcomes;
 
         if (cliCtx.outputMode === "json") {
           console.log(JSON.stringify({
@@ -771,6 +865,9 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
             deferred: deferred === true,
             reason: status === "cancelled" ? reason ?? null : null,
             skipped: skipped.map(skippedFields),
+            alsoStopped: alsoStopped.map(sharedRunFields),
+            alsoCancelled: outcomes.filter((o) => o.alongside === true)
+              .map(({ run }) => methodRunFields(run)),
           }));
         } else if (deferred === true) {
           warnDeferred(cliCtx.logger, 1);
@@ -796,6 +893,7 @@ export function createModelCancelCommand(syntax: CommandSyntax) {
           } for behavior ${definition.name} (${latest.id}) finished as ${status} before the cancel took effect`;
         }
         if (cliCtx.outputMode !== "json") {
+          infoAlongside(cliCtx.logger, outcomes);
           warnServeOwnedSkipped(cliCtx.logger, skipped);
         }
       } finally {

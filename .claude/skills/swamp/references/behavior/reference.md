@@ -638,6 +638,12 @@ The central command is `swamp run`:
 
 See `swamp help run history` for the full schema.
 
+`swamp behavior cancel` stops the whole process a run is in. Cancelling a run a
+`runModel` caller started stops the caller too, and any workflow run in that
+process; the command lists those runs first (`alsoStopped` in `--json`).
+Cancelling a run whose process already died also cancels the method runs it left
+running (`alsoCancelled`).
+
 ## Workflow Example
 
 **Design check — before creating a behavior, ask the user:**

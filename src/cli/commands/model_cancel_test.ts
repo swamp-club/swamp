@@ -34,6 +34,7 @@ import {
   methodRunsOfModel,
   modelCancelCommand,
   type OwnerStop,
+  sameProcessRuns,
   selectMethodRunToCancel,
   settleStoppedMethodRuns,
   splitServeOwnedRuns,
@@ -935,5 +936,126 @@ Deno.test("abandonedMethodRuns: only a stopped run whose owner died with its row
       { tracker, outputRepo: noOutputs, liveness },
     );
     assertEquals(outcomes.map((o) => o.status), ["cancelled", "cancelled"]);
+  });
+});
+
+function runningOutput(run: ActiveRun): ModelOutput {
+  return ModelOutput.create({
+    id: createModelOutputId(run.id),
+    definitionId: createDefinitionId(crypto.randomUUID()),
+    methodName: "execute",
+    status: "running",
+    provenance: {
+      definitionHash: "abc",
+      modelVersion: "1",
+      triggeredBy: "manual",
+    },
+  });
+}
+
+function recordsOf(outputs: ModelOutput[]): MethodRunOutputs {
+  return {
+    findByIds: (_type, _method, ids) =>
+      Promise.resolve(
+        new Map(outputs.filter((o) => ids.has(o.id)).map((o) => [o.id, o])),
+      ),
+    save: () => Promise.resolve(),
+  };
+}
+
+Deno.test("sameProcessRuns: the other running rows of the stopped runs' process, never this process's or another host's", () => {
+  const stopped = methodRun(OWNER_PID);
+  const nested = methodRun(OWNER_PID);
+  const workflow = ActiveRun.createWorkflowRun({
+    id: crypto.randomUUID(),
+    workflowName: "wf1",
+    pid: OWNER_PID,
+    hostname: "test-host",
+  });
+  const otherProcess = methodRun(OWNER_PID + 1);
+  const otherHost = ActiveRun.createModelMethodRun({
+    id: crypto.randomUUID(),
+    modelType: "command/shell",
+    definitionId: "def-1",
+    methodName: "execute",
+    pid: OWNER_PID,
+    hostname: "other-host",
+  });
+  const own = methodRun(Deno.pid);
+
+  assertEquals(
+    sameProcessRuns(
+      [stopped, own],
+      [stopped, nested, workflow, otherProcess, otherHost, methodRun(Deno.pid)],
+    ).map((r) => r.id),
+    [nested.id, workflow.id],
+  );
+});
+
+Deno.test("settleStoppedMethodRuns: a dead process's other method runs, its nested runs among them, are cancelled alongside the run asked for", async () => {
+  await withTracker(async (tracker, dbPath) => {
+    const caller = methodRun(OWNER_PID);
+    const nested = methodRun(OWNER_PID);
+    const deeper = methodRun(OWNER_PID);
+    const elsewhere = methodRun(OWNER_PID + 1);
+    const workflow = ActiveRun.createWorkflowRun({
+      id: crypto.randomUUID(),
+      workflowName: "wf1",
+      pid: OWNER_PID,
+      hostname: "test-host",
+    });
+    for (const run of [caller, nested, deeper, elsewhere, workflow]) {
+      tracker.register(run);
+    }
+    const outputs = [caller, nested, deeper, elsewhere].map(runningOutput);
+
+    const outcomes = await settleStoppedMethodRuns(
+      { stopped: [caller], errors: [] },
+      "Stop it",
+      {
+        tracker,
+        outputRepo: recordsOf(outputs),
+        liveness: { hostname: "test-host", isDead: () => true },
+      },
+    );
+
+    assertEquals(
+      outcomes.map((o) => [o.run.id, o.status, o.alongside === true]),
+      [
+        [caller.id, "cancelled", false],
+        [nested.id, "cancelled", true],
+        [deeper.id, "cancelled", true],
+      ],
+    );
+    assertEquals(
+      outputs.map((o) => o.status),
+      ["cancelled", "cancelled", "cancelled", "running"],
+    );
+    assertEquals(tracker.findById(nested.id)?.status, "cancelled");
+    assertEquals(readCancelReason(dbPath, deeper.id), "Stop it");
+    assertEquals(tracker.findById(elsewhere.id)?.status, "running");
+    assertEquals(tracker.findById(workflow.id)?.status, "running");
+  });
+});
+
+Deno.test("settleStoppedMethodRuns: a live owner's other runs are left to it", async () => {
+  await withTracker(async (tracker) => {
+    const run = methodRun(OWNER_PID);
+    const nested = methodRun(OWNER_PID);
+    tracker.register(run);
+    tracker.register(nested);
+
+    const outcomes = await settleStoppedMethodRuns(
+      { stopped: [run], errors: [] },
+      undefined,
+      {
+        tracker,
+        outputRepo: noOutputs,
+        liveness: { hostname: "test-host", isDead: () => false },
+      },
+    );
+
+    assertEquals(outcomes.map((o) => o.run.id), [run.id]);
+    assertEquals(tracker.findById(nested.id)?.status, "running");
   });
 });

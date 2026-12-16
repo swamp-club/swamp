@@ -651,7 +651,10 @@ process dies, the orphaned-run cleanup (`run doctor --fix`, a cancel, serve's
 boot) settles the nested record from its own row as it does any other method
 run, whatever became of its caller's row, and `run doctor` counts it. A `model
 cancel` that picks a nested run's row stops the process it runs in, so its
-caller stops with it.
+caller, and any workflow run that process drives, stops with it; the command
+names each run it stops alongside (`alsoStopped` in JSON). Cancelling a run
+whose process is already dead also cancels every method run that process left
+running, its nested runs among them (`alsoCancelled`).
 
 ### Execution Identity
 
