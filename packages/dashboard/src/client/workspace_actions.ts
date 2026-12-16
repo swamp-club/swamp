@@ -93,11 +93,12 @@ export function workspaceActions(
     !removing &&
     (state === "ready" || state === "starting" || state === "backoff")
   ) shown.push("suspend");
-  // a workspace created without starting it has no status yet
+  // a resume takes a workspace from its terminal, so while one holds it only Keep running, which warns, offers that
   if (
-    !removing &&
+    !removing && heldBy !== "terminal" &&
     (state === "stopped" || state === "failed" ||
       heldBy === "terminal_closed" ||
+      // a workspace created without starting it has no status yet
       (state === null && wanted === "suspended"))
   ) shown.push("resume");
   if (!removing && whose === "host") shown.push("delete");

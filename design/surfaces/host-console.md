@@ -161,7 +161,10 @@ grants allow it.
 
 The actions sit in the details panel, and New workspace in the page header.
 Resume is also shown for a workspace created without starting it, which has no
-status yet. No action is shown for a workspace being removed.
+status yet, and never while a terminal holds the workspace: a resume clears
+`start`, so the terminal's `swamp serve` exits, and only Keep running, whose
+confirmation says so, offers that. No action is shown for a workspace being
+removed.
 
 Whether an action is enabled comes from the root: a console root's
 `workspace.list` sends, on each workspace, `allowed`, saying whether this

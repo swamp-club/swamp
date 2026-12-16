@@ -69,6 +69,14 @@ Deno.test("workspaceActions: each action is shown only in the states the design 
       "delete",
     ]],
     ["failed", { state: "failed" }, ["resume", "delete"]],
+    ["failed while a terminal holds it", {
+      state: "failed",
+      heldBy: "terminal",
+    }, ["keep-running", "delete"]],
+    ["stopped while a terminal holds it", {
+      state: "stopped",
+      heldBy: "terminal",
+    }, ["keep-running", "delete"]],
     ["terminal closed", {
       state: "stopped",
       heldBy: "terminal_closed",
@@ -313,4 +321,29 @@ Deno.test("nextCreateStep: create then start, a refused create keeps the form, a
     "editing",
     "an empty name is never sent",
   );
+});
+
+Deno.test("workspaceActions: on a workspace a terminal holds, every action that changes it warns that the terminal's swamp serve exits", () => {
+  const states = [
+    null,
+    "stopped",
+    "starting",
+    "ready",
+    "backoff",
+    "failed",
+  ] as const;
+  const wanteds = ["active", "suspended", null] as const;
+  for (const state of states) {
+    for (const wanted of wanteds) {
+      const workspace = ws({ state, wanted, heldBy: "terminal" });
+      for (const { action } of workspaceActions(workspace).buttons) {
+        if (action === "delete") continue;
+        const confirmation = actionConfirmation(action, workspace);
+        assert(
+          confirmation?.body.join(" ").includes("exits"),
+          `${action} on ${state}, wanted ${wanted}, sends without a warning`,
+        );
+      }
+    }
+  }
 });
