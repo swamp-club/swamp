@@ -109,6 +109,12 @@ function steerableCommits() {
       return new Promise<void>((resolve) => reached = resolve);
     },
     release: () => release?.(),
+    /** for teardown: a pause armed but never reached must not hold a later read */
+    stop: () => {
+      pauseWhen = undefined;
+      failNext = false;
+      release?.();
+    },
     failOnce: () => failNext = true,
     onPage: (observe: () => void) => pages.push(observe),
   };
@@ -124,6 +130,8 @@ interface Follower {
   readonly late: string | undefined;
   readonly hold: FollowerHold;
   readonly admission: ServeAdmission;
+  /** copy work the body starts; teardown waits for it before the repo goes */
+  track<T>(work: Promise<T>): Promise<T>;
   /** what the next copy refresh restores, or the error it fails with */
   restore(refresh: V3CopyRefresh | Error): void;
   /** authenticateServerToken over this repo: "ok" or the refusal reason */
@@ -280,6 +288,7 @@ async function withFollower(
           rebuilding: () => hold.holding(),
         });
         admission.open();
+        const tracked: Promise<unknown>[] = [];
         const check = async (token: string) => {
           const result = await authenticateServerToken(
             token,
@@ -300,6 +309,10 @@ async function withFollower(
             hold,
             admission,
             restore: (refresh) => next = refresh,
+            track: (work) => {
+              tracked.push(work);
+              return work;
+            },
             check,
             caller: async (token) => {
               const response = await authenticateHttpCaller(
@@ -344,7 +357,10 @@ async function withFollower(
             },
           });
         } finally {
-          commits.release();
+          commits.stop();
+          // a replay left running by a failed assertion writes into the repo
+          // dir the fixture is about to remove
+          await Promise.allSettled(tracked);
           await leader.release();
         }
       });
@@ -389,7 +405,9 @@ test("between two replay pages a follower answers not_ready, never its rolled-ba
     const paused = f.commits.pause(() =>
       v3DatastoreFor(f.repos.repoA, f.config).readModel.cursor() > 0
     );
-    const refreshing = refreshV3FollowerCopy(f.repos.repoA, f.config);
+    const refreshing = f.track(
+      refreshV3FollowerCopy(f.repos.repoA, f.config),
+    );
     const ended = await Promise.race([
       paused.then(() => "paused" as const),
       refreshing.then(() => "ended" as const),
@@ -440,9 +458,11 @@ test("a replay entered through the lease take's follow path is held too", async 
     await assertRejects(() => refreshV3FollowerCopy(f.repos.repoA, f.config));
     f.restore(MOVED);
     const paused = f.commits.pause();
-    const following = ensureV3CopyCurrent(f.repos.repoA, f.config, "read", {
-      following: true,
-    });
+    const following = f.track(
+      ensureV3CopyCurrent(f.repos.repoA, f.config, "read", {
+        following: true,
+      }),
+    );
     const ended = await Promise.race([
       paused.then(() => "paused" as const),
       following.then(() => "ended" as const),
@@ -512,7 +532,9 @@ test("a replay that loads a compacted base holds the follower until it has appli
     assert(point > 0, "the log is compacted");
     // the base is loaded: the tail past it is read next
     const paused = f.commits.pause(() => handle.readModel.cursor() >= point);
-    const refreshing = refreshV3FollowerCopy(f.repos.repoA, f.config);
+    const refreshing = f.track(
+      refreshV3FollowerCopy(f.repos.repoA, f.config),
+    );
     const ended = await Promise.race([
       paused.then(() => "paused" as const),
       refreshing.then(() => "ended" as const),
