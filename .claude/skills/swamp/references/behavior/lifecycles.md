@@ -13,6 +13,7 @@ data. To act on a state without a person, add timers or triggers: see
 - [Attach a lifecycle to a type you do not own](#attach-a-lifecycle-to-a-type-you-do-not-own)
 - [Give existing behaviors their real state with adopt](#give-existing-behaviors-their-real-state-with-adopt)
 - [Read the state](#read-the-state)
+- [Find behaviors by state](#find-behaviors-by-state)
 - [Refusal codes and what to do](#refusal-codes-and-what-to-do)
 - [Repair a behavior's state](#repair-a-behaviors-state)
 
@@ -119,6 +120,31 @@ lifecycle: {
   `attachedLifecycles` when several attach.
 - Expressions: `data.lifecycleState('behavior-name')` is the state, or `null`
   for a behavior without a lifecycle.
+
+## Find behaviors by state
+
+```bash
+swamp behavior search --state review,escalated --json
+swamp behavior search --state draft --adopt   # run adopt for behaviors with no record
+swamp behavior search --state unknown         # behaviors whose state cannot be determined
+```
+
+- Each result carries `lifecycle: { state, noRecord?, reason? }`. A behavior
+  with no `_lifecycle` record is in `initial` (`noRecord: true`), or in its
+  adopted state with `--adopt`.
+- `state: null` means unknown; `reason` is `lifecycle_changed`,
+  `lifecycle_invalid`, `lifecycle_transition_lost`, `lifecycle_not_selected` or
+  `lifecycle_type_unloaded`, the same codes the gate refuses with.
+- A `--state` name no lifecycle in the repo declares returns a warning, not an
+  error. Check the spelling against `swamp behavior type describe`.
+- Through serve (`--server`) and MCP `behavior_search`, results include only
+  behaviors the principal may read. `--adopt` runs only where the principal may
+  run the method; other rows carry `reason: adopt_not_permitted`. Against a
+  serve too old for state search, the CLI refuses rather than show an unfiltered
+  list.
+- Plain search reads nothing extra. `--state` reads the `_lifecycle` record of
+  each lifecycle behavior, never of behaviors without a lifecycle.
+- `--state` cannot be combined with `--all-workspaces` or `--workspace`.
 
 ## Refusal codes and what to do
 

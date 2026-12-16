@@ -38,7 +38,6 @@ import {
   modelRegistry,
 } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
-import { STATE_SEARCH_GATE_VARIABLE } from "../src/domain/models/state_search_gate.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 import { handleModelSearch } from "../src/serve/handlers/model_handlers.ts";
@@ -138,7 +137,6 @@ interface World {
   search(
     grants: Grant[] | "none",
     payload: { state?: string[]; adopt?: boolean },
-    flag?: string,
     restricted?: boolean,
   ): Promise<{ type: string; payload: Record<string, unknown> }>;
 }
@@ -202,24 +200,20 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
     await fn({
       opened,
       adopted,
-      search: async (grants, payload, flag = "1", restricted = false) => {
+      search: async (grants, payload, restricted = false) => {
         const sent: string[] = [];
         const socket = {
           readyState: WebSocket.OPEN,
           send: (data: string) => sent.push(data),
           close() {},
         } as unknown as WebSocket;
-        await withMockedEnv(
-          { [STATE_SEARCH_GATE_VARIABLE]: flag },
-          () =>
-            handleModelSearch(
-              socket,
-              serveCtx(opened, grants, restricted ? [open.normalized] : []),
-              "req-1",
-              new AbortController(),
-              PRINCIPAL,
-              payload,
-            ),
+        await handleModelSearch(
+          socket,
+          serveCtx(opened, grants, restricted ? [open.normalized] : []),
+          "req-1",
+          new AbortController(),
+          PRINCIPAL,
+          payload,
         );
         return JSON.parse(sent[sent.length - 1]);
       },
@@ -317,7 +311,6 @@ Deno.test("serve state search: --adopt on a restricted type needs admin, as runn
     const reply = await w.search(
       grants,
       { state: ["draft"], adopt: true },
-      "1",
       true,
     );
     const data = reply.payload.data as {
@@ -328,14 +321,6 @@ Deno.test("serve state search: --adopt on a restricted type needs admin, as runn
       "adopt_not_permitted",
     );
     assertEquals(w.adopted, []);
-  });
-});
-
-Deno.test("serve state search: with the flag off, a state filter is refused", async () => {
-  await withWorld(async (w) => {
-    const reply = await w.search(READ_OPEN, { state: ["draft"] }, "");
-    assertEquals(reply.type, "error");
-    assertEquals(JSON.stringify(reply).includes("state_search_disabled"), true);
   });
 });
 
@@ -362,7 +347,6 @@ async function searchThroughServe(
   );
   try {
     await withMockedEnv({
-      SWAMP_EXPERIMENTAL_STATE_SEARCH: "1",
       SWAMP_SERVE_URL: `ws://127.0.0.1:${server.addr.port}`,
       SWAMP_SERVER_URL: undefined,
     }, () =>
