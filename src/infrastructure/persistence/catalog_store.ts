@@ -600,6 +600,14 @@ export const PENDING_ROWS_SQL = `SELECT * FROM catalog
   WHERE namespace = ? AND type_normalized = ? AND model_id = ? AND is_pending = 1
   ORDER BY data_name, version`;
 
+// +namespace keeps SQLite off the namespace-led indexes, which scan nearly
+// every row, so it searches idx_catalog_latest_lookup instead
+export const OWNERS_BY_MODEL_NAME_SQL =
+  `SELECT DISTINCT type_normalized, model_id FROM catalog
+  WHERE model_name = ? AND data_name = ? AND +namespace = ?
+    AND type_normalized != 'workflow'
+  ORDER BY type_normalized, model_id`;
+
 type KeyedRow = CatalogRow & { __catalog_rowid: number };
 
 // pages by rowid, not OFFSET, so every page costs the same and a removed row
@@ -2106,6 +2114,18 @@ export class CatalogStore {
       model_id: row.model_id,
       model_name: row.model_name,
     }));
+  }
+
+  /** the owners with any version of a data name written under a behavior name */
+  ownersByModelName(
+    modelName: string,
+    dataName: string,
+    namespace: string,
+  ): Array<{ type_normalized: string; model_id: string }> {
+    const stmt = this.db.prepare(OWNERS_BY_MODEL_NAME_SQL);
+    return stmt.all(modelName, dataName, namespace) as Array<
+      { type_normalized: string; model_id: string }
+    >;
   }
 
   latestOwnerVersions(

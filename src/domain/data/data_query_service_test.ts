@@ -9374,3 +9374,59 @@ Deno.test("DataQueryService.query: under queued work that never ends a broad que
   assertEquals(events.filter((event) => event === "row").length, 3);
   assert(events.filter((event) => event === "task").length > 0);
 });
+
+Deno.test("DataQueryService.findRunArtifactOwners: returns the owners of a data name under a behavior name in the repository's own namespace", async () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  catalog.upsert(makeRow({ model_name: "build", model_id: "id-local" }));
+  catalog.upsert(
+    makeRow({ model_name: "build", model_id: "id-peer", namespace: "peer" }),
+  );
+  catalog.upsert(
+    makeRow({ model_name: "build", model_id: "id-other", data_name: "log" }),
+  );
+
+  assertEquals(await service.findRunArtifactOwners("build", "my-data"), [
+    { modelType: "test-model", modelId: "id-local" },
+  ]);
+  assertEquals(await service.findRunArtifactOwners("build", "absent"), []);
+});
+
+Deno.test("DataQueryService.findRunArtifactOwners: an unpopulated catalog is backfilled before it answers", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-run-owners-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  const nameDir = join(
+    dir,
+    ".swamp",
+    "data",
+    "test-model",
+    "model-001",
+    "result",
+  );
+  ensureDirSync(join(nameDir, "1"));
+  Deno.writeTextFileSync(join(nameDir, "1", "raw"), "{}");
+  Deno.writeTextFileSync(
+    join(nameDir, "1", "metadata.yaml"),
+    stringifyYaml({
+      name: "result",
+      id: "00000000-0000-1000-8000-000000000001",
+      version: 1,
+      contentType: "application/json",
+      lifetime: "infinite",
+      garbageCollection: 10,
+      streaming: false,
+      tags: { type: "resource", specName: "result", modelName: "build" },
+      ownerDefinition: { ownerType: "model-method", ownerRef: "test" },
+      createdAt: "2026-01-01T00:00:00.000Z",
+    }),
+  );
+  Deno.writeTextFileSync(join(nameDir, "latest"), "1");
+  const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  const service = new DataQueryService(catalog, dataRepo);
+
+  assertEquals(await service.findRunArtifactOwners("build", "result"), [
+    { modelType: "test-model", modelId: "model-001" },
+  ]);
+  assertEquals(catalog.isPopulated(), true);
+});

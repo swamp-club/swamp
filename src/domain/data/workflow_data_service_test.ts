@@ -1208,3 +1208,188 @@ Deno.test("WorkflowDataService.matchByNameInWorkflowRun: the specName fallback w
   assertEquals(match?.item.stepName, "second");
   assertEquals(calls.findAllGlobal, 1);
 });
+
+function fakeOwnerLookup(
+  owners: Record<string, Array<{ modelType: ModelType; modelId: string }>>,
+) {
+  const asked: string[] = [];
+  const lookup = (modelName: string, dataName: string) => {
+    asked.push(`${modelName}/${dataName}`);
+    return Promise.resolve(owners[`${modelName}/${dataName}`] ?? []);
+  };
+  return { lookup, asked };
+}
+
+Deno.test("WorkflowDataService.matchByNameInWorkflowRun: a step artifact the index nominates is found without walking the repo's data", async () => {
+  const modelType = ModelType.create("command/shell");
+  const ours = await createRunData("result", TEST_RUN_ID, 1, {
+    modelName: "build",
+  });
+  const unrelated = await createRunData("result", OTHER_RUN_ID, 1);
+  const global = [
+    { data: ours, modelType, modelId: TEST_MODEL_ID },
+    { data: unrelated, modelType, modelId: OTHER_MODEL_ID },
+  ];
+  const run = createTestRun([{ stepName: "build", artifacts: [refFor(ours)] }]);
+  const { repo, calls } = countingDataRepo(createMockDataRepo(global));
+  const { lookup, asked } = fakeOwnerLookup({
+    "build/result": [{ modelType, modelId: TEST_MODEL_ID }],
+  });
+  const service = new WorkflowDataService(
+    createMockDefinitionRepo(),
+    repo,
+    undefined,
+    lookup,
+  );
+
+  const match = await service.matchByNameInWorkflowRun(run, "result");
+  assertEquals(match?.item.data.id, ours.id);
+  assertEquals(match?.item.modelId, TEST_MODEL_ID);
+  assertEquals(match?.item.stepName, "build");
+  assertEquals(asked, ["build/result"]);
+  assertEquals(calls.findAllGlobal, 0);
+  assertEquals(calls.findByName, ["result"]);
+});
+
+Deno.test("WorkflowDataService.matchByNameInWorkflowRun: a nominee without the recorded data id falls back to the repo's owners once", async () => {
+  const modelType = ModelType.create("command/shell");
+  const first = await createRunData("result", TEST_RUN_ID, 1, {
+    modelName: "first",
+  });
+  const second = await createRunData("result", TEST_RUN_ID, 1, {
+    modelName: "second",
+  });
+  const decoy = await createRunData("result", OTHER_RUN_ID, 1);
+  const global = [
+    { data: first, modelType, modelId: TEST_MODEL_ID },
+    { data: second, modelType, modelId: OTHER_MODEL_ID },
+    { data: decoy, modelType, modelId: TEST_WORKFLOW_ID },
+  ];
+  const run = createTestRun([
+    { stepName: "a", artifacts: [refFor(first)] },
+    { stepName: "b", artifacts: [refFor(second)] },
+  ]);
+  const { repo, calls } = countingDataRepo(createMockDataRepo(global));
+  const { lookup } = fakeOwnerLookup({
+    "first/result": [{ modelType, modelId: TEST_WORKFLOW_ID }],
+    "second/result": [{ modelType, modelId: TEST_WORKFLOW_ID }],
+  });
+  const service = new WorkflowDataService(
+    createMockDefinitionRepo(),
+    repo,
+    undefined,
+    lookup,
+  );
+
+  const match = await service.matchByNameInWorkflowRun(run, "result");
+  assertEquals(match?.item.data.id, first.id);
+  assertEquals(match?.otherProducers.map((item) => item.data.id), [
+    second.id,
+  ]);
+  assertEquals(calls.findAllGlobal, 1);
+});
+
+Deno.test("WorkflowDataService.matchByNameInWorkflowRun: a ref with no modelName tag falls back to the repo's owners", async () => {
+  const modelType = ModelType.create("command/shell");
+  const ours = await createRunData("result", TEST_RUN_ID, 1);
+  const global = [{ data: ours, modelType, modelId: TEST_MODEL_ID }];
+  const run = createTestRun([{ stepName: "build", artifacts: [refFor(ours)] }]);
+  const { repo, calls } = countingDataRepo(createMockDataRepo(global));
+  const { lookup, asked } = fakeOwnerLookup({});
+  const service = new WorkflowDataService(
+    createMockDefinitionRepo(),
+    repo,
+    undefined,
+    lookup,
+  );
+
+  const match = await service.matchByNameInWorkflowRun(run, "result");
+  assertEquals(match?.item.data.id, ours.id);
+  assertEquals(asked, []);
+  assertEquals(calls.findAllGlobal, 1);
+});
+
+Deno.test("WorkflowDataService.matchByNameInWorkflowRun: when copied data shares an id, the owner the ref's modelName names wins", async () => {
+  const modelType = ModelType.create("command/shell");
+  const original = await createRunData("result", TEST_RUN_ID, 1, {
+    modelName: "copy",
+  });
+  const copy = Data.fromData(original.toData());
+  const global = [
+    { data: original, modelType, modelId: TEST_MODEL_ID },
+    { data: copy, modelType, modelId: OTHER_MODEL_ID },
+  ];
+  const run = createTestRun([
+    { stepName: "build", artifacts: [refFor(copy)] },
+  ]);
+  const { lookup } = fakeOwnerLookup({
+    "copy/result": [{ modelType, modelId: OTHER_MODEL_ID }],
+  });
+  const nominated = new WorkflowDataService(
+    createMockDefinitionRepo(),
+    createMockDataRepo(global),
+    undefined,
+    lookup,
+  );
+  const walked = new WorkflowDataService(
+    createMockDefinitionRepo(),
+    createMockDataRepo(global),
+  );
+
+  assertEquals(
+    (await nominated.matchByNameInWorkflowRun(run, "result"))?.item.modelId,
+    OTHER_MODEL_ID,
+  );
+  assertEquals(
+    (await walked.matchByNameInWorkflowRun(run, "result"))?.item.modelId,
+    TEST_MODEL_ID,
+  );
+});
+
+Deno.test("WorkflowDataService.findAllForWorkflowRun: a run-id-only match is still judged over every owner when the index nominates one", async () => {
+  const modelType = ModelType.create("aws/ec2/vpc");
+  const ours = await createRunData("result", TEST_RUN_ID, 1, {
+    modelName: "create",
+  });
+  const theirs = await createRunData("result", TEST_RUN_ID, 1);
+  const alsoTheirs = await createRunData("result", TEST_RUN_ID, 1);
+  const global = [
+    { data: theirs, modelType, modelId: OTHER_MODEL_ID },
+    { data: alsoTheirs, modelType, modelId: TEST_WORKFLOW_ID },
+  ];
+  const run = createTestRun([{
+    stepName: "create",
+    artifacts: [refFor(ours)],
+  }]);
+  const { lookup } = fakeOwnerLookup({
+    "create/result": [{ modelType, modelId: OTHER_MODEL_ID }],
+  });
+  const service = new WorkflowDataService(
+    createMockDefinitionRepo(),
+    createMockDataRepo(global),
+    undefined,
+    lookup,
+  );
+
+  assertEquals((await service.findAllForWorkflowRun(run)).length, 0);
+});
+
+Deno.test("WorkflowDataService.matchByNameInWorkflowRun: an owner lookup that throws falls back to the repo's owners", async () => {
+  const modelType = ModelType.create("command/shell");
+  const ours = await createRunData("result", TEST_RUN_ID, 1, {
+    modelName: "build",
+  });
+  const global = [{ data: ours, modelType, modelId: TEST_MODEL_ID }];
+  const run = createTestRun([{ stepName: "build", artifacts: [refFor(ours)] }]);
+  const { repo, calls } = countingDataRepo(createMockDataRepo(global));
+  const service = new WorkflowDataService(
+    createMockDefinitionRepo(),
+    repo,
+    undefined,
+    () => Promise.reject(new Error("database is locked")),
+  );
+
+  const match = await service.matchByNameInWorkflowRun(run, "result");
+  assertEquals(match?.item.data.id, ours.id);
+  assertEquals(calls.findAllGlobal, 1);
+});
