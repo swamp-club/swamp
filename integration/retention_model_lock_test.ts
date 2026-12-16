@@ -51,6 +51,8 @@ import { initializeV3Datastore } from "../src/infrastructure/datastore_v3/v3_dat
 import { FileLock } from "../src/infrastructure/persistence/file_lock.ts";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
 import { runRepoRetention } from "../src/libswamp/retention/run.ts";
+import { closeV3Datastores } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
+import { runInRootUnitOfWork } from "../src/infrastructure/persistence/repo_unit_of_work.ts";
 import {
   DAY_MS,
   saveAgedDataVersions,
@@ -716,4 +718,138 @@ Deno.test("tryAcquireModelLock: a global lock taken just after the behavior lock
     const run = await holdLock(repo);
     await run.release();
   });
+});
+
+Deno.test("retention on format 3: a version-limit pass never moves latest back over a version a run holding the behavior's lock commits meanwhile", async () => {
+  const dir = await Deno.realPath(
+    await Deno.makeTempDir({ prefix: "swamp-retention-latest-v3-" }),
+  );
+  const repoDir = join(dir, "repo");
+  const datastorePath = join(dir, "datastore");
+  try {
+    await initializeV3Datastore(datastorePath, "test");
+    await Deno.mkdir(repoDir, { recursive: true });
+    const homeDir = join(dir, "home");
+    await new RepoService(VERSION, {
+      homeDir,
+      configDir: join(homeDir, ".config", "swamp"),
+    }).init(RepoPath.create(repoDir), { tools: [] });
+    const markerPath = join(repoDir, ".swamp.yaml");
+    await Deno.writeTextFile(
+      markerPath,
+      (await Deno.readTextFile(markerPath)).trimEnd() +
+        `\ndatastore:\n  type: filesystem\n  path: ${
+          JSON.stringify(datastorePath)
+        }\n  format: 3\n`,
+    );
+    const { repoContext, datastoreResolver } =
+      await requireInitializedRepoUnlocked({ repoDir, outputMode: "json" });
+    const { datastoreConfig } = await resolveDatastoreForRepo(repoDir);
+    const repo = repoContext.unifiedDataRepo;
+    const modelId = crypto.randomUUID();
+    const save = (n: number) =>
+      runInRootUnitOfWork(repoContext, { flush: undefined }, () =>
+        repo.save(
+          TYPE,
+          modelId,
+          Data.create({
+            name: NAME,
+            contentType: "application/json",
+            lifetime: "infinite",
+            garbageCollection: 1,
+            tags: { type: "resource", specName: NAME },
+            ownerDefinition: { ownerType: "model-method", ownerRef: modelId },
+          }),
+          new TextEncoder().encode(`{"v":${n}}`),
+        ));
+    try {
+      await save(1);
+      await save(2);
+      const lock = await acquireModelLocks(datastoreConfig, [{
+        modelType: TYPE.normalized,
+        modelId,
+      }], repoDir);
+      let reached!: () => void;
+      const atBarrier = new Promise<void>((resolve) => (reached = resolve));
+      let resume!: () => void;
+      const resumed = new Promise<void>((resolve) => (resume = resolve));
+      const target = repo as unknown as {
+        writeLatestMarker: (...args: unknown[]) => Promise<void>;
+      };
+      const original = target.writeLatestMarker.bind(repo);
+      target.writeLatestMarker = async (...args: unknown[]) => {
+        if (args[2] === NAME) {
+          reached();
+          await resumed;
+        }
+        return original(...args);
+      };
+      try {
+        const pass = runInRootUnitOfWork(
+          repoContext,
+          { flush: undefined },
+          () =>
+            runRepoRetention(
+              {
+                repoDir,
+                datastoreResolver,
+                dataRepos: {
+                  catalogStore: repoContext.catalogStore,
+                  unifiedDataRepo: repo,
+                  workflowRunRepo: repoContext.workflowRunRepo,
+                },
+                runBatch: (fn) => fn(),
+                // as serve wires it
+                tryLockBehavior: async (modelType, behaviorId) => {
+                  const release = await tryAcquireModelLock(
+                    datastoreConfig,
+                    { modelType, modelId: behaviorId },
+                    repoDir,
+                    repoContext.catalogStore,
+                  );
+                  return release === undefined ? undefined : release;
+                },
+              },
+              {
+                policy: RetentionPolicy.fromConfig({}),
+                batchSize: 100,
+                kinds: ["versionLimits"],
+              },
+            ),
+        );
+        // the run commits v3 while the pass is at its latest rewrite, or after
+        // a pass that left the busy behavior alone
+        await Promise.race([atBarrier, pass]);
+        await save(3);
+        resume();
+        await pass;
+      } finally {
+        resume();
+        target.writeLatestMarker = original;
+        await lock.release();
+      }
+      assertEquals(
+        await Deno.readTextFile(
+          join(
+            repo.getContentPath(TYPE, modelId, NAME, 1),
+            "..",
+            "..",
+            "latest",
+          ),
+        ),
+        "3",
+      );
+      assertEquals(repo.getLatestVersionSync(TYPE, modelId, NAME), 3);
+    } finally {
+      repoContext.catalogStore.close();
+    }
+  } finally {
+    await closeV3Datastores();
+    await flushDatastoreSync().catch(() => {});
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
 });
