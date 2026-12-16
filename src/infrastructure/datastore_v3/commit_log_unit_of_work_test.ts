@@ -2294,6 +2294,5 @@ Deno.test("createCommitLogUnitOfWork: a sink that cannot batch commits G partiti
     sink.appendCalls,
     partitions.map((partition) => partition.toString()),
   );
-  // comparisons stay linear in the partition count
   assert(compared <= 10 * count, `${compared} partition comparisons`);
 });

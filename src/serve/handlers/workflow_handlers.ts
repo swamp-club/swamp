@@ -3475,7 +3475,7 @@ async function refuseGuardedRuns(
     }
     if (guarded) {
       throw new Error(
-        `run ${runId} is driven by serve or holds a decision, and deleting it needs admin`,
+        `run ${runId} came to be driven by serve or to hold a decision during the delete; run the command again, which asks for admin`,
       );
     }
   }
@@ -3605,7 +3605,12 @@ export async function handleWorkflowDelete(
     });
   } catch (error) {
     const message = sanitizeErrorForClient(error);
-    sendError(socket, requestId, "workflow_delete_failed", message);
+    sendError(
+      socket,
+      requestId,
+      controller.signal.aborted ? "cancelled" : "workflow_delete_failed",
+      message,
+    );
   }
 }
 

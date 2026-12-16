@@ -103,7 +103,6 @@ Deno.test("workflowDeletePreview: throws validation_failed for extension-only wo
   }
 });
 
-/** a workflow whose runs live in a list the fake deps remove from */
 function storeDeps(
   runIds: string[],
   calls: string[],
@@ -231,7 +230,7 @@ Deno.test("workflowDelete: a run that starts during the delete goes with the def
     ...deps,
     deleteRunsByIds: async (workflowId, ids) => {
       const removed = await inner(workflowId, ids);
-      // a scheduled fire lands between the batch and the final step
+      // a run is created after the listing
       calls.push("fired");
       return removed;
     },

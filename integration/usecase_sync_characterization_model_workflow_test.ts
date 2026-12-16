@@ -364,6 +364,19 @@ function workflowDeleteRow(managedConfig: boolean): AnyRow {
   return row({
     name: `workflow delete${managedConfig ? " (managedConfig)" : ""}`,
     rootUnit: { cli: true, serve: true },
+    // serve stages each batch in a root of its own, never a use-case unit
+    outsideUseCase: {
+      serve: [
+        "markDirty workflows-evaluated/workflow-<id>.yaml",
+        "markDirty workflows-evaluated/workflow-<id>.yaml",
+        ...(managedConfig
+          ? [
+            "markDirty config/workflows/workflow-wf1.yaml",
+            "markDirty config/workflows/workflow-wf1.yaml",
+          ]
+          : []),
+      ],
+    },
     syncOrder: { cli: ["pull", "push", "release"], serve: ["push", "release"] },
     options: { managedConfig },
     seed: seedModelAndWorkflow,

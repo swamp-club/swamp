@@ -2718,9 +2718,14 @@ Deno.test("handleWorkflowDelete: a cancel between batches keeps the workflow and
     const workflow = await saveEditWorkflow(repo, "kept-wf");
     const runRepo = await saveRuns(dir, workflow, 60);
     const controller = new AbortController();
-    const frames: { type: string; error?: { message: string } }[] = [];
+    const frames: {
+      type: string;
+      error?: { code: string; message: string };
+    }[] = [];
     const socket = deleteSocket((frame) => {
-      frames.push(frame as { type: string; error?: { message: string } });
+      frames.push(
+        frame as { type: string; error?: { code: string; message: string } },
+      );
       if (frame.type === "workflow.delete.part") controller.abort();
     });
 
@@ -2740,6 +2745,7 @@ Deno.test("handleWorkflowDelete: a cancel between batches keeps the workflow and
       "workflow.delete.part",
       "error",
     ]);
+    assertEquals(frames[1].error!.code, "cancelled");
     assertStringIncludes(frames[1].error!.message, "after 50 of 60 runs");
     assertEquals((await repo.findById(workflow.id))?.name, "kept-wf");
     assertEquals((await runRepo.findAllByWorkflowId(workflow.id)).length, 10);
@@ -2791,7 +2797,7 @@ Deno.test("handleWorkflowDelete: where members forward records, a run serve star
       "workflow.delete.part",
       "error",
     ]);
-    assertStringIncludes(frames[1].error!.message, "needs admin");
+    assertStringIncludes(frames[1].error!.message, "asks for admin");
     assertEquals((await repo.findById(workflow.id))?.name, workflow.name);
     assertEquals((await runRepo.findAllByWorkflowId(workflow.id)).length, 10);
   });

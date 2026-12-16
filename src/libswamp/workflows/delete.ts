@@ -319,6 +319,7 @@ export async function* workflowDelete(
             runsDeleted += await runBatch(async () => {
               await deps.assertRunsDeletable?.(workflow.id, batch);
               const removed = await deps.deleteRunsByIds(workflow.id, batch);
+              // only removed runs lose their snapshots, so no run outlives its own
               await deps.deleteRunSnapshots(removed);
               if (deps.deleteRunWaitRecords) {
                 await removeRecordsQuietly(
