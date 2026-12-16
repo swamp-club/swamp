@@ -1075,8 +1075,10 @@ when they run, but `data.query` reads the local cache without pulling.
 Serve runs three background pollers to fix this:
 
 - **ConfigPoller** refreshes managed configuration. It pulls `config/` and
-  invalidates catalogs when the pull changed anything, then reloads the
-  extension registry when the config-tier lockfile's content hash changes. See
+  invalidates catalogs when the pull changed anything, then, when the
+  config-tier lockfile's content hash changes, fetches the pinned extensions
+  the instance lacks or holds at another version and reloads the extension
+  registry. See
   "Extension auto-reload via config poller" below. It runs whenever
   managedConfig is active, and without a sync service it checks only the hash.
 - **AccessDataPoller** (`subdirs: ["data/swamp/grant", ...]`) refreshes
@@ -13778,15 +13780,18 @@ with `swamp extension pull <datastore extension>` before step 2.
 
 A pod that runs `swamp serve` needs no step 5. Between the boot config pull and
 loading extensions, serve restores every team lockfile entry whose files are
-all absent from its pulled root (`restoreAbsentPinnedExtensions` in
-`src/cli/managed_config_sync.ts`). It uses `extensionInstall`'s restore mode at
+all absent from its pulled root, or whose manifest names another version than
+the pin (`restorePinnedExtensions` in `src/cli/managed_config_sync.ts`); its
+config poller runs the same restore on each lockfile change. It uses `extensionInstall`'s restore mode at
 the pinned version, channel and checksum, and opens no managed lockfile
 transaction. So it takes neither the global lock nor the writer lease. It
 never writes the lockfile: it refuses an extension the lockfile does not pin,
 and keeps an entry whose file list differs from the archive's, with a warning.
-That lets every node of a team restore while another node writes. Truncated
-trees and version or content drift are left to the startup warning, so local
-edits on a persistent disk are never overwritten.
+That lets every node of a team restore while another node writes. A
+truncated tree of the pinned version and content drift are left to the startup
+warning, so local edits on a persistent disk are never overwritten; a tree at
+another version is replaced only once the pinned archive has downloaded and
+verified.
 A failed restore (registry unreachable, checksum mismatch) is a warning naming
 `swamp extension install --server`, and serve still boots. A registry lookup or
 checksum call left unanswered for 20 seconds ends the restore, so an outage
@@ -13838,8 +13843,12 @@ invalidates catalogs when the pull reports files changed or an unknown count
 hashes the config-tier lockfile and compares it with the last hash it acted on.
 That baseline is seeded at boot, right after `pullManagedConfigAtBoot`, so the
 registries' first load is not repeated. When the hash differs, the poller
-advances the baseline and calls `performServeReload`. A change that lands while
-the reload runs is picked up on the next poll.
+advances the baseline and calls its reloader
+(`createManagedConfigExtensionReloader`), which runs the boot restore
+(`restorePinnedExtensions`) in its own turn on the extension mutation chain,
+then `performServeReload`. The poller passes its stop signal, so shutdown aborts
+a restore still downloading. A change that lands while the reload runs is
+picked up on the next poll.
 
 So a peer's `extension pull`, `update`, `rm` or version pin now reloads serve,
 and so does a CLI extension write on the same host, or a handler's own write.
@@ -13848,15 +13857,19 @@ workflow YAML edits) invalidate catalogs without reloading the registries.
 
 The reloader reports `ok`, `failed` or `busy`. `busy` means another reload was
 running, and serve's `Reload already in progress` response maps to it. A busy
-reload stays pending and is retried on the next poll. A failed reload is retried
+reload stays pending and is retried on the next poll. A restore that fails makes
+the result `failed` even when the reload itself succeeded, with the restore's
+messages first, so the missing extension is fetched again on the next attempts;
+a busy reload stays `busy`. A failed reload is retried
 up to three times per lockfile version, then waits for the next change. The
 poller logs a failed reload's errors itself: as warnings on the first and last
 attempt, and at debug level in between.
 
 The reload re-bundles from the pod's own pulled root. Extension sources are not
-pushed (they stay in each repo's pulled root until swamp-club#2612), so a peer's
-new extension still needs `extension install` on each pod, or a restart, which
-restores it at boot, before it can register. A peer's `rm` unregisters the
+pushed (they stay in each repo's pulled root until swamp-club#2612), so each pod
+fetches a peer's new or upgraded extension from the registry before that reload
+(swamp-club#5958). This is the only way a follower gets it without a restart: a
+follower refuses `swamp serve reload`. A peer's `rm` unregisters the
 removed extension's types on every pod at the next reload, and retires its
 catalog rows on pods that still have them
 (swamp-club#2742; see [serve §High

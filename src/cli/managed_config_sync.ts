@@ -64,6 +64,7 @@ import { datastoreBlockEngine } from "../infrastructure/persistence/datastore_fo
 import { createV3LockfileSync } from "../infrastructure/datastore_v3/v3_lockfile_sync.ts";
 import {
   findMissingPulledExtensions,
+  findStalePulledExtensions,
   readInstalledEntries,
 } from "../infrastructure/persistence/installed_entries.ts";
 import {
@@ -521,18 +522,30 @@ export async function pullManagedConfigAtBoot(
   }
 }
 
-export interface RestoreAbsentPinnedExtensionsDeps {
+export interface RestorePinnedExtensionsDeps {
   repoDir: string;
   lockfilePath: string;
   localLockfilePath: string | undefined;
-  install: (names: ReadonlySet<string>) => Promise<ExtensionInstallData>;
+  install: (
+    names: ReadonlySet<string>,
+    signal?: AbortSignal,
+  ) => Promise<ExtensionInstallData>;
+  signal?: AbortSignal;
+  /** false when the caller reports the returned failures itself */
+  logFailures?: boolean;
 }
 
-// team entries with nothing on disk only, as a partial tree may hold local edits
-/** returns the names it tried, restored or not */
-export async function restoreAbsentPinnedExtensions(
-  deps: RestoreAbsentPinnedExtensionsDeps,
-): Promise<string[]> {
+export interface PinnedRestoreResult {
+  tried: string[];
+  /** one message per extension that did not restore, naming it and the remedy */
+  failures: string[];
+}
+
+// team entries with nothing on disk or another version's manifest; a partial
+// tree of the pinned version is left alone, as it may hold local edits
+export async function restorePinnedExtensions(
+  deps: RestorePinnedExtensionsDeps,
+): Promise<PinnedRestoreResult> {
   const logger = getSwampLogger(["serve", "extension", "restore"]);
   let names: string[];
   try {
@@ -545,42 +558,65 @@ export async function restoreAbsentPinnedExtensions(
       installed,
       deps.localLockfilePath,
     );
-    names = missing
-      .filter((m) => m.state === "absent" && !m.autoResolved)
-      .map((m) => m.name);
+    const stale = findStalePulledExtensions(deps.repoDir, installed);
+    names = [
+      ...new Set([
+        ...missing
+          .filter((m) => m.state === "absent" && !m.autoResolved)
+          .map((m) => m.name),
+        ...stale.filter((s) => !s.autoResolved).map((s) => s.name),
+      ]),
+    ];
   } catch (error) {
     logger.warn`Cannot check pulled extensions to restore: ${
       error instanceof Error ? error.message : String(error)
     }`;
-    return [];
+    return { tried: [], failures: [] };
   }
-  if (names.length === 0) return [];
+  if (names.length === 0) return { tried: [], failures: [] };
 
-  logger.info`Restoring ${names.length} pinned extension(s) missing on disk: ${
+  logger
+    .info`Restoring ${names.length} pinned extension(s) missing on disk or at another version: ${
     names.join(", ")
   }`;
   const remedy = "Run 'swamp extension install --server <url>' to retry.";
   let data: ExtensionInstallData;
   try {
-    data = await deps.install(new Set(names));
+    data = await deps.install(new Set(names), deps.signal);
   } catch (error) {
-    logger.warn`Could not restore pinned extensions ${names.join(", ")}: ${
-      error instanceof Error ? error.message : String(error)
-    }. ${remedy}`;
-    return names;
+    const reason = error instanceof Error ? error.message : String(error);
+    if (deps.logFailures !== false) {
+      logger.warn`Could not restore pinned extensions ${
+        names.join(", ")
+      }: ${reason}. ${remedy}`;
+    }
+    return {
+      tried: names,
+      failures: [
+        `Could not restore pinned extensions ${
+          names.join(", ")
+        }: ${reason}. ${remedy}`,
+      ],
+    };
   }
   const restored = data.entries.filter((e) => e.status !== "failed").length;
   if (restored > 0) {
     logger.info`Restored ${restored} pinned extension(s)`;
   }
+  const failures: string[] = [];
   for (const entry of data.entries) {
     if (entry.status === "failed") {
-      logger.warn`Could not restore ${entry.name}@${entry.version}: ${
-        entry.error ?? "unknown error"
-      }. ${remedy}`;
+      const reason = entry.error ?? "unknown error";
+      if (deps.logFailures !== false) {
+        logger
+          .warn`Could not restore ${entry.name}@${entry.version}: ${reason}. ${remedy}`;
+      }
+      failures.push(
+        `Could not restore ${entry.name}@${entry.version}: ${reason}. ${remedy}`,
+      );
     }
   }
-  return names;
+  return { tried: names, failures };
 }
 
 // boot waits for the restore before it listens: a lookup or checksum unanswered
@@ -592,12 +628,22 @@ export function createPinnedExtensionInstaller(
   repoDir: string,
   lockfilePath: string,
   requestMs = PINNED_RESTORE_REQUEST_MS,
-): (names: ReadonlySet<string>) => Promise<ExtensionInstallData> {
-  return async (names) => {
+): (
+  names: ReadonlySet<string>,
+  signal?: AbortSignal,
+) => Promise<ExtensionInstallData> {
+  return async (names, signal) => {
     const logger = getSwampLogger(["serve", "extension", "restore"]);
     const stalled = new AbortController();
+    let timedOut = false;
+    const stop = () => stalled.abort();
+    if (signal?.aborted) stalled.abort();
+    signal?.addEventListener("abort", stop, { once: true });
     const timed = async <T>(request: () => Promise<T>): Promise<T> => {
-      const timer = setTimeout(() => stalled.abort(), requestMs);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        stalled.abort();
+      }, requestMs);
       try {
         return await request();
       } finally {
@@ -613,9 +659,10 @@ export function createPinnedExtensionInstaller(
         timed,
       );
     } finally {
-      if (stalled.signal.aborted) {
+      signal?.removeEventListener("abort", stop);
+      if (timedOut) {
         logger
-          .warn`Stopped restoring pinned extensions: a registry request went unanswered for ${requestMs} ms, so serve boots without the rest`;
+          .warn`Stopped restoring pinned extensions: a registry request went unanswered for ${requestMs} ms, so serve goes on without the rest`;
       }
     }
   };

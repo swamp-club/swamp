@@ -2035,10 +2035,16 @@ refused rather than shipping workers code serve does not run (see
 With `managedConfig` active, the
 config poller runs even without a sync service. After each pull of `config/` it
 hashes the config-tier lockfile and calls `performServeReload` when the hash
-differs from the last one it acted on. The baseline is the hash at boot. So a
-peer's `extension pull`, `update`, `rm` or pin reloads every instance within one
-poll interval. So does a CLI extension write on the same host, or the
-instance's own extension handler. Definition-only changes (e.g. a behavior YAML
+differs from the last one it acted on. The baseline is the hash at boot. Before
+that reload it fetches, by the boot restore's rule (below), every pinned
+extension the instance lacks or holds at another version, so a node that did
+not take a peer's `extension pull`, `update` or pin gets its sources too
+(swamp-club#5958). So a peer's `extension pull`, `update`, `rm` or pin reloads
+every instance within one poll interval. So does a CLI extension write on the
+same host, or the instance's own extension handler. A follower refuses
+`swamp serve reload` (`serve_not_leader`); it catches up through this poller
+instead, so the reload the CLI suggests after a `--server` extension write only
+makes the leader take the change sooner. Definition-only changes (e.g. a behavior YAML
 edit) invalidate catalogs but do not reload extension registries. A reload that
 overlaps another (`Reload already in progress`) is retried on the next poll. A
 failed reload is retried up to three times per lockfile version.
@@ -2091,15 +2097,20 @@ skipped.
 
 The reload re-bundles from the instance's own pulled root. Extension sources are
 not pushed (each repo keeps them in its own pulled root until swamp-club#2612),
-so a peer's new extension registers only after `extension install` on each
-instance, followed by `swamp serve reload`, or after a restart (see Known
-limits).
+so each instance fetches a peer's new or changed extension from the registry
+before its reload. A fetch that fails (registry unreachable, checksum mismatch)
+fails that reload, which the poller retries like any failed reload; what is on
+disk still loads, and an older version stays in place until the pinned one
+arrives. The restore holds the extension mutation chain while it downloads, so
+an auto-install or source refresh on that instance waits for it.
 
 **Boot restore.** An instance that starts on an empty disk gets the config-tier
 lockfile from the boot config pull but none of the pulled sources. Between that
 pull and loading extensions, a managed-config serve reinstalls every team entry
-whose files are all absent (`restoreAbsentPinnedExtensions`,
-`src/cli/managed_config_sync.ts`). It uses `extensionInstall`'s restore mode, so
+whose files are all absent, or whose manifest names another version than the
+pin (`restorePinnedExtensions`, `src/cli/managed_config_sync.ts`). A tree of the
+pinned version with files missing is left alone, as it may hold local edits.
+The config poller runs the same restore on each lockfile change. It uses `extensionInstall`'s restore mode, so
 it fetches the pinned version and checksum, opens no lockfile transaction,
 needs no writer lease and keeps the pinned entries as they are. A follower
 therefore restores while the leader holds the lease. The restore runs before the
@@ -3014,12 +3025,12 @@ gone. After a crash, the reconciliation loop handles the dead instance once
   reconciliation claims are skipped. Two instances on such a store can fire a
   schedule twice (`src/cli/commands/serve.ts`,
   `src/serve/boot_reconciliation.ts`).
-- The config poller reloads extension type registries when the config-tier
-  lockfile changes, but only from the instance's own pulled root: sources stay
-  in each repo (swamp-club#2612). Extension types a peer added need
-  `extension install` on each instance, then `swamp serve reload`, or a restart,
-  which restores them at boot
-  (`src/cli/commands/serve.ts`, `ConfigPoller` wiring). After a successful
+- Extension sources stay in each repo (swamp-club#2612), so each instance
+  fetches a peer's new or changed extension from the registry when the
+  config-tier lockfile changes, before it reloads
+  (`src/serve/managed_config_extension_reloader.ts`). A registry outage leaves
+  that instance on what it has until a later poll or a restart fetches it. After
+  a successful
   `--server` operation, state-modifying extension commands (`pull`, `install`,
   `rm`, `update`) warn that `swamp serve reload` is needed
   (`src/cli/remote_run.ts`, `warnServerReloadNeeded`). The client cannot tell
