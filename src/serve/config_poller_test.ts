@@ -869,3 +869,33 @@ Deno.test("ConfigPoller.pollNow: a check asked for while one runs runs again aft
   await waitFor(() => calls === 2, "the reload for the change mid-check");
   await poller.stop();
 });
+
+Deno.test("ConfigPoller: stop() aborts the signal a running reload was given and waits for it", async () => {
+  const lockfile = createLockfile("hash-a");
+  let received: AbortSignal | undefined;
+  let finished = false;
+
+  const poller = new ConfigPoller({
+    catalogInvalidate: () => {},
+    extensionReloader: async (signal) => {
+      received = signal;
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true })
+      );
+      finished = true;
+      return { status: "ok", errors: [] };
+    },
+    lockfileHash: lockfile.lockfileHash,
+    baselineLockfileHash: "hash-a",
+    pollIntervalMs: 10,
+  });
+
+  poller.start();
+  lockfile.hash = "hash-b";
+  await waitFor(() => received !== undefined, "reload started");
+  assertEquals(received?.aborted, false);
+  await poller.stop();
+
+  assertEquals(received?.aborted, true);
+  assertEquals(finished, true);
+});

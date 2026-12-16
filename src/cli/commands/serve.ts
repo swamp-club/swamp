@@ -150,8 +150,9 @@ import {
 } from "../repo_context.ts";
 import {
   createPinnedExtensionInstaller,
+  POLLER_RESTORE_REMEDY,
   pullManagedConfigAtBoot,
-  restoreAbsentPinnedExtensions,
+  restorePinnedExtensions,
 } from "../managed_config_sync.ts";
 import { transitionalLocalLockfilePath } from "../../infrastructure/persistence/installed_entries.ts";
 import {
@@ -847,6 +848,7 @@ import {
   typeScopedCatalogRefresh,
 } from "../../serve/access_data_poller.ts";
 import { ConfigPoller } from "../../serve/config_poller.ts";
+import { createManagedConfigExtensionReloader } from "../../serve/managed_config_extension_reloader.ts";
 import { computeFileContentHashIfExists } from "../../domain/extensions/extension_package_cache.ts";
 import { RuntimeDataPoller } from "../../serve/runtime_data_poller.ts";
 import { createSyncGate } from "../../serve/sync_gate.ts";
@@ -3161,6 +3163,33 @@ export const serveCommand = new Command()
       dataPlane.writtenVersions(dispatchId, DISPATCH_WRITES_SETTLE_TIMEOUT_MS)
     );
 
+    // boot and the config poller fetch pinned extensions by one rule
+    const restorePinned = (
+      options: {
+        signal?: AbortSignal;
+        logFailures?: boolean;
+        remedy?: string;
+      } = {},
+    ) =>
+      withSpan(
+        "swamp.serve.extension_restore",
+        {},
+        () =>
+          restorePinnedExtensions({
+            repoDir: resolvedRepoDir,
+            lockfilePath: extensionLockfilePath,
+            localLockfilePath: transitionalLocalLockfilePath(
+              resolvedRepoDir,
+              repoMarker,
+              extensionLockfilePath,
+            ),
+            install: createPinnedExtensionInstaller(
+              resolvedRepoDir,
+              extensionLockfilePath,
+            ),
+            ...options,
+          }),
+      );
     // pull config/ and auto-definitions/ before loading extensions: loaders scan
     // managed dirs, and model resolution needs definitions prior serve instances
     // created. v3 has no sync service but still restores pulled sources here.
@@ -3175,24 +3204,7 @@ export const serveCommand = new Command()
         repoDir: resolvedRepoDir,
         lockfilePath: extensionLockfilePath,
         restoreMissingExtensions: async () => {
-          await withSpan(
-            "swamp.serve.extension_restore",
-            {},
-            () =>
-              restoreAbsentPinnedExtensions({
-                repoDir: resolvedRepoDir,
-                lockfilePath: extensionLockfilePath,
-                localLockfilePath: transitionalLocalLockfilePath(
-                  resolvedRepoDir,
-                  repoMarker,
-                  extensionLockfilePath,
-                ),
-                install: createPinnedExtensionInstaller(
-                  resolvedRepoDir,
-                  extensionLockfilePath,
-                ),
-              }),
-          );
+          await restorePinned();
         },
       });
     }
@@ -3542,38 +3554,48 @@ export const serveCommand = new Command()
         lockfileHash: () =>
           computeFileContentHashIfExists(extensionLockfilePath),
         baselineLockfileHash: bootLockfileHash,
-        extensionReloader: async () => {
-          // the shared options exist once serve is listening; a poll before
-          // then reloads extensions only
-          const result = await performServeReload(
-            resolvedRepoDir,
-            extensionLockfilePath,
-            sharedServeReloadOptions?.({ trigger: "poll" }) ?? {
-              extensionDiscoverer,
-              workflowReloader: reloadExtensionWorkflows,
-              trustedCollectivesUpdater,
-            },
-          );
-          if (result.success && result.reloadedCount > 0) {
-            logger.info(
-              "Config poller: reloaded {count} extension type(s)",
-              { count: result.reloadedCount },
+        extensionReloader: createManagedConfigExtensionReloader({
+          // a follower cannot be reached by extension install --server, which
+          // lands on the leader
+          restore: (signal) =>
+            restorePinned({
+              signal,
+              logFailures: false,
+              remedy: POLLER_RESTORE_REMEDY,
+            }),
+          reload: async () => {
+            // the shared options exist once serve is listening; a poll before
+            // then reloads extensions only
+            const result = await performServeReload(
+              resolvedRepoDir,
+              extensionLockfilePath,
+              sharedServeReloadOptions?.({ trigger: "poll" }) ?? {
+                extensionDiscoverer,
+                workflowReloader: reloadExtensionWorkflows,
+                trustedCollectivesUpdater,
+              },
             );
-          }
-          const status = serveReloadStatus(result);
-          // A successful reload's errors are soft (one discoverer failed)
-          // and logged here. A failed reload's go to the poller, which
-          // warns only on its first and last attempt.
-          if (status === "ok") {
-            for (const err of result.errors) {
-              logger.warn`Config poller extension reload: ${err}`;
+            if (result.success && result.reloadedCount > 0) {
+              logger.info(
+                "Config poller: reloaded {count} extension type(s)",
+                { count: result.reloadedCount },
+              );
             }
-          }
-          return {
-            status,
-            errors: status === "failed" ? result.errors : [],
-          };
-        },
+            const status = serveReloadStatus(result);
+            // A successful reload's errors are soft (one discoverer failed)
+            // and logged here. A failed reload's go to the poller, which
+            // warns only on its first and last attempt.
+            if (status === "ok") {
+              for (const err of result.errors) {
+                logger.warn`Config poller extension reload: ${err}`;
+              }
+            }
+            return {
+              status,
+              errors: status === "failed" ? result.errors : [],
+            };
+          },
+        }),
         namespace: serveNamespace,
       });
       configPoller.start();

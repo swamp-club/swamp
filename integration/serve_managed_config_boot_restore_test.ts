@@ -30,7 +30,7 @@ import { plantV3WriterLease } from "../src/infrastructure/datastore_v3/v3_writer
 import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
 import {
   createPinnedExtensionInstaller,
-  restoreAbsentPinnedExtensions,
+  restorePinnedExtensions,
 } from "../src/cli/managed_config_sync.ts";
 import { enumeratePulledExtensionDirs } from "../src/libswamp/extensions/enumerate_pulled.ts";
 import { type RowRepos, runCli, UNSET_ENV } from "./usecase_sync_fixtures.ts";
@@ -133,13 +133,13 @@ async function bootSecondCheckout(
   );
   return {
     lockfilePath,
-    restore: () =>
-      restoreAbsentPinnedExtensions({
+    restore: async () =>
+      (await restorePinnedExtensions({
         repoDir: repos.repoB,
         lockfilePath,
         localLockfilePath: undefined,
         install: createPinnedExtensionInstaller(repos.repoB, lockfilePath),
-      }),
+      })).tried,
   };
 }
 
@@ -294,10 +294,10 @@ Deno.test({
             () => reject(request.signal.reason),
           );
         });
-      const { result: tried } = await withMockedFetch(
+      const { result: { tried } } = await withMockedFetch(
         blackhole,
         () =>
-          restoreAbsentPinnedExtensions({
+          restorePinnedExtensions({
             repoDir: repos.repoB,
             lockfilePath,
             localLockfilePath: undefined,
@@ -353,10 +353,10 @@ Deno.test({
         return await registry(request);
       };
 
-      const { result: tried } = await withMockedFetch(
+      const { result: { tried } } = await withMockedFetch(
         slow,
         () =>
-          restoreAbsentPinnedExtensions({
+          restorePinnedExtensions({
             repoDir: repos.repoB,
             lockfilePath,
             localLockfilePath: undefined,
@@ -405,10 +405,10 @@ Deno.test({
         return await registry(request);
       };
 
-      const { result: tried } = await withMockedFetch(
+      const { result: { tried } } = await withMockedFetch(
         slowArchive,
         () =>
-          restoreAbsentPinnedExtensions({
+          restorePinnedExtensions({
             repoDir: repos.repoB,
             lockfilePath,
             localLockfilePath: undefined,
