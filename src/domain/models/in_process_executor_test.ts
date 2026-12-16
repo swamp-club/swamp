@@ -49,6 +49,7 @@ import type {
   MethodContext,
   MethodDefinition,
   ModelDefinition,
+  RunModelResult,
   WorkflowGateApproveOptions,
   WorkflowGateRejectOptions,
   WorkflowGateResult,
@@ -1439,4 +1440,96 @@ Deno.test("InProcessExecutor: a method's file writer keeps the content reference
     "test",
   ).execute(createMockRequest());
   assertEquals(stamps, true);
+});
+
+Deno.test("InProcessExecutor: a caller ends only after the runModel calls it did not await, including one they start", async () => {
+  const events: string[] = [];
+  let releaseFirst!: () => void;
+  let bodyReturned!: () => void;
+  const returned = new Promise<void>((resolve) => bodyReturned = resolve);
+  let calls = 0;
+  const modelInvocationService = {
+    invoke: (): Promise<RunModelResult> => {
+      calls++;
+      if (calls === 1) {
+        return new Promise((resolve) => {
+          releaseFirst = () => {
+            events.push("first settled");
+            resolve({ ok: true, resources: [] });
+          };
+        });
+      }
+      events.push("second settled");
+      return Promise.reject(new Error("second failed"));
+    },
+  };
+  const executor: MethodExecutor = {
+    execute: (_definition, _method, context) => {
+      void context.runModel!({ definition: "child", method: "test" }).then(
+        () => {
+          void context.runModel!({ definition: "child", method: "test" });
+        },
+      );
+      events.push("body returned");
+      bodyReturned();
+      return Promise.resolve({});
+    },
+  };
+
+  const executed = new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    testModelDef,
+    createMockContext(),
+    "test",
+    modelInvocationService,
+  ).execute(createMockRequest()).then((result) => {
+    events.push("executed");
+    return result;
+  });
+  await returned;
+  // the mocks do no I/O, so an executor that did not wait ends within these turns
+  for (let turn = 0; turn < 200; turn++) await Promise.resolve();
+  events.push("released");
+  releaseFirst();
+
+  assertEquals((await executed).status, "success");
+  assertEquals(events, [
+    "body returned",
+    "released",
+    "first settled",
+    "second settled",
+    "executed",
+  ]);
+});
+
+Deno.test("InProcessExecutor: a runModel call made after the caller ended is refused", async () => {
+  let invoked = 0;
+  let runModel: MethodContext["runModel"];
+  const executor: MethodExecutor = {
+    execute: (_definition, _method, context) => {
+      runModel = context.runModel;
+      return Promise.resolve({});
+    },
+  };
+
+  await new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    testModelDef,
+    createMockContext(),
+    "test",
+    {
+      invoke: () => {
+        invoked++;
+        return Promise.resolve({ ok: true as const, resources: [] });
+      },
+    },
+  ).execute(createMockRequest());
+  const late = await runModel!({ definition: "child", method: "test" });
+
+  assertEquals(late.ok, false);
+  assertEquals(invoked, 0);
 });

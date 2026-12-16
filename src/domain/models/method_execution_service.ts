@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { StepWithdrawnError } from "../remote/remote_dispatch.ts";
+import { cancelCause } from "./cancel_cause.ts";
 import { basename } from "@std/path";
 import type { z } from "zod";
 import {
@@ -2463,13 +2464,18 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
       // as parentOutputId for nested runModel() invocations.
       let output: ModelOutput | undefined;
       if (context.outputRepository) {
-        const provenance = context._invocationProvenance
+        const nested = context._invocationProvenance;
+        const provenance = nested
           ? {
             definitionHash,
             modelVersion: modelDef.version,
-            triggeredBy: context._invocationProvenance.triggeredBy,
-            parentOutputId: context._invocationProvenance.parentOutputId,
-            callerExtension: context._invocationProvenance.callerExtension,
+            triggeredBy: nested.triggeredBy,
+            parentOutputId: nested.parentOutputId,
+            callerExtension: nested.callerExtension,
+            workflowId: nested.workflowId,
+            workflowRunId: nested.workflowRunId,
+            stepName: nested.stepName,
+            initiatedBy: nested.initiatedBy,
             bundleFingerprint: modelDef.sourceFingerprint,
           }
           : {
@@ -2484,6 +2490,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           status: "running",
           provenance,
         });
+        context._registerNestedRun?.(output.id);
         context._currentOutputId = output.id;
         await context.outputRepository.save(modelDef.type, methodName, output);
       }
@@ -2646,6 +2653,8 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           // a step a planned restart withdrew never ran, so nothing failed
           if (error instanceof StepWithdrawnError) {
             output.markCancelled(error.message);
+          } else if (context.signal.aborted) {
+            output.markCancelled(cancelCause(context.signal) ?? "aborted");
           } else {
             // the record holds the error with every delivered value and, in a
             // typed run, every sentinel, masked

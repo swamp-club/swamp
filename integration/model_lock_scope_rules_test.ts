@@ -27,6 +27,7 @@ import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import {
   assertPinnedSet,
+  callArguments,
   isCommentLine,
   productionSourceFiles,
   repoRelative,
@@ -245,6 +246,49 @@ Deno.test("every site that starts a method run hands its nested runs a target lo
       "target is locked, then add the file to NESTED_RUN_LOCKED.",
   );
   assertEquals(unlocked, [], "these sites must pass nestedRunLock");
+});
+
+/** a site without outputRepository or runTracker leaves nested runs unrecorded or untracked, and nothing fails */
+const NESTED_RUN_RECORDED = [
+  "src/domain/workflows/execution_service.ts",
+  "src/libswamp/models/run.ts",
+];
+
+Deno.test("every site that builds a ModelInvocationService hands nested runs an output repository and a run tracker", async () => {
+  const sites: string[] = [];
+  const unrecorded: string[] = [];
+  for await (const filePath of productionSourceFiles(SRC_DIR)) {
+    const source = await Deno.readTextFile(filePath);
+    const call = /\bnew ModelInvocationService\s*\(/.exec(source);
+    if (call === null) continue;
+    const site = repoRelative(filePath);
+    sites.push(site);
+    const [deps = ""] = callArguments(source, call.index + call[0].length);
+    const declared = source.lastIndexOf("const commonDeps", call.index);
+    // commonDeps is written inline or, as shorthand, declared just above the call
+    const commonDeps = /\bcommonDeps\s*:/.test(deps)
+      ? deps
+      : declared === -1
+      ? ""
+      : source.slice(declared, call.index);
+    const recorded = /\boutputRepository\s*:/.test(commonDeps) &&
+      /\brunTracker\s*:/.test(deps);
+    if (!recorded) unrecorded.push(site);
+  }
+
+  assertPinnedSet(
+    sites.sort(),
+    [...NESTED_RUN_RECORDED].sort(),
+    "files that build a ModelInvocationService",
+    "Pass outputRepository in its commonDeps and a runTracker so each " +
+      "context.runModel run saves its record under a tracker row of its own, " +
+      "then add the file to NESTED_RUN_RECORDED.",
+  );
+  assertEquals(
+    unrecorded,
+    [],
+    "these sites must pass outputRepository in commonDeps and a runTracker",
+  );
 });
 
 function replacesDenoCommand(source: string): boolean {

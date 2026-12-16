@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { getLogger } from "@logtape/logtape";
+import { hostname } from "node:os";
 import { Definition } from "../definitions/definition.ts";
 import type {
   DataHandle,
@@ -45,6 +46,9 @@ import { modelRegistry } from "./model.ts";
 import { resolveModelType } from "../extensions/extension_auto_resolver.ts";
 import { getAutoResolver } from "../extensions/auto_resolver_context.ts";
 import { buildMethodContext } from "./method_context.ts";
+import { ActiveRun } from "./active_run.ts";
+import { cancelCause } from "./cancel_cause.ts";
+import type { RunTrackerRepository } from "./run_tracker_repository.ts";
 import type { CommonMethodContextDeps } from "./method_context.ts";
 import { getObjectShape, isRecordSchema } from "./zod_type_coercion.ts";
 import {
@@ -133,6 +137,16 @@ export interface ModelInvocationServiceDeps {
   nestedRunLock?: NestedRunLock;
   lockHolderMarker?: Pick<LockHolderMarker, "holdsModel" | "runHolding">;
   commonDeps: CommonMethodContextDeps;
+  /**
+   * gives each nested run a tracker row of its own, so the cleanup of a dead
+   * process settles a nested record as it does any other run
+   */
+  runTracker?: Pick<
+    RunTrackerRepository,
+    "register" | "heartbeat" | "complete"
+  >;
+  /** the serve instance driving the caller, carried on its nested runs' rows */
+  instanceId?: string;
   evaluationService: Pick<
     ExpressionEvaluationService,
     | "hasDefinitionExpressions"
@@ -190,6 +204,15 @@ function failureOf(error: unknown): RunModelResult {
       stack: error instanceof Error ? error.stack : undefined,
     },
   };
+}
+
+/** source marks the caller's step output, which a nested run's data is not */
+function nestedTagOverrides(
+  callerTags: Readonly<Record<string, string>> | undefined,
+): Record<string, string> | undefined {
+  if (callerTags === undefined) return undefined;
+  const { source: _source, ...inherited } = callerTags;
+  return inherited;
 }
 
 function ancestorKey(modelType: string, method: string): string {
@@ -476,8 +499,12 @@ export class ModelInvocationService {
       ? callerContext.signal
       : AbortSignal.any([callerContext.signal, lock.leaseLost]);
 
+    const inheritedTagOverrides = nestedTagOverrides(
+      callerContext.tagOverrides,
+    );
+
     // built inside the run so nothing can throw between the lock and its flush
-    const run = () => {
+    const run = async () => {
       const childContext = buildMethodContext(
         // buildMethodContext takes the redactor only from the common deps.
         { ...this.#deps.commonDeps, redactor },
@@ -504,6 +531,8 @@ export class ModelInvocationService {
           extensionFilesRoot: modelDef.extensionFilesRoot,
           // The nested run's own vault values; the caller's bag is never passed.
           vaultSecrets: secretBag,
+          runtimeTags: callerContext.runtimeTags,
+          tagOverrides: inheritedTagOverrides,
         },
       );
       childContext._invocationTracking = childTracking;
@@ -513,19 +542,43 @@ export class ModelInvocationService {
         triggeredBy: "model",
         parentOutputId: callerContext._currentOutputId,
         callerExtension: callerModelDef?.extensionName,
+        initiatedBy: inheritedTagOverrides?.initiatedBy,
+        workflowId: inheritedTagOverrides?.workflowId,
+        workflowRunId: inheritedTagOverrides?.workflowRunId,
+        stepName: inheritedTagOverrides?.step,
       };
 
-      return this.#deps.executionService.executeWorkflow(
-        childDefinition,
-        modelDef,
+      const row = this.#trackNestedRun(childContext, {
+        modelType: modelDef.type.normalized,
+        definitionId: childDefinition.id,
         methodName,
-        childContext,
-        {
-          secretLoader: this.#deps.evaluationService.secretLoader(redactor),
-          unreadReferences: sensitiveValues,
-          argumentProvenance,
-        },
-      );
+        initiatedBy: inheritedTagOverrides?.initiatedBy,
+      });
+      let result: Awaited<
+        ReturnType<MethodExecutionService["executeWorkflow"]>
+      >;
+      try {
+        result = await this.#deps.executionService.executeWorkflow(
+          childDefinition,
+          modelDef,
+          methodName,
+          childContext,
+          {
+            secretLoader: this.#deps.evaluationService.secretLoader(redactor),
+            unreadReferences: sensitiveValues,
+            argumentProvenance,
+          },
+        );
+      } catch (error) {
+        if (signal.aborted) {
+          row.complete("cancelled", cancelCause(signal));
+        } else {
+          row.complete("failed");
+        }
+        throw error;
+      }
+      row.complete("completed");
+      return result;
     };
     if (lock === undefined) {
       try {
@@ -562,6 +615,59 @@ export class ModelInvocationService {
       });
     }
     return outcome;
+  }
+
+  #trackNestedRun(
+    childContext: MethodContext,
+    run: {
+      modelType: string;
+      definitionId: string;
+      methodName: string;
+      initiatedBy?: string;
+    },
+  ): {
+    complete(
+      status: "completed" | "failed" | "cancelled",
+      reason?: string,
+    ): void;
+  } {
+    const tracker = this.#deps.runTracker;
+    let rowId: string | undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    if (tracker !== undefined) {
+      childContext._registerNestedRun = (outputId) => {
+        tracker.register(ActiveRun.createModelMethodRun({
+          ...run,
+          id: outputId,
+          pid: Deno.pid,
+          hostname: hostname(),
+          instanceId: this.#deps.instanceId,
+        }));
+        rowId = outputId;
+        heartbeat = setInterval(() => {
+          try {
+            tracker.heartbeat(outputId);
+          } catch {
+            // a missed heartbeat is not fatal
+          }
+        }, 30_000);
+      };
+    }
+    return {
+      complete(status, reason) {
+        clearInterval(heartbeat);
+        if (tracker === undefined || rowId === undefined) return;
+        // the run's own outcome stands; a row left running is settled once its process is gone
+        try {
+          tracker.complete(rowId, status, reason);
+        } catch (error) {
+          logger.warn("Could not complete nested run {runId}: {error}", {
+            runId: rowId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      },
+    };
   }
 
   /**

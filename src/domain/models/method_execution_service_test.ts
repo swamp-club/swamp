@@ -4507,6 +4507,45 @@ Deno.test(
 );
 
 Deno.test(
+  "executeWorkflow: a nested record carries the caller's workflow context, its tracker row registered before the record is first saved",
+  async () => {
+    const service = new DefaultMethodExecutionService();
+    const model = createTestModel({});
+    const definition = Definition.create({
+      name: "test-nested-provenance-model",
+      globalArguments: { value: "test" },
+    });
+
+    const { repo, saved } = createMockOutputRepo();
+    const { context } = createTestContext({
+      modelType: model.type,
+      outputRepository: repo,
+      _invocationProvenance: {
+        triggeredBy: "model",
+        parentOutputId: "aaaaaaaa-bbbb-4ccc-9ddd-eeeeeeeeeeee",
+        initiatedBy: "user:alice",
+        workflowId: "wf-1",
+        workflowRunId: "run-1",
+        stepName: "audit",
+      },
+    });
+    const registered: Array<{ id: string; savesBefore: number }> = [];
+    context._registerNestedRun = (id) =>
+      void registered.push({ id, savesBefore: saved.length });
+
+    await service.executeWorkflow(definition, model, "start", context);
+
+    const lastSave = saved[saved.length - 1];
+    assertEquals(lastSave.output.status, "succeeded");
+    assertEquals(registered, [{ id: lastSave.output.id, savesBefore: 0 }]);
+    assertEquals(lastSave.output.provenance.initiatedBy, "user:alice");
+    assertEquals(lastSave.output.provenance.workflowId, "wf-1");
+    assertEquals(lastSave.output.provenance.workflowRunId, "run-1");
+    assertEquals(lastSave.output.provenance.stepName, "audit");
+  },
+);
+
+Deno.test(
   "executeWorkflow: sets _currentOutputId on context before execution",
   async () => {
     const service = new DefaultMethodExecutionService();
@@ -9795,3 +9834,35 @@ Deno.test("executeWorkflow: a lost transition is refused whatever adopt does, an
     assertEquals(versions("_lifecycle"), []);
   }
 });
+
+Deno.test(
+  "executeWorkflow: a nested run stopped by its signal saves its record cancelled, with the cause",
+  async () => {
+    const service = new DefaultMethodExecutionService();
+    const controller = new AbortController();
+    const model = createTestModel({
+      executeImpl: () => {
+        controller.abort(new Error("stopped by test"));
+        return Promise.reject(new DOMException("aborted", "AbortError"));
+      },
+    });
+    const definition = Definition.create({
+      name: "test-nested-cancel-model",
+      globalArguments: { value: "test" },
+    });
+    const { repo, saved } = createMockOutputRepo();
+    const { context } = createTestContext({
+      modelType: model.type,
+      outputRepository: repo,
+      signal: controller.signal,
+      _invocationProvenance: { triggeredBy: "model" },
+    });
+
+    await assertRejects(() =>
+      service.executeWorkflow(definition, model, "start", context)
+    );
+
+    const lastSave = saved[saved.length - 1];
+    assertEquals(lastSave.output.status, "cancelled");
+  },
+);

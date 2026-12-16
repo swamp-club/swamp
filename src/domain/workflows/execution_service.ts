@@ -1840,16 +1840,22 @@ export class DefaultStepExecutor implements StepExecutor {
       const { ModelInvocationService } = await import(
         "../models/model_invocation_service.ts"
       );
+      // nested runs save their own record; the step context gets no
+      // outputRepository because the step path already saves its record, and
+      // nested rows carry the serve instance driving this workflow run
       executionService.modelInvocationService = new ModelInvocationService({
         executionService,
         nestedRunLock: this.stepLockHook,
         commonDeps: {
           dataRepository: unifiedDataRepo,
           definitionRepository: definitionRepo,
+          outputRepository: outputRepo,
           vaultService,
           dataQueryService,
           createCelEnvironment: createExtensionCelEnvironment,
         },
+        runTracker: allDeps.runTracker,
+        instanceId: ctx.workflowRun?.instanceId,
         evaluationService: invocationEvaluator,
         repoDir: ctx.repoDir,
       });
@@ -2870,6 +2876,7 @@ export class DefaultStepExecutor implements StepExecutor {
             argumentProvenance: runtime.provenance,
             resolvedPlacement,
             clearedPlacement,
+            outputId: output.id,
           });
         const result = heldLockIds === undefined
           ? await invoke()
@@ -3039,6 +3046,7 @@ export class DefaultStepExecutor implements StepExecutor {
       affinityKey?: string;
     };
     clearedPlacement: readonly string[];
+    outputId: string;
   }): Promise<MethodResult> {
     const {
       task,
@@ -3058,6 +3066,7 @@ export class DefaultStepExecutor implements StepExecutor {
       argumentProvenance,
       resolvedPlacement,
       clearedPlacement,
+      outputId,
     } = args;
 
     runLogger.debug("Executing method {method}", { method: task.methodName });
@@ -3190,6 +3199,7 @@ export class DefaultStepExecutor implements StepExecutor {
           },
           methodName: task.methodName,
           logger: runLogger,
+          outputId,
           tagOverrides: workflowTagOverrides,
           runtimeTags: ctx.runtimeTags,
           dataOutputOverrides: mergeDataOutputOverrides(

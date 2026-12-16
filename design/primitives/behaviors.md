@@ -633,9 +633,30 @@ returns `{ ok: false }` with a hint to install it and declare it.
 **Remote execution:** `context.runModel()` is not available on remote workers.
 Behaviors that need it should run locally or use a workflow for orchestration.
 
-**Output lineage:** Nested invocations produce `ModelOutput` records with
-`triggeredBy: "model"`, a `parentOutputId` pointing to the caller's output, and
-`callerExtension` for provenance tracking.
+**Output lineage:** A nested invocation that starts saves a `ModelOutput` record
+for its target with `triggeredBy: "model"`, a `parentOutputId` pointing to the
+caller's output, and `callerExtension` for provenance tracking; a call refused
+before the run starts (an unknown target, a failed expression, a lock timeout, a
+depth or cycle limit) saves none. The record and the target's data carry the
+caller's `initiatedBy` and, under a workflow step, its workflow, run, job and
+step, so nested data is found with the run that produced it. They do not carry
+the step's `source` tag: nested data is not the step's own output. The caller's
+runtime tags and the workflow's own tags pass down with them, and nested data
+with a `workflow` or `job` lifetime expires with the caller's run. A caller's
+run ends only after every nested run it started has ended, awaited or not, so a
+nested run never outlives its caller; a `runModel` call made after the caller
+ended is refused. Each nested run that saves a record also has a tracker row of
+its own, under the process it runs in, completed with how it ended: when that
+process dies, the orphaned-run cleanup (`run doctor --fix`, a cancel, serve's
+boot) settles the nested record from its own row as it does any other method
+run, whatever became of its caller's row, and `run doctor` counts it. A `model
+cancel` that picks a nested run's row stops the process it runs in, so its
+caller, and any workflow run that process drives, stops with it; the command
+names each run it stops alongside (`alsoStopped` in JSON). Cancelling a run
+whose process is already dead also cancels every method run that process left
+running, its nested runs among them (`alsoCancelled`); one whose behavior lock
+another process holds, one whose record cannot be saved, and the process's
+workflow runs are named as left for `run doctor --fix` (`alsoLeft`).
 
 ### Execution Identity
 

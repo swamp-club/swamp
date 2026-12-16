@@ -181,6 +181,21 @@ Deno.test("buildMethodContext: passes through invocation overlay fields", () => 
   assertEquals(ctx.unresolvedMethodArgs, { arg: "sentinel" });
 });
 
+Deno.test("buildMethodContext: outputId becomes the context's current output id", () => {
+  const ctx = buildMethodContext(makeCommon(), {
+    ...makeInvocation(),
+    outputId: "output-1",
+  });
+
+  assertEquals(ctx._currentOutputId, "output-1");
+});
+
+Deno.test("buildMethodContext: no outputId leaves no current output id key", () => {
+  const ctx = buildMethodContext(makeCommon(), makeInvocation());
+
+  assertEquals("_currentOutputId" in ctx, false);
+});
+
 Deno.test("buildMethodContext: queryData is not populated by the factory", () => {
   // queryData is derived at the executor boundary from dataQueryService.
   // Factory output has no queryData of its own — the field is left

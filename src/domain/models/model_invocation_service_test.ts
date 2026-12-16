@@ -37,6 +37,8 @@ import type {
   MethodExecutionService,
 } from "./method_execution_service.ts";
 import type { CommonMethodContextDeps } from "./method_context.ts";
+import type { ActiveRun } from "./active_run.ts";
+import type { RunTrackerRepository } from "./run_tracker_repository.ts";
 import {
   ModelInvocationService,
   type ModelInvocationServiceDeps,
@@ -421,6 +423,95 @@ Deno.test("ModelInvocationService: parentOutputId is undefined when caller has n
   assertEquals(capturedContext?._invocationProvenance?.triggeredBy, "model");
   assertEquals(
     capturedContext?._invocationProvenance?.parentOutputId,
+    undefined,
+  );
+});
+
+Deno.test("ModelInvocationService: the child inherits the caller's run tags and workflow context, but not source", async () => {
+  let capturedContext: MethodContext | undefined;
+
+  const targetDef = Definition.create({
+    name: "target-def-3",
+    type: "test/provenance-target",
+    globalArguments: {},
+  });
+
+  const svc = makeProvenanceSvc({
+    captureContext: (ctx) => {
+      capturedContext = ctx;
+    },
+    targetDefName: "target-def-3",
+    targetDef,
+  });
+
+  const callerCtx = makeStubContext({
+    _currentOutputId: "parent-output-456",
+    runtimeTags: { env: "prod" },
+    tagOverrides: {
+      team: "infra",
+      source: "step-output",
+      workflow: "deploy",
+      workflowId: "wf-1",
+      workflowRunId: "run-1",
+      job: "main",
+      step: "audit",
+      initiatedBy: "user:alice",
+    },
+  });
+  const result = await svc.invoke(
+    { definition: "target-def-3", method: "greet" },
+    callerCtx,
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(capturedContext?.runtimeTags, { env: "prod" });
+  assertEquals(capturedContext?.tagOverrides, {
+    team: "infra",
+    workflow: "deploy",
+    workflowId: "wf-1",
+    workflowRunId: "run-1",
+    job: "main",
+    step: "audit",
+    initiatedBy: "user:alice",
+  });
+  assertEquals(capturedContext?._invocationProvenance, {
+    triggeredBy: "model",
+    parentOutputId: "parent-output-456",
+    callerExtension: undefined,
+    initiatedBy: "user:alice",
+    workflowId: "wf-1",
+    workflowRunId: "run-1",
+    stepName: "audit",
+  });
+});
+
+Deno.test("ModelInvocationService: a caller with no tag overrides gives the child none", async () => {
+  let capturedContext: MethodContext | undefined;
+
+  const targetDef = Definition.create({
+    name: "target-def-4",
+    type: "test/provenance-target",
+    globalArguments: {},
+  });
+
+  const svc = makeProvenanceSvc({
+    captureContext: (ctx) => {
+      capturedContext = ctx;
+    },
+    targetDefName: "target-def-4",
+    targetDef,
+  });
+
+  const result = await svc.invoke(
+    { definition: "target-def-4", method: "greet" },
+    makeStubContext(),
+  );
+
+  assertEquals(result.ok, true);
+  assertEquals(capturedContext?.tagOverrides, undefined);
+  assertEquals(capturedContext?._invocationProvenance?.initiatedBy, undefined);
+  assertEquals(
+    capturedContext?._invocationProvenance?.workflowRunId,
     undefined,
   );
 });
@@ -2103,4 +2194,137 @@ Deno.test("ModelInvocationService: a failed nested run whose handles carry no me
   assertStringIncludes(errorOf(result), "extension threw");
   assertEquals(h.events, ["lock lock-a", "run lock-a.m1", "flush lock-a"]);
   assertEquals(h.flushed.map((w) => w.map((v) => v.dataName)), [["n"]]);
+});
+
+function trackedRunSvc(
+  tracker: Pick<RunTrackerRepository, "register" | "heartbeat" | "complete">,
+  body: (ctx: MethodContext) => Promise<void>,
+) {
+  const targetDef = Definition.create({
+    name: "tracked-target",
+    type: "test/provenance-target",
+    globalArguments: {},
+  });
+  return new ModelInvocationService({
+    executionService: {
+      execute: () => Promise.resolve({ dataHandles: [] }),
+      executeWorkflow: async (_def, _modelDef, _method, ctx) => {
+        await body(ctx);
+        return { dataHandles: [] };
+      },
+    },
+    commonDeps: {
+      dataRepository: {
+        findAllForModel: () => Promise.resolve([]),
+        getContent: () => Promise.resolve(null),
+      },
+      definitionRepository: {
+        findByNameGlobal: (name: string) =>
+          Promise.resolve(
+            name === "tracked-target"
+              ? { definition: targetDef, type: PROVENANCE_TARGET_TYPE }
+              : null,
+          ),
+        findById: () => Promise.resolve(null),
+      },
+      createCelEnvironment: () =>
+        ({}) as ReturnType<MethodContext["createCelEnvironment"]>,
+    } as unknown as CommonMethodContextDeps,
+    runTracker: tracker,
+    instanceId: "serve-1",
+    evaluationService: passthroughEvaluator,
+    repoDir: "/tmp/test-repo",
+  });
+}
+
+Deno.test("ModelInvocationService: a nested run's record gets a tracker row of its own, completed with how the run ended", async () => {
+  const cases: Array<{
+    name: string;
+    body: (ctx: MethodContext) => Promise<void>;
+    abort?: boolean;
+    completed: Array<[string, string, string | undefined]>;
+  }> = [
+    {
+      name: "succeeded",
+      body: (ctx) => Promise.resolve(ctx._registerNestedRun?.("out-1")),
+      completed: [["out-1", "completed", undefined]],
+    },
+    {
+      name: "failed",
+      body: (ctx) => {
+        ctx._registerNestedRun?.("out-2");
+        return Promise.reject(new Error("check failed"));
+      },
+      completed: [["out-2", "failed", undefined]],
+    },
+    {
+      name: "cancelled",
+      abort: true,
+      body: (ctx) => {
+        ctx._registerNestedRun?.("out-3");
+        return Promise.reject(new DOMException("aborted", "AbortError"));
+      },
+      completed: [["out-3", "cancelled", "stopped by test"]],
+    },
+    {
+      name: "refused before any record",
+      body: () => Promise.reject(new Error("no record")),
+      completed: [],
+    },
+  ];
+  for (const { name, body, abort, completed } of cases) {
+    const registered: ActiveRun[] = [];
+    const completions: Array<[string, string, string | undefined]> = [];
+    const svc = trackedRunSvc({
+      register: (run) => void registered.push(run),
+      heartbeat: () => {},
+      complete: (id, status, reason) =>
+        void completions.push([id, status, reason]),
+    }, body);
+    const controller = new AbortController();
+    if (abort) controller.abort(new Error("stopped by test"));
+
+    await svc.invoke(
+      { definition: "tracked-target", method: "greet" },
+      makeStubContext({ signal: controller.signal }),
+    );
+
+    assertEquals(completions, completed, name);
+    assertEquals(
+      registered.map((run) => ({
+        id: run.id,
+        runKind: run.runKind,
+        modelType: run.modelType,
+        methodName: run.methodName,
+        pid: run.pid,
+        instanceId: run.instanceId,
+      })),
+      completed.map(([id]) => ({
+        id,
+        runKind: "model_method" as const,
+        modelType: PROVENANCE_TARGET_TYPE.normalized,
+        methodName: "greet",
+        pid: Deno.pid,
+        instanceId: "serve-1",
+      })),
+      name,
+    );
+  }
+});
+
+Deno.test("ModelInvocationService: a tracker that cannot complete the row leaves the nested run's outcome as it was", async () => {
+  const svc = trackedRunSvc({
+    register: () => {},
+    heartbeat: () => {},
+    complete: () => {
+      throw new Error("database is locked");
+    },
+  }, (ctx) => Promise.resolve(ctx._registerNestedRun?.("out-4")));
+
+  const result = await svc.invoke(
+    { definition: "tracked-target", method: "greet" },
+    makeStubContext(),
+  );
+
+  assertEquals(result.ok, true);
 });
