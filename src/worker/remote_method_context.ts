@@ -53,11 +53,11 @@ import {
   createResourceReader,
   STAMP_CONTENT_REF,
 } from "../domain/models/data_writer.ts";
+import { wrapLoggerWithOutput } from "../domain/models/in_process_executor.ts";
 import {
   logSpecCollisionWarning,
-  wrapLoggerWithOutput,
-} from "../domain/models/in_process_executor.ts";
-import { specCollisionsForPredicate } from "../domain/data/spec_collision.ts";
+  specCollisionsForPredicate,
+} from "../domain/data/spec_collision.ts";
 import { SecretRedactor } from "../domain/secrets/mod.ts";
 import { VaultSecretBag } from "../domain/vaults/vault_secret_bag.ts";
 import { createExtensionCelEnvironment } from "../infrastructure/cel/cel_evaluator.ts";

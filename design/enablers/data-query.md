@@ -123,8 +123,11 @@ libswamp turns them into one `warnings` entry, which `swamp data query` logs to
 stderr and puts in `--json` output, and serve's `data.query` carries in its
 reply. An extension's `context.queryData` logs it on the method's logger; a
 worker checks its whole data-plane result itself, since serve refuses a
-worker's `select`. A sorted or cursor-paged query is checked one page at a
-time, and the CEL `data.*` functions and the interactive TUI do not check.
+worker's `select`. During a workflow run with an ephemeral store,
+`CompositeDataQueryService` checks the merged records; a `select` there keeps
+each store's own collisions, since projections cannot be merged. A sorted or
+cursor-paged query is checked one page at a time, and the CEL `data.*`
+functions and the interactive TUI do not check.
 
 The remaining read subcommands are shortcuts:
 

@@ -877,8 +877,6 @@ Deno.test("createDataQueryRenderer: a string row longer than V8 can enumerate pr
   assertEquals(text.length, flat.length + log.length + 1);
 });
 
-// noColor: true selects LogTape's text formatter, so a captured record is
-// one pre-rendered string.
 await initializeLogging({ noColor: true });
 
 async function captureLog(fn: () => unknown): Promise<string> {

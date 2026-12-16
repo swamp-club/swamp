@@ -626,11 +626,8 @@ function isNameListMembership(node: ASTNode): boolean {
     );
 }
 
-/**
- * true when every match must carry one of the named data names and nothing
- * pins the spec; a history read is excluded, since one item's versions may
- * differ in spec without any ambiguity
- */
+// any spec reference opts out; a history read is excluded, since one item's
+// versions may differ in spec without any ambiguity
 export function predicateConstrainsName(ast: ASTNode): boolean {
   const roots = collectRootIdentifiers(ast);
   if (

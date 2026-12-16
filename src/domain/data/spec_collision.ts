@@ -18,6 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { Environment } from "cel-js";
+import type { Logger } from "@logtape/logtape";
+import { escapeLogTemplate } from "../../infrastructure/logging/logger.ts";
 import { celString } from "./data_query_command.ts";
 import { type ASTNode, predicateConstrainsName } from "./query_predicate.ts";
 
@@ -83,6 +85,29 @@ export function formatSpecCollisionWarning(
     "predicate to read one spec.";
 }
 
+export function logSpecCollisionWarning(
+  logger: Logger,
+  collisions: readonly SpecCollision[],
+): void {
+  if (collisions.length === 0) return;
+  logger.warn(escapeLogTemplate(formatSpecCollisionWarning(collisions)));
+}
+
+/** the union of collisions found over separate record sets */
+export function mergeSpecCollisions(
+  ...sets: readonly (readonly SpecCollision[] | undefined)[]
+): SpecCollision[] {
+  return findSpecCollisions(
+    sets.flatMap((collisions) =>
+      (collisions ?? []).flatMap(({ name, specs }) =>
+        specs.flatMap(({ specName, modelNames }) =>
+          modelNames.map((modelName) => ({ name, specName, modelName }))
+        )
+      )
+    ),
+  );
+}
+
 function isCollisionRecord(value: unknown): value is SpecCollisionRecord {
   if (value === null || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
@@ -96,10 +121,7 @@ const predicateEnvironment = new Environment({
   homogeneousAggregateLiterals: false,
 });
 
-/**
- * for a caller holding only the predicate text and records from another
- * process; an unparseable predicate or a malformed record reports nothing
- */
+// an unparseable predicate reports nothing, and malformed records are skipped
 export function specCollisionsForPredicate(
   predicate: string,
   records: readonly unknown[],

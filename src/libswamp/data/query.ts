@@ -101,11 +101,7 @@ export interface DataQueryDeps {
       pageRemedy?: string;
     },
   ): Promise<DataRecord[] | unknown[]>;
-  /**
-   * A query, sorted from after a cursor position when given one, returning the
-   * last row's position and any spec collisions with the results. Without it,
-   * a sorted query is refused and no collision is reported.
-   */
+  /** without it, a sorted query is refused and no spec collision is reported */
   queryPage?(
     predicate: string,
     options: {

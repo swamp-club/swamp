@@ -21,6 +21,7 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import {
   findSpecCollisions,
   formatSpecCollisionWarning,
+  mergeSpecCollisions,
   specCollisionsForPredicate,
 } from "./spec_collision.ts";
 
@@ -121,4 +122,26 @@ Deno.test("specCollisionsForPredicate: skips malformed records and unparseable p
     [],
   );
   assertEquals(specCollisionsForPredicate("name ==", [run, host]), []);
+});
+
+Deno.test("mergeSpecCollisions: unites the specs and instances of each name across sets", () => {
+  assertEquals(
+    mergeSpecCollisions(
+      findSpecCollisions([run, host]),
+      undefined,
+      findSpecCollisions([
+        { ...run, modelName: "workers-c" },
+        { ...host, specName: "log" },
+      ]),
+    ),
+    [{
+      name: "run-1",
+      specs: [
+        { specName: "host", modelNames: ["workers-b"] },
+        { specName: "log", modelNames: ["workers-b"] },
+        { specName: "run", modelNames: ["workers-a", "workers-c"] },
+      ],
+    }],
+  );
+  assertEquals(mergeSpecCollisions(), []);
 });

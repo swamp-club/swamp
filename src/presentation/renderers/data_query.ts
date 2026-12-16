@@ -38,7 +38,10 @@ import {
   writeTextChunks,
 } from "../output/json_stream.ts";
 import { Table } from "@cliffy/table";
-import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
+import {
+  escapeLogTemplate,
+  getSwampLogger,
+} from "../../infrastructure/logging/logger.ts";
 import { bold, dim } from "@std/fmt/colors";
 import {
   escapeControlCharacters,
@@ -389,14 +392,7 @@ export function createDataQueryRenderer(
         );
         const logger = getSwampLogger(["data", "query"]);
         for (const warning of event.data.warnings ?? []) {
-          // braces escaped so a name containing {…} is printed, not read as a
-          // LogTape placeholder
-          logger.warn(
-            escapeControlCharacters(warning).replaceAll("{", "{{").replaceAll(
-              "}",
-              "}}",
-            ),
-          );
+          logger.warn(escapeLogTemplate(escapeControlCharacters(warning)));
         }
         const trailer: string[] = [];
         if (event.data.specNameHint) {

@@ -54,10 +54,7 @@ import {
 import { DataAccessService } from "../data/data_access_service.ts";
 import type { DataQueryService } from "../data/data_query_service.ts";
 import type { DataRecord } from "../data/data_record.ts";
-import {
-  formatSpecCollisionWarning,
-  type SpecCollision,
-} from "../data/spec_collision.ts";
+import { logSpecCollisionWarning } from "../data/spec_collision.ts";
 import {
   type InFlightDataWrites,
   processDataWrites,
@@ -87,20 +84,6 @@ function renderMessageTemplate(
       if (match === "}}") return "}";
       return props ? String(props[key!] ?? "") : match;
     },
-  );
-}
-
-/** braces escaped so a data name containing {…} is printed, not read as a placeholder */
-export function logSpecCollisionWarning(
-  logger: Logger,
-  collisions: readonly SpecCollision[],
-): void {
-  if (collisions.length === 0) return;
-  logger.warn(
-    formatSpecCollisionWarning(collisions).replaceAll("{", "{{").replaceAll(
-      "}",
-      "}}",
-    ),
   );
 }
 
