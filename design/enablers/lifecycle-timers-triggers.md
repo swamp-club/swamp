@@ -191,9 +191,11 @@ failure before the method executed, such as a datastore read that failed, gives
 its claim back and is tried again after `LIFECYCLE_TIMER_SETUP_RETRY_DELAYS_MS`
 (one minute, then two), each attempt audited as a failed firing. After the last
 attempt it keeps its claim, a failed firing a person repairs with `behavior
-lifecycle set`. The service authorizes a firing before it claims it, so a refused firing
-holds no claim once its grant changes. The leader reaps a claim only once it is
-past the fire-claim TTL and the index has read a newer record for its behavior.
+lifecycle set`. The wait runs from when the attempt failed, so a slow setup
+does not use it up. The service authorizes a firing before it claims it, so a
+refused firing holds no claim once its grant changes. The leader reaps a claim
+only once it is past the fire-claim TTL and the index has read a newer record
+for its behavior.
 A behavior the index does not know, or could not read, keeps its claim. The
 fire-record reaper lists only `fire-records/`, so it never touches a timer
 claim.

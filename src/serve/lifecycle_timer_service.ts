@@ -246,7 +246,7 @@ export class LifecycleTimerService {
       return;
     }
     const retryAfter = outcome.kind === "failed" && outcome.beforeExecuting
-      ? this.#nextSetupRetry(key, now)
+      ? this.#nextSetupRetry(key, this.deps.now())
       : undefined;
     if (retryAfter !== undefined) {
       logger

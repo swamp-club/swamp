@@ -366,6 +366,40 @@ Deno.test("LifecycleTimerService: a firing that failed before executing gives it
   );
 });
 
+Deno.test("LifecycleTimerService: a setup failure's backoff runs from when it failed, so a slow setup is not retried at once", async () => {
+  const clock: { state?: { now: Date } } = {};
+  const h = harness({
+    fire: (call) => {
+      if (call === 1 && clock.state !== undefined) {
+        clock.state.now = new Date(
+          clock.state.now.getTime() +
+            LIFECYCLE_TIMER_SETUP_RETRY_DELAYS_MS[0] * 2,
+        );
+      }
+      return Promise.resolve(
+        call === 1
+          ? {
+            kind: "failed",
+            errorCode: "method_execution_failed",
+            beforeExecuting: true,
+          }
+          : { kind: "ran", runId: "r2" },
+      );
+    },
+  });
+  clock.state = h.state;
+  await h.service.atLead();
+  assertEquals(h.fired.length, 1);
+  h.state.now = new Date(h.state.now.getTime() + 30_000);
+  await h.service.tick();
+  assertEquals(h.fired.length, 1, "the wait starts when the attempt failed");
+  h.state.now = new Date(
+    h.state.now.getTime() + LIFECYCLE_TIMER_SETUP_RETRY_DELAYS_MS[0],
+  );
+  await h.service.tick();
+  assertEquals(h.fired.length, 2);
+});
+
 Deno.test("LifecycleTimerService: a firing that keeps failing before executing stops after its last attempt, keeping its claim", async () => {
   const h = harness({
     outcome: {
