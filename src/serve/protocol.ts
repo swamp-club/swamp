@@ -2250,6 +2250,16 @@ export interface HostedWorkspaceSummaryData {
   reason: string | null;
   /** host: one a request created; operator: a repo the host's user registered. An older root sends none */
   owner?: "host" | "operator";
+  /** this and the next two: sent by a gated host's root only */
+  start?: "attached" | null;
+  heldBy?:
+    | "background"
+    | "not_running"
+    | "stopped_by_terminal"
+    | "terminal_closed"
+    | "terminal"
+    | null;
+  changedAt?: string | null;
 }
 
 export interface HostedWorkspaceChangeData {

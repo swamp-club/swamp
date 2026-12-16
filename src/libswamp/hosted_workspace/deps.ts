@@ -24,8 +24,14 @@ import {
   HostedWorkspace,
   type HostedWorkspaceRead,
   type HostedWorkspaceRepository,
+  type HostedWorkspaceStart,
   type HostedWorkspaceWanted,
 } from "../../domain/serve/hosted_workspace.ts";
+import {
+  heldByOf,
+  type HostedWorkspaceHeldBy,
+  NO_OWNER_REASON,
+} from "../../domain/serve/workspace_held_by.ts";
 import type { ObservedServeState } from "../../domain/serve/managed_serve.ts";
 import { parseWorkspaceName } from "../../domain/workspace/workspace_name.ts";
 import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
@@ -36,6 +42,7 @@ import {
 import { scanWorkspaces } from "../../infrastructure/persistence/hosted_workspace_folder_scan.ts";
 import {
   type HostedWorkspaceStatus,
+  type HostedWorkspaceStatusRead,
   readHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import type { LibSwampContext } from "../context.ts";
@@ -110,6 +117,8 @@ export interface HostedWorkspaceDeps {
   readonly workspaceStore: HostedRegistryDeps;
   /** the root's own repo, which is never one of the workspaces */
   readonly rootRepo: string | null;
+  /** a gated host's root, whose summaries say who holds a workspace */
+  readonly attachedStart: boolean;
 }
 
 export const DEFAULT_PROVISION_TIMEOUT_MS = 120_000;
@@ -123,6 +132,7 @@ export function createHostedWorkspaceDeps(options: {
   addressOf: (name: string) => string;
   workspaceStore: HostedRegistryDeps;
   rootRepo?: string | null;
+  attachedStart?: boolean;
   provisionTimeoutMs?: number;
   lockWaitMs?: number;
 }): HostedWorkspaceDeps {
@@ -164,6 +174,7 @@ export function createHostedWorkspaceDeps(options: {
     provisionTimeoutMs,
     workspaceStore: options.workspaceStore,
     rootRepo: options.rootRepo ?? null,
+    attachedStart: options.attachedStart ?? false,
   };
 }
 
@@ -253,6 +264,12 @@ export interface HostedWorkspaceSummary {
   readonly reason: string | null;
   /** host for one a request created, operator for any other registered repo */
   readonly owner?: HostedWorkspaceOwner;
+  /** sent by a gated host's root only; null when the wanted file cannot be read */
+  readonly start?: HostedWorkspaceStart | null;
+  /** sent by a gated host's root only; null when either file cannot be read */
+  readonly heldBy?: HostedWorkspaceHeldBy | null;
+  /** sent by a gated host's root only; null when the wanted file names no time or cannot be read */
+  readonly changedAt?: string | null;
 }
 
 export async function summarizeHostedWorkspace(
@@ -285,13 +302,35 @@ export async function summarizeHostedWorkspace(
     restarts: found?.restarts ?? null,
     reason,
     ...(owner === undefined ? {} : { owner }),
+    ...(deps.attachedStart ? holderOf(wanted, status) : {}),
   };
+}
+
+function holderOf(
+  wanted: HostedWorkspaceRead,
+  status: HostedWorkspaceStatusRead,
+): Pick<HostedWorkspaceSummary, "start" | "heldBy" | "changedAt"> {
+  if (wanted.kind === "unreadable") {
+    return { start: null, heldBy: null, changedAt: null };
+  }
+  const record = wanted.kind === "found" ? wanted.workspace : null;
+  const start = record?.start ?? null;
+  const heldBy = status.kind === "unreadable" ? null : heldByOf({
+    start,
+    // an absent wanted file has no start, so its wanted never decides
+    wanted: record?.wanted ?? "active",
+    statusReason: status.kind === "found" ? status.status.reason : undefined,
+  });
+  return { start, heldBy, changedAt: record?.changedAt ?? null };
 }
 
 // the host's reason can hold host paths and the serve's own stderr, which a
 // lifecycle caller may not read, so only the state it came with is described
 function reasonShown(status: HostedWorkspaceStatus): string | null {
   if (status.reason === null) return null;
+  if (status.reason === NO_OWNER_REASON) {
+    return "Its terminal closed, so the host stopped it.";
+  }
   if (status.wanted === "deleted") {
     return "Removing it failed, and the host tries again at every rescan. The host's status file for it has the details.";
   }

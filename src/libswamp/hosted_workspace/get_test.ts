@@ -18,10 +18,25 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { join } from "@std/path";
-import { assertEquals } from "@std/assert";
-import type { HostedWorkspaceWanted } from "../../domain/serve/hosted_workspace.ts";
+import { assert, assertEquals } from "@std/assert";
+import {
+  HostedWorkspace,
+  type HostedWorkspaceStart,
+  type HostedWorkspaceWanted,
+} from "../../domain/serve/hosted_workspace.ts";
+import {
+  type HostedWorkspaceHeldBy,
+  NO_OWNER_REASON,
+} from "../../domain/serve/workspace_held_by.ts";
 import type { ObservedServeState } from "../../domain/serve/managed_serve.ts";
-import { writeHostedWorkspaceStatus } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
+import {
+  removeHostedWorkspaceStatus,
+  writeHostedWorkspaceStatus,
+} from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
+import {
+  statusFileName,
+  wantedFileName,
+} from "../../infrastructure/persistence/hosted_workspace_file_repository.ts";
 import { assertCompletes, assertErrors, collect } from "../testing.ts";
 import { hostedWorkspaceCreate } from "./create.ts";
 import { hostedWorkspaceGet, type HostedWorkspaceGetEvent } from "./get.ts";
@@ -159,5 +174,177 @@ Deno.test("hostedWorkspaceGet: the root's repo is never one of the workspaces, t
   await assertErrors<HostedWorkspaceGetEvent>(
     hostedWorkspaceGet(ctx, host.deps({ rootRepo: root }), { name: "main" }),
     "not_found",
+  );
+});
+
+const CHANGED_AT = "2026-11-17T09:00:00.000Z";
+
+async function getData(
+  deps: Parameters<typeof hostedWorkspaceGet>[1],
+  name: string,
+): Promise<Record<string, unknown>> {
+  const events = await collect(hostedWorkspaceGet(ctx, deps, { name }));
+  const last = events.at(-1);
+  assert(last?.kind === "completed");
+  return { ...last.data };
+}
+
+Deno.test("hostedWorkspaceGet: a gated root says who holds the workspace, from its wanted and status files", async () => {
+  await using host = await testHost();
+  const deps = host.deps({ attachedStart: true });
+  await collect(hostedWorkspaceCreate(ctx, deps, {
+    name: "edge-dns",
+    caller: ALICE,
+    access: OAUTH_ACCESS,
+  }));
+  const cases: Array<{
+    start: HostedWorkspaceStart | null;
+    wanted: HostedWorkspaceWanted;
+    /** undefined writes no status file */
+    reason: string | null | undefined;
+    heldBy: HostedWorkspaceHeldBy;
+  }> = [
+    { start: null, wanted: "active", reason: null, heldBy: "background" },
+    {
+      start: "attached",
+      wanted: "active",
+      reason: undefined,
+      heldBy: "not_running",
+    },
+    {
+      start: "attached",
+      wanted: "suspended",
+      reason: NO_OWNER_REASON,
+      heldBy: "stopped_by_terminal",
+    },
+    {
+      start: "attached",
+      wanted: "active",
+      reason: NO_OWNER_REASON,
+      heldBy: "terminal_closed",
+    },
+    { start: "attached", wanted: "active", reason: null, heldBy: "terminal" },
+  ];
+  for (const { start, wanted, reason, heldBy } of cases) {
+    await deps.repository.save(HostedWorkspace.fromRecord({
+      name: "edge-dns",
+      creator: ALICE.principal,
+      wanted,
+      changedAt: CHANGED_AT,
+      start,
+    }));
+    if (reason === undefined) {
+      await removeHostedWorkspaceStatus(host.dir, "edge-dns");
+    } else {
+      await writeHostedWorkspaceStatus(host.dir, "edge-dns", {
+        state: "stopped",
+        wanted: "suspended",
+        restarts: 0,
+        reason,
+        updatedAt: "2026-11-17T10:00:00.000Z",
+      });
+    }
+    const data = await getData(deps, "edge-dns");
+    assertEquals(
+      { start: data.start, heldBy: data.heldBy, changedAt: data.changedAt },
+      { start, heldBy, changedAt: CHANGED_AT },
+    );
+  }
+});
+
+Deno.test("hostedWorkspaceGet: a status of no owner is described as a closed terminal", async () => {
+  await using host = await testHost();
+  const deps = host.deps();
+  await collect(hostedWorkspaceCreate(ctx, deps, {
+    name: "edge-dns",
+    caller: ALICE,
+    access: OAUTH_ACCESS,
+  }));
+  await writeHostedWorkspaceStatus(host.dir, "edge-dns", {
+    state: "stopped",
+    wanted: "suspended",
+    restarts: 0,
+    reason: NO_OWNER_REASON,
+    updatedAt: "2026-11-17T10:00:00.000Z",
+  });
+  const data = await getData(deps, "edge-dns");
+  assertEquals(data.reason, "Its terminal closed, so the host stopped it.");
+});
+
+Deno.test("hostedWorkspaceGet: a gated root sends a null holder for a file it cannot read", async () => {
+  await using host = await testHost();
+  const deps = host.deps({ attachedStart: true });
+  await collect(hostedWorkspaceCreate(ctx, deps, {
+    name: "edge-dns",
+    caller: ALICE,
+    access: OAUTH_ACCESS,
+  }));
+  await deps.repository.save(HostedWorkspace.fromRecord({
+    name: "edge-dns",
+    creator: ALICE.principal,
+    wanted: "active",
+    changedAt: CHANGED_AT,
+    start: "attached",
+  }));
+  await Deno.writeTextFile(join(host.dir, statusFileName("edge-dns")), "[");
+  const unreadableStatus = await getData(deps, "edge-dns");
+  assertEquals(
+    {
+      start: unreadableStatus.start,
+      heldBy: unreadableStatus.heldBy,
+      changedAt: unreadableStatus.changedAt,
+    },
+    { start: "attached", heldBy: null, changedAt: CHANGED_AT },
+  );
+
+  await Deno.writeTextFile(join(host.dir, wantedFileName("edge-dns")), "[");
+  const unreadableWanted = await getData(deps, "edge-dns");
+  assertEquals(
+    {
+      start: unreadableWanted.start,
+      heldBy: unreadableWanted.heldBy,
+      changedAt: unreadableWanted.changedAt,
+    },
+    { start: null, heldBy: null, changedAt: null },
+  );
+});
+
+Deno.test("hostedWorkspaceGet: an ungated root sends no start, holder or change time", async () => {
+  await using host = await testHost();
+  const deps = host.deps();
+  await collect(hostedWorkspaceCreate(ctx, deps, {
+    name: "edge-dns",
+    caller: ALICE,
+    access: OAUTH_ACCESS,
+  }));
+  await deps.repository.save(HostedWorkspace.fromRecord({
+    name: "edge-dns",
+    creator: ALICE.principal,
+    wanted: "active",
+    changedAt: CHANGED_AT,
+    start: "attached",
+  }));
+  const data = await getData(deps, "edge-dns");
+  for (const key of ["start", "heldBy", "changedAt"]) {
+    assert(!(key in data), `${key} is sent`);
+  }
+});
+
+Deno.test("hostedWorkspaceGet: a gated root holds a registered repo with no wanted file in the background", async () => {
+  await using host = await testHost();
+  const outside = join(host.dir, "..", "projects", "outside");
+  await Deno.mkdir(outside, { recursive: true });
+  await Deno.writeTextFile(join(outside, ".swamp.yaml"), "");
+  await host.store.registry.update((registry) => {
+    registry.register({
+      name: "outside",
+      path: outside,
+      createdAt: "2026-11-17T10:00:00.000Z",
+    });
+  });
+  const data = await getData(host.deps({ attachedStart: true }), "outside");
+  assertEquals(
+    { start: data.start, heldBy: data.heldBy, changedAt: data.changedAt },
+    { start: null, heldBy: "background", changedAt: null },
   );
 });

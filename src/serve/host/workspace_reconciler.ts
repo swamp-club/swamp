@@ -48,11 +48,8 @@ import { createdOwnership } from "../../libswamp/workspace/hosted_roster.ts";
 import { WorkspaceEnv } from "./workspace_env.ts";
 import type { WorkspaceEnvRead } from "./workspace_env_file.ts";
 import { attachedEnvFile, type AttachedEnvRead } from "./attached_env_file.ts";
-import {
-  namesNeedingOwner,
-  NO_OWNER_REASON,
-  type Ownership,
-} from "./workspace_owners.ts";
+import { namesNeedingOwner, type Ownership } from "./workspace_owners.ts";
+import { NO_OWNER_REASON } from "../../domain/serve/workspace_held_by.ts";
 import { SERVE_VIA_HOST_GATE_VARIABLE } from "../../domain/serve/serve_via_host_gate.ts";
 
 const logger = getSwampLogger(["serve", "host", "workspaces"]);

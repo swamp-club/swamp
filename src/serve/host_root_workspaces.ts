@@ -93,6 +93,7 @@ export function hostRootWorkspaces(
       addressOf: (name) => hostedWorkspaceAddress(address, name),
       workspaceStore: workspaceStore(),
       rootRepo: flags.repoDir ?? null,
+      attachedStart: flags.console === true,
     }),
     rootAccess,
     signInCodes: new SignInCodeStore(),
