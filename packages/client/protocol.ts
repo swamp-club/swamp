@@ -2050,6 +2050,8 @@ export interface WorkflowRunSearchItem {
   triggerSource?: string;
   failedStep?: string;
   failureReason?: string;
+  /** Failed because a manual approval was rejected; status stays failed. */
+  approvalRejected?: boolean;
   stepProgress?: { completed: number; total: number };
   /** Suspended with every gate decided and every nested run finished. */
   awaitingResume?: boolean;

@@ -219,6 +219,13 @@ export function createWorkflowHistorySearchRenderer(
   }
 }
 
+/** only a failed status is marked: the detail can be newer than the search row */
+function statusLabel(status: string, item: WorkflowHistorySearchItem): string {
+  return item.approvalRejected && status === "failed"
+    ? `${esc(status)} (rejected)`
+    : esc(status);
+}
+
 function renderHistoryResultLine(
   item: WorkflowHistorySearchItem,
 ): React.ReactElement {
@@ -239,7 +246,7 @@ function renderHistoryResultLine(
   return (
     <Text>
       {`${esc(item.workflowName)} `}
-      <Text color={statusColor}>{`[${esc(item.status)}]`}</Text>
+      <Text color={statusColor}>{`[${statusLabel(item.status, item)}]`}</Text>
       {` ${dateStr}`}
       {durationStr ? ` ${durationStr}` : ""}
       {tagStr ? <Text color="cyan">{` [${tagStr}]`}</Text> : null}
@@ -278,7 +285,8 @@ function renderHistoryPreview(
         run: {esc(item.runId)}
       </Text>,
       <Text key="status" wrap="truncate-end">
-        status: <Text color={statusColor}>{esc(item.status)}</Text>
+        status:{" "}
+        <Text color={statusColor}>{statusLabel(item.status, item)}</Text>
       </Text>,
       <Text key="started" dimColor wrap="truncate-end">
         started: {dateStr}
@@ -327,7 +335,10 @@ function renderHistoryPreview(
     <Text key="name" bold wrap="truncate-end">{esc(detail.workflowName)}</Text>,
     <Text key="run" dimColor wrap="truncate-end">run: {esc(detail.id)}</Text>,
     <Text key="status" wrap="truncate-end">
-      status: <Text color={statusColor}>{esc(detail.status)}</Text>
+      status:{" "}
+      <Text color={statusColor}>
+        {statusLabel(detail.status, item)}
+      </Text>
     </Text>,
   ];
   if (durationStr) {
@@ -407,7 +418,7 @@ function renderHistoryScrollback(
       : "";
 
     const lines: string[] = [
-      `${esc(item.workflowName)} [${esc(item.status)}]`,
+      `${esc(item.workflowName)} [${statusLabel(item.status, item)}]`,
       `run: ${esc(item.runId)}`,
       `started: ${dateStr}`,
     ];
@@ -434,7 +445,7 @@ function renderHistoryScrollback(
     : "";
 
   const lines: string[] = [
-    `${esc(detail.workflowName)} [${esc(detail.status)}]`,
+    `${esc(detail.workflowName)} [${statusLabel(detail.status, item)}]`,
     `run: ${esc(detail.id)}`,
   ];
 

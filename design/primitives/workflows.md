@@ -4416,6 +4416,19 @@ from the records, so the first read after an upgrade reads every record once.
 An older binary on the same checkout cannot parse the new file and rebuilds
 its own, so the two rebuild in turn while both run.
 
+**A rejected run.** A failed run whose failing step is a rejected approval
+(an ordinary or fan-out gate, or a nested run its child's rejection failed)
+carries `approvalRejected: true` on its summary, its index entry, its run
+search and history search rows, and the history `--filter` field of that name;
+its status stays `failed`. `parseWorkflowRunSummary` derives it from the
+record's steps with `selectFailedStep`
+(`src/domain/workflows/failed_step_selection.ts`), the rule
+`WorkflowRun.failureInfo` uses, so it always describes the step `failedStep`
+names, and only for a run whose status is `failed`. The entry holds the key
+only when true and is read back only when exactly true. Adding it needed no
+schema version, so an entry written before it reads as not rejected until its
+index is rebuilt from records.
+
 **Inputs a summary may carry.** A run's inputs are unbounded, so an entry
 keeps only values whose JSON encoding is at most 1 KiB, in key order until the
 kept values reach 8 KiB, and lists the other keys in `inputsOmitted`

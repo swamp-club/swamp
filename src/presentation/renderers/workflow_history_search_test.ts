@@ -97,3 +97,70 @@ Deno.test("createWorkflowHistorySearchRenderer: json mode carries a workflow lef
   }
   assertEquals(JSON.parse(logs[0]).skippedWorkflows, SKIPPED);
 });
+
+const REJECTED_RESULTS = [
+  {
+    runId: "r1",
+    workflowId: "w1",
+    workflowName: "deploy",
+    status: "failed",
+    approvalRejected: true,
+  },
+  {
+    runId: "r2",
+    workflowId: "w1",
+    workflowName: "deploy",
+    status: "failed",
+  },
+];
+
+Deno.test("createWorkflowHistorySearchRenderer: log mode marks a run stopped by a rejected approval", async () => {
+  const renderer = createWorkflowHistorySearchRenderer("log", undefined, {
+    interactive: false,
+  });
+  const lines = await captureLog(() =>
+    renderer.handlers().completed({
+      kind: "completed",
+      data: { query: "", results: REJECTED_RESULTS },
+    })
+  );
+  const output = stripAnsiCode(lines.join("\n"));
+  assertStringIncludes(output, "deploy [failed (rejected)]\nrun: r1");
+  assertStringIncludes(output, "deploy [failed]\nrun: r2");
+});
+
+Deno.test("createWorkflowHistorySearchRenderer: json mode carries approvalRejected and keeps the failed status", async () => {
+  const renderer = createWorkflowHistorySearchRenderer("json", undefined);
+  const logs: string[] = [];
+  const original = console.log;
+  console.log = (message: string) => logs.push(message);
+  try {
+    await renderer.handlers().completed({
+      kind: "completed",
+      data: { query: "", results: REJECTED_RESULTS },
+    });
+  } finally {
+    console.log = original;
+  }
+  const [rejected, errored] = JSON.parse(logs[0]).results;
+  assertEquals(rejected.status, "failed");
+  assertEquals(rejected.approvalRejected, true);
+  assertEquals("approvalRejected" in errored, false);
+});
+
+Deno.test("createWorkflowHistorySearchRenderer: the rejected marker follows a run's newer status", async () => {
+  const renderer = createWorkflowHistorySearchRenderer("log", undefined, {
+    interactive: false,
+  });
+  const lines = await captureLog(() =>
+    renderer.handlers().completed({
+      kind: "completed",
+      data: {
+        query: "",
+        results: [{ ...REJECTED_RESULTS[0], status: "succeeded" }],
+      },
+    })
+  );
+  const output = stripAnsiCode(lines.join("\n"));
+  assertStringIncludes(output, "deploy [succeeded]\nrun: r1");
+});
