@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { withSyncGate } from "../sync_gate.ts";
 import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { RetentionPolicy } from "../../domain/retention/retention_policy.ts";
@@ -3456,6 +3457,35 @@ async function holdsGuardedRun(
   }
 }
 
+async function refuseGuardedRuns(
+  ctx: ConnectionContext,
+  workflowId: WorkflowId,
+  runIds: readonly string[],
+): Promise<void> {
+  for (const runId of runIds) {
+    let run;
+    try {
+      run = await ctx.repoContext.workflowRunRepo.findById(
+        workflowId,
+        createWorkflowRunId(runId),
+      );
+    } catch (error) {
+      // unreadable counts as guarded, as at the start; its detail names paths,
+      // so it goes to the log and the client hears the run
+      logger.warn("Run {runId} could not be read during a delete: {error}", {
+        runId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      throw new Error(`run ${runId} could not be read during the delete`);
+    }
+    if (run !== null && isGuardedRunRecord(run.toData())) {
+      throw new Error(
+        `run ${runId} came to be driven by serve or to hold a decision during the delete; run the command again, which asks for admin`,
+      );
+    }
+  }
+}
+
 export async function handleWorkflowDelete(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -3481,9 +3511,12 @@ export async function handleWorkflowDelete(
   const workflow = targetArgument(target, payload.workflowIdOrName);
   // Deleting a run serve drives, or one holding a decision, would let a member
   // forward a first record under its id that drops the marker or decision.
+  const guards = ctx.repoContext.takesForwardedRunRecords === true &&
+    workflow.byId;
+  const guardedAtStart = guards &&
+    await holdsGuardedRun(ctx, workflow.idOrName);
   if (
-    ctx.repoContext.takesForwardedRunRecords === true && workflow.byId &&
-    await holdsGuardedRun(ctx, workflow.idOrName) &&
+    guardedAtStart &&
     !authorizeResolved(
       socket,
       requestId,
@@ -3497,70 +3530,93 @@ export async function handleWorkflowDelete(
     )
   ) return;
 
-  // the root pushes only once the success reply was sent
-  let replied = false;
-  await runInRootUnitOfWork(
-    ctx.repoContext,
-    {
-      flush: () =>
-        replied
-          ? pushChangedToRemote(ctx, {
-            onError: (error) =>
-              logger.warn(
-                "Failed to push workflow delete to remote datastore: {error}",
-                { error },
-              ),
-          })
-          : Promise.resolve(),
-    },
-    async () => {
-      try {
-        const libCtx = handlerLibSwampContext(ctx);
-        const deps = createWorkflowDeleteDeps(
-          ctx.repoDir,
-          ctx.datastoreResolver,
-          ctx.repoContext.markDirty,
-          ctx.repoContext.workflowRepo,
-          ctx.repoContext.signalWaits,
-          ctx.repoContext.continuationClaims?.store,
-        );
-
-        let result: Record<string, unknown> | undefined;
-        await consumeStream(
-          workflowDelete(libCtx, deps, {
-            workflowIdOrName: workflow.idOrName,
-            byId: workflow.byId,
-            expectedName: workflow.expectedName,
-            principalId: principal ? principalToString(principal) : undefined,
-          }),
-          {
-            deleting: () => {},
-            completed: (e) => {
-              result = e.data as unknown as Record<string, unknown>;
-            },
-            error: (e) => {
-              throw new Error(e.error.message);
-            },
-          },
-        );
-
-        if (controller.signal.aborted) {
-          sendError(socket, requestId, "cancelled", "Operation was cancelled");
-          return;
+  // each batch takes the gate and commits on its own, so other writers wait
+  // one batch, never the whole delete
+  const runBatch = <T>(fn: () => Promise<T>): Promise<T> =>
+    withSyncGate(ctx.syncGate, () =>
+      runInRootUnitOfWork(
+        ctx.repoContext,
+        {
+          flush: () =>
+            pushChangedToRemote(ctx, {
+              onError: (error) =>
+                logger.warn(
+                  "Failed to push workflow delete to remote datastore: {error}",
+                  { error },
+                ),
+            }),
+        },
+        fn,
+      ));
+  try {
+    const libCtx = handlerLibSwampContext(ctx);
+    const deps = {
+      ...createWorkflowDeleteDeps(
+        ctx.repoDir,
+        ctx.datastoreResolver,
+        ctx.repoContext.markDirty,
+        ctx.repoContext.workflowRepo,
+        ctx.repoContext.signalWaits,
+        ctx.repoContext.continuationClaims?.store,
+      ),
+      runBatch,
+      // the gate is released between batches, so a guarded run can arrive
+      // after the check above; each batch looks again while it holds the gate
+      ...(guards && !guardedAtStart
+        ? {
+          assertRunsDeletable: (
+            workflowId: WorkflowId,
+            runIds: readonly string[],
+          ) => refuseGuardedRuns(ctx, workflowId, runIds),
         }
+        : {}),
+    };
 
-        send(socket, {
-          type: "workflow.delete",
-          id: requestId,
-          payload: { data: result ?? {} },
-        });
-        replied = true;
-      } catch (error) {
-        const message = sanitizeErrorForClient(error);
-        sendError(socket, requestId, "workflow_delete_failed", message);
-      }
-    },
-  );
+    let result: Record<string, unknown> | undefined;
+    await consumeStream(
+      workflowDelete(libCtx, deps, {
+        workflowIdOrName: workflow.idOrName,
+        byId: workflow.byId,
+        expectedName: workflow.expectedName,
+        principalId: principal ? principalToString(principal) : undefined,
+        signal: controller.signal,
+      }),
+      {
+        deleting: () => {},
+        runs_deleted: (e) => {
+          logger.info(
+            "Deleted {deleted} of {total} runs of workflow {workflow}",
+            { deleted: e.deleted, total: e.total, workflow: workflow.idOrName },
+          );
+          send(socket, {
+            type: "workflow.delete.part",
+            id: requestId,
+            payload: { deleted: e.deleted, total: e.total },
+          });
+        },
+        completed: (e) => {
+          result = e.data as unknown as Record<string, unknown>;
+        },
+        error: (e) => {
+          throw new Error(e.error.message);
+        },
+      },
+    );
+
+    send(socket, {
+      type: "workflow.delete",
+      id: requestId,
+      payload: { data: result ?? {} },
+    });
+  } catch (error) {
+    const message = sanitizeErrorForClient(error);
+    sendError(
+      socket,
+      requestId,
+      controller.signal.aborted ? "cancelled" : "workflow_delete_failed",
+      message,
+    );
+  }
 }
 
 export async function handleWorkflowEdit(

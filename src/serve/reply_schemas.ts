@@ -2355,6 +2355,11 @@ export const WorkflowDeleteReplySchema = dataOf(
   ),
 );
 
+export const WorkflowDeletePartSchema = z.object({
+  deleted: num,
+  total: num,
+});
+
 export const WorkflowEditReplySchema = dataOf(
   accepting<WorkflowEditData>()(z.object({
     name: text,

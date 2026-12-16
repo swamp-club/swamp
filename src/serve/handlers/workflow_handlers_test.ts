@@ -19,7 +19,12 @@
 
 import { RunIndexSnapshot } from "../../domain/workflows/run_index_snapshot.ts";
 import type { WorkflowRunSummary } from "../../domain/workflows/workflow_run_summary.ts";
-import { assert, assertEquals, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
 import type { AuditEvent } from "../../domain/serve_audit/audit_event.ts";
 import { dirname, isAbsolute, join } from "@std/path";
 import { stringify as stringifyYaml } from "@std/yaml";
@@ -66,6 +71,7 @@ import { cancelAndSettle } from "../../domain/workflows/abort_settlement.ts";
 import { nestedChain } from "../../domain/workflows/nested_run_test_helpers.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { YamlWorkflowRunRepository } from "../../infrastructure/persistence/yaml_workflow_run_repository.ts";
+import { createSyncGate, withSyncGate } from "../sync_gate.ts";
 import { YamlEvaluatedWorkflowRepository } from "../../infrastructure/persistence/yaml_evaluated_workflow_repository.ts";
 import {
   SEARCH_SCAN_SHARE,
@@ -2633,6 +2639,216 @@ Deno.test("handleWorkflowDelete: records the deleted workflow and the requesting
       assertEquals(span.attributes["workflow.id"], workflow.id);
       assertEquals(span.attributes["auth.principal.id"], "user:editor");
     });
+  });
+});
+
+async function saveRuns(
+  dir: string,
+  workflow: Workflow,
+  count: number,
+): Promise<YamlWorkflowRunRepository> {
+  const runRepo = new YamlWorkflowRunRepository(dir);
+  for (let i = 0; i < count; i++) {
+    const run = WorkflowRun.create(workflow);
+    run.start();
+    await runRepo.save(workflow.id, run);
+  }
+  return runRepo;
+}
+
+function deleteSocket(
+  onFrame: (frame: { type: string; payload?: unknown }) => void,
+): WebSocket {
+  return {
+    readyState: WebSocket.OPEN,
+    send(data: string) {
+      onFrame(JSON.parse(data));
+    },
+    close() {},
+  } as unknown as WebSocket;
+}
+
+Deno.test("handleWorkflowDelete: takes the sync gate a batch at a time, so a write queued during the delete runs before it ends", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const workflow = await saveEditWorkflow(repo, "big-wf");
+    const runRepo = await saveRuns(dir, workflow, 101);
+    const syncGate = createSyncGate();
+    const order: string[] = [];
+    let queued: Promise<void> | undefined;
+    const socket = deleteSocket((frame) => {
+      if (frame.type === "workflow.delete.part") {
+        const { deleted, total } = frame.payload as {
+          deleted: number;
+          total: number;
+        };
+        order.push(`part:${deleted}/${total}`);
+        queued ??= withSyncGate(syncGate, () => {
+          order.push("other write");
+          return Promise.resolve();
+        });
+      } else {
+        order.push(frame.type);
+      }
+    });
+
+    await handleWorkflowDelete(
+      socket,
+      { ...tracedWorkflowCtx(dir, repo), syncGate } as ConnectionContext,
+      "req-delete-batched",
+      { workflowIdOrName: workflow.id },
+      new AbortController(),
+      null,
+    );
+    await queued;
+
+    assertEquals(order, [
+      "part:50/101",
+      "other write",
+      "part:100/101",
+      "part:101/101",
+      "workflow.delete",
+    ]);
+    assertEquals(await repo.findById(workflow.id), null);
+    assertEquals((await runRepo.findAllByWorkflowId(workflow.id)).length, 0);
+  });
+});
+
+Deno.test("handleWorkflowDelete: a cancel between batches keeps the workflow and the runs not yet deleted", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const workflow = await saveEditWorkflow(repo, "kept-wf");
+    const runRepo = await saveRuns(dir, workflow, 60);
+    const controller = new AbortController();
+    const frames: {
+      type: string;
+      error?: { code: string; message: string };
+    }[] = [];
+    const socket = deleteSocket((frame) => {
+      frames.push(
+        frame as { type: string; error?: { code: string; message: string } },
+      );
+      if (frame.type === "workflow.delete.part") controller.abort();
+    });
+
+    await handleWorkflowDelete(
+      socket,
+      {
+        ...tracedWorkflowCtx(dir, repo),
+        syncGate: createSyncGate(),
+      } as ConnectionContext,
+      "req-delete-cancelled",
+      { workflowIdOrName: workflow.id },
+      controller,
+      null,
+    );
+
+    assertEquals(frames.map((frame) => frame.type), [
+      "workflow.delete.part",
+      "error",
+    ]);
+    assertEquals(frames[1].error!.code, "cancelled");
+    assertStringIncludes(frames[1].error!.message, "after 50 of 60 runs");
+    assertEquals((await repo.findById(workflow.id))?.name, "kept-wf");
+    assertEquals((await runRepo.findAllByWorkflowId(workflow.id)).length, 10);
+  });
+});
+
+Deno.test("handleWorkflowDelete: where members forward records, a run serve starts driving during a write-only delete stops it with the workflow kept", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const workflow = await saveEditWorkflow(repo, "turns-guarded-wf");
+    const runRepo = await saveRuns(dir, workflow, 60);
+    const ids = (await runRepo.findAllByWorkflowId(workflow.id))
+      .map((run) => run.id).sort();
+    const syncGate = createSyncGate();
+    const ctx = {
+      ...workflowEditCtx(dir, repo, [workflowGrant({ actions: ["write"] })]),
+      datastoreResolver: {
+        resolvePath: (subdir: string) => join(dir, ".swamp", subdir),
+      },
+      syncGate,
+    } as unknown as Record<string, unknown>;
+    ctx.repoContext = {
+      workflowRepo: repo,
+      workflowRunRepo: runRepo,
+      takesForwardedRunRecords: true,
+    };
+    const frames: { type: string; error?: { message: string } }[] = [];
+    let guarding: Promise<void> | undefined;
+    const socket = deleteSocket((frame) => {
+      frames.push(frame as { type: string; error?: { message: string } });
+      // queued behind the gate before the second batch asks for it
+      guarding ??= withSyncGate(syncGate, async () => {
+        const run = await runRepo.findById(workflow.id, ids[55]);
+        run!.start(1, "serve-node");
+        await runRepo.save(workflow.id, run!);
+      });
+    });
+
+    await handleWorkflowDelete(
+      socket,
+      ctx as unknown as ConnectionContext,
+      "req-delete-turns-guarded",
+      { workflowIdOrName: workflow.id },
+      new AbortController(),
+      WORKFLOW_EDITOR,
+    );
+    await guarding;
+
+    assertEquals(frames.map((frame) => frame.type), [
+      "workflow.delete.part",
+      "error",
+    ]);
+    assertStringIncludes(frames[1].error!.message, "asks for admin");
+    assertEquals((await repo.findById(workflow.id))?.name, workflow.name);
+    assertEquals((await runRepo.findAllByWorkflowId(workflow.id)).length, 10);
+  });
+});
+
+Deno.test("handleWorkflowDelete: where members forward records, a run that cannot be read during a write-only delete stops it and says why", async () => {
+  await withWorkflowRepo(async (dir, repo) => {
+    const workflow = await saveEditWorkflow(repo, "turns-unreadable-wf");
+    const runRepo = await saveRuns(dir, workflow, 60);
+    const ids = (await runRepo.findAllByWorkflowId(workflow.id))
+      .map((run) => run.id).sort();
+    const syncGate = createSyncGate();
+    const ctx = {
+      ...workflowEditCtx(dir, repo, [workflowGrant({ actions: ["write"] })]),
+      datastoreResolver: {
+        resolvePath: (subdir: string) => join(dir, ".swamp", subdir),
+      },
+      syncGate,
+    } as unknown as Record<string, unknown>;
+    ctx.repoContext = {
+      workflowRepo: repo,
+      workflowRunRepo: runRepo,
+      takesForwardedRunRecords: true,
+    };
+    const frames: { type: string; error?: { message: string } }[] = [];
+    let breaking: Promise<void> | undefined;
+    const socket = deleteSocket((frame) => {
+      frames.push(frame as { type: string; error?: { message: string } });
+      breaking ??= withSyncGate(syncGate, () =>
+        Deno.writeTextFile(
+          runRepo.getPath(workflow.id, ids[55]),
+          "id: [not a run\n",
+        ));
+    });
+
+    await handleWorkflowDelete(
+      socket,
+      ctx as unknown as ConnectionContext,
+      "req-delete-turns-unreadable",
+      { workflowIdOrName: workflow.id },
+      new AbortController(),
+      WORKFLOW_EDITOR,
+    );
+    await breaking;
+
+    assertEquals(frames.map((frame) => frame.type), [
+      "workflow.delete.part",
+      "error",
+    ]);
+    assertStringIncludes(frames[1].error!.message, "could not be read");
+    assertEquals((await repo.findById(workflow.id))?.name, workflow.name);
   });
 });
 

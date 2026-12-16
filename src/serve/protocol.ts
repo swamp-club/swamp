@@ -2476,6 +2476,12 @@ export interface WorkflowDeleteResponse {
   data: Record<string, unknown>;
 }
 
+/** progress, sent once a batch of runs committed; not a confirmed outcome */
+export interface WorkflowDeletePartPayload {
+  deleted: number;
+  total: number;
+}
+
 export interface WorkflowEditResponse {
   data: Record<string, unknown>;
 }
@@ -2995,6 +3001,11 @@ export type ServerMessage =
   }
   | { type: "workflow.create"; id: string; payload: WorkflowCreateResponse }
   | { type: "workflow.delete"; id: string; payload: WorkflowDeleteResponse }
+  | {
+    type: "workflow.delete.part";
+    id: string;
+    payload: WorkflowDeletePartPayload;
+  }
   | { type: "workflow.edit"; id: string; payload: WorkflowEditResponse }
   | {
     type: "workflow.trigger.set";

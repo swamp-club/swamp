@@ -584,6 +584,7 @@ export function createCommitLogUnitOfWork(
   let pending: Group[] = [];
   /** so a failed end can say what was committed */
   const landed: PartitionKey[] = [];
+  const landedKeys = new Set<string>();
   const inFlight = new Set<Group>();
   const stored = new WeakMap<PendingPut, PutOp>();
   /**
@@ -737,15 +738,19 @@ export function createCommitLogUnitOfWork(
         // a prefix of distinct partitions, stopping at a held group, so they
         // land as they would one by one
         const round: Group[] = [];
-        const limit = options.sink.batchLimit ?? Number.POSITIVE_INFINITY;
+        const inRound = new Set<string>();
+        // a sink that cannot batch appends one group a pass, so scanning
+        // further would make a flush of G partitions cost G cubed
+        const limit = options.sink.beginBatch === undefined
+          ? 1
+          : options.sink.batchLimit ?? Number.POSITIVE_INFINITY;
         for (const group of pending) {
-          if (
-            round.length >= limit || held(group) ||
-            round.some((other) => other.partition.equals(group.partition))
-          ) {
+          const key = group.partition.toString();
+          if (round.length >= limit || held(group) || inRound.has(key)) {
             break;
           }
           round.push(group);
+          inRound.add(key);
         }
         if (round.length === 0) break;
         const final = round.length === pending.length;
@@ -792,7 +797,8 @@ export function createCommitLogUnitOfWork(
             if (outcome.value) continue;
             noteCommitted(group, options);
             noteCommandLanded(group.partition, intentKindsOf(group.changes));
-            if (!landed.some((other) => other.equals(group.partition))) {
+            if (!landedKeys.has(group.partition.toString())) {
+              landedKeys.add(group.partition.toString());
               landed.push(group.partition);
             }
             continue;
@@ -1153,7 +1159,8 @@ export function createCommitLogUnitOfWork(
       }
       if (queued) return "queued";
       noteCommandLanded(partition, intentKindsOf(group.changes));
-      if (!landed.some((other) => other.equals(partition))) {
+      if (!landedKeys.has(partition.toString())) {
+        landedKeys.add(partition.toString());
         landed.push(partition);
       }
       return "committed";

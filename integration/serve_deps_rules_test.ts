@@ -215,7 +215,12 @@ Deno.test("serve functions that push must run under the sync gate", async () => 
     // a run path's pushes must sit in a shared-gate span, and model-lock
     // acquisition must route its pull and flush push through the gate via
     // wrapSync, since acquireModelLocks' flush is no literal pushChanged call
-    const shared = callSpans(body, "withSharedSyncGate");
+    // a handler that takes the exclusive gate itself, a batch at a time,
+    // pushes inside it
+    const shared = [
+      ...callSpans(body, "withSharedSyncGate"),
+      ...callSpans(body, "withSyncGate"),
+    ];
     for (const at of pushes) {
       if (!shared.some(([start, end]) => at > start && at < end)) {
         violations.push(`${file}: ${name} pushes outside withSharedSyncGate`);

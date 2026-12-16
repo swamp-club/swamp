@@ -2128,6 +2128,35 @@ Deno.test("confirmRequest: run events pass while the reply is held", async () =>
   assertEquals(sent.map((m) => m.type), ["event", "done"]);
 });
 
+Deno.test("confirmRequest: workflow delete progress parts pass while the reply is held, and other parts wait", async () => {
+  const { socket, sent } = messageSocket();
+  const confirm = manualConfirm();
+  const done = confirmRequest(confirm, socket, "r1", () => {
+    send(socket, {
+      type: "workflow.delete.part",
+      id: "r1",
+      payload: { deleted: 50, total: 120 },
+    });
+    send(socket, {
+      type: "data.query.part",
+      id: "r1",
+      payload: {},
+    } as unknown as ServerMessage);
+    send(socket, { type: "done", id: "r1" });
+    return Promise.resolve();
+  });
+  assertEquals(sent.map((m) => m.type), ["workflow.delete.part"]);
+  await Promise.resolve();
+  await Promise.resolve();
+  confirm.calls[0].resolve();
+  await done;
+  assertEquals(sent.map((m) => m.type), [
+    "workflow.delete.part",
+    "data.query.part",
+    "done",
+  ]);
+});
+
 Deno.test("confirmRequest: replaces the held success with the replication error", async () => {
   const { socket, sent } = messageSocket();
   const done = confirmRequest(

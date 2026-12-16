@@ -152,6 +152,12 @@ export interface WorkflowRunRepository {
 
   deleteAllByWorkflowId(workflowId: WorkflowId): Promise<number>;
 
+  /** returns the ids it removed; an id with no record is skipped */
+  deleteByIds(
+    workflowId: WorkflowId,
+    runIds: readonly string[],
+  ): Promise<string[]>;
+
   /**
    * running and suspended runs are never deleted regardless of age; cutoffFor
    * replaces cutoff for each workflow, and undefined from it keeps that

@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertStringIncludes } from "@std/assert";
 import { collect } from "../testing.ts";
 import {
   findSpan,
@@ -47,6 +47,7 @@ function makeDeps(
     pathExists: () => Promise.resolve(true),
     countRuns: () => Promise.resolve(0),
     deleteRuns: () => Promise.resolve(0),
+    deleteRunsByIds: (_workflowId, runIds) => Promise.resolve([...runIds]),
     listRunIds: () => Promise.resolve([]),
     deleteRunSnapshots: () => Promise.resolve(),
     deleteEvaluated: () => Promise.resolve(),
@@ -102,13 +103,79 @@ Deno.test("workflowDeletePreview: throws validation_failed for extension-only wo
   }
 });
 
-Deno.test("workflowDelete: yields completed after successful deletion", async () => {
-  let workflowDeleted = false;
-  const deps = makeDeps({
-    deleteRuns: () => Promise.resolve(3),
-    deleteWorkflow: () => {
-      workflowDeleted = true;
+function storeDeps(
+  runIds: string[],
+  calls: string[],
+  overrides: Partial<WorkflowDeleteDeps> = {},
+): WorkflowDeleteDeps {
+  const runs = [...runIds];
+  return makeDeps({
+    listRunIds: () => Promise.resolve([...runs]),
+    deleteRunsByIds: (_workflowId, ids) => {
+      const removed = ids.filter((id) => runs.includes(id));
+      for (const id of removed) runs.splice(runs.indexOf(id), 1);
+      calls.push(`runs:${removed.join(",")}`);
+      return Promise.resolve(removed);
+    },
+    deleteRuns: () => {
+      const count = runs.length;
+      calls.push(`all-runs:${runs.join(",")}`);
+      runs.length = 0;
+      return Promise.resolve(count);
+    },
+    deleteRunSnapshots: (ids) => {
+      calls.push(`snapshots:${ids.join(",")}`);
       return Promise.resolve();
+    },
+    deleteEvaluated: () => {
+      calls.push("evaluated");
+      return Promise.resolve();
+    },
+    deleteWorkflow: () => {
+      calls.push("workflow");
+      return Promise.resolve();
+    },
+    ...overrides,
+  });
+}
+
+function lastError(events: WorkflowDeleteEvent[]) {
+  const last = events.at(-1) as Extract<WorkflowDeleteEvent, { kind: "error" }>;
+  assertEquals(last.kind, "error");
+  return last.error;
+}
+
+Deno.test("workflowDelete: yields completed after successful deletion", async () => {
+  const calls: string[] = [];
+  const deps = storeDeps(["run-a", "run-b", "run-c"], calls);
+
+  const events = await collect<WorkflowDeleteEvent>(
+    workflowDelete(createLibSwampContext(), deps, {
+      workflowIdOrName: "deploy-workflow",
+    }),
+  );
+
+  const completed = events.at(-1) as Extract<
+    WorkflowDeleteEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.kind, "completed");
+  assertEquals(completed.data.name, "deploy-workflow");
+  assertEquals(completed.data.runsDeleted, 3);
+  assertEquals(calls.at(-1), "workflow");
+});
+
+Deno.test("workflowDelete: deletes the runs a batch at a time, each with its snapshots, and the definition last", async () => {
+  const calls: string[] = [];
+  const batches: number[] = [];
+  const deps = storeDeps(["r1", "r2", "r3", "r4", "r5"], calls, {
+    batchSize: 2,
+    runBatch: async (fn) => {
+      calls.push("begin");
+      const result = await fn();
+      calls.push("commit");
+      batches.push(calls.length);
+      return result;
     },
   });
 
@@ -118,65 +185,223 @@ Deno.test("workflowDelete: yields completed after successful deletion", async ()
     }),
   );
 
-  assertEquals(events.length, 2);
-  const completed = events[1] as Extract<
-    WorkflowDeleteEvent,
-    { kind: "completed" }
-  >;
-  assertEquals(completed.data.name, "deploy-workflow");
-  assertEquals(completed.data.runsDeleted, 3);
-  assertEquals(workflowDeleted, true);
+  assertEquals(calls, [
+    "begin",
+    "runs:r1,r2",
+    "snapshots:r1,r2",
+    "commit",
+    "begin",
+    "runs:r3,r4",
+    "snapshots:r3,r4",
+    "commit",
+    "begin",
+    "runs:r5",
+    "snapshots:r5",
+    "commit",
+    "begin",
+    "all-runs:",
+    "snapshots:",
+    "evaluated",
+    "workflow",
+    "commit",
+  ]);
+  assertEquals(
+    events.filter((e) => e.kind === "runs_deleted"),
+    [
+      { kind: "runs_deleted", deleted: 2, total: 5 },
+      { kind: "runs_deleted", deleted: 4, total: 5 },
+      { kind: "runs_deleted", deleted: 5, total: 5 },
+    ],
+  );
 });
 
-Deno.test("workflowDelete: collects run IDs first, deletes the runs, then their snapshots", async () => {
+Deno.test("workflowDelete: a run that starts during the delete goes with the definition", async () => {
   const calls: string[] = [];
-  const deps = makeDeps({
-    listRunIds: (workflowId) => {
-      calls.push(`list:${workflowId}`);
-      return Promise.resolve(["run-a", "run-b"]);
-    },
-    deleteRuns: () => {
-      calls.push("runs");
-      return Promise.resolve(2);
-    },
-    deleteRunSnapshots: (runIds) => {
-      calls.push(`snapshots:${runIds.join(",")}`);
-      return Promise.resolve();
+  let deps: WorkflowDeleteDeps;
+  const runs = ["r1"];
+  deps = storeDeps(runs, calls, {
+    runBatch: async (fn) => {
+      const result = await fn();
+      return result;
     },
   });
+  const inner = deps.deleteRunsByIds;
+  deps = {
+    ...deps,
+    deleteRunsByIds: async (workflowId, ids) => {
+      const removed = await inner(workflowId, ids);
+      // a run is created after the listing
+      calls.push("fired");
+      return removed;
+    },
+    listRunIds: (() => {
+      let listed = 0;
+      return () => Promise.resolve(listed++ === 0 ? ["r1"] : ["late"]);
+    })(),
+    deleteRuns: () => {
+      calls.push("all-runs");
+      return Promise.resolve(1);
+    },
+  };
 
-  await collect<WorkflowDeleteEvent>(
+  const events = await collect<WorkflowDeleteEvent>(
     workflowDelete(createLibSwampContext(), deps, {
       workflowIdOrName: "deploy-workflow",
     }),
   );
 
   assertEquals(calls, [
-    `list:${testWorkflow.id}`,
-    "runs",
-    "snapshots:run-a,run-b",
+    "runs:r1",
+    "fired",
+    "snapshots:r1",
+    "all-runs",
+    "snapshots:late",
+    "evaluated",
+    "workflow",
   ]);
+  const completed = events.at(-1) as Extract<
+    WorkflowDeleteEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.data.runsDeleted, 2);
 });
 
-Deno.test("workflowDelete: a failed run delete leaves the snapshots in place", async () => {
-  let snapshotsDeleted = false;
-  const deps = makeDeps({
-    listRunIds: () => Promise.resolve(["run-a"]),
-    deleteRuns: () => Promise.reject(new Error("disk error")),
-    deleteRunSnapshots: () => {
-      snapshotsDeleted = true;
-      return Promise.resolve();
+Deno.test("workflowDelete: an abort between batches keeps the workflow and its remaining runs", async () => {
+  const calls: string[] = [];
+  const controller = new AbortController();
+  const deps = storeDeps(["r1", "r2", "r3"], calls, {
+    batchSize: 1,
+    runBatch: async (fn) => {
+      const result = await fn();
+      controller.abort();
+      return result;
     },
   });
 
-  await assertRejects(() =>
-    collect<WorkflowDeleteEvent>(
-      workflowDelete(createLibSwampContext(), deps, {
-        workflowIdOrName: "deploy-workflow",
-      }),
-    )
+  const events = await collect<WorkflowDeleteEvent>(
+    workflowDelete(createLibSwampContext(), deps, {
+      workflowIdOrName: "deploy-workflow",
+      signal: controller.signal,
+    }),
   );
-  assertEquals(snapshotsDeleted, false);
+
+  assertEquals(calls, ["runs:r1", "snapshots:r1"]);
+  const error = lastError(events);
+  assertEquals(error.code, "workflow_delete_incomplete");
+  assertStringIncludes(error.message, "after 1 of 3 runs");
+  assertStringIncludes(error.message, "cancelled");
+  assertStringIncludes(error.message, "run the command again");
+});
+
+Deno.test("workflowDelete: a failed batch keeps the definition and the snapshots of runs it did not remove", async () => {
+  const calls: string[] = [];
+  let batch = 0;
+  const deps = storeDeps(["r1", "r2", "r3"], calls, {
+    batchSize: 1,
+    runBatch: (fn) =>
+      ++batch === 2 ? Promise.reject(new Error("disk error")) : fn(),
+  });
+
+  const events = await collect<WorkflowDeleteEvent>(
+    workflowDelete(createLibSwampContext(), deps, {
+      workflowIdOrName: "deploy-workflow",
+    }),
+  );
+
+  assertEquals(calls, ["runs:r1", "snapshots:r1"]);
+  const error = lastError(events);
+  assertEquals(error.code, "workflow_delete_incomplete");
+  assertStringIncludes(error.message, "after 1 of 3 runs");
+  assertStringIncludes(error.message, "disk error");
+});
+
+Deno.test("workflowDelete: a workflow renamed while its runs were deleted is kept, and the delete says so", async () => {
+  const calls: string[] = [];
+  const renamed = { ...testWorkflow, name: "renamed" } as unknown as Workflow;
+  const deps = storeDeps(["r1"], calls, {
+    findById: (() => {
+      let reads = 0;
+      return () => Promise.resolve(reads++ === 0 ? testWorkflow : renamed);
+    })(),
+    findByName: () => Promise.resolve(null),
+  });
+
+  const events = await collect<WorkflowDeleteEvent>(
+    workflowDelete(createLibSwampContext(), deps, {
+      workflowIdOrName: testWorkflow.id,
+      byId: true,
+    }),
+  );
+
+  assertEquals(calls.includes("workflow"), false);
+  const error = lastError(events);
+  assertEquals(error.code, "workflow_delete_incomplete");
+  assertStringIncludes(error.message, "renamed or removed");
+});
+
+Deno.test("workflowDelete: a batch whose runs may not be deleted stops the delete before removing them", async () => {
+  const calls: string[] = [];
+  const checked: string[][] = [];
+  const deps = storeDeps(["r1", "r2", "r3"], calls, {
+    batchSize: 2,
+    assertRunsDeletable: (_workflowId, runIds) => {
+      checked.push([...runIds]);
+      return runIds.includes("r3")
+        ? Promise.reject(new Error("run r3 needs admin"))
+        : Promise.resolve();
+    },
+  });
+
+  const events = await collect<WorkflowDeleteEvent>(
+    workflowDelete(createLibSwampContext(), deps, {
+      workflowIdOrName: "deploy-workflow",
+    }),
+  );
+
+  assertEquals(checked, [["r1", "r2"], ["r3"]]);
+  assertEquals(calls, ["runs:r1,r2", "snapshots:r1,r2"]);
+  assertStringIncludes(lastError(events).message, "run r3 needs admin");
+});
+
+Deno.test("workflowDelete: the final step checks the runs that arrived during the delete", async () => {
+  const calls: string[] = [];
+  const checked: string[][] = [];
+  const deps = storeDeps([], calls, {
+    listRunIds: (() => {
+      let listed = 0;
+      return () => Promise.resolve(listed++ === 0 ? [] : ["late"]);
+    })(),
+    assertRunsDeletable: (_workflowId, runIds) => {
+      checked.push([...runIds]);
+      return Promise.reject(new Error("run late needs admin"));
+    },
+  });
+
+  const events = await collect<WorkflowDeleteEvent>(
+    workflowDelete(createLibSwampContext(), deps, {
+      workflowIdOrName: "deploy-workflow",
+    }),
+  );
+
+  assertEquals(checked, [["late"]]);
+  assertEquals(calls.includes("workflow"), false);
+  assertStringIncludes(lastError(events).message, "run late needs admin");
+});
+
+Deno.test("workflowDelete: a failed final step keeps the definition", async () => {
+  const calls: string[] = [];
+  const deps = storeDeps(["r1"], calls, {
+    deleteEvaluated: () => Promise.reject(new Error("disk error")),
+  });
+
+  const events = await collect<WorkflowDeleteEvent>(
+    workflowDelete(createLibSwampContext(), deps, {
+      workflowIdOrName: "deploy-workflow",
+    }),
+  );
+
+  assertEquals(calls.includes("workflow"), false);
+  assertEquals(lastError(events).code, "workflow_delete_incomplete");
 });
 
 Deno.test("workflowDelete: yields error when workflow not found", async () => {
@@ -206,6 +431,8 @@ Deno.test("workflowDelete: a UUID is looked up by name first", async () => {
   } as unknown as Workflow;
   const deps = makeDeps({
     findByName: () => Promise.resolve(impostor),
+    findById: (id) =>
+      Promise.resolve(id === impostor.id ? impostor : testWorkflow),
     deleteWorkflow: (id) => {
       deleted.push(id);
       return Promise.resolve();
@@ -246,13 +473,12 @@ Deno.test("workflowDelete: with byId deletes the workflow with that id, never a 
   assertEquals(deleted, [testWorkflow.id]);
 });
 
-Deno.test("workflowDelete: removes the signal wait records of the deleted runs, after the runs", async () => {
+Deno.test("workflowDelete: removes each batch's wait records after its runs, and the workflow's with the definition", async () => {
   const calls: string[] = [];
-  const deps = makeDeps({
-    listRunIds: () => Promise.resolve(["run-a", "run-b"]),
-    deleteRuns: () => {
-      calls.push("runs");
-      return Promise.resolve(2);
+  const deps = storeDeps(["run-a", "run-b"], calls, {
+    deleteRunWaitRecords: (runIds) => {
+      calls.push(`run-waits:${runIds.join(",")}`);
+      return Promise.resolve();
     },
     deleteWaitRecords: (runIds, workflowId) => {
       calls.push(`waits:${runIds.join(",")}@${workflowId}`);
@@ -266,38 +492,29 @@ Deno.test("workflowDelete: removes the signal wait records of the deleted runs, 
     }),
   );
 
-  assertEquals(calls, ["runs", `waits:run-a,run-b@${testWorkflow.id}`]);
+  assertEquals(calls, [
+    "runs:run-a,run-b",
+    "snapshots:run-a,run-b",
+    "run-waits:run-a,run-b",
+    "all-runs:",
+    "snapshots:",
+    `waits:@${testWorkflow.id}`,
+    "evaluated",
+    "workflow",
+  ]);
 });
 
 Deno.test("workflowDelete: a failed run delete leaves the signal wait records in place", async () => {
   let removed = false;
   const deps = makeDeps({
-    deleteRuns: () => Promise.reject(new Error("disk full")),
-    deleteWaitRecords: () => {
+    listRunIds: () => Promise.resolve(["run-a"]),
+    deleteRunsByIds: () => Promise.reject(new Error("disk full")),
+    deleteRunWaitRecords: () => {
       removed = true;
       return Promise.resolve();
     },
-  });
-
-  await collect<WorkflowDeleteEvent>(
-    workflowDelete(createLibSwampContext(), deps, {
-      workflowIdOrName: "deploy-workflow",
-    }),
-  ).catch(() => {});
-
-  assertEquals(removed, false);
-});
-
-Deno.test("workflowDelete: an unreachable wait store does not leave the workflow half deleted", async () => {
-  const calls: string[] = [];
-  const deps = makeDeps({
-    deleteWaitRecords: () => Promise.reject(new Error("bucket unreachable")),
-    deleteEvaluated: () => {
-      calls.push("evaluated");
-      return Promise.resolve();
-    },
-    deleteWorkflow: () => {
-      calls.push("workflow");
+    deleteWaitRecords: () => {
+      removed = true;
       return Promise.resolve();
     },
   });
@@ -308,7 +525,24 @@ Deno.test("workflowDelete: an unreachable wait store does not leave the workflow
     }),
   );
 
-  assertEquals(calls, ["evaluated", "workflow"]);
+  assertEquals(removed, false);
+  assertEquals(lastError(events).code, "workflow_delete_incomplete");
+});
+
+Deno.test("workflowDelete: an unreachable wait store does not leave the workflow half deleted", async () => {
+  const calls: string[] = [];
+  const deps = storeDeps(["run-a"], calls, {
+    deleteRunWaitRecords: () => Promise.reject(new Error("bucket unreachable")),
+    deleteWaitRecords: () => Promise.reject(new Error("bucket unreachable")),
+  });
+
+  const events = await collect<WorkflowDeleteEvent>(
+    workflowDelete(createLibSwampContext(), deps, {
+      workflowIdOrName: "deploy-workflow",
+    }),
+  );
+
+  assertEquals(calls.slice(-2), ["evaluated", "workflow"]);
   assertEquals(events.at(-1)?.kind, "completed");
 });
 

@@ -176,6 +176,12 @@ class InMemoryWorkflowRunRepository implements WorkflowRunRepository {
     this.runs.delete(wfId);
     return Promise.resolve(runs.length);
   }
+  deleteByIds(
+    _wfId: WorkflowId,
+    _runIds: readonly string[],
+  ): Promise<string[]> {
+    return Promise.resolve([]);
+  }
   deleteOlderThan(
     _cutoff: Date,
     _options?: { dryRun?: boolean },

@@ -4664,16 +4664,16 @@ export function handleMessage(
       break;
     case "workflow.delete":
       task = audited(
+        // the handler takes the sync gate per batch of runs
         confirmed(() =>
-          withSyncGate(ctx.syncGate, () =>
-            handleWorkflowDelete(
-              socket,
-              ctx,
-              request.id,
-              request.payload,
-              controller,
-              principal,
-            ))
+          handleWorkflowDelete(
+            socket,
+            ctx,
+            request.id,
+            request.payload,
+            controller,
+            principal,
+          )
         ),
         auditOpts(
           "admin",

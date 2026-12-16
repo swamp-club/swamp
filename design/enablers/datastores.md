@@ -3921,7 +3921,23 @@ tombstone of the old key expects the base too.
 The unit commits each partition on its own, so a refusal at commit comes
 after the command's other partitions landed: a behavior delete removes its
 outputs and data, and a workflow delete its runs, before the definition's
-tombstone. So every user delete, and every edit whose content came on stdin, first
+tombstone. A workflow delete removes its runs in batches of
+`WORKFLOW_DELETE_RUN_BATCH` (50). Through serve each batch is a root unit of
+its own that takes the sync gate, commits and pushes, so other writers wait
+one batch rather than the whole delete, and a `workflow.delete.part` frame
+reports progress past the v3 reply hold. The evaluated workflow and the
+definition go in a last unit after every run batch has committed, so a
+delete that is cancelled or fails part way keeps a working workflow with its
+remaining runs, and running it again finishes. Because the gate is released
+between batches, each batch rereads the runs it removes and the last unit
+rereads the definition while they hold it: a run serve now drives or that
+holds a decision stops a delete that did not need `admin` at its start, and a
+rename stops it before the definition goes. Every run record is read
+before the first batch, so a record that does not load fails the delete
+with nothing removed. A unit's flush appends one group per pass on a sink
+that cannot batch and checks distinct partitions against a set, so a unit of
+G partitions makes partition comparisons linear in G. So
+every user delete, and every edit whose content came on stdin, first
 checks its target (`assertConfigEditCurrent`, `startConfigEdit`,
 `CommitLogEngine.staleConfigEdits`): a base of
 the definition's partition that is no longer the commit store's version
