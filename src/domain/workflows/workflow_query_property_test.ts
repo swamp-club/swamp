@@ -19,10 +19,12 @@
 
 import { assertEquals } from "@std/assert";
 import fc from "fast-check";
-import { parseBehaviorQuery } from "../models/behavior_query.ts";
+import { parseBehaviorQuery, TYPE_PREFIX } from "../models/behavior_query.ts";
+import { splitQueryTokens } from "../models/query_tokens.ts";
 import {
   parseWorkflowQuery,
   printWorkflowQuery,
+  USES_PREFIX,
   type WorkflowQuery,
   workflowQueryTextOf,
 } from "./workflow_query.ts";
@@ -98,13 +100,14 @@ Deno.test("parseWorkflowQuery: splits any text into the same tokens as parseBeha
         workflow.terms.length + workflow.uses.length,
         behavior.terms.length + behavior.types.length,
       );
-      const lower = text.toLowerCase();
-      if (!lower.includes("type:") && !lower.includes("uses:")) {
+      // asks the tokenizer, not the raw text: quotes can split a prefix
+      const ownFilters = splitQueryTokens(text, [TYPE_PREFIX, USES_PREFIX]);
+      if (ownFilters.every((token) => token.kind === "term")) {
         assertEquals(workflow.terms, behavior.terms);
         assertEquals(workflow.uses, []);
       }
     }),
-    { numRuns: 1000 },
+    { numRuns: 1000, examples: [['uses"":é'], ['type"":x']] },
   );
 });
 
