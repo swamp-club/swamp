@@ -466,3 +466,46 @@ Deno.test("createExtensionListDeps: onDiskVersion names the same entries the sta
     assertEquals(fromStartup, fromList);
   });
 });
+
+Deno.test("extensionList adds each extension's packages and the repository's own when asked", async () => {
+  const inventory = {
+    packages: [],
+    otherCode: [],
+    apps: [],
+    completeness: "complete" as const,
+    unrecognised: 0,
+    unversioned: [],
+  };
+  const asked: string[] = [];
+  const deps: ExtensionListDeps = {
+    ...makeDeps(),
+    readPackages: (name) => {
+      asked.push(name);
+      return Promise.resolve(name === "@ns/beta" ? null : inventory);
+    },
+    readLocalPackages: () => Promise.resolve(inventory),
+  };
+  const events = await collect<ExtensionListEvent>(
+    extensionList(createLibSwampContext(), deps),
+  );
+  const completed = events[1] as Extract<
+    ExtensionListEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(asked.sort(), ["@ns/alpha", "@ns/beta"]);
+  assertEquals(completed.data.extensions[0].packages, inventory);
+  assertEquals(completed.data.extensions[1].packages, null);
+  assertEquals(completed.data.local, inventory);
+});
+
+Deno.test("extensionList leaves packages out unless asked", async () => {
+  const events = await collect<ExtensionListEvent>(
+    extensionList(createLibSwampContext(), makeDeps()),
+  );
+  const completed = events[1] as Extract<
+    ExtensionListEvent,
+    { kind: "completed" }
+  >;
+  assertEquals("packages" in completed.data.extensions[0], false);
+  assertEquals("local" in completed.data, false);
+});

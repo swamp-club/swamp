@@ -233,6 +233,14 @@ skipped. When a file fails to load, swamp emits `swamp-warning:` on stderr.
 If an extension doesn't appear after creation, delete stale bundles
 (`rm -rf .swamp/<type>-bundles/`) and retry.
 
+To see which npm and JSR packages an extension contains, run
+`swamp extension list --packages --json`. Each installed extension gets a
+`packages` inventory, and the repository's own extension code a `local` one,
+read from the built bundles and sources on disk with no network. An inventory
+whose `completeness` is not `complete` (for example `bundle-missing` before the
+extension has first loaded) is not the full list. zod is never listed: swamp
+supplies its own to every extension.
+
 ## Quality Scorecard
 
 Swamp Club scores published extensions against a 12-factor, 16-point rubric

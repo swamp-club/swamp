@@ -631,3 +631,131 @@ Deno.test("LogExtensionListRenderer - a repo-trusted auto-resolved row names the
     share[0],
   );
 });
+
+Deno.test("LogExtensionListRenderer - shows packages, completeness and the repository's own code, escaped", async () => {
+  const { initializeLogging } = await import(
+    "../../infrastructure/logging/logger.ts"
+  );
+  await initializeLogging({
+    _reset: true,
+    logLevel: "info",
+    _logsConfig: { exporterKind: "none" },
+  });
+  const lines: string[] = [];
+  const original = { log: console.log, info: console.info, warn: console.warn };
+  const capture = (...args: unknown[]) => lines.push(args.join(" "));
+  console.log = capture;
+  console.info = capture;
+  console.warn = capture;
+  try {
+    const renderer = createExtensionListRenderer("log");
+    await consumeStream(
+      toStream([
+        { kind: "resolving" },
+        {
+          kind: "completed",
+          data: {
+            extensions: [{
+              name: "@ns/ext",
+              version: "1.0.0",
+              pulledAt: "2026-01-01",
+              files: [],
+              packages: {
+                packages: [
+                  {
+                    registry: "npm",
+                    name: "lodash",
+                    version: "4.17.21",
+                    direct: true,
+                  },
+                ],
+                otherCode: ["https://example.com/\u001b[31mx/"],
+                apps: [],
+                completeness: "bundle-missing",
+                unrecognised: 0,
+                unversioned: [],
+              },
+            }],
+            local: {
+              packages: [
+                {
+                  registry: "jsr",
+                  name: "@std/path",
+                  version: "1.1.4",
+                  direct: true,
+                },
+              ],
+              otherCode: [],
+              apps: [],
+              completeness: "complete",
+              unrecognised: 0,
+              unversioned: [],
+            },
+          },
+        },
+      ]),
+      renderer.handlers(),
+    );
+  } finally {
+    console.log = original.log;
+    console.info = original.info;
+    console.warn = original.warn;
+  }
+  const all = lines.join("\n");
+  assertEquals(
+    all.includes(
+      "packages: 1 (1 direct) [incomplete: a built bundle is missing]",
+    ),
+    true,
+    all,
+  );
+  assertEquals(all.includes("lodash"), true, all);
+  assertEquals(all.includes("\u001b[31mx"), false, all);
+  assertEquals(all.includes("The repository's own extension code"), true, all);
+  assertEquals(all.includes("@std/path"), true, all);
+});
+
+Deno.test("JsonExtensionListRenderer - carries packages and local as the contract", async () => {
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (msg: string) => logs.push(msg);
+  const inventory = {
+    packages: [{
+      registry: "npm" as const,
+      name: "lodash",
+      version: "4.17.21",
+      direct: false,
+    }],
+    otherCode: [],
+    apps: [],
+    completeness: "complete" as const,
+    unrecognised: 0,
+    unversioned: [],
+  };
+  try {
+    await consumeStream(
+      toStream([
+        { kind: "resolving" },
+        {
+          kind: "completed",
+          data: {
+            extensions: [{
+              name: "@ns/ext",
+              version: "1.0.0",
+              pulledAt: "2026-01-01",
+              files: [],
+              packages: inventory,
+            }],
+            local: inventory,
+          },
+        },
+      ]),
+      createExtensionListRenderer("json").handlers(),
+    );
+  } finally {
+    console.log = originalLog;
+  }
+  const parsed = JSON.parse(logs[0]);
+  assertEquals(parsed.extensions[0].packages, inventory);
+  assertEquals(parsed.local, inventory);
+});

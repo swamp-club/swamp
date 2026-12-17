@@ -144,6 +144,13 @@ export class BundleModuleMap {
     return this.marks.length;
   }
 
+  /** in bundle order */
+  dependencyModulePaths(): string[] {
+    return this.marks
+      .filter((m) => m.recognized && isDependencyModulePath(m.path))
+      .map((m) => m.path);
+  }
+
   moduleAt(line: number): BundleModule {
     let lo = 0;
     let hi = this.marks.length - 1;

@@ -4883,3 +4883,66 @@ Deno.test(
     });
   },
 );
+
+Deno.test(
+  "installExtension: keeps the archive's dependency-audit record, read-only and in the lockfile",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const record = JSON.stringify({
+        recordVersion: 2,
+        bundleFormat: 1,
+        bundles: {},
+        dependencies: [],
+        unaudited: [],
+      });
+      const archive = await buildSkillArchive({
+        name,
+        skills: { foo: { "SKILL.md": "x" } },
+        files: { "dependency-audit.json": record },
+      });
+      await installExtension(
+        { name, version: null },
+        skillInstallContext(repoDir, lockfile, { [name]: archive }),
+      );
+      const kept = join(
+        extensionInstallRoots(repoDir, name).extensionRoot,
+        "dependency-audit.json",
+      );
+      assertEquals(await Deno.readTextFile(kept), record);
+      if (Deno.build.os !== "windows") {
+        assertEquals((await Deno.stat(kept)).mode! & 0o222, 0);
+      }
+      assertEquals(
+        lockfile.getEntry(name)?.files?.includes(lockPath(repoDir, kept)),
+        true,
+      );
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: an archive without a dependency-audit record installs without one",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archive = await buildSkillArchive({
+        name,
+        skills: { foo: { "SKILL.md": "x" } },
+      });
+      await installExtension(
+        { name, version: null },
+        skillInstallContext(repoDir, lockfile, { [name]: archive }),
+      );
+      const kept = join(
+        extensionInstallRoots(repoDir, name).extensionRoot,
+        "dependency-audit.json",
+      );
+      assertEquals(await exists(kept), false);
+      assertEquals(
+        lockfile.getEntry(name)?.files?.includes(lockPath(repoDir, kept)),
+        false,
+      );
+    });
+  },
+);

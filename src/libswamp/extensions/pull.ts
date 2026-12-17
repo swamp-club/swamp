@@ -2318,6 +2318,25 @@ export async function applyInstall(
       );
     }
 
+    // kept read-only so the extension's packages can be read offline; pull
+    // checked it against the bundles before staging
+    const recordSrc = join(extractDir, DEPENDENCY_AUDIT_RECORD_FILENAME);
+    if (await pathExistsNoFollow(recordSrc)) {
+      const recordDest = join(stagedExtRoot, DEPENDENCY_AUDIT_RECORD_FILENAME);
+      await Deno.copyFile(recordSrc, recordDest);
+      try {
+        await Deno.chmod(recordDest, 0o444);
+      } catch {
+        // advisory, as for manifest.yaml
+      }
+      extractedFiles.push(
+        lockfileRelative(
+          repoDir,
+          join(absoluteExtRoot, DEPENDENCY_AUDIT_RECORD_FILENAME),
+        ),
+      );
+    }
+
     if (Deno.build.os !== "windows" && manifest.binaries.length > 0) {
       for (const bin of manifest.binaries) {
         const binPath = join(stagedExtRoot, "files", bin);

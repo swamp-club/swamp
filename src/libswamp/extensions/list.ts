@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { ExtensionPackageInventory } from "../../domain/extensions/extension_packages.ts";
 import { join } from "@std/path";
 import { LockfileRepository } from "../../infrastructure/persistence/lockfile_repository.ts";
 import {
@@ -27,6 +28,11 @@ import {
   readInstalledEntriesWithRetry,
 } from "../../infrastructure/persistence/installed_entries.ts";
 import { resolvePulledExtensionsRoot } from "../../infrastructure/persistence/paths.ts";
+import {
+  readInstalledExtensionInventory,
+  readLocalExtensionInventory,
+} from "../../infrastructure/persistence/installed_extension_packages.ts";
+import type { ExtensionKind } from "../../domain/repo/swamp_sources.ts";
 import { readManifestIdentityAt } from "../../infrastructure/persistence/local_manifest_reader.ts";
 import { readPublishedChannel } from "../../infrastructure/persistence/upstream_extensions.ts";
 import { isVersionConstraint } from "./pull.ts";
@@ -64,10 +70,14 @@ export interface ExtensionListEntry {
   missingFiles?: string[];
   /** the auto-resolver reinstalls it when one of its types is needed */
   installsOnNextUse?: true;
+  /** present when packages were asked for; null when its name leaves the install root */
+  packages?: ExtensionPackageInventory | null;
 }
 
 export interface ExtensionListData {
   extensions: ExtensionListEntry[];
+  /** the repository's own extension code; present when packages were asked for */
+  local?: ExtensionPackageInventory;
 }
 
 export type ExtensionListEvent =
@@ -77,6 +87,9 @@ export type ExtensionListEvent =
 
 export interface ExtensionListDeps {
   lockfileRepository: LockfileRepository;
+  /** set to report each extension's packages, read from disk only */
+  readPackages?: (name: string) => Promise<ExtensionPackageInventory | null>;
+  readLocalPackages?: () => Promise<ExtensionPackageInventory>;
   readOnDiskVersion?: (name: string) => string | null;
   autoResolvedNames?: ReadonlySet<string>;
   trustOf?: (name: string) => "repo" | "login";
@@ -104,6 +117,8 @@ export async function createExtensionListDeps(
     waitBeforeRetry?: () => Promise<void>;
     /** the repository's own trusted collectives; omit to report no trust */
     repoTrustedCollectives?: readonly string[];
+    /** report packages, with the repository's own extension dirs as the loader resolves them */
+    packages?: { ownDirs: ReadonlyMap<ExtensionKind, readonly string[]> };
   },
 ): Promise<ExtensionListDeps> {
   const installed = await readInstalledEntriesWithRetry(
@@ -141,7 +156,14 @@ export async function createExtensionListDeps(
       if (status === "mismatch") locallyEdited.add(name);
     }
   }
+  const packages = options?.packages;
   return {
+    ...(packages === undefined ? {} : {
+      readPackages: (name: string) =>
+        readInstalledExtensionInventory(repoDir, name),
+      readLocalPackages: () =>
+        readLocalExtensionInventory(repoDir, packages.ownDirs),
+    }),
     ...(trusted === undefined ? {} : {
       trustOf: (name: string) => {
         const bare = name.startsWith("@") ? name.slice(1) : name;
@@ -224,7 +246,20 @@ export async function* extensionList(
         })
         .sort((a, b) => a.name.localeCompare(b.name));
 
-      yield { kind: "completed", data: { extensions: entries } };
+      const readPackages = deps.readPackages;
+      if (readPackages) {
+        for (const entry of entries) {
+          entry.packages = await readPackages(entry.name);
+        }
+      }
+      const local = deps.readLocalPackages
+        ? await deps.readLocalPackages()
+        : undefined;
+
+      yield {
+        kind: "completed",
+        data: { extensions: entries, ...(local ? { local } : {}) },
+      };
     })(),
   );
 }

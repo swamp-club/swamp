@@ -28,8 +28,72 @@ import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
 import { sharePullCommand } from "./extension_auto_resolve.ts";
 import { getTerminalColumns } from "../output/terminal_size.ts";
+import { escapeControlCharacters } from "../../domain/control_characters.ts";
+import { maxOf } from "../../domain/array_extrema.ts";
+import type { ExtensionPackageInventory } from "../../domain/extensions/extension_packages.ts";
 
 const logger = getSwampLogger(["extension", "list"]);
+
+const INCOMPLETE: Record<ExtensionPackageInventory["completeness"], string> = {
+  "complete": "",
+  "bundle-missing": "incomplete: a built bundle is missing",
+  "bundle-unreadable": "incomplete: a built bundle could not be read",
+  "no-module-comments": "incomplete: a built bundle names no modules",
+  "modules-unrecognised":
+    "incomplete: some bundled modules could not be read as packages",
+  "not-installed": "incomplete: the extension is not on disk",
+  "versions-unknown":
+    "incomplete: some bundled packages name no version and no record gives one",
+};
+
+/** every value here is the extension author's text */
+function logInventory(inv: ExtensionPackageInventory | null, indent: string) {
+  const line = (text: string) => logger.info("{line}", { line: indent + text });
+  if (inv === null) {
+    line("packages: not read (its name leaves the install directory)");
+    return;
+  }
+  const direct = inv.packages.filter((p) => p.direct).length;
+  let summary = `packages: ${inv.packages.length} (${direct} direct)`;
+  if (inv.completeness !== "complete") {
+    summary += ` [${INCOMPLETE[inv.completeness]}]`;
+  }
+  if (inv.unrecognised > 0) summary += ` [${inv.unrecognised} unrecognised]`;
+  line(summary);
+  const width = maxOf(inv.packages.map((p) => p.name.length)) ?? 0;
+  for (const p of inv.packages) {
+    line(
+      `  ${p.registry.padEnd(3)}  ${
+        escapeControlCharacters(p.name).padEnd(width)
+      }  ` +
+        `${escapeControlCharacters(p.version)}${p.direct ? "  (direct)" : ""}` +
+        (p.locked ? "  (locked)" : ""),
+    );
+  }
+  for (const name of inv.unversioned) {
+    line(`  npm  ${escapeControlCharacters(name)}  (version unknown)`);
+  }
+  for (const origin of inv.otherCode) {
+    line(`  url  ${escapeControlCharacters(origin)}`);
+  }
+  for (const app of inv.apps) {
+    line(
+      `app ${
+        escapeControlCharacters(app.name)
+      }: ${app.packages.length} packages`,
+    );
+    for (const p of app.packages) {
+      line(
+        `  ${p.registry.padEnd(3)}  ${escapeControlCharacters(p.name)}  ${
+          escapeControlCharacters(p.version)
+        }`,
+      );
+    }
+    for (const problem of app.problems) {
+      line(`  (${escapeControlCharacters(problem)})`);
+    }
+  }
+}
 
 /**
  * the published channel leads, with the followed channel added when it differs;
@@ -75,6 +139,12 @@ class LogExtensionListRenderer implements Renderer<EnrichedExtensionListEvent> {
           logger.info(
             "Use 'swamp extension pull @namespace/name' to install one.",
           );
+          if (e.data.local) {
+            logger.info("{line}", {
+              line: "The repository's own extension code",
+            });
+            logInventory(e.data.local, "  ");
+          }
           return;
         }
 
@@ -148,11 +218,18 @@ class LogExtensionListRenderer implements Renderer<EnrichedExtensionListEvent> {
                 `the pinned ${ext.version}; ${remedy}`,
             });
           }
+          if (ext.packages !== undefined) logInventory(ext.packages, "  ");
           if (this.verbose) {
             for (const file of ext.files) {
               logger.info("  {file}", { file });
             }
           }
+        }
+        if (e.data.local) {
+          logger.info("{line}", {
+            line: "The repository's own extension code",
+          });
+          logInventory(e.data.local, "  ");
         }
         if (
           exts.some((ext) =>
@@ -209,7 +286,13 @@ class JsonExtensionListRenderer
 
 export type EnrichedExtensionListEvent =
   | { kind: "resolving" }
-  | { kind: "completed"; data: { extensions: EnrichedExtensionListEntry[] } }
+  | {
+    kind: "completed";
+    data: {
+      extensions: EnrichedExtensionListEntry[];
+      local?: ExtensionPackageInventory;
+    };
+  }
   | (Extract<ExtensionListEvent, { kind: "error" }>);
 
 export function createExtensionListRenderer(
