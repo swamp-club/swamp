@@ -27,6 +27,7 @@ import {
   type AuditStatus,
   auditStatus,
   classifyAuditError,
+  mergeAuditHistory,
 } from "./audit_state.ts";
 import { randomId } from "../../../client/random_id.ts";
 
@@ -105,10 +106,10 @@ export function useAuditStream(): AuditStream {
         const result = await request<{
           events: AuditEvent[];
           total?: number;
-        }>("audit.query", { limit: maxEvents });
+        }>("audit.query", { limit: maxEvents, newest: true });
         if (!cancelled) {
-          setEvents(
-            (result.events ?? []).slice(-maxEvents) as AuditEvent[],
+          setEvents((shown) =>
+            mergeAuditHistory(result.events ?? [], shown, maxEvents)
           );
         }
       } catch (err) {
