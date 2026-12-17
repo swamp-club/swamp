@@ -309,9 +309,22 @@ it instead of refusing it:
 
 Triggers can loop across types: a transition of A triggers B, whose transition
 triggers A. Load cannot see every type at once, so a run carries a trigger
-depth. A trigger-started run adds one to the depth of the run that caused it,
-and a run past a depth of 10 is refused with `trigger_chain_too_deep`. This
-mirrors `MAX_WORKFLOW_NESTING_DEPTH` (`src/domain/workflows/nested_run_ref.ts`).
+chain: an id and a depth, in the `swamp.lifecycle.trigger.chain` and
+`swamp.lifecycle.trigger.depth` run tags. The transition the run records keeps
+them as the record's `chain`, so a firing reads its chain from the record
+version that fired, one deeper, and a chain survives a change of leader. A
+record with no chain, written by a person, a timer or an older binary, starts
+one at depth 1. A nested `runModel` run inherits its caller's tags, so a
+transition it records continues the chain. Only a run started as
+`service:lifecycle-trigger`, and runs nested in it, may carry a chain: the
+chain tags on any other run are ignored, so a caller cannot set a depth that
+stops other behaviors' triggers. A run past a depth of 10 is refused
+with `trigger_chain_too_deep`. This mirrors `MAX_WORKFLOW_NESTING_DEPTH`
+(`src/domain/workflows/nested_run_ref.ts`). A trigger that would fire on one
+behavior at more than 10 distinct depths in one chain is refused with
+`trigger_chain_repeated`; the depths are kept in the control-plane store for
+the claim TTL, and a store that fails while counting fires anyway. At depth 10
+that limit cannot be reached.
 `doctor extensions` also reports trigger cycles it can see among loaded types.
 
 ## Triggers

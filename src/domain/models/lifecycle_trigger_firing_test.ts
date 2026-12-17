@@ -18,12 +18,15 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 import { assertEquals, assertNotEquals } from "@std/assert";
 import {
+  parseChainTags,
+  TRIGGER_CHAIN_TAG,
   TRIGGER_DEPTH_TAG,
   TRIGGER_EVENT_TAG,
   TRIGGER_TAG,
   triggerId,
   triggerLabel,
   triggerRunTags,
+  trustedRunChain,
 } from "./lifecycle_trigger_firing.ts";
 
 Deno.test("triggerId: the same declaration gives the same id whatever the order of in, and another declaration another id", () => {
@@ -44,9 +47,48 @@ Deno.test("triggerLabel and triggerRunTags: name the trigger, its event and its 
   assertEquals(triggerLabel(scheduled), "schedule 0 9 * * * -> remind");
   assertEquals(triggerLabel(same), "self reaching approved -> close");
   assertEquals(triggerLabel(other), "@acme/release reaching shipped -> close");
-  assertEquals(triggerRunTags(same, "v3", 2), {
+  assertEquals(triggerRunTags(same, "v3", { id: "b1:v2", depth: 2 }), {
     [TRIGGER_TAG]: "self reaching approved -> close",
     [TRIGGER_EVENT_TAG]: "v3",
     [TRIGGER_DEPTH_TAG]: "2",
+    [TRIGGER_CHAIN_TAG]: "b1:v2",
   });
+});
+
+Deno.test("parseChainTags: reads a chain only when both its id and a positive whole depth are tagged", () => {
+  const tags = (chain?: string, depth?: string) => ({
+    ...(chain !== undefined ? { [TRIGGER_CHAIN_TAG]: chain } : {}),
+    ...(depth !== undefined ? { [TRIGGER_DEPTH_TAG]: depth } : {}),
+  });
+  assertEquals(parseChainTags(tags("b1:v2", "3")), { id: "b1:v2", depth: 3 });
+  assertEquals(parseChainTags(undefined), undefined);
+  assertEquals(parseChainTags({}), undefined);
+  assertEquals(parseChainTags(tags(undefined, "3")), undefined);
+  assertEquals(parseChainTags(tags("b1:v2")), undefined);
+  assertEquals(parseChainTags(tags("", "3")), undefined);
+  for (const depth of ["0", "-1", "1.5", "x", "", "99999999999999999999"]) {
+    assertEquals(parseChainTags(tags("b1:v2", depth)), undefined, depth);
+  }
+});
+
+Deno.test("trustedRunChain: only the trigger service's runs may name a chain; anyone else's chain tags are ignored", () => {
+  const tags = {
+    [TRIGGER_CHAIN_TAG]: "b1:v2",
+    [TRIGGER_DEPTH_TAG]: "10",
+  };
+  assertEquals(trustedRunChain("service:lifecycle-trigger", tags), {
+    id: "b1:v2",
+    depth: 10,
+  });
+  for (
+    const initiatedBy of [
+      "user:alice",
+      "ghost",
+      "service:lifecycle-timer",
+      "service:lifecycle-trigger ",
+      undefined,
+    ]
+  ) {
+    assertEquals(trustedRunChain(initiatedBy, tags), undefined, initiatedBy);
+  }
 });

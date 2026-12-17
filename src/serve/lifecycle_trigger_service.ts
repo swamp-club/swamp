@@ -20,6 +20,7 @@ import { Cron } from "croner";
 import type { Definition } from "../domain/definitions/definition.ts";
 import type { FiringAnchor } from "../domain/models/firing_anchor.ts";
 import {
+  type LifecycleChain,
   type LifecycleDefinition,
   type LifecycleTrigger,
   triggerStates,
@@ -50,9 +51,6 @@ import type { BehaviorRunAuthorization } from "./trigger_authorizer.ts";
 
 const logger = getSwampLogger(["serve", "lifecycle-triggers"]);
 
-// run ids of trigger-started runs kept for their depth; older ones count as 0
-const DEPTH_MEMORY = 10_000;
-
 /** how far before taking the lead the first look fires transitions */
 export const LIFECYCLE_TRIGGER_LOOKBACK_MS = 15 * 60 * 1000;
 
@@ -72,6 +70,7 @@ export interface TriggerFiring {
   trigger: LifecycleTrigger;
   event: string;
   depth: number;
+  chainId: string;
   anchor?: FiringAnchor;
 }
 
@@ -105,7 +104,13 @@ export interface LifecycleTriggerServiceDeps {
   every?(fn: () => void, ms: number): () => void;
   /** LIFECYCLE_TRIGGER_LOOKBACK_MS by default */
   lookbackMs?: number;
+  /** absent, a chain's repeats are not counted */
+  countRepeat?(firing: TriggerFiring): Promise<ChainRepeat>;
+  /** MAX_TRIGGER_DEPTH by default */
+  maxDepth?: number;
 }
+
+export type ChainRepeat = "allowed" | "repeated";
 
 type RecordVersion = Extract<VersionedLifecycleRead, { kind: "read" }>;
 
@@ -133,15 +138,16 @@ export class LifecycleTriggerService {
   // the latest rebuild's watches, so a look mid-rebuild finds every target
   #watching = new Map<string, TriggerWatch>();
   #nextSlot = new Map<string, Date>();
-  #depthByRun = new Map<string, number>();
   #retry = new Map<string, TriggerFiring>();
   #deniedAudited = new Set<string>();
   // behavior id to the version seen when this serve recorded its transition
   #marked = new Map<string, number | undefined>();
   readonly #lookbackMs: number;
+  readonly #maxDepth: number;
 
   constructor(private readonly deps: LifecycleTriggerServiceDeps) {
     this.#lookbackMs = deps.lookbackMs ?? LIFECYCLE_TRIGGER_LOOKBACK_MS;
+    this.#maxDepth = deps.maxDepth ?? MAX_TRIGGER_DEPTH;
     // a claim reaped inside the lookback would let a lead fire its event again
     if (this.#lookbackMs >= FIRE_CLAIM_TTL_MS) {
       throw new Error(
@@ -265,14 +271,10 @@ export class LifecycleTriggerService {
     return firings;
   }
 
-  /**
-   * reads the behavior's record; each version newer than the one seen is a
-   * transition, one hop deeper than causeDepth when this service's run caused it
-   */
+  /** reads the behavior's record; each version newer than the one seen is a transition */
   async #observe(
     watch: TriggerWatch,
     firings: TriggerFiring[],
-    causeDepth?: number,
   ): Promise<Observed | undefined> {
     const previous = this.#observed.get(watch.behavior.id);
     let read: VersionedLifecycleRead;
@@ -300,7 +302,7 @@ export class LifecycleTriggerService {
       versions = await this.#versionsSince(watch, read, cutoff);
     }
     for (const version of versions) {
-      await this.#offer(watch, version, read.version, firings, causeDepth);
+      await this.#offer(watch, version, read.version, firings);
     }
     return seen;
   }
@@ -310,16 +312,11 @@ export class LifecycleTriggerService {
     read: RecordVersion,
     latest: number,
     firings: TriggerFiring[],
-    causeDepth: number | undefined,
   ): Promise<void> {
-    // the record's runId is the gate's, not the id a run reports, so it is
-    // learned here from the record a trigger run wrote
-    const runId = read.value.runId;
-    if (causeDepth !== undefined && runId !== undefined) {
-      this.#rememberDepth(runId, causeDepth);
-    }
-    const depth = (causeDepth ??
-      this.#depthByRun.get(runId ?? "") ?? 0) + 1;
+    // a record no trigger run wrote, an older binary's included, starts a chain
+    const chain = read.value.chain
+      ? { id: read.value.chain.id, depth: read.value.chain.depth + 1 }
+      : { id: `${watch.behavior.id}:v${read.version}`, depth: 1 };
     const event = `v${read.version}`;
     for (const trigger of watch.lifecycle.triggers ?? []) {
       if (
@@ -345,11 +342,12 @@ export class LifecycleTriggerService {
         behavior: watch.behavior,
         trigger,
         event,
-        depth,
+        depth: chain.depth,
+        chainId: chain.id,
         anchor: { state: read.value.state, version: read.version },
       });
     }
-    for (const item of await this.#otherTypeFirings(watch, read, depth)) {
+    for (const item of await this.#otherTypeFirings(watch, read, chain)) {
       firings.push(item);
     }
   }
@@ -469,7 +467,7 @@ export class LifecycleTriggerService {
   async #otherTypeFirings(
     source: TriggerWatch,
     read: RecordVersion,
-    depth: number,
+    chain: LifecycleChain,
   ): Promise<TriggerFiring[]> {
     const resolve = this.deps.resolveTargets;
     if (resolve === undefined) return [];
@@ -543,7 +541,8 @@ export class LifecycleTriggerService {
             behavior: watch.behavior,
             trigger,
             event: sourceEvent,
-            depth,
+            depth: chain.depth,
+            chainId: chain.id,
             ...(targetRead.kind === "read"
               ? { anchor: { state, version: targetRead.version } }
               : {}),
@@ -655,6 +654,7 @@ export class LifecycleTriggerService {
       trigger,
       event,
       depth: 1,
+      chainId: `${watch.behavior.id}:${event}`,
       // the state it was found in, so a move before the run makes it stale
       ...(read.kind === "read"
         ? { anchor: { state, version: read.version } }
@@ -669,7 +669,7 @@ export class LifecycleTriggerService {
       trigger: triggerLabel(firing.trigger),
       event: firing.event,
     };
-    if (firing.depth > MAX_TRIGGER_DEPTH) {
+    if (firing.depth > this.#maxDepth) {
       this.deps.audit({
         kind: "trigger_skipped",
         ...base,
@@ -698,6 +698,14 @@ export class LifecycleTriggerService {
         kind: "trigger_skipped",
         ...base,
         reason: claim === "lost" ? "claimed" : "claim_failed",
+      });
+      return [];
+    }
+    if (await this.#repeated(firing)) {
+      this.deps.audit({
+        kind: "trigger_skipped",
+        ...base,
+        reason: "trigger_chain_repeated",
       });
       return [];
     }
@@ -734,16 +742,20 @@ export class LifecycleTriggerService {
     const watch = this.#observed.get(firing.behavior.id)?.watch;
     if (watch === undefined) return [];
     const follow: TriggerFiring[] = [];
-    const seen = await this.#observe(watch, follow, firing.depth);
+    const seen = await this.#observe(watch, follow);
     if (seen !== undefined) this.#observed.set(watch.behavior.id, seen);
     return follow;
   }
 
-  #rememberDepth(runId: string, depth: number): void {
-    this.#depthByRun.set(runId, depth);
-    if (this.#depthByRun.size > DEPTH_MEMORY) {
-      const oldest = this.#depthByRun.keys().next().value;
-      if (oldest !== undefined) this.#depthByRun.delete(oldest);
+  // an outage of the counter never stops a firing that holds its claim
+  async #repeated(firing: TriggerFiring): Promise<boolean> {
+    if (this.deps.countRepeat === undefined) return false;
+    try {
+      return await this.deps.countRepeat(firing) === "repeated";
+    } catch (error) {
+      logger
+        .warn`Counting lifecycle trigger ${firing.key} in its chain failed, so it fires anyway: ${error}`;
+      return false;
     }
   }
 }

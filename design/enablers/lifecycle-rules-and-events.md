@@ -682,10 +682,15 @@ driving:
    `chain` starts one, with the id `<behaviorId>:v<version>` and depth 1.
    `#depthByRun` goes, so a chain survives a change of leader.
 3. **Limit repeats, not length.** Refuse a firing when the same (behavior,
-   trigger) has already fired 10 times in its chain, skipped with the new
-   reason `trigger_chain_repeated`. Counts are kept in the control-plane store
-   under `trigger-chains/<chainId>/<behaviorId>/<triggerId>`, with the claim
-   TTL, and are only written by the leader inside its tick, after the claim.
+   trigger) would fire at more than 10 distinct depths in one chain, skipped
+   with the new reason `trigger_chain_repeated`. A loop reaches a new depth on
+   each lap, so it stops after 10 laps. Fan-in, where many sources fire the
+   same trigger on one behavior at one depth, counts once and is never refused
+   for fanning in. The depths are kept in the control-plane store under
+   `trigger-chains/<chainId>/<behaviorId>/<triggerId>`, with the claim TTL, and
+   are only written by the leader inside its tick, after the claim. While
+   `MAX_TRIGGER_DEPTH` is 10 there cannot be 11 distinct depths, so the limit
+   changes nothing until the depth is raised.
 4. **Keep length as a backstop.** The repeat limit lands with
    `MAX_TRIGGER_DEPTH` still 10, so both apply and no chain runs further than
    it does today. Raising it to 100 is a separate pull request at least one
@@ -705,9 +710,12 @@ request before L4 (see [Delivery](#delivery)). Point 5 is L4's.
 
 **Done when.**
 
-- A chain of 15 cross-type firings with no repeat runs to the end.
-- A loop between two types stops at the 11th firing of the same trigger,
-  audited as `trigger_chain_repeated`.
+- With the depth limit raised, a chain of 15 firings with no repeat runs to
+  the end.
+- With the depth limit raised, a loop stops when the same trigger would fire
+  at an 11th distinct depth, audited as `trigger_chain_repeated`.
+- Fan-in of more than 10 firings of one trigger on one behavior at one depth
+  all fire.
 - A new leader continues a chain's depth and repeat counts.
 - A transition recorded by a method step inside a signalled workflow (with a
   fake `SignalSender`) continues the chain.
@@ -937,7 +945,7 @@ These were open and are now settled. Each is reflected in the slices above.
 | L4 | `in` for a scheduled signal | Defaults to every non-final state |
 | L4 | Idempotency key | Derived as `lt:<behaviorId>:<triggerId>:<event>`, or `lt:` and a sha256 when it doesn't fit |
 | L4 | Loops through a workflow | Accepted; bounded by L2 limits and the chain's repeat limit, which needs the `SignalSender` to carry the chain |
-| Chain | What bounds a chain | 10 firings of the same (behavior, trigger) per chain; total depth stays 10 until a later, signed-off raise to 100 |
+| Chain | What bounds a chain | A (behavior, trigger) fires at no more than 10 distinct depths per chain, so fan-in is never refused; total depth stays 10 until a later, signed-off raise to 100 |
 | L3 | Where the new refusal codes appear | The run's `errorCode` only; never `ModelSearchItem.lifecycle.reason`, a closed enum older clients enforce |
 | Chain | Where depth lives | On the lifecycle record (`chain`), not in serve's memory |
 | L4 | Permission when `workflow` is an id | Checked by the delivery path on the resolved canonical name; the wiring makes no check of its own |

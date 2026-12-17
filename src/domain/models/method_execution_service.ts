@@ -100,6 +100,7 @@ import {
   isUnrecordedIntent,
   LIFECYCLE_ERROR_CODES,
   LIFECYCLE_INTENT_NAME,
+  type LifecycleChain,
   type LifecycleIntent,
   lifecycleRefusal,
   lifecycleSetCommand,
@@ -108,6 +109,7 @@ import {
   resolveLifecycle,
   unreadableRecordRefusal,
 } from "./lifecycle.ts";
+import { trustedRunChain } from "./lifecycle_trigger_firing.ts";
 import {
   type LifecycleSubjectKey,
   readLifecycleIntent,
@@ -1005,6 +1007,7 @@ interface LifecycleRun {
   transitionsAtGate: number;
   /** a live enclosing run's intent, restored if this nested run fails */
   enclosing?: LifecycleIntent;
+  chain?: LifecycleChain;
 }
 
 /** the behavior's state for context.lifecycle, and the run a transition makes */
@@ -1149,6 +1152,10 @@ async function gateLifecycle(
     throw remoteTransitionRefusal(subject);
   }
 
+  const chain = trustedRunChain(
+    context.tagOverrides?.initiatedBy,
+    context.runtimeTags,
+  );
   return {
     state,
     run: {
@@ -1161,6 +1168,7 @@ async function gateLifecycle(
       startedAt: new Date().toISOString(),
       transitionsAtGate: transitionCount(key.type.normalized, key.modelId),
       ...(pending ? { enclosing: pending } : {}),
+      ...(chain ? { chain } : {}),
     },
   };
 }
@@ -1251,6 +1259,7 @@ async function recordLifecycleTransition(
         lifecycleOwner: run.owner,
         transitionedAt: new Date().toISOString(),
         runId: run.runId,
+        ...(run.chain ? { chain: run.chain } : {}),
       });
     } catch (error) {
       throw new UserError(

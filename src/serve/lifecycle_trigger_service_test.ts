@@ -20,9 +20,14 @@ import { assertEquals, assertThrows } from "@std/assert";
 import { Cron } from "croner";
 import { Definition } from "../domain/definitions/definition.ts";
 import { LifecycleDefinitionSchema } from "../domain/models/lifecycle.ts";
+import { triggerId } from "../domain/models/lifecycle_trigger_firing.ts";
 import { nextSlotAfter } from "../domain/workflows/cron_slots.ts";
 import { FIRE_CLAIM_TTL_MS } from "./fire_claim_ttl.ts";
 import { claimTimerFire } from "./lifecycle_timer_claims.ts";
+import {
+  countChainDepth,
+  triggerChainKey,
+} from "./lifecycle_trigger_chains.ts";
 import type {
   TimerBehavior,
   VersionedLifecycleRead,
@@ -86,6 +91,7 @@ const SLOT = nextSlotAfter(
 )!;
 const AT_0859 = new Date(SLOT.getTime() - 10_000);
 const MIN = 60_000;
+const LOOP_CAP = 30;
 const AT_0900 = new Date(SLOT.getTime() + 10_000);
 
 function watch(
@@ -104,6 +110,7 @@ function read(
   version: number,
   runId?: string,
   transitionedAt = AT_0859,
+  chain?: { id: string; depth: number },
 ): VersionedLifecycleRead {
   return {
     kind: "read",
@@ -115,6 +122,7 @@ function read(
       lifecycleOwner: "@test/change",
       transitionedAt: transitionedAt.toISOString(),
       ...(runId !== undefined ? { runId } : {}),
+      ...(chain !== undefined ? { chain } : {}),
     },
   };
 }
@@ -127,6 +135,11 @@ function memoryStore() {
       if (records.has(key)) return Promise.resolve(false);
       records.set(key, data);
       return Promise.resolve(true);
+    },
+    get: (key: string) => Promise.resolve(records.get(key) ?? null),
+    put: (key: string, data: Uint8Array) => {
+      records.set(key, data);
+      return Promise.resolve();
     },
   };
 }
@@ -150,6 +163,8 @@ function harness(options: {
   resolveTargets?: ResolveTriggerTargets;
   store?: ReturnType<typeof memoryStore>;
   lookbackMs?: number;
+  countRepeat?: LifecycleTriggerServiceDeps["countRepeat"];
+  maxDepth?: number;
 }) {
   const store = options.store ?? memoryStore();
   const records = options.records ?? new Map([["b1", read("review", 1)]]);
@@ -234,6 +249,8 @@ function harness(options: {
     ...(options.lookbackMs !== undefined
       ? { lookbackMs: options.lookbackMs }
       : {}),
+    ...(options.countRepeat ? { countRepeat: options.countRepeat } : {}),
+    ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
   });
   return { service, state, store, records, put };
 }
@@ -356,9 +373,19 @@ Deno.test("LifecycleTriggerService: a chain of trigger runs stops past depth 10 
   const { service, state } = harness({
     watches: [watch(B1, LOOP)],
     records,
-    // a record carries the gate's run id, never the id the run reports
-    fire: () => {
-      records.set("b1", read("review", version, `gate-${version}`));
+    // the gate writes the run's chain onto the record, as its tags name it
+    fire: (f) => {
+      // a loop the limits fail to stop ends here, so the test fails, not hangs
+      if (state.fired.length > LOOP_CAP) {
+        return Promise.resolve({ kind: "ran", runId: "r" });
+      }
+      records.set(
+        "b1",
+        read("review", version, `gate-${version}`, AT_0859, {
+          id: f.chainId,
+          depth: f.depth,
+        }),
+      );
       return Promise.resolve({ kind: "ran", runId: `output-${version++}` });
     },
   });
@@ -651,4 +678,234 @@ Deno.test("LifecycleTriggerService: a transition recorded on this serve is obser
   const reads = state.reads;
   await service.tick();
   assertEquals(state.reads, reads);
+});
+
+// the chain counter over the harness's store, as serve wires it
+function chainCounter(
+  store: ReturnType<typeof memoryStore>,
+): LifecycleTriggerServiceDeps["countRepeat"] {
+  return (firing) =>
+    countChainDepth(
+      store,
+      triggerChainKey(
+        firing.chainId,
+        firing.behavior.id,
+        triggerId(firing.trigger),
+      ),
+      firing.depth,
+    );
+}
+
+Deno.test("LifecycleTriggerService: a firing takes its chain from the record that fired, one deeper, and a record without one starts a chain", async () => {
+  const B2: TimerBehavior = {
+    id: "b2",
+    name: "change-2",
+    type: "@test/change",
+  };
+  const { service, state } = harness({
+    watches: [watch(B1), watch(B2)],
+    records: new Map([
+      ["b1", read("approved", 3, "g", AT_0859, { id: "chain-a", depth: 4 })],
+      // an older binary's record carries no chain
+      ["b2", read("approved", 7, "g", AT_0859)],
+    ]),
+  });
+  await service.atLead();
+  assertEquals(
+    state.fired.map((f) => [f.behavior.id, f.chainId, f.depth]),
+    [["b1", "chain-a", 5], ["b2", "b2:v7", 1]],
+  );
+});
+
+Deno.test("LifecycleTriggerService: a new leader continues a chain's depth from the record", async () => {
+  const records = new Map([[
+    "b1",
+    read("review", 5, "g", AT_0859, { id: "chain-a", depth: 9 }),
+  ]]);
+  let version = 6;
+  const { service, state } = harness({
+    watches: [watch(B1, LOOP)],
+    records,
+    fire: (f) => {
+      // a loop the limits fail to stop ends here, so the test fails, not hangs
+      if (state.fired.length > LOOP_CAP) {
+        return Promise.resolve({ kind: "ran", runId: "r" });
+      }
+      records.set(
+        "b1",
+        read("review", version++, "g", AT_0859, {
+          id: f.chainId,
+          depth: f.depth,
+        }),
+      );
+      return Promise.resolve({ kind: "ran", runId: "r" });
+    },
+  });
+  await service.atLead();
+  assertEquals(state.fired.map((f) => [f.chainId, f.depth]), [["chain-a", 10]]);
+  assertEquals(skips(state.audits), ["trigger_chain_too_deep"]);
+});
+
+Deno.test("LifecycleTriggerService: with the depth limit raised, a loop stops at its 11th distinct depth as trigger_chain_repeated", async () => {
+  const store = memoryStore();
+  const records = new Map([["b1", read("draft", 1, undefined, before(30))]]);
+  let version = 2;
+  const { service, state } = harness({
+    watches: [watch(B1, LOOP)],
+    records,
+    store,
+    maxDepth: 100,
+    countRepeat: chainCounter(store),
+    fire: (f) => {
+      // a loop the limits fail to stop ends here, so the test fails, not hangs
+      if (state.fired.length > LOOP_CAP) {
+        return Promise.resolve({ kind: "ran", runId: "r" });
+      }
+      records.set(
+        "b1",
+        read("review", version++, "g", AT_0900, {
+          id: f.chainId,
+          depth: f.depth,
+        }),
+      );
+      return Promise.resolve({ kind: "ran", runId: "r" });
+    },
+  });
+  await service.atLead();
+  records.set("b1", read("review", version++, undefined, AT_0900));
+  for (let i = 0; i < 10; i++) await service.tick();
+  assertEquals(state.fired.map((f) => f.depth), [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+  ]);
+  assertEquals(skips(state.audits), ["trigger_chain_repeated"]);
+});
+
+Deno.test("LifecycleTriggerService: with the depth limit raised, a chain of 15 firings of different triggers runs to the end", async () => {
+  const states = Array.from({ length: 17 }, (_, i) => `s${i}`);
+  // a trigger on each of s1..s15 moves on to the next state, each one distinct
+  const STEPS = LifecycleDefinitionSchema.parse({
+    states,
+    initial: "s0",
+    transitions: Object.fromEntries(
+      states.slice(1).map((to, i) => [`to${i + 1}`, { from: [`s${i}`], to }]),
+    ),
+    triggers: states.slice(1, 16).map((on, i) => ({
+      on: { transition: { to: on } },
+      run: `to${i + 2}`,
+    })),
+  });
+  const store = memoryStore();
+  const records = new Map([["b1", read("s0", 1, undefined, before(30))]]);
+  let version = 2;
+  const { service, state } = harness({
+    watches: [watch(B1, STEPS)],
+    records,
+    store,
+    maxDepth: 100,
+    countRepeat: chainCounter(store),
+    fire: (f) => {
+      const to = Number(f.trigger.run.slice(2));
+      records.set(
+        "b1",
+        read(`s${to}`, version++, "g", AT_0900, {
+          id: f.chainId,
+          depth: f.depth,
+        }),
+      );
+      return Promise.resolve({ kind: "ran", runId: "r" });
+    },
+  });
+  await service.atLead();
+  records.set("b1", read("s1", version++, undefined, AT_0900));
+  for (let i = 0; i < 10; i++) await service.tick();
+  assertEquals(state.fired.map((f) => f.depth), [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+  ]);
+  assertEquals(skips(state.audits), []);
+});
+
+Deno.test("LifecycleTriggerService: fan-in of 12 firings of one trigger on one behavior at one depth all fire", async () => {
+  const sources = Array.from({ length: 12 }, (_, i): TimerBehavior => ({
+    id: `s${i}`,
+    name: `rel-${i}`,
+    type: "@test/release",
+  }));
+  const records = new Map<string, VersionedLifecycleRead>([
+    ["b1", read("review", 1, undefined, before(30))],
+  ]);
+  for (const s of sources) {
+    records.set(s.id, read("open", 1, undefined, before(30)));
+  }
+  const store = memoryStore();
+  const { service, state } = harness({
+    watches: [
+      watch(B1, ON_RELEASE),
+      ...sources.map((s) => watch(s, RELEASE_LIFECYCLE)),
+    ],
+    records,
+    store,
+    countRepeat: chainCounter(store),
+    resolveTargets: () =>
+      Promise.resolve({
+        kind: "targets",
+        targets: [{ id: "b1", name: "change-1" }],
+        missing: [],
+      }),
+  });
+  await service.atLead();
+  for (const s of sources) {
+    records.set(
+      s.id,
+      read("shipped", 2, "g", AT_0900, { id: "chain-a", depth: 2 }),
+    );
+  }
+  for (let i = 0; i < 10; i++) await service.tick();
+  assertEquals(state.fired.length, 12);
+  assertEquals(
+    new Set(state.fired.map((f) => `${f.chainId}@${f.depth}`)),
+    new Set(["chain-a@3"]),
+  );
+  assertEquals(skips(state.audits), []);
+});
+
+Deno.test("LifecycleTriggerService: a chain counter that fails fires anyway, and one that says repeated keeps the claim and runs nothing", async () => {
+  const failing = harness({
+    records: new Map([["b1", read("approved", 2)]]),
+    countRepeat: () => Promise.reject(new Error("store down")),
+  });
+  await failing.service.atLead();
+  assertEquals(failing.state.fired.map((f) => f.event), ["v2"]);
+
+  const repeated = harness({
+    records: new Map([["b1", read("approved", 2)]]),
+    countRepeat: () => Promise.resolve("repeated"),
+  });
+  await repeated.service.atLead();
+  assertEquals(repeated.state.fired, []);
+  assertEquals(skips(repeated.state.audits), ["trigger_chain_repeated"]);
+  assertEquals(repeated.state.released, []);
+  assertEquals(repeated.store.records.size, 1);
 });

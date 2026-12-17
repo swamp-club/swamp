@@ -193,6 +193,7 @@ import {
 } from "../../serve/trigger_authorizer.ts";
 import { timerRunTags } from "../../domain/models/lifecycle_timer.ts";
 import {
+  triggerId,
   triggerLabel,
   triggerRunTags,
 } from "../../domain/models/lifecycle_trigger_firing.ts";
@@ -205,6 +206,11 @@ import {
   lifecycleTriggerWatches,
 } from "../../serve/lifecycle_trigger_wiring.ts";
 import { reapTriggerFires } from "../../serve/lifecycle_trigger_claims.ts";
+import {
+  countChainDepth,
+  reapTriggerChains,
+  triggerChainKey,
+} from "../../serve/lifecycle_trigger_chains.ts";
 import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
 import { LifecycleTimerIndex } from "../../serve/lifecycle_timer_index.ts";
 import { LifecycleTimerService } from "../../serve/lifecycle_timer_service.ts";
@@ -6503,11 +6509,10 @@ export const serveCommand = new Command()
                   methodName: firing.trigger.run,
                   inputs: {},
                   lastEvaluated: false,
-                  runtimeTags: triggerRunTags(
-                    firing.trigger,
-                    firing.event,
-                    firing.depth,
-                  ),
+                  runtimeTags: triggerRunTags(firing.trigger, firing.event, {
+                    id: firing.chainId,
+                    depth: firing.depth,
+                  }),
                   initiatedBy: principalToString(LIFECYCLE_TRIGGER_PRINCIPAL),
                   instanceId,
                   ...(firing.anchor ? { anchor: firing.anchor } : {}),
@@ -6526,10 +6531,25 @@ export const serveCommand = new Command()
               ),
           ),
         audit: (event) => auditLifecycleTriggerEvent(connectionCtx, event),
-        reap: () =>
+        ...(controlPlaneStore
+          ? {
+            countRepeat: (firing) =>
+              countChainDepth(
+                controlPlaneStore,
+                triggerChainKey(
+                  firing.chainId,
+                  firing.behavior.id,
+                  triggerId(firing.trigger),
+                ),
+                firing.depth,
+              ),
+          }
+          : {}),
+        reap: async () =>
           controlPlaneStore
-            ? reapTriggerFires(controlPlaneStore, new Date())
-            : Promise.resolve(0),
+            ? await reapTriggerFires(controlPlaneStore, new Date()) +
+              await reapTriggerChains(controlPlaneStore, new Date())
+            : 0,
       })
       : undefined;
     const stopNoticingTransitions = lifecycleTriggers
