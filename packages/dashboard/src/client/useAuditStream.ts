@@ -105,11 +105,9 @@ export function useAuditStream(): AuditStream {
         const result = await request<{
           events: AuditEvent[];
           total?: number;
-        }>("audit.query", { limit: maxEvents });
+        }>("audit.query", { limit: maxEvents, newest: true });
         if (!cancelled) {
-          setEvents(
-            (result.events ?? []).slice(-maxEvents) as AuditEvent[],
-          );
+          setEvents(result.events ?? []);
         }
       } catch (err) {
         // The live subscription reports a missing audit log; a refusal

@@ -220,6 +220,212 @@ Deno.test("AuditQueryService.query: respects limit", async () => {
   assertEquals(result.total, 10);
 });
 
+async function eventsSecondsApart(
+  count: number,
+  principalOf: (i: number) => string = () => "user-1",
+): Promise<ChainedAuditEvent[]> {
+  const chain = new AuditChainState();
+  const now = Date.now();
+  const events: ChainedAuditEvent[] = [];
+  for (let i = 0; i < count; i++) {
+    events.push(
+      await makeChainedEvent(`action-${i}`, chain, {
+        principalId: principalOf(i),
+        timestamp: new Date(now - (count - i) * 1000).toISOString(),
+      }),
+    );
+  }
+  return events;
+}
+
+Deno.test("AuditQueryService.query: newest returns the last page of the window in chronological order", async () => {
+  const service = new AuditQueryService(
+    createInMemoryStore(await eventsSecondsApart(1500)),
+  );
+
+  const result = await service.query({ limit: 1000, newest: true });
+
+  assertEquals(result.events.length, 1000);
+  assertEquals(result.events[0].action, "action-500");
+  assertEquals(result.events[999].action, "action-1499");
+  assertEquals(result.total, 1500);
+  assertEquals(result.cursor, undefined);
+});
+
+Deno.test("AuditQueryService.query: without newest the first page is still the oldest", async () => {
+  const service = new AuditQueryService(
+    createInMemoryStore(await eventsSecondsApart(1500)),
+  );
+
+  const result = await service.query({ limit: 1000 });
+
+  assertEquals(result.events[0].action, "action-0");
+  assertEquals(result.events[999].action, "action-999");
+  assertEquals(result.cursor, result.events[999].id);
+});
+
+Deno.test("AuditQueryService.query: newest filters before taking the last page", async () => {
+  const service = new AuditQueryService(
+    createInMemoryStore(
+      await eventsSecondsApart(10, (i) => i % 2 === 0 ? "even" : "odd"),
+    ),
+  );
+
+  const result = await service.query({
+    principal: "even",
+    limit: 2,
+    newest: true,
+  });
+
+  assertEquals(result.events.map((e) => e.action), ["action-6", "action-8"]);
+  assertEquals(result.total, 5);
+});
+
+Deno.test("AuditQueryService.query: newest returns every event when fewer than the limit match", async () => {
+  const service = new AuditQueryService(
+    createInMemoryStore(await eventsSecondsApart(3)),
+  );
+
+  const result = await service.query({ limit: 100, newest: true });
+
+  assertEquals(result.events.map((e) => e.action), [
+    "action-0",
+    "action-1",
+    "action-2",
+  ]);
+  assertEquals(result.total, 3);
+  assertEquals(result.cursor, undefined);
+});
+
+Deno.test("AuditQueryService.query: newest caps the page at the query limit", async () => {
+  const service = new AuditQueryService(
+    createInMemoryStore(await eventsSecondsApart(1200)),
+  );
+
+  const result = await service.query({ limit: 5000, newest: true });
+
+  assertEquals(result.events.length, 1000);
+  assertEquals(result.events[999].action, "action-1199");
+});
+
+Deno.test("AuditQueryService.query: refuses newest with a cursor", async () => {
+  const events = await eventsSecondsApart(5);
+  const service = new AuditQueryService(createInMemoryStore(events));
+
+  await assertRejects(
+    () => service.query({ newest: true, cursor: events[1].id }),
+    Error,
+    "cursor cannot be combined with newest",
+  );
+});
+
+function utcDay(offsetDays: number): string {
+  const day = new Date();
+  day.setUTCHours(0, 0, 0, 0);
+  day.setUTCDate(day.getUTCDate() + offsetDays);
+  return day.toISOString().slice(0, 10);
+}
+
+function rawDayStore(
+  days: { date: string; count: number; files: number }[],
+): { store: AuditStore; read: string[] } {
+  const storage = new Map<string, Uint8Array>();
+  for (const { date, count, files } of days) {
+    const midnight = Date.parse(`${date}T00:00:00.000Z`);
+    const batches: string[][] = Array.from({ length: files }, () => []);
+    for (let i = 0; i < count; i++) {
+      batches[i % files].push(JSON.stringify({
+        id: `${date}-${i}`,
+        timestamp: new Date(midnight + i).toISOString(),
+        action: `${date}-${i}`,
+      }));
+    }
+    batches.forEach((lines, n) =>
+      storage.set(
+        `events/${date}/${n}.jsonl`,
+        encoder.encode(lines.join("\n") + "\n"),
+      )
+    );
+  }
+  const read: string[] = [];
+  return {
+    read,
+    store: {
+      put: (key, data) => {
+        storage.set(key, data);
+        return Promise.resolve();
+      },
+      get: (key) => {
+        read.push(key);
+        return Promise.resolve(storage.get(key) ?? null);
+      },
+      list: (prefix) =>
+        Promise.resolve(
+          [...storage.keys()].filter((k) => k.startsWith(prefix)),
+        ),
+      delete: (key) => {
+        storage.delete(key);
+        return Promise.resolve();
+      },
+    },
+  };
+}
+
+Deno.test("AuditQueryService.query: newest returns the newest events when the window holds more than the load cap", async () => {
+  const yesterday = utcDay(-1);
+  const today = utcDay(0);
+  const { store } = rawDayStore([
+    { date: yesterday, count: 40_000, files: 4 },
+    { date: today, count: 20_000, files: 4 },
+  ]);
+
+  const result = await new AuditQueryService(store).query({
+    limit: 1000,
+    newest: true,
+  });
+
+  assertEquals(result.events.length, 1000);
+  assertEquals(result.events[0].action, `${today}-19000`);
+  assertEquals(result.events[999].action, `${today}-19999`);
+  assertEquals(result.total, 50_000);
+  assertEquals(result.truncated, true);
+});
+
+Deno.test("AuditQueryService.query: newest stops before an older day once the newest day fills the load cap", async () => {
+  const yesterday = utcDay(-1);
+  const today = utcDay(0);
+  const { store, read } = rawDayStore([
+    { date: yesterday, count: 10, files: 1 },
+    { date: today, count: 50_500, files: 5 },
+  ]);
+
+  const result = await new AuditQueryService(store).query({
+    limit: 10,
+    newest: true,
+  });
+
+  assertEquals(result.events[9].action, `${today}-50499`);
+  assertEquals(result.total, 50_000);
+  assertEquals(result.truncated, true);
+  assertEquals(read.filter((k) => k.includes(yesterday)), []);
+});
+
+Deno.test("AuditQueryService.query: newest applies until before the load cap", async () => {
+  const today = utcDay(0);
+  const { store } = rawDayStore([{ date: today, count: 60_000, files: 6 }]);
+
+  const result = await new AuditQueryService(store).query({
+    until: new Date(Date.parse(`${today}T00:00:00.000Z`) + 4_999)
+      .toISOString(),
+    limit: 10,
+    newest: true,
+  });
+
+  assertEquals(result.events.length, 10);
+  assertEquals(result.events[9].action, `${today}-4999`);
+  assertEquals(result.total, 5_000);
+});
+
 Deno.test("AuditQueryService.query: empty store returns empty", async () => {
   const store = createInMemoryStore([]);
   const service = new AuditQueryService(store);

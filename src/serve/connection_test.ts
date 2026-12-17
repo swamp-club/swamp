@@ -2386,6 +2386,28 @@ Deno.test("validateServerRequest accepts audit.timeline with options", () => {
   assertEquals(typeof validateServerRequest(input), "object");
 });
 
+Deno.test("validateServerRequest accepts audit.query with newest", () => {
+  const request = validateServerRequest({
+    type: "audit.query",
+    id: "req-aq-newest",
+    payload: { limit: 1000, newest: true },
+  });
+  assertEquals(
+    (request as { payload: Record<string, unknown> }).payload.newest,
+    true,
+  );
+});
+
+Deno.test("validateServerRequest rejects audit.query with a non-boolean newest", () => {
+  const result = validateServerRequest({
+    type: "audit.query",
+    id: "req-aq-newest-bad",
+    payload: { newest: "yes" },
+  });
+  assertEquals(typeof result, "string");
+  assertStringIncludes(String(result), "newest");
+});
+
 Deno.test("validateServerRequest accepts summarise", () => {
   const input = {
     type: "summarise",
@@ -6614,4 +6636,78 @@ Deno.test("validateServerRequest: model.lifecycle.history takes a limit of 1 to 
       JSON.stringify(bad),
     );
   }
+});
+
+Deno.test("validateServerRequest rejects audit.query with newest and a cursor", () => {
+  const result = validateServerRequest({
+    type: "audit.query",
+    id: "req-aq-newest-cursor",
+    payload: { newest: true, cursor: "some-event" },
+  });
+  assertEquals(typeof result, "string");
+  assertStringIncludes(
+    String(result),
+    "cursor cannot be combined with newest",
+  );
+});
+
+function auditStoreOfSecondsApart(count: number): AuditStore {
+  const now = Date.now();
+  const lines = new Map<string, string[]>();
+  for (let i = 0; i < count; i++) {
+    const timestamp = new Date(now - (count - i) * 1000).toISOString();
+    const prefix = `events/${timestamp.slice(0, 10)}/`;
+    const day = lines.get(prefix) ?? [];
+    day.push(
+      JSON.stringify({ id: `event-${i}`, timestamp, action: `action-${i}` }),
+    );
+    lines.set(prefix, day);
+  }
+  const files = new Map(
+    [...lines].map((
+      [prefix, day],
+    ) => [`${prefix}batch.jsonl`, new TextEncoder().encode(day.join("\n"))]),
+  );
+  return memoryAuditStore(
+    (key) => files.get(key) ?? null,
+    Object.fromEntries(
+      [...lines.keys()].map((prefix) => [prefix, [`${prefix}batch.jsonl`]]),
+    ),
+  );
+}
+
+Deno.test("handleMessage: audit.query with newest answers with the newest events", async () => {
+  const frames = await sendAuditRequest(
+    "audit.query",
+    { limit: 1000, newest: true },
+    auditStoreOfSecondsApart(1500),
+  );
+
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0].type, "audit.query");
+  const payload = frames[0].payload as {
+    events: { action: string }[];
+    cursor?: string;
+    total: number;
+  };
+  assertEquals(payload.events.length, 1000);
+  assertEquals(payload.events[0].action, "action-500");
+  assertEquals(payload.events[999].action, "action-1499");
+  assertEquals(payload.total, 1500);
+  assertEquals(payload.cursor, undefined);
+});
+
+Deno.test("handleMessage: audit.query refuses newest with a cursor as an error reply", async () => {
+  const frames = await sendAuditRequest(
+    "audit.query",
+    { newest: true, cursor: "some-event" },
+    auditStoreOfSecondsApart(5),
+  );
+
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0].type, "error");
+  assertStringIncludes(
+    String((frames[0].error as Record<string, unknown>).message),
+    "cursor cannot be combined with newest",
+  );
 });

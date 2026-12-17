@@ -33,6 +33,7 @@ const MAX_LOADED_EVENTS = 50_000;
 // a query stops at the first date boundary past this, so a narrow filter over a wide window stays bounded
 const MAX_SCANNED_EVENTS = 10 * MAX_LOADED_EVENTS;
 const HMAC_HEX_PATTERN = /^[0-9a-f]{64}$/;
+export const NEWEST_WITH_CURSOR = "cursor cannot be combined with newest";
 
 export interface AuditQueryFilters {
   readonly since?: string;
@@ -47,11 +48,12 @@ export interface AuditQueryFilters {
   readonly limit?: number;
   readonly cursor?: string;
   readonly export?: boolean;
+  readonly newest?: boolean;
 }
 
 export type AuditStreamFilters = Omit<
   AuditQueryFilters,
-  "limit" | "cursor" | "export"
+  "limit" | "cursor" | "export" | "newest"
 >;
 
 export interface AuditQueryResult {
@@ -144,20 +146,25 @@ async function readEventFile(
   return events;
 }
 
+// newest reads the dates newest first and cuts the oldest events; dates partition by
+// event timestamp, so either way no unread date holds an event past the kept end
 async function loadEvents(
   store: AuditStore,
   dates: string[],
   matches: (event: ChainedAuditEvent) => boolean,
+  newest = false,
 ): Promise<LoadedEvents> {
   const events: ChainedAuditEvent[] = [];
   let truncated = false;
   let scanned = 0;
   const cut = () => {
     events.sort(byTimestamp);
-    events.length = MAX_LOADED_EVENTS;
+    if (newest) events.splice(0, events.length - MAX_LOADED_EVENTS);
+    else events.length = MAX_LOADED_EVENTS;
     truncated = true;
   };
-  for (const [index, date] of dates.entries()) {
+  const order = newest ? [...dates].reverse() : dates;
+  for (const [index, date] of order.entries()) {
     const keys = await store.list(`events/${date}/`);
     for (const key of keys) {
       for (const event of await readEventFile(store, key)) {
@@ -174,7 +181,7 @@ async function loadEvents(
     if (events.length > MAX_LOADED_EVENTS) cut();
     // files within a date are in no time order, so the date that crosses the cap is read to its end
     if (truncated) break;
-    if (scanned >= MAX_SCANNED_EVENTS && index < dates.length - 1) {
+    if (scanned >= MAX_SCANNED_EVENTS && index < order.length - 1) {
       truncated = true;
       break;
     }
@@ -251,14 +258,30 @@ export class AuditQueryService {
         `Date range too wide: ${dates.length} days exceeds maximum of ${MAX_DATE_RANGE_DAYS}`,
       );
     }
+    // the cursor pages forward from the oldest end, so it has no meaning on the newest page
+    if (filters.newest && filters.cursor) {
+      throw new Error(NEWEST_WITH_CURSOR);
+    }
     const matching = canonicalFilters(filters);
     const { events: filtered, truncated } = await loadEvents(
       this.#store,
       dates,
       (e) => matchesFilters(e, matching),
+      filters.newest,
     );
     filtered.sort(byTimestamp);
     const cut = truncated ? { truncated: true } : {};
+    const maxLimit = filters.export ? MAX_LOADED_EVENTS : MAX_QUERY_LIMIT;
+    const limit = Math.min(filters.limit ?? 100, maxLimit);
+
+    if (filters.newest) {
+      return {
+        events: filtered.slice(Math.max(filtered.length - limit, 0)),
+        cursor: undefined,
+        total: filtered.length,
+        ...cut,
+      };
+    }
 
     let cursorIndex = 0;
     if (filters.cursor) {
@@ -274,8 +297,6 @@ export class AuditQueryService {
       cursorIndex = idx + 1;
     }
 
-    const maxLimit = filters.export ? MAX_LOADED_EVENTS : MAX_QUERY_LIMIT;
-    const limit = Math.min(filters.limit ?? 100, maxLimit);
     const page = filtered.slice(cursorIndex, cursorIndex + limit);
     const nextCursor = cursorIndex + limit < filtered.length
       ? filtered[cursorIndex + limit - 1]?.id

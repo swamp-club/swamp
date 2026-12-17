@@ -428,6 +428,7 @@ export interface AuditQueryPayload {
   resource?: string;
   limit?: number;
   cursor?: string;
+  newest?: boolean;
 }
 
 export interface AuditVerifyPayload {
