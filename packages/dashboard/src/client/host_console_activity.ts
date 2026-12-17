@@ -112,7 +112,7 @@ export async function readConsoleActivity(
     for (const event of page.events) events.push(event);
     total = page.total ?? events.length;
     cursor = page.cursor;
-    // a page with nothing readable would ask for the same cursor again
+    // only readable events count toward the cap, so pages with none would never reach it
     if (page.events.length === 0) break;
   } while (cursor !== undefined && events.length < ACTIVITY_EVENT_CAP);
   const kept = events.slice(0, ACTIVITY_EVENT_CAP);

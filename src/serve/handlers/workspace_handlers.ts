@@ -230,8 +230,7 @@ export async function handleWorkspaceList(
       )
     )
     : data.workspaces;
-  // the same decisions audit.query and access.grant.list make, so the console
-  // lists a view only when its request would be answered
+  // must match the checks audit.query and access.grant.list make
   const consoleViews = root.console
     ? {
       activity: wouldAuthorize(socket, principal, "admin", {
