@@ -120,27 +120,6 @@ export interface CachedPackageMetadata {
    * check their collective
    */
   archiveIndex?: StoredArchiveIndex;
-  /** so a cache hit reports the guard's fill without loading the bundles */
-  minSwampVersionGuard?: StoredMinSwampVersionGuard;
-}
-
-export interface StoredMinSwampVersionGuard {
-  /** null when the guard had nothing to fill in */
-  filled: { version: string; field: string } | null;
-}
-
-/** untrusted like the rest of the metadata: a malformed record is dropped */
-export function parseStoredMinSwampVersionGuard(
-  value: unknown,
-): StoredMinSwampVersionGuard | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const { filled } = value as Record<string, unknown>;
-  if (filled === null) return { filled: null };
-  if (typeof filled !== "object" || filled === undefined) return undefined;
-  const { version, field } = filled as Record<string, unknown>;
-  return typeof version === "string" && typeof field === "string"
-    ? { filled: { version, field } }
-    : undefined;
 }
 
 export interface StoredArchiveIndex {
@@ -506,14 +485,6 @@ export class ExtensionPackageCache {
     } else {
       delete metadata.archiveIndex;
     }
-    const guard = parseStoredMinSwampVersionGuard(
-      metadata.minSwampVersionGuard,
-    );
-    if (guard) {
-      metadata.minSwampVersionGuard = guard;
-    } else {
-      delete metadata.minSwampVersionGuard;
-    }
 
     return { archiveBytes, metadata };
   }
@@ -526,7 +497,6 @@ export class ExtensionPackageCache {
       extensionVersion: string;
       rubricVersion: number;
       archiveIndex?: StoredArchiveIndex;
-      minSwampVersionGuard?: StoredMinSwampVersionGuard;
     },
   ): Promise<CachedPackageMetadata> {
     const dir = this.entryDir(hash);
@@ -546,9 +516,6 @@ export class ExtensionPackageCache {
       rubricVersion: extras.rubricVersion,
       swampVersion: this.swampVersion,
       ...(extras.archiveIndex ? { archiveIndex: extras.archiveIndex } : {}),
-      ...(extras.minSwampVersionGuard
-        ? { minSwampVersionGuard: extras.minSwampVersionGuard }
-        : {}),
     };
     await Deno.writeTextFile(metadataPath, JSON.stringify(metadata, null, 2));
 

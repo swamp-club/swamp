@@ -6,9 +6,9 @@ last-verified: 2026-12-16 @ 26b3097a
 
 # Lifecycle rules and events
 
-Proposed; slice 0a (`unknown_field` as a warning), the push guard, L1, L2
-(transition limits) and L3 (transition conditions) have landed. This document
-extends
+Proposed; slice 0a (`unknown_field` as a warning), L1, L2 (transition limits)
+and L3 (transition conditions) have landed. The push guard landed and was then
+removed by the user's decision (see slice 0). This document extends
 [lifecycles](./lifecycles.md) and
 [lifecycle timers and triggers](./lifecycle-timers-triggers.md) so a lifecycle
 can run a long process on its own: an item that moves through states over
@@ -174,34 +174,15 @@ That is the failure we least want: the gate looks present and isn't.
    `transitions.approve.require`, which also catches typos). From this release
    on, a binary that doesn't know a field refuses the lifecycle instead of
    ignoring it.
-2. **Protect binaries that are already released.** They can't be changed, so:
-   - Keep one table, next to the schema, from each field added after slice 0
-     to the release that added it.
-   - **`minSwampVersion` not set:** `swamp extension push` fills it in with the
-     newest release among the fields the extension's lifecycles use, and says
-     so. The field stays optional for authors, and users of older binaries are
-     still protected.
-   - **`minSwampVersion` set too low:** push refuses, naming the field and the
-     version it needs. The author stated a minimum, so swamp doesn't quietly
-     change it. `swamp extension quality` reports the same.
-   - **How push knows which fields are used.** Today push bundles and hashes
-     an extension's models but never evaluates them, so it can't see a
-     lifecycle definition. Push (and `quality`) loads each bundled model the
-     same way the extension loader does, and reads the lifecycles it declares
-     or attaches. This is no new trust step: the author's own repo already
-     loads the same code. Scanning source text for field names is not used,
-     because a definition can be built in code.
-   - Push writes `minSwampVersion` in two places, the archive's
-     `manifest.yaml` and the registry's push metadata (both in
-     `src/libswamp/extensions/push.ts`, from `input.manifest`). Work out the
-     effective value once and use it for both. No manifest signature covers
-     it.
-   - Document in [lifecycles](./lifecycles.md) that repo-local extensions don't
-     have a manifest, so a team sharing one must agree a minimum version. Serve
-     always runs the current binary, so anything serve runs is gated.
-   - Document that binaries released before 2026-12-12 ignore
-     `minSwampVersion` entirely. Nothing can change a released binary, so this
-     is accepted, not fixed.
+2. **Protecting binaries that are already released: removed.** A push guard
+   made `swamp extension push` fill in or refuse `minSwampVersion` from the
+   lifecycle fields an extension uses, with a table from each field to the
+   release that added it. It shipped and was then removed by the user's
+   decision: swamp adds no `minSwampVersion` enforcement. A binary from before
+   a field drops it without a word; an author who needs older swamps kept out
+   sets `minSwampVersion` in the manifest, which the existing check honours.
+   Extension versions already published with a filled-in `minSwampVersion`
+   keep it.
 3. **Warn first, always.** Strictness turns a lifecycle with an unknown key
    into a refused one, and a typo in a repo-local extension is invisible to any
    registry check. So slice 0 lands in two steps, each safe on main:
@@ -211,17 +192,9 @@ That is the failure we least want: the gate looks present and isn't.
      extensions` over the registry's published lifecycle extensions is clean,
      `unknown_field` becomes an error. This is the one deliberate behavior
      change in this document and needs explicit sign-off before it lands.
-4. **The push guard lands inert.** While the field table is empty, push loads
-   nothing and changes nothing. The first entry comes with L2, and L2's pull
-   request shows that pushing existing lifecycle extensions still works with
-   loading turned on.
-
 **Done when.** 0a: a lifecycle with an unknown key loads, with a warning and a
 doctor finding naming `unknown_field` and the path. 0b: it is refused as
-`lifecycle_invalid` with `unknown_field`. The push guard, tested with a fake
-table, fills in a missing `minSwampVersion` and refuses one set too low, and
-with the real (empty) table loads nothing. Unit tests cover each object level
-and both push cases.
+`lifecycle_invalid` with `unknown_field`. Unit tests cover each object level.
 
 ## L1: reliable triggers
 
@@ -847,7 +820,7 @@ Every command supports log and json output.
 | `doctor extensions` | Reports `unknown_field`; a trigger with `signal` whose workflow doesn't exist, or has no `signal` grant for `service:lifecycle-trigger` | 0, L4 |
 | Lifecycle record | `counts`, `limited`; `chain` | L2, chain |
 | Run tags | `swamp.lifecycle.trigger.chain` | chain |
-| `extension push` / `quality` | Loads bundled models to see lifecycle fields; push fills in a missing `minSwampVersion` and refuses one set too low | 0 |
+| `extension push` / `quality` | None: the push guard was removed by the user's decision; push never sets or refuses `minSwampVersion` for lifecycle fields | 0 (removed) |
 | Refusal codes | `requires_not_met`, `requires_failed`, `limit` issue codes, `unknown_field` | 0, L2, L3 |
 | Run tags | `swamp.lifecycle.limited` | L2 |
 | Audit | `lifecycle.trigger.signalled`; skip reasons `requires_not_met`, `trigger_chain_repeated`; `versions_skipped` | L1, L3, L4, chain |
@@ -863,14 +836,14 @@ verification workflows. The order respects the dependencies:
 | Order | Slice | Depends on | Size | Unblocks |
 | ----- | ----- | ---------- | ---- | -------- |
 | 1 | 0a: `unknown_field` as a warning | — | small | 0b |
-| 2 | 0: push guard, inert with an empty field table | 0a | medium | L2, L3, L4 |
+| 2 | 0: push guard (landed, then removed by the user's decision) | 0a | medium | — |
 | 3 | L1: reliable triggers | — | small–medium | any process with nobody driving |
-| 4 | L2: `limit`, counts, gate, view, describe; first field-table entry | 0 push guard | medium | bounded retries |
+| 4 | L2: `limit`, counts, gate, view, describe| 0a | medium | bounded retries |
 | 5 | L3: `requires` | L2 | medium | rules as config |
 | 6 | L5a: graph on `behavior get` | — | small | process views in apps |
 | 7 | L5b: history | — | small–medium | timelines in apps |
 | 8 | Chain: `chain` on the record and the repeat limit, depth still 10 | L1 | small–medium | long automatic processes; loops bounded across a change of leader |
-| 9 | L4: `signal` trigger action, carrying the chain | push guard, L1, chain, signals `SignalSender` | medium | lifecycles starting and waking workflows |
+| 9 | L4: `signal` trigger action, carrying the chain | L1, chain, signals `SignalSender` | medium | lifecycles starting and waking workflows |
 | later | 0b: `unknown_field` refused | 0a, a release, a clean registry check, sign-off | small | full protection |
 | later | Depth backstop 10 → 100 | chain, a release, sign-off | small | processes longer than 10 steps |
 
@@ -922,12 +895,12 @@ These were open and are now settled. Each is reflected in the slices above.
 
 | Area | Question | Decision |
 | ---- | -------- | -------- |
-| Slice 0 | `minSwampVersion` not set | Push fills it in from the fields used |
-| Slice 0 | `minSwampVersion` set too low | Push refuses and names the version needed |
+| Slice 0 | `minSwampVersion` not set | Removed by the user's decision: push never sets it |
+| Slice 0 | `minSwampVersion` set too low | Removed by the user's decision: push never refuses it |
 | Slice 0 | Rollout of `unknown_field` | Always a warning first (0a); an error (0b) at least one release later, after a clean registry check and sign-off |
 | Slice 0 | Scope of strictness | The lifecycle definition only |
-| Slice 0 | Binaries before 2026-12-12 ignore `minSwampVersion` | Accepted and documented |
-| Slice 0 | How push sees the fields used | It loads the bundled models as the loader does; no source scanning |
+| Slice 0 | Older binaries and new lifecycle fields | They drop the field; swamp adds no `minSwampVersion` enforcement (the user's decision) |
+| Slice 0 | How push sees the fields used | Removed with the push guard |
 | L1 | Lookback | A fixed 15-minute constant |
 | L1 | More than 50 skipped versions | Fire the newest 50; audit the rest |
 | L1, L4 | What a firing reads | `self` is the current definition; `lifecycle` is the record version that fired, or the current record for a schedule |
@@ -935,7 +908,7 @@ These were open and are now settled. Each is reflected in the slices above.
 | L2 | One pull request or two | One |
 | L2 | `resetOn` contains `to` | Refused as `limit_reset_is_to` |
 | L2 | `resetOn` names an unknown state | Refused as `limit_reset_unknown` |
-| L2 | The release recorded for `transition.limit` | `THIS_RELEASE`, a marker push replaces with the running binary's release (never too low); a follow-up pins L2's exact release once it is out. A dev build skips the check and pushes `minSwampVersion` as written |
+| L2 | The release recorded for `transition.limit` | Removed with the push guard |
 | L2 | `lifecycle set` resets counts | Yes, with no option to keep them |
 | L2 | Limit used up | Redirect to `then`, rather than refuse the run |
 | L2, L3 | A redirected run and `requires` | The redirected run skips the condition, so `then` is always reachable |

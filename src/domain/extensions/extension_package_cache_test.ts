@@ -713,51 +713,34 @@ Deno.test("computePackageCacheHash: exact pins, installed copies and zod keep an
   }
 });
 
-Deno.test("ExtensionPackageCache: the minSwampVersion guard's record round-trips, and a malformed one is dropped", async () => {
+Deno.test("ExtensionPackageCache: an entry the previous swamp wrote with a minSwampVersion guard record still reads as a hit", async () => {
   const tmp = await Deno.makeTempDir();
   try {
     const cache = new ExtensionPackageCache(
       join(tmp, "packages"),
       "20261218.1",
     );
-    const extras = {
+    const bytes = new Uint8Array([0x1f, 0x8b, 0x01]);
+    await cache.put("guarded", bytes, {
       extensionName: "@example/test",
       extensionVersion: "2026.01.01.0",
       rubricVersion: 1,
-    };
-    const bytes = new Uint8Array([0x1f, 0x8b, 0x01]);
-    for (
-      const guard of [
-        { filled: { version: "20261218.101500.0", field: "transition.limit" } },
-        { filled: null },
-      ]
-    ) {
-      await cache.put("guarded", bytes, {
-        ...extras,
-        minSwampVersionGuard: guard,
-      });
-      assertEquals(
-        (await cache.get("guarded"))?.metadata.minSwampVersionGuard,
-        guard,
-      );
-    }
-    await cache.put("plain", bytes, extras);
-    assertEquals(
-      "minSwampVersionGuard" in (await cache.get("plain"))!.metadata,
-      false,
-    );
-    const metadataPath = join(tmp, "packages", "plain", "metadata.json");
+    });
+    const metadataPath = join(tmp, "packages", "guarded", "metadata.json");
     const metadata = JSON.parse(await Deno.readTextFile(metadataPath));
-    for (const bad of [{ filled: "x" }, { filled: { version: 1 } }, "x"]) {
-      await Deno.writeTextFile(
-        metadataPath,
-        JSON.stringify({ ...metadata, minSwampVersionGuard: bad }),
-      );
-      assertEquals(
-        "minSwampVersionGuard" in (await cache.get("plain"))!.metadata,
-        false,
-      );
-    }
+    await Deno.writeTextFile(
+      metadataPath,
+      JSON.stringify({
+        ...metadata,
+        minSwampVersionGuard: {
+          filled: { version: "20261217.162408.0", field: "transition.limit" },
+        },
+      }),
+    );
+    const hit = await cache.get("guarded");
+    assert(hit !== null);
+    assertEquals(hit.archiveBytes, bytes);
+    assertEquals(hit.metadata.extensionName, "@example/test");
   } finally {
     await Deno.remove(tmp, { recursive: true }).catch(() => {});
   }

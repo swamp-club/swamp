@@ -30,7 +30,6 @@ import {
   type LoaderKind,
   primaryExport,
 } from "../../domain/extensions/kind_adapter.ts";
-import { lifecycleFieldsUsed } from "../../domain/models/lifecycle.ts";
 
 class ExitAtImport extends Error {
   constructor(readonly code: number) {
@@ -96,15 +95,6 @@ async function adapterFor(kind: LoaderKind): Promise<KindAdapter> {
   }
 }
 
-function lifecycleFieldsIfAsked(
-  request: BundleProbeRequest,
-  exported: unknown,
-): { lifecycleFields?: string[] } {
-  if (request.lifecycleFields !== true) return {};
-  const lifecycle = (exported as { lifecycle?: unknown }).lifecycle;
-  return { lifecycleFields: lifecycleFieldsUsed(lifecycle) };
-}
-
 function findExit(error: unknown): ExitAtImport | undefined {
   // Bounded: a cause chain can point back at itself.
   let e = error;
@@ -154,7 +144,6 @@ export async function probeModule(
         typeNormalized: adapter.normalizeType(parsed.data),
         version: String(parsed.data.version ?? ""),
         description: String(parsed.data.description ?? ""),
-        ...lifecycleFieldsIfAsked(request, primary),
       };
     }
 
@@ -169,7 +158,6 @@ export async function probeModule(
       return {
         tag: "secondary",
         typeNormalized: adapter.normalizeType(parsed.data),
-        ...lifecycleFieldsIfAsked(request, secondary),
       };
     }
 
