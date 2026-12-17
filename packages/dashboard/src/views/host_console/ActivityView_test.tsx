@@ -72,9 +72,18 @@ Deno.test("ActivityView: a window past the cap says how many of how many it show
   assertStringIncludes(html, "Showing the earliest 1 of 2,500 events");
 });
 
-Deno.test("ActivityView: a window the root read only part of says it holds more than its total", () => {
+Deno.test("ActivityView: a window the root read only part of says it holds more", () => {
   const html = render(readOf([SUSPEND], 1, true));
-  assertStringIncludes(html, "Showing the earliest 1 of more than 1 events");
+  assertStringIncludes(
+    html,
+    "Showing the earliest 1 events; this window holds more.",
+  );
+});
+
+Deno.test("ActivityView: an empty read the root cut says so, not that nothing happened", () => {
+  const html = render(readOf([], 0, true));
+  assertStringIncludes(html, "in the part of the last 24 hours the root read");
+  assert(!html.includes(".swamp/serve.yaml"));
 });
 
 Deno.test("ActivityView: no events says so and names where an audit log is set", () => {

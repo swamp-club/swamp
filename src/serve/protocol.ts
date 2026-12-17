@@ -2177,7 +2177,7 @@ export interface AuditQueryResponse {
   events: readonly Record<string, unknown>[];
   cursor?: string;
   total?: number;
-  /** more events matched than serve loads, so total is a lower bound */
+  /** serve stopped at a load limit, so total is a lower bound */
   truncated?: boolean;
 }
 

@@ -55,6 +55,14 @@ export function activityReadOfError(error: unknown): ActivityRead {
 }
 
 function Feed({ activity }: { activity: ConsoleActivity }) {
+  if (activity.events.length === 0 && activity.truncated) {
+    return (
+      <EmptyState title="No workspace changes or sign-ins in the part of the last 24 hours the root read">
+        The root's audit log holds more events than it reads for one request, so
+        later changes may not be shown.
+      </EmptyState>
+    );
+  }
   if (activity.events.length === 0) {
     return (
       <EmptyState title="No workspace changes or sign-ins in the last 24 hours">
@@ -65,13 +73,19 @@ function Feed({ activity }: { activity: ConsoleActivity }) {
   }
   return (
     <>
-      {(activity.total > activity.events.length || activity.truncated) && (
-        <p className="host-console-note">
-          Showing the earliest {formatCount(activity.events.length)} of{" "}
-          {activity.truncated ? "more than " : ""}
-          {formatCount(activity.total)} events in this window.
-        </p>
-      )}
+      {activity.truncated
+        ? (
+          <p className="host-console-note">
+            Showing the earliest {formatCount(activity.events.length)}{" "}
+            events; this window holds more.
+          </p>
+        )
+        : activity.total > activity.events.length && (
+          <p className="host-console-note">
+            Showing the earliest {formatCount(activity.events.length)} of{" "}
+            {formatCount(activity.total)} events in this window.
+          </p>
+        )}
       <div className="act-feed">
         <div className="act-row-grid act-feed-head" aria-hidden="true">
           {AUDIT_COLUMNS.map((c, i) => <span key={i}>{c}</span>)}

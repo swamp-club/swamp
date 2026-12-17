@@ -58,7 +58,7 @@ export interface AuditQueryResult {
   readonly events: readonly ChainedAuditEvent[];
   readonly cursor?: string;
   readonly total?: number;
-  /** more events matched than were loaded, so total is a lower bound */
+  /** the read stopped at a load limit, so total is a lower bound */
   readonly truncated?: boolean;
 }
 
@@ -144,7 +144,6 @@ async function readEventFile(
   return events;
 }
 
-// files within a date are in no time order, so the date that crosses the cap is read to its end
 async function loadEvents(
   store: AuditStore,
   dates: string[],
@@ -173,6 +172,7 @@ async function loadEvents(
       if (events.length > 2 * MAX_LOADED_EVENTS) cut();
     }
     if (events.length > MAX_LOADED_EVENTS) cut();
+    // files within a date are in no time order, so the date that crosses the cap is read to its end
     if (truncated) break;
     if (scanned >= MAX_SCANNED_EVENTS && index < dates.length - 1) {
       truncated = true;
@@ -182,7 +182,6 @@ async function loadEvents(
   return { events, truncated };
 }
 
-/** splits events sorted by sequence where a sequence is missing or repeated */
 function consecutiveRuns(
   sorted: readonly ChainedAuditEvent[],
 ): ChainedAuditEvent[][] {
