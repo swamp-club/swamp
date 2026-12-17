@@ -32,10 +32,12 @@ import {
   baseRecordReadAccessOf,
   type CallerAuthority,
   checkCommitBindings,
+  checkVersionRaise,
   type CommitAuthorization,
   type ContentAuthority,
   definitionRecordReadAccessOf,
   type KeyOwnership,
+  MAX_VERSION_RAISE,
   partitionWriteAccessOf,
   readAccessOf,
   writeAccessOf,
@@ -55,6 +57,8 @@ import { partitionOf } from "./partition_key.ts";
 import { RecordKey } from "./record_key.ts";
 import {
   base64,
+  dataKey,
+  deleteVersion,
   metadata,
   MODEL_ID,
   MODEL_TYPE,
@@ -63,6 +67,8 @@ import {
   SAMPLE_RUN_ID,
   SAMPLE_WORKFLOW_ID,
   sampleIntent,
+  savePut,
+  versionOp,
 } from "./v3_test_helpers.ts";
 
 const DATA = `data/${MODEL_TYPE.normalized}/${MODEL_ID}`;
@@ -1265,4 +1271,59 @@ Deno.test("checkCommitBindings: a grant method run's output and evaluated defini
   }
   const result = checkCommitBindings(grants, ops);
   assert(result.ok, result.ok ? "" : result.reason);
+});
+
+Deno.test("checkVersionRaise: refuses a data-version or versioned removal more than MAX_VERSION_RAISE above the mark so far (swamp-club#6029)", async () => {
+  const marks: Record<string, number> = { vpc: 5 };
+  const highWaterOf = (name: string) => Promise.resolve(marks[name] ?? 0);
+  assertEquals(
+    await checkVersionRaise([versionOp("vpc", 6)], highWaterOf),
+    { ok: true },
+  );
+  assertEquals(
+    await checkVersionRaise(
+      [versionOp("vpc", 5 + MAX_VERSION_RAISE)],
+      highWaterOf,
+    ),
+    { ok: true },
+  );
+  const tooHigh = await checkVersionRaise(
+    [versionOp("subnet", 1), versionOp("vpc", 6 + MAX_VERSION_RAISE)],
+    highWaterOf,
+  );
+  assert(!tooHigh.ok);
+  assertEquals([tooHigh.reason, tooHigh.opIndex], ["version-out-of-range", 1]);
+  const removal = await checkVersionRaise(
+    [deleteVersion("vpc", Number.MAX_SAFE_INTEGER)],
+    highWaterOf,
+  );
+  assert(!removal.ok);
+  assertEquals(removal.reason, "version-out-of-range");
+  // every op is judged against the mark before the commit
+  const stepped = await checkVersionRaise([
+    versionOp("vpc", 5 + MAX_VERSION_RAISE),
+    versionOp("vpc", 5 + 2 * MAX_VERSION_RAISE),
+  ], highWaterOf);
+  assert(!stepped.ok);
+  assertEquals(stepped.opIndex, 1);
+  const put = await checkVersionRaise(
+    [await savePut("vpc", 6 + MAX_VERSION_RAISE)],
+    highWaterOf,
+  );
+  assert(!put.ok);
+  assertEquals([put.reason, put.opIndex], ["version-out-of-range", 0]);
+  const unsafe = await checkVersionRaise([
+    await putOp({
+      intent: modelIntent({ kind: "data.rename", name: "vpc", to: "subnet" }),
+      key: RecordKey.create(
+        dataKey("subnet", 1).toString().replace(
+          /\/1\/raw$/,
+          "/99999999999999999999/raw",
+        ),
+      ),
+      inline: base64("x"),
+    }),
+  ], highWaterOf);
+  assert(!unsafe.ok);
+  assertEquals(unsafe.reason, "version-out-of-range");
 });

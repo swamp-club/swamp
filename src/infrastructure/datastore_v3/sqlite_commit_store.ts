@@ -1515,12 +1515,12 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   /**
    * Appends a commit a team follower received from its leader's commit feed
    * (swamp-club#4120) at the leader's own `cursor`, so cursors mean the same
-   * commit on every node. The commit goes through the same rules as any
-   * append: the partition's next seq, and a fence no lower than the
-   * store's. A cursor this store already holds is a duplicate when it holds
-   * the same commit there (a resubscribe overlapped), else the copy has
-   * diverged from the leader: {@link FeedDivergedError}, and the follower
-   * restores from the lineage instead.
+   * commit on every node. The commit is judged as a replay: the partition's
+   * next seq and a fence no lower than the store's, but not version-reused,
+   * which the leader judged. A cursor this store already holds is a
+   * duplicate when it holds the same commit there (a resubscribe overlapped),
+   * else the copy has diverged from the leader: {@link FeedDivergedError},
+   * and the follower restores from the lineage instead.
    *
    * @throws FeedDivergedError when the copy cannot take the commit in order
    */

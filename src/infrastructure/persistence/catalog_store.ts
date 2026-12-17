@@ -1814,6 +1814,20 @@ export class CatalogStore {
     return new Set(rows.map((r) => r.version));
   }
 
+  hasSettledVersion(
+    namespace: string,
+    typeNormalized: string,
+    modelId: string,
+    dataName: string,
+    version: number,
+  ): boolean {
+    return this.db.prepare(
+      `SELECT 1 FROM catalog
+       WHERE namespace = ? AND type_normalized = ? AND model_id = ? AND data_name = ?
+         AND version = ? AND is_pending = 0`,
+    ).get(namespace, typeNormalized, modelId, dataName, version) !== undefined;
+  }
+
   latestVersion(
     namespace: string,
     typeNormalized: string,

@@ -4359,3 +4359,16 @@ Deno.test(
     }
   },
 );
+
+Deno.test("CatalogStore.hasSettledVersion: true only for a settled row of that version (swamp-club#6027)", () => {
+  using tempDb = makeTempDb();
+  const store = new CatalogStore(tempDb.path);
+  store.upsert(makeRow({ version: 1 }));
+  store.upsert(
+    makeRow({ version: 2, id: "data-uuid-002", is_latest: 0, is_pending: 1 }),
+  );
+  const settled = (version: number) =>
+    store.hasSettledVersion("", "test-model", "model-001", "my-data", version);
+  assertEquals([settled(1), settled(2), settled(3)], [true, false, false]);
+  store.close();
+});

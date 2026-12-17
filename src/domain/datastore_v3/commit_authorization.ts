@@ -72,6 +72,7 @@ export type CommitRefusalReason =
   | "key-owned-elsewhere"
   | "forbidden"
   | "content-refused"
+  | "version-out-of-range"
   | typeof RUN_INITIATOR_MISMATCH_REASON;
 
 export interface CommitRefusal {
@@ -183,6 +184,74 @@ const GRANT_HISTORY_REMOVALS: ReadonlySet<string> = new Set([
   "grant.create",
   "grant.revoke",
 ]);
+
+/**
+ * how far above a data name's high-water mark before the commit one client
+ * commit may name a version: an absolute cap would leave a name at the cap
+ */
+export const MAX_VERSION_RAISE = 1_000_000;
+
+/** a mark pushed toward 2^53 would leave the name no safe version to allocate */
+export async function checkVersionRaise(
+  ops: readonly Op[],
+  highWaterOf: (name: string) => Promise<number>,
+): Promise<CommitAuthorization> {
+  const marks = new Map<string, number>();
+  for (const [index, op] of ops.entries()) {
+    const named = versionedNameOf(op);
+    if (named === undefined) continue;
+    let mark = marks.get(named.name);
+    if (mark === undefined) {
+      mark = await highWaterOf(named.name);
+      marks.set(named.name, mark);
+    }
+    if (named.version > mark + MAX_VERSION_RAISE) {
+      return refuse(
+        "version-out-of-range",
+        index,
+        `Data ${named.name} version ${named.version} is more than ${MAX_VERSION_RAISE} above the name's high-water mark ${mark}`,
+      );
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * a put of a version's file counts though it raises no mark: a checkout that
+ * materialises it allocates above it
+ */
+function versionedNameOf(
+  op: Op,
+): { readonly name: string; readonly version: number } | undefined {
+  if (op.kind === "data-version") {
+    return { name: op.metadata.name, version: op.metadata.version };
+  }
+  if (
+    op.kind === "tombstone" &&
+    (op.intent.kind === "data.delete" || op.intent.kind === "data.gc") &&
+    op.intent.version !== undefined
+  ) {
+    return { name: op.intent.name, version: op.intent.version };
+  }
+  if (op.kind === "put") return versionFileOf(op.key.toString());
+  return undefined;
+}
+
+/** a segment past the safe integers is still a version, and far out of range */
+function versionFileOf(
+  key: string,
+): { readonly name: string; readonly version: number } | undefined {
+  const segments = key.split("/");
+  const file = segments[segments.length - 1];
+  const segment = segments[segments.length - 2];
+  if (
+    segments[0] !== "data" || (file !== "raw" && file !== "metadata.yaml") ||
+    !/^[1-9][0-9]*$/.test(segment ?? "")
+  ) {
+    return undefined;
+  }
+  return { name: segments[segments.length - 3], version: Number(segment) };
+}
 
 export function checkCommitBindings(
   partition: PartitionKey,

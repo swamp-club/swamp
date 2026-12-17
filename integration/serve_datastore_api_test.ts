@@ -2980,3 +2980,57 @@ Deno.test({
     );
   },
 });
+
+Deno.test({
+  name:
+    "datastore API: a forwarded commit may raise a name's high-water mark by a million at most (swamp-club#6029)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      const content = new TextEncoder().encode("x");
+      const save = async (version: number, expectedSeq: number) =>
+        await post(
+          partitionPath(server),
+          "alice-token",
+          commitBody({
+            expectedSeq,
+            txnId: crypto.randomUUID(),
+            ops: await blobSaveOps(server, "vpc", version, content),
+            chunks: [{ sha256: await sha256Hex(content), size: 1 }],
+          }, [content]),
+        );
+      const refused = await save(1_000_001, 0);
+      assertEquals(refused.status, 403);
+      assertEquals(refused.json.code, "commit_refused");
+      assertEquals(refused.json.reason, "version-out-of-range");
+      assertEquals((await save(1_000_000, 0)).status, 200);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "datastore API: a forwarded put of a version's file far above the mark is refused, though it names no data-version (swamp-club#6029)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer(writer(), async (server) => {
+      const content = new TextEncoder().encode("x");
+      const ops = (await blobSaveOps(server, "vpc", 1_000_001, content))
+        .filter((op) => (op as { kind: string }).kind === "put");
+      const refused = await post(
+        partitionPath(server),
+        "alice-token",
+        commitBody({
+          expectedSeq: 0,
+          txnId: crypto.randomUUID(),
+          ops,
+          chunks: [{ sha256: await sha256Hex(content), size: 1 }],
+        }, [content]),
+      );
+      assertEquals(refused.status, 403);
+      assertEquals(refused.json.reason, "version-out-of-range");
+    });
+  },
+});
