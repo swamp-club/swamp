@@ -22,6 +22,7 @@ import {
   consoleHostPath,
   consolePath,
   consoleRoute,
+  consoleViewPath,
   rendersHostConsole,
   workspaceViewHref,
 } from "./console_route.ts";
@@ -152,4 +153,62 @@ Deno.test("consoleRoute: /dashboard/host is the Host view, and a path below it i
 Deno.test("consoleHostPath: the Host view's path reads back as the Host view", () => {
   assertEquals(consoleHostPath(), "/dashboard/host");
   assertEquals(consoleRoute(consoleHostPath()), { kind: "host" });
+});
+
+Deno.test("consoleRoute: /dashboard/activity is the console's Activity for a caller the root allows it, and the repo-view panel otherwise", () => {
+  const allowed = { activity: true, access: false };
+  assertEquals(consoleRoute("/dashboard/activity", "", allowed), {
+    kind: "activity",
+  });
+  assertEquals(consoleRoute("/dashboard/activity/", "", allowed), {
+    kind: "activity",
+  });
+  const refused = { activity: false, access: true };
+  assertEquals(consoleRoute("/dashboard/activity", "?c=auth", refused), {
+    kind: "repoView",
+    title: "Activity",
+    rest: "/activity?c=auth",
+  });
+  assertEquals(consoleRoute("/dashboard/activity").kind, "repoView");
+});
+
+Deno.test("consoleRoute: /dashboard/access is the Access view for a caller the root allows it, and the Workspaces view otherwise", () => {
+  assertEquals(
+    consoleRoute("/dashboard/access", "", { activity: false, access: true }),
+    { kind: "access" },
+  );
+  assertEquals(
+    consoleRoute("/dashboard/access", "", { activity: true, access: false }),
+    { kind: "workspaces", selected: null },
+  );
+});
+
+Deno.test("consoleRoute: before the root has said which views the caller may open, Activity and Access are pending and nothing else waits", () => {
+  assertEquals(consoleRoute("/dashboard/activity", "", null), {
+    kind: "pending",
+  });
+  assertEquals(consoleRoute("/dashboard/access", "", null), {
+    kind: "pending",
+  });
+  assertEquals(consoleRoute("/dashboard/host", "", null), { kind: "host" });
+  assertEquals(consoleRoute("/dashboard/workflows", "", null).kind, "repoView");
+  assertEquals(
+    consoleRoute("/dashboard/activity/x", "", null).kind,
+    "repoView",
+  );
+});
+
+Deno.test("consoleViewPath: each view's path reads back as that view", () => {
+  const all = { activity: true, access: true };
+  assertEquals(consoleViewPath("workspaces"), "/dashboard/");
+  assertEquals(consoleViewPath("host"), "/dashboard/host");
+  assertEquals(consoleViewPath("activity"), "/dashboard/activity");
+  assertEquals(consoleViewPath("access"), "/dashboard/access");
+  for (const view of ["host", "activity", "access"] as const) {
+    assertEquals(consoleRoute(consoleViewPath(view), "", all), { kind: view });
+  }
+  assertEquals(consoleRoute(consoleViewPath("workspaces"), "", all), {
+    kind: "workspaces",
+    selected: null,
+  });
 });

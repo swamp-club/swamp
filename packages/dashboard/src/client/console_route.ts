@@ -19,11 +19,17 @@
 
 import { parseRoute, viewForDetail } from "../routes.ts";
 import type { View } from "../types.ts";
+import {
+  type ConsoleViews,
+  NO_CONSOLE_VIEWS,
+} from "./host_console_workspaces.ts";
 import { dashboardBaseFor } from "./workspace_path.ts";
 
 const BASE = dashboardBaseFor(null);
 const WORKSPACES_SEGMENT = "workspaces";
 const HOST_SEGMENT = "host";
+const ACTIVITY_SEGMENT = "activity";
+const ACCESS_SEGMENT = "access";
 // the rule parseWorkspaceName applies on the server
 const WORKSPACE_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
@@ -46,11 +52,15 @@ const VIEW_TITLES: Readonly<Record<View, string>> = {
   system: "System",
 };
 
-export type ConsoleView = "workspaces" | "host";
+export type ConsoleView = "workspaces" | "host" | "activity" | "access";
 
 export type ConsoleRoute =
   | { readonly kind: "workspaces"; readonly selected: string | null }
   | { readonly kind: "host" }
+  | { readonly kind: "activity" }
+  | { readonly kind: "access" }
+  /** a view the caller may be allowed, before the root has said */
+  | { readonly kind: "pending" }
   /** a repo view linked on the root; rest is the path below /dashboard with its query and hash, kept as sent */
   | {
     readonly kind: "repoView";
@@ -68,7 +78,12 @@ export function rendersHostConsole(page: {
     page.pageWorkspace === null;
 }
 
-export function consoleRoute(pathname: string, search = ""): ConsoleRoute {
+/** views is null until the root says which views the caller may open */
+export function consoleRoute(
+  pathname: string,
+  search = "",
+  views: ConsoleViews | null = NO_CONSOLE_VIEWS,
+): ConsoleRoute {
   if (pathname !== BASE && !pathname.startsWith(`${BASE}/`)) {
     return { kind: "workspaces", selected: null };
   }
@@ -81,6 +96,15 @@ export function consoleRoute(pathname: string, search = ""): ConsoleRoute {
   // no repo view is named host, so this never hides one
   if (segments[0] === HOST_SEGMENT && segments.length === 1) {
     return { kind: "host" };
+  }
+  // activity is also a repo view, so a caller refused the console's keeps the panel
+  if (segments.length === 1 && segments[0] === ACTIVITY_SEGMENT) {
+    if (views === null) return { kind: "pending" };
+    if (views.activity) return { kind: "activity" };
+  }
+  if (segments.length === 1 && segments[0] === ACCESS_SEGMENT) {
+    if (views === null) return { kind: "pending" };
+    if (views.access) return { kind: "access" };
   }
   const { view, detail } = parseRoute(pathname);
   const shown = detail === null ? view : viewForDetail(detail);
@@ -111,6 +135,19 @@ export function consolePath(selected: string | null): string {
 
 export function consoleHostPath(): string {
   return `${BASE}/${HOST_SEGMENT}`;
+}
+
+export function consoleViewPath(view: ConsoleView): string {
+  switch (view) {
+    case "workspaces":
+      return consolePath(null);
+    case "host":
+      return consoleHostPath();
+    case "activity":
+      return `${BASE}/${ACTIVITY_SEGMENT}`;
+    case "access":
+      return `${BASE}/${ACCESS_SEGMENT}`;
+  }
 }
 
 export function workspaceViewHref(name: string, rest: string): string {

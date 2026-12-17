@@ -126,6 +126,39 @@ function dataOf(payload: unknown): unknown {
   return (payload as { data?: unknown } | null | undefined)?.data;
 }
 
+/** the console views a caller may open, as a console root's workspace.list says */
+export interface ConsoleViews {
+  readonly activity: boolean;
+  readonly access: boolean;
+}
+
+export const NO_CONSOLE_VIEWS: ConsoleViews = {
+  activity: false,
+  access: false,
+};
+
+/** a reply without the field, or with one it cannot read, opens neither view */
+export function parseConsoleViews(payload: unknown): ConsoleViews {
+  const views = (dataOf(payload) as { consoleViews?: unknown } | undefined)
+    ?.consoleViews;
+  if (typeof views !== "object" || views === null) return NO_CONSOLE_VIEWS;
+  const { activity, access } = views as Record<string, unknown>;
+  return { activity: activity === true, access: access === true };
+}
+
+/** null while the first read is out; a failed read keeps the last answer, or opens neither view */
+export function consoleViewsOf(
+  read: { readonly kind: "loading" } | {
+    readonly kind: "read";
+    readonly payload: unknown;
+  },
+): ConsoleViews | null {
+  if (read.kind === "loading") return null;
+  return read.payload === null
+    ? NO_CONSOLE_VIEWS
+    : parseConsoleViews(read.payload);
+}
+
 /** Sorted by name; an entry without a name is dropped, and a field it cannot read is null. */
 export function parseConsoleWorkspaceList(
   payload: unknown,

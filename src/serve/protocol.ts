@@ -412,6 +412,8 @@ export interface AuditQueryPayload {
   principal?: string;
   category?: string;
   action?: string;
+  /** an event matches when its action is any of these: 1 to 32 entries */
+  actions?: string[];
   outcome?: string;
   resource?: string;
   limit?: number;
@@ -2278,7 +2280,18 @@ export interface WorkspaceCreateResponse {
 }
 
 export interface WorkspaceListResponse {
-  data: { workspaces: HostedWorkspaceSummaryData[] };
+  data: {
+    workspaces: HostedWorkspaceSummaryData[];
+    /** sent by a console root only: the console views this caller may open */
+    consoleViews?: HostConsoleViews;
+  };
+}
+
+export interface HostConsoleViews {
+  /** admin on access:audit, which audit.query needs */
+  activity: boolean;
+  /** read on access:grant, which access.grant.list needs */
+  access: boolean;
 }
 
 export interface WorkspaceGetResponse {

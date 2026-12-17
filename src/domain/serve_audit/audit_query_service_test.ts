@@ -144,6 +144,68 @@ Deno.test("AuditQueryService.query: filters by action", async () => {
   assertEquals(result.events.length, 2);
 });
 
+Deno.test("AuditQueryService.query: filters by a set of actions", async () => {
+  const chain = new AuditChainState();
+  const events = [
+    await makeChainedEvent("workspace.list", chain),
+    await makeChainedEvent("workspace.suspend", chain),
+    await makeChainedEvent("auth.login.completed", chain),
+    await makeChainedEvent("workspace.get", chain),
+  ];
+  const service = new AuditQueryService(createInMemoryStore(events));
+
+  const result = await service.query({
+    actions: ["workspace.suspend", "auth.login.completed"],
+  });
+  assertEquals(result.events.map((e) => e.action), [
+    "workspace.suspend",
+    "auth.login.completed",
+  ]);
+  assertEquals(result.total, 2);
+});
+
+Deno.test("AuditQueryService.query: a set of actions narrows the other filters", async () => {
+  const chain = new AuditChainState();
+  const events = [
+    await makeChainedEvent("workspace.suspend", chain, { category: "admin" }),
+    await makeChainedEvent("workspace.sign-in", chain, { category: "auth" }),
+  ];
+  const service = new AuditQueryService(createInMemoryStore(events));
+
+  const both = await service.query({
+    actions: ["workspace.suspend", "workspace.sign-in"],
+    category: "auth",
+  });
+  assertEquals(both.events.map((e) => e.action), ["workspace.sign-in"]);
+  const disjoint = await service.query({
+    actions: ["workspace.suspend"],
+    action: "workspace.sign-in",
+  });
+  assertEquals(disjoint.events.length, 0);
+});
+
+Deno.test("AuditQueryService.query: a set of actions reads a behavior spelling as the stored model spelling", async () => {
+  const chain = new AuditChainState();
+  const events = [
+    await makeChainedEvent("model.method.run", chain),
+    await makeChainedEvent("vault.get", chain),
+  ];
+  const service = new AuditQueryService(createInMemoryStore(events));
+
+  const result = await service.query({ actions: ["behavior.method.run"] });
+  assertEquals(result.events.map((e) => e.action), ["model.method.run"]);
+});
+
+Deno.test("AuditQueryService.query: a set of actions that matches nothing returns no events", async () => {
+  const chain = new AuditChainState();
+  const events = [await makeChainedEvent("workspace.list", chain)];
+  const service = new AuditQueryService(createInMemoryStore(events));
+
+  const result = await service.query({ actions: ["workspace.delete"] });
+  assertEquals(result.events.length, 0);
+  assertEquals(result.total, 0);
+});
+
 Deno.test("AuditQueryService.query: respects limit", async () => {
   const chain = new AuditChainState();
   const events = [];

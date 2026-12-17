@@ -230,11 +230,29 @@ export async function handleWorkspaceList(
       )
     )
     : data.workspaces;
+  // must match the checks audit.query and access.grant.list make
+  const consoleViews = root.console
+    ? {
+      activity: wouldAuthorize(socket, principal, "admin", {
+        kind: "access",
+        name: "audit",
+        fields: {},
+      }, ctx),
+      access: wouldAuthorize(socket, principal, "read", {
+        kind: "access",
+        name: "grant",
+        fields: {},
+      }, ctx),
+    }
+    : undefined;
   send(socket, {
     type: "workspace.list",
     id: requestId,
     payload: {
-      data: { workspaces: workspaces.map((summary) => ({ ...summary })) },
+      data: {
+        workspaces: workspaces.map((summary) => ({ ...summary })),
+        ...(consoleViews === undefined ? {} : { consoleViews }),
+      },
     },
   });
 }

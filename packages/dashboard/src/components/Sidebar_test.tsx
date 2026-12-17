@@ -299,6 +299,7 @@ Deno.test("Sidebar: the console variant shows Workspaces and Logout, and none of
       activeView="workspaces"
       onNavigate={() => {}}
       hostList={{ kind: "loading" }}
+      views={{ activity: false, access: false }}
       hostRoot
       authMode="oauth"
       onLogout={() => {}}
@@ -337,6 +338,7 @@ Deno.test("Sidebar: the console variant lists Host after Workspaces, and marks t
         activeView={activeView}
         onNavigate={() => {}}
         hostList={{ kind: "loading" }}
+        views={{ activity: false, access: false }}
         hostRoot
         authMode="oauth"
         onLogout={() => {}}
@@ -364,4 +366,45 @@ Deno.test("Sidebar: the repo variant lists no Workspaces entry", () => {
   const html = render({ expanded: true });
   assertStringIncludes(html, ">Workflows<");
   assert(!html.includes(">Workspaces<"));
+});
+
+Deno.test("Sidebar: the console variant lists Activity and Access only when the root says the caller may open them, in the design's order", () => {
+  const consoleSidebar = (
+    views: { activity: boolean; access: boolean },
+    activeView: "workspaces" | "activity" | "access" = "workspaces",
+  ) =>
+    renderToStaticMarkup(
+      <Sidebar
+        variant="console"
+        activeView={activeView}
+        onNavigate={() => {}}
+        hostList={{ kind: "loading" }}
+        views={views}
+        hostRoot
+        authMode="oauth"
+        onLogout={() => {}}
+        collapsed
+        onToggleCollapsed={() => {}}
+        drawerOpen={false}
+        onCloseDrawer={() => {}}
+        themeStorage={() => new MemoryStorage()}
+        workspace={null}
+      />,
+    );
+  const neither = consoleSidebar({ activity: false, access: false });
+  assert(!neither.includes(">Activity<"));
+  assert(!neither.includes(">Access<"));
+  const onlyAccess = consoleSidebar({ activity: false, access: true });
+  assert(!onlyAccess.includes(">Activity<"));
+  assertStringIncludes(onlyAccess, 'href="/dashboard/access"');
+
+  const both = consoleSidebar({ activity: true, access: true }, "activity");
+  const entry = (label: string) => both.indexOf(`nav-label">${label}<`);
+  assert(entry("Workspaces") >= 0);
+  assert(entry("Workspaces") < entry("Activity"));
+  assert(entry("Activity") < entry("Access"));
+  assert(entry("Access") < entry("Host"));
+  assertStringIncludes(both, NAV_ICONS.access);
+  const current = /<a[^>]*aria-current="page"[^>]*>/.exec(both)?.[0] ?? "";
+  assertStringIncludes(current, 'href="/dashboard/activity"');
 });

@@ -24,9 +24,12 @@ import { useSwamp } from "../../client/SwampProvider.tsx";
 import { useRequest } from "../../client/useRequest.ts";
 import { serverVersionFrom } from "../../client/server_version.ts";
 import {
+  type ConsoleViews,
+  consoleViewsOf,
   type ConsoleWhose,
   type ConsoleWorkspace,
   creatorLabel,
+  NO_CONSOLE_VIEWS,
   parseConsoleWorkspaceDetail,
   parseConsoleWorkspaceList,
 } from "../../client/host_console_workspaces.ts";
@@ -58,10 +61,13 @@ import { Sidebar } from "../../components/Sidebar.tsx";
 import type { ConsoleView } from "../../client/console_route.ts";
 import { useConsoleRoute } from "../../hooks/useConsoleRoute.ts";
 import { useShellChrome } from "../../hooks/useShellChrome.ts";
+import { AccessPage } from "./AccessView.tsx";
+import { ActivityPage } from "./ActivityView.tsx";
 import { NewWorkspaceDialog } from "./NewWorkspaceDialog.tsx";
 import { ReposInWorkspaces } from "./ReposInWorkspaces.tsx";
 import { HostPage } from "./HostView.tsx";
 import { WorkspacesView } from "./WorkspacesView.tsx";
+import "../../styles/activity.css";
 import "../../styles/host_console.css";
 
 const pageVisibility: PageVisibility = {
@@ -239,9 +245,25 @@ function useNewWorkspace(
   return [step, move, setOpen];
 }
 
+/** the same object while the answer is the same, so the route is not worked out again */
+function useConsoleViews(read: ListRead): ConsoleViews | null {
+  const known = consoleViewsOf(read);
+  const activity = known?.activity;
+  const access = known?.access;
+  return useMemo(
+    () =>
+      activity === undefined || access === undefined
+        ? null
+        : { activity, access },
+    [activity, access],
+  );
+}
+
 export function HostConsole({ onLogout }: { onLogout: () => void }) {
   const { request, authMode, local, hostRoot } = useSwamp();
-  const { route, select, go } = useConsoleRoute();
+  const [read, setRead] = useState<ListRead>({ kind: "loading" });
+  const views = useConsoleViews(read);
+  const { route, select, go } = useConsoleRoute(views);
   const selected = route.kind === "workspaces" ? route.selected : null;
   const leaveDetail = useCallback(() => select(null), [select]);
   const chrome = useShellChrome({
@@ -251,7 +273,6 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
   // HostConsole remounts per connection, so this asks once per connection.
   const serverVersion = serverVersionFrom(useRequest("server.version").data);
 
-  const [read, setRead] = useState<ListRead>({ kind: "loading" });
   const readerRef = useRef<ConsoleReader | null>(null);
   useEffect(() => {
     const reader = startConsoleListReader({
@@ -311,9 +332,13 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
     <div className={chrome.appClass}>
       <Sidebar
         variant="console"
-        activeView={route.kind === "host" ? "host" : "workspaces"}
+        activeView={route.kind === "host" ||
+            route.kind === "activity" || route.kind === "access"
+          ? route.kind
+          : "workspaces"}
         onNavigate={onNavigate}
         hostList={hostList}
+        views={views ?? NO_CONSOLE_VIEWS}
         serverVersion={serverVersion}
         local={local}
         hostRoot={hostRoot}
@@ -331,7 +356,13 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
           onOpen={chrome.openDrawer}
           buttonRef={chrome.menuButtonRef}
         />
-        {route.kind === "host"
+        {route.kind === "pending"
+          ? <div className="loading">Loading</div>
+          : route.kind === "activity"
+          ? <ActivityPage request={request} />
+          : route.kind === "access"
+          ? <AccessPage request={request} copy={copyText} />
+          : route.kind === "host"
           ? (
             <HostPage
               request={request}

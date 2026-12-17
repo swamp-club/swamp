@@ -485,3 +485,98 @@ Deno.test("handleWorkspaceList: on a console root each workspace says what the c
   }, null);
   assertEquals(await allowedOf(plain.ctx(), null), { "data-y": undefined });
 });
+
+function accessGrantCtx(
+  base: ConnectionContext,
+  grants: { actions: Action[]; pattern: string }[],
+): ConnectionContext {
+  return {
+    ...base,
+    policySnapshotLoader: {
+      decisionService: new GrantBasedAccessDecisionService(
+        new PolicySnapshot(
+          grants.map(({ actions, pattern }) => ({
+            id: crypto.randomUUID(),
+            subject: { kind: "user", name: "alice" },
+            effect: "allow",
+            actions,
+            resource: { kind: "access", pattern },
+            state: "active",
+            source: "method",
+            createdBy: { kind: "user", id: "admin" },
+            createdAt: "2026-01-01T00:00:00Z",
+          })),
+          [],
+          createConditionEvaluator(),
+        ),
+      ),
+    } as unknown as PolicySnapshotLoader,
+  };
+}
+
+Deno.test("handleWorkspaceList: on a console root it says which console views the caller may open, from the checks audit.query and access.grant.list make", async () => {
+  await using f = await folder({ console: true });
+  const alice = { kind: "user", id: "alice" } as const;
+  const viewsOf = async (
+    ctx: ConnectionContext,
+    principal: Principal | null,
+    bind: (socket: WebSocket) => void = () => {},
+  ) => {
+    const socket = createMockSocket();
+    bind(socket);
+    await handleWorkspaceList(socket, ctx, "r", principal);
+    return frames(socket)[0].payload?.data.consoleViews;
+  };
+
+  assertEquals(await viewsOf(f.ctx(), null), { activity: true, access: true });
+  assertEquals(
+    await viewsOf(
+      accessGrantCtx(f.ctx("oauth"), [{
+        actions: ["admin"],
+        pattern: "audit",
+      }]),
+      alice,
+    ),
+    { activity: true, access: false },
+  );
+  assertEquals(
+    await viewsOf(
+      accessGrantCtx(f.ctx("oauth"), [{ actions: ["read"], pattern: "grant" }]),
+      alice,
+    ),
+    { activity: false, access: true },
+  );
+  // read on access:audit is not the admin audit.query needs
+  assertEquals(
+    await viewsOf(
+      accessGrantCtx(f.ctx("oauth"), [{ actions: ["read"], pattern: "audit" }]),
+      alice,
+    ),
+    { activity: false, access: false },
+  );
+  assertEquals(
+    await viewsOf(accessGrantCtx(f.ctx("oauth"), []), alice),
+    { activity: false, access: false },
+  );
+  // an integration client is held to its ceiling, as its requests would be
+  assertEquals(
+    await viewsOf(
+      accessGrantCtx(f.ctx("oauth"), [{
+        actions: ["admin", "read"],
+        pattern: "*",
+      }]),
+      alice,
+      (s) => setConnectionClient(s, "integration:ops"),
+    ),
+    { activity: false, access: false },
+  );
+});
+
+Deno.test("handleWorkspaceList: a root that is not a console sends no console views", async () => {
+  await using f = await folder();
+  const socket = createMockSocket();
+  await handleWorkspaceList(socket, f.ctx(), "r", null);
+  const data = frames(socket)[0].payload?.data;
+  assertEquals(data?.workspaces, []);
+  assertEquals("consoleViews" in (data ?? {}), false);
+});
