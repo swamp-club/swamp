@@ -2959,17 +2959,26 @@ export function handleMessage(
             });
             return;
           }
-          const queryService = new AuditQueryService(ctx.auditStores[0]);
-          const result = await queryService.query(request.payload);
-          send(socket, {
-            type: "audit.query",
-            id: request.id,
-            payload: {
-              events: result.events as unknown as Record<string, unknown>[],
-              cursor: result.cursor,
-              total: result.total,
-            },
-          });
+          try {
+            const queryService = new AuditQueryService(ctx.auditStores[0]);
+            const result = await queryService.query(request.payload);
+            send(socket, {
+              type: "audit.query",
+              id: request.id,
+              payload: {
+                events: result.events as unknown as Record<string, unknown>[],
+                cursor: result.cursor,
+                total: result.total,
+              },
+            });
+          } catch (error) {
+            sendError(
+              socket,
+              request.id,
+              "audit_query_failed",
+              sanitizeErrorForClient(error),
+            );
+          }
         })(),
         auditOpts("admin", "access", "audit"),
       );
@@ -3003,19 +3012,28 @@ export function handleMessage(
             });
             return;
           }
-          const verifyService = new AuditQueryService(
-            ctx.auditStores[0],
-            ctx.auditEmitter?.hmacKeyRegistry,
-          );
-          const verifyResult = await verifyService.verify(
-            request.payload.since,
-            request.payload.until,
-          );
-          send(socket, {
-            type: "audit.verify",
-            id: request.id,
-            payload: verifyResult,
-          });
+          try {
+            const verifyService = new AuditQueryService(
+              ctx.auditStores[0],
+              ctx.auditEmitter?.hmacKeyRegistry,
+            );
+            const verifyResult = await verifyService.verify(
+              request.payload.since,
+              request.payload.until,
+            );
+            send(socket, {
+              type: "audit.verify",
+              id: request.id,
+              payload: verifyResult,
+            });
+          } catch (error) {
+            sendError(
+              socket,
+              request.id,
+              "audit_verify_failed",
+              sanitizeErrorForClient(error),
+            );
+          }
         })(),
         auditOpts("admin", "access", "audit"),
       );
@@ -3048,83 +3066,92 @@ export function handleMessage(
             });
             return;
           }
-          const exportService = new AuditQueryService(ctx.auditStores[0]);
-          const filters = {
-            since: request.payload.from,
-            until: request.payload.to,
-            principal: request.payload.principal,
-            category: request.payload.category,
-            action: request.payload.action,
-            outcome: request.payload.outcome,
-            resource: request.payload.resource,
-          };
-          const cefOpts = ctx.auditNamespace
-            ? { namespace: ctx.auditNamespace }
-            : undefined;
-          let totalCount = 0;
-          for await (const batch of exportService.queryStream(filters)) {
-            if (batch.length === 0) continue;
-            const sorted = [...batch].sort((a, b) =>
-              a.timestamp.localeCompare(b.timestamp)
-            );
-            totalCount += sorted.length;
-            if (format === "json") {
-              const ndjson = sorted
-                .map((e) => JSON.stringify(e))
-                .join("\n");
-              send(socket, {
-                type: "audit.export",
-                id: request.id,
-                payload: {
-                  data: ndjson,
-                  format,
-                  count: sorted.length,
-                  streaming: true,
-                  done: false,
-                },
-              });
-            } else if (format === "cef") {
-              const lines = sorted.map((e) => formatCefLine(e, cefOpts))
-                .join("\n");
-              send(socket, {
-                type: "audit.export",
-                id: request.id,
-                payload: {
-                  data: lines,
-                  format,
-                  count: sorted.length,
-                  streaming: true,
-                  done: false,
-                },
-              });
-            } else {
-              const csvRows = sorted.map(formatAuditCsvRow);
-              const csvData = totalCount === sorted.length
-                ? [AUDIT_CSV_HEADER, ...csvRows].join("\n")
-                : csvRows.join("\n");
-              send(socket, {
-                type: "audit.export",
-                id: request.id,
-                payload: {
-                  data: csvData,
-                  format,
-                  count: sorted.length,
-                  streaming: true,
-                  done: false,
-                },
-              });
+          try {
+            const exportService = new AuditQueryService(ctx.auditStores[0]);
+            const filters = {
+              since: request.payload.from,
+              until: request.payload.to,
+              principal: request.payload.principal,
+              category: request.payload.category,
+              action: request.payload.action,
+              outcome: request.payload.outcome,
+              resource: request.payload.resource,
+            };
+            const cefOpts = ctx.auditNamespace
+              ? { namespace: ctx.auditNamespace }
+              : undefined;
+            let totalCount = 0;
+            for await (const batch of exportService.queryStream(filters)) {
+              if (batch.length === 0) continue;
+              const sorted = [...batch].sort((a, b) =>
+                a.timestamp.localeCompare(b.timestamp)
+              );
+              totalCount += sorted.length;
+              if (format === "json") {
+                const ndjson = sorted
+                  .map((e) => JSON.stringify(e))
+                  .join("\n");
+                send(socket, {
+                  type: "audit.export",
+                  id: request.id,
+                  payload: {
+                    data: ndjson,
+                    format,
+                    count: sorted.length,
+                    streaming: true,
+                    done: false,
+                  },
+                });
+              } else if (format === "cef") {
+                const lines = sorted.map((e) => formatCefLine(e, cefOpts))
+                  .join("\n");
+                send(socket, {
+                  type: "audit.export",
+                  id: request.id,
+                  payload: {
+                    data: lines,
+                    format,
+                    count: sorted.length,
+                    streaming: true,
+                    done: false,
+                  },
+                });
+              } else {
+                const csvRows = sorted.map(formatAuditCsvRow);
+                const csvData = totalCount === sorted.length
+                  ? [AUDIT_CSV_HEADER, ...csvRows].join("\n")
+                  : csvRows.join("\n");
+                send(socket, {
+                  type: "audit.export",
+                  id: request.id,
+                  payload: {
+                    data: csvData,
+                    format,
+                    count: sorted.length,
+                    streaming: true,
+                    done: false,
+                  },
+                });
+              }
             }
+            send(socket, {
+              type: "audit.export",
+              id: request.id,
+              payload: {
+                format,
+                count: totalCount,
+                streaming: true,
+                done: true,
+              },
+            });
+          } catch (error) {
+            sendError(
+              socket,
+              request.id,
+              "audit_export_failed",
+              sanitizeErrorForClient(error),
+            );
           }
-          send(socket, {
-            type: "audit.export",
-            id: request.id,
-            payload: {
-              format,
-              count: totalCount,
-              streaming: true,
-              done: true,
-            },
-          });
         })(),
         auditOpts("admin", "access", "audit"),
       );
@@ -3409,24 +3436,33 @@ export function handleMessage(
             });
             return;
           }
-          const reportService = new AuditQueryService(ctx.auditStores[0]);
-          const result = await report.execute(reportService, {
-            from: request.payload.from,
-            to: request.payload.to,
-          });
-          send(socket, {
-            type: "audit.report",
-            id: request.id,
-            payload: {
-              name: result.name,
-              description: result.description,
-              from: result.from,
-              to: result.to,
-              generatedAt: result.generatedAt,
-              markdown: result.markdown,
-              data: result.json,
-            },
-          });
+          try {
+            const reportService = new AuditQueryService(ctx.auditStores[0]);
+            const result = await report.execute(reportService, {
+              from: request.payload.from,
+              to: request.payload.to,
+            });
+            send(socket, {
+              type: "audit.report",
+              id: request.id,
+              payload: {
+                name: result.name,
+                description: result.description,
+                from: result.from,
+                to: result.to,
+                generatedAt: result.generatedAt,
+                markdown: result.markdown,
+                data: result.json,
+              },
+            });
+          } catch (error) {
+            sendError(
+              socket,
+              request.id,
+              "audit_report_failed",
+              sanitizeErrorForClient(error),
+            );
+          }
         })(),
         auditOpts("admin", "audit", "report"),
       );

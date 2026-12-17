@@ -70,6 +70,7 @@ import { waitFor } from "@swamp-club/swamp-testing";
 import { ActiveRunRegistry } from "./active_run_registry.ts";
 import { RunEventBuffer } from "./run_event_buffer.ts";
 import type { AuditEvent } from "../domain/serve_audit/audit_event.ts";
+import type { AuditStore } from "../domain/serve_audit/audit_store.ts";
 import { Workflow } from "../domain/workflows/workflow.ts";
 import { WorkflowRun } from "../domain/workflows/workflow_run.ts";
 import { Job } from "../domain/workflows/job.ts";
@@ -6227,4 +6228,169 @@ Deno.test("validateServerRequest: workflow.search takes a query of up to 1024 ch
   const refused = search("a ".repeat(512) + "a");
   assertEquals(typeof refused, "string");
   assertStringIncludes(refused as string, "query");
+});
+
+function memoryAuditStore(
+  read: (key: string) => Uint8Array | null = () => null,
+  keys: Record<string, string[]> = {},
+): AuditStore {
+  return {
+    put: () => Promise.resolve(),
+    get: (key) => Promise.resolve().then(() => read(key)),
+    list: (prefix) => Promise.resolve(keys[prefix] ?? []),
+    delete: () => Promise.resolve(),
+  };
+}
+
+const WIDE_RANGE = {
+  since: "2026-01-01T00:00:00Z",
+  until: "2026-12-17T00:00:00Z",
+};
+
+async function sendAuditRequest(
+  type: string,
+  payload: Record<string, unknown>,
+  store: AuditStore = memoryAuditStore(),
+  audit?: AuditEvent[],
+): Promise<Record<string, unknown>[]> {
+  using ctx = {
+    ...makeCtx(modeNoneConfig),
+    auditStores: [store],
+    ...(audit
+      ? { auditEmitter: { emit: (event: AuditEvent) => audit.push(event) } }
+      : {}),
+  } as unknown as ConnectionContext & Disposable;
+  const mock = createMockSocket();
+  await handleMessage(
+    mock as unknown as WebSocket,
+    ctx,
+    new Map<string, AbortController>(),
+    makeEvent(JSON.stringify({ type, id: `${type}-1`, payload })),
+  );
+  return mock.sent.map((frame) => JSON.parse(frame));
+}
+
+function assertSingleError(
+  frames: Record<string, unknown>[],
+  id: string,
+  code: string,
+  message: string,
+): void {
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0].type, "error");
+  assertEquals(frames[0].id, id);
+  const error = frames[0].error as Record<string, unknown>;
+  assertEquals(error.code, code);
+  assertStringIncludes(error.message as string, message);
+}
+
+Deno.test("handleMessage: audit.query over the date range limit replies with an error", async () => {
+  const frames = await sendAuditRequest("audit.query", WIDE_RANGE);
+  assertSingleError(
+    frames,
+    "audit.query-1",
+    "audit_query_failed",
+    "Date range too wide",
+  );
+});
+
+Deno.test("handleMessage: audit.query with an unparseable since replies with an error", async () => {
+  const frames = await sendAuditRequest("audit.query", { since: "not-a-date" });
+  assertSingleError(
+    frames,
+    "audit.query-1",
+    "audit_query_failed",
+    "Invalid 'since' date",
+  );
+});
+
+Deno.test("handleMessage: audit.query within the date range limit still replies with events", async () => {
+  const frames = await sendAuditRequest("audit.query", {
+    since: "2026-03-01T00:00:00Z",
+    until: "2026-03-01T12:00:00Z",
+  });
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0].type, "audit.query");
+  assertEquals((frames[0].payload as Record<string, unknown>).total, 0);
+});
+
+Deno.test("handleMessage: audit.verify over the date range limit replies with an error", async () => {
+  const frames = await sendAuditRequest("audit.verify", WIDE_RANGE);
+  assertSingleError(
+    frames,
+    "audit.verify-1",
+    "audit_verify_failed",
+    "Date range too wide",
+  );
+});
+
+Deno.test("handleMessage: audit.export over the date range limit replies with an error and no done frame", async () => {
+  const frames = await sendAuditRequest("audit.export", {
+    from: WIDE_RANGE.since,
+    to: WIDE_RANGE.until,
+  });
+  assertSingleError(
+    frames,
+    "audit.export-1",
+    "audit_export_failed",
+    "Date range too wide",
+  );
+});
+
+Deno.test("handleMessage: audit.export failing mid-stream ends with an error that withholds the server path", async () => {
+  const event = JSON.stringify({
+    timestamp: "2026-03-01T01:00:00.000Z",
+    sequence: 1,
+  });
+  const store = memoryAuditStore(
+    (key) => {
+      if (key.endsWith("a.ndjson")) return new TextEncoder().encode(event);
+      throw new Error("read failed: /var/lib/swamp/audit/b.ndjson");
+    },
+    {
+      "events/2026-03-01/": [
+        "events/2026-03-01/a.ndjson",
+        "events/2026-03-01/b.ndjson",
+      ],
+    },
+  );
+  const frames = await sendAuditRequest("audit.export", {
+    from: "2026-03-01T00:00:00Z",
+    to: "2026-03-01T12:00:00Z",
+  }, store);
+  assertEquals(frames.length, 2);
+  assertEquals(frames[0].type, "audit.export");
+  const chunk = frames[0].payload as Record<string, unknown>;
+  assertEquals(chunk.count, 1);
+  assertEquals(chunk.done, false);
+  assertSingleError(
+    frames.slice(1),
+    "audit.export-1",
+    "audit_export_failed",
+    "An internal error occurred",
+  );
+});
+
+Deno.test("handleMessage: audit.report over the date range limit replies with an error", async () => {
+  const frames = await sendAuditRequest("audit.report", {
+    name: "access-review",
+    from: WIDE_RANGE.since,
+    to: WIDE_RANGE.until,
+  });
+  assertSingleError(
+    frames,
+    "audit.report-1",
+    "audit_report_failed",
+    "Date range too wide",
+  );
+});
+
+Deno.test("handleMessage: a refused audit.query is audited as a failure", async () => {
+  const audit: AuditEvent[] = [];
+  await sendAuditRequest("audit.query", WIDE_RANGE, undefined, audit);
+  const responses = audit.filter((event) =>
+    event.requestId === "audit.query-1" && event.stage === "response"
+  );
+  assertEquals(responses.length, 1);
+  assertEquals(responses[0].outcome, "failure");
 });
