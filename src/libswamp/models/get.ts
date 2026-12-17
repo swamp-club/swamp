@@ -102,7 +102,6 @@ export interface ModelGetData {
 export interface ModelGetOptions extends LookupOptions {
   /** asked about the definition this call loaded; absent, none is returned */
   mayReturnDefinition?: (definition: Definition, type: ModelType) => boolean;
-  /** adds the applying lifecycle's graph to the lifecycle block */
   withLifecycleGraph?: boolean;
 }
 

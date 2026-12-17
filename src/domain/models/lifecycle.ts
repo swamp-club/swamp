@@ -1556,7 +1556,6 @@ export function attachedLifecycleGraphs(
   });
 }
 
-/** the graph of a lifecycle already resolved for one definition */
 export function resolvedLifecycleGraph(
   resolved: ResolvedLifecycle,
   methods: Readonly<Record<string, { kind?: MethodKind }>>,
