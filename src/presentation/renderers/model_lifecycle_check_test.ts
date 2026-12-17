@@ -102,9 +102,9 @@ Deno.test("ModelLifecycleCheckRenderer: an error keeps its code", () => {
     () =>
       handlers.error({
         kind: "error",
-        error: { code: "method_not_found", message: "no such method" },
+        error: { code: "unknown_method", message: "no such method" },
       } as Extract<ModelLifecycleCheckEvent, { kind: "error" }>),
     UserError,
   );
-  assertEquals((error as UserError).code, "method_not_found");
+  assertEquals((error as UserError).code, "unknown_method");
 });

@@ -155,7 +155,15 @@ Deno.test("modelLifecycleCheck: an unknown behavior, an unknown method and a typ
       code(await h.check("approve", "missing")),
       "not_found",
     );
-    assertEquals(code(await h.check("nope")), "method_not_found");
+    const unknown = await h.check("nope");
+    assertEquals(code(unknown), "unknown_method");
+    assertEquals(
+      unknown.kind === "error" &&
+        unknown.error.message.endsWith(
+          "Available methods: submit, approve, show",
+        ),
+      true,
+    );
   });
   await withBehavior(undefined, async (h) => {
     assertEquals(code(await h.check("approve")), "lifecycle_absent");

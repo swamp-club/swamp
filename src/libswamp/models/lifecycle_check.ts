@@ -103,9 +103,11 @@ export async function* modelLifecycleCheck(
         yield {
           kind: "error",
           error: {
-            code: "method_not_found",
+            code: "unknown_method",
             message:
-              `"${definition.name}" (${type.normalized}) has no method "${input.method}".`,
+              `Unknown method '${input.method}' for type '${type.normalized}'. Available methods: ${
+                Object.keys(modelDef?.methods ?? {}).join(", ") || "none"
+              }`,
           },
         };
         return;
