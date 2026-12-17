@@ -31,10 +31,7 @@ const WINDOWS_FILETIME = /^\d{1,20}$/;
 const FILETIME_UNIX_EPOCH = 116_444_736_000_000_000n;
 const FILETIME_TICKS_PER_MS = 10_000n;
 
-/**
- * when a process started, in epoch ms, from the token its probe wrote; undefined
- * for a shape no probe writes, or a linux start without the clock to read it by
- */
+/** undefined for a token that cannot be read as a time */
 export function processStartedAtMs(
   token: string,
   linuxClock: () => LinuxBootClock | undefined,

@@ -39,7 +39,6 @@ export type HostGetData =
   | { kind: "absent" }
   | { kind: "unreadable" };
 
-/** what host.get sends of the record readHostStatusRecord read */
 export function hostGetData(
   read: HostStatusRecord,
   now: number,
