@@ -190,6 +190,8 @@ export interface ModelGetPayload {
   modelIdOrName: string;
   /** asks for the stored definition, which a caller who may not edit never gets */
   withDefinition?: boolean;
+  /** adds the applying lifecycle's graph, as type describe shows it, to lifecycle */
+  withLifecycleGraph?: boolean;
 }
 
 export interface ModelCreatePayload {
@@ -1825,6 +1827,34 @@ interface ModelLifecycleData {
     then: string;
     resetOn?: string[];
   }[];
+  /** only when withLifecycleGraph asked for it */
+  graph?: {
+    owner: string;
+    select?: { name?: string; tags?: Readonly<Record<string, string>> };
+    states: string[];
+    initial: string;
+    final: string[];
+    transitions: {
+      method: string;
+      from: string[] | "*";
+      to?: string;
+      /** after `times` moves to `to`, the method takes the item to `then` */
+      limit?: { times: number; then: string; resetOn?: readonly string[] };
+    }[];
+    /** mutating methods the type has that no transition names */
+    methodsWithoutTransition: string[];
+    /** transitions naming a method the type does not have */
+    transitionsWithoutMethod: string[];
+    timers?: { in: string; after: string; run: string; maxLate?: string }[];
+    /** `in` is where the trigger actually fires */
+    triggers?: {
+      on:
+        | { schedule: string }
+        | { transition: { to: string; type?: string; target?: string } };
+      in: string[];
+      run: string;
+    }[];
+  };
 }
 
 export interface ModelGetReply {

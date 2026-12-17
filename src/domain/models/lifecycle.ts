@@ -1346,6 +1346,8 @@ export interface LifecycleView {
   timers?: LifecycleViewTimer[];
   /** absent when no transition has a limit */
   limits?: LifecycleViewLimit[];
+  /** only when asked for: get output is fed back to edit */
+  graph?: LifecycleGraph;
 }
 
 /** an attached lifecycle that cannot be used is shown with why, never as none */
@@ -1507,7 +1509,7 @@ export function lifecycleGraph(
   if (isInvalidLifecycle(resolved)) {
     return { error: resolved.invalid, owners: resolved.owners };
   }
-  return graphOf(resolved, methods);
+  return resolvedLifecycleGraph(resolved, methods);
 }
 
 /**
@@ -1547,14 +1549,14 @@ export function attachedLifecycleGraphs(
     if (attachment.refusal !== undefined || !attachment.lifecycle) {
       return { error: attachment.refusal ?? "", owners: [owner], ...shown };
     }
-    return graphOf(
+    return resolvedLifecycleGraph(
       { lifecycle: attachment.lifecycle, owner, ...shown },
       methods,
     );
   });
 }
 
-function graphOf(
+export function resolvedLifecycleGraph(
   resolved: ResolvedLifecycle,
   methods: Readonly<Record<string, { kind?: MethodKind }>>,
 ): LifecycleGraph {

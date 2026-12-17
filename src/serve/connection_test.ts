@@ -6228,3 +6228,19 @@ Deno.test("validateServerRequest: workflow.search takes a query of up to 1024 ch
   assertEquals(typeof refused, "string");
   assertStringIncludes(refused as string, "query");
 });
+
+Deno.test("validateServerRequest: model.get takes withLifecycleGraph as a boolean", () => {
+  const request = (withLifecycleGraph: unknown) => ({
+    type: "model.get",
+    id: "req-1",
+    payload: { modelIdOrName: "my-model", withLifecycleGraph },
+  });
+  const accepted = validateServerRequest(request(true));
+  assertEquals(typeof accepted, "object");
+  assertEquals(
+    (accepted as { payload: { withLifecycleGraph?: boolean } }).payload
+      .withLifecycleGraph,
+    true,
+  );
+  assertEquals(typeof validateServerRequest(request("yes")), "string");
+});

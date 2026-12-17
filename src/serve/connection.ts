@@ -820,6 +820,7 @@ const ModelGetRequestSchema = z.object({
   payload: z.object({
     modelIdOrName: z.string(),
     withDefinition: z.boolean().optional(),
+    withLifecycleGraph: z.boolean().optional(),
   }),
 });
 

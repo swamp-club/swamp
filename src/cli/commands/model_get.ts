@@ -83,6 +83,14 @@ export function createModelGetCommand(syntax: CommandSyntax) {
         }>`,
       )
       .option(
+        "--with-lifecycle-graph",
+        "Include the lifecycle's states, transitions, timers and triggers",
+      )
+      .example(
+        "Include the lifecycle graph",
+        `${syntax.invocation} my-server --with-lifecycle-graph --json`,
+      )
+      .option(
         "--repo-dir <dir:string>",
         "Repository directory (env: SWAMP_REPO_DIR)",
       ),
@@ -102,7 +110,12 @@ export function createModelGetCommand(syntax: CommandSyntax) {
           { server, token },
           {
             type: "model.get",
-            payload: { modelIdOrName },
+            payload: {
+              modelIdOrName,
+              ...(options.withLifecycleGraph
+                ? { withLifecycleGraph: true }
+                : {}),
+            },
           },
           ModelGetReplySchema,
         );
@@ -138,7 +151,9 @@ export function createModelGetCommand(syntax: CommandSyntax) {
       );
       const handlers = renderer.handlers();
       await consumeStream(
-        modelGet(ctx, deps, modelIdOrName),
+        modelGet(ctx, deps, modelIdOrName, {
+          withLifecycleGraph: options.withLifecycleGraph === true,
+        }),
         {
           ...handlers,
           // an edit of it now starts from this version.

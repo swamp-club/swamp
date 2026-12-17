@@ -28,6 +28,11 @@ import { Definition } from "../../domain/definitions/definition.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import type { Logger } from "@logtape/logtape";
 import { messageFor } from "../../domain/behavior_wording.ts";
+import {
+  LifecycleDefinitionSchema,
+  lifecycleGraph,
+} from "../../domain/models/lifecycle.ts";
+import { modelRegistry } from "../../domain/models/model.ts";
 
 function completedData(events: ModelGetEvent[]) {
   const completed = events.find((e) => e.kind === "completed");
@@ -902,4 +907,88 @@ Deno.test("modelGet: a lifecycle without adopt never calls the adopter", async (
   assertEquals(adopted, []);
   assertEquals(reads.length, 1);
   assertEquals([view?.state, view?.adopted], ["draft", undefined]);
+});
+
+async function getWithGraph(deps: ModelGetDeps, withLifecycleGraph: boolean) {
+  return completedData(
+    await collect<ModelGetEvent>(
+      modelGet(createLibSwampContext(), deps, "my-model", {
+        withLifecycleGraph,
+      }),
+    ),
+  );
+}
+
+Deno.test("modelGet: withLifecycleGraph adds the graph type describe shows, and without it the block is unchanged", async () => {
+  const lifecycle = LifecycleDefinitionSchema.parse(GET_LIFECYCLE);
+  const modelDef = lifecycleModelDef(lifecycle);
+  const { deps } = lifecycleDeps(modelDef, {});
+  const without = await getWithGraph(deps, false);
+  assertEquals("graph" in (without.lifecycle ?? {}), false);
+  assertEquals(without, await getLifecycle(deps));
+  const withGraph = await getWithGraph(deps, true);
+  assertEquals(
+    withGraph.lifecycle?.graph,
+    lifecycleGraph(
+      { type: LIFECYCLE_TYPE, lifecycle },
+      modelDef.methods as Record<string, { kind?: never }>,
+    ),
+  );
+  assertEquals(withGraph.lifecycle?.graph?.states, [
+    "draft",
+    "in_review",
+    "approved",
+  ]);
+  const { graph: _graph, ...rest } = withGraph.lifecycle!;
+  assertEquals(rest, without.lifecycle);
+});
+
+Deno.test("modelGet: withLifecycleGraph graphs the attached lifecycle this behavior's name selects, not the type's", async () => {
+  const type = ModelType.create(
+    `@test/graph-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  const lifecycle = (initial: string) =>
+    LifecycleDefinitionSchema.parse({
+      states: [initial, "done"],
+      initial,
+      final: ["done"],
+      transitions: { submit: { from: [initial], to: "done" } },
+    });
+  modelRegistry.recordLifecycleAttachment(type, {
+    sourcePath: "/ext/mine.ts",
+    owner: "@test/mine",
+    lifecycle: lifecycle("mine"),
+    select: { name: "my-*" },
+  });
+  modelRegistry.recordLifecycleAttachment(type, {
+    sourcePath: "/ext/other.ts",
+    owner: "@test/other",
+    lifecycle: lifecycle("other"),
+    select: { name: "other-*" },
+  });
+  try {
+    const deps: ModelGetDeps = {
+      ...makeDeps({
+        lookupResult: { definition: testDefinition, type },
+        modelDef: { ...lifecycleModelDef(), type },
+      }),
+      readLifecycle: () => Promise.resolve({}),
+    };
+    const data = await getWithGraph(deps, true);
+    assertEquals(data.lifecycle?.graph?.owner, "@test/mine");
+    assertEquals(data.lifecycle?.graph?.initial, "mine");
+    assertEquals(data.lifecycle?.graph?.select, { name: "my-*" });
+  } finally {
+    modelRegistry.removeLifecycleAttachments(type);
+  }
+});
+
+Deno.test("modelGet: withLifecycleGraph still graphs a lifecycle whose record cannot be read", async () => {
+  const lifecycle = LifecycleDefinitionSchema.parse(GET_LIFECYCLE);
+  const { deps } = lifecycleDeps(lifecycleModelDef(lifecycle), {
+    unreadable: "_lifecycle",
+  });
+  const data = await getWithGraph(deps, true);
+  assertEquals(data.lifecycle?.state, null);
+  assertEquals(data.lifecycle?.graph?.initial, "draft");
 });

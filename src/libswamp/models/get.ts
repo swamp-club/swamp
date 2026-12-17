@@ -47,6 +47,7 @@ import {
   type LifecycleRecord,
   type LifecycleView,
   lifecycleView,
+  resolvedLifecycleGraph,
   resolveLifecycle,
   unreadableLifecycleView,
 } from "../../domain/models/lifecycle.ts";
@@ -101,6 +102,7 @@ export interface ModelGetData {
 export interface ModelGetOptions extends LookupOptions {
   /** asked about the definition this call loaded; absent, none is returned */
   mayReturnDefinition?: (definition: Definition, type: ModelType) => boolean;
+  withLifecycleGraph?: boolean;
 }
 
 export type ModelGetEvent =
@@ -399,6 +401,9 @@ export async function* modelGet(
           ...view,
           owner: resolved.owner,
           ...(resolved.select === undefined ? {} : { select: resolved.select }),
+          ...(options.withLifecycleGraph
+            ? { graph: resolvedLifecycleGraph(resolved, modelDef!.methods) }
+            : {}),
         };
       }
 

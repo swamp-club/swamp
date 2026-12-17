@@ -209,6 +209,8 @@ history entry, so back and forward do not step between an app's views.
 - Uses a socket of its own, opened when the app gets its port and closed with the
   broker, so serve's limits (100 requests, 8 `data.subscribe` streams) bound that
   app alone, and serve's `too_many_requests` reaches it unchanged.
+- Keeps `withLifecycleGraph` on a `model.get`: the graph is the behavior type's
+  declaration, which `catalog:read` already covers.
 - Drops `withDefinition` from a `model.get` or `workflow.get`. An app acts as its
   viewer, so one approved only to read would otherwise see the vault names and
   keys a viewer who may write sees. Serve also gives a request sent as `app:<n>`

@@ -602,3 +602,36 @@ Deno.test("LogModelGetRenderer: shows each limit's use and then, and JSON carrie
     false,
   );
 });
+
+const graphData = {
+  ...lifecycleData,
+  lifecycle: {
+    ...lifecycleData.lifecycle,
+    graph: {
+      owner: "@test/change",
+      states: ["draft", "in_review", "approved"],
+      initial: "draft",
+      final: ["approved"],
+      transitions: [
+        { method: "submit", from: ["draft"], to: "in_review" },
+        { method: "approve", from: ["in_review"], to: "approved" },
+      ],
+      methodsWithoutTransition: [],
+      transitionsWithoutMethod: [],
+    },
+  },
+};
+
+Deno.test("LogModelGetRenderer: prints the lifecycle graph only when the block carries one", async () => {
+  const withGraph = await renderedModelGet("log", graphData);
+  assertStringIncludes(withGraph, "Lifecycle graph:");
+  assertStringIncludes(withGraph, "submit");
+  assertStringIncludes(withGraph, "approved");
+  const without = await renderedModelGet("log", lifecycleData);
+  assertEquals(without.includes("Lifecycle graph:"), false);
+});
+
+Deno.test("JsonModelGetRenderer: carries the lifecycle graph as given", async () => {
+  const parsed = JSON.parse(await renderedModelGet("json", graphData));
+  assertEquals(parsed.lifecycle.graph, graphData.lifecycle.graph);
+});

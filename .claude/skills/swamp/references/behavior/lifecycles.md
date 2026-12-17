@@ -134,6 +134,9 @@ lifecycle: {
   `pendingTransition` for a run in progress or a lost transition. With limits,
   `limits` lists `{ method, times, used, then, resetOn }`, and a used-up
   method's `allowedMethods` entry shows `then` as its `to`.
+- `swamp behavior get <name> --with-lifecycle-graph --json`: the same block plus
+  `graph`, the lifecycle that applies to this behavior as `type describe` shows
+  it. Use it to draw where an item sits in its process.
 - `swamp behavior type describe <type> --json`: the graph, its owner, and
   `attachedLifecycles` when several attach.
 - Expressions: `data.lifecycleState('behavior-name')` is the state, or `null`
