@@ -19,6 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import {
+  consoleHostPath,
   consolePath,
   consoleRoute,
   rendersHostConsole,
@@ -133,4 +134,22 @@ Deno.test("workspaceViewHref: the same view under the named workspace", () => {
     "/dashboard/w/edge-dns/workflows/deploy",
   );
   assertEquals(workspaceViewHref("edge-dns", ""), "/dashboard/w/edge-dns/");
+});
+
+Deno.test("consoleRoute: /dashboard/host is the Host view, and a path below it is not", () => {
+  assertEquals(consoleRoute("/dashboard/host"), { kind: "host" });
+  assertEquals(consoleRoute("/dashboard/host/"), { kind: "host" });
+  assertEquals(consoleRoute("/dashboard/host/x"), {
+    kind: "workspaces",
+    selected: null,
+  });
+  assertEquals(consoleRoute("/dashboard/workspaces/host"), {
+    kind: "workspaces",
+    selected: "host",
+  });
+});
+
+Deno.test("consoleHostPath: the Host view's path reads back as the Host view", () => {
+  assertEquals(consoleHostPath(), "/dashboard/host");
+  assertEquals(consoleRoute(consoleHostPath()), { kind: "host" });
 });

@@ -42,7 +42,11 @@ import {
   nextLogoutStep,
 } from "./logout_confirm.ts";
 import { PAGE_WORKSPACE } from "../client/workspace_path.ts";
-import { consolePath } from "../client/console_route.ts";
+import {
+  consoleHostPath,
+  consolePath,
+  type ConsoleView,
+} from "../client/console_route.ts";
 import type { RootListView } from "../client/root_workspace_reader.ts";
 import { APPS_BASE } from "../apps/apps_routes.ts";
 import {
@@ -160,7 +164,7 @@ function flyoutAnchorFor(button: HTMLElement): FlyoutAnchor {
   };
 }
 
-export type ConsoleView = "workspaces";
+export type { ConsoleView };
 
 interface SidebarChromeProps {
   /** The serve's `server.version` reply, or null when it gave none. */
@@ -718,24 +722,43 @@ function ConsoleNav(
     onNavigate: (view: ConsoleView) => void;
   },
 ) {
-  const active = activeView === "workspaces";
+  const entries: readonly {
+    view: ConsoleView;
+    href: string;
+    icon: string;
+    label: string;
+  }[] = [
+    {
+      view: "workspaces",
+      href: consolePath(null),
+      icon: "workspaces",
+      label: "Workspaces",
+    },
+    { view: "host", href: consoleHostPath(), icon: "system", label: "Host" },
+  ];
   return (
     <div className="sidebar-section">
       <SectionLabel text="Host" />
-      <a
-        href={consolePath(null)}
-        className={`nav-item sidebar-nav-item${active ? " active" : ""}`}
-        aria-current={active ? "page" : undefined}
-        onClick={(e) => {
-          if (!isPlainLeftClick(e)) return;
-          e.preventDefault();
-          onNavigate("workspaces");
-        }}
-      >
-        {active && <span className="sidebar-nav-indicator" />}
-        <NavIcon name="workspaces" className="sidebar-nav-icon" />
-        <span className="nav-label">Workspaces</span>
-      </a>
+      {entries.map(({ view, href, icon, label }) => {
+        const active = activeView === view;
+        return (
+          <a
+            key={view}
+            href={href}
+            className={`nav-item sidebar-nav-item${active ? " active" : ""}`}
+            aria-current={active ? "page" : undefined}
+            onClick={(e) => {
+              if (!isPlainLeftClick(e)) return;
+              e.preventDefault();
+              onNavigate(view);
+            }}
+          >
+            {active && <span className="sidebar-nav-indicator" />}
+            <NavIcon name={icon} className="sidebar-nav-icon" />
+            <span className="nav-label">{label}</span>
+          </a>
+        );
+      })}
     </div>
   );
 }

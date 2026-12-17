@@ -24,6 +24,7 @@ import {
   HOST_RECORD_FILE,
   hostRecordPath,
   probeHostProcess,
+  processStartedAt,
   readHostRecord,
   writeHostRecord,
 } from "./host_record_file.ts";
@@ -97,4 +98,15 @@ Deno.test("probeHostProcess: this process is present, with the start time curren
     startedBy: "foreground",
   });
   assertEquals(record.judge(probeHostProcess), "live");
+});
+
+Deno.test("processStartedAt: this process's start token is a time no later than this module loaded", () => {
+  const token = currentProcessStart();
+  // a platform or sandbox that cannot read the start writes no token
+  if (token === undefined) return;
+  const startedAt = processStartedAt(token);
+  assert(startedAt !== undefined, token);
+  // a second of slack covers the boot clock's whole-second btime
+  assert(startedAt <= performance.timeOrigin + 1000, `${startedAt}`);
+  assert(startedAt > performance.timeOrigin - 24 * 60 * 60 * 1000);
 });

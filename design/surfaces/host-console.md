@@ -9,9 +9,10 @@ last-verified: 2026-12-16 @ 4b96e9cd2
 **Status:** Partly built. Behind `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the
 root page of a [serve host](./serve-workspaces.md#the-host) becomes the host
 console: one screen for the host and its workspaces, with no repo views. Items
-1 to 4 of the [execution plan](#execution-plan) are built: the Workspaces view
-and its actions (`packages/dashboard/src/views/host_console/`). The Activity,
-Access and Host views, and the log tail are planned.
+1 to 5 of the [execution plan](#execution-plan) are built: the Workspaces view
+and its actions, and the Host view with `host.get`
+(`packages/dashboard/src/views/host_console/`). The Activity and Access views,
+and the log tail are planned.
 
 ## Outcome
 
@@ -86,10 +87,18 @@ its view, so the sidebar never links to one that is not built:
 3. **Access**. The root's grants on the `workspace` resource kind, read with
    `access.grant.list`. It is read-only at first
    ([open question 3](#open-questions)).
-4. **Host**. The host record from `host.get`, the root's health and version from
-   `server.version`, and the CLI commands that manage the host. Stopping the
-   host is a command to copy, not a button, since it would take the page down
-   with it.
+4. **Host**, at `/dashboard/host`. The host record from `host.get`, the root's
+   health from its health stream and version from `server.version`, and the CLI
+   commands that manage the host: `swamp serve host status` and `stop`, and
+   `swamp serve host daemon status` and `disable` for a host the daemon
+   started. Stopping the host is a command to copy, not a button, since it
+   would take the page down with it. The commands act on the state folder of
+   the OS user who runs them, so the view says to run them as the user who runs
+   the host. They are fixed text, and every string the reply carries, the
+   address included, is shown as text and never as a link: the record is a
+   file any process of that user can write. The view reads `host.get` when it
+   opens and on Refresh, and does not poll. A caller refused the health stream
+   still sees the record.
 
 A deep link to a repo view on the root, such as `/dashboard/workflows`, shows a
 "This page lives in each workspace" panel that links to the same view in each
@@ -232,6 +241,16 @@ All are small and additive. None of them touch an ungated host.
    only to someone who can already reach the process on the machine, and the
    page has no way to act on it. The rest is what `swamp serve host status`
    already shows to the OS user, and the caller already knows the address.
+   The reply is `found` with those fields, or `absent` or `unreadable` with no
+   reason, since a read error can name a host path (`hostGetData` in
+   `src/serve/host/host_summary.ts`). `uptimeMs` is null unless the record is
+   live and its `processStart` reads as a time (`processStartedAtMs` in
+   `src/domain/serve/process_start.ts`, for the Linux, macOS and Windows
+   probes' tokens). Only a root started with `--host-console` answers it; any
+   other serve refuses it with `not_a_host_root`. It makes no access decision,
+   so an integration client or a delegated session reads it too, as it reads
+   `server.version`. A field added to the reply must stay as harmless to such
+   a caller.
 4. **`allowed` on each workspace in a console root's `workspace.list`**:
    `suspend`, `resume` and `delete`, each true when the caller holds `admin` on
    `workspace:<name>` and the request's own pre-write decision would let it

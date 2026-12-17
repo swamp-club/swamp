@@ -170,3 +170,28 @@
   gap: 8px;
   margin-top: 16px;
 }
+
+.host-console-host {
+  margin-bottom: 16px;
+}
+
+.host-console-note {
+  margin: 0 0 12px;
+  padding: 0 16px;
+  color: var(--text-3);
+}
+
+.host-console-commands {
+  margin: 0 0 16px;
+  padding: 0 16px;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+}
+
+.host-console-commands li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
