@@ -143,6 +143,7 @@ import { renderAuthGateWarning } from "../presentation/renderers/auth_gate_warni
 import { ReconcileFromDiskService } from "../libswamp/extensions/reconcile_from_disk_service.ts";
 import { ProcessBundleProber } from "../infrastructure/runtime/process_bundle_prober.ts";
 import {
+  replayPendingMarkerWarnings,
   type RepoMarkerData,
   RepoMarkerRepository,
 } from "../infrastructure/persistence/repo_marker_repository.ts";
@@ -2926,6 +2927,7 @@ async function runInvocation(
       });
 
       emitDeferredWarnings(deferredWarnings, startupWarningsHidden, logger);
+      replayPendingMarkerWarnings({ hidden: startupWarningsHidden });
 
       if (gateOutcome?.kind === "pass" && gateOutcome.warning) {
         renderAuthGateWarning(outputMode, gateOutcome.warning);

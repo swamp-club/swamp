@@ -37,6 +37,10 @@ import {
 } from "../../domain/data/resource_size_policy.ts";
 import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import { removedDriverFieldMessage } from "../../domain/removed_driver_fields.ts";
+import {
+  checkRepoMarkerKeys,
+  formatRepoMarkerKeyFinding,
+} from "../../domain/repo/repo_marker_schema.ts";
 
 export type { AiTool };
 
@@ -44,6 +48,10 @@ const logger = getLogger(["swamp", "persistence", "repo-marker"]);
 
 /** Unknown-key warnings already logged, so a marker read many times warns once. */
 const warnedUnknownKeys = new Set<string>();
+
+/** warnings raised before logging was configured, keyed as warnedUnknownKeys */
+const pendingWarnings = new Map<string, { path: string; message: string }>();
+const MAX_PENDING_WARNINGS = 50;
 
 export type GarbageCollectionConfig = RetentionConfig;
 
@@ -133,6 +141,12 @@ function validateGarbageCollection(
   }
 }
 
+function warnAboutKeys(data: unknown, path: string): void {
+  for (const finding of checkRepoMarkerKeys(data)) {
+    warnOnce(path, formatRepoMarkerKeyFinding(finding));
+  }
+}
+
 function validateResourceSize(data: RepoMarkerData, path: string): void {
   const { ignored, unknownKeys } = checkResourceSizeConfig(data.resourceSize);
   for (const message of ignored) warnOnce(path, `${message}; ignoring it`);
@@ -150,14 +164,37 @@ export function resourceSizePolicyFromMarker(
 
 /**
  * the CLI reads the marker before logging is configured and a warning then
- * reaches no sink, so it counts as shown only once logging is configured
+ * reaches no sink, so it waits for replayPendingMarkerWarnings
  */
 function warnOnce(path: string, message: string): void {
   const key = `${path}\0${message}`;
   if (warnedUnknownKeys.has(key)) return;
-  if (getConfig() === null) return;
+  if (getConfig() === null) {
+    if (pendingWarnings.size < MAX_PENDING_WARNINGS) {
+      pendingWarnings.set(key, { path, message });
+    }
+    return;
+  }
+  pendingWarnings.delete(key);
   warnedUnknownKeys.add(key);
   logger.warn`${path}: ${message}`;
+}
+
+/**
+ * logs the warnings marker reads raised before logging was configured; hidden
+ * leaves them for the command's own read of the marker, which warns as before
+ */
+export function replayPendingMarkerWarnings(
+  options: { hidden?: boolean } = {},
+): void {
+  if (options.hidden || getConfig() === null) return;
+  const pending = [...pendingWarnings.values()];
+  pendingWarnings.clear();
+  for (const { path, message } of pending) warnOnce(path, message);
+}
+
+export function pendingMarkerWarningCount(): number {
+  return pendingWarnings.size;
 }
 
 export class RepoMarkerRepository {
@@ -185,6 +222,7 @@ export class RepoMarkerRepository {
       const data = parseYaml(content) as RepoMarkerData | null;
       if (!data) return null;
       rejectRemovedDriverFields(data, path);
+      warnAboutKeys(data, path);
       validateGarbageCollection(data, path);
       validateResourceSize(data, path);
       return normalizeMarker(data);

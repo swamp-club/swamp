@@ -1975,6 +1975,12 @@ export {
 } from "./repo/prune.ts";
 
 export {
+  repoSchema,
+  type RepoSchemaData,
+  type RepoSchemaEvent,
+} from "./repo/schema.ts";
+
+export {
   createVersionDeps,
   version,
   type VersionData,

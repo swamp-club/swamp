@@ -19,11 +19,19 @@
 
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
+import type { z } from "zod";
 import {
+  pendingMarkerWarningCount,
+  replayPendingMarkerWarnings,
   type RepoMarkerData,
   RepoMarkerRepository,
   resourceSizePolicyFromMarker,
 } from "./repo_marker_repository.ts";
+import type {
+  DatastoreBlockSchema,
+  RepoMarkerSchema,
+} from "../../domain/repo/repo_marker_schema.ts";
+import type { DatastoreConfigData } from "../../domain/datastore/datastore_config.ts";
 import { ResourceSizePolicy } from "../../domain/data/resource_size_policy.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { SwampVersion } from "../../domain/repo/swamp_version.ts";
@@ -689,5 +697,103 @@ Deno.test("RepoMarkerRepository.read: missing defaultVault returns undefined", a
     const result = await repo.read(repoPath);
 
     assertEquals(result?.defaultVault, undefined);
+  });
+});
+
+type SameKeys<A, B> = [Exclude<A, B>, Exclude<B, A>] extends [never, never]
+  ? true
+  : { onlyInFirst: Exclude<A, B>; onlyInSecond: Exclude<B, A> };
+
+Deno.test("RepoMarkerSchema: lists exactly the keys of RepoMarkerData and DatastoreConfigData", () => {
+  // a key added to the interface or the schema alone fails deno check here
+  const topLevel: SameKeys<
+    keyof z.input<typeof RepoMarkerSchema>,
+    keyof RepoMarkerData
+  > = true;
+  const datastore: SameKeys<
+    keyof z.input<typeof DatastoreBlockSchema>,
+    keyof DatastoreConfigData
+  > = true;
+  assertEquals([topLevel, datastore], [true, true]);
+});
+
+Deno.test("RepoMarkerRepository.read keeps unknown and misplaced keys as written", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new RepoMarkerRepository();
+    const repoPath = RepoPath.create(dir);
+    await Deno.writeTextFile(
+      join(dir, ".swamp.yaml"),
+      `swampVersion: "1.2.3"
+initializedAt: "2024-01-15T10:30:00.000Z"
+strayKey: kept
+datastore:
+  type: "@swamp/s3-datastore"
+  format: 3
+  serverAddress: https://serve.example.com
+  config:
+    bucket: example-bucket
+`,
+    );
+
+    const result = await repo.read(repoPath);
+
+    assertEquals(result?.serverAddress, undefined);
+    assertEquals(
+      (result?.datastore as Record<string, unknown> | undefined)
+        ?.serverAddress,
+      "https://serve.example.com",
+    );
+    assertEquals(
+      (result as unknown as Record<string, unknown>).strayKey,
+      "kept",
+    );
+
+    await repo.write(repoPath, result!);
+    const reread = await repo.read(repoPath);
+    assertEquals(reread, result);
+  });
+});
+
+Deno.test("replayPendingMarkerWarnings: a warning raised before logging is configured waits, once per key", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new RepoMarkerRepository();
+    const repoPath = RepoPath.create(dir);
+    await Deno.writeTextFile(
+      join(dir, ".swamp.yaml"),
+      `swampVersion: "1.2.3"
+initializedAt: "2024-01-15T10:30:00.000Z"
+stray${crypto.randomUUID().replaceAll("-", "")}: 1
+`,
+    );
+
+    const before = pendingMarkerWarningCount();
+    await repo.read(repoPath);
+    const afterFirst = pendingMarkerWarningCount();
+    await repo.read(repoPath);
+    replayPendingMarkerWarnings();
+
+    // the queue is bounded, so it grows only while below its cap
+    if (before < 50) assertEquals(afterFirst, before + 1);
+    assertEquals(pendingMarkerWarningCount(), afterFirst);
+  });
+});
+
+Deno.test("replayPendingMarkerWarnings: the queue stays bounded", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new RepoMarkerRepository();
+    const lines = Array.from({ length: 30 }, (_, i) => `stray${i}: ${i}`);
+    for (const name of ["a", "b"]) {
+      await Deno.mkdir(join(dir, name));
+      await Deno.writeTextFile(
+        join(dir, name, ".swamp.yaml"),
+        `swampVersion: "1.2.3"
+initializedAt: "2024-01-15T10:30:00.000Z"
+${lines.join("\n")}
+`,
+      );
+      await repo.read(RepoPath.create(join(dir, name)));
+    }
+
+    assertEquals(pendingMarkerWarningCount() <= 50, true);
   });
 });
