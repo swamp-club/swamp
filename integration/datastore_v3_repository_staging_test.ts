@@ -1228,3 +1228,234 @@ Deno.test("v3 staging: a run whose version number another writer retired for its
     );
   });
 });
+
+Deno.test("v3 staging: a rollback of a version never promoted does not retire its number, so a writer given that number afterwards commits it (swamp-club#6027)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const a = new V3Writer(env, "");
+    // another process: its own commit store handle, catalog handle and hook
+    const b = new V3Writer(env, "");
+    const bStore = SqliteCommitStore.open(join(env.dir, "commits.db"));
+    try {
+      const save = (writer: V3Writer, content: string) =>
+        writer.data.save(MODEL_TYPE, MODEL_ID, data("log"), text(content));
+      await a.run(() => save(a, "one"));
+      let rolledBack!: () => void;
+      const rolled = new Promise<void>((resolve) => rolledBack = resolve);
+      let bSaved!: () => void;
+      const saved = new Promise<void>((resolve) => bSaved = resolve);
+      const first = a.run(async () => {
+        const receipt = await a.data.saveDeferred(
+          MODEL_TYPE,
+          MODEL_ID,
+          data("log"),
+          text("a-two"),
+        );
+        assertEquals(receipt.version, 2);
+        await a.data.rollbackVersions([receipt]);
+        rolledBack();
+        await saved;
+      });
+      await runInCommitLogRoot(
+        { markDirty: b.hook },
+        unitOptions(bStore, env.storage, {
+          namespace: b.namespace,
+          signal: AbortSignal.timeout(60_000),
+          removedUnrecordedSince: unrecordedHere(env, b),
+        }),
+        async () => {
+          await rolled;
+          await save(b, "b-two");
+          bSaved();
+          await first;
+        },
+      );
+    } finally {
+      await bStore.close();
+    }
+    assertEquals(
+      (await env.store.partitionState("", PARTITION)).versions("log"),
+      [1, 2],
+    );
+  });
+});
+
+Deno.test("v3 staging: a rollback after a promotion still removes the version it promoted (swamp-club#6027)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const repo = writer.data;
+    await writer.run(() =>
+      repo.save(MODEL_TYPE, MODEL_ID, data("log"), text("one"))
+    );
+    const receipt = await writer.run(async () => {
+      const deferred = await repo.saveDeferred(
+        MODEL_TYPE,
+        MODEL_ID,
+        data("log"),
+        text("two"),
+      );
+      await repo.advanceLatestMarkers([deferred]);
+      return deferred;
+    });
+    await writer.run(() => repo.rollbackVersions([receipt]));
+    const state = await env.store.partitionState("", PARTITION);
+    assertEquals(state.versions("log"), [1]);
+    assertEquals(state.removed("log", receipt.version), true);
+    await assertMatches(writer);
+  });
+});
+
+Deno.test("v3 staging: an orphan reclaim of a version never promoted leaves its number unretired (swamp-club#6027)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const repo = writer.data;
+    const late = await writer.run(() =>
+      repo.saveDeferred(MODEL_TYPE, MODEL_ID, data("t"), text("t1"))
+    );
+    orphan(writer, "t", late.version);
+    const result = await writer.run(() =>
+      repo.collectGarbage(MODEL_TYPE, MODEL_ID)
+    );
+    assert(result.versionsRemoved >= 1);
+    const state = await env.store.partitionState("", PARTITION);
+    assertEquals(state.removed("t", late.version), false);
+    assertEquals(state.highWater("t"), 0);
+    await assertMatches(writer);
+  });
+});
+
+Deno.test("v3 staging: a rollback of a version allocated but never finalized does not retire its number, so a writer given that number afterwards commits it (swamp-club#6027)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const a = new V3Writer(env, "");
+    // another process: its own commit store handle, catalog handle and hook
+    const b = new V3Writer(env, "");
+    const bStore = SqliteCommitStore.open(join(env.dir, "commits.db"));
+    try {
+      await a.run(() =>
+        a.data.save(MODEL_TYPE, MODEL_ID, data("log"), text("one"))
+      );
+      let rolledBack!: () => void;
+      const rolled = new Promise<void>((resolve) => rolledBack = resolve);
+      let bSaved!: () => void;
+      const saved = new Promise<void>((resolve) => bSaved = resolve);
+      const first = a.run(async () => {
+        const allocated = await a.data.allocateVersion(
+          MODEL_TYPE,
+          MODEL_ID,
+          data("log"),
+        );
+        assertEquals(allocated.version, 2);
+        await a.data.rollbackVersions([{
+          type: MODEL_TYPE,
+          modelId: MODEL_ID,
+          dataName: "log",
+          version: allocated.version,
+        }]);
+        rolledBack();
+        await saved;
+      });
+      await runInCommitLogRoot(
+        { markDirty: b.hook },
+        unitOptions(bStore, env.storage, {
+          namespace: b.namespace,
+          signal: AbortSignal.timeout(60_000),
+          removedUnrecordedSince: unrecordedHere(env, b),
+        }),
+        async () => {
+          await rolled;
+          await b.data.save(MODEL_TYPE, MODEL_ID, data("log"), text("b-two"));
+          bSaved();
+          await first;
+        },
+      );
+    } finally {
+      await bStore.close();
+    }
+    assertEquals(
+      (await env.store.partitionState("", PARTITION)).versions("log"),
+      [1, 2],
+    );
+  });
+});
+
+Deno.test("v3 staging: a rollback of a finalized version still removes it (swamp-club#6027)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const repo = writer.data;
+    const version = await writer.run(async () => {
+      const allocated = await repo.allocateVersion(
+        MODEL_TYPE,
+        MODEL_ID,
+        data("log"),
+      );
+      await Deno.writeFile(allocated.contentPath, text("one"));
+      await repo.finalizeVersion(
+        MODEL_TYPE,
+        MODEL_ID,
+        data("log"),
+        allocated.version,
+      );
+      return allocated.version;
+    });
+    await writer.run(() =>
+      repo.rollbackVersions([{
+        type: MODEL_TYPE,
+        modelId: MODEL_ID,
+        dataName: "log",
+        version,
+      }])
+    );
+    const state = await env.store.partitionState("", PARTITION);
+    assertEquals(state.versions("log"), []);
+    assertEquals(state.removed("log", version), true);
+  });
+});
+
+Deno.test("v3 staging: a rollback of a version never staged that commits after another writer's same-numbered version leaves that version and its marker alone (swamp-club#6027)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const a = new V3Writer(env, "");
+    // another process: its own commit store handle, catalog handle and hook
+    const b = new V3Writer(env, "");
+    const bStore = SqliteCommitStore.open(join(env.dir, "commits.db"));
+    try {
+      await a.run(() =>
+        a.data.save(MODEL_TYPE, MODEL_ID, data("log"), text("one"))
+      );
+      let rolledBack!: () => void;
+      const rolled = new Promise<void>((resolve) => rolledBack = resolve);
+      let bCommitted!: () => void;
+      const committed = new Promise<void>((resolve) => bCommitted = resolve);
+      const first = a.run(async () => {
+        const allocated = await a.data.allocateVersion(
+          MODEL_TYPE,
+          MODEL_ID,
+          data("log"),
+        );
+        await a.data.rollbackVersions([{
+          type: MODEL_TYPE,
+          modelId: MODEL_ID,
+          dataName: "log",
+          version: allocated.version,
+        }]);
+        rolledBack();
+        await committed;
+      });
+      await rolled;
+      await runInCommitLogRoot(
+        { markDirty: b.hook },
+        unitOptions(bStore, env.storage, {
+          namespace: b.namespace,
+          signal: AbortSignal.timeout(60_000),
+        }),
+        () => b.data.save(MODEL_TYPE, MODEL_ID, data("log"), text("b-two")),
+      );
+      bCommitted();
+      await first;
+    } finally {
+      await bStore.close();
+    }
+    const state = await env.store.partitionState("", PARTITION);
+    assertEquals(state.versions("log"), [1, 2]);
+    assertEquals(state.latest("log"), 2);
+    await assertMatches(a);
+  });
+});

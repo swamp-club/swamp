@@ -77,6 +77,8 @@ import {
   baseDataReadAccessOf,
   baseRecordReadAccessOf,
   type CallerAuthority,
+  checkVersionRaise,
+  type CommitAuthorization,
   type CommitRefusal,
   definitionRecordReadAccessOf,
   partitionReadAccessOf,
@@ -1838,6 +1840,11 @@ class DatastoreApi {
             ),
         );
         if (!recheck.ok) return recheck;
+        const raise = await commitStage(
+          "locked_version_raise",
+          () => this.#versionRaise(partition, ops),
+        );
+        if (!raise.ok) return raise;
         // The records the content was judged against must not have moved.
         const judged = content;
         if (
@@ -3736,6 +3743,18 @@ class DatastoreApi {
     };
   }
 
+  /** judged under the commit's forwarded section, against marks it holds still */
+  #versionRaise(
+    partition: PartitionKey,
+    ops: readonly Op[],
+  ): Promise<CommitAuthorization> {
+    return checkVersionRaise(
+      ops,
+      (name) =>
+        this.#v3.commitStore.dataHighWater(this.#v3.namespace, partition, name),
+    );
+  }
+
   /**
    * Lands one rebased commit of a kept change, as `commit` does a forwarded
    * one: content judged first, then authorised again under the forwarded
@@ -3839,6 +3858,8 @@ class DatastoreApi {
           "deferred",
         );
         if (!recheck.ok) return recheck;
+        const raise = await this.#versionRaise(partition, ops);
+        if (!raise.ok) return raise;
         if (!(await content.unchanged())) return "content-changed" as const;
         // A kept lease on the partition not adopted yet covers it, as a live
         // one does.

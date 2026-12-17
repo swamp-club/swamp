@@ -1351,3 +1351,39 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name:
+    "datastore quarantine: an accepted change naming a version more than a million above the mark is refused, and the change stays held (swamp-club#6029)",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    await withServer([...writer(), ...bobReads()], async (server) => {
+      const change = await bobsChange(server, 1_000_001);
+      assertEquals(
+        (await deposit(server, "bob-token", depositBody(change))).status,
+        201,
+      );
+      const accepted = await call(
+        server,
+        "POST",
+        `quarantine/${change.commit.txnId}/accept`,
+        "alice-token",
+      );
+      assertEquals(accepted.status, 409, JSON.stringify(accepted.json));
+      assertEquals(accepted.json.code, "quarantine_refused");
+      assertEquals(
+        (await server.quarantine.find(change.commit.txnId))?.state,
+        "held",
+      );
+      assertEquals(
+        await server.v3.commitStore.dataHighWater(
+          server.v3.namespace,
+          change.commit.partition,
+          "vpc",
+        ),
+        0,
+      );
+    });
+  },
+});

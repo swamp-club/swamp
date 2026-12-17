@@ -3488,7 +3488,9 @@ recorded version whose number the unit reused off a stale copy, a number
 another checkout or a rollback retired for its own version while this
 checkout's files remain, a refusal with no key or naming a version the commit
 does not hold, and any commit with a `data.rename` intent, whose versions land
-together or not at all.
+together or not at all. The run's record still names a version left out, as it
+names a version retention removes later; the warning is a log line, which JSON
+output never carries.
 `stage(StagedChange)`, the
 path-only form, is refused with `PathOnlyChangeRefusedError`: there is no
 path-to-op guessing. Changes are checked where they are staged (the
@@ -3788,8 +3790,8 @@ versions ("Splits" above). A rename is one batch, so it lands in one commit.
 | `collectGarbage` | Per removed version, `data.gc` tombstones with the version, staged after the parallel removals; then the marker as GC left it |
 | `saveDeferred`, deferred `allocateVersion`, `finalizeVersionDeferred` | Nothing: a deferred version reaches v3 when it is promoted |
 | `advanceLatestMarkers` | Per promoted version, as `save`; a version whose metadata is gone stages its `raw` and marker but no `data-version`, as its catalog row is dropped |
-| `rollbackVersions` | Versioned `data.delete` tombstones (harmless for a version never promoted) and the marker as the rollback left it |
-| orphan reclaim | A version a dead process had promoted (its marker names it) stages as a promotion; a removed orphan stages `data.gc` tombstones, and an emptied name's marker as it was left |
+| `rollbackVersions` | For a version that was staged: versioned `data.delete` tombstones and the marker as the rollback left it. A version counts as staged when it has a settled catalog row (finalized or promoted) or the name's marker names it (promoted without metadata). A version still pending, allocated but never finalized (a failed stream write), or whose pending row failed to write was never staged and never moved the marker, so it stages nothing: a tombstone would retire a number another process may since have been given, or remove that process's recorded version, and a marker would overwrite its marker (swamp-club#6027). When the catalog cannot be read, it stages as before. A version promoted without metadata and then passed by a newer promotion has neither a settled row nor the marker, so its rollback stages nothing and leaves its `raw` record |
+| orphan reclaim | A version a dead process had promoted (its marker names it) stages as a promotion; a removed orphan was never promoted, so it stages nothing, nor does a name only such orphans emptied (swamp-club#6027) |
 
 The output repository (`yaml_output_repository.ts`) stages an `output.save`
 put of a record's YAML after `save`, and an `output.delete` tombstone after
@@ -8304,7 +8306,10 @@ A landed entry whose chunk check finds one missing or damaged keeps its
 warning; when the interrupted-writer recovery runs in the writer's checkout,
 its replay puts such chunks again from the checkout files through the
 checkout-copy guard (swamp-club#3617).
-An entry dropped or refused takes its unit's run entries with it.
+An entry dropped or refused takes its unit's run entries with it. Recovery
+does not leave a removed version out as a live unit does: a prepared entry
+refused as `version-reused` is dropped whole, since the dead process's unit
+and checkout state are gone (swamp-club#6030).
 
 The barrier before landing exists for entries an older swamp prepared: it
 stored chunks with their renames perhaps still in the page cache. A barrier
@@ -8600,6 +8605,19 @@ refusal fails the whole commit with `403` and the op's index:
   needs `write` on that name (`writeAccessesOf`). Without that, a caller
   with `write` on one definition could tombstone, or for a vault overwrite,
   any other by naming it as the counterpart.
+- **Version raise** (`checkVersionRaise`, in the forwarded section after
+  access is authorised again, and in an accepted quarantined change's). A
+  `data-version` op, a versioned removal, or a put of a version's `raw` or
+  `metadata.yaml` may name a version at most `MAX_VERSION_RAISE` (1,000,000)
+  above the name's high-water mark before the commit: a mark pushed toward
+  2^53, or a version file a checkout allocates above, would leave the name no
+  safe version to allocate. The limit is relative to the mark, so the next
+  allocation (the mark plus one) is never refused, as it would be at an
+  absolute cap. A refused commit is a `403` `commit_refused`
+  (`version-out-of-range`), which a client's unit takes as a failed commit,
+  not a partition refusal; a refused accept is a `409` `quarantine_refused`
+  and the change stays held. Serve's own writes and the migration are not
+  checked (swamp-club#6029).
 - **Spellings that alias.** An aliased spelling of a key nothing owns
   reaches no other key's file on a case- or normalisation-insensitive
   filesystem: the read model skips it (see "Spellings that alias" under the

@@ -2869,6 +2869,13 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
     const stagingErrors: unknown[] = [];
     for (const receipt of receipts) {
       let rolledBack = false;
+      let staged = true;
+      try {
+        staged = await this.versionStaged(receipt);
+      } catch (error) {
+        logger
+          .warn`Could not tell whether ${receipt.dataName} v${receipt.version} was staged, so it is rolled back as a staged version: ${error}`;
+      }
       try {
         const versionDir = this.getPath(
           receipt.type,
@@ -2902,42 +2909,69 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         logger
           .warn`Failed to rollback version ${receipt.dataName} v${receipt.version}: ${error}`;
       }
-      // an unpromoted version was never staged, so its tombstones only retire its
-      // number, and keep v3 right should a rollback follow a promotion
       if (rolledBack) {
         try {
-          await this.stageRemovedVersion(
-            "data.delete",
-            receipt.type,
-            receipt.modelId,
-            receipt.dataName,
-            receipt.version,
-          );
-          const latestPath = this.latestPathOf(
-            receipt.type,
-            receipt.modelId,
-            receipt.dataName,
-          );
-          // the marker is restated below; a removed name's directory signal
-          // already covers it
-          if (existsSync(latestPath)) {
-            await this.staged(
-              { kind: "write", path: latestPath },
-              () => Promise.resolve(),
+          // a version never staged never moved the marker either: staging either
+          // would retire a number another process may since have been given, or
+          // overwrite that process's version and marker
+          if (staged) {
+            await this.stageRemovedVersion(
+              "data.delete",
+              receipt.type,
+              receipt.modelId,
+              receipt.dataName,
+              receipt.version,
+            );
+            const latestPath = this.latestPathOf(
+              receipt.type,
+              receipt.modelId,
+              receipt.dataName,
+            );
+            // the marker is restated below; a removed name's directory signal
+            // already covers it
+            if (existsSync(latestPath)) {
+              await this.staged(
+                { kind: "write", path: latestPath },
+                () => Promise.resolve(),
+              );
+            }
+            await this.stageLatestAfterRemoval(
+              "data.delete",
+              receipt.type,
+              receipt.modelId,
+              receipt.dataName,
             );
           }
-          await this.stageLatestAfterRemoval(
-            "data.delete",
-            receipt.type,
-            receipt.modelId,
-            receipt.dataName,
-          );
         } catch (error) {
           stagingErrors.push(error);
         }
       }
     }
     throwStagingErrors(stagingErrors);
+  }
+
+  /**
+   * read before the rollback removes the row: a finalized or promoted version
+   * has a settled row, or the marker names it when promoted without metadata;
+   * a pending, failed or unfinalized one has neither
+   */
+  private async versionStaged(receipt: DeferredWriteReceipt): Promise<boolean> {
+    if (
+      this.catalogStore.hasSettledVersion(
+        this.namespace,
+        receipt.type.normalized,
+        receipt.modelId,
+        receipt.dataName,
+        receipt.version,
+      )
+    ) {
+      return true;
+    }
+    return await this.readLatestMarker(
+      receipt.type,
+      receipt.modelId,
+      receipt.dataName,
+    ) === receipt.version;
   }
 
   /**
@@ -5036,13 +5070,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         computeLatestFlags,
       );
       this.catalogStore.recordLocalWrite();
-      await this.stageRemovedVersion(
-        "data.gc",
-        type,
-        modelId,
-        row.data_name,
-        row.version,
-      );
+      // an orphan its marker does not name was never promoted, so never staged:
+      // a tombstone would only retire a number another process may since hold
       versionsRemoved++;
       names.add(row.data_name);
       logger
@@ -5057,8 +5086,9 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         { kind: "remove", path: dataNameDir },
         () => Deno.remove(dataNameDir, { recursive: true }).catch(() => {}),
       );
+      // emptied only of unpromoted orphans, the name was never staged: staging its
+      // marker's removal would drop another process's rows for it
       this.catalogRemove(type, modelId, name);
-      await this.stageLatestAfterRemoval("data.gc", type, modelId, name);
     }
     return { versionsRemoved, bytesReclaimed };
   }
