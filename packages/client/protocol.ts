@@ -1839,7 +1839,7 @@ interface ModelLifecycleData {
       from: string[] | "*";
       to?: string;
       /** after `times` moves to `to`, the method takes the item to `then` */
-      limit?: { times: number; then: string; resetOn?: string[] };
+      limit?: { times: number; then: string; resetOn?: readonly string[] };
     }[];
     /** mutating methods the type has that no transition names */
     methodsWithoutTransition: string[];

@@ -79,7 +79,11 @@ Deno.test("behavior get with the lifecycle graph returns type describe's graph f
         states: ["draft", "review", "approved"],
         final: ["approved"],
         transitions: {
-          submit: { from: ["draft"], to: "review" },
+          submit: {
+            from: ["draft"],
+            to: "review",
+            limit: { times: 3, then: "approved" },
+          },
           approve: { from: ["review"], to: "approved" },
         },
         timers: [{ in: "review", after: "72h", run: "approve" }],
@@ -106,6 +110,11 @@ Deno.test("behavior get with the lifecycle graph returns type describe's graph f
     assert(described.data.lifecycle !== undefined);
     assertEquals(got.data.lifecycle?.graph, described.data.lifecycle);
     assertEquals(got.data.lifecycle?.graph?.timers?.length, 1);
+    assertEquals(
+      got.data.lifecycle?.graph?.transitions.find((t) => t.method === "submit")
+        ?.limit,
+      { times: 3, then: "approved" },
+    );
     assertEquals("graph" in (plain.data.lifecycle ?? {}), false);
     assertEquals(got.data.lifecycle?.state, plain.data.lifecycle?.state);
   } finally {
