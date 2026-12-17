@@ -88,6 +88,8 @@ import {
 
 await initializeLogging({});
 
+const SETTLE_MS = 30_000;
+
 /** a serve stand-in on a real port, answering with its workspace's name */
 class Child implements ServeChild {
   readonly #exit = Promise.withResolvers<ServeChildExit>();
@@ -258,9 +260,12 @@ async function fixture(): Promise<Fixture> {
     async [Symbol.asyncDispose]() {
       for (const attach of attaches) {
         attach.abort.abort();
-        await attach.done.catch(() => {});
+        // one that does not end is let go by its host's shutdown below
+        await settled(attach.done, "an attach to end").catch(() => {});
       }
-      for (const host of hosts) await host.shutdown();
+      for (const host of hosts) {
+        await settled(host.shutdown(), "a host to shut down");
+      }
       for (const process of launched) await process.stop();
       if (Deno.build.os === "windows") {
         await Deno.remove(dir, { recursive: true }).catch(() => {});
@@ -333,6 +338,22 @@ function launchHostProcess(options: ServeHostOptions): LaunchedHostProcess {
   };
 }
 
+/** a wait on a promise that never settles fails the test, not the whole run */
+async function settled<T>(promise: Promise<T>, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`timed out after ${SETTLE_MS}ms: ${what}`)),
+      SETTLE_MS,
+    );
+  });
+  try {
+    return await Promise.race([promise, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function exists(path: string): Promise<boolean> {
   return await Deno.lstat(path).then(() => true, () => false);
 }
@@ -381,7 +402,7 @@ Deno.test("serve attach: an attach registers by the import rule, writes start at
   assertEquals(await response.text(), "served by workspace:edge-dns");
 
   attach.abort.abort();
-  await attach.done;
+  await settled(attach.done, "the attach to end");
   assertEquals(attach.events.at(-1), {
     kind: "stopped",
     name: "edge-dns",
@@ -408,7 +429,11 @@ Deno.test("serve attach: a host whose record has no attached-start is refused, a
   );
   const folder = await f.repo("old-host");
   const attach = f.attach(folder);
-  await assertRejects(() => attach.done, UserError, "cannot attach a repo");
+  await assertRejects(
+    () => settled(attach.done, "the attach to end"),
+    UserError,
+    "cannot attach a repo",
+  );
   assertEquals(attach.events, []);
 });
 
@@ -423,7 +448,7 @@ Deno.test("serve attach: a second attach beside a live owner reports and exits 0
     takeOwnerLock: (name, signal) =>
       takeWorkspaceOwnerLock(f.stateDir, name, { withinMs: 300, signal }),
   }));
-  await second.done;
+  await settled(second.done, "the second attach to end");
   assertEquals(second.events.at(-1), {
     kind: "reported",
     name: "edge-dns",
@@ -479,11 +504,9 @@ Deno.test("serve attach: a takeover of a workspace whose owner is gone writes it
     async () => (await statusOf(f.stateDir, "edge-dns")) === "ready",
     "the lost owner's workspace to be ready",
   );
-  const takeover = f.attach(folder, (deps) => ({
-    takeOwnerLock: (name, signal) => {
-      lostLock.release();
-      return deps.takeOwnerLock(name, signal);
-    },
+  const takeover = f.attach(folder, () => ({
+    // handed over held: a rescan between a release and a take would stop the workspace
+    takeOwnerLock: () => Promise.resolve(lostLock),
   }));
   await waitFor(() => takeover.seen("ready"), "the takeover's ready");
   assert(takeover.events.some((e) => e.kind === "owning" && e.takeover));
@@ -498,7 +521,7 @@ Deno.test("serve attach: a takeover of a workspace whose owner is gone writes it
   assertEquals(port.of("edge-dns").length, 1);
   assert(!port.of("edge-dns")[0].terminated);
   takeover.abort.abort();
-  await takeover.done;
+  await settled(takeover.done, "the takeover attach to end");
   assertEquals((await wanted(f.stateDir, "edge-dns")).wanted, "suspended");
   assert(port.of("edge-dns").every((c) => c.terminated));
 });
@@ -512,7 +535,7 @@ Deno.test("serve attach: a root admin's resume makes the owner exit without writ
   const repository = new HostedWorkspaceFileRepository(f.stateDir);
   const resumed = (await wanted(f.stateDir, "edge-dns")).resume(new Date());
   await repository.save(resumed);
-  await attach.done;
+  await settled(attach.done, "the attach to end");
   assertEquals(attach.events.at(-1), {
     kind: "replaced",
     name: "edge-dns",
@@ -538,7 +561,7 @@ Deno.test("serve attach: an attach stopped after its environment file but before
       return deps.withNameLock(name, fn);
     },
   }));
-  await attach.done;
+  await settled(attach.done, "the attach to end");
   assertEquals(await exists(attachedEnvFile(f.stateDir, "edge-dns")), false);
   const read = await new HostedWorkspaceFileRepository(f.stateDir).findByName(
     "edge-dns",
@@ -561,7 +584,7 @@ Deno.test("serve attach: a host stopped while the owner waits after Ctrl-C ends 
   attach.abort.abort();
   await waitFor(() => attach.seen("stopping"), "the owner to wait on the stop");
   await host.shutdown();
-  await attach.done;
+  await settled(attach.done, "the attach to end");
   assertEquals(attach.events.at(-1), {
     kind: "stopped",
     name: "edge-dns",
@@ -660,7 +683,10 @@ Deno.test("serve attach: a launched host that exits before listening fails the a
     folder,
     detachedStart(f, () => ({ pid: 0, exited: () => true })),
   );
-  const error = await assertRejects(() => attach.done, UserError);
+  const error = await assertRejects(
+    () => settled(attach.done, "the attach to end"),
+    UserError,
+  );
   assert(error.message.includes("exited before it listened"));
   assert(error.message.includes("address in use"));
   assertEquals(attach.events.map((e) => e.kind), ["starting-host"]);
@@ -839,7 +865,7 @@ Deno.test("serve attach: the update target restarts a detached host from its kep
     stopHost: stopHost(f),
     startHost: async (env) => {
       startedWith.push(env);
-      await serving;
+      await settled(serving, "the first host to stop");
       second = await f.startHost({ startedBy: "detached" });
       return { kind: "listening" };
     },
@@ -854,7 +880,7 @@ Deno.test("serve attach: the update target restarts a detached host from its kep
   assert(await exists(attachedEnvFile(f.stateDir, "edge-dns")));
   assertEquals((await wanted(f.stateDir, "edge-dns")).changedAt, mine);
   owner.abort.abort();
-  await owner.done;
+  await settled(owner.done, "the owner attach to end");
   assertEquals(await exists(attachedEnvFile(f.stateDir, "edge-dns")), false);
 });
 
@@ -863,7 +889,7 @@ Deno.test("serve attach: an attach while the host stops for a restart waits for 
   const first = await f.startHost();
   const serving = serveUntilStopped(first.host, NO_SIGNALS);
   const outcome = await stopHost(f)("restart");
-  await serving;
+  await settled(serving, "the first host to stop");
   assertEquals(outcome.kind, "stopped");
   const folder = await f.repo("edge-dns");
   let launches = 0;
@@ -918,9 +944,9 @@ Deno.test("serve attach: an older idle detached host is restarted with a restart
   assert(busy.seen("host-version"));
   assertEquals(busy.seen("restarting-host"), false);
   busy.abort.abort();
-  await busy.done;
+  await settled(busy.done, "the busy attach to end");
   billing.abort.abort();
-  await billing.done;
+  await settled(billing.done, "the billing attach to end");
   // an owner that exited on a lost host leaves its workspace wanted, with no owner to run it
   await new HostedWorkspaceFileRepository(f.stateDir).save(
     HostedWorkspace.active("left-behind").attach(
@@ -929,9 +955,21 @@ Deno.test("serve attach: an older idle detached host is restarted with a restart
     ),
   );
 
-  const idle = f.attach(await f.repo("dns-two"), olderHost(f));
+  const idle = f.attach(await f.repo("dns-two"), (deps, abort) => ({
+    ...olderHost(f)(deps, abort),
+    activeWorkspacesBesideRoot: async () => {
+      // the host's rescan holds left-behind's lock for a moment, which reads as a live owner
+      let active: readonly string[] = [];
+      await waitFor(async () => {
+        active = await deps.activeWorkspacesBesideRoot();
+        return !active.includes("left-behind");
+      }, "left-behind to read as ownerless");
+      return active;
+    },
+  }));
   await waitFor(() => idle.seen("ready"), "the attach on the new host");
-  await serving;
+  assert(idle.seen("restarting-host"), "the first host was not restarted");
+  await settled(serving, "the first host to stop");
   const read = await readHostRecord(f.stateDir);
   assert(read.kind === "found");
   assertEquals(read.record.state, "listening");
