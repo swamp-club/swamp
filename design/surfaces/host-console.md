@@ -319,15 +319,17 @@ whatever the caller asks:
   yet has no owner and reads no lines. One whose folder the root cannot confirm,
   as while the registry cannot be read, is refused with `log_unavailable`, as is
   a log or owner that is not a regular file.
-- It reads at most 2 MiB from the end of the log and its previous file, cuts
-  each message at 16 KiB and sends at most 512 Ki characters of messages
-  (`WORKSPACE_LOG_LIMITS` in `src/serve/host/workspace_log_reader.ts`), since a
-  line can run to 1 MiB. `truncated` says a limit cut a message or left out
-  lines asked for.
+- It cuts each message at 16 KiB. The tail reads at most 2 MiB from the end of
+  the log and its previous file and sends at most 512 Ki characters of
+  messages (`WORKSPACE_LOG_LIMITS` in `src/serve/host/workspace_log_reader.ts`),
+  since a line can run to 1 MiB; a follow reply carries what one read takes,
+  at most 1 MiB. `truncated` says a limit cut a message or left out lines asked
+  for.
 - No reply names a host path.
 
 With `follow`, later replies carry the lines written since, from exactly where
-the tail stopped; on them `truncated` only says a message was cut. Lines the
+the tail stopped; on them `truncated` only says a message was cut. A follow
+sends nothing while no owner file names the workspace's folder. Lines the
 log rolls away between two reads are lost. The follow reads every second. Before each send it decides
 `admin` on `workspace:<name>` again, unaudited, and reads the wanted file and
 the `.owner` file; every 5 s it also reads which folder the name is registered

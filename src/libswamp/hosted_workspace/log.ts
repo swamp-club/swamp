@@ -27,6 +27,7 @@ import {
   hostedWorkspaceErrorEvent,
   type HostedWorkspaceLogBatch,
   type HostedWorkspaceLogLine,
+  type HostedWorkspaceLogOwner,
   type HostedWorkspaceLogs,
   hostedWorkspaceNames,
   hostedWorkspaceNotFound,
@@ -73,7 +74,7 @@ function logUnavailable(name: string, why: string): UserError {
 
 /**
  * the last lines of a workspace's log, read only while the log's owner names
- * the folder the workspace is served from
+ * the folder the workspace is registered with
  */
 export async function* hostedWorkspaceLog(
   ctx: LibSwampContext,
@@ -121,11 +122,14 @@ async function readLog(
   }
   const folder = listing.folder;
   const before = await logs.owner(name);
-  if (before !== null && before !== folder) {
+  if (before.kind === "not_a_file") {
+    throw logUnavailable(name, "its owner file is not one the host wrote");
+  }
+  if (before.kind === "found" && before.folder !== folder) {
     throw logUnavailable(name, "it was written for another folder");
   }
   // a workspace that has never run has no log yet
-  const tail = before === null
+  const tail = before.kind === "absent"
     ? {
       lines: [],
       skipped: 0,
@@ -137,7 +141,9 @@ async function readLog(
     throw logUnavailable(name, "the file is not one the host wrote");
   }
   // the name may have passed to another folder while the tail was read
-  if (before !== null && await logs.owner(name) !== before) {
+  if (
+    before.kind === "found" && !ownedBy(await logs.owner(name), folder)
+  ) {
     throw logUnavailable(name, "it was written for another folder");
   }
   return {
@@ -147,7 +153,8 @@ async function readLog(
       skipped: tail.skipped,
       truncated: tail.truncated,
     },
-    follow: () => followLog(deps, logs, name, folder, before, tail.end),
+    follow: () =>
+      followLog(deps, logs, name, folder, before.kind === "found", tail.end),
   };
 }
 
@@ -156,11 +163,11 @@ async function followLog(
   logs: HostedWorkspaceLogs,
   name: string,
   folder: string,
-  ownerAtRead: string | null,
+  ownedAtRead: boolean,
   from: Parameters<HostedWorkspaceLogs["follow"]>[1],
 ): Promise<HostedWorkspaceLogFollow> {
   const follower = await logs.follow(name, from);
-  let owned = ownerAtRead !== null;
+  let owned = ownedAtRead;
   let rosterReadAt = deps.now().getTime();
   return {
     check: async () => {
@@ -177,16 +184,24 @@ async function followLog(
         }
       }
       const owner = await logs.owner(name);
-      if (owner === null) {
+      if (owner.kind === "absent") {
         // the host removes the owner with the log when the workspace goes
         return owned ? "deleted" : null;
       }
-      if (owner !== folder) return "owner_changed";
+      if (!ownedBy(owner, folder)) return "owner_changed";
       owned = true;
       return null;
     },
-    poll: () => follower.poll(),
+    // a log with no owner of this folder is not this workspace's, so it is not read
+    poll: async () =>
+      ownedBy(await logs.owner(name), folder)
+        ? await follower.poll()
+        : { lines: [], skipped: 0, truncated: false },
   };
+}
+
+function ownedBy(owner: HostedWorkspaceLogOwner, folder: string): boolean {
+  return owner.kind === "found" && owner.folder === folder;
 }
 
 async function isDeleted(

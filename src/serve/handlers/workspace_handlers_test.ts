@@ -903,3 +903,20 @@ Deno.test("handleWorkspaceLog: a follow ends when the workspace is deleted, its 
   };
   assertEquals(last.error?.details?.reason, "lagged");
 });
+
+Deno.test("handleWorkspaceLog: an owner file that is not a regular file refuses the read", async () => {
+  await using f = await folder({ console: true });
+  const { owner } = await loggedWorkspace(f);
+  await Deno.remove(owner);
+  await Deno.mkdir(owner);
+  const socket = createMockSocket();
+  await handleWorkspaceLog(
+    socket,
+    f.ctx(),
+    "r",
+    { name: "data-y" },
+    null,
+    new AbortController().signal,
+  );
+  assertEquals(frames(socket)[0].error?.code, "log_unavailable");
+});

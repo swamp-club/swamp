@@ -45,25 +45,20 @@ export interface WorkspaceLogTailLimits {
 
 const NEWLINE = 0x0a;
 
-/**
- * the last lines of path, then of its previous file path.1 when path holds
- * fewer; null when either is there but not a regular file, or the log rolled
- * twice during the read
- */
+/** null when a file it reads is not regular, or the log rolled during both reads */
 export async function readWorkspaceLogTail(
   path: string,
   limits: WorkspaceLogTailLimits,
 ): Promise<WorkspaceLogTail | null> {
   // a roll during the read could read one file twice, so it is read again once
-  const first = await readOnce(path, limits, true);
-  const read = first === "rolled" ? await readOnce(path, limits, false) : first;
+  const first = await readOnce(path, limits);
+  const read = first === "rolled" ? await readOnce(path, limits) : first;
   return read === "refused" || read === "rolled" ? null : read;
 }
 
 async function readOnce(
   path: string,
   limits: WorkspaceLogTailLimits,
-  watchRoll: boolean,
 ): Promise<WorkspaceLogTail | "refused" | "rolled"> {
   const current = await readEnd(path, limits.scanBytes);
   if (current === "refused" || current === "rolled") return current;
@@ -86,7 +81,7 @@ async function readOnce(
       cutByScan = previous.cutByScan;
     }
     const after = await lstatOrNull(path);
-    if (watchRoll && current !== null && rolledSince(current, after)) {
+    if (current !== null && rolledSince(current, after)) {
       return "rolled";
     }
   }

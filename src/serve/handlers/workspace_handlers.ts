@@ -605,7 +605,7 @@ async function followLog(
     let ended;
     try {
       batch = await follow.poll();
-      // after the poll, so lines read as the name passed to another folder are never sent
+      // after the poll, so lines read as the owner changed are never sent
       ended = await follow.check();
     } catch (error) {
       sendError(socket, requestId, "host_error", sanitizeErrorForClient(error));

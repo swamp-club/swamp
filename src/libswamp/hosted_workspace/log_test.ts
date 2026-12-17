@@ -25,6 +25,7 @@ import { hostedWorkspaceDelete } from "./delete.ts";
 import {
   type HostedWorkspaceDeps,
   type HostedWorkspaceLogBatch,
+  type HostedWorkspaceLogOwner,
   type HostedWorkspaceLogPosition,
   type HostedWorkspaceLogs,
   type HostedWorkspaceLogTail,
@@ -65,8 +66,15 @@ class FakeLogs implements HostedWorkspaceLogs {
   ownerDuringTail: string | undefined;
   batches: HostedWorkspaceLogBatch[] = [];
 
-  owner(name: string): Promise<string | null> {
-    return Promise.resolve(this.owners.get(name) ?? null);
+  /** an owner that is there but not a regular file */
+  notAFile = false;
+
+  owner(name: string): Promise<HostedWorkspaceLogOwner> {
+    if (this.notAFile) return Promise.resolve({ kind: "not_a_file" });
+    const folder = this.owners.get(name);
+    return Promise.resolve(
+      folder === undefined ? { kind: "absent" } : { kind: "found", folder },
+    );
   }
   tail(name: string, lines: number): Promise<HostedWorkspaceLogTail | null> {
     this.asked.push(lines);
@@ -162,6 +170,31 @@ Deno.test("hostedWorkspaceLog: a workspace with no log yet reads no lines, and i
   // once seen, an owner that goes means the log went with its workspace
   logs.owners.delete("edge-dns");
   assertEquals(await follow.check(), "deleted");
+});
+
+Deno.test("hostedWorkspaceLog: an owner that is not a regular file is refused", async () => {
+  await using host = await testHost();
+  const logs = new FakeLogs();
+  const { deps } = await created(host, logs);
+  logs.notAFile = true;
+  await assertErrors(
+    hostedWorkspaceLog(ctx, deps, { name: "edge-dns" }),
+    LOG_UNAVAILABLE_CODE,
+  );
+  assertEquals(logs.asked, []);
+});
+
+Deno.test("hostedWorkspaceLog: a follow reads nothing while no owner names the workspace's folder", async () => {
+  await using host = await testHost();
+  const logs = new FakeLogs();
+  const { deps, folder } = await created(host, logs);
+  const follow = await (await readOf(
+    hostedWorkspaceLog(ctx, deps, { name: "edge-dns" }),
+  )).follow();
+  logs.batches.push({ lines: [line("stale")], skipped: 0, truncated: false });
+  assertEquals((await follow.poll()).lines, []);
+  logs.owners.set("edge-dns", folder);
+  assertEquals((await follow.poll()).lines, [line("stale")]);
 });
 
 Deno.test("hostedWorkspaceLog: a log written for another folder is never read", async () => {

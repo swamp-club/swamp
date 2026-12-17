@@ -150,11 +150,16 @@ export interface HostedWorkspaceLogTail extends HostedWorkspaceLogBatch {
   readonly end: HostedWorkspaceLogPosition;
 }
 
+/** the folder a log was written for; the host writes its owner before the log */
+export type HostedWorkspaceLogOwner =
+  | { readonly kind: "absent" }
+  | { readonly kind: "found"; readonly folder: string }
+  | { readonly kind: "not_a_file" };
+
 /** a root reads its workspaces' logs through this and never writes them */
 export interface HostedWorkspaceLogs {
-  /** the folder the log was written for; null when there is none */
-  owner(name: string): Promise<string | null>;
-  /** null when the log is there but not a file the host wrote */
+  owner(name: string): Promise<HostedWorkspaceLogOwner>;
+  /** null when a file it reads is not regular, or the log rolled during both reads */
   tail(name: string, lines: number): Promise<HostedWorkspaceLogTail | null>;
   follow(
     name: string,

@@ -28,9 +28,12 @@ import {
   readWorkspaceLogTail,
   type WorkspaceLogTail,
 } from "./workspace_log_tail.ts";
-import { readWorkspaceLogOwner } from "./workspace_logs.ts";
+import {
+  readWorkspaceLogOwner,
+  type WorkspaceLogOwner,
+} from "./workspace_logs.ts";
 
-/** bounds one reply: a line may run to 1 MiB, so lines alone bound nothing */
+/** bounds the tail reply, as a line may run to 1 MiB; a follow reply gets only messageChars */
 export const WORKSPACE_LOG_LIMITS = {
   scanBytes: 2 * 1024 * 1024,
   replyChars: 512 * 1024,
@@ -45,7 +48,7 @@ export interface WorkspaceLogBatch {
 
 /** what libswamp's HostedWorkspaceLogs port asks */
 export interface WorkspaceLogReader {
-  owner(name: string): Promise<string | null>;
+  owner(name: string): Promise<WorkspaceLogOwner>;
   tail(name: string, lines: number): Promise<WorkspaceLogTail | null>;
   follow(
     name: string,

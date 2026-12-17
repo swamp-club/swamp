@@ -2366,6 +2366,7 @@ export {
   type HostedWorkspaceDeps,
   type HostedWorkspaceLogBatch,
   type HostedWorkspaceLogLine,
+  type HostedWorkspaceLogOwner,
   type HostedWorkspaceLogPosition,
   type HostedWorkspaceLogs,
   type HostedWorkspaceLogTail,
