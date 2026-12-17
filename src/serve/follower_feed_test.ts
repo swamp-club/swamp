@@ -41,8 +41,8 @@ class FakeSocket {
   sent: string[] = [];
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: unknown }) => void) | null = null;
-  onclose: (() => void) | null = null;
-  onerror: (() => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
   open() {
     this.readyState = WebSocket.OPEN;
     this.onopen?.();
@@ -50,9 +50,13 @@ class FakeSocket {
   send(data: string) {
     this.sent.push(data);
   }
-  close() {
+  close(code = 1000, reason = "") {
     this.readyState = WebSocket.CLOSED;
-    this.onclose?.();
+    this.onclose?.(new CloseEvent("close", { code, reason }));
+  }
+  failWith(message: string) {
+    this.onerror?.(new ErrorEvent("error", { message }));
+    this.close(0);
   }
   deliver(frame: unknown) {
     this.onmessage?.({ data: JSON.stringify(frame) });
@@ -181,7 +185,10 @@ Deno.test("FollowerFeed: a leader whose feed stopped on an unexpected error (com
     },
   });
   await waitFor(() => !t.feed.current(leader("a", 1)), "the feed stopped");
-  assertEquals(t.feed.staleReason(leader("a", 1)), "it failed");
+  assertEquals(
+    t.feed.staleReason(leader("a", 1)),
+    "it failed: the leader ended it (commit_feed_failed): The commit feed stopped on an unexpected error",
+  );
   assertEquals(t.feed.localApplyFailures, 0);
   await t.feed.stop();
 });
@@ -215,7 +222,10 @@ Deno.test("FollowerFeed.staleReason: names what stopped a current feed: the sile
       !t.feed.staleReason(leader("a", 1))!.startsWith("no frame"),
     "the failure",
   );
-  assertEquals(t.feed.staleReason(leader("a", 1)), "it failed");
+  assertEquals(
+    t.feed.staleReason(leader("a", 1)),
+    "it failed: the leader ended it (commits_compacted): compacted",
+  );
   await t.feed.stop();
 });
 
@@ -276,7 +286,9 @@ Deno.test("FollowerFeed.silent: false while connecting, true past silentAt on th
     error: { code: "commits_compacted", message: "compacted" },
   });
   await waitFor(
-    () => t.feed.staleReason(leader("a", 1)) === "it failed",
+    () =>
+      t.feed.staleReason(leader("a", 1)) ===
+        "it failed: the leader ended it (commits_compacted): compacted",
     "the failure",
   );
   assertEquals(t.feed.silent(leader("a", 1)), false, "failed");
@@ -620,7 +632,9 @@ Deno.test("FollowerFeed: a copy that cannot name its cursor opens no socket and 
   const followed = leader("a", 1);
   feed.follow(followed);
   await waitFor(
-    () => feed.staleReason(followed) === "it failed",
+    () =>
+      feed.staleReason(followed) ===
+        "it failed: this node's copy holds commits it never replicated",
     "the failure",
   );
   assertEquals(asked, 1);
@@ -699,5 +713,115 @@ Deno.test("FollowerFeed.silenceReason: a frame counts when it arrives, so a lead
   assertEquals(t.fresh(), 0);
   t.release();
   await waitFor(() => t.fresh() === 2, "both frames applied");
+  await t.feed.stop();
+});
+
+Deno.test("FollowerFeed.staleReason: a socket that never opened names its error, and one that closes without an error names the close code", async () => {
+  const t = setup();
+  const followed = leader("a", 1);
+  t.feed.follow(followed);
+  await waitFor(() => t.sockets.length === 1, "the socket");
+  t.sockets[0].failWith("invalid peer certificate: UnknownIssuer");
+  assertEquals(
+    t.feed.staleReason(followed),
+    "it failed: invalid peer certificate: UnknownIssuer",
+  );
+  assertEquals(t.going(), 0);
+
+  t.feed.follow(followed);
+  await waitFor(() => t.sockets.length === 2, "a second socket");
+  t.sockets[1].open();
+  t.sockets[1].close(1001, "going away");
+  assertEquals(
+    t.feed.staleReason(followed),
+    "it failed: the connection closed with code 1001: going away",
+  );
+
+  t.feed.follow(followed);
+  await waitFor(() => t.sockets.length === 3, "a third socket");
+  t.sockets[2].close(1006);
+  assertEquals(
+    t.feed.staleReason(followed),
+    "it failed: the connection closed with code 1006",
+  );
+  await t.feed.stop();
+});
+
+Deno.test("FollowerFeed.staleReason: names a leader address gone before the socket, a malformed frame and a failed apply", async () => {
+  const followed = leader("a", 1);
+  const unaddressed = new FollowerFeed({
+    link: { openSocket: () => undefined } as unknown as LeaderLink,
+    peerToken: () => Promise.resolve("swamp-peer.k"),
+    copyCursor: () => 0,
+    apply: () => Promise.resolve(),
+    onFresh: () => {},
+  });
+  unaddressed.follow(followed);
+  await waitFor(
+    () =>
+      unaddressed.staleReason(followed) ===
+        "it failed: this node has no leader address to connect to",
+    "the missing address",
+  );
+  await unaddressed.stop();
+
+  const t = failingSetup();
+  (await t.followAgain()).deliver({
+    type: "commits.subscribe",
+    id: "follower-feed",
+  });
+  assertEquals(
+    t.feed.staleReason(followed),
+    "it failed: the leader sent a frame without changes or a cursor",
+  );
+  t.state.failure = new Error("disk full");
+  (await t.followAgain()).deliver(frame([1]));
+  await waitFor(
+    () =>
+      t.feed.staleReason(followed) ===
+        "it failed: applying the leader's commits failed: disk full",
+    "the failed apply",
+  );
+  await t.feed.stop();
+});
+
+Deno.test("FollowerFeed.describeCatchUp: the last failure survives following the same leader again, and a frame or another leader clears it", async () => {
+  const t = setup();
+  const lastFailure = () => t.feed.describeCatchUp().lastFailure;
+  assertEquals(lastFailure(), null);
+  t.feed.follow(leader("a", 1));
+  await waitFor(() => t.sockets.length === 1, "the socket");
+  t.sockets[0].failWith("dns error");
+  assertEquals(lastFailure(), "dns error");
+
+  await t.feed.stop();
+  t.feed.follow(leader("a", 1));
+  await waitFor(() => t.sockets.length === 2, "a second socket");
+  assertEquals(t.feed.staleReason(leader("a", 1)), "no frame arrived yet");
+  assertEquals(lastFailure(), "dns error");
+  t.sockets[1].open();
+  t.sockets[1].deliver(frame([]));
+  await waitFor(() => t.fresh() === 1, "a heartbeat");
+  assertEquals(lastFailure(), null);
+
+  t.sockets[1].failWith("connection reset");
+  assertEquals(lastFailure(), "connection reset");
+  t.feed.follow(leader("a", 2));
+  assertEquals(lastFailure(), null);
+  await t.feed.stop();
+});
+
+Deno.test("FollowerFeed.describeCatchUp: an apply that ends after the feed failed keeps the failure", async () => {
+  const t = setup();
+  t.feed.follow(leader("a", 1));
+  await waitFor(() => t.sockets.length === 1, "the socket");
+  t.sockets[0].open();
+  t.hold();
+  t.sockets[0].deliver(frame([1]));
+  await waitFor(() => t.applied.length === 1, "the apply running");
+  t.sockets[0].failWith("connection reset");
+  t.release();
+  await waitFor(() => t.fresh() === 1, "the apply ended");
+  assertEquals(t.feed.describeCatchUp().lastFailure, "connection reset");
   await t.feed.stop();
 });

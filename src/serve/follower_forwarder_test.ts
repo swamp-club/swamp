@@ -18,6 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals } from "@std/assert";
+import { configure, type LogRecord } from "@logtape/logtape";
+import { initializeLogging } from "../infrastructure/logging/logger.ts";
 import {
   FollowerForwarder,
   isFinalFrame,
@@ -112,4 +114,95 @@ Deno.test("FollowerForwarder: a relayed reply over the frame limit reaches the c
     requestId,
     "frame_too_large",
   ]);
+});
+
+Deno.test("FollowerForwarder: a socket to the leader that fails logs why, tells the client only serve_not_leader, and logs nothing once the client left", async () => {
+  const records: LogRecord[] = [];
+  await configure({
+    sinks: { capture: (record: LogRecord) => records.push(record) },
+    loggers: [
+      {
+        category: ["serve", "follower-forwarder"],
+        lowestLevel: "info",
+        sinks: ["capture"],
+      },
+      { category: ["logtape", "meta"], lowestLevel: "warning", sinks: [] },
+    ],
+    reset: true,
+  });
+  try {
+    const cause = "invalid peer certificate: UnknownIssuer";
+    const toClient: string[] = [];
+    const client = Object.assign(new EventTarget(), {
+      readyState: WebSocket.OPEN as number,
+      send: (data: string) => toClient.push(data),
+    });
+    const upstreams: {
+      onopen: (() => void) | null;
+      onerror: ((event: Event) => void) | null;
+      onclose: ((event: CloseEvent) => void) | null;
+    }[] = [];
+    const link = {
+      leader: () => undefined,
+      openSocket: () => {
+        const socket = {
+          readyState: WebSocket.CONNECTING as number,
+          binaryType: "blob",
+          send: () => {},
+          close: () => {},
+          onopen: null,
+          onmessage: null,
+          onerror: null,
+          onclose: null,
+        };
+        upstreams.push(socket);
+        return { socket, leader: {} };
+      },
+    } as unknown as LeaderLink;
+    const forwarder = new FollowerForwarder(
+      client as unknown as WebSocket,
+      link,
+      { headers: {}, pathAndQuery: "/" },
+    );
+    const forward = () => {
+      const id = crypto.randomUUID();
+      const done = Promise.withResolvers<void>();
+      forwarder.forward(
+        id,
+        "data.get",
+        JSON.stringify({ type: "data.get", id }),
+        new AbortController().signal,
+        () => done.resolve(),
+      );
+      return done.promise;
+    };
+    const fail = (upstream: typeof upstreams[number]) => {
+      upstream.onerror?.(new ErrorEvent("error", { message: cause }));
+      upstream.onclose?.(new CloseEvent("close", { code: 0 }));
+    };
+    const logged = () =>
+      records.map((record) => record.message.map(String).join(""));
+
+    const first = forward();
+    fail(upstreams[0]);
+    await first;
+    assertEquals(logged(), [`Opening a socket to the leader failed: ${cause}`]);
+    assertEquals(JSON.parse(toClient[0]).error.code, "serve_not_leader");
+    assert(!toClient[0].includes(cause));
+
+    const second = forward();
+    upstreams[1].onopen?.();
+    fail(upstreams[1]);
+    await second;
+    assertEquals(logged().slice(1), [
+      `The socket to the leader failed: ${cause}`,
+    ]);
+
+    void forward();
+    forwarder.close();
+    upstreams[2].onerror?.(new ErrorEvent("error", { message: cause }));
+    assertEquals(logged().length, 2);
+  } finally {
+    await initializeLogging({ _reset: true });
+  }
 });

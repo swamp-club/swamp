@@ -254,7 +254,18 @@ export class FollowerForwarder {
       for (const entry of this.#pending.values()) entry.sent = true;
     };
     socket.onmessage = (event) => this.#fromLeader(event.data);
-    socket.onerror = () => {};
+    socket.onerror = (event) => {
+      // the client left, and closing its socket here is no failure
+      if (this.#upstream !== upstream) return;
+      const detail = event instanceof ErrorEvent && event.message
+        ? event.message
+        : "no detail";
+      if (upstream.open) {
+        logger.info`The socket to the leader failed: ${detail}`;
+      } else {
+        logger.info`Opening a socket to the leader failed: ${detail}`;
+      }
+    };
     socket.onclose = (event) => this.#leaderClosed(upstream, event);
     return upstream;
   }
