@@ -85,6 +85,9 @@ Deno.test("isValueOnlyStdoutCommand: holds across the argv forms callers actuall
     ["--log-level=debug", "first-rule"],
     ["vault", "read-secret", "myvault", "mykey"],
     ["--log-level=debug", "vault", "read-secret", "myvault", "mykey"],
+    ["repo", "schema", "get"],
+    ["repo", "schema", "get", "-v"],
+    ["--log-level=debug", "repo", "schema", "get", "--json"],
   ];
 
   for (const args of valueOnly) {

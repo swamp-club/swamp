@@ -34,6 +34,7 @@ export const VALUE_ONLY_STDOUT_COMMANDS: readonly (readonly string[])[] = [
   ["first-rule"],
   ["vault", "read-secret"],
   ["worker", "exec-dispatch"],
+  ["repo", "schema"],
 ] as const;
 
 /**

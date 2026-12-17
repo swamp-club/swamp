@@ -25,7 +25,8 @@ const duration = (description: string) =>
 const directory = (description: string) =>
   z.string().describe(`${description}, relative to the repository root`);
 
-// a value swamp resolves through a ${{ }} expression arrives as a string
+// swamp resolves a ${{ }} expression in these keys before reading them as a
+// boolean; durable and format are read as written, so they take none
 const switchOrExpression = (description: string) =>
   z.union([z.boolean(), z.string()]).describe(description);
 

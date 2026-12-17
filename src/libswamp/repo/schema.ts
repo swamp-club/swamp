@@ -24,7 +24,6 @@ import type { SwampError } from "../errors.ts";
 import { zodToJsonSchema } from "../types/schema_helpers.ts";
 
 export interface RepoSchemaData {
-  /** JSON Schema for .swamp.yaml */
   schema: object;
 }
 

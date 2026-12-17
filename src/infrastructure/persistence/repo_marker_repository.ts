@@ -21,6 +21,7 @@ import { getConfig, getLogger } from "@logtape/logtape";
 import { parse as parseYaml } from "@std/yaml";
 import { stringify as stringifyYaml } from "@std/yaml/unstable-stringify";
 import { atomicWriteTextFile } from "./atomic_write.ts";
+import { processRuntimeSlot } from "../runtime/process_runtime.ts";
 import type { SwampVersion } from "../../domain/repo/swamp_version.ts";
 import type { RepoPath } from "../../domain/repo/repo_path.ts";
 import { swampMarkerPath } from "./paths.ts";
@@ -46,11 +47,14 @@ export type { AiTool };
 
 const logger = getLogger(["swamp", "persistence", "repo-marker"]);
 
-/** Unknown-key warnings already logged, so a marker read many times warns once. */
-const warnedUnknownKeys = new Set<string>();
-
-/** warnings raised before logging was configured, keyed as warnedUnknownKeys */
-const pendingWarnings = new Map<string, { path: string; message: string }>();
+/**
+ * shown: warnings already logged, so a marker read many times warns once;
+ * pending: those raised before logging was configured, keyed as shown
+ */
+const markerWarnings = processRuntimeSlot(() => ({
+  shown: new Set<string>(),
+  pending: new Map<string, { path: string; message: string }>(),
+}));
 const MAX_PENDING_WARNINGS = 50;
 
 export type GarbageCollectionConfig = RetentionConfig;
@@ -167,16 +171,17 @@ export function resourceSizePolicyFromMarker(
  * reaches no sink, so it waits for replayPendingMarkerWarnings
  */
 function warnOnce(path: string, message: string): void {
+  const { shown, pending } = markerWarnings();
   const key = `${path}\0${message}`;
-  if (warnedUnknownKeys.has(key)) return;
+  if (shown.has(key)) return;
   if (getConfig() === null) {
-    if (pendingWarnings.size < MAX_PENDING_WARNINGS) {
-      pendingWarnings.set(key, { path, message });
+    if (pending.size < MAX_PENDING_WARNINGS) {
+      pending.set(key, { path, message });
     }
     return;
   }
-  pendingWarnings.delete(key);
-  warnedUnknownKeys.add(key);
+  pending.delete(key);
+  shown.add(key);
   logger.warn`${path}: ${message}`;
 }
 
@@ -188,13 +193,10 @@ export function replayPendingMarkerWarnings(
   options: { hidden?: boolean } = {},
 ): void {
   if (options.hidden || getConfig() === null) return;
-  const pending = [...pendingWarnings.values()];
-  pendingWarnings.clear();
-  for (const { path, message } of pending) warnOnce(path, message);
-}
-
-export function pendingMarkerWarningCount(): number {
-  return pendingWarnings.size;
+  const { pending } = markerWarnings();
+  const queued = [...pending.values()];
+  pending.clear();
+  for (const { path, message } of queued) warnOnce(path, message);
 }
 
 export class RepoMarkerRepository {

@@ -21,7 +21,12 @@ import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import type { z } from "zod";
 import {
-  pendingMarkerWarningCount,
+  configure,
+  type LogRecord,
+  reset as resetLogging,
+} from "@logtape/logtape";
+import { ProcessRuntime } from "../runtime/process_runtime.ts";
+import {
   replayPendingMarkerWarnings,
   type RepoMarkerData,
   RepoMarkerRepository,
@@ -754,46 +759,123 @@ datastore:
   });
 });
 
-Deno.test("replayPendingMarkerWarnings: a warning raised before logging is configured waits, once per key", async () => {
-  await withTempDir(async (dir) => {
-    const repo = new RepoMarkerRepository();
-    const repoPath = RepoPath.create(dir);
-    await Deno.writeTextFile(
-      join(dir, ".swamp.yaml"),
-      `swampVersion: "1.2.3"
+const STRAY_MARKER = `swampVersion: "1.2.3"
 initializedAt: "2024-01-15T10:30:00.000Z"
-stray${crypto.randomUUID().replaceAll("-", "")}: 1
-`,
-    );
+strayKey: 1
+datastore:
+  type: filesystem
+  serverAddress: https://serve.example.com
+`;
 
-    const before = pendingMarkerWarningCount();
-    await repo.read(repoPath);
-    const afterFirst = pendingMarkerWarningCount();
-    await repo.read(repoPath);
-    replayPendingMarkerWarnings();
+/**
+ * runs fn in a fresh process runtime with logging unconfigured; capture()
+ * configures a sink and returns the warnings it has seen so far
+ */
+async function withMarkerWarnings(
+  fn: (capture: () => Promise<() => string[]>) => Promise<void>,
+): Promise<void> {
+  await new ProcessRuntime(crypto.randomUUID()).run(async () => {
+    await resetLogging();
+    try {
+      await fn(async () => {
+        const records: LogRecord[] = [];
+        await configure({
+          sinks: { capture: (record: LogRecord) => records.push(record) },
+          loggers: [
+            {
+              category: ["swamp", "persistence", "repo-marker"],
+              lowestLevel: "warning",
+              sinks: ["capture"],
+            },
+            {
+              category: ["logtape", "meta"],
+              lowestLevel: "warning",
+              sinks: [],
+            },
+          ],
+          reset: true,
+        });
+        return () =>
+          records.map((r) => r.message.map((part) => String(part)).join(""));
+      });
+    } finally {
+      await resetLogging();
+    }
+  });
+}
 
-    // the queue is bounded, so it grows only while below its cap
-    if (before < 50) assertEquals(afterFirst, before + 1);
-    assertEquals(pendingMarkerWarningCount(), afterFirst);
+async function writeMarker(dir: string, content: string): Promise<RepoPath> {
+  await Deno.writeTextFile(join(dir, ".swamp.yaml"), content);
+  return RepoPath.create(dir);
+}
+
+Deno.test("replayPendingMarkerWarnings: a warning raised before logging starts is logged once it does, and once only", async () => {
+  await withTempDir(async (dir) => {
+    await withMarkerWarnings(async (capture) => {
+      const repo = new RepoMarkerRepository();
+      const repoPath = await writeMarker(dir, STRAY_MARKER);
+
+      await repo.read(repoPath);
+      replayPendingMarkerWarnings();
+      const warnings = await capture();
+      assertEquals(warnings(), []);
+
+      replayPendingMarkerWarnings();
+      await repo.read(repoPath);
+      replayPendingMarkerWarnings();
+
+      assertEquals(warnings().length, 2);
+      assertStringIncludes(warnings()[0], 'ignoring unknown key "strayKey"');
+      assertStringIncludes(
+        warnings()[1],
+        'ignoring "datastore.serverAddress": it belongs at the top level',
+      );
+    });
   });
 });
 
-Deno.test("replayPendingMarkerWarnings: the queue stays bounded", async () => {
+Deno.test("replayPendingMarkerWarnings: hidden leaves the warnings for the command's own read", async () => {
   await withTempDir(async (dir) => {
-    const repo = new RepoMarkerRepository();
-    const lines = Array.from({ length: 30 }, (_, i) => `stray${i}: ${i}`);
-    for (const name of ["a", "b"]) {
-      await Deno.mkdir(join(dir, name));
-      await Deno.writeTextFile(
-        join(dir, name, ".swamp.yaml"),
-        `swampVersion: "1.2.3"
+    await withMarkerWarnings(async (capture) => {
+      const repo = new RepoMarkerRepository();
+      const repoPath = await writeMarker(dir, STRAY_MARKER);
+
+      await repo.read(repoPath);
+      const warnings = await capture();
+      replayPendingMarkerWarnings({ hidden: true });
+      assertEquals(warnings(), []);
+
+      await repo.read(repoPath);
+      replayPendingMarkerWarnings();
+      await repo.read(repoPath);
+
+      assertEquals(warnings().length, 2);
+    });
+  });
+});
+
+Deno.test("replayPendingMarkerWarnings: the queue keeps at most 50 warnings", async () => {
+  await withTempDir(async (dir) => {
+    await withMarkerWarnings(async (capture) => {
+      const repo = new RepoMarkerRepository();
+      const lines = Array.from({ length: 30 }, (_, i) => `stray${i}: ${i}`);
+      for (const name of ["a", "b", "c"]) {
+        await Deno.mkdir(join(dir, name));
+        await repo.read(
+          await writeMarker(
+            join(dir, name),
+            `swampVersion: "1.2.3"
 initializedAt: "2024-01-15T10:30:00.000Z"
 ${lines.join("\n")}
 `,
-      );
-      await repo.read(RepoPath.create(join(dir, name)));
-    }
+          ),
+        );
+      }
 
-    assertEquals(pendingMarkerWarningCount() <= 50, true);
+      const warnings = await capture();
+      replayPendingMarkerWarnings();
+
+      assertEquals(warnings().length, 50);
+    });
   });
 });
