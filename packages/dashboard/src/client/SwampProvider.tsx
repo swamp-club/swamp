@@ -54,7 +54,9 @@ import {
   SERVE_REQUEST_PATH,
 } from "./http_request.ts";
 import {
+  createFollowTable,
   detachFrame,
+  type FollowHandlers,
   RequestError,
   settleDetached,
   settleRequest,
@@ -94,6 +96,12 @@ interface SwampContextValue {
     type: string,
     payload?: Record<string, unknown>,
   ) => Promise<void>;
+  /** starts a request serve answers more than once and returns the stop that cancels it */
+  follow: (
+    type: string,
+    payload: Record<string, unknown>,
+    handlers: FollowHandlers,
+  ) => () => void;
 }
 
 const SwampContext = createContext<SwampContextValue | null>(null);
@@ -145,6 +153,14 @@ export function SwampProvider({ children }: { children: ReactNode }) {
       }
     >
   >(new Map());
+  const [follows] = useState(() =>
+    createFollowTable((frame) => {
+      const ws = socketRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+      ws.send(JSON.stringify(frame));
+      return true;
+    })
+  );
 
   const applyAuthInfo = useCallback((info: AuthInfo) => {
     if (info.local !== true) markHostedWorkspace();
@@ -235,6 +251,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      if (follows.dispatch(msg)) return;
       const pending = pendingRef.current.get(msg.id);
       if (!pending) return;
 
@@ -274,6 +291,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
         socketRef.current = null;
         setConnected(false);
         httpReadsRef.current.abortAll();
+        follows.closeAll();
         for (const [id, p] of pendingRef.current) {
           p.reject(new Error("WebSocket closed"));
           pendingRef.current.delete(id);
@@ -418,6 +436,15 @@ export function SwampProvider({ children }: { children: ReactNode }) {
     [send],
   );
 
+  const follow = useCallback(
+    (
+      type: string,
+      payload: Record<string, unknown>,
+      handlers: FollowHandlers,
+    ): () => void => follows.open({ type, id: randomId(), payload }, handlers),
+    [follows],
+  );
+
   return (
     <SwampContext.Provider
       value={{
@@ -436,6 +463,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
         logout,
         request,
         requestDetached,
+        follow,
       }}
     >
       {children}

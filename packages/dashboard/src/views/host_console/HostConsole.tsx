@@ -35,6 +35,13 @@ import {
 } from "../../client/host_console_workspaces.ts";
 import { parseHostWorkspaceList } from "../../client/host_workspace_list.ts";
 import {
+  followWorkspaceLog,
+  type HeldLogTail,
+  logFollowKey,
+  type LogTail,
+  logTailFor,
+} from "../../client/host_console_log.ts";
+import {
   type ConsoleReader,
   type PageVisibility,
   type RootListView,
@@ -130,6 +137,27 @@ function useSelectedCreator(
     };
   }, [selected, whose, request]);
   return answer !== null && answer.name === selected ? answer.creator : null;
+}
+
+/** keys on the name and whether it is listed, never the workspace object each list read builds afresh */
+function useWorkspaceLog(
+  selected: string | null,
+  listed: boolean,
+): [LogTail, () => void] {
+  const { follow } = useSwamp();
+  const [attempt, setAttempt] = useState(0);
+  const [held, setHeld] = useState<HeldLogTail | null>(null);
+  const key = logFollowKey(selected, listed, attempt);
+  useEffect(() => {
+    if (key === null || selected === null) return;
+    return followWorkspaceLog(
+      follow,
+      selected,
+      (tail) => setHeld({ key, tail }),
+    );
+  }, [key, selected, follow]);
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+  return [logTailFor(held, key), retry];
 }
 
 function messageOf(error: unknown): string {
@@ -307,6 +335,9 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
   // a failed read keeps the last known whose, so the creator is not fetched again
   const whose = list?.find((w) => w.name === selected)?.whose ?? null;
   const creator = useSelectedCreator(selected, whose);
+  const listed = selected !== null &&
+    (list?.some((w) => w.name === selected) ?? false);
+  const [log, onLogRetry] = useWorkspaceLog(selected, listed);
 
   const onSelect = useCallback((name: string | null) => {
     chrome.closeDrawer();
@@ -390,6 +421,8 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
               actionStep={actionStep}
               onAction={onAction}
               onNewWorkspace={() => setCreating(true)}
+              log={log}
+              onLogRetry={onLogRetry}
             />
           )}
         {createStep !== null && (

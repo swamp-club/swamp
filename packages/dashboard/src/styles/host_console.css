@@ -199,3 +199,83 @@
 .host-console-deny {
   color: var(--danger);
 }
+
+.host-console-log {
+  margin: 0 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.host-console-log-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.host-console-log-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.host-console-log-status {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-log-lines {
+  max-height: 360px;
+  overflow: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: calc(6px * var(--radius-scale));
+  background: var(--surface-inset);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.host-console-log-line {
+  display: grid;
+  grid-template-columns: max-content max-content max-content minmax(0, 1fr);
+  gap: 8px;
+}
+
+.host-console-log-line time,
+.host-console-log-source {
+  color: var(--text-3);
+}
+
+.host-console-log-level {
+  color: var(--text-2);
+}
+
+.host-console-log-line.is-warning .host-console-log-level {
+  color: var(--warning);
+}
+
+.host-console-log-line.is-error .host-console-log-level {
+  color: var(--danger);
+}
+
+.host-console-log-message {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.host-console-log-notes {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-log-problem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}

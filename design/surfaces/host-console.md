@@ -1,18 +1,18 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-17 @ 9c42db963
+last-verified: 2026-12-17 @ 171998d6b
 ---
 
 # Host console
 
-**Status:** Partly built. Behind `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the
+**Status:** Built. Behind `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the
 root page of a [serve host](./serve-workspaces.md#the-host) becomes the host
-console: one screen for the host and its workspaces, with no repo views. Items
-1 to 7 of the [execution plan](#execution-plan) are built: the Workspaces view
-and its actions, the Host view with `host.get`, the Activity and Access views
-(`packages/dashboard/src/views/host_console/`), and `workspace.log` on the
-root. The log tail in the details panel is planned.
+console: one screen for the host and its workspaces, with no repo views. Every
+item of the [execution plan](#execution-plan) is built: the Workspaces view
+with its actions and log tail, the Host view with `host.get`, the Activity and
+Access views (`packages/dashboard/src/views/host_console/`), and
+`workspace.log` on the root.
 
 ## Outcome
 
@@ -239,6 +239,21 @@ No host path, folder or raw stderr reaches the page except through the log. The
 log has its own permission: `read` on `workspace-log:<name>`
 ([Reading a workspace's log](#reading-a-workspaces-log)).
 
+The log tail follows `workspace.log` for the selected workspace while the panel
+is open and the workspace is listed, asking for the last 200 lines. Choosing
+another workspace cancels the follow and starts one for it. The page keeps the
+newest 1000 lines and 1 Mi characters of messages, and says how many earlier
+lines it no longer keeps, how many lines were not the host's JSON, and when a
+limit on the host cut lines. Each message is shown as text, never as a link,
+with terminal escapes and control characters other than tab and newline
+removed. A caller refused `read` is told the grant it needs. An unavailable log,
+a failed read and a follow that ended `lagged`, `session_ended` or `access` offer
+Follow again, which reads a fresh tail; one ended by `deleted` or
+`owner_changed` does not. A dropped connection remounts the console, which
+follows afresh once it reconnects. The page holds one follow, so it never meets
+the limit of 4 (`host_console_log.ts` in `packages/dashboard/src/client/`
+and `WorkspaceLog.tsx`).
+
 ## Server-side additions
 
 All are small and additive. None of them touch an ungated host.
@@ -374,6 +389,10 @@ started. A workspace already in that state when the action was sent, such as a
 failed one resumed, settles only after a read shows it leave it
 (`settleWatch` in `packages/dashboard/src/client/workspace_actions.ts`). A pushed
 `workspace.watch` stream can come later if polling proves heavy.
+
+The details panel's log follow keeps running while the tab is hidden: a quiet
+log costs nothing, the host ends a follow that falls 4 MiB behind as `lagged`,
+and pausing would lose lines, since a new follow starts from a fresh tail.
 
 ## Why
 
