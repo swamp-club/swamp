@@ -750,9 +750,11 @@ interface SignalSender {
 }
 ```
 
-- It delivers through the same path as a person's signal
-  (`deliverSignalForCaller`, `src/serve/signal_delivery.ts`): the same
-  permission check, the same idempotency handling and the same audit.
+- It delivers through the same function as a person's signal over HTTP or the
+  WebSocket ([S1](./signals.md#s1-swamp-sends-a-signal-itself)):
+  `deliverSignalForCaller` (`src/serve/signal_delivery.ts`), the response audit
+  and the run's continuation. The permission check, idempotency handling and
+  audit are the same.
 - `started` means the signal started a new run (S2 in signals). `accepted`
   means it woke a waiting run. `held` means it was kept for a wait that hasn't
   opened (`acceptEarly`). The outcome is derived from the delivery result as
