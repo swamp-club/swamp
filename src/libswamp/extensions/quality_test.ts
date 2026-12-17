@@ -284,13 +284,13 @@ Deno.test("extensionQuality: fresh run yields packaging → scoring → complete
 
     const score = data.score;
     assertEquals(score.rubricVersion, RUBRIC_VERSION);
-    assertEquals(score.factors.length, 13);
-    assertEquals(score.earnedPoints, 15);
-    assertEquals(score.maxEarnablePoints, 17);
-    assertEquals(score.maxClientEarnablePoints, 15);
+    assertEquals(score.factors.length, 12);
+    assertEquals(score.earnedPoints, 14);
+    assertEquals(score.maxEarnablePoints, 16);
+    assertEquals(score.maxClientEarnablePoints, 14);
     assertEquals(score.provisionalPoints, 2);
     // The registry's formula: the provisional points stay in the divisor.
-    assertEquals(score.percentage, 88);
+    assertEquals(score.percentage, 87);
     assertEquals(score.grade, "B");
     assertEquals(score.ifProvisionalEarned, { percentage: 100, grade: "A" });
     assertEquals(score.allPassed, true);
@@ -785,7 +785,7 @@ Deno.test("extensionQuality: cache hit re-audits dependency trust and folds the 
     assertEquals(trustFactor.status, "missing");
     assertEquals(trustFactor.earnedPoints, 0);
     assertEquals(data.score.allPassed, false);
-    assertEquals(data.score.earnedPoints, 12);
+    assertEquals(data.score.earnedPoints, 11);
   });
 });
 
@@ -1900,49 +1900,52 @@ const UNSCOPED_QUERY_SOURCE = [
   "",
 ].join("\n");
 
-function dataQueryFactor(data: ReturnType<typeof completedData>) {
-  return data.score.factors.find((f) => f.id === "spec-scoped-queries");
-}
-
 function dataQueryWarnings(data: ReturnType<typeof completedData>) {
   return data.findings.reviewRulesResult.warnings.filter((w) =>
     w.ruleId === "unscoped-data-query"
   );
 }
 
-Deno.test("extensionQuality: source with no unscoped data query earns spec-scoped-queries", async () => {
+Deno.test("extensionQuality: source with no unscoped data query does not warn", async () => {
   await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
     const input = makeQualityInput(repoDir, makeManifest());
     const data = completedData(
       await collect(extensionQuality(ctx, makeQualityDeps(cacheRoot), input)),
     );
     assertEquals(dataQueryWarnings(data), []);
-    assertEquals(dataQueryFactor(data)?.status, "earned");
   });
 });
 
-Deno.test("extensionQuality: an unscoped queryData predicate warns at its call and loses spec-scoped-queries without blocking", async () => {
-  await withQualityFixture(
-    UNSCOPED_QUERY_SOURCE,
-    async (repoDir, cacheRoot) => {
-      const input = makeQualityInput(repoDir, makeManifest());
-      const data = completedData(
-        await collect(
-          extensionQuality(ctx, makeQualityDeps(cacheRoot), input),
-        ),
-      );
-      const warnings = dataQueryWarnings(data);
-      assertEquals(warnings.map((w) => [w.file, w.line, w.dimension]), [
-        [join(repoDir, "models", "echo.ts"), 4, "Data access"],
-      ]);
-      assertStringIncludes(warnings[0].message, "specName");
-      assertEquals(dataQueryFactor(data)?.status, "missing");
-      assertEquals(data.gateFailures, []);
-    },
+async function qualityOf(source: string) {
+  let data: ReturnType<typeof completedData> | undefined;
+  let repo = "";
+  await withQualityFixture(source, async (repoDir, cacheRoot) => {
+    const input = makeQualityInput(repoDir, makeManifest());
+    data = completedData(
+      await collect(extensionQuality(ctx, makeQualityDeps(cacheRoot), input)),
+    );
+    repo = repoDir;
+  });
+  return { data: data!, repoDir: repo };
+}
+
+Deno.test("extensionQuality: an unscoped queryData predicate warns at its call without blocking or moving the score", async () => {
+  const { data, repoDir } = await qualityOf(UNSCOPED_QUERY_SOURCE);
+  const warnings = dataQueryWarnings(data);
+  assertEquals(warnings.map((w) => [w.file, w.line, w.dimension]), [
+    [join(repoDir, "models", "echo.ts"), 4, "Data access"],
+  ]);
+  assertStringIncludes(warnings[0].message, "specName");
+  assertEquals(data.gateFailures, []);
+
+  const scoped = await qualityOf(
+    UNSCOPED_QUERY_SOURCE.replace('}"`,', '}" && specName == "run"`,'),
   );
+  assertEquals(dataQueryWarnings(scoped.data), []);
+  assertEquals(scoped.data.score, data.score);
 });
 
-Deno.test("extensionQuality: an accepting comment above the call restores spec-scoped-queries", async () => {
+Deno.test("extensionQuality: an accepting comment above the call silences the warning", async () => {
   const accepted = UNSCOPED_QUERY_SOURCE.replace(
     "  return await context.queryData(",
     "  // swamp-quality-ignore unscoped-data-query: reads every spec on purpose\n" +
@@ -1958,26 +1961,15 @@ Deno.test("extensionQuality: an accepting comment above the call restores spec-s
       data.findings.acceptances.accepted.map((a) => [a.ruleId, a.line]),
       [["unscoped-data-query", 5]],
     );
-    assertEquals(dataQueryFactor(data)?.status, "earned");
   });
 });
 
-Deno.test("extensionQuality: source over the size cap is unchecked, fails spec-scoped-queries and cannot be accepted", async () => {
+Deno.test("extensionQuality: source over the size cap is reported unchecked", async () => {
   await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
     const big = join(repoDir, "big.ts");
     await Deno.writeTextFile(
       big,
       "export const big = 1;\n" + "// x\n".repeat(300_000),
-    );
-    await Deno.writeTextFile(
-      join(repoDir, "quality.yaml"),
-      [
-        "version: 1",
-        "accept:",
-        "  - rule: unscoped-data-query",
-        "    reason: every finding",
-        "",
-      ].join("\n"),
     );
     const manifest = makeManifest({ additionalFiles: ["big.ts"] });
     const input = makeQualityInput(repoDir, manifest, {
@@ -1991,6 +1983,5 @@ Deno.test("extensionQuality: source over the size cap is unchecked, fails spec-s
     assertEquals(warnings.length, 1);
     assertEquals(warnings[0].file, "(extension)");
     assertStringIncludes(warnings[0].message, "files/big.ts");
-    assertEquals(dataQueryFactor(data)?.status, "missing");
   });
 });

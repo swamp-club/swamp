@@ -29,7 +29,6 @@
  * - `./documentation` — module docs and documented exports, read from source
  * - `./licensing` — SPDX expressions and the manifest license policy
  * - `./secret-docs` — documentation that handles a secret in plaintext
- * - `./data-queries` — `queryData` predicates that do not name their spec
  * - `./dependency-audit` — the `npm:` and `jsr:` dependency trust audit
  * - `./source` — reading import specifiers without parsing
  * - `./vectors/*.json` — shared test vectors every consumer runs

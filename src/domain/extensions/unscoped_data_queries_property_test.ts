@@ -19,7 +19,7 @@
 
 import { assertEquals } from "@std/assert";
 import fc from "fast-check";
-import { detectUnscopedDataQueries } from "./detector.ts";
+import { detectUnscopedDataQueries } from "./unscoped_data_queries.ts";
 
 const word = fc.stringMatching(/^[a-z][a-z0-9-]{0,12}$/);
 const space = fc.constantFrom("", " ", "  ");

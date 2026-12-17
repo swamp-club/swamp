@@ -316,7 +316,7 @@ const UNSCOPED_QUERY_MODEL = [
   "",
 ].join("\n");
 
-Deno.test("quality and push agree: an unscoped queryData predicate is the same warning, and costs spec-scoped-queries", async () => {
+Deno.test("quality and push agree: an unscoped queryData predicate is the same warning", async () => {
   await withExtension({ model: UNSCOPED_QUERY_MODEL }, async (fixture) => {
     const pushed = await extensionPushPrepare(
       ctx,
@@ -335,15 +335,10 @@ Deno.test("quality and push agree: an unscoped queryData predicate is the same w
     ]);
     assertEquals(qualityUnscoped, pushUnscoped);
     assertEquals(quality.gateFailures, []);
-    assertEquals(
-      quality.score.factors.find((f) => f.id === "spec-scoped-queries")
-        ?.status,
-      "missing",
-    );
   });
 });
 
-Deno.test("quality and push agree: an accepted unscoped queryData predicate warns in neither, and earns spec-scoped-queries", async () => {
+Deno.test("quality and push agree: an accepted unscoped queryData predicate warns in neither", async () => {
   const model = UNSCOPED_QUERY_MODEL.replace(
     "    return await context.queryData(",
     "    // swamp-quality-ignore unscoped-data-query: reads every spec on purpose\n" +
@@ -367,11 +362,6 @@ Deno.test("quality and push agree: an accepted unscoped queryData predicate warn
         [],
       );
     }
-    assertEquals(
-      quality.score.factors.find((f) => f.id === "spec-scoped-queries")
-        ?.status,
-      "earned",
-    );
   });
 });
 

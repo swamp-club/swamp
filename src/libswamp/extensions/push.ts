@@ -631,7 +631,7 @@ import {
   MAX_DATA_QUERY_FILES,
   MAX_SCANNED_DATA_QUERY_FINDINGS,
   UNSCOPED_DATA_QUERY_RULE,
-} from "@swamp-club/extension-scoring/data-queries";
+} from "../../domain/extensions/unscoped_data_queries.ts";
 import { isAuditedCodeFile } from "@swamp-club/extension-scoring/dependency-audit";
 import { parseExtensionModule } from "@swamp-club/extension-scoring/source";
 import { declaresExport } from "../../domain/extensions/export_declaration.ts";
@@ -2069,11 +2069,7 @@ async function archiveListing(
   return { authorOf, listing };
 }
 
-/**
- * symlinks are never read. Source a cap leaves unscanned is reported as one
- * finding no acceptance can cover, since the registry fails the factor while
- * any is unchecked.
- */
+// symlinks are never read; source a cap leaves unscanned is one finding
 async function unscopedDataQueries(
   input: ExtensionPushPrepareInput,
   files: string[],
@@ -2111,14 +2107,12 @@ async function unscopedDataQueries(
       file: "(extension)",
       message: capped
         ? `Source not fully checked for unscoped data queries: the scan ` +
-          `stops after ${MAX_SCANNED_DATA_QUERY_FINDINGS} findings, and the ` +
-          "registry scores unchecked source as unscoped."
+          `stops after ${MAX_SCANNED_DATA_QUERY_FINDINGS} findings.`
         : `Source not checked for unscoped data queries: ${
           unread.slice(0, 3).join(", ")
         }${unread.length > 3 ? ` and ${unread.length - 3} more` : ""}. ` +
           `Files over ${MAX_DATA_QUERY_FILE_BYTES / (1024 * 1024)} MiB, or ` +
-          `past ${MAX_DATA_QUERY_FILES} files, are not read, and the ` +
-          "registry scores unchecked source as unscoped.",
+          `past ${MAX_DATA_QUERY_FILES} files, are not read.`,
       remediation: capped
         ? "Scope the flagged queries by specName."
         : "Split or shrink the listed files.",
@@ -2469,10 +2463,9 @@ export async function runQualityFindings(
     [...safetyWarnings, ...reviewRulesResult.warnings],
     directives,
   );
-  // Unread documentation or source is unknown, not accepted: no directive covers it.
+  // Unread documentation is unknown, not accepted: no directive covers it.
   const unread = applied.accepted.filter((a) =>
-    (a.finding.ruleId === SECRET_UNSAFE_DOCS_RULE ||
-      a.finding.ruleId === UNSCOPED_DATA_QUERY_RULE) &&
+    a.finding.ruleId === SECRET_UNSAFE_DOCS_RULE &&
     a.finding.file === "(extension)"
   );
   if (unread.length > 0) {

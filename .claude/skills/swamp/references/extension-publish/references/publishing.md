@@ -912,8 +912,9 @@ to use `swamp vault put <vault> <key>` (it prompts) and
 `unscoped-data-query` flags a `queryData` call whose string or template literal
 predicate picks records by `modelType` and `name` without `specName`; it returns
 another spec's records once a second spec of the type writes the same data name.
-Each unaccepted finding costs the `spec-scoped-queries` rubric point. Add
-`specName == "<spec>"` to the predicate.
+It warns without moving the score, and push shows it without asking to continue.
+Add `specName == "<spec>"` to the predicate, or accept the call if it means to
+read every spec.
 
 The review rules (`credentials-sensitive-field`, `schema-strictness`,
 `testing-completeness`), the extension-scoped `bare-specifiers` and

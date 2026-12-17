@@ -250,8 +250,7 @@ Key factors: README in `additionalFiles:`, an SPDX `license:` and a LICENSE file
 (exact pins or a lock, nothing deprecated, vulnerable or unaudited, no URL, git
 or local package.json code), and `secret-safe-docs`: README, manifest
 description and describe strings keep secrets in a vault
-(`${{ vault.get(<vault>, <key>) }}`), and `spec-scoped-queries`: a `queryData`
-predicate on `modelType` and `name` also says `specName == "<spec>"`.
+(`${{ vault.get(<vault>, <key>) }}`).
 
 Run `swamp extension quality manifest.yaml --json` for a local self-check; it
 measures documentation from the archive's own source, as the registry does.

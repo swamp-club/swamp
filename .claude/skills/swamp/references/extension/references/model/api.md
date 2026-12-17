@@ -472,8 +472,7 @@ const subnets = await context.queryData!(
   `specName == "<spec>"` each name's newest version of that spec.
 - A predicate on `modelType` and `name` should also say `specName == "<spec>"`:
   without it, a second spec of the type writing the same name leaks into the
-  result, and `swamp extension quality` warns (`unscoped-data-query`, costs the
-  `spec-scoped-queries` point).
+  result, and `swamp extension quality` warns (`unscoped-data-query`).
 - Without `select` it returns `DataRecord[]`; with `select` it returns the
   projected values.
 
