@@ -477,15 +477,17 @@ export async function modelAppend(
       }
       delete next.records[key];
       if (spec.versioned) {
-        const live = next.live[spec.name] ?? [];
-        if (live.includes(spec.version)) {
-          next.removed[spec.name] = [
-            ...(next.removed[spec.name] ?? []),
-            spec.version,
-          ];
+        // a removal counts whether or not the version was ever recorded
+        const removed = next.removed[spec.name] ?? [];
+        if (!removed.includes(spec.version)) {
+          next.removed[spec.name] = [...removed, spec.version];
         }
-        next.live[spec.name] = live.filter((v) =>
+        next.live[spec.name] = (next.live[spec.name] ?? []).filter((v) =>
           v !== spec.version
+        );
+        next.highWater[spec.name] = Math.max(
+          next.highWater[spec.name] ?? 0,
+          spec.version,
         );
       }
     } else if (spec.kind === "data-version") {

@@ -32,7 +32,11 @@ import {
   V3StorageUnreachableError,
   WriterFencedError,
 } from "../domain/datastore_v3/writer_lease.ts";
-import { modelPartition } from "../domain/datastore_v3/v3_test_helpers.ts";
+import {
+  dataKey,
+  modelPartition,
+} from "../domain/datastore_v3/v3_test_helpers.ts";
+import { CommitRejectedError } from "../domain/datastore_v3/partition.ts";
 import {
   ChunksMissingError,
   PreconditionConflictError,
@@ -189,6 +193,20 @@ Deno.test("datastoreErrorResponse: conflicts are 409s a client can act on", asyn
     409,
     "chunk_missing",
   ]);
+});
+
+Deno.test("datastoreErrorResponse: a commit refusal names the record it was refused for, when it has one (swamp-club#5940)", async () => {
+  const keyed = await reply(
+    new CommitRejectedError("version-reused", "removed", dataKey("vpc", 2)),
+  );
+  assertEquals(keyed.status, 409);
+  assertEquals(keyed.body, {
+    code: "commit_version-reused",
+    message: "removed",
+    key: dataKey("vpc", 2).toString(),
+  });
+  const bare = await reply(new CommitRejectedError("stale-fence", "stale"));
+  assertEquals(bare.body, { code: "commit_stale-fence", message: "stale" });
 });
 
 Deno.test("datastoreErrorResponse: the writer's errors keep the codes serve's other replies use", async () => {

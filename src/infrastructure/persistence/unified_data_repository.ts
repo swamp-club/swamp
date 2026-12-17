@@ -2902,8 +2902,8 @@ export class FileSystemUnifiedDataRepository implements UnifiedDataRepository {
         logger
           .warn`Failed to rollback version ${receipt.dataName} v${receipt.version}: ${error}`;
       }
-      // an unpromoted version was never staged, so its tombstones are harmless
-      // and keep v3 right should a rollback follow a promotion
+      // an unpromoted version was never staged, so its tombstones only retire its
+      // number, and keep v3 right should a rollback follow a promotion
       if (rolledBack) {
         try {
           await this.stageRemovedVersion(

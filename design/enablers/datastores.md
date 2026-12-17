@@ -2566,11 +2566,12 @@ model"), all dormant. The opt-in is a later issue.
 - **Fence**: a lease's monotonic number. A writer whose fence is stale loses.
 - **txnId**: the id a commit's group keeps from when it forms: its commit
   outbox entry's key. A retry carries the same one, so the commit lands once.
-- **High-water mark**: the greatest version a data name ever had. It never
-  decreases, and it is the floor for new versions: a v3 write allocates above
-  it (swamp-club#3532).
-- **Removed versions**: the versions a data name recorded and then removed,
-  kept per name as merged ranges. None is ever recorded again.
+- **High-water mark**: the greatest version a data name ever recorded or
+  removed. It never decreases, and it is the floor for new versions: a v3 write
+  allocates above it (swamp-club#3532).
+- **Removed versions**: the versions a versioned `data.delete` or `data.gc`
+  tombstone removed, recorded or not, kept per name as merged ranges. None is
+  ever recorded again (swamp-club#5940).
 - **File access**: what a put records about its file besides the bytes
   (swamp-club#3693): `executable`, `private` or `private-executable`, absent
   for a plain file. See "What a materialised file keeps".
@@ -2649,22 +2650,27 @@ It is synchronous, and a refused commit leaves the partition unchanged:
   - A `data-version` op's version must not be live for its name, or the
     commit is refused with `version-live`: two writers claiming the same
     live version are refused.
-  - Nor may it be a version the name recorded and then removed, or the
-    commit is refused with `version-reused`, so one version number never
-    names two contents, even on a clone that pulled the old one. A versioned
-    `data.delete` or `data.gc` tombstone of a live version adds it to the
-    name's removed versions, which snapshots keep (as `removed` ranges, absent
-    when none, so older snapshots still restore). The field came with
+  - Nor may it be a version a versioned `data.delete` or `data.gc` tombstone
+    removed, or the commit is refused with `version-reused`, so one version
+    number never names two contents, even on a clone that pulled the old one.
+    Such a tombstone adds its version to the name's removed versions and
+    raises the name's high-water mark to it whether or not the version was
+    ever recorded, so a commit staged before another writer removed the
+    version cannot record it after (swamp-club#5940). Snapshots keep the
+    removed versions (as `removed` ranges, absent when none, so older
+    snapshots still restore); a snapshot written before swamp-club#5940
+    holds no mark for a removal of a version never recorded. The field came with
     `commits.db` schema 6: a swamp at schema 5 would reject it as unknown
     and call the store corrupt, so it refuses the store as newer instead
     (`datastore_v3_schema_newer`). Every checkout of a v3 datastore upgrades
     together.
   - Versions may still arrive out of order: parallel writers of one name,
     and a deferred version promoted after a higher one committed, record a
-    version below the high-water mark that was never recorded.
-  - A rebuild replays stored commits without the `version-reused` check: a
-    store written before it may hold a reused version, and its commits were
-    accepted under the rules of their time. Every other rule still applies.
+    version below the high-water mark that was never recorded or removed.
+  - A rebuild, and a serve follower applying its leader's commits, replay them
+    without the `version-reused` check: a store written before it may hold a
+    reused version, and its commits were accepted under the rules of their time.
+    Every other rule still applies.
   - The one exception is an append: a `data-version` op may re-record a live
     version when a `data.append` put for that name and version comes earlier
     in the same commit. Each such put lets one op through, so a save of a
@@ -3465,10 +3471,25 @@ repository may rewrite or remove a file it staged
 as a stream, provided it stages the change that does so; until then the file
 must stay readable and unchanged. Another unit's removal is not seen by these
 checks. A stream put of a data version's `raw` whose file is gone is dropped
-with the rest of that version (its `metadata.yaml` put and `data-version` op)
-when the commit log shows another writer's tombstone as the key's last change
-since the unit opened; any other missing file still fails the commit
-(swamp-club#5874). `stage(StagedChange)`, the
+with the rest of that version (its `metadata.yaml` put, `data-version` op and a
+`latest` put naming it) when the commit log shows another writer's tombstone as
+the key's last change since the unit opened; any other missing file still fails
+the commit (swamp-club#5874). A commit the partition refuses with
+`version-reused` names the refused version's `metadata.yaml` key. The unit then
+checks every version the commit records in one pass, after a serve-mode
+checkout catches the partition up, and leaves out the same way each one whose
+`raw` and `metadata.yaml` were tombstoned since the unit opened and never put
+(below the partition's compaction point the compacted base answers: a version
+live there was recorded) and whose `raw` this checkout no longer holds. The
+rest of the commit is appended again at the new head, so a version another
+writer removed before the unit recorded it is never recorded and the unit's
+other work still lands (swamp-club#5940). Otherwise the refusal stands: a
+recorded version whose number the unit reused off a stale copy, a number
+another checkout or a rollback retired for its own version while this
+checkout's files remain, a refusal with no key or naming a version the commit
+does not hold, and any commit with a `data.rename` intent, whose versions land
+together or not at all.
+`stage(StagedChange)`, the
 path-only form, is refused with `PathOnlyChangeRefusedError`: there is no
 path-to-op guessing. Changes are checked where they are staged (the
 partition matches the intent, a pending put's key and `expect` build a valid
