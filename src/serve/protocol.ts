@@ -427,6 +427,7 @@ export interface AuditQueryPayload {
   outcome?: string;
   resource?: string;
   limit?: number;
+  /** with newest, the page before this event; without, the page after it */
   cursor?: string;
   newest?: boolean;
 }

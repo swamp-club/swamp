@@ -90,9 +90,10 @@ its view, so the sidebar never links to one that is not built:
    `workspace.list` and `workspace.get` are left out: the console reads the
    list every 5 s and each workspace's switcher every 30 s, so they would bury
    everything else. A terminal's attached start makes no root request, so it
-   does not appear here. The view reads when it opens and on Refresh, pages
-   with the cursor, and stops at 2000 events; `audit.query` pages oldest first,
-   so past that the view keeps the earliest and says how many the window holds.
+   does not appear here. The view reads when it opens and on Refresh, asks
+   `audit.query` for `newest` pages and follows their cursor back from the end
+   of the window, and stops at 2000 events, so past that the view keeps the
+   newest and says how many the window holds.
 3. **Access**, at `/dashboard/access`. The root's grants on the `workspace`
    resource kind, read with `access.grant.list` and grouped by pattern:
    `workspace:*`, then prefixes, then single workspaces. Above them, Root

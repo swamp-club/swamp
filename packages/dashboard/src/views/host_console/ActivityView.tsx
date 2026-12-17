@@ -59,7 +59,7 @@ function Feed({ activity }: { activity: ConsoleActivity }) {
     return (
       <EmptyState title="No workspace changes or sign-ins in the part of the last 24 hours the root read">
         The root's audit log holds more events than it reads for one request, so
-        later changes may not be shown.
+        earlier changes may not be shown.
       </EmptyState>
     );
   }
@@ -76,13 +76,13 @@ function Feed({ activity }: { activity: ConsoleActivity }) {
       {activity.truncated
         ? (
           <p className="host-console-note">
-            Showing the earliest {formatCount(activity.events.length)}{" "}
+            Showing the newest {formatCount(activity.events.length)}{" "}
             events; this window holds more.
           </p>
         )
         : activity.total > activity.events.length && (
           <p className="host-console-note">
-            Showing the earliest {formatCount(activity.events.length)} of{" "}
+            Showing the newest {formatCount(activity.events.length)} of{" "}
             {formatCount(activity.total)} events in this window.
           </p>
         )}

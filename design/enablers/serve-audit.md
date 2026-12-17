@@ -302,8 +302,12 @@ Every `audit.*` request needs `admin` on `access:audit`, except
   `action` is; the host console's Activity view selects with it. Pages run
   oldest first, and `cursor` continues from the last event of the previous
   page. With `newest`, the reply is the newest events of the window, still
-  oldest first, with no cursor; `newest` and `cursor` cannot be combined. The
-  dashboard's Activity history asks for `newest`. Without `since`, the window
+  oldest first, and its `cursor`, set while older events remain, is the
+  oldest event of the page; `newest` with that cursor returns the events just
+  before it, so a reader pages back from the end of the window and new events
+  do not move the pages it has yet to read. The dashboard's Activity history
+  asks for `newest` and reads one page; the host console's Activity view
+  pages back. Without `since`, the window
   starts at midnight UTC of the previous day. A query keeps at most 50,000
   matching events, the oldest in the window, or with `newest` the newest,
   applying the filters as it reads, so events it leaves out do not use up that

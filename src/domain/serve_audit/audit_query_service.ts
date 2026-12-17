@@ -33,7 +33,6 @@ const MAX_LOADED_EVENTS = 50_000;
 // a query stops at the first date boundary past this, so a narrow filter over a wide window stays bounded
 const MAX_SCANNED_EVENTS = 10 * MAX_LOADED_EVENTS;
 const HMAC_HEX_PATTERN = /^[0-9a-f]{64}$/;
-export const NEWEST_WITH_CURSOR = "cursor cannot be combined with newest";
 
 export interface AuditQueryFilters {
   readonly since?: string;
@@ -258,10 +257,6 @@ export class AuditQueryService {
         `Date range too wide: ${dates.length} days exceeds maximum of ${MAX_DATE_RANGE_DAYS}`,
       );
     }
-    // the cursor pages forward from the oldest end, so it has no meaning on the newest page
-    if (filters.newest && filters.cursor) {
-      throw new Error(NEWEST_WITH_CURSOR);
-    }
     const matching = canonicalFilters(filters);
     const { events: filtered, truncated } = await loadEvents(
       this.#store,
@@ -274,10 +269,24 @@ export class AuditQueryService {
     const maxLimit = filters.export ? MAX_LOADED_EVENTS : MAX_QUERY_LIMIT;
     const limit = Math.min(filters.limit ?? 100, maxLimit);
 
+    // with newest the cursor pages back toward older events, so pages stay anchored as new events arrive
     if (filters.newest) {
+      let end = filtered.length;
+      if (filters.cursor) {
+        end = filtered.findIndex((e) => e.id === filters.cursor);
+        if (end === -1) {
+          return {
+            events: [],
+            cursor: undefined,
+            total: filtered.length,
+            ...cut,
+          };
+        }
+      }
+      const start = Math.max(end - limit, 0);
       return {
-        events: filtered.slice(Math.max(filtered.length - limit, 0)),
-        cursor: undefined,
+        events: filtered.slice(start, end),
+        cursor: start > 0 ? filtered[start].id : undefined,
         total: filtered.length,
         ...cut,
       };

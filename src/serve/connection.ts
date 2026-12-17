@@ -93,10 +93,7 @@ import { ScheduleCatchUpSchema } from "../domain/workflows/schedule_catch_up.ts"
 import { ScheduleTimeZoneSchema } from "../domain/workflows/schedule_time_zone.ts";
 import { normalizeWaitId } from "../domain/workflows/signal_wait_records.ts";
 import { withSyncGate } from "./sync_gate.ts";
-import {
-  AuditQueryService,
-  NEWEST_WITH_CURSOR,
-} from "../domain/serve_audit/audit_query_service.ts";
+import { AuditQueryService } from "../domain/serve_audit/audit_query_service.ts";
 import { MemberName } from "../domain/serve/member_name.ts";
 import {
   generateHmacKeyBytes,
@@ -690,10 +687,7 @@ const AuditQueryRequestSchema = z.object({
     limit: z.number().int().min(1).max(1000).optional(),
     cursor: z.string().optional(),
     newest: z.boolean().optional(),
-  }).refine(
-    (p) => !(p.newest && p.cursor),
-    NEWEST_WITH_CURSOR,
-  ),
+  }),
 });
 
 const AuditVerifyRequestSchema = z.object({
