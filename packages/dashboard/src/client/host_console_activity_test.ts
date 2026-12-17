@@ -134,6 +134,16 @@ Deno.test("readConsoleActivity: stops at the cap, keeping the earliest events, a
   assertEquals(activity.total, all.length);
 });
 
+Deno.test("readConsoleActivity: a page with a cursor but nothing it can read ends the read", async () => {
+  let calls = 0;
+  const activity = await readConsoleActivity(() => {
+    calls++;
+    return Promise.resolve({ events: [{ id: 1 }], cursor: "c1", total: 1 });
+  }, NOW);
+  assertEquals(calls, 1);
+  assertEquals(activity.events, []);
+});
+
 Deno.test("readConsoleActivity: a refused read rejects, for the view to say why", async () => {
   await assertRejects(() =>
     readConsoleActivity(() => Promise.reject(new Error("forbidden")), NOW)

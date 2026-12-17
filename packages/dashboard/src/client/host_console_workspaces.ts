@@ -146,10 +146,7 @@ export function parseConsoleViews(payload: unknown): ConsoleViews {
   return { activity: activity === true, access: access === true };
 }
 
-/**
- * null until a list has been read; a root that was never read opens neither
- * view, and a failed read keeps the last answer
- */
+/** null while the first read is out; a failed read keeps the last answer, or opens neither view */
 export function consoleViewsOf(
   read: { readonly kind: "loading" } | {
     readonly kind: "read";

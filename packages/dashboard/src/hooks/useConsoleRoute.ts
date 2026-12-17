@@ -44,11 +44,7 @@ function here(): Place {
   return { pathname: location.pathname, rest: location.search + location.hash };
 }
 
-/**
- * The console's place in history: back and forward move between the table and a selection.
- * views is null until the root has said which views the caller may open; the
- * route follows each new answer without a history entry.
- */
+/** The console's place in history; the route follows each new answer about views without a history entry. */
 export function useConsoleRoute(views: ConsoleViews | null): ConsoleRouter {
   const [place, setPlace] = useState(here);
 

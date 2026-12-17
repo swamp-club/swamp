@@ -37,7 +37,7 @@ export interface ConsoleGrantGroup {
 }
 
 export interface ConsoleAccess {
-  /** grants of admin on access:*, which pass every workspace check */
+  /** allow and deny grants of admin on access:* */
   readonly rootAdmins: readonly ConsoleGrant[];
   /** workspace:* first, then prefixes, then single workspaces, each by name */
   readonly workspaces: readonly ConsoleGrantGroup[];

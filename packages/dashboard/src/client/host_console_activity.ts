@@ -91,10 +91,7 @@ export function parseActivityPage(payload: unknown): Page {
   };
 }
 
-/**
- * Reads the root's workspace requests and sign-ins of the last 24 hours.
- * audit.query pages oldest first, so past the cap the oldest events are kept.
- */
+/** audit.query pages oldest first, so past the cap the oldest events are kept */
 export async function readConsoleActivity(
   request: Request,
   now: number,
@@ -115,6 +112,8 @@ export async function readConsoleActivity(
     for (const event of page.events) events.push(event);
     total = page.total ?? events.length;
     cursor = page.cursor;
+    // a page with nothing readable would ask for the same cursor again
+    if (page.events.length === 0) break;
   } while (cursor !== undefined && events.length < ACTIVITY_EVENT_CAP);
   const kept = events.slice(0, ACTIVITY_EVENT_CAP);
   return {

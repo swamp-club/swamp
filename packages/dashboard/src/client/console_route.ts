@@ -97,8 +97,7 @@ export function consoleRoute(
   if (segments[0] === HOST_SEGMENT && segments.length === 1) {
     return { kind: "host" };
   }
-  // activity is also a repo view: a caller the root has not allowed the
-  // console's Activity keeps the panel that links into each workspace
+  // activity is also a repo view, so a caller refused the console's keeps the panel
   if (segments.length === 1 && segments[0] === ACTIVITY_SEGMENT) {
     if (views === null) return { kind: "pending" };
     if (views.activity) return { kind: "activity" };

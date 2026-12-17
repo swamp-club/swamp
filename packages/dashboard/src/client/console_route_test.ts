@@ -169,7 +169,6 @@ Deno.test("consoleRoute: /dashboard/activity is the console's Activity for a cal
     title: "Activity",
     rest: "/activity?c=auth",
   });
-  // the default, for a caller with no answer to go by, is the panel as before
   assertEquals(consoleRoute("/dashboard/activity").kind, "repoView");
 });
 
