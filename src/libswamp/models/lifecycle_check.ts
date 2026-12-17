@@ -21,24 +21,8 @@ import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
 import type { DefinitionRepository } from "../../domain/definitions/repositories.ts";
 import type { DefinitionId } from "../../domain/definitions/definition.ts";
 import { UserError } from "../../domain/errors.ts";
-import { vaultlessRefusingEvaluate } from "../../domain/expressions/expression_evaluation_service.ts";
-import {
-  decideTransition,
-  isInvalidLifecycle,
-  LIFECYCLE_ERROR_CODES,
-  lifecycleRefusal,
-  lifecycleTypeDefinition,
-  requiresRefusal,
-  resolveLifecycle,
-} from "../../domain/models/lifecycle.ts";
-import {
-  adoptRefusal,
-  adoptState,
-} from "../../domain/models/lifecycle_adopt.ts";
-import { evaluateRequires } from "../../domain/models/lifecycle_requires.ts";
-import { readLifecycleRecord } from "../../domain/models/lifecycle_store.ts";
-import { lifecycleRequiresInputs } from "../../domain/models/method_execution_service.ts";
-import { inferMethodKind } from "../../domain/models/model.ts";
+import { lifecycleTypeDefinition } from "../../domain/models/lifecycle.ts";
+import { decideLifecycleGate } from "../../domain/models/method_execution_service.ts";
 import type { ModelType } from "../../domain/models/model_type.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
 import type { LibSwampContext } from "../context.ts";
@@ -126,171 +110,22 @@ export async function* modelLifecycleCheck(
         };
         return;
       }
-      const resolved = resolveLifecycle(modelDef, definition);
-      if (!resolved) {
-        yield {
-          kind: "error",
-          error: {
-            code: "lifecycle_absent",
-            message:
-              `"${definition.name}" has no lifecycle, so every method may run.`,
-          },
-        };
-        return;
-      }
       const base = {
         modelId: definition.id,
         modelName: definition.name,
         modelType: type.normalized,
         method: input.method,
       };
-      if (isInvalidLifecycle(resolved)) {
-        yield {
-          kind: "completed",
-          data: {
-            ...base,
-            state: null,
-            allowed: false,
-            code: LIFECYCLE_ERROR_CODES.lifecycleInvalid,
-            message: resolved.invalid,
-          },
-        };
-        return;
-      }
-      const key = { repo: deps.dataRepo, type, modelId: definition.id };
-      const stored = await readLifecycleRecord(key);
-      if (stored.kind === "unreadable") {
-        yield {
-          kind: "completed",
-          data: {
-            ...base,
-            state: null,
-            allowed: false,
-            code: LIFECYCLE_ERROR_CODES.lifecycleInvalid,
-            message:
-              `The lifecycle record of "${definition.name}" cannot be read.`,
-          },
-        };
-        return;
-      }
-      const record = stored.kind === "read" ? stored.value : undefined;
-      const adoption = record === undefined
-        ? await adoptState(resolved.lifecycle, {
-          repo: deps.dataRepo,
-          type,
-          behavior: { id: definition.id, name: definition.name },
-          resources: modelDef.resources,
-        })
-        : undefined;
-      if (adoption?.kind === "invalid") {
-        const refused = adoptRefusal(
-          { behavior: definition.name, method: input.method },
-          adoption.reason,
-        );
-        yield {
-          kind: "completed",
-          data: {
-            ...base,
-            state: null,
-            allowed: false,
-            ...(refused.code ? { code: refused.code } : {}),
-            message: refused.message,
-          },
-        };
-        return;
-      }
-      const adopted = adoption?.kind === "adopted" ? adoption.state : undefined;
-      const state = record?.state ?? adopted ?? resolved.lifecycle.initial;
-      const subject = { behavior: definition.name, method: input.method };
-      const decision = decideTransition({
-        resolved,
-        record,
-        ...(adopted !== undefined ? { adopted } : {}),
-        method: input.method,
-        kind: inferMethodKind(input.method, method),
-      });
-      const refusal = lifecycleRefusal(decision, subject);
-      if (refusal || decision.outcome !== "allowed") {
-        yield {
-          kind: "completed",
-          data: {
-            ...base,
-            state,
-            allowed: false,
-            code: refusal?.code ?? decision.outcome,
-            message: refusal?.message ?? decision.outcome,
-          },
-        };
-        return;
-      }
-      const requires =
-        Object.hasOwn(resolved.lifecycle.transitions, input.method)
-          ? resolved.lifecycle.transitions[input.method].requires
-          : undefined;
-      const moves = {
-        ...(decision.to === undefined ? {} : { to: decision.to }),
-        ...(decision.limited ? { limited: true as const } : {}),
-      };
-      if (requires === undefined) {
-        yield {
-          kind: "completed",
-          data: { ...base, state, allowed: true, ...moves },
-        };
-        return;
-      }
-      if (decision.from === undefined || decision.limited) {
-        yield {
-          kind: "completed",
-          data: {
-            ...base,
-            state,
-            allowed: true,
-            ...moves,
-            condition: { when: requires.when, result: "skipped" },
-          },
-        };
-        return;
-      }
+      let outcome;
       try {
-        const outcome = await evaluateRequires(
-          requires,
-          lifecycleRequiresInputs({
-            definition,
-            modelDef,
-            method,
-            methodName: input.method,
-            dataRepository: deps.dataRepo,
-            modelType: type,
-            record,
-            state,
-          }),
-          vaultlessRefusingEvaluate(),
-        );
-        if (outcome.kind === "met") {
-          yield {
-            kind: "completed",
-            data: {
-              ...base,
-              state,
-              allowed: true,
-              ...moves,
-              condition: { when: requires.when, result: "met" },
-            },
-          };
-          return;
-        }
-        const refused = requiresRefusal(outcome, subject);
-        yield {
-          kind: "completed",
-          data: {
-            ...base,
-            state,
-            allowed: false,
-            code: refused.code,
-            message: refused.message,
-            condition: { when: requires.when, result: outcome.kind },
-          },
-        };
+        outcome = await decideLifecycleGate({
+          definition,
+          modelDef,
+          method,
+          methodName: input.method,
+          dataRepository: deps.dataRepo,
+          modelType: type,
+        });
       } catch (error) {
         if (!(error instanceof UserError)) throw error;
         yield {
@@ -300,6 +135,52 @@ export async function* modelLifecycleCheck(
             message: error.message,
           },
         };
+        return;
+      }
+      switch (outcome.kind) {
+        case "ungated":
+          yield {
+            kind: "error",
+            error: {
+              code: "lifecycle_absent",
+              message:
+                `"${definition.name}" has no lifecycle, so every method may run.`,
+            },
+          };
+          return;
+        case "read_only":
+          yield {
+            kind: "completed",
+            data: { ...base, state: outcome.state ?? null, allowed: true },
+          };
+          return;
+        case "refused":
+          yield {
+            kind: "completed",
+            data: {
+              ...base,
+              state: outcome.state ?? null,
+              allowed: false,
+              ...(outcome.error.code ? { code: outcome.error.code } : {}),
+              message: outcome.error.message,
+              ...(outcome.condition ? { condition: outcome.condition } : {}),
+            },
+          };
+          return;
+        case "allowed":
+          yield {
+            kind: "completed",
+            data: {
+              ...base,
+              state: outcome.state,
+              allowed: true,
+              ...(outcome.decision.to === undefined
+                ? {}
+                : { to: outcome.decision.to }),
+              ...(outcome.decision.limited ? { limited: true as const } : {}),
+              ...(outcome.condition ? { condition: outcome.condition } : {}),
+            },
+          };
       }
     })(),
   );

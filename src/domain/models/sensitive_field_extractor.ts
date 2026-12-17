@@ -286,6 +286,13 @@ export function findSensitiveArgumentValues(
 }
 
 /** whether an argument of this name may be, or hold, a sensitive field */
+export function isSensitiveArgument(
+  schema: z.ZodTypeAny,
+  name: string,
+): boolean {
+  return keyReachesMetadata(schema, name, isSensitive);
+}
+
 /**
  * a record loses each key that holds anything sensitive; any other shape with
  * a sensitive part, a schema sensitive at its root, or a transform that could
@@ -308,13 +315,6 @@ export function withoutSensitiveArguments(
   return Object.fromEntries(
     Object.entries(value).filter(([key]) => !withheld.has(key)),
   );
-}
-
-export function isSensitiveArgument(
-  schema: z.ZodTypeAny,
-  name: string,
-): boolean {
-  return keyReachesMetadata(schema, name, isSensitive);
 }
 
 export function literalSensitiveGlobalArgsMessage(paths: string[]): string {
