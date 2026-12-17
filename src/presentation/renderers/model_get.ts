@@ -27,6 +27,7 @@ import {
 } from "../../domain/models/lifecycle.ts";
 import type { SwampError } from "../../libswamp/errors.ts";
 import type { Renderer } from "../renderer.ts";
+import { formatLifecycleGraph } from "./type_describe.ts";
 import type { OutputMode } from "../output/output.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
@@ -266,6 +267,16 @@ class LogModelGetRenderer implements Renderer<ModelGetEvent> {
             : []
         ) {
           lines.push(line);
+        }
+        if (data.lifecycle?.graph !== undefined) {
+          for (
+            const line of formatLifecycleGraph(
+              data.lifecycle.graph,
+              "Lifecycle graph:",
+            )
+          ) {
+            lines.push(line);
+          }
         }
 
         writeOutput(lines.join("\n"));

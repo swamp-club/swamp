@@ -133,7 +133,10 @@ lifecycle: {
   `isFinal`, `allowedMethods`, `owner`, `select` (attached), `adopted`, and
   `pendingTransition` for a run in progress or a lost transition. With limits,
   `limits` lists `{ method, times, used, then, resetOn }`, and a used-up
-  method's `allowedMethods` entry shows `then` as its `to`.
+  method's `allowedMethods` entry shows `then` as its `to`. Add
+  `--with-lifecycle-graph` to include `lifecycle.graph`, the applying
+  lifecycle's states, transitions (with any `limit`), timers and triggers as
+  `type describe` shows them.
 - `swamp behavior type describe <type> --json`: the graph, its owner, and
   `attachedLifecycles` when several attach.
 - Expressions: `data.lifecycleState('behavior-name')` is the state, or `null`

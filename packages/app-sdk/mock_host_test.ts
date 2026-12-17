@@ -333,3 +333,48 @@ Deno.test("createMockHost: without clipboard it plays a dashboard that cannot co
   const { session } = await connectApp({}, host.port);
   assertEquals(session.features, []);
 });
+
+Deno.test("createMockHost: an app asks model.get for the lifecycle graph and reads it", async () => {
+  const asked: unknown[] = [];
+  const graph = {
+    owner: "@acme/change",
+    states: ["draft", "approved"],
+    initial: "draft",
+    final: ["approved"],
+    transitions: [{ method: "approve", from: ["draft"], to: "approved" }],
+    methodsWithoutTransition: [],
+    transitionsWithoutMethod: [],
+  };
+  const host = createMockHost({
+    app: { capabilities: ["catalog:read"] },
+    responses: {
+      "model.get": (payload: unknown) => {
+        asked.push(payload);
+        return {
+          data: {
+            lifecycle: {
+              state: "draft",
+              since: null,
+              isFinal: false,
+              allowedMethods: [],
+              graph,
+            },
+          },
+        };
+      },
+    },
+  });
+  const { client } = await connectApp({}, host.port);
+  const reply = await client.request("model.get", {
+    modelIdOrName: "change-1",
+    withLifecycleGraph: true,
+  });
+  assertEquals(asked, [{
+    modelIdOrName: "change-1",
+    withLifecycleGraph: true,
+  }]);
+  const lifecycle = (reply as {
+    data: { lifecycle?: { graph?: { states: string[] } } };
+  }).data.lifecycle;
+  assertEquals(lifecycle?.graph?.states, ["draft", "approved"]);
+});

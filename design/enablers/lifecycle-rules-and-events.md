@@ -789,7 +789,9 @@ graph, and the serve protocol has no way to get it.
 
 **What to add.**
 
-1. **The graph on `behavior get`, behind a flag.**
+1. **The graph on `behavior get`, behind a flag.** Built. The graph is of the
+   lifecycle that applies to the behavior, through `resolvedLifecycleGraph`,
+   which `lifecycleGraph` also calls.
    - Add `--with-lifecycle-graph` to `swamp behavior get`, and
      `withLifecycleGraph?: boolean` to the serve `model.get` payload. Only on
      `get`, not on search or list.

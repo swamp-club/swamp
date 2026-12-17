@@ -129,7 +129,7 @@ function triggerEventText(on: LifecycleGraphTrigger["on"]): string {
     : `${esc(type)} reaching ${esc(to)}`;
 }
 
-function formatLifecycleGraph(
+export function formatLifecycleGraph(
   graph: LifecycleGraph | LifecycleGraphError,
   header: string | null = "Lifecycle:",
 ): string[] {

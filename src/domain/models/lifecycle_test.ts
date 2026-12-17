@@ -33,6 +33,7 @@ import {
   lifecycleSetCommand,
   lifecycleView,
   nextLifecycleCounts,
+  resolvedLifecycleGraph,
   resolveLifecycle,
   unknownLifecycleFields,
   unreadableRecordRefusal,
@@ -1122,5 +1123,19 @@ Deno.test("lifecycleGraph: a transition's limit is shown as declared", () => {
   assertEquals(
     graph.transitions.find((t) => t.method === "retry")?.limit,
     { times: 3, then: "needs_attention", resetOn: ["deployed"] },
+  );
+});
+
+Deno.test("resolvedLifecycleGraph: is the graph lifecycleGraph gives for the same lifecycle", () => {
+  const lifecycle = LifecycleDefinitionSchema.parse({
+    states: ["open", "closed"],
+    final: ["closed"],
+    transitions: { close: { from: ["open"], to: "closed" } },
+  });
+  const type = ModelType.create("@test/resolved-graph");
+  const methods = { close: {}, touch: {} };
+  assertEquals(
+    resolvedLifecycleGraph({ lifecycle, owner: type.normalized }, methods),
+    lifecycleGraph({ type, lifecycle }, methods),
   );
 });

@@ -1989,6 +1989,7 @@ export async function handleModelGet(
       modelGet(libCtx, deps, model.idOrName, {
         byId: model.byId,
         expectedName: model.expectedName,
+        withLifecycleGraph: payload.withLifecycleGraph === true,
         // decided on what was loaded, as a retag can follow the read check
         mayReturnDefinition: (definition, type) =>
           payload.withDefinition === true && mayReadDefinition(

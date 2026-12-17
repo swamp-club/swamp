@@ -607,6 +607,8 @@ export interface ModelGetPayload {
   modelIdOrName: string;
   /** asks for the stored definition, which a caller who may not edit never gets */
   withDefinition?: boolean;
+  /** adds the applying lifecycle's graph to the lifecycle block */
+  withLifecycleGraph?: boolean;
 }
 
 export interface ModelCreatePayload {

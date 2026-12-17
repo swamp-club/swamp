@@ -380,6 +380,14 @@ block costs one read of `_lifecycle` and one of `_lifecycle_intent`, and runs no
 method or check. A behavior without a lifecycle gets no block and no extra
 read, so its output is unchanged.
 
+`behavior get --with-lifecycle-graph` (serve: `withLifecycleGraph` on
+`model.get`) adds `graph` to the block: the applying lifecycle's states,
+`initial`, `final`, transitions, timers and triggers, in the shape `type
+describe` shows, built from the lifecycle this behavior's name and tags select,
+so it never names one that does not apply. It is asked for, never default,
+because `get` output is fed back to `edit`. It reads nothing more than the block
+does.
+
 When the latest intent is unsettled and no record carries its run id, the block
 has a `pendingTransition`: the method, its `from` and `to`, and when it started.
 `behavior get` takes no lock, so this is either a run in progress or a lost
