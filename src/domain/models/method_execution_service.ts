@@ -109,7 +109,7 @@ import {
   resolveLifecycle,
   unreadableRecordRefusal,
 } from "./lifecycle.ts";
-import { parseChainTags } from "./lifecycle_trigger_firing.ts";
+import { trustedRunChain } from "./lifecycle_trigger_firing.ts";
 import {
   type LifecycleSubjectKey,
   readLifecycleIntent,
@@ -1152,7 +1152,10 @@ async function gateLifecycle(
     throw remoteTransitionRefusal(subject);
   }
 
-  const chain = parseChainTags(context.runtimeTags);
+  const chain = trustedRunChain(
+    context.tagOverrides?.initiatedBy,
+    context.runtimeTags,
+  );
   return {
     state,
     run: {

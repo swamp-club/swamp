@@ -26,6 +26,7 @@ import {
   triggerId,
   triggerLabel,
   triggerRunTags,
+  trustedRunChain,
 } from "./lifecycle_trigger_firing.ts";
 
 Deno.test("triggerId: the same declaration gives the same id whatever the order of in, and another declaration another id", () => {
@@ -67,5 +68,27 @@ Deno.test("parseChainTags: reads a chain only when both its id and a positive wh
   assertEquals(parseChainTags(tags("", "3")), undefined);
   for (const depth of ["0", "-1", "1.5", "x", "", "99999999999999999999"]) {
     assertEquals(parseChainTags(tags("b1:v2", depth)), undefined, depth);
+  }
+});
+
+Deno.test("trustedRunChain: only the trigger service's runs may name a chain; anyone else's chain tags are ignored", () => {
+  const tags = {
+    [TRIGGER_CHAIN_TAG]: "b1:v2",
+    [TRIGGER_DEPTH_TAG]: "10",
+  };
+  assertEquals(trustedRunChain("service:lifecycle-trigger", tags), {
+    id: "b1:v2",
+    depth: 10,
+  });
+  for (
+    const initiatedBy of [
+      "user:alice",
+      "ghost",
+      "service:lifecycle-timer",
+      "service:lifecycle-trigger ",
+      undefined,
+    ]
+  ) {
+    assertEquals(trustedRunChain(initiatedBy, tags), undefined, initiatedBy);
   }
 });

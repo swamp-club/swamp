@@ -315,7 +315,10 @@ them as the record's `chain`, so a firing reads its chain from the record
 version that fired, one deeper, and a chain survives a change of leader. A
 record with no chain, written by a person, a timer or an older binary, starts
 one at depth 1. A nested `runModel` run inherits its caller's tags, so a
-transition it records continues the chain. A run past a depth of 10 is refused
+transition it records continues the chain. Only a run started as
+`service:lifecycle-trigger`, and runs nested in it, may carry a chain: the
+chain tags on any other run are ignored, so a caller cannot set a depth that
+stops other behaviors' triggers. A run past a depth of 10 is refused
 with `trigger_chain_too_deep`. This mirrors `MAX_WORKFLOW_NESTING_DEPTH`
 (`src/domain/workflows/nested_run_ref.ts`). A trigger that would fire on one
 behavior at more than 10 distinct depths in one chain is refused with

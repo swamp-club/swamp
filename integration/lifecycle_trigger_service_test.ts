@@ -518,3 +518,35 @@ Deno.test("lifecycle trigger service: a trigger run records its chain, a person'
     assertEquals(JSON.parse(new TextDecoder().decode(depths!)).depths, [1, 3]);
   });
 });
+
+Deno.test("lifecycle trigger service: a person's run carrying forged chain tags records no chain, so its triggers start a chain of their own", async () => {
+  await withTriggeredRepo(async (ctx, type, definition) => {
+    const forged = triggerRunTags(
+      {
+        on: { transition: { to: "active" } },
+        run: "deactivate",
+      },
+      "forged",
+      { id: "someone-elses-chain", depth: 10 },
+    );
+    assertEquals(
+      (await run(ctx, type, definition.id, "activate", {
+        initiatedBy: "user:mallory",
+        runtimeTags: forged,
+      })).kind,
+      "ran",
+    );
+    const read = await readLifecycleRecordVersioned({
+      repo: ctx.repoContext.unifiedDataRepo,
+      type,
+      modelId: definition.id,
+    });
+    assertEquals(read.kind === "read" ? read.value.chain : "unread", undefined);
+    const fired: TriggerFiring[] = [];
+    const service = triggers(ctx, type, [], fired);
+    await service.atLead();
+    assertEquals(fired.map((f) => [f.chainId, f.depth]), [
+      [`${definition.id}:v1`, 1],
+    ]);
+  });
+});

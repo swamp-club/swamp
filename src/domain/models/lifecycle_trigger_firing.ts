@@ -22,6 +22,8 @@ import {
   triggerKey,
 } from "./lifecycle.ts";
 import { TIMER_SKIP_REASONS } from "./lifecycle_timer.ts";
+import { principalToString } from "../access/principal.ts";
+import { LIFECYCLE_TRIGGER_PRINCIPAL } from "../access/service_principal.ts";
 
 /** the trigger a trigger-started run fired for */
 export const TRIGGER_TAG = "swamp.lifecycle.trigger";
@@ -82,6 +84,16 @@ export function triggerRunTags(
     [TRIGGER_DEPTH_TAG]: String(chain.depth),
     [TRIGGER_CHAIN_TAG]: chain.id,
   };
+}
+
+const TRIGGER_INITIATOR = principalToString(LIFECYCLE_TRIGGER_PRINCIPAL);
+
+/** a chain decides refusals, so only the trigger service's own runs and their nested runs may name one */
+export function trustedRunChain(
+  initiatedBy: string | undefined,
+  tags: Record<string, string> | undefined,
+): LifecycleChain | undefined {
+  return initiatedBy === TRIGGER_INITIATOR ? parseChainTags(tags) : undefined;
 }
 
 /** the chain a run's tags name, only when both its id and depth are well formed */
