@@ -262,3 +262,27 @@ interface DroppedLine {
   readonly level: LogLevel;
   readonly message: string;
 }
+
+export type WorkspaceLogOwner =
+  | { readonly kind: "absent" }
+  | { readonly kind: "found"; readonly folder: string }
+  | { readonly kind: "not_a_file" };
+
+/** the folder a workspace's log was written for */
+export async function readWorkspaceLogOwner(
+  stateDir: string,
+  name: string,
+): Promise<WorkspaceLogOwner> {
+  const path = workspaceLogOwnerFile(stateDir, name);
+  try {
+    if (!(await Deno.lstat(path)).isFile) return { kind: "not_a_file" };
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return { kind: "absent" };
+    throw error;
+  }
+  const folder = await readOwner(path);
+  // the host's write empties the file before it fills it
+  return folder === null || folder === ""
+    ? { kind: "absent" }
+    : { kind: "found", folder };
+}

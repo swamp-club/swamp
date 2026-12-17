@@ -1197,11 +1197,13 @@ A resource selector has the form `<kind>:<pattern>`:
 | `access`   | Grant and group management, and the records the control plane stores as behavior data (see [Control-plane records](#control-plane-records)) |
 | `vault`    | `vault.*` requests, and vault operations during serve runs (see [Vaults](#vaults))                                                          |
 | `workspace` | The `workspace.*` requests on a host's root (see [serve workspaces](../surfaces/serve-workspaces.md#lifecycle))                             |
+| `workspace-log` | `workspace.log` on a host console's root, with `read` (see [host console](../surfaces/host-console.md#reading-a-workspaces-log))       |
 
-A `workspace` pattern is a workspace name, a prefix of one ending in `*`, or `*`;
-anything no workspace could be named is refused when the grant is written.
-Upgrade every node before writing a `workspace` grant: an older node refuses it as
-an unknown kind.
+A `workspace` or `workspace-log` pattern is a workspace name, a prefix of one
+ending in `*`, or `*`; anything no workspace could be named is refused when the
+grant is written. Upgrade every node before writing either grant: an older node
+refuses it as an unknown kind. A `workspace` grant never reaches a log, whatever
+its actions, since the log carries the child's stderr.
 
 Patterns support a trailing `*` wildcard:
 
@@ -1757,6 +1759,7 @@ resource kind:
 | `access`      | `name`                                                       |
 | `vault`       | `name`, `key`                                                |
 | `workspace`   | `name`                                                       |
+| `workspace-log` | `name`                                                     |
 
 Every kind can also use `client`, `principal.sub`, `principal.groups` and
 `principal.collectives`.

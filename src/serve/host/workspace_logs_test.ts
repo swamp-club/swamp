@@ -24,7 +24,10 @@ import {
   workspaceLogOwnerFile,
   workspaceLogsDir,
 } from "./host_layout.ts";
-import { createWorkspaceLogs } from "./workspace_logs.ts";
+import {
+  createWorkspaceLogs,
+  readWorkspaceLogOwner,
+} from "./workspace_logs.ts";
 
 async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   const tempDir = await Deno.makeTempDir();
@@ -334,5 +337,29 @@ Deno.test("WorkspaceLogs: a folder change before the old child wrote anything st
       await Deno.readTextFile(workspaceLogOwnerFile(dir, "edge")),
       FOLDER,
     );
+  });
+});
+
+Deno.test("readWorkspaceLogOwner: the folder its workspace wrote; absent with no file or an empty one, and not_a_file for anything but a regular file", async () => {
+  await withTempDir(async (dir) => {
+    assertEquals(await readWorkspaceLogOwner(dir, "edge-dns"), {
+      kind: "absent",
+    });
+    const owner = workspaceLogOwnerFile(dir, "edge-dns");
+    await Deno.mkdir(join(dir, "logs", "workspaces"), { recursive: true });
+    await Deno.writeTextFile(owner, "");
+    assertEquals(await readWorkspaceLogOwner(dir, "edge-dns"), {
+      kind: "absent",
+    });
+    await Deno.writeTextFile(owner, "/srv/edge-dns");
+    assertEquals(await readWorkspaceLogOwner(dir, "edge-dns"), {
+      kind: "found",
+      folder: "/srv/edge-dns",
+    });
+    await Deno.remove(owner);
+    await Deno.mkdir(owner);
+    assertEquals(await readWorkspaceLogOwner(dir, "edge-dns"), {
+      kind: "not_a_file",
+    });
   });
 });

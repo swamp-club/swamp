@@ -114,6 +114,7 @@ export function createConditionEvaluator(): ConditionEvaluator {
     "access",
     "vault",
     "workspace",
+    "workspace-log",
   ];
   for (const kind of kinds) {
     environments.set(kind, buildCelEnvironment(kind));

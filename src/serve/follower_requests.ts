@@ -89,6 +89,7 @@ export const HOST_FOLDER_REQUESTS: ReadonlySet<string> = new Set([
   "workspace.delete",
   // the codes it issues are held by this node, where the redeem route also lands
   "workspace.sign-in",
+  "workspace.log",
   "host.get",
 ]);
 

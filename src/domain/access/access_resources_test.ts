@@ -31,6 +31,7 @@ import {
   workerTokenRotateResource,
   workflowAccessResource,
   workspaceAccessResource,
+  workspaceLogAccessResource,
 } from "./access_resources.ts";
 import { isControlPlaneRecordResource } from "./control_plane_records.ts";
 import { resourceSelectorMatches } from "./resource_selector.ts";
@@ -108,6 +109,14 @@ Deno.test("unresolvedAccessResource: says a missing resource has no tags", () =>
 Deno.test("workspaceAccessResource: a workspace is decided on its name alone", () => {
   assertEquals(workspaceAccessResource("data-x"), {
     kind: "workspace",
+    name: "data-x",
+    fields: { name: "data-x" },
+  });
+});
+
+Deno.test("workspaceLogAccessResource: a workspace's log is its own kind, decided on the workspace's name", () => {
+  assertEquals(workspaceLogAccessResource("data-x"), {
+    kind: "workspace-log",
     name: "data-x",
     fields: { name: "data-x" },
   });

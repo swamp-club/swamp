@@ -123,6 +123,16 @@ export const SIGN_IN_REFUSED_FOR_INTEGRATION_CODE =
   "sign_in_refused_for_integration";
 export const SIGN_IN_REFUSED_FOR_PRINCIPAL_CODE =
   "sign_in_refused_for_principal";
+
+/** ends a workspace.log follow; details.reason says why */
+export const LOG_FOLLOW_ENDED_CODE = "log_follow_ended";
+export const LOG_FOLLOW_LIMIT_CODE = "log_follow_limit";
+export type WorkspaceLogFollowEndReason =
+  | "access"
+  | "deleted"
+  | "owner_changed"
+  | "session_ended"
+  | "lagged";
 export const SIGN_IN_REFUSED_FOR_CREDENTIAL_CODE =
   "sign_in_refused_for_credential";
 
@@ -937,6 +947,14 @@ export interface WorkspaceNamePayload {
   name: string;
 }
 
+export interface WorkspaceLogPayload {
+  name: string;
+  /** 1 to 1000, 200 when left out */
+  lines?: number;
+  /** keep sending new lines until the caller cancels or the follow ends */
+  follow?: boolean;
+}
+
 export type DatastoreStatusPayload = Record<string, never>;
 
 export type ExtensionListPayload = Record<string, never>;
@@ -1400,6 +1418,7 @@ export type ServerRequest =
   | { type: "workspace.resume"; id: string; payload: WorkspaceNamePayload }
   | { type: "workspace.delete"; id: string; payload: WorkspaceNamePayload }
   | { type: "workspace.sign-in"; id: string; payload: WorkspaceNamePayload }
+  | { type: "workspace.log"; id: string; payload: WorkspaceLogPayload }
   | { type: "host.get"; id: string }
   | { type: "datastore.status"; id: string; payload?: DatastoreStatusPayload }
   | {
@@ -2330,6 +2349,22 @@ export interface HostGetResponse {
   data: HostGetData;
 }
 
+/** the first reply carries the tail; with follow, later ones the lines written since */
+export interface WorkspaceLogResponse {
+  data: {
+    name: string;
+    lines: {
+      time: string;
+      source: string;
+      level: string;
+      message: string;
+    }[];
+    skipped: number;
+    truncated: boolean;
+    following: boolean;
+  };
+}
+
 /** the code is never logged */
 export interface WorkspaceSignInResponse {
   data: { name: string; code: string; expiresAt: string };
@@ -2941,6 +2976,7 @@ export type ServerMessage =
   | { type: "workspace.resume"; id: string; payload: WorkspaceChangeResponse }
   | { type: "workspace.delete"; id: string; payload: WorkspaceChangeResponse }
   | { type: "workspace.sign-in"; id: string; payload: WorkspaceSignInResponse }
+  | { type: "workspace.log"; id: string; payload: WorkspaceLogResponse }
   | { type: "host.get"; id: string; payload: HostGetResponse }
   | { type: "datastore.status"; id: string; payload: DatastoreStatusResponse }
   | {

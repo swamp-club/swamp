@@ -9,9 +9,10 @@ last-verified: 2026-12-17 @ 9c42db963
 **Status:** Partly built. Behind `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the
 root page of a [serve host](./serve-workspaces.md#the-host) becomes the host
 console: one screen for the host and its workspaces, with no repo views. Items
-1 to 6 of the [execution plan](#execution-plan) are built: the Workspaces view
-and its actions, the Host view with `host.get`, and the Activity and Access
-views (`packages/dashboard/src/views/host_console/`). The log tail is planned.
+1 to 7 of the [execution plan](#execution-plan) are built: the Workspaces view
+and its actions, the Host view with `host.get`, the Activity and Access views
+(`packages/dashboard/src/views/host_console/`), and `workspace.log` on the
+root. The log tail in the details panel is planned.
 
 ## Outcome
 
@@ -99,8 +100,8 @@ its view, so the sidebar never links to one that is not built:
    every workspace check with no workspace grant. Each row shows every action,
    the effect with a deny marked, and any condition or methods. The view lists
    grants and does not work out who is finally allowed. It is read-only
-   ([open question 3](#open-questions)) and gives the `swamp access grant`
-   commands to copy.
+   ([open question 2](#open-questions)) and gives the `swamp access grant`
+   commands to copy. It does not list `workspace-log` grants.
 4. **Host**, at `/dashboard/host`. The host record from `host.get`, the root's
    health from its health stream and version from `server.version`, and the CLI
    commands that manage the host: `swamp serve host status` and `stop`, and
@@ -234,7 +235,8 @@ learned for that subject from its access lists, OAuth logins or server tokens,
 or null when it has none; the panel then shows the subject.
 
 No host path, folder or raw stderr reaches the page except through the log. The
-log has its own permission ([open question 1](#open-questions)).
+log has its own permission: `read` on `workspace-log:<name>`
+([Reading a workspace's log](#reading-a-workspaces-log)).
 
 ## Server-side additions
 
@@ -285,18 +287,72 @@ All are small and additive. None of them touch an ungated host.
    carry it while it may not carry `creator`: it is the caller's own reach, which
    a refused request would tell them anyway. It is read without the lock, so it
    is a hint the request decides again.
-5. **`workspace.log`** returns the last lines of `logs/workspaces/<name>.log`
-   ([Logs](./serve-via-host.md#logs)), with an optional follow over the socket.
-   It needs `admin` on `workspace:<name>` and is audited. Whatever
-   [open question 1](#open-questions) decides, it keeps these limits:
-   - It returns at most 1,000 lines, 200 by default.
-   - The name passes `parseWorkspaceName` before it is joined to a path.
-   - It reads the log only while the log's `.owner` file names the folder the
-     workspace is registered with, so a name reused for another repo never shows
-     the old one's output.
-   - A follow ends when the root's grants reload, when the caller's session ends
-     and when the workspace is deleted. Grants are checked per request, so a
-     follow that outlived them would outlive a revocation.
+5. **`workspace.log`** returns the last lines of a workspace's log
+   ([Reading a workspace's log](#reading-a-workspaces-log)).
+
+## Reading a workspace's log
+
+`workspace.log` returns the last lines of `logs/workspaces/<name>.log`
+([Logs](./serve-via-host.md#logs)), with an optional follow over the socket.
+Only a root started with `--host-console` answers it; any other serve refuses
+it with `not_a_host_root`. It needs `read` on `workspace-log:<name>`, a kind of
+its own, so no `workspace` grant reaches a log; the root's admins pass with no
+grant, and a deny on `workspace-log:<pattern>` refuses them too. A ceiling cannot
+name `workspace-log`, so a caller through an integration or a delegation never
+reads a log. Each request is
+audited on `workspace-log:<name>` once its first reply is sent (`handleWorkspaceLog` in
+`src/serve/handlers/workspace_handlers.ts`, `hostedWorkspaceLog` in
+`src/libswamp/hosted_workspace/log.ts`).
+
+A workspace's log holds its serve's records and stderr, which can include
+paths and whatever the workspace printed. Reading it lets a root admin see that
+output for every workspace on the host, a team's included. On a per-user host
+the root admin is in practice the OS user, who can already read the file.
+
+The payload is `name`, `lines` from 1 to 1,000 (200 when left out) and
+`follow`. The reply is `name`, `lines` (each with `time`, `source`, `level` and
+`message`, oldest first), `skipped` (lines that were not the host's JSON,
+counted and never shown), `truncated` and `following`. These limits hold
+whatever the caller asks:
+
+- The name passes `parseWorkspaceName` before it is joined to a path.
+- It reads the log only while the log's `.owner` file names the folder the
+  workspace is registered with, before and after the read, so a name reused for
+  another repo never shows the old one's output. A workspace that has not run
+  yet has no owner and reads no lines. One whose folder the root cannot confirm,
+  as while the registry cannot be read, is refused with `log_unavailable`, as is
+  a log or owner that is not a regular file.
+- It cuts each message at 16 KiB. The tail reads at most 2 MiB from the end of
+  the log and its previous file and sends at most 512 Ki characters of
+  messages (`WORKSPACE_LOG_LIMITS` in `src/serve/host/workspace_log_reader.ts`),
+  since a line can run to 1 MiB; a follow reply carries what one read takes,
+  about 1 MiB. `truncated` says a limit cut a message or left out lines asked
+  for.
+- No reply names a host path.
+
+With `follow`, later replies carry the lines written since, from exactly where
+the tail stopped; on them `truncated` only says a message was cut. A follow
+sends nothing while no owner file names the workspace's folder. Lines the
+log rolls away between two reads are lost. The follow reads every second. Before each send it decides
+`read` on `workspace-log:<name>` again, unaudited, and reads the wanted file and
+the `.owner` file; every 5 s it also reads which folder the name is registered
+with, since a live serve keeps its folder when the registry moves its name. It
+ends with `log_follow_ended` and a `reason` in its details:
+
+| Reason          | When                                                               |
+| --------------- | ------------------------------------------------------------------ |
+| `access`        | The caller no longer holds `read`; this one denial is audited      |
+| `deleted`       | The workspace is being deleted or left the registry                |
+| `owner_changed` | The name now serves another folder                                 |
+| `session_ended` | The server token that opened the connection has expired            |
+| `lagged`        | The connection holds more than 4 MiB unsent; ask again to catch up |
+
+A follow re-decides access at every read rather than ending at every grants
+reload: it ends on any revocation, including an admins reload that builds no
+policy and a time-based condition, and an unrelated reload leaves it running.
+The caller ends a follow with `cancel` and its request id; closing the socket or
+the session timeout ends it too. A connection holds at most 4 follows, and a
+fifth is refused with `log_follow_limit`.
 
 ## Refresh
 
@@ -346,7 +402,7 @@ Each item is its own issue, filed once this doc merges.
 4. The console's workspace actions, after 3.
 5. `host.get` and the Host view. The request can come after 1, the view after 3.
 6. The console's Activity and Access views, after 3.
-7. `workspace.log`, once [open question 1](#open-questions) is settled.
+7. `workspace.log`.
 8. The log tail in the details panel, after 3 and 7.
 
 Items 1, 2, 5's request and 7 can be worked in parallel. Items 3 to 6 deliver
@@ -355,15 +411,8 @@ that run the binary belong in `swamp-uat`.
 
 ## Open questions
 
-1. **Does reading a workspace's log break the rule that root admins hold the
-   lifecycle, not the contents?** A workspace's log holds its stderr and its
-   records, which can include paths and output. This doc allows it to root
-   admins only, with `admin` on `workspace:<name>`, and audits it. On a per-user
-   host the root admin is in practice the OS user, who can already read the
-   file. A stricter option allows it only when the root is in auth mode `none`
-   on loopback.
-2. **Should the details panel show the repo folder?** It answers "which repo is
+1. **Should the details panel show the repo folder?** It answers "which repo is
    this?" best, but the workspace requests deliberately return no host paths.
    One option shows it only when the root is in auth mode `none` on loopback.
-3. **Should Access edit `workspace:*` grants, or stay read-only and point to
+2. **Should Access edit `workspace:*` grants, or stay read-only and point to
    `swamp access`?**

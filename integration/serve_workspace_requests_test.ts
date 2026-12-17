@@ -45,6 +45,7 @@ import { scanWorkspaces } from "../src/infrastructure/persistence/hosted_workspa
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import type { HostedWorkspaceRootAccess } from "../src/libswamp/hosted_workspace/deps.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
+import { handleMessage } from "../src/serve/connection.ts";
 import {
   NOT_A_HOST_ROOT_CODE,
   SIGN_IN_NOT_OFFERED_CODE,
@@ -1226,5 +1227,147 @@ Deno.test("serve workspace requests: while the registry cannot be read, an impor
       ),
     ) as Record<string, unknown>;
     assertEquals(wanted.wanted, "suspended");
+  });
+});
+
+/** a console root whose services read the logs in the fixture's state folder */
+function consoleLogCtx(root: Root): ConnectionContext {
+  const consoleRoot = hostRootWorkspaces(
+    { dir: root.workspacesDir, address: HOST_ADDRESS, console: true },
+    {},
+    () => ROOT_ACCESS,
+    () => root.hosted.services.workspaceStore,
+    () => root.hosted.services.placement,
+  )!;
+  return root.ctx({
+    hostedWorkspaces: {
+      ...root.hosted,
+      console: true,
+      services: { ...root.hosted.services, logs: consoleRoot.services.logs },
+    },
+  });
+}
+
+/** one connection, sending frames itself, so a follow can stay open */
+function openConnection(ctx: ConnectionContext) {
+  const sent: Frame[] = [];
+  const socket = {
+    readyState: WebSocket.OPEN,
+    bufferedAmount: 0,
+    send: (data: string) => sent.push(JSON.parse(data) as Frame),
+    close() {},
+  } as unknown as WebSocket;
+  const active = new Map<string, AbortController>();
+  return {
+    active,
+    frames: (id: string) => sent.filter((frame) => frame.id === id),
+    send: (message: Record<string, unknown>) =>
+      handleMessage(
+        socket,
+        ctx,
+        active,
+        new MessageEvent("message", { data: JSON.stringify(message) }),
+        ALICE,
+      ),
+  };
+}
+
+Deno.test("serve workspace requests: workspace.log is audited once its tail is sent, a cancel ends its follow, and a follow's end leaves a later request with that id audited as its own", async () => {
+  await withRoot(async (root) => {
+    const ctx = consoleLogCtx(root);
+    reply(
+      await sendRequest(ctx, request("workspace.create", "edge-dns"), ALICE),
+      "workspace.create",
+    );
+    const wanted = await new HostedWorkspaceFileRepository(root.workspacesDir)
+      .findByName("edge-dns");
+    assert(wanted.kind === "found" && wanted.workspace.folder !== null);
+    const logs = join(root.workspacesDir, "logs", "workspaces");
+    await Deno.mkdir(logs, { recursive: true });
+    await Deno.writeTextFile(
+      join(logs, "edge-dns.owner"),
+      await Deno.realPath(wanted.workspace.folder),
+    );
+    await Deno.writeTextFile(
+      join(logs, "edge-dns.log"),
+      `${
+        JSON.stringify({
+          time: "2026-12-01T10:00:00.000Z",
+          source: "record",
+          level: "info",
+          message: "one",
+        })
+      }\n`,
+    );
+    const audit = recordAudit(ctx);
+    const logAudit = (id: string) =>
+      audit.filter((e) => e.action === "workspace.log" && e.requestId === id);
+    const connection = openConnection(ctx);
+
+    const cancelled = crypto.randomUUID();
+    const done = connection.send({
+      type: "workspace.log",
+      id: cancelled,
+      payload: { name: "edge-dns", follow: true },
+    });
+    await waitFor(
+      () => connection.frames(cancelled).length > 0,
+      "the tail is sent",
+    );
+    await waitFor(() => logAudit(cancelled).length > 0, "the read is audited");
+    assertEquals(
+      (connection.frames(cancelled)[0].payload as {
+        data: { lines: { message: string }[]; following: boolean };
+      }).data.lines.map((l) => l.message),
+      ["one"],
+    );
+    assert(connection.active.has(cancelled), "the follow stays open");
+    connection.send({ type: "cancel", id: cancelled });
+    await done;
+    assertEquals(connection.active.has(cancelled), false);
+    assertEquals(
+      connection.frames(cancelled).some((frame) => frame.type === "error"),
+      false,
+    );
+    assertEquals(
+      logAudit(cancelled).map((e) => [e.outcome, e.resourceKind]),
+      [["success", "workspace-log"]],
+    );
+
+    const reused = crypto.randomUUID();
+    const ending = connection.send({
+      type: "workspace.log",
+      id: reused,
+      payload: { name: "edge-dns", follow: true },
+    });
+    await waitFor(
+      () => logAudit(reused).length > 0,
+      "the follow's read is audited",
+    );
+    reply(
+      await sendRequest(ctx, request("workspace.delete", "edge-dns"), ALICE),
+      "workspace.delete",
+    );
+    await ending;
+    assertEquals(
+      (connection.frames(reused).at(-1) as { error?: { code: string } })
+        .error?.code,
+      "log_follow_ended",
+    );
+    reply(
+      await sendRequest(ctx, request("workspace.create", "other-ws"), ALICE),
+      "workspace.create",
+    );
+    // a later request may reuse the id once the follow has ended
+    await connection.send({
+      type: "workspace.log",
+      id: reused,
+      payload: { name: "other-ws" },
+    });
+    assertEquals(connection.frames(reused).at(-1)?.type, "workspace.log");
+    assertEquals(logAudit(reused).map((e) => e.outcome), [
+      "success",
+      "success",
+    ]);
   });
 });

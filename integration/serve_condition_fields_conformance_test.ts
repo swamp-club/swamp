@@ -220,6 +220,7 @@ const CATEGORIES: Record<string, Category> = {
   "workspace.resume": "access",
   "workspace.delete": "access",
   "workspace.sign-in": "access",
+  "workspace.log": "access",
   "host.get": "access",
 
   "vault.annotate": "vault",

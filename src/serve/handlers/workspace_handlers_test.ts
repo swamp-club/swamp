@@ -17,9 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
+import { waitFor } from "@swamp-club/swamp-testing";
 import { join } from "@std/path";
 import type { Action } from "../../domain/access/action.ts";
+import type { ResourceKind } from "../../domain/access/resource_selector.ts";
 import type { Principal } from "../../domain/access/principal.ts";
 import { GrantBasedAccessDecisionService } from "../../domain/access/grant_based_access_decision_service.ts";
 import { PolicySnapshot } from "../../domain/access/policy_snapshot.ts";
@@ -35,6 +37,7 @@ import type {
   HostedWorkspaceProvisionSpec,
   HostedWorkspaceRootAccess,
 } from "../../libswamp/hosted_workspace/deps.ts";
+import type { AuditEvent } from "../../domain/serve_audit/audit_event.ts";
 import {
   hostRootWorkspaces,
   hostWorkspacePlacement,
@@ -51,7 +54,9 @@ import {
   handleWorkspaceCreate,
   handleWorkspaceGet,
   handleWorkspaceList,
+  handleWorkspaceLog,
   handleWorkspaceSignIn,
+  MAX_LOG_FOLLOWS_PER_CONNECTION,
   NOT_A_HOST_ROOT_CODE,
   TOO_MANY_SIGN_IN_CODES_CODE,
 } from "./workspace_handlers.ts";
@@ -287,6 +292,7 @@ Deno.test("handleWorkspaceList: a direct client lists every workspace, and an in
 function grantedCtx(
   base: ConnectionContext,
   actions: Action[],
+  kind: ResourceKind = "workspace",
 ): ConnectionContext {
   return {
     ...base,
@@ -298,7 +304,7 @@ function grantedCtx(
             subject: { kind: "user", name: "alice" },
             effect: "allow",
             actions,
-            resource: { kind: "workspace", pattern: "data-*" },
+            resource: { kind, pattern: "data-*" },
             state: "active",
             source: "method",
             createdBy: { kind: "user", id: "admin" },
@@ -579,4 +585,348 @@ Deno.test("handleWorkspaceList: a root that is not a console sends no console vi
   const data = frames(socket)[0].payload?.data;
   assertEquals(data?.workspaces, []);
   assertEquals("consoleViews" in (data ?? {}), false);
+});
+
+const logLine = (message: string) =>
+  `${
+    JSON.stringify({
+      time: "2026-12-01T10:00:00.000Z",
+      source: "record",
+      level: "info",
+      message,
+    })
+  }\n`;
+
+/** a console root with data-y created, its log owned by its folder */
+async function loggedWorkspace(f: Folder): Promise<{
+  log: string;
+  owner: string;
+  folder: string;
+}> {
+  await handleWorkspaceCreate(
+    createMockSocket(),
+    f.ctx(),
+    "r0",
+    { name: "data-y" },
+    null,
+  );
+  // the roster names a folder by its real path
+  const created = await new HostedWorkspaceFileRepository(f.dir).findByName(
+    "data-y",
+  );
+  assert(created.kind === "found" && created.workspace.folder !== null);
+  const folder = await Deno.realPath(created.workspace.folder);
+  const logs = join(f.dir, "logs", "workspaces");
+  await Deno.mkdir(logs, { recursive: true });
+  const log = join(logs, "data-y.log");
+  const owner = join(logs, "data-y.owner");
+  await Deno.writeTextFile(owner, folder);
+  await Deno.writeTextFile(log, logLine("one") + logLine("two"));
+  return { log, owner, folder };
+}
+
+function auditedCtx(
+  base: ConnectionContext,
+  events: AuditEvent[],
+): ConnectionContext {
+  // the handlers read emit alone
+  return {
+    ...base,
+    auditEmitter: { emit: (e: AuditEvent) => events.push(e) },
+  } as unknown as ConnectionContext;
+}
+
+const ALICE: Principal = { kind: "user", id: "alice" };
+
+Deno.test("handleWorkspaceLog: only a console root answers, and only for read on workspace-log:<name>, which no workspace grant stands in for", async () => {
+  await using plain = await folder();
+  const socket = createMockSocket();
+  const signal = new AbortController().signal;
+  await handleWorkspaceLog(
+    socket,
+    plain.ctx(),
+    "r",
+    { name: "data-y" },
+    null,
+    signal,
+  );
+  assertEquals(frames(socket)[0].error?.code, NOT_A_HOST_ROOT_CODE);
+
+  await using f = await folder({ console: true });
+  await loggedWorkspace(f);
+  const others: [Action[], ResourceKind][] = [
+    [["read", "write", "admin"], "workspace"],
+    [["write", "admin"], "workspace-log"],
+    [[], "workspace-log"],
+  ];
+  for (const [actions, kind] of others) {
+    const refused = createMockSocket();
+    await handleWorkspaceLog(
+      refused,
+      grantedCtx(f.ctx("oauth"), actions, kind),
+      "r",
+      { name: "data-y" },
+      ALICE,
+      signal,
+    );
+    assertEquals(frames(refused)[0].error?.code, "unauthorized");
+  }
+  const admitted = createMockSocket();
+  await handleWorkspaceLog(
+    admitted,
+    grantedCtx(f.ctx("oauth"), ["read"], "workspace-log"),
+    "r",
+    { name: "data-y", lines: 1 },
+    ALICE,
+    signal,
+  );
+  assertEquals(frames(admitted)[0], {
+    type: "workspace.log",
+    id: "r",
+    payload: {
+      data: {
+        name: "data-y",
+        lines: [{
+          time: "2026-12-01T10:00:00.000Z",
+          source: "record",
+          level: "info",
+          message: "two",
+        }],
+        skipped: 0,
+        truncated: false,
+        following: false,
+      },
+    },
+  } as unknown as Frame);
+});
+
+Deno.test("handleWorkspaceLog: a follow sends the lines written after the tail and ends silently on cancel", async () => {
+  await using f = await folder({ console: true });
+  const { log } = await loggedWorkspace(f);
+  const socket = createMockSocket();
+  const controller = new AbortController();
+  const follow = await handleWorkspaceLog(
+    socket,
+    f.ctx(),
+    "r",
+    { name: "data-y", follow: true },
+    null,
+    controller.signal,
+    { pollMs: 5 },
+  );
+  assert(follow !== undefined);
+  const running = follow.run();
+  await Deno.writeTextFile(log, logLine("three"), { append: true });
+  await waitFor(() => socket.sent.length >= 2, "the new line is sent");
+  const sent = frames(socket);
+  assertEquals(
+    (sent[1].payload?.data.lines as { message: string }[]).map((l) =>
+      l.message
+    ),
+    ["three"],
+  );
+  assertEquals(sent[1].payload?.data.following, true);
+  controller.abort();
+  await running;
+  assertEquals(
+    frames(socket).every((frame) => frame.error === undefined),
+    true,
+  );
+});
+
+Deno.test("handleWorkspaceLog: a connection holds a bounded number of follows, and a cancelled one frees its place", async () => {
+  await using f = await folder({ console: true });
+  await loggedWorkspace(f);
+  const socket = createMockSocket();
+  const controllers: AbortController[] = [];
+  const running: Promise<void>[] = [];
+  for (let i = 0; i < MAX_LOG_FOLLOWS_PER_CONNECTION; i++) {
+    const controller = new AbortController();
+    controllers.push(controller);
+    const follow = await handleWorkspaceLog(
+      socket,
+      f.ctx(),
+      `r${i}`,
+      { name: "data-y", follow: true },
+      null,
+      controller.signal,
+      { pollMs: 5 },
+    );
+    assert(follow !== undefined);
+    running.push(follow.run());
+  }
+  const otherConnection = createMockSocket();
+  const extra = new AbortController();
+  // another connection has places of its own
+  assert(
+    await handleWorkspaceLog(
+      otherConnection,
+      f.ctx(),
+      "x",
+      { name: "data-y", follow: true },
+      null,
+      extra.signal,
+      { pollMs: 5 },
+    ) !== undefined,
+  );
+  extra.abort();
+  const over = await handleWorkspaceLog(
+    socket,
+    f.ctx(),
+    "over",
+    { name: "data-y", follow: true },
+    null,
+    new AbortController().signal,
+  );
+  assertEquals(over, undefined);
+  assertEquals(frames(socket).at(-1)?.error?.code, "log_follow_limit");
+  controllers[0].abort();
+  await running[0];
+  const again = new AbortController();
+  const next = await handleWorkspaceLog(
+    socket,
+    f.ctx(),
+    "again",
+    { name: "data-y", follow: true },
+    null,
+    again.signal,
+    { pollMs: 5 },
+  );
+  assert(next !== undefined);
+  again.abort();
+  for (const c of controllers) c.abort();
+  await Promise.all([...running, next.run()]);
+});
+
+Deno.test("handleWorkspaceLog: a follow re-decides access each poll without auditing it, and ends with one audited denial once revoked", async () => {
+  await using f = await folder({ console: true });
+  const { log } = await loggedWorkspace(f);
+  const events: AuditEvent[] = [];
+  const ctx = auditedCtx(
+    grantedCtx(f.ctx("oauth"), ["read"], "workspace-log"),
+    events,
+  );
+  const socket = createMockSocket();
+  const follow = await handleWorkspaceLog(
+    socket,
+    ctx,
+    "r",
+    { name: "data-y", follow: true },
+    ALICE,
+    new AbortController().signal,
+    { pollMs: 5 },
+  );
+  assert(follow !== undefined);
+  const running = follow.run();
+  await Deno.writeTextFile(log, logLine("three"), { append: true });
+  await waitFor(() => socket.sent.length >= 2, "a line is sent while allowed");
+  assertEquals(events, []);
+  (ctx as { policySnapshotLoader: unknown }).policySnapshotLoader =
+    grantedCtx(f.ctx("oauth"), ["admin"]).policySnapshotLoader;
+  await running;
+  const last = frames(socket).at(-1) as Frame & {
+    error?: { details?: { reason?: string } };
+  };
+  assertEquals(last.error?.code, "log_follow_ended");
+  assertEquals(last.error?.details?.reason, "access");
+  assertEquals(events.map((e) => e.outcome), ["denied"]);
+});
+
+Deno.test("handleWorkspaceLog: a follow ends when the workspace is deleted, its name passes to another folder, its sign-in expires or the caller lags", async () => {
+  const cases: {
+    reason: string;
+    act: (
+      f: Folder,
+      files: { owner: string },
+      socket: WebSocket & { bufferedAmount: number },
+    ) => Promise<void>;
+  }[] = [
+    {
+      reason: "deleted",
+      act: async (f) => {
+        await handleWorkspaceChange(
+          "workspace.delete",
+          createMockSocket(),
+          f.ctx(),
+          "d",
+          { name: "data-y" },
+          null,
+        );
+      },
+    },
+    {
+      reason: "owner_changed",
+      act: (_f, { owner }) => Deno.writeTextFile(owner, "/srv/another-repo"),
+    },
+    {
+      reason: "session_ended",
+      act: (_f, _files, socket) => {
+        setConnectionTokenExpiresAt(socket, "2020-01-01T00:00:00.000Z");
+        return Promise.resolve();
+      },
+    },
+  ];
+  for (const { reason, act } of cases) {
+    await using f = await folder({ console: true });
+    const files = await loggedWorkspace(f);
+    const socket = Object.assign(createMockSocket(), { bufferedAmount: 0 });
+    const follow = await handleWorkspaceLog(
+      socket,
+      f.ctx(),
+      "r",
+      { name: "data-y", follow: true },
+      null,
+      new AbortController().signal,
+      { pollMs: 5 },
+    );
+    assert(follow !== undefined);
+    const running = follow.run();
+    await act(f, files, socket);
+    await running;
+    const last = frames(socket).at(-1) as Frame & {
+      error?: { message: string; details?: { reason?: string } };
+    };
+    assertEquals(last.error?.code, "log_follow_ended", reason);
+    assertEquals(last.error?.details?.reason, reason);
+    assert(!last.error!.message.includes(f.dir), last.error!.message);
+  }
+  await using f = await folder({ console: true });
+  const { log } = await loggedWorkspace(f);
+  const socket = Object.assign(createMockSocket(), {
+    bufferedAmount: 64 * 1024 * 1024,
+  });
+  const follow = await handleWorkspaceLog(
+    socket,
+    f.ctx(),
+    "r",
+    { name: "data-y", follow: true },
+    null,
+    new AbortController().signal,
+    { pollMs: 5 },
+  );
+  assert(follow !== undefined);
+  const running = follow.run();
+  await Deno.writeTextFile(log, logLine("three"), { append: true });
+  await running;
+  const last = frames(socket).at(-1) as Frame & {
+    error?: { details?: { reason?: string } };
+  };
+  assertEquals(last.error?.details?.reason, "lagged");
+});
+
+Deno.test("handleWorkspaceLog: an owner file that is not a regular file refuses the read", async () => {
+  await using f = await folder({ console: true });
+  const { owner } = await loggedWorkspace(f);
+  await Deno.remove(owner);
+  await Deno.mkdir(owner);
+  const socket = createMockSocket();
+  await handleWorkspaceLog(
+    socket,
+    f.ctx(),
+    "r",
+    { name: "data-y" },
+    null,
+    new AbortController().signal,
+  );
+  assertEquals(frames(socket)[0].error?.code, "log_unavailable");
 });

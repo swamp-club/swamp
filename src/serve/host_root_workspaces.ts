@@ -41,6 +41,7 @@ import {
 } from "../infrastructure/persistence/host_record_file.ts";
 import { readHostStatusRecord } from "./host/host_status.ts";
 import { hostGetData } from "./host/host_summary.ts";
+import { createWorkspaceLogReader } from "./host/workspace_log_reader.ts";
 import type { HostGetData } from "./protocol.ts";
 
 /** what a host's root answers workspace requests with */
@@ -103,6 +104,9 @@ export function hostRootWorkspaces(
       workspaceStore: workspaceStore(),
       rootRepo: flags.repoDir ?? null,
       attachedStart: flags.console === true,
+      ...(flags.console === true
+        ? { logs: createWorkspaceLogReader(dir) }
+        : {}),
     }),
     rootAccess,
     signInCodes: new SignInCodeStore(),
