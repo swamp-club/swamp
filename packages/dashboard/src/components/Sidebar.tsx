@@ -42,11 +42,8 @@ import {
   nextLogoutStep,
 } from "./logout_confirm.ts";
 import { PAGE_WORKSPACE } from "../client/workspace_path.ts";
-import {
-  consoleHostPath,
-  consolePath,
-  type ConsoleView,
-} from "../client/console_route.ts";
+import { type ConsoleView, consoleViewPath } from "../client/console_route.ts";
+import type { ConsoleViews } from "../client/host_console_workspaces.ts";
 import type { RootListView } from "../client/root_workspace_reader.ts";
 import { APPS_BASE } from "../apps/apps_routes.ts";
 import {
@@ -227,6 +224,8 @@ interface ConsoleSidebarProps extends SidebarChromeProps {
   onNavigate: (view: ConsoleView) => void;
   /** the console's own read of the root's list, so the switcher reads nothing itself */
   hostList: RootListView;
+  /** the views the root says this caller may open */
+  views: ConsoleViews;
 }
 
 type SidebarProps = RepoSidebarProps | ConsoleSidebarProps;
@@ -424,6 +423,7 @@ export function Sidebar(props: SidebarProps) {
           <ConsoleNav
             activeView={props.activeView}
             onNavigate={props.onNavigate}
+            views={props.views}
           />
         )
         : <RepoNav {...props} local={local} />}
@@ -717,34 +717,35 @@ function RepoNav({
 }
 
 function ConsoleNav(
-  { activeView, onNavigate }: {
+  { activeView, onNavigate, views }: {
     activeView: ConsoleView;
     onNavigate: (view: ConsoleView) => void;
+    views: ConsoleViews;
   },
 ) {
   const entries: readonly {
     view: ConsoleView;
-    href: string;
     icon: string;
     label: string;
   }[] = [
-    {
-      view: "workspaces",
-      href: consolePath(null),
-      icon: "workspaces",
-      label: "Workspaces",
-    },
-    { view: "host", href: consoleHostPath(), icon: "system", label: "Host" },
+    { view: "workspaces", icon: "workspaces", label: "Workspaces" },
+    ...(views.activity
+      ? [{ view: "activity" as const, icon: "activity", label: "Activity" }]
+      : []),
+    ...(views.access
+      ? [{ view: "access" as const, icon: "access", label: "Access" }]
+      : []),
+    { view: "host", icon: "system", label: "Host" },
   ];
   return (
     <div className="sidebar-section">
       <SectionLabel text="Host" />
-      {entries.map(({ view, href, icon, label }) => {
+      {entries.map(({ view, icon, label }) => {
         const active = activeView === view;
         return (
           <a
             key={view}
-            href={href}
+            href={consoleViewPath(view)}
             className={`nav-item sidebar-nav-item${active ? " active" : ""}`}
             aria-current={active ? "page" : undefined}
             onClick={(e) => {

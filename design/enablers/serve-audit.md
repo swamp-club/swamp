@@ -1,7 +1,7 @@
 ---
 audience: everyone
 enables: [serve]
-last-verified: 2026-10-05 @ HEAD
+last-verified: 2026-12-17 @ 9c42db963
 ---
 
 # Serve Audit
@@ -297,7 +297,9 @@ Every `audit.*` request needs `admin` on `access:audit`, except
 `audit.unsubscribe`, which only ends the caller's own stream.
 
 - `audit.query`: paginated query filtered by time range, principal, category,
-  action, resource and outcome.
+  action, resource and outcome. `actions` takes a set of up to 32 actions and
+  matches an event whose action is any of them, read in the model spelling as
+  `action` is; the host console's Activity view selects with it.
 - `audit.verify`: checks chain integrity for a time range and reports broken
   chains or missing events.
 - `audit.timeline`: the agent command audit behind `swamp audit --server` (see

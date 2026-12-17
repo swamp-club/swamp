@@ -17,14 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  consoleHostPath,
   consolePath,
   type ConsoleRoute,
   consoleRoute,
   type ConsoleView,
+  consoleViewPath,
 } from "../client/console_route.ts";
+import type { ConsoleViews } from "../client/host_console_workspaces.ts";
 
 export interface ConsoleRouter {
   route: ConsoleRoute;
@@ -34,32 +35,44 @@ export interface ConsoleRouter {
   go: (view: ConsoleView) => void;
 }
 
-/** The console's place in history: back and forward move between the table and a selection. */
-export function useConsoleRoute(): ConsoleRouter {
-  const [route, setRoute] = useState(() =>
-    consoleRoute(location.pathname, location.search + location.hash)
-  );
+interface Place {
+  readonly pathname: string;
+  readonly rest: string;
+}
+
+function here(): Place {
+  return { pathname: location.pathname, rest: location.search + location.hash };
+}
+
+/**
+ * The console's place in history: back and forward move between the table and a selection.
+ * views is null until the root has said which views the caller may open; the
+ * route follows each new answer without a history entry.
+ */
+export function useConsoleRoute(views: ConsoleViews | null): ConsoleRouter {
+  const [place, setPlace] = useState(here);
 
   useEffect(() => {
-    const onPopState = () =>
-      setRoute(
-        consoleRoute(location.pathname, location.search + location.hash),
-      );
+    const onPopState = () => setPlace(here());
     globalThis.addEventListener("popstate", onPopState);
     return () => globalThis.removeEventListener("popstate", onPopState);
   }, []);
 
+  const route = useMemo(
+    () => consoleRoute(place.pathname, place.rest, views),
+    [place, views],
+  );
+
   const push = useCallback((path: string) => {
     if (location.pathname !== path) history.pushState(null, "", path);
-    setRoute(consoleRoute(path));
+    setPlace({ pathname: path, rest: "" });
   }, []);
   const select = useCallback(
     (name: string | null) => push(consolePath(name)),
     [push],
   );
   const go = useCallback(
-    (view: ConsoleView) =>
-      push(view === "host" ? consoleHostPath() : consolePath(null)),
+    (view: ConsoleView) => push(consoleViewPath(view)),
     [push],
   );
 

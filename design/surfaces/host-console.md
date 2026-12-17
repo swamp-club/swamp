@@ -1,7 +1,7 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-16 @ 4b96e9cd2
+last-verified: 2026-12-17 @ 9c42db963
 ---
 
 # Host console
@@ -9,10 +9,9 @@ last-verified: 2026-12-16 @ 4b96e9cd2
 **Status:** Partly built. Behind `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the
 root page of a [serve host](./serve-workspaces.md#the-host) becomes the host
 console: one screen for the host and its workspaces, with no repo views. Items
-1 to 5 of the [execution plan](#execution-plan) are built: the Workspaces view
-and its actions, and the Host view with `host.get`
-(`packages/dashboard/src/views/host_console/`). The Activity and Access views,
-and the log tail are planned.
+1 to 6 of the [execution plan](#execution-plan) are built: the Workspaces view
+and its actions, the Host view with `host.get`, and the Activity and Access
+views (`packages/dashboard/src/views/host_console/`). The log tail is planned.
 
 ## Outcome
 
@@ -79,14 +78,29 @@ its view, so the sidebar never links to one that is not built:
 
 1. **Workspaces**, the default. A table, and a details panel for the selected
    workspace.
-2. **Activity**. The root's own audit log, filtered to `workspace.*` requests
-   and sign-ins, read with `audit.query`. A terminal's attached start makes no
-   root request, so it does not appear here. `audit.query` needs `admin` on
-   `access:audit`, so the view is listed only for a caller whose grants allow
-   it.
-3. **Access**. The root's grants on the `workspace` resource kind, read with
-   `access.grant.list`. It is read-only at first
-   ([open question 3](#open-questions)).
+2. **Activity**, at `/dashboard/activity`. The root's own audit log over the
+   last 24 hours, newest first, read with `audit.query` and its `actions`
+   filter. It shows the workspace requests that change something
+   (`workspace.create`, `suspend`, `resume`, `delete` and `sign-in`) and how
+   sign-ins ended (`auth.exchange.completed` and `denied`,
+   `auth.login.completed`, `denied` and `expired`,
+   `auth.sign_in_code.redeemed` and `refused`), as `ACTIVITY_ACTIONS` in
+   `packages/dashboard/src/client/host_console_activity.ts` lists them.
+   `workspace.list` and `workspace.get` are left out: the console reads the
+   list every 5 s and each workspace's switcher every 30 s, so they would bury
+   everything else. A terminal's attached start makes no root request, so it
+   does not appear here. The view reads when it opens and on Refresh, pages
+   with the cursor, and stops at 2000 events; `audit.query` pages oldest first,
+   so past that the view keeps the earliest and says how many the window holds.
+3. **Access**, at `/dashboard/access`. The root's grants on the `workspace`
+   resource kind, read with `access.grant.list` and grouped by pattern:
+   `workspace:*`, then prefixes, then single workspaces. Above them, Root
+   admins lists the grants of `admin` on `access:*`, since a root admin passes
+   every workspace check with no workspace grant. Each row shows every action,
+   the effect with a deny marked, and any condition or methods. The view lists
+   grants and does not work out who is finally allowed. It is read-only
+   ([open question 3](#open-questions)) and gives the `swamp access grant`
+   commands to copy.
 4. **Host**, at `/dashboard/host`. The host record from `host.get`, the root's
    health from its health stream and version from `server.version`, and the CLI
    commands that manage the host: `swamp serve host status` and `stop`, and
@@ -99,6 +113,17 @@ its view, so the sidebar never links to one that is not built:
    file any process of that user can write. The view reads `host.get` when it
    opens and on Refresh, and does not poll. A caller refused the health stream
    still sees the record.
+
+Whether Activity and Access are listed comes from the root: a console root's
+`workspace.list` sends `consoleViews`, whose `activity` is the `admin` on
+`access:audit` that `audit.query` checks and whose `access` is the `read` on
+`access:grant` that `access.grant.list` checks, from the same decision as the
+requests (`handleWorkspaceList` in `src/serve/handlers/workspace_handlers.ts`).
+A grants reload reaches the sidebar with the next read of the list. Until the
+first list is read, `/dashboard/activity` and `/dashboard/access` show loading;
+a caller the root does not allow Activity gets the panel below for
+`/dashboard/activity`, which is also a repo view, and one not allowed Access
+gets the Workspaces view.
 
 A deep link to a repo view on the root, such as `/dashboard/workflows`, shows a
 "This page lives in each workspace" panel that links to the same view in each

@@ -666,6 +666,7 @@ const AuditQueryRequestSchema = z.object({
     principal: z.string().optional(),
     category: z.string().optional(),
     action: z.string().optional(),
+    actions: z.array(z.string().min(1).max(128)).min(1).max(32).optional(),
     outcome: z.string().optional(),
     resource: z.string().optional(),
     limit: z.number().int().min(1).max(1000).optional(),

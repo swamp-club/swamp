@@ -48,6 +48,8 @@ export const NAV_ICONS: Record<string, string> = {
     '<rect x="2" y="2" width="6" height="6" rx="1"/><rect x="10" y="2" width="6" height="6" rx="1"/><rect x="2" y="10" width="6" height="6" rx="1"/><rect x="10" y="10" width="6" height="6" rx="1"/>',
   workspaces:
     '<rect x="2.5" y="3" width="13" height="4" rx="1"/><rect x="2.5" y="11" width="13" height="4" rx="1"/><path d="M5 5h.01M5 13h.01"/>',
+  access:
+    '<rect x="3.5" y="8" width="11" height="8" rx="1.5"/><path d="M6 8V5.5a3 3 0 016 0V8"/>',
   system:
     '<path d="M9 2a7 7 0 110 14A7 7 0 019 2z"/><path d="M12 9a3 3 0 01-6 0 3 3 0 016 0z"/><path d="M9 1v2M9 15v2M1 9h2M15 9h2M3.3 3.3l1.4 1.4M13.3 13.3l1.4 1.4M3.3 14.7l1.4-1.4M13.3 4.7l1.4-1.4"/>',
 };

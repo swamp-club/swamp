@@ -38,6 +38,8 @@ export interface AuditQueryFilters {
   readonly principal?: string;
   readonly category?: string;
   readonly action?: string;
+  /** an event matches when its action is any of these */
+  readonly actions?: readonly string[];
   readonly outcome?: string;
   readonly resource?: string;
   readonly limit?: number;
@@ -121,6 +123,7 @@ function canonicalFilters<F extends AuditQueryFilters>(filters: F): F {
   return {
     ...filters,
     action: canonicalOptional(filters.action, canonicalAuditAction),
+    actions: filters.actions?.map(canonicalAuditAction),
     resource: canonicalOptional(filters.resource, canonicalAuditResource),
   };
 }
@@ -137,6 +140,10 @@ function matchesFilters(
   if (filters.category && event.category !== filters.category) return false;
   if (
     filters.action && canonicalAuditAction(event.action) !== filters.action
+  ) return false;
+  if (
+    filters.actions &&
+    !filters.actions.includes(canonicalAuditAction(event.action))
   ) return false;
   if (filters.outcome && event.outcome !== filters.outcome) return false;
   if (

@@ -18,9 +18,13 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
+import type { HostConsoleViews } from "../../../../src/serve/protocol.ts";
 import {
+  consoleViewsOf,
   creatorLabel,
   heldByLabel,
+  NO_CONSOLE_VIEWS,
+  parseConsoleViews,
   parseConsoleWorkspaceDetail,
   parseConsoleWorkspaceList,
   stateLabel,
@@ -180,4 +184,43 @@ Deno.test("creatorLabel: drops the user: prefix and keeps anything else as sent"
 Deno.test("creatorLabel: an oauth creator shows the username the root sent for it", () => {
   assertEquals(creatorLabel("user:0f9c-sub", "alice"), "alice");
   assertEquals(creatorLabel("user:0f9c-sub", null), "0f9c-sub");
+});
+
+Deno.test("parseConsoleViews: reads the views a console root says the caller may open", () => {
+  const views: HostConsoleViews = parseConsoleViews({
+    data: { workspaces: [], consoleViews: { activity: true, access: false } },
+  });
+  assertEquals(views, { activity: true, access: false });
+});
+
+Deno.test("parseConsoleViews: a reply without the field, or with one it cannot read, opens neither view", () => {
+  for (
+    const payload of [
+      { data: { workspaces: [] } },
+      { data: { workspaces: [], consoleViews: null } },
+      { data: { workspaces: [], consoleViews: "all" } },
+      {
+        data: { workspaces: [], consoleViews: { activity: "yes", access: 1 } },
+      },
+      null,
+      undefined,
+    ]
+  ) {
+    assertEquals(parseConsoleViews(payload), NO_CONSOLE_VIEWS);
+  }
+});
+
+Deno.test("consoleViewsOf: unknown until a list is read, neither view for a root never read, and otherwise what the last list read says", () => {
+  assertEquals(consoleViewsOf({ kind: "loading" }), null);
+  assertEquals(
+    consoleViewsOf({ kind: "read", payload: null }),
+    { activity: false, access: false },
+  );
+  const payload = {
+    data: { workspaces: [], consoleViews: { activity: true, access: false } },
+  };
+  assertEquals(consoleViewsOf({ kind: "read", payload }), {
+    activity: true,
+    access: false,
+  });
 });

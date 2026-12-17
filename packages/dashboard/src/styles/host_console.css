@@ -195,3 +195,7 @@
   gap: 12px;
   flex-wrap: wrap;
 }
+
+.host-console-deny {
+  color: var(--danger);
+}
