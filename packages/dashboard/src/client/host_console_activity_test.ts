@@ -54,21 +54,22 @@ function event(n: number): AuditEvent {
   };
 }
 
-/** answers audit.query from events, oldest first, as the root pages them */
+/** answers audit.query with newest pages from events, oldest first, as the root pages them back */
 function root(all: AuditEvent[], truncated = false) {
   const calls: Record<string, unknown>[] = [];
   const request = (type: string, payload?: Record<string, unknown>) => {
     assertEquals(type, "audit.query");
+    assertEquals(payload?.newest, true);
     calls.push(payload ?? {});
     const limit = payload?.limit as number;
-    const from = payload?.cursor === undefined
-      ? 0
-      : all.findIndex((e) => e.id === payload.cursor) + 1;
-    const page = all.slice(from, from + limit);
+    const end = payload?.cursor === undefined
+      ? all.length
+      : all.findIndex((e) => e.id === payload.cursor);
+    const start = Math.max(end - limit, 0);
     return Promise.resolve({
-      events: page,
+      events: all.slice(start, end),
       total: all.length,
-      cursor: from + limit < all.length ? page[page.length - 1].id : undefined,
+      cursor: start > 0 ? all[start].id : undefined,
       ...(truncated ? { truncated } : {}),
     });
   };
@@ -102,6 +103,7 @@ Deno.test("readConsoleActivity: asks for the actions over the last 24 hours and 
     actions: [...ACTIVITY_ACTIONS],
     since: "2026-12-16T12:00:00.000Z",
     limit: ACTIVITY_PAGE_SIZE,
+    newest: true,
   }]);
   assertEquals(activity.events.map((e) => e.id), ["e3", "e2", "e1"]);
   assertEquals(activity.total, 3);
@@ -109,7 +111,7 @@ Deno.test("readConsoleActivity: asks for the actions over the last 24 hours and 
   assertEquals(activity.since, "2026-12-16T12:00:00.000Z");
 });
 
-Deno.test("readConsoleActivity: follows the cursor with the same window until the root has no more", async () => {
+Deno.test("readConsoleActivity: follows the cursor back with the same window until the root has no more", async () => {
   const all = Array.from(
     { length: ACTIVITY_PAGE_SIZE + 5 },
     (_, i) => event(i),
@@ -117,13 +119,15 @@ Deno.test("readConsoleActivity: follows the cursor with the same window until th
   const { request, calls } = root(all);
   const activity = await readConsoleActivity(request, NOW);
   assertEquals(calls.length, 2);
-  assertEquals(calls[1].cursor, `e${ACTIVITY_PAGE_SIZE - 1}`);
+  assertEquals(calls[1].cursor, "e5");
   assertEquals(calls[1].since, calls[0].since);
-  assertEquals(activity.events.length, ACTIVITY_PAGE_SIZE + 5);
-  assertEquals(activity.events[0].id, `e${ACTIVITY_PAGE_SIZE + 4}`);
+  assertEquals(
+    activity.events.map((e) => e.id),
+    all.map((e) => e.id).toReversed(),
+  );
 });
 
-Deno.test("readConsoleActivity: stops at the cap, keeping the earliest events, and says how many the window holds", async () => {
+Deno.test("readConsoleActivity: stops at the cap, keeping the newest events, and says how many the window holds", async () => {
   const all = Array.from(
     { length: ACTIVITY_EVENT_CAP + ACTIVITY_PAGE_SIZE },
     (_, i) => event(i),
@@ -132,8 +136,23 @@ Deno.test("readConsoleActivity: stops at the cap, keeping the earliest events, a
   const activity = await readConsoleActivity(request, NOW);
   assertEquals(calls.length, ACTIVITY_EVENT_CAP / ACTIVITY_PAGE_SIZE);
   assertEquals(activity.events.length, ACTIVITY_EVENT_CAP);
-  assertEquals(activity.events[0].id, `e${ACTIVITY_EVENT_CAP - 1}`);
+  assertEquals(activity.events[0].id, `e${all.length - 1}`);
+  assertEquals(activity.events.at(-1)?.id, `e${ACTIVITY_PAGE_SIZE}`);
   assertEquals(activity.total, all.length);
+});
+
+Deno.test("readConsoleActivity: a root that keeps sending a cursor cannot run the read past the cap", async () => {
+  let calls = 0;
+  const activity = await readConsoleActivity(() => {
+    const page = Array.from(
+      { length: ACTIVITY_PAGE_SIZE },
+      (_, i) => event(calls * ACTIVITY_PAGE_SIZE + i),
+    );
+    calls++;
+    return Promise.resolve({ events: page, cursor: "again", total: 1 });
+  }, NOW);
+  assertEquals(calls, ACTIVITY_EVENT_CAP / ACTIVITY_PAGE_SIZE);
+  assertEquals(activity.events.length, ACTIVITY_EVENT_CAP);
 });
 
 Deno.test("readConsoleActivity: a root that read only part of the window says so", async () => {

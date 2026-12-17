@@ -95,7 +95,7 @@ export function parseActivityPage(payload: unknown): Page {
   };
 }
 
-/** audit.query pages oldest first, so past the cap the oldest events are kept */
+/** newest pages read back from the end of the window, so past the cap the newest events are kept */
 export async function readConsoleActivity(
   request: Request,
   now: number,
@@ -111,10 +111,13 @@ export async function readConsoleActivity(
         actions: [...ACTIVITY_ACTIONS],
         since,
         limit: ACTIVITY_PAGE_SIZE,
+        newest: true,
         ...(cursor === undefined ? {} : { cursor }),
       }),
     );
-    for (const event of page.events) events.push(event);
+    for (let i = page.events.length - 1; i >= 0; i--) {
+      events.push(page.events[i]);
+    }
     total = page.total ?? events.length;
     truncated ||= page.truncated;
     cursor = page.cursor;
@@ -123,7 +126,7 @@ export async function readConsoleActivity(
   } while (cursor !== undefined && events.length < ACTIVITY_EVENT_CAP);
   const kept = events.slice(0, ACTIVITY_EVENT_CAP);
   return {
-    events: kept.reverse(),
+    events: kept,
     total: Math.max(total, kept.length),
     truncated,
     since,

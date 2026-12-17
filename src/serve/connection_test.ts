@@ -6638,16 +6638,16 @@ Deno.test("validateServerRequest: model.lifecycle.history takes a limit of 1 to 
   }
 });
 
-Deno.test("validateServerRequest rejects audit.query with newest and a cursor", () => {
+Deno.test("validateServerRequest accepts audit.query with newest and a cursor", () => {
   const result = validateServerRequest({
     type: "audit.query",
     id: "req-aq-newest-cursor",
     payload: { newest: true, cursor: "some-event" },
   });
-  assertEquals(typeof result, "string");
-  assertStringIncludes(
-    String(result),
-    "cursor cannot be combined with newest",
+  assert(typeof result !== "string", String(result));
+  assertEquals(
+    (result as { payload: Record<string, unknown> }).payload.cursor,
+    "some-event",
   );
 });
 
@@ -6694,20 +6694,24 @@ Deno.test("handleMessage: audit.query with newest answers with the newest events
   assertEquals(payload.events[0].action, "action-500");
   assertEquals(payload.events[999].action, "action-1499");
   assertEquals(payload.total, 1500);
-  assertEquals(payload.cursor, undefined);
+  assertEquals(payload.cursor, "event-500");
 });
 
-Deno.test("handleMessage: audit.query refuses newest with a cursor as an error reply", async () => {
+Deno.test("handleMessage: audit.query with newest and a cursor answers with the older page before it", async () => {
   const frames = await sendAuditRequest(
     "audit.query",
-    { newest: true, cursor: "some-event" },
-    auditStoreOfSecondsApart(5),
+    { limit: 1000, newest: true, cursor: "event-500" },
+    auditStoreOfSecondsApart(1500),
   );
 
   assertEquals(frames.length, 1);
-  assertEquals(frames[0].type, "error");
-  assertStringIncludes(
-    String((frames[0].error as Record<string, unknown>).message),
-    "cursor cannot be combined with newest",
-  );
+  assertEquals(frames[0].type, "audit.query");
+  const payload = frames[0].payload as {
+    events: { action: string }[];
+    cursor?: string;
+  };
+  assertEquals(payload.events.length, 500);
+  assertEquals(payload.events[0].action, "action-0");
+  assertEquals(payload.events[499].action, "action-499");
+  assertEquals(payload.cursor, undefined);
 });

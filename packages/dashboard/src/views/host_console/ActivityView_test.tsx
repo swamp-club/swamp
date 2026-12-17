@@ -64,25 +64,26 @@ Deno.test("ActivityView: each event is a row, and the page says a terminal's att
   assertStringIncludes(html, "workspace.suspend");
   assertStringIncludes(html, "workspace:edge-dns");
   assertStringIncludes(html, "start is not here");
-  assert(!html.includes("Showing the earliest"));
+  assert(!html.includes("Showing the newest"));
 });
 
 Deno.test("ActivityView: a window past the cap says how many of how many it shows", () => {
   const html = render(readOf([SUSPEND], 2500));
-  assertStringIncludes(html, "Showing the earliest 1 of 2,500 events");
+  assertStringIncludes(html, "Showing the newest 1 of 2,500 events");
 });
 
 Deno.test("ActivityView: a window the root read only part of says it holds more", () => {
   const html = render(readOf([SUSPEND], 1, true));
   assertStringIncludes(
     html,
-    "Showing the earliest 1 events; this window holds more.",
+    "Showing the newest 1 events; this window holds more.",
   );
 });
 
 Deno.test("ActivityView: an empty read the root cut says so, not that nothing happened", () => {
   const html = render(readOf([], 0, true));
   assertStringIncludes(html, "in the part of the last 24 hours the root read");
+  assertStringIncludes(html, "earlier changes may not be shown");
   assert(!html.includes(".swamp/serve.yaml"));
 });
 

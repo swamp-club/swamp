@@ -249,7 +249,7 @@ Deno.test("AuditQueryService.query: newest returns the last page of the window i
   assertEquals(result.events[0].action, "action-500");
   assertEquals(result.events[999].action, "action-1499");
   assertEquals(result.total, 1500);
-  assertEquals(result.cursor, undefined);
+  assertEquals(result.cursor, result.events[0].id);
 });
 
 Deno.test("AuditQueryService.query: without newest the first page is still the oldest", async () => {
@@ -308,15 +308,114 @@ Deno.test("AuditQueryService.query: newest caps the page at the query limit", as
   assertEquals(result.events[999].action, "action-1199");
 });
 
-Deno.test("AuditQueryService.query: refuses newest with a cursor", async () => {
-  const events = await eventsSecondsApart(5);
+Deno.test("AuditQueryService.query: newest with a cursor pages back to the start of the window without gaps or repeats", async () => {
+  const events = await eventsSecondsApart(25);
   const service = new AuditQueryService(createInMemoryStore(events));
 
-  await assertRejects(
-    () => service.query({ newest: true, cursor: events[1].id }),
-    Error,
-    "cursor cannot be combined with newest",
+  const pages: string[][] = [];
+  const cursors: (string | undefined)[] = [];
+  let cursor: string | undefined;
+  do {
+    const result = await service.query({ limit: 10, newest: true, cursor });
+    pages.push(result.events.map((e) => e.action));
+    cursors.push(result.cursor);
+    assertEquals(result.total, 25);
+    cursor = result.cursor;
+  } while (cursor !== undefined);
+
+  assertEquals(pages.length, 3);
+  assertEquals(pages[1][0], "action-5");
+  assertEquals(pages[1][9], "action-14");
+  assertEquals(cursors, [events[15].id, events[5].id, undefined]);
+  assertEquals(
+    pages.toReversed().flat(),
+    events.map((e) => e.action),
   );
+});
+
+Deno.test("AuditQueryService.query: newest with a cursor applies the filters to the older pages", async () => {
+  const service = new AuditQueryService(
+    createInMemoryStore(
+      await eventsSecondsApart(10, (i) => i % 2 === 0 ? "even" : "odd"),
+    ),
+  );
+
+  const first = await service.query({
+    principal: "even",
+    limit: 2,
+    newest: true,
+  });
+  const second = await service.query({
+    principal: "even",
+    limit: 2,
+    newest: true,
+    cursor: first.cursor,
+  });
+  const third = await service.query({
+    principal: "even",
+    limit: 2,
+    newest: true,
+    cursor: second.cursor,
+  });
+
+  assertEquals(second.events.map((e) => e.action), ["action-2", "action-4"]);
+  assertEquals(third.events.map((e) => e.action), ["action-0"]);
+  assertEquals(third.cursor, undefined);
+});
+
+Deno.test("AuditQueryService.query: newest pages stay anchored when events are written between requests", async () => {
+  const events = await eventsSecondsApart(20);
+  const store = createInMemoryStore(events);
+  const service = new AuditQueryService(store);
+
+  const first = await service.query({ limit: 10, newest: true });
+  assertEquals(first.events[0].action, "action-10");
+
+  const chain = new AuditChainState();
+  const between = new Date(
+    (Date.parse(events[6].timestamp) + Date.parse(events[7].timestamp)) / 2,
+  ).toISOString();
+  const late = [
+    await makeChainedEvent("written-newer", chain, {
+      timestamp: new Date().toISOString(),
+    }),
+    await makeChainedEvent("written-older", chain, { timestamp: between }),
+  ];
+  for (const event of late) {
+    await store.put(
+      `events/${event.timestamp.slice(0, 10)}/late-${event.action}.jsonl`,
+      encoder.encode(JSON.stringify(event) + "\n"),
+    );
+  }
+
+  const second = await service.query({
+    limit: 10,
+    newest: true,
+    cursor: first.cursor,
+  });
+  const actions = second.events.map((e) => e.action);
+  assertEquals(actions.at(-1), "action-9");
+  assertEquals(actions.includes("written-older"), true);
+  assertEquals(actions.includes("written-newer"), false);
+  assertEquals(
+    actions.indexOf("written-older"),
+    actions.indexOf("action-6") + 1,
+  );
+});
+
+Deno.test("AuditQueryService.query: newest with a cursor the window does not hold returns an empty page", async () => {
+  const service = new AuditQueryService(
+    createInMemoryStore(await eventsSecondsApart(5)),
+  );
+
+  const result = await service.query({
+    newest: true,
+    cursor: "not-an-event",
+  });
+
+  assertEquals(result.events, []);
+  assertEquals(result.cursor, undefined);
+  assertEquals(result.total, 5);
 });
 
 function utcDay(offsetDays: number): string {
