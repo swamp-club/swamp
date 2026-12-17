@@ -71,6 +71,11 @@ import { ActiveRunRegistry } from "./active_run_registry.ts";
 import { RunEventBuffer } from "./run_event_buffer.ts";
 import type { AuditEvent } from "../domain/serve_audit/audit_event.ts";
 import type { AuditStore } from "../domain/serve_audit/audit_store.ts";
+import {
+  generateHmacKeyBytes,
+  HmacKeyRegistry,
+  importHmacKey,
+} from "../domain/serve_audit/audit_hmac.ts";
 import { Workflow } from "../domain/workflows/workflow.ts";
 import { WorkflowRun } from "../domain/workflows/workflow_run.ts";
 import { Job } from "../domain/workflows/job.ts";
@@ -6426,6 +6431,147 @@ Deno.test("handleMessage: a refused audit.query is audited as a failure", async 
   );
   assertEquals(responses.length, 1);
   assertEquals(responses[0].outcome, "failure");
+});
+
+interface RotateKeyFixture {
+  registry: HmacKeyRegistry;
+  puts: string[];
+  audit: AuditEvent[];
+}
+
+async function rotateKeyFixture(): Promise<RotateKeyFixture> {
+  return {
+    registry: new HmacKeyRegistry([{
+      version: 1,
+      key: await importHmacKey(await generateHmacKeyBytes()),
+    }]),
+    puts: [],
+    audit: [],
+  };
+}
+
+async function sendRotateKey(
+  fixture: RotateKeyFixture,
+  put: () => Promise<void> = () => Promise.resolve(),
+): Promise<Record<string, unknown>[]> {
+  using ctx = {
+    ...makeCtx(modeNoneConfig),
+    auditEmitter: {
+      emit: (event: AuditEvent) => fixture.audit.push(event),
+      hmacKeyRegistry: fixture.registry,
+    },
+    auditVaultService: {
+      put: (_vault: string, key: string) => {
+        fixture.puts.push(key);
+        return put();
+      },
+    },
+    auditHmacConfig: { vaultName: "audit-vault", keyName: "audit-hmac" },
+  } as unknown as ConnectionContext & Disposable;
+  const mock = createMockSocket();
+  await handleMessage(
+    mock as unknown as WebSocket,
+    ctx,
+    new Map<string, AbortController>(),
+    makeEvent(
+      JSON.stringify({ type: "audit.rotate-key", id: "audit.rotate-key-1" }),
+    ),
+  );
+  return mock.sent.map((frame) => JSON.parse(frame));
+}
+
+Deno.test("handleMessage: audit.rotate-key whose vault write fails replies with an error that withholds the server path", async () => {
+  const fixture = await rotateKeyFixture();
+  const frames = await sendRotateKey(
+    fixture,
+    () => Promise.reject(new Error("write failed: /var/lib/swamp/vault/key")),
+  );
+  assertSingleError(
+    frames,
+    "audit.rotate-key-1",
+    "audit_rotate_key_failed",
+    "An internal error occurred",
+  );
+  assertEquals(fixture.registry.currentVersion, 1);
+});
+
+Deno.test("handleMessage: audit.rotate-key whose vault write fails replies with the vault's message", async () => {
+  const fixture = await rotateKeyFixture();
+  const frames = await sendRotateKey(
+    fixture,
+    () => Promise.reject(new Error("Vault 'audit-vault' not found")),
+  );
+  assertSingleError(
+    frames,
+    "audit.rotate-key-1",
+    "audit_rotate_key_failed",
+    "Vault 'audit-vault' not found",
+  );
+  assertEquals(fixture.registry.currentVersion, 1);
+});
+
+Deno.test("handleMessage: audit.rotate-key stores the next key version and replies with both versions", async () => {
+  const fixture = await rotateKeyFixture();
+  const frames = await sendRotateKey(fixture);
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0].type, "audit.rotate-key");
+  const payload = frames[0].payload as Record<string, unknown>;
+  assertEquals(payload.previousVersion, 1);
+  assertEquals(payload.newVersion, 2);
+  assertEquals(fixture.puts, ["audit-hmac-v2"]);
+  assertEquals(fixture.registry.currentVersion, 2);
+});
+
+Deno.test("handleMessage: audit.rotate-key after a failed rotation rotates to the version the failure did not take", async () => {
+  const fixture = await rotateKeyFixture();
+  await sendRotateKey(
+    fixture,
+    () => Promise.reject(new Error("vault unavailable")),
+  );
+  const frames = await sendRotateKey(fixture);
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0].type, "audit.rotate-key");
+  assertEquals((frames[0].payload as Record<string, unknown>).newVersion, 2);
+  assertEquals(fixture.puts, ["audit-hmac-v2", "audit-hmac-v2"]);
+  assertEquals(fixture.registry.currentVersion, 2);
+});
+
+Deno.test("handleMessage: a failed audit.rotate-key is audited as a failure", async () => {
+  const fixture = await rotateKeyFixture();
+  await sendRotateKey(
+    fixture,
+    () => Promise.reject(new Error("vault unavailable")),
+  );
+  const responses = fixture.audit.filter((event) =>
+    event.requestId === "audit.rotate-key-1" && event.stage === "response"
+  );
+  assertEquals(responses.length, 1);
+  assertEquals(responses[0].outcome, "failure");
+  assertEquals(responses[0].detail, "handler sent error response");
+});
+
+Deno.test("handleMessage: audit.rotate-key without HMAC replies that HMAC is not enabled", async () => {
+  using ctx = {
+    ...makeCtx(modeNoneConfig),
+    auditEmitter: { emit: () => {} },
+  } as unknown as ConnectionContext & Disposable;
+  const mock = createMockSocket();
+  await handleMessage(
+    mock as unknown as WebSocket,
+    ctx,
+    new Map<string, AbortController>(),
+    makeEvent(
+      JSON.stringify({ type: "audit.rotate-key", id: "audit.rotate-key-1" }),
+    ),
+  );
+  const frames = mock.sent.map((frame) => JSON.parse(frame));
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0].type, "audit.rotate-key");
+  assertEquals(frames[0].payload, {
+    previousVersion: 0,
+    newVersion: 0,
+    message: "HMAC is not enabled for this instance",
+  });
 });
 
 Deno.test("validateServerRequest: model.get takes withLifecycleGraph as a boolean", () => {
