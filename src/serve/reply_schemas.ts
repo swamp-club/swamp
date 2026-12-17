@@ -129,6 +129,7 @@ import type { ExtensionUpdateStatus } from "../domain/extensions/extension_updat
 import type { ModelCreateData } from "../libswamp/models/create.ts";
 import type { ModelDeleteData } from "../libswamp/models/delete.ts";
 import type { ModelLifecycleSetData } from "../libswamp/models/lifecycle_set.ts";
+import type { ModelLifecycleHistoryData } from "../libswamp/models/lifecycle_history.ts";
 import type { ModelEditData } from "../libswamp/models/edit.ts";
 import type {
   ModelEvaluateAllData,
@@ -1893,6 +1894,30 @@ export const ModelLifecycleSetReplySchema = dataOf(
     previousState: z.string().nullable(),
     settledRunId: optText,
     clearedUnreadableIntent: flag,
+  })),
+);
+
+export const ModelLifecycleHistoryReplySchema = dataOf(
+  accepting<ModelLifecycleHistoryData>()(z.object({
+    modelId: text,
+    modelName: text,
+    modelType: text,
+    records: z.array(z.union([
+      z.object({ version: num, unreadable: z.literal(true) }),
+      z.object({
+        version: num,
+        state: text,
+        previousState: z.string().nullable(),
+        method: z.string().nullable(),
+        setByHand: z.boolean(),
+        transitionedAt: text,
+        runId: optText,
+        counts: z.record(z.string(), z.number()).nullish(),
+        limited: z.literal(true).nullish(),
+        chain: z.object({ id: text, depth: num }).nullish(),
+      }),
+    ])),
+    nextBefore: optNum,
   })),
 );
 

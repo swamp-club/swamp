@@ -497,6 +497,11 @@ const CASES: Record<string, Case> = {
     (f, t) => ({ modelIdOrName: model(f, t).id, dataName: "state" }),
     "data:prod-db",
   ),
+  "model.lifecycle.history": simple(
+    "model.lifecycle.history",
+    (f, t) => ({ modelIdOrName: model(f, t).id }),
+    "data:prod-db",
+  ),
   "data.delete": simple(
     "data.delete",
     (f, t) => ({ modelIdOrName: model(f, t).id, dataName: "state" }),

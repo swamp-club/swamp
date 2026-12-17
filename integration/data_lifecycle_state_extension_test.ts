@@ -136,7 +136,12 @@ Deno.test("data.lifecycleState: a lifecycle declared in a repo extension file re
       "draft",
     );
     await writeLifecycleRecord(
-      { repo: dataRepo, type: modelType, modelId: change.id },
+      {
+        repo: dataRepo,
+        type: modelType,
+        modelId: change.id,
+        behaviorName: change.name,
+      },
       {
         state: "planned",
         previousState: "draft",

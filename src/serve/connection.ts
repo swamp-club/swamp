@@ -128,6 +128,7 @@ import {
   handleModelEdit,
   handleModelEvaluate,
   handleModelGet,
+  handleModelLifecycleHistory,
   handleModelLifecycleSet,
   handleModelMethodDescribe,
   handleModelMethodHistoryGet,
@@ -542,6 +543,16 @@ const DataSearchRequestSchema = z.object({
     tags: boundedRecord(z.string(), z.string()).optional(),
     limit: z.number().int().positive().max(10_000).optional(),
   }).optional(),
+});
+
+const ModelLifecycleHistoryRequestSchema = z.object({
+  type: z.literal("model.lifecycle.history"),
+  id: z.string().min(1).max(256),
+  payload: z.object({
+    modelIdOrName: z.string(),
+    limit: z.number().int().min(1).max(500).optional(),
+    before: z.number().int().min(1).optional(),
+  }),
 });
 
 const DataVersionsRequestSchema = z.object({
@@ -1926,6 +1937,7 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   ModelCreateRequestSchema,
   ModelDeleteRequestSchema,
   ModelLifecycleSetRequestSchema,
+  ModelLifecycleHistoryRequestSchema,
   ModelOutputGetRequestSchema,
   ModelOutputDataRequestSchema,
   ModelOutputLogsRequestSchema,
@@ -2788,6 +2800,19 @@ export function handleMessage(
           "data",
           request.payload?.query ?? request.payload?.model ?? "*",
         ),
+      );
+      break;
+    case "model.lifecycle.history":
+      task = audited(
+        handleModelLifecycleHistory(
+          socket,
+          ctx,
+          request.id,
+          request.payload,
+          controller,
+          principal,
+        ),
+        auditOpts("data", "data", request.payload?.modelIdOrName ?? "*"),
       );
       break;
     case "data.versions":

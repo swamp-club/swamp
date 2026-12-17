@@ -104,6 +104,7 @@ export const FOLLOWER_READ_REQUESTS: ReadonlySet<string> = new Set([
   "data.list",
   "data.search",
   "data.versions",
+  "model.lifecycle.history",
   "model.search",
   "model.method.describe",
   "workflow.search",

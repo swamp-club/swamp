@@ -323,6 +323,7 @@ export const READ_REQUEST_TYPES: ReadonlySet<string> = new Set([
   "file.list",
   "file.read",
   "model.get",
+  "model.lifecycle.history",
   "model.method.describe",
   "model.method.history.get",
   "model.method.history.logs",

@@ -142,7 +142,12 @@ async function contexts(w: World) {
 
 function recordPlanned(w: World) {
   return writeLifecycleRecord(
-    { repo: w.dataRepo, type: w.subject.type, modelId: w.subject.id },
+    {
+      repo: w.dataRepo,
+      type: w.subject.type,
+      modelId: w.subject.id,
+      behaviorName: "legacy",
+    },
     {
       state: "planned",
       previousState: "draft",

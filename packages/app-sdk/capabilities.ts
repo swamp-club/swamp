@@ -75,6 +75,8 @@ export const CAPABILITY_REQUESTS: Readonly<
     "data.query",
     "data.search",
     "data.versions",
+    // the behavior's _lifecycle versions, so the same grant as data.versions
+    "model.lifecycle.history",
     "model.output.search",
     // only changes to data the viewer could read anyway, never content
     "data.subscribe",

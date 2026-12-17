@@ -819,6 +819,13 @@ graph, and the serve protocol has no way to get it.
    [apps](../surfaces/apps.md). Bump the app platform version, as each
    addition there does.
 
+**Built.** History shipped as planned, with `setByHand`, `chain` and
+`nextBefore` in each reply, authorized as `data.versions` is. The live check
+found `data versions` and `data get` read every version, and `data query` found
+the records by name or `modelId` but not by `modelName`, because swamp's own
+lifecycle writes carried no `modelName` tag. New writes now carry it; older
+records were not backfilled.
+
 **Check first.** `_lifecycle` is very likely already readable through `data
 query` and `data versions`. The reserved name is only checked by writes,
 delete and rename (`data_writer.ts`, `data_delete_service.ts`), and nothing in

@@ -46,6 +46,10 @@ import {
   modelLifecycleSet,
 } from "../../libswamp/models/lifecycle_set.ts";
 import {
+  createModelLifecycleHistoryDeps,
+  modelLifecycleHistory,
+} from "../../libswamp/models/lifecycle_history.ts";
+import {
   createModelEditDeps,
   modelEdit,
   type ModelEditTarget,
@@ -135,6 +139,7 @@ import type {
   ModelEditPayload,
   ModelEvaluatePayload,
   ModelGetPayload,
+  ModelLifecycleHistoryPayload,
   ModelLifecycleSetPayload,
   ModelMethodDescribePayload,
   ModelMethodHistoryGetPayload,
@@ -2302,6 +2307,88 @@ export async function handleModelDelete(
       }
     },
   );
+}
+
+/** authorized as data.versions is: the records are the behavior's data */
+export async function handleModelLifecycleHistory(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  payload: ModelLifecycleHistoryPayload,
+  controller: AbortController,
+  principal: Principal | null,
+): Promise<void> {
+  const target = await resolveModelTarget(
+    ctx.repoContext.definitionRepo,
+    payload.modelIdOrName,
+    "data",
+  );
+  if (
+    !authorizeResolved(
+      socket,
+      requestId,
+      principal,
+      "read",
+      target,
+      payload.modelIdOrName,
+      "data",
+      ctx,
+      "model_lifecycle_history_failed",
+    )
+  ) return;
+  if (target.status !== "found" || target.modelType === undefined) {
+    sendError(socket, requestId, "not_found", "Behavior not found");
+    return;
+  }
+  try {
+    let result: Record<string, unknown> | undefined;
+    let refusal: { code: string; message: string } | undefined;
+    await consumeStream(
+      modelLifecycleHistory(
+        handlerLibSwampContext(ctx),
+        createModelLifecycleHistoryDeps(
+          ctx.repoContext.definitionRepo,
+          ctx.repoContext.unifiedDataRepo,
+        ),
+        {
+          modelType: ModelType.create(target.modelType),
+          modelId: target.id,
+          ...(payload.limit !== undefined ? { limit: payload.limit } : {}),
+          ...(payload.before !== undefined ? { before: payload.before } : {}),
+        },
+      ),
+      {
+        reading: () => {},
+        completed: (e) => {
+          result = e.data as unknown as Record<string, unknown>;
+        },
+        error: (e) => {
+          refusal = e.error;
+        },
+      },
+    );
+    if (controller.signal.aborted) {
+      sendError(socket, requestId, "cancelled", "Operation was cancelled");
+      return;
+    }
+    if (refusal) {
+      sendError(socket, requestId, refusal.code, refusal.message);
+      return;
+    }
+    send(socket, {
+      type: "model.lifecycle.history",
+      id: requestId,
+      payload: { data: result ?? {} },
+    });
+  } catch (error) {
+    sendError(
+      socket,
+      requestId,
+      "model_lifecycle_history_failed",
+      sanitizeErrorForClient(error),
+      clientErrorDetails(error),
+    );
+  }
 }
 
 export async function handleModelLifecycleSet(

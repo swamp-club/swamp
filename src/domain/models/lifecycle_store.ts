@@ -41,6 +41,11 @@ export interface LifecycleSubjectKey {
   modelId: string;
 }
 
+/** a write names the behavior, which the catalog indexes as the record's modelName */
+export interface LifecycleWriteKey extends LifecycleSubjectKey {
+  behaviorName: string;
+}
+
 export type StoredRead<T> =
   | { kind: "absent" }
   | { kind: "read"; value: T }
@@ -140,10 +145,47 @@ export function listLifecycleRecordVersions(
   return key.repo.listVersions(key.type, key.modelId, LIFECYCLE_RECORD_NAME);
 }
 
+export type LifecycleHistoryEntry =
+  | { version: number; record: LifecycleRecord }
+  | { version: number; unreadable: true };
+
+export interface LifecycleHistoryPage {
+  /** newest first */
+  entries: LifecycleHistoryEntry[];
+  /** pass as before for the next page; absent when none are older */
+  nextBefore?: number;
+}
+
+/**
+ * versions are append-only, so a page needs no lock; one that cannot be read is
+ * listed as unreadable rather than dropped, so a page never hides a gap
+ */
+export async function readLifecycleHistory(
+  key: LifecycleSubjectKey,
+  options: { limit: number; before?: number },
+): Promise<LifecycleHistoryPage> {
+  const older = (await listLifecycleRecordVersions(key))
+    .filter((v) => options.before === undefined || v < options.before)
+    .sort((a, b) => b - a);
+  const page = older.slice(0, options.limit);
+  const entries: LifecycleHistoryEntry[] = [];
+  for (const version of page) {
+    const read = await readLifecycleRecordVersion(key, version);
+    entries.push(
+      read.kind === "read"
+        ? { version, record: read.value }
+        : { version, unreadable: true },
+    );
+  }
+  return older.length > page.length
+    ? { entries, nextBefore: page[page.length - 1] }
+    : { entries };
+}
+
 // swamp's own records bypass the method writers, whose reservation refuses
 // these names; they join whatever unit of work the run is in
 async function writeStored(
-  key: LifecycleSubjectKey,
+  key: LifecycleWriteKey,
   name: string,
   value: Record<string, unknown>,
   keepVersions: "all" | 1,
@@ -156,14 +198,14 @@ async function writeStored(
     lifetime: "infinite",
     // a duration no record outlives keeps the whole history
     garbageCollection: keepVersions === "all" ? "1000y" : 1,
-    tags: { type: "resource", specName: name },
+    tags: { type: "resource", specName: name, modelName: key.behaviorName },
     ownerDefinition: { ownerType: "model-method", ownerRef: key.modelId },
   });
   await writer.writeAll(new TextEncoder().encode(JSON.stringify(value)));
 }
 
 export function writeLifecycleRecord(
-  key: LifecycleSubjectKey,
+  key: LifecycleWriteKey,
   record: LifecycleRecord,
 ): Promise<void> {
   return writeStored(key, LIFECYCLE_RECORD_NAME, { ...record }, "all");
@@ -172,7 +214,7 @@ export function writeLifecycleRecord(
 // durable commits it on its own before the run's unit, so a crash mid-body
 // still leaves it; the run's unit never holds it
 export function writeLifecycleIntent(
-  key: LifecycleSubjectKey,
+  key: LifecycleWriteKey,
   intent: LifecycleIntent,
   options: { durable?: boolean } = {},
 ): Promise<void> {
@@ -232,7 +274,7 @@ async function stateBeforeAnyRecord(
  * is settled, so a crash between them keeps the refusal and set can run again
  */
 export async function setLifecycleState(
-  key: LifecycleSubjectKey,
+  key: LifecycleWriteKey,
   resolved: ResolvedLifecycle,
   state: string,
   adoptTarget?: AdoptTarget,

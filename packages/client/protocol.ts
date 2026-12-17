@@ -170,6 +170,14 @@ export interface DataVersionsPayload {
   dataName: string;
 }
 
+export interface ModelLifecycleHistoryPayload {
+  modelIdOrName: string;
+  /** 1 to 500; 50 when absent */
+  limit?: number;
+  /** only versions older than this; pass a reply's nextBefore for the next page */
+  before?: number;
+}
+
 export interface DataDeletePayload {
   modelIdOrName: string;
   dataName: string;
@@ -795,6 +803,11 @@ export type ServerRequest =
   | { type: "data.list"; id: string; payload: DataListPayload }
   | { type: "data.search"; id: string; payload?: DataSearchPayload }
   | { type: "data.versions"; id: string; payload: DataVersionsPayload }
+  | {
+    type: "model.lifecycle.history";
+    id: string;
+    payload: ModelLifecycleHistoryPayload;
+  }
   | { type: "data.delete"; id: string; payload: DataDeletePayload }
   | { type: "data.rename"; id: string; payload: DataRenamePayload }
   // Model operations
@@ -1098,6 +1111,7 @@ export type ServerMessage =
   | { type: "data.list"; id: string; payload: DataResponse }
   | { type: "data.search"; id: string; payload: DataResponse }
   | { type: "data.versions"; id: string; payload: DataResponse }
+  | { type: "model.lifecycle.history"; id: string; payload: DataResponse }
   | { type: "data.delete"; id: string; payload: DataResponse }
   | { type: "data.rename"; id: string; payload: DataResponse }
   // Model responses
@@ -1731,6 +1745,40 @@ export interface DataVersionsData {
 
 export interface DataVersionsReply {
   data: DataVersionsData;
+}
+
+/** one recorded transition; a version that could not be read is listed as unreadable */
+export type LifecycleHistoryRecord =
+  | {
+    version: number;
+    state: string;
+    previousState: string | null;
+    method: string | null;
+    /** set with `behavior lifecycle set`, not by a method run */
+    setByHand: boolean;
+    transitionedAt: string;
+    runId?: string;
+    /** per method with a limit, the times it moved the item */
+    counts?: Record<string, number>;
+    /** the run went to a limit's then instead of its to */
+    limited?: true;
+    /** the trigger chain whose run wrote it */
+    chain?: { id: string; depth: number };
+  }
+  | { version: number; unreadable: true };
+
+export interface ModelLifecycleHistoryData {
+  modelId: string;
+  modelName: string;
+  modelType: string;
+  /** newest first */
+  records: LifecycleHistoryRecord[];
+  /** the before for the next page; absent when none are older */
+  nextBefore?: number;
+}
+
+export interface ModelLifecycleHistoryReply {
+  data: ModelLifecycleHistoryData;
 }
 
 // model.get / model.search
@@ -2633,6 +2681,10 @@ export interface AppRequestMap {
     reply: DataSearchReply;
   };
   "data.versions": { payload: DataVersionsPayload; reply: DataVersionsReply };
+  "model.lifecycle.history": {
+    payload: ModelLifecycleHistoryPayload;
+    reply: ModelLifecycleHistoryReply;
+  };
   "model.output.search": {
     payload: ModelOutputSearchPayload | undefined;
     reply: ModelOutputSearchReply;

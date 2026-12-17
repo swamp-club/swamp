@@ -74,6 +74,7 @@ const CATEGORIES: Record<string, Category> = {
   "model.edit": "resource",
   "data.get": "resource",
   "data.versions": "resource",
+  "model.lifecycle.history": "resource",
   "data.delete": "resource",
   "data.rename": "resource",
   "workflow.run": "resource",

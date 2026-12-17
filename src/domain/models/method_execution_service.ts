@@ -122,6 +122,7 @@ import {
 import { trustedRunChain } from "./lifecycle_trigger_firing.ts";
 import {
   type LifecycleSubjectKey,
+  type LifecycleWriteKey,
   readLifecycleIntent,
   readLifecycleRecord,
   readLifecycleRecordVersioned,
@@ -1008,7 +1009,7 @@ function keysHoldingSentinels(
 
 /** a transition the gate allowed, carried to the run's success or failure */
 interface LifecycleRun {
-  key: LifecycleSubjectKey;
+  key: LifecycleWriteKey;
   subject: { behavior: string; method: string };
   owner: string;
   from: string;
@@ -1083,7 +1084,7 @@ export type LifecycleGateOutcome =
     state: string;
     decision: Extract<GateDecision, { outcome: "allowed" }>;
     resolved: ResolvedLifecycle;
-    key: LifecycleSubjectKey;
+    key: LifecycleWriteKey;
     record: LifecycleRecord | undefined;
     pending?: LifecycleIntent;
     condition?: LifecycleGateCondition;
@@ -1133,10 +1134,11 @@ export async function decideLifecycleGate(input: {
     };
   }
   const resolved = resolution;
-  const key: LifecycleSubjectKey = {
+  const key: LifecycleWriteKey = {
     repo: input.dataRepository,
     type: input.modelType,
     modelId: definition.id,
+    behaviorName: definition.name,
   };
   const versioned = anchor !== undefined
     ? await readLifecycleRecordVersioned(key)

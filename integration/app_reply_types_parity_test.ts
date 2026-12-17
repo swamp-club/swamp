@@ -29,6 +29,7 @@ import type { DataGetData } from "../src/libswamp/data/get.ts";
 import type { DataQueryData } from "../src/libswamp/data/query.ts";
 import type { DataSearchData } from "../src/libswamp/data/search.ts";
 import type { DataVersionsData } from "../src/libswamp/data/versions.ts";
+import type { ModelLifecycleHistoryData } from "../src/libswamp/models/lifecycle_history.ts";
 import type { ModelGetData } from "../src/libswamp/models/get.ts";
 import type { ModelSearchData } from "../src/libswamp/models/search.ts";
 import type { ModelOutputSearchData } from "../src/libswamp/models/output_search.ts";
@@ -85,6 +86,10 @@ const _replies: {
   dataQuery: Same<client.DataQueryReply["data"], DataQueryData>;
   dataSearch: Same<client.DataSearchReply["data"], DataSearchData>;
   dataVersions: Same<client.DataVersionsReply["data"], DataVersionsData>;
+  modelLifecycleHistory: Same<
+    client.ModelLifecycleHistoryReply["data"],
+    ModelLifecycleHistoryData
+  >;
   modelGet: Same<client.ModelGetReply["data"], ModelGetData>;
   modelSearch: Same<client.ModelSearchReply["data"], ModelSearchData>;
   modelOutputSearch: Same<
@@ -150,6 +155,7 @@ const _replies: {
   dataQuery: true,
   dataSearch: true,
   dataVersions: true,
+  modelLifecycleHistory: true,
   modelGet: true,
   modelSearch: true,
   modelOutputSearch: true,
@@ -283,6 +289,7 @@ const APP_REQUEST_TYPES: Record<client.AppRequestType, true> = {
   "data.query": true,
   "data.search": true,
   "data.versions": true,
+  "model.lifecycle.history": true,
   "model.output.search": true,
   "workflow.search": true,
   "workflow.get": true,

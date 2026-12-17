@@ -413,6 +413,24 @@ so it never names one that does not apply. It is asked for, never default,
 because `get` output is fed back to `edit`. It reads nothing more than the block
 does.
 
+`behavior lifecycle history <behavior>` (serve: `model.lifecycle.history`, under
+`data:read` for apps) lists the behavior's transitions newest first: each
+`_lifecycle` version's `version`, `state`, `previousState`, `method`,
+`transitionedAt`, `runId`, `setByHand`, and `counts`, `limited` and `chain` when
+present. `--limit` (1 to 500, default 50) and `--before <version>` page back,
+and a reply's `nextBefore` is the next page's `before`. A version that cannot be
+read is listed as unreadable, never dropped. It takes no lock, as versions are
+append-only, and it is authorized as a read of the behavior's data, like `data
+versions`, which reads the same records one at a time.
+
+Every record swamp writes for a behavior's lifecycle is tagged with the
+behavior's name, so `data query 'modelName == "<behavior>" && name ==
+"_lifecycle"'` finds it. Records written before that fix are catalogued with an
+empty name: a query by `modelName` misses them, and a behavior already in a
+final state keeps its latest record unnamed until it is next set. They were not
+backfilled. `data versions`, a query by `modelId` and `behavior lifecycle
+history` read them all.
+
 When the latest intent is unsettled and no record carries its run id, the block
 has a `pendingTransition`: the method, its `from` and `to`, and when it started.
 `behavior get` takes no lock, so this is either a run in progress or a lost

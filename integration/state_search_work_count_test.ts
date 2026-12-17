@@ -113,7 +113,12 @@ Deno.test("lookUpLifecycleStates: lifecycle-less behaviors cost no reads or type
       });
       if (type === plainType) plainIds.add(d.id);
       if (state === undefined) return;
-      await writeLifecycleRecord({ repo: dataRepo, type, modelId: d.id }, {
+      await writeLifecycleRecord({
+        repo: dataRepo,
+        type,
+        modelId: d.id,
+        behaviorName: d.name,
+      }, {
         state,
         previousState: "draft",
         method: "submit",

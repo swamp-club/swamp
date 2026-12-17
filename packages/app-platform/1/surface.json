@@ -1,5 +1,5 @@
 {
-  "minor": 12,
+  "minor": 13,
   "exports": {
     "sdk": [
       "APP_DEVICE_CAPABILITIES",
@@ -129,6 +129,7 @@
       "InputsSchema",
       "JobRunView",
       "JsonSchemaProperty",
+      "LifecycleHistoryRecord",
       "METHOD_REQUEST",
       "MethodDescribeData",
       "MethodKind",
@@ -145,6 +146,9 @@
       "ModelGetData",
       "ModelGetPayload",
       "ModelGetReply",
+      "ModelLifecycleHistoryData",
+      "ModelLifecycleHistoryPayload",
+      "ModelLifecycleHistoryReply",
       "ModelMethodDescribePayload",
       "ModelMethodHistoryGetPayload",
       "ModelMethodHistoryLogsPayload",

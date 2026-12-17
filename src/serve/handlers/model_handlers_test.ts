@@ -37,6 +37,7 @@ import {
   handleModelDelete,
   handleModelEdit,
   handleModelGet,
+  handleModelLifecycleHistory,
   handleModelMethodDescribe,
   handleModelMethodHistoryGet,
   handleModelMethodHistoryLogs,
@@ -4453,6 +4454,69 @@ Deno.test("handleModelGet: withLifecycleGraph returns the applying lifecycle's g
       assertEquals(graph?.transitions, [
         { method: "close", from: ["open"], to: "closed" },
       ]);
+    });
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
+Deno.test("handleModelLifecycleHistory: authorized as the behavior's data, so read on the model alone is refused", async () => {
+  const type = ModelType.create(
+    `@test/history-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  modelRegistry.register({
+    type,
+    version: "2026.12.17.1",
+    methods: {},
+    lifecycle: LifecycleDefinitionSchema.parse({
+      states: ["open", "closed"],
+      final: ["closed"],
+      transitions: { close: { from: ["open"], to: "closed" } },
+    }),
+  });
+  try {
+    await withTempDir(async (dir) => {
+      const definitionRepo = new YamlDefinitionRepository(dir);
+      await definitionRepo.save(
+        type,
+        Definition.create({ name: "tracked", globalArguments: {} }),
+      );
+      const withRepo = (c: ConnectionContext): ConnectionContext => ({
+        ...c,
+        repoContext: {
+          ...c.repoContext,
+          unifiedDataRepo: {
+            listVersions: () => Promise.resolve([]),
+            getContent: () => Promise.resolve(null),
+          },
+        } as unknown as ConnectionContext["repoContext"],
+      });
+      const history = async (c: ConnectionContext) => {
+        const socket = createMockSocket();
+        await handleModelLifecycleHistory(
+          socket,
+          withRepo(c),
+          "req",
+          { modelIdOrName: "tracked", limit: 10 },
+          new AbortController(),
+          EDITOR,
+        );
+        return frames(socket)[0];
+      };
+      const modelOnly = createPolicyEditCtx(dir, definitionRepo, [
+        grant({ actions: ["read"], resource: { kind: "model", pattern: "*" } }),
+      ]);
+      const dataReader = createPolicyEditCtx(dir, definitionRepo, [
+        grant({ actions: ["read"], resource: { kind: "data", pattern: "*" } }),
+      ]);
+      assertEquals((await history(modelOnly)).error?.code, "unauthorized");
+      const answered = await history(dataReader);
+      assertEquals(answered.type, "model.lifecycle.history");
+      assertEquals(
+        (answered as { payload?: { data?: { records?: unknown[] } } }).payload
+          ?.data?.records,
+        [],
+      );
     });
   } finally {
     modelRegistry.invalidateType(type);

@@ -217,7 +217,12 @@ Deno.test("modelLifecycleCheck: an unreadable record refuses with the run's code
 
 Deno.test("modelLifecycleCheck: an unsettled intent no record answers is a lost transition", async () => {
   await withBehavior(LIFECYCLE, async (h) => {
-    const key = { repo: h.repo, type: h.type, modelId: h.definition.id };
+    const key = {
+      repo: h.repo,
+      type: h.type,
+      modelId: h.definition.id,
+      behaviorName: h.definition.name,
+    };
     await writeLifecycleIntent(key, {
       runId: "run-lost",
       method: "submit",
@@ -232,7 +237,12 @@ Deno.test("modelLifecycleCheck: an unsettled intent no record answers is a lost 
 
 Deno.test("modelLifecycleCheck: wrong state, a met and an unmet condition, and a limit-redirected run that skips it", async () => {
   await withBehavior(LIFECYCLE, async (h) => {
-    const key = { repo: h.repo, type: h.type, modelId: h.definition.id };
+    const key = {
+      repo: h.repo,
+      type: h.type,
+      modelId: h.definition.id,
+      behaviorName: h.definition.name,
+    };
     assertEquals(code(await h.check("approve")), "wrong_state");
     const owner = h.type.normalized;
     await writeLifecycleRecord(key, {
@@ -274,7 +284,12 @@ Deno.test("modelLifecycleCheck: an unmet condition reports the run's refusal cod
     },
   };
   await withBehavior(lifecycle, async (h) => {
-    const key = { repo: h.repo, type: h.type, modelId: h.definition.id };
+    const key = {
+      repo: h.repo,
+      type: h.type,
+      modelId: h.definition.id,
+      behaviorName: h.definition.name,
+    };
     await writeLifecycleRecord(key, {
       ...record("review"),
       lifecycleOwner: h.type.normalized,

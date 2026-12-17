@@ -251,6 +251,7 @@ Deno.test("firing anchor: an unanswered intent is transition_pending, and an ans
         repo: w.ctx.repoContext.unifiedDataRepo,
         type: w.type,
         modelId: w.definition.id,
+        behaviorName: w.definition.name,
       },
       {
         runId: crypto.randomUUID(),

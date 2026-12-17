@@ -30048,6 +30048,7 @@ Deno.test("guard: data.lifecycleState() skips or runs a step from the behavior's
             ),
             type,
             modelId: change.id,
+            behaviorName: change.name,
           },
           {
             state: "planned",

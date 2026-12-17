@@ -156,6 +156,12 @@ lifecycle: {
 - `swamp behavior get <name> --with-lifecycle-graph --json`: the same block plus
   `graph`, the lifecycle that applies to this behavior as `type describe` shows
   it. Use it to draw where an item sits in its process.
+- `swamp behavior lifecycle history <name> --json`: the transitions newest first
+  (`version`, `state`, `previousState`, `method`, `setByHand`, `transitionedAt`,
+  and `counts`, `limited`, `chain` when present). Page with `--limit` and
+  `--before <nextBefore>`. Records written before swamp tagged them with the
+  behavior's name are missed by `data query 'modelName == "<name>"'`; history,
+  `data versions` and a query by `modelId` find them.
 - `swamp behavior type describe <type> --json`: the graph, its owner, and
   `attachedLifecycles` when several attach.
 - `swamp behavior lifecycle check <behavior> <method> --json`: whether that
