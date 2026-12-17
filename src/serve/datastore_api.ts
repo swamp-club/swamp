@@ -5340,7 +5340,11 @@ export function datastoreErrorResponse(error: unknown): Response {
     }, { status: 410 });
   }
   if (error instanceof CommitRejectedError) {
-    return failure(409, `commit_${error.reason}`, error.message);
+    return Response.json({
+      code: `commit_${error.reason}`,
+      message: error.message,
+      ...(error.key === undefined ? {} : { key: error.key.toString() }),
+    }, { status: 409 });
   }
   const { code, message } = replicationErrorForClient(error, "internal_error");
   if (code === "internal_error") {

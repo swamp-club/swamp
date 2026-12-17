@@ -227,7 +227,11 @@ import {
 import { writerInstance } from "./writer_instance.ts";
 import { dataNameOfKey } from "../../domain/datastore_v3/recovery_scope.ts";
 import { commandStopSignal } from "../process/shutdown_handlers.ts";
-import { recordLastChange, tombstonedSince } from "./record_last_change.ts";
+import {
+  recordLastChange,
+  removedUnrecordedSince,
+  tombstonedSince,
+} from "./record_last_change.ts";
 import {
   type HeldPartitionLocks,
   partitionLocksOf,
@@ -402,6 +406,26 @@ function canonicalPath(path: string): string {
 
 export function v3CacheRoot(repoDir: string, namespace: string): string {
   return namespace === "" ? swampPath(repoDir) : swampPath(repoDir, namespace);
+}
+
+/**
+ * another checkout's or a rollback's removal of the same number leaves this
+ * checkout's files in place, so a version whose raw is still here was not removed
+ */
+export async function versionsGoneFromCheckout(
+  cacheRoot: string,
+  versionDirs: Iterable<string>,
+): Promise<ReadonlySet<string>> {
+  const gone = new Set<string>();
+  for (const dir of versionDirs) {
+    try {
+      await Deno.lstat(join(cacheRoot, dir, "raw"));
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+      gone.add(dir);
+    }
+  }
+  return gone;
 }
 
 /** a raw file a lazy checkout owes is hydrated first; one that cannot be is left unread */
@@ -2585,6 +2609,28 @@ export function openV3Datastore(options: OpenV3DatastoreOptions): V3Datastore {
             key,
             sinceMs,
           ),
+        removedUnrecordedSince: async (
+          partition: PartitionKey,
+          versionDirs: readonly string[],
+          sinceMs: number,
+        ) => {
+          // a copy behind serve would miss the removal serve refused for
+          await serveCatchUp?.catchUpPartition(
+            unitNamespace.toString(),
+            partition,
+            lifetime.signal,
+          );
+          return await versionsGoneFromCheckout(
+            v3CacheRoot(repoDir, namespace),
+            await removedUnrecordedSince(
+              commitStore,
+              unitNamespace.toString(),
+              partition,
+              versionDirs,
+              sinceMs,
+            ),
+          );
+        },
         // a serve-mode commit records when it ran and serve's clock then, so
         // one queued offline is judged by when it ran
         ...(serveClient !== undefined && serveState !== undefined

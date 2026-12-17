@@ -23,6 +23,7 @@ import type { Commit } from "../../domain/datastore_v3/commit.ts";
 import { leaseOp } from "../../domain/datastore_v3/op.ts";
 import { partitionOf } from "../../domain/datastore_v3/partition_key.ts";
 import {
+  deleteVersion,
   MODEL_TYPE,
   modelCommit,
   savePut,
@@ -213,4 +214,27 @@ Deno.test("SqliteCommitStore.append: a serve-mode copy takes a commit another pr
       await Deno.remove(dir, { recursive: true });
     }
   }
+});
+
+Deno.test("SqliteCommitStore.appendFromLeader: takes a leader's commit that an older swamp judged, recording a version removed before it was recorded (swamp-club#5940)", async () => {
+  await withStores(async (_leader, follower) => {
+    await follower.appendFromLeader({
+      cursor: 1,
+      commit: modelCommit(1, [deleteVersion("a", 1)], {
+        fence: 1,
+        txnId: "removal",
+      }),
+    });
+    await follower.appendFromLeader({
+      cursor: 2,
+      commit: modelCommit(2, [await savePut("a", 1), versionOp("a", 1)], {
+        fence: 1,
+        txnId: "record",
+      }),
+    });
+    assertEquals(
+      (await follower.changesSince(0, 10)).map((c) => c.commit.txnId),
+      ["removal", "record"],
+    );
+  });
 });

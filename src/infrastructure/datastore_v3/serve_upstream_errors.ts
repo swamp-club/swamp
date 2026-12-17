@@ -362,8 +362,13 @@ export class ServePreconditionFailedError extends CommitRejectedError {
 export class ServeCommitRejectedError extends CommitRejectedError {
   readonly status = 409;
 
-  constructor(reason: CommitRejection, readonly code: string, message: string) {
-    super(reason, message);
+  constructor(
+    reason: CommitRejection,
+    readonly code: string,
+    message: string,
+    key?: RecordKey,
+  ) {
+    super(reason, message, key);
     this.name = "ServeCommitRejectedError";
   }
 }
@@ -555,7 +560,12 @@ export function serveErrorFromReply(
     if (code?.startsWith("commit_")) {
       const reason = code.slice("commit_".length);
       if (isCommitRejection(reason)) {
-        return new ServeCommitRejectedError(reason, code, message);
+        return new ServeCommitRejectedError(
+          reason,
+          code,
+          message,
+          key === undefined ? undefined : recordKeyOrUndefined(key),
+        );
       }
     }
   }

@@ -347,6 +347,15 @@ export interface CommitLogUnitOptions {
     sinceMs: number,
   ) => Promise<boolean>;
   /**
+   * which of the data versions in `versionDirs` were removed since `sinceMs`
+   * with no sign of being recorded: a commit refused for one leaves those out
+   */
+  readonly removedUnrecordedSince?: (
+    partition: PartitionKey,
+    versionDirs: readonly string[],
+    sinceMs: number,
+  ) => Promise<ReadonlySet<string>>;
+  /**
    * undefined when never measured; when given, each commit records when it ran
    * and the offset, so a commit queued offline is judged on reconnect by when
    * it ran
@@ -1693,6 +1702,14 @@ async function appendGroupIn(
   const land = async (): Promise<boolean> => {
     let queued = false;
     let withdrawn = false;
+    const refusedDirs = new Set<string>();
+    let refusalRetries = 0;
+    const storedKept = () =>
+      refusedDirs.size === 0
+        ? stored
+        : stored.filter((content) =>
+          !keyInVersionDirs(content.key, refusedDirs)
+        );
     await partitionLocksOf(options.sink).hold(
       [
         partitionLockKey(options.namespace, group.partition),
@@ -1711,7 +1728,10 @@ async function appendGroupIn(
           // Asked on each attempt, since the writer that moved the head may be
           // the owner this group's puts yield to, and after the head read, so
           // an owner landing after this check leaves a seq gap that asks again.
-          const kept = opsNotWithdrawn(group, ops, storedOps);
+          const kept = withoutVersionDirs(
+            opsNotWithdrawn(group, ops, storedOps),
+            refusedDirs,
+          );
           if (kept.length === 0) {
             withdrawn = true;
             // One that cannot be discarded is warned about. A recovery drops
@@ -1770,7 +1790,7 @@ async function appendGroupIn(
               // entry present, the check holds
               await outbox.sweepBatch?.();
               try {
-                await restoreMissingChunks(stored, options);
+                await restoreMissingChunks(storedKept(), options);
               } catch (error) {
                 throw storagePhase(error);
               }
@@ -1805,9 +1825,30 @@ async function appendGroupIn(
               return;
             }
             if (
-              attempt < (options.sink.seqGapAttempts ?? SEQ_GAP_ATTEMPTS) &&
+              attempt - refusalRetries <
+                (options.sink.seqGapAttempts ?? SEQ_GAP_ATTEMPTS) &&
               error instanceof CommitRejectedError && error.reason === "seq-gap"
             ) {
+              continue;
+            }
+            const refused = refusedVersionDir(error, kept, refusedDirs);
+            // one lookup for every version the commit records, so a unit whose
+            // versions were all removed rebuilds once rather than once for each
+            const gone = refused === undefined
+              ? new Set<string>()
+              : await removedSinceOpened(
+                recordedVersionDirs(kept),
+                group.partition,
+                options,
+                removed,
+              );
+            if (refused !== undefined && gone.has(refused)) {
+              for (const dir of gone) {
+                refusedDirs.add(dir);
+                logger
+                  .warn`Data version ${dir} was removed by another writer before this commit recorded it; the version is left out of this commit`;
+              }
+              refusalRetries++;
               continue;
             }
             if (await landedDespite(error, group, options, unitOutbox)) return;
@@ -1822,7 +1863,7 @@ async function appendGroupIn(
     // the commit has landed: a failing check is a warning, never a failure that
     // would drop landed work
     try {
-      await restoreMissingChunks(stored, options);
+      await restoreMissingChunks(storedKept(), options);
     } catch (error) {
       logger
         .warn`A v3 commit to partition ${group.partition.toString()} landed, but checking the content it names failed; reads of that content may fail: ${error}`;
@@ -1973,30 +2014,105 @@ async function storeGroup(
     // since they were stored.
     if ("blob" in op.content) {
       chunks.include(op.content.blob.chunkHashes());
-      stored.push({ source: change.put.content, blob: op.content.blob });
+      stored.push({
+        key: change.put.key.toString(),
+        source: change.put.content,
+        blob: op.content.blob,
+      });
     }
     ops.push(op);
   }
   if (gone.size === 0) return;
-  // the version's metadata and record go with its content, so no later put
-  // brings back a version another writer removed
   let kept = 0;
   for (const op of ops) {
-    const key = "key" in op ? op.key.toString() : undefined;
-    if (
-      key !== undefined && [...gone].some((dir) => key.startsWith(`${dir}/`))
-    ) {
-      continue;
-    }
-    ops[kept++] = op;
+    if (!inVersionDirs(op, gone)) ops[kept++] = op;
   }
   ops.length = kept;
+}
+
+/**
+ * a version left out takes its metadata, record and a latest marker naming it,
+ * so the commit neither brings it back nor points at it
+ */
+function inVersionDirs(op: Op, dirs: ReadonlySet<string>): boolean {
+  if (!("key" in op)) return false;
+  const key = op.key.toString();
+  if (op.kind === "put" && key.endsWith("/latest") && "inline" in op.content) {
+    const marked = atob(op.content.inline).trim();
+    return dirs.has(`${key.slice(0, -"/latest".length)}/${marked}`);
+  }
+  return keyInVersionDirs(key, dirs);
+}
+
+function keyInVersionDirs(key: string, dirs: ReadonlySet<string>): boolean {
+  return [...dirs].some((dir) => key.startsWith(`${dir}/`));
+}
+
+function recordedVersionDirs(ops: readonly Op[]): string[] {
+  return ops.flatMap((op) =>
+    op.kind === "data-version"
+      ? [op.key.toString().slice(0, -"/metadata.yaml".length)]
+      : []
+  );
 }
 
 interface RemovedElsewhere {
   /** the unit's open time: a removal before it cannot be of its versions */
   readonly since: number;
   readonly puts: WeakSet<PendingPut>;
+}
+
+function withoutVersionDirs(
+  ops: readonly Op[],
+  dirs: ReadonlySet<string>,
+): readonly Op[] {
+  return dirs.size === 0 ? ops : ops.filter((op) => !inVersionDirs(op, dirs));
+}
+
+/**
+ * a rename's two versions land together or not at all, so a refused one is
+ * never left out of its commit
+ */
+function refusedVersionDir(
+  error: unknown,
+  ops: readonly Op[],
+  refused: ReadonlySet<string>,
+): string | undefined {
+  if (
+    !(error instanceof CommitRejectedError) ||
+    error.reason !== "version-reused" || error.key === undefined ||
+    ops.some((op) => "intent" in op && op.intent.kind === "data.rename")
+  ) {
+    return undefined;
+  }
+  const key = error.key.toString();
+  if (!key.endsWith("/metadata.yaml")) return undefined;
+  const dir = key.slice(0, -"/metadata.yaml".length);
+  if (refused.has(dir)) return undefined;
+  const dirs = new Set([dir]);
+  return ops.some((op) => inVersionDirs(op, dirs)) ? dir : undefined;
+}
+
+/**
+ * a refusal only says the number was removed at some point: a recorded version
+ * whose number this unit reused off a stale copy still refuses the commit
+ */
+async function removedSinceOpened(
+  dirs: readonly string[],
+  partition: PartitionKey,
+  options: CommitLogUnitOptions,
+  removed: RemovedElsewhere | undefined,
+): Promise<ReadonlySet<string>> {
+  if (removed === undefined || options.removedUnrecordedSince === undefined) {
+    return new Set();
+  }
+  try {
+    return await options.removedUnrecordedSince(partition, dirs, removed.since);
+  } catch (lookupError) {
+    logger
+      .warn`Looking up whether another writer removed the versions of ${partition.toString()} failed: ${lookupError}`;
+    return new Set();
+  }
 }
 
 function versionDirOfRawKey(key: string): string | undefined {
@@ -2259,6 +2375,7 @@ async function discardEntries(
 }
 
 interface StoredContent {
+  readonly key: string;
   readonly source: ContentSource;
   readonly blob: BlobRef;
 }

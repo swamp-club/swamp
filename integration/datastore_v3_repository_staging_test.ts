@@ -47,10 +47,18 @@ import {
   unitOptions,
 } from "../src/infrastructure/datastore_v3/commit_log_test_helpers.ts";
 import type { CommitSink } from "../src/infrastructure/datastore_v3/commit_log_unit_of_work.ts";
-import type { Commit } from "../src/domain/datastore_v3/commit.ts";
+import { Commit } from "../src/domain/datastore_v3/commit.ts";
+import { createIntent } from "../src/domain/datastore_v3/intent.ts";
+import { tombstoneOp } from "../src/domain/datastore_v3/op.ts";
+import type { PartitionKey } from "../src/domain/datastore_v3/partition_key.ts";
+import { RecordKey } from "../src/domain/datastore_v3/record_key.ts";
+import { ModelChanges } from "../src/domain/datastore_v3/repository_changes.ts";
+import { PartitionsRefusedError } from "../src/domain/datastore_v3/commit_log_unit_of_work.ts";
+import { versionsGoneFromCheckout } from "../src/infrastructure/datastore_v3/v3_datastore.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { CatalogStore } from "../src/infrastructure/persistence/catalog_store.ts";
 import { SqliteCommitStore } from "../src/infrastructure/datastore_v3/sqlite_commit_store.ts";
+import { removedUnrecordedSince } from "../src/infrastructure/datastore_v3/record_last_change.ts";
 import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import { FileSystemUnifiedDataRepository } from "../src/infrastructure/persistence/unified_data_repository.ts";
 import { YamlOutputRepository } from "../src/infrastructure/persistence/yaml_output_repository.ts";
@@ -1073,5 +1081,150 @@ Deno.test("v3 staging: declared-limit batches commit their removals, and the rea
       [1, 2, 3, 4, 5, 6, 7, 8],
     );
     await assertMatches(writer);
+  });
+});
+
+/** the lookup as the datastore wires it: removed unrecorded, and gone here */
+function unrecordedHere(env: V3Env, writer: V3Writer) {
+  return async (
+    partition: PartitionKey,
+    versionDirs: readonly string[],
+    sinceMs: number,
+  ) =>
+    await versionsGoneFromCheckout(
+      writer.root,
+      await removedUnrecordedSince(
+        env.store,
+        writer.namespaceName,
+        partition,
+        versionDirs,
+        sinceMs,
+      ),
+    );
+}
+
+for (
+  const [failedCheckpoint, compacted] of [
+    [false, false],
+    [true, false],
+    [false, true],
+  ] as const
+) {
+  Deno.test(
+    `v3 staging: a version another store handle deletes before the run commits it is not recorded, and its number is not given out again${
+      failedCheckpoint ? ", after a failed checkpoint" : ""
+    }${compacted ? ", on a compacted history" : ""} (swamp-club#5940)`,
+    async () => {
+      await withAuditedV3Env(async (env) => {
+        const writer = new V3Writer(env, "");
+        // another process: its own commit store handle, catalog handle and hook
+        const other = new V3Writer(env, "");
+        const otherStore = SqliteCommitStore.open(join(env.dir, "commits.db"));
+        try {
+          const save = (content: string) =>
+            writer.data.save(MODEL_TYPE, MODEL_ID, data("log"), text(content));
+          await writer.run(() => save("one"));
+          if (compacted) {
+            await env.store.compactHistory(Number.MAX_SAFE_INTEGER);
+          }
+          let failures = failedCheckpoint ? 1 : 0;
+          const sink = sinkWith(env, () => {
+            if (failures-- > 0) throw new Error("append failed");
+            return Promise.resolve();
+          });
+          await runInCommitLogRoot(
+            { markDirty: writer.hook },
+            unitOptions(sink, env.storage, {
+              namespace: writer.namespace,
+              signal: AbortSignal.timeout(60_000),
+              removedUnrecordedSince: unrecordedHere(env, writer),
+            }),
+            async (root) => {
+              await save("two");
+              if (failedCheckpoint) {
+                await assertRejects(
+                  () => root.checkpoint(),
+                  Error,
+                  "append failed",
+                );
+              }
+              await other.run(
+                () => other.data.delete(MODEL_TYPE, MODEL_ID, "log", 2),
+                otherStore,
+              );
+            },
+          );
+          const recorded = async () =>
+            (await env.store.partitionState("", PARTITION)).versions("log");
+          assertEquals(await recorded(), [1]);
+          assertEquals(
+            await writer.data.listVersions(MODEL_TYPE, MODEL_ID, "log"),
+            [1],
+          );
+          await assertMatches(writer);
+          await writer.run(() => save("three"));
+          assertEquals(await recorded(), [1, 3]);
+        } finally {
+          await otherStore.close();
+        }
+      });
+    },
+  );
+}
+
+Deno.test("v3 staging: a run whose version number another writer retired for its own version keeps its files and is refused, not left out (swamp-club#5940)", async () => {
+  await withAuditedV3Env(async (env) => {
+    const writer = new V3Writer(env, "");
+    const save = (content: string) =>
+      writer.data.save(MODEL_TYPE, MODEL_ID, data("log"), text(content));
+    await writer.run(() => save("one"));
+    await assertRejects(
+      () =>
+        runInCommitLogRoot(
+          { markDirty: writer.hook },
+          unitOptions(env.store, env.storage, {
+            namespace: writer.namespace,
+            signal: AbortSignal.timeout(60_000),
+            removedUnrecordedSince: unrecordedHere(env, writer),
+          }),
+          async () => {
+            await save("two");
+            // another checkout rolls back its own version 2: this one's files stay
+            const intent = createIntent({
+              kind: "data.delete",
+              model: { type: MODEL_TYPE.normalized, id: MODEL_ID },
+              name: "log",
+              version: 2,
+            });
+            const dir = new ModelChanges(MODEL_TYPE, MODEL_ID).dataKey(
+              "log",
+              2,
+              "raw",
+            ).toString().slice(0, -"/raw".length);
+            const head = await env.store.head("", PARTITION);
+            await env.store.append(
+              Commit.create({
+                seq: head.seq + 1,
+                partition: PARTITION,
+                namespace: "",
+                txnId: crypto.randomUUID(),
+                writer: { host: "elsewhere", pid: 1, instance: "other" },
+                at: new Date().toISOString(),
+                ops: ["raw", "metadata.yaml"].map((file) =>
+                  tombstoneOp({
+                    intent,
+                    key: RecordKey.create(`${dir}/${file}`),
+                  })
+                ),
+              }),
+            );
+          },
+        ),
+      PartitionsRefusedError,
+    );
+    assertEquals(
+      (await env.store.partitionState("", PARTITION)).versions("log"),
+      [1],
+    );
   });
 });
