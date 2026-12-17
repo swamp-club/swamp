@@ -144,7 +144,7 @@ export class BundleModuleMap {
     return this.marks.length;
   }
 
-  /** the paths of the dependency modules, in bundle order */
+  /** in bundle order */
   dependencyModulePaths(): string[] {
     return this.marks
       .filter((m) => m.recognized && isDependencyModulePath(m.path))

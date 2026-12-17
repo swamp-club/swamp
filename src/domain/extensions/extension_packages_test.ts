@@ -42,16 +42,25 @@ Deno.test("readModuleLabel: reads an npm cache path, scoped and unscoped", () =>
   });
 });
 
-Deno.test("readModuleLabel: reads Deno's node_modules layout", () => {
-  assertEquals(
-    readModuleLabel(
-      "npm:.deno/@smithy+types@4.21.0/node_modules/@smithy/types/index.js",
-    ),
-    {
-      kind: "package",
-      pkg: { registry: "npm", name: "@smithy/types", version: "4.21.0" },
-    },
-  );
+Deno.test("packagesFromBundle: reads Deno's node_modules layout from the raw module path", () => {
+  const found = packagesFromBundle(bundle(
+    "node_modules/.deno/@smithy+types@4.21.0/node_modules/@smithy/types/dist-es/index.js",
+    "node_modules/.deno/lodash@4.17.21/node_modules/lodash/lodash.js",
+  ));
+  assertEquals(found.packages, [
+    { registry: "npm", name: "@smithy/types", version: "4.21.0" },
+    { registry: "npm", name: "lodash", version: "4.17.21" },
+  ]);
+  assertEquals(found.unrecognised, 0);
+});
+
+Deno.test("packagesFromBundle: a hoisted node_modules path is a package with no version", () => {
+  const found = packagesFromBundle(bundle(
+    "node_modules/lodash/lodash.js",
+    "node_modules/@scope/pkg/index.js",
+  ));
+  assertEquals(found.packages, []);
+  assertEquals(found.unversioned, ["@scope/pkg", "lodash"]);
 });
 
 Deno.test("readModuleLabel: reads a jsr module URL", () => {
@@ -209,4 +218,41 @@ Deno.test("buildInventory: an extension with no code expects no bundles", () => 
     }).completeness,
     "complete",
   );
+});
+
+Deno.test("buildInventory: a hoisted package takes its version from the kept record, else the list is partial", () => {
+  const input = {
+    bundles: [{
+      state: "read" as const,
+      text: bundle("node_modules/lodash/lodash.js"),
+    }],
+    expectsBundles: true,
+    directImports: [],
+    apps: [],
+  };
+  const partial = buildInventory({ ...input, record: null });
+  assertEquals(partial.completeness, "versions-unknown");
+  assertEquals(partial.packages, []);
+  const resolved = buildInventory({
+    ...input,
+    record: {
+      recordVersion: 2,
+      bundleFormat: 1,
+      bundles: {},
+      dependencies: [{
+        registry: "npm",
+        name: "lodash",
+        spec: "4.17.21",
+        version: "4.17.21",
+        from: "installed",
+        locked: false,
+        writtenAs: ["lodash"],
+      }],
+      unaudited: [],
+    },
+  });
+  assertEquals(resolved.completeness, "complete");
+  assertEquals(resolved.packages.map((p) => `${p.name}@${p.version}`), [
+    "lodash@4.17.21",
+  ]);
 });

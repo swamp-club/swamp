@@ -17,14 +17,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { extname, join, relative, SEPARATOR } from "@std/path";
+import { extname, isAbsolute, join, relative } from "@std/path";
 import {
+  appDependencySpecifiers,
   BUN_LOCKFILE,
   DEPENDENCY_AUDIT_RECORD_FILENAME,
   MAX_DEPENDENCY_AUDIT_RECORD_BYTES,
+  OTHER_APP_LOCKFILES,
   parseDependencyAuditRecordV2,
 } from "@swamp-club/extension-scoring/dependency-audit";
-import { readAppDependencies } from "../../domain/extensions/app_dependencies.ts";
 import { extractSpecifiersFromSource } from "../../domain/extensions/extension_dependency_extractor.ts";
 import {
   buildInventory,
@@ -48,6 +49,8 @@ export const MAX_INVENTORY_SOURCE_BYTES = 4 * 1024 * 1024;
 const MAX_INVENTORY_FILES = 10_000;
 
 const SOURCE_EXTENSIONS = new Set([
+  ".cts",
+  ".cjs",
   ".ts",
   ".tsx",
   ".mts",
@@ -88,6 +91,11 @@ async function filesUnder(
   accept: (path: string) => boolean,
 ): Promise<string[]> {
   const out: string[] = [];
+  try {
+    if (!(await Deno.lstat(dir)).isDirectory) return out;
+  } catch {
+    return out;
+  }
   const pending = [dir];
   while (pending.length > 0 && out.length < MAX_INVENTORY_FILES) {
     const current = pending.pop()!;
@@ -162,21 +170,40 @@ async function readApps(appsDir: string): Promise<InventoryApp[]> {
   for (const entry of entries) {
     if (!entry.isDirectory || entry.isSymlink) continue;
     const appDir = join(appsDir, entry.name);
-    const tooLarge = await Promise.all(
-      ["package.json", BUN_LOCKFILE].map(async (f) =>
-        (await readCapped(join(appDir, f), MAX_INVENTORY_SOURCE_BYTES))
-          .state === "unreadable"
-      ),
+    const packageJsonPath = join(appDir, "package.json");
+    const bunLockPath = join(appDir, BUN_LOCKFILE);
+    const packageJson = await readCapped(
+      packageJsonPath,
+      MAX_INVENTORY_SOURCE_BYTES,
     );
-    if (tooLarge.some(Boolean)) {
+    const bunLock = await readCapped(bunLockPath, MAX_INVENTORY_SOURCE_BYTES);
+    if (packageJson.state === "unreadable" || bunLock.state === "unreadable") {
       apps.push({
         name: entry.name,
         packages: [],
-        problems: ["package.json or bun.lock is unreadable or too large"],
+        problems: [
+          "package.json or bun.lock is a link, unreadable or too large",
+        ],
       });
       continue;
     }
-    const deps = await readAppDependencies(appDir, entry.name);
+    const otherLockfiles: string[] = [];
+    for (const f of OTHER_APP_LOCKFILES) {
+      if ((await readCapped(join(appDir, f), 0)).state !== "absent") {
+        otherLockfiles.push(f);
+      }
+    }
+    // the text parsed is the text checked above
+    const deps = appDependencySpecifiers(
+      {
+        packageJson: packageJson.state === "read" ? packageJson.text : null,
+        bunLock: bunLock.state === "read" ? bunLock.text : null,
+        otherLockfiles,
+      },
+      entry.name,
+      packageJsonPath,
+      bunLockPath,
+    );
     const packages: ExtensionPackage[] = [];
     for (const s of deps.shipped) {
       if (s.version !== null) {
@@ -209,7 +236,7 @@ export async function readInstalledExtensionInventory(
   const { extensionRoot, bundleRoots } = extensionInstallRoots(repoDir, name);
   const rel = relative(pulledRoot, extensionRoot);
   // the name comes from a repo-controlled lockfile
-  if (rel === "" || rel.startsWith("..") || rel.startsWith(SEPARATOR)) {
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
     return null;
   }
   const bundles: BundleRead[] = [];

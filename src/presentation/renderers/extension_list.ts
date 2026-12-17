@@ -39,6 +39,8 @@ const INCOMPLETE: Record<ExtensionPackageInventory["completeness"], string> = {
   "bundle-missing": "incomplete: a built bundle is missing",
   "bundle-unreadable": "incomplete: a built bundle could not be read",
   "no-module-comments": "incomplete: a built bundle names no modules",
+  "versions-unknown":
+    "incomplete: some bundled packages name no version and no record gives one",
 };
 
 /** every value here is the extension author's text */

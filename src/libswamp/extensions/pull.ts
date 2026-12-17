@@ -2318,9 +2318,8 @@ export async function applyInstall(
       );
     }
 
-    // kept read-only beside the install so its package inventory can be read
-    // offline; prepare already refused links and a record that does not match
-    // the bundles.
+    // kept read-only so the extension's packages can be read offline; pull
+    // checked it against the bundles before staging
     const recordSrc = join(extractDir, DEPENDENCY_AUDIT_RECORD_FILENAME);
     if (await pathExistsNoFollow(recordSrc)) {
       const recordDest = join(stagedExtRoot, DEPENDENCY_AUDIT_RECORD_FILENAME);
