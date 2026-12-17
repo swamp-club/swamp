@@ -56,6 +56,10 @@ import type { DataQueryService } from "../data/data_query_service.ts";
 import type { DataRecord } from "../data/data_record.ts";
 import { logSpecCollisionWarning } from "../data/spec_collision.ts";
 import {
+  type FindResourceQuery,
+  findResources,
+} from "../data/resource_lookup.ts";
+import {
   type InFlightDataWrites,
   processDataWrites,
 } from "../data/in_flight_data_writes.ts";
@@ -312,9 +316,7 @@ export class InProcessExecutor {
       this.context.redactor,
     );
 
-    // Prefer an explicitly-set queryData (test fixtures), otherwise derive
-    // a binding from dataQueryService. Production callers supply only
-    // dataQueryService; the executor owns the single queryData binding.
+    // a context that already carries these, as a remote worker's does, keeps its own
     const dataQueryService = this.context.dataQueryService;
     const queryData = this.context.queryData ??
       (dataQueryService
@@ -325,6 +327,18 @@ export class InProcessExecutor {
             predicate,
             select,
           )
+        : undefined);
+    const findResource = this.context.findResource ??
+      (dataQueryService
+        ? (query: FindResourceQuery) =>
+          findResources(query, {
+            query: (predicate) =>
+              dataQueryService.query(predicate, {
+                loadAttributes: true,
+              }) as Promise<DataRecord[]>,
+            callerModelType: this.context.modelType,
+            callerResources: this.modelDef.resources,
+          })
         : undefined);
 
     const dataWrites = this.context.inFlightDataWrites ?? processDataWrites;
@@ -347,6 +361,7 @@ export class InProcessExecutor {
       deleteResource,
       readModelData,
       queryData,
+      findResource,
       createFileWriter: (specName, name, overrides) =>
         trackedDataWriter(
           createFileWriter(specName, name, overrides),

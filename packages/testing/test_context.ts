@@ -92,6 +92,10 @@ export interface ModelTestContextOptions<
   onEvent?: (event: MethodExecutionEvent) => void;
   /** W3C trace headers to expose as context.traceHeaders (default: unset). */
   traceHeaders?: Record<string, string>;
+  /**
+   * Stub for context.findResource (default: no records and nothing invalid).
+   */
+  findResource?: MethodContext["findResource"];
 }
 
 /** The return value from createModelTestContext. */
@@ -336,6 +340,8 @@ export function createModelTestContext<
     readResource,
     createFileWriter,
     readModelData: () => Promise.resolve([]),
+    findResource: options?.findResource ??
+      (() => Promise.resolve({ records: [], invalid: [] })),
     createCelEnvironment: createExtensionCelEnvironment,
     onEvent,
   };

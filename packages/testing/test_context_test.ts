@@ -94,6 +94,41 @@ Deno.test("createModelTestContext: accepts custom options", () => {
   assertEquals(context.definition.version, 3);
 });
 
+Deno.test("createModelTestContext: findResource finds nothing by default", async () => {
+  const { context } = createModelTestContext();
+  const result = await context.findResource({
+    modelType: "@test/workers",
+    spec: "run",
+    name: "run-1",
+  });
+  assertEquals(result, { records: [], invalid: [] });
+});
+
+Deno.test("createModelTestContext: findResource uses the stub it is given", async () => {
+  const record = {
+    modelName: "worker-a",
+    modelId: "id-a",
+    modelType: "@test/workers",
+    namespace: "",
+    name: "run-1",
+    version: 2,
+    attributes: { status: "done" },
+  };
+  const { context } = createModelTestContext({
+    findResource: (query) =>
+      Promise.resolve({
+        records: query.spec === "run" ? [record] : [],
+        invalid: [],
+      }),
+  });
+  const result = await context.findResource({
+    modelType: "@test/workers",
+    spec: "run",
+    name: "run-1",
+  });
+  assertEquals(result.records, [record]);
+});
+
 Deno.test("createModelTestContext: writeResource captures data and returns handle", async () => {
   const { context, getWrittenResources } = createModelTestContext();
 

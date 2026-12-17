@@ -342,6 +342,9 @@ type ResolvedModels = ReadonlyMap<string, ResolvedModelReference>;
 
 const NO_MODELS: ResolvedModels = new Map();
 
+/** serve refuses a longer query predicate from a worker */
+export const MAX_CAPABILITY_PREDICATE_LENGTH = 4096;
+
 export interface DataQueryOptions {
   limit?: number;
   /** advice for a page refused on what it already holds, from a caller with a limit */

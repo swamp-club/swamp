@@ -59,6 +59,10 @@ import {
 import type { UnifiedDataRepository } from "../data/repositories.ts";
 import type { OutputRepository } from "./repositories.ts";
 import type { DataRecord } from "../data/data_record.ts";
+import type {
+  FindResourceQuery,
+  FindResourceResult,
+} from "../data/resource_lookup.ts";
 
 export interface ResourceOutputSpec {
   description?: string;
@@ -240,6 +244,9 @@ export interface MethodContext {
     predicate: string,
     select?: string,
   ) => Promise<DataRecord[] | unknown[]>;
+
+  /** the latest record of one spec under one name, in every instance of a type */
+  findResource?: (query: FindResourceQuery) => Promise<FindResourceResult>;
 
   createFileWriter?: (
     specName: string,
