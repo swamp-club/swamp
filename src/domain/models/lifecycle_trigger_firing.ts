@@ -16,7 +16,11 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
-import { type LifecycleTrigger, triggerKey } from "./lifecycle.ts";
+import {
+  type LifecycleChain,
+  type LifecycleTrigger,
+  triggerKey,
+} from "./lifecycle.ts";
 import { TIMER_SKIP_REASONS } from "./lifecycle_timer.ts";
 
 /** the trigger a trigger-started run fired for */
@@ -27,13 +31,20 @@ export const TRIGGER_EVENT_TAG = "swamp.lifecycle.trigger.event";
 
 export const TRIGGER_DEPTH_TAG = "swamp.lifecycle.trigger.depth";
 
+/** the chain of trigger firings the run belongs to */
+export const TRIGGER_CHAIN_TAG = "swamp.lifecycle.trigger.chain";
+
 /** a run past this many trigger hops is refused, as nested workflows are */
 export const MAX_TRIGGER_DEPTH = 10;
+
+/** distinct depths one trigger may fire at on one behavior in one chain */
+export const MAX_TRIGGER_REPEATS = 10;
 
 export const TRIGGER_SKIP_REASONS = [
   ...TIMER_SKIP_REASONS,
   "claim_failed",
   "trigger_chain_too_deep",
+  "trigger_chain_repeated",
   "target_missing",
   "target_invalid",
   "target_failed",
@@ -63,11 +74,25 @@ export function triggerLabel(trigger: LifecycleTrigger): string {
 export function triggerRunTags(
   trigger: LifecycleTrigger,
   event: string,
-  depth: number,
+  chain: LifecycleChain,
 ): Record<string, string> {
   return {
     [TRIGGER_TAG]: triggerLabel(trigger),
     [TRIGGER_EVENT_TAG]: event,
-    [TRIGGER_DEPTH_TAG]: String(depth),
+    [TRIGGER_DEPTH_TAG]: String(chain.depth),
+    [TRIGGER_CHAIN_TAG]: chain.id,
   };
+}
+
+/** the chain a run's tags name, only when both its id and depth are well formed */
+export function parseChainTags(
+  tags: Record<string, string> | undefined,
+): LifecycleChain | undefined {
+  const id = tags?.[TRIGGER_CHAIN_TAG];
+  const depthText = tags?.[TRIGGER_DEPTH_TAG];
+  if (!id || depthText === undefined || !/^[1-9][0-9]*$/.test(depthText)) {
+    return undefined;
+  }
+  const depth = Number(depthText);
+  return Number.isSafeInteger(depth) ? { id, depth } : undefined;
 }

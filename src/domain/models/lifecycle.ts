@@ -155,6 +155,13 @@ export interface LifecycleRecord {
   transitionedAt: string;
   /** the run that wrote it; absent when set by hand */
   runId?: string;
+  /** the trigger chain whose run wrote it; absent for any other run */
+  chain?: LifecycleChain;
+}
+
+export interface LifecycleChain {
+  id: string;
+  depth: number;
 }
 
 /** the stored record is repo data, so its shape is checked before it decides */
@@ -165,6 +172,11 @@ export const LifecycleRecordSchema = z.object({
   lifecycleOwner: z.string().min(1),
   transitionedAt: z.string(),
   runId: z.string().min(1).optional(),
+  // another binary's malformed chain starts a new one rather than refusing runs
+  chain: z.object({
+    id: z.string().min(1),
+    depth: z.number().int().positive(),
+  }).optional().catch(undefined),
 });
 
 export const LIFECYCLE_RECORD_NAME = "_lifecycle";

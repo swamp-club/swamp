@@ -840,3 +840,35 @@ Deno.test("lifecycleFieldsUsed: a lifecycle that is absent or not an object uses
     ["lifecycle.timers", "lifecycle.transitions", "lifecycle.triggers"],
   );
 });
+
+Deno.test("LifecycleRecordSchema: a chain round-trips, a record without one has none, and a malformed one is dropped while the record stays readable", () => {
+  const base = {
+    state: "review",
+    previousState: "draft",
+    method: "submit",
+    lifecycleOwner: "@test/change",
+    transitionedAt: "2026-12-17T00:00:00.000Z",
+    runId: "run-1",
+  };
+  assertEquals(
+    LifecycleRecordSchema.parse({ ...base, chain: { id: "b1:v2", depth: 3 } })
+      .chain,
+    { id: "b1:v2", depth: 3 },
+  );
+  assertEquals(LifecycleRecordSchema.parse(base).chain, undefined);
+  for (
+    const chain of [
+      { id: "", depth: 1 },
+      { id: "b1:v2", depth: 0 },
+      { id: "b1:v2", depth: 1.5 },
+      { id: "b1:v2" },
+      "b1:v2",
+      null,
+    ]
+  ) {
+    const parsed = LifecycleRecordSchema.safeParse({ ...base, chain });
+    assertEquals(parsed.success, true, JSON.stringify(chain));
+    assertEquals(parsed.data?.chain, undefined, JSON.stringify(chain));
+    assertEquals(parsed.data?.state, "review");
+  }
+});

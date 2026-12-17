@@ -86,8 +86,12 @@ listing every issue:
   `trigger_target_invalid`, `trigger_target_unexpected`,
   `trigger_in_unexpected`, `duplicate_trigger`.
 - A run started by a trigger chain more than 10 deep is refused with
-  `trigger_chain_too_deep`. `swamp doctor extensions` reports timer and trigger
-  cycles and timers no transition can arm.
+  `trigger_chain_too_deep`. The chain's depth is kept on the lifecycle record,
+  so it carries on across a serve restart or a new leader; a person's run starts
+  a new chain. A trigger that would fire on one behavior at more than 10
+  distinct depths in one chain is skipped as `trigger_chain_repeated`.
+  `swamp doctor extensions` reports timer and trigger cycles and timers no
+  transition can arm.
 
 `swamp behavior type describe <type>` shows a type's timers and triggers.
 

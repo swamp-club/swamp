@@ -23,6 +23,11 @@ import { requireInitializedRepoUnlocked } from "../src/cli/repo_context.ts";
 import { Definition } from "../src/domain/definitions/definition.ts";
 import { LifecycleDefinitionSchema } from "../src/domain/models/lifecycle.ts";
 import { onTransitionRecorded } from "../src/domain/models/lifecycle_runs.ts";
+import { readLifecycleRecordVersioned } from "../src/domain/models/lifecycle_store.ts";
+import {
+  triggerId,
+  triggerRunTags,
+} from "../src/domain/models/lifecycle_trigger_firing.ts";
 import { runTriggerDisplay } from "../src/domain/models/run_trigger_display.ts";
 import {
   type MethodResult,
@@ -36,6 +41,10 @@ import { swampPath } from "../src/infrastructure/persistence/paths.ts";
 import type { ModelMethodRunEvent } from "../src/libswamp/models/run.ts";
 import { executeMethodRunWithLock } from "../src/serve/deps.ts";
 import { claimTimerFire } from "../src/serve/lifecycle_timer_claims.ts";
+import {
+  countChainDepth,
+  triggerChainKey,
+} from "../src/serve/lifecycle_trigger_chains.ts";
 import type { TimerFireOutcome } from "../src/serve/lifecycle_timer_service.ts";
 import { timerFireOutcome } from "../src/serve/lifecycle_timer_wiring.ts";
 import {
@@ -88,6 +97,7 @@ async function run(
   options: {
     anchor?: { state: string; version: number };
     initiatedBy?: string;
+    runtimeTags?: Record<string, string>;
   } = {},
 ): Promise<TimerFireOutcome> {
   const events: ModelMethodRunEvent[] = [];
@@ -105,6 +115,7 @@ async function run(
       lastEvaluated: false,
       initiatedBy: options.initiatedBy ?? "user:alice",
       ...(options.anchor ? { anchor: options.anchor } : {}),
+      ...(options.runtimeTags ? { runtimeTags: options.runtimeTags } : {}),
     },
     new AbortController().signal,
     (event) => events.push(event),
@@ -154,6 +165,7 @@ function triggers(
     store?: FileSystemControlPlaneStore;
     serveId?: string;
     runs?: boolean;
+    countsChains?: boolean;
   } = {},
 ) {
   const claims = new Set<string>();
@@ -205,11 +217,29 @@ function triggers(
         {
           ...(firing.anchor ? { anchor: firing.anchor } : {}),
           initiatedBy: TRIGGER_PRINCIPAL,
+          runtimeTags: triggerRunTags(firing.trigger, firing.event, {
+            id: firing.chainId,
+            depth: firing.depth,
+          }),
         },
       );
     },
     audit: (event) => audits.push(event),
     reap: () => Promise.resolve(0),
+    ...(store && options.countsChains
+      ? {
+        countRepeat: (firing: TriggerFiring) =>
+          countChainDepth(
+            store,
+            triggerChainKey(
+              firing.chainId,
+              firing.behavior.id,
+              triggerId(firing.trigger),
+            ),
+            firing.depth,
+          ),
+      }
+      : {}),
   });
 }
 
@@ -426,5 +456,65 @@ Deno.test("lifecycle trigger service: two transitions of another type between lo
       modelRegistry.invalidateType(releaseType);
       modelRegistry.invalidateType(changeType);
     }
+  });
+});
+
+Deno.test("lifecycle trigger service: a trigger run records its chain, a person's run records none, and a new leader continues the chain from the record and the store", async () => {
+  await withTriggeredRepo(async (ctx, type, definition) => {
+    const store = new FileSystemControlPlaneStore(swampPath(ctx.repoDir));
+    const key = {
+      repo: ctx.repoContext.unifiedDataRepo,
+      type,
+      modelId: definition.id,
+    };
+    const recordAt = async () => {
+      const read = await readLifecycleRecordVersioned(key);
+      return read.kind === "read"
+        ? { version: read.version, chain: read.value.chain }
+        : undefined;
+    };
+    const firstFired: TriggerFiring[] = [];
+    const first = triggers(ctx, type, [], firstFired, undefined, {
+      store,
+      serveId: "serve-1",
+      countsChains: true,
+    });
+    await first.atLead();
+    assertEquals((await run(ctx, type, definition.id, "activate")).kind, "ran");
+    assertEquals(await recordAt(), { version: 1, chain: undefined });
+    for (let i = 0; i < 10; i++) await first.tick();
+    const chainId = `${definition.id}:v1`;
+    assertEquals(firstFired.map((f) => [f.chainId, f.depth]), [[chainId, 1]]);
+    assertEquals(await recordAt(), {
+      version: 2,
+      chain: { id: chainId, depth: 1 },
+    });
+
+    // a run another trigger started in the same chain moves it on
+    const deactivate = firstFired[0].trigger;
+    assertEquals(
+      (await run(ctx, type, definition.id, "activate", {
+        initiatedBy: TRIGGER_PRINCIPAL,
+        runtimeTags: triggerRunTags(deactivate, "other", {
+          id: chainId,
+          depth: 2,
+        }),
+      })).kind,
+      "ran",
+    );
+    const secondFired: TriggerFiring[] = [];
+    const second = triggers(ctx, type, [], secondFired, undefined, {
+      store,
+      serveId: "serve-2",
+      countsChains: true,
+    });
+    await second.atLead();
+    assertEquals(secondFired.map((f) => [f.event, f.chainId, f.depth]), [
+      ["v3", chainId, 3],
+    ]);
+    const depths = await store.get(
+      triggerChainKey(chainId, definition.id, triggerId(deactivate)),
+    );
+    assertEquals(JSON.parse(new TextDecoder().decode(depths!)).depths, [1, 3]);
   });
 });

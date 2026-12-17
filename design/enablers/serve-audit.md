@@ -463,7 +463,8 @@ workflow as the resource:
 - `behavior.lifecycle.trigger.skipped`: a trigger firing did not run. Outcome
   `success` for `reason=stale`, `wrong_state`, `claimed` or `paused`, and
   `failure` for every other reason, including `claim_failed`,
-  `trigger_chain_too_deep` and the `target_*` reasons, where a firing was
+  `trigger_chain_too_deep`, `trigger_chain_repeated` and the `target_*`
+  reasons, where a firing was
   lost.
 - `behavior.lifecycle.trigger.versions_skipped`: a look found more new
   versions of a behavior's lifecycle record than it offers (the newest 50), so
