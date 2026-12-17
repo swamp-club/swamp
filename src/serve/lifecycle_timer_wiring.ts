@@ -117,6 +117,7 @@ const SKIPPED_BY_CODE: ReadonlyMap<string, TimerSkipReason> = new Map([
   [FIRING_REFUSAL_CODES.transition_pending, "transition_pending"],
   [LIFECYCLE_ERROR_CODES.wrongState, "wrong_state"],
   [LIFECYCLE_ERROR_CODES.remoteUnsupported, "remote_unsupported"],
+  [LIFECYCLE_ERROR_CODES.requiresNotMet, "requires_not_met"],
 ]);
 
 /**

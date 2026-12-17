@@ -81,6 +81,15 @@ Deno.test("timerFireOutcome: every event kind and code maps to ran, failed, skip
       kind: "skipped",
       reason: "remote_unsupported",
     }],
+    ["a false condition", [errorEvent("requires_not_met")], {
+      kind: "skipped",
+      reason: "requires_not_met",
+    }],
+    ["a condition that fails", [errorEvent("requires_failed")], {
+      kind: "failed",
+      errorCode: "requires_failed",
+      beforeExecuting: true,
+    }],
     ["another error", [errorEvent("method_execution_failed")], {
       kind: "failed",
       errorCode: "method_execution_failed",

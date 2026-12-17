@@ -492,3 +492,27 @@ Deno.test("TypeDescribeRenderer: a transition's limit shows in log and JSON", as
     limit,
   );
 });
+
+Deno.test("TypeDescribeRenderer: a transition's condition shows its expression and message in log and JSON", async () => {
+  const requires = {
+    when: "${{ self.data.review.attributes.blocking == 0 }}",
+    message: "The review still has blocking findings.",
+  };
+  const data = {
+    ...lifecycleTypeData,
+    lifecycle: {
+      ...lifecycleTypeData.lifecycle,
+      transitions: [{ method: "run", from: ["draft"], to: "done", requires }],
+    },
+  };
+  const out = await renderedTypeDescribe("log", data);
+  assertStringIncludes(
+    out,
+    "requires ${{ self.data.review.attributes.blocking == 0 }} \u2014 The review still has blocking findings.",
+  );
+  assertEquals(
+    JSON.parse(await renderedTypeDescribe("json", data)).lifecycle
+      .transitions[0].requires,
+    requires,
+  );
+});

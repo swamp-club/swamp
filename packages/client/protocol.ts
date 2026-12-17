@@ -1799,8 +1799,8 @@ interface ModelLifecycleData {
   /** null before the first transition is recorded */
   since: string | null;
   isFinal: boolean;
-  /** `to` is empty when the method keeps the state */
-  allowedMethods: { method: string; to: string[] }[];
+  /** `to` is empty when the method keeps the state; `requires` marks a condition the gate checks */
+  allowedMethods: { method: string; to: string[]; requires?: true }[];
   /** a run in progress, or a transition that was lost */
   pendingTransition?: {
     method: string;
@@ -1840,6 +1840,8 @@ interface ModelLifecycleData {
       to?: string;
       /** after `times` moves to `to`, the method takes the item to `then` */
       limit?: { times: number; then: string; resetOn?: readonly string[] };
+      /** checked by the gate after the state check */
+      requires?: { when: string; message?: string };
     }[];
     /** mutating methods the type has that no transition names */
     methodsWithoutTransition: string[];

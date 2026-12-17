@@ -301,6 +301,21 @@ Deno.test("LifecycleTimerService: a gate refusal is audited as a skip with its r
   );
 });
 
+Deno.test("LifecycleTimerService: a firing skipped because its condition is false keeps its claim and is not fired again on the next tick", async () => {
+  const h = harness({
+    outcome: { kind: "skipped", reason: "requires_not_met" },
+  });
+  await h.service.atLead();
+  assertEquals(h.fired.length, 1);
+  assertEquals(
+    h.audits.map((a) => a.kind === "timer_skipped" ? a.reason : a.kind),
+    ["requires_not_met"],
+  );
+  assertEquals(h.store.records.size, 1, "the claim is kept");
+  await h.service.tick();
+  assertEquals(h.fired.length, 1);
+});
+
 Deno.test("LifecycleTimerService: a serve that comes to lead after atLead ran builds its index on its first leading tick and fires", async () => {
   let leading = false;
   const h = harness({ leadsNow: () => leading });

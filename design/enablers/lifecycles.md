@@ -65,6 +65,25 @@ lifecycle: {
   `resetOn` must name states (`limit_reset_unknown`) and not `to`
   (`limit_reset_is_to`). `then` counts as a way out of each `from` state. The
   limit object is strict: a key it does not list is refused.
+- A transition may add `requires: { when, message? }`: one `${{ }}` CEL
+  expression the gate checks after the state check, under the behavior's lock.
+  It may read only the behavior: `self` (id, name, version, tags, global
+  arguments without sensitive ones), `self.data["<instance>"]` (the latest
+  version of its own instance: `attributes`, `version`, `createdAt`; missing is
+  null; sensitive fields stay vault references), `lifecycle` (`state`,
+  `previousState`, `since`, `counts`) and `args` (this run's arguments without
+  sensitive ones). Any other root is refused at load (`requires_root_refused`),
+  as is text that is not one parsing expression or a `self.data` index that is
+  not a literal (`requires_invalid`). The gate reads only the instances the
+  expression names, and parses arguments only when it reads `args`. It checks
+  the condition only for a mutating method whose state check passed,
+  including one that keeps the state; a read or list method never checks it,
+  and a run its limit redirects skips it so `then` is always reachable. False
+  refuses the run as `requires_not_met` with the message; a throw, a result
+  that is not a boolean, or arguments that do not parse (reported through
+  `maskRefusedIssues`) refuse it as `requires_failed`. Both are the run's
+  `errorCode`, never a search `reason`. The expression is evaluated with
+  `secretResult: refuse`, in `src/domain/models/lifecycle_requires.ts`.
 
 `states` and `transitions` are required: they are the lifecycle. A
 transition's `from` is required too. It is the one field with a natural default
@@ -378,7 +397,13 @@ type has are listed. `since` is the latest record's `transitionedAt`, and null
 before the first record, because a definition records no creation time. The
 block costs one read of `_lifecycle` and one of `_lifecycle_intent`, and runs no
 method or check. A behavior without a lifecycle gets no block and no extra
-read, so its output is unchanged.
+read, so its output is unchanged. An allowed method with a condition carries
+`requires: true`; the condition is not evaluated there.
+
+`swamp behavior lifecycle check <behavior> <method_name>` says whether a run
+started now would pass the gate: the state check, then the condition, with the
+code and message a run would get. It takes no lock, so its answer is a
+snapshot the gate decides again when the method runs. It is CLI only.
 
 `behavior get --with-lifecycle-graph` (serve: `withLifecycleGraph` on
 `model.get`) adds `graph` to the block: the applying lifecycle's states,

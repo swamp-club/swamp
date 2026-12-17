@@ -83,7 +83,7 @@ const STORED_FORM_FUNCTIONS = [
 
 const PINNED = {
   version: 3,
-  digest: "aee86581788e8a890d3f8591bc5871b512c1fdb7a3b2eaa05ed28b029c8d752a",
+  digest: "8c0dafedb729a10f046dbf645b8f6484b2b58da95d9c5c17501d23da4408c780",
 };
 
 function functionSource(source: string, name: string): string {

@@ -241,12 +241,12 @@ Deno.test("unknownLifecycleFields: reports every unknown key at once", () => {
     extra: true,
     transitions: {
       ...change().transitions,
-      submit: { from: ["draft"], to: "in_review", retries: {}, requires: {} },
+      submit: { from: ["draft"], to: "in_review", retries: {}, guard: {} },
     },
   };
   assertEquals(
     unknownPaths(raw).sort(),
-    ["extra", "transitions.submit.requires", "transitions.submit.retries"],
+    ["extra", "transitions.submit.guard", "transitions.submit.retries"],
   );
 });
 
@@ -1137,5 +1137,60 @@ Deno.test("resolvedLifecycleGraph: is the graph lifecycleGraph gives for the sam
   assertEquals(
     resolvedLifecycleGraph({ lifecycle, owner: type.normalized }, methods),
     lifecycleGraph({ type, lifecycle }, methods),
+  );
+});
+
+Deno.test("validateLifecycle: a condition that does not parse, reads another root, or computes a data instance is refused", () => {
+  const withRequires = (when: string) =>
+    codes({
+      ...change(),
+      transitions: {
+        ...change().transitions,
+        approve: { from: ["in_review"], to: "approved", requires: { when } },
+      },
+    });
+  assertEquals(withRequires("${{ self.data.review.attributes.ok }}"), []);
+  assertEquals(withRequires("not an expression"), ["requires_invalid"]);
+  assertEquals(withRequires("${{ env.X == '1' }}"), ["requires_root_refused"]);
+  assertEquals(withRequires("${{ self.data[args.n].ok }}"), [
+    "requires_invalid",
+  ]);
+});
+
+Deno.test("lifecycleView and lifecycleGraph: a transition's condition is flagged, never evaluated, and shown as declared", () => {
+  const requires = {
+    when: "${{ self.data.review.attributes.blocking == 0 }}",
+    message: "Blocked.",
+  };
+  const lifecycle: LifecycleDefinition = {
+    ...change(),
+    transitions: {
+      ...change().transitions,
+      approve: { from: ["in_review"], to: "approved", requires },
+    },
+  };
+  const view = lifecycleView(
+    lifecycle,
+    record("in_review"),
+    undefined,
+    ["approve", "reject", "touch"],
+  );
+  assertEquals(view.allowedMethods.find((m) => m.method === "approve"), {
+    method: "approve",
+    to: ["approved"],
+    requires: true,
+  });
+  assertEquals(
+    "requires" in view.allowedMethods.find((m) => m.method === "reject")!,
+    false,
+  );
+  const graph = lifecycleGraph(
+    { type: ModelType.create("@acme/change"), lifecycle },
+    { approve: { kind: "action" } },
+  );
+  if (graph === undefined || "error" in graph) throw new Error("no graph");
+  assertEquals(
+    graph.transitions.find((t) => t.method === "approve")?.requires,
+    requires,
   );
 });

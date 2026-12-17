@@ -23,4 +23,5 @@ export const THIS_RELEASE = "this-release";
 /** level.key to its release; push makes minSwampVersion cover the fields used */
 export const LIFECYCLE_FIELD_RELEASES: Readonly<Record<string, string>> = {
   "transition.limit": THIS_RELEASE,
+  "transition.requires": THIS_RELEASE,
 };

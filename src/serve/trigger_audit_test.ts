@@ -507,6 +507,7 @@ Deno.test("auditLifecycleTimerEvent: a skip that loses a firing fails, one that 
       "too_late",
       "paused",
       "remote_unsupported",
+      "requires_not_met",
     ] as const
   ) {
     const { events, emitter } = recorder();
@@ -533,6 +534,7 @@ Deno.test("auditLifecycleTimerEvent: a skip that loses a firing fails, one that 
     too_late: "failure",
     paused: "success",
     remote_unsupported: "failure",
+    requires_not_met: "success",
   });
 });
 
@@ -587,6 +589,7 @@ Deno.test("auditLifecycleTriggerEvent: a firing is a behavior.lifecycle.trigger.
       "claim_failed",
       "trigger_chain_too_deep",
       "target_missing",
+      "requires_not_met",
     ] as const
   ) {
     const { events, emitter } = recorder();
@@ -606,6 +609,7 @@ Deno.test("auditLifecycleTriggerEvent: a firing is a behavior.lifecycle.trigger.
     claim_failed: "failure",
     trigger_chain_too_deep: "failure",
     target_missing: "failure",
+    requires_not_met: "success",
   });
 });
 

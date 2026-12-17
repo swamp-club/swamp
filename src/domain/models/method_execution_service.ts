@@ -55,9 +55,11 @@ import { DefinitionUpgradeService } from "./definition_upgrade_service.ts";
 import { resolveStaleness } from "../definitions/definition_staleness.ts";
 import {
   assertNoReservedRunTags,
+  createResourceReader,
   modelRequiresVault,
   outputSpecTags,
 } from "./data_writer.ts";
+import { evaluateRequires, type RequiresInputs } from "./lifecycle_requires.ts";
 import {
   reliesOnVaultFallback,
   sensitiveOutputTargets,
@@ -84,6 +86,7 @@ import {
   containsClockExpression,
   containsEnvExpression,
   containsVaultExpression,
+  vaultlessRefusingEvaluate,
 } from "../expressions/expression_evaluation_service.ts";
 import type { Data } from "../data/data.ts";
 import { specNameClashRemedy } from "../data/spec_name_clash.ts";
@@ -95,6 +98,7 @@ import { describeByteCount } from "../data/resource_size_policy.ts";
 import { CONTROL_PLANE_STORED_TYPES } from "./control_plane_types.ts";
 import {
   decideTransition,
+  type GateDecision,
   invalidLifecycleRefusal,
   isInvalidLifecycle,
   isUnrecordedIntent,
@@ -110,6 +114,8 @@ import {
   lostTransitionRefusal,
   nextLifecycleCounts,
   remoteTransitionRefusal,
+  requiresRefusal,
+  type ResolvedLifecycle,
   resolveLifecycle,
   unreadableRecordRefusal,
 } from "./lifecycle.ts";
@@ -161,6 +167,7 @@ import {
   maskRefusedIssues,
   type ReportedIssue,
   schemaThrew,
+  withoutSensitiveArguments,
 } from "./sensitive_field_extractor.ts";
 import { type SecretLoader, secretReadKey } from "../vaults/secret_loader.ts";
 import {
@@ -1054,16 +1061,48 @@ async function refuseStaleFiring(
   }
 }
 
-/** a type without a lifecycle reads nothing here */
-// execute() and executeDispatched() are ungated: they run below executeWorkflow or on a worker after serve gated the step
-async function gateLifecycle(
-  definition: Definition,
-  modelDef: ModelDefinition,
-  method: MethodDefinition,
-  methodName: string,
-  context: MethodContext,
-  anchor?: FiringAnchor,
-): Promise<LifecycleGate | undefined> {
+/** a condition's result, when the transition has one */
+export interface LifecycleGateCondition {
+  when: string;
+  /** skipped for a run its limit redirects */
+  result: "met" | "not_met" | "failed" | "skipped";
+}
+
+export type LifecycleGateOutcome =
+  | { kind: "ungated" }
+  /** a read or list method always runs; state is absent when it cannot be read */
+  | { kind: "read_only"; state?: string }
+  | {
+    kind: "refused";
+    error: UserError;
+    state?: string;
+    condition?: LifecycleGateCondition;
+  }
+  | {
+    kind: "allowed";
+    state: string;
+    decision: Extract<GateDecision, { outcome: "allowed" }>;
+    resolved: ResolvedLifecycle;
+    key: LifecycleSubjectKey;
+    record: LifecycleRecord | undefined;
+    pending?: LifecycleIntent;
+    condition?: LifecycleGateCondition;
+  };
+
+/**
+ * the lifecycle gate's whole decision, shared by a run and by lifecycle check
+ * so the two cannot disagree; a firing's anchor refusals are thrown
+ */
+export async function decideLifecycleGate(input: {
+  definition: Definition;
+  modelDef: ModelDefinition;
+  method: MethodDefinition;
+  methodName: string;
+  dataRepository: MethodContext["dataRepository"];
+  modelType: MethodContext["modelType"];
+  anchor?: FiringAnchor;
+}): Promise<LifecycleGateOutcome> {
+  const { definition, modelDef, method, methodName, anchor } = input;
   const resolution = resolveLifecycle(modelDef, definition);
   if (resolution === undefined) {
     // nothing to compare an anchor with, so the firing never runs
@@ -1073,7 +1112,7 @@ async function gateLifecycle(
         `"${definition.name}" has no lifecycle; method "${methodName}" is skipped.`,
       );
     }
-    return undefined;
+    return { kind: "ungated" };
   }
   const kind = inferMethodKind(methodName, method);
 
@@ -1087,13 +1126,16 @@ async function gateLifecycle(
         `"${definition.name}" has an invalid lifecycle; method "${methodName}" is skipped.`,
       );
     }
-    if (!isMutatingKind(kind)) return {};
-    throw invalidLifecycleRefusal(resolution, subject);
+    if (!isMutatingKind(kind)) return { kind: "read_only" };
+    return {
+      kind: "refused",
+      error: invalidLifecycleRefusal(resolution, subject),
+    };
   }
   const resolved = resolution;
   const key: LifecycleSubjectKey = {
-    repo: context.dataRepository,
-    type: context.modelType,
+    repo: input.dataRepository,
+    type: input.modelType,
     modelId: definition.id,
   };
   const versioned = anchor !== undefined
@@ -1102,8 +1144,8 @@ async function gateLifecycle(
   const stored = versioned ?? await readLifecycleRecord(key);
   const adoption = stored.kind === "absent"
     ? await adoptState(resolved.lifecycle, {
-      repo: context.dataRepository,
-      type: context.modelType,
+      repo: input.dataRepository,
+      type: input.modelType,
       behavior: { id: definition.id, name: definition.name },
       resources: modelDef.resources,
     })
@@ -1115,30 +1157,43 @@ async function gateLifecycle(
   // a read or list method always runs, so an unreadable record or a failing
   // adopt only hides the state from it
   if (!isMutatingKind(kind)) {
-    if (stored.kind === "unreadable" || adoption?.kind === "invalid") return {};
+    if (stored.kind === "unreadable" || adoption?.kind === "invalid") {
+      return { kind: "read_only" };
+    }
     return {
+      kind: "read_only",
       state: stored.kind === "read"
         ? stored.value.state
         : adopted ?? resolved.lifecycle.initial,
     };
   }
-  if (stored.kind === "unreadable") throw unreadableRecordRefusal(subject);
+  if (stored.kind === "unreadable") {
+    return { kind: "refused", error: unreadableRecordRefusal(subject) };
+  }
   const record = stored.kind === "read" ? stored.value : undefined;
   const state = record?.state ?? adopted ?? resolved.lifecycle.initial;
 
   const intent = await readLifecycleIntent(key);
   if (intent.kind === "unreadable") {
-    throw unreadableRecordRefusal(subject, LIFECYCLE_INTENT_NAME);
+    return {
+      kind: "refused",
+      error: unreadableRecordRefusal(subject, LIFECYCLE_INTENT_NAME),
+      state,
+    };
   }
   const pending =
     intent.kind === "read" && isUnrecordedIntent(intent.value, record)
       ? intent.value
       : undefined;
   if (pending && !isRunInFlight(pending.runId)) {
-    throw lostTransitionRefusal(subject, pending);
+    return {
+      kind: "refused",
+      error: lostTransitionRefusal(subject, pending),
+      state,
+    };
   }
   if (adoption?.kind === "invalid") {
-    throw adoptRefusal(subject, adoption.reason);
+    return { kind: "refused", error: adoptRefusal(subject, adoption.reason) };
   }
 
   const decision = decideTransition({
@@ -1149,11 +1204,89 @@ async function gateLifecycle(
     kind,
   });
   const refusal = lifecycleRefusal(decision, subject);
-  if (refusal) throw refusal;
-  if (decision.outcome !== "allowed" || decision.to === undefined) {
-    return { state };
+  if (refusal || decision.outcome !== "allowed") {
+    return {
+      kind: "refused",
+      error: refusal ??
+        new UserError(`Method "${methodName}" is refused.`),
+      state,
+    };
   }
+  const requires = Object.hasOwn(resolved.lifecycle.transitions, methodName)
+    ? resolved.lifecycle.transitions[methodName].requires
+    : undefined;
+  let condition: LifecycleGateCondition | undefined;
+  // a run its limit redirected skips the condition, so then is always reachable
+  if (requires !== undefined && decision.limited === true) {
+    condition = { when: requires.when, result: "skipped" };
+  } else if (requires !== undefined) {
+    const outcome = await evaluateRequires(
+      requires,
+      lifecycleRequiresInputs({
+        definition,
+        modelDef,
+        method,
+        methodName,
+        dataRepository: input.dataRepository,
+        modelType: input.modelType,
+        record,
+        state,
+      }),
+      vaultlessRefusingEvaluate(),
+    );
+    if (outcome.kind !== "met") {
+      return {
+        kind: "refused",
+        error: requiresRefusal(outcome, subject),
+        state,
+        condition: { when: requires.when, result: outcome.kind },
+      };
+    }
+    condition = { when: requires.when, result: "met" };
+  }
+  return {
+    kind: "allowed",
+    state,
+    decision,
+    resolved,
+    key,
+    record,
+    ...(pending ? { pending } : {}),
+    ...(condition ? { condition } : {}),
+  };
+}
 
+/** a type without a lifecycle reads nothing here */
+// execute() and executeDispatched() are ungated: they run below executeWorkflow or on a worker after serve gated the step
+async function gateLifecycle(
+  definition: Definition,
+  modelDef: ModelDefinition,
+  method: MethodDefinition,
+  methodName: string,
+  context: MethodContext,
+  anchor?: FiringAnchor,
+): Promise<LifecycleGate | undefined> {
+  const outcome = await decideLifecycleGate({
+    definition,
+    modelDef,
+    method,
+    methodName,
+    dataRepository: context.dataRepository,
+    modelType: context.modelType,
+    ...(anchor !== undefined ? { anchor } : {}),
+  });
+  switch (outcome.kind) {
+    case "ungated":
+      return undefined;
+    case "read_only":
+      return outcome.state === undefined ? {} : { state: outcome.state };
+    case "refused":
+      throw outcome.error;
+  }
+  const { state, decision, resolved, key, record, pending } = outcome;
+  if (decision.to === undefined) return { state };
+
+  const subject = { behavior: definition.name, method: methodName };
   // the orchestrator cannot tell whether a worker started a body that failed
   // to report, so it could neither settle nor keep the intent truthfully
   if (context.placement && hasPlacement(context.placement)) {
@@ -1206,6 +1339,81 @@ function limitedRun(
         },
       }
       : {}),
+  };
+}
+
+/**
+ * what a lifecycle condition reads: the behavior's own definition, record,
+ * named data instances and this run's arguments, sensitive values withheld
+ */
+export function lifecycleRequiresInputs(subject: {
+  definition: Definition;
+  modelDef: ModelDefinition;
+  method: MethodDefinition;
+  methodName: string;
+  dataRepository: MethodContext["dataRepository"];
+  modelType: MethodContext["modelType"];
+  record: LifecycleRecord | undefined;
+  state: string;
+}): RequiresInputs {
+  const { definition, modelDef, method, methodName, record } = subject;
+  const readResource = createResourceReader(
+    subject.dataRepository,
+    subject.modelType,
+    definition.id,
+  );
+  return {
+    self: {
+      id: definition.id,
+      name: definition.name,
+      version: definition.version,
+      tags: { ...definition.tags },
+      globalArguments: withoutSensitiveArguments(
+        modelDef.globalArguments,
+        definition.globalArguments,
+      ),
+    },
+    lifecycle: {
+      state: subject.state,
+      previousState: record?.previousState ?? null,
+      since: record?.transitionedAt ?? null,
+      counts: record?.counts ?? {},
+    },
+    readInstance: async (name) => {
+      const found = await subject.dataRepository.findByName(
+        subject.modelType,
+        definition.id,
+        name,
+      );
+      if (found === null || found.isDeleted) return null;
+      const attributes = await readResource(found.name, found.version);
+      if (attributes === null) return null;
+      return {
+        attributes,
+        version: found.version,
+        createdAt: found.createdAt.toISOString(),
+      };
+    },
+    args: () => {
+      try {
+        const { parsed } = parseMethodArguments(
+          definition,
+          method,
+          methodName,
+          undefined,
+          undefined,
+        );
+        return {
+          ok: true,
+          value: withoutSensitiveArguments(method.arguments, parsed.data),
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
   };
 }
 

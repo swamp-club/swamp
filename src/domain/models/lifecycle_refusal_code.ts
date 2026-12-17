@@ -26,6 +26,8 @@ const METHOD_RUN_REFUSAL_CODES: ReadonlySet<string> = new Set([
   LIFECYCLE_ERROR_CODES.lifecycleInvalid,
   LIFECYCLE_ERROR_CODES.transitionLost,
   LIFECYCLE_ERROR_CODES.remoteUnsupported,
+  LIFECYCLE_ERROR_CODES.requiresNotMet,
+  LIFECYCLE_ERROR_CODES.requiresFailed,
   FIRING_REFUSAL_CODES.stale,
   FIRING_REFUSAL_CODES.transition_pending,
 ]);

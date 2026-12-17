@@ -411,10 +411,10 @@ export type LifecycleTriggerAuditEvent =
     readonly count: number;
   };
 
-// stale, wrong_state, claimed and paused lose nothing; every other skip is a
-// firing that did not happen
+// stale, wrong_state, requires_not_met, claimed and paused lose nothing; every
+// other skip is a firing that did not happen
 const TRIGGER_SKIPS_THAT_LOSE_NOTHING: ReadonlySet<TriggerSkipReason> = new Set(
-  ["stale", "wrong_state", "claimed", "paused"],
+  ["stale", "wrong_state", "requires_not_met", "claimed", "paused"],
 );
 
 /** a trigger firing or skip, on the behavior, as the lifecycle trigger service */

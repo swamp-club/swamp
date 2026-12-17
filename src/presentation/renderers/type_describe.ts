@@ -169,6 +169,15 @@ export function formatLifecycleGraph(
     lines.push(
       `    ${bold(esc(t.method))} ${dim(`${from} \u2192`)} ${to}${limit}`,
     );
+    if (t.requires !== undefined) {
+      lines.push(
+        `      ${dim("requires")} ${esc(t.requires.when)}${
+          t.requires.message === undefined
+            ? ""
+            : ` ${dim(`\u2014 ${esc(t.requires.message)}`)}`
+        }`,
+      );
+    }
   }
   if (graph.timers !== undefined) {
     lines.push(`  ${cyan("Timers:")}`);
