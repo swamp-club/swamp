@@ -2364,6 +2364,11 @@ export {
   DEFAULT_PROVISION_TIMEOUT_MS,
   type HostedWorkspaceCaller,
   type HostedWorkspaceDeps,
+  type HostedWorkspaceLogBatch,
+  type HostedWorkspaceLogLine,
+  type HostedWorkspaceLogPosition,
+  type HostedWorkspaceLogs,
+  type HostedWorkspaceLogTail,
   type HostedWorkspacePlacement,
   type HostedWorkspaceProvisioner,
   type HostedWorkspaceProvisionSpec,
@@ -2381,6 +2386,18 @@ export {
   type HostedWorkspaceGetData,
   type HostedWorkspaceGetEvent,
 } from "./hosted_workspace/get.ts";
+export {
+  DEFAULT_LOG_LINES,
+  hostedWorkspaceLog,
+  type HostedWorkspaceLogData,
+  type HostedWorkspaceLogEnd,
+  type HostedWorkspaceLogEvent,
+  type HostedWorkspaceLogFollow,
+  type HostedWorkspaceLogRead,
+  LOG_ROSTER_RECHECK_MS,
+  LOG_UNAVAILABLE_CODE,
+  MAX_LOG_LINES,
+} from "./hosted_workspace/log.ts";
 export {
   hostedWorkspaceList,
   type HostedWorkspaceListData,

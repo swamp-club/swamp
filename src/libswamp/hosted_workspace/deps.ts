@@ -119,6 +119,48 @@ export interface HostedWorkspaceDeps {
   readonly rootRepo: string | null;
   /** a gated host's root, whose summaries say who holds a workspace */
   readonly attachedStart: boolean;
+  /** a gated host's root only */
+  readonly logs?: HostedWorkspaceLogs;
+}
+
+/** one line of a workspace's log, as the host writes it */
+export interface HostedWorkspaceLogLine {
+  readonly time: string;
+  readonly source: string;
+  readonly level: string;
+  readonly message: string;
+}
+
+/** where a read of a log stopped; only the port that gave it reads it */
+export interface HostedWorkspaceLogPosition {
+  readonly identity: number | null;
+  readonly offset: number;
+}
+
+export interface HostedWorkspaceLogBatch {
+  /** oldest first */
+  readonly lines: HostedWorkspaceLogLine[];
+  /** lines that were not the host's JSON, counted, never shown */
+  readonly skipped: number;
+  /** a limit cut a message or left out lines the caller asked for */
+  readonly truncated: boolean;
+}
+
+export interface HostedWorkspaceLogTail extends HostedWorkspaceLogBatch {
+  /** where a follow starts, so it repeats and loses nothing */
+  readonly end: HostedWorkspaceLogPosition;
+}
+
+/** a root reads its workspaces' logs through this and never writes them */
+export interface HostedWorkspaceLogs {
+  /** the folder the log was written for; null when there is none */
+  owner(name: string): Promise<string | null>;
+  /** null when the log is there but not a file the host wrote */
+  tail(name: string, lines: number): Promise<HostedWorkspaceLogTail | null>;
+  follow(
+    name: string,
+    from: HostedWorkspaceLogPosition,
+  ): Promise<{ poll(): Promise<HostedWorkspaceLogBatch> }>;
 }
 
 export const DEFAULT_PROVISION_TIMEOUT_MS = 120_000;
@@ -133,6 +175,7 @@ export function createHostedWorkspaceDeps(options: {
   workspaceStore: HostedRegistryDeps;
   rootRepo?: string | null;
   attachedStart?: boolean;
+  logs?: HostedWorkspaceLogs;
   provisionTimeoutMs?: number;
   lockWaitMs?: number;
 }): HostedWorkspaceDeps {
@@ -175,6 +218,7 @@ export function createHostedWorkspaceDeps(options: {
     workspaceStore: options.workspaceStore,
     rootRepo: options.rootRepo ?? null,
     attachedStart: options.attachedStart ?? false,
+    ...(options.logs === undefined ? {} : { logs: options.logs }),
   };
 }
 

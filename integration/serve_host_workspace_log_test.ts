@@ -43,6 +43,18 @@ import {
   hostConfiguredParent,
   hostWorkspaceStore,
 } from "../src/serve/host/workspace_registration.ts";
+import {
+  hostRootWorkspaces,
+  hostWorkspacePlacement,
+} from "../src/serve/host_root_workspaces.ts";
+import { createLibSwampContext } from "../src/libswamp/context.ts";
+import type { HostedWorkspaceDeps } from "../src/libswamp/hosted_workspace/deps.ts";
+import {
+  hostedWorkspaceLog,
+  type HostedWorkspaceLogEvent,
+  type HostedWorkspaceLogRead,
+  LOG_ROSTER_RECHECK_MS,
+} from "../src/libswamp/hosted_workspace/log.ts";
 
 /** a child that never listens and exits when asked; as a real one, listening and ready reject on exit */
 class Silent implements ServeChild {
@@ -91,6 +103,10 @@ async function exists(path: string): Promise<boolean> {
 
 interface EdgeHost {
   readonly stateDir: string;
+  readonly dataDir: string;
+  readonly configDir: string;
+  /** under the test's own temp folder */
+  readonly dir: string;
   readonly registry: WorkspaceRegistryFileRepository;
   readonly port: OutputPort;
   readonly host: ServeHost;
@@ -147,7 +163,7 @@ async function withEdgeHost(
       rescanMs: 50,
       serveViaHost,
     });
-    await fn({ stateDir, registry, port, host });
+    await fn({ stateDir, dataDir, configDir, dir, registry, port, host });
   } finally {
     if (Deno.build.os === "windows") {
       await Deno.remove(dir, { recursive: true }).catch(() => {});
@@ -239,4 +255,143 @@ Deno.test("workspace log: a host start removes the log a removal left behind, so
       await Deno.writeTextFile(owner, join(stateDir, "elsewhere"));
     },
   );
+});
+
+/** the services a gated host's root answers workspace.log with */
+function rootServices(edge: EdgeHost): HostedWorkspaceDeps {
+  const dirs = { dataDir: edge.dataDir, configDir: edge.configDir };
+  return hostRootWorkspaces(
+    { dir: edge.stateDir, address: "http://127.0.0.1:8080", console: true },
+    {},
+    () => ({
+      mode: "none",
+      oauthProvider: null,
+      allowedUsers: [],
+      allowedCollectives: [],
+      nameCache: {},
+    }),
+    () => hostWorkspaceStore(dirs),
+    () => hostWorkspacePlacement(dirs),
+  )!.services;
+}
+
+async function lastEvent(
+  events: AsyncIterable<HostedWorkspaceLogEvent>,
+): Promise<HostedWorkspaceLogEvent> {
+  const all = await Array.fromAsync(events);
+  return all[all.length - 1];
+}
+
+async function readLog(
+  services: HostedWorkspaceDeps,
+): Promise<HostedWorkspaceLogRead> {
+  const event = await lastEvent(
+    hostedWorkspaceLog(createLibSwampContext(), services, { name: "edge" }),
+  );
+  assert(event.kind === "completed", JSON.stringify(event));
+  return event.data;
+}
+
+Deno.test("workspace log: the root reads and follows what the host wrote, and a follow ends when the name passes to another folder", async () => {
+  await withEdgeHost(true, async (edge) => {
+    const log = workspaceLogFile(edge.stateDir, "edge");
+    try {
+      await waitFor(
+        async () =>
+          (await exists(log)) &&
+          (await Deno.readTextFile(log)).includes("hello from child"),
+        "the workspace's line in its log",
+      );
+      // each read of the clock passes the roster recheck's interval
+      let tick = Date.now();
+      const services = {
+        ...rootServices(edge),
+        now: () => new Date(tick += LOG_ROSTER_RECHECK_MS),
+      };
+      const read = await readLog(services);
+      assertEquals(read.data.lines.map((l) => l.message), [
+        "hello from child",
+      ]);
+      const follow = await read.follow();
+      edge.port.outputs.get("workspace:edge")!({
+        source: "record",
+        level: "warning",
+        message: "a later line",
+      });
+      let seen: string[] = [];
+      await waitFor(async () => {
+        seen = [...seen, ...(await follow.poll()).lines.map((l) => l.message)];
+        return seen.length > 0;
+      }, "the follow to read the new line");
+      assertEquals(seen, ["a later line"]);
+      assertEquals(await follow.check(), null);
+
+      const other = join(edge.dir, "projects", "other");
+      await Deno.mkdir(other, { recursive: true });
+      await Deno.writeTextFile(
+        join(other, ".swamp.yaml"),
+        "repoId: other-repo\n",
+      );
+      const owner = workspaceLogOwnerFile(edge.stateDir, "edge");
+      await edge.registry.update((r) => {
+        r.remove("edge");
+        r.register({
+          name: "edge",
+          path: other,
+          createdAt: "2026-11-20T11:00:00.000Z",
+        });
+      });
+      await Deno.writeTextFile(
+        join(edge.stateDir, "edge.wanted.yaml"),
+        `wanted: active\nfolder: ${other}\n`,
+      );
+      // the live serve keeps its folder, so the old repo's output still lands here
+      assertEquals(
+        await Deno.readTextFile(owner),
+        join(edge.dir, "projects", "edge"),
+      );
+      assertEquals(
+        (await lastEvent(
+          hostedWorkspaceLog(createLibSwampContext(), services, {
+            name: "edge",
+          }),
+        )).kind,
+        "error",
+      );
+      await waitFor(
+        async () => (await follow.check()) === "owner_changed",
+        "the follow to see the name now serves another folder",
+      );
+    } finally {
+      await edge.host.shutdown();
+    }
+  });
+});
+
+Deno.test("workspace log: a follow ends when its workspace leaves the registry, and the root then finds no such workspace", async () => {
+  await withEdgeHost(true, async (edge) => {
+    const log = workspaceLogFile(edge.stateDir, "edge");
+    try {
+      await waitFor(
+        async () => await exists(log),
+        "the workspace's log",
+      );
+      const services = rootServices(edge);
+      const follow = await (await readLog(services)).follow();
+      await edge.registry.update((r) => r.remove("edge"));
+      await waitFor(async () => !(await exists(log)), "the log to be removed");
+      assertEquals(await follow.check(), "deleted");
+      const event = await lastEvent(
+        hostedWorkspaceLog(createLibSwampContext(), services, {
+          name: "edge",
+        }),
+      );
+      assertEquals(
+        event.kind === "error" ? event.error.code : event.kind,
+        "not_found",
+      );
+    } finally {
+      await edge.host.shutdown();
+    }
+  });
 });

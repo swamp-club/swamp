@@ -104,3 +104,18 @@ Deno.test("followWorkspaceLog: a line that is not the host's JSON is counted, ne
     assertEquals(messages(await follower.poll()), ["ok", 2]);
   });
 });
+
+Deno.test("followWorkspaceLog: from a position, reads on from there, and from the start once the file is replaced", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "edge-dns.log");
+    await Deno.writeTextFile(path, line("one") + line("two"));
+    const { ino } = await Deno.stat(path);
+    const follower = await followWorkspaceLog(path, {
+      from: { identity: ino, offset: line("one").length },
+    });
+    assertEquals(messages(await follower.poll()), ["two"]);
+    await Deno.remove(path);
+    await Deno.writeTextFile(path, line("fresh"));
+    assertEquals(messages(await follower.poll()), ["fresh"]);
+  });
+});

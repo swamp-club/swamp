@@ -273,8 +273,10 @@ import {
   handleWorkspaceCreate,
   handleWorkspaceGet,
   handleWorkspaceList,
+  handleWorkspaceLog,
   handleWorkspaceSignIn,
 } from "./handlers/workspace_handlers.ts";
+import { MAX_LOG_LINES } from "../libswamp/hosted_workspace/log.ts";
 import { handleHostGet } from "./handlers/host_handlers.ts";
 import {
   authorizeOrReject,
@@ -1295,6 +1297,15 @@ const WorkspaceSignInRequestSchema = z.object({
   payload: WorkspaceNamePayloadSchema,
 });
 
+const WorkspaceLogRequestSchema = z.object({
+  type: z.literal("workspace.log"),
+  id: z.string().min(1).max(256),
+  payload: WorkspaceNamePayloadSchema.extend({
+    lines: z.number().int().min(1).max(MAX_LOG_LINES).optional(),
+    follow: z.boolean().optional(),
+  }),
+});
+
 const HostGetRequestSchema = z.object({
   type: z.literal("host.get"),
   id: z.string().min(1).max(256),
@@ -1969,6 +1980,7 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   WorkspaceResumeRequestSchema,
   WorkspaceDeleteRequestSchema,
   WorkspaceSignInRequestSchema,
+  WorkspaceLogRequestSchema,
   HostGetRequestSchema,
   DatastoreStatusRequestSchema,
   DatastoreSetupExtensionRequestSchema,
@@ -4181,6 +4193,25 @@ export function handleMessage(
         auditOpts("auth", "workspace", request.payload.name),
       );
       break;
+    case "workspace.log": {
+      // audited once the tail is answered, not when a follow ends hours later;
+      // a cancel of this id ends the follow
+      let follow: (() => Promise<void>) | undefined;
+      task = audited(
+        handleWorkspaceLog(
+          socket,
+          ctx,
+          request.id,
+          request.payload,
+          principal,
+          controller.signal,
+        ).then((next) => {
+          follow = next;
+        }),
+        auditOpts("admin", "workspace", request.payload.name),
+      ).then(() => follow?.());
+      break;
+    }
     case "host.get":
       task = audited(
         handleHostGet(socket, ctx, request.id),

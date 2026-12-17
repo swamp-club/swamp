@@ -508,6 +508,10 @@ Windows may report one.
 A workspace's log is under its own folder, so no workspace name can be the
 host's `host.log`.
 
+A gated host's root reads a workspace's log and `.owner` file for
+`workspace.log` and never writes either; it refuses either when it is not a
+regular file ([Reading a workspace's log](./host-console.md#reading-a-workspaces-log)).
+
 The owner follows its workspace's log and prints it, in log mode as serve
 prints its records and in `--json` mode as `status: "log"` lines beside the
 owner's own events.

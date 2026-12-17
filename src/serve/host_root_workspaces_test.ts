@@ -220,3 +220,20 @@ Deno.test("hostRootWorkspaces: a console root reads the record in its state fold
     }
   }
 });
+
+Deno.test("hostRootWorkspaces: only a console root reads its workspaces' logs", () => {
+  const flags = { dir: "/host/workspaces", address: "https://serve.example" };
+  assertEquals(
+    hostRootWorkspaces(flags, {}, ACCESS, STORE, PLACEMENT)?.services.logs,
+    undefined,
+  );
+  assert(
+    hostRootWorkspaces(
+      { ...flags, console: true },
+      {},
+      ACCESS,
+      STORE,
+      PLACEMENT,
+    )?.services.logs !== undefined,
+  );
+});

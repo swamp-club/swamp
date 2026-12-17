@@ -372,6 +372,7 @@ export const READ_REQUEST_TYPES: ReadonlySet<string> = new Set([
   "workflow.waits",
   "workspace.get",
   "workspace.list",
+  "workspace.log",
   "host.get",
 ]);
 

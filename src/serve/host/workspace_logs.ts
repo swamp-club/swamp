@@ -262,3 +262,21 @@ interface DroppedLine {
   readonly level: LogLevel;
   readonly message: string;
 }
+
+/**
+ * the folder a workspace's log was written for; null when there is no owner
+ * file or it is not a regular file, as the host writes it
+ */
+export async function readWorkspaceLogOwner(
+  stateDir: string,
+  name: string,
+): Promise<string | null> {
+  const path = workspaceLogOwnerFile(stateDir, name);
+  try {
+    if (!(await Deno.lstat(path)).isFile) return null;
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return null;
+    throw error;
+  }
+  return await readOwner(path);
+}

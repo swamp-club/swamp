@@ -38,6 +38,16 @@ export interface WorkspaceLogFollower {
   poll(): Promise<WorkspaceLogEntry[]>;
 }
 
+/** where a read of the log stopped: identity is the file's inode, null where the OS has none */
+export interface WorkspaceLogPosition {
+  readonly identity: number | null;
+  readonly offset: number;
+}
+
+export type WorkspaceLogFollowStart =
+  | { readonly fromEnd: boolean }
+  | { readonly from: WorkspaceLogPosition };
+
 const LineSchema = z.object({
   time: z.string(),
   source: z.string(),
@@ -56,13 +66,16 @@ const MAX_PENDING_CHARS = 1024 * 1024;
  */
 export async function followWorkspaceLog(
   path: string,
-  options: { readonly fromEnd: boolean },
+  options: WorkspaceLogFollowStart,
 ): Promise<WorkspaceLogFollower> {
   let identity: number | null = null;
   let offset = 0;
   let pending = "";
   let decoder = new Utf8StreamDecoder();
-  if (options.fromEnd) {
+  if ("from" in options) {
+    identity = options.from.identity;
+    offset = options.from.offset;
+  } else if (options.fromEnd) {
     const info = await statOrNull(path);
     if (info !== null) {
       identity = info.ino;
@@ -107,7 +120,7 @@ export async function followWorkspaceLog(
       const entries: WorkspaceLogEntry[] = [];
       for (const part of parts) {
         if (part.trim() === "") continue;
-        const line = parseLine(part);
+        const line = parseWorkspaceLogLine(part);
         if (line === null) skipped++;
         else entries.push({ kind: "line", line });
       }
@@ -117,7 +130,8 @@ export async function followWorkspaceLog(
   };
 }
 
-function parseLine(text: string): WorkspaceLogLine | null {
+/** null for a line that is not the host's JSON */
+export function parseWorkspaceLogLine(text: string): WorkspaceLogLine | null {
   try {
     const parsed = LineSchema.safeParse(JSON.parse(text));
     return parsed.success ? parsed.data : null;
@@ -126,11 +140,12 @@ function parseLine(text: string): WorkspaceLogLine | null {
   }
 }
 
+// lstat: the host writes a regular file, so anything else is not its log
 async function statOrNull(
   path: string,
 ): Promise<{ size: number; ino: number | null } | null> {
   try {
-    const info = await Deno.stat(path);
+    const info = await Deno.lstat(path);
     return info.isFile ? { size: info.size, ino: info.ino } : null;
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return null;
