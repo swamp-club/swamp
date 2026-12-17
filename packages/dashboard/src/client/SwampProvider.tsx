@@ -160,7 +160,9 @@ export function SwampProvider({ children }: { children: ReactNode }) {
   const [follows] = useState(() =>
     createFollowTable((frame) => {
       const ws = socketRef.current;
-      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame));
+      if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+      ws.send(JSON.stringify(frame));
+      return true;
     })
   );
 
@@ -443,17 +445,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
       type: string,
       payload: Record<string, unknown>,
       handlers: FollowHandlers,
-    ): () => void => {
-      const ws = socketRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        handlers.onEnd(new Error("Not connected"));
-        return () => {};
-      }
-      const id = randomId();
-      follows.start(id, handlers);
-      ws.send(JSON.stringify({ type, id, payload }));
-      return () => follows.stop(id);
-    },
+    ): () => void => follows.open({ type, id: randomId(), payload }, handlers),
     [follows],
   );
 

@@ -19,18 +19,25 @@
 
 import { assert, assertEquals } from "@std/assert";
 import {
+  type FollowFn,
+  followWorkspaceLog,
   LOG_KEEP_CHARS,
   LOG_KEEP_LINES,
   LOG_LOADING,
   logEndText,
   logFollowing,
+  logFollowKey,
   logRetryable,
   type LogTail,
   logText,
   nextLogTail,
   parseWorkspaceLogReply,
 } from "./host_console_log.ts";
-import { FOLLOW_CLOSED_MESSAGE, RequestError } from "./stream.ts";
+import {
+  FOLLOW_CLOSED_MESSAGE,
+  type FollowHandlers,
+  RequestError,
+} from "./stream.ts";
 
 function line(message: string) {
   return {
@@ -296,6 +303,85 @@ Deno.test("logEndText: names the workspace and says what happened", () => {
 Deno.test("logText: removes terminal escapes and control characters, keeping tabs and newlines", () => {
   assertEquals(logText("\x1b[31mred\x1b[0m done"), "red done");
   assertEquals(logText("\x1b]0;title\x07after"), "after");
-  assertEquals(logText("a\tb\nc\rd\x00e\x7ff\x9bg"), "a\tb\ncdefg");
+  assertEquals(logText("a\tb\nc\rd\x00e\x7ff\x85g"), "a\tb\ncdefg");
+  assertEquals(logText("\x9b31mred\x9b0m"), "red");
   assertEquals(logText("<a href=x>plain</a>"), "<a href=x>plain</a>");
+});
+
+Deno.test("logFollowKey: no follow until the selection is listed, and a new key per selection or retry", () => {
+  assertEquals(logFollowKey(null, true, 0), null);
+  assertEquals(logFollowKey("edge-dns", false, 0), null);
+  const first = logFollowKey("edge-dns", true, 0);
+  assert(first !== null);
+  assertEquals(logFollowKey("edge-dns", true, 0), first);
+  assert(logFollowKey("cost", true, 0) !== first);
+  assert(logFollowKey("edge-dns", true, 1) !== first);
+});
+
+function fakeFollow() {
+  const calls: { type: string; payload: Record<string, unknown> }[] = [];
+  let handlers: FollowHandlers | null = null;
+  let stops = 0;
+  const follow: FollowFn = (type, payload, given) => {
+    calls.push({ type, payload });
+    handlers = given;
+    return () => {
+      stops++;
+    };
+  };
+  return {
+    follow,
+    calls,
+    stops: () => stops,
+    handlers: () => {
+      assert(handlers !== null);
+      return handlers;
+    },
+  };
+}
+
+Deno.test("followWorkspaceLog: asks for the tail with follow and reports each tail from loading on", () => {
+  const fake = fakeFollow();
+  const tails: LogTail[] = [];
+  followWorkspaceLog(fake.follow, "edge-dns", (tail) => tails.push(tail));
+  assertEquals(fake.calls, [{
+    type: "workspace.log",
+    payload: { name: "edge-dns", lines: 200, follow: true },
+  }]);
+  fake.handlers().onReply(reply(["a"]));
+  fake.handlers().onReply(reply(["b"]));
+  assertEquals(tails[0], LOG_LOADING);
+  assertEquals(lines(tails[2]).lines.map((l) => l.message), ["a", "b"]);
+  fake.handlers().onEnd(
+    new RequestError("gone", "log_follow_ended", { reason: "deleted" }),
+  );
+  assertEquals(lines(tails[3]).ended, "deleted");
+});
+
+Deno.test("followWorkspaceLog: the stop stops the follow and nothing is reported after it", () => {
+  const fake = fakeFollow();
+  const tails: LogTail[] = [];
+  const stop = followWorkspaceLog(
+    fake.follow,
+    "edge-dns",
+    (tail) => tails.push(tail),
+  );
+  stop();
+  assertEquals(fake.stops(), 1);
+  fake.handlers().onReply(reply(["late"]));
+  fake.handlers().onEnd(new Error(FOLLOW_CLOSED_MESSAGE));
+  assertEquals(tails, [LOG_LOADING]);
+});
+
+Deno.test("followWorkspaceLog: a follow that ends at once reports a refusal", () => {
+  const tails: LogTail[] = [];
+  followWorkspaceLog(
+    (_type, _payload, handlers) => {
+      handlers.onEnd(new Error("Not connected"));
+      return () => {};
+    },
+    "edge-dns",
+    (tail) => tails.push(tail),
+  );
+  assertEquals(tails, [LOG_LOADING, { kind: "refused", refusal: "error" }]);
 });

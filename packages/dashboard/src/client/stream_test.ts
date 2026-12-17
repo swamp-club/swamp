@@ -22,6 +22,7 @@ import {
   createFollowTable,
   detachFrame,
   FOLLOW_CLOSED_MESSAGE,
+  FOLLOW_NOT_CONNECTED_MESSAGE,
   type FollowHandlers,
   RequestError,
   requestErrorInfo,
@@ -170,25 +171,68 @@ function recorder() {
   return { replies, ends, handlers };
 }
 
-Deno.test("createFollowTable: passes every payload to its follow and ignores other ids", () => {
+function table(open = true) {
   const sent: unknown[] = [];
-  const table = createFollowTable((frame) => sent.push(frame));
+  const follows = createFollowTable((frame) => {
+    if (!open) return false;
+    sent.push(frame);
+    return true;
+  });
+  return { sent, follows };
+}
+
+const LOG_REQUEST = {
+  type: "workspace.log",
+  id: "f1",
+  payload: { name: "edge-dns", follow: true },
+};
+
+Deno.test("createFollowTable: open sends the request and passes every payload to its follow", () => {
+  const { sent, follows } = table();
   const follow = recorder();
-  table.start("f1", follow.handlers);
-  assertEquals(table.dispatch({ type: "x", id: "f1", payload: 1 }), true);
-  assertEquals(table.dispatch({ type: "x", id: "f1", payload: 2 }), true);
-  assertEquals(table.dispatch({ type: "x", id: "other", payload: 3 }), false);
+  follows.open(LOG_REQUEST, follow.handlers);
+  assertEquals(sent, [LOG_REQUEST]);
+  assertEquals(follows.dispatch({ type: "x", id: "f1", payload: 1 }), true);
+  assertEquals(follows.dispatch({ type: "x", id: "f1", payload: 2 }), true);
+  assertEquals(follows.dispatch({ type: "x", id: "other", payload: 3 }), false);
   assertEquals(follow.replies, [1, 2]);
   assertEquals(follow.ends, []);
+});
+
+Deno.test("createFollowTable: a socket that is not open ends the follow at once and holds nothing", () => {
+  const { sent, follows } = table(false);
+  const follow = recorder();
+  const stop = follows.open(LOG_REQUEST, follow.handlers);
+  assertEquals(follow.ends.map((e) => e.message), [
+    FOLLOW_NOT_CONNECTED_MESSAGE,
+  ]);
+  assertEquals(follows.dispatch({ type: "x", id: "f1", payload: 1 }), false);
+  stop();
+  follows.closeAll();
   assertEquals(sent, []);
+  assertEquals(follow.ends.length, 1);
+});
+
+Deno.test("createFollowTable: a send that throws ends the follow and holds nothing", () => {
+  const follows = createFollowTable(() => {
+    throw new Error("send failed");
+  });
+  const follow = recorder();
+  const stop = follows.open(LOG_REQUEST, follow.handlers);
+  assertEquals(follow.ends.map((e) => e.message), [
+    FOLLOW_NOT_CONNECTED_MESSAGE,
+  ]);
+  assertEquals(follows.dispatch({ type: "x", id: "f1", payload: 1 }), false);
+  stop();
+  follows.closeAll();
+  assertEquals(follow.ends.length, 1);
 });
 
 Deno.test("createFollowTable: an error frame ends the follow once, and a later stop sends no cancel", () => {
-  const sent: unknown[] = [];
-  const table = createFollowTable((frame) => sent.push(frame));
+  const { sent, follows } = table();
   const follow = recorder();
-  table.start("f1", follow.handlers);
-  table.dispatch({
+  const stop = follows.open(LOG_REQUEST, follow.handlers);
+  follows.dispatch({
     type: "error",
     id: "f1",
     error: {
@@ -204,38 +248,36 @@ Deno.test("createFollowTable: an error frame ends the follow once, and a later s
     code: "log_follow_ended",
     reason: "lagged",
   });
-  assertEquals(table.dispatch({ type: "x", id: "f1", payload: 1 }), false);
-  table.stop("f1");
-  assertEquals(sent, []);
+  assertEquals(follows.dispatch({ type: "x", id: "f1", payload: 1 }), false);
+  stop();
+  assertEquals(sent, [LOG_REQUEST]);
   assertEquals(follow.replies, []);
 });
 
 Deno.test("createFollowTable: stop cancels once and drops later frames", () => {
-  const sent: unknown[] = [];
-  const table = createFollowTable((frame) => sent.push(frame));
+  const { sent, follows } = table();
   const follow = recorder();
-  table.start("f1", follow.handlers);
-  table.stop("f1");
-  table.stop("f1");
-  assertEquals(sent, [detachFrame("f1")]);
-  assertEquals(table.dispatch({ type: "x", id: "f1", payload: 1 }), false);
+  const stop = follows.open(LOG_REQUEST, follow.handlers);
+  stop();
+  stop();
+  assertEquals(sent, [LOG_REQUEST, detachFrame("f1")]);
+  assertEquals(follows.dispatch({ type: "x", id: "f1", payload: 1 }), false);
   assertEquals(follow.replies, []);
   assertEquals(follow.ends, []);
 });
 
 Deno.test("createFollowTable: closeAll ends every follow once with a closed error", () => {
-  const sent: unknown[] = [];
-  const table = createFollowTable((frame) => sent.push(frame));
+  const { sent, follows } = table();
   const first = recorder();
   const second = recorder();
-  table.start("f1", first.handlers);
-  table.start("f2", second.handlers);
-  table.closeAll();
-  table.closeAll();
+  const stop = follows.open(LOG_REQUEST, first.handlers);
+  follows.open({ ...LOG_REQUEST, id: "f2" }, second.handlers);
+  follows.closeAll();
+  follows.closeAll();
   for (const follow of [first, second]) {
     assertEquals(follow.ends.map((e) => e.message), [FOLLOW_CLOSED_MESSAGE]);
     assertEquals(follow.ends[0] instanceof RequestError, false);
   }
-  table.stop("f1");
-  assertEquals(sent, []);
+  stop();
+  assertEquals(sent.length, 2);
 });

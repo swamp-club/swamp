@@ -35,11 +35,10 @@ import {
 } from "../../client/host_console_workspaces.ts";
 import { parseHostWorkspaceList } from "../../client/host_workspace_list.ts";
 import {
+  followWorkspaceLog,
   LOG_LOADING,
-  LOG_TAIL_LINES,
-  type LogEvent,
+  logFollowKey,
   type LogTail,
-  nextLogTail,
 } from "../../client/host_console_log.ts";
 import {
   type ConsoleReader,
@@ -149,32 +148,15 @@ function useWorkspaceLog(
   const [held, setHeld] = useState<{ key: string; tail: LogTail } | null>(
     null,
   );
-  const key = selected === null ? null : `${attempt}:${selected}`;
+  const key = logFollowKey(selected, listed, attempt);
   useEffect(() => {
-    if (selected === null || !listed || key === null) return;
-    let current = true;
-    setHeld({ key, tail: LOG_LOADING });
-    const update = (event: LogEvent) => {
-      if (!current) return;
-      setHeld((was) =>
-        was !== null && was.key === key
-          ? { key, tail: nextLogTail(was.tail, event) }
-          : was
-      );
-    };
-    const stop = follow(
-      "workspace.log",
-      { name: selected, lines: LOG_TAIL_LINES, follow: true },
-      {
-        onReply: (payload) => update({ type: "reply", payload }),
-        onEnd: (error) => update({ type: "failed", error }),
-      },
+    if (key === null || selected === null) return;
+    return followWorkspaceLog(
+      follow,
+      selected,
+      (tail) => setHeld({ key, tail }),
     );
-    return () => {
-      current = false;
-      stop();
-    };
-  }, [selected, listed, key, follow]);
+  }, [key, selected, follow]);
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
   return [held !== null && held.key === key ? held.tail : LOG_LOADING, retry];
 }

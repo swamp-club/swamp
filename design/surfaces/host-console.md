@@ -246,10 +246,11 @@ lines it no longer keeps, how many lines were not the host's JSON, and when a
 limit on the host cut lines. Each message is shown as text, never as a link,
 with terminal escapes and control characters other than tab and newline
 removed. A caller refused `read` is told the grant it needs. An unavailable log,
-a failed read and a follow that ended (`lagged`, `session_ended`, `access` or a
-dropped connection) offer Follow again, which reads a fresh tail; one ended by
-`deleted` or `owner_changed` does not. The page holds one follow, so it never
-meets the limit of 4 (`host_console_log.ts` in `packages/dashboard/src/client/`
+a failed read and a follow that ended `lagged`, `session_ended` or `access` offer
+Follow again, which reads a fresh tail; one ended by `deleted` or
+`owner_changed` does not. A dropped connection remounts the console, which
+follows afresh once it reconnects. The page holds one follow, so it never meets
+the limit of 4 (`host_console_log.ts` in `packages/dashboard/src/client/`
 and `WorkspaceLog.tsx`).
 
 ## Server-side additions

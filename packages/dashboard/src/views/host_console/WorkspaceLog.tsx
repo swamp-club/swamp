@@ -161,7 +161,8 @@ export function WorkspaceLog(
         )}
       {problem !== null && (
         <div className="host-console-log-problem">
-          <p className="host-console-note">{problem}</p>
+          {/* the live region above carries the same text, so a screen reader hears it once */}
+          <p className="host-console-note" aria-hidden="true">{problem}</p>
           {logRetryable(tail) && (
             <button type="button" className="btn-sm" onClick={onRetry}>
               Follow again

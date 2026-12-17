@@ -167,6 +167,19 @@ Deno.test("WorkspaceLog: an ended follow keeps its lines, says why and offers Fo
   }
 });
 
+Deno.test("WorkspaceLog: a screen reader hears the problem once, from the live region", () => {
+  const html = render(tailOf(failed("log_unavailable")));
+  const said = "cannot confirm which folder";
+  assertEquals(html.split(said).length - 1, 2);
+  assertStringIncludes(html, 'role="status" aria-live="polite"');
+  assert(
+    /<p[^>]*aria-hidden="true"[^>]*>[^<]*cannot confirm which folder/.test(
+      html,
+    ),
+    html,
+  );
+});
+
 Deno.test("WorkspaceLog: a dropped connection after lines says so", () => {
   const html = render(tailOf(reply([{ message: "kept" }]), {
     type: "failed",

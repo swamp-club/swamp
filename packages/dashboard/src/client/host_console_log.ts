@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { requestErrorInfo } from "./stream.ts";
+import { type FollowHandlers, requestErrorInfo } from "./stream.ts";
 
 /** the lines the first reply asks for */
 export const LOG_TAIL_LINES = 200;
@@ -254,11 +254,54 @@ export function logRetryable(tail: LogTail): boolean {
 // a serve's raw stderr can carry terminal escapes that would garble the panel
 const ANSI_ESCAPE =
   // deno-lint-ignore no-control-regex
-  /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]/g;
+  /\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]/g;
 // deno-lint-ignore no-control-regex
 const CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 
 /** the message as text to show: escapes and control characters removed, tabs and newlines kept */
 export function logText(message: string): string {
   return message.replace(ANSI_ESCAPE, "").replace(CONTROL, "");
+}
+
+export type FollowFn = (
+  type: string,
+  payload: Record<string, unknown>,
+  handlers: FollowHandlers,
+) => () => void;
+
+/** null while no follow should run; a new key starts a new follow */
+export function logFollowKey(
+  selected: string | null,
+  listed: boolean,
+  attempt: number,
+): string | null {
+  return selected === null || !listed ? null : `${attempt}:${selected}`;
+}
+
+/** follows one workspace's log, reporting each tail; after the stop it reports nothing */
+export function followWorkspaceLog(
+  follow: FollowFn,
+  name: string,
+  onTail: (tail: LogTail) => void,
+): () => void {
+  let tail = LOG_LOADING;
+  let live = true;
+  onTail(tail);
+  const update = (event: LogEvent) => {
+    if (!live) return;
+    tail = nextLogTail(tail, event);
+    onTail(tail);
+  };
+  const stop = follow(
+    "workspace.log",
+    { name, lines: LOG_TAIL_LINES, follow: true },
+    {
+      onReply: (payload) => update({ type: "reply", payload }),
+      onEnd: (error) => update({ type: "failed", error }),
+    },
+  );
+  return () => {
+    live = false;
+    stop();
+  };
 }
