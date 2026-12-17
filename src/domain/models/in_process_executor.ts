@@ -316,9 +316,7 @@ export class InProcessExecutor {
       this.context.redactor,
     );
 
-    // Prefer an explicitly-set queryData (test fixtures), otherwise derive
-    // a binding from dataQueryService. Production callers supply only
-    // dataQueryService; the executor owns the single queryData binding.
+    // a context that already carries these, as a remote worker's does, keeps its own
     const dataQueryService = this.context.dataQueryService;
     const queryData = this.context.queryData ??
       (dataQueryService

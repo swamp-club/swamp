@@ -86,8 +86,8 @@ export interface MethodInvocationContext {
 
 /**
  * queryData and findResource are intentionally not inputs: InProcessExecutor
- * derives them from dataQueryService at execution time, with a fallback for
- * test fixtures that set them directly
+ * derives them from dataQueryService unless the context already has them, as a
+ * remote worker's does
  */
 export function buildMethodContext(
   common: CommonMethodContextDeps,
