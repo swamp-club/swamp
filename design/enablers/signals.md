@@ -1,0 +1,454 @@
+---
+audience: maintainer, extension-author
+enables: [workflows, behaviors, serve]
+last-verified: 2026-12-17 @ 171998d6b
+---
+
+# Signals
+
+Proposed. Nothing here has landed. This document is the companion to
+[lifecycle rules and events](./lifecycle-rules-and-events.md), whose L4 slice
+builds on it.
+
+Today a signal is how a person's decision reaches a waiting workflow. This
+document makes signals the way swamp itself tells a workflow that something
+happened, so a long process can run with nobody driving it. It adds three
+things:
+
+| #  | What                          | In one line                                                                |
+| -- | ----------------------------- | -------------------------------------------------------------------------- |
+| S1 | Swamp sends a signal itself   | Swamp's own services send a signal through the same path as a person.      |
+| S2 | A signal starts a workflow    | A workflow can declare that a signal starts a run when none is waiting.    |
+| S3 | One waiting run per item      | Many runs of one workflow wait on the same key, one for each item.         |
+
+Together they close a loop. A lifecycle change on an item sends a signal for
+that item. The signal wakes the item's waiting run, or starts one. The run's
+steps move the item's lifecycle, and the chain of firings goes with them.
+
+Nothing here is specific to one use. The examples are a change request, a
+deploy and an incident.
+
+## Contents
+
+- [Where things are today](#where-things-are-today)
+- [S1: swamp sends a signal itself](#s1-swamp-sends-a-signal-itself)
+- [S2: a signal starts a workflow](#s2-a-signal-starts-a-workflow)
+- [S3: one waiting run per item](#s3-one-waiting-run-per-item)
+- [The SignalSender contract](#the-signalsender-contract)
+- [Delivery](#delivery)
+- [Decisions](#decisions)
+- [Not in scope](#not-in-scope)
+- [Why](#why)
+
+## Where things are today
+
+- A `wait_for_signal` step suspends a run until a payload arrives that passes
+  the step's schema. The step's timeout is required and bounded.
+- A signal is addressed by wait id, or by workflow and a literal `key`. One open
+  wait of a workflow holds a key at a time. A second run that reaches the same
+  key fails its wait as `wait_key_held`. Claims live in the control-plane store
+  under `wait-keys/` (`claimWaitKey` in
+  `src/domain/workflows/wait_key_claim.ts`).
+- A `wait_for_signal` step under `forEach` cannot declare a key, because every
+  iteration would claim the same one (`validateWaitKeys` in
+  `src/domain/workflows/validation_service.ts`).
+- Sending a signal needs the `signal` permission on the workflow. A signal may
+  carry an idempotency key: a repeat is answered with the signal already
+  received and marked `duplicate`.
+- With `acceptEarly`, a signal by key that finds no open wait is held for a
+  bounded time and taken by the next wait on that key. Held signals live under
+  `wait-pending/` (`src/domain/workflows/pending_signal.ts`).
+- On arrival, serve continues the run.
+- Only three things send a signal: the CLI, serve's WebSocket handler and its
+  HTTP route. All of them go through `workflowSignal`
+  (`src/libswamp/workflows/signal.ts`). Serve's two go through
+  `deliverSignalForCaller` first (`src/serve/signal_delivery.ts`), which checks
+  permission, decides what the caller may learn, and audits a delivered or held
+  signal.
+- Each of serve's transports then does two more things itself. It audits the
+  request and its outcome, including a denial (`emitResponseAudit` in
+  `src/serve/signal_http.ts`, `recordAuditedResource` on the WebSocket). It
+  calls `continueAfterSignal` (`src/serve/signal_delivery.ts`), which resumes a
+  run the signal woke. A run nobody continues waits for the continuation sweep.
+- A workflow's `trigger` holds only a schedule, with its `inputs`
+  (`WorkflowObjectSchema` in `src/domain/workflows/workflow.ts`). A webhook
+  route also starts a run, resolving `trigger.inputs` against its payload
+  (`executeWorkflowWithLocks` in `src/serve/deps.ts`).
+
+So swamp cannot send a signal of its own, a signal can only wake a run that is
+already there, and only one run of a workflow can wait on a key at a time.
+
+## S1: swamp sends a signal itself
+
+**The problem.** A lifecycle trigger (L4) needs to send a signal. There is no
+way for swamp's own services to send one, so L4 is built against a port that
+nothing provides.
+
+**What to do.** Add a `SignalSender` port that swamp's own services call. Its
+shape is in [The SignalSender contract](#the-signalsender-contract). Serve
+provides it.
+
+- **One delivery path.** The sender is a third transport, beside the HTTP route
+  and the WebSocket handler. Today each transport delivers, audits the response
+  and continues the run in its own code. S1 moves that sequence into one
+  function in `src/serve/signal_delivery.ts`: `deliverSignalForCaller`, then
+  the response audit, then `continueAfterSignal`. The HTTP route, the WebSocket
+  handler and the sender all call it, so the three cannot drift apart.
+- **The audit is a hook.** The two transports audit a response differently: the
+  HTTP route through `emitResponseAudit`, the WebSocket through the socket's
+  request audit. The shared function takes the response audit from its caller.
+  The sender uses the HTTP route's, with the service principal as the caller,
+  so a denied lifecycle signal is audited as a denied person's signal is.
+- **Continued at once.** The sender has no reply to send, so the shared
+  function continues a woken run as soon as delivery returns. The run does not
+  wait for the continuation sweep.
+- **A server-level context.** `deliverSignalForCaller` takes a connection's
+  context. The sender has no connection, so serve builds one context for it at
+  startup, as the continuation sweep does
+  (`src/serve/continuation_sweep_service.ts`).
+- **A service principal.** The caller is the sending service, for L4
+  `service:lifecycle-trigger` (`src/domain/access/service_principal.ts`).
+  Service principals have no `signal` grant by default. An operator grants it.
+- **Held, not refused.** The sender always passes `holdEarly` and
+  `acceptsReceipt` as true. A signal for a wait that hasn't opened is held when
+  the step allows it.
+- **The outcome.** `deliverSignalForCaller` answers a person with what they may
+  read. A service principal usually cannot read the workflow, so it gets the
+  receipt-only `accepted` answer for both a woken run and a held signal. The
+  sender reads the server-only fields instead:
+
+  | `SignalDeliveryResult`                            | `SignalSender` outcome       |
+  | ------------------------------------------------- | ---------------------------- |
+  | `delivered`, or `accepted` with `run`             | `accepted`                   |
+  | `pending`, or `accepted` without `run`            | `held`                       |
+  | any of the above with `duplicate`                 | `duplicate`                  |
+  | a run started by the signal (S2)                  | `started`                    |
+  | `not_found`, `invalid_payload`, any refusal       | `refused`, with that status  |
+  | `failed`                                          | `refused`, with code `failed` |
+
+  `upgrade_required` cannot happen, because the sender accepts a receipt.
+
+**Carrying the chain.** A lifecycle chain bounds loops of trigger firings (see
+[Bounding a chain](./lifecycle-rules-and-events.md#bounding-a-chain)). A loop
+through a workflow is only bounded if the chain survives the trip. So:
+
+- The sender's request carries the chain id and depth.
+- The run the signal starts or wakes takes both as run tags
+  (`TRIGGER_CHAIN_TAG` and `TRIGGER_DEPTH_TAG` in
+  `src/domain/models/lifecycle_trigger_firing.ts`).
+- Every method step the run executes after that carries them onto its own
+  method run. The workflow executor already passes the run's tags and
+  initiator to each step (`src/domain/workflows/execution_service.ts`).
+- A transition recorded by such a step then continues the chain.
+
+Two rules keep the chain honest:
+
+- **Only the sender can set it.** Today a method run's chain is trusted only
+  when the run was initiated by `service:lifecycle-trigger` (`trustedRunChain`,
+  `src/domain/models/lifecycle_trigger_firing.ts`), because anyone can tag a
+  run. A run that a lifecycle signal wakes may have been started by a person, so
+  that rule would drop the chain. The woken run records the chain in a field
+  only delivery writes, and `trustedRunChain` accepts a chain from that field
+  too. The HTTP and WebSocket bodies have no chain field, so a person cannot
+  send one.
+- **The latest signal decides.** A woken run carries the chain of the signal
+  that woke it, for the steps after that wake. A person's signal carries no
+  chain, so it clears the chain: the steps after it start a new one, as a
+  person's run does today.
+
+**Where.** `deliverSignalForCaller` and `continueAfterSignal`
+(`src/serve/signal_delivery.ts`, about lines 385 and 864) and the new shared
+function beside them; the HTTP route's `emitResponseAudit`
+(`src/serve/signal_http.ts`) and the WebSocket signal handler
+(`src/serve/handlers/workflow_handlers.ts`, about line 2294), which both move
+onto it; `workflowSignal` (`src/libswamp/workflows/signal.ts`, about line 1301);
+the run tags a step inherits (`src/domain/workflows/execution_service.ts`);
+`trustedRunChain` (`src/domain/models/lifecycle_trigger_firing.ts`); a new
+`SignalSender` implementation in `src/serve/`, wired in
+`src/cli/commands/serve.ts`.
+
+**Done when.**
+
+- A service principal with a `signal` grant wakes a waiting run, and the
+  outcome is `accepted`.
+- Without the grant the outcome is `refused`, and the denial is audited as it
+  is for a person.
+- A run the sender wakes continues without waiting for the continuation sweep.
+- The HTTP route and the WebSocket handler call the shared function, and their
+  replies and audit events are unchanged.
+- With `acceptEarly`, a signal before the wait opens is `held`, and the run
+  takes it when it reaches the wait.
+- The same idempotency key twice answers `duplicate`, and the run sees one
+  signal.
+- A transition recorded by a method step after the wake continues the signal's
+  chain, at the next depth.
+- A run a person started, woken by a lifecycle signal, continues the chain. A
+  person's signal on a run that carried a chain clears it.
+
+**Size.** Small to medium.
+
+## S2: a signal starts a workflow
+
+**The problem.** A signal can only wake a run that is already waiting. "When a
+change request is approved, start the deploy" needs a signal that starts a run.
+
+**What to do.** A workflow's `trigger` gains a `signal` form:
+
+```yaml
+trigger:
+  signal:
+    key: change-approved
+    scope: change
+    inputs:
+      change: ${{ signal.payload.change }}
+      approvedBy: ${{ signal.payload.approvedBy }}
+```
+
+- `key` is a literal wait key, with the same rules as a step's key
+  (`isWaitKey`, `src/domain/workflows/signal_wait.ts`).
+- `scope` is optional and names one of the workflow's inputs. It says which
+  item a started run is for (see S3).
+- `inputs` maps the signal's payload onto the workflow's inputs, as a webhook
+  route does today with its payload.
+
+**Delivery.** A signal for the workflow's trigger key, with a scope value, is
+decided in this order:
+
+1. If a run of the workflow is waiting on that key for that scope value, the
+   signal wakes it (`accepted`).
+2. If a run for that item is already in flight but not waiting, the signal is
+   held for that run's next wait on the key, or until the run ends (decision 2,
+   `held`).
+3. Otherwise it starts a run (`started`).
+
+A signal for a key the trigger doesn't declare is handled as today.
+
+- **Inputs are checked first.** The mapped inputs are checked against the
+  workflow's inputs schema before any run is created. A payload that fails is
+  `refused` as `invalid_payload`, and no run exists.
+- **One run per item.** A run started for a scope value holds that item until it
+  ends. The hold is claimed in the control-plane store beside the wait-key
+  claims, atomically with the signal's idempotency key. Two signals for one item
+  at once start one run.
+- **Never a second run.** The same idempotency key twice answers `duplicate`,
+  never a second run.
+- **The run path.** A started run goes through the same path a schedule or
+  webhook run takes (`executeWorkflowWithLocks`, `src/serve/deps.ts`), with
+  `triggerSource` set to `signal`.
+- **The start is a dependency.** The wake-or-start decision lives in
+  `workflowSignal`, in libswamp, which the CLI also calls. Starting a run is
+  serve's, and libswamp does not import serve. So `WorkflowSignalDeps` gains an
+  optional `startRun`. Serve supplies it where it builds its signal deps on top
+  of `createWorkflowSignalDeps` (`src/serve/signal_delivery.ts`).
+- **The local CLI never starts a run.** `swamp workflow signal` builds its deps
+  without `startRun` (`src/cli/commands/workflow_signal.ts`). With no run to
+  wake, it answers as today: held when the step allows it, otherwise
+  `no_open_wait` (decision 5). Through serve, a person's signal can start a run
+  (decision 3).
+- **Who started it.** The run is initiated by and audited as the signal's
+  sender. Its steps run under the workflow's own grant, as every run's do:
+  stored steps are not checked again against whoever started the run
+  (`src/serve/handlers/workflow_step_authorization.ts`).
+- **Permission.** Starting needs only the `signal` permission on the workflow,
+  not `run` (decision 1). Declaring a signal trigger is the author's consent, as
+  a webhook route is. A sender holding only `signal` can reach exactly what the
+  trigger declares: this workflow, its steps and the inputs the trigger maps.
+
+**Where.** `WorkflowObjectSchema.trigger` (`src/domain/workflows/workflow.ts`,
+lines 110 to 129) and its validation; the wake-or-start decision in
+`workflowSignal` and `WorkflowSignalDeps` (`src/libswamp/workflows/signal.ts`,
+about line 270); serve's `startRun` where it builds its signal deps
+(`src/serve/signal_delivery.ts`); the item claim beside
+`claimWaitKey` (`src/domain/workflows/wait_key_claim.ts`); the start through
+`executeWorkflowWithLocks` (`src/serve/deps.ts`); the `started` outcome in
+`SignalDeliveryResult` (`src/serve/signal_delivery.ts`).
+
+**Done when.**
+
+- A signal for a declared trigger key with no run starts one, with its inputs
+  mapped from the payload, and the outcome is `started`.
+- A payload that fails the inputs schema is refused, and no run is created.
+- Two signals for one item sent at once start exactly one run.
+- A signal for an item whose run is busy is held, and that run takes it at its
+  next wait on the key.
+- The same idempotency key twice starts one run and answers `duplicate`.
+- A sender with `signal` but no `run` on the workflow starts a run.
+- A workflow with no signal trigger behaves exactly as today.
+- A local `swamp workflow signal` for a declared trigger key with no waiting run
+  starts nothing, and answers as it does today.
+
+**Size.** Medium.
+
+## S3: one waiting run per item
+
+**The problem.** One open wait holds a key at a time. Twenty change requests
+waiting for approval need twenty runs waiting on `approved`, and only one of
+them can.
+
+**What to do.** A wait's `key` stays a literal, so the workflow file still
+lists every key it accepts. A `wait_for_signal` step gains `scope`, which names
+one of the workflow's inputs:
+
+```yaml
+- name: wait-for-approval
+  task:
+    type: wait_for_signal
+    key: approved
+    scope: change
+    timeout: 259200
+    schema:
+      verdict: { type: string }
+```
+
+- Each run holds the key for its own value of that input. Twenty runs, one per
+  change, wait on `approved` at once.
+- A signal names its key and its scope value. The HTTP and WebSocket signal
+  bodies gain `scope`. The CLI gains a matching flag.
+- A signal with a scope finds the run waiting on that key for that value. A
+  signal without one, for a scoped key, is refused.
+- A key with no `scope` behaves exactly as today.
+- Early signals are held per key and scope value, under `wait-pending/`.
+- **The scope value is untrusted.** It arrives in a request body. It is bounded
+  in length and form, and refused before any lookup, as wait keys and
+  idempotency keys are. It is compared as the exact string the run's input
+  holds, with no normalisation, so one item cannot have two scopes.
+- **Hashed in storage.** Claim and pending-signal paths use a hash of the scope
+  value, so any value the bound allows is safe in a path.
+- **`forEach` stays refused.** A scoped wait under `forEach` is still refused
+  (decision 4). Every iteration of one run shares the run's inputs, so they
+  would share a scope.
+
+**Where.** The `wait_for_signal` step schema (`src/domain/workflows/step_task.ts`,
+lines 91 to 105); `claimWaitKey`, `decideKeyHolder` and `declaredWaitKeyStep`
+(`src/domain/workflows/wait_key_claim.ts`, lines 394, 204 and 216);
+`src/domain/workflows/pending_signal.ts`; `validateWaitKeys`
+(`src/domain/workflows/validation_service.ts`, lines 1123 to 1150); the signal
+bodies in `src/serve/signal_http.ts` and
+`src/serve/handlers/workflow_handlers.ts`.
+
+**Done when.**
+
+- Twenty runs of one workflow wait on one key at once, each for its own scope
+  value, and a signal for one value wakes only that run.
+- A second run for the same scope value fails its wait as `wait_key_held`, as
+  today.
+- An early signal for a scope value is held and taken by that value's wait, not
+  another's.
+- A scope value past the bound, or of the wrong form, is refused before any
+  lookup.
+- A workflow with no `scope` behaves exactly as today, and its stored claims
+  and held signals are still read.
+
+**Size.** Medium.
+
+## The SignalSender contract
+
+This document owns the contract. [What L4 needs from
+signals](./lifecycle-rules-and-events.md#what-l4-needs-from-signals) holds the
+same text, and any change is made in both.
+
+```ts
+interface SignalSender {
+  send(request: {
+    workflow: string;          // name or id
+    key: string;               // literal wait key
+    scope?: string;            // evaluated scope value, if any
+    payload: Record<string, unknown>;
+    idempotencyKey: string;    // derived from the trigger's claim
+    sender: Principal;         // service:lifecycle-trigger
+    chain: { id: string; depth: number }; // the firing's chain
+  }, signal: AbortSignal): Promise<
+    | { outcome: "accepted" | "held" | "started" | "duplicate" }
+    | { outcome: "refused"; code: string; message: string }
+  >;
+}
+```
+
+- It delivers through the same function as a person's signal over HTTP or the
+  WebSocket: delivery, the response audit and the run's continuation, as S1
+  describes.
+- `accepted` means it woke a waiting run. `held` means it was kept for a wait
+  that hasn't opened. `started` means it started a new run (S2). `duplicate`
+  means the idempotency key was seen before. The outcome is derived from the
+  delivery result as S1's table says.
+- It carries the chain onto the run it starts or wakes, and onto every method
+  step that run executes after that.
+- `workflow` is passed as given. The delivery path resolves a name or an id and
+  checks permission on the canonical name.
+
+## Delivery
+
+Each slice is one pull request through the issue lifecycle. The order respects
+the dependencies:
+
+| Order | Slice                              | Depends on      | Size         | Unblocks                                |
+| ----- | ---------------------------------- | --------------- | ------------ | --------------------------------------- |
+| 1     | S1: swamp sends a signal itself    | —               | small–medium | L4b; any service that signals           |
+| 2     | S3: one waiting run per item       | —               | medium       | S2; many items in one workflow          |
+| 3     | S2: a signal starts a workflow     | S1, S3, decision 1 | medium    | L4b's `started`; lifecycles starting work |
+
+S2 comes last because its wake-or-start decision uses S3's scope. L4b, the slice
+that lets a lifecycle declare a signal trigger, merges once all three have
+landed (see
+[Delivery](./lifecycle-rules-and-events.md#delivery) in lifecycle rules and
+events).
+
+**Every pull request lands on main without breaking anything.** S1 is inert
+until a service calls it. S3 and S2 change nothing for a workflow that declares
+no `scope` and no signal trigger.
+
+**Design docs.** Each slice updates [workflows](../primitives/workflows.md),
+which describes wait keys and triggers as they are today, and this document's
+status, when it lands. Each slice assesses the manual and `swamp-uat` when it is
+filed.
+
+**Issues.** One issue per slice, filed when that slice starts. Before starting
+S2, confirm decisions 1 to 5 below.
+
+## Decisions
+
+These are recommendations. Confirm them before S2 starts.
+
+| # | Question                                                       | Recommended                                                         | Alternative                          |
+| - | -------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------ |
+| 1 | Is the `signal` permission enough to start a run?              | Yes, when the workflow declares a signal trigger for that key       | Also require `run` on the workflow   |
+| 2 | A signal for an item whose run is busy, not waiting            | Held until that run waits on the key, or ends                       | Refused as `scope_busy`              |
+| 3 | Can a person's signal start a run?                             | Yes. One path for people and swamp                                  | Only a service principal can start   |
+| 4 | `scope` under `forEach`                                        | Still refused in this work. Per-iteration scope may come later      | Scope per iteration now              |
+| 5 | Can a local `swamp workflow signal`, with no serve, start a run? | No. It has no `startRun`, and answers as today                     | Start one through the CLI's own run path |
+
+These are settled by this document:
+
+| Slice  | Question                                         | Decision                                                                 |
+| ------ | ------------------------------------------------ | ------------------------------------------------------------------------ |
+| S1     | How the sender tells woken from held             | It reads the server-only `run` field, not what a caller may read          |
+| S1     | Which chain a woken run carries                  | The latest waking signal's. A person's signal clears it                  |
+| S1     | Who may set a chain on a run                     | Only delivery, through a field the request bodies don't have             |
+| S1     | What the sender reuses                           | The whole transport sequence: deliver, audit the response, continue, in one function the HTTP route and WebSocket also call |
+| S2     | Where the start lives                            | A `startRun` dependency of `workflowSignal`, supplied by serve           |
+| S2     | Under whose grant a started run's steps run      | The workflow's own, as for every run. The run is attributed to the sender |
+| S2, S3 | A workflow with no signal trigger and no `scope` | Unchanged                                                                |
+
+## Not in scope
+
+- Signals across workspaces. A signal reaches a workflow in its own workspace.
+- A webhook that sends a signal.
+- A timer that sends a signal. A timer runs a method, whose own trigger can send
+  one (see L4's Timers in lifecycle rules and events).
+- Proving that a person, not just a token, sent a decision. That is
+  access-control work.
+
+## Why
+
+A signal is already the one way a decision reaches a waiting run, with a
+permission, an idempotency key and an audit. Letting swamp send one through the
+same path means a lifecycle and a person are checked and recorded the same way.
+A second path for swamp would need its own permission and its own audit, and
+the two would drift.
+
+Starting a run from a signal, rather than from a separate "start" action, means
+a sender doesn't need to know whether a run is waiting. It says what happened,
+and the workflow decides whether that wakes a run or starts one.
+
+Scope is an input, not an expression on the key, so the workflow file still
+lists every key it accepts and the claim stays a lookup on a literal.

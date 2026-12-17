@@ -1,14 +1,16 @@
 ---
 audience: maintainer, extension-author
 enables: [behaviors, workflows, serve]
-last-verified: 2026-12-16 @ 26b3097a
+last-verified: 2026-12-17 @ 171998d6b
 ---
 
 # Lifecycle rules and events
 
-Proposed; slice 0a (`unknown_field` as a warning), L1, L2 (transition limits)
-and L3 (transition conditions) have landed. The push guard landed and was then
-removed by the user's decision (see slice 0). This document extends
+Proposed; slice 0a (`unknown_field` as a warning), L1 (reliable triggers), L2
+(transition limits), L3 (transition conditions), the chain (bounding a chain,
+points 1 to 4), L5a (the graph on `behavior get`) and L5b (history) have
+landed. The push guard landed and was then removed by the user's decision (see
+slice 0). L4 has not started. This document extends
 [lifecycles](./lifecycles.md) and
 [lifecycle timers and triggers](./lifecycle-timers-triggers.md) so a lifecycle
 can run a long process on its own: an item that moves through states over
@@ -29,9 +31,9 @@ deploy, an incident and a document review. A software factory is one process
 built from these, and the [motivation](#motivation) says what it needed.
 
 The signal side of L4 (swamp sending a signal itself, a signal starting a
-workflow, one waiting run per item) is a separate document, written next. This
-document defines the contract L4 needs from it, in
-[What L4 needs from signals](#what-l4-needs-from-signals).
+workflow, one waiting run per item) is a separate document,
+[signals](./signals.md). That document owns the contract L4 needs from it,
+repeated here in [What L4 needs from signals](#what-l4-needs-from-signals).
 
 ## Contents
 
@@ -709,9 +711,15 @@ trigger from before the change.
 (`lifecycle_trigger_firing.ts`); the idempotency key function, next to
 `triggerFireKey` (`lifecycle_trigger_claims.ts`); the `fire` and `authorize`
 deps in
-`src/cli/commands/serve.ts`; the audit in `trigger_audit.ts`. Keep the service
-itself unaware of the action. It calls `fire(firing)`, and the wiring chooses
-method or signal.
+`src/cli/commands/serve.ts`; the audit in `trigger_audit.ts`; the stale skip in
+`#offer` (`lifecycle_trigger_service.ts`). The service cannot be wholly unaware
+of the action. It makes the stale check itself, reached from `#observe`, so it
+skips that check for a `signal` trigger, and a signal firing carries no anchor.
+It calls `authorize(firing)` before the claim and `fire(firing)` after it. The
+wiring behind both chooses by action: `authorize` lets a signal firing through,
+because the delivery path makes that check, and `fire` sends the signal. So a
+signal the delivery path denies is refused after its claim, unlike a denied run,
+and a grant made later does not replay it.
 
 **Timers.** Not in this slice. A timer runs a method. "After 72 hours in
 review, signal" is a timer that runs a method with no `to`, whose own trigger
@@ -720,8 +728,10 @@ reuse everything here.
 
 ### What L4 needs from signals
 
-The signals document must provide one port that L4's wiring calls. L4 can be
-built against a fake of this port before the signals work lands:
+The [signals](./signals.md) document provides one port that L4's wiring calls.
+It owns the contract, and this copy is kept identical to
+[its own](./signals.md#the-signalsender-contract): any change is made in both.
+L4a is built against a fake of this port before the signals work lands:
 
 ```ts
 interface SignalSender {
@@ -740,12 +750,16 @@ interface SignalSender {
 }
 ```
 
-- It delivers through the same path as a person's signal
-  (`deliverSignalForCaller`, `src/serve/signal_delivery.ts`): the same
-  permission check, the same idempotency handling and the same audit.
-- `started` means the signal started a new run (the signals document's
-  "a signal can start a workflow"). `accepted` means it woke a waiting run.
-  `held` means it was kept for a wait that hasn't opened (`acceptEarly`).
+- It delivers through the same function as a person's signal over HTTP or the
+  WebSocket ([S1](./signals.md#s1-swamp-sends-a-signal-itself)):
+  `deliverSignalForCaller` (`src/serve/signal_delivery.ts`), the response audit
+  and the run's continuation. The permission check, idempotency handling and
+  audit are the same.
+- `started` means the signal started a new run (S2 in signals). `accepted`
+  means it woke a waiting run. `held` means it was kept for a wait that hasn't
+  opened (`acceptEarly`). The outcome is derived from the delivery result as
+  [S1](./signals.md#s1-swamp-sends-a-signal-itself) says, because a service
+  principal usually cannot read the workflow and gets a receipt-only answer.
 - It must carry the chain id and depth onto the run it starts or wakes, and
   that run must carry them onto every method step it executes. Without that, a
   loop through a workflow is not bounded (see
@@ -818,19 +832,19 @@ Every command supports log and json output.
 
 | Surface | Change | Slice |
 | ------- | ------ | ----- |
-| Lifecycle definition | Strict; `limit`, `requires` on transitions; `signal` on triggers | 0, L2, L3, L4 |
-| `type describe` | Shows limits, conditions and signal triggers | L2–L4 |
+| Lifecycle definition | Strict; `limit`, `requires` on transitions; `signal` on triggers | 0, L2, L3, L4b |
+| `type describe` | Shows limits, conditions and signal triggers | L2, L3, L4b |
 | `behavior get` | `limits` in the lifecycle block; `requires: true` on allowed methods; `--with-lifecycle-graph` | L2, L3, L5 |
 | `behavior lifecycle check <behavior> <method>` | New: would the condition pass, and why | L3 |
 | `behavior lifecycle history <behavior>` | New: the item's transitions | L5 |
 | `behavior lifecycle set` | Help says it resets limit counts | L2 |
-| `doctor extensions` | Reports `unknown_field`; a trigger with `signal` whose workflow doesn't exist, or has no `signal` grant for `service:lifecycle-trigger` | 0, L4 |
+| `doctor extensions` | Reports `unknown_field`; a trigger with `signal` whose workflow doesn't exist, or has no `signal` grant for `service:lifecycle-trigger` | 0, L4c |
 | Lifecycle record | `counts`, `limited`; `chain` | L2, chain |
 | Run tags | `swamp.lifecycle.trigger.chain` | chain |
 | `extension push` / `quality` | None: the push guard was removed by the user's decision; push never sets or refuses `minSwampVersion` for lifecycle fields | 0 (removed) |
 | Refusal codes | `requires_not_met`, `requires_failed`, `limit` issue codes, `unknown_field` | 0, L2, L3 |
 | Run tags | `swamp.lifecycle.limited` | L2 |
-| Audit | `lifecycle.trigger.signalled`; skip reasons `requires_not_met`, `trigger_chain_repeated`; `versions_skipped` | L1, L3, L4, chain |
+| Audit | `lifecycle.trigger.signalled`; skip reasons `requires_not_met`, `trigger_chain_repeated`; `versions_skipped` | L1, L3, L4a, chain |
 | Serve protocol | `model.get` `withLifecycleGraph`; `model.lifecycle.history`; new codes in the protocol's code lists | L3, L5 |
 | Skills | The swamp skill's behavior and extension references cover each field (load `skill-creator` before editing skills, then `deno fmt`) | each |
 | Design docs | [lifecycles](./lifecycles.md) and [lifecycle timers and triggers](./lifecycle-timers-triggers.md) updated per slice; this document's status updated | each |
@@ -850,7 +864,9 @@ verification workflows. The order respects the dependencies:
 | 6 | L5a: graph on `behavior get` | — | small | process views in apps |
 | 7 | L5b: history | — | small–medium | timelines in apps |
 | 8 | Chain: `chain` on the record and the repeat limit, depth still 10 | L1 | small–medium | long automatic processes; loops bounded across a change of leader |
-| 9 | L4: `signal` trigger action, carrying the chain | L1, chain, signals `SignalSender` | medium | lifecycles starting and waking workflows |
+| 9 | L4a: the sending side, inert. The firing, its idempotency key, the stale skip, `authorize` and `fire` by action, the audit, the chain passed to the sender. No lifecycle can declare a `signal` trigger yet | L1, chain | small–medium | L4b |
+| 10 | L4b: the definition. `signal` accepted on a trigger, its load checks, `type describe`, the real `SignalSender` wired | L4a, signals S1, S2 and S3 | medium | lifecycles starting and waking workflows |
+| 11 | L4c: the `doctor extensions` warnings for a `signal` trigger | L4b | small | operators finding a missing grant |
 | later | 0b: `unknown_field` refused | 0a, a release, a clean registry check, sign-off | small | full protection |
 | later | Depth backstop 10 → 100 | chain, a release, sign-off | small | processes longer than 10 steps |
 
@@ -872,9 +888,9 @@ can link to it.
 
 **Work that runs alongside.**
 
-- **The signals document** is written next. L4 is built against a fake
-  `SignalSender`, and its merge waits until the signals work that provides the
-  real one has landed.
+- **The [signals](./signals.md) work** provides the real `SignalSender`. L4a
+  is built against a fake and lands inert. L4b merges only after signals S1, S2
+  and S3 have landed.
 - **"A person, not a token, decided"** is access-control work: a permission
   condition that can tell a sign-in from a token. It is filed as its own issue
   when someone picks that work up.
@@ -893,8 +909,12 @@ can link to it.
   New error messages and new imports across layers trip them.
 
 **For a coordinator.** Each slice above has a "Done when" list to use as its
-acceptance criteria. Before starting L4, confirm the `SignalSender` contract
-with whoever owns the signals document.
+acceptance criteria. Before starting L4a, confirm this document's
+`SignalSender` contract still matches the one in
+[signals](./signals.md#the-signalsender-contract). L4's
+Done when items split by slice: the trigger id pin and the chain through a fake
+sender belong to L4a, and a signal trigger that loads, describes and reaches a
+real workflow belongs to L4b.
 
 ## Decisions
 
@@ -910,8 +930,8 @@ These were open and are now settled. Each is reflected in the slices above.
 | Slice 0 | How push sees the fields used | Removed with the push guard |
 | L1 | Lookback | A fixed 15-minute constant |
 | L1 | More than 50 skipped versions | Fire the newest 50; audit the rest |
-| L1, L4 | What a firing reads | `self` is the current definition; `lifecycle` is the record version that fired, or the current record for a schedule |
-| L1, L4 | A `signal` trigger for a version already passed | Fires; only a `run` trigger is skipped as `stale` |
+| L1, L4a | What a firing reads | `self` is the current definition; `lifecycle` is the record version that fired, or the current record for a schedule |
+| L1, L4a | A `signal` trigger for a version already passed | Fires; only a `run` trigger is skipped as `stale` |
 | L2 | One pull request or two | One |
 | L2 | `resetOn` contains `to` | Refused as `limit_reset_is_to` |
 | L2 | `resetOn` names an unknown state | Refused as `limit_reset_unknown` |
@@ -927,27 +947,27 @@ These were open and are now settled. Each is reflected in the slices above.
 | L3 | `lifecycle check` on serve | CLI only for now |
 | L3 | `lifecycle check` and locks | No lock; a best-effort snapshot, decided again by the gate |
 | L3 | Hyphenated instance names | `self.data["name"]`; a computed index is refused at load |
-| L4 | Existing trigger ids | Unchanged: the signal part is added only when present |
-| L4 | `signal` with a cross-type `on` | Refused as `trigger_signal_cross_type` |
-| L4 | `in` for a scheduled signal | Defaults to every non-final state |
-| L4 | Idempotency key | Derived as `lt:<behaviorId>:<triggerId>:<event>`, or `lt:` and a sha256 when it doesn't fit |
-| L4 | Loops through a workflow | Accepted; bounded by L2 limits and the chain's repeat limit, which needs the `SignalSender` to carry the chain |
+| L4a | Existing trigger ids | Unchanged: the signal part is added only when present |
+| L4b | `signal` with a cross-type `on` | Refused as `trigger_signal_cross_type` |
+| L4b | `in` for a scheduled signal | Defaults to every non-final state |
+| L4a | Idempotency key | Derived as `lt:<behaviorId>:<triggerId>:<event>`, or `lt:` and a sha256 when it doesn't fit |
+| L4a, L4b | Loops through a workflow | Accepted; bounded by L2 limits and the chain's repeat limit, which needs the `SignalSender` to carry the chain |
 | Chain | What bounds a chain | A (behavior, trigger) fires at no more than 10 distinct depths per chain, so fan-in is never refused; total depth stays 10 until a later, signed-off raise to 100 |
 | L3 | Where the new refusal codes appear | The run's `errorCode` only; never `ModelSearchItem.lifecycle.reason`, a closed enum older clients enforce |
 | Chain | Where depth lives | On the lifecycle record (`chain`), not in serve's memory |
-| L4 | Permission when `workflow` is an id | Checked by the delivery path on the resolved canonical name; the wiring makes no check of its own |
-| L4 | A signal trigger with no grant | `doctor extensions` warns |
-| L4 | Scheduled signal trigger | One signal per behavior per slot, told apart by `scope` |
-| L4 | Another workspace | Not allowed |
-| L4 | Default `signal` grant for `service:lifecycle-trigger` | None; an operator grants it |
+| L4a | Permission when `workflow` is an id | Checked by the delivery path on the resolved canonical name; the wiring makes no check of its own |
+| L4c | A signal trigger with no grant | `doctor extensions` warns |
+| L4a | Scheduled signal trigger | One signal per behavior per slot, told apart by `scope` |
+| L4b | Another workspace | Not allowed |
+| L4a | Default `signal` grant for `service:lifecycle-trigger` | None; an operator grants it |
 | L5 | `counts` in history | Yes |
 | L5 | `--with-lifecycle-graph` on search and list | No, `get` only |
 
 ## Not in scope
 
 - **The signals work:** swamp sending signals, a signal starting a workflow,
-  and one waiting run per item. That is a separate document. L4 depends on its
-  `SignalSender`.
+  and one waiting run per item. That is [signals](./signals.md). L4b depends on
+  its `SignalSender`.
 - **Requiring that a person, not a token, made a decision.** That's access
   control: a condition field for how the caller signed in. It's needed alongside
   this work but belongs in [access control](./access-control.md).
