@@ -1661,6 +1661,8 @@ export interface DataQueryData {
   total: number;
   limited: boolean;
   specNameHint?: SpecNameHint;
+  /** A query by name that returned records of more than one spec. */
+  warnings?: string[];
   /** With a sort, set when the page filled its limit; pass back as `cursor`. */
   nextCursor?: string;
 }

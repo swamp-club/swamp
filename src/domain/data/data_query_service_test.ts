@@ -9430,3 +9430,71 @@ Deno.test("DataQueryService.findRunArtifactOwners: an unpopulated catalog is bac
   ]);
   assertEquals(catalog.isPopulated(), true);
 });
+
+function seedSpecCollision(catalog: CatalogStore): void {
+  catalog.upsert(makeRow({
+    type_normalized: "@ns/workers",
+    model_id: "model-a",
+    model_name: "workers-a",
+    data_name: "run-1",
+    spec_name: "run",
+    id: "uuid-run",
+  }));
+  catalog.upsert(makeRow({
+    type_normalized: "@ns/workers",
+    model_id: "model-b",
+    model_name: "workers-b",
+    data_name: "run-1",
+    spec_name: "host",
+    id: "uuid-host",
+  }));
+}
+
+Deno.test("DataQueryService.queryPage: reports a name held under two specs, before a select drops specName", async () => {
+  using t = setupTest();
+  seedSpecCollision(t.catalog);
+
+  const page = await t.service.queryPage(
+    'modelType == "@ns/workers" && name == "run-1"',
+    { select: "name" },
+  );
+
+  assertEquals(page.results, ["run-1", "run-1"]);
+  assertEquals(page.specCollisions, [{
+    name: "run-1",
+    specs: [
+      { specName: "host", modelNames: ["workers-b"] },
+      { specName: "run", modelNames: ["workers-a"] },
+    ],
+  }]);
+});
+
+Deno.test("DataQueryService.queryPage: no collision without a name condition, with a spec condition, or for a history read", async () => {
+  using t = setupTest();
+  seedSpecCollision(t.catalog);
+
+  for (
+    const predicate of [
+      'modelType == "@ns/workers"',
+      'modelType == "@ns/workers" && name == "run-1" && specName == "run"',
+      'modelType == "@ns/workers" && name == "run-1" && version >= 0',
+    ]
+  ) {
+    const page = await t.service.queryPage(predicate, { select: "name" });
+    assertEquals(page.results.length > 0, true, predicate);
+    assertEquals(page.specCollisions, undefined, predicate);
+  }
+});
+
+Deno.test("DataQueryService.queryPage: a record include rejects is never counted", async () => {
+  using t = setupTest();
+  seedSpecCollision(t.catalog);
+
+  const page = await t.service.queryPage('name == "run-1"', {
+    select: "name",
+    include: (record) => Promise.resolve(record.modelName !== "workers-b"),
+  });
+
+  assertEquals(page.results, ["run-1"]);
+  assertEquals(page.specCollisions, undefined);
+});

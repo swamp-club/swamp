@@ -955,23 +955,27 @@ Deno.test("dataQuery: passes the --limit remedy on both the paged and unpaged re
   const queried: { remedy: string | undefined; limit: number | undefined }[] =
     [];
   const paged: (string | undefined)[] = [];
-  const deps: DataQueryDeps = {
-    query: (_pred, opts) => {
-      queried.push({ remedy: opts?.pageRemedy, limit: opts?.limit });
-      return Promise.resolve([]);
-    },
-    queryPage: (_pred, opts) => {
-      paged.push(opts.pageRemedy);
-      return Promise.resolve({ results: [makeRecord({ name: "a" })] });
-    },
-    specNameFallback: () => ({ predicate: "true", specName: "x" }) as never,
+  const query: DataQueryDeps["query"] = (_pred, opts) => {
+    queried.push({ remedy: opts?.pageRemedy, limit: opts?.limit });
+    return Promise.resolve([]);
   };
+  const specNameFallback = () =>
+    ({ predicate: "true", specName: "x" }) as never;
 
   await collect<DataQueryEvent>(
-    dataQuery(createLibSwampContext(), deps, { predicate: "true" }),
+    dataQuery(createLibSwampContext(), { query, specNameFallback }, {
+      predicate: "true",
+    }),
   );
   await collect<DataQueryEvent>(
-    dataQuery(createLibSwampContext(), deps, {
+    dataQuery(createLibSwampContext(), {
+      query,
+      queryPage: (_pred, opts) => {
+        paged.push(opts.pageRemedy);
+        return Promise.resolve({ results: [makeRecord({ name: "a" })] });
+      },
+      specNameFallback,
+    }, {
       predicate: "true",
       limit: 5,
       sort: { field: "tags.startedAt", direction: "desc" },
@@ -984,4 +988,74 @@ Deno.test("dataQuery: passes the --limit remedy on both the paged and unpaged re
   for (const probe of queried.slice(1)) {
     assertEquals(probe.remedy, undefined);
   }
+});
+
+Deno.test("dataQuery: an unsorted query reads through queryPage and reports its spec collisions as one warning", async () => {
+  const records = [
+    makeRecord({ name: "run-1", specName: "run", modelName: "workers-a" }),
+    makeRecord({ name: "run-1", specName: "host", modelName: "workers-b" }),
+  ];
+  const deps: DataQueryDeps = {
+    query: () => Promise.reject(new Error("query should not be called")),
+    queryPage: (_pred, opts) => {
+      assertEquals(opts.sort, undefined);
+      return Promise.resolve({
+        results: records,
+        specCollisions: [{
+          name: "run-1",
+          specs: [
+            { specName: "host", modelNames: ["workers-b"] },
+            { specName: "run", modelNames: ["workers-a"] },
+          ],
+        }],
+      });
+    },
+  };
+
+  const data = completedOf(
+    await collect<DataQueryEvent>(
+      dataQuery(createLibSwampContext(), deps, {
+        predicate: 'name == "run-1"',
+      }),
+    ),
+  );
+
+  assertEquals(data.results, records);
+  assertEquals(data.warnings?.length, 1);
+  assertStringIncludes(data.warnings![0], '"run-1" has specs "host"');
+  assertStringIncludes(data.warnings![0], 'specName == "host"');
+});
+
+Deno.test("dataQuery: a projected query carries the warning too, and none without collisions", async () => {
+  const collision = {
+    name: "run-1",
+    specs: [
+      { specName: "host", modelNames: ["b"] },
+      { specName: "run", modelNames: ["a"] },
+    ],
+  };
+  const projected = completedOf(
+    await collect<DataQueryEvent>(
+      dataQuery(createLibSwampContext(), {
+        query: () => Promise.resolve([]),
+        queryPage: () =>
+          Promise.resolve({
+            results: ["x", "y"],
+            specCollisions: [collision],
+          }),
+      }, { predicate: 'name == "run-1"', select: "attributes.status" }),
+    ),
+  );
+  assertEquals(projected.projected?.shape, "scalar");
+  assertEquals(projected.warnings?.length, 1);
+
+  const clean = completedOf(
+    await collect<DataQueryEvent>(
+      dataQuery(createLibSwampContext(), {
+        query: () => Promise.resolve([]),
+        queryPage: () => Promise.resolve({ results: [makeRecord()] }),
+      }, { predicate: 'name == "my-data"' }),
+    ),
+  );
+  assertEquals("warnings" in clean, false);
 });

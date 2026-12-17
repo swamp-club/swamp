@@ -9,6 +9,7 @@
   - ["Ownership validation failed"](#ownership-validation-failed)
   - ["Version not found"](#version-not-found)
   - ["GC deleted data I needed"](#gc-deleted-data-i-needed)
+  - ["The query matched records of more than one spec"](#the-query-matched-records-of-more-than-one-spec)
 - [Rename Issues](#rename-issues)
 - [Stale Catalog Records](#stale-catalog-records)
   - [Query returns each item twice](#query-returns-each-item-twice)
@@ -209,6 +210,27 @@ swamp data gc --dry-run --json
 ```
 
 3. **Restore from backup** if available (`.swamp/data/` directory)
+
+### "The query matched records of more than one spec"
+
+**Symptom**: a `swamp data query` (on stderr, or as `warnings` with `--json`),
+or a method's `context.queryData`, warns that the query matched records of more
+than one spec under one data name, and the result holds more records than
+expected.
+
+**Cause**: a query returns the latest record of every item that matches. A
+predicate that names the data `name` but not its spec also matches records that
+another behavior of the same type (or another spec) wrote under that name.
+
+**Solution**: add the spec the warning suggests to the predicate:
+
+```bash
+swamp data query 'modelType == "@ns/workers" && name == "<name>" && specName == "run"'
+```
+
+The warning appears only for a predicate with a top-level `name ==` or
+`name in [...]`, no `specName` or `tags.specName` condition, and no `version` or
+`isLatest` condition.
 
 ## Rename Issues
 

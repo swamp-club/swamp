@@ -52,6 +52,9 @@ import {
   stampedTagWarningsOnce,
 } from "./data_writer.ts";
 import { DataAccessService } from "../data/data_access_service.ts";
+import type { DataQueryService } from "../data/data_query_service.ts";
+import type { DataRecord } from "../data/data_record.ts";
+import { logSpecCollisionWarning } from "../data/spec_collision.ts";
 import {
   type InFlightDataWrites,
   processDataWrites,
@@ -82,6 +85,21 @@ function renderMessageTemplate(
       return props ? String(props[key!] ?? "") : match;
     },
   );
+}
+
+// a service without queryPage (a stand-in that only queries) reads without the check
+async function queryDataWarningOfSpecCollisions(
+  dataQueryService: DataQueryService,
+  logger: Logger,
+  predicate: string,
+  select: string | undefined,
+): Promise<DataRecord[] | unknown[]> {
+  if (typeof dataQueryService.queryPage !== "function") {
+    return await dataQueryService.query(predicate, { select });
+  }
+  const page = await dataQueryService.queryPage(predicate, { select });
+  logSpecCollisionWarning(logger, page.specCollisions ?? []);
+  return page.results;
 }
 
 // the line is masked before it becomes an event, so every renderer and the
@@ -288,6 +306,12 @@ export class InProcessExecutor {
         modelName: this.definition.name,
       });
 
+    const methodLogger = wrapLoggerWithOutput(
+      this.context.logger,
+      this.context.onEvent,
+      this.context.redactor,
+    );
+
     // Prefer an explicitly-set queryData (test fixtures), otherwise derive
     // a binding from dataQueryService. Production callers supply only
     // dataQueryService; the executor owns the single queryData binding.
@@ -295,7 +319,12 @@ export class InProcessExecutor {
     const queryData = this.context.queryData ??
       (dataQueryService
         ? (predicate: string, select?: string) =>
-          dataQueryService.query(predicate, { select })
+          queryDataWarningOfSpecCollisions(
+            dataQueryService,
+            methodLogger,
+            predicate,
+            select,
+          )
         : undefined);
 
     const dataWrites = this.context.inFlightDataWrites ?? processDataWrites;
@@ -304,11 +333,7 @@ export class InProcessExecutor {
       ...this.context,
       methodName: this.methodName,
       traceHeaders: request.traceHeaders,
-      logger: wrapLoggerWithOutput(
-        this.context.logger,
-        this.context.onEvent,
-        this.context.redactor,
-      ),
+      logger: methodLogger,
       writeResource: carryLongTextStreaming(
         writeResource,
         (
