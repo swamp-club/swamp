@@ -295,7 +295,8 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
    * Find the record written under one spec and data name, in whichever
    * instances of a model type hold it. Returns the latest version of each
    * match, from every namespace of a shared datastore, so check `namespace`
-   * when that matters. Two records in `records` mean a real duplicate.
+   * when that matters. Two records in `records` mean a real duplicate; an
+   * instance whose resource a delete method removed is left out.
    *
    * When `modelType` is the calling model's own type, each record is checked
    * against the spec's schema. A record that fails is listed in `invalid`

@@ -707,7 +707,7 @@ Deno.test("InProcessExecutor: findResource loads attributes and checks the calle
   assertEquals(calls, [{
     predicate: `modelType == ${
       JSON.stringify(TEST_MODEL_TYPE.normalized)
-    } && specName == "output" && name == "run-1"`,
+    } && specName == "output" && name == "run-1" && dataType == "resource" && lifecycle != "deleted"`,
     loadAttributes: true,
   }]);
   assertEquals(result?.records, []);

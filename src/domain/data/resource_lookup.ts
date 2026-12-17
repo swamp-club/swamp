@@ -89,10 +89,21 @@ function lookupOf(
       );
     }
   }
-  const modelType = ModelType.create(query.modelType).normalized;
+  let modelType: string;
+  try {
+    modelType = ModelType.create(query.modelType).normalized;
+  } catch (error) {
+    throw new UserError(
+      `findResource: modelType: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  // a delete or rename leaves a marker as the latest version; != keeps rows of unknown lifecycle
   const predicate = `modelType == ${JSON.stringify(modelType)}` +
     ` && specName == ${JSON.stringify(query.spec)}` +
-    ` && name == ${JSON.stringify(query.name)}`;
+    ` && name == ${JSON.stringify(query.name)}` +
+    ` && dataType == "resource" && lifecycle != "deleted"`;
   if (predicate.length > MAX_CAPABILITY_PREDICATE_LENGTH) {
     throw new UserError(
       `findResource: the lookup's query is ${predicate.length} characters, over the ${MAX_CAPABILITY_PREDICATE_LENGTH}-character limit; shorten the model type, spec or name`,

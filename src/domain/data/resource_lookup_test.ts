@@ -97,14 +97,14 @@ const RUN = { run: spec(z.object({ status: z.string() })) };
 Deno.test("findResourcePredicate: pins type, spec and name", () => {
   assertEquals(
     findResourcePredicate({ modelType: OWN, spec: "run", name: "run-1" }),
-    'modelType == "@test/workers" && specName == "run" && name == "run-1"',
+    'modelType == "@test/workers" && specName == "run" && name == "run-1" && dataType == "resource" && lifecycle != "deleted"',
   );
 });
 
 Deno.test("findResourcePredicate: escapes quotes and backslashes", () => {
   assertEquals(
     findResourcePredicate({ modelType: OWN, spec: "run", name: 'a"b\\c' }),
-    'modelType == "@test/workers" && specName == "run" && name == "a\\"b\\\\c"',
+    'modelType == "@test/workers" && specName == "run" && name == "a\\"b\\\\c" && dataType == "resource" && lifecycle != "deleted"',
   );
 });
 
@@ -142,6 +142,14 @@ Deno.test("findResourcePredicate: refuses a missing or empty field", () => {
       "must be a non-empty string",
     );
   }
+});
+
+Deno.test("findResourcePredicate: names the lookup when the model type does not parse", () => {
+  assertThrows(
+    () => findResourcePredicate({ modelType: "::", spec: "run", name: "n" }),
+    UserError,
+    "findResource: modelType:",
+  );
 });
 
 Deno.test("findResourcePredicate: refuses a query over the worker limit", () => {

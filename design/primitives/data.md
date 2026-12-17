@@ -361,7 +361,8 @@ the hard form and removes every version.
   name })` returns the latest record of one spec under one data name in every
   instance of a type, unscoped like `queryData`, with `namespace` on each entry
   (`src/domain/data/resource_lookup.ts`). The spec is required so a later spec
-  written under the same name never matches. Records of the caller's own type
+  written under the same name never matches, and only resource rows that are
+  not deletion markers match, so a deleted instance is no owner. Records of the caller's own type
   are checked against the spec's schema, ignoring vault references at sensitive
   places; one that fails is returned in `invalid`, never thrown, since the
   writer only warns on a mismatch. The in-process executor binds it to

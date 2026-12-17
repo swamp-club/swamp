@@ -570,7 +570,7 @@ Deno.test("remote context: findResource sends one data-plane query with attribut
     assertEquals(queries.map((c) => c.params), [{
       predicate: `modelType == ${
         JSON.stringify(MODEL_TYPE.normalized)
-      } && specName == "run" && name == "run-1"`,
+      } && specName == "run" && name == "run-1" && dataType == "resource" && lifecycle != "deleted"`,
       options: { loadAttributes: true },
     }]);
     assertEquals(h.calls.some((c) => c.method === "rpc.queryData"), false);

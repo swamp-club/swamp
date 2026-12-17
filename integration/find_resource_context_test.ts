@@ -313,3 +313,51 @@ Deno.test("findResource: a malformed sensitive-fields tag is reported, not throw
     assertEquals(result.invalid[0].issues, []);
   });
 });
+
+Deno.test("findResource: an instance whose resource was deleted is not returned", async () => {
+  await withRepo(async (repo) => {
+    const a = await instance(repo, "worker-a");
+    const b = await instance(repo, "worker-b");
+    await runAs(repo, a, write("run", "x", { status: "done" }));
+    await runAs(repo, b, write("run", "x", { status: "running" }));
+    const [written] = (await repo.dataRepo.findAllForModel(TYPE, a.id))
+      .filter((d) => d.name === "x");
+    // the marker a delete method writes keeps the last known state
+    await repo.dataRepo.save(
+      TYPE,
+      a.id,
+      written.withDeletionMarker({ version: written.version + 1 }),
+      new TextEncoder().encode(JSON.stringify({ status: "done" })),
+    );
+
+    const result = await find(repo, b, "run", "x");
+    assertEquals(result.invalid, []);
+    assertEquals(result.records.map((r) => r.modelName), ["worker-b"]);
+  });
+});
+
+Deno.test("findResource: a lookup by a renamed name follows the rename, as queryData does", async () => {
+  await withRepo(async (repo) => {
+    const a = await instance(repo, "worker-a");
+    await runAs(repo, a, write("run", "x", { status: "done" }));
+    await repo.dataRepo.rename(TYPE, a.id, "x", "y");
+
+    for (const name of ["x", "y"]) {
+      const result = await find(repo, a, "run", name);
+      assertEquals(result.invalid, []);
+      assertEquals(
+        result.records.map((r) => [r.name, r.attributes]),
+        [["y", { status: "done" }]],
+      );
+    }
+  });
+});
+
+Deno.test("findResource: a file record sharing the spec and name is not a resource", async () => {
+  await withRepo(async (repo) => {
+    const a = await instance(repo, "worker-a");
+    await seed(repo, a, "run", "x", { type: "file" }, {});
+
+    assertEquals(await find(repo, a, "run", "x"), { records: [], invalid: [] });
+  });
+});

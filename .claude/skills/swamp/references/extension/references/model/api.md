@@ -500,6 +500,9 @@ another spec written later under the same name never matches.
   `(query: { modelType: string; spec: string; name: string }) => Promise<{ records: FoundResource[]; invalid: InvalidResource[] }>`
 - Returns the **latest** version of each matching item, one per instance. Two
   entries in `records` mean a real duplicate.
+- Only live resources match: an instance whose resource a `delete` method
+  removed is left out. A renamed name is followed to its new one, as `queryData`
+  does, and the record's `name` is the new name.
 - Each `FoundResource` has `modelName`, `modelId`, `modelType`, `namespace`,
   `name`, `version` and `attributes`. Results come from every namespace of a
   shared datastore, like `queryData`, so compare `namespace` when that matters.
