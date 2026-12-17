@@ -227,6 +227,27 @@ async function readRecord(extensionRoot: string) {
   return read.state === "read" ? parseDependencyAuditRecordV2(read.text) : null;
 }
 
+async function isRegularFile(path: string): Promise<boolean> {
+  try {
+    return (await Deno.lstat(path)).isFile;
+  } catch {
+    return false;
+  }
+}
+
+/** bundles are read whether or not sources remain; code with no bundle is missing one */
+async function collectKind(
+  found: { imports: DirectImport[]; hasCode: boolean },
+  bundleDir: string,
+  directImports: DirectImport[],
+  bundles: BundleRead[],
+): Promise<void> {
+  for (const imp of found.imports) directImports.push(imp);
+  const read = await readBundles(bundleDir);
+  if (found.hasCode && read.length === 0) bundles.push({ state: "missing" });
+  for (const b of read) bundles.push(b);
+}
+
 /** an installed extension's packages, read from disk only; null when the name leaves the install root */
 export async function readInstalledExtensionInventory(
   repoDir: string,
@@ -241,20 +262,16 @@ export async function readInstalledExtensionInventory(
   }
   const bundles: BundleRead[] = [];
   const directImports: DirectImport[] = [];
-  let expectsBundles = false;
   for (const root of bundleRoots) {
     const found = await readDirectImports(
       join(extensionRoot, root.sourceKind),
       extensionRoot,
     );
-    if (!found.hasCode) continue;
-    expectsBundles = true;
-    for (const imp of found.imports) directImports.push(imp);
-    for (const b of await readBundles(root.live)) bundles.push(b);
+    await collectKind(found, root.live, directImports, bundles);
   }
   return buildInventory({
+    installed: await isRegularFile(join(extensionRoot, "manifest.yaml")),
     bundles,
-    expectsBundles,
     directImports,
     record: await readRecord(extensionRoot),
     apps: await readApps(join(extensionRoot, "apps")),
@@ -268,24 +285,20 @@ export async function readLocalExtensionInventory(
 ): Promise<ExtensionPackageInventory> {
   const bundles: BundleRead[] = [];
   const directImports: DirectImport[] = [];
-  let expectsBundles = false;
   for (const { sourceKind, bundleKind } of EXTENSION_BUNDLE_KINDS) {
     for (const dir of dirsByKind.get(sourceKind) ?? []) {
       const found = await readDirectImports(dir, repoDir);
-      if (!found.hasCode) continue;
-      expectsBundles = true;
-      for (const imp of found.imports) directImports.push(imp);
       const bundleDir = swampPath(
         repoDir,
         bundleKind,
         bundleNamespace(dir, repoDir),
       );
-      for (const b of await readBundles(bundleDir)) bundles.push(b);
+      await collectKind(found, bundleDir, directImports, bundles);
     }
   }
   return buildInventory({
+    installed: true,
     bundles,
-    expectsBundles,
     directImports,
     record: null,
     apps: [],

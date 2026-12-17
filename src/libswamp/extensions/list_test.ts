@@ -474,6 +474,7 @@ Deno.test("extensionList adds each extension's packages and the repository's own
     apps: [],
     completeness: "complete" as const,
     unrecognised: 0,
+    unversioned: [],
   };
   const asked: string[] = [];
   const deps: ExtensionListDeps = {

@@ -199,3 +199,25 @@ Deno.test("readLocalExtensionInventory: reads the repository's own extension cod
     ]);
   });
 });
+
+Deno.test("readInstalledExtensionInventory: an extension removed from disk is not installed", async () => {
+  await withTempDir(async (repoDir) => {
+    const { extensionRoot } = await installFixture(repoDir, "@acme/thing");
+    await Deno.remove(extensionRoot, { recursive: true });
+    const inv = await readInstalledExtensionInventory(repoDir, "@acme/thing");
+    assertEquals(inv?.completeness, "not-installed");
+  });
+});
+
+Deno.test("readInstalledExtensionInventory: bundles are read even when their sources are gone", async () => {
+  await withTempDir(async (repoDir) => {
+    const { extensionRoot } = await installFixture(repoDir, "@acme/thing");
+    await Deno.remove(join(extensionRoot, "models"), { recursive: true });
+    const inv = await readInstalledExtensionInventory(repoDir, "@acme/thing");
+    assertEquals(inv?.packages.map((p) => p.name), [
+      "@std/internal",
+      "@std/path",
+      "lodash",
+    ]);
+  });
+});

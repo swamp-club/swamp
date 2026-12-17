@@ -673,6 +673,7 @@ Deno.test("LogExtensionListRenderer - shows packages, completeness and the repos
                 apps: [],
                 completeness: "bundle-missing",
                 unrecognised: 0,
+                unversioned: [],
               },
             }],
             local: {
@@ -688,6 +689,7 @@ Deno.test("LogExtensionListRenderer - shows packages, completeness and the repos
               apps: [],
               completeness: "complete",
               unrecognised: 0,
+              unversioned: [],
             },
           },
         },
@@ -728,6 +730,7 @@ Deno.test("JsonExtensionListRenderer - carries packages and local as the contrac
     apps: [],
     completeness: "complete" as const,
     unrecognised: 0,
+    unversioned: [],
   };
   try {
     await consumeStream(

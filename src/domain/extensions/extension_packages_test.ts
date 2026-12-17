@@ -122,7 +122,7 @@ Deno.test("buildInventory: marks the packages the source imports as direct", () 
         "deno:https://jsr.io/@std/internal/1.0.14/os.ts",
       ),
     }],
-    expectsBundles: true,
+    installed: true,
     directImports: [{ registry: "jsr", name: "@std/path", version: "1.1.4" }],
     record: null,
     apps: [],
@@ -141,8 +141,8 @@ Deno.test("buildInventory: marks the packages the source imports as direct", () 
 
 Deno.test("buildInventory: a missing bundle is incomplete, never an empty complete list", () => {
   const inv = buildInventory({
-    bundles: [],
-    expectsBundles: true,
+    bundles: [{ state: "missing" }],
+    installed: true,
     directImports: [{ registry: "npm", name: "zod", version: "4.6.7" }],
     record: null,
     apps: [],
@@ -155,7 +155,7 @@ Deno.test("buildInventory: unreadable and comment-less bundles say so", () => {
   assertEquals(
     buildInventory({
       bundles: [{ state: "unreadable" }],
-      expectsBundles: true,
+      installed: true,
       directImports: [],
       record: null,
       apps: [],
@@ -165,7 +165,7 @@ Deno.test("buildInventory: unreadable and comment-less bundles say so", () => {
   assertEquals(
     buildInventory({
       bundles: [{ state: "read", text: "var a = 1;" }],
-      expectsBundles: true,
+      installed: true,
       directImports: [],
       record: null,
       apps: [],
@@ -180,7 +180,7 @@ Deno.test("buildInventory: a kept record adds locked and URL code", () => {
       state: "read",
       text: bundle(`${NPM_CACHE}/lodash/4.17.21/lodash.js`),
     }],
-    expectsBundles: true,
+    installed: true,
     directImports: [],
     record: {
       recordVersion: 2,
@@ -211,7 +211,7 @@ Deno.test("buildInventory: an extension with no code expects no bundles", () => 
   assertEquals(
     buildInventory({
       bundles: [],
-      expectsBundles: false,
+      installed: true,
       directImports: [],
       record: null,
       apps: [],
@@ -226,13 +226,14 @@ Deno.test("buildInventory: a hoisted package takes its version from the kept rec
       state: "read" as const,
       text: bundle("node_modules/lodash/lodash.js"),
     }],
-    expectsBundles: true,
+    installed: true,
     directImports: [],
     apps: [],
   };
   const partial = buildInventory({ ...input, record: null });
   assertEquals(partial.completeness, "versions-unknown");
   assertEquals(partial.packages, []);
+  assertEquals(partial.unversioned, ["lodash"]);
   const resolved = buildInventory({
     ...input,
     record: {
@@ -255,4 +256,47 @@ Deno.test("buildInventory: a hoisted package takes its version from the kept rec
   assertEquals(resolved.packages.map((p) => `${p.name}@${p.version}`), [
     "lodash@4.17.21",
   ]);
+});
+
+Deno.test("buildInventory: an extension gone from disk is not installed, never complete", () => {
+  assertEquals(
+    buildInventory({
+      installed: false,
+      bundles: [],
+      directImports: [],
+      record: null,
+      apps: [],
+    }).completeness,
+    "not-installed",
+  );
+});
+
+Deno.test("buildInventory: an unrecognised dependency module makes the list partial", () => {
+  const inv = buildInventory({
+    installed: true,
+    bundles: [{
+      state: "read",
+      text: bundle(
+        `${NPM_CACHE}/lodash/4.17.21/lodash.js`,
+        `${NPM_CACHE}/lodash/latest/x.js`,
+      ),
+    }],
+    directImports: [],
+    record: null,
+    apps: [],
+  });
+  assertEquals(inv.completeness, "modules-unrecognised");
+  assertEquals(inv.unrecognised, 1);
+});
+
+Deno.test("packagesFromBundle: reads Deno's peer-dependency copies and npm cache copy folders", () => {
+  const found = packagesFromBundle(bundle(
+    "node_modules/.deno/react-dom@18.2.0_react@18.2.0/node_modules/react-dom/index.js",
+    `${NPM_CACHE}/lodash/4.17.21_1/lodash.js`,
+  ));
+  assertEquals(found.packages, [
+    { registry: "npm", name: "lodash", version: "4.17.21" },
+    { registry: "npm", name: "react-dom", version: "18.2.0" },
+  ]);
+  assertEquals(found.unrecognised, 0);
 });

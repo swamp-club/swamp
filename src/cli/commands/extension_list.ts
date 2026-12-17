@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { UserError } from "../../domain/errors.ts";
 import { ExtensionListReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import {
@@ -88,6 +89,20 @@ export function shouldEnrich(args: {
   return args.isTerminal();
 }
 
+/** the inventory reads this checkout's disk, so it cannot answer for a serve */
+export function refusePackagesThroughServe(
+  packages: boolean,
+  server: string | undefined,
+): void {
+  if (packages && server) {
+    throw new UserError(
+      `--packages reads the extensions installed in this checkout, but this ` +
+        `command is routed to the serve at ${server}. Run it in the serve's ` +
+        `own repository instead.`,
+    );
+  }
+}
+
 export const extensionListCommand = withRemoteOptions(
   new Command()
     .name("list")
@@ -120,7 +135,8 @@ export const extensionListCommand = withRemoteOptions(
     .option(
       "--packages",
       "Show the npm and JSR packages inside each installed extension and in " +
-        "the repository's own extension code, read from disk only.",
+        "the repository's own extension code, read from this checkout's disk. " +
+        "Add --no-check-updates for a fully offline run.",
       { conflicts: ["server"] },
     ),
 ).action(async function (options: AnyOptions) {
@@ -131,6 +147,7 @@ export const extensionListCommand = withRemoteOptions(
   cliCtx.logger.debug`Starting extension list`;
 
   const server = resolveServeUrl(options.server as string | undefined);
+  refusePackagesThroughServe(Boolean(options.packages), server);
   if (server) {
     const token = await resolveServerTokenFromOptions(
       server,

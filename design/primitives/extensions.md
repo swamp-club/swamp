@@ -692,13 +692,20 @@ included. The installed sources mark which packages the extension imports
 directly (`direct`). A `dependency-audit.json` kept by pull adds `locked` for the
 packages it records, which are the direct imports, and code from URLs or git
 (`otherCode`). zod is never listed, since swamp externalizes it and supplies
-its own. `completeness` says when the list is partial (`bundle-missing`,
-`bundle-unreadable`, `no-module-comments`), so an empty list always means none.
+its own. `completeness` is `complete` only when the extension is on disk, every
+kind of its code has a built bundle, every bundle was read and every dependency
+module in it was read as a package at a known version; otherwise it names the
+worst gap: `not-installed`, `bundle-missing`, `bundle-unreadable`,
+`no-module-comments`, `modules-unrecognised` or `versions-unknown`. So a
+`complete` empty list always means none. A package from a hoisted
+`node_modules` path carries no version, takes the installed one from a kept
+record, and is otherwise listed by name in `unversioned`.
 Every value is the extension author's text: names and versions outside the npm
 and JSR grammar are dropped and counted in `unrecognised`, reads stay inside the
 install directory without following links and are size-capped, and log output
-escapes control characters. `--packages` is local only and conflicts with
-`--server`.
+escapes control characters. `--packages` reads this checkout only, so it is
+refused whenever the command would route to a serve, by `--server` or
+implicitly.
 
 ### `swamp extension outdated`
 

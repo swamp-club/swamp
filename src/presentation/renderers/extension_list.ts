@@ -39,6 +39,9 @@ const INCOMPLETE: Record<ExtensionPackageInventory["completeness"], string> = {
   "bundle-missing": "incomplete: a built bundle is missing",
   "bundle-unreadable": "incomplete: a built bundle could not be read",
   "no-module-comments": "incomplete: a built bundle names no modules",
+  "modules-unrecognised":
+    "incomplete: some bundled modules could not be read as packages",
+  "not-installed": "incomplete: the extension is not on disk",
   "versions-unknown":
     "incomplete: some bundled packages name no version and no record gives one",
 };
@@ -63,8 +66,12 @@ function logInventory(inv: ExtensionPackageInventory | null, indent: string) {
       `  ${p.registry.padEnd(3)}  ${
         escapeControlCharacters(p.name).padEnd(width)
       }  ` +
-        `${escapeControlCharacters(p.version)}${p.direct ? "  (direct)" : ""}`,
+        `${escapeControlCharacters(p.version)}${p.direct ? "  (direct)" : ""}` +
+        (p.locked ? "  (locked)" : ""),
     );
+  }
+  for (const name of inv.unversioned) {
+    line(`  npm  ${escapeControlCharacters(name)}  (version unknown)`);
   }
   for (const origin of inv.otherCode) {
     line(`  url  ${escapeControlCharacters(origin)}`);

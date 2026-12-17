@@ -74,14 +74,14 @@ Deno.test("buildInventory: the inventory does not depend on read order", () => {
     fc.property(bundles, imports, fc.nat(), (bs, imps, seed) => {
       const a = buildInventory({
         bundles: bs,
-        expectsBundles: true,
+        installed: true,
         directImports: imps,
         record: null,
         apps: [],
       });
       const b = buildInventory({
         bundles: shuffle(bs, seed),
-        expectsBundles: true,
+        installed: true,
         directImports: shuffle(imps, seed + 1),
         record: null,
         apps: [],
@@ -96,7 +96,7 @@ Deno.test("buildInventory: each package version appears once", () => {
     fc.property(bundles, imports, (bs, imps) => {
       const inv = buildInventory({
         bundles: bs,
-        expectsBundles: true,
+        installed: true,
         directImports: imps,
         record: null,
         apps: [],

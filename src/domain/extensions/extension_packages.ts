@@ -44,7 +44,9 @@ export type InventoryCompleteness =
   | "bundle-missing"
   | "bundle-unreadable"
   | "no-module-comments"
-  | "versions-unknown";
+  | "versions-unknown"
+  | "modules-unrecognised"
+  | "not-installed";
 
 export interface InventoryApp {
   readonly name: string;
@@ -60,6 +62,8 @@ export interface ExtensionPackageInventory {
   readonly completeness: InventoryCompleteness;
   /** module comments that named a dependency this could not read as one */
   readonly unrecognised: number;
+  /** npm packages bundled with no version on their path or in a kept record */
+  readonly unversioned: readonly string[];
 }
 
 export interface BundlePackages {
@@ -73,6 +77,12 @@ export interface BundlePackages {
 
 const URL_LABEL = /^https?:\/\//i;
 const JSR_LABEL = /^https:\/\/jsr\.io\/(@[^/]+\/[^/]+)\/([^/]+)\//i;
+
+/** Deno and the npm cache add `_<suffix>` for peer-dependency copies */
+function withoutCopySuffix(version: string): string {
+  const cut = version.indexOf("_");
+  return cut === -1 ? version : version.slice(0, cut);
+}
 
 function validPackage(
   registry: DependencyRegistry,
@@ -89,7 +99,9 @@ function npmRegistryPath(rest: string): ExtensionPackage | null {
   const scoped = parts[0].startsWith("@");
   const name = scoped ? `${parts[0]}/${parts[1] ?? ""}` : parts[0];
   const version = parts[scoped ? 2 : 1];
-  return version === undefined ? null : validPackage("npm", name, version);
+  return version === undefined
+    ? null
+    : validPackage("npm", name, withoutCopySuffix(version));
 }
 
 type ModuleLabel =
@@ -109,14 +121,11 @@ export function readModulePath(path: string): ModuleLabel {
   const deno = DENO_NODE_MODULES.exec(p);
   if (deno) {
     // `<name>@<version>`, with `+` for a scoped name's one slash
-    const dir = deno[1];
-    const at = dir.lastIndexOf("@");
-    const pkg = at > 0
-      ? validPackage(
-        "npm",
-        dir.slice(0, at).replace("+", "/"),
-        dir.slice(at + 1),
-      )
+    // a peer-dependency copy appends `_<peer>@<version>`, so the name is the
+    // part before the first `@` that is not the scope's
+    const dir = /^(@?[^@]+)@([^_]+)/.exec(deno[1]);
+    const pkg = dir
+      ? validPackage("npm", dir[1].replace("+", "/"), dir[2])
       : null;
     return pkg ? { kind: "package", pkg } : { kind: "unrecognised" };
   }
@@ -193,9 +202,11 @@ export function packagesFromBundle(text: string): BundlePackages {
   };
 }
 
+/** missing: a kind of the extension's code has no built bundle */
 export type BundleRead =
   | { readonly state: "read"; readonly text: string }
-  | { readonly state: "unreadable" };
+  | { readonly state: "unreadable" }
+  | { readonly state: "missing" };
 
 export interface DirectImport {
   readonly registry: DependencyRegistry;
@@ -204,9 +215,9 @@ export interface DirectImport {
 }
 
 export interface InventoryInput {
+  /** the extension is on disk at all */
+  readonly installed: boolean;
   readonly bundles: readonly BundleRead[];
-  /** the extension has code that should have been bundled */
-  readonly expectsBundles: boolean;
   readonly directImports: readonly DirectImport[];
   readonly record: DependencyAuditRecordV2 | null;
   readonly apps: readonly InventoryApp[];
@@ -215,9 +226,11 @@ export interface InventoryInput {
 const SEVERITY: Record<InventoryCompleteness, number> = {
   "complete": 0,
   "versions-unknown": 1,
-  "no-module-comments": 2,
-  "bundle-unreadable": 3,
-  "bundle-missing": 4,
+  "modules-unrecognised": 2,
+  "no-module-comments": 3,
+  "bundle-unreadable": 4,
+  "bundle-missing": 5,
+  "not-installed": 6,
 };
 
 function worse(
@@ -231,17 +244,21 @@ function worse(
 export function buildInventory(
   input: InventoryInput,
 ): ExtensionPackageInventory {
-  let completeness: InventoryCompleteness = input.expectsBundles &&
-      input.bundles.length === 0
-    ? "bundle-missing"
-    : "complete";
+  // complete only when every expected bundle was read and every dependency
+  // module in it was read as a package at a known version
+  let completeness: InventoryCompleteness = input.installed
+    ? "complete"
+    : "not-installed";
   const bundled = new Map<string, ExtensionPackage>();
   const unversioned = new Set<string>();
   const otherCode = new Set<string>();
   let unrecognised = 0;
   for (const bundle of input.bundles) {
-    if (bundle.state === "unreadable") {
-      completeness = worse(completeness, "bundle-unreadable");
+    if (bundle.state !== "read") {
+      completeness = worse(
+        completeness,
+        bundle.state === "missing" ? "bundle-missing" : "bundle-unreadable",
+      );
       continue;
     }
     const found = packagesFromBundle(bundle.text);
@@ -252,6 +269,9 @@ export function buildInventory(
     for (const n of found.unversioned) unversioned.add(n);
     for (const o of found.otherCode) otherCode.add(o);
     unrecognised += found.unrecognised;
+  }
+  if (unrecognised > 0) {
+    completeness = worse(completeness, "modules-unrecognised");
   }
 
   // by name: an import map can name a package with no version in the source
@@ -270,6 +290,7 @@ export function buildInventory(
 
   // a hoisted node_modules path names no version; the kept record names the
   // installed one, and without it the list is partial
+  const versionless: string[] = [];
   for (const name of unversioned) {
     const versions = new Set(
       (input.record?.dependencies ?? [])
@@ -280,7 +301,10 @@ export function buildInventory(
       ? validPackage("npm", name, [...versions][0])
       : null;
     if (pkg) bundled.set(packageKey(pkg), pkg);
-    else completeness = worse(completeness, "versions-unknown");
+    else {
+      versionless.push(name);
+      completeness = worse(completeness, "versions-unknown");
+    }
   }
 
   const packages = [...bundled.values()].map((p): InventoryPackage => {
@@ -302,5 +326,6 @@ export function buildInventory(
     ),
     completeness,
     unrecognised,
+    unversioned: versionless.sort(),
   };
 }
