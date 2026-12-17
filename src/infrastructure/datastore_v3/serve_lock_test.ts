@@ -87,6 +87,8 @@ class FakeServe implements ServeLockClient {
   renewal: "renew" | "expired" | Error = "renew";
   /** renewals left that never answer until their signal aborts */
   hangingRenewals = 0;
+  /** runs as a hanging renewal is sent, after its deadline was armed */
+  onHang: (() => void) | undefined;
   /** how long a renewal takes to be answered */
   renewalLatencyMs = 0;
   renewalsAnswered = 0;
@@ -161,6 +163,7 @@ class FakeServe implements ServeLockClient {
     this.renewDeadlines.push(options.responseBaseMs);
     if (this.hangingRenewals > 0) {
       this.hangingRenewals--;
+      this.onHang?.();
       if (this.renewalsIgnoreAbort) return new Promise(() => {});
       return new Promise((_, reject) => {
         signal?.addEventListener("abort", () => reject(signal.reason), {
@@ -762,12 +765,16 @@ Deno.test("ServeLock: a lease granted early in its window renews only at the int
 /** intervals fire only when the test says and timeouts never, so no stall lapses a lease */
 class ManualTimers implements ServeLockTimers {
   readonly #intervals = new Set<() => void>();
+  intervalMs = 0;
+  timeoutsArmed = 0;
 
   setTimeout(): () => void {
+    this.timeoutsArmed++;
     return () => {};
   }
 
-  setInterval(fn: () => void): () => void {
+  setInterval(fn: () => void, ms: number): () => void {
+    this.intervalMs = ms;
     this.#intervals.add(fn);
     return () => this.#intervals.delete(fn);
   }
@@ -1142,55 +1149,57 @@ Deno.test("ServeLock.acquire: an abort between asks stops the wait with its reas
   assertEquals(serve.closed, 1);
 });
 
-Deno.test("ServeLock: a renewal that never answers is abandoned at its deadline, so the next one is sent and the lease holds", async () => {
+/**
+ * one tick sends a renewal that hangs and the next comes an interval later:
+ * the runtime fires the renewal's shorter deadline first, however late both are
+ */
+async function assertHungRenewalAbandoned(ignoresAbort: boolean) {
   resetServeLeasesForTesting();
   const serve = new FakeServe();
   serve.fence = 2;
   serve.hangingRenewals = 1;
+  serve.renewalsIgnoreAbort = ignoresAbort;
+  const timers = new ManualTimers();
+  const renewals = () =>
+    serve.calls.filter((call) => call.startsWith("renew")).length;
+  const nextTick = Promise.withResolvers<void>();
+  serve.onHang = () => {
+    setTimeout(() => {
+      timers.fireIntervals();
+      nextTick.resolve();
+    }, timers.intervalMs);
+  };
   const lost: Error[] = [];
-  // long enough that a loaded host's late timers never lapse the lease meanwhile
   const subject = lock(serve, {
     root: ROOT,
-    ttlMs: 6_000,
+    ttlMs: 1_500,
+    timers,
+    monotonic: () => 0,
     onLost: (error) => lost.push(error),
   });
   await subject.acquire();
   try {
+    const armed = timers.timeoutsArmed;
+    timers.fireIntervals();
+    assertEquals(renewals(), 1);
+    await nextTick.promise;
+    assertEquals(renewals(), 2);
     await waitFor(
-      () => serve.calls.filter((call) => call.startsWith("renew")).length >= 3,
-      "renewals after the stalled one",
-      { timeoutMs: 60_000 },
+      () => timers.timeoutsArmed > armed,
+      "the answered renewal to extend the lease",
     );
     assertEquals(lost, []);
   } finally {
     await subject.release();
   }
+}
+
+Deno.test("ServeLock: a renewal that never answers is abandoned at its deadline, so the next one is sent and the lease holds", async () => {
+  await assertHungRenewalAbandoned(false);
 });
 
 Deno.test("ServeLock: a renewal whose client never sees the abort is still given up at its deadline, and the lease holds", async () => {
-  resetServeLeasesForTesting();
-  const serve = new FakeServe();
-  serve.fence = 2;
-  serve.hangingRenewals = 1;
-  serve.renewalsIgnoreAbort = true;
-  const lost: Error[] = [];
-  // long enough that a loaded host's late timers never lapse the lease meanwhile
-  const subject = lock(serve, {
-    root: ROOT,
-    ttlMs: 6_000,
-    onLost: (error) => lost.push(error),
-  });
-  await subject.acquire();
-  try {
-    await waitFor(
-      () => serve.calls.filter((call) => call.startsWith("renew")).length >= 3,
-      "renewals after the one its client never ended",
-      { timeoutMs: 60_000 },
-    );
-    assertEquals(lost, []);
-  } finally {
-    await subject.release();
-  }
+  await assertHungRenewalAbandoned(true);
 });
 
 Deno.test("ServeLock: every lock a long run takes closes the client it opened, so connections never pile up", async () => {
