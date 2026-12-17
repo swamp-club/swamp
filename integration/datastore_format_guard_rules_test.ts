@@ -86,6 +86,8 @@ const GUARDED_PINNED = [
   "src/cli/last_evaluated_trust.ts:realDeps",
   "src/cli/commands/datastore_catalog_pull.ts:datastoreCatalogPullCommand",
   "src/cli/commands/datastore_gc.ts:datastoreGcCommand",
+  // the config comes from requireInitializedRepoReadOnly, format-checked
+  "src/cli/commands/datastore_log.ts:datastoreLogCommand",
   // through serve it reads the checkout's copy, resolved and format-checked by
   // resolveDatastoreForRepo
   "src/cli/commands/datastore_status.ts:datastoreStatusCommand (x2)",

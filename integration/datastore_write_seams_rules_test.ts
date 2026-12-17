@@ -1506,9 +1506,10 @@ const PINNED_ENGINE_READERS: readonly string[] = [
   // tracker
   "src/infrastructure/persistence/repository_factory.ts: catalogDbPath",
   "src/infrastructure/persistence/repository_factory.ts: sharedDatastoreWriteTracker",
-  // commands that act on the v3 datastore itself: chunk GC, status, and serve's
-  // compaction timer and status handler
+  // commands that act on the v3 datastore itself: chunk GC, status, the commit
+  // log, and serve's compaction timer and status handler
   "src/cli/commands/datastore_gc.ts: datastoreGcCommand",
+  "src/cli/commands/datastore_log.ts: datastoreLogCommand",
   "src/cli/commands/datastore_status.ts: datastoreStatusCommand",
   "src/cli/commands/serve.ts: serveCommand",
   "src/serve/handlers/admin_handlers.ts: handleDatastoreStatus",
