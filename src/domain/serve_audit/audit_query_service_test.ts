@@ -709,3 +709,224 @@ Deno.test("AuditQueryService.verifyHmac: events without hmacKeyVersion are skipp
   const result = service.verifyHmac([event]);
   assertEquals(result, { valid: true, checked: 0, failed: 0 });
 });
+
+const LOAD_CAP = 50_000;
+
+function rawEvent(
+  id: string,
+  timestamp: string,
+  action = "workspace.list",
+): ChainedAuditEvent {
+  return {
+    id,
+    timestamp,
+    action,
+    category: "admin",
+    outcome: "success",
+    resourceKind: "workspace",
+    resourceName: "*",
+    principalId: "alice",
+  } as unknown as ChainedAuditEvent;
+}
+
+/** files listed in the order given, as a store whose batch keys are random UUIDs lists them */
+function storeOfFiles(
+  files: ReadonlyArray<readonly [string, readonly ChainedAuditEvent[]]>,
+): AuditStore & { readonly files: Map<string, Uint8Array> } {
+  const storage = new Map<string, Uint8Array>();
+  for (const [key, events] of files) {
+    storage.set(
+      key,
+      encoder.encode(events.map((e) => JSON.stringify(e)).join("\n") + "\n"),
+    );
+  }
+  return {
+    files: storage,
+    put(key: string, data: Uint8Array): Promise<void> {
+      storage.set(key, data);
+      return Promise.resolve();
+    },
+    get(key: string): Promise<Uint8Array | null> {
+      return Promise.resolve(storage.get(key) ?? null);
+    },
+    list(prefix: string): Promise<string[]> {
+      return Promise.resolve(
+        [...storage.keys()].filter((k) => k.startsWith(prefix)),
+      );
+    },
+    delete(key: string): Promise<void> {
+      storage.delete(key);
+      return Promise.resolve();
+    },
+  };
+}
+
+function manyEvents(
+  count: number,
+  prefix: string,
+  at: (i: number) => string,
+  action?: string,
+): ChainedAuditEvent[] {
+  return Array.from(
+    { length: count },
+    (_, i) => rawEvent(`${prefix}${i}`, at(i), action),
+  );
+}
+
+const secondOf = (day: string, base: number) => (i: number) =>
+  new Date(Date.parse(`${day}T00:00:00.000Z`) + (base + i) * 1000)
+    .toISOString();
+
+Deno.test("AuditQueryService.query: events the filters leave out on an earlier date do not hide a later match", async () => {
+  const store = storeOfFiles([
+    [
+      "events/2026-03-01/a.jsonl",
+      manyEvents(LOAD_CAP, "list", secondOf("2026-03-01", 3600)),
+    ],
+    [
+      "events/2026-03-02/a.jsonl",
+      [rawEvent("create", "2026-03-02T08:00:00.000Z", "workspace.create")],
+    ],
+  ]);
+  const result = await new AuditQueryService(store).query({
+    since: "2026-03-01T00:00:00.000Z",
+    until: "2026-03-02T23:59:59.000Z",
+    actions: ["workspace.create"],
+  });
+  assertEquals(result.events.map((e) => e.id), ["create"]);
+  assertEquals(result.total, 1);
+  assertEquals(result.truncated, undefined);
+});
+
+Deno.test("AuditQueryService.query: events before since on the first date do not count toward the cap", async () => {
+  const store = storeOfFiles([
+    [
+      "events/2026-03-01/a.jsonl",
+      manyEvents(LOAD_CAP, "early", secondOf("2026-03-01", 0)),
+    ],
+    [
+      "events/2026-03-01/b.jsonl",
+      [rawEvent("late", "2026-03-01T20:00:00.000Z")],
+    ],
+  ]);
+  const result = await new AuditQueryService(store).query({
+    since: "2026-03-01T18:00:00.000Z",
+    until: "2026-03-01T23:59:59.000Z",
+  });
+  assertEquals(result.events.map((e) => e.id), ["late"]);
+  assertEquals(result.truncated, undefined);
+});
+
+Deno.test("AuditQueryService.query: past the cap it keeps the oldest matching events, says it was cut, and pages on", async () => {
+  const store = storeOfFiles([
+    [
+      "events/2026-03-01/a.jsonl",
+      manyEvents(LOAD_CAP - 10, "d1-", secondOf("2026-03-01", 0)),
+    ],
+    [
+      "events/2026-03-02/a.jsonl",
+      manyEvents(20, "d2-", secondOf("2026-03-02", 0)),
+    ],
+    [
+      "events/2026-03-03/a.jsonl",
+      manyEvents(5, "d3-", secondOf("2026-03-03", 0)),
+    ],
+  ]);
+  const service = new AuditQueryService(store);
+  const filters = {
+    since: "2026-03-01T00:00:00.000Z",
+    until: "2026-03-03T23:59:59.000Z",
+  };
+  const first = await service.query({ ...filters, limit: 1000 });
+  assertEquals(first.truncated, true);
+  assertEquals(first.total, LOAD_CAP);
+  assertEquals(first.events[0].id, "d1-0");
+  assertEquals(first.cursor, "d1-999");
+
+  const all = await service.query({
+    ...filters,
+    export: true,
+    limit: LOAD_CAP,
+  });
+  assertEquals(all.events.length, LOAD_CAP);
+  assertEquals(all.events[all.events.length - 1].id, "d2-9");
+  assertEquals(all.events.some((e) => e.id.startsWith("d3-")), false);
+});
+
+Deno.test("AuditQueryService.query: a cut inside one date keeps the oldest events whatever order its files list in", async () => {
+  const day = "2026-03-01";
+  const newer = manyEvents(10, "new-", secondOf(day, 70_000));
+  const older = manyEvents(LOAD_CAP, "old-", secondOf(day, 0));
+  const store = storeOfFiles([
+    [`events/${day}/f.jsonl`, newer],
+    [`events/${day}/0.jsonl`, older],
+  ]);
+  const service = new AuditQueryService(store);
+  const filters = {
+    since: `${day}T00:00:00.000Z`,
+    until: `${day}T23:59:59.000Z`,
+  };
+  const first = await service.query({ ...filters, limit: 1000 });
+  assertEquals(first.truncated, true);
+  assertEquals(first.events[0].id, "old-0");
+
+  // a batch that arrives between pages, listed first, leaves the cut where it was
+  store.files.set(
+    `events/${day}/a.jsonl`,
+    encoder.encode(
+      JSON.stringify(rawEvent("arrived", `${day}T23:00:00.000Z`)) + "\n",
+    ),
+  );
+  const second = await service.query({
+    ...filters,
+    limit: 1000,
+    cursor: first.cursor,
+  });
+  assertEquals(second.events[0].id, "old-1000");
+
+  const all = await service.query({
+    ...filters,
+    export: true,
+    limit: LOAD_CAP,
+  });
+  assertEquals(all.events.some((e) => e.id.startsWith("new-")), false);
+  assertEquals(all.events[all.events.length - 1].id, `old-${LOAD_CAP - 1}`);
+});
+
+Deno.test("AuditQueryService.verify: past the cap it checks the earliest sequences and says the rest were not checked", async () => {
+  const chain = new AuditChainState();
+  const events: ChainedAuditEvent[] = [];
+  for (let i = 0; i < LOAD_CAP + 5; i++) {
+    events.push(
+      await makeChainedEvent("workspace.list", chain, {
+        timestamp: "2026-03-01T12:00:00.000Z",
+      }),
+    );
+  }
+  // the later sequences list first, so a cut by read order would leave gaps
+  const store = storeOfFiles([
+    ["events/2026-03-01/f.jsonl", events.slice(LOAD_CAP - 5)],
+    ["events/2026-03-01/0.jsonl", events.slice(0, LOAD_CAP - 5)],
+  ]);
+  const result = await new AuditQueryService(store).verify(
+    "2026-03-01T00:00:00.000Z",
+    "2026-03-01T23:59:59.000Z",
+  );
+  assertEquals(result.valid, true);
+  assertEquals(result.truncated, true);
+  assertEquals(result.eventsChecked, LOAD_CAP);
+  assertEquals(result.message.includes("not checked"), true);
+});
+
+Deno.test("AuditQueryService.verify: under the cap the result does not say it was cut", async () => {
+  const chain = new AuditChainState();
+  const events = [
+    await makeChainedEvent("a", chain),
+    await makeChainedEvent("b", chain),
+  ];
+  const result = await new AuditQueryService(createInMemoryStore(events))
+    .verify();
+  assertEquals(result.valid, true);
+  assertEquals(result.truncated, undefined);
+  assertEquals(result.message.includes("not checked"), false);
+});

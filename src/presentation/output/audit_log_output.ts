@@ -140,4 +140,11 @@ export function renderAuditLog(
       );
     }
   }
+  if (data.truncated) {
+    writeOutput(
+      yellow(
+        "The window holds more matching events than serve reads in one query; narrow --since, --until or the filters to see the rest.",
+      ),
+    );
+  }
 }

@@ -197,3 +197,22 @@ Deno.test("renderAuditLog: json mode carries the client as recorded", () => {
   );
   assertEquals(JSON.parse(output).events[0].client, "direct:cli");
 });
+
+Deno.test("renderAuditLog: log mode says when serve read only part of the window", () => {
+  const output = captureLogs(() =>
+    renderAuditLog({ ...sampleData, truncated: true }, "log")
+  );
+  assertStringIncludes(output, "narrow --since, --until or the filters");
+});
+
+Deno.test("renderAuditLog: log mode says nothing of a cut when the read was whole", () => {
+  const output = captureLogs(() => renderAuditLog(sampleData, "log"));
+  assertEquals(output.includes("narrow --since"), false);
+});
+
+Deno.test("renderAuditLog: json mode keeps truncated", () => {
+  const output = captureLogs(() =>
+    renderAuditLog({ ...sampleData, truncated: true }, "json")
+  );
+  assertEquals(JSON.parse(output).truncated, true);
+});

@@ -2979,6 +2979,7 @@ export function handleMessage(
               events: result.events as unknown as Record<string, unknown>[],
               cursor: result.cursor,
               total: result.total,
+              ...(result.truncated ? { truncated: true } : {}),
             },
           });
         })(),

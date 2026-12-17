@@ -56,6 +56,8 @@ export interface AuditQueryResult {
   readonly events: readonly ChainedAuditEvent[];
   readonly cursor?: string;
   readonly total?: number;
+  /** more events matched than were loaded, so total is a lower bound */
+  readonly truncated?: boolean;
 }
 
 export interface AuditVerifyResult {
@@ -65,6 +67,8 @@ export interface AuditVerifyResult {
   readonly hmacValid?: boolean;
   readonly hmacChecked?: number;
   readonly hmacFailed?: number;
+  /** the range held more events than were loaded, so only the earliest were checked */
+  readonly truncated?: boolean;
   readonly message: string;
 }
 
@@ -89,12 +93,47 @@ function dateRange(since?: string, until?: string): string[] {
   return dates;
 }
 
+type EventOrder = (a: ChainedAuditEvent, b: ChainedAuditEvent) => number;
+
+interface LoadedEvents {
+  readonly events: ChainedAuditEvent[];
+  readonly truncated: boolean;
+}
+
+// an event without a sequence sorts after every chained one, so a cut keeps the chain
+function bySequence(a: ChainedAuditEvent, b: ChainedAuditEvent): number {
+  const aChained = typeof a.sequence === "number";
+  const bChained = typeof b.sequence === "number";
+  if (aChained && bChained && a.sequence !== b.sequence) {
+    return a.sequence - b.sequence;
+  }
+  if (aChained !== bChained) return aChained ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+// ties keep write order, then id, so a cut keeps the same events from one request to the next
+function byTimestamp(a: ChainedAuditEvent, b: ChainedAuditEvent): number {
+  return a.timestamp.localeCompare(b.timestamp) || bySequence(a, b);
+}
+
+/**
+ * the first maxEvents matching events by order; files within a date are in no
+ * time order, so the date the cap is crossed in is read to its end
+ */
 async function loadEvents(
   store: AuditStore,
   dates: string[],
+  order: EventOrder,
+  matches: (event: ChainedAuditEvent) => boolean = () => true,
   maxEvents = MAX_LOADED_EVENTS,
-): Promise<ChainedAuditEvent[]> {
+): Promise<LoadedEvents> {
   const events: ChainedAuditEvent[] = [];
+  let truncated = false;
+  const cut = () => {
+    events.sort(order);
+    events.length = maxEvents;
+    truncated = true;
+  };
   for (const date of dates) {
     const keys = await store.list(`events/${date}/`);
     for (const key of keys) {
@@ -104,15 +143,19 @@ async function loadEvents(
       for (const line of text.split("\n")) {
         if (!line.trim()) continue;
         try {
-          events.push(JSON.parse(line) as ChainedAuditEvent);
-          if (events.length >= maxEvents) return events;
+          const event = JSON.parse(line) as ChainedAuditEvent;
+          if (matches(event)) events.push(event);
         } catch {
           // skip malformed lines
         }
       }
+      // trimmed at twice the cap, so a day of many small files is not sorted per file
+      if (events.length > 2 * maxEvents) cut();
     }
+    if (events.length > maxEvents) cut();
+    if (truncated) break;
   }
-  return events;
+  return { events, truncated };
 }
 
 /**
@@ -171,18 +214,26 @@ export class AuditQueryService {
         `Date range too wide: ${dates.length} days exceeds maximum of ${MAX_DATE_RANGE_DAYS}`,
       );
     }
-    const allEvents = await loadEvents(this.#store, dates);
-
-    allEvents.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-
     const matching = canonicalFilters(filters);
-    const filtered = allEvents.filter((e) => matchesFilters(e, matching));
+    const { events: filtered, truncated } = await loadEvents(
+      this.#store,
+      dates,
+      byTimestamp,
+      (e) => matchesFilters(e, matching),
+    );
+    filtered.sort(byTimestamp);
+    const cut = truncated ? { truncated: true } : {};
 
     let cursorIndex = 0;
     if (filters.cursor) {
       const idx = filtered.findIndex((e) => e.id === filters.cursor);
       if (idx === -1) {
-        return { events: [], cursor: undefined, total: filtered.length };
+        return {
+          events: [],
+          cursor: undefined,
+          total: filtered.length,
+          ...cut,
+        };
       }
       cursorIndex = idx + 1;
     }
@@ -198,6 +249,7 @@ export class AuditQueryService {
       events: page,
       cursor: nextCursor,
       total: filtered.length,
+      ...cut,
     };
   }
 
@@ -211,7 +263,15 @@ export class AuditQueryService {
         `Date range too wide: ${dates.length} days exceeds maximum of ${MAX_DATE_RANGE_DAYS}`,
       );
     }
-    const allEvents = await loadEvents(this.#store, dates);
+    const { events: allEvents, truncated } = await loadEvents(
+      this.#store,
+      dates,
+      bySequence,
+    );
+    const cut = truncated ? { truncated: true } : {};
+    const unchecked = truncated
+      ? `; the range holds more than ${MAX_LOADED_EVENTS} events, so later ones were not checked`
+      : "";
 
     const chainedEvents = allEvents.filter(
       (e): e is ChainedAuditEvent =>
@@ -227,6 +287,7 @@ export class AuditQueryService {
         valid: true,
         eventsChecked: 0,
         ...this.#hmacResult(allEvents),
+        ...cut,
         message: "No chained events found in the specified time range",
       };
     }
@@ -237,6 +298,7 @@ export class AuditQueryService {
       return {
         valid: true,
         eventsChecked: 0,
+        ...cut,
         message: `Single event in partial range (sequence ${
           chainedEvents[0].sequence
         }) — chain continuity cannot be verified without adjacent events`,
@@ -259,10 +321,11 @@ export class AuditQueryService {
         valid: true,
         eventsChecked: eventsToVerify.length,
         ...hmac,
+        ...cut,
         message:
           `Chain integrity verified: ${eventsToVerify.length} events, sequences ${
             chainedEvents[0].sequence
-          }-${chainedEvents[chainedEvents.length - 1].sequence}`,
+          }-${chainedEvents[chainedEvents.length - 1].sequence}${unchecked}`,
       };
     }
 
@@ -271,7 +334,9 @@ export class AuditQueryService {
       eventsChecked: eventsToVerify.length,
       brokenAt: result.brokenAt,
       ...hmac,
-      message: `Chain integrity broken at sequence ${result.brokenAt}`,
+      ...cut,
+      message:
+        `Chain integrity broken at sequence ${result.brokenAt}${unchecked}`,
     };
   }
 

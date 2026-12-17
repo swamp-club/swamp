@@ -65,9 +65,10 @@ function Feed({ activity }: { activity: ConsoleActivity }) {
   }
   return (
     <>
-      {activity.total > activity.events.length && (
+      {(activity.total > activity.events.length || activity.truncated) && (
         <p className="host-console-note">
           Showing the earliest {formatCount(activity.events.length)} of{" "}
+          {activity.truncated ? "more than " : ""}
           {formatCount(activity.total)} events in this window.
         </p>
       )}

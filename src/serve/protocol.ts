@@ -2177,6 +2177,8 @@ export interface AuditQueryResponse {
   events: readonly Record<string, unknown>[];
   cursor?: string;
   total?: number;
+  /** more events matched than serve loads, so total is a lower bound */
+  truncated?: boolean;
 }
 
 export interface AuditVerifyResponse {
@@ -2186,6 +2188,8 @@ export interface AuditVerifyResponse {
   hmacValid?: boolean;
   hmacChecked?: number;
   hmacFailed?: number;
+  /** the range held more events than serve loads, so only the earliest were checked */
+  truncated?: boolean;
   message: string;
 }
 

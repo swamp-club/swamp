@@ -55,7 +55,7 @@ function event(n: number): AuditEvent {
 }
 
 /** answers audit.query from events, oldest first, as the root pages them */
-function root(all: AuditEvent[]) {
+function root(all: AuditEvent[], truncated = false) {
   const calls: Record<string, unknown>[] = [];
   const request = (type: string, payload?: Record<string, unknown>) => {
     assertEquals(type, "audit.query");
@@ -69,6 +69,7 @@ function root(all: AuditEvent[]) {
       events: page,
       total: all.length,
       cursor: from + limit < all.length ? page[page.length - 1].id : undefined,
+      ...(truncated ? { truncated } : {}),
     });
   };
   return { request, calls };
@@ -104,6 +105,7 @@ Deno.test("readConsoleActivity: asks for the actions over the last 24 hours and 
   }]);
   assertEquals(activity.events.map((e) => e.id), ["e3", "e2", "e1"]);
   assertEquals(activity.total, 3);
+  assertEquals(activity.truncated, false);
   assertEquals(activity.since, "2026-12-16T12:00:00.000Z");
 });
 
@@ -134,6 +136,13 @@ Deno.test("readConsoleActivity: stops at the cap, keeping the earliest events, a
   assertEquals(activity.total, all.length);
 });
 
+Deno.test("readConsoleActivity: a root that read only part of the window says so", async () => {
+  const { request } = root([event(1), event(2)], true);
+  const activity = await readConsoleActivity(request, NOW);
+  assertEquals(activity.truncated, true);
+  assertEquals(activity.total, 2);
+});
+
 Deno.test("readConsoleActivity: a page with a cursor but nothing it can read ends the read", async () => {
   let calls = 0;
   const activity = await readConsoleActivity(() => {
@@ -157,11 +166,23 @@ Deno.test("parseActivityPage: drops an entry it cannot read, and an empty cursor
       cursor: "",
       total: 4,
     }),
-    { events: [event(1)], cursor: undefined, total: 4 },
+    { events: [event(1)], cursor: undefined, total: 4, truncated: false },
   );
   assertEquals(parseActivityPage(null), {
     events: [],
     cursor: undefined,
     total: undefined,
+    truncated: false,
   });
+});
+
+Deno.test("parseActivityPage: reads truncated only when it is true", () => {
+  assertEquals(
+    parseActivityPage({ events: [], truncated: true }).truncated,
+    true,
+  );
+  assertEquals(
+    parseActivityPage({ events: [], truncated: "yes" }).truncated,
+    false,
+  );
 });
