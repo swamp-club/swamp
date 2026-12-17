@@ -140,10 +140,7 @@ export type FollowOutcome =
   | { kind: "next"; value: unknown }
   | { kind: "end"; message: string; code: string; details?: unknown };
 
-/**
- * Settles a follow, such as `workspace.log` with `follow`: every frame that
- * carries a payload is the next reply, and an error ends it.
- */
+/** a follow takes every payload as its next reply and ends on an error */
 export function settleFollow(frame: WireFrame): FollowOutcome {
   if (frame.type === "error" && frame.error) {
     return {
@@ -168,10 +165,7 @@ export interface FollowHandlers {
 
 /** The follows open on one socket, by request id. */
 export interface FollowTable {
-  /**
-   * Sends the request and holds the follow, returning its stop. A send the
-   * socket refuses or that throws ends the follow at once.
-   */
+  /** sends the request and returns its stop; a send the socket refuses ends the follow at once */
   open: (
     request: { type: string; id: string; payload: Record<string, unknown> },
     handlers: FollowHandlers,

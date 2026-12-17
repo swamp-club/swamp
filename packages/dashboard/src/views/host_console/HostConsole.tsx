@@ -36,9 +36,10 @@ import {
 import { parseHostWorkspaceList } from "../../client/host_workspace_list.ts";
 import {
   followWorkspaceLog,
-  LOG_LOADING,
+  type HeldLogTail,
   logFollowKey,
   type LogTail,
+  logTailFor,
 } from "../../client/host_console_log.ts";
 import {
   type ConsoleReader,
@@ -145,9 +146,7 @@ function useWorkspaceLog(
 ): [LogTail, () => void] {
   const { follow } = useSwamp();
   const [attempt, setAttempt] = useState(0);
-  const [held, setHeld] = useState<{ key: string; tail: LogTail } | null>(
-    null,
-  );
+  const [held, setHeld] = useState<HeldLogTail | null>(null);
   const key = logFollowKey(selected, listed, attempt);
   useEffect(() => {
     if (key === null || selected === null) return;
@@ -158,7 +157,7 @@ function useWorkspaceLog(
     );
   }, [key, selected, follow]);
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
-  return [held !== null && held.key === key ? held.tail : LOG_LOADING, retry];
+  return [logTailFor(held, key), retry];
 }
 
 function messageOf(error: unknown): string {

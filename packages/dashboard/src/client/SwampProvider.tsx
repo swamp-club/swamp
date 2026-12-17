@@ -96,11 +96,7 @@ interface SwampContextValue {
     type: string,
     payload?: Record<string, unknown>,
   ) => Promise<void>;
-  /**
-   * Starts a request serve answers more than once (e.g. `workspace.log` with
-   * `follow`) and returns the stop that cancels it. A follow started while
-   * the socket is closed ends at once.
-   */
+  /** starts a request serve answers more than once and returns the stop that cancels it */
   follow: (
     type: string,
     payload: Record<string, unknown>,

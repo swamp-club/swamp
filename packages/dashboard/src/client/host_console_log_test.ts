@@ -29,6 +29,7 @@ import {
   logFollowKey,
   logRetryable,
   type LogTail,
+  logTailFor,
   logText,
   nextLogTail,
   parseWorkspaceLogReply,
@@ -305,6 +306,14 @@ Deno.test("logText: removes terminal escapes and control characters, keeping tab
   assertEquals(logText("\x1b]0;title\x07after"), "after");
   assertEquals(logText("a\tb\nc\rd\x00e\x7ff\x85g"), "a\tb\ncdefg");
   assertEquals(logText("\x9b31mred\x9b0m"), "red");
+  assertEquals(logText("\x9d0;title\x9cafter"), "after");
+  assertEquals(logText("\x9d0;title\x07after"), "after");
+});
+
+Deno.test("logText: an unterminated OSC removes its text up to the next escape or the end", () => {
+  assertEquals(logText("before\x1b]0;title"), "before");
+  assertEquals(logText("\x1b]0;title\x1b[31mred"), "red");
+  assertEquals(logText("before\x9d0;title"), "before");
   assertEquals(logText("<a href=x>plain</a>"), "<a href=x>plain</a>");
 });
 
@@ -384,4 +393,14 @@ Deno.test("followWorkspaceLog: a follow that ends at once reports a refusal", ()
     (tail) => tails.push(tail),
   );
   assertEquals(tails, [LOG_LOADING, { kind: "refused", refusal: "error" }]);
+});
+
+Deno.test("logTailFor: shows a held tail only under the key it was held for", () => {
+  const tail = apply({ type: "reply", payload: reply(["a"]) });
+  const held = { key: "0:edge-dns", tail };
+  assertEquals(logTailFor(held, "0:edge-dns"), tail);
+  assertEquals(logTailFor(held, "0:cost"), LOG_LOADING);
+  assertEquals(logTailFor(held, "1:edge-dns"), LOG_LOADING);
+  assertEquals(logTailFor(held, null), LOG_LOADING);
+  assertEquals(logTailFor(null, "0:edge-dns"), LOG_LOADING);
 });

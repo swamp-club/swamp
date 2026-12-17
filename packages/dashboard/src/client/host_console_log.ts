@@ -254,7 +254,7 @@ export function logRetryable(tail: LogTail): boolean {
 // a serve's raw stderr can carry terminal escapes that would garble the panel
 const ANSI_ESCAPE =
   // deno-lint-ignore no-control-regex
-  /\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]/g;
+  /\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x9d[^\x07\x9c]*(?:\x07|\x9c)?|\x1b[@-_]/g;
 // deno-lint-ignore no-control-regex
 const CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 
@@ -268,6 +268,19 @@ export type FollowFn = (
   payload: Record<string, unknown>,
   handlers: FollowHandlers,
 ) => () => void;
+
+export interface HeldLogTail {
+  readonly key: string;
+  readonly tail: LogTail;
+}
+
+/** a tail held for an earlier selection or retry is never shown under the current key */
+export function logTailFor(
+  held: HeldLogTail | null,
+  key: string | null,
+): LogTail {
+  return held !== null && held.key === key ? held.tail : LOG_LOADING;
+}
 
 /** null while no follow should run; a new key starts a new follow */
 export function logFollowKey(
