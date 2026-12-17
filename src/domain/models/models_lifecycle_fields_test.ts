@@ -17,29 +17,47 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assert, assertEquals } from "@std/assert";
+import { assertEquals } from "@std/assert";
 import { unknownLifecycleFields } from "./lifecycle.ts";
-import { modelRegistry } from "./model.ts";
+import { type ModelDefinition, modelRegistry } from "./model.ts";
+import { ModelType } from "./model_type.ts";
+import "./models.ts";
 
-Deno.test("built-in types: no lifecycle declares a field this swamp does not know", async () => {
-  const unknown: string[] = [];
-  let registered = 0;
-  const register = modelRegistry.register;
-  modelRegistry.register = function (model) {
-    registered++;
-    if (model.lifecycle !== undefined) {
-      for (const issue of unknownLifecycleFields(model.lifecycle)) {
-        unknown.push(`${model.type.normalized}: ${issue.message}`);
+/** each built-in exports its raw definition, keys the parse drops included */
+async function builtInDefinitions(): Promise<ModelDefinition[]> {
+  const barrel = await Deno.readTextFile(
+    new URL("./models.ts", import.meta.url),
+  );
+  const definitions: ModelDefinition[] = [];
+  for (const [, path] of barrel.matchAll(/^import "(\.\/[^"]+)";$/gm)) {
+    const module = await import(new URL(path, import.meta.url).href);
+    for (const value of Object.values(module)) {
+      const candidate = value as Partial<ModelDefinition> | null;
+      if (candidate?.type instanceof ModelType && candidate.methods) {
+        definitions.push(candidate as ModelDefinition);
       }
     }
-    return register.call(this, model);
-  };
-  try {
-    await import("./models.ts");
-  } finally {
-    modelRegistry.register = register;
   }
-  // the barrel must register here, or the check passes without looking
-  assert(registered > 0, "the built-in barrel registered nothing");
+  return definitions;
+}
+
+Deno.test("built-in types: no lifecycle declares a field this swamp does not know", async () => {
+  const definitions = await builtInDefinitions();
+  const builtIn = modelRegistry.types()
+    .filter((type) => modelRegistry.isBuiltIn(type))
+    .map((type) => type.normalized)
+    .sort();
+  // every built-in must be read here, or one could warn without this test seeing it
+  assertEquals(
+    [...new Set(definitions.map((d) => d.type.normalized))].sort(),
+    builtIn,
+  );
+  const unknown = definitions.flatMap((d) =>
+    d.lifecycle === undefined
+      ? []
+      : unknownLifecycleFields(d.lifecycle).map((issue) =>
+        `${d.type.normalized}: ${issue.message}`
+      )
+  );
   assertEquals(unknown, []);
 });

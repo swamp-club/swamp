@@ -292,7 +292,7 @@ export interface LifecycleIssue {
   message: string;
 }
 
-/** a key the lifecycle schema does not list, by its path; warned, never refused */
+/** warned when the lifecycle loads, never refused */
 export function unknownLifecycleFields(raw: unknown): LifecycleIssue[] {
   const parsed = StrictLifecycleShapeSchema.safeParse(raw);
   if (parsed.success) return [];
@@ -302,8 +302,9 @@ export function unknownLifecycleFields(raw: unknown): LifecycleIssue[] {
         const path = [...issue.path, key].map(String).join(".");
         return {
           code: "unknown_field" as const,
-          message: `Lifecycle field "${path}" is not one this swamp knows, ` +
-            `so it is ignored (unknown_field).`,
+          message: `Lifecycle field "${path}" is not recognised by this ` +
+            `swamp and is ignored (unknown_field); check its spelling or ` +
+            `remove it.`,
         };
       })
       : []
