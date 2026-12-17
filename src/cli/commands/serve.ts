@@ -197,9 +197,11 @@ import {
   triggerRunTags,
 } from "../../domain/models/lifecycle_trigger_firing.ts";
 import { LifecycleTriggerService } from "../../serve/lifecycle_trigger_service.ts";
+import { onTransitionRecorded } from "../../domain/models/lifecycle_runs.ts";
 import { lifecycleTriggerTargetResolver } from "../../serve/lifecycle_trigger_target_resolver.ts";
 import {
   lifecycleTriggerRecordReader,
+  lifecycleTriggerVersionReader,
   lifecycleTriggerWatches,
 } from "../../serve/lifecycle_trigger_wiring.ts";
 import { reapTriggerFires } from "../../serve/lifecycle_trigger_claims.ts";
@@ -6445,6 +6447,7 @@ export const serveCommand = new Command()
           resolvedRepoDir,
         ),
         readRecord: lifecycleTriggerRecordReader(repoContext),
+        ...lifecycleTriggerVersionReader(repoContext),
         claim: (key) =>
           controlPlaneStore
             ? claimTimerFire(controlPlaneStore, key, instanceId)
@@ -6528,6 +6531,11 @@ export const serveCommand = new Command()
             ? reapTriggerFires(controlPlaneStore, new Date())
             : Promise.resolve(0),
       })
+      : undefined;
+    const stopNoticingTransitions = lifecycleTriggers
+      ? onTransitionRecorded(({ modelId }) =>
+        lifecycleTriggers.noteTransition(modelId)
+      )
       : undefined;
     lifecycleTriggers?.start();
     if (enableSchedule) {
@@ -9627,7 +9635,10 @@ export const serveCommand = new Command()
       );
       await stages.run(
         "lifecycle triggers",
-        () => lifecycleTriggers?.stop() ?? Promise.resolve(),
+        () => {
+          stopNoticingTransitions?.();
+          return lifecycleTriggers?.stop() ?? Promise.resolve();
+        },
       );
       let remaining: Awaited<ReturnType<typeof runShutdownDrain>> = [];
       try {

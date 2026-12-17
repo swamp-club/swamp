@@ -103,6 +103,18 @@ export async function readLifecycleRecordVersioned(
     LIFECYCLE_RECORD_NAME,
   );
   if (version === null) return { kind: "absent" };
+  return await readLifecycleRecordVersion(key, version);
+}
+
+/** one version of the record, as it was written; any lock is the caller's */
+export async function readLifecycleRecordVersion(
+  key: LifecycleSubjectKey,
+  version: number,
+): Promise<
+  | { kind: "absent" }
+  | { kind: "read"; value: LifecycleRecord; version: number }
+  | { kind: "unreadable" }
+> {
   const bytes = await key.repo.getContent(
     key.type,
     key.modelId,
@@ -120,6 +132,12 @@ export async function readLifecycleRecordVersioned(
   return parsed.success
     ? { kind: "read", value: parsed.data, version }
     : { kind: "unreadable" };
+}
+
+export function listLifecycleRecordVersions(
+  key: LifecycleSubjectKey,
+): Promise<number[]> {
+  return key.repo.listVersions(key.type, key.modelId, LIFECYCLE_RECORD_NAME);
 }
 
 // swamp's own records bypass the method writers, whose reservation refuses

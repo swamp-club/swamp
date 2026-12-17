@@ -608,3 +608,28 @@ Deno.test("auditLifecycleTriggerEvent: a firing is a behavior.lifecycle.trigger.
     target_missing: "failure",
   });
 });
+
+Deno.test("auditLifecycleTriggerEvent: versions a look dropped past its cap are a failed behavior.lifecycle.trigger.versions_skipped naming the range", () => {
+  const { events, emitter } = recorder();
+  auditLifecycleTriggerEvent({ auditEmitter: emitter }, {
+    kind: "versions_skipped",
+    behaviorName: "change-1",
+    from: 6,
+    to: 15,
+    count: 10,
+  });
+  assertEquals(events.length, 1);
+  const event = events[0];
+  assertEquals(event.action, "behavior.lifecycle.trigger.versions_skipped");
+  assertEquals(event.outcome, "failure");
+  assertEquals(event.initiatedBy, "service:lifecycle-trigger");
+  assertEquals(event.resourceKind, "model");
+  assertEquals(event.detail, "from=6 to=15 count=10");
+  const csv = formatAuditCsvRow(event);
+  assertEquals(
+    csv.includes("behavior.lifecycle.trigger.versions_skipped"),
+    true,
+    csv,
+  );
+  assertEquals(formatCefLine(event).includes("outcome=failure"), true);
+});

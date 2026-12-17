@@ -132,8 +132,14 @@ listing every issue:
 ## Known limits
 
 - Firings run one at a time, so a slow method delays the others.
-- A transition made by a person's run is noticed within about five minutes, so a
-  timer or transition trigger it arms can fire that late.
+- A transition recorded through the leading serve reaches its transition
+  triggers on the next tick (about 30 seconds). One written by another process,
+  such as a CLI on a shared datastore, and any transition a timer waits on, is
+  noticed within about five minutes.
+- A new leader fires transitions from up to 15 minutes before it took the lead;
+  one the previous leader already fired is not fired again. Each version of the
+  record fires its triggers, newest 50 per look; a same-type trigger for a
+  version the behavior already moved past is skipped as `stale`.
 - A timer firing that fails before its method executes is tried at most three
   times (then after one and two minutes), each attempt audited; after that it is
   a failed firing to repair with `swamp behavior lifecycle set`.

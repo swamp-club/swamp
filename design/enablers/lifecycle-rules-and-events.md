@@ -281,9 +281,14 @@ that should start the deploy never fires, and nothing reports it.
 `#observe` (the condition at about lines 233–238). Add a version-range reader
 next to `lifecycleTriggerRecordReader` in
 `src/serve/lifecycle_trigger_wiring.ts`. For point 3, the transition record is
-written in `recordLifecycleTransition` (`method_execution_service.ts`). Pass a
-callback through the serve run deps rather than importing serve code into the
-domain.
+written in `recordLifecycleTransition` (`method_execution_service.ts`), which
+counts it in the `lifecycle_runs.ts` process-runtime slot. That count calls the
+listeners registered with `onTransitionRecorded`; serve registers one that calls
+the trigger service's `noteTransition`, so every run path on the serve
+(handlers, workflows, nested runs, timers, triggers) reaches it and the domain
+imports no serve code. The service keeps the behavior marked until its record
+version moves, because the notice can come before the run's unit of work
+commits.
 
 **Update the docs.** The "Known limits" in
 [lifecycle timers and triggers](./lifecycle-timers-triggers.md) list the
