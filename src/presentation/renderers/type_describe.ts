@@ -157,7 +157,18 @@ function formatLifecycleGraph(
   for (const t of graph.transitions) {
     const from = t.from === "*" ? "*" : t.from.map(esc).join(", ");
     const to = t.to === undefined ? dim("(keeps the state)") : esc(t.to);
-    lines.push(`    ${bold(esc(t.method))} ${dim(`${from} \u2192`)} ${to}`);
+    const limit = t.limit === undefined ? "" : ` ${
+      dim(
+        `(at most ${t.limit.times}, then \u2192 ${esc(t.limit.then)}${
+          t.limit.resetOn === undefined
+            ? ""
+            : `, reset on ${t.limit.resetOn.map(esc).join(", ")}`
+        })`,
+      )
+    }`;
+    lines.push(
+      `    ${bold(esc(t.method))} ${dim(`${from} \u2192`)} ${to}${limit}`,
+    );
   }
   if (graph.timers !== undefined) {
     lines.push(`  ${cyan("Timers:")}`);

@@ -317,6 +317,19 @@ function formatLifecycle(view: LifecycleView, type: string): string[] {
       : dim(`\u2192 ${allowed.to.map(esc).join(", ")}`);
     lines.push(`    ${bold(esc(allowed.method))} ${to}`);
   }
+  if (view.limits !== undefined) {
+    lines.push(`  ${cyan("Limits:")}`);
+    for (const limit of view.limits) {
+      const reset = limit.resetOn === undefined
+        ? ""
+        : dim(`, reset on ${limit.resetOn.map(esc).join(", ")}`);
+      lines.push(
+        `    ${bold(esc(limit.method))} ${
+          dim(`${limit.used} of ${limit.times}, then \u2192`)
+        } ${esc(limit.then)}${reset}`,
+      );
+    }
+  }
   if (view.timers !== undefined) {
     lines.push(`  ${cyan("Timers:")} ${dim("(only swamp serve fires them)")}`);
     const next = view.timers

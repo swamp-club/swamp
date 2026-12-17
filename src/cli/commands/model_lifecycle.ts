@@ -169,7 +169,7 @@ function createLifecycleSetCommand(surface: CommandSurface): AnyCommand {
     new Command()
       .name("set")
       .description(
-        "Set a behavior's lifecycle state by hand, clearing a lost transition",
+        "Set a behavior's lifecycle state by hand, clearing a lost transition and resetting limit counts",
       )
       .example(
         "Repair a behavior's state",

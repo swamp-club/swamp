@@ -574,3 +574,31 @@ Deno.test("LogModelGetRenderer: shows the next timer and each timer's state, and
     false,
   );
 });
+
+Deno.test("LogModelGetRenderer: shows each limit's use and then, and JSON carries them", async () => {
+  const limits = [{
+    method: "retry",
+    times: 3,
+    used: 2,
+    then: "needs_attention",
+    resetOn: ["deployed"],
+  }];
+  const data = {
+    ...lifecycleData,
+    lifecycle: { ...lifecycleData.lifecycle, limits },
+  };
+  const out = await renderedModelGet("log", data);
+  assertStringIncludes(out, "Limits:");
+  assertStringIncludes(
+    out,
+    "retry 2 of 3, then \u2192 needs_attention, reset on deployed",
+  );
+  assertEquals(
+    JSON.parse(await renderedModelGet("json", data)).lifecycle.limits,
+    limits,
+  );
+  assertEquals(
+    (await renderedModelGet("log", lifecycleData)).includes("Limits:"),
+    false,
+  );
+});

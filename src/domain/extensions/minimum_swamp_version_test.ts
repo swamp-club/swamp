@@ -24,8 +24,10 @@ import {
   decideMinSwampVersion,
   isValidMinimumSwampVersion,
   requiredSwampVersion,
+  stampFieldReleases,
   SWAMP_TOO_OLD_CODE,
 } from "./minimum_swamp_version.ts";
+import { THIS_RELEASE } from "../models/lifecycle_field_releases.ts";
 
 const MINIMUM = "20261211.120000.0";
 
@@ -132,4 +134,17 @@ Deno.test("decideMinSwampVersion: fills a missing minimum, refuses one too low, 
   assertEquals(decideMinSwampVersion("20270101.000000.0", required), {
     kind: "unchanged",
   });
+});
+
+Deno.test("stampFieldReleases: THIS_RELEASE becomes the running release without its sha, and pinned releases stay", () => {
+  assertEquals(
+    stampFieldReleases({
+      "transition.limit": THIS_RELEASE,
+      "trigger.signal": "20270201.000000.0",
+    }, "20261218.101500.0-sha.abcdef12"),
+    {
+      "transition.limit": "20261218.101500.0",
+      "trigger.signal": "20270201.000000.0",
+    },
+  );
 });

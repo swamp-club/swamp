@@ -20,6 +20,7 @@
 import { UserError } from "../errors.ts";
 import { SwampVersion } from "../repo/swamp_version.ts";
 import { isDevBuild } from "../update/update_service.ts";
+import { THIS_RELEASE } from "../models/lifecycle_field_releases.ts";
 
 export const SWAMP_TOO_OLD_CODE = "swamp_too_old";
 
@@ -101,4 +102,17 @@ export function decideMinSwampVersion(
     )
     ? { kind: "too_low", declared, required }
     : { kind: "unchanged" };
+}
+
+/** THIS_RELEASE becomes the running release; call only for a released binary */
+export function stampFieldReleases(
+  releases: Readonly<Record<string, string>>,
+  runningSwampVersion: string,
+): Record<string, string> {
+  const release = runningSwampVersion.split("-sha.")[0];
+  return Object.fromEntries(
+    Object.entries(releases).map((
+      [field, version],
+    ) => [field, version === THIS_RELEASE ? release : version]),
+  );
 }

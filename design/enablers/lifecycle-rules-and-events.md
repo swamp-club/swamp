@@ -6,8 +6,8 @@ last-verified: 2026-12-16 @ 26b3097a
 
 # Lifecycle rules and events
 
-Proposed; slice 0a (`unknown_field` as a warning), the push guard (inert, with
-an empty field table) and L1 have landed. This document extends
+Proposed; slice 0a (`unknown_field` as a warning), the push guard, L1 and L2
+(transition limits) have landed. This document extends
 [lifecycles](./lifecycles.md) and
 [lifecycle timers and triggers](./lifecycle-timers-triggers.md) so a lifecycle
 can run a long process on its own: an item that moves through states over
@@ -351,6 +351,8 @@ transitions: {
   (`limit_then_is_to`).
 - `resetOn` must not contain `to` (`limit_reset_is_to`): the count would reset
   on every run and the limit would never apply.
+- Each `resetOn` state must be in `states` (`limit_reset_unknown`): a state
+  that is not would never match, so the reset would silently never happen.
 - `then` counts as a way out of each `from` state for the `no_way_out` rule.
 
 **Counting.** Keep a running count on the record, so the gate reads one record
@@ -929,6 +931,8 @@ These were open and are now settled. Each is reflected in the slices above.
 | L1, L4 | A `signal` trigger for a version already passed | Fires; only a `run` trigger is skipped as `stale` |
 | L2 | One pull request or two | One |
 | L2 | `resetOn` contains `to` | Refused as `limit_reset_is_to` |
+| L2 | `resetOn` names an unknown state | Refused as `limit_reset_unknown` |
+| L2 | The release recorded for `transition.limit` | `THIS_RELEASE`, a marker push replaces with the running binary's release (never too low); a follow-up pins L2's exact release once it is out. A dev build skips the check and pushes `minSwampVersion` as written |
 | L2 | `lifecycle set` resets counts | Yes, with no option to keep them |
 | L2 | Limit used up | Redirect to `then`, rather than refuse the run |
 | L2, L3 | A redirected run and `requires` | The redirected run skips the condition, so `then` is always reachable |

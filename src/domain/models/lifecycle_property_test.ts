@@ -25,6 +25,7 @@ import {
   LifecycleDefinitionSchema,
   type LifecycleRecord,
   type LifecycleTransition,
+  nextLifecycleCounts,
   statesWithNoWayOut,
   unknownLifecycleFields,
   validateLifecycle,
@@ -347,4 +348,80 @@ Deno.test("unknownLifecycleFields: injected keys are reported by path and never 
       },
     ),
   );
+});
+
+const LIMITED: LifecycleDefinition = {
+  states: ["deploying", "failed", "deployed", "needs_attention"],
+  initial: "deploying",
+  final: ["deployed"],
+  transitions: {
+    fail: { from: ["deploying"], to: "failed" },
+    succeed: { from: ["deploying"], to: "deployed" },
+    retry: {
+      from: ["failed"],
+      to: "deploying",
+      limit: { times: 3, then: "needs_attention", resetOn: ["deployed"] },
+    },
+    resume: { from: ["needs_attention"], to: "deploying" },
+    redeploy: { from: ["deployed"], to: "deploying" },
+  },
+};
+
+Deno.test("limits: over any run sequence a count never exceeds times, a used-up method never reaches to, and resetOn clears the count", () => {
+  let redirected = 0;
+  fc.assert(
+    fc.property(
+      fc.array(
+        // weighted toward the fail and retry loop, so sequences use the limit up
+        fc.constantFrom(
+          ...["fail", "retry"].flatMap((m) => [m, m, m, m]),
+          "succeed",
+          "resume",
+          "redeploy",
+        ),
+        { minLength: 20, maxLength: 60 },
+      ),
+      (methods) => {
+        let record: LifecycleRecord | undefined;
+        for (const method of methods) {
+          const decision = decideTransition({
+            resolved: { lifecycle: LIMITED, owner: OWNER },
+            record,
+            method,
+            kind: "action",
+          });
+          if (decision.outcome !== "allowed" || decision.to === undefined) {
+            continue;
+          }
+          const before = record?.counts?.retry ?? 0;
+          if (method === "retry" && before >= 3) {
+            assertEquals(decision.to, "needs_attention");
+            redirected++;
+          }
+          const counts = nextLifecycleCounts(
+            LIMITED,
+            record?.counts,
+            method,
+            decision.to,
+            decision.limited === true,
+          );
+          const next: LifecycleRecord = {
+            state: decision.to,
+            previousState: decision.from ?? null,
+            method,
+            lifecycleOwner: OWNER,
+            transitionedAt: "2026-12-17T00:00:00.000Z",
+            ...(counts === undefined ? {} : { counts }),
+          };
+          record = next;
+          const count = next.counts?.retry ?? 0;
+          assert(count <= 3, `count ${count} exceeds times`);
+          if (next.state === "deployed") assertEquals(count, 0);
+        }
+      },
+    ),
+    { numRuns: 300 },
+  );
+  // the sequences must reach the limit, or the redirect is never checked
+  assert(redirected > 0, "no sequence used the limit up");
 });

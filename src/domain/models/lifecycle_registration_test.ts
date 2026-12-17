@@ -75,7 +75,7 @@ Deno.test("register: a lifecycle built in code with an unknown key registers wit
     const lifecycle = {
       ...validLifecycle(),
       transitions: {
-        finish: { from: ["draft"], to: "done", limit: { times: 3 } },
+        finish: { from: ["draft"], to: "done", retries: { times: 3 } },
       },
     } as LifecycleDefinition;
     registerIn({}, model(type, lifecycle));

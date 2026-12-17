@@ -57,6 +57,14 @@ lifecycle: {
 - `transitions` maps a method name to the states it may run from and the state
   it moves to. `from` is a list of states or `"*"`. A transition with no `to`
   keeps the state.
+- A transition may add `limit: { times, then, resetOn? }`. The method may move
+  the item to its `to` `times` times; after that, running it moves the item to
+  `then` instead, and the body runs as normal. Entering a `resetOn` state sets
+  the count back to zero. A limit needs a `to` (`limit_needs_to`); `then` must
+  be a state (`limit_then_unknown`) other than `to` (`limit_then_is_to`);
+  `resetOn` must name states (`limit_reset_unknown`) and not `to`
+  (`limit_reset_is_to`). `then` counts as a way out of each `from` state. The
+  limit object is strict: a key it does not list is refused.
 
 `states` and `transitions` are required: they are the lifecycle. A
 transition's `from` is required too. It is the one field with a natural default
@@ -94,6 +102,17 @@ these fields: `state`, `previousState`, `method`, `lifecycleOwner`,
 `transitionedAt` and `runId`. `method` is null, and `runId` absent, when the
 state was set by hand. With no record, the behavior is in `initial`. The
 resource keeps its full history.
+
+Two optional fields serve limits. `counts` holds, per method with a limit, the
+times it moved the item to its `to`; each record starts from the previous one's
+counts, drops a method whose `resetOn` holds the new state, and adds one when a
+limited method reaches its `to`. `limited` is set when a run went to `then`. The
+gate reads them from the one record, so it never walks history. A record with
+no `counts`, written by `behavior lifecycle set` or by a binary from before
+limits, starts every count again; a malformed `counts` reads as none rather
+than making the state unreadable. A limited run carries the run tag
+`swamp.lifecycle.limited=true` and logs one warning naming the method, its count
+and the state it went to.
 
 `_lifecycle` and `_lifecycle_intent` are reserved for a behavior whose type has
 a lifecycle. Its methods cannot write them, `data delete` and `data rename`
@@ -221,7 +240,8 @@ cannot be read is replaced by a settled one, since either would otherwise refuse
 every run. It runs under the behavior lock. The state must be
 one of the lifecycle's `states`, and a behavior whose type has no lifecycle is
 refused. It clears `wrong_state`, `lifecycle_changed` and lost-transition
-refusals alike, and may move a behavior out of a final state. Each use is a new
+refusals alike, and may move a behavior out of a final state. Its record has no
+`counts`, so it resets every limit's count; there is no option to keep them. Each use is a new
 version, so the history keeps every repair. The record is written before the
 intent is settled, so a crash between them keeps the refusal, and the command
 can run again.
@@ -449,15 +469,21 @@ lifecycle: {
   [lifecycle rules and events](./lifecycle-rules-and-events.md), slice 0.
 - A swamp released before a lifecycle field drops it without a word, so
   `swamp extension push` makes `minSwampVersion` cover the fields an
-  extension's lifecycles use. `LIFECYCLE_FIELD_RELEASES` (next to the schema)
-  maps each field added after slice 0 to the release that added it. Push loads
+  extension's lifecycles use. `LIFECYCLE_FIELD_RELEASES`
+  (`lifecycle_field_releases.ts`, next to the schema) maps each field added
+  after slice 0 to the release that added it. A field whose release is not
+  pinned yet maps to `THIS_RELEASE`, which push replaces with the running
+  binary's release: never older than the field, possibly newer until a later
+  change pins it. A development build has no release to stamp, so it skips the
+  check entirely and pushes `minSwampVersion` as written. Push loads
   each model bundle in the isolated bundle prober, as the loader does, and
   reads the fields its own or attached lifecycle uses. A missing
   `minSwampVersion` is filled in, in the archive manifest and the registry
   metadata alike, and push says so; one set too low is refused, naming the
   field and the release (`swamp extension quality` reports the same). A model
   bundle that will not load is refused only when its text mentions
-  `lifecycle`. While the table is empty, push loads nothing.
+  `lifecycle`. While the table is empty, push loads nothing; its first entry
+  is `transition.limit`.
 - Repo-local extensions have no manifest, so nothing checks their fields
   against a version: a team sharing one agrees a minimum swamp version. Serve
   always runs the current binary, so anything serve runs is gated. Binaries

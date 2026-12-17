@@ -47,6 +47,22 @@ export const model = {
   method never runs from every state by omission.
 - `from: "*"` means every state except the final ones, derived or written.
 - A transition without `to` lets the method run without moving the state.
+- Bound a loop with `limit` on a transition. After `times` moves to `to`, the
+  method moves the item to `then` instead (its body still runs); entering a
+  `resetOn` state starts the count again:
+
+  ```typescript
+  retry: {
+    from: ["failed"],
+    to: "deploying",
+    limit: { times: 3, then: "needs_attention", resetOn: ["deployed"] },
+  },
+  ```
+
+  A limit needs a `to`; `then` and each `resetOn` state must be declared states,
+  `then` must differ from `to`, and `resetOn` must not contain `to`. A
+  redirected run is tagged `swamp.lifecycle.limited=true`. Use a trigger on
+  `then` to escalate.
 - An invalid lifecycle (initial or final not in `states`, a duplicate state, a
   state with no way out) stops the type loading with `lifecycle_invalid`,
   listing every issue.
@@ -115,7 +131,9 @@ lifecycle: {
 
 - `swamp behavior get <name> --json`: a `lifecycle` block with `state`, `since`,
   `isFinal`, `allowedMethods`, `owner`, `select` (attached), `adopted`, and
-  `pendingTransition` for a run in progress or a lost transition.
+  `pendingTransition` for a run in progress or a lost transition. With limits,
+  `limits` lists `{ method, times, used, then, resetOn }`, and a used-up
+  method's `allowedMethods` entry shows `then` as its `to`.
 - `swamp behavior type describe <type> --json`: the graph, its owner, and
   `attachedLifecycles` when several attach.
 - Expressions: `data.lifecycleState('behavior-name')` is the state, or `null`
@@ -177,7 +195,7 @@ ignored setting has no effect.
 swamp behavior lifecycle set <behavior_id_or_name> <state>
 ```
 
-It writes a new `_lifecycle` record and clears a lost transition. Use it after
-`lifecycle_changed` or `lifecycle_transition_lost`, once you know the behavior's
-real state. It works through serve with `write` on the behavior (`admin` for a
-restricted type).
+It writes a new `_lifecycle` record, clears a lost transition and resets every
+limit's count. Use it after `lifecycle_changed` or `lifecycle_transition_lost`,
+once you know the behavior's real state. It works through serve with `write` on
+the behavior (`admin` for a restricted type).

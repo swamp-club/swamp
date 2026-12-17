@@ -139,6 +139,8 @@ function makePrepareDeps(
     getDenoEnv: () => Deno.env.toObject(),
     findPublishedVersion: () => Promise.resolve(null),
     getLatestVersionDetail: () => Promise.resolve(null),
+    // a release build, so the minSwampVersion guard runs as it does for users
+    runningSwampVersion: "20261218.101500.0-sha.abcdef12",
     ...overrides,
   };
 }
@@ -4640,6 +4642,17 @@ Deno.test("extensionPush: explicit public applied as public does not warn", asyn
 const LIMIT_RELEASE = "20261220.000000.0";
 const FIELD_RELEASES = { "transition.limit": LIMIT_RELEASE };
 
+/** a bundle that mentions lifecycle, so the guard loads it */
+function guardDeps(
+  overrides?: Partial<ExtensionPushPrepareDeps>,
+): ExtensionPushPrepareDeps {
+  return makePrepareDeps({
+    bundleEntryPoint: () =>
+      Promise.resolve("export const model = { lifecycle: {} };\n"),
+    ...overrides,
+  });
+}
+
 async function archivedMinSwampVersion(
   archiveBytes: Uint8Array,
 ): Promise<string | undefined> {
@@ -4697,7 +4710,7 @@ Deno.test("extensionPushPrepare: a missing minSwampVersion is filled from the li
     });
     const result = await extensionPushPrepare(
       quietCtx,
-      makePrepareDeps({
+      guardDeps({
         lifecycleFieldReleases: FIELD_RELEASES,
         lifecycleFieldsOf: fieldsReader([
           "transition.from",
@@ -4722,7 +4735,7 @@ Deno.test("extensionPushPrepare: a missing minSwampVersion is filled from the li
 
 Deno.test("extensionPushPrepare: a minSwampVersion older than a lifecycle field needs is refused, naming the field and the version", async () => {
   await withLifecycleModel("20261211.120000.0", async (input) => {
-    const deps = makePrepareDeps({
+    const deps = guardDeps({
       lifecycleFieldReleases: FIELD_RELEASES,
       lifecycleFieldsOf: fieldsReader(["transition.limit"]),
     });
@@ -4747,7 +4760,7 @@ Deno.test("extensionPushPrepare: a minSwampVersion new enough for the lifecycle 
   await withLifecycleModel("20270101.000000.0", async (input) => {
     const result = await extensionPushPrepare(
       ctx,
-      makePrepareDeps({
+      guardDeps({
         lifecycleFieldReleases: FIELD_RELEASES,
         lifecycleFieldsOf: fieldsReader(["transition.limit"]),
       }),
@@ -4770,7 +4783,7 @@ Deno.test("extensionPushPrepare: a bundle that will not load is refused when its
     ] as const
   ) {
     await withLifecycleModel(undefined, async (input) => {
-      const deps = makePrepareDeps({
+      const deps = guardDeps({
         bundleEntryPoint: () => Promise.resolve(bundle),
         lifecycleFieldReleases: FIELD_RELEASES,
         lifecycleFieldsOf: fieldsReader(undefined),
@@ -4789,7 +4802,111 @@ Deno.test("extensionPushPrepare: a bundle that will not load is refused when its
   }
 });
 
-Deno.test("extensionPushPrepare: with the real, empty field table no bundle is loaded and the manifest is unchanged", async () => {
+const RELEASE_BUILD = "20261218.101500.0-sha.abcdef12";
+
+Deno.test("extensionPushPrepare: a field marked THIS_RELEASE is stamped with the running release, and a lower declared minimum is too low", async () => {
+  for (
+    const [declared, running, expect] of [
+      [undefined, RELEASE_BUILD, "20261218.101500.0"],
+      ["20261211.120000.0", RELEASE_BUILD, "refused"],
+      ["20261219.000000.0", RELEASE_BUILD, "20261219.000000.0"],
+    ] as const
+  ) {
+    await withLifecycleModel(declared, async (input) => {
+      const deps = guardDeps({
+        runningSwampVersion: running,
+        lifecycleFieldsOf: fieldsReader(["transition.limit"]),
+      });
+      if (expect === "refused") {
+        const error = await assertRejects(() =>
+          extensionPushPrepare(ctx, deps, input)
+        ) as SwampError;
+        assertStringIncludes(error.message, "transition.limit");
+        return;
+      }
+      const result = await extensionPushPrepare(ctx, deps, input);
+      assertEquals(result.manifest.minSwampVersion, expect);
+      assertEquals(await archivedMinSwampVersion(result.archiveBytes), expect);
+    });
+  }
+});
+
+Deno.test("extensionPushPrepare: with the real field table, a lifecycle that uses no marked field is pushed unchanged", async () => {
+  await withLifecycleModel(undefined, async (input) => {
+    const calls: number[] = [];
+    const result = await extensionPushPrepare(
+      ctx,
+      guardDeps({
+        lifecycleFieldsOf: fieldsReader(
+          ["transition.from", "transition.to", "lifecycle.states"],
+          calls,
+        ),
+      }),
+      input,
+    );
+    assertEquals(calls, [1]);
+    assertEquals(result.gateFailures, []);
+    assertEquals(result.manifest, input.manifest);
+    assertEquals(result.minSwampVersionFilled, undefined);
+    assertEquals(await archivedMinSwampVersion(result.archiveBytes), undefined);
+  });
+});
+
+Deno.test("extensionPushPrepare: a dev build skips the guard, so a lifecycle using limit pushes with minSwampVersion as written", async () => {
+  for (const declared of [undefined, "20261211.120000.0"]) {
+    await withLifecycleModel(declared, async (input) => {
+      const calls: number[] = [];
+      const result = await extensionPushPrepare(
+        ctx,
+        guardDeps({
+          runningSwampVersion: "20260206.200442.0-sha.",
+          lifecycleFieldsOf: fieldsReader(["transition.limit"], calls),
+        }),
+        input,
+      );
+      assertEquals(calls, []);
+      assertEquals(result.gateFailures, []);
+      assertEquals(result.manifest, input.manifest);
+      assertEquals(
+        await archivedMinSwampVersion(result.archiveBytes),
+        declared,
+      );
+    });
+  }
+});
+
+Deno.test("extensionPushPrepare: a cached archive is reused with an empty table, and an entry with no recorded guard decision is rebuilt when push could fill in its minimum", async () => {
+  await withLifecycleModel(undefined, async (input) => {
+    const cachedArchive = (await extensionPushPrepare(
+      ctx,
+      guardDeps(),
+      input,
+    )).archiveBytes;
+    for (
+      const [releases, rebuilt] of [[{}, false], [
+        FIELD_RELEASES,
+        true,
+      ]] as const
+    ) {
+      let bundled = 0;
+      await extensionPushPrepare(
+        ctx,
+        guardDeps({
+          bundleEntryPoint: () => {
+            bundled++;
+            return Promise.resolve("/* bundled */");
+          },
+          lifecycleFieldReleases: releases,
+          lifecycleFieldsOf: fieldsReader([]),
+        }),
+        { ...input, cachedArchive },
+      );
+      assertEquals(bundled > 0, rebuilt);
+    }
+  });
+});
+
+Deno.test("extensionPushPrepare: a bundle that never mentions lifecycle is not loaded, so an extension without one starts no probe", async () => {
   await withLifecycleModel(undefined, async (input) => {
     const calls: number[] = [];
     const result = await extensionPushPrepare(
@@ -4798,39 +4915,48 @@ Deno.test("extensionPushPrepare: with the real, empty field table no bundle is l
       input,
     );
     assertEquals(calls, []);
+    assertEquals(result.minSwampVersionGuard, { filled: null });
     assertEquals(result.manifest, input.manifest);
-    assertEquals(result.minSwampVersionFilled, undefined);
-    assertEquals(await archivedMinSwampVersion(result.archiveBytes), undefined);
   });
 });
 
-Deno.test("extensionPushPrepare: a cached archive is reused with the empty table, and rebuilt when push could fill in its minimum", async () => {
+Deno.test("extensionPushPrepare: the guard's decision is returned for the cache, and a cache hit with one reuses the archive and reports the same fill", async () => {
   await withLifecycleModel(undefined, async (input) => {
-    const cachedArchive = (await extensionPushPrepare(
+    const built = await extensionPushPrepare(
       ctx,
-      makePrepareDeps(),
+      guardDeps({
+        lifecycleFieldReleases: FIELD_RELEASES,
+        lifecycleFieldsOf: fieldsReader(["transition.limit"]),
+      }),
       input,
-    )).archiveBytes;
-    for (
-      const [releases, rebuilt] of [[undefined, false], [
-        FIELD_RELEASES,
-        true,
-      ]] as const
-    ) {
+    );
+    const filled = { version: LIMIT_RELEASE, field: "transition.limit" };
+    assertEquals(built.minSwampVersionGuard, { filled });
+
+    for (const guard of [{ filled }, { filled: null }]) {
       let bundled = 0;
-      await extensionPushPrepare(
+      const calls: number[] = [];
+      const hit = await extensionPushPrepare(
         ctx,
-        makePrepareDeps({
+        guardDeps({
           bundleEntryPoint: () => {
             bundled++;
-            return Promise.resolve("/* bundled */");
+            return Promise.resolve("export const model = { lifecycle: {} };");
           },
-          ...(releases ? { lifecycleFieldReleases: releases } : {}),
-          lifecycleFieldsOf: fieldsReader([]),
+          lifecycleFieldReleases: FIELD_RELEASES,
+          lifecycleFieldsOf: fieldsReader(["transition.limit"], calls),
         }),
-        { ...input, cachedArchive },
+        {
+          ...input,
+          cachedArchive: built.archiveBytes,
+          cachedMinSwampVersionGuard: guard,
+        },
       );
-      assertEquals(bundled > 0, rebuilt);
+      assertEquals([bundled, calls], [0, []]);
+      assertEquals(hit.archiveBytes, built.archiveBytes);
+      assertEquals(hit.minSwampVersionFilled, guard.filled ?? undefined);
+      assertEquals(hit.manifest.minSwampVersion, guard.filled?.version);
+      assertEquals(hit.minSwampVersionGuard, guard);
     }
   });
 });

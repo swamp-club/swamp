@@ -27,8 +27,9 @@ function modelModule(type: string): string {
   const source = `export const model = { type: "${type}", ` +
     `version: "2026.12.17.1", methods: { go: { description: "Go", ` +
     `arguments: ${SCHEMA}, execute: () => Promise.resolve({}) } }, ` +
-    `lifecycle: { states: ["a", "b"], transitions: { go: { from: ["a"], ` +
-    `to: "b", limit: 3 } } } };\n`;
+    `lifecycle: { states: ["a", "b", "c"], transitions: { go: { from: ["a"], ` +
+    `to: "b", limit: { times: 3, then: "c" } }, back: { from: ["b", "c"], ` +
+    `to: "a" } } } };\n`;
   return `data:application/javascript,${encodeURIComponent(source)}`;
 }
 
