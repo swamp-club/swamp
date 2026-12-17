@@ -116,10 +116,7 @@ function byTimestamp(a: ChainedAuditEvent, b: ChainedAuditEvent): number {
   return a.timestamp.localeCompare(b.timestamp) || bySequence(a, b);
 }
 
-/**
- * the first maxEvents matching events by order; files within a date are in no
- * time order, so the date the cap is crossed in is read to its end
- */
+// files within a date are in no time order, so the date that crosses the cap is read to its end
 async function loadEvents(
   store: AuditStore,
   dates: string[],

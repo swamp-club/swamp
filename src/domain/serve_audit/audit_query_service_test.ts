@@ -871,12 +871,15 @@ Deno.test("AuditQueryService.query: a cut inside one date keeps the oldest event
   assertEquals(first.events[0].id, "old-0");
 
   // a batch that arrives between pages, listed first, leaves the cut where it was
+  const listed = [...store.files];
+  store.files.clear();
   store.files.set(
     `events/${day}/a.jsonl`,
     encoder.encode(
       JSON.stringify(rawEvent("arrived", `${day}T23:00:00.000Z`)) + "\n",
     ),
   );
+  for (const [key, data] of listed) store.files.set(key, data);
   const second = await service.query({
     ...filters,
     limit: 1000,
