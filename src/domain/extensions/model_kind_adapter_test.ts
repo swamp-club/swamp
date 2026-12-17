@@ -490,6 +490,84 @@ Deno.test("processSecondaryExport: no collision — all methods merged normally"
   }
 });
 
+Deno.test("register: a lifecycle with only known keys raises no unknown_field warning", () => {
+  const type = `@test/clean-lifecycle-${crypto.randomUUID().slice(0, 8)}`;
+  resetExtensionLoadWarnings();
+  const exported = makeValidModel({
+    type,
+    lifecycle: {
+      states: ["draft", "done"],
+      transitions: { greet: { from: ["draft"], to: "done" } },
+    },
+  });
+  const validated = modelKindAdapter.validatePrimaryExport(exported);
+  assertEquals(validated.success, true);
+  try {
+    modelKindAdapter.register(
+      type,
+      (validated as { data: Record<string, unknown> }).data,
+      { model: exported },
+      {
+        absolutePath: "/ext/clean.ts",
+        denoPath: "/usr/bin/false",
+        denoRuntime: {
+          ensureDeno: () => Promise.resolve("/usr/bin/false"),
+          getDenoEnv: () => ({}),
+        },
+        repoDir: null,
+      },
+    );
+    assertEquals(modelRegistry.get(type)?.lifecycle?.initial, "draft");
+    assertEquals(
+      getExtensionLoadWarnings().filter((w) =>
+        w.category === "LifecycleUnknownField"
+      ),
+      [],
+    );
+  } finally {
+    modelRegistry.invalidateType(type);
+    resetExtensionLoadWarnings();
+  }
+});
+
+Deno.test("processSecondaryExport: a lifecycle attached to several types with an unknown key attaches and warns once", () => {
+  const id = crypto.randomUUID().slice(0, 8);
+  const types = [`@test/attach-a-${id}`, `@test/attach-b-${id}`];
+  resetExtensionLoadWarnings();
+  try {
+    const result = {
+      loaded: [] as string[],
+      extended: [] as string[],
+      failed: [] as { file: string; error: string }[],
+    };
+    modelKindAdapter.processSecondaryExport!(
+      "extensions/models/attach.ts",
+      {
+        type: types,
+        lifecycle: {
+          states: ["open", "closed"],
+          transitions: { close: { from: ["open"], to: "closed" } },
+          timers: [{ in: "open", after: "72h", run: "close", every: "1h" }],
+        },
+      },
+      result,
+      localContributor("/repo/extensions/models/attach.ts"),
+    );
+    assertEquals(result.failed, []);
+    assertEquals(result.extended, ["extensions/models/attach.ts"]);
+    const warnings = getExtensionLoadWarnings().filter((w) =>
+      w.category === "LifecycleUnknownField"
+    );
+    assertEquals(warnings.length, 1);
+    assertEquals(warnings[0].file, "/repo/extensions/models/attach.ts");
+    assertEquals(warnings[0].kind, "extension");
+    assertStringIncludes(warnings[0].error, "timers.0.every");
+  } finally {
+    for (const type of types) removeAttachedExtensionsForType(type);
+    resetExtensionLoadWarnings();
+  }
+});
+
 Deno.test("register: a method kind declared by an extension model is kept", () => {
   const type = `@test/declared-kind-${crypto.randomUUID().slice(0, 8)}`;
   const stubDenoRuntime: DenoRuntime = {

@@ -26,6 +26,7 @@ import {
   type LifecycleRecord,
   type LifecycleTransition,
   statesWithNoWayOut,
+  unknownLifecycleFields,
   validateLifecycle,
 } from "./lifecycle.ts";
 
@@ -282,5 +283,68 @@ Deno.test("LifecycleDefinitionSchema: a lifecycle without triggers gains no trig
         [],
       );
     }),
+  );
+});
+
+const arbInjection = fc.record({
+  level: fc.constantFrom("top", "transition", "timer", "trigger"),
+  key: fc.stringMatching(/^[a-z]{1,8}$/).map((k) => `x_${k}`),
+  pick: fc.nat(),
+});
+
+Deno.test("unknownLifecycleFields: injected keys are reported by path and never change the parse", () => {
+  fc.assert(
+    fc.property(
+      arbLifecycle,
+      fc.array(arbInjection, { maxLength: 6 }),
+      (lifecycle, injections) => {
+        const method = Object.keys(lifecycle.transitions)[0];
+        const clean = {
+          ...lifecycle,
+          transitions: Object.fromEntries(
+            Object.entries(lifecycle.transitions).map((
+              [m, t],
+            ) => [m, { ...t }]),
+          ),
+          timers: [{ in: lifecycle.states[0], after: "1h", run: method }],
+          triggers: [{ on: { schedule: "0 * * * *" }, run: method }],
+        };
+        const raw = structuredClone(clean) as Record<string, unknown>;
+        const expected = new Set<string>();
+        for (const { level, key, pick } of injections) {
+          if (level === "top") {
+            raw[key] = pick;
+            expected.add(key);
+          } else if (level === "transition") {
+            const names = Object.keys(clean.transitions);
+            const name = names[pick % names.length];
+            const transitions = raw.transitions as Record<
+              string,
+              Record<string, unknown>
+            >;
+            transitions[name][key] = pick;
+            expected.add(`transitions.${name}.${key}`);
+          } else {
+            const list =
+              raw[level === "timer" ? "timers" : "triggers"] as Array<
+                Record<string, unknown>
+              >;
+            list[0][key] = pick;
+            expected.add(
+              `${level === "timer" ? "timers" : "triggers"}.0.${key}`,
+            );
+          }
+        }
+        const reported = unknownLifecycleFields(raw).map((issue) =>
+          /^Lifecycle field "(.+?)"/.exec(issue.message)?.[1]
+        );
+        assertEquals(new Set(reported), expected);
+        assertEquals(reported.length, expected.size);
+        assertEquals(
+          LifecycleDefinitionSchema.parse(raw),
+          LifecycleDefinitionSchema.parse(clean),
+        );
+      },
+    ),
   );
 });

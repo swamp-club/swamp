@@ -31,7 +31,8 @@ export type ExtensionKind =
  */
 export type ExtensionLoadWarningCategory =
   | "TypeExtractionFailed"
-  | "MemberCollision";
+  | "MemberCollision"
+  | "LifecycleUnknownField";
 
 export interface EmitterOptions {
   writer?: (line: string) => void;

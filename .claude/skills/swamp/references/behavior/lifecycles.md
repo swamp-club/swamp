@@ -165,6 +165,12 @@ swamp behavior search --state unknown         # behaviors whose state cannot be 
 `swamp doctor extensions` fails when an extension's lifecycle is refused, and
 lists it under `lifecycleRefusals` in JSON.
 
+A lifecycle key swamp does not know is ignored, not refused: a typo such as
+`maxlate` for a timer's `maxLate`. Each one is an `unknown_field` load warning
+naming its path (`timers.0.maxlate`), and `swamp doctor extensions` lists it
+under `warnings` with category `LifecycleUnknownField`. Fix the key, since an
+ignored setting has no effect.
+
 ## Repair a behavior's state
 
 ```bash

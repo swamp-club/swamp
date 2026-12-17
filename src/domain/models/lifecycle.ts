@@ -90,43 +90,57 @@ export interface LifecycleDefinition {
 
 const StateNameSchema = z.string().min(1);
 
-/** shape only; graph rules live in validateLifecycle */
-export const LifecycleDefinitionSchema = z.object({
+const TransitionSchema = z.object({
+  from: z.union([z.literal("*"), z.array(StateNameSchema)]),
+  to: StateNameSchema.optional(),
+});
+
+const TimerSchema = z.object({
+  in: StateNameSchema,
+  after: z.string().min(1),
+  run: z.string().min(1),
+  maxLate: z.string().min(1).optional(),
+});
+
+const TriggerSchema = z.object({
+  // strict, so an `on` that names both a schedule and a transition is refused
+  on: z.union([
+    z.object({ schedule: z.string().min(1) }).strict(),
+    z.object({
+      transition: z.object({
+        to: StateNameSchema,
+        type: z.string().min(1).optional(),
+        target: z.string().min(1).optional(),
+      }).strict(),
+    }).strict(),
+  ]),
+  in: z.array(StateNameSchema).min(1).optional(),
+  run: z.string().min(1),
+});
+
+const LifecycleShapeSchema = z.object({
   states: z.array(StateNameSchema).min(1),
   initial: StateNameSchema.optional(),
   final: z.array(StateNameSchema).optional(),
-  transitions: z.record(
-    z.string().min(1),
-    z.object({
-      from: z.union([z.literal("*"), z.array(StateNameSchema)]),
-      to: StateNameSchema.optional(),
-    }),
-  ),
+  transitions: z.record(z.string().min(1), TransitionSchema),
   // the loader registers the parsed export, so an unlisted key would be dropped
   adopt: z.custom<AdoptFunction>((value) => typeof value === "function")
     .optional(),
-  timers: z.array(z.object({
-    in: StateNameSchema,
-    after: z.string().min(1),
-    run: z.string().min(1),
-    maxLate: z.string().min(1).optional(),
-  })).optional(),
-  // strict, so an `on` that names both a schedule and a transition is refused
-  triggers: z.array(z.object({
-    on: z.union([
-      z.object({ schedule: z.string().min(1) }).strict(),
-      z.object({
-        transition: z.object({
-          to: StateNameSchema,
-          type: z.string().min(1).optional(),
-          target: z.string().min(1).optional(),
-        }).strict(),
-      }).strict(),
-    ]),
-    in: z.array(StateNameSchema).min(1).optional(),
-    run: z.string().min(1),
-  })).optional(),
-}).transform(({ initial, final, ...rest }) => ({
+  timers: z.array(TimerSchema).optional(),
+  triggers: z.array(TriggerSchema).optional(),
+});
+
+// only finds unknown keys for now; parsing through it would refuse them
+const StrictLifecycleShapeSchema = LifecycleShapeSchema.extend({
+  transitions: z.record(z.string().min(1), TransitionSchema.strict()),
+  timers: z.array(TimerSchema.strict()).optional(),
+  triggers: z.array(TriggerSchema.strict()).optional(),
+}).strict();
+
+/** shape only; graph rules live in validateLifecycle */
+export const LifecycleDefinitionSchema = LifecycleShapeSchema.transform((
+  { initial, final, ...rest },
+) => ({
   ...rest,
   initial: initial ?? rest.states[0],
   final: final ?? statesWithNoWayOut(rest.states, rest.transitions),
@@ -270,11 +284,30 @@ export type LifecycleIssueCode =
   | "trigger_target_invalid"
   | "trigger_target_unexpected"
   | "trigger_in_unexpected"
-  | "duplicate_trigger";
+  | "duplicate_trigger"
+  | "unknown_field";
 
 export interface LifecycleIssue {
   code: LifecycleIssueCode;
   message: string;
+}
+
+/** a key the lifecycle schema does not list, by its path; warned, never refused */
+export function unknownLifecycleFields(raw: unknown): LifecycleIssue[] {
+  const parsed = StrictLifecycleShapeSchema.safeParse(raw);
+  if (parsed.success) return [];
+  return parsed.error.issues.flatMap((issue) =>
+    issue.code === "unrecognized_keys"
+      ? issue.keys.map((key) => {
+        const path = [...issue.path, key].map(String).join(".");
+        return {
+          code: "unknown_field" as const,
+          message: `Lifecycle field "${path}" is not one this swamp knows, ` +
+            `so it is ignored (unknown_field).`,
+        };
+      })
+      : []
+  );
 }
 
 function transitionFor(
