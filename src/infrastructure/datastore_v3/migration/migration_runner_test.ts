@@ -733,6 +733,7 @@ Deno.test("migration runner: a cut-over that dies after marking v3 is reverted a
     });
     assertEquals(report.finishedCutover, false);
     assertEquals(report.commitsAfterSwitch, 0);
+    assertEquals(report.leftInV3?.controlPlaneUnchecked, true);
     assertEquals(
       await exists(join(setup.targetPath, DATASTORE_FORMAT_MARKER_FILE)),
       true,
@@ -876,6 +877,36 @@ Deno.test("migration runner: a revert after v3 compacted some of its own commits
     assertEquals(
       (await readLeftInV3(store.repoDir)).commits.map((c) => c.cursor),
       [switchCursor + 3, switchCursor + 4],
+    );
+  });
+});
+
+Deno.test("migration runner: a filesystem revert whose listing fails still restores v2, says why, and leaves no partial list", async () => {
+  await withRepo(async (store, setupFor) => {
+    const configBefore = await datastoreBlock(store.repoDir);
+    const setup = await cutOver(setupFor);
+    await commitOnV3(setup.targetPath, 2);
+    const db = new DatabaseSync(v3SharedCommitsDbPath(setup.targetPath));
+    try {
+      db.prepare(
+        "UPDATE commits SET body = '{}' WHERE cursor = (SELECT MAX(cursor) FROM commits)",
+      ).run();
+    } finally {
+      db.close();
+    }
+    const report = await revertMigration(store.repoDir, "run-1", {
+      scan: noOthers,
+    });
+    assert(report.leftInV3Unlisted !== undefined);
+    assertEquals(report.leftInV3, undefined);
+    assertEquals(report.commitsAfterSwitch, 2);
+    assertEquals(await datastoreBlock(store.repoDir), configBefore);
+    const left = await Array.fromAsync(
+      Deno.readDir(runDirOf(store.repoDir, "run-1")),
+    );
+    assertEquals(
+      left.filter((e) => e.name.startsWith(LEFT_IN_V3_FILE)),
+      [],
     );
   });
 });

@@ -3554,16 +3554,26 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
   }
 
   /** the newest stored commits, oldest first; never reaches below the point */
-  newestChanges(limit: number): Promise<readonly CommitChange[]> {
+  async newestChanges(limit: number): Promise<readonly CommitChange[]> {
     this.#assertOpen();
     requirePositive(limit, "limit");
-    return this.#newestChangesOnce(limit);
+    for (let attempt = 1;; attempt++) {
+      const read = await this.#newestChangesOnce(limit);
+      if (read !== undefined) return read;
+      if (attempt === REPLACED_READ_ATTEMPTS) {
+        throw new CommitStoreReplacedError();
+      }
+    }
   }
 
-  async #newestChangesOnce(limit: number): Promise<CommitChange[]> {
+  /** undefined when the file was replaced before the read */
+  async #newestChangesOnce(
+    limit: number,
+  ): Promise<CommitChange[] | undefined> {
+    const generation = this.#generation;
     // the change feed's filter: a follower's folded commits are not news
     const rows = this.#readTransaction(() =>
-      this.#db.prepare(
+      this.#generation !== generation ? undefined : this.#db.prepare(
         "SELECT c.cursor, c.namespace, c.partition, c.seq, c.txn_id, c.body FROM commits AS c WHERE c.cursor > ? " +
           (this.#follower
             ? "AND NOT EXISTS (SELECT 1 FROM compacted_partitions AS p WHERE p.namespace = c.namespace AND p.partition = c.partition AND p.seq >= c.seq) "
@@ -3571,6 +3581,7 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
           "ORDER BY c.cursor DESC LIMIT ?",
       ).all(this.#point(), limit) as unknown as CommitRow[]
     );
+    if (rows === undefined) return undefined;
     const changes: CommitChange[] = [];
     for (const row of rows.reverse()) {
       changes.push({ cursor: row.cursor, commit: await parseRow(row) });

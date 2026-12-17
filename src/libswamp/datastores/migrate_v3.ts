@@ -215,6 +215,8 @@ export interface MigrateV3RevertData {
   readonly commitsUncounted?: boolean;
   /** a filesystem run: what stays in v3, listed in full in its file */
   readonly leftInV3?: MigrateV3LeftInV3;
+  /** why listing what stays in v3 failed; the revert went ahead without it */
+  readonly leftInV3Unlisted?: string;
   /** a bucket run: nothing in the checkout was moved, so no paths are counted */
   readonly bucket?: boolean;
   /** a cut-over that died was undone; the run can cut over again */
@@ -227,6 +229,8 @@ export interface MigrateV3LeftInV3 {
   /** commits after the switch already compacted, so not listed */
   readonly folded: number;
   readonly controlPlaneKeys: number;
+  /** the cut-over stopped before recording its time, so no key was judged */
+  readonly controlPlaneUnchecked?: true;
   readonly firstCommits: readonly CommitLogEntry[];
   readonly firstControlPlaneKeys: readonly string[];
 }

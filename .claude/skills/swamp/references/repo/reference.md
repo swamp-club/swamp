@@ -421,8 +421,8 @@ swamp datastore setup filesystem --path /mnt/shared/swamp-v3 --json
 - `swamp datastore log [--since <cursor>] [--limit <n>] --json` lists commits
   (cursor, time, principal, kind, subject, keys) from the storage `.swamp.yaml`
   names: run it where that storage is, as on serve's machine. Without `--since`,
-  the newest; `next` pages on. Control plane changes are not commits and do not
-  appear.
+  the newest; `nextCursor` pages on. Control plane changes are not commits and
+  do not appear.
 - A refusal with `datastore_claimed` means `swamp datastore claim` made serve
   the datastore's owner: write through serve by setting `serverAddress` (or
   `SWAMP_SERVE_URL`) to the address the error names and running

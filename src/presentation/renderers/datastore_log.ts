@@ -44,15 +44,21 @@ class LogDatastoreLogRenderer implements Renderer<DatastoreLogEvent> {
           const by = entry.principal ?? `a process on ${entry.host}`;
           if (entry.namespace === "") {
             logger
-              .info`${entry.cursor} at ${entry.at}: ${entry.kind} ${entry.subject} (${entry.effect}) by ${by}, ${entry.ops} ops`;
+              .info`${entry.cursor} at ${entry.at}: ${entry.subject} (${entry.effect}) by ${by}, ${entry.ops} ops`;
           } else {
             logger
-              .info`${entry.cursor} at ${entry.at}: ${entry.kind} ${entry.subject} in namespace ${entry.namespace} (${entry.effect}) by ${by}, ${entry.ops} ops`;
+              .info`${entry.cursor} at ${entry.at}: ${entry.subject} in namespace ${entry.namespace} (${entry.effect}) by ${by}, ${entry.ops} ops`;
           }
         }
-        if (data.next !== undefined) {
+        if (data.nextCursor !== undefined) {
           logger
-            .info`More commits follow: swamp datastore log --since ${data.next}`;
+            .info`More commits follow: swamp datastore log --since ${data.nextCursor}`;
+        } else if (
+          data.since === undefined &&
+          data.entries[0].cursor > data.compactedThrough + 1
+        ) {
+          logger
+            .info`Older commits are stored: swamp datastore log --since ${data.compactedThrough}`;
         }
       },
       error: (e) => {

@@ -70,7 +70,7 @@ const DATA: DatastoreLogData = {
   headCursor: 20,
   compactedThrough: 4,
   entries: [ENTRY, { ...ENTRY, cursor: 13, namespace: "acme" }],
-  next: 13,
+  nextCursor: 13,
 };
 
 Deno.test("datastore log renderer: log mode names the store, the head, each commit and the next page", async () => {
@@ -92,7 +92,7 @@ Deno.test("datastore log renderer: a commit with no principal names its writer h
   const messages = await logged((h) =>
     h.completed({
       kind: "completed",
-      data: { ...DATA, entries: [anonymous], next: undefined },
+      data: { ...DATA, entries: [anonymous], nextCursor: undefined },
     })
   );
   assertStringIncludes(messages[1], "a process on mac-1");
@@ -102,10 +102,28 @@ Deno.test("datastore log renderer: an empty page says nothing was committed afte
   const messages = await logged((h) =>
     h.completed({
       kind: "completed",
-      data: { ...DATA, entries: [], next: undefined },
+      data: { ...DATA, entries: [], nextCursor: undefined },
     })
   );
   assertStringIncludes(messages[1], "No commits after cursor 10");
+});
+
+Deno.test("datastore log renderer: the newest page says how to reach older stored commits, and says nothing when it starts at the oldest", async () => {
+  const newest = { ...DATA, since: undefined, nextCursor: undefined };
+  const messages = await logged((h) =>
+    h.completed({ kind: "completed", data: newest })
+  );
+  assertStringIncludes(
+    messages.at(-1)!,
+    "Older commits are stored: swamp datastore log --since 4",
+  );
+  const all = await logged((h) =>
+    h.completed({
+      kind: "completed",
+      data: { ...newest, entries: [{ ...ENTRY, cursor: 5 }] },
+    })
+  );
+  assertEquals(all.some((m) => m.includes("Older commits")), false);
 });
 
 Deno.test("datastore log renderer: JSON mode prints the data as is", () => {

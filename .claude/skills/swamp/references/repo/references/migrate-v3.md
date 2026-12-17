@@ -104,7 +104,9 @@ and keep v2 until they've checked v3.
     They stay in the v3 directory; revert lists them, with the control plane
     keys v3 changed, in its output and in
     `.swamp/migrate-v3/<run>/left-in-v3.json` before anything moves. Commits
-    already compacted in v3 are only counted (`folded`).
+    already compacted in v3 are only counted (`folded`). A list that cannot be
+    made (a damaged v3) never blocks the revert: it goes ahead and says why
+    (`leftInV3Unlisted`).
   - **Bucket or extension:** `revert` before `finish` restores v2; with commits
     already in v3 it needs `--discard-v3-commits`, and those commits stay in v3
     (counted, not listed). After `finish` revert is refused.

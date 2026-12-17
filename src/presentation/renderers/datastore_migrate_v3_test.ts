@@ -258,7 +258,7 @@ Deno.test("datastoreMigrateV3Renderer log: a filesystem revert warns with each c
   );
   assertEquals(
     texts.includes(
-      "Left in v3: commit 4183 at 2026-12-17T10:00:00.000Z, model @swamp/aws-ec2 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b by user:alice",
+      "Left in v3: commit 4183 at 2026-12-17T10:00:00.000Z, @swamp/aws-ec2 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b by user:alice",
     ),
     true,
   );
@@ -278,6 +278,51 @@ Deno.test("datastoreMigrateV3Renderer log: a filesystem revert warns with each c
   assertEquals(
     texts.at(-1),
     "The full list is in /repo/.swamp/migrate-v3/run-1/left-in-v3.json",
+  );
+});
+
+Deno.test("datastoreMigrateV3Renderer log: a revert whose list failed, or whose control plane was not checked, says so", async () => {
+  const { messages } = await logged((handlers) => {
+    handlers.completed({
+      kind: "completed",
+      data: {
+        action: "revert",
+        runId: "run-1",
+        restored: 15,
+        commitsAfterSwitch: 2,
+        leftInV3Unlisted: "corrupt commit",
+      },
+    });
+    handlers.completed({
+      kind: "completed",
+      data: {
+        action: "revert",
+        runId: "run-1",
+        restored: 15,
+        leftInV3: {
+          file: "/repo/.swamp/migrate-v3/run-1/left-in-v3.json",
+          commits: 0,
+          folded: 0,
+          controlPlaneKeys: 0,
+          controlPlaneUnchecked: true,
+          firstCommits: [],
+          firstControlPlaneKeys: [],
+        },
+      },
+    });
+  });
+  const texts = messages.map((m) => m.message);
+  assertEquals(
+    texts.includes(
+      "What stays in v3 could not be listed, so the revert went ahead without the list; v3's commits are still in the v3 directory: corrupt commit",
+    ),
+    true,
+  );
+  assertEquals(
+    texts.includes(
+      "Control plane keys v3 changed were not checked: the cut-over stopped before recording its time",
+    ),
+    true,
   );
 });
 

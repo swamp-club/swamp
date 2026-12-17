@@ -99,7 +99,7 @@ async function log(dir: string, args: string[]): Promise<{
   source: string;
   headCursor: number;
   since?: number;
-  next?: number;
+  nextCursor?: number;
   entries: { cursor: number; principal?: string; kind: string }[];
 }> {
   const { datastoreLogCommand } = await import("./datastore_log.ts");
@@ -130,7 +130,7 @@ Deno.test({
       assertEquals(page.entries.map((e) => e.cursor), [3, 4]);
       assertEquals(page.entries[0].principal, "user:alice");
       assertEquals(page.entries[0].kind, "model");
-      assertEquals(page.next, 4);
+      assertEquals(page.nextCursor, 4);
       const newest = await log(dir, ["--limit", "2"]);
       assertEquals(newest.entries.map((e) => e.cursor), [4, 5]);
     });

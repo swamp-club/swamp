@@ -114,7 +114,7 @@ export interface DatastoreExplicitLeaseStatus {
 export interface DatastoreCommitLogStatus {
   storedCommits: number;
   compactedThrough: number;
-  /** absent from a serve older than it */
+  /** absent when serve predates the field */
   headCursor?: number;
 }
 

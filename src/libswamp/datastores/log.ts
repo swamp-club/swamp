@@ -39,7 +39,7 @@ export interface DatastoreLogData {
   readonly compactedThrough: number;
   readonly entries: readonly CommitLogEntry[];
   /** pass as --since for the next page; absent when the page reached the head */
-  readonly next?: number;
+  readonly nextCursor?: number;
 }
 
 export type DatastoreLogEvent =
@@ -97,7 +97,6 @@ export async function* datastoreLog(
         };
         return;
       }
-      const history = await deps.history();
       let changes: readonly CommitChange[];
       try {
         changes = since === undefined
@@ -115,6 +114,8 @@ export async function* datastoreLog(
         };
         return;
       }
+      // read after the page, so a commit landing meanwhile never hides the next
+      const history = await deps.history();
       const entries = changes.map(commitLogEntryOf);
       const last = entries.at(-1)?.cursor;
       ctx.logger.debug`Listed ${entries.length} commits of ${deps.source}`;
@@ -128,7 +129,7 @@ export async function* datastoreLog(
           entries,
           ...(since !== undefined && last !== undefined &&
               entries.length === limit && last < history.headCursor
-            ? { next: last }
+            ? { nextCursor: last }
             : {}),
         },
       };

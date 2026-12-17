@@ -34,6 +34,7 @@ import {
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
+  ensureV3CopyCurrent,
   v3DatastoreConfigOf,
   v3DatastoreFor,
 } from "../../infrastructure/datastore_v3/v3_repo_context.ts";
@@ -47,7 +48,8 @@ type AnyOptions = any;
 export const datastoreLogCommand = new Command()
   .name("log")
   .description(
-    "List the commits of a v3 datastore's commit log, read from the storage .swamp.yaml names. Run it where that storage is, as on serve's machine. Control plane changes (schedule pauses, app approvals, token secrets) are files under _control, not commits, so they are not listed",
+    "List the commits of a v3 datastore's commit log\n\n" +
+      "Reads the storage .swamp.yaml names: run it where that storage is, as on serve's machine. Control plane changes (schedule pauses, app approvals, token secrets) are files under _control, not commits, so they are not listed.",
   )
   .example("The newest commits", "swamp datastore log")
   .example(
@@ -56,7 +58,7 @@ export const datastoreLogCommand = new Command()
   )
   .option(
     "--since <cursor:integer>",
-    "List the commits after this cursor, oldest first (default: the newest commits)",
+    "A commit cursor (an integer, as cutover and datastore status print it), not a time: list the commits after it, oldest first (default: the newest commits)",
   )
   .option(
     "--limit <count:integer>",
@@ -95,6 +97,8 @@ export const datastoreLogCommand = new Command()
       repoDir,
       datastoreResolver.config(),
     );
+    // a bucket datastore's local copy is brought up to date before it is read
+    await ensureV3CopyCurrent(repoDir, location, "read");
     const commitsDb = v3SharedCommitsDbPath(location.path);
     if (!(await exists(commitsDb))) {
       throw new UserError(

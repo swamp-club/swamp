@@ -121,7 +121,7 @@ function logLeftInV3(
 ): void {
   for (const entry of left.firstCommits) {
     logger
-      .warn`Left in v3: commit ${entry.cursor} at ${entry.at}, ${entry.kind} ${entry.subject} by ${
+      .warn`Left in v3: commit ${entry.cursor} at ${entry.at}, ${entry.subject} by ${
       entry.principal ?? `a process on ${entry.host}`
     }`;
   }
@@ -139,6 +139,10 @@ function logLeftInV3(
     logger.warn`… and ${
       left.controlPlaneKeys - left.firstControlPlaneKeys.length
     } more control plane keys`;
+  }
+  if (left.controlPlaneUnchecked === true) {
+    logger
+      .warn`Control plane keys v3 changed were not checked: the cut-over stopped before recording its time`;
   }
   if (left.commits + left.folded + left.controlPlaneKeys > 0) {
     logger.info`The full list is in ${left.file}`;
@@ -423,6 +427,10 @@ class LogDatastoreMigrateV3Renderer implements Renderer<MigrateV3Event> {
             }
             if (data.leftInV3 !== undefined) {
               logLeftInV3(logger, data.leftInV3);
+            }
+            if (data.leftInV3Unlisted !== undefined) {
+              logger
+                .warn`What stays in v3 could not be listed, so the revert went ahead without the list; v3's commits are still in the v3 directory: ${data.leftInV3Unlisted}`;
             }
             if (data.commitsUncounted) {
               logger
