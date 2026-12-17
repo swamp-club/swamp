@@ -17,16 +17,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-/**
- * a field's release until its own is pinned: push stamps the running binary's
- * release, never older than the source tree that added the field
- */
+/** a field's release until pinned: push stamps the running binary's release */
 export const THIS_RELEASE = "this-release";
 
-/**
- * each field added after slice 0, as level.key, and the swamp release that
- * added it; push makes minSwampVersion cover the fields an extension uses
- */
+/** level.key to its release; push makes minSwampVersion cover the fields used */
 export const LIFECYCLE_FIELD_RELEASES: Readonly<Record<string, string>> = {
   "transition.limit": THIS_RELEASE,
 };

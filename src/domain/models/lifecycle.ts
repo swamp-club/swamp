@@ -103,7 +103,7 @@ const StateNameSchema = z.string().min(1);
 const TransitionSchema = z.object({
   from: z.union([z.literal("*"), z.array(StateNameSchema)]),
   to: StateNameSchema.optional(),
-  // strict: added after unknown_field, so a typo inside it is refused outright
+  // strict, so a typo inside a limit is refused rather than ignored
   limit: z.object({
     times: z.number().int().min(1),
     then: StateNameSchema,

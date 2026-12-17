@@ -276,7 +276,7 @@ export async function* extensionQuality(
 
       // A cached archive means every gate passed; never cache one built
       // around a failure.
-      // an entry from before the guard's record is rebuilt, so it is written again
+      // an entry with no guard record was rebuilt, so it is written with one
       const stale = cached !== null &&
         cached.metadata.minSwampVersionGuard === undefined;
       if ((!cacheHit || stale) && prepared.gateFailures.length === 0) {

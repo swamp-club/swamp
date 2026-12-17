@@ -120,10 +120,7 @@ export interface CachedPackageMetadata {
    * check their collective
    */
   archiveIndex?: StoredArchiveIndex;
-  /**
-   * what push's minSwampVersion guard decided when it packaged, so a cache hit
-   * reports the same fill without loading the bundles again
-   */
+  /** so a cache hit reports the guard's fill without loading the bundles */
   minSwampVersionGuard?: StoredMinSwampVersionGuard;
 }
 

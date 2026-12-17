@@ -1623,8 +1623,8 @@ export async function extensionPushPrepare(
   let totalBundles: number;
   let archiveBytes: Uint8Array;
   let minSwampVersionFilled: RequiredSwampVersion | undefined;
-  // an entry from before the guard recorded its decision cannot say whether its
-  // minimum was filled, so one that could be filled is rebuilt
+  // an entry with no guard record cannot say whether its minimum was filled,
+  // so one that could be filled is rebuilt
   const archiveFromCache = usingCachedArchive && rejectedFiles.size === 0 &&
     (input.cachedMinSwampVersionGuard !== undefined ||
       !mayFillMinSwampVersion(input, deps));
@@ -3407,7 +3407,7 @@ function mayFillMinSwampVersion(
     guardsMinSwampVersion(deps);
 }
 
-/** a dev build has no release to stamp, so it pushes as before the guard */
+/** a dev build has no release to stamp, so the guard is off */
 function guardsMinSwampVersion(deps: ExtensionPushPrepareDeps): boolean {
   return Object.keys(lifecycleFieldReleasesOf(deps)).length > 0 &&
     !isDevBuild(runningSwampVersionOf(deps));

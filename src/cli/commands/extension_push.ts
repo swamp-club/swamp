@@ -770,7 +770,7 @@ export const extensionPushCommand = new Command()
 
       // populate the cache on a miss so a later extension quality run against
       // the same source reuses these bytes.
-      // an entry from before the guard's record is rebuilt, so it is written again
+      // an entry with no guard record was rebuilt, so it is written with one
       if (!cached || cached.metadata.minSwampVersionGuard === undefined) {
         try {
           await cache.put(cacheHash, prepared.archiveBytes, {
