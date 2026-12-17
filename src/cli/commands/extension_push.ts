@@ -590,6 +590,7 @@ export const extensionPushCommand = new Command()
           contentHash: cacheHash,
           cachedArchive: cached?.archiveBytes,
           cachedArchiveIndex: cached?.metadata.archiveIndex,
+          cachedMinSwampVersionGuard: cached?.metadata.minSwampVersionGuard,
         });
       } catch (error) {
         if (isSwampError(error)) {
@@ -769,13 +770,15 @@ export const extensionPushCommand = new Command()
 
       // populate the cache on a miss so a later extension quality run against
       // the same source reuses these bytes.
-      if (!cached) {
+      // an entry from before the guard's record is rebuilt, so it is written again
+      if (!cached || cached.metadata.minSwampVersionGuard === undefined) {
         try {
           await cache.put(cacheHash, prepared.archiveBytes, {
             extensionName: prepared.manifest.name,
             extensionVersion: prepared.manifest.version,
             rubricVersion: RUBRIC_VERSION,
             archiveIndex: prepared.archiveIndex,
+            minSwampVersionGuard: prepared.minSwampVersionGuard,
           });
         } catch (cacheError) {
           cliCtx.logger

@@ -256,6 +256,8 @@ export async function* extensionQuality(
               ? {
                 cachedArchive: cached.archiveBytes,
                 cachedArchiveIndex: cached.metadata.archiveIndex,
+                cachedMinSwampVersionGuard:
+                  cached.metadata.minSwampVersionGuard,
               }
               : {}),
           },
@@ -274,12 +276,16 @@ export async function* extensionQuality(
 
       // A cached archive means every gate passed; never cache one built
       // around a failure.
-      if (!cacheHit && prepared.gateFailures.length === 0) {
+      // an entry from before the guard's record is rebuilt, so it is written again
+      const stale = cached !== null &&
+        cached.metadata.minSwampVersionGuard === undefined;
+      if ((!cacheHit || stale) && prepared.gateFailures.length === 0) {
         await deps.cache.put(hash, archiveBytes, {
           extensionName: input.prepareInput.manifest.name,
           extensionVersion: input.prepareInput.manifest.version,
           rubricVersion: RUBRIC_VERSION,
           archiveIndex: prepared.archiveIndex,
+          minSwampVersionGuard: prepared.minSwampVersionGuard,
         });
         ctx.logger.debug`Cache put: ${archiveBytes.length} bytes at ${hash}`;
       }

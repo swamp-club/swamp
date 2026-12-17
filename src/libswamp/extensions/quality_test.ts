@@ -267,6 +267,8 @@ async function withQualityFixture(
 Deno.test("extensionQuality: a minSwampVersion too low for the lifecycle fields used is a gate failure, and a missing one is reported as filled", async () => {
   await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
     const pushPrepareOverrides = {
+      bundleEntryPoint: () =>
+        Promise.resolve("export const model = { lifecycle: {} };\n"),
       runningSwampVersion: "20261218.101500.0-sha.abcdef12",
       lifecycleFieldReleases: { "transition.limit": "20261220.000000.0" },
       lifecycleFieldsOf: (bundles: ReadonlyMap<string, string>) =>
@@ -303,6 +305,33 @@ Deno.test("extensionQuality: a minSwampVersion too low for the lifecycle fields 
       version: "20261220.000000.0",
       field: "transition.limit",
     });
+  });
+});
+
+Deno.test("extensionQuality: a cache entry from before the guard's record is written again with one", async () => {
+  await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
+    const manifest = makeManifest();
+    const input = makeQualityInput(repoDir, manifest);
+    const deps = makeQualityDeps(cacheRoot);
+    await collect(extensionQuality(ctx, deps, input));
+    const hash = await computePackageCacheHash(input.hashInput);
+    const first = await deps.cache.get(hash);
+    assertEquals(first?.metadata.minSwampVersionGuard, { filled: null });
+
+    await deps.cache.put(hash, first!.archiveBytes, {
+      extensionName: first!.metadata.extensionName,
+      extensionVersion: first!.metadata.extensionVersion,
+      rubricVersion: first!.metadata.rubricVersion,
+    });
+    assertEquals(
+      (await deps.cache.get(hash))?.metadata.minSwampVersionGuard,
+      undefined,
+    );
+    await collect(extensionQuality(ctx, deps, input));
+    assertEquals(
+      (await deps.cache.get(hash))?.metadata.minSwampVersionGuard,
+      { filled: null },
+    );
   });
 });
 

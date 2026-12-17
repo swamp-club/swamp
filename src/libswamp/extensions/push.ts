@@ -77,7 +77,10 @@ import {
   runtimeContentTypes,
   toStoredArchiveIndex,
 } from "./extension_tree_index.ts";
-import type { StoredArchiveIndex } from "../../domain/extensions/extension_package_cache.ts";
+import type {
+  StoredArchiveIndex,
+  StoredMinSwampVersionGuard,
+} from "../../domain/extensions/extension_package_cache.ts";
 import { RegistryServerError } from "../../domain/extensions/registry_unavailable_error.ts";
 import type {
   ExtensionContentMetadata,
@@ -332,6 +335,8 @@ export interface ExtensionPushPrepareInput {
    * source of an archive it already judged.
    */
   cachedArchiveIndex?: StoredArchiveIndex;
+  /** used only with cachedArchive: the guard's decision when it was packaged */
+  cachedMinSwampVersionGuard?: StoredMinSwampVersionGuard;
 }
 
 export type LocalGatesMode = "enforce" | "collect";
@@ -404,6 +409,8 @@ export interface ExtensionPushPrepared {
   excludedFromArchive: string[];
   /** set when push filled in minSwampVersion from the lifecycle fields used */
   minSwampVersionFilled?: RequiredSwampVersion;
+  /** what to cache beside the archive, so a cache hit repeats the decision */
+  minSwampVersionGuard: StoredMinSwampVersionGuard;
   /**
    * held in memory for the push that follows and never written to disk:
    * entitlement is the registry's to decide, and a cached plan would make a
@@ -1616,11 +1623,14 @@ export async function extensionPushPrepare(
   let totalBundles: number;
   let archiveBytes: Uint8Array;
   let minSwampVersionFilled: RequiredSwampVersion | undefined;
-  // a cached archive does not say whether push filled in its minimum, so one
-  // that could be filled is rebuilt
+  // an entry from before the guard recorded its decision cannot say whether its
+  // minimum was filled, so one that could be filled is rebuilt
   const archiveFromCache = usingCachedArchive && rejectedFiles.size === 0 &&
-    !mayFillMinSwampVersion(input, deps);
+    (input.cachedMinSwampVersionGuard !== undefined ||
+      !mayFillMinSwampVersion(input, deps));
   if (archiveFromCache) {
+    minSwampVersionFilled = input.cachedMinSwampVersionGuard?.filled ??
+      undefined;
     totalBundles = input.modelEntryPoints.length +
       input.vaultEntryPoints.length +
       input.datastoreEntryPoints.length + input.reportEntryPoints.length +
@@ -1822,6 +1832,7 @@ export async function extensionPushPrepare(
     gateFailures,
     excludedFromArchive: [...rejectedFiles].sort(),
     ...(minSwampVersionFilled === undefined ? {} : { minSwampVersionFilled }),
+    minSwampVersionGuard: { filled: minSwampVersionFilled ?? null },
   };
 }
 
@@ -3423,14 +3434,18 @@ async function lifecycleMinSwampVersion(
   ) {
     return undefined;
   }
+  // a bundle without the word cannot declare or attach a lifecycle, so it is
+  // never loaded; an extension with no lifecycle starts no probe at all
+  const mentioning = new Map(
+    [...bundles].filter(([, js]) => js.includes("lifecycle")),
+  );
+  if (mentioning.size === 0) return undefined;
   const used = new Set<string>();
-  for (const [entry, fields] of await deps.lifecycleFieldsOf(bundles)) {
+  for (const [entry, fields] of await deps.lifecycleFieldsOf(mentioning)) {
     if (fields !== undefined) {
       for (const field of fields) used.add(field);
       continue;
     }
-    // a bundle without the word cannot declare or attach a lifecycle
-    if (!bundles.get(entry)?.includes("lifecycle")) continue;
     failGate(
       "lifecycle-min-swamp-version",
       validationFailed(
