@@ -22,8 +22,10 @@ import { Command } from "@cliffy/command";
 import {
   createContext,
   type GlobalOptions,
+  resolveExtensionsDir,
   resolveRepoDir,
 } from "../context.ts";
+import { ownExtensionDirs } from "../extension_code_dirs.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import { transitionalLocalLockfilePath } from "../../infrastructure/persistence/installed_entries.ts";
 import { join, relative, resolve } from "@std/path";
@@ -96,6 +98,10 @@ export const extensionListCommand = withRemoteOptions(
       "List with freshness check (force on)",
       "swamp extension list --check-updates",
     )
+    .example(
+      "List the packages inside each extension",
+      "swamp extension list --packages --json",
+    )
     .option(
       "--repo-dir <dir:string>",
       "Repository directory (env: SWAMP_REPO_DIR)",
@@ -110,6 +116,12 @@ export const extensionListCommand = withRemoteOptions(
     .option(
       "--no-check-updates",
       "Skip the registry check for newer versions, showing only installed data.",
+    )
+    .option(
+      "--packages",
+      "Show the npm and JSR packages inside each installed extension and in " +
+        "the repository's own extension code, read from disk only.",
+      { conflicts: ["server"] },
     ),
 ).action(async function (options: AnyOptions) {
   const cliCtx = createContext(options as GlobalOptions, [
@@ -171,7 +183,22 @@ export const extensionListCommand = withRemoteOptions(
     repoDir,
     lockfilePath,
     transitionalLocalLockfilePath(repoDir, marker, lockfilePath),
-    { repoTrustedCollectives: resolveTrustedCollectives(marker, undefined) },
+    {
+      repoTrustedCollectives: resolveTrustedCollectives(marker, undefined),
+      ...(options.packages
+        ? {
+          packages: {
+            ownDirs: ownExtensionDirs({
+              repoDir,
+              marker,
+              extensionsDir: resolveExtensionsDir(
+                options.extensionsDir as string | undefined,
+              ),
+            }).byKind,
+          },
+        }
+        : {}),
+    },
   );
 
   // Warn (don't block) if any extensions are still in a legacy layout.
@@ -246,7 +273,10 @@ export const extensionListCommand = withRemoteOptions(
   await renderer.handlers().resolving({ kind: "resolving" });
   await renderer.handlers().completed({
     kind: "completed",
-    data: { extensions: enrichedEntries },
+    data: {
+      extensions: enrichedEntries,
+      ...(completed.data.local ? { local: completed.data.local } : {}),
+    },
   });
 
   cliCtx.logger.debug("Extension list command completed");

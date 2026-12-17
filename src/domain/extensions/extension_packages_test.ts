@@ -1,0 +1,212 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { assertEquals } from "@std/assert";
+import {
+  buildInventory,
+  packagesFromBundle,
+  readModuleLabel,
+} from "./extension_packages.ts";
+
+const NPM_CACHE =
+  "../../../../../../../.swamp/deno-cache/npm/registry.npmjs.org";
+
+function bundle(...modulePaths: string[]): string {
+  return modulePaths.map((p) => `// ${p}\nvar x = 1;`).join("\n");
+}
+
+Deno.test("readModuleLabel: reads an npm cache path, scoped and unscoped", () => {
+  assertEquals(readModuleLabel("npm:@smithy/types/4.21.0/dist-es/index.js"), {
+    kind: "package",
+    pkg: { registry: "npm", name: "@smithy/types", version: "4.21.0" },
+  });
+  assertEquals(readModuleLabel("npm:lodash/4.17.21/lodash.js"), {
+    kind: "package",
+    pkg: { registry: "npm", name: "lodash", version: "4.17.21" },
+  });
+});
+
+Deno.test("readModuleLabel: reads Deno's node_modules layout", () => {
+  assertEquals(
+    readModuleLabel(
+      "npm:.deno/@smithy+types@4.21.0/node_modules/@smithy/types/index.js",
+    ),
+    {
+      kind: "package",
+      pkg: { registry: "npm", name: "@smithy/types", version: "4.21.0" },
+    },
+  );
+});
+
+Deno.test("readModuleLabel: reads a jsr module URL", () => {
+  assertEquals(readModuleLabel("https://jsr.io/@std/path/1.1.4/join.ts"), {
+    kind: "package",
+    pkg: { registry: "jsr", name: "@std/path", version: "1.1.4" },
+  });
+});
+
+Deno.test("readModuleLabel: other URLs are code by origin", () => {
+  assertEquals(readModuleLabel("https://example.com/lib/v2/mod.ts"), {
+    kind: "other",
+    origin: "https://example.com/lib/v2/",
+  });
+});
+
+Deno.test("readModuleLabel: refuses names and versions outside the registry grammar", () => {
+  assertEquals(readModuleLabel("npm:lodash/latest/x.js"), {
+    kind: "unrecognised",
+  });
+  assertEquals(readModuleLabel("npm:Bad\u001b[31mName/1.0.0/x.js"), {
+    kind: "unrecognised",
+  });
+  assertEquals(readModuleLabel("https://jsr.io/@std/path/not-a-version/x.ts"), {
+    kind: "unrecognised",
+  });
+  assertEquals(readModuleLabel("npm:lodash"), { kind: "unrecognised" });
+});
+
+Deno.test("packagesFromBundle: finds direct and indirect packages, ignores the author's modules", () => {
+  const found = packagesFromBundle(bundle(
+    "deno:https://jsr.io/@std/path/1.1.4/join.ts",
+    "deno:https://jsr.io/@std/internal/1.0.14/os.ts",
+    `${NPM_CACHE}/@aws-sdk/core/3.982.0/dist-es/index.js`,
+    `${NPM_CACHE}/@aws-sdk/core/3.982.0/dist-es/other.js`,
+    "extensions/models/route.ts",
+  ));
+  assertEquals(found.packages, [
+    { registry: "jsr", name: "@std/internal", version: "1.0.14" },
+    { registry: "jsr", name: "@std/path", version: "1.1.4" },
+    { registry: "npm", name: "@aws-sdk/core", version: "3.982.0" },
+  ]);
+  assertEquals(found.moduleComments, 5);
+  assertEquals(found.unrecognised, 0);
+});
+
+Deno.test("packagesFromBundle: a bundle with no module comments reports none", () => {
+  const found = packagesFromBundle("var a = 1;\nexport { a };\n");
+  assertEquals(found.moduleComments, 0);
+  assertEquals(found.packages, []);
+});
+
+Deno.test("buildInventory: marks the packages the source imports as direct", () => {
+  const inv = buildInventory({
+    bundles: [{
+      state: "read",
+      text: bundle(
+        "deno:https://jsr.io/@std/path/1.1.4/join.ts",
+        "deno:https://jsr.io/@std/internal/1.0.14/os.ts",
+      ),
+    }],
+    expectsBundles: true,
+    directImports: [{ registry: "jsr", name: "@std/path", version: "1.1.4" }],
+    record: null,
+    apps: [],
+  });
+  assertEquals(inv.completeness, "complete");
+  assertEquals(inv.packages, [
+    {
+      registry: "jsr",
+      name: "@std/internal",
+      version: "1.0.14",
+      direct: false,
+    },
+    { registry: "jsr", name: "@std/path", version: "1.1.4", direct: true },
+  ]);
+});
+
+Deno.test("buildInventory: a missing bundle is incomplete, never an empty complete list", () => {
+  const inv = buildInventory({
+    bundles: [],
+    expectsBundles: true,
+    directImports: [{ registry: "npm", name: "zod", version: "4.6.7" }],
+    record: null,
+    apps: [],
+  });
+  assertEquals(inv.completeness, "bundle-missing");
+  assertEquals(inv.packages, []);
+});
+
+Deno.test("buildInventory: unreadable and comment-less bundles say so", () => {
+  assertEquals(
+    buildInventory({
+      bundles: [{ state: "unreadable" }],
+      expectsBundles: true,
+      directImports: [],
+      record: null,
+      apps: [],
+    }).completeness,
+    "bundle-unreadable",
+  );
+  assertEquals(
+    buildInventory({
+      bundles: [{ state: "read", text: "var a = 1;" }],
+      expectsBundles: true,
+      directImports: [],
+      record: null,
+      apps: [],
+    }).completeness,
+    "no-module-comments",
+  );
+});
+
+Deno.test("buildInventory: a kept record adds locked and URL code", () => {
+  const inv = buildInventory({
+    bundles: [{
+      state: "read",
+      text: bundle(`${NPM_CACHE}/lodash/4.17.21/lodash.js`),
+    }],
+    expectsBundles: true,
+    directImports: [],
+    record: {
+      recordVersion: 2,
+      bundleFormat: 1,
+      bundles: {},
+      dependencies: [{
+        registry: "npm",
+        name: "lodash",
+        spec: "4.17.21",
+        version: "4.17.21",
+        from: "lockfile",
+        locked: true,
+        writtenAs: ["npm:lodash@^4"],
+      }],
+      unaudited: [{
+        kind: "url",
+        origin: "https://example.com/mod.ts",
+        modules: {},
+      }],
+    },
+    apps: [],
+  });
+  assertEquals(inv.packages[0].locked, true);
+  assertEquals(inv.otherCode, ["https://example.com/mod.ts"]);
+});
+
+Deno.test("buildInventory: an extension with no code expects no bundles", () => {
+  assertEquals(
+    buildInventory({
+      bundles: [],
+      expectsBundles: false,
+      directImports: [],
+      record: null,
+      apps: [],
+    }).completeness,
+    "complete",
+  );
+});
