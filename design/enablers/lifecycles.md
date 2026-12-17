@@ -441,6 +441,12 @@ lifecycle: {
   that runs when the type loads.
 - The extension loader registers the validated export, so `adopt` is part of
   the lifecycle schema: a key the schema does not list would be dropped.
+- A key the schema does not list, at the top level or on a transition, timer
+  or trigger, is dropped and reported as `unknown_field` with its path (for
+  example `transitions.approve.require`): an extension load warning, and a
+  warning in `doctor extensions`. Nothing new is refused; an extra key inside
+  a trigger's `on` was refused already and still is. See
+  [lifecycle rules and events](./lifecycle-rules-and-events.md), slice 0.
 
 ## Why
 

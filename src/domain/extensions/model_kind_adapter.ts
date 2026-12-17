@@ -30,6 +30,7 @@ import {
   LifecycleDefinitionSchema,
   type LifecycleSelect,
   LifecycleSelectSchema,
+  unknownLifecycleFields,
   validateLifecycle,
 } from "../models/lifecycle.ts";
 import {
@@ -68,6 +69,7 @@ import type {
   RegistrationContext,
   ValidationResult,
 } from "./kind_adapter.ts";
+import { primaryExport } from "./kind_adapter.ts";
 import {
   declaresExport,
   EXPORT_DECLARATION_PATTERNS,
@@ -564,6 +566,20 @@ function topLevelTypeNames(source: string, declaration: number): string[] {
   if (quote !== '"' && quote !== "'") return [];
   const end = source.indexOf(quote, at + 1);
   return end === -1 ? [] : [source.slice(at + 1, end)];
+}
+
+function warnUnknownLifecycleFields(exported: unknown, file: string): void {
+  if (typeof exported !== "object" || exported === null) return;
+  const lifecycle = (exported as { lifecycle?: unknown }).lifecycle;
+  if (lifecycle === undefined) return;
+  for (const issue of unknownLifecycleFields(lifecycle)) {
+    emitExtensionLoadWarning({
+      kind: "extension",
+      file,
+      error: issue.message,
+      category: "LifecycleUnknownField",
+    });
+  }
 }
 
 /**
@@ -1396,10 +1412,14 @@ export const modelKindAdapter: KindAdapter = {
   register(
     _typeNormalized: string,
     validated: Record<string, unknown>,
-    _module: Record<string, unknown>,
+    module: Record<string, unknown>,
     context: RegistrationContext,
   ): void {
     const userModel = validated as z.infer<typeof UserModelSchema>;
+    warnUnknownLifecycleFields(
+      primaryExport(module, modelKindAdapter),
+      context.absolutePath,
+    );
     const modelDef = convertToModelDefinition(userModel);
     const assets = resolveExtensionAssets(
       context.absolutePath,
@@ -1444,10 +1464,14 @@ export const modelKindAdapter: KindAdapter = {
   promoteFromLazy(
     _typeNormalized: string,
     validated: Record<string, unknown>,
-    _module: Record<string, unknown>,
+    module: Record<string, unknown>,
     context: RegistrationContext,
   ): void {
     const userModel = validated as z.infer<typeof UserModelSchema>;
+    warnUnknownLifecycleFields(
+      primaryExport(module, modelKindAdapter),
+      context.absolutePath,
+    );
     const modelDef = convertToModelDefinition(userModel);
     const assets = resolveExtensionAssets(
       context.absolutePath,
@@ -1491,6 +1515,7 @@ export const modelKindAdapter: KindAdapter = {
     }
 
     const parsedExt = parsed.data;
+    warnUnknownLifecycleFields(exported, contributor.sourcePath);
     if (parsedExt.select !== undefined && parsedExt.lifecycle === undefined) {
       result.failed.push({
         file,

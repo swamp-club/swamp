@@ -1170,3 +1170,50 @@ Deno.test("doctorExtensions: lifecycle types are loaded before findings are read
   const report = await completedReport(deps);
   assertEquals(report.lifecycleFindings?.map((f) => f.type), ["@x/lazy"]);
 });
+
+Deno.test(
+  "doctorExtensions: an unknown_field warning raised while lifecycle types load joins the report, and no other warning does",
+  async () => {
+    resetExtensionLoadWarnings();
+    try {
+      const { deps } = buildDeps();
+      deps.resetWarnings = resetExtensionLoadWarnings;
+      deps.getWarnings = () => toDoctorWarnings(getExtensionLoadWarnings());
+      deps.loadLifecycleTypes = () => {
+        emitExtensionLoadWarning(
+          {
+            kind: "extension",
+            file: "/repo/extensions/models/typo.ts",
+            error: 'Lifecycle field "transitions.go.require" is unknown',
+            category: "LifecycleUnknownField",
+          },
+          { quiet: true },
+        );
+        emitExtensionLoadWarning(
+          {
+            kind: "extension",
+            file: "/repo/extensions/models/other.ts",
+            error: "a collision raised late",
+            category: "MemberCollision",
+          },
+          { quiet: true },
+        );
+        return Promise.resolve();
+      };
+
+      const events = await collect(doctorExtensions(deps));
+      const completed = events.find((e) => e.kind === "completed");
+      if (completed?.kind !== "completed") {
+        throw new Error("expected completed event");
+      }
+      assertEquals(completed.report.warnings, [{
+        sourcePath: "/repo/extensions/models/typo.ts",
+        category: "LifecycleUnknownField",
+        message: 'Lifecycle field "transitions.go.require" is unknown',
+      }]);
+      assertEquals(completed.report.overallStatus, "pass");
+    } finally {
+      resetExtensionLoadWarnings();
+    }
+  },
+);

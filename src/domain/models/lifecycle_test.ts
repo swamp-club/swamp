@@ -32,6 +32,7 @@ import {
   lifecycleSetCommand,
   lifecycleView,
   resolveLifecycle,
+  unknownLifecycleFields,
   unreadableRecordRefusal,
   validateLifecycle,
 } from "./lifecycle.ts";
@@ -184,6 +185,89 @@ Deno.test("validateLifecycle: reports every issue at once", () => {
 
 Deno.test("LifecycleDefinitionSchema: parses a valid block", () => {
   assertEquals(LifecycleDefinitionSchema.safeParse(change()).success, true);
+});
+
+function withTimersAndTriggers(): Record<string, unknown> {
+  return {
+    ...change(),
+    timers: [{ in: "in_review", after: "72h", run: "reject" }],
+    triggers: [{ on: { schedule: "0 * * * *" }, run: "touch" }],
+  };
+}
+
+function unknownPaths(raw: unknown): string[] {
+  return unknownLifecycleFields(raw).map((issue) => {
+    assertEquals(issue.code, "unknown_field");
+    return /^Lifecycle field "(.+?)"/.exec(issue.message)?.[1] ?? "";
+  });
+}
+
+Deno.test("unknownLifecycleFields: a lifecycle with only known keys has none", () => {
+  assertEquals(unknownLifecycleFields(withTimersAndTriggers()), []);
+});
+
+Deno.test("unknownLifecycleFields: names an unknown key at each of the four levels by its path", () => {
+  const base = withTimersAndTriggers();
+  const cases: Array<[Record<string, unknown>, string]> = [
+    [{ ...base, limits: 3 }, "limits"],
+    [{
+      ...base,
+      transitions: {
+        ...change().transitions,
+        approve: { from: ["in_review"], to: "approved", require: "x" },
+      },
+    }, "transitions.approve.require"],
+    [{
+      ...base,
+      timers: [{ in: "in_review", after: "72h", run: "reject", every: "1h" }],
+    }, "timers.0.every"],
+    [{
+      ...base,
+      triggers: [{ on: { schedule: "0 * * * *" }, run: "touch", signal: {} }],
+    }, "triggers.0.signal"],
+  ];
+  for (const [raw, path] of cases) {
+    assertEquals(unknownPaths(raw), [path]);
+    assertEquals(LifecycleDefinitionSchema.safeParse(raw).success, true);
+  }
+});
+
+Deno.test("unknownLifecycleFields: reports every unknown key at once", () => {
+  const raw = {
+    ...withTimersAndTriggers(),
+    extra: true,
+    transitions: {
+      ...change().transitions,
+      submit: { from: ["draft"], to: "in_review", limit: {}, requires: {} },
+    },
+  };
+  assertEquals(
+    unknownPaths(raw).sort(),
+    ["extra", "transitions.submit.limit", "transitions.submit.requires"],
+  );
+});
+
+Deno.test("unknownLifecycleFields: the parse drops an unknown key and refuses nothing", () => {
+  const raw = {
+    ...withTimersAndTriggers(),
+    transitions: {
+      ...change().transitions,
+      approve: { from: ["in_review"], to: "approved", require: "x" },
+    },
+  };
+  const parsed = LifecycleDefinitionSchema.safeParse(raw);
+  const clean = LifecycleDefinitionSchema.safeParse(withTimersAndTriggers());
+  assertEquals(parsed.success, true);
+  assertEquals(parsed.data, clean.data);
+});
+
+Deno.test("unknownLifecycleFields: an extra key on a trigger's on stays refused by the parse", () => {
+  const raw = {
+    ...change(),
+    triggers: [{ on: { schedule: "0 * * * *", when: "x" }, run: "touch" }],
+  };
+  assertEquals(unknownPaths(raw), ["triggers.0.on.when"]);
+  assertEquals(LifecycleDefinitionSchema.safeParse(raw).success, false);
 });
 
 Deno.test("LifecycleDefinitionSchema: refuses a from that is neither star nor a list", () => {

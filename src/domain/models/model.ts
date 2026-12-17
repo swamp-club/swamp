@@ -40,6 +40,7 @@ import {
   type LifecycleDefinition,
   LifecycleDefinitionSchema,
   type LifecycleSelect,
+  unknownLifecycleFields,
   validateLifecycle,
 } from "./lifecycle.ts";
 import { UserError } from "../errors.ts";
@@ -773,6 +774,10 @@ function assertLifecycleDeclarable(model: ModelDefinition): ModelDefinition {
         problems.join("\n"),
       LIFECYCLE_ERROR_CODES.lifecycleInvalid,
     );
+  }
+  // unparsed only when built in code; the loader parsed an extension's
+  for (const issue of unknownLifecycleFields(model.lifecycle)) {
+    registryLogger.warn`Behavior type ${key}: ${issue.message}`;
   }
   const lifecycle = parsed.data;
   const issues = validateLifecycle(lifecycle, {

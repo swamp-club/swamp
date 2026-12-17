@@ -6,7 +6,8 @@ last-verified: 2026-12-16 @ 26b3097a
 
 # Lifecycle rules and events
 
-Proposed. This document extends [lifecycles](./lifecycles.md) and
+Proposed; slice 0a (`unknown_field` as a warning) has landed. This document
+extends [lifecycles](./lifecycles.md) and
 [lifecycle timers and triggers](./lifecycle-timers-triggers.md) so a lifecycle
 can run a long process on its own: an item that moves through states over
 hours or days, with people deciding some steps and swamp doing the rest.

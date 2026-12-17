@@ -406,6 +406,13 @@ export async function* doctorExtensions(
 
   if (!deps.abortSignal.aborted) await deps.loadLifecycleTypes?.();
   const findings = deps.getLifecycleFindings?.() ?? [];
+  // lifecycle types load late; only their unknown_field warnings join here
+  const seen = new Set(warnings.map((w) => `${w.sourcePath}\0${w.message}`));
+  for (const w of deps.getWarnings?.() ?? []) {
+    if (w.category !== "LifecycleUnknownField") continue;
+    if (seen.has(`${w.sourcePath}\0${w.message}`)) continue;
+    warnings.push(w);
+  }
 
   const results: DoctorRegistryResult[] = DOCTOR_REGISTRY_ORDER.map((name) => ({
     registry: name,
