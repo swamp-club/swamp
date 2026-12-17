@@ -27,6 +27,7 @@ import {
   type AuditStatus,
   auditStatus,
   classifyAuditError,
+  mergeAuditHistory,
 } from "./audit_state.ts";
 import { randomId } from "../../../client/random_id.ts";
 
@@ -107,7 +108,9 @@ export function useAuditStream(): AuditStream {
           total?: number;
         }>("audit.query", { limit: maxEvents, newest: true });
         if (!cancelled) {
-          setEvents(result.events ?? []);
+          setEvents((shown) =>
+            mergeAuditHistory(result.events ?? [], shown, maxEvents)
+          );
         }
       } catch (err) {
         // The live subscription reports a missing audit log; a refusal

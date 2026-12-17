@@ -380,6 +380,8 @@ Deno.test("AuditQueryService.query: newest returns the newest events when the wi
   ]);
 
   const result = await new AuditQueryService(store).query({
+    since: `${yesterday}T00:00:00.000Z`,
+    until: `${today}T23:59:59.999Z`,
     limit: 1000,
     newest: true,
   });
@@ -400,6 +402,8 @@ Deno.test("AuditQueryService.query: newest stops before an older day once the ne
   ]);
 
   const result = await new AuditQueryService(store).query({
+    since: `${yesterday}T00:00:00.000Z`,
+    until: `${today}T23:59:59.999Z`,
     limit: 10,
     newest: true,
   });
@@ -415,6 +419,7 @@ Deno.test("AuditQueryService.query: newest applies until before the load cap", a
   const { store } = rawDayStore([{ date: today, count: 60_000, files: 6 }]);
 
   const result = await new AuditQueryService(store).query({
+    since: `${today}T00:00:00.000Z`,
     until: new Date(Date.parse(`${today}T00:00:00.000Z`) + 4_999)
       .toISOString(),
     limit: 10,

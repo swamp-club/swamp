@@ -79,3 +79,23 @@ export function auditStatus(input: {
 export function auditEnabled(status: AuditStatus): boolean {
   return status !== "disabled";
 }
+
+/**
+ * The history reply joined with what the live feed already showed: the store
+ * writes in batches, so events delivered live may not be in the reply yet.
+ */
+export function mergeAuditHistory<E extends { id: string; timestamp: string }>(
+  history: readonly E[],
+  shown: readonly E[],
+  maxEvents: number,
+): E[] {
+  const seen = new Set<string>();
+  const merged: E[] = [];
+  for (const event of [...history, ...shown]) {
+    if (seen.has(event.id)) continue;
+    seen.add(event.id);
+    merged.push(event);
+  }
+  merged.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  return merged.slice(-maxEvents);
+}
