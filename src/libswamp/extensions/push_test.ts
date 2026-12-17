@@ -4680,8 +4680,23 @@ function fieldsReader(
 
 Deno.test("extensionPushPrepare: a missing minSwampVersion is filled from the lifecycle fields used, in the archive and the manifest the registry gets", async () => {
   await withLifecycleModel(undefined, async (input) => {
+    // the renderers report it; a log line here would show it twice
+    const logged: string[] = [];
+    const record = (...args: unknown[]) => {
+      logged.push(JSON.stringify(args));
+    };
+    const quietCtx = createLibSwampContext({
+      logger: {
+        debug: () => {},
+        info: record,
+        warn: record,
+        error: record,
+        trace: () => {},
+        fatal: record,
+      } as unknown as Logger,
+    });
     const result = await extensionPushPrepare(
-      ctx,
+      quietCtx,
       makePrepareDeps({
         lifecycleFieldReleases: FIELD_RELEASES,
         lifecycleFieldsOf: fieldsReader([
@@ -4701,6 +4716,7 @@ Deno.test("extensionPushPrepare: a missing minSwampVersion is filled from the li
       LIMIT_RELEASE,
     );
     assertEquals(input.manifest.minSwampVersion, undefined);
+    assertEquals(logged.filter((l) => l.includes("minSwampVersion")), []);
   });
 });
 

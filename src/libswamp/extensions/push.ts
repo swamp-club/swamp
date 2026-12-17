@@ -3354,7 +3354,6 @@ async function bundleAndArchive(
     bundles,
     deps,
     failGate,
-    ctx,
   );
   const archiveBytes = await createArchive(
     filled === undefined ? input : {
@@ -3401,7 +3400,6 @@ async function lifecycleMinSwampVersion(
   bundles: ReadonlyMap<string, string>,
   deps: ExtensionPushPrepareDeps,
   failGate: (gate: LocalGate, error: SwampError) => void,
-  ctx: LibSwampContext,
 ): Promise<RequiredSwampVersion | undefined> {
   const releases = lifecycleFieldReleasesOf(deps);
   if (
@@ -3444,10 +3442,7 @@ async function lifecycleMinSwampVersion(
     );
     return undefined;
   }
-  if (decision.kind !== "filled") return undefined;
-  ctx.logger
-    .info`Set minSwampVersion to ${decision.required.version}, the release that added lifecycle field ${decision.required.field}`;
-  return decision.required;
+  return decision.kind === "filled" ? decision.required : undefined;
 }
 
 async function bundleEntryPoints(

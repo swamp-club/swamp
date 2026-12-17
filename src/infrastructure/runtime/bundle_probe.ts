@@ -96,7 +96,7 @@ async function adapterFor(kind: LoaderKind): Promise<KindAdapter> {
   }
 }
 
-function lifecycleFieldsOf(
+function lifecycleFieldsIfAsked(
   request: BundleProbeRequest,
   exported: unknown,
 ): { lifecycleFields?: string[] } {
@@ -154,7 +154,7 @@ export async function probeModule(
         typeNormalized: adapter.normalizeType(parsed.data),
         version: String(parsed.data.version ?? ""),
         description: String(parsed.data.description ?? ""),
-        ...lifecycleFieldsOf(request, primary),
+        ...lifecycleFieldsIfAsked(request, primary),
       };
     }
 
@@ -169,7 +169,7 @@ export async function probeModule(
       return {
         tag: "secondary",
         typeNormalized: adapter.normalizeType(parsed.data),
-        ...lifecycleFieldsOf(request, secondary),
+        ...lifecycleFieldsIfAsked(request, secondary),
       };
     }
 

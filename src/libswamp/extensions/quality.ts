@@ -297,7 +297,7 @@ export async function* extensionQuality(
       const scoreDeps = deps.makeScoreDeps();
       const score = await scoreExtensionTarball(
         archiveBytes,
-        input.prepareInput.manifest,
+        prepared.manifest,
         scoreDeps,
         {
           dependencyTrustBlockerCount: dependencyTrustBlockerCount(
