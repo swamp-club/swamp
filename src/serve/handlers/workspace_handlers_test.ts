@@ -21,6 +21,7 @@ import { assert, assertEquals } from "@std/assert";
 import { waitFor } from "@swamp-club/swamp-testing";
 import { join } from "@std/path";
 import type { Action } from "../../domain/access/action.ts";
+import type { ResourceKind } from "../../domain/access/resource_selector.ts";
 import type { Principal } from "../../domain/access/principal.ts";
 import { GrantBasedAccessDecisionService } from "../../domain/access/grant_based_access_decision_service.ts";
 import { PolicySnapshot } from "../../domain/access/policy_snapshot.ts";
@@ -291,6 +292,7 @@ Deno.test("handleWorkspaceList: a direct client lists every workspace, and an in
 function grantedCtx(
   base: ConnectionContext,
   actions: Action[],
+  kind: ResourceKind = "workspace",
 ): ConnectionContext {
   return {
     ...base,
@@ -302,7 +304,7 @@ function grantedCtx(
             subject: { kind: "user", name: "alice" },
             effect: "allow",
             actions,
-            resource: { kind: "workspace", pattern: "data-*" },
+            resource: { kind, pattern: "data-*" },
             state: "active",
             source: "method",
             createdBy: { kind: "user", id: "admin" },
@@ -636,7 +638,7 @@ function auditedCtx(
 
 const ALICE: Principal = { kind: "user", id: "alice" };
 
-Deno.test("handleWorkspaceLog: only a console root answers, and only for admin on workspace:<name>", async () => {
+Deno.test("handleWorkspaceLog: only a console root answers, and only for read on workspace-log:<name>, which no workspace grant stands in for", async () => {
   await using plain = await folder();
   const socket = createMockSocket();
   const signal = new AbortController().signal;
@@ -652,11 +654,16 @@ Deno.test("handleWorkspaceLog: only a console root answers, and only for admin o
 
   await using f = await folder({ console: true });
   await loggedWorkspace(f);
-  for (const others of [["read", "write"], []] as Action[][]) {
+  const others: [Action[], ResourceKind][] = [
+    [["read", "write", "admin"], "workspace"],
+    [["write", "admin"], "workspace-log"],
+    [[], "workspace-log"],
+  ];
+  for (const [actions, kind] of others) {
     const refused = createMockSocket();
     await handleWorkspaceLog(
       refused,
-      grantedCtx(f.ctx("oauth"), others),
+      grantedCtx(f.ctx("oauth"), actions, kind),
       "r",
       { name: "data-y" },
       ALICE,
@@ -667,7 +674,7 @@ Deno.test("handleWorkspaceLog: only a console root answers, and only for admin o
   const admitted = createMockSocket();
   await handleWorkspaceLog(
     admitted,
-    grantedCtx(f.ctx("oauth"), ["admin"]),
+    grantedCtx(f.ctx("oauth"), ["read"], "workspace-log"),
     "r",
     { name: "data-y", lines: 1 },
     ALICE,
@@ -795,7 +802,10 @@ Deno.test("handleWorkspaceLog: a follow re-decides access each poll without audi
   await using f = await folder({ console: true });
   const { log } = await loggedWorkspace(f);
   const events: AuditEvent[] = [];
-  const ctx = auditedCtx(grantedCtx(f.ctx("oauth"), ["admin"]), events);
+  const ctx = auditedCtx(
+    grantedCtx(f.ctx("oauth"), ["read"], "workspace-log"),
+    events,
+  );
   const socket = createMockSocket();
   const follow = await handleWorkspaceLog(
     socket,
@@ -812,7 +822,7 @@ Deno.test("handleWorkspaceLog: a follow re-decides access each poll without audi
   await waitFor(() => socket.sent.length >= 2, "a line is sent while allowed");
   assertEquals(events, []);
   (ctx as { policySnapshotLoader: unknown }).policySnapshotLoader =
-    grantedCtx(f.ctx("oauth"), ["read"]).policySnapshotLoader;
+    grantedCtx(f.ctx("oauth"), ["admin"]).policySnapshotLoader;
   await running;
   const last = frames(socket).at(-1) as Frame & {
     error?: { details?: { reason?: string } };

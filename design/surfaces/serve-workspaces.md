@@ -984,6 +984,7 @@ delete refuses it and only the root's admins may suspend or resume it.
 | `workspace.suspend` | Stops its serve and keeps everything; `resume` starts it again                                 | `admin` on `workspace:<name>`    |
 | `workspace.delete`  | Stops its serve and removes its folder and its registry entry; refuses the operator's own      | `admin` on `workspace:<name>`    |
 | `workspace.sign-in` | A single-use code the named workspace redeems for a token of its own (see [Sign-in](#sign-in)) | any person signed in to the root |
+| `workspace.log`     | The last lines of a workspace's log, with an optional follow. Only a console root answers ([host console](./host-console.md#reading-a-workspaces-log)) | `read` on `workspace-log:<name>` |
 | `host.get`          | The host record: address, version, how it was started, state, whether it is live and its uptime. Only a console root answers ([host console](./host-console.md#server-side-additions)) | any authenticated principal      |
 
 `workspace` is a resource kind in grants, with a pattern that is a workspace

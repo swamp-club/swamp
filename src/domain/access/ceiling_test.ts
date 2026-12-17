@@ -93,8 +93,8 @@ Deno.test("Ceiling.parse: refuses write, tag and admin", () => {
   }
 });
 
-Deno.test("Ceiling.parse: refuses vault and access resources", () => {
-  for (const resource of ["vault:*", "access:*"]) {
+Deno.test("Ceiling.parse: refuses vault, access and workspace-log resources", () => {
+  for (const resource of ["vault:*", "access:*", "workspace-log:*"]) {
     assertThrows(
       () => ceiling({ actions: ["read"], resource }),
       Error,

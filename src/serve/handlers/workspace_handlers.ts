@@ -18,7 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { Action } from "../../domain/access/action.ts";
-import { workspaceAccessResource } from "../../domain/access/access_resources.ts";
+import type { AccessResource } from "../../domain/access/access_decision_service.ts";
+import {
+  workspaceAccessResource,
+  workspaceLogAccessResource,
+} from "../../domain/access/access_resources.ts";
 import { isIntegrationClient } from "../../domain/access/client.ts";
 import {
   type Principal,
@@ -96,15 +100,22 @@ type ServiceEvent<D> =
   | { kind: "error"; error: SwampError };
 
 /**
- * a request naming a workspace needs its action on workspace:<name>, which the
- * root's admins pass with no workspace grant; list needs nothing
+ * a request naming a workspace needs its action on workspace:<name>, or on the
+ * resource it names, which the root's admins pass with no grant; list needs
+ * nothing
  */
 function admitted(
   socket: WebSocket,
   requestId: string,
   principal: Principal | null,
   ctx: ConnectionContext,
-  need: { readonly action: Action; readonly name: string } | "list",
+  need:
+    | {
+      readonly action: Action;
+      readonly name: string;
+      readonly resource?: AccessResource;
+    }
+    | "list",
 ): HostRootWorkspaces | undefined {
   if (
     need !== "list" &&
@@ -113,7 +124,7 @@ function admitted(
       requestId,
       principal,
       need.action,
-      workspaceAccessResource(need.name),
+      need.resource ?? workspaceAccessResource(need.name),
       ctx,
     ).allowed
   ) return undefined;
@@ -490,8 +501,9 @@ export async function handleWorkspaceLog(
   options: { readonly pollMs?: number } = {},
 ): Promise<WorkspaceLogFollowRun | undefined> {
   const root = admitted(socket, requestId, principal, ctx, {
-    action: "admin",
+    action: "read",
     name: payload.name,
+    resource: workspaceLogAccessResource(payload.name),
   });
   if (root === undefined) return undefined;
   if (!root.console) {
@@ -567,7 +579,7 @@ async function followLog(
   options: { readonly pollMs: number },
 ): Promise<void> {
   const name = read.data.name;
-  const resource = workspaceAccessResource(name);
+  const resource = workspaceLogAccessResource(name);
   const end = (reason: WorkspaceLogFollowEndReason, message: string) =>
     sendError(socket, requestId, LOG_FOLLOW_ENDED_CODE, message, { reason });
   let follow: HostedWorkspaceLogFollow;
@@ -588,13 +600,13 @@ async function followLog(
       return;
     }
     // grants are decided per request, so a follow decides again before each send
-    if (!wouldAuthorize(socket, principal, "admin", resource, ctx)) {
+    if (!wouldAuthorize(socket, principal, "read", resource, ctx)) {
       auditDenial(
         socket,
         ctx,
         requestId,
         principal,
-        "admin",
+        "read",
         resource,
         LOG_FOLLOW_ENDED_CODE,
       );

@@ -101,7 +101,7 @@ its view, so the sidebar never links to one that is not built:
    the effect with a deny marked, and any condition or methods. The view lists
    grants and does not work out who is finally allowed. It is read-only
    ([open question 2](#open-questions)) and gives the `swamp access grant`
-   commands to copy.
+   commands to copy. It does not list `workspace-log` grants.
 4. **Host**, at `/dashboard/host`. The host record from `host.get`, the root's
    health from its health stream and version from `server.version`, and the CLI
    commands that manage the host: `swamp serve host status` and `stop`, and
@@ -235,7 +235,7 @@ learned for that subject from its access lists, OAuth logins or server tokens,
 or null when it has none; the panel then shows the subject.
 
 No host path, folder or raw stderr reaches the page except through the log. The
-log has its own permission: `admin` on `workspace:<name>`
+log has its own permission: `read` on `workspace-log:<name>`
 ([Reading a workspace's log](#reading-a-workspaces-log)).
 
 ## Server-side additions
@@ -295,9 +295,12 @@ All are small and additive. None of them touch an ungated host.
 `workspace.log` returns the last lines of `logs/workspaces/<name>.log`
 ([Logs](./serve-via-host.md#logs)), with an optional follow over the socket.
 Only a root started with `--host-console` answers it; any other serve refuses
-it with `not_a_host_root`. It needs `admin` on `workspace:<name>`, which the
-root's admins pass with no workspace grant, and each request is audited once
-its first reply is sent (`handleWorkspaceLog` in
+it with `not_a_host_root`. It needs `read` on `workspace-log:<name>`, a kind of
+its own, so no `workspace` grant reaches a log; the root's admins pass with no
+grant, and a deny on `workspace-log:<pattern>` refuses them too. A ceiling cannot
+name `workspace-log`, so a caller through an integration or a delegation never
+reads a log. Each request is
+audited on `workspace-log:<name>` once its first reply is sent (`handleWorkspaceLog` in
 `src/serve/handlers/workspace_handlers.ts`, `hostedWorkspaceLog` in
 `src/libswamp/hosted_workspace/log.ts`).
 
@@ -331,14 +334,14 @@ With `follow`, later replies carry the lines written since, from exactly where
 the tail stopped; on them `truncated` only says a message was cut. A follow
 sends nothing while no owner file names the workspace's folder. Lines the
 log rolls away between two reads are lost. The follow reads every second. Before each send it decides
-`admin` on `workspace:<name>` again, unaudited, and reads the wanted file and
+`read` on `workspace-log:<name>` again, unaudited, and reads the wanted file and
 the `.owner` file; every 5 s it also reads which folder the name is registered
 with, since a live serve keeps its folder when the registry moves its name. It
 ends with `log_follow_ended` and a `reason` in its details:
 
 | Reason          | When                                                               |
 | --------------- | ------------------------------------------------------------------ |
-| `access`        | The caller no longer holds `admin`; this one denial is audited     |
+| `access`        | The caller no longer holds `read`; this one denial is audited      |
 | `deleted`       | The workspace is being deleted or left the registry                |
 | `owner_changed` | The name now serves another folder                                 |
 | `session_ended` | The server token that opened the connection has expired            |

@@ -222,6 +222,10 @@ export function workspaceAccessResource(name: string): AccessResource {
   return { kind: "workspace", name, fields: { name } };
 }
 
+export function workspaceLogAccessResource(name: string): AccessResource {
+  return { kind: "workspace-log", name, fields: { name } };
+}
+
 export function tagsChanged(
   before: Readonly<Record<string, string>> | undefined,
   after: Readonly<Record<string, string>> | undefined,

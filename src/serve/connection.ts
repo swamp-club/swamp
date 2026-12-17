@@ -4210,7 +4210,7 @@ export function handleMessage(
         ).then((next) => {
           follow = next;
         }),
-        auditOpts("admin", "workspace", request.payload.name),
+        auditOpts("admin", "workspace-log", request.payload.name),
       ).then(async () => {
         if (follow === undefined) return;
         try {

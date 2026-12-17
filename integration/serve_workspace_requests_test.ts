@@ -1329,7 +1329,10 @@ Deno.test("serve workspace requests: workspace.log is audited once its tail is s
       connection.frames(cancelled).some((frame) => frame.type === "error"),
       false,
     );
-    assertEquals(logAudit(cancelled).map((e) => e.outcome), ["success"]);
+    assertEquals(
+      logAudit(cancelled).map((e) => [e.outcome, e.resourceKind]),
+      [["success", "workspace-log"]],
+    );
 
     const reused = crypto.randomUUID();
     const ending = connection.send({
