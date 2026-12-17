@@ -2502,6 +2502,15 @@ acceptable on its own (see Declared acceptances):
   documentation fails the factor and cannot be accepted), since the registry
   runs the same check on archives it did not author. An unaccepted finding
   loses the `secret-safe-docs` point (swamp-club#3757)
+- `unscoped-data-query` (`src/domain/extensions/unscoped_data_queries.ts`,
+  appended in `runQualityFindings`): a `queryData` call whose first argument is
+  a string or template literal picking records by `modelType` and `name` (`==`
+  or `in`) with no `specName`, which reads another spec's records once a second
+  spec of the type writes the same data name. Every non-test code module outside
+  the `*bundles/` directories is parsed; a predicate built at runtime is not
+  read. Same caps as `secret-unsafe-docs` (1 MiB, 10,000 files; unscanned source
+  is one `(extension)` finding). It warns, moves no score and is advisory in
+  push, so it never asks to continue (swamp-club#5979)
 
 ### Binaries
 
