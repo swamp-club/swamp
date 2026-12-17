@@ -323,7 +323,7 @@ whatever the caller asks:
   the log and its previous file and sends at most 512 Ki characters of
   messages (`WORKSPACE_LOG_LIMITS` in `src/serve/host/workspace_log_reader.ts`),
   since a line can run to 1 MiB; a follow reply carries what one read takes,
-  at most 1 MiB. `truncated` says a limit cut a message or left out lines asked
+  about 1 MiB. `truncated` says a limit cut a message or left out lines asked
   for.
 - No reply names a host path.
 

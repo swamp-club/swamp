@@ -281,5 +281,8 @@ export async function readWorkspaceLogOwner(
     throw error;
   }
   const folder = await readOwner(path);
-  return folder === null ? { kind: "absent" } : { kind: "found", folder };
+  // the host's write empties the file before it fills it
+  return folder === null || folder === ""
+    ? { kind: "absent" }
+    : { kind: "found", folder };
 }

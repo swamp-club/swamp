@@ -26,7 +26,7 @@ import {
 export interface WorkspaceLogTail {
   /** oldest first */
   readonly lines: WorkspaceLogLine[];
-  /** lines among those read that were not the host's JSON */
+  /** non-JSON lines met while filling the reply */
   readonly skipped: number;
   /** fewer lines than asked were read for the scan limit, or a message or older lines were cut for the reply's */
   readonly truncated: boolean;

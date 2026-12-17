@@ -748,12 +748,12 @@ Deno.test("handleWorkspaceLog: a connection holds a bounded number of follows, a
     assert(follow !== undefined);
     running.push(follow.run());
   }
-  const refused = createMockSocket();
+  const otherConnection = createMockSocket();
   const extra = new AbortController();
   // another connection has places of its own
   assert(
     await handleWorkspaceLog(
-      refused,
+      otherConnection,
       f.ctx(),
       "x",
       { name: "data-y", follow: true },

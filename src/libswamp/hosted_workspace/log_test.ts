@@ -51,7 +51,6 @@ const line = (message: string) => ({
   message,
 });
 
-/** a port over memory: owners by name, and what tail and follow give */
 class FakeLogs implements HostedWorkspaceLogs {
   owners = new Map<string, string>();
   tailOf: HostedWorkspaceLogTail | null = {
@@ -66,7 +65,6 @@ class FakeLogs implements HostedWorkspaceLogs {
   ownerDuringTail: string | undefined;
   batches: HostedWorkspaceLogBatch[] = [];
 
-  /** an owner that is there but not a regular file */
   notAFile = false;
 
   owner(name: string): Promise<HostedWorkspaceLogOwner> {
