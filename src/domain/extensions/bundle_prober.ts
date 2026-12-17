@@ -27,14 +27,8 @@ export type BundleProbeResult =
     readonly typeNormalized: string;
     readonly version: string;
     readonly description: string;
-    /** only when the request asked for them */
-    readonly lifecycleFields?: readonly string[];
   }
-  | {
-    readonly tag: "secondary";
-    readonly typeNormalized: string;
-    readonly lifecycleFields?: readonly string[];
-  }
+  | { readonly tag: "secondary"; readonly typeNormalized: string }
   | { readonly tag: "no-export" }
   | { readonly tag: "validation-failed"; readonly message: string }
   | { readonly tag: "import-failed"; readonly message: string }
@@ -44,8 +38,6 @@ export type BundleProbeResult =
 export interface BundleProbeRequest {
   readonly importUrl: string;
   readonly kind: LoaderKind;
-  /** also report the lifecycle fields the export uses, as level.key */
-  readonly lifecycleFields?: boolean;
 }
 
 /**

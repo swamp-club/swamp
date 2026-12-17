@@ -253,11 +253,6 @@ class LogExtensionQualityRenderer implements ExtensionQualityRenderer {
         if (e.data.licenseWarning) {
           logger.warn`${e.data.licenseWarning.message}`;
         }
-        if (e.data.minSwampVersionFilled) {
-          const { version, field } = e.data.minSwampVersionFilled;
-          logger
-            .info`Push would set minSwampVersion to ${version}: lifecycle field ${field} needs it`;
-        }
         // Blockers print before the rubric so a full grade never reads as
         // ready to push.
         if (gateFailures.length > 0) {
@@ -478,9 +473,6 @@ class JsonExtensionQualityRenderer implements ExtensionQualityRenderer {
               : [],
             gateFailures,
             excludedFromArchive,
-            ...(e.data.minSwampVersionFilled
-              ? { minSwampVersionFilled: e.data.minSwampVersionFilled }
-              : {}),
             warnings: withAcceptance(
               findings.safetyWarnings,
               manifestDir,

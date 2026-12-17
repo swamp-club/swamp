@@ -518,28 +518,12 @@ lifecycle: {
   warning in `doctor extensions`. Nothing new is refused; an extra key inside
   a trigger's `on` was refused already and still is. See
   [lifecycle rules and events](./lifecycle-rules-and-events.md), slice 0.
-- A swamp released before a lifecycle field drops it without a word, so
-  `swamp extension push` makes `minSwampVersion` cover the fields an
-  extension's lifecycles use. `LIFECYCLE_FIELD_RELEASES`
-  (`lifecycle_field_releases.ts`, next to the schema) maps each field added
-  after slice 0 to the release that added it. A field whose release is not
-  pinned yet maps to `THIS_RELEASE`, which push replaces with the running
-  binary's release: never older than the field, possibly newer until a later
-  change pins it. A development build has no release to stamp, so it skips the
-  check entirely and pushes `minSwampVersion` as written. Push loads
-  each model bundle in the isolated bundle prober, as the loader does, and
-  reads the fields its own or attached lifecycle uses. A missing
-  `minSwampVersion` is filled in, in the archive manifest and the registry
-  metadata alike, and push says so; one set too low is refused, naming the
-  field and the release (`swamp extension quality` reports the same). A model
-  bundle that will not load is refused only when its text mentions
-  `lifecycle`. While the table is empty, push loads nothing; its first entry
-  is `transition.limit`.
-- Repo-local extensions have no manifest, so nothing checks their fields
-  against a version: a team sharing one agrees a minimum swamp version. Serve
-  always runs the current binary, so anything serve runs is gated. Binaries
-  released before 2026-12-12 ignore `minSwampVersion` entirely; nothing can
-  change a released binary.
+- Nothing checks the lifecycle fields an extension uses against
+  `minSwampVersion`: `swamp extension push` never sets or refuses it on that
+  account (a push guard that did was removed by the user's decision). A swamp
+  from before a field such as `limit` or `requires` drops it without a word; an
+  author who needs older swamps kept out sets `minSwampVersion` in the manifest
+  as before.
 
 ## Why
 

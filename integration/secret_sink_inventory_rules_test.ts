@@ -435,8 +435,6 @@ const NOT_A_SINK: Record<string, Record<string, string>> = {
       UNEVALUATED_TEMP,
     "src/infrastructure/update/http_update_checker.ts: HttpUpdateChecker":
       UNEVALUATED_TEMP,
-    "src/libswamp/extensions/bundle_lifecycle_fields.ts: readBundleLifecycleFields":
-      UNEVALUATED_TEMP,
     "src/libswamp/extensions/pull.ts: extractArchive": UNEVALUATED_TEMP,
     "src/libswamp/extensions/push.ts: createArchive": UNEVALUATED_TEMP,
     "src/libswamp/extensions/push.ts: indexArchiveTree": UNEVALUATED_TEMP,

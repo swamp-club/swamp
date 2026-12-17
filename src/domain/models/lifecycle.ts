@@ -370,39 +370,6 @@ export function unknownLifecycleFields(raw: unknown): LifecycleIssue[] {
   );
 }
 
-function objectKeys(value: unknown): string[] {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? Object.keys(value)
-    : [];
-}
-
-/** every key a raw lifecycle uses, as level.key, known or not */
-export function lifecycleFieldsUsed(raw: unknown): string[] {
-  const used = new Set(objectKeys(raw).map((key) => `lifecycle.${key}`));
-  const lifecycle = raw as {
-    transitions?: unknown;
-    timers?: unknown;
-    triggers?: unknown;
-  } | null;
-  const transitions = lifecycle?.transitions;
-  for (const name of objectKeys(transitions)) {
-    const transition = (transitions as Record<string, unknown>)[name];
-    for (const key of objectKeys(transition)) used.add(`transition.${key}`);
-  }
-  for (
-    const [level, list] of [
-      ["timer", lifecycle?.timers],
-      ["trigger", lifecycle?.triggers],
-    ] as const
-  ) {
-    if (!Array.isArray(list)) continue;
-    for (const item of list) {
-      for (const key of objectKeys(item)) used.add(`${level}.${key}`);
-    }
-  }
-  return [...used].sort();
-}
-
 function transitionFor(
   lifecycle: LifecycleDefinition,
   method: string,
