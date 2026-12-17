@@ -35,7 +35,9 @@ the work yourself step by step rather than author a swamp workflow.
   quoting. Strings passed as `${value}` render as `"value"` in log output;
   wrapping them in literal quotes (`"${value}"`) doubles the quotes to
   `""value""`. Numbers and other primitives render unquoted, so a bare
-  `${count}` is correct in all cases.
+  `${count}` is correct in all cases. Never interpolate prose: when a phrase or
+  a plural form depends on a condition, choose between two log calls, since an
+  interpolated `""` or `" after it was sent"` prints quoted too.
 
 - Copy between SQLite databases through a second `node:sqlite` connection, not
   `ATTACH DATABASE`: Deno refuses `ATTACH` without full permissions for the

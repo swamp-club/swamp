@@ -1303,10 +1303,13 @@ export class ExtensionCatalogStore {
       this.db.exec("ROLLBACK");
       throw error;
     }
-    logger
-      .info`Removed ${undeclared.length} extension catalog ${
-      undeclared.length === 1 ? "entry" : "entries"
-    } for types named only in strings or comments`;
+    if (undeclared.length === 1) {
+      logger
+        .info`Removed 1 extension catalog entry for types named only in strings or comments`;
+    } else {
+      logger
+        .info`Removed ${undeclared.length} extension catalog entries for types named only in strings or comments`;
+    }
     return undeclared.length;
   }
 

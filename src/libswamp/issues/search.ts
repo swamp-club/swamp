@@ -62,7 +62,11 @@ export async function* issueSearch(
     "swamp.issue.search",
     {},
     (async function* () {
-      ctx.logger.debug`Searching issues${input.q ? ` for ${input.q}` : ""}`;
+      if (input.q) {
+        ctx.logger.debug`Searching issues for ${input.q}`;
+      } else {
+        ctx.logger.debug`Searching issues`;
+      }
 
       const result = await deps.searchIssues(input);
 

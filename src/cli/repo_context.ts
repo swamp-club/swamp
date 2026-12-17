@@ -1395,10 +1395,13 @@ async function adoptManagedConfigOnV3(
       lockfileSource: repoLocalLockfilePath(repoDir, marker),
     });
     if (plan.adoptions.length > 0 || plan.lockfile !== undefined) {
-      logger
-        .info`Committed ${plan.adoptions.length} existing definition(s), workflow(s) and vault config(s)${
-        plan.lockfile !== undefined ? " and the extension lockfile" : ""
-      } into the datastore config tier`;
+      if (plan.lockfile !== undefined) {
+        logger
+          .info`Committed ${plan.adoptions.length} existing definition(s), workflow(s) and vault config(s) and the extension lockfile into the datastore config tier`;
+      } else {
+        logger
+          .info`Committed ${plan.adoptions.length} existing definition(s), workflow(s) and vault config(s) into the datastore config tier`;
+      }
     }
     if (
       (plan.adoptions.length > 0 || plan.lockfile !== undefined) &&
