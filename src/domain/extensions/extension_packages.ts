@@ -246,9 +246,18 @@ export function buildInventory(
 ): ExtensionPackageInventory {
   // complete only when every expected bundle was read and every dependency
   // module in it was read as a package at a known version
-  let completeness: InventoryCompleteness = input.installed
-    ? "complete"
-    : "not-installed";
+  // leftover bundles of an extension gone from disk are not what it contains
+  if (!input.installed) {
+    return {
+      packages: [],
+      otherCode: [],
+      apps: [],
+      completeness: "not-installed",
+      unrecognised: 0,
+      unversioned: [],
+    };
+  }
+  let completeness: InventoryCompleteness = "complete";
   const bundled = new Map<string, ExtensionPackage>();
   const unversioned = new Set<string>();
   const otherCode = new Set<string>();

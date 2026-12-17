@@ -258,17 +258,19 @@ Deno.test("buildInventory: a hoisted package takes its version from the kept rec
   ]);
 });
 
-Deno.test("buildInventory: an extension gone from disk is not installed, never complete", () => {
-  assertEquals(
-    buildInventory({
-      installed: false,
-      bundles: [],
-      directImports: [],
-      record: null,
-      apps: [],
-    }).completeness,
-    "not-installed",
-  );
+Deno.test("buildInventory: an extension gone from disk is not installed and lists nothing from leftover bundles", () => {
+  const inv = buildInventory({
+    installed: false,
+    bundles: [{
+      state: "read",
+      text: bundle(`${NPM_CACHE}/lodash/4.17.21/lodash.js`),
+    }],
+    directImports: [],
+    record: null,
+    apps: [],
+  });
+  assertEquals(inv.completeness, "not-installed");
+  assertEquals(inv.packages, []);
 });
 
 Deno.test("buildInventory: an unrecognised dependency module makes the list partial", () => {

@@ -206,6 +206,8 @@ Deno.test("readInstalledExtensionInventory: an extension removed from disk is no
     await Deno.remove(extensionRoot, { recursive: true });
     const inv = await readInstalledExtensionInventory(repoDir, "@acme/thing");
     assertEquals(inv?.completeness, "not-installed");
+    // its built bundles are still in the cache
+    assertEquals(inv?.packages, []);
   });
 });
 
