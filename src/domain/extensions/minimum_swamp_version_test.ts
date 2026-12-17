@@ -21,7 +21,9 @@ import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import { UserError } from "../errors.ts";
 import {
   checkSwampSupports,
+  decideMinSwampVersion,
   isValidMinimumSwampVersion,
+  requiredSwampVersion,
   SWAMP_TOO_OLD_CODE,
 } from "./minimum_swamp_version.ts";
 
@@ -83,4 +85,51 @@ Deno.test("isValidMinimumSwampVersion: accepts only YYYYMMDD.HHMMSS.PATCH", () =
   ) {
     assertEquals(isValidMinimumSwampVersion(bad), false, bad);
   }
+});
+
+const RELEASES = {
+  "transition.limit": "20261220.000000.0",
+  "transition.requires": "20270110.000000.0",
+  "trigger.signal": "20270201.000000.0",
+};
+
+Deno.test("requiredSwampVersion: the newest release among the fields used, naming its field", () => {
+  assertEquals(
+    requiredSwampVersion(
+      ["transition.from", "transition.requires", "transition.limit"],
+      RELEASES,
+    ),
+    { version: "20270110.000000.0", field: "transition.requires" },
+  );
+});
+
+Deno.test("requiredSwampVersion: no field in the table needs nothing", () => {
+  assertEquals(requiredSwampVersion(["transition.from"], RELEASES), undefined);
+  assertEquals(requiredSwampVersion(["transition.limit"], {}), undefined);
+  assertEquals(requiredSwampVersion(["constructor"], RELEASES), undefined);
+});
+
+Deno.test("decideMinSwampVersion: fills a missing minimum, refuses one too low, keeps one high enough", () => {
+  const required = { version: "20261220.000000.0", field: "transition.limit" };
+  assertEquals(decideMinSwampVersion(undefined, undefined), {
+    kind: "unchanged",
+  });
+  assertEquals(decideMinSwampVersion("20261211.120000.0", undefined), {
+    kind: "unchanged",
+  });
+  assertEquals(decideMinSwampVersion(undefined, required), {
+    kind: "filled",
+    required,
+  });
+  assertEquals(decideMinSwampVersion("20261211.120000.0", required), {
+    kind: "too_low",
+    declared: "20261211.120000.0",
+    required,
+  });
+  assertEquals(decideMinSwampVersion("20261220.000000.0", required), {
+    kind: "unchanged",
+  });
+  assertEquals(decideMinSwampVersion("20270101.000000.0", required), {
+    kind: "unchanged",
+  });
 });

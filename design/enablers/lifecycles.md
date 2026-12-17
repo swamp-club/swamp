@@ -447,6 +447,22 @@ lifecycle: {
   warning in `doctor extensions`. Nothing new is refused; an extra key inside
   a trigger's `on` was refused already and still is. See
   [lifecycle rules and events](./lifecycle-rules-and-events.md), slice 0.
+- A swamp released before a lifecycle field drops it without a word, so
+  `swamp extension push` makes `minSwampVersion` cover the fields an
+  extension's lifecycles use. `LIFECYCLE_FIELD_RELEASES` (next to the schema)
+  maps each field added after slice 0 to the release that added it. Push loads
+  each model bundle in the isolated bundle prober, as the loader does, and
+  reads the fields its own or attached lifecycle uses. A missing
+  `minSwampVersion` is filled in, in the archive manifest and the registry
+  metadata alike, and push says so; one set too low is refused, naming the
+  field and the release (`swamp extension quality` reports the same). A model
+  bundle that will not load is refused only when its text mentions
+  `lifecycle`. While the table is empty, push loads nothing.
+- Repo-local extensions have no manifest, so nothing checks their fields
+  against a version: a team sharing one agrees a minimum swamp version. Serve
+  always runs the current binary, so anything serve runs is gated. Binaries
+  released before 2026-12-12 ignore `minSwampVersion` entirely; nothing can
+  change a released binary.
 
 ## Why
 

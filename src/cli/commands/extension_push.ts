@@ -789,6 +789,10 @@ export const extensionPushCommand = new Command()
         renderer.renderLicenseWarning(prepared.licenseWarning);
       }
 
+      if (prepared.minSwampVersionFilled) {
+        renderer.renderMinSwampVersionFilled(prepared.minSwampVersionFilled);
+      }
+
       if (prepared.dependencyTrustResult.warnings.length > 0) {
         renderer.renderDependencyTrustWarnings(
           prepared.dependencyTrustResult.warnings,

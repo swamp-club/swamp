@@ -264,6 +264,47 @@ async function withQualityFixture(
   }
 }
 
+Deno.test("extensionQuality: a minSwampVersion too low for the lifecycle fields used is a gate failure, and a missing one is reported as filled", async () => {
+  await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
+    const pushPrepareOverrides = {
+      lifecycleFieldReleases: { "transition.limit": "20261220.000000.0" },
+      lifecycleFieldsOf: (bundles: ReadonlyMap<string, string>) =>
+        Promise.resolve(
+          new Map([...bundles.keys()].map((entry) => [entry, [
+            "transition.limit",
+          ]])),
+        ),
+    };
+    const tooLow = completedData(
+      await collect(extensionQuality(
+        ctx,
+        makeQualityDeps(cacheRoot, { pushPrepareOverrides }),
+        makeQualityInput(
+          repoDir,
+          makeManifest({ minSwampVersion: "20261211.120000.0" }),
+        ),
+      )),
+    );
+    assertEquals(tooLow.gateFailures.map((f) => f.gate), [
+      "lifecycle-min-swamp-version",
+    ]);
+    assertStringIncludes(tooLow.gateFailures[0].message, "transition.limit");
+
+    const filled = completedData(
+      await collect(extensionQuality(
+        ctx,
+        makeQualityDeps(cacheRoot, { pushPrepareOverrides }),
+        makeQualityInput(repoDir, makeManifest()),
+      )),
+    );
+    assertEquals(filled.gateFailures, []);
+    assertEquals(filled.minSwampVersionFilled, {
+      version: "20261220.000000.0",
+      field: "transition.limit",
+    });
+  });
+});
+
 Deno.test("extensionQuality: fresh run yields packaging → scoring → completed with the full score envelope", async () => {
   await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
     const manifest = makeManifest({ license: "MIT" });

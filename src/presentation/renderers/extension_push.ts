@@ -52,6 +52,7 @@ import {
 import type { ReviewFinding } from "../../domain/extensions/extension_review_rules.ts";
 import { gatesPush } from "../../domain/extensions/extension_rule_catalog.ts";
 import type { ManifestLicenseWarning } from "@swamp-club/extension-scoring/licensing";
+import type { RequiredSwampVersion } from "../../domain/extensions/minimum_swamp_version.ts";
 import type { CollectiveMismatch } from "../../domain/extensions/extension_collective_validator.ts";
 import type { CompilationError } from "../../libswamp/extensions/push.ts";
 import {
@@ -125,6 +126,7 @@ export interface ExtensionPushRenderer extends Renderer<ExtensionPushEvent> {
   renderDependencyTrustWarnings(warnings: DependencyTrustIssue[]): void;
   /** A declared license that is not valid SPDX: a warning, never a block. */
   renderLicenseWarning(warning: ManifestLicenseWarning): void;
+  renderMinSwampVersionFilled(filled: RequiredSwampVersion): void;
   renderDependencyTrustErrors(errors: DependencyTrustIssue[]): void;
   renderReviewRuleWarnings(warnings: ReviewFinding[]): void;
   renderReviewRuleErrors(errors: ReviewFinding[]): void;
@@ -390,6 +392,11 @@ class LogExtensionPushRenderer implements ExtensionPushRenderer {
 
   renderLicenseWarning(warning: ManifestLicenseWarning): void {
     this.logger.warn`${warning.message}`;
+  }
+
+  renderMinSwampVersionFilled(filled: RequiredSwampVersion): void {
+    this.logger
+      .info`minSwampVersion set to ${filled.version}: lifecycle field ${filled.field} needs it`;
   }
 
   renderDependencyTrustWarnings(warnings: DependencyTrustIssue[]): void {
@@ -680,6 +687,7 @@ export type ExtensionPushJsonStatus =
  */
 class JsonExtensionPushRenderer implements ExtensionPushRenderer {
   private resolved: ExtensionPushResolvedData | undefined;
+  private minSwampVersionFilled: RequiredSwampVersion | undefined;
   private warnings: Record<string, unknown[]> = {};
   private emitted = false;
 
@@ -696,6 +704,9 @@ class JsonExtensionPushRenderer implements ExtensionPushRenderer {
         {
           status,
           ...(this.resolved ? { resolved: this.resolved } : {}),
+          ...(this.minSwampVersionFilled
+            ? { minSwampVersionFilled: this.minSwampVersionFilled }
+            : {}),
           ...(hasWarnings ? { warnings: this.warnings } : {}),
           ...fields,
         },
@@ -732,6 +743,10 @@ class JsonExtensionPushRenderer implements ExtensionPushRenderer {
 
   renderLicenseWarning(warning: ManifestLicenseWarning): void {
     this.warn("license", [warning]);
+  }
+
+  renderMinSwampVersionFilled(filled: RequiredSwampVersion): void {
+    this.minSwampVersionFilled = filled;
   }
 
   renderDependencyTrustWarnings(warnings: DependencyTrustIssue[]): void {

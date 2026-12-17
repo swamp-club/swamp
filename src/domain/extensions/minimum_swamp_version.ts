@@ -52,3 +52,53 @@ export function checkSwampSupports(args: {
     SWAMP_TOO_OLD_CODE,
   );
 }
+
+export interface RequiredSwampVersion {
+  readonly version: string;
+  /** the field, as level.key, whose release is the newest */
+  readonly field: string;
+}
+
+/** undefined when no field used is in the table */
+export function requiredSwampVersion(
+  fields: Iterable<string>,
+  releases: Readonly<Record<string, string>>,
+): RequiredSwampVersion | undefined {
+  let required: RequiredSwampVersion | undefined;
+  for (const field of [...fields].sort()) {
+    if (!Object.hasOwn(releases, field)) continue;
+    const version = releases[field];
+    if (
+      required === undefined ||
+      SwampVersion.create(required.version).isOlderThan(
+        SwampVersion.create(version),
+      )
+    ) {
+      required = { version, field };
+    }
+  }
+  return required;
+}
+
+export type MinSwampVersionDecision =
+  | { readonly kind: "unchanged" }
+  | { readonly kind: "filled"; readonly required: RequiredSwampVersion }
+  | {
+    readonly kind: "too_low";
+    readonly declared: string;
+    readonly required: RequiredSwampVersion;
+  };
+
+/** an author's minimum is never raised quietly: too low is refused */
+export function decideMinSwampVersion(
+  declared: string | undefined,
+  required: RequiredSwampVersion | undefined,
+): MinSwampVersionDecision {
+  if (required === undefined) return { kind: "unchanged" };
+  if (declared === undefined) return { kind: "filled", required };
+  return SwampVersion.create(declared).isOlderThan(
+      SwampVersion.create(required.version),
+    )
+    ? { kind: "too_low", declared, required }
+    : { kind: "unchanged" };
+}
