@@ -22,10 +22,16 @@ import fc from "fast-check";
 import type { HostVerdict } from "./attached_start.ts";
 import { DETACHED_START_WAIT_MS, launchWaitVerdict } from "./detached_host.ts";
 
-const arbHost: fc.Arbitrary<Exclude<HostVerdict, { kind: "probe-lock" }>> = fc
+const arbHost: fc.Arbitrary<
+  Exclude<HostVerdict, { kind: "probe-lock" | "restart" }>
+> = fc
   .oneof(
     fc.constant({ kind: "start" } as const),
-    fc.constantFrom("starting" as const, "no-record-yet" as const).map((
+    fc.constantFrom(
+      "starting" as const,
+      "no-record-yet" as const,
+      "restarting" as const,
+    ).map((
       why,
     ) => ({ kind: "wait", why }) as const),
     fc.constantFrom(

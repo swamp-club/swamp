@@ -77,6 +77,15 @@ and keep v2 until they've checked v3.
   each lost object). Restore those to the bucket, then rehearse again; the
   doctor repair keeps them, and with nothing else to repair reports
   `v2_index_damage_restore_needed`.
+- `--salvage` with `doctor datastores --repair` keeps such a version's surviving
+  files instead of dropping them: each goes to `.swamp/salvaged-v2-data/<run>/`
+  with a `manifest.json` (metadata `unknown`), its number is held, then it is
+  removed from v2. It never moves `latest`; a name whose marker names the
+  version is left alone.
+- A version whose `metadata.yaml` names another name or version than its path
+  refuses as `metadata_name_mismatch`, naming both and any path it collides
+  with. Fix the directory name or the `name:`/`version:` field, then rehearse
+  again.
 - Objects the index does not list are orphans: reported in `damage.json`, left
   in v2, never refused.
 
@@ -94,6 +103,11 @@ and keep v2 until they've checked v3.
   `--discard-v3-commits`; those commits stay in v3.
 - A bucket or extension cutover needs macOS or Linux (Litestream); on Windows it
   refuses before freezing. Revert works everywhere.
+- Its first v3 image may take up to `--timeout <seconds>` (max 21600) to upload;
+  without it the datastore's `syncTimeoutMs`, then
+  `SWAMP_DATASTORE_SYNC_TIMEOUT_MS`, then 300s. A timeout reopens v2; a run
+  whose seed installed a copy that never published cannot seed again: cut over
+  with a new `--run`, a new `--to` prefix and a longer `--timeout`.
 - A bridged extension (no `replicaTarget()`) whose lock lacks `retain()` is
   refused before anything is locked; S3 and GCS only warn.
 

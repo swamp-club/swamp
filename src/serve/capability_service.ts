@@ -74,6 +74,7 @@ import {
   ResolveSecretParamsSchema,
   shipsReferencesOnly,
 } from "../domain/remote/protocol.ts";
+import { MAX_CAPABILITY_PREDICATE_LENGTH } from "../domain/data/data_query_service.ts";
 import {
   type RpcChannel,
   RpcError,
@@ -103,8 +104,6 @@ function inVaultScope<T>(
 }
 
 const SLOW_HANDLER_WARN_MS = 5_000;
-
-const MAX_CAPABILITY_PREDICATE_LENGTH = 4096;
 
 /** records or outputs serve holds per worker list read at a time */
 export const WORKER_READ_PAGE_SIZE = 1000;

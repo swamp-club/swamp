@@ -81,11 +81,37 @@ Deno.test("timerFireOutcome: every event kind and code maps to ran, failed, skip
       kind: "skipped",
       reason: "remote_unsupported",
     }],
+    ["a false condition", [errorEvent("requires_not_met")], {
+      kind: "skipped",
+      reason: "requires_not_met",
+    }],
+    ["a condition that fails", [errorEvent("requires_failed")], {
+      kind: "failed",
+      errorCode: "requires_failed",
+      beforeExecuting: true,
+    }],
     ["another error", [errorEvent("method_execution_failed")], {
       kind: "failed",
       errorCode: "method_execution_failed",
+      beforeExecuting: true,
     }],
     ["progress only", [{ kind: "validating_inputs" }], {
+      kind: "failed",
+      errorCode: "method_execution_failed",
+      beforeExecuting: true,
+    }],
+    ["an error after executing", [
+      { kind: "executing", modelName: "change-1", methodName: "escalate" },
+      errorEvent("method_execution_failed"),
+    ], {
+      kind: "failed",
+      errorCode: "method_execution_failed",
+    }],
+    ["executing with no completion", [{
+      kind: "executing",
+      modelName: "change-1",
+      methodName: "escalate",
+    }], {
       kind: "failed",
       errorCode: "method_execution_failed",
     }],

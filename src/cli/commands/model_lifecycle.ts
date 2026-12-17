@@ -29,6 +29,12 @@ import {
 } from "../../libswamp/models/lifecycle_set.ts";
 import { createModelLifecycleSetRenderer } from "../../presentation/renderers/model_lifecycle_set.ts";
 import {
+  createModelLifecycleCheckDeps,
+  modelLifecycleCheck,
+} from "../../libswamp/models/lifecycle_check.ts";
+import { createModelLifecycleCheckRenderer } from "../../presentation/renderers/model_lifecycle_check.ts";
+import { createLibSwampContext } from "../../libswamp/context.ts";
+import {
   createContext,
   type GlobalOptions,
   resolveRepoDir,
@@ -36,6 +42,7 @@ import {
 import {
   acquireModelLocks,
   libSwampContextForRepo,
+  requireInitializedRepoReadOnly,
   requireInitializedRepoUnlocked,
 } from "../repo_context.ts";
 import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
@@ -162,6 +169,68 @@ async function lifecycleSetAction(
   );
 }
 
+/** shared by both spellings; reads only, and takes no lock */
+async function lifecycleCheckAction(
+  // deno-lint-ignore no-explicit-any
+  options: any,
+  modelIdOrName: string,
+  method: string,
+): Promise<void> {
+  const cliCtx = createContext(options as GlobalOptions, [
+    "model",
+    "lifecycle",
+    "check",
+  ]);
+  const { repoContext } = await requireInitializedRepoReadOnly({
+    repoDir: resolveRepoDir(options.repoDir),
+    outputMode: cliCtx.outputMode,
+  });
+  const found = await findDefinitionByIdOrName(
+    repoContext.definitionRepo,
+    modelIdOrName,
+  );
+  if (!found) {
+    throw new UserError(`Behavior not found: ${modelIdOrName}`);
+  }
+  await consumeStream(
+    modelLifecycleCheck(
+      createLibSwampContext({ logger: cliCtx.logger }),
+      createModelLifecycleCheckDeps(
+        repoContext.definitionRepo,
+        repoContext.unifiedDataRepo,
+      ),
+      { modelType: found.type, modelId: found.definition.id, method },
+    ),
+    createModelLifecycleCheckRenderer(cliCtx.outputMode).handlers(),
+  );
+}
+
+const PREFERRED_CHECK = "swamp behavior lifecycle check my-change approve";
+
+function createLifecycleCheckCommand(surface: CommandSurface): AnyCommand {
+  const command = new Command()
+    .name("check")
+    .description(
+      "Say whether a method would pass its lifecycle state check and condition now, without running it",
+    )
+    .example(
+      "Check whether approve would run",
+      `swamp ${surface} lifecycle check my-change approve`,
+    )
+    .arguments("<behavior_id_or_name:string> <method_name:string>")
+    .option(
+      "--repo-dir <dir:string>",
+      "Repository directory (env: SWAMP_REPO_DIR)",
+    );
+  if (surface === "model") {
+    withPreferredExample(command, { preferred: PREFERRED_CHECK });
+  }
+  return recordDefiningModule(
+    command.action(lifecycleCheckAction),
+    import.meta.url,
+  );
+}
+
 const PREFERRED = "swamp behavior lifecycle set my-change in_review";
 
 function createLifecycleSetCommand(surface: CommandSurface): AnyCommand {
@@ -169,7 +238,7 @@ function createLifecycleSetCommand(surface: CommandSurface): AnyCommand {
     new Command()
       .name("set")
       .description(
-        "Set a behavior's lifecycle state by hand, clearing a lost transition",
+        "Set a behavior's lifecycle state by hand, clearing a lost transition and resetting limit counts",
       )
       .example(
         "Repair a behavior's state",
@@ -198,6 +267,7 @@ export function createModelLifecycleCommand(
     .description("Inspect and repair a behavior's lifecycle state")
     .error(unknownCommandErrorHandler)
     .action(groupCommandAction)
-    .command("set", createLifecycleSetCommand(surface));
+    .command("set", createLifecycleSetCommand(surface))
+    .command("check", createLifecycleCheckCommand(surface));
   return recordDefiningModule(group, import.meta.url);
 }

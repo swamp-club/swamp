@@ -71,6 +71,7 @@ import {
   LATEST_RUN_FUNCTION,
   MODEL_FUNCTION,
   MODEL_FUNCTIONS,
+  predicateConstrainsName,
   referencesAttributes,
   referencesContent,
   selectReadsContent,
@@ -78,6 +79,7 @@ import {
   validateFieldReferences,
 } from "./query_predicate.ts";
 import { isJsonMediaType, isTextContentType } from "./content_type.ts";
+import { findSpecCollisions, type SpecCollision } from "./spec_collision.ts";
 import {
   type QueryProgram,
   type QueryView,
@@ -340,6 +342,9 @@ type ResolvedModels = ReadonlyMap<string, ResolvedModelReference>;
 
 const NO_MODELS: ResolvedModels = new Map();
 
+/** serve refuses a longer query predicate from a worker */
+export const MAX_CAPABILITY_PREDICATE_LENGTH = 4096;
+
 export interface DataQueryOptions {
   limit?: number;
   /** advice for a page refused on what it already holds, from a caller with a limit */
@@ -393,6 +398,8 @@ export interface DataQueryOptions {
 export interface DataQueryPage {
   results: DataRecord[] | unknown[];
   last?: QueryCursorPosition;
+  /** found before projection, among records include accepted; absent when none */
+  specCollisions?: SpecCollision[];
 }
 
 export interface LatestRecordOptions {
@@ -441,6 +448,7 @@ interface MatchResult {
   violations: QueryViolation[];
   hitLimit: boolean;
   positions: QueryCursorPosition[];
+  constrainsName: boolean;
 }
 
 interface ProjectedContent {
@@ -554,6 +562,19 @@ export class DataQueryService {
       modelId: row.model_id,
       modelName: row.model_name,
     }));
+  }
+
+  /** backfills an unpopulated catalog first; reads only this repository's namespace */
+  async findRunArtifactOwners(
+    modelName: string,
+    dataName: string,
+  ): Promise<Array<{ modelType: string; modelId: string }>> {
+    await this.ensurePopulated();
+    return this.catalogStore.ownersByModelName(
+      modelName,
+      dataName,
+      this.dataRepo.namespace,
+    ).map((row) => ({ modelType: row.type_normalized, modelId: row.model_id }));
   }
 
   /**
@@ -1259,6 +1280,7 @@ export class DataQueryService {
   ): Promise<DataQueryPage> {
     let results: DataRecord[] | unknown[];
     let last: QueryCursorPosition | undefined;
+    let specCollisions: SpecCollision[] = [];
     // limit applies to returned records so hidden or stale rows never shorten a
     // page: match in growing batches until met, never the whole catalog;
     // without include the first batch is the limit
@@ -1323,6 +1345,9 @@ export class DataQueryService {
             await this.hydrateForeignRecord(record);
           }
         }
+        if (matched.constrainsName) {
+          specCollisions = findSpecCollisions(accepted);
+        }
         results = this.project(
           accepted,
           matched.selectParsed,
@@ -1342,7 +1367,11 @@ export class DataQueryService {
     setActiveSpanAttributes({
       [QUERY_SNAPSHOT_WAIT_MS]: Math.round(snapshotWait.ms),
     });
-    return last ? { results, last } : { results };
+    return {
+      results,
+      ...(last && { last }),
+      ...(specCollisions.length > 0 && { specCollisions }),
+    };
   }
 
   querySync(
@@ -1893,6 +1922,7 @@ export class DataQueryService {
           violations: [],
           hitLimit: false,
           positions: [],
+          constrainsName: predicateConstrainsName(userAst),
         };
       }
       whereClauses.push("workflow_run_id = ?");
@@ -2165,6 +2195,7 @@ export class DataQueryService {
       violations,
       hitLimit,
       positions,
+      constrainsName: predicateConstrainsName(userAst),
     };
   }
 

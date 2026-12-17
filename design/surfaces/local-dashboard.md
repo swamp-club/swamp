@@ -90,7 +90,10 @@ serve's (`client/workspace_path.ts`, `serverPath`). In local mode:
   tabs work, the origin's `localStorage`, which is per hub since each binds its
   own port) and strips it; `client/workspace_path.ts` offers it on every
   request. A workspace page with no token says to open it from `swamp start`
-  or `swamp dashboard`.
+  or `swamp dashboard`. One whose token the hub refuses, at load or when a
+  reconnect finds a newer run on the port, says the page restarted and to
+  open the new link, and stops reconnecting; a hub that is down or stopping is
+  still retried.
 - Every dashboard's expanded sidebar shows the workspace switcher, named from
   the page's `/w/<workspace>` segment and never its folder. Where it cannot
   switch, it is disabled and offers only that workspace: a fixed repo's
@@ -292,7 +295,7 @@ re-read once.
 | Hub | `src/serve/local/workspace_hub.ts`, mounted by `src/serve/start/start_server.ts` (`hub` option) |
 | Child server | `src/serve/local/local_dashboard_server.ts` |
 | Actions | `src/serve/local/local_actions.ts` |
-| SPA | `packages/dashboard/src/client/workspace_path.ts`, `client/workspace_list.ts`, `components/WorkspaceSwitcher.tsx`, `views/ServeOnlyStates.tsx`; under a serve host `components/HostWorkspaceSwitcher.tsx` instead |
+| SPA | `packages/dashboard/src/client/workspace_path.ts`, `client/workspace_list.ts`, `components/WorkspaceSwitcher.tsx`, `views/ServeOnlyStates.tsx`; under a serve host `components/HostWorkspaceSwitcher.tsx` instead, and on a gated host's root `views/host_console/` ([Host console](./host-console.md)) |
 | Fixed repo | `src/serve/local/fixed_repo.ts` (`resolveFixedRepo`) |
 | Trusted hosts | `src/serve/local/trusted_hosts.ts` (`TrustedHosts`), on serve's parser in `src/serve/origin.ts` |
 | Tests | `integration/workspace_hub_test.ts`, `integration/local_dashboard_server_test.ts`, `integration/start_server_test.ts` (dashboard tab lifetime), unit tests beside each file |

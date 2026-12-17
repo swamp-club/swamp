@@ -179,6 +179,56 @@ export interface DataRecord {
   source: string;
 }
 
+/** What `findResource` looks for: one spec under one data name, in a model type. */
+export interface FindResourceQuery {
+  /** The model type to search, e.g. `@myorg/workers`. */
+  modelType: string;
+  /** The resource spec name. Required, so records of other specs never match. */
+  spec: string;
+  /** The data name the record was written under. */
+  name: string;
+}
+
+/** A record `findResource` matched, at its latest version. */
+export interface FoundResource {
+  modelName: string;
+  modelId: string;
+  modelType: string;
+  /** The repository that wrote it; empty in solo mode. */
+  namespace: string;
+  name: string;
+  version: number;
+  /** Attributes as stored; sensitive fields hold unresolved vault references. */
+  attributes: Record<string, unknown>;
+}
+
+/** A problem with one stored value, with sensitive input masked. */
+export interface ReportedIssue {
+  code: string;
+  path: (string | number)[];
+  message: string;
+}
+
+/** A matched record of the caller's own type that failed its spec's schema. */
+export interface InvalidResource {
+  modelName: string;
+  modelId: string;
+  modelType: string;
+  namespace: string;
+  name: string;
+  version: number;
+  /** Why the record was not returned. */
+  reason: string;
+  /** The schema's issues; empty when the reason says why none are given. */
+  issues: ReportedIssue[];
+}
+
+/** The result of `findResource`. */
+export interface FindResourceResult {
+  records: FoundResource[];
+  invalid: InvalidResource[];
+}
+
 /**
  * The context object passed to extension model `execute` functions.
  *
@@ -241,6 +291,18 @@ export interface MethodContext<TGlobalArgs = Record<string, unknown>> {
     modelName: string,
     specName?: string,
   ) => Promise<DataRecord[]>;
+  /**
+   * Find the record written under one spec and data name, in whichever
+   * instances of a model type hold it. Returns the latest version of each
+   * match, from every namespace of a shared datastore, so check `namespace`
+   * when that matters. Two records in `records` mean a real duplicate; an
+   * instance whose resource a delete method removed is left out.
+   *
+   * When `modelType` is the calling model's own type, each record is checked
+   * against the spec's schema. A record that fails is listed in `invalid`
+   * instead of `records`; stored data never makes the call throw.
+   */
+  findResource: (query: FindResourceQuery) => Promise<FindResourceResult>;
   /**
    * Build a fresh, isolated cel-js `Environment` seeded with swamp's
    * baseline arithmetic-overload registrations. Use this to evaluate

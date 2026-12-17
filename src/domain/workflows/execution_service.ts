@@ -325,6 +325,7 @@ import {
   authoredConstantsProducing,
   type AuthoredExpressions,
   collectAuthoredExpressions,
+  containsVaultExpression,
   ExpressionEvaluationService,
   partitionAuthoredAt,
 } from "../expressions/expression_evaluation_service.ts";
@@ -1151,8 +1152,9 @@ export interface StepExecutionContext {
 export interface StepExecutor {
   execute(step: Step, ctx: StepExecutionContext): Promise<unknown>;
   /**
-   * awaits ctx.startRecorded itself, after sending its lock request and before
-   * any side effect; any other executor gets the start awaited before it runs
+   * awaits ctx.startRecorded itself, before any side effect (a vault read
+   * included) and otherwise after sending its lock request; any other executor
+   * gets the start awaited before it runs
    */
   readonly awaitsStartRecorded?: boolean;
 }
@@ -1838,16 +1840,22 @@ export class DefaultStepExecutor implements StepExecutor {
       const { ModelInvocationService } = await import(
         "../models/model_invocation_service.ts"
       );
+      // nested runs save their own record; the step context gets no
+      // outputRepository because the step path already saves its record, and
+      // nested rows carry the serve instance driving this workflow run
       executionService.modelInvocationService = new ModelInvocationService({
         executionService,
         nestedRunLock: this.stepLockHook,
         commonDeps: {
           dataRepository: unifiedDataRepo,
           definitionRepository: definitionRepo,
+          outputRepository: outputRepo,
           vaultService,
           dataQueryService,
           createCelEnvironment: createExtensionCelEnvironment,
         },
+        runTracker: allDeps.runTracker,
+        instanceId: ctx.workflowRun?.instanceId,
         evaluationService: invocationEvaluator,
         repoDir: ctx.repoDir,
       });
@@ -2625,6 +2633,51 @@ export class DefaultStepExecutor implements StepExecutor {
       failedExpressions,
     );
 
+    // reports and the completed event show arguments to the user and are
+    // persisted with report output, so sensitive values are masked there
+    const reportGlobalArgs = ctx.sensitiveValues.masked(
+      evaluatedDefinition.globalArguments,
+    ) as Record<string, unknown>;
+    const reportMethodArgs = ctx.sensitiveValues.masked(
+      evaluatedDefinition.getMethodArguments(task.methodName),
+    ) as Record<string, unknown>;
+
+    const runRuntimePass = async () => {
+      try {
+        return await expressionEvaluator.resolveRuntimeExpressionsInDefinition(
+          executedDefinition,
+          ctx.secretRedactor,
+          ctx.expressionContext,
+          authoredExpressions,
+          {
+            secretBag: stepSecretBag,
+            rawGlobalArguments: evaluatedDefinition.globalArguments,
+            provenance: definitionProvenance.sanitized,
+            methodName: task.methodName,
+          },
+        );
+      } catch (error) {
+        stepSecretBag.registry.discardProbedValues();
+        throw error;
+      }
+    };
+    // a vault read is a side effect, so it waits for the recorded start, and
+    // runs before the lock so it never extends the lock's hold; a step with
+    // none keeps sending its lock request while its start is in flight
+    const readsVault = extractExpressions(executedDefinition.toData()).some(
+      (expr) =>
+        isDeliveredWithMethod(expr.path, task.methodName) &&
+        containsVaultExpression(expr.celExpression),
+    );
+    let runtimeResult:
+      | Awaited<ReturnType<typeof runRuntimePass>>
+      | undefined;
+    if (readsVault) {
+      ctx.signal.throwIfAborted();
+      await ctx.startRecorded?.();
+      runtimeResult = await runRuntimePass();
+    }
+
     // the lock covers every write of the step so one flush pushes everything;
     // taking it first means a lock timeout fails the step before any record is
     // left at running
@@ -2652,12 +2705,21 @@ export class DefaultStepExecutor implements StepExecutor {
     // Undefined when a hook took locks without naming them.
     let heldLockIds: readonly string[] | LentLocks | undefined = [];
     if (this.stepLockHook) {
-      const lockResult = await this.stepLockHook(
-        modelType.normalized,
-        originalDefinition.id,
-        { methodName: task.methodName, behaviorName: originalDefinition.name },
-        ctx.signal,
-      );
+      let lockResult;
+      try {
+        lockResult = await this.stepLockHook(
+          modelType.normalized,
+          originalDefinition.id,
+          {
+            methodName: task.methodName,
+            behaviorName: originalDefinition.name,
+          },
+          ctx.signal,
+        );
+      } catch (error) {
+        stepSecretBag.registry.discardProbedValues();
+        throw error;
+      }
       flushLock = lockResult.flush;
       heldLockIds = lockResult.lentLocks ?? lockResult.heldLockIds;
     }
@@ -2667,7 +2729,7 @@ export class DefaultStepExecutor implements StepExecutor {
       ctx.signal.throwIfAborted();
       // the start was saved while the lock was requested; the method runs only
       // once it is recorded, and an unrecorded one releases the lock here
-      await ctx.startRecorded?.();
+      if (!readsVault) await ctx.startRecorded?.();
       if (this.stepLockHook) {
         // removed or replaced between its lookup and this lock; by name first,
         // which reads one file, by id only when that misses
@@ -2717,33 +2779,9 @@ export class DefaultStepExecutor implements StepExecutor {
         persisted.persistedProvenance,
       );
 
-      // reports and the completed event show arguments to the user and are
-      // persisted with report output, so sensitive values are masked there
-      const reportGlobalArgs = ctx.sensitiveValues.masked(
-        evaluatedDefinition.globalArguments,
-      ) as Record<string, unknown>;
-      const reportMethodArgs = ctx.sensitiveValues.masked(
-        evaluatedDefinition.getMethodArguments(task.methodName),
-      ) as Record<string, unknown>;
-
-      // vault secrets become sentinels the secretBag maps to values; the
-      // expression context lets dynamic vault.get() arguments be CEL-evaluated;
-      // scoped to the step's method, as every delivery's runtime pass is
-      const runtimeResult = await expressionEvaluator
-        .resolveRuntimeExpressionsInDefinition(
-          executedDefinition,
-          ctx.secretRedactor,
-          ctx.expressionContext,
-          authoredExpressions,
-          {
-            secretBag: stepSecretBag,
-            rawGlobalArguments: evaluatedDefinition.globalArguments,
-            provenance: definitionProvenance.sanitized,
-            methodName: task.methodName,
-          },
-        );
-      evaluatedDefinition = runtimeResult.definition;
-      const secretBag = runtimeResult.secretBag;
+      const runtime = runtimeResult ?? await runRuntimePass();
+      evaluatedDefinition = runtime.definition;
+      const secretBag = runtime.secretBag;
       // Definition tags reach data artifacts and the catalog as they are, so a
       // sensitive value in one becomes its placeholder (after the runtime pass,
       // which can also splice one into a tag).
@@ -2835,9 +2873,10 @@ export class DefaultStepExecutor implements StepExecutor {
             runLogger,
             secretBag,
             secretLoader: expressionEvaluator.secretLoader(ctx.secretRedactor),
-            argumentProvenance: runtimeResult.provenance,
+            argumentProvenance: runtime.provenance,
             resolvedPlacement,
             clearedPlacement,
+            outputId: output.id,
           });
         const result = heldLockIds === undefined
           ? await invoke()
@@ -2931,6 +2970,8 @@ export class DefaultStepExecutor implements StepExecutor {
         throw redactedError(error, ctx.secretRedactor);
       }
     } finally {
+      // a reference checked but never delivered keeps no value past its step
+      stepSecretBag.registry.discardProbedValues();
       if (flushLock) {
         const written: WrittenVersion[] = [
           ...savedArtifacts.filter((artifact) =>
@@ -3005,6 +3046,7 @@ export class DefaultStepExecutor implements StepExecutor {
       affinityKey?: string;
     };
     clearedPlacement: readonly string[];
+    outputId: string;
   }): Promise<MethodResult> {
     const {
       task,
@@ -3024,6 +3066,7 @@ export class DefaultStepExecutor implements StepExecutor {
       argumentProvenance,
       resolvedPlacement,
       clearedPlacement,
+      outputId,
     } = args;
 
     runLogger.debug("Executing method {method}", { method: task.methodName });
@@ -3156,6 +3199,7 @@ export class DefaultStepExecutor implements StepExecutor {
           },
           methodName: task.methodName,
           logger: runLogger,
+          outputId,
           tagOverrides: workflowTagOverrides,
           runtimeTags: ctx.runtimeTags,
           dataOutputOverrides: mergeDataOutputOverrides(
@@ -3672,7 +3716,7 @@ export class WorkflowExecutionService {
   /**
    * a step's start save, by run, job, step and forEach iteration: the step
    * makes the entry as it starts, the run's event loop gives it the save, and
-   * the step awaits it before its method, after sending its lock request
+   * the step awaits it before its vault reads, or else after its lock request
    */
   readonly #pendingStarts = new Map<string, PendingStart>();
   /** runs whose event loop has ended: a start made now is never saved */
@@ -7224,7 +7268,7 @@ export class WorkflowExecutionService {
       startDelivered = true;
 
       const task = step.task.data;
-      // a behavior's step awaits its start after sending its lock request
+      // a behavior's step awaits its start itself
       if (task.type !== "model_method") {
         await this.#awaitStart(run.id, job.name, stepName, forEachIndex);
       }
@@ -9429,7 +9473,8 @@ export class WorkflowExecutionService {
     const saved = new Promise<void>((r) => {
       resolve = (save) => r(save);
     });
-    // the step awaits it once its lock request returns, maybe after it fails
+    // the step awaits it before its vault reads or after its lock request,
+    // unless it fails before then
     saved.catch(() => {});
     const entry: PendingStart = {
       workflowId: run.workflowId,
@@ -9483,8 +9528,9 @@ export class WorkflowExecutionService {
 
   /**
    * yields a step start once a save holding it landed, asking for the step's
-   * next event meanwhile so its lock request overlaps the save; each save is
-   * awaited before the next event, and a failed one stops the run here
+   * next event meanwhile so its lock request or evaluation overlaps the save;
+   * each save is awaited before the next event, and a failed one stops the run
+   * here
    */
   async *#savingStarts(
     events: AsyncIterable<WorkflowExecutionEvent>,

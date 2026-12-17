@@ -40,6 +40,7 @@ import {
   type LifecycleDefinition,
   LifecycleDefinitionSchema,
   type LifecycleSelect,
+  unknownLifecycleFields,
   validateLifecycle,
 } from "./lifecycle.ts";
 import { UserError } from "../errors.ts";
@@ -58,6 +59,10 @@ import {
 import type { UnifiedDataRepository } from "../data/repositories.ts";
 import type { OutputRepository } from "./repositories.ts";
 import type { DataRecord } from "../data/data_record.ts";
+import type {
+  FindResourceQuery,
+  FindResourceResult,
+} from "../data/resource_lookup.ts";
 
 export interface ResourceOutputSpec {
   description?: string;
@@ -240,6 +245,9 @@ export interface MethodContext {
     select?: string,
   ) => Promise<DataRecord[] | unknown[]>;
 
+  /** the latest record of one spec under one name, in every instance of a type */
+  findResource?: (query: FindResourceQuery) => Promise<FindResourceResult>;
+
   createFileWriter?: (
     specName: string,
     name: string,
@@ -343,10 +351,17 @@ export interface MethodContext {
 
   _currentOutputId?: string;
 
+  /** registers a nested run's tracker row before its record is first saved */
+  _registerNestedRun?: (outputId: string) => void;
+
   _invocationProvenance?: {
     triggeredBy: "model";
     parentOutputId?: string;
     callerExtension?: string;
+    initiatedBy?: string;
+    workflowId?: string;
+    workflowRunId?: string;
+    stepName?: string;
   };
 }
 
@@ -766,6 +781,10 @@ function assertLifecycleDeclarable(model: ModelDefinition): ModelDefinition {
         problems.join("\n"),
       LIFECYCLE_ERROR_CODES.lifecycleInvalid,
     );
+  }
+  // unparsed only when built in code; the loader parsed an extension's
+  for (const issue of unknownLifecycleFields(model.lifecycle)) {
+    registryLogger.warn`Behavior type ${key}: ${issue.message}`;
   }
   const lifecycle = parsed.data;
   const issues = validateLifecycle(lifecycle, {

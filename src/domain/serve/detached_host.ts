@@ -23,8 +23,8 @@ import type { HostVerdict } from "./attached_start.ts";
 export const DETACHED_START_WAIT_MS = 30_000;
 
 export interface LaunchWaitInput {
-  /** hostVerdict of this poll, with .host-lock already probed when it asked */
-  readonly host: Exclude<HostVerdict, { kind: "probe-lock" }>;
+  /** hostVerdict of this poll, with .host-lock already probed; a launch wait never asks for a restart */
+  readonly host: Exclude<HostVerdict, { kind: "probe-lock" | "restart" }>;
   readonly launchedExited: boolean;
   /** since the launcher started the process */
   readonly elapsedMs: number;
@@ -48,7 +48,9 @@ export function launchWaitVerdict(input: LaunchWaitInput): LaunchWaitVerdict {
     return { kind: "fail", why: "timeout" };
   }
   // a held lock or a starting record is a host on its way, whoever started it
-  if (host.kind === "wait") return { kind: "wait" };
+  if (host.kind === "wait" && host.why !== "restarting") {
+    return { kind: "wait" };
+  }
   return input.launchedExited
     ? { kind: "fail", why: "exited" }
     : { kind: "wait" };

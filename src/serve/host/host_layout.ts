@@ -30,6 +30,7 @@ export const HOST_CONFIG_FILE = "host.yaml";
 const HOST_STATE_DIR = "host";
 /** a subfolder, so log writes never wake the state folder's watch */
 export const HOST_LOGS_DIR = "logs";
+export const HOST_LAUNCH_ENV_FILE = "host.launch-env.json";
 const WORKSPACE_LOGS_DIR = "workspaces";
 const HOST_LOG_FILE = "host.log";
 
@@ -40,6 +41,11 @@ export function hostLogsDir(stateDir: string): string {
 /** a detached host's stdout and stderr, written by its log relay */
 export function hostLogFile(stateDir: string): string {
   return join(stateDir, HOST_LOGS_DIR, HOST_LOG_FILE);
+}
+
+/** the environment a detached host was started with, which an update restarts it with */
+export function hostLaunchEnvFile(stateDir: string): string {
+  return join(stateDir, HOST_LAUNCH_ENV_FILE);
 }
 
 export function workspaceLogsDir(stateDir: string): string {

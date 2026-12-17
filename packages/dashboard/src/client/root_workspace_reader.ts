@@ -28,11 +28,21 @@ import { closeAction } from "./reconnect.ts";
 import { settleRequest, type WireFrame } from "./stream.ts";
 import { randomId } from "../../../client/random_id.ts";
 
-/** What the host switcher shows: nothing read yet, a sign-in link, or the last list (null when it could not be read). */
+/** workspaces is null for a list that could not be read; rootConsole once the root said it is a console */
 export type RootListView =
-  | { readonly kind: "loading" }
-  | { readonly kind: "sign-in" }
-  | { readonly kind: "listed"; readonly workspaces: HostWorkspace[] | null };
+  | { readonly kind: "loading"; readonly rootConsole?: true }
+  | { readonly kind: "sign-in"; readonly rootConsole?: true }
+  | {
+    readonly kind: "listed";
+    readonly workspaces: HostWorkspace[] | null;
+    readonly rootConsole?: true;
+  };
+
+export const CONSOLE_LIST_INTERVAL_MS = 5_000;
+/** after one of the console's own actions, until it settles */
+export const CONSOLE_SETTLE_INTERVAL_MS = 1_000;
+/** the host's ready deadline, DEFAULT_READY_TIMEOUT_MS in src/serve/host/supervisor.ts */
+export const CONSOLE_SETTLE_LIMIT_MS = 120_000;
 
 export interface PageVisibility {
   visible(): boolean;
@@ -59,6 +69,7 @@ function visibleTicker(
   visibility: PageVisibility,
   tick: () => void,
   onHidden: () => void = () => {},
+  intervalMs: () => number = () => HOST_LIST_INTERVAL_MS,
 ): VisibleTicker {
   let timer: number | null = null;
   let running = false;
@@ -70,7 +81,7 @@ function visibleTicker(
     clear();
     if (!running || !visibility.visible()) return;
     tick();
-    timer = timers.setTimer(run, HOST_LIST_INTERVAL_MS);
+    timer = timers.setTimer(run, intervalMs());
   };
   let unsubscribe = () => {};
   return {
@@ -110,24 +121,117 @@ export interface OwnConnectionReaderDeps {
 export function startOwnConnectionReader(
   deps: OwnConnectionReaderDeps,
 ): Reader {
+  return startListReader(
+    deps,
+    () => HOST_LIST_INTERVAL_MS,
+    HOST_LIST_INTERVAL_MS,
+    (payload) => {
+      deps.onChange({
+        kind: "listed",
+        workspaces: payload === null ? null : parseHostWorkspaceList(payload),
+      });
+    },
+  );
+}
+
+export interface ConsoleListReaderDeps {
+  /** `workspace.list` over the console's own connection */
+  readonly read: () => Promise<unknown>;
+  readonly timers: Timers;
+  readonly visibility: PageVisibility;
+  /** each reply as sent, or null for a read that failed */
+  readonly onReply: (payload: unknown) => void;
+}
+
+export interface ConsoleReader extends Reader {
+  /** reads now and every second until a reply is settled or the limit, counted from now even while hidden, passes */
+  hurry(settled: (payload: unknown) => boolean): void;
+}
+
+export function startConsoleListReader(
+  deps: ConsoleListReaderDeps,
+): ConsoleReader {
+  let settled: ((payload: unknown) => boolean) | null = null;
+  let limit: number | null = null;
+  const calm = () => {
+    settled = null;
+    if (limit !== null) deps.timers.clearTimer(limit);
+    limit = null;
+  };
+  const reader = startListReader(
+    deps,
+    () =>
+      settled === null ? CONSOLE_LIST_INTERVAL_MS : CONSOLE_SETTLE_INTERVAL_MS,
+    CONSOLE_LIST_INTERVAL_MS,
+    (payload) => {
+      if (settled !== null && payload !== null && settled(payload)) calm();
+      deps.onReply(payload);
+    },
+  );
+  return {
+    hurry(next) {
+      calm();
+      settled = next;
+      limit = deps.timers.setTimer(calm, CONSOLE_SETTLE_LIMIT_MS);
+      reader.readNow();
+    },
+    stop() {
+      calm();
+      reader.stop();
+    },
+  };
+}
+
+/** a read still out after patienceMs counts as failed, whatever the cadence */
+function startListReader(
+  deps: {
+    readonly read: () => Promise<unknown>;
+    readonly timers: Timers;
+    readonly visibility: PageVisibility;
+  },
+  intervalMs: () => number,
+  patienceMs: number,
+  onReply: (payload: unknown) => void,
+): Reader & { readNow(): void } {
   let stopped = false;
-  const ticker = visibleTicker(deps.timers, deps.visibility, () => {
-    deps.read().then(
-      (payload) => {
-        if (!stopped) {
-          deps.onChange({
-            kind: "listed",
-            workspaces: parseHostWorkspaceList(payload),
-          });
-        }
-      },
-      () => {
-        if (!stopped) deps.onChange({ kind: "listed", workspaces: null });
-      },
-    );
-  });
+  let sent = 0;
+  let shown = 0;
+  let wait = 0;
+  let early = false;
+  let outFor = 0;
+  const settle = (seq: number, payload: unknown) => {
+    if (stopped || seq < shown) return;
+    shown = seq;
+    onReply(payload);
+  };
+  const ticker = visibleTicker(
+    deps.timers,
+    deps.visibility,
+    () => {
+      // a read may never be answered: one still out past its patience counts as failed
+      const elapsed = early ? 0 : wait;
+      early = false;
+      if (sent > shown) {
+        outFor += elapsed;
+        if (outFor < patienceMs) return;
+        settle(sent, null);
+      }
+      outFor = 0;
+      const seq = ++sent;
+      deps.read().then(
+        (payload) => settle(seq, payload ?? null),
+        () => settle(seq, null),
+      );
+    },
+    undefined,
+    () => (wait = intervalMs()),
+  );
   ticker.start();
   return {
+    readNow() {
+      early = true;
+      ticker.runNow();
+    },
     stop() {
       stopped = true;
       ticker.stop();
@@ -176,9 +280,13 @@ export function startRootWorkspaceReader(deps: RootReaderDeps): Reader {
   let socket: RootSocket | null = null;
   let opened = false;
   let pendingId: string | null = null;
+  // kept through a later /auth/info that does not answer
+  let rootConsole = false;
 
   const emit = (view: RootListView) => {
-    if (!stopped) deps.onChange(view);
+    if (!stopped) {
+      deps.onChange(rootConsole ? { ...view, rootConsole: true } : view);
+    }
   };
 
   const closeSocket = () => {
@@ -279,6 +387,7 @@ export function startRootWorkspaceReader(deps: RootReaderDeps): Reader {
         recheckLater();
         return;
       }
+      rootConsole = info.hostRoot === true && info.console === true;
       const signedIn = info.mode === "none"
         ? false
         : await deps.sessionRestored();

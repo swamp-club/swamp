@@ -21,6 +21,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { UserError } from "../src/domain/errors.ts";
 import { HostConfig } from "../src/serve/host/host_config.ts";
+import { hostLaunchEnvFile } from "../src/serve/host/host_layout.ts";
 import {
   type ServeHost,
   type ServeHostOptions,
@@ -41,6 +42,7 @@ import {
 } from "../src/domain/serve/host_record.ts";
 import type { HostRecordRead } from "../src/infrastructure/persistence/host_record_file.ts";
 import { VERSION } from "../src/infrastructure/runtime/build_info.ts";
+import { writeHostStopRequest } from "../src/infrastructure/persistence/host_stop_request_file.ts";
 
 interface HostDirs extends AsyncDisposable {
   readonly configDir: string;
@@ -198,4 +200,60 @@ Deno.test("host record: a detached host whose log relay is gone drains without r
   assertEquals(left.stopReason, undefined);
   assertEquals(left.fields.startedBy, "detached");
   assertEquals(left.judge(() => ({ present: false })), "stale");
+});
+
+Deno.test("host record: a detached host keeps the environment it was launched with, readable by its user only, and any other host removes it", async () => {
+  await using h = await hostDirs();
+  const launchEnv = {
+    PATH: "/usr/bin",
+    SWAMP_API_KEY_FILE: "/run/keys/swamp",
+  };
+  const detached = await startHost(h, { startedBy: "detached", launchEnv });
+  const path = hostLaunchEnvFile(h.stateDir);
+  try {
+    assertEquals(JSON.parse(await Deno.readTextFile(path)), launchEnv);
+    if (Deno.build.os !== "windows") {
+      assertEquals((await Deno.stat(path)).mode! & 0o777, 0o600);
+    }
+  } finally {
+    await detached.shutdown();
+  }
+  const foreground = await startHost(h, { launchEnv });
+  try {
+    await assertRejects(() => Deno.stat(path), Deno.errors.NotFound);
+  } finally {
+    await foreground.shutdown();
+  }
+});
+
+Deno.test("host record: a launch environment that cannot be kept leaves none behind and the detached host still starts", async () => {
+  await using h = await hostDirs();
+  const path = hostLaunchEnvFile(h.stateDir);
+  await Deno.mkdir(h.stateDir, { recursive: true, mode: 0o700 });
+  await Deno.writeTextFile(path, JSON.stringify({ PATH: "/old" }), {
+    mode: 0o600,
+  });
+  const detached = await startHost(h, {
+    startedBy: "detached",
+    launchEnv: { PATH: "x".repeat(512 * 1024) },
+  });
+  try {
+    await assertRejects(() => Deno.stat(path), Deno.errors.NotFound);
+  } finally {
+    await detached.shutdown();
+  }
+});
+
+Deno.test("host record: a stop asked while the host drains for a restart is recorded as the reason, and a restart alone stays a restart", async () => {
+  await using h = await hostDirs();
+  const restarted = await startHost(h, { startedBy: "detached" });
+  await restarted.shutdown("restart");
+  assertEquals(
+    recordOf(await readHostRecord(h.stateDir)).stopReason,
+    "restart",
+  );
+  const stopped = await startHost(h, { startedBy: "detached" });
+  await writeHostStopRequest(h.stateDir, "stop");
+  await stopped.shutdown("restart");
+  assertEquals(recordOf(await readHostRecord(h.stateDir)).stopReason, "stop");
 });

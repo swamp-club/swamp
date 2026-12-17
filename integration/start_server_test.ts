@@ -899,10 +899,17 @@ Deno.test("startStartServer: with no start page, / and the start page answer 404
   );
 });
 
-Deno.test("startStartServer: ends paused when no page connects before launch", async () => {
+Deno.test("startStartServer: ends paused, naming the wait, when no page connects before launch", async () => {
   await withStartServer(async ({ handle }) => {
-    assertEquals(await handle.ended, { kind: "paused" });
+    assertEquals(await handle.ended, { kind: "paused", idleMs: 20 });
   }, { ...LONG, beforeLaunchIdleMs: 20 });
+});
+
+Deno.test("startStartServer: a shutdown ends paused with no wait named", async () => {
+  await withStartServer(async ({ handle, shutdown }) => {
+    await shutdown();
+    assertEquals(await handle.ended, { kind: "paused" });
+  });
 });
 
 Deno.test("startStartServer: ends launched once the page closes after a launch", async () => {
@@ -956,6 +963,71 @@ Deno.test("startStartServer: a dashboard tab keeps the server up after a launch,
     hub,
   );
   assertEquals(hub.shutdowns, 1);
+});
+
+function stuckHub(): WorkspaceHub & {
+  entered: boolean;
+  release: () => void;
+} {
+  let release = () => {};
+  const answered = new Promise<Response>((resolve) => {
+    release = () => resolve(new Response("late"));
+  });
+  const hub = {
+    entered: false,
+    release: () => release(),
+    handle: (req: Request) => {
+      if (new URL(req.url).pathname !== "/api/local/workspaces") {
+        return Promise.resolve(null);
+      }
+      hub.entered = true;
+      return answered;
+    },
+    shutdown: () => Promise.resolve(),
+  };
+  return hub;
+}
+
+Deno.test("startStartServer: shutdown stops waiting on a request that never finishes, and still releases the workspace", async () => {
+  const hub = stuckHub();
+  const logs = await captureLogs(() =>
+    withStartServer(
+      async ({ handle, claims, shutdown }) => {
+        await handle.openWorkspace("first-workspace");
+        const client = new AbortController();
+        const pending = fetch(
+          `http://127.0.0.1:${handle.port}/api/local/workspaces`,
+          { signal: client.signal },
+        ).catch(() => null);
+        try {
+          await waitFor(() => hub.entered, "the stuck handler is entered");
+          client.abort();
+          await pending;
+          await shutdown();
+          assertEquals(claims.released.length, 1);
+        } finally {
+          hub.release();
+        }
+      },
+      { ...LONG, shutdownGraceMs: 50 },
+      hub,
+    )
+  );
+  assertEquals(
+    logs.filter((l) => l.text.includes("never finished")).map((l) => l.level),
+    ["warning"],
+  );
+});
+
+Deno.test("startStartServer: shutdown with no open request waits for the server and warns of nothing", async () => {
+  const logs = await captureLogs(() =>
+    withStartServer(async ({ handle, claims, shutdown }) => {
+      await handle.openWorkspace("first-workspace");
+      await shutdown();
+      assertEquals(claims.released.length, 1);
+    }, { ...LONG, shutdownGraceMs: 60_000 })
+  );
+  assertEquals(logs.filter((l) => l.text.includes("never finished")), []);
 });
 
 Deno.test("startStartServer: Back from a hand-off returns to the agent step, and choosing again does not show the prompt", async () => {
@@ -1037,19 +1109,19 @@ Deno.test("startStartServer: a hand-off ends paused, not launched, even after a 
     assertEquals(handed.screen, "handed_off");
     await client.request("start.copied");
     await client.close();
-    assertEquals(await handle.ended, { kind: "paused" });
+    assertEquals(await handle.ended, { kind: "paused", idleMs: 20 });
     assertEquals(fakes.opened, []);
   }, { ...LONG, afterLaunchIdleMs: 20, beforeLaunchIdleMs: 20 });
 });
 
-Deno.test("startStartServer: ends paused once the page closes after a copy-command launch", async () => {
+Deno.test("startStartServer: ends paused, naming the wait, once the page closes after a copy-command launch", async () => {
   await withStartServer(async ({ handle, fakes }) => {
     const client = await Client.open(handle.port);
     await walkToTrust(client);
     fakes.launchOpened = false;
     await client.request("start.launch", { trustConfirmed: true });
     await client.close();
-    assertEquals(await handle.ended, { kind: "paused" });
+    assertEquals(await handle.ended, { kind: "paused", idleMs: 20 });
   }, { ...LONG, afterLaunchIdleMs: 20 });
 });
 
@@ -1185,7 +1257,7 @@ Deno.test("startStartServer: leaving a workspace after a launch ends paused, not
     await client.request("start.launch", { trustConfirmed: true });
     await client.request("start.workspace.leave");
     await client.close();
-    assertEquals(await handle.ended, { kind: "paused" });
+    assertEquals(await handle.ended, { kind: "paused", idleMs: 20 });
   }, { ...LONG, afterLaunchIdleMs: 20, beforeLaunchIdleMs: 20 });
 });
 
@@ -1459,7 +1531,7 @@ Deno.test("startStartServer: pings from other instances never count as a page or
     }
     await ended;
     assert(pings > 0);
-    assertEquals(end, { kind: "paused" });
+    assertEquals(end, { kind: "paused", idleMs: 100 });
   }, { ...LONG, beforeLaunchIdleMs: 100 });
 });
 
@@ -1939,7 +2011,7 @@ Deno.test("startStartServer: with idleStop off, no page open never ends it, whil
     async (off) => {
       await withStartServer(async (on) => {
         // Both timers would be due by the time the later one fires.
-        assertEquals(await on.handle.ended, { kind: "paused" });
+        assertEquals(await on.handle.ended, { kind: "paused", idleMs: 1 });
         assertEquals(await settlesWithin(off.handle.ended, 0), false);
       }, idle);
       const tab = new WebSocket(`ws://127.0.0.1:${off.handle.port}/w/x/`);

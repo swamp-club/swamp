@@ -470,8 +470,57 @@ const subnets = await context.queryData!(
   [data reference](../../../data/reference.md#query-data)). Latest versions
   only, unless the predicate mentions `version` or `isLatest`; with
   `specName == "<spec>"` each name's newest version of that spec.
+- A predicate on `modelType` and `name` should also say `specName == "<spec>"`:
+  without it, a second spec of the type writing the same name leaks into the
+  result, and `swamp extension quality` warns (`unscoped-data-query`).
 - Without `select` it returns `DataRecord[]`; with `select` it returns the
   projected values.
+
+For "the record named X of spec S, in whichever instance of type T holds it",
+use `findResource` instead of writing that predicate by hand.
+
+### findResource — find one spec's record across instances of a type
+
+```typescript
+const { records, invalid } = await context.findResource!({
+  modelType: "@myorg/workers",
+  spec: "run",
+  name: runId,
+});
+if (invalid.length > 0) {
+  context.logger.warning("Skipped {count} invalid run records", {
+    count: invalid.length,
+  });
+}
+if (records.length > 1) throw new Error(`Duplicate run ${runId}`);
+const run = records[0]?.attributes;
+```
+
+Use it for ownership checks and cross-instance lookups. `spec` is required, so
+another spec written later under the same name never matches.
+
+- Signature:
+  `(query: { modelType: string; spec: string; name: string }) => Promise<{ records: FoundResource[]; invalid: InvalidResource[] }>`
+- Returns the **latest** version of each matching item, one per instance. Two
+  entries in `records` mean a real duplicate.
+- Only live resources match: an instance whose resource a `delete` method
+  removed is left out. A renamed name is followed to its new one, as `queryData`
+  does, and the record's `name` is the new name.
+- Each `FoundResource` has `modelName`, `modelId`, `modelType`, `namespace`,
+  `name`, `version` and `attributes`. Results come from every namespace of a
+  shared datastore, like `queryData`, so compare `namespace` when that matters.
+- When `modelType` is your own behavior's type, each record is checked against
+  the spec's schema. A record that fails is listed in `invalid` with a `reason`
+  and masked `issues`, never in `records`. Stored data never makes the call
+  throw. Naming a spec your own type does not declare is an error.
+- Sensitive fields come back as stored vault references, unresolved, and pass
+  the schema check.
+- A resource written with a vary dimension is stored as `<name>-<suffix>`, so
+  look it up by that full name.
+- The lookup's query must fit in 4096 characters, the limit serve applies to
+  queries from workers.
+- All matches load at once; the spec and name usually keep that to a few
+  records.
 
 ### runModel — call another behavior's method
 
@@ -516,6 +565,12 @@ for (const r of [result, created]) {
   returns `{ ok: false }`.
 - The target's data belongs to the target definition, not the caller. The
   caller's vault secrets do not propagate.
+- A nested run that starts saves an output record for the target
+  (`swamp behavior output get <target>`) with `triggeredBy: "model"` and a
+  `parentOutputId` naming the caller's record. It and the target's data carry
+  the caller's workflow run and step; a call refused before it runs saves none.
+- The calling method finishes only after every `runModel` call it started has
+  ended, awaited or not, so an unawaited call never outlives its caller.
 - **Other extensions:** any installed behavior type can be called, from any
   extension. List the target's extension under `dependencies` in your
   `manifest.yaml` so pulling yours installs it; a type that is not installed
@@ -535,6 +590,7 @@ for (const r of [result, created]) {
 | --------------- | ------------ | ---------------------------------------------------------------- | ------ |
 | `readModelData` | Yes          | Yes                                                              | No     |
 | `queryData`     | Yes          | Yes — no `select`; errors if it matches access or worker records | No     |
+| `findResource`  | Yes          | Yes                                                              | No     |
 | `runModel`      | Yes          | No — returns `{ ok: false }`                                     | No     |
 
 To orchestrate behaviors on workers, chain `model_method` steps in a workflow
@@ -726,6 +782,7 @@ A method with only side effects may return nothing; it succeeds with no data.
 | `context.createCelEnvironment` | `() => Environment`                                                                            | Fresh CEL environment for expression evaluation      |
 | `context.readModelData`        | `(modelName: string, specName?: string) => Promise<DataRecord[]>`                              | Read another behavior's data by name                 |
 | `context.queryData`            | `(predicate: string, select?: string) => Promise<DataRecord[] \| unknown[]>`                   | CEL query across all behaviors' data                 |
+| `context.findResource`         | `(query: FindResourceQuery) => Promise<FindResourceResult>`                                    | One spec's record across instances of a type         |
 | `context.runModel`             | `(options: RunModelOptions) => Promise<RunModelResult>`                                        | Call another behavior's method                       |
 | `context.dataRepository`       | Low-level data API                                                                             | For reading non-JSON content                         |
 | `context.modelType`            | `string`                                                                                       | The behavior type string (e.g. `@myorg/my-behavior`) |

@@ -159,6 +159,8 @@ const GUARDED_PINNED = [
   "src/cli/repo_context.ts:pullModelsUnlocked (x3)",
   "src/cli/repo_context.ts:createModelLock (x2)",
   "src/cli/repo_context.ts:createWorkflowRunLock (x2)",
+  // calls ensureSupportedDatastoreFormat before the global lock it inspects
+  "src/cli/repo_context.ts:tryAcquireModelLock",
   "src/cli/repo_context.ts:flushSinglePhasePush",
   "src/cli/repo_context.ts:flushTwoPhasePush",
   "src/cli/repo_context.ts:requireInitializedRepo (x3)",

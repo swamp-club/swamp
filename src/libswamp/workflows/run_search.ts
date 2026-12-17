@@ -53,6 +53,8 @@ export interface WorkflowRunSearchItem {
   triggerSource?: string;
   failedStep?: string;
   failureReason?: string;
+  /** Failed because a manual approval was rejected; status stays failed. */
+  approvalRejected?: boolean;
   stepProgress?: { completed: number; total: number };
   /**
    * Suspended with every approval gate decided and every nested run it waits
@@ -655,6 +657,7 @@ export async function* workflowRunSearch(
           triggerSource: run.triggerSource,
           failedStep: run.failedStep,
           failureReason: run.failureReason,
+          approvalRejected: run.approvalRejected ? true : undefined,
           stepProgress: run.stepProgress ? { ...run.stepProgress } : undefined,
           awaitingResume: run.awaitingResume || nested?.resumable
             ? true

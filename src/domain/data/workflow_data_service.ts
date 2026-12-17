@@ -95,6 +95,35 @@ function matchAmong(
   return { item, otherProducers };
 }
 
+type RunArtifactEntry =
+  | {
+    scope: "step";
+    artifact: DataArtifactRef;
+    jobName: string;
+    stepName: string;
+  }
+  | { scope: "workflow"; artifact: DataArtifactRef };
+
+function runArtifactEntries(run: WorkflowRun): RunArtifactEntry[] {
+  const entries: RunArtifactEntry[] = [];
+  for (const job of run.jobs) {
+    for (const step of job.steps) {
+      for (const artifact of step.dataArtifacts) {
+        entries.push({
+          scope: "step",
+          artifact,
+          jobName: job.jobName,
+          stepName: step.stepName,
+        });
+      }
+    }
+  }
+  for (const artifact of run.workflowDataArtifacts) {
+    entries.push({ scope: "workflow", artifact });
+  }
+  return entries;
+}
+
 /**
  * on a v3 datastore history compaction can leave a later re-save of the same
  * version live; v2 never rewrites a version and passes none
@@ -106,11 +135,21 @@ export type RunArtifactCheck = (
   run: WorkflowRun,
 ) => Promise<boolean>;
 
+/**
+ * the owners an index records a data name under for the behavior name a run
+ * artifact was written by; a nomination only, checked against stored data
+ */
+export type RunArtifactOwnerLookup = (
+  modelName: string,
+  dataName: string,
+) => Promise<Array<{ modelType: ModelType; modelId: string }>>;
+
 export class WorkflowDataService {
   constructor(
     private readonly definitionRepo: YamlDefinitionRepository,
     private readonly dataRepo: UnifiedDataRepository,
     private readonly checkArtifact?: RunArtifactCheck,
+    private readonly findRunArtifactOwners?: RunArtifactOwnerLookup,
   ) {}
 
   /**
@@ -120,8 +159,86 @@ export class WorkflowDataService {
   async findAllForWorkflowRun(
     run: WorkflowRun,
   ): Promise<WorkflowDataItem[]> {
-    const results: WorkflowDataItem[] = [];
+    return await this.resolveEntries(
+      run,
+      runArtifactEntries(run),
+      this.ownersByNameLoader(),
+    );
+  }
 
+  private async resolveEntries(
+    run: WorkflowRun,
+    entries: RunArtifactEntry[],
+    ownersByName: () => Promise<Map<string, DataOwner[]>>,
+  ): Promise<WorkflowDataItem[]> {
+    const results: WorkflowDataItem[] = [];
+    // workflow-scope artifacts are tracked on the run aggregate and stored
+    // under the workflow, named by it so search and list authorize the item as
+    // the workflow
+    const workflowOwner: DataOwner = {
+      modelType: ModelType.create("workflow"),
+      modelId: run.workflowId,
+      name: run.workflowName,
+    };
+    for (const entry of entries) {
+      if (entry.scope === "workflow") {
+        const resolved = await this.resolveArtifact(entry.artifact, run, [
+          workflowOwner,
+        ]);
+        if (resolved) results.push(resolved);
+        continue;
+      }
+      const resolved = await this.resolveStepArtifact(
+        entry.artifact,
+        run,
+        ownersByName,
+      );
+      if (!resolved) continue;
+      results.push({
+        ...resolved,
+        jobName: entry.jobName,
+        stepName: entry.stepName,
+      });
+    }
+    return results;
+  }
+
+  private async resolveStepArtifact(
+    artifact: DataArtifactRef,
+    run: WorkflowRun,
+    ownersByName: () => Promise<Map<string, DataOwner[]>>,
+  ): Promise<Omit<WorkflowDataItem, "jobName" | "stepName"> | null> {
+    const modelName = artifact.tags["modelName"];
+    if (this.findRunArtifactOwners && modelName) {
+      let nominees: DataOwner[] = [];
+      try {
+        nominees = await this.findRunArtifactOwners(modelName, artifact.name);
+      } catch (error) {
+        // the index only speeds the read up; the walk below still answers it
+        logger
+          .debug`Owner lookup failed for ${artifact.name} by ${modelName}, walking the repository: ${error}`;
+      }
+      // only an exact id is taken from nominees: the run-id-only rule must
+      // see every owner of the name to tell an unambiguous match
+      const resolved = await this.resolveArtifact(artifact, run, nominees, {
+        exactIdOnly: true,
+      });
+      if (resolved) return resolved;
+    }
+    return await this.resolveArtifact(
+      artifact,
+      run,
+      (await ownersByName()).get(artifact.name) ?? [],
+    );
+  }
+
+  /** walks every data name in the repo, so it loads at most once per call */
+  private ownersByNameLoader(): () => Promise<Map<string, DataOwner[]>> {
+    let loaded: Promise<Map<string, DataOwner[]>> | undefined;
+    return () => loaded ??= this.loadOwnersByName();
+  }
+
+  private async loadOwnersByName(): Promise<Map<string, DataOwner[]>> {
     // The global index holds only the latest version of each data name, so
     // it is used solely to find which models own data with a given name.
     const allGlobal = await this.dataRepo.findAllGlobal();
@@ -131,45 +248,7 @@ export class WorkflowDataService {
       owners.push({ modelType: item.modelType, modelId: item.modelId });
       ownersByName.set(item.data.name, owners);
     }
-
-    for (const job of run.jobs) {
-      for (const step of job.steps) {
-        if (step.dataArtifacts.length === 0) continue;
-
-        for (const artifact of step.dataArtifacts) {
-          const resolved = await this.resolveArtifact(
-            artifact,
-            run,
-            ownersByName.get(artifact.name) ?? [],
-          );
-          if (!resolved) continue;
-          results.push({
-            ...resolved,
-            jobName: job.jobName,
-            stepName: step.stepName,
-          });
-        }
-      }
-    }
-
-    // workflow-scope artifacts are tracked on the run aggregate and stored
-    // under the workflow, named by it so search and list authorize the item as
-    // the workflow
-    const workflowOwner: DataOwner = {
-      modelType: ModelType.create("workflow"),
-      modelId: run.workflowId,
-      name: run.workflowName,
-    };
-    for (const artifact of run.workflowDataArtifacts) {
-      const resolved = await this.resolveArtifact(artifact, run, [
-        workflowOwner,
-      ]);
-      if (resolved) {
-        results.push(resolved);
-      }
-    }
-
-    return results;
+    return ownersByName;
   }
 
   /**
@@ -181,6 +260,7 @@ export class WorkflowDataService {
     artifact: DataArtifactRef,
     run: WorkflowRun,
     owners: DataOwner[],
+    options?: { exactIdOnly?: boolean },
   ): Promise<Omit<WorkflowDataItem, "jobName" | "stepName"> | null> {
     const runId = run.id;
     let found: { data: Data; owner: DataOwner } | undefined;
@@ -213,7 +293,7 @@ export class WorkflowDataService {
     // A run-id-only match is trusted only when it is unambiguous: several
     // models can write the same name in one run, and picking one of them
     // would return another model's data.
-    if (!found && runMatches.length === 1) {
+    if (!found && !options?.exactIdOnly && runMatches.length === 1) {
       found = runMatches[0];
     }
     if (!found) return null;
@@ -264,9 +344,16 @@ export class WorkflowDataService {
     dataName: string,
     version?: number,
   ): Promise<WorkflowDataMatch | null> {
-    const allItems = await this.findAllForWorkflowRun(run);
+    // a ref records its data's name and tags as written, so only refs that
+    // can match are resolved
+    const entries = runArtifactEntries(run);
+    const ownersByName = this.ownersByNameLoader();
 
-    const byName = allItems.filter((item) => item.data.name === dataName);
+    const byName = await this.resolveEntries(
+      run,
+      entries.filter((entry) => entry.artifact.name === dataName),
+      ownersByName,
+    );
     const byNameMatch = matchAmong(byName, version);
     if (byNameMatch) return byNameMatch;
 
@@ -274,7 +361,11 @@ export class WorkflowDataService {
     // spec names (e.g. "classification-main" vs "classification"), and
     // users naturally query by spec name.
     return matchAmong(
-      allItems.filter((item) => item.data.tags["specName"] === dataName),
+      await this.resolveEntries(
+        run,
+        entries.filter((entry) => entry.artifact.tags["specName"] === dataName),
+        ownersByName,
+      ),
       version,
     );
   }

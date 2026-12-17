@@ -57,6 +57,33 @@ lifecycle: {
 - `transitions` maps a method name to the states it may run from and the state
   it moves to. `from` is a list of states or `"*"`. A transition with no `to`
   keeps the state.
+- A transition may add `limit: { times, then, resetOn? }`. The method may move
+  the item to its `to` `times` times; after that, running it moves the item to
+  `then` instead, and the body runs as normal. Entering a `resetOn` state sets
+  the count back to zero. A limit needs a `to` (`limit_needs_to`); `then` must
+  be a state (`limit_then_unknown`) other than `to` (`limit_then_is_to`);
+  `resetOn` must name states (`limit_reset_unknown`) and not `to`
+  (`limit_reset_is_to`). `then` counts as a way out of each `from` state. The
+  limit object is strict: a key it does not list is refused.
+- A transition may add `requires: { when, message? }`: one `${{ }}` CEL
+  expression the gate checks after the state check, under the behavior's lock.
+  It may read only the behavior: `self` (id, name, version, tags, global
+  arguments without sensitive ones), `self.data["<instance>"]` (the latest
+  version of its own instance: `attributes`, `version`, `createdAt`; missing is
+  null; sensitive fields stay vault references), `lifecycle` (`state`,
+  `previousState`, `since`, `counts`) and `args` (this run's arguments without
+  sensitive ones). Any other root is refused at load (`requires_root_refused`),
+  as is text that is not one parsing expression or a `self.data` index that is
+  not a literal (`requires_invalid`). The gate reads only the instances the
+  expression names, and parses arguments only when it reads `args`. It checks
+  the condition only for a mutating method whose state check passed,
+  including one that keeps the state; a read or list method never checks it,
+  and a run its limit redirects skips it so `then` is always reachable. False
+  refuses the run as `requires_not_met` with the message; a throw, a result
+  that is not a boolean, or arguments that do not parse (reported through
+  `maskRefusedIssues`) refuse it as `requires_failed`. Both are the run's
+  `errorCode`, never a search `reason`. The expression is evaluated with
+  `secretResult: refuse`, in `src/domain/models/lifecycle_requires.ts`.
 
 `states` and `transitions` are required: they are the lifecycle. A
 transition's `from` is required too. It is the one field with a natural default
@@ -94,6 +121,17 @@ these fields: `state`, `previousState`, `method`, `lifecycleOwner`,
 `transitionedAt` and `runId`. `method` is null, and `runId` absent, when the
 state was set by hand. With no record, the behavior is in `initial`. The
 resource keeps its full history.
+
+Two optional fields serve limits. `counts` holds, per method with a limit, the
+times it moved the item to its `to`; each record starts from the previous one's
+counts, drops a method whose `resetOn` holds the new state, and adds one when a
+limited method reaches its `to`. `limited` is set when a run went to `then`. The
+gate reads them from the one record, so it never walks history. A record with
+no `counts`, written by `behavior lifecycle set` or by a binary from before
+limits, starts every count again; a malformed `counts` reads as none rather
+than making the state unreadable. A limited run carries the run tag
+`swamp.lifecycle.limited=true` and logs one warning naming the method, its count
+and the state it went to.
 
 `_lifecycle` and `_lifecycle_intent` are reserved for a behavior whose type has
 a lifecycle. Its methods cannot write them, `data delete` and `data rename`
@@ -221,7 +259,8 @@ cannot be read is replaced by a settled one, since either would otherwise refuse
 every run. It runs under the behavior lock. The state must be
 one of the lifecycle's `states`, and a behavior whose type has no lifecycle is
 refused. It clears `wrong_state`, `lifecycle_changed` and lost-transition
-refusals alike, and may move a behavior out of a final state. Each use is a new
+refusals alike, and may move a behavior out of a final state. Its record has no
+`counts`, so it resets every limit's count; there is no option to keep them. Each use is a new
 version, so the history keeps every repair. The record is written before the
 intent is settled, so a crash between them keeps the refusal, and the command
 can run again.
@@ -358,7 +397,21 @@ type has are listed. `since` is the latest record's `transitionedAt`, and null
 before the first record, because a definition records no creation time. The
 block costs one read of `_lifecycle` and one of `_lifecycle_intent`, and runs no
 method or check. A behavior without a lifecycle gets no block and no extra
-read, so its output is unchanged.
+read, so its output is unchanged. An allowed method with a condition carries
+`requires: true`; the condition is not evaluated there.
+
+`swamp behavior lifecycle check <behavior> <method_name>` says whether a run
+started now would pass the gate: the state check, then the condition, with the
+code and message a run would get. It takes no lock, so its answer is a
+snapshot the gate decides again when the method runs. It is CLI only.
+
+`behavior get --with-lifecycle-graph` (serve: `withLifecycleGraph` on
+`model.get`) adds `graph` to the block: the applying lifecycle's states,
+`initial`, `final`, transitions, timers and triggers, in the shape `type
+describe` shows, built from the lifecycle this behavior's name and tags select,
+so it never names one that does not apply. It is asked for, never default,
+because `get` output is fed back to `edit`. It reads nothing more than the block
+does.
 
 When the latest intent is unsettled and no record carries its run id, the block
 has a `pendingTransition`: the method, its `from` and `to`, and when it started.
@@ -441,6 +494,34 @@ lifecycle: {
   that runs when the type loads.
 - The extension loader registers the validated export, so `adopt` is part of
   the lifecycle schema: a key the schema does not list would be dropped.
+- A key the schema does not list, at the top level or on a transition, timer
+  or trigger, is dropped and reported as `unknown_field` with its path (for
+  example `transitions.approve.require`): an extension load warning, and a
+  warning in `doctor extensions`. Nothing new is refused; an extra key inside
+  a trigger's `on` was refused already and still is. See
+  [lifecycle rules and events](./lifecycle-rules-and-events.md), slice 0.
+- A swamp released before a lifecycle field drops it without a word, so
+  `swamp extension push` makes `minSwampVersion` cover the fields an
+  extension's lifecycles use. `LIFECYCLE_FIELD_RELEASES`
+  (`lifecycle_field_releases.ts`, next to the schema) maps each field added
+  after slice 0 to the release that added it. A field whose release is not
+  pinned yet maps to `THIS_RELEASE`, which push replaces with the running
+  binary's release: never older than the field, possibly newer until a later
+  change pins it. A development build has no release to stamp, so it skips the
+  check entirely and pushes `minSwampVersion` as written. Push loads
+  each model bundle in the isolated bundle prober, as the loader does, and
+  reads the fields its own or attached lifecycle uses. A missing
+  `minSwampVersion` is filled in, in the archive manifest and the registry
+  metadata alike, and push says so; one set too low is refused, naming the
+  field and the release (`swamp extension quality` reports the same). A model
+  bundle that will not load is refused only when its text mentions
+  `lifecycle`. While the table is empty, push loads nothing; its first entry
+  is `transition.limit`.
+- Repo-local extensions have no manifest, so nothing checks their fields
+  against a version: a team sharing one agrees a minimum swamp version. Serve
+  always runs the current binary, so anything serve runs is gated. Binaries
+  released before 2026-12-12 ignore `minSwampVersion` entirely; nothing can
+  change a released binary.
 
 ## Why
 

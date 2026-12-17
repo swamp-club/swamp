@@ -372,6 +372,7 @@ export const READ_REQUEST_TYPES: ReadonlySet<string> = new Set([
   "workflow.waits",
   "workspace.get",
   "workspace.list",
+  "host.get",
 ]);
 
 const PATH_SEGMENT_LIMIT = 64;
@@ -1196,6 +1197,11 @@ export interface RequestResponseOptions extends RetryTiming {
   createSocket?: (url: string, headers?: Record<string, string>) => WebSocket;
   fetch?: typeof fetch;
   timeoutMs?: number;
+  /**
+   * called with each `<type>.part` payload as it arrives; over a WebSocket
+   * each part also restarts the timeout, over HTTP the timeout stays fixed
+   */
+  onPart?: (payload: unknown) => void;
 }
 
 /**
@@ -1482,8 +1488,10 @@ async function requestOverHttp<T>(
         if (next.done) break;
         if (next.value === "") continue;
         const frame = readReplyFrame<T>(next.value, requestId, request.type);
-        if (frame.kind === "part") parts.push(frame.payload);
-        else if (frame.kind === "error") throw frame.error;
+        if (frame.kind === "part") {
+          parts.push(frame.payload);
+          options.onPart?.(frame.payload);
+        } else if (frame.kind === "error") throw frame.error;
         else if (frame.kind === "payload") {
           return { kind: "payload", payload: frame.payload };
         }
@@ -1571,7 +1579,7 @@ function requestOverSocket<T>(
 
   const raw = new Promise<T>((resolve, reject) => {
     let settled = false;
-    const timer = setTimeout(() => {
+    const onTimeout = () => {
       if (!settled) {
         settled = true;
         try {
@@ -1583,7 +1591,8 @@ function requestOverSocket<T>(
           ),
         );
       }
-    }, timeoutMs);
+    };
+    let timer = setTimeout(onTimeout, timeoutMs);
 
     const cleanup = () => {
       clearTimeout(timer);
@@ -1650,6 +1659,11 @@ function requestOverSocket<T>(
       if (frame.kind === "other") return;
       if (frame.kind === "part") {
         parts.push(frame.payload);
+        if (options.onPart !== undefined) {
+          clearTimeout(timer);
+          timer = setTimeout(onTimeout, timeoutMs);
+          options.onPart(frame.payload);
+        }
         return;
       }
       settled = true;

@@ -17,7 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { dirname, join } from "@std/path";
 import { writeHostedWorkspaceStatus } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import { assertCompletes, collect } from "../testing.ts";
@@ -170,4 +170,58 @@ Deno.test("hostedWorkspaceList: lists only registered repos, never a folder in t
     done.data.workspaces.map((w) => [w.name, w.owner, w.wanted]),
     [["outside", "operator", "suspended"]],
   );
+});
+
+Deno.test("hostedWorkspaceList: a gated root says who holds each workspace, and an ungated one does not", async () => {
+  await using host = await testHost();
+  const gated = host.deps({ attachedStart: true });
+  await collect(hostedWorkspaceCreate(ctx, gated, {
+    name: "edge-dns",
+    caller: ALICE,
+    access: OAUTH_ACCESS,
+  }));
+  const listed = async (deps: typeof gated) => {
+    const events = await collect(hostedWorkspaceList(ctx, deps));
+    const last = events.at(-1);
+    assert(last?.kind === "completed");
+    return last.data.workspaces.map((summary) => ({ ...summary }));
+  };
+  assertEquals(
+    (await listed(gated)).map(({ name, start, heldBy, changedAt }) => ({
+      name,
+      start,
+      heldBy,
+      changedAt,
+    })),
+    [{
+      name: "edge-dns",
+      start: null,
+      heldBy: "not_running",
+      changedAt: "2026-11-17T10:00:01.000Z",
+    }],
+  );
+  for (const summary of await listed(host.deps())) {
+    for (const key of ["start", "heldBy", "changedAt"]) {
+      assert(!(key in summary), `${key} is sent`);
+    }
+  }
+});
+
+Deno.test("hostedWorkspaceList: never names a creator, which only get sends", async () => {
+  await using host = await testHost();
+  const gated = host.deps({ attachedStart: true });
+  await collect(hostedWorkspaceCreate(ctx, gated, {
+    name: "edge-dns",
+    caller: ALICE,
+    access: OAUTH_ACCESS,
+  }));
+  for (const deps of [gated, host.deps()]) {
+    const events = await collect(hostedWorkspaceList(ctx, deps));
+    const last = events.at(-1);
+    assert(last?.kind === "completed");
+    assertEquals(last.data.workspaces.length, 1);
+    for (const summary of last.data.workspaces) {
+      assert(!("creator" in summary), "creator is sent");
+    }
+  }
 });

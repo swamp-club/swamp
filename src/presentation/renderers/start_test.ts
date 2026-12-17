@@ -23,11 +23,16 @@ import {
   createStartRenderer,
   exposedWarning,
   formatCreated,
+  idleWait,
   pageReadyLine,
   sshHint,
   stopHint,
+  stoppedLine,
   taskDetail,
 } from "./start.ts";
+
+const AT = new Date("2026-12-15T19:10:01.000Z");
+const STAMP = "19:10:01 UTC";
 
 Deno.test("formatCreated: the local date and time a task was created", () => {
   // Built from local fields, so the test holds in any time zone.
@@ -92,7 +97,7 @@ function captureStdout(run: () => void): string[] {
 }
 
 Deno.test("pageReady: proxy URLs come before the stop hint, which stays the last line", () => {
-  const renderer = createStartRenderer("log");
+  const renderer = createStartRenderer("log", () => AT);
   const url = "http://127.0.0.1:1/dashboard/w/r#token=t";
   assertEquals(
     captureStdout(() =>
@@ -103,7 +108,7 @@ Deno.test("pageReady: proxy URLs come before the stop hint, which stays the last
     ),
     [
       "",
-      pageReadyLine(false, true),
+      `${STAMP} ${pageReadyLine(false, true)}`,
       `  ${url}`,
       "Through your proxy (it must serve HTTPS), open:",
       "  https://a.example/dashboard/w/r#token=t",
@@ -113,7 +118,7 @@ Deno.test("pageReady: proxy URLs come before the stop hint, which stays the last
   );
   assertEquals(captureStdout(() => renderer.pageReady(url, false, true)), [
     "",
-    pageReadyLine(false, true),
+    `${STAMP} ${pageReadyLine(false, true)}`,
     `  ${url}`,
     "Press Ctrl-C to stop it. Closing this terminal leaves it running.",
   ]);
@@ -126,11 +131,11 @@ Deno.test("pageReady: proxy URLs come before the stop hint, which stays the last
 });
 
 Deno.test("pageReady: on loopback only, the output is unchanged unless this is an SSH session", () => {
-  const renderer = createStartRenderer("log");
+  const renderer = createStartRenderer("log", () => AT);
   const url = "http://127.0.0.1:1/dashboard/start#token=t";
   assertEquals(captureStdout(() => renderer.pageReady(url, false)), [
     "",
-    pageReadyLine(false, false),
+    `${STAMP} ${pageReadyLine(false, false)}`,
     `  ${url}`,
     stopHint(false),
   ]);
@@ -144,7 +149,7 @@ Deno.test("pageReady: on loopback only, the output is unchanged unless this is a
     ),
     [
       "",
-      pageReadyLine(false, false),
+      `${STAMP} ${pageReadyLine(false, false)}`,
       `  ${url}`,
       sshHint(false),
       stopHint(false),
@@ -153,7 +158,7 @@ Deno.test("pageReady: on loopback only, the output is unchanged unless this is a
 });
 
 Deno.test("pageReady: served to other machines, lists their URLs and warns before the stop hint", () => {
-  const renderer = createStartRenderer("log");
+  const renderer = createStartRenderer("log", () => AT);
   const url = "http://127.0.0.1:8765/dashboard/start#token=t";
   assertEquals(
     captureStdout(() =>
@@ -168,7 +173,7 @@ Deno.test("pageReady: served to other machines, lists their URLs and warns befor
     ),
     [
       "",
-      pageReadyLine(false, false),
+      `${STAMP} ${pageReadyLine(false, false)}`,
       `  ${url}`,
       "From another machine, open:",
       "  http://devbox:8765/dashboard/start#token=t",
@@ -180,7 +185,7 @@ Deno.test("pageReady: served to other machines, lists their URLs and warns befor
 });
 
 Deno.test("pageReady: served on one network address, warns even with no other URL to list", () => {
-  const renderer = createStartRenderer("log");
+  const renderer = createStartRenderer("log", () => AT);
   const url = "http://192.168.1.40:8765/dashboard/start#token=t";
   assertEquals(
     captureStdout(() =>
@@ -192,7 +197,7 @@ Deno.test("pageReady: served on one network address, warns even with no other UR
     ),
     [
       "",
-      pageReadyLine(false, false),
+      `${STAMP} ${pageReadyLine(false, false)}`,
       `  ${url}`,
       `! ${exposedWarning(false)}`,
       stopHint(false),
@@ -275,5 +280,37 @@ Deno.test("closureHandlers: log names the task and workspace; json prints the re
       ).join("\n"),
     ),
     data,
+  );
+});
+
+Deno.test("idleWait: seconds under a minute, whole minutes from a minute up", () => {
+  assertEquals(idleWait(20), "under a second");
+  assertEquals(idleWait(1_000), "1 second");
+  assertEquals(idleWait(45_500), "45 seconds");
+  assertEquals(idleWait(60_000), "1 minute");
+  assertEquals(idleWait(10 * 60_000), "10 minutes");
+});
+
+Deno.test("paused: the stop line carries the time, and an idle stop says how long no page was open", () => {
+  const renderer = createStartRenderer("log", () => AT);
+  assertEquals(captureStdout(() => renderer.paused()), [
+    "",
+    `${STAMP} Stopped. Run \`swamp start\` to get back to your workspaces.`,
+  ]);
+  assertEquals(captureStdout(() => renderer.paused(false, 10 * 60_000)), [
+    "",
+    `${STAMP} Stopped after 10 minutes with no page open. Run \`swamp start\` to get back to your workspaces.`,
+  ]);
+  assertEquals(captureStdout(() => renderer.paused(true)), [
+    "",
+    `${STAMP} ${stoppedLine(true)}`,
+  ]);
+  assertEquals(
+    stoppedLine(true),
+    "Stopped. Run `swamp dashboard` to open it again.",
+  );
+  assertEquals(
+    captureStdout(() => createStartRenderer("json").paused(false, 1)),
+    [],
   );
 });

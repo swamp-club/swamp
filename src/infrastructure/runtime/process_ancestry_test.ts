@@ -26,6 +26,7 @@ import {
   findAncestor,
   isReplacedExecutableLink,
   isSameExecutable,
+  linuxBootClock,
   parentPidOf,
   parseProcBootTime,
   parseProcCmdline,
@@ -191,6 +192,31 @@ Deno.test({
     const loadedAt = Math.floor(performance.timeOrigin / 1000);
     assert(startedAt > 0);
     assert(startedAt <= loadedAt + 1, `${startedAt} is after ${loadedAt}`);
+  },
+});
+
+Deno.test({
+  name: "linuxBootClock: this process's start, read by it, matches startTimeOf",
+  ignore: Deno.build.os !== "linux",
+  fn: () => {
+    const clock = linuxBootClock();
+    assert(clock !== undefined);
+    assert(clock.ticksPerSecond > 0);
+    const state = processStateOf(Deno.pid);
+    assert(state !== undefined);
+    const ticks = Number(state.startTime.slice("linux-ticks:".length));
+    assertEquals(
+      clock.bootSeconds + Math.floor(ticks / clock.ticksPerSecond),
+      startTimeOf(Deno.pid),
+    );
+  },
+});
+
+Deno.test({
+  name: "linuxBootClock: off Linux there is no boot clock",
+  ignore: Deno.build.os === "linux",
+  fn: () => {
+    assertEquals(linuxBootClock(), undefined);
   },
 });
 

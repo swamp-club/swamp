@@ -21,6 +21,7 @@ import type { Definition } from "../../domain/definitions/definition.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { DataQueryService } from "../../domain/data/data_query_service.ts";
 import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
+import type { RunArtifactOwnerLookup } from "../../domain/data/workflow_data_service.ts";
 import type { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts";
 import {
   ambiguousBehavior,
@@ -70,6 +71,22 @@ export function recordedOwnerFinder(
   if (!catalogStore) return undefined;
   const service = new DataQueryService(catalogStore, dataRepo);
   return (idOrName, dataName) => service.findRecordedOwners(idOrName, dataName);
+}
+
+/** absent without a catalog: run artifacts then resolve by walking the repo */
+export function runArtifactOwnerLookup(
+  catalogStore: CatalogStore | undefined,
+  dataRepo: UnifiedDataRepository,
+): RunArtifactOwnerLookup | undefined {
+  if (!catalogStore) return undefined;
+  const service = new DataQueryService(catalogStore, dataRepo);
+  return async (modelName, dataName) =>
+    (await service.findRunArtifactOwners(modelName, dataName)).map((
+      owner,
+    ) => ({
+      modelType: ModelType.create(owner.modelType),
+      modelId: owner.modelId,
+    }));
 }
 
 /**

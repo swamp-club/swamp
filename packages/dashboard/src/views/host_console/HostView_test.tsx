@@ -1,0 +1,153 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+/** @jsxRuntime automatic */
+/** @jsxImportSource react */
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { HostRecordView } from "../../client/host_record.ts";
+import { hostCommands, type HostRead, HostView } from "./HostView.tsx";
+
+const copy = () => Promise.resolve(true);
+const NOW = Date.UTC(2026, 11, 17, 12, 0, 0);
+
+const FOUND: HostRecordView = {
+  kind: "found",
+  address: "https://host.example",
+  version: "20261217.0.0",
+  startedBy: "detached",
+  state: "listening",
+  live: true,
+  uptimeMs: 3_600_000,
+};
+
+const readOf = (record: HostRecordView | null): HostRead => ({
+  kind: "read",
+  record,
+  receivedAt: NOW,
+});
+
+function render(
+  props: Partial<Parameters<typeof HostView>[0]> = {},
+): string {
+  return renderToStaticMarkup(
+    <HostView
+      read={readOf(FOUND)}
+      health={{ kind: "read", ready: true, uptimeMs: 60_000 }}
+      serverVersion={{
+        version: "20261217.0.0",
+        gitSha: "abc1234",
+        shortVersion: "20261217.0.0",
+      }}
+      copy={copy}
+      onRefresh={() => {}}
+      now={NOW}
+      {...props}
+    />,
+  );
+}
+
+function text(html: string): string {
+  return html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+}
+
+Deno.test("HostView: shows the host record, the root's health and version, and the host commands", () => {
+  const shown = text(render());
+  for (
+    const part of [
+      "https://host.example",
+      "In the background (detached)",
+      "Listening",
+      "Live",
+      "Ready",
+      "abc1234",
+      "swamp serve host status",
+      "swamp serve host stop",
+    ]
+  ) {
+    assertStringIncludes(shown, part);
+  }
+});
+
+Deno.test("HostView: stopping the host is a command to copy, not a button that stops it", () => {
+  const html = render();
+  assertEquals(/<button[^>]*>\s*Stop/i.test(html), false);
+  assertStringIncludes(text(html), "takes this page down");
+});
+
+Deno.test("HostView: an address is text, never a link, and reaches no copied command", () => {
+  const hostile = "javascript:alert(1)";
+  const html = render({ read: readOf({ ...FOUND, address: hostile }) });
+  assertStringIncludes(html, hostile);
+  assertEquals(/<a[\s>]/.test(html), false);
+  assertEquals(html.includes(`href="${hostile}"`), false);
+  for (const { command } of hostCommands("daemon")) {
+    assertEquals(command.includes(hostile), false);
+  }
+});
+
+Deno.test("hostCommands: the daemon commands only for a host the daemon started", () => {
+  const daemon = hostCommands("daemon").map((c) => c.command);
+  assert(daemon.includes("swamp serve host daemon disable"));
+  for (const startedBy of ["detached", "foreground", null] as const) {
+    assertEquals(
+      hostCommands(startedBy).some((c) => c.command.includes("daemon")),
+      false,
+      String(startedBy),
+    );
+  }
+});
+
+Deno.test("HostView: a stale record says the host that wrote it is gone, with no start time", () => {
+  const html = render({
+    read: readOf({ ...FOUND, live: false, uptimeMs: null }),
+    health: { kind: "unknown" },
+  });
+  assertStringIncludes(text(html), "Stale");
+  assertEquals(html.includes("<dt>Started</dt>"), false);
+  assertStringIncludes(
+    render({ health: { kind: "unknown" } }),
+    "<dt>Started</dt>",
+  );
+});
+
+Deno.test("HostView: a missing, unreadable or unread record says so", () => {
+  assertStringIncludes(
+    text(render({ read: readOf({ kind: "absent" }) })),
+    "no record yet",
+  );
+  assertStringIncludes(
+    text(render({ read: readOf({ kind: "unreadable" }) })),
+    "unreadable",
+  );
+  assertStringIncludes(
+    text(render({ read: { kind: "failed" } })),
+    "could not be read",
+  );
+  assertStringIncludes(
+    text(render({ read: readOf(null) })),
+    "could not be read",
+  );
+});
+
+Deno.test("HostView: a caller refused the health stream still sees the host", () => {
+  const shown = text(render({ health: { kind: "denied" } }));
+  assertStringIncludes(shown, "Not available to you");
+  assertStringIncludes(shown, "https://host.example");
+});

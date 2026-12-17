@@ -9374,3 +9374,127 @@ Deno.test("DataQueryService.query: under queued work that never ends a broad que
   assertEquals(events.filter((event) => event === "row").length, 3);
   assert(events.filter((event) => event === "task").length > 0);
 });
+
+Deno.test("DataQueryService.findRunArtifactOwners: returns the owners of a data name under a behavior name in the repository's own namespace", async () => {
+  using t = setupTest();
+  const { catalog, service } = t;
+  catalog.upsert(makeRow({ model_name: "build", model_id: "id-local" }));
+  catalog.upsert(
+    makeRow({ model_name: "build", model_id: "id-peer", namespace: "peer" }),
+  );
+  catalog.upsert(
+    makeRow({ model_name: "build", model_id: "id-other", data_name: "log" }),
+  );
+
+  assertEquals(await service.findRunArtifactOwners("build", "my-data"), [
+    { modelType: "test-model", modelId: "id-local" },
+  ]);
+  assertEquals(await service.findRunArtifactOwners("build", "absent"), []);
+});
+
+Deno.test("DataQueryService.findRunArtifactOwners: an unpopulated catalog is backfilled before it answers", async () => {
+  const dir = Deno.makeTempDirSync({ prefix: "swamp-query-run-owners-" });
+  const catalog = new CatalogStore(join(dir, ".swamp", "data", "_catalog.db"));
+  using _cleanup = cleanupOnDispose(catalog, dir);
+  const nameDir = join(
+    dir,
+    ".swamp",
+    "data",
+    "test-model",
+    "model-001",
+    "result",
+  );
+  ensureDirSync(join(nameDir, "1"));
+  Deno.writeTextFileSync(join(nameDir, "1", "raw"), "{}");
+  Deno.writeTextFileSync(
+    join(nameDir, "1", "metadata.yaml"),
+    stringifyYaml({
+      name: "result",
+      id: "00000000-0000-1000-8000-000000000001",
+      version: 1,
+      contentType: "application/json",
+      lifetime: "infinite",
+      garbageCollection: 10,
+      streaming: false,
+      tags: { type: "resource", specName: "result", modelName: "build" },
+      ownerDefinition: { ownerType: "model-method", ownerRef: "test" },
+      createdAt: "2026-01-01T00:00:00.000Z",
+    }),
+  );
+  Deno.writeTextFileSync(join(nameDir, "latest"), "1");
+  const dataRepo = new FileSystemUnifiedDataRepository(dir, undefined, catalog);
+  const service = new DataQueryService(catalog, dataRepo);
+
+  assertEquals(await service.findRunArtifactOwners("build", "result"), [
+    { modelType: "test-model", modelId: "model-001" },
+  ]);
+  assertEquals(catalog.isPopulated(), true);
+});
+
+function seedSpecCollision(catalog: CatalogStore): void {
+  catalog.upsert(makeRow({
+    type_normalized: "@ns/workers",
+    model_id: "model-a",
+    model_name: "workers-a",
+    data_name: "run-1",
+    spec_name: "run",
+    id: "uuid-run",
+  }));
+  catalog.upsert(makeRow({
+    type_normalized: "@ns/workers",
+    model_id: "model-b",
+    model_name: "workers-b",
+    data_name: "run-1",
+    spec_name: "host",
+    id: "uuid-host",
+  }));
+}
+
+Deno.test("DataQueryService.queryPage: reports a name held under two specs, before a select drops specName", async () => {
+  using t = setupTest();
+  seedSpecCollision(t.catalog);
+
+  const page = await t.service.queryPage(
+    'modelType == "@ns/workers" && name == "run-1"',
+    { select: "name" },
+  );
+
+  assertEquals(page.results, ["run-1", "run-1"]);
+  assertEquals(page.specCollisions, [{
+    name: "run-1",
+    specs: [
+      { specName: "host", modelNames: ["workers-b"] },
+      { specName: "run", modelNames: ["workers-a"] },
+    ],
+  }]);
+});
+
+Deno.test("DataQueryService.queryPage: no collision without a name condition, with a spec condition, or for a history read", async () => {
+  using t = setupTest();
+  seedSpecCollision(t.catalog);
+
+  for (
+    const predicate of [
+      'modelType == "@ns/workers"',
+      'modelType == "@ns/workers" && name == "run-1" && specName == "run"',
+      'modelType == "@ns/workers" && name == "run-1" && version >= 0',
+    ]
+  ) {
+    const page = await t.service.queryPage(predicate, { select: "name" });
+    assertEquals(page.results.length > 0, true, predicate);
+    assertEquals(page.specCollisions, undefined, predicate);
+  }
+});
+
+Deno.test("DataQueryService.queryPage: a record include rejects is never counted", async () => {
+  using t = setupTest();
+  seedSpecCollision(t.catalog);
+
+  const page = await t.service.queryPage('name == "run-1"', {
+    select: "name",
+    include: (record) => Promise.resolve(record.modelName !== "workers-b"),
+  });
+
+  assertEquals(page.results, ["run-1"]);
+  assertEquals(page.specCollisions, undefined);
+});

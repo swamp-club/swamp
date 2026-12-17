@@ -23,10 +23,9 @@ import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import {
   changeHostedWorkspace,
+  deleteChange,
   type HostedWorkspaceDeps,
   hostedWorkspaceErrorEvent,
-  operatorWorkspaceUndeletable,
-  registryUnreadableUndeletable,
 } from "./deps.ts";
 
 export interface HostedWorkspaceDeleteData {
@@ -50,16 +49,12 @@ export async function* hostedWorkspaceDelete(
     {},
     (async function* () {
       try {
-        const workspace = await changeHostedWorkspace(ctx, deps, input.name, {
-          apply: (current, at) => current.markDeleted(at),
-          // without the registry no clash can be seen, so nothing is deleted
-          refuse: (name, whose) =>
-            !whose.registryRead
-              ? registryUnreadableUndeletable(name)
-              : whose.owner === "operator"
-              ? operatorWorkspaceUndeletable(name)
-              : null,
-        });
+        const workspace = await changeHostedWorkspace(
+          ctx,
+          deps,
+          input.name,
+          deleteChange,
+        );
         yield {
           kind: "completed" as const,
           data: {

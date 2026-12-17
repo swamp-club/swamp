@@ -312,16 +312,58 @@ async function linkOrText(
   return await Deno.readFile(path);
 }
 
-function legacyMetadataReason(bytes: Uint8Array): string | undefined {
+interface VersionRefusal {
+  readonly reason: "legacy_metadata" | "metadata_name_mismatch";
+  readonly detail: string;
+  /** the name and number the metadata gives, when either is not the path's */
+  readonly embedded?: { readonly name: string; readonly version: number };
+}
+
+/**
+ * v3 records a version under the name and number its metadata gives, so one
+ * that disagrees with its path would land on another path's record
+ */
+function metadataRefusal(
+  bytes: Uint8Array,
+  data: V2DataCoordinates,
+): VersionRefusal | undefined {
+  let parsed: unknown;
   try {
-    const parsed = parseYaml(new TextDecoder().decode(bytes));
-    const result = DataMetadataSchema.safeParse(parsed);
-    return result.success ? undefined : result.error.issues
-      .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
-      .join("; ");
+    parsed = parseYaml(new TextDecoder().decode(bytes));
   } catch (error) {
-    return error instanceof Error ? error.message : String(error);
+    return {
+      reason: "legacy_metadata",
+      detail: error instanceof Error ? error.message : String(error),
+    };
   }
+  const result = DataMetadataSchema.safeParse(parsed);
+  if (!result.success) {
+    return {
+      reason: "legacy_metadata",
+      detail: result.error.issues
+        .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+        .join("; "),
+    };
+  }
+  const { name, version } = result.data;
+  if (name !== data.name) {
+    return {
+      reason: "metadata_name_mismatch",
+      detail: `metadata names ${JSON.stringify(name)}, its path names ${
+        JSON.stringify(data.name)
+      }`,
+      embedded: { name, version },
+    };
+  }
+  if (version !== data.version) {
+    return {
+      reason: "metadata_name_mismatch",
+      detail:
+        `metadata names version ${version}, its path names version ${data.version}`,
+      embedded: { name, version },
+    };
+  }
+  return undefined;
 }
 
 /**
@@ -434,7 +476,7 @@ export async function walkV2Datastore(
   let bytesRead = 0;
   const trustedAt: number[] = [];
   const entries: V2ManifestEntry[] = new Array(classified.length);
-  const legacyNames = new Map<string, string>();
+  const refusedVersions = new Map<string, VersionRefusal>();
   let next = 0;
   const work = async () => {
     while (next < classified.length) {
@@ -492,10 +534,10 @@ export async function walkV2Datastore(
           const bytes = await linkOrText(full, info);
           sha256 = await sha256Hex(bytes);
           bytesRead += bytes.length;
-          if (c.moved.kind === "data_metadata") {
-            const reason = legacyMetadataReason(bytes);
-            if (reason !== undefined && data !== undefined) {
-              legacyNames.set(versionKey(data), reason);
+          if (c.moved.kind === "data_metadata" && data !== undefined) {
+            const refusal = metadataRefusal(bytes, data);
+            if (refusal !== undefined) {
+              refusedVersions.set(versionKey(data), refusal);
             }
           }
         } else if (
@@ -592,30 +634,41 @@ export async function walkV2Datastore(
     }
   }
 
-  // a version whose metadata the schema refuses is excluded whole, raw too
+  // a version whose metadata cannot move is excluded whole, raw too
   const result = entries.map((entry) => {
-    if (
-      entry.data?.version !== undefined && entry.moved !== undefined &&
-      legacyNames.has(versionKey(entry.data))
-    ) {
-      return {
-        path: entry.path,
-        excluded: {
-          reason: "legacy_metadata" as const,
-          detail: legacyNames.get(versionKey(entry.data)),
-        },
-        fingerprint: entry.fingerprint,
-        data: entry.data,
-      };
-    }
-    return entry;
+    const refusal = entry.data?.version !== undefined &&
+        entry.moved !== undefined
+      ? refusedVersions.get(versionKey(entry.data))
+      : undefined;
+    if (refusal === undefined) return entry;
+    const other = refusal.embedded === undefined
+      ? undefined
+      : { ...entry.data!, ...refusal.embedded };
+    const collides = other !== undefined && versions.has(versionKey(other));
+    return {
+      path: entry.path,
+      excluded: {
+        reason: refusal.reason,
+        detail: collides
+          ? `${refusal.detail}; collides with data/${versionKey(other)}`
+          : refusal.detail,
+      },
+      fingerprint: entry.fingerprint,
+      data: entry.data,
+    };
   });
   // a name holding a version that cannot move cannot say which is latest
   // either: v2 may name or fall back on the very version that is left
-  const namesWithLegacy = new Set(
-    result.filter((e) => e.excluded?.reason === "legacy_metadata" && e.data)
-      .map((e) => nameKey(e.data!)),
-  );
+  const namesWithLegacy = new Map<string, VersionRefusal["reason"]>();
+  for (const e of result) {
+    const reason = e.excluded?.reason;
+    if (
+      (reason === "legacy_metadata" || reason === "metadata_name_mismatch") &&
+      e.data !== undefined
+    ) {
+      namesWithLegacy.set(nameKey(e.data), reason);
+    }
+  }
   // a latest whose name keeps no version has nothing to name in v3
   const namesWithVersions = new Set(
     result.filter((e) => e.moved?.kind === "data_raw" && e.data !== undefined)
@@ -630,7 +683,7 @@ export async function walkV2Datastore(
       result[at] = {
         path: entry.path,
         excluded: {
-          reason: "legacy_metadata",
+          reason: namesWithLegacy.get(nameKey(entry.data))!,
           detail: "its name holds a version that cannot be moved",
         },
         fingerprint: entry.fingerprint,

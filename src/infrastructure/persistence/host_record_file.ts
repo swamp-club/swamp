@@ -22,8 +22,9 @@ import {
   type HostProcessProbe,
   HostRecord,
 } from "../../domain/serve/host_record.ts";
+import { processStartedAtMs } from "../../domain/serve/process_start.ts";
 import { windowsProcessStart } from "../daemon/windows_process_probe.ts";
-import { processStateOf } from "../runtime/process_ancestry.ts";
+import { linuxBootClock, processStateOf } from "../runtime/process_ancestry.ts";
 import { isProcessGone } from "../runtime/process.ts";
 import { atomicWriteTextFile } from "./atomic_write.ts";
 
@@ -67,6 +68,11 @@ export function processStartOf(pid: number): string | undefined {
   return Deno.build.os === "windows"
     ? windowsProcessStart(pid)
     : processStateOf(pid)?.startTime;
+}
+
+/** epoch ms of a start token this machine's probe wrote */
+export function processStartedAt(token: string): number | undefined {
+  return processStartedAtMs(token, linuxBootClock);
 }
 
 export function currentProcessStart(): string | undefined {

@@ -24,8 +24,14 @@ import {
   HostedWorkspace,
   type HostedWorkspaceRead,
   type HostedWorkspaceRepository,
+  type HostedWorkspaceStart,
   type HostedWorkspaceWanted,
 } from "../../domain/serve/hosted_workspace.ts";
+import {
+  heldByOf,
+  type HostedWorkspaceHeldBy,
+  NO_OWNER_REASON,
+} from "../../domain/serve/workspace_held_by.ts";
 import type { ObservedServeState } from "../../domain/serve/managed_serve.ts";
 import { parseWorkspaceName } from "../../domain/workspace/workspace_name.ts";
 import { LockTimeoutError } from "../../domain/datastore/distributed_lock.ts";
@@ -36,6 +42,7 @@ import {
 import { scanWorkspaces } from "../../infrastructure/persistence/hosted_workspace_folder_scan.ts";
 import {
   type HostedWorkspaceStatus,
+  type HostedWorkspaceStatusRead,
   readHostedWorkspaceStatus,
 } from "../../infrastructure/persistence/hosted_workspace_status_file.ts";
 import type { LibSwampContext } from "../context.ts";
@@ -110,6 +117,8 @@ export interface HostedWorkspaceDeps {
   readonly workspaceStore: HostedRegistryDeps;
   /** the root's own repo, which is never one of the workspaces */
   readonly rootRepo: string | null;
+  /** a gated host's root, whose summaries say who holds a workspace */
+  readonly attachedStart: boolean;
 }
 
 export const DEFAULT_PROVISION_TIMEOUT_MS = 120_000;
@@ -123,6 +132,7 @@ export function createHostedWorkspaceDeps(options: {
   addressOf: (name: string) => string;
   workspaceStore: HostedRegistryDeps;
   rootRepo?: string | null;
+  attachedStart?: boolean;
   provisionTimeoutMs?: number;
   lockWaitMs?: number;
 }): HostedWorkspaceDeps {
@@ -164,6 +174,7 @@ export function createHostedWorkspaceDeps(options: {
     provisionTimeoutMs,
     workspaceStore: options.workspaceStore,
     rootRepo: options.rootRepo ?? null,
+    attachedStart: options.attachedStart ?? false,
   };
 }
 
@@ -253,6 +264,31 @@ export interface HostedWorkspaceSummary {
   readonly reason: string | null;
   /** host for one a request created, operator for any other registered repo */
   readonly owner?: HostedWorkspaceOwner;
+  /** sent by a gated host's root only; null when the wanted file cannot be read */
+  readonly start?: HostedWorkspaceStart | null;
+  /** sent by a gated host's root only; null when either file cannot be read */
+  readonly heldBy?: HostedWorkspaceHeldBy | null;
+  /** sent by a gated host's root only; null when the wanted file names no time or cannot be read */
+  readonly changedAt?: string | null;
+  /** sent by a gated host's root on list only: what this caller may change */
+  readonly allowed?: HostedWorkspaceAllowed;
+}
+
+export interface HostedWorkspaceAllowed {
+  readonly suspend: boolean;
+  readonly resume: boolean;
+  readonly delete: boolean;
+}
+
+export interface HostedWorkspaceActionCaller {
+  readonly rootAdmin: boolean;
+  /** admin on workspace:<name> */
+  readonly adminOn: (name: string) => boolean;
+}
+
+export interface HostedWorkspaceDetail extends HostedWorkspaceSummary {
+  /** sent by a gated host's root only; null unless a request created it and its wanted file names who */
+  readonly creator?: string | null;
 }
 
 export async function summarizeHostedWorkspace(
@@ -260,6 +296,14 @@ export async function summarizeHostedWorkspace(
   name: string,
   owner?: HostedWorkspaceOwner,
 ): Promise<HostedWorkspaceSummary> {
+  return (await readHostedWorkspace(deps, name, owner)).summary;
+}
+
+async function readHostedWorkspace(
+  deps: HostedWorkspaceDeps,
+  name: string,
+  owner: HostedWorkspaceOwner | undefined,
+): Promise<{ summary: HostedWorkspaceSummary; wanted: HostedWorkspaceRead }> {
   const [wanted, status] = await Promise.all([
     deps.repository.findByName(name),
     readHostedWorkspaceStatus(deps.workspacesDir, name),
@@ -272,20 +316,41 @@ export async function summarizeHostedWorkspace(
     : found === null
     ? null
     : reasonShown(found);
-  return {
+  const wantedShown = wanted.kind === "found"
+    ? wanted.workspace.wanted
+    : wanted.kind === "absent"
+    // the host starts no registered repo without a wanted file
+    ? owner === "operator" ? "suspended" : "active"
+    : null;
+  const summary: HostedWorkspaceSummary = {
     name,
     address: deps.addressOf(name),
-    wanted: wanted.kind === "found"
-      ? wanted.workspace.wanted
-      : wanted.kind === "absent"
-      // the host starts no registered repo without a wanted file
-      ? owner === "operator" ? "suspended" : "active"
-      : null,
+    wanted: wantedShown,
     state: found?.state ?? null,
     restarts: found?.restarts ?? null,
     reason,
     ...(owner === undefined ? {} : { owner }),
+    ...(deps.attachedStart ? holderOf(wanted, wantedShown, status) : {}),
   };
+  return { summary, wanted };
+}
+
+function holderOf(
+  wanted: HostedWorkspaceRead,
+  wantedShown: HostedWorkspaceWanted | null,
+  status: HostedWorkspaceStatusRead,
+): Pick<HostedWorkspaceSummary, "start" | "heldBy" | "changedAt"> {
+  if (wanted.kind === "unreadable" || wantedShown === null) {
+    return { start: null, heldBy: null, changedAt: null };
+  }
+  const record = wanted.kind === "found" ? wanted.workspace : null;
+  const start = record?.start ?? null;
+  const heldBy = status.kind === "unreadable" ? null : heldByOf({
+    start,
+    wanted: wantedShown,
+    statusReason: status.kind === "found" ? status.status.reason : undefined,
+  });
+  return { start, heldBy, changedAt: record?.changedAt ?? null };
 }
 
 // the host's reason can hold host paths and the serve's own stderr, which a
@@ -295,8 +360,12 @@ function reasonShown(status: HostedWorkspaceStatus): string | null {
   if (status.wanted === "deleted") {
     return "Removing it failed, and the host tries again at every rescan. The host's status file for it has the details.";
   }
+  // the host writes no owner over the serve's own reason, so a serve that kept exiting is told by its state
   if (status.state === "failed") {
     return "Its serve kept exiting, so the host stopped restarting it. Resume it to try again; the host's status file for it has the details.";
+  }
+  if (status.reason === NO_OWNER_REASON) {
+    return "Its terminal closed, so the host stopped it.";
   }
   if (status.state === "backoff") {
     return "Its serve exited, and the host starts it again shortly.";
@@ -315,6 +384,52 @@ export async function summarizeListedName(
     name,
     names.workspaces.get(name)?.owner,
   );
+}
+
+// read without the lock, so it is a hint: each request decides again under it
+export async function summarizeForCaller(
+  deps: HostedWorkspaceDeps,
+  names: {
+    workspaces: ReadonlyMap<string, HostedWorkspaceFolder>;
+    registryRead: boolean;
+  },
+  name: string,
+  caller: HostedWorkspaceActionCaller,
+): Promise<HostedWorkspaceSummary> {
+  const listing = names.workspaces.get(name);
+  const { summary, wanted } = await readHostedWorkspace(
+    deps,
+    name,
+    listing?.owner,
+  );
+  const admin = caller.adminOn(name);
+  const may = (change: HostedWorkspaceChange) =>
+    admin &&
+    changeOutcome(name, change, listing, names, wanted, deps.now).kind ===
+      "changed";
+  return {
+    ...summary,
+    allowed: {
+      suspend: may(suspendChange(caller.rootAdmin)),
+      resume: may(resumeChange(caller.rootAdmin)),
+      delete: may(deleteChange),
+    },
+  };
+}
+
+// list is open to any authenticated principal, so only get, which needs read on the workspace, names a creator
+export async function describeListedName(
+  deps: HostedWorkspaceDeps,
+  names: { workspaces: ReadonlyMap<string, HostedWorkspaceFolder> },
+  name: string,
+): Promise<HostedWorkspaceDetail> {
+  const owner = names.workspaces.get(name)?.owner;
+  const { summary, wanted } = await readHostedWorkspace(deps, name, owner);
+  if (!deps.attachedStart) return summary;
+  const creator = owner === "host" && wanted.kind === "found"
+    ? wanted.workspace.creator
+    : null;
+  return { ...summary, creator };
 }
 
 /** a workspace the host would run, or a wanted file with or without one */
@@ -396,6 +511,87 @@ export interface HostedWorkspaceChange {
   readonly refuse: (name: string, whose: WorkspaceWhose) => UserError | null;
 }
 
+export function suspendChange(
+  rootAdmin: boolean | undefined,
+): HostedWorkspaceChange {
+  return {
+    apply: (current, at) => current.suspend(at),
+    refuse: (name, whose) => adminOnlyRefusal(name, whose, rootAdmin),
+  };
+}
+
+export function resumeChange(
+  rootAdmin: boolean | undefined,
+): HostedWorkspaceChange {
+  return {
+    apply: (current, at) => current.resume(at),
+    refuse: (name, whose) => adminOnlyRefusal(name, whose, rootAdmin),
+  };
+}
+
+export const deleteChange: HostedWorkspaceChange = {
+  apply: (current, at) => current.markDeleted(at),
+  // without the registry no clash can be seen, so nothing is deleted
+  refuse: (name, whose) =>
+    !whose.registryRead
+      ? registryUnreadableUndeletable(name)
+      : whose.owner === "operator"
+      ? operatorWorkspaceUndeletable(name)
+      : null,
+};
+
+type ChangeOutcome =
+  | { readonly kind: "refused"; readonly error: UserError }
+  | {
+    readonly kind: "changed";
+    readonly current: HostedWorkspace;
+    readonly next: HostedWorkspace;
+  };
+
+/** the change applied, or its refusal; writes and logs nothing */
+function changeOutcome(
+  name: string,
+  change: HostedWorkspaceChange,
+  listing: HostedWorkspaceFolder | undefined,
+  names: { registryRead: boolean },
+  read: HostedWorkspaceRead,
+  now: () => Date,
+): ChangeOutcome {
+  const refusal = change.refuse(name, whoseOf(listing, names, read));
+  if (refusal !== null) return { kind: "refused", error: refusal };
+  let current: HostedWorkspace;
+  if (read.kind === "found") {
+    current = read.workspace;
+  } else if (read.kind === "unreadable") {
+    return {
+      kind: "refused",
+      error: new UserError(
+        `The wanted file of workspace ${name} cannot be read, so it is left as it is. Fix or remove it on the host, then retry.`,
+        "wanted_unreadable",
+      ),
+    };
+  } else if (listing !== undefined) {
+    current = HostedWorkspace.active(name);
+  } else {
+    return { kind: "refused", error: hostedWorkspaceNotFound(name) };
+  }
+  // deleted is final only for the host's own: nothing was removed for a registered repo
+  if (listing?.owner === "operator" && current.wanted === "deleted") {
+    current = HostedWorkspace.fromRecord({
+      ...current.toRecord(),
+      wanted: "suspended",
+    });
+  }
+  let next: HostedWorkspace;
+  try {
+    next = change.apply(current, now());
+  } catch (error) {
+    if (error instanceof UserError) return { kind: "refused", error };
+    throw error;
+  }
+  return { kind: "changed", current, next };
+}
+
 /**
  * every change writes a new changedAt and names the folder it was written for;
  * an unreadable wanted file is left for the operator
@@ -411,30 +607,24 @@ export async function changeHostedWorkspace(
     const names = await hostedWorkspaceNames(deps);
     const listing = names.workspaces.get(name);
     const read = await deps.repository.findByName(name);
-    const refusal = change.refuse(name, whoseOf(listing, names, read));
-    if (refusal !== null) throw refusal;
-    let current: HostedWorkspace;
-    if (read.kind === "found") {
-      current = read.workspace;
-    } else if (read.kind === "unreadable") {
-      ctx.logger.warn`${read.reason}; workspace ${name} is left as it is`;
-      throw new UserError(
-        `The wanted file of workspace ${name} cannot be read, so it is left as it is. Fix or remove it on the host, then retry.`,
-        "wanted_unreadable",
-      );
-    } else if (listing !== undefined) {
-      current = HostedWorkspace.active(name);
-    } else {
-      throw hostedWorkspaceNotFound(name);
+    const outcome = changeOutcome(
+      name,
+      change,
+      listing,
+      names,
+      read,
+      deps.now,
+    );
+    if (outcome.kind === "refused") {
+      if (
+        outcome.error.code === "wanted_unreadable" && read.kind === "unreadable"
+      ) {
+        ctx.logger.warn`${read.reason}; workspace ${name} is left as it is`;
+      }
+      throw outcome.error;
     }
-    // deleted is final only for the host's own: nothing was removed for a registered repo
-    if (listing?.owner === "operator" && current.wanted === "deleted") {
-      current = HostedWorkspace.fromRecord({
-        ...current.toRecord(),
-        wanted: "suspended",
-      });
-    }
-    let next = change.apply(current, deps.now());
+    const { current } = outcome;
+    let next = outcome.next;
     // a creator makes ownership, which only create writes;
     // one listed from its wanted file has an owner the registry cannot confirm, so it is kept
     if (listing?.owner === "operator" && !listing.fromWantedFile) {

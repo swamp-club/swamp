@@ -744,7 +744,7 @@ async function buildAndVerify(
         unlisted > 0 ? `; ${unlisted} more were counted, not listed` : ""
       }.`;
     const hint = repairable
-      ? "Some are v2 damage that 'swamp doctor datastores --repair' repairs: preview it, run it with -y while serve is stopped, then rehearse again."
+      ? "Some are v2 damage that 'swamp doctor datastores --repair' repairs: preview it, run it with -y while serve is stopped, then rehearse again. Add --salvage to copy each unreadable version whose raw survives aside, with a manifest, before it is removed."
       : "";
     const restore = restorable
       ? "Some are objects the bucket lost that this cache still holds: restore them to the bucket from the cache, then rehearse again ('swamp doctor datastores --repair' keeps these versions)."

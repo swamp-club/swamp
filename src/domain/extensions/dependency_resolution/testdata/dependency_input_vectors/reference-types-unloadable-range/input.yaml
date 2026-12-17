@@ -1,0 +1,13 @@
+description: "A reference types directive with a comparator range Deno cannot load."
+files:
+  "extensions/models/m.ts": |
+    /// <reference types="npm:vecpkg@>=1.0.0" />
+
+    export const model = [1];
+  "manifest.yaml": |
+    manifestVersion: 1
+    name: "@vectors/v"
+    version: "2026.10.26.1"
+    description: "dependency input vector"
+    models:
+      - m.ts

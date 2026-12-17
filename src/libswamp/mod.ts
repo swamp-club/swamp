@@ -340,6 +340,14 @@ export {
   type StalenessState,
 } from "./models/get.ts";
 export {
+  createModelLifecycleCheckDeps,
+  modelLifecycleCheck,
+  type ModelLifecycleCheckData,
+  type ModelLifecycleCheckDeps,
+  type ModelLifecycleCheckEvent,
+  type ModelLifecycleCheckInput,
+} from "./models/lifecycle_check.ts";
+export {
   createModelLifecycleSetDeps,
   modelLifecycleSet,
   type ModelLifecycleSetData,
@@ -348,12 +356,14 @@ export {
   type ModelLifecycleSetInput,
 } from "./models/lifecycle_set.ts";
 export {
+  ADOPT_NOT_PERMITTED,
   type BehaviorLifecycleState,
   createLifecycleStatesDeps,
   type LifecycleStateReason,
   type LifecycleStatesDefinition,
   type LifecycleStatesDeps,
   type LifecycleStatesInput,
+  type LifecycleStatesResult,
   lookUpLifecycleStates,
   UNKNOWN_LIFECYCLE_STATE,
 } from "./models/lifecycle_states.ts";

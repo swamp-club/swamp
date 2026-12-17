@@ -447,6 +447,13 @@ swamp datastore setup extension @swamp/s3-datastore \
 - Another extension that hosts v3 without a bucket replica target (swamp ships
   the replica through its storage) takes the same default. If it reports v2 data
   (`holdsV2Data`), setup uses format 2.
+- On such an extension, swamp checks the replica in the extension's storage (all
+  chunks present every 15 minutes, a full download and restore daily) only in a
+  process that stays open, such as `swamp serve`. A CLI command stops the checks
+  when it exits, so with CLI use alone they rarely finish, and damage there
+  shows up when a clone or restore fails. The writer's own copy still holds
+  every commit. Datastores with a bucket replica target (S3, GCS) are not
+  affected.
 - Not on Windows yet, and not through `--server` (which sets up format 2).
 - Another machine joins by cloning the repo with its `.swamp.yaml`: its first
   command restores the commit log from the bucket.

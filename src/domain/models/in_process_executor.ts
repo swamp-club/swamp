@@ -52,6 +52,13 @@ import {
   stampedTagWarningsOnce,
 } from "./data_writer.ts";
 import { DataAccessService } from "../data/data_access_service.ts";
+import type { DataQueryService } from "../data/data_query_service.ts";
+import type { DataRecord } from "../data/data_record.ts";
+import { logSpecCollisionWarning } from "../data/spec_collision.ts";
+import {
+  type FindResourceQuery,
+  findResources,
+} from "../data/resource_lookup.ts";
 import {
   type InFlightDataWrites,
   processDataWrites,
@@ -82,6 +89,21 @@ function renderMessageTemplate(
       return props ? String(props[key!] ?? "") : match;
     },
   );
+}
+
+// a service without queryPage (a stand-in that only queries) reads without the check
+async function queryDataWarningOfSpecCollisions(
+  dataQueryService: DataQueryService,
+  logger: Logger,
+  predicate: string,
+  select: string | undefined,
+): Promise<DataRecord[] | unknown[]> {
+  if (typeof dataQueryService.queryPage !== "function") {
+    return await dataQueryService.query(predicate, { select });
+  }
+  const page = await dataQueryService.queryPage(predicate, { select });
+  logSpecCollisionWarning(logger, page.specCollisions ?? []);
+  return page.results;
 }
 
 // the line is masked before it becomes an event, so every renderer and the
@@ -288,14 +310,35 @@ export class InProcessExecutor {
         modelName: this.definition.name,
       });
 
-    // Prefer an explicitly-set queryData (test fixtures), otherwise derive
-    // a binding from dataQueryService. Production callers supply only
-    // dataQueryService; the executor owns the single queryData binding.
+    const methodLogger = wrapLoggerWithOutput(
+      this.context.logger,
+      this.context.onEvent,
+      this.context.redactor,
+    );
+
+    // a context that already carries these, as a remote worker's does, keeps its own
     const dataQueryService = this.context.dataQueryService;
     const queryData = this.context.queryData ??
       (dataQueryService
         ? (predicate: string, select?: string) =>
-          dataQueryService.query(predicate, { select })
+          queryDataWarningOfSpecCollisions(
+            dataQueryService,
+            methodLogger,
+            predicate,
+            select,
+          )
+        : undefined);
+    const findResource = this.context.findResource ??
+      (dataQueryService
+        ? (query: FindResourceQuery) =>
+          findResources(query, {
+            query: (predicate) =>
+              dataQueryService.query(predicate, {
+                loadAttributes: true,
+              }) as Promise<DataRecord[]>,
+            callerModelType: this.context.modelType,
+            callerResources: this.modelDef.resources,
+          })
         : undefined);
 
     const dataWrites = this.context.inFlightDataWrites ?? processDataWrites;
@@ -304,11 +347,7 @@ export class InProcessExecutor {
       ...this.context,
       methodName: this.methodName,
       traceHeaders: request.traceHeaders,
-      logger: wrapLoggerWithOutput(
-        this.context.logger,
-        this.context.onEvent,
-        this.context.redactor,
-      ),
+      logger: methodLogger,
       writeResource: carryLongTextStreaming(
         writeResource,
         (
@@ -322,6 +361,7 @@ export class InProcessExecutor {
       deleteResource,
       readModelData,
       queryData,
+      findResource,
       createFileWriter: (specName, name, overrides) =>
         trackedDataWriter(
           createFileWriter(specName, name, overrides),
@@ -329,11 +369,27 @@ export class InProcessExecutor {
         ),
     };
 
+    const nestedRuns = new Set<Promise<unknown>>();
+    let callerEnded = false;
     if (this.modelInvocationService?.invoke) {
       const svc = this.modelInvocationService;
       const callerCtx = this.contextWithWriters;
-      this.contextWithWriters.runModel = (options) =>
-        svc.invoke(options, callerCtx);
+      this.contextWithWriters.runModel = (options) => {
+        if (callerEnded) {
+          return Promise.resolve({
+            ok: false,
+            error: {
+              message:
+                `runModel was called after ${this.definition.name} ${this.methodName} ended; start nested runs before the method returns`,
+            },
+          });
+        }
+        const nested = svc.invoke(options, callerCtx);
+        const settled = () => void nestedRuns.delete(nested);
+        nestedRuns.add(nested);
+        nested.then(settled, settled);
+        return nested;
+      };
     }
 
     if (this.workflowGateService) {
@@ -356,12 +412,21 @@ export class InProcessExecutor {
         request.traceHeaders,
         () =>
           withConsoleGuard(
-            () =>
-              this.executor.execute(
-                this.definition,
-                this.method,
-                this.contextWithWriters!,
-              ),
+            async () => {
+              try {
+                return await this.executor.execute(
+                  this.definition,
+                  this.method,
+                  this.contextWithWriters!,
+                );
+              } finally {
+                // a runModel call the method did not await still ends inside its caller
+                while (nestedRuns.size > 0) {
+                  await Promise.allSettled(nestedRuns);
+                }
+                callerEnded = true;
+              }
+            },
             logs,
           ),
       );

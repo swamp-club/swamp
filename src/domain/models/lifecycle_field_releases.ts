@@ -17,10 +17,11 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-export const STATE_SEARCH_GATE_VARIABLE = "SWAMP_EXPERIMENTAL_STATE_SEARCH";
+/** a field's release until pinned: push stamps the running binary's release */
+export const THIS_RELEASE = "this-release";
 
-export function isStateSearchEnabled(
-  env: (name: string) => string | undefined,
-): boolean {
-  return env(STATE_SEARCH_GATE_VARIABLE) === "1";
-}
+/** level.key to its release; push makes minSwampVersion cover the fields used */
+export const LIFECYCLE_FIELD_RELEASES: Readonly<Record<string, string>> = {
+  "transition.limit": THIS_RELEASE,
+  "transition.requires": THIS_RELEASE,
+};

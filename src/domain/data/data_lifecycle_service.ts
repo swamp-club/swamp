@@ -22,7 +22,11 @@ import { getLogger } from "@logtape/logtape";
 import type { Data } from "./data.ts";
 import type { Lifetime } from "./data_metadata.ts";
 import { parseDataDuration } from "./duration.ts";
-import type { UnifiedDataRepository } from "./repositories.ts";
+import type {
+  BehaviorDataGuard,
+  BehaviorRef,
+  UnifiedDataRepository,
+} from "./repositories.ts";
 import {
   ContentRefPins,
   deleteNameKeepingPinned,
@@ -97,6 +101,8 @@ export interface DataRetentionResult {
    * so a caller must not report the cutoff as applied
    */
   failed: number;
+  /** names left for a later pass because their behavior was busy */
+  busy?: number;
   dryRun: boolean;
 }
 
@@ -117,6 +123,8 @@ export interface DeleteDataOlderThanOptions {
    * still checked
    */
   exemptTypes?: readonly string[];
+  mayChange?: BehaviorDataGuard;
+  offered?: (modelType: string, modelId: string) => boolean;
   /**
    * kept across the batches of one pass so each batch resumes where the last
    * stopped instead of re-reading every kept name; absent, the call scans from
@@ -143,6 +151,8 @@ export interface DeclaredLimitBatchResult {
   bytesReclaimed: number;
   touched: string[];
   failed: number;
+  /** names left for a later pass because their behavior was busy */
+  busy?: number;
   /** kept for a surviving log; never counted as failed */
   versionsPinned?: number;
   more: boolean;
@@ -225,7 +235,24 @@ export interface DataLifecycleService {
     limit: number;
     scan: DeclaredLimitScan;
     now: number;
+    mayChange?: BehaviorDataGuard;
+    offered?: (modelType: string, modelId: string) => boolean;
   }): Promise<DeclaredLimitBatchResult>;
+
+  /** read-only: the behaviors the next declared-limit batch examines */
+  declaredLimitCandidates(options: {
+    limit: number;
+    scan: DeclaredLimitScan;
+  }): Promise<BehaviorRef[]>;
+
+  /** read-only: the behaviors the next age batch examines */
+  dataOlderThanCandidates(
+    cutoff: Date,
+    options: Pick<
+      DeleteDataOlderThanOptions,
+      "limit" | "scan" | "isExempt" | "exemptTypes"
+    >,
+  ): Promise<BehaviorRef[]>;
 
   findOrphanedData(isModelLive: IsModelLive): Promise<OrphanedDataInfo[]>;
 
@@ -722,6 +749,20 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
           return result;
         }
         try {
+          if (
+            options.mayChange !== undefined &&
+            !(await options.mayChange(type.normalized, modelId))
+          ) {
+            // past the behaviors locked for this batch: the next batch, which
+            // re-reads this page, locks it first
+            if (options.offered?.(type.normalized, modelId) === false) {
+              result.more = true;
+              return result;
+            }
+            settledNames.add(nameKey);
+            result.busy = (result.busy ?? 0) + 1;
+            continue;
+          }
           // An in-flight deferred write would be lost with its name, and
           // which version will be latest is not known until it settles.
           if (await repo.hasPendingVersions?.(type, modelId, dataName)) {
@@ -881,10 +922,63 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
     return [...first, ...rest];
   }
 
+  declaredLimitCandidates(options: {
+    limit: number;
+    scan: DeclaredLimitScan;
+  }): Promise<BehaviorRef[]> {
+    return this.dataRepo.declaredGarbageCandidates?.({
+      limit: options.limit,
+      ...(options.scan.cursor !== undefined
+        ? { cursor: options.scan.cursor }
+        : {}),
+    }) ?? Promise.resolve([]);
+  }
+
+  async dataOlderThanCandidates(
+    cutoff: Date,
+    options: Pick<
+      DeleteDataOlderThanOptions,
+      "limit" | "scan" | "isExempt" | "exemptTypes"
+    >,
+  ): Promise<BehaviorRef[]> {
+    const repo = this.dataRepo;
+    if (!repo.findVersionsCreatedBefore) return [];
+    const settled = options.scan?.settledNames ?? new Set<string>();
+    const behaviors = new Map<string, BehaviorRef>();
+    let cursor = options.scan?.cursor;
+    let versions = 0;
+    do {
+      const page = await repo.findVersionsCreatedBefore(cutoff, {
+        limit: RETENTION_PAGE_SIZE,
+        cursor,
+        excludeTypes: options.exemptTypes,
+      });
+      cursor = page.cursor;
+      for (const aged of page.versions) {
+        const type = aged.type.normalized;
+        if (options.isExempt(type)) continue;
+        if (settled.has([type, aged.modelId, aged.dataName].join("\0"))) {
+          continue;
+        }
+        behaviors.set(`${type}\0${aged.modelId}`, {
+          modelType: type,
+          modelId: aged.modelId,
+        });
+        versions++;
+      }
+    } while (
+      cursor !== undefined &&
+      (options.limit === undefined || versions < options.limit)
+    );
+    return [...behaviors.values()];
+  }
+
   async deleteVersionsBeyondDeclaredLimits(options: {
     limit: number;
     scan: DeclaredLimitScan;
     now: number;
+    mayChange?: BehaviorDataGuard;
+    offered?: (modelType: string, modelId: string) => boolean;
   }): Promise<DeclaredLimitBatchResult> {
     if (!this.dataRepo.collectDeclaredGarbageBatch) {
       return {
@@ -899,6 +993,8 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       limit: options.limit,
       cursor: options.scan.cursor,
       now: options.now,
+      ...(options.mayChange ? { mayChange: options.mayChange } : {}),
+      ...(options.offered ? { offered: options.offered } : {}),
     });
     options.scan.cursor = batch.cursor;
     return {
@@ -907,6 +1003,7 @@ export class DefaultDataLifecycleService implements DataLifecycleService {
       touched: batch.touched,
       failed: batch.failed,
       versionsPinned: batch.versionsPinned ?? 0,
+      busy: batch.busy ?? 0,
       more: batch.cursor !== undefined,
     };
   }

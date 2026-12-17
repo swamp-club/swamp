@@ -17,7 +17,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { exists, walk } from "@std/fs";
 import { join } from "@std/path";
@@ -1120,6 +1125,49 @@ Deno.test("migration runner: a torn newest version refuses its name's latest too
       rehearsal.refusals.some((r) => r.startsWith(marker.path)),
       true,
       rehearsal.refusals.join("\n"),
+    );
+  });
+});
+
+Deno.test("migration runner: a path whose metadata names another path's version refuses the rehearsal naming both paths, never as a duplicate write", async () => {
+  await withRepo(async (store, setupFor) => {
+    const signal = AbortSignal.timeout(120_000);
+    const metadata = (await walkV2Datastore(store.datastoreRoot)).manifest
+      .moved().find((e) =>
+        e.moved!.kind === "data_metadata" && e.data?.version === 1
+      )!;
+    const versionDir = join(store.datastoreRoot, metadata.path, "..");
+    const copyDir = join(versionDir, "..", "..", "copy-of-it", "1");
+    await Deno.mkdir(copyDir, { recursive: true });
+    for (const file of ["raw", "metadata.yaml"]) {
+      await Deno.copyFile(join(versionDir, file), join(copyDir, file));
+    }
+    await Deno.writeTextFile(join(copyDir, "..", "latest"), "1");
+    const setup = setupFor("run-1", "v3");
+    const rehearsal = await rehearseMigration(setup, {
+      filesystemTypeOf: localFilesystem,
+      signal,
+    });
+    const refused = rehearsal.refusals.filter((r) => r.includes("copy-of-it"));
+    assertEquals(refused.length, 3, rehearsal.refusals.join("\n"));
+    assert(refused.every((r) => r.includes("metadata_name_mismatch")));
+    assert(
+      refused.some((r) =>
+        r.includes(
+          `collides with ${metadata.path.replace(/\/metadata\.yaml$/, "")}`,
+        )
+      ),
+      refused.join("\n"),
+    );
+    await assertRejects(
+      () =>
+        cutOverMigration(setup, {
+          filesystemTypeOf: localFilesystem,
+          signal,
+          scan: noOthers,
+        }),
+      MigrationRefusedError,
+      "cannot be moved",
     );
   });
 });

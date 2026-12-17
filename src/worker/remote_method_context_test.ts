@@ -200,6 +200,12 @@ function harness(
       if (params.predicate.startsWith("modelType == ")) {
         return Promise.resolve([{ name: "by-identity", version: 1 }]);
       }
+      if (params.predicate.startsWith('name == "run-1"')) {
+        return Promise.resolve([
+          { name: "run-1", specName: "run", modelName: "workers-a" },
+          { name: "run-1", specName: "host", modelName: "workers-b" },
+        ]);
+      }
       return Promise.resolve([{ modelName: "thing" }]);
     },
     readOutputList: (params: Record<string, unknown>) => {
@@ -535,6 +541,41 @@ Deno.test("remote context: queryData goes over the data plane and listVersions r
       "state-main",
     );
     assertEquals(versions, [1, 2, 3]);
+  });
+});
+
+Deno.test("remote context: findResource sends one data-plane query with attributes and checks the bundle's specs", async () => {
+  await withScratch(async (dir) => {
+    const h = harness(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        run: {
+          schema: z.object({ status: z.string() }),
+          lifetime: "infinite",
+          garbageCollection: 10,
+        },
+      },
+    );
+    const result = await h.context.findResource!({
+      modelType: MODEL_TYPE.normalized,
+      spec: "run",
+      name: "run-1",
+    });
+    const queries = h.calls.filter((c) => c.method === "queryData");
+    assertEquals(queries.map((c) => c.params), [{
+      predicate: `modelType == ${
+        JSON.stringify(MODEL_TYPE.normalized)
+      } && specName == "run" && name == "run-1" && dataType == "resource" && lifecycle != "deleted"`,
+      options: { loadAttributes: true },
+    }]);
+    assertEquals(h.calls.some((c) => c.method === "rpc.queryData"), false);
+    assertEquals(result.records, []);
+    assertEquals(result.invalid.map((r) => r.name), ["by-identity"]);
   });
 });
 
@@ -915,6 +956,43 @@ Deno.test("remote context: logger.warn fires onEvent with stderr output event", 
     assertEquals(events[0].stream, "stderr");
     assertEquals(events[0].line, "something went wrong");
     return Promise.resolve();
+  });
+});
+
+Deno.test("remote context: queryData by name over records of two specs warns once in the method's log", async () => {
+  await withScratch(async (dir) => {
+    const events: Record<string, unknown>[] = [];
+    const h = harness(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      (e) => events.push(e),
+    );
+    const records = await h.context.queryData!('name == "run-1"');
+    assertEquals(records.length, 2);
+    const warnings = events.filter((e) => e.stream === "stderr");
+    assertEquals(warnings.length, 1);
+    assertStringIncludes(
+      String(warnings[0].line),
+      '"run-1" has specs "host" (from "workers-b"), "run" (from "workers-a")',
+    );
+    assertStringIncludes(String(warnings[0].line), 'specName == "host"');
+  });
+});
+
+Deno.test("remote context: queryData with a spec condition does not warn", async () => {
+  await withScratch(async (dir) => {
+    const events: Record<string, unknown>[] = [];
+    const h = harness(
+      dir,
+      undefined,
+      undefined,
+      undefined,
+      (e) => events.push(e),
+    );
+    await h.context.queryData!('name == "run-1" && specName == "run"');
+    assertEquals(events.filter((e) => e.stream === "stderr"), []);
   });
 });
 

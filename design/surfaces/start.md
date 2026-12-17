@@ -69,6 +69,20 @@ new window: the agent starts in the workspace and reads the brief
 terminal:   swamp start stops when the page is gone (or on Ctrl-C)
 ```
 
+The server stops itself after 10 minutes with no page open (60 seconds after
+a launch whose page closed), and every run mints a new token, so a page from an
+earlier run is dead once the process restarts. That is deliberate: `swamp
+start` is a terminal command, and `--help` points supervised, always-up use at
+`swamp serve host` (or `swamp dashboard` for one repo). The terminal's ready
+and stop lines carry a UTC time, and a stop with no page open says how long it
+waited. The page asks `/start/ping` with its token when its socket is refused
+or gives up: a 401 means a newer run serves the port, and the page says it
+restarted and to open the new link, instead of that it stopped. A stopped page
+asks again when the tab regains focus, since a supervisor may bring the new run
+up after the page gave up.
+On stopping, the server waits a few seconds for open requests, then exits even
+if a connection is still half-open, so a supervisor sees the process end.
+
 Sign-in comes first: until the user is signed in the page shows only the
 sign-in step, and the server refuses every workspace-changing operation (repo
 init or upgrade, import, enrolling agents, launching).

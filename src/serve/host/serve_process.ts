@@ -60,10 +60,13 @@ export interface HostWorkspacesHandle {
   /** the state folder */
   readonly dir: string;
   readonly address: string;
+  /** a gated host's root: passed as --host-console */
+  readonly console?: true;
 }
 
 export const HOST_WORKSPACES_DIR_FLAG = "--host-workspaces-dir";
 export const HOST_ADDRESS_FLAG = "--host-address";
+export const HOST_CONSOLE_FLAG = "--host-console";
 export const ROOT_ADDRESS_FLAG = "--root-address";
 export const ROOT_LISTENER_FLAG = "--root-listener";
 export const HOSTED_WORKSPACE_FLAG = "--hosted-workspace";
@@ -111,6 +114,7 @@ export function serveChildArgs(spec: ServeChildSpec): string[] {
       spec.hostWorkspaces.dir,
       HOST_ADDRESS_FLAG,
       spec.hostWorkspaces.address,
+      ...(spec.hostWorkspaces.console ? [HOST_CONSOLE_FLAG] : []),
     ]
     : [];
   const root = spec.rootAddress !== undefined

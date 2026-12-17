@@ -4512,6 +4512,72 @@ async function settleDetachedUploads(
   }
 }
 
+/**
+ * one behavior's model lock in a single attempt, never pulled and never queued
+ * behind: undefined while a run holds it, in this process or another
+ */
+export async function tryAcquireModelLock(
+  config: DatastoreConfig,
+  model: LockedModel,
+  repoDir: string,
+  catalogStore?: CatalogStore,
+): Promise<(() => Promise<void>) | undefined> {
+  await ensureSupportedDatastoreFormat(repoDir, config);
+  const lock = await createModelLock(config, model.modelType, model.modelId);
+  if (!(lock instanceof FileLock)) {
+    // a provider's lock has no single attempt, so it waits its short bound
+    return await boundedModelLock(config, model, repoDir, catalogStore);
+  }
+  // a structural command's global lock makes every behavior busy, as for runs
+  const globalLock = await createDatastoreLock(config);
+  if (await liveGlobalLockHolder(globalLock, defaultLockWriter)) {
+    return undefined;
+  }
+  if (!(await lock.tryAcquire({ yieldToQueue: true }))) return undefined;
+  if (await liveGlobalLockHolder(globalLock, defaultLockWriter)) {
+    await lock.release().catch(() => {});
+    return undefined;
+  }
+  const lockConfig = lockingConfigOf(config);
+  if (!isCustomDatastoreConfig(lockConfig) && lockConfig.format === 3) {
+    // acquire catches a v3 checkout up once held; a single attempt must too
+    try {
+      await catchUpV3AfterBehaviorLock(
+        lockConfig.path,
+        model.modelType,
+        model.modelId,
+      );
+    } catch (error) {
+      await lock.release().catch(() => {});
+      throw error;
+    }
+  }
+  return () => lock.release();
+}
+
+async function boundedModelLock(
+  config: DatastoreConfig,
+  model: LockedModel,
+  repoDir: string,
+  catalogStore?: CatalogStore,
+): Promise<(() => Promise<void>) | undefined> {
+  try {
+    const locks = await acquireModelLocks(
+      config,
+      [model],
+      repoDir,
+      undefined,
+      catalogStore,
+      undefined,
+      { failIfBusy: true, pull: false },
+    );
+    return () => locks.release();
+  } catch (error) {
+    if (error instanceof ModelLocksBusyError) return undefined;
+    throw error;
+  }
+}
+
 export async function acquireModelLocks(
   config: DatastoreConfig,
   models: LockedModel[],

@@ -92,6 +92,11 @@ export interface HostSwitcherEntry {
   readonly href: string;
 }
 
+/** The root's entry: a console root's page shows every workspace. */
+export function rootEntryLabel(rootConsole: boolean): string {
+  return rootConsole ? "All workspaces" : "Host root";
+}
+
 /**
  * The switcher's options under a host: the root first, then the workspaces by
  * name. The page's own workspace is always an entry, even when the list could
@@ -100,6 +105,7 @@ export interface HostSwitcherEntry {
 export function hostSwitcherEntries(
   current: string | null,
   workspaces: readonly HostWorkspace[] | null,
+  rootConsole = false,
 ): HostSwitcherEntry[] {
   const listed = [...(workspaces ?? [])];
   if (current !== null && !listed.some((w) => w.name === current)) {
@@ -109,7 +115,7 @@ export function hostSwitcherEntries(
   return [
     {
       value: ROOT_ENTRY_VALUE,
-      label: "Host root",
+      label: rootEntryLabel(rootConsole),
       href: `${dashboardBaseFor(null)}/`,
     },
     ...listed.map((w) => {

@@ -117,6 +117,12 @@ async function run(target: string) {
         ]),
       readRecord: (behavior) =>
         Promise.resolve(records.get(behavior.id) ?? { kind: "absent" }),
+      readVersions: (behavior) => {
+        const latest = records.get(behavior.id);
+        return Promise.resolve(latest?.kind === "read" ? [latest.version] : []);
+      },
+      readVersion: (behavior) =>
+        Promise.resolve(records.get(behavior.id) ?? { kind: "absent" }),
       claim: (key) =>
         claimTimerFire(
           {

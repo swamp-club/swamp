@@ -2799,7 +2799,10 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
     const before = partition.seq;
     const applied = this.#follower
       ? partition.appendObserved(commit)
-      : partition.append(commit, { replay: this.#replayed });
+      : partition.append(commit, {
+        // the leader judged its commits, some under the rules of an older swamp
+        replay: this.#replayed || this.#leaderCursor !== undefined,
+      });
     if (applied.kind === "appended" && !this.#follower) {
       // After the partition's own rules, so their refusal is the one a
       // commit they refuse reports. The partition has taken the commit by

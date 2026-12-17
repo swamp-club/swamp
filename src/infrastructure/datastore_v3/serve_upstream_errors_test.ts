@@ -272,6 +272,23 @@ Deno.test("serveErrorFromReply: other 409s and datastore_not_v3 keep serve's cod
   }
 });
 
+Deno.test("serveErrorFromReply: a commit refusal keeps the record key serve named, and drops one it cannot read (swamp-club#5940)", () => {
+  const keyed = serveErrorFromReply(409, {
+    code: "commit_version-reused",
+    message: "removed",
+    key: "data/t/m/vpc/2/metadata.yaml",
+  }, SERVE_URL);
+  assertInstanceOf(keyed, ServeCommitRejectedError);
+  assertEquals(keyed.key?.toString(), "data/t/m/vpc/2/metadata.yaml");
+  const unreadable = serveErrorFromReply(409, {
+    code: "commit_version-reused",
+    message: "removed",
+    key: "/not a key",
+  }, SERVE_URL);
+  assertInstanceOf(unreadable, ServeCommitRejectedError);
+  assertEquals(unreadable.key, undefined);
+});
+
 Deno.test("serveErrorFromReply: 409 commit_<reason> is a CommitRejectedError with that reason and serve's code", () => {
   const error = serveErrorFromReply(409, {
     code: "commit_stale-fence",

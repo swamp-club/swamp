@@ -176,6 +176,7 @@ class JsonModelSearchRenderer implements ModelSearchRenderer {
                 query: e.data.query,
                 results: filtered,
                 warnings: searchScopeWarningsJson(e.data.warnings, this.place),
+                ...(e.data.state === undefined ? {} : { state: e.data.state }),
               },
               null,
               2,
@@ -210,6 +211,7 @@ class JsonModelSearchRenderer implements ModelSearchRenderer {
               query: e.data.query,
               results,
               warnings: searchScopeWarningsJson(e.data.warnings, this.place),
+              ...(e.data.state === undefined ? {} : { state: e.data.state }),
             },
             null,
             2,
@@ -310,6 +312,12 @@ export function createModelSearchRenderer(
         return createSearchListRenderer<ModelSearchEvent, ModelSearchItem>({
           itemLabel: modelSearchPickerLabels(surface).itemLabel,
           items: (e) => filterModelSearchItems(e.data.results, e.data.query),
+          emptyHint: (e) =>
+            e.data.state === undefined || e.data.state.length === 0
+              ? undefined
+              : `No ${modelSearchPickerLabels(surface).itemLabel} in state ${
+                e.data.state.join(" or ")
+              }`,
           renderEntry: (item) => renderModelScrollback(item, undefined),
           beforeList: (e) =>
             writeSearchScopeWarnings(
@@ -336,7 +344,11 @@ export function modelSearchStateText(item: ModelSearchStateItem): string {
     return `state: unknown (${esc(lifecycle.reason ?? "")})`;
   }
   return `state: ${esc(lifecycle.state)}` +
-    (lifecycle.noRecord ? " (no record)" : "");
+    (lifecycle.reason === "adopt_not_permitted"
+      ? " (no record; not adopted: run is not permitted)"
+      : lifecycle.noRecord
+      ? " (no record)"
+      : "");
 }
 
 export function renderModelResultLine(

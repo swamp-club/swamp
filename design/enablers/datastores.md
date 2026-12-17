@@ -1075,8 +1075,10 @@ when they run, but `data.query` reads the local cache without pulling.
 Serve runs three background pollers to fix this:
 
 - **ConfigPoller** refreshes managed configuration. It pulls `config/` and
-  invalidates catalogs when the pull changed anything, then reloads the
-  extension registry when the config-tier lockfile's content hash changes. See
+  invalidates catalogs when the pull changed anything, then, when the
+  config-tier lockfile's content hash changes, fetches the pinned extensions
+  the instance lacks or holds at another version and reloads the extension
+  registry. See
   "Extension auto-reload via config poller" below. It runs whenever
   managedConfig is active, and without a sync service it checks only the hash.
 - **AccessDataPoller** (`subdirs: ["data/swamp/grant", ...]`) refreshes
@@ -2564,11 +2566,12 @@ model"), all dormant. The opt-in is a later issue.
 - **Fence**: a lease's monotonic number. A writer whose fence is stale loses.
 - **txnId**: the id a commit's group keeps from when it forms: its commit
   outbox entry's key. A retry carries the same one, so the commit lands once.
-- **High-water mark**: the greatest version a data name ever had. It never
-  decreases, and it is the floor for new versions: a v3 write allocates above
-  it (swamp-club#3532).
-- **Removed versions**: the versions a data name recorded and then removed,
-  kept per name as merged ranges. None is ever recorded again.
+- **High-water mark**: the greatest version a data name ever recorded or
+  removed. It never decreases, and it is the floor for new versions: a v3 write
+  allocates above it (swamp-club#3532).
+- **Removed versions**: the versions a versioned `data.delete` or `data.gc`
+  tombstone removed, recorded or not, kept per name as merged ranges. None is
+  ever recorded again (swamp-club#5940).
 - **File access**: what a put records about its file besides the bytes
   (swamp-club#3693): `executable`, `private` or `private-executable`, absent
   for a plain file. See "What a materialised file keeps".
@@ -2647,22 +2650,27 @@ It is synchronous, and a refused commit leaves the partition unchanged:
   - A `data-version` op's version must not be live for its name, or the
     commit is refused with `version-live`: two writers claiming the same
     live version are refused.
-  - Nor may it be a version the name recorded and then removed, or the
-    commit is refused with `version-reused`, so one version number never
-    names two contents, even on a clone that pulled the old one. A versioned
-    `data.delete` or `data.gc` tombstone of a live version adds it to the
-    name's removed versions, which snapshots keep (as `removed` ranges, absent
-    when none, so older snapshots still restore). The field came with
+  - Nor may it be a version a versioned `data.delete` or `data.gc` tombstone
+    removed, or the commit is refused with `version-reused`, so one version
+    number never names two contents, even on a clone that pulled the old one.
+    Such a tombstone adds its version to the name's removed versions and
+    raises the name's high-water mark to it whether or not the version was
+    ever recorded, so a commit staged before another writer removed the
+    version cannot record it after (swamp-club#5940). Snapshots keep the
+    removed versions (as `removed` ranges, absent when none, so older
+    snapshots still restore); a snapshot written before swamp-club#5940
+    holds no mark for a removal of a version never recorded. The field came with
     `commits.db` schema 6: a swamp at schema 5 would reject it as unknown
     and call the store corrupt, so it refuses the store as newer instead
     (`datastore_v3_schema_newer`). Every checkout of a v3 datastore upgrades
     together.
   - Versions may still arrive out of order: parallel writers of one name,
     and a deferred version promoted after a higher one committed, record a
-    version below the high-water mark that was never recorded.
-  - A rebuild replays stored commits without the `version-reused` check: a
-    store written before it may hold a reused version, and its commits were
-    accepted under the rules of their time. Every other rule still applies.
+    version below the high-water mark that was never recorded or removed.
+  - A rebuild, and a serve follower applying its leader's commits, replay them
+    without the `version-reused` check: a store written before it may hold a
+    reused version, and its commits were accepted under the rules of their time.
+    Every other rule still applies.
   - The one exception is an append: a `data-version` op may re-record a live
     version when a `data.append` put for that name and version comes earlier
     in the same commit. Each such put lets one op through, so a save of a
@@ -3461,7 +3469,27 @@ appended cannot leave that group; the append skips it, also when its stream
 fails because the file is gone, and commits nothing when no op is left. So a
 repository may rewrite or remove a file it staged
 as a stream, provided it stages the change that does so; until then the file
-must stay readable and unchanged. `stage(StagedChange)`, the
+must stay readable and unchanged. Another unit's removal is not seen by these
+checks. A stream put of a data version's `raw` whose file is gone is dropped
+with the rest of that version (its `metadata.yaml` put, `data-version` op and a
+`latest` put naming it) when the commit log shows another writer's tombstone as
+the key's last change since the unit opened; any other missing file still fails
+the commit (swamp-club#5874). A commit the partition refuses with
+`version-reused` names the refused version's `metadata.yaml` key. The unit then
+checks every version the commit records in one pass, after a serve-mode
+checkout catches the partition up, and leaves out the same way each one whose
+`raw` and `metadata.yaml` were tombstoned since the unit opened and never put
+(below the partition's compaction point the compacted base answers: a version
+live there was recorded) and whose `raw` this checkout no longer holds. The
+rest of the commit is appended again at the new head, so a version another
+writer removed before the unit recorded it is never recorded and the unit's
+other work still lands (swamp-club#5940). Otherwise the refusal stands: a
+recorded version whose number the unit reused off a stale copy, a number
+another checkout or a rollback retired for its own version while this
+checkout's files remain, a refusal with no key or naming a version the commit
+does not hold, and any commit with a `data.rename` intent, whose versions land
+together or not at all.
+`stage(StagedChange)`, the
 path-only form, is refused with `PathOnlyChangeRefusedError`: there is no
 path-to-op guessing. Changes are checked where they are staged (the
 partition matches the intent, a pending put's key and `expect` build a valid
@@ -3916,7 +3944,23 @@ tombstone of the old key expects the base too.
 The unit commits each partition on its own, so a refusal at commit comes
 after the command's other partitions landed: a behavior delete removes its
 outputs and data, and a workflow delete its runs, before the definition's
-tombstone. So every user delete, and every edit whose content came on stdin, first
+tombstone. A workflow delete removes its runs in batches of
+`WORKFLOW_DELETE_RUN_BATCH` (50). Through serve each batch is a root unit of
+its own that takes the sync gate, commits and pushes, so other writers wait
+one batch rather than the whole delete, and a `workflow.delete.part` frame
+reports progress past the v3 reply hold. The evaluated workflow and the
+definition go in a last unit after every run batch has committed, so a
+delete that is cancelled or fails part way keeps a working workflow with its
+remaining runs, and running it again finishes. Because the gate is released
+between batches, each batch rereads the runs it removes and the last unit
+rereads the definition while they hold it: a run serve now drives or that
+holds a decision stops a delete that did not need `admin` at its start, and a
+rename stops it before the definition goes. Every run record is read
+before the first batch, so a record that does not load fails the delete
+with nothing removed. A unit's flush appends one group per pass on a sink
+that cannot batch and checks distinct partitions against a set, so a unit of
+G partitions makes partition comparisons linear in G. So
+every user delete, and every edit whose content came on stdin, first
 checks its target (`assertConfigEditCurrent`, `startConfigEdit`,
 `CommitLogEngine.staleConfigEdits`): a base of
 the definition's partition that is no longer the commit store's version
@@ -7220,6 +7264,15 @@ so v3 never reuses a deleted version number; a floor in a model that holds no
 data cannot be carried, the rehearsal lists it, and the cut-over refuses until
 `--accept-dropped-floors`. Commit times are the migration's. Run records live in `.swamp/migrate-v3/<run>/`.
 
+A version whose `metadata.yaml` names another name or version than its path
+is excluded whole as `metadata_name_mismatch`, a refusing exclusion: v3 keys a
+version by the name its metadata gives (`pairsWithPut`), so it would land on
+another path's record. v2 damage the verifier tags `v2_index_damage` is
+repaired by `swamp doctor datastores --repair`; with `--salvage`, a removed
+version whose raw survives is first copied to the repository's own
+`.swamp/salvaged-v2-data/<run>/` with a manifest (metadata `unknown`) and its
+number held with the version floor.
+
 The verifier reads v2 only through its own repositories and v3 only through its
 commit log and chunk store; a rehearsal also materialises a fresh read model
 from the built log and compares the trees. A file v2's repository hides behind
@@ -7363,6 +7416,11 @@ that file. The seed id is the run id with a random part, kept across retries
 in the run's seed progress, so two clones never resume each other's seed; a
 seed resumed against a different build refuses. A prefix an abandoned seed
 marked stays refused to other runs: migrate to a new prefix, or remove it.
+The seed confirms its first replica with the cut-over's own sync deadline
+(`--timeout`, else the datastore's sync timeout), never serve's per-request
+one, through `confirmV3ReplicatedWithin`. A cut-over retried on a run whose
+seed installed a copy that never published refuses before the freeze: a
+rebuild is another log, which that copy refuses.
 
 **The switch,** under the freeze:
 1. `assertHeld`, then the late-write check. A late write refuses with v2
@@ -13743,15 +13801,18 @@ with `swamp extension pull <datastore extension>` before step 2.
 
 A pod that runs `swamp serve` needs no step 5. Between the boot config pull and
 loading extensions, serve restores every team lockfile entry whose files are
-all absent from its pulled root (`restoreAbsentPinnedExtensions` in
-`src/cli/managed_config_sync.ts`). It uses `extensionInstall`'s restore mode at
+all absent from its pulled root, or whose manifest names another version than
+the pin (`restorePinnedExtensions` in `src/cli/managed_config_sync.ts`); its
+config poller runs the same restore on each lockfile change. It uses `extensionInstall`'s restore mode at
 the pinned version, channel and checksum, and opens no managed lockfile
 transaction. So it takes neither the global lock nor the writer lease. It
 never writes the lockfile: it refuses an extension the lockfile does not pin,
 and keeps an entry whose file list differs from the archive's, with a warning.
-That lets every node of a team restore while another node writes. Truncated
-trees and version or content drift are left to the startup warning, so local
-edits on a persistent disk are never overwritten.
+That lets every node of a team restore while another node writes. A
+truncated tree of the pinned version and content drift are left to the startup
+warning, so local edits on a persistent disk are never overwritten; a tree at
+another version is replaced only once the pinned archive has downloaded and
+verified.
 A failed restore (registry unreachable, checksum mismatch) is a warning naming
 `swamp extension install --server`, and serve still boots. A registry lookup or
 checksum call left unanswered for 20 seconds ends the restore, so an outage
@@ -13803,8 +13864,12 @@ invalidates catalogs when the pull reports files changed or an unknown count
 hashes the config-tier lockfile and compares it with the last hash it acted on.
 That baseline is seeded at boot, right after `pullManagedConfigAtBoot`, so the
 registries' first load is not repeated. When the hash differs, the poller
-advances the baseline and calls `performServeReload`. A change that lands while
-the reload runs is picked up on the next poll.
+advances the baseline and calls its reloader
+(`createManagedConfigExtensionReloader`), which runs the boot restore
+(`restorePinnedExtensions`) in its own turn on the extension mutation chain,
+then `performServeReload`. The poller passes its stop signal, so shutdown aborts
+a restore still downloading. A change that lands while the reload runs is
+picked up on the next poll.
 
 So a peer's `extension pull`, `update`, `rm` or version pin now reloads serve,
 and so does a CLI extension write on the same host, or a handler's own write.
@@ -13813,15 +13878,22 @@ workflow YAML edits) invalidate catalogs without reloading the registries.
 
 The reloader reports `ok`, `failed` or `busy`. `busy` means another reload was
 running, and serve's `Reload already in progress` response maps to it. A busy
-reload stays pending and is retried on the next poll. A failed reload is retried
-up to three times per lockfile version, then waits for the next change. The
+reload stays pending and is retried on the next poll. A restore that fails makes
+the result `failed` even when the reload itself succeeded, with the restore's
+messages first, so the missing extension is fetched again on the next attempts;
+a busy reload stays `busy`. A stop that lands during the restore skips the
+reload and reports `busy`, so shutdown never waits on a re-bundle. A failed
+reload is retried up to three times per lockfile version, then waits for the
+next change, so a fetch that fails three times leaves the pod on what it has
+until the next lockfile change or a restart. The
 poller logs a failed reload's errors itself: as warnings on the first and last
 attempt, and at debug level in between.
 
 The reload re-bundles from the pod's own pulled root. Extension sources are not
-pushed (they stay in each repo's pulled root until swamp-club#2612), so a peer's
-new extension still needs `extension install` on each pod, or a restart, which
-restores it at boot, before it can register. A peer's `rm` unregisters the
+pushed (they stay in each repo's pulled root until swamp-club#2612), so each pod
+fetches a peer's new or upgraded extension from the registry before that reload
+(swamp-club#5958). This is the only way a follower gets it without a restart: a
+follower refuses `swamp serve reload`. A peer's `rm` unregisters the
 removed extension's types on every pod at the next reload, and retires its
 catalog rows on pods that still have them
 (swamp-club#2742; see [serve §High

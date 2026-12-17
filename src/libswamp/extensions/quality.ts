@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { RequiredSwampVersion } from "../../domain/extensions/minimum_swamp_version.ts";
 import {
   computePackageCacheHash,
   type ExtensionPackageCache,
@@ -89,6 +90,8 @@ export interface ExtensionQualityData {
    */
   gateFailures: LocalGateFailure[];
   excludedFromArchive: string[];
+  /** set when push would fill in minSwampVersion from the lifecycle fields used */
+  minSwampVersionFilled?: RequiredSwampVersion;
   /**
    * false when the archive ships a bare import specifier, which nothing that
    * reads the published source can resolve.
@@ -253,6 +256,8 @@ export async function* extensionQuality(
               ? {
                 cachedArchive: cached.archiveBytes,
                 cachedArchiveIndex: cached.metadata.archiveIndex,
+                cachedMinSwampVersionGuard:
+                  cached.metadata.minSwampVersionGuard,
               }
               : {}),
           },
@@ -271,12 +276,16 @@ export async function* extensionQuality(
 
       // A cached archive means every gate passed; never cache one built
       // around a failure.
-      if (!cacheHit && prepared.gateFailures.length === 0) {
+      // an entry with no guard record was rebuilt, so it is written with one
+      const stale = cached !== null &&
+        cached.metadata.minSwampVersionGuard === undefined;
+      if ((!cacheHit || stale) && prepared.gateFailures.length === 0) {
         await deps.cache.put(hash, archiveBytes, {
           extensionName: input.prepareInput.manifest.name,
           extensionVersion: input.prepareInput.manifest.version,
           rubricVersion: RUBRIC_VERSION,
           archiveIndex: prepared.archiveIndex,
+          minSwampVersionGuard: prepared.minSwampVersionGuard,
         });
         ctx.logger.debug`Cache put: ${archiveBytes.length} bytes at ${hash}`;
       }
@@ -294,7 +303,7 @@ export async function* extensionQuality(
       const scoreDeps = deps.makeScoreDeps();
       const score = await scoreExtensionTarball(
         archiveBytes,
-        input.prepareInput.manifest,
+        prepared.manifest,
         scoreDeps,
         {
           dependencyTrustBlockerCount: dependencyTrustBlockerCount(
@@ -331,6 +340,9 @@ export async function* extensionQuality(
           findings,
           gateFailures: prepared.gateFailures,
           excludedFromArchive: prepared.excludedFromArchive,
+          ...(prepared.minSwampVersionFilled === undefined ? {} : {
+            minSwampVersionFilled: prepared.minSwampVersionFilled,
+          }),
           registryScorable,
         },
       };

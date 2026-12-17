@@ -59,6 +59,11 @@ export interface VersionFloorSource {
    * work sweeps whatever is left in it, however old its files' mtimes
    */
   allocated(dir: string): void;
+  /**
+   * whether another unit not yet ended allocated the version directory, so its
+   * version may still be uncommitted
+   */
+  allocatedElsewhere?(dir: string): boolean;
 }
 
 const floors = new WeakMap<UnitOfWork, VersionFloorSource>();

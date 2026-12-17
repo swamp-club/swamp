@@ -2326,7 +2326,11 @@ Deno.test("SqliteCommitStore.readPartitionOfNames: holds exactly the page's comm
               : step.kind === "put"
               ? [await savePut(step.name, version)]
               : [deleteVersion(step.name, Math.max(1, version - 1))];
+            // a removed number is never recorded after, so saves go above it
             if (step.kind === "save") versions.set(step.name, version);
+            if (step.kind === "delete") {
+              versions.set(step.name, Math.max(version - 1, 1));
+            }
             await store.append(modelCommit(i + 1, ops, { fence: 1 }));
           }
           const names = new Set(chosen);

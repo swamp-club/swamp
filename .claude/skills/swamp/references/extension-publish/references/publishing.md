@@ -71,6 +71,7 @@ dependencies:
 | `platforms`       | No       | OS/architecture hints (e.g. `darwin-aarch64`, `linux-x86_64`)                                                                                                        |
 | `labels`          | No       | Categorization labels (e.g. `aws`, `kubernetes`, `security`)                                                                                                         |
 | `dependencies`    | No       | Other extensions this one depends on                                                                                                                                 |
+| `minSwampVersion` | No       | Oldest swamp release that may install it (`YYYYMMDD.HHMMSS.PATCH`). Push fills it in, or refuses one set too low, when a lifecycle uses a newer field. See below.    |
 
 *At least one of `behaviors` (or `models`), `workflows`, `vaults`, `datastores`,
 `reports`, `skills`, or `apps` must be present with entries.
@@ -81,6 +82,17 @@ Push packs the behavior files under the archive's `models/` and writes `models:`
 into the pushed manifest. See
 [Behavior and model spellings](../../extension/guide.md#behavior-and-model-spellings)
 for the compatibility rules.
+
+### minSwampVersion and lifecycle fields
+
+An older swamp drops lifecycle fields it does not know, such as a transition's
+`limit`, and would run the lifecycle without them. So `swamp extension push`
+loads each behavior and checks the lifecycle fields it uses: with no
+`minSwampVersion` it sets one and says so (`extension quality` reports the
+version push would set), and one older than a field needs is refused naming the
+field. Leave it out unless you need an older minimum yourself. A development
+build of swamp has no release version to set, so it skips this check and pushes
+`minSwampVersion` as written.
 
 ### License
 
@@ -359,11 +371,11 @@ files. Two distinct constraints make this the right form:
   the bundle inlines). Any other bare import ships as written, unresolvable by
   anything reading the published source, and raises the `bare-specifiers`
   warning.
-- **Zod externalization.** Zod is the sole import that is NOT inlined into the
-  published bundle. The extension must share swamp's zod instance so schema
-  `instanceof` checks work across the module boundary — that is why zod in
-  particular is called out as the canonical inline form, not merely a
-  consequence of hermeticity.
+- **Zod externalization.** Zod 4 is the sole import that is NOT inlined into the
+  published bundle (a zod 3 import is bundled). The extension must share swamp's
+  zod instance so schema `instanceof` checks work across the module boundary —
+  that is why zod in particular is called out as the canonical inline form, not
+  merely a consequence of hermeticity.
 
 Other Deno-compatible imports (`npm:`, `jsr:`, `https://`) are inlined into the
 bundle by the swamp packager. A `deno.json` that maps zod to any 4.x version or
@@ -380,8 +392,8 @@ The finding cannot be accepted. Swamp's lint never applies Deno's
 `no-import-prefix` rule, so a `deno.json` needs no exclude for the `npm:`/`jsr:`
 form.
 
-- All imports must be static top-level imports — dynamic `import()` calls are
-  rejected during push
+- All imports must be static top-level imports. Push refuses any dynamic
+  `import()`, in a `.ts` or a `.js` module, whatever it imports
 - Commit a lock or pin exact versions. Push ships every `npm:` and `jsr:` import
   pinned exact either way (see "Dependency inputs and what ships"), but without
   a lock a range resolves to the registry's newest match at push time, so the
@@ -613,24 +625,33 @@ too. A real drift finding has no `cause`. None of these block the push.
 ### Dependency inputs and what ships
 
 Push accepts what Deno resolves and ships one form: every `npm:` and `jsr:`
-import in the archive's source (static, side-effect, dynamic and type imports,
-re-exports and import-map targets) names the exact version its bundle holds,
-`npm:ms@2.1.3` or `jsr:@std/assert@1.0.19/equals`. The version comes from the
-same `deno info` graph the bundle is built from. zod, which the host provides,
-ships as written. An import the graph cannot resolve fails the push, so a range
-never ships.
+import in the archive's source (static, side-effect and type imports, re-exports
+and import-map targets; a dynamic `import()` is refused, see "Import Rules")
+names the exact version its bundle holds, `npm:ms@2.1.3` or
+`jsr:@std/assert@1.0.19/equals`. The version comes from the same `deno info`
+graph the bundle is built from. swamp provides zod 4 to every extension, so an
+`npm:zod` import is neither pinned nor audited and ships as written; a zod 3
+import is bundled instead (see "Import Rules"). An import the graph cannot
+resolve fails the push, so a range never ships.
 
-| Input                                                        | What ships                                                                       |
-| ------------------------------------------------------------ | -------------------------------------------------------------------------------- |
-| exact `npm:` / `jsr:`                                        | as written                                                                       |
-| range, npm dist-tag or unpinned, with a lock                 | the locked version (push bundles `--frozen`)                                     |
-| the same, with no lock                                       | the registry's newest match today, with a `loose-specifier` warning              |
-| `deno.json` / `deno.jsonc` `imports`, `importMap`, scopes    | the exact target Deno resolves for that module                                   |
-| workspace member                                             | resolved under the member's config, against the workspace root's lock            |
-| `package.json` + `node_modules/`                             | the installed version                                                            |
-| `deno.json` + `package.json`                                 | the installed copy: one graph read, so bundle, shipped specifier and audit agree |
-| JSR dist-tag (`jsr:@std/assert@latest`)                      | refused before bundling: JSR has no dist-tags; drop the tag or pin a version     |
-| URL import, git, `package.json` `file:`/`link:`/`workspace:` | as today; the bundle inlines it and the record lists it under `unaudited`        |
+| Input                                                     | What ships                                                                       |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| exact `npm:` / `jsr:`                                     | as written                                                                       |
+| range, npm dist-tag or unpinned, with a lock              | the locked version (push bundles `--frozen`)                                     |
+| the same, with no lock                                    | the registry's newest match today, with a `loose-specifier` warning              |
+| `deno.json` / `deno.jsonc` `imports`, `importMap`, scopes | the exact target Deno resolves for that module                                   |
+| workspace member                                          | resolved under the member's config, against the workspace root's lock            |
+| `package.json` + `node_modules/`                          | the installed version                                                            |
+| `deno.json` + `package.json`                              | the installed copy: one graph read, so bundle, shipped specifier and audit agree |
+| JSR dist-tag (`jsr:@std/assert@latest`)                   | refused before bundling: JSR has no dist-tags; drop the tag or pin a version     |
+| range Deno cannot load (`npm:ms@>=1.0.0`, `^1 \|\| ^2`)   | refused, naming the range; use an exact, caret, tilde or x-range version         |
+| URL import (`https://...`)                                | inlined; the record lists it under `unaudited` in every project                  |
+| `package.json` git, `file:`, `link:`, `workspace:`        | inlined; listed under `unaudited` only with no `deno.json`                       |
+
+Git code is found only through a `package.json` git spec; Deno has no git
+import. With a `deno.json` beside the `package.json`, push is in Deno-config
+mode and a non-registry `package.json` dependency reached through it is inlined
+with no `unaudited` entry, so it scores as if it were audited.
 
 - **Locks.** A non-exact spec costs the `loose-specifier` point only when no
   valid lock fixed its version; the warning reads
@@ -898,6 +919,7 @@ One finding per offending line, so each can be accepted on its own.
 | `base64-run`            | A line with a run of 100+ base64 characters                         |
 | `ipv4-address-literals` | An IPv4 literal in `.md` or `.txt` outside the documentation ranges |
 | `secret-unsafe-docs`    | Docs that put a secret in plaintext or use vault syntax swamp lacks |
+| `unscoped-data-query`   | A literal `queryData` predicate on `modelType` and `name`, no spec  |
 
 `secret-unsafe-docs` reads the packaged Markdown, the manifest `description` and
 describe strings. It flags `vault://`, `<vault:`, `{{ vault ... }}` and
@@ -907,6 +929,13 @@ describe strings. It flags `vault://`, `<vault:`, `{{ vault ... }}` and
 Each unaccepted finding costs the `secret-safe-docs` rubric point. Fix the docs
 to use `swamp vault put <vault> <key>` (it prompts) and
 `${{ vault.get(<vault>, <key>) }}`.
+
+`unscoped-data-query` flags a `queryData` call whose string or template literal
+predicate picks records by `modelType` and `name` without `specName`; it returns
+another spec's records once a second spec of the type writes the same data name.
+It warns without moving the score, and push shows it without asking to continue.
+Add `specName == "<spec>"` to the predicate, or accept the call if it means to
+read every spec.
 
 The review rules (`credentials-sensitive-field`, `schema-strictness`,
 `testing-completeness`), the extension-scoped `bare-specifiers` and
@@ -1129,6 +1158,25 @@ swamp extension version --manifest manifest.yaml --json
 - Use `nextVersion` as the new `version` in your behavior and manifest
 - Use `currentPublished` as the `fromVersion` in upgrade chain entries
 - If `currentPublished` is `null`, the extension has never been published
+
+## What Consumers Run
+
+`swamp extension pull`, `swamp extension update`, auto-resolve on first use and
+serve's `extension.pull` and `extension.update` keep the bundle the publisher
+pushed; they do not rebuild it from source. Before anything is written, pull
+checks each bundle's SHA-256 against the archive's `dependency-audit.json`:
+
+- **v2 record.** A bundle the record does not list, a listed bundle missing from
+  the archive, or a hash mismatch aborts the install
+  (`Extension bundles do not match the archive's dependency audit record`).
+- **Unreadable record** (neither v1 nor v2, or too large): the install aborts.
+- **No record, or a v1 record:** the bundle is kept without a hash check.
+
+Swamp rebuilds a bundle, with `--no-config` and the same bundle scan, only when
+the record's `bundleFormat` is one this swamp does not run (the archive bundle
+is removed first), the archive has no bundle for a source, or a kept bundle
+fails to load (rebuilt once). Workers build their own bundle from the pinned
+source.
 
 ## Common Errors and Fixes
 

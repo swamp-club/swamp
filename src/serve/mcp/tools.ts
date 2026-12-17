@@ -701,6 +701,13 @@ export const MCP_TOOLS: readonly McpTool[] = [
       offset: z.number().int().min(0).optional().describe(
         "Skip this many results, to page.",
       ),
+      state: z.array(z.string().min(1).max(256)).min(1).max(32).optional()
+        .describe(
+          "Only behaviors in one of these lifecycle states, or unknown.",
+        ),
+      adopt: z.boolean().optional().describe(
+        "With state, a behavior with no record takes the state its lifecycle's adopt reports, where your token may run it.",
+      ),
       workspace: workspaceArg,
     }),
     annotations: READ,
@@ -708,6 +715,8 @@ export const MCP_TOOLS: readonly McpTool[] = [
       inWorkspace(args, deps, async () => {
         const reply = await deps.dispatch(caller, "model.search", {
           ...(typeof args.query === "string" && { query: args.query }),
+          ...(Array.isArray(args.state) && { state: args.state }),
+          ...(typeof args.adopt === "boolean" && { adopt: args.adopt }),
         });
         if (!reply.ok) return refusedBehaviorList(reply);
         const results = listOf(reply.payload, "results");
@@ -1175,6 +1184,8 @@ function mcpScopeWarningText(
   deps: McpToolDeps,
 ): string {
   switch (warning.code) {
+    case "undeclared_lifecycle_state":
+      return `No lifecycle this endpoint answers for declares the state "${warning.state}", so no behavior can be in it`;
     case "contradictory_workspace_filters":
       return `${
         warning.workspaces.map((w) => `workspace:${w}`).join(" and ")

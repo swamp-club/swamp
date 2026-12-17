@@ -1,0 +1,201 @@
+/* Host console: the root page of a gated serve host. */
+
+.host-console-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.host-console-layout.has-details {
+  grid-template-columns: minmax(0, 3fr) minmax(280px, 2fr);
+}
+
+@media (max-width: 900px) {
+  .host-console-layout.has-details {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.host-console-table tr.is-selected td {
+  background: var(--accent-subtle);
+}
+
+.host-console-name {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.host-console-name:hover {
+  text-decoration: underline;
+}
+
+.host-console-state {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.host-console-reason {
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-details {
+  padding-bottom: 16px;
+}
+
+.host-console-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px 16px;
+  margin: 0 0 16px;
+  padding: 0 16px;
+}
+
+.host-console-facts dt {
+  color: var(--text-3);
+}
+
+.host-console-facts dd {
+  margin: 0;
+}
+
+.host-console-gone {
+  padding: 0 16px;
+  color: var(--text-3);
+}
+
+.host-console-banner {
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--warning);
+  border-radius: calc(6px * var(--radius-scale));
+  background: var(--warning-bg);
+}
+
+.host-console-empty .act-snippet,
+.host-console-repo-view .host-console-picker {
+  margin: 0 16px 16px;
+}
+
+.host-console-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+  list-style: none;
+}
+
+.host-console-picker li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.host-console-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0 16px 16px;
+}
+
+.host-console-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.host-console-action-row a.btn-sm {
+  text-decoration: none;
+}
+
+.host-console-note {
+  margin: 0;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.host-console-dialog {
+  margin: auto;
+  width: min(480px, calc(100vw - 32px));
+  padding: 18px 20px;
+  border: 1px solid var(--border);
+  border-radius: calc(10px * var(--radius-scale));
+  background: var(--surface);
+  color: var(--text-1);
+  box-shadow: 0 24px 64px -12px rgb(0 0 0 / 0.35);
+}
+
+.host-console-dialog::backdrop {
+  background: color-mix(in srgb, var(--bg) 40%, rgb(0 0 0 / 0.55));
+}
+
+.host-console-dialog h2 {
+  margin: 0 0 12px;
+  font-size: 1rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.host-console-dialog p {
+  margin: 0 0 12px;
+}
+
+.host-console-dialog label {
+  display: block;
+}
+
+.host-console-dialog input:not([type="checkbox"]) {
+  width: 100%;
+  margin-top: 6px;
+  font: inherit;
+}
+
+.host-console-dialog label:has(input[type="checkbox"]) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.host-console-field-problem {
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.host-console-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.host-console-host {
+  margin-bottom: 16px;
+}
+
+.host-console-note {
+  margin: 0 0 12px;
+  padding: 0 16px;
+  color: var(--text-3);
+}
+
+.host-console-commands {
+  margin: 0 0 16px;
+  padding: 0 16px;
+  list-style: none;
+  display: grid;
+  gap: 8px;
+}
+
+.host-console-commands li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.host-console-deny {
+  color: var(--danger);
+}

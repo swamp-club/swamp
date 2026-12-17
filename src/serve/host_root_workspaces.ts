@@ -27,6 +27,7 @@ import {
 } from "../libswamp/hosted_workspace/deps.ts";
 import {
   HOST_ADDRESS_FLAG,
+  HOST_CONSOLE_FLAG,
   HOST_WORKSPACES_DIR_FLAG,
 } from "./host/serve_process.ts";
 import { hostedWorkspaceAddress } from "./host/workspace_path.ts";
@@ -34,6 +35,13 @@ import { hostConfiguredParent } from "./host/workspace_registration.ts";
 import { withWorkspaceCreateLock } from "../libswamp/workspace/deps.ts";
 import type { HostedRegistryDeps } from "../libswamp/workspace/hosted_registration.ts";
 import { childHostedWorkspaceProvisioner } from "./workspace_provision_process.ts";
+import {
+  probeHostProcess,
+  processStartedAt,
+} from "../infrastructure/persistence/host_record_file.ts";
+import { readHostStatusRecord } from "./host/host_status.ts";
+import { hostGetData } from "./host/host_summary.ts";
+import type { HostGetData } from "./protocol.ts";
 
 /** what a host's root answers workspace requests with */
 export interface HostRootWorkspaces {
@@ -42,6 +50,10 @@ export interface HostRootWorkspaces {
   readonly rootAccess: () => HostedWorkspaceRootAccess;
   /** in this process alone: only it holds the folder, and the root's address routes here */
   readonly signInCodes: SignInCodeStore;
+  /** a gated host's root, whose page is the host console */
+  readonly console: boolean;
+  /** a console root's only: an ungated root answers no host request */
+  readonly hostRecord?: () => Promise<HostGetData>;
 }
 
 // a hand-started root may carry these; they would point the provisioner at another repo
@@ -58,6 +70,7 @@ export function hostRootWorkspaces(
   flags: {
     readonly dir?: string;
     readonly address?: string;
+    readonly console?: boolean;
     /** the root's own repo, never listed as one of its workspaces */
     readonly repoDir?: string;
   },
@@ -68,7 +81,14 @@ export function hostRootWorkspaces(
   placement: () => HostedWorkspacePlacement,
 ): HostRootWorkspaces | undefined {
   const { dir, address } = flags;
-  if (dir === undefined && address === undefined) return undefined;
+  if (dir === undefined && address === undefined) {
+    if (flags.console) {
+      throw new UserError(
+        `${HOST_CONSOLE_FLAG} is given with ${HOST_WORKSPACES_DIR_FLAG} and ${HOST_ADDRESS_FLAG}, by the host to its root.`,
+      );
+    }
+    return undefined;
+  }
   if (!dir || !address) {
     throw new UserError(
       `${HOST_WORKSPACES_DIR_FLAG} and ${HOST_ADDRESS_FLAG} are given together, by the host to its root.`,
@@ -82,9 +102,21 @@ export function hostRootWorkspaces(
       addressOf: (name) => hostedWorkspaceAddress(address, name),
       workspaceStore: workspaceStore(),
       rootRepo: flags.repoDir ?? null,
+      attachedStart: flags.console === true,
     }),
     rootAccess,
     signInCodes: new SignInCodeStore(),
+    console: flags.console === true,
+    ...(flags.console === true
+      ? {
+        hostRecord: async () =>
+          hostGetData(
+            await readHostStatusRecord(dir, probeHostProcess),
+            Date.now(),
+            processStartedAt,
+          ),
+      }
+      : {}),
   };
 }
 

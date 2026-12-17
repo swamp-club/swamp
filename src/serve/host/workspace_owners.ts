@@ -30,8 +30,6 @@ import { attachedEnvFile, attachedEnvFileOf } from "./attached_env_file.ts";
 
 const logger = getSwampLogger(["serve", "host", "workspaces"]);
 
-export const NO_OWNER_REASON = "no owner";
-
 /** owned: another process holds the lock; ownerless: the host took it */
 export type Ownership = "owned" | "ownerless";
 

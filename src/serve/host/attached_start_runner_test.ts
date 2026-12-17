@@ -28,7 +28,11 @@ import type {
   HostRecordView,
   ObservedWorkspace,
 } from "../../domain/serve/attached_start.ts";
-import { ATTACHED_START_CAPABILITY } from "../../domain/serve/host_record.ts";
+import {
+  ATTACHED_START_CAPABILITY,
+  type HostRecordFields,
+  type HostStopReason,
+} from "../../domain/serve/host_record.ts";
 import {
   HostedWorkspace,
   type HostedWorkspaceRead,
@@ -41,6 +45,7 @@ import {
 } from "./attached_start_runner.ts";
 import type { WorkspaceLogLine } from "./workspace_log_follower.ts";
 import type { DetachedStartOutcome } from "./detached_host_launcher.ts";
+import type { HostStopOutcome } from "./host_stop.ts";
 
 const FOLDER = "/srv/repos/edge-dns";
 const HOST = "http://127.0.0.1:8080";
@@ -59,6 +64,25 @@ function liveHost(
       address: HOST,
       startedBy: "foreground",
       state: over.state ?? "listening",
+    },
+  };
+}
+
+function hostRecord(
+  liveness: "live" | "stopped" | "stale",
+  over: Partial<HostRecordFields> = {},
+): HostRecordView {
+  return {
+    kind: "found",
+    liveness,
+    record: {
+      pid: 7,
+      version: "1.0.0",
+      capabilities: [ATTACHED_START_CAPABILITY],
+      address: HOST,
+      startedBy: "detached",
+      state: "listening",
+      ...over,
     },
   };
 }
@@ -91,6 +115,18 @@ class World {
   };
   launches = 0;
   logTail: string[] = [];
+  version = "1.0.0";
+  activeBesideRoot: string[] = [];
+  stopRequests: HostStopReason[] = [];
+  stopPids: number[] = [];
+  /** what a stop request does to the world, and what it reports */
+  stop: (world: World, reason: HostStopReason) => HostStopOutcome = (
+    w,
+    reason,
+  ) => {
+    w.host = hostRecord("stopped", { state: "stopped", stopReason: reason });
+    return { kind: "stopped", pid: 7, stopReason: reason };
+  };
   readonly abort = new AbortController();
   /** runs at each sleep, as time passes */
   tick: (world: World) => void = () => {};
@@ -125,7 +161,7 @@ class World {
     };
     return {
       stateDir: "/state",
-      version: "1.0.0",
+      version: this.version,
       readHostRecord: () => Promise.resolve(this.host),
       probeHostLock: () => Promise.resolve(this.hostLockHeld),
       pidOne: this.pidOne,
@@ -138,6 +174,12 @@ class World {
       startDetachedHost: () => {
         this.launches++;
         return Promise.resolve(this.launch(this));
+      },
+      activeWorkspacesBesideRoot: () => Promise.resolve(this.activeBesideRoot),
+      stopHost: (reason, expectPid) => {
+        this.stopRequests.push(reason);
+        this.stopPids.push(expectPid);
+        return Promise.resolve(this.stop(this, reason));
       },
       hostLogPath: "/state/logs/host.log",
       readHostLogTail: () => Promise.resolve(this.logTail),
@@ -575,13 +617,13 @@ Deno.test("runAttachedStart: a failed workspace exits non-zero with its reason, 
   assertEquals(world.released, 1);
 });
 
-Deno.test("runAttachedStart: a host that goes away while followed exits non-zero", async () => {
+Deno.test("runAttachedStart: a host run in a terminal that goes away while followed exits non-zero naming swamp serve host", async () => {
   const world = new World();
   world.tick = (w) => {
     w.host = { ...liveHost(), liveness: "stale" } as HostRecordView;
   };
   const error = await assertRejects(() => run(world), UserError);
-  assertStringIncludes(error.message, "serve host stopped");
+  assertStringIncludes(error.message, "Start it again with swamp serve host");
   assertEquals(world.envFile, false);
   assertEquals(world.released, 1);
 });
@@ -684,4 +726,351 @@ Deno.test("runAttachedStart: an attach stopped by Ctrl-C after the environment f
   assertEquals(world.saves, []);
   assertEquals(world.envFile, false);
   assertEquals(world.released, 1);
+});
+
+const OLD = "20261201.100000.0-sha.aaa";
+const NEW = "20261215.100000.0-sha.bbb";
+
+/** an older, idle, detached host; a launch starts one of this version */
+function upgradeWorld(): World {
+  const world = new World();
+  world.version = NEW;
+  world.host = hostRecord("live", { version: OLD });
+  world.launch = (w) => {
+    w.host = hostRecord("live", { pid: 8, version: NEW });
+    return { kind: "listening" };
+  };
+  hostThatStartsThenCtrlC(world);
+  return world;
+}
+
+Deno.test("runAttachedStart: an older, idle, detached host is stopped with reason restart and one of this version started before the attach", async () => {
+  const world = upgradeWorld();
+  const events = await run(world);
+  assertEquals(kinds(events).slice(0, 4), [
+    "restarting-host",
+    "starting-host",
+    "host-started",
+    "registered",
+  ]);
+  assertEquals(events[0], {
+    kind: "restarting-host",
+    hostVersion: OLD,
+    version: NEW,
+  });
+  assertEquals(world.stopRequests, ["restart"]);
+  assertEquals(world.launches, 1);
+  assert(kinds(events).includes("ready"));
+});
+
+Deno.test("runAttachedStart: the upgrade restart also replaces a host whose binary an update replaced", async () => {
+  const world = upgradeWorld();
+  world.replacedPids = [7];
+  const events = await run(world);
+  assertEquals(events[0].kind, "restarting-host");
+  assertEquals(world.stopRequests, ["restart"]);
+});
+
+Deno.test("runAttachedStart: an older host with another active workspace is attached to with a warning, never stopped", async () => {
+  const world = upgradeWorld();
+  world.activeBesideRoot = ["billing"];
+  const events = await run(world);
+  assertEquals(events[0], {
+    kind: "host-version",
+    hostVersion: OLD,
+    version: NEW,
+  });
+  assertEquals(world.stopRequests, []);
+  assertEquals(world.launches, 0);
+});
+
+Deno.test("runAttachedStart: a key file the new host could not read refuses the upgrade before the running host is stopped", async () => {
+  const world = upgradeWorld();
+  world.keyFileError = new UserError("SWAMP_API_KEY_FILE file is empty");
+  await assertRejects(() => run(world), UserError, "file is empty");
+  assertEquals(world.stopRequests, []);
+  assertEquals(world.launches, 0);
+});
+
+Deno.test("runAttachedStart: an upgrade restart stops only the host it judged, and a stop someone made meanwhile is not undone", async () => {
+  const world = upgradeWorld();
+  world.stop = (w) => {
+    w.host = hostRecord("stopped", { state: "stopped", stopReason: "stop" });
+    return { kind: "stopped", pid: 7, stopReason: "stop" };
+  };
+  await assertRejects(
+    () => run(world),
+    UserError,
+    "was stopped while swamp serve restarted it",
+  );
+  assertEquals(world.stopPids, [7]);
+  assertEquals(world.launches, 0);
+});
+
+Deno.test("runAttachedStart: a host of this version that came up since the upgrade verdict is attached to, not restarted", async () => {
+  const world = upgradeWorld();
+  world.stop = (w) => {
+    w.host = hostRecord("live", { pid: 8, version: NEW });
+    return { kind: "changed", pid: 8 };
+  };
+  const events = await run(world);
+  assertEquals(world.stopRequests, ["restart"]);
+  assertEquals(world.launches, 0);
+  assert(kinds(events).includes("registered"));
+});
+
+Deno.test("runAttachedStart: Ctrl-C between the upgrade's stop and its start says no host may be running", async () => {
+  const world = upgradeWorld();
+  world.stop = (w) => {
+    w.abort.abort();
+    throw w.abort.signal.reason;
+  };
+  const events = await run(world);
+  assertEquals(kinds(events), ["restarting-host", "restart-interrupted"]);
+  assertEquals(world.launches, 0);
+  assertEquals(world.imports, 0);
+});
+
+Deno.test("runAttachedStart: a restart record written long ago was abandoned, so an attach starts a host without waiting on it", async () => {
+  const world = new World();
+  world.host = {
+    ...hostRecord("stopped", { state: "stopped", stopReason: "restart" }),
+    writtenAt: world.clock - 3_600_000,
+  } as HostRecordView;
+  world.launch = (w) => {
+    w.host = hostRecord("live", { pid: 8 });
+    return { kind: "listening" };
+  };
+  hostThatStartsThenCtrlC(world);
+  const events = await run(world);
+  assertEquals(
+    events.some((e) => e.kind === "waiting-host" && e.why === "restarting"),
+    false,
+  );
+  assertEquals(world.launches, 1);
+});
+
+Deno.test("runAttachedStart: an attach while the host restarts waits for the new host instead of being refused or starting one", async () => {
+  const world = new World();
+  world.host = hostRecord("live", { state: "stopping", stopReason: "restart" });
+  let first = true;
+  const rest = new World();
+  hostThatStartsThenCtrlC(rest);
+  world.tick = (w) => {
+    if (first) {
+      first = false;
+      w.host = hostRecord("live", { pid: 8 });
+      return;
+    }
+    rest.tick(w);
+  };
+  const events = await run(world);
+  assertEquals(events[0], { kind: "waiting-host", why: "restarting" });
+  assertEquals(events[1].kind, "registered");
+  assertEquals(world.launches, 0);
+  assert(kinds(events).includes("ready"));
+});
+
+/** follows to ready, then runs each step at the following ticks; suspends are answered */
+function followThen(world: World, steps: ((w: World) => void)[]) {
+  let tick = 0;
+  world.tick = (w) => {
+    if (w.current()?.wanted === "suspended") {
+      w.status = w.statusAt("stopped", "suspended");
+      return;
+    }
+    if (tick === 0) w.status = w.statusAt("ready");
+    else if (tick <= steps.length) steps[tick - 1](w);
+    tick++;
+  };
+}
+
+Deno.test("runAttachedStart: an owner exits on a host stopped with reason stop, cleaning up, and starts nothing", async () => {
+  for (
+    const host of [
+      hostRecord("live", { state: "stopping", stopReason: "stop" }),
+      hostRecord("stopped", { state: "stopped", stopReason: "stop" }),
+    ]
+  ) {
+    const world = new World();
+    world.host = hostRecord("live");
+    followThen(world, [(w) => w.host = host]);
+    await assertRejects(() => run(world), UserError, "was stopped");
+    assertEquals(world.launches, 0);
+    assertEquals(world.envFile, false);
+    assertEquals(world.released, 1);
+  }
+});
+
+Deno.test("runAttachedStart: an owner waits through a restart and follows its workspace on the new host, not reading the old host's status as ready", async () => {
+  const world = new World();
+  world.host = hostRecord("live");
+  let readyAfterBack = 0;
+  followThen(world, [
+    (w) =>
+      w.host = hostRecord("live", { state: "stopping", stopReason: "restart" }),
+    (w) =>
+      w.host = hostRecord("stopped", {
+        state: "stopped",
+        stopReason: "restart",
+      }),
+    (w) => w.host = hostRecord("live", { pid: 8 }),
+    () => {},
+    (w) => {
+      readyAfterBack++;
+      w.status = w.statusAt("ready");
+    },
+    (w) => w.abort.abort(),
+  ]);
+  const events = await run(world);
+  const order = kinds(events);
+  assertEquals(world.launches, 0);
+  assertEquals(readyAfterBack, 1);
+  const back = order.indexOf("host-back");
+  assert(order.indexOf("host-lost") < back);
+  assertEquals(events[order.indexOf("host-lost")], {
+    kind: "host-lost",
+    why: "restart",
+    logPath: "/state/logs/host.log",
+  });
+  assertEquals(order[back + 1], "waiting");
+  assertEquals(order.lastIndexOf("ready") > back + 1, true);
+  assertEquals(world.envFile, false);
+  assertEquals(world.released, 1);
+});
+
+Deno.test("runAttachedStart: a status the old host writes while it drains for a restart is not read as the new host's", async () => {
+  const world = new World();
+  world.host = hostRecord("live");
+  followThen(world, [
+    (w) =>
+      w.host = hostRecord("live", { state: "stopping", stopReason: "restart" }),
+    (w) =>
+      w.status = w.statusAt("failed", "active", "killed at the drain deadline"),
+    (w) =>
+      w.host = hostRecord("stopped", {
+        state: "stopped",
+        stopReason: "restart",
+      }),
+    (w) => w.host = hostRecord("live", { pid: 8 }),
+    () => {},
+    (w) => w.status = w.statusAt("ready"),
+    (w) => w.abort.abort(),
+  ]);
+  const order = kinds(await run(world));
+  assert(order.lastIndexOf("ready") > order.indexOf("host-back"));
+  assertEquals(world.launches, 0);
+});
+
+Deno.test("runAttachedStart: an owner restarts a detached host that died once, and exits with its log on a second death within 10 minutes", async () => {
+  const world = new World();
+  world.host = hostRecord("live");
+  world.logTail = ["panic: out of memory"];
+  world.launch = (w) => {
+    w.host = hostRecord("live", { pid: 8 });
+    return { kind: "listening" };
+  };
+  followThen(world, [
+    (w) => w.host = hostRecord("stale"),
+    (w) => w.status = w.statusAt("ready"),
+    (w) => w.host = hostRecord("stale", { pid: 8 }),
+  ]);
+  const events: AttachedStartEvent[] = [];
+  const error = await assertRejects(async () => {
+    for await (const event of runAttachedStart(FOLDER, world.deps())) {
+      events.push(event);
+    }
+  }, UserError);
+  assertEquals(world.launches, 1);
+  assertEquals(
+    kinds(events).filter((kind) => kind === "host-lost").length,
+    1,
+  );
+  assertStringIncludes(error.message, "died again within 10 minutes");
+  assertStringIncludes(error.message, "panic: out of memory");
+  assertEquals(world.envFile, false);
+  assertEquals(world.released, 1);
+});
+
+Deno.test("runAttachedStart: a death another owner restarted still counts, so a second one within 10 minutes exits rather than restarting again", async () => {
+  const world = new World();
+  world.host = hostRecord("live");
+  followThen(world, [
+    (w) => w.host = hostRecord("stale"),
+    (w) => w.status = w.statusAt("ready"),
+    (w) => w.host = hostRecord("stale", { pid: 8 }),
+  ]);
+  const deps = world.deps();
+  let reads = 0;
+  const error = await assertRejects(async () => {
+    for await (
+      const _ of runAttachedStart(FOLDER, {
+        ...deps,
+        readHostRecord: async () => {
+          const record = await deps.readHostRecord();
+          // another owner's restart lands right after this owner's follow loop saw the death
+          if (
+            record.kind === "found" && record.liveness === "stale" &&
+            reads++ === 0
+          ) {
+            world.host = hostRecord("live", { pid: 8 });
+          }
+          return record;
+        },
+      })
+    ) {
+      // drain
+    }
+  }, UserError);
+  assertEquals(world.launches, 0);
+  assertStringIncludes(error.message, "died again within 10 minutes");
+  assertEquals(world.released, 1);
+});
+
+Deno.test("runAttachedStart: an owner waits 30 s for a daemon-run host to come back, then exits naming swamp serve host daemon status", async () => {
+  const world = new World();
+  world.host = hostRecord("live", { startedBy: "daemon" });
+  followThen(world, [
+    (w) => w.host = hostRecord("stale", { startedBy: "daemon" }),
+  ]);
+  const error = await assertRejects(() => run(world), UserError);
+  assertStringIncludes(error.message, "swamp serve host daemon status");
+  assertEquals(world.launches, 0);
+  assertEquals(world.envFile, false);
+  assertEquals(world.released, 1);
+});
+
+Deno.test("runAttachedStart: a daemon-run host that comes back within 30 s is followed again", async () => {
+  const world = new World();
+  world.host = hostRecord("live", { startedBy: "daemon" });
+  followThen(world, [
+    (w) => w.host = hostRecord("stale", { startedBy: "daemon" }),
+    (w) => w.host = hostRecord("live", { pid: 8, startedBy: "daemon" }),
+    (w) => w.status = w.statusAt("ready"),
+    (w) => w.abort.abort(),
+  ]);
+  const events = await run(world);
+  assert(kinds(events).includes("host-back"));
+  assertEquals(world.launches, 0);
+  assertEquals(events.at(-1)?.kind, "stopped");
+});
+
+Deno.test("runAttachedStart: Ctrl-C while an owner waits on a restarting host removes its environment file and releases its owner lock", async () => {
+  const world = new World();
+  world.host = hostRecord("live");
+  followThen(world, [
+    (w) =>
+      w.host = hostRecord("live", { state: "stopping", stopReason: "restart" }),
+    (w) => w.abort.abort(),
+  ]);
+  const events = await run(world);
+  assert(kinds(events).includes("host-lost"));
+  assertEquals(events.at(-1), {
+    kind: "stopped",
+    name: "edge-dns",
+    why: "host-gone",
+  });
+  assertEquals(world.envFile, false);
+  assertEquals(world.released, 1);
+  assertEquals(world.launches, 0);
 });

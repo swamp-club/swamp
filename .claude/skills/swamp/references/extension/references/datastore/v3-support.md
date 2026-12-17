@@ -37,6 +37,12 @@ Tell the user up front:
   the migration members in Step 8.
 - **Latency:** the store's `put` latency becomes part of every write's
   confirmation time.
+- **Replica checks (no `replicaTarget()`):** swamp checks the replica it ships
+  into `storage()` (all chunks present every 15 minutes, a full download and
+  restore daily) only in a long-running process such as `swamp serve`. A CLI
+  command stops them when it exits, so with CLI use alone damage in the store
+  shows up when a clone or restore fails; the writer's copy still holds every
+  commit.
 - **A real store:** the conformance suite runs against a live instance of the
   backend, never a mock (for example a local container).
 

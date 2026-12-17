@@ -2127,6 +2127,13 @@ Deno.test("reply schemas: a null where a command tests only for undefined is ref
   assert(!schema.safeParse(reply(null)).success);
 });
 
+Deno.test("reply schemas: audit log reads truncated when it is a flag, and a reply without it from an older serve", () => {
+  const schema = schemas.AuditQueryReplySchema;
+  assert(schema.safeParse({ events: [] }).success);
+  assert(schema.safeParse({ events: [], truncated: true }).success);
+  assert(!schema.safeParse({ events: [], truncated: "yes" }).success);
+});
+
 Deno.test("reply schemas: capabilities sent as a string are refused, so includes cannot match a substring", () => {
   const schema = schemas.ServerVersionReplySchema;
   assert(

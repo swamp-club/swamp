@@ -28,6 +28,8 @@ const REFUSALS = [
   "lifecycle_invalid",
   "lifecycle_transition_lost",
   "lifecycle_remote_unsupported",
+  "requires_not_met",
+  "requires_failed",
 ];
 
 Deno.test("lifecycleRefusalCode: each method-run refusal code is returned, on the error or through its causes", () => {

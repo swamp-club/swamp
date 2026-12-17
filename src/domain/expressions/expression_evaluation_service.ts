@@ -532,6 +532,27 @@ export interface PassEvaluator
   prepare(content: unknown, context: Record<string, unknown>): Promise<void>;
 }
 
+/**
+ * for an expression whose roots cannot reach a vault, such as a lifecycle
+ * condition: a result holding a secret is refused, as passEvaluatorFor refuses
+ */
+export function vaultlessRefusingEvaluate(): (
+  cel: string,
+  context: Record<string, unknown>,
+) => Promise<unknown> {
+  const evaluator = new CelEvaluator();
+  const scope: EvaluationScope = {
+    secretBag: new VaultSecretBag(new SecretBagRegistry()),
+    secretResult: "refuse",
+  };
+  return (cel, context) =>
+    evaluator.evaluateAsync(
+      cel,
+      context as Parameters<CelEvaluator["evaluateAsync"]>[1],
+      scope,
+    );
+}
+
 export class ExpressionEvaluationService {
   private readonly celEvaluator: CelEvaluator;
   private readonly sortService: TopologicalSortService;

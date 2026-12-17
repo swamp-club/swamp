@@ -23,9 +23,13 @@ import type { AuthInfo, SocketHandlers, Timers } from "./connection.ts";
 import { HOST_LIST_INTERVAL_MS } from "./host_workspace_list.ts";
 import { PRINCIPAL_REVOKED_CLOSE_CODE } from "./reconnect.ts";
 import {
+  CONSOLE_LIST_INTERVAL_MS,
+  CONSOLE_SETTLE_INTERVAL_MS,
+  CONSOLE_SETTLE_LIMIT_MS,
   type PageVisibility,
   type RootListView,
   type RootSessionEvent,
+  startConsoleListReader,
   startOwnConnectionReader,
   startRootWorkspaceReader,
 } from "./root_workspace_reader.ts";
@@ -51,6 +55,13 @@ function fakeTimers() {
       const [[id, timer]] = timers;
       timers.delete(id);
       timer.fn();
+    },
+    /** fires the first timer set for `ms` */
+    fireAfter(ms: number) {
+      const found = [...timers].find(([, t]) => t.ms === ms);
+      if (found === undefined) throw new Error(`no ${ms} ms timer`);
+      timers.delete(found[0]);
+      found[1].fn();
     },
   };
 }
@@ -398,4 +409,301 @@ Deno.test("startRootWorkspaceReader: a root that does not answer is not asked ag
   h.timers.fire();
   await waitFor(() => h.calls.authInfo === 2, "asked again once visible");
   h.reader.stop();
+});
+
+Deno.test("startConsoleListReader: reads every 5 s while the tab is visible, passes each reply as sent, and null for a failed read", async () => {
+  const timers = fakeTimers();
+  const visibility = fakeVisibility();
+  const replies: unknown[] = [];
+  let fail = false;
+  let reads = 0;
+  const reader = startConsoleListReader({
+    read: () => {
+      reads++;
+      return fail ? Promise.reject(new Error("no")) : Promise.resolve(LISTED);
+    },
+    timers: timers.api,
+    visibility: visibility.api,
+    onReply: (payload) => replies.push(payload),
+  });
+  await waitFor(() => replies.length === 1, "replies.length === 1");
+  assertEquals(replies[0], LISTED);
+  assertEquals(timers.pending(), [CONSOLE_LIST_INTERVAL_MS]);
+  assertEquals(CONSOLE_LIST_INTERVAL_MS, 5_000);
+  fail = true;
+  timers.fire();
+  await waitFor(() => replies.length === 2, "replies.length === 2");
+  assertEquals(replies[1], null);
+  visibility.set(false);
+  assertEquals(timers.pending(), []);
+  fail = false;
+  visibility.set(true);
+  await waitFor(() => replies.length === 3, "replies.length === 3");
+  assertEquals(reads, 3);
+  reader.stop();
+  assertEquals(timers.pending(), []);
+});
+
+Deno.test("startConsoleListReader: a reply that lands after stop is dropped", async () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  let answer: (value: unknown) => void = () => {};
+  const reader = startConsoleListReader({
+    read: () => new Promise((resolve) => (answer = resolve)),
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  reader.stop();
+  answer(LISTED);
+  await Promise.resolve();
+  assertEquals(replies, []);
+});
+
+Deno.test("startOwnConnectionReader: the switcher's own read stays at the 30 s interval", async () => {
+  const timers = fakeTimers();
+  const views: RootListView[] = [];
+  const reader = startOwnConnectionReader({
+    read: () => Promise.resolve(LISTED),
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onChange: (view) => views.push(view),
+  });
+  await waitFor(() => views.length === 1, "views.length === 1");
+  assertEquals(timers.pending(), [HOST_LIST_INTERVAL_MS]);
+  reader.stop();
+});
+
+Deno.test("startRootWorkspaceReader: a console root marks every view it sends, so the switcher can name the root All workspaces", async () => {
+  const h = harness({
+    info: { mode: "oauth", hostRoot: true, console: true },
+  });
+  await waitFor(() => h.sockets.length === 1, "h.sockets.length === 1");
+  h.sockets[0].open();
+  h.sockets[0].reply(LISTED);
+  assertEquals(h.last().rootConsole, true);
+  assertEquals(h.last().kind, "listed");
+  h.reader.stop();
+});
+
+Deno.test("startRootWorkspaceReader: a console root's sign-in view is marked too, and a root that is not a console never is", async () => {
+  const signIn = harness({
+    info: { mode: "oauth", hostRoot: true, console: true },
+    signedIn: false,
+  });
+  await waitFor(() => signIn.views.length === 1, "signIn.views.length === 1");
+  assertEquals(signIn.last(), { kind: "sign-in", rootConsole: true });
+  signIn.reader.stop();
+
+  const plain = harness({
+    info: { mode: "oauth", hostRoot: true },
+  });
+  await waitFor(() => plain.sockets.length === 1, "plain.sockets.length === 1");
+  plain.sockets[0].open();
+  plain.sockets[0].reply(LISTED);
+  assertEquals("rootConsole" in plain.last(), false);
+  plain.reader.stop();
+});
+
+Deno.test("startConsoleListReader: a read still unanswered at the next tick counts as failed, and the next tick reads again", () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  let reads = 0;
+  const reader = startConsoleListReader({
+    read: () => {
+      reads++;
+      return new Promise(() => {});
+    },
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  assertEquals(replies, []);
+  for (let tick = 0; tick < 10; tick++) timers.fire();
+  assertEquals(reads, 11);
+  assertEquals(replies, Array(10).fill(null));
+  reader.stop();
+});
+
+Deno.test("startConsoleListReader: a reply that lands after its read was counted as failed is still shown, if nothing newer was", async () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  const answers: Array<(value: unknown) => void> = [];
+  const reader = startConsoleListReader({
+    read: () => new Promise((resolve) => answers.push(resolve)),
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  timers.fire();
+  assertEquals(replies, [null]);
+  answers[0](LISTED);
+  await waitFor(() => replies.length === 2, "replies.length === 2");
+  assertEquals(replies, [null, LISTED]);
+  reader.stop();
+});
+
+Deno.test("startConsoleListReader: a reply older than one already shown is dropped", async () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  const answers: Array<(value: unknown) => void> = [];
+  const reader = startConsoleListReader({
+    read: () => new Promise((resolve) => answers.push(resolve)),
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  timers.fire();
+  assertEquals(answers.length, 2);
+  const newer = { data: { workspaces: [{ name: "newer" }] } };
+  answers[1](newer);
+  await waitFor(() => replies.length === 2, "replies.length === 2");
+  answers[0](LISTED);
+  await Promise.resolve();
+  await Promise.resolve();
+  assertEquals(replies, [null, newer]);
+  reader.stop();
+});
+
+Deno.test("startConsoleListReader: hurry reads at once and every second until a reply settles it, then every 5 s again", async () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  let answer: unknown = "moving";
+  const reader = startConsoleListReader({
+    read: () => Promise.resolve(answer),
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  await waitFor(() => replies.length === 1, "first read");
+  reader.hurry((payload) => payload === "settled");
+  await waitFor(() => replies.length === 2, "read at once");
+  assertEquals(
+    timers.pending().sort((a, b) => a - b),
+    [CONSOLE_SETTLE_INTERVAL_MS, CONSOLE_SETTLE_LIMIT_MS],
+  );
+  assertEquals([CONSOLE_SETTLE_INTERVAL_MS, CONSOLE_SETTLE_LIMIT_MS], [
+    1_000,
+    120_000,
+  ]);
+  timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+  await waitFor(() => replies.length === 3, "still moving");
+  answer = "settled";
+  timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+  await waitFor(() => replies.length === 4, "settled");
+  assertEquals(replies.at(-1), "settled");
+  // the second already set runs once more, then the cadence is 5 s
+  assertEquals(timers.pending(), [CONSOLE_SETTLE_INTERVAL_MS]);
+  timers.fire();
+  await waitFor(() => replies.length === 5, "after settling");
+  assertEquals(timers.pending(), [CONSOLE_LIST_INTERVAL_MS]);
+  reader.stop();
+});
+
+Deno.test("startConsoleListReader: hurry ends at the settle limit counted from the action, also while the tab is hidden", async () => {
+  const timers = fakeTimers();
+  const visibility = fakeVisibility();
+  const replies: unknown[] = [];
+  const reader = startConsoleListReader({
+    read: () => Promise.resolve("moving"),
+    timers: timers.api,
+    visibility: visibility.api,
+    onReply: (payload) => replies.push(payload),
+  });
+  await waitFor(() => replies.length === 1, "first read");
+  reader.hurry(() => false);
+  await waitFor(() => replies.length === 2, "read at once");
+  visibility.set(false);
+  assertEquals(timers.pending(), [CONSOLE_SETTLE_LIMIT_MS]);
+  timers.fireAfter(CONSOLE_SETTLE_LIMIT_MS);
+  assertEquals(timers.pending(), []);
+  visibility.set(true);
+  await waitFor(() => replies.length === 3, "read on coming back");
+  assertEquals(timers.pending(), [CONSOLE_LIST_INTERVAL_MS]);
+  reader.stop();
+});
+
+Deno.test("startConsoleListReader: a newer hurry replaces an older one, a failed read settles nothing, and stop clears the limit", async () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  let fail = false;
+  const reader = startConsoleListReader({
+    read: () => fail ? Promise.reject(new Error("no")) : Promise.resolve("x"),
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  await waitFor(() => replies.length === 1, "first read");
+  fail = true;
+  let asked = 0;
+  reader.hurry(() => {
+    asked++;
+    return true;
+  });
+  await waitFor(() => replies.length === 2, "failed read");
+  assertEquals(asked, 0, "a failed read is not offered to settled");
+  reader.hurry(() => false);
+  await waitFor(() => replies.length === 3, "second hurry reads");
+  assertEquals(
+    timers.pending().filter((ms) => ms === CONSOLE_SETTLE_LIMIT_MS).length,
+    1,
+  );
+  reader.stop();
+  assertEquals(timers.pending(), []);
+});
+
+Deno.test("startConsoleListReader: while hurried, a read still out is waited on at 1 s ticks and counted as failed only after 5 s", async () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  let reads = 0;
+  let answer: (payload: unknown) => void = () => {};
+  const reader = startConsoleListReader({
+    read: () => {
+      reads++;
+      return reads === 1
+        ? Promise.resolve("first")
+        : new Promise((resolve) => (answer = resolve));
+    },
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  await waitFor(() => replies.length === 1, "first read");
+  reader.hurry(() => false);
+  assertEquals(reads, 2);
+  for (let tick = 1; tick < 5; tick++) {
+    timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+    assertEquals([reads, replies.length], [2, 1], `tick ${tick}`);
+  }
+  timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+  assertEquals(replies, ["first", null]);
+  assertEquals(reads, 3);
+  answer("late");
+  reader.stop();
+});
+
+Deno.test("startConsoleListReader: a slow read answered within 5 s while hurried shows no failure", async () => {
+  const timers = fakeTimers();
+  const replies: unknown[] = [];
+  let reads = 0;
+  let answer: (payload: unknown) => void = () => {};
+  const reader = startConsoleListReader({
+    read: () => {
+      reads++;
+      return reads === 1
+        ? Promise.resolve("first")
+        : new Promise((resolve) => (answer = resolve));
+    },
+    timers: timers.api,
+    visibility: fakeVisibility().api,
+    onReply: (payload) => replies.push(payload),
+  });
+  await waitFor(() => replies.length === 1, "first read");
+  reader.hurry(() => false);
+  timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+  timers.fireAfter(CONSOLE_SETTLE_INTERVAL_MS);
+  answer("slow");
+  await waitFor(() => replies.length === 2, "slow reply");
+  assertEquals(replies, ["first", "slow"]);
+  reader.stop();
 });

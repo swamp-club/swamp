@@ -574,3 +574,86 @@ Deno.test("LogModelGetRenderer: shows the next timer and each timer's state, and
     false,
   );
 });
+
+Deno.test("LogModelGetRenderer: shows each limit's use and then, and JSON carries them", async () => {
+  const limits = [{
+    method: "retry",
+    times: 3,
+    used: 2,
+    then: "needs_attention",
+    resetOn: ["deployed"],
+  }];
+  const data = {
+    ...lifecycleData,
+    lifecycle: { ...lifecycleData.lifecycle, limits },
+  };
+  const out = await renderedModelGet("log", data);
+  assertStringIncludes(out, "Limits:");
+  assertStringIncludes(
+    out,
+    "retry 2 of 3, then \u2192 needs_attention, reset on deployed",
+  );
+  assertEquals(
+    JSON.parse(await renderedModelGet("json", data)).lifecycle.limits,
+    limits,
+  );
+  assertEquals(
+    (await renderedModelGet("log", lifecycleData)).includes("Limits:"),
+    false,
+  );
+});
+
+const graphData = {
+  ...lifecycleData,
+  lifecycle: {
+    ...lifecycleData.lifecycle,
+    graph: {
+      owner: "@test/change",
+      states: ["draft", "in_review", "approved"],
+      initial: "draft",
+      final: ["approved"],
+      transitions: [
+        { method: "submit", from: ["draft"], to: "in_review" },
+        { method: "approve", from: ["in_review"], to: "approved" },
+      ],
+      methodsWithoutTransition: [],
+      transitionsWithoutMethod: [],
+    },
+  },
+};
+
+Deno.test("LogModelGetRenderer: prints the lifecycle graph only when the block carries one", async () => {
+  const withGraph = await renderedModelGet("log", graphData);
+  assertStringIncludes(withGraph, "Lifecycle graph:");
+  assertStringIncludes(withGraph, "submit");
+  assertStringIncludes(withGraph, "approved");
+  const without = await renderedModelGet("log", lifecycleData);
+  assertEquals(without.includes("Lifecycle graph:"), false);
+});
+
+Deno.test("JsonModelGetRenderer: carries the lifecycle graph as given", async () => {
+  const parsed = JSON.parse(await renderedModelGet("json", graphData));
+  assertEquals(parsed.lifecycle.graph, graphData.lifecycle.graph);
+});
+
+Deno.test("LogModelGetRenderer: a method with a condition is marked, and JSON carries requires", async () => {
+  const data = {
+    ...lifecycleData,
+    lifecycle: {
+      ...lifecycleData.lifecycle,
+      allowedMethods: [{
+        method: "approve",
+        to: ["approved"],
+        requires: true as const,
+      }],
+    },
+  };
+  assertStringIncludes(
+    await renderedModelGet("log", data),
+    "approve \u2192 approved (if its condition holds)",
+  );
+  assertEquals(
+    JSON.parse(await renderedModelGet("json", data)).lifecycle.allowedMethods,
+    [{ method: "approve", to: ["approved"], requires: true }],
+  );
+});

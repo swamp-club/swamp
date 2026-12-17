@@ -2428,20 +2428,23 @@ async function realClockSetup() {
 Deno.test("ServeLeadership: a leader that dies just after a renewal inside the window is restored at the re-check, before its lease is taken a margin past its lapse (swamp-club#5200)", async () => {
   const r = await realClockSetup();
   r.feed.silences = [50, 50];
-  const renewing = setInterval(() => {
-    // it dies just before its feed is seen silent the second time
-    const silentAt = r.feed.silentAt();
-    if (
-      r.feed.follows.length >= 2 && silentAt !== undefined &&
-      Date.now() >= silentAt - 20
-    ) {
-      clearInterval(renewing);
-      r.lease.freeFrom = { at: r.lease.expiry ?? 0, fence: 3 };
-      return;
+  let followedTwice = false;
+  r.feed.onFollow = (count) => {
+    if (count === 2) followedTwice = true;
+  };
+  // the holder renews until the follower's first lapse read after its second
+  // follow (#holderLapse, the lapse the re-check compares against), then dies:
+  // what the follower reads never depends on when a timer fires
+  let diedAt: number | undefined;
+  r.lease.expiresAt = () => {
+    if (diedAt === undefined && followedTwice) {
+      const renewedAt = Date.now();
+      diedAt = renewedAt + 1;
+      r.lease.freeFrom = { at: diedAt + 1_500, fence: 3 };
+      return Promise.resolve(renewedAt + 1_500);
     }
-    r.lease.expiry = Date.now() + 1_500;
-  }, 5);
-  r.lease.expiry = Date.now() + 1_500;
+    return Promise.resolve((diedAt ?? Date.now()) + 1_500);
+  };
   await r.leadership.start("follower");
   try {
     await waitFor(() => r.leadership.role === "leader", "the lease taken", {
@@ -2450,7 +2453,6 @@ Deno.test("ServeLeadership: a leader that dies just after a renewal inside the w
     assertEquals(r.events, ["refresh", "refresh", "lead"]);
     assertEquals(r.feed.stops - r.restores(), 1, "only the takeover's stop");
   } finally {
-    clearInterval(renewing);
     await r.leadership.stop();
   }
 });

@@ -38,6 +38,10 @@ import {
   writeTextChunks,
 } from "../output/json_stream.ts";
 import { Table } from "@cliffy/table";
+import {
+  escapeLogTemplate,
+  getSwampLogger,
+} from "../../infrastructure/logging/logger.ts";
 import { bold, dim } from "@std/fmt/colors";
 import {
   escapeControlCharacters,
@@ -221,6 +225,7 @@ function jsonEnvelope(data: DataQueryData): Record<string, unknown> {
     total: data.total,
     limited: data.limited,
     ...(data.specNameHint && { specNameHint: data.specNameHint }),
+    ...(data.warnings?.length && { warnings: data.warnings }),
     ...(data.nextCursor && { nextCursor: data.nextCursor }),
   };
   if (data.projected) {
@@ -385,6 +390,10 @@ export function createDataQueryRenderer(
           withNewline(queryResultsTerminalChunks(event.data, showNamespace)),
           options.sink,
         );
+        const logger = getSwampLogger(["data", "query"]);
+        for (const warning of event.data.warnings ?? []) {
+          logger.warn(escapeLogTemplate(escapeControlCharacters(warning)));
+        }
         const trailer: string[] = [];
         if (event.data.specNameHint) {
           trailer.push(renderSpecNameHint(event.data.specNameHint), "\n");

@@ -190,6 +190,8 @@ export interface ModelGetPayload {
   modelIdOrName: string;
   /** asks for the stored definition, which a caller who may not edit never gets */
   withDefinition?: boolean;
+  /** adds the applying lifecycle's graph, as type describe shows it, to lifecycle */
+  withLifecycleGraph?: boolean;
 }
 
 export interface ModelCreatePayload {
@@ -206,6 +208,10 @@ export interface ModelDeletePayload {
 export interface ModelSearchPayload {
   query?: string;
   includeInternal?: boolean;
+  /** only behaviors in one of these lifecycle states; experimental */
+  state?: string[];
+  /** with state, runs adopt where the caller may run the behavior */
+  adopt?: boolean;
 }
 
 export interface ModelMethodDescribePayload {
@@ -1657,6 +1663,8 @@ export interface DataQueryData {
   total: number;
   limited: boolean;
   specNameHint?: SpecNameHint;
+  /** A query by name that returned records of more than one spec. */
+  warnings?: string[];
   /** With a sort, set when the page filled its limit; pass back as `cursor`. */
   nextCursor?: string;
 }
@@ -1791,8 +1799,8 @@ interface ModelLifecycleData {
   /** null before the first transition is recorded */
   since: string | null;
   isFinal: boolean;
-  /** `to` is empty when the method keeps the state */
-  allowedMethods: { method: string; to: string[] }[];
+  /** `to` is empty when the method keeps the state; `requires` marks a condition the gate checks */
+  allowedMethods: { method: string; to: string[]; requires?: true }[];
   /** a run in progress, or a transition that was lost */
   pendingTransition?: {
     method: string;
@@ -1811,6 +1819,44 @@ interface ModelLifecycleData {
     armed: boolean;
     dueAt?: string;
   }[];
+  /** absent when no transition has a limit; used counts toward times, then then applies */
+  limits?: {
+    method: string;
+    times: number;
+    used: number;
+    then: string;
+    resetOn?: string[];
+  }[];
+  /** only when withLifecycleGraph asked for it */
+  graph?: {
+    owner: string;
+    select?: { name?: string; tags?: Readonly<Record<string, string>> };
+    states: string[];
+    initial: string;
+    final: string[];
+    transitions: {
+      method: string;
+      from: string[] | "*";
+      to?: string;
+      /** after `times` moves to `to`, the method takes the item to `then` */
+      limit?: { times: number; then: string; resetOn?: readonly string[] };
+      /** checked by the gate after the state check */
+      requires?: { when: string; message?: string };
+    }[];
+    /** mutating methods the type has that no transition names */
+    methodsWithoutTransition: string[];
+    /** transitions naming a method the type does not have */
+    transitionsWithoutMethod: string[];
+    timers?: { in: string; after: string; run: string; maxLate?: string }[];
+    /** `in` is where the trigger actually fires */
+    triggers?: {
+      on:
+        | { schedule: string }
+        | { transition: { to: string; type?: string; target?: string } };
+      in: string[];
+      run: string;
+    }[];
+  };
 }
 
 export interface ModelGetReply {
@@ -1824,11 +1870,27 @@ export interface ModelSearchItem {
   description?: string;
   tags?: Record<string, string>;
   /** the serve's repo's registered workspace name; never its folder */
-  workspace?: string;
+  workspace?: string; /** present only on a search filtered by state */
+  lifecycle?: {
+    /** null when the state cannot be determined; reason says why */
+    state: string | null;
+    noRecord?: true;
+    reason?:
+      | "lifecycle_changed"
+      | "lifecycle_invalid"
+      | "lifecycle_transition_lost"
+      | "lifecycle_not_selected"
+      | "lifecycle_type_unloaded"
+      | "adopt_not_permitted";
+  };
 }
 
 // unexported: a named export would grow the app platform's SDK surface
 type SearchScopeWarning =
+  | {
+    readonly code: "undeclared_lifecycle_state";
+    readonly state: string;
+  }
   | {
     readonly code: "contradictory_workspace_filters";
     readonly workspaces: readonly string[];
@@ -1862,6 +1924,8 @@ export interface ModelSearchData {
   results: ModelSearchItem[];
   /** absent from an older serve's reply */
   warnings?: SearchScopeWarning[];
+  /** the --state filter applied, so an empty result can say so */
+  state?: string[];
 }
 
 export interface ModelSearchReply {
@@ -2028,6 +2092,8 @@ export interface WorkflowRunSearchItem {
   triggerSource?: string;
   failedStep?: string;
   failureReason?: string;
+  /** Failed because a manual approval was rejected; status stays failed. */
+  approvalRejected?: boolean;
   stepProgress?: { completed: number; total: number };
   /** Suspended with every gate decided and every nested run finished. */
   awaitingResume?: boolean;

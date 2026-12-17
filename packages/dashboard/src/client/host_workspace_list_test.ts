@@ -23,6 +23,7 @@ import {
   hostSwitcherEntries,
   parseHostWorkspaceList,
   ROOT_ENTRY_VALUE,
+  rootEntryLabel,
   rootListAccess,
 } from "./host_workspace_list.ts";
 
@@ -39,6 +40,9 @@ Deno.test("parseHostWorkspaceList: keeps each workspace's name and state only", 
             restarts: 0,
             reason: null,
             owner: "host",
+            start: "attached",
+            heldBy: "terminal",
+            changedAt: "2026-11-17T10:00:00.000Z",
           },
           { name: "cost", state: null },
         ],
@@ -121,4 +125,11 @@ Deno.test("rootListAccess: a root in mode none is read by anyone, any other only
   assertEquals(rootListAccess("token", true), "read");
   assertEquals(rootListAccess("oauth", false), "sign-in");
   assertEquals(rootListAccess("token", false), "sign-in");
+});
+
+Deno.test("hostSwitcherEntries: a console root's entry reads All workspaces and still opens /dashboard/", () => {
+  assertEquals(hostSwitcherEntries(null, [], true), [
+    { value: ROOT_ENTRY_VALUE, label: "All workspaces", href: "/dashboard/" },
+  ]);
+  assertEquals(rootEntryLabel(false), "Host root");
 });

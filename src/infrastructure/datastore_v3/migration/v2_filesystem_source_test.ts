@@ -87,6 +87,78 @@ Deno.test("walkV2Datastore: an incomplete version and metadata the schema refuse
   assertEquals(manifest.refusals().length, 3);
 });
 
+Deno.test("walkV2Datastore: metadata whose name or version is not its path's refuses that version and its latest, naming both", async () => {
+  await using store = await v2StoreFixture(saves);
+  const first = await walkV2Datastore(store.datastoreRoot);
+  const metadataOf = (version: number) =>
+    first.manifest.moved().find((e) =>
+      e.moved!.kind === "data_metadata" && e.data?.name === "vpc" &&
+      e.data.version === version
+    )!;
+  const one = join(store.datastoreRoot, metadataOf(1).path);
+  await Deno.writeTextFile(
+    one,
+    (await Deno.readTextFile(one)).replace(/^name: .*$/m, "name: other"),
+  );
+  const two = join(store.datastoreRoot, metadataOf(2).path);
+  await Deno.writeTextFile(
+    two,
+    (await Deno.readTextFile(two)).replace(/^version: .*$/m, "version: 7"),
+  );
+  const { manifest } = await walkV2Datastore(store.datastoreRoot);
+  const named = manifest.get(metadataOf(1).path)!.excluded;
+  assertEquals(named?.reason, "metadata_name_mismatch");
+  assertStringIncludes(named?.detail ?? "", 'metadata names "other"');
+  assertStringIncludes(named?.detail ?? "", 'its path names "vpc"');
+  const numbered = manifest.get(metadataOf(2).path)!.excluded;
+  assertEquals(numbered?.reason, "metadata_name_mismatch");
+  assertStringIncludes(numbered?.detail ?? "", "version 7");
+  assertEquals(
+    manifest.get(metadataOf(1).path.replace(/metadata\.yaml$/, "raw"))!
+      .excluded?.reason,
+    "metadata_name_mismatch",
+  );
+  const latest = metadataOf(1).path.replace(
+    /\/\d+\/metadata\.yaml$/,
+    "/latest",
+  );
+  assertEquals(
+    manifest.get(latest)!.excluded?.reason,
+    "metadata_name_mismatch",
+  );
+  assertEquals(
+    manifest.refusals().every((e) =>
+      e.excluded?.reason === "metadata_name_mismatch"
+    ),
+    true,
+  );
+});
+
+Deno.test("walkV2Datastore: a path whose metadata gives another existing path's name and version refuses as a collision with that path", async () => {
+  await using store = await v2StoreFixture(saves);
+  const first = await walkV2Datastore(store.datastoreRoot);
+  const metadata = first.manifest.moved().find((e) =>
+    e.moved!.kind === "data_metadata" && e.data?.name === "vpc" &&
+    e.data.version === 1
+  )!;
+  const versionDir = dirname(join(store.datastoreRoot, metadata.path));
+  const copyDir = join(dirname(dirname(versionDir)), "vpc-copy", "1");
+  await Deno.mkdir(copyDir, { recursive: true });
+  for (const file of ["raw", "metadata.yaml"]) {
+    await Deno.copyFile(join(versionDir, file), join(copyDir, file));
+  }
+  await Deno.writeTextFile(join(dirname(copyDir), "latest"), "1");
+  const { manifest } = await walkV2Datastore(store.datastoreRoot);
+  const copied = metadata.path.replace("/vpc/", "/vpc-copy/");
+  const refused = manifest.get(copied)!.excluded;
+  assertEquals(refused?.reason, "metadata_name_mismatch");
+  assertStringIncludes(
+    refused?.detail ?? "",
+    `collides with ${dirname(metadata.path)}`,
+  );
+  assertEquals(manifest.get(metadata.path)!.moved?.kind, "data_metadata");
+});
+
 Deno.test("walkV2Datastore: a second walk reuses an unchanged file's hash, re-reads changed ones, and its delta names what changed", async () => {
   await using store = await v2StoreFixture(saves);
   const first = await walkV2Datastore(store.datastoreRoot);

@@ -63,9 +63,12 @@ import { StepTask } from "../src/domain/workflows/step_task.ts";
 import { WorkflowRun } from "../src/domain/workflows/workflow_run.ts";
 import { createLatestRunResolver } from "../src/domain/workflows/workflow_lookup.ts";
 import {
+  createServeCtx,
+  errorFrame,
   saveData,
   saveModel,
   saveWorkflowData,
+  sendRequest,
   type ServeRepo,
   withServeRepo,
 } from "./serve_request_harness.ts";
@@ -759,5 +762,112 @@ Deno.test("data query: after a renamed item's old name is deleted, neither data 
     );
     assertEquals(events.at(-1)?.kind, "error");
     assertEquals(await queryDocumented(repo, "deleter", "x"), []);
+  });
+});
+
+// serve keeps its catalog populated; only the read itself must not walk
+async function refuseRepoWalk(repo: ServeRepo): Promise<void> {
+  await repo.repoContext.dataQueryService.ensurePopulated();
+  Object.defineProperty(repo.repoContext.unifiedDataRepo, "findAllGlobal", {
+    value: () => Promise.reject(new Error("walked every data item")),
+  });
+}
+
+Deno.test("data get: serve's wiring finds a run's step data through the catalog, without walking the repo or resolving recorded owners", async () => {
+  await withServeRepo(async (repo) => {
+    const { run, built } = await sharedNameRun(repo);
+    await refuseRepoWalk(repo);
+    const deps = createDataGetDeps(
+      repo.repoDir,
+      repo.datastoreResolver,
+      repo.repoContext.unifiedDataRepo,
+      repo.repoContext.workflowRepo,
+      repo.repoContext.definitionRepo,
+      undefined,
+      { runArtifactCatalog: repo.repoContext.catalogStore },
+    );
+    assertEquals(deps.findRecordedOwners, undefined);
+
+    const events = await collect<DataGetEvent>(
+      dataGet(createLibSwampContext(), deps, {
+        workflowName: "shared-name",
+        runId: run.id,
+        dataName: "result",
+        includeContent: true,
+        repoDir: repo.repoDir,
+      }),
+    );
+    const last = events.at(-1);
+    assert(last?.kind === "completed", JSON.stringify(last));
+    assertEquals(last.data.id, built.id);
+    assertEquals(last.data.modelName, "build-model");
+  });
+});
+
+Deno.test("data list: serve's wiring lists a run's data through the catalog, without walking the repo", async () => {
+  await withServeRepo(async (repo) => {
+    const { run, built, checked } = await sharedNameRun(repo);
+    await refuseRepoWalk(repo);
+    const listDeps = createDataListDeps(
+      repo.repoDir,
+      repo.datastoreResolver,
+      repo.repoContext.unifiedDataRepo,
+      undefined,
+      repo.repoContext.workflowRepo,
+      repo.repoContext.definitionRepo,
+      undefined,
+      { runArtifactCatalog: repo.repoContext.catalogStore },
+    );
+    const listed = (await collect<DataListEvent>(
+      dataList(createLibSwampContext(), listDeps, {
+        workflowName: "shared-name",
+        runId: run.id,
+      }),
+    )).at(-1);
+    assert(listed?.kind === "completed", JSON.stringify(listed));
+    const ids = (listed.data as WorkflowDataListData).groups
+      .flatMap((group) => group.items)
+      .map((item) => item.id);
+    assertEquals(ids.includes(built.id), true);
+    assertEquals(ids.includes(checked.id), true);
+  });
+});
+
+Deno.test("serve data.get: a run-scoped step read as MCP data_get sends it reads the catalog, not every data item", async () => {
+  await withServeRepo(async (repo) => {
+    const { run, built } = await sharedNameRun(repo);
+    await refuseRepoWalk(repo);
+    const frames = await sendRequest(createServeCtx(repo), {
+      type: "data.get",
+      id: crypto.randomUUID(),
+      payload: {
+        workflowName: "shared-name",
+        runId: run.id,
+        dataName: "result",
+        includeContent: true,
+      },
+    });
+    assertEquals(errorFrame(frames), undefined);
+    const reply = frames.find((frame) => frame.type === "data.get");
+    const data = reply?.payload?.data as { id?: string } | undefined;
+    assertEquals(data?.id, built.id);
+  });
+});
+
+Deno.test("serve data.list: a run's data list reads the catalog, not every data item", async () => {
+  await withServeRepo(async (repo) => {
+    const { run, built, checked } = await sharedNameRun(repo);
+    await refuseRepoWalk(repo);
+    const frames = await sendRequest(createServeCtx(repo), {
+      type: "data.list",
+      id: crypto.randomUUID(),
+      payload: { workflowName: "shared-name", runId: run.id },
+    });
+    assertEquals(errorFrame(frames), undefined);
+    const text = JSON.stringify(
+      frames.find((frame) => frame.type === "data.list")?.payload,
+    );
+    assertStringIncludes(text, built.id);
+    assertStringIncludes(text, checked.id);
   });
 });

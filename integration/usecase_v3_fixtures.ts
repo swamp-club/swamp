@@ -52,6 +52,7 @@ import {
   v3DatastoreFor,
 } from "../src/infrastructure/datastore_v3/v3_repo_context.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
+import { runThenTearDown } from "./datastore_v3_litestream_helpers.ts";
 import { readCatalog } from "./datastore_v3_read_model_helpers.ts";
 import {
   type AnyRow,
@@ -128,7 +129,7 @@ export async function withV3RowRepos(
   const dir = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "swamp-usecase-v3-" }),
   );
-  try {
+  await runThenTearDown(async () => {
     const datastorePath = join(dir, "datastore");
     await initializeV3Datastore(datastorePath, "test");
     const repoA = join(dir, "a");
@@ -158,7 +159,7 @@ export async function withV3RowRepos(
       },
       releases: [],
     }, datastorePath);
-  } finally {
+  }, async () => {
     await closeV3Datastores();
     await flushDatastoreSync();
     modelRegistry.invalidateType(modelType);
@@ -167,7 +168,7 @@ export async function withV3RowRepos(
     } else {
       await Deno.remove(dir, { recursive: true });
     }
-  }
+  });
 }
 
 export function isCheckoutLocal(rel: string): boolean {

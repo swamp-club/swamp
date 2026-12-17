@@ -1,0 +1,369 @@
+---
+audience: operator, maintainer
+enables: [serve]
+last-verified: 2026-12-17 @ 9c42db963
+---
+
+# Host console
+
+**Status:** Partly built. Behind `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the
+root page of a [serve host](./serve-workspaces.md#the-host) becomes the host
+console: one screen for the host and its workspaces, with no repo views. Items
+1 to 6 of the [execution plan](#execution-plan) are built: the Workspaces view
+and its actions, the Host view with `host.get`, and the Activity and Access
+views (`packages/dashboard/src/views/host_console/`). The log tail is planned.
+
+## Outcome
+
+With the gate on, a host's root is always `host-root`, an empty repo the host
+made for itself ([The root](./serve-via-host.md#the-root)). Today `/dashboard/`
+on that root is the standard dashboard over that empty repo. Workflows,
+Behaviors, Data, Schedules and the rest are all empty, and only the workspace
+switcher shows that this is a host.
+
+Someone who opens the root wants to know three things:
+
+- Which repos are served here, and at what address?
+- Which are held by a terminal's `swamp serve`, and which run in the background?
+- What is failing, and why?
+
+Today only `swamp serve host status` and `swamp serve workspace …` answer them.
+The host console answers them on the root page.
+
+## Scope
+
+| Page                                                      | With the gate on                                                                                                      |
+| --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `/dashboard/` on a gated host's root                      | The host console                                                                                                      |
+| `/dashboard/w/<name>/…`                                   | The standard dashboard, unchanged. The switcher's "Host root" entry becomes "All workspaces", which opens the console |
+| An ungated host's root, a lone serve, the local dashboard | Unchanged                                                                                                             |
+
+## On by default behind the gate
+
+There is no setting and no opt-in. A host started with the gate always runs its
+root as the console.
+
+The root cannot read the gate itself. The host clears the variable from every
+process it starts, and `src/domain/serve/serve_via_host_gate.ts` is the only
+module allowed to read it. Inferring the gate from a host record is unreliable,
+since a stale record can outlive a gated host. So the host declares it:
+
+- The host reads the gate once and passes the hidden `--host-console` flag to
+  `host-root`, beside `--host-workspaces-dir` and `--host-address`
+  (`serveChildArgs` in `src/serve/host/serve_process.ts`). No `host.yaml` key,
+  `serve.yaml` key or CLI flag turns it on or off.
+- `--host-console` is refused unless it comes with `--host-workspaces-dir` and
+  `--host-address`, as those two are refused unless given together
+  (`hostRootWorkspaces` in `src/serve/host_root_workspaces.ts`). So a
+  `swamp serve --host-console` that a host did not start is refused.
+- A root started with the flag answers `/auth/info` with `console: true` beside
+  `hostRoot: true` (`src/serve/auth_exchange_handler.ts`). `parseAuthInfo` reads
+  it (`packages/dashboard/src/client/connection.ts`).
+- `AppShell` renders `HostConsole` instead of `Dashboard` when the page has
+  `hostRoot`, `console` and no workspace segment
+  (`packages/dashboard/src/App.tsx`). Sign-in, the session cookie and the socket
+  are unchanged.
+- The flag is hidden and exists with the gate on and off, so the help schema
+  does not change. `integration/serve_via_host_gate_rules_test.ts` holds
+  unchanged.
+
+When the attached path becomes the default, in its own breaking migration, the
+console becomes the root page on every host and the flag goes. `hostRoot` alone
+is then enough.
+
+## Layout
+
+The sidebar has four views in place of the repo views. Each entry arrives with
+its view, so the sidebar never links to one that is not built:
+
+1. **Workspaces**, the default. A table, and a details panel for the selected
+   workspace.
+2. **Activity**, at `/dashboard/activity`. The root's own audit log over the
+   last 24 hours, newest first, read with `audit.query` and its `actions`
+   filter. It shows the workspace requests that change something
+   (`workspace.create`, `suspend`, `resume`, `delete` and `sign-in`) and how
+   sign-ins ended (`auth.exchange.completed` and `denied`,
+   `auth.login.completed`, `denied` and `expired`,
+   `auth.sign_in_code.redeemed` and `refused`), as `ACTIVITY_ACTIONS` in
+   `packages/dashboard/src/client/host_console_activity.ts` lists them.
+   `workspace.list` and `workspace.get` are left out: the console reads the
+   list every 5 s and each workspace's switcher every 30 s, so they would bury
+   everything else. A terminal's attached start makes no root request, so it
+   does not appear here. The view reads when it opens and on Refresh, pages
+   with the cursor, and stops at 2000 events; `audit.query` pages oldest first,
+   so past that the view keeps the earliest and says how many the window holds.
+3. **Access**, at `/dashboard/access`. The root's grants on the `workspace`
+   resource kind, read with `access.grant.list` and grouped by pattern:
+   `workspace:*`, then prefixes, then single workspaces. Above them, Root
+   admins lists the grants of `admin` on `access:*`, since a root admin passes
+   every workspace check with no workspace grant. Each row shows every action,
+   the effect with a deny marked, and any condition or methods. The view lists
+   grants and does not work out who is finally allowed. It is read-only
+   ([open question 3](#open-questions)) and gives the `swamp access grant`
+   commands to copy.
+4. **Host**, at `/dashboard/host`. The host record from `host.get`, the root's
+   health from its health stream and version from `server.version`, and the CLI
+   commands that manage the host: `swamp serve host status` and `stop`, and
+   `swamp serve host daemon status` and `disable` for a host the daemon
+   started. Stopping the host is a command to copy, not a button, since it
+   would take the page down with it. The commands act on the state folder of
+   the OS user who runs them, so the view says to run them as the user who runs
+   the host. They are fixed text, and every string the reply carries, the
+   address included, is shown as text and never as a link: the record is a
+   file any process of that user can write. The view reads `host.get` when it
+   opens and on Refresh, and does not poll. A caller refused the health stream
+   still sees the record.
+
+Whether Activity and Access are listed comes from the root: a console root's
+`workspace.list` sends `consoleViews`, whose `activity` is the `admin` on
+`access:audit` that `audit.query` checks and whose `access` is the `read` on
+`access:grant` that `access.grant.list` checks, from the same decision as the
+requests (`handleWorkspaceList` in `src/serve/handlers/workspace_handlers.ts`).
+A grants reload reaches the sidebar with the next read of the list. Until the
+first list is read, `/dashboard/activity` and `/dashboard/access` show loading;
+a caller the root does not allow Activity gets the panel below for
+`/dashboard/activity`, which is also a repo view, and one not allowed Access
+gets the Workspaces view.
+
+A deep link to a repo view on the root, such as `/dashboard/workflows`, shows a
+"This page lives in each workspace" panel that links to the same view in each
+workspace, query and hash included, instead of an empty list.
+
+When the root's auth mode is `none`, a banner says that anyone on the machine
+can manage these workspaces. It names where to set an auth mode: `host-root`'s
+own `.swamp/serve.yaml`.
+
+With no workspaces, the page says "No workspaces yet. Run `swamp serve` in a
+repo to serve it here", with a button that copies the command.
+
+## The workspace table
+
+**State** shows `HostWorkspaceState`
+(`packages/dashboard/src/client/host_workspace_list.ts`): ready, starting,
+backoff, failed or stopped, and "not running" before the host has written a
+status. Beside it is the fixed reason text that `workspace.get` already gives.
+The host's own reason stays in the status file, since it can hold host paths and
+stderr (`reasonShown` in `src/libswamp/hosted_workspace/deps.ts`).
+
+**Held by** says whether a terminal holds the workspace. The root works it out
+from what it already reads: the wanted file's `start` field and the status
+file's reason. It adds no field to the status file and never tries the owner
+lock.
+
+| Wanted file                            | Status file       | Shown as                | Meaning                                                    |
+| -------------------------------------- | ----------------- | ----------------------- | ---------------------------------------------------------- |
+| `wanted: deleted`                      | Any               | Not running             | It is being removed, and nothing holds it                  |
+| No `start`, `wanted: active`           | Any               | Background              | Runs until suspended                                       |
+| No `start`, not `wanted: active`       | Any               | Not running             | Suspended, so the host does not run it until it is resumed |
+| `start: attached`                      | None written yet  | Not running             | The host has not acted on it yet                           |
+| `start: attached`, `wanted: suspended` | Any               | Stopped by its terminal | Its `swamp serve` was stopped with Ctrl-C                  |
+| `start: attached`                      | Reason `no owner` | Terminal closed         | The host stopped it because no terminal holds it           |
+| `start: attached`                      | Anything else     | Terminal                | Ctrl-C in that terminal stops it                           |
+
+The first row that matches applies. A registered repo with no wanted file is
+read as `wanted: suspended`, since the host never starts it. A delete drops
+`start` as a resume or suspend by anyone else does; the first row also covers a
+deleted record written before that.
+
+A closed terminal still shows as Terminal until the host's next rescan, at most
+5 s later, when the host writes the reason `no owner`
+([Ownership](./serve-via-host.md#ownership)).
+
+**Whose** comes from the summary's existing `owner` field. "Your repo" is one
+the operator registered (`operator`). "Created here" is one a request created
+(`host`). "Unknown" is one whose owner could not be read because the registry
+was unreadable.
+
+The two columns use different words on purpose. "Owner" already names both the
+summary's `owner` field and the owner lock, so the console and this doc say
+Whose for the first and Held by for the second, and never "owner" alone.
+
+## Actions
+
+Each action is shown only when it applies, and enabled only when the caller's
+grants allow it.
+
+| Action                      | Request                                                | Shown when                       | Notes                                                                                                                                                                                                                    |
+| --------------------------- | ------------------------------------------------------ | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Open                        | None                                                   | Ready                            | Opens `/dashboard/w/<name>/`                                                                                                                                                                                             |
+| Copy address, Copy CLI flag | None                                                   | Always                           | `<host>/w/<name>` and `--server <address>`                                                                                                                                                                               |
+| Keep running                | `workspace.resume`                                     | Held by Terminal                 | A resume writes no `start`, so the workspace keeps running after its terminal closes. It also replaces the terminal's record, so that `swamp serve` says who changed the workspace and exits 0. The confirmation says so |
+| Suspend                     | `workspace.suspend`                                    | Ready, starting or backoff       | For a workspace a terminal holds, the confirmation says its `swamp serve` will exit                                                                                                                                      |
+| Resume                      | `workspace.resume`                                     | Stopped, failed, Terminal closed |                                                                                                                                                                                                                          |
+| Delete                      | `workspace.delete`                                     | Created here                     | Needs the name typed to confirm. Not shown for Your repo or Unknown. For Your repo, the panel names `swamp workspace remove <name>`, which keeps the folder                                                              |
+| New workspace               | `workspace.create`, then optionally `workspace.resume` | The toolbar                      | The name is checked with the rule `parseWorkspaceName` applies. "Start it now" is ticked by default                                                                                                                      |
+
+The actions sit in the details panel, and New workspace in the page header.
+Resume is also shown for a workspace created without starting it, which has no
+status yet, and never while a terminal holds the workspace: a resume clears
+`start`, so the terminal's `swamp serve` exits, and only Keep running, whose
+confirmation says so, offers that. No action is shown for a workspace being
+removed.
+
+Whether an action is enabled comes from the root: a console root's
+`workspace.list` sends, on each workspace, `allowed`, saying whether this
+caller may suspend, resume or delete it. Keep running reads `resume`. The
+page never works out grants for itself. A disabled action says why in its
+tooltip, and a refusal the server still sends is shown in the panel. New
+workspace is always enabled, since `write` on `workspace:<name>` depends on the
+name typed; a refused create is shown beside the name, and a create whose
+start is refused says the workspace was created.
+
+Delete's confirmation needs the name typed exactly. Keep running's says the
+terminal's `swamp serve` reports its record changed by someone else and exits;
+it does not name who.
+
+On Your repo, only the root's admins may suspend or resume (`adminOnlyRefusal`
+in `src/libswamp/hosted_workspace/deps.ts`). A workspace a terminal holds is
+almost always Your repo, so Keep running is in practice a root admin's action. A
+terminal's own Ctrl-C does not undo it
+([The attached start](./serve-via-host.md#the-attached-start)).
+
+## The details panel
+
+The panel shows the observed state, what the host should keep it at ("Should
+be"), restarts, the last change, Held by, Whose, the creator of a workspace
+created here, the address and a log tail.
+
+The creator comes from `workspace.get`, which a console root answers with
+`creator` for a workspace created here. `workspace.list` never sends it: any
+authenticated principal may list, while `get` needs `read` on
+`workspace:<name>`. A refused `get` leaves the creator out. In `oauth` mode the
+creator is a subject, so `get` also sends `creatorName`, the username serve has
+learned for that subject from its access lists, OAuth logins or server tokens,
+or null when it has none; the panel then shows the subject.
+
+No host path, folder or raw stderr reaches the page except through the log. The
+log has its own permission ([open question 1](#open-questions)).
+
+## Server-side additions
+
+All are small and additive. None of them touch an ungated host.
+
+1. **`--host-console` and `console: true`** in `/auth/info`, as above.
+2. **`HostedWorkspaceSummary` gains `start`, `heldBy` and `changedAt`**
+   (`src/libswamp/hosted_workspace/deps.ts`). `summarizeHostedWorkspace` already
+   reads the wanted file and the status file, and works out `heldBy` from them
+   as the [table](#the-workspace-table) says. The reason `no owner` becomes a
+   constant in `src/domain/serve/`, which the reconciler's `heldReason`
+   (`src/serve/host/workspace_reconciler.ts`) writes and the summary compares
+   against, since libswamp imports nothing from `src/serve/`. `reasonShown`
+   gains a case for it, "Its terminal closed, so the host stopped it." A
+   `failed` workspace keeps the failed text whatever its reason, since the host
+   writes `no owner` over the reason of a serve that kept exiting once its
+   terminal gives up.
+   `parseHostWorkspaceList` drops fields it does not know, so the switcher is
+   unaffected. Only a root started with `--host-console` sends the three
+   fields, so an ungated root's replies are unchanged. `heldBy` is one of
+   `background`, `not_running`, `stopped_by_terminal`, `terminal_closed` or
+   `terminal` (`heldByOf` in `src/domain/serve/workspace_held_by.ts`); it is
+   null when either file cannot be read, and all three are null when the wanted
+   file cannot be read.
+3. **`host.get`** on the root reads the host record
+   (`src/domain/serve/host_record.ts`). It returns the address, version,
+   `startedBy`, state, uptime from `processStart`, and whether the record is
+   live. Any authenticated principal may ask. It sends no pid: a pid is useful
+   only to someone who can already reach the process on the machine, and the
+   page has no way to act on it. The rest is what `swamp serve host status`
+   already shows to the OS user, and the caller already knows the address.
+   The reply is `found` with those fields, or `absent` or `unreadable` with no
+   reason, since a read error can name a host path (`hostGetData` in
+   `src/serve/host/host_summary.ts`). `uptimeMs` is null unless the record is
+   live and its `processStart` reads as a time (`processStartedAtMs` in
+   `src/domain/serve/process_start.ts`, for the Linux, macOS and Windows
+   probes' tokens). Only a root started with `--host-console` answers it; any
+   other serve refuses it with `not_a_host_root`. It makes no access decision,
+   so an integration client or a delegated session reads it too, as it reads
+   `server.version`. A field added to the reply must stay as harmless to such
+   a caller.
+4. **`allowed` on each workspace in a console root's `workspace.list`**:
+   `suspend`, `resume` and `delete`, each true when the caller holds `admin` on
+   `workspace:<name>` and the request's own pre-write decision would let it
+   through (`changeOutcome` in `src/libswamp/hosted_workspace/deps.ts`, which
+   `changeHostedWorkspace` runs under its lock). It is on list, not get, because
+   `admin` does not imply `read`, and the console already polls list. List may
+   carry it while it may not carry `creator`: it is the caller's own reach, which
+   a refused request would tell them anyway. It is read without the lock, so it
+   is a hint the request decides again.
+5. **`workspace.log`** returns the last lines of `logs/workspaces/<name>.log`
+   ([Logs](./serve-via-host.md#logs)), with an optional follow over the socket.
+   It needs `admin` on `workspace:<name>` and is audited. Whatever
+   [open question 1](#open-questions) decides, it keeps these limits:
+   - It returns at most 1,000 lines, 200 by default.
+   - The name passes `parseWorkspaceName` before it is joined to a path.
+   - It reads the log only while the log's `.owner` file names the folder the
+     workspace is registered with, so a name reused for another repo never shows
+     the old one's output.
+   - A follow ends when the root's grants reload, when the caller's session ends
+     and when the workspace is deleted. Grants are checked per request, so a
+     follow that outlived them would outlive a revocation.
+
+## Refresh
+
+The switcher reads `workspace.list` every 30 s (`HOST_LIST_INTERVAL_MS`), which
+is too slow for a console. While the tab is visible, the console reads it every
+5 s (`CONSOLE_LIST_INTERVAL_MS`), and the switcher on the console shows that
+list rather than reading its own. Every tick reads, since a read may never be
+answered: one still unanswered when the next is sent counts as failed, and a
+reply older than one already shown is dropped. A failed read keeps the last list
+on screen under a notice that it could not be read just now; only a root never
+read shows the error in its place. After one of its own actions it reads every
+1 s until the state settles, or until 120 s pass, the host's ready deadline
+(`DEFAULT_READY_TIMEOUT_MS` in `src/serve/host/supervisor.ts`), counted from the
+action even while the tab is hidden. Settled means: Suspend, stopped or not
+running; Resume, ready or failed; Keep running, no longer held by its terminal;
+Delete, gone from the list; New workspace, listed, and ready or failed when
+started. A workspace already in that state when the action was sent, such as a
+failed one resumed, settles only after a read shows it leave it
+(`settleWatch` in `packages/dashboard/src/client/workspace_actions.ts`). A pushed
+`workspace.watch` stream can come later if polling proves heavy.
+
+## Why
+
+- **One screen, not the repo dashboard.** The root is never a user repo, so its
+  repo views are always empty. The questions people bring to the root are about
+  the host and its workspaces.
+- **Held by from existing data.** The status file's schema is strict in every
+  shipped binary
+  (`src/infrastructure/persistence/hosted_workspace_status_file.ts`), and an
+  attach may meet a host of another version
+  ([Upgrades](./serve-via-host.md#upgrades)). A new field there would make older
+  readers treat every status file as unreadable. The reason `no owner` already
+  says what the field would say.
+- **The root never tries the owner lock.** Holding it, even briefly, would look
+  like a live owner to a second `swamp serve`
+  ([A second swamp serve](./serve-via-host.md#a-second-swamp-serve)).
+
+## Execution plan
+
+Each item is its own issue, filed once this doc merges.
+
+1. A gated host's root is always the host console: `--host-console` and
+   `console: true`.
+2. Workspace replies say who holds an attached workspace: `start`, `heldBy` and
+   `changedAt` in the summary, and the shared `no owner` constant.
+3. The host console's read-only Workspaces view, after 1 and 2.
+4. The console's workspace actions, after 3.
+5. `host.get` and the Host view. The request can come after 1, the view after 3.
+6. The console's Activity and Access views, after 3.
+7. `workspace.log`, once [open question 1](#open-questions) is settled.
+8. The log tail in the details panel, after 3 and 7.
+
+Items 1, 2, 5's request and 7 can be worked in parallel. Items 3 to 6 deliver
+the console without logs, so the log policy blocks none of them. User journeys
+that run the binary belong in `swamp-uat`.
+
+## Open questions
+
+1. **Does reading a workspace's log break the rule that root admins hold the
+   lifecycle, not the contents?** A workspace's log holds its stderr and its
+   records, which can include paths and output. This doc allows it to root
+   admins only, with `admin` on `workspace:<name>`, and audits it. On a per-user
+   host the root admin is in practice the OS user, who can already read the
+   file. A stricter option allows it only when the root is in auth mode `none`
+   on loopback.
+2. **Should the details panel show the repo folder?** It answers "which repo is
+   this?" best, but the workspace requests deliberately return no host paths.
+   One option shows it only when the root is in auth mode `none` on loopback.
+3. **Should Access edit `workspace:*` grants, or stay read-only and point to
+   `swamp access`?**

@@ -62,8 +62,34 @@ function logLine(event: AttachedStartEvent): string | null {
       return dim(
         event.why === "starting"
           ? "Waiting for the serve host to finish starting..."
+          : event.why === "restarting"
+          ? "The serve host is restarting; waiting for it to come back..."
           : "Waiting for the serve host to write its record...",
       );
+    case "restarting-host":
+      return yellow(
+        `The serve host runs swamp ${
+          one(event.hostVersion)
+        }, older than this swamp ${
+          one(event.version)
+        }, and serves no workspace; restarting it with this version.`,
+      );
+    case "restart-interrupted":
+      return yellow(
+        "Interrupted while the serve host restarted for this version, so there may be no host running. Run swamp serve again to start one.",
+      );
+    case "host-lost":
+      return yellow(
+        event.why === "restart"
+          ? "The serve host is restarting; waiting for it to come back..."
+          : event.why === "daemon"
+          ? "The serve host, run by the swamp serve host daemon, stopped; waiting for the daemon to start it again..."
+          : `The serve host started in the background died; starting it again. Its log is ${
+            one(event.logPath)
+          }.`,
+      );
+    case "host-back":
+      return dim("A serve host is running again.");
     case "host-version":
       return yellow(
         `The serve host runs swamp ${one(event.hostVersion)} and this is ${

@@ -356,3 +356,65 @@ Deno.test("CompositeDataQueryService: refuses a sorted or cursor-paged query (sw
     "not supported during a workflow run",
   );
 });
+
+async function saveSpec(
+  repo: InMemoryUnifiedDataRepository,
+  modelName: string,
+  specName: string,
+): Promise<void> {
+  await repo.save(
+    TEST_TYPE,
+    `${modelName}-id`,
+    Data.create({
+      name: "run-1",
+      contentType: "application/json",
+      lifetime: "ephemeral",
+      garbageCollection: 5,
+      streaming: false,
+      tags: { type: "resource", specName, modelName },
+      ownerDefinition: { ownerType: "model-method", ownerRef: modelName },
+    }),
+    new TextEncoder().encode("{}"),
+  );
+}
+
+Deno.test("CompositeDataQueryService: queryPage reports a spec collision split across the two stores", async () => {
+  const { composite, persistentRepo, ephemeralRepo } =
+    createCompositeQueryService();
+  await saveSpec(ephemeralRepo, "workers-a", "run");
+  await saveSpec(persistentRepo, "workers-b", "host");
+
+  const page = await composite.queryPage('name == "run-1"');
+
+  assertEquals(page.results.length, 2);
+  assertEquals(page.specCollisions, [{
+    name: "run-1",
+    specs: [
+      { specName: "host", modelNames: ["workers-b"] },
+      { specName: "run", modelNames: ["workers-a"] },
+    ],
+  }]);
+  const listing = await composite.queryPage(`modelType == "test/type"`);
+  assertEquals(listing.specCollisions, undefined);
+});
+
+Deno.test("CompositeDataQueryService: a select queryPage keeps each store's own collisions", async () => {
+  const { composite, persistentRepo, ephemeralRepo } =
+    createCompositeQueryService();
+  await saveSpec(ephemeralRepo, "workers-a", "run");
+  await saveSpec(persistentRepo, "workers-b", "host");
+  await saveSpec(persistentRepo, "workers-c", "log");
+
+  const page = await composite.queryPage('name == "run-1"', {
+    select: "specName",
+  });
+
+  assertEquals(page.results.length, 3);
+  assertEquals(page.specCollisions, [{
+    name: "run-1",
+    specs: [
+      { specName: "host", modelNames: ["workers-b"] },
+      { specName: "log", modelNames: ["workers-c"] },
+    ],
+  }]);
+});

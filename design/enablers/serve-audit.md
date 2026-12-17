@@ -1,7 +1,7 @@
 ---
 audience: everyone
 enables: [serve]
-last-verified: 2026-10-05 @ HEAD
+last-verified: 2026-12-17 @ 9c42db963
 ---
 
 # Serve Audit
@@ -297,9 +297,18 @@ Every `audit.*` request needs `admin` on `access:audit`, except
 `audit.unsubscribe`, which only ends the caller's own stream.
 
 - `audit.query`: paginated query filtered by time range, principal, category,
-  action, resource and outcome.
+  action, resource and outcome. `actions` takes a set of up to 32 actions and
+  matches an event whose action is any of them, read in the model spelling as
+  `action` is; the host console's Activity view selects with it. It keeps at
+  most 50,000 matching events, the oldest in the window, applying the filters
+  as it reads, so events it leaves out do not use up that cap. It stops reading
+  at the first date boundary past 500,000 events read, so a narrow filter over
+  a wide window stays bounded. When either limit cuts the read, the reply
+  carries `truncated: true` and `total` is a lower bound.
 - `audit.verify`: checks chain integrity for a time range and reports broken
-  chains or missing events.
+  chains or missing events. It checks each batch file as it reads it and keeps
+  only the ends of each run of consecutive sequences, so a range of any size is
+  checked whole.
 - `audit.timeline`: the agent command audit behind `swamp audit --server` (see
   `design/surfaces/audit.md`).
 
@@ -463,8 +472,13 @@ workflow as the resource:
 - `behavior.lifecycle.trigger.skipped`: a trigger firing did not run. Outcome
   `success` for `reason=stale`, `wrong_state`, `claimed` or `paused`, and
   `failure` for every other reason, including `claim_failed`,
-  `trigger_chain_too_deep` and the `target_*` reasons, where a firing was
+  `trigger_chain_too_deep`, `trigger_chain_repeated` and the `target_*`
+  reasons, where a firing was
   lost.
+- `behavior.lifecycle.trigger.versions_skipped`: a look found more new
+  versions of a behavior's lifecycle record than it offers (the newest 50), so
+  the older ones were never offered to its triggers. Outcome `failure`; detail
+  carries `from`, `to` and `count`.
 
 A run refused by authorization is an `access` denial (`action: run`, outcome
 `denied`, with the decision), like a refused WebSocket request. Audit writes for

@@ -21,6 +21,10 @@ import { getLogger } from "@logtape/logtape";
 import type { LibSwampContext } from "../context.ts";
 import { type SwampError, validationFailed } from "../errors.ts";
 import type { DataRecord } from "../../domain/data/data_record.ts";
+import {
+  formatSpecCollisionWarning,
+  type SpecCollision,
+} from "../../domain/data/spec_collision.ts";
 import type { SpecNameFallback } from "../../domain/data/query_predicate.ts";
 import {
   isUnreadableContentError,
@@ -71,6 +75,8 @@ export interface DataQueryData {
   total: number;
   limited: boolean;
   specNameHint?: SpecNameHint;
+  /** a query by name that returned records of more than one spec */
+  warnings?: string[];
   /**
    * With a sort, the cursor for the page after this one: set only when the
    * page filled its limit. Pass it back as `cursor` with the same sort.
@@ -95,21 +101,22 @@ export interface DataQueryDeps {
       pageRemedy?: string;
     },
   ): Promise<DataRecord[] | unknown[]>;
-  /**
-   * A sorted query from after a cursor position, returning the last row's
-   * position with the results. Without it, a sorted query is refused.
-   */
+  /** without it, a sorted query is refused and no spec collision is reported */
   queryPage?(
     predicate: string,
     options: {
       limit?: number;
       select?: string;
       include?: (record: DataRecord) => Promise<boolean>;
-      sort: QuerySort;
+      sort?: QuerySort;
       after?: QueryCursorPosition;
       pageRemedy?: string;
     },
-  ): Promise<{ results: DataRecord[] | unknown[]; last?: QueryCursorPosition }>;
+  ): Promise<{
+    results: DataRecord[] | unknown[];
+    last?: QueryCursorPosition;
+    specCollisions?: SpecCollision[];
+  }>;
   specNameFallback?(predicate: string): SpecNameFallback | null;
 }
 
@@ -265,18 +272,20 @@ export async function* dataQuery(
       try {
         let rawResults: DataRecord[] | unknown[];
         let last: QueryCursorPosition | undefined;
-        if (sort) {
-          ({ results: rawResults, last } = await deps.queryPage!(
-            input.predicate,
-            {
-              limit,
-              select: input.select,
-              include: input.include,
-              sort,
-              after,
-              pageRemedy: PAGE_REMEDY,
-            },
-          ));
+        let specCollisions: SpecCollision[] | undefined;
+        if (deps.queryPage) {
+          ({ results: rawResults, last, specCollisions } = await deps
+            .queryPage(
+              input.predicate,
+              {
+                limit,
+                select: input.select,
+                include: input.include,
+                sort,
+                after,
+                pageRemedy: PAGE_REMEDY,
+              },
+            ));
         } else {
           rawResults = await deps.query(input.predicate, {
             limit,
@@ -296,7 +305,12 @@ export async function* dataQuery(
         const specNameHint = total === 0 && limit !== 0 && !after
           ? await findSpecNameHint(deps, input)
           : undefined;
-        const hint = specNameHint ? { specNameHint } : {};
+        const hint = {
+          ...(specNameHint && { specNameHint }),
+          ...(specCollisions?.length && {
+            warnings: [formatSpecCollisionWarning(specCollisions)],
+          }),
+        };
 
         if (input.single) {
           const error = requireSingleResult({

@@ -41,6 +41,7 @@ Deno.test("TIMER_SKIP_REASONS: the reasons the design names", () => {
     "claimed",
     "paused",
     "remote_unsupported",
+    "requires_not_met",
     "stale",
     "too_late",
     "transition_pending",

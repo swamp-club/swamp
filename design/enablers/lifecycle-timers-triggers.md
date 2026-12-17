@@ -34,13 +34,24 @@ An operator stops them with `swamp serve --no-lifecycle-timers` and
 
 - Only the leading serve fires, one firing at a time, so a slow method delays
   the rest.
-- A transition made by a person's run is noticed on the next rebuild, so a
-  timer or a transition trigger it arms can fire up to about five minutes late.
+- A transition recorded by a run on the leading serve reaches the trigger
+  service on its next tick. One written by another process, such as a CLI on a
+  shared datastore, is found on the next rebuild, so a transition trigger it
+  arms can fire up to about five minutes late. Timers notice any person's
+  transition on the rebuild.
+- A new leader's first look fires transitions from up to 15 minutes before it
+  took the lead (`LIFECYCLE_TRIGGER_LOOKBACK_MS`, below the four-hour claim
+  TTL, or serve refuses to start); one the previous leader fired is skipped as
+  `claimed`. A transition older than that, made while no serve led, is missed.
+- A look offers at most the newest 50 new versions of one behavior's record;
+  older ones are audited as `versions_skipped` and never fired.
 - A timer that executed is never retried: its claim stays while its anchor is
-  current. Only a firing whose lock could not be taken, or one aborted before it
-  executed, is tried again; another setup failure is repaired with `behavior
-  lifecycle set`. Without a control plane that can claim, this holds only
-  within one process.
+  current. A firing whose lock could not be taken, or one aborted before it
+  executed, is tried again on the next tick. Any other failure before it
+  executed is tried twice more, after one and then two minutes, and then is a
+  failed firing repaired with `behavior lifecycle set`. The attempt count is
+  kept in memory, so a restart or a new leader starts it again. Without a
+  control plane that can claim, this holds only within one process.
 - Triggers are at most once. A schedule slot missed while no serve led is not
   caught up, and a lead starts from now, so a slot between taking the lead and
   the first tick is skipped.
@@ -183,12 +194,17 @@ below, makes a second attempt harmless.
 
 A firing whose method fails is not retried. Its claim is kept, so no serve fires
 that anchor again, and the failure is audited as a firing with outcome
-`failure`. Only a firing whose lock could not be taken, or one aborted before
-it executed, gives its claim back and is tried again on the next tick. Any other
-setup failure is a failed firing a person repairs with `behavior lifecycle
-set`. The service authorizes a firing before it claims it, so a refused firing
-holds no claim once its grant changes. The leader reaps a claim only once it is
-past the fire-claim TTL and the index has read a newer record for its behavior.
+`failure`. A firing whose lock could not be taken, or one aborted before it
+executed, gives its claim back and is tried again on the next tick. Any other
+failure before the method executed, such as a datastore read that failed, gives
+its claim back and is tried again after `LIFECYCLE_TIMER_SETUP_RETRY_DELAYS_MS`
+(one minute, then two), each attempt audited as a failed firing. After the last
+attempt it keeps its claim, a failed firing a person repairs with `behavior
+lifecycle set`. The wait runs from when the attempt failed, so a slow setup
+does not use it up. The service authorizes a firing before it claims it, so a
+refused firing holds no claim once its grant changes. The leader reaps a claim
+only once it is past the fire-claim TTL and the index has read a newer record
+for its behavior.
 A behavior the index does not know, or could not read, keeps its claim. The
 fire-record reaper lists only `fire-records/`, so it never touches a timer
 claim.
@@ -269,8 +285,11 @@ Audit events mirror the scheduler's `workflow.schedule.*` events, in the
 - `behavior.lifecycle.timer.fire`: timer, `in`, `run`, anchor version, due
   time, lateness and run id;
 - `behavior.lifecycle.timer.skipped`: reason `stale`, `wrong_state`,
-  `transition_pending`, `claimed`, `too_late`, `paused` or
-  `remote_unsupported`;
+  `transition_pending`, `claimed`, `too_late`, `paused`, `remote_unsupported`
+  or `requires_not_met` (the method's condition is false: the claim is kept and
+  nothing is retried, so the timer fires again only when it is next due; a
+  condition that cannot be evaluated is a failed firing, retried as any
+  refusal before the method ran);
 - `behavior.lifecycle.trigger.fire` and `.skipped`, the same for triggers, plus
   reason `claim_failed`.
 
@@ -293,9 +312,22 @@ it instead of refusing it:
 
 Triggers can loop across types: a transition of A triggers B, whose transition
 triggers A. Load cannot see every type at once, so a run carries a trigger
-depth. A trigger-started run adds one to the depth of the run that caused it,
-and a run past a depth of 10 is refused with `trigger_chain_too_deep`. This
-mirrors `MAX_WORKFLOW_NESTING_DEPTH` (`src/domain/workflows/nested_run_ref.ts`).
+chain: an id and a depth, in the `swamp.lifecycle.trigger.chain` and
+`swamp.lifecycle.trigger.depth` run tags. The transition the run records keeps
+them as the record's `chain`, so a firing reads its chain from the record
+version that fired, one deeper, and a chain survives a change of leader. A
+record with no chain, written by a person, a timer or an older binary, starts
+one at depth 1. A nested `runModel` run inherits its caller's tags, so a
+transition it records continues the chain. Only a run started as
+`service:lifecycle-trigger`, and runs nested in it, may carry a chain: the
+chain tags on any other run are ignored, so a caller cannot set a depth that
+stops other behaviors' triggers. A run past a depth of 10 is refused
+with `trigger_chain_too_deep`. This mirrors `MAX_WORKFLOW_NESTING_DEPTH`
+(`src/domain/workflows/nested_run_ref.ts`). A trigger that would fire on one
+behavior at more than 10 distinct depths in one chain is refused with
+`trigger_chain_repeated`; the depths are kept in the control-plane store for
+the claim TTL, and a store that fails while counting fires anyway. At depth 10
+that limit cannot be reached.
 `doctor extensions` also reports trigger cycles it can see among loaded types.
 
 ## Triggers
@@ -390,6 +422,12 @@ A same-type transition trigger does have an anchor: the record that reached
 `to`. It is compare-and-run as well. It is skipped as `stale` unless that record
 is still the latest when it runs, so a late firing after the behavior moved on
 does nothing.
+
+Each look offers every record version newer than the last one seen, oldest
+first, as its own event. A same-type trigger for a version that is no longer
+the latest is skipped as `stale` without a claim. A trigger on another type's
+transition fires for each version, resolving its `target` against the record
+version that fired.
 
 ## Remote transitions
 

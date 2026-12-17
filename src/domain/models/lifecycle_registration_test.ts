@@ -69,6 +69,22 @@ function registerIn(
   withMockedEnv(env, () => modelRegistry.register(def));
 }
 
+Deno.test("register: a lifecycle built in code with an unknown key registers with the key dropped", () => {
+  const type = typeName();
+  try {
+    const lifecycle = {
+      ...validLifecycle(),
+      transitions: {
+        finish: { from: ["draft"], to: "done", retries: { times: 3 } },
+      },
+    } as LifecycleDefinition;
+    registerIn({}, model(type, lifecycle));
+    assertEquals(modelRegistry.get(type)?.lifecycle, validLifecycle());
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
+});
+
 Deno.test("register: a valid lifecycle registers", () => {
   const type = typeName();
   try {

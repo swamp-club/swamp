@@ -112,6 +112,10 @@ import {
   type ModelSearchDeps,
   type ModelSearchItem,
 } from "../../libswamp/models/search.ts";
+import {
+  createLifecycleStatesDeps,
+  lookUpLifecycleStates,
+} from "../../libswamp/models/lifecycle_states.ts";
 import { createCurrentWorkspaceLookup } from "../../libswamp/workspace/current_workspace.ts";
 import {
   resolveOutputIdReference,
@@ -1734,12 +1738,84 @@ export async function handleModelSearch(
     )
   ) return;
 
+  const state = payload?.state;
+
   try {
     const libCtx = handlerLibSwampContext(ctx);
+    const canonical = canonicalResources(ctx);
+    const resourcesOf = (id: string, name: string, type: string) =>
+      canonical.model(id, name, type);
     const deps: ModelSearchDeps = {
-      findAllGlobal: () => ctx.repoContext.definitionRepo.findAllGlobal(),
+      // with a state filter, the lookup, adopt and the undeclared-state
+      // warning must see only what this principal may read
+      findAllGlobal: state === undefined
+        ? () => ctx.repoContext.definitionRepo.findAllGlobal()
+        : async () =>
+          await filterByResources(
+            await ctx.repoContext.definitionRepo.findAllGlobal(),
+            (r) =>
+              resourcesOf(
+                r.definition.id,
+                r.definition.name,
+                r.type.normalized,
+              ),
+            socket,
+            principal,
+            "read",
+            ctx,
+          ),
       isInternalType: (type: string) => modelRegistry.isInternal(type),
       currentWorkspace: createCurrentWorkspaceLookup(ctx.repoDir),
+      ...(state === undefined ? {} : {
+        lifecycleStates: async (definitions, input) => {
+          // adopt runs extension code: decided as a method run is, with
+          // restricted and control-plane types needing admin rather than run
+          const adminOnly = (type: string) =>
+            isAdminOnlyModelType(
+              undefined,
+              type,
+              ctx.authConfig.restrictedModelTypes,
+            );
+          const runnable = input.adopt === true
+            ? new Set(
+              [
+                ...await filterByResources(
+                  definitions.filter((d) => !adminOnly(d.type)),
+                  (d) => resourcesOf(d.id, d.name, d.type),
+                  socket,
+                  principal,
+                  "run",
+                  ctx,
+                ),
+                ...await filterByResources(
+                  definitions.filter((d) => adminOnly(d.type)),
+                  async (d) =>
+                    (await resourcesOf(d.id, d.name, d.type)).map((r) => ({
+                      kind: "access" as const,
+                      name: "*",
+                      fields: r.fields,
+                    })),
+                  socket,
+                  principal,
+                  "admin",
+                  ctx,
+                ),
+              ].map((d) => d.id),
+            )
+            : undefined;
+          return await lookUpLifecycleStates(
+            createLifecycleStatesDeps(
+              ctx.repoContext.dataQueryService,
+              ctx.repoContext.unifiedDataRepo,
+            ),
+            definitions,
+            {
+              ...input,
+              ...(runnable ? { mayAdopt: (id) => runnable.has(id) } : {}),
+            },
+          );
+        },
+      }),
     };
 
     let result: Record<string, unknown> | undefined;
@@ -1747,6 +1823,8 @@ export async function handleModelSearch(
       modelSearch(libCtx, deps, {
         query: payload?.query,
         includeInternal: payload?.includeInternal,
+        ...(state === undefined ? {} : { state }),
+        ...(payload?.adopt === undefined ? {} : { adopt: payload.adopt }),
       }),
       {
         resolving: () => {},
@@ -1766,7 +1844,6 @@ export async function handleModelSearch(
 
     const data = (result ?? {}) as { results?: ModelSearchItem[] };
     if (data.results) {
-      const canonical = canonicalResources(ctx);
       data.results = filterModelSearchItems(
         await filterByResources(
           data.results,
@@ -1912,6 +1989,7 @@ export async function handleModelGet(
       modelGet(libCtx, deps, model.idOrName, {
         byId: model.byId,
         expectedName: model.expectedName,
+        withLifecycleGraph: payload.withLifecycleGraph === true,
         // decided on what was loaded, as a retag can follow the read check
         mayReturnDefinition: (definition, type) =>
           payload.withDefinition === true && mayReadDefinition(

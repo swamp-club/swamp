@@ -882,6 +882,8 @@ export async function bucketCutOver(
     readonly v3Provider: DatastoreProvider;
     /** rehearse's scope checks again, under the freeze: reads pass the run's marker by nonce */
     readonly recheckScope: (migrationNonce: string) => Promise<void>;
+    /** how long the seed's first image may take to reach the replica */
+    readonly syncTimeoutMs: number;
     /** stands in for the Litestream-backed seed */
     readonly seedForTesting?: typeof seedV3BucketDatastore;
     /** the platform v3 must be hostable on; this machine's by default */
@@ -910,8 +912,24 @@ export async function bucketCutOver(
     Object.keys(input.to),
   );
   const seedDir = join(runDirOf(setup.repoDir, setup.runId), "seed");
+  const prior = await readV3SeedProgress(seedDir);
+  // before the freeze: the rebuild is another log, which the copy this seed
+  // installed refuses
+  if (prior?.step === "installed" || prior?.step === "published") {
+    const why = prior.step === "installed"
+      ? "that copy was never confirmed to reach the target, so this run cannot seed it again. Cut over with a new --run, a new --to prefix and a longer --timeout"
+      : "it was published but its check failed, and a rebuild is another log, so this run cannot seed it again. Cut over with a new --run and a new --to prefix";
+    throw markErrorPaths(
+      new UserError(
+        `Migration run ${setup.runId} already installed its v3 copy for ${
+          JSON.stringify(input.to)
+        }; ${why}. Nothing was changed.`,
+      ),
+      [seedDir],
+    );
+  }
   // a retry resumes its own seed; two clones' runs never share one
-  const seedId = (await readV3SeedProgress(seedDir))?.seedId ??
+  const seedId = prior?.seedId ??
     `${setup.runId}-${crypto.randomUUID().slice(0, 8)}`;
   const started = performance.now();
   const warnings: string[] = [];
@@ -957,6 +975,7 @@ export async function bucketCutOver(
       writtenBy: deps.writtenBy,
       signal: options.signal,
       assertHeld: (step) => built.freeze.assertHeld(step),
+      syncTimeoutMs: input.syncTimeoutMs,
     });
     await access.save({
       state: "seeded",

@@ -30,6 +30,7 @@ import type {
 } from "../../libswamp/update/check.ts";
 import {
   daemonRestartTargets,
+  detachedHostRestartTarget,
   globalSkillSyncLine,
   globalSkillSyncNote,
   setupAutoCadence,
@@ -422,4 +423,22 @@ Deno.test("daemonRestartTargets: a non-elevated update on Windows skips the serv
     assertEquals(await (await target.scheduler()).restart(), "not_installed");
   }
   assertEquals(asked.includes("daemon"), false);
+});
+
+Deno.test("detachedHostRestartTarget: names the background host and restarts it with the exec path captured before the swap", async () => {
+  const given: string[] = [];
+  const target = detachedHostRestartTarget(
+    "/usr/local/bin/swamp",
+    "20261214.000000.0-sha.b",
+    () =>
+      Promise.resolve({
+        realDetachedHostRestart: (execPath: string, version: string) => {
+          given.push(execPath, version);
+          return () => Promise.resolve("restarted" as const);
+        },
+      }),
+  );
+  assertEquals(target.name, "serve host (background)");
+  assertEquals(await (await target.scheduler()).restart(), "restarted");
+  assertEquals(given, ["/usr/local/bin/swamp", "20261214.000000.0-sha.b"]);
 });

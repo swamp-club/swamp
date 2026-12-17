@@ -20,6 +20,7 @@
 import { UserError } from "../errors.ts";
 import { SwampVersion } from "../repo/swamp_version.ts";
 import { isDevBuild } from "../update/update_service.ts";
+import { THIS_RELEASE } from "../models/lifecycle_field_releases.ts";
 
 export const SWAMP_TOO_OLD_CODE = "swamp_too_old";
 
@@ -50,5 +51,68 @@ export function checkSwampSupports(args: {
   throw new UserError(
     `Extension ${args.extensionName}@${args.extensionVersion} requires swamp ${minSwampVersion} or newer; this swamp is ${runningSwampVersion}. Run 'swamp update' to upgrade.`,
     SWAMP_TOO_OLD_CODE,
+  );
+}
+
+export interface RequiredSwampVersion {
+  readonly version: string;
+  /** the field, as level.key, whose release is the newest */
+  readonly field: string;
+}
+
+/** undefined when no field used is in the table */
+export function requiredSwampVersion(
+  fields: Iterable<string>,
+  releases: Readonly<Record<string, string>>,
+): RequiredSwampVersion | undefined {
+  let required: RequiredSwampVersion | undefined;
+  for (const field of [...fields].sort()) {
+    if (!Object.hasOwn(releases, field)) continue;
+    const version = releases[field];
+    if (
+      required === undefined ||
+      SwampVersion.create(required.version).isOlderThan(
+        SwampVersion.create(version),
+      )
+    ) {
+      required = { version, field };
+    }
+  }
+  return required;
+}
+
+export type MinSwampVersionDecision =
+  | { readonly kind: "unchanged" }
+  | { readonly kind: "filled"; readonly required: RequiredSwampVersion }
+  | {
+    readonly kind: "too_low";
+    readonly declared: string;
+    readonly required: RequiredSwampVersion;
+  };
+
+/** an author's minimum is never raised quietly: too low is refused */
+export function decideMinSwampVersion(
+  declared: string | undefined,
+  required: RequiredSwampVersion | undefined,
+): MinSwampVersionDecision {
+  if (required === undefined) return { kind: "unchanged" };
+  if (declared === undefined) return { kind: "filled", required };
+  return SwampVersion.create(declared).isOlderThan(
+      SwampVersion.create(required.version),
+    )
+    ? { kind: "too_low", declared, required }
+    : { kind: "unchanged" };
+}
+
+/** THIS_RELEASE becomes the running release; call only for a released binary */
+export function stampFieldReleases(
+  releases: Readonly<Record<string, string>>,
+  runningSwampVersion: string,
+): Record<string, string> {
+  const release = runningSwampVersion.split("-sha.")[0];
+  return Object.fromEntries(
+    Object.entries(releases).map((
+      [field, version],
+    ) => [field, version === THIS_RELEASE ? release : version]),
   );
 }

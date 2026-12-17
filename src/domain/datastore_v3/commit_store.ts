@@ -233,8 +233,8 @@ export interface PartitionBase {
 
 /**
  * A data name's version marks (swamp-club#4006): the greatest version ever
- * recorded and the versions recorded then removed, which are never handed
- * out again.
+ * recorded or removed, and the versions removed, recorded or not, which are
+ * never handed out again.
  */
 export interface DataNameMarks {
   readonly name: string;

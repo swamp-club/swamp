@@ -662,9 +662,15 @@ export function createServeCommitSink(
     carriedFailures.delete(commit.txnId);
     catchUp.recordLanded?.(commit.namespace, commit.partition, commit.txnId);
     if (leaseId !== undefined && options.onLeasedCommit !== undefined) {
+      // a versioned removal raises the high-water mark as a recorded version does
       const landed = commit.ops.flatMap((op) =>
         op.kind === "data-version"
           ? [{ name: op.metadata.name, version: op.metadata.version }]
+          : op.kind === "tombstone" &&
+              (op.intent.kind === "data.delete" ||
+                op.intent.kind === "data.gc") &&
+              op.intent.version !== undefined
+          ? [{ name: op.intent.name, version: op.intent.version }]
           : []
       );
       await options.onLeasedCommit(commit.partition, leaseId, landed);

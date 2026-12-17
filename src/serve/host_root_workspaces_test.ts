@@ -19,6 +19,11 @@
 
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import { UserError } from "../domain/errors.ts";
+import { HostRecord } from "../domain/serve/host_record.ts";
+import {
+  currentProcessStart,
+  writeHostRecord,
+} from "../infrastructure/persistence/host_record_file.ts";
 import {
   hostRootWorkspaces,
   hostWorkspacePlacement,
@@ -84,6 +89,70 @@ Deno.test("hostRootWorkspaces: one flag without the other refuses to start", () 
   }
 });
 
+Deno.test("hostRootWorkspaces: the host console comes only with the root's two flags", () => {
+  assertThrows(
+    () => hostRootWorkspaces({ console: true }, {}, ACCESS, NEVER, NEVER),
+    UserError,
+    "--host-console",
+  );
+  assertEquals(
+    hostRootWorkspaces({ console: false }, {}, ACCESS, NEVER, NEVER),
+    undefined,
+  );
+});
+
+Deno.test("hostRootWorkspaces: a root given the host console says so, and one without it does not", () => {
+  const flags = { dir: "/host/workspaces", address: "https://serve.example" };
+  assertEquals(
+    hostRootWorkspaces(
+      { ...flags, console: true },
+      {},
+      ACCESS,
+      STORE,
+      PLACEMENT,
+    )?.console,
+    true,
+  );
+  assertEquals(
+    hostRootWorkspaces(flags, {}, ACCESS, STORE, PLACEMENT)?.console,
+    false,
+  );
+});
+
+Deno.test("hostRootWorkspaces: only a console root's summaries say who holds a workspace", () => {
+  const flags = { dir: "/host/workspaces", address: "https://serve.example" };
+  assertEquals(
+    hostRootWorkspaces(
+      { ...flags, console: true },
+      {},
+      ACCESS,
+      STORE,
+      PLACEMENT,
+    )?.services.attachedStart,
+    true,
+  );
+  assertEquals(
+    hostRootWorkspaces(flags, {}, ACCESS, STORE, PLACEMENT)?.services
+      .attachedStart,
+    false,
+  );
+});
+
+Deno.test("hostRootWorkspaces: the host console does not excuse one flag without the other", () => {
+  assertThrows(
+    () =>
+      hostRootWorkspaces(
+        { dir: "/host/workspaces", console: true },
+        {},
+        ACCESS,
+        NEVER,
+        NEVER,
+      ),
+    UserError,
+    "together",
+  );
+});
+
 Deno.test("provisionEnv: drops the repo and datastore names, in any case, and keeps the rest", () => {
   assertEquals(
     provisionEnv({
@@ -94,4 +163,60 @@ Deno.test("provisionEnv: drops the repo and datastore names, in any case, and ke
     }),
     { SWAMP_HOME: "/pinned/home", PATH: "/usr/bin" },
   );
+});
+
+Deno.test("hostRootWorkspaces: only a console root reads the host record", () => {
+  const flags = { dir: "/host/workspaces", address: "https://serve.example" };
+  assertEquals(
+    hostRootWorkspaces(flags, {}, ACCESS, STORE, PLACEMENT)?.hostRecord,
+    undefined,
+  );
+  assert(
+    hostRootWorkspaces(
+      { ...flags, console: true },
+      {},
+      ACCESS,
+      STORE,
+      PLACEMENT,
+    )
+      ?.hostRecord !== undefined,
+  );
+});
+
+Deno.test("hostRootWorkspaces: a console root reads the record in its state folder", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const root = hostRootWorkspaces(
+      { dir, address: "https://serve.example", console: true },
+      {},
+      ACCESS,
+      STORE,
+      PLACEMENT,
+    );
+    assertEquals(await root?.hostRecord?.(), { kind: "absent" });
+    const processStart = currentProcessStart();
+    await writeHostRecord(
+      dir,
+      HostRecord.starting({
+        pid: Deno.pid,
+        ...(processStart !== undefined ? { processStart } : {}),
+        version: "20261217.0.0",
+        capabilities: [],
+        address: "https://serve.example",
+        startedBy: "foreground",
+      }).listening(),
+    );
+    const read = await root?.hostRecord?.();
+    assert(read?.kind === "found");
+    assertEquals(read.live, true);
+    assertEquals(read.state, "listening");
+    assertEquals(read.address, "https://serve.example");
+    assertEquals("pid" in read, false);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
 });

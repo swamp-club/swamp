@@ -104,7 +104,8 @@ function harness(overrides: Partial<ConnectionDeps<FakeSocket>> = {}) {
   const sockets: FakeSocket[] = [];
   const events: string[] = [];
   const probes: Pending<ProbeResult>[] = [];
-  const authChecks: Pending<AuthInfo | null>[] = [];
+  // an AuthInfo reply stands for the usable answer carrying it
+  const authChecks: Pending<AuthInfo | WorkspaceAbsence | null>[] = [];
   const connection = createConnection<FakeSocket>({
     ...timers.api,
     random: () => 1,
@@ -116,8 +117,19 @@ function harness(overrides: Partial<ConnectionDeps<FakeSocket>> = {}) {
     },
     probe: (token, signal) =>
       new Promise((reply) => probes.push({ arg: token, signal, reply })),
-    fetchAuthInfo: (signal) =>
-      new Promise((reply) => authChecks.push({ arg: null, signal, reply })),
+    fetchAuthAnswer: (signal) =>
+      new Promise<AuthAnswer | null>((resolve) =>
+        authChecks.push({
+          arg: null,
+          signal,
+          reply: (value) =>
+            resolve(
+              value === null || "kind" in value
+                ? value
+                : { kind: "info", info: value },
+            ),
+        })
+      ),
     onOpen: (socket) => events.push(`open:${sockets.indexOf(socket)}`),
     onMessage: (socket, text) =>
       events.push(`message:${sockets.indexOf(socket)}:${text}`),
@@ -352,6 +364,46 @@ Deno.test("createConnection: an unreachable auth check retries", async () => {
   assertEquals(h.timers.retries(), [500]);
 });
 
+Deno.test("createConnection: a token the local hub refuses on recheck stops reconnecting and reports it", async () => {
+  const refused: string[] = [];
+  const h = harness({ onRefused: () => refused.push("refused") });
+  h.connection.start({ token: null, authMode: "none" });
+  h.latest().handlers.onClose(1006);
+  h.authChecks[0].reply({ kind: "refused", tokenOffered: true });
+  await settle();
+  assertEquals(refused, ["refused"]);
+  assertEquals(h.events, ["disconnect"]);
+  assertEquals(h.timers.retries(), []);
+});
+
+Deno.test("createConnection: on recheck, only a refusal ends it; an unavailable hub, an absent workspace or no answer retries", async () => {
+  for (
+    const answer of [
+      { kind: "unavailable", state: null },
+      { kind: "absent" },
+      null,
+    ] as const
+  ) {
+    const refused: string[] = [];
+    const h = harness({ onRefused: () => refused.push("refused") });
+    h.connection.start({ token: null, authMode: "none" });
+    h.latest().handlers.onClose(1006);
+    h.authChecks[0].reply(answer);
+    await settle();
+    assertEquals(refused, []);
+    assertEquals(h.timers.retries(), [500]);
+  }
+});
+
+Deno.test("createConnection: without onRefused, a refusal on recheck retries as before", async () => {
+  const h = harness();
+  h.connection.start({ token: null, authMode: "none" });
+  h.latest().handlers.onClose(1006);
+  h.authChecks[0].reply({ kind: "refused", tokenOffered: true });
+  await settle();
+  assertEquals(h.timers.retries(), [500]);
+});
+
 Deno.test("createConnection: a superseded socket's events are ignored", () => {
   const h = harness();
   h.connection.start({ token: "old", authMode: "token" });
@@ -461,6 +513,14 @@ Deno.test("parseAuthInfo: accepts known modes only", () => {
   assertEquals(parseAuthInfo({ mode: "token", hostRoot: "yes" }), {
     mode: "token",
   });
+  assertEquals(
+    parseAuthInfo({ mode: "token", hostRoot: true, console: true }),
+    { mode: "token", hostRoot: true, console: true },
+  );
+  assertEquals(
+    parseAuthInfo({ mode: "token", hostRoot: true, console: "yes" }),
+    { mode: "token", hostRoot: true },
+  );
   assertEquals(parseAuthInfo({ mode: "magic" }), null);
   assertEquals(parseAuthInfo(null), null);
   assertEquals(parseAuthInfo("none"), null);
@@ -514,8 +574,14 @@ Deno.test("requestAuthAnswer: reads the host's and the hub's refusals on a works
   const reply = (body: string, status: number) => () =>
     Promise.resolve(new Response(body, { status }));
   assertEquals(
-    await requestAuthAnswer(reply("Unauthorized", 401), signal, "w"),
-    { kind: "refused" },
+    await requestAuthAnswer(reply("Unauthorized", 401), signal, "w", {}),
+    { kind: "refused", tokenOffered: false },
+  );
+  assertEquals(
+    await requestAuthAnswer(reply("Unauthorized", 401), signal, "w", {
+      "x-swamp-local-token": "stale",
+    }),
+    { kind: "refused", tokenOffered: true },
   );
   assertEquals(
     await requestAuthAnswer(
@@ -666,7 +732,13 @@ Deno.test("loadAuthInfo: reports a workspace that is not running and retries unt
 });
 
 Deno.test("loadAuthInfo: an absent workspace or a refused page stops asking", async () => {
-  for (const absence of [{ kind: "absent" }, { kind: "refused" }] as const) {
+  for (
+    const absence of [
+      { kind: "absent" },
+      { kind: "refused", tokenOffered: false },
+      { kind: "refused", tokenOffered: true },
+    ] as const
+  ) {
     const l = authLoader();
     l.requests[0].reply(absence);
     await settle();

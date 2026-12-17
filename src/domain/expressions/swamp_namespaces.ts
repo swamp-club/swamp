@@ -195,6 +195,29 @@ export function expressionRoots(
   return attributedRoots(celExpression);
 }
 
+/**
+ * the self.data instances an expression reads by name; opaque when it reads
+ * self.data whole or by a computed index; undefined when it does not parse
+ */
+export function selfDataReads(
+  celExpression: string,
+): { names: ReadonlySet<string>; opaque: boolean } | undefined {
+  let ast: ASTNode;
+  try {
+    ast = parseForAttribution(celExpression);
+  } catch {
+    return undefined;
+  }
+  const refs: References = {
+    roots: new Set(),
+    inputs: new Set(),
+    opaqueInputs: false,
+    selfData: { names: new Set(), opaque: false },
+  };
+  collectReferences(ast, new Set(), refs);
+  return refs.selfData;
+}
+
 export function containsSwampExpression(value: unknown): boolean {
   return extractExpressions(value).some((expr) =>
     !isForeignExpression(expr.celExpression)

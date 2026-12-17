@@ -185,3 +185,51 @@ Deno.test("planV2IndexDamageRepairs: a version whose object the bucket lost but 
   assertEquals(kept.repairs, []);
   assertEquals(kept.cachedOnly?.map((v) => v.version), [2]);
 });
+
+Deno.test("planV2IndexDamageRepairs: with salvage, a version whose metadata is gone and raw survives is salvaged before removal, with the raw's indexed sha256", () => {
+  const builder = new V2DataNameViewBuilder();
+  builder.add(`${base}/1/raw`, true, false, "a".repeat(64));
+  for (const [path, present] of version(2)) builder.add(path, present);
+  builder.add(`${base}/latest`, true);
+  for (const marker of builder.markers()) {
+    builder.setLatest(marker, encode("2"));
+  }
+  const views = builder.views();
+  assertEquals(
+    planV2IndexDamageRepairs(views).repairs[0].salvageVersions,
+    undefined,
+  );
+  const plan = planV2IndexDamageRepairs(views, { salvage: true });
+  assertEquals(plan.repairs.length, 1);
+  assertEquals(plan.repairs[0].removeVersions, [1]);
+  assertEquals(plan.repairs[0].salvageVersions, [
+    { version: 1, rawSha256: "a".repeat(64) },
+  ]);
+  assertEquals(plan.repairs[0].becomesLatest, 2);
+});
+
+Deno.test("planV2IndexDamageRepairs: with salvage, a version whose raw is gone too is removed without salvage", () => {
+  const plan = planV2IndexDamageRepairs(
+    viewsOf([
+      ...version(1, { meta: false, raw: false }),
+      ...version(2),
+      [`${base}/latest`, true],
+    ], "2"),
+    { salvage: true },
+  );
+  assertEquals(plan.repairs[0].removeVersions, [1]);
+  assertEquals(plan.repairs[0].salvageVersions, undefined);
+});
+
+Deno.test("planV2IndexDamageRepairs: with salvage, a marker naming the version salvage would set aside leaves the name unrepaired, so latest never moves", () => {
+  const plan = planV2IndexDamageRepairs(
+    viewsOf([
+      ...version(1),
+      ...version(2, { meta: false, raw: true }),
+      [`${base}/latest`, true],
+    ], "2"),
+    { salvage: true },
+  );
+  assertEquals(plan.repairs, []);
+  assertEquals(plan.unrepairable.map((k) => k.dataName), ["result"]);
+});

@@ -94,6 +94,18 @@ Deno.test("splitQueryTokens: quotes keep words together and a quoted prefix is t
   );
 });
 
+Deno.test("splitQueryTokens: an empty quote pair inside a prefix quotes nothing, so the prefix is still a filter", () => {
+  assertEquals(
+    splitQueryTokens('uses"":x u""ses:y uses:z "uses":w', PREFIXES),
+    [
+      { kind: "filter", prefix: "uses:", value: "x" },
+      { kind: "filter", prefix: "uses:", value: "y" },
+      { kind: "filter", prefix: "uses:", value: "z" },
+      { kind: "term", text: "uses:w" },
+    ],
+  );
+});
+
 Deno.test("splitQueryTokens: a backslash escapes a quote or backslash inside quotes", () => {
   assertEquals(splitQueryTokens('"a\\"b\\\\c"', PREFIXES), [
     { kind: "term", text: 'a"b\\c' },

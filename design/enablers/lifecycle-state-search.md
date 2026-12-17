@@ -15,9 +15,9 @@ dashboard view grouped by state would build on it.
 
 ## Status
 
-S1 is built behind `SWAMP_EXPERIMENTAL_STATE_SEARCH=1`: `--state` and `--adopt`
-on behavior search, from `lookUpLifecycleStates` in
-`src/libswamp/models/lifecycle_states.ts`. S2 and S3 are not built. The decisions, with their
+Generally available: `--state` and `--adopt` on behavior search (S1), through
+serve and MCP (S2), from `lookUpLifecycleStates` in
+`src/libswamp/models/lifecycle_states.ts`. S3 (CEL) is deferred. The decisions, with their
 reasons, are under [Decided](#decided). Questions for the user are under
 [Open questions](#open-questions).
 
@@ -192,9 +192,8 @@ tool dispatches `model.search`, so the same filtering applies
 
 ## Delivery
 
-Each slice is behind the environment variable
-`SWAMP_EXPERIMENTAL_STATE_SEARCH=1` until it ships, as workspace promotion is
-behind `SWAMP_EXPERIMENTAL_PROMOTION`.
+S1 and S2 shipped behind an environment flag that general availability
+removed.
 
 1. **S1: libswamp and CLI.** The state lookup in libswamp, the `--state` and
    `--adopt` flags, log, JSON and interactive output. Tests cover both halves,

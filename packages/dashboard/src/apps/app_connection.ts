@@ -119,7 +119,10 @@ export class AppConnection {
       clearTimer: deps.clearTimer,
       createSocket: deps.createSocket,
       probe: deps.probe,
-      fetchAuthInfo: deps.fetchAuthInfo,
+      fetchAuthAnswer: async (signal) => {
+        const info = await deps.fetchAuthInfo(signal);
+        return info === null ? null : { kind: "info", info };
+      },
       onOpen: (socket) => {
         this.#socket = socket;
         this.#flush();

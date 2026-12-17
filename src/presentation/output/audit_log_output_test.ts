@@ -197,3 +197,40 @@ Deno.test("renderAuditLog: json mode carries the client as recorded", () => {
   );
   assertEquals(JSON.parse(output).events[0].client, "direct:cli");
 });
+
+Deno.test("renderAuditLog: log mode says when serve read only part of the window", () => {
+  const output = captureLogs(() =>
+    renderAuditLog({ ...sampleData, truncated: true }, "log")
+  );
+  assertStringIncludes(output, "narrow --since, --until or the filters");
+});
+
+Deno.test("renderAuditLog: log mode gives the total as a lower bound when serve read only part of the window", () => {
+  const output = captureLogs(() =>
+    renderAuditLog({ ...sampleData, truncated: true }, "log")
+  );
+  assertStringIncludes(output, "2 of at least 2 events");
+});
+
+Deno.test("renderAuditLog: an empty cut read does not say nothing matched", () => {
+  const output = captureLogs(() =>
+    renderAuditLog({ events: [], total: 0, truncated: true }, "log")
+  );
+  assertStringIncludes(
+    output,
+    "No matching events in the part of the window serve read",
+  );
+  assertEquals(output.includes("No audit events found"), false);
+});
+
+Deno.test("renderAuditLog: log mode says nothing of a cut when the read was whole", () => {
+  const output = captureLogs(() => renderAuditLog(sampleData, "log"));
+  assertEquals(output.includes("narrow --since"), false);
+});
+
+Deno.test("renderAuditLog: json mode keeps truncated", () => {
+  const output = captureLogs(() =>
+    renderAuditLog({ ...sampleData, truncated: true }, "json")
+  );
+  assertEquals(JSON.parse(output).truncated, true);
+});

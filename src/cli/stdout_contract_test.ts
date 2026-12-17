@@ -159,6 +159,11 @@ Deno.test("isJsonLogLineCommand: the arguments a host starts its children with a
   const children = [
     { ...spec, id: ROOT_SERVE, hostWorkspaces },
     { ...spec, id: ROOT_SERVE, hostWorkspaces, oauthClient },
+    {
+      ...spec,
+      id: ROOT_SERVE,
+      hostWorkspaces: { ...hostWorkspaces, console: true as const },
+    },
     { ...spec, id: workspaceServe("edge-dns") },
     { ...spec, id: workspaceServe("edge-dns"), rootAddress, oauthClient },
   ].map(serveChildArgs);

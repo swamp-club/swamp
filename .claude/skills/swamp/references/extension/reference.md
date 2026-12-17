@@ -276,6 +276,9 @@ Behaviors have the richest API surface. For behavior-specific guidance:
 - **Cross-behavior reads and calls** (`readModelData`, `queryData`, `runModel`)
   — never shell out to `swamp` from a method:
   [references/model/api.md](references/model/api.md#cross-behavior-access)
+- **Ownership and cross-instance lookups** (`findResource`): the record of one
+  spec under one name, in whichever instances of a type hold it —
+  [references/model/api.md](references/model/api.md#findresource--find-one-specs-record-across-instances-of-a-type)
 - **Factory behaviors**: multiple outputs from one spec —
   [references/model/scenarios.md](references/model/scenarios.md#scenario-3-factory-behavior-for-discovery)
 - **CRUD lifecycle**: create/update/delete/sync patterns —

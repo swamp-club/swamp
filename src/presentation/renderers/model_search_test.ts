@@ -1188,6 +1188,22 @@ Deno.test("createModelSearchRenderer: a search filtered by state lists each row'
   );
 });
 
+Deno.test("modelSearchStateText: names a behavior --adopt was not permitted to adopt", () => {
+  assertEquals(
+    modelSearchStateText({
+      id: "id-1",
+      name: "web",
+      type: "command/shell",
+      lifecycle: {
+        state: "draft",
+        noRecord: true,
+        reason: "adopt_not_permitted",
+      },
+    }),
+    "state: draft (no record; not adopted: run is not permitted)",
+  );
+});
+
 Deno.test("modelSearchStateText: empty for a search not filtered by state", () => {
   assertEquals(
     modelSearchStateText({ id: "id-1", name: "web", type: "command/shell" }),
@@ -1214,4 +1230,39 @@ Deno.test("renderModelResultLine: a picker row shows its state only on a search 
     "web (command/shell) state: draft (no record)",
   );
   filtered.unmount();
+});
+
+Deno.test("createModelSearchRenderer: non-interactive log names a --state filter that left nothing, and words an undeclared state", async () => {
+  const renderer = createModelSearchRenderer("log", {}, "behavior", {
+    interactive: false,
+  });
+  const lines = await captureLog(() =>
+    renderer.handlers().completed({
+      kind: "completed",
+      data: {
+        query: "",
+        results: [],
+        state: ["review", "bogus"],
+        warnings: [{ code: "undeclared_lifecycle_state", state: "bogus" }],
+      },
+    })
+  );
+  assertEquals(lines, [
+    'Warning: No lifecycle in this repo declares the state "bogus", so no behavior can be in it',
+    "No matching behaviors found",
+    "No behaviors in state review or bogus",
+  ]);
+});
+
+Deno.test("createModelSearchRenderer: non-interactive log without a --state filter keeps the plain empty message", async () => {
+  const renderer = createModelSearchRenderer("log", {}, "behavior", {
+    interactive: false,
+  });
+  const lines = await captureLog(() =>
+    renderer.handlers().completed({
+      kind: "completed",
+      data: { query: "nomatch", results: [] },
+    })
+  );
+  assertEquals(lines, ["No matching behaviors found"]);
 });

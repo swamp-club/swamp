@@ -275,6 +275,7 @@ import {
   handleWorkspaceList,
   handleWorkspaceSignIn,
 } from "./handlers/workspace_handlers.ts";
+import { handleHostGet } from "./handlers/host_handlers.ts";
 import {
   authorizeOrReject,
   cancelActor,
@@ -580,6 +581,8 @@ const ModelSearchRequestSchema = z.object({
     // matching costs behaviors x terms x fields, so the term count is bounded here
     query: z.string().max(1024).optional(),
     includeInternal: z.boolean().optional(),
+    state: z.array(z.string().min(1).max(256)).min(1).max(32).optional(),
+    adopt: z.boolean().optional(),
   }).optional(),
 });
 
@@ -663,6 +666,7 @@ const AuditQueryRequestSchema = z.object({
     principal: z.string().optional(),
     category: z.string().optional(),
     action: z.string().optional(),
+    actions: z.array(z.string().min(1).max(128)).min(1).max(32).optional(),
     outcome: z.string().optional(),
     resource: z.string().optional(),
     limit: z.number().int().min(1).max(1000).optional(),
@@ -817,6 +821,7 @@ const ModelGetRequestSchema = z.object({
   payload: z.object({
     modelIdOrName: z.string(),
     withDefinition: z.boolean().optional(),
+    withLifecycleGraph: z.boolean().optional(),
   }),
 });
 
@@ -1288,6 +1293,11 @@ const WorkspaceSignInRequestSchema = z.object({
   type: z.literal("workspace.sign-in"),
   id: z.string().min(1).max(256),
   payload: WorkspaceNamePayloadSchema,
+});
+
+const HostGetRequestSchema = z.object({
+  type: z.literal("host.get"),
+  id: z.string().min(1).max(256),
 });
 
 const DatastoreStatusRequestSchema = z.object({
@@ -1959,6 +1969,7 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   WorkspaceResumeRequestSchema,
   WorkspaceDeleteRequestSchema,
   WorkspaceSignInRequestSchema,
+  HostGetRequestSchema,
   DatastoreStatusRequestSchema,
   DatastoreSetupExtensionRequestSchema,
   DatastoreClaimRequestSchema,
@@ -2969,6 +2980,7 @@ export function handleMessage(
                 events: result.events as unknown as Record<string, unknown>[],
                 cursor: result.cursor,
                 total: result.total,
+                ...(result.truncated ? { truncated: true } : {}),
               },
             });
           } catch (error) {
@@ -4206,6 +4218,12 @@ export function handleMessage(
         auditOpts("auth", "workspace", request.payload.name),
       );
       break;
+    case "host.get":
+      task = audited(
+        handleHostGet(socket, ctx, request.id),
+        auditOpts("admin", "server", "*"),
+      );
+      break;
     case "datastore.status":
       task = audited(
         handleDatastoreStatus(
@@ -4698,16 +4716,16 @@ export function handleMessage(
       break;
     case "workflow.delete":
       task = audited(
+        // the handler takes the sync gate per batch of runs
         confirmed(() =>
-          withSyncGate(ctx.syncGate, () =>
-            handleWorkflowDelete(
-              socket,
-              ctx,
-              request.id,
-              request.payload,
-              controller,
-              principal,
-            ))
+          handleWorkflowDelete(
+            socket,
+            ctx,
+            request.id,
+            request.payload,
+            controller,
+            principal,
+          )
         ),
         auditOpts(
           "admin",

@@ -19,14 +19,21 @@
 
 import { processRuntimeSlot } from "../../infrastructure/runtime/process_runtime.ts";
 
+export interface RecordedTransition {
+  type: string;
+  modelId: string;
+}
+
 interface LifecycleRunState {
   inFlight: Set<string>;
   transitions: Map<string, number>;
+  listeners: Set<(transition: RecordedTransition) => void>;
 }
 
 const runState = processRuntimeSlot<LifecycleRunState>(() => ({
   inFlight: new Set(),
   transitions: new Map(),
+  listeners: new Set(),
 }));
 
 function behaviorKey(type: string, modelId: string): string {
@@ -55,4 +62,20 @@ export function countTransition(type: string, modelId: string): void {
   const key = behaviorKey(type, modelId);
   const state = runState();
   state.transitions.set(key, (state.transitions.get(key) ?? 0) + 1);
+  for (const listener of state.listeners) {
+    try {
+      listener({ type, modelId });
+    } catch {
+      // the record is written; a listener cannot fail the run that wrote it
+    }
+  }
+}
+
+/** hears each transition this process records; returns the unsubscribe */
+export function onTransitionRecorded(
+  listener: (transition: RecordedTransition) => void,
+): () => void {
+  const listeners = runState().listeners;
+  listeners.add(listener);
+  return () => listeners.delete(listener);
 }

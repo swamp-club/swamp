@@ -20,6 +20,7 @@
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import type { Action } from "../../domain/access/action.ts";
+import type { Principal } from "../../domain/access/principal.ts";
 import { GrantBasedAccessDecisionService } from "../../domain/access/grant_based_access_decision_service.ts";
 import { PolicySnapshot } from "../../domain/access/policy_snapshot.ts";
 import {
@@ -28,6 +29,7 @@ import {
 } from "../../domain/access/policy_snapshot_loader.ts";
 import type { SignInCodeStore } from "../../domain/access/sign_in_code.ts";
 import type { ServeAuthConfig } from "../../domain/access/serve_auth_config.ts";
+import { HostedWorkspace } from "../../domain/serve/hosted_workspace.ts";
 import { HostedWorkspaceFileRepository } from "../../infrastructure/persistence/hosted_workspace_file_repository.ts";
 import type {
   HostedWorkspaceProvisionSpec,
@@ -107,12 +109,14 @@ interface Folder extends AsyncDisposable {
   ctx(mode?: ServeAuthConfig["mode"]): ConnectionContext;
 }
 
-async function folder(): Promise<Folder> {
+async function folder(
+  options: { console?: boolean } = {},
+): Promise<Folder> {
   const root = await Deno.makeTempDir({ prefix: "swamp-workspace-handlers-" });
   const dir = join(root, "state");
   const specs: HostedWorkspaceProvisionSpec[] = [];
   const host = hostRootWorkspaces(
-    { dir, address: "https://host.example" },
+    { dir, address: "https://host.example", console: options.console },
     {},
     () => NONE_ACCESS,
     () =>
@@ -355,6 +359,61 @@ Deno.test("handleWorkspaceGet: each request needs its own action on workspace:<n
   }
 });
 
+Deno.test("handleWorkspaceGet: on a console root, an oauth creator comes with the username the root resolved for it, if any", async () => {
+  await using f = await folder({ console: true });
+  const alice = { kind: "user" as const, id: "alice" };
+  await handleWorkspaceCreate(
+    createMockSocket(),
+    f.ctx(),
+    "r0",
+    { name: "data-y" },
+    null,
+  );
+  const repository = new HostedWorkspaceFileRepository(f.dir);
+  const created = await repository.findByName("data-y");
+  if (created.kind !== "found") throw new Error(created.kind);
+  await repository.save(HostedWorkspace.fromRecord({
+    ...created.workspace.toRecord(),
+    creator: "user:0f9c-sub",
+  }));
+  const get = async (names: Record<string, string>) => {
+    const socket = createMockSocket();
+    await handleWorkspaceGet(
+      socket,
+      { ...grantedCtx(f.ctx("oauth"), ["read"]), resolvedUserNames: names },
+      "r",
+      { name: "data-y" },
+      alice,
+    );
+    return frames(socket)[0].payload?.data;
+  };
+  const named = await get({ "0f9c-sub": "alice" });
+  assertEquals([named?.creator, named?.creatorName], [
+    "user:0f9c-sub",
+    "alice",
+  ]);
+  const unnamed = await get({});
+  assertEquals([unnamed?.creator, unnamed?.creatorName], [
+    "user:0f9c-sub",
+    null,
+  ]);
+});
+
+Deno.test("handleWorkspaceGet: a root that is not a console sends neither creator nor creatorName", async () => {
+  await using f = await folder();
+  await handleWorkspaceCreate(
+    createMockSocket(),
+    f.ctx(),
+    "r0",
+    { name: "edge-dns" },
+    null,
+  );
+  const socket = createMockSocket();
+  await handleWorkspaceGet(socket, f.ctx(), "r", { name: "edge-dns" }, null);
+  const data = frames(socket)[0].payload?.data ?? {};
+  assertEquals(["creator" in data, "creatorName" in data], [false, false]);
+});
+
 Deno.test("handleWorkspaceSignIn: a caller past their cap of unused codes is told so, and nothing more is issued", async () => {
   await using f = await folder();
   await handleWorkspaceCreate(
@@ -384,4 +443,140 @@ Deno.test("handleWorkspaceSignIn: a caller past their cap of unused codes is tol
   );
   assertEquals(sent.at(-1)?.error?.code, TOO_MANY_SIGN_IN_CODES_CODE);
   assertEquals(f.signInCodes.size, 20);
+});
+
+Deno.test("handleWorkspaceList: on a console root each workspace says what the caller may change, from admin alone, and a root that is not a console says nothing", async () => {
+  await using f = await folder({ console: true });
+  for (const name of ["data-y", "other"]) {
+    await handleWorkspaceCreate(
+      createMockSocket(),
+      f.ctx(),
+      "r0",
+      { name },
+      null,
+    );
+  }
+  const allowedOf = async (
+    ctx: ConnectionContext,
+    principal: Principal | null,
+  ) => {
+    const socket = createMockSocket();
+    await handleWorkspaceList(socket, ctx, "r", principal);
+    const listed = frames(socket)[0].payload?.data.workspaces as
+      | { name: string; allowed?: unknown }[]
+      | undefined;
+    return Object.fromEntries((listed ?? []).map((w) => [w.name, w.allowed]));
+  };
+  const all = { suspend: true, resume: true, delete: true };
+  const none = { suspend: false, resume: false, delete: false };
+  assertEquals(await allowedOf(f.ctx(), null), { "data-y": all, other: all });
+  // admin on data-* with no read: list needs none, and allowed reads admin alone
+  assertEquals(
+    await allowedOf(grantedCtx(f.ctx("oauth"), ["admin"]), {
+      kind: "user",
+      id: "alice",
+    }),
+    { "data-y": all, other: none },
+  );
+
+  await using plain = await folder();
+  await handleWorkspaceCreate(createMockSocket(), plain.ctx(), "r0", {
+    name: "data-y",
+  }, null);
+  assertEquals(await allowedOf(plain.ctx(), null), { "data-y": undefined });
+});
+
+function accessGrantCtx(
+  base: ConnectionContext,
+  grants: { actions: Action[]; pattern: string }[],
+): ConnectionContext {
+  return {
+    ...base,
+    policySnapshotLoader: {
+      decisionService: new GrantBasedAccessDecisionService(
+        new PolicySnapshot(
+          grants.map(({ actions, pattern }) => ({
+            id: crypto.randomUUID(),
+            subject: { kind: "user", name: "alice" },
+            effect: "allow",
+            actions,
+            resource: { kind: "access", pattern },
+            state: "active",
+            source: "method",
+            createdBy: { kind: "user", id: "admin" },
+            createdAt: "2026-01-01T00:00:00Z",
+          })),
+          [],
+          createConditionEvaluator(),
+        ),
+      ),
+    } as unknown as PolicySnapshotLoader,
+  };
+}
+
+Deno.test("handleWorkspaceList: on a console root it says which console views the caller may open, from the checks audit.query and access.grant.list make", async () => {
+  await using f = await folder({ console: true });
+  const alice = { kind: "user", id: "alice" } as const;
+  const viewsOf = async (
+    ctx: ConnectionContext,
+    principal: Principal | null,
+    bind: (socket: WebSocket) => void = () => {},
+  ) => {
+    const socket = createMockSocket();
+    bind(socket);
+    await handleWorkspaceList(socket, ctx, "r", principal);
+    return frames(socket)[0].payload?.data.consoleViews;
+  };
+
+  assertEquals(await viewsOf(f.ctx(), null), { activity: true, access: true });
+  assertEquals(
+    await viewsOf(
+      accessGrantCtx(f.ctx("oauth"), [{
+        actions: ["admin"],
+        pattern: "audit",
+      }]),
+      alice,
+    ),
+    { activity: true, access: false },
+  );
+  assertEquals(
+    await viewsOf(
+      accessGrantCtx(f.ctx("oauth"), [{ actions: ["read"], pattern: "grant" }]),
+      alice,
+    ),
+    { activity: false, access: true },
+  );
+  // read on access:audit is not the admin audit.query needs
+  assertEquals(
+    await viewsOf(
+      accessGrantCtx(f.ctx("oauth"), [{ actions: ["read"], pattern: "audit" }]),
+      alice,
+    ),
+    { activity: false, access: false },
+  );
+  assertEquals(
+    await viewsOf(accessGrantCtx(f.ctx("oauth"), []), alice),
+    { activity: false, access: false },
+  );
+  // an integration client is held to its ceiling, as its requests would be
+  assertEquals(
+    await viewsOf(
+      accessGrantCtx(f.ctx("oauth"), [{
+        actions: ["admin", "read"],
+        pattern: "*",
+      }]),
+      alice,
+      (s) => setConnectionClient(s, "integration:ops"),
+    ),
+    { activity: false, access: false },
+  );
+});
+
+Deno.test("handleWorkspaceList: a root that is not a console sends no console views", async () => {
+  await using f = await folder();
+  const socket = createMockSocket();
+  await handleWorkspaceList(socket, f.ctx(), "r", null);
+  const data = frames(socket)[0].payload?.data;
+  assertEquals(data?.workspaces, []);
+  assertEquals("consoleViews" in (data ?? {}), false);
 });

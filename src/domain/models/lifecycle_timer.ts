@@ -31,6 +31,7 @@ export const TIMER_SKIP_REASONS = [
   "too_late",
   "paused",
   "remote_unsupported",
+  "requires_not_met",
 ] as const;
 
 export type TimerSkipReason = typeof TIMER_SKIP_REASONS[number];

@@ -66,6 +66,7 @@ import {
 } from "../../serve/host_root_workspaces.ts";
 import {
   HOST_ADDRESS_FLAG,
+  HOST_CONSOLE_FLAG,
   HOST_WORKSPACES_DIR_FLAG,
   HOSTED_WORKSPACE_FLAG,
   JSON_LOG_LINES_FLAG,
@@ -145,11 +146,13 @@ import {
   resolveSignalWaitSupport,
   runRecordCurrencyOver,
   runsLiveInDatastore,
+  tryAcquireModelLock,
 } from "../repo_context.ts";
 import {
   createPinnedExtensionInstaller,
+  POLLER_RESTORE_REMEDY,
   pullManagedConfigAtBoot,
-  restoreAbsentPinnedExtensions,
+  restorePinnedExtensions,
 } from "../managed_config_sync.ts";
 import { transitionalLocalLockfilePath } from "../../infrastructure/persistence/installed_entries.ts";
 import {
@@ -190,16 +193,24 @@ import {
 } from "../../serve/trigger_authorizer.ts";
 import { timerRunTags } from "../../domain/models/lifecycle_timer.ts";
 import {
+  triggerId,
   triggerLabel,
   triggerRunTags,
 } from "../../domain/models/lifecycle_trigger_firing.ts";
 import { LifecycleTriggerService } from "../../serve/lifecycle_trigger_service.ts";
+import { onTransitionRecorded } from "../../domain/models/lifecycle_runs.ts";
 import { lifecycleTriggerTargetResolver } from "../../serve/lifecycle_trigger_target_resolver.ts";
 import {
   lifecycleTriggerRecordReader,
+  lifecycleTriggerVersionReader,
   lifecycleTriggerWatches,
 } from "../../serve/lifecycle_trigger_wiring.ts";
 import { reapTriggerFires } from "../../serve/lifecycle_trigger_claims.ts";
+import {
+  countChainDepth,
+  reapTriggerChains,
+  triggerChainKey,
+} from "../../serve/lifecycle_trigger_chains.ts";
 import { findDefinitionByIdOrName } from "../../domain/models/model_lookup.ts";
 import { LifecycleTimerIndex } from "../../serve/lifecycle_timer_index.ts";
 import { LifecycleTimerService } from "../../serve/lifecycle_timer_service.ts";
@@ -845,6 +856,7 @@ import {
   typeScopedCatalogRefresh,
 } from "../../serve/access_data_poller.ts";
 import { ConfigPoller } from "../../serve/config_poller.ts";
+import { createManagedConfigExtensionReloader } from "../../serve/managed_config_extension_reloader.ts";
 import { computeFileContentHashIfExists } from "../../domain/extensions/extension_package_cache.ts";
 import { RuntimeDataPoller } from "../../serve/runtime_data_poller.ts";
 import { createSyncGate } from "../../serve/sync_gate.ts";
@@ -2395,6 +2407,11 @@ export const serveCommand = new Command()
     "The host's public address, under which each workspace is reached",
     { hidden: true },
   )
+  .option(
+    HOST_CONSOLE_FLAG,
+    "This root's page is the host console",
+    { hidden: true },
+  )
   // the host gives this to its workspaces: no serve.yaml key or env var
   .option(
     `${ROOT_ADDRESS_FLAG} <url:string>`,
@@ -2532,6 +2549,7 @@ export const serveCommand = new Command()
       {
         dir: options.hostWorkspacesDir as string | undefined,
         address: options.hostAddress as string | undefined,
+        console: options.hostConsole as boolean | undefined,
         repoDir,
       },
       Deno.env.toObject(),
@@ -3153,6 +3171,33 @@ export const serveCommand = new Command()
       dataPlane.writtenVersions(dispatchId, DISPATCH_WRITES_SETTLE_TIMEOUT_MS)
     );
 
+    // boot and the config poller fetch pinned extensions by one rule
+    const restorePinned = (
+      options: {
+        signal?: AbortSignal;
+        logFailures?: boolean;
+        remedy?: string;
+      } = {},
+    ) =>
+      withSpan(
+        "swamp.serve.extension_restore",
+        {},
+        () =>
+          restorePinnedExtensions({
+            repoDir: resolvedRepoDir,
+            lockfilePath: extensionLockfilePath,
+            localLockfilePath: transitionalLocalLockfilePath(
+              resolvedRepoDir,
+              repoMarker,
+              extensionLockfilePath,
+            ),
+            install: createPinnedExtensionInstaller(
+              resolvedRepoDir,
+              extensionLockfilePath,
+            ),
+            ...options,
+          }),
+      );
     // pull config/ and auto-definitions/ before loading extensions: loaders scan
     // managed dirs, and model resolution needs definitions prior serve instances
     // created. v3 has no sync service but still restores pulled sources here.
@@ -3167,24 +3212,7 @@ export const serveCommand = new Command()
         repoDir: resolvedRepoDir,
         lockfilePath: extensionLockfilePath,
         restoreMissingExtensions: async () => {
-          await withSpan(
-            "swamp.serve.extension_restore",
-            {},
-            () =>
-              restoreAbsentPinnedExtensions({
-                repoDir: resolvedRepoDir,
-                lockfilePath: extensionLockfilePath,
-                localLockfilePath: transitionalLocalLockfilePath(
-                  resolvedRepoDir,
-                  repoMarker,
-                  extensionLockfilePath,
-                ),
-                install: createPinnedExtensionInstaller(
-                  resolvedRepoDir,
-                  extensionLockfilePath,
-                ),
-              }),
-          );
+          await restorePinned();
         },
       });
     }
@@ -3534,38 +3562,48 @@ export const serveCommand = new Command()
         lockfileHash: () =>
           computeFileContentHashIfExists(extensionLockfilePath),
         baselineLockfileHash: bootLockfileHash,
-        extensionReloader: async () => {
-          // the shared options exist once serve is listening; a poll before
-          // then reloads extensions only
-          const result = await performServeReload(
-            resolvedRepoDir,
-            extensionLockfilePath,
-            sharedServeReloadOptions?.({ trigger: "poll" }) ?? {
-              extensionDiscoverer,
-              workflowReloader: reloadExtensionWorkflows,
-              trustedCollectivesUpdater,
-            },
-          );
-          if (result.success && result.reloadedCount > 0) {
-            logger.info(
-              "Config poller: reloaded {count} extension type(s)",
-              { count: result.reloadedCount },
+        extensionReloader: createManagedConfigExtensionReloader({
+          // a follower cannot be reached by extension install --server, which
+          // lands on the leader
+          restore: (signal) =>
+            restorePinned({
+              signal,
+              logFailures: false,
+              remedy: POLLER_RESTORE_REMEDY,
+            }),
+          reload: async () => {
+            // the shared options exist once serve is listening; a poll before
+            // then reloads extensions only
+            const result = await performServeReload(
+              resolvedRepoDir,
+              extensionLockfilePath,
+              sharedServeReloadOptions?.({ trigger: "poll" }) ?? {
+                extensionDiscoverer,
+                workflowReloader: reloadExtensionWorkflows,
+                trustedCollectivesUpdater,
+              },
             );
-          }
-          const status = serveReloadStatus(result);
-          // A successful reload's errors are soft (one discoverer failed)
-          // and logged here. A failed reload's go to the poller, which
-          // warns only on its first and last attempt.
-          if (status === "ok") {
-            for (const err of result.errors) {
-              logger.warn`Config poller extension reload: ${err}`;
+            if (result.success && result.reloadedCount > 0) {
+              logger.info(
+                "Config poller: reloaded {count} extension type(s)",
+                { count: result.reloadedCount },
+              );
             }
-          }
-          return {
-            status,
-            errors: status === "failed" ? result.errors : [],
-          };
-        },
+            const status = serveReloadStatus(result);
+            // A successful reload's errors are soft (one discoverer failed)
+            // and logged here. A failed reload's go to the poller, which
+            // warns only on its first and last attempt.
+            if (status === "ok") {
+              for (const err of result.errors) {
+                logger.warn`Config poller extension reload: ${err}`;
+              }
+            }
+            return {
+              status,
+              errors: status === "failed" ? result.errors : [],
+            };
+          },
+        }),
         namespace: serveNamespace,
       });
       configPoller.start();
@@ -6415,6 +6453,7 @@ export const serveCommand = new Command()
           resolvedRepoDir,
         ),
         readRecord: lifecycleTriggerRecordReader(repoContext),
+        ...lifecycleTriggerVersionReader(repoContext),
         claim: (key) =>
           controlPlaneStore
             ? claimTimerFire(controlPlaneStore, key, instanceId)
@@ -6470,11 +6509,10 @@ export const serveCommand = new Command()
                   methodName: firing.trigger.run,
                   inputs: {},
                   lastEvaluated: false,
-                  runtimeTags: triggerRunTags(
-                    firing.trigger,
-                    firing.event,
-                    firing.depth,
-                  ),
+                  runtimeTags: triggerRunTags(firing.trigger, firing.event, {
+                    id: firing.chainId,
+                    depth: firing.depth,
+                  }),
                   initiatedBy: principalToString(LIFECYCLE_TRIGGER_PRINCIPAL),
                   instanceId,
                   ...(firing.anchor ? { anchor: firing.anchor } : {}),
@@ -6493,11 +6531,31 @@ export const serveCommand = new Command()
               ),
           ),
         audit: (event) => auditLifecycleTriggerEvent(connectionCtx, event),
-        reap: () =>
+        ...(controlPlaneStore
+          ? {
+            countRepeat: (firing) =>
+              countChainDepth(
+                controlPlaneStore,
+                triggerChainKey(
+                  firing.chainId,
+                  firing.behavior.id,
+                  triggerId(firing.trigger),
+                ),
+                firing.depth,
+              ),
+          }
+          : {}),
+        reap: async () =>
           controlPlaneStore
-            ? reapTriggerFires(controlPlaneStore, new Date())
-            : Promise.resolve(0),
+            ? await reapTriggerFires(controlPlaneStore, new Date()) +
+              await reapTriggerChains(controlPlaneStore, new Date())
+            : 0,
       })
+      : undefined;
+    const stopNoticingTransitions = lifecycleTriggers
+      ? onTransitionRecorded(({ modelId }) =>
+        lifecycleTriggers.noteTransition(modelId)
+      )
       : undefined;
     lifecycleTriggers?.start();
     if (enableSchedule) {
@@ -9388,7 +9446,10 @@ export const serveCommand = new Command()
           const authInfo = authInfoBody(
             authConfig,
             exchangeOffered(signInExchange, authConfig.mode),
-            connectionCtx.hostedWorkspaces !== undefined,
+            {
+              hostRoot: connectionCtx.hostedWorkspaces !== undefined,
+              console: connectionCtx.hostedWorkspaces?.console === true,
+            },
           );
           return new Response(JSON.stringify(authInfo), {
             headers: { "content-type": "application/json" },
@@ -9594,7 +9655,10 @@ export const serveCommand = new Command()
       );
       await stages.run(
         "lifecycle triggers",
-        () => lifecycleTriggers?.stop() ?? Promise.resolve(),
+        () => {
+          stopNoticingTransitions?.();
+          return lifecycleTriggers?.stop() ?? Promise.resolve();
+        },
       );
       let remaining: Awaited<ReturnType<typeof runShutdownDrain>> = [];
       try {
@@ -10932,6 +10996,13 @@ export const serveCommand = new Command()
             },
             watermarks: repoContext.retentionWatermarks,
             declaredLimitScan,
+            tryLockBehavior: (modelType, modelId) =>
+              tryAcquireModelLock(
+                datastoreConfig,
+                { modelType, modelId },
+                resolvedRepoDir,
+                repoContext.catalogStore,
+              ),
             autoDefinitions: serveAutoDefinitionRetentionSources(
               repoContext,
               datastoreConfig,

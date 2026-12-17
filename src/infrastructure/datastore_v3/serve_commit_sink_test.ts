@@ -27,6 +27,7 @@ import { CommitRejectedError } from "../../domain/datastore_v3/partition.ts";
 import {
   blobPut,
   dataKey,
+  deleteVersion,
   MODEL_TYPE,
   modelCommit,
   modelIntent,
@@ -833,7 +834,7 @@ Deno.test("createServeCommitSink: a held lease's floor raises a data name's high
   }, leasedModel);
 });
 
-Deno.test("createServeCommitSink: a commit landed under a lease reports the data versions it recorded, so the lease's floor follows them", async () => {
+Deno.test("createServeCommitSink: a commit landed under a lease reports the data versions it recorded or removed, so the lease's floor follows them", async () => {
   const reported: unknown[] = [];
   const dir = await Deno.makeTempDir({ prefix: "swamp-serve-sink-floor-" });
   const store = SqliteCommitStore.open(join(dir, "commits.db"), {
@@ -874,10 +875,16 @@ Deno.test("createServeCommitSink: a commit landed under a lease reports the data
       versionOp("vpc", 4),
     ]);
     await sink.append(commit);
+    // a removal of a version never recorded raises the mark too
+    await sink.append(modelCommit(2, [deleteVersion("vpc", 6)]));
     assertEquals(reported, [[
       MODEL.toString(),
       LEASE.leaseId,
       [{ name: "vpc", version: 4 }],
+    ], [
+      MODEL.toString(),
+      LEASE.leaseId,
+      [{ name: "vpc", version: 6 }],
     ]]);
   } finally {
     lifetime.abort();

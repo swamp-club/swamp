@@ -28,6 +28,10 @@ export type SearchKind = "behavior" | "workflow";
 /** Structured only: each surface words a warning for its own remedy. */
 export type SearchScopeWarning =
   | {
+    readonly code: "undeclared_lifecycle_state";
+    readonly state: string;
+  }
+  | {
     readonly code: "contradictory_workspace_filters";
     readonly workspaces: readonly string[];
   }
@@ -181,6 +185,10 @@ export function namedWorkspaceSkipWarnings(
 }
 
 const SearchScopeWarningSchema = z.discriminatedUnion("code", [
+  z.object({
+    code: z.literal("undeclared_lifecycle_state"),
+    state: z.string(),
+  }),
   z.object({
     code: z.literal("contradictory_workspace_filters"),
     workspaces: z.array(z.string()),

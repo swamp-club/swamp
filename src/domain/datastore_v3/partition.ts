@@ -53,9 +53,9 @@ export type CommitRejection =
    */
   | "version-live"
   /**
-   * a data-version op names a version its name recorded and then removed, with
-   * no data.append put for it in the commit: a version number never names
-   * different content
+   * a data-version op names a version a versioned data.delete or data.gc
+   * tombstone removed, recorded or not, with no data.append put for it in the
+   * commit: a commit staged before a removal never brings the version back
    */
   | "version-reused"
   /**
@@ -559,14 +559,10 @@ export class Partition {
             (intent.kind === "data.delete" || intent.kind === "data.gc") &&
             intent.version !== undefined
           ) {
-            // A name never written has no versions to remove; leave it out
-            // rather than list it with no versions.
-            if (names.has(intent.name) || this.#names.has(intent.name)) {
-              const entry = dataName(intent.name);
-              if (entry.live.delete(intent.version)) {
-                entry.removed = entry.removed.add(intent.version);
-              }
-            }
+            const entry = dataName(intent.name);
+            entry.live.delete(intent.version);
+            entry.removed = entry.removed.add(intent.version);
+            entry.highWater = Math.max(entry.highWater, intent.version);
           }
           break;
         }
@@ -587,6 +583,7 @@ export class Partition {
             throw new CommitRejectedError(
               "version-reused",
               `Data ${name} version ${version} was removed; it is never recorded again`,
+              op.key,
             );
           }
           entry.removed = entry.removed.delete(version);

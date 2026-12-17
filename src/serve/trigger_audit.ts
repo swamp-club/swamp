@@ -401,12 +401,20 @@ export type LifecycleTriggerAuditEvent =
     readonly event: string;
     readonly reason: TriggerSkipReason;
     readonly message?: string;
+  }
+  | {
+    /** record versions a look dropped past its cap, never offered */
+    readonly kind: "versions_skipped";
+    readonly behaviorName: string;
+    readonly from: number;
+    readonly to: number;
+    readonly count: number;
   };
 
-// stale, wrong_state, claimed and paused lose nothing; every other skip is a
-// firing that did not happen
+// stale, wrong_state, requires_not_met, claimed and paused lose nothing; every
+// other skip is a firing that did not happen
 const TRIGGER_SKIPS_THAT_LOSE_NOTHING: ReadonlySet<TriggerSkipReason> = new Set(
-  ["stale", "wrong_state", "claimed", "paused"],
+  ["stale", "wrong_state", "requires_not_met", "claimed", "paused"],
 );
 
 /** a trigger firing or skip, on the behavior, as the lifecycle trigger service */
@@ -430,6 +438,18 @@ export function auditLifecycleTriggerEvent(
         runId: event.runId,
         errorCode: event.errorCode,
       },
+    });
+    return;
+  }
+  if (event.kind === "versions_skipped") {
+    emitTriggerAuditEvent(ctx, {
+      principal: LIFECYCLE_TRIGGER_PRINCIPAL,
+      action: "behavior.lifecycle.trigger.versions_skipped",
+      outcome: "failure",
+      resourceKind: "model",
+      workflowName: event.behaviorName,
+      sourceIp: LOCAL_SOURCE_IP,
+      detail: { from: event.from, to: event.to, count: event.count },
     });
     return;
   }

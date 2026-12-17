@@ -583,8 +583,10 @@ export async function runStart(
       );
       const end = await Promise.race([server.ended, interruptedPromise]);
       try {
-        if (end === "interrupted" || end.kind === "paused") {
+        if (end === "interrupted") {
           renderer.paused(fixed !== null);
+        } else if (end.kind === "paused") {
+          renderer.paused(fixed !== null, end.idleMs);
         } else {
           renderer.launchedEnd(end.displayName);
         }
@@ -621,7 +623,10 @@ export const startCommand = new Command()
       "You can also open the workspace dashboard and switch between registered\n" +
       "workspaces there.\n" +
       "With --json it only reports your workspaces and agents; it starts\n" +
-      "nothing and changes nothing.",
+      "nothing and changes nothing.\n" +
+      "It stops after 10 minutes with no page open, and every run prints a new\n" +
+      "link, so it is not meant to run under a service manager: to keep\n" +
+      "workspaces up, use `swamp serve host`; for one repo, `swamp dashboard`.",
   )
   .example("Start", "swamp start")
   .example("Go straight to a workspace", "swamp start --workspace misty-heron")

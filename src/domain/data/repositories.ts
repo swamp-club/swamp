@@ -167,12 +167,32 @@ export interface FindVersionsCreatedBeforeOptions {
   excludeTypes?: readonly string[];
 }
 
+export interface BehaviorRef {
+  modelType: string;
+  modelId: string;
+}
+
+/**
+ * false leaves a behavior's data for a later pass: a writer may be changing it,
+ * and a latest marker rewritten under it would move backwards
+ */
+export type BehaviorDataGuard = (
+  modelType: string,
+  modelId: string,
+) => Promise<boolean>;
+
 export interface DeclaredGarbageBatchOptions {
   /** versions removed per call, and names examined, at most */
   limit: number;
   cursor?: string;
   /** the clock a duration limit is judged by */
   now: number;
+  mayChange?: BehaviorDataGuard;
+  /**
+   * whether the guard was asked to lock the behavior before the batch; a
+   * refusal it was never offered ends the batch rather than counting as busy
+   */
+  offered?: (modelType: string, modelId: string) => boolean;
 }
 
 export interface DeclaredGarbageBatchResult {
@@ -181,6 +201,8 @@ export interface DeclaredGarbageBatchResult {
   /** names that lost versions, so a pass can count each name once */
   touched: string[];
   failed: number;
+  /** names left for a later pass because their behavior was busy */
+  busy?: number;
   /** versions past their limit kept because a surviving log still shows them */
   versionsPinned?: number;
   /** absent once every name has been examined */
@@ -554,6 +576,14 @@ export interface UnifiedDataRepository {
   collectDeclaredGarbageBatch?(
     options: DeclaredGarbageBatchOptions,
   ): Promise<DeclaredGarbageBatchResult>;
+
+  /**
+   * read-only: the behaviors of the names the next declared-limit batch from
+   * cursor examines, at most limit names
+   */
+  declaredGarbageCandidates?(
+    options: { limit: number; cursor?: string },
+  ): Promise<BehaviorRef[]>;
 
   /**
    * a version written but not yet promoted or rolled back; deleting the name

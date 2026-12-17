@@ -44,6 +44,10 @@ import type {
 } from "../../domain/serve/host_record.ts";
 import { takeHostStopRequest } from "../../infrastructure/persistence/host_stop_request_file.ts";
 import {
+  removeHostLaunchEnv,
+  writeHostLaunchEnv,
+} from "./host_launch_env_file.ts";
+import {
   beginHostRecord,
   type HostRecordWriter,
 } from "./host_record_writer.ts";
@@ -145,6 +149,8 @@ export interface ServeHostOptions {
   readonly pinnedDirs?: PinnedSwampDirs;
   /** foreground when absent */
   readonly startedBy?: HostStartedBy;
+  /** the environment the process was started with, kept for an update to restart a detached host with */
+  readonly launchEnv?: Readonly<Record<string, string>>;
   /** for tests: the wait between tries of .host-lock; a timer when absent */
   readonly lockRetry?: Pick<HostStateLockOptions, "sleep">;
 }
@@ -233,7 +239,26 @@ export async function startServeHost(
   const startup: { owners: OwnerCheck | null } = { owners: null };
   try {
     // an earlier host's request; stop writes one only once this host's record exists
-    if (options.serveViaHost) await takeHostStopRequest(config.stateDir);
+    if (options.serveViaHost) {
+      await takeHostStopRequest(config.stateDir);
+      // tied to the host that holds the lock, never to a launcher that lost the race
+      try {
+        if (
+          options.startedBy === "detached" && options.launchEnv !== undefined
+        ) {
+          await writeHostLaunchEnv(config.stateDir, options.launchEnv);
+        } else {
+          await removeHostLaunchEnv(config.stateDir);
+        }
+      } catch (error) {
+        // only an update's restart reads it, and without it that restart leaves the host running
+        logger
+          .warn`The environment this host was launched with was not kept, so an update will not restart it: ${
+          error instanceof Error ? error.message : String(error)
+        }`;
+        await removeHostLaunchEnv(config.stateDir).catch(() => {});
+      }
+    }
     // before anything slow, so a held lock without a record means a host that keeps none
     const record = options.serveViaHost
       ? await beginHostRecord({
@@ -390,6 +415,8 @@ async function startLocked(
         hostWorkspaces: {
           dir: config.stateDir,
           address: config.address,
+          // hostRootOnly is the host's one reading of the gate, which the root cannot read
+          ...(config.hostRootOnly ? { console: true as const } : {}),
         },
       }
       // the root answers at the host's address
@@ -429,6 +456,7 @@ async function startLocked(
   const { promise: stopRequested, resolve: requestStop } = Promise
     .withResolvers<HostStopReason>();
   let stopAsked = false;
+  let stopTaken = false;
   // a rescan that finds a stop request, or follows one, starts no child
   const stopRequestTaken = async (): Promise<boolean> => {
     if (stopAsked) return true;
@@ -444,10 +472,23 @@ async function startLocked(
     if (reason === null) return false;
     logger.info("A stop request asks the host to {reason}", { reason });
     stopAsked = true;
+    if (reason === "stop") stopTaken = true;
     requestStop(reason);
     return true;
   };
   const stack: HostStack = {
+    // read as a restart's drain ends, since the host takes no request once it has taken one
+    stopAskedSince: async () => {
+      if (stopTaken) return true;
+      try {
+        return await takeHostStopRequest(config.stateDir) === "stop";
+      } catch (error) {
+        logger.error("Reading the host's stop request failed: {error}", {
+          error,
+        });
+        return false;
+      }
+    },
     lock,
     record,
     watcher: null,
@@ -540,6 +581,8 @@ async function startLocked(
 }
 
 interface HostStack {
+  /** whether a stop was asked of this host, which a restart then gives way to */
+  readonly stopAskedSince: () => Promise<boolean>;
   readonly lock: HostStateLock;
   readonly record: HostRecordWriter | null;
   watcher: WorkspaceWatcher | null;
@@ -572,7 +615,11 @@ async function stopAll(
     await stack.server.shutdown();
   } finally {
     try {
-      if (listened && recorded !== null) await record?.stopped(recorded);
+      // a stop asked during a restart's drain wins, so no restarter starts a host someone stopped
+      const final = recorded === "restart" && await stack.stopAskedSince()
+        ? "stop"
+        : recorded;
+      if (listened && final !== null) await record?.stopped(final);
     } finally {
       stack.lock.release();
     }

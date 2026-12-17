@@ -4006,6 +4006,39 @@ Deno.test("validateServerRequest: model.search accepts a 1024-char query and no 
   }
 });
 
+Deno.test("validateServerRequest: audit.query accepts a set of 1 to 32 actions", () => {
+  for (const actions of [["workspace.suspend"], Array(32).fill("a")]) {
+    assertEquals(
+      typeof validateServerRequest({
+        type: "audit.query",
+        id: "req-1",
+        payload: { actions },
+      }),
+      "object",
+    );
+  }
+});
+
+Deno.test("validateServerRequest: audit.query refuses an empty, oversized or overlong set of actions", () => {
+  for (
+    const actions of [
+      [],
+      Array(33).fill("workspace.suspend"),
+      ["a".repeat(129)],
+      [""],
+      "workspace.suspend",
+    ]
+  ) {
+    const result = validateServerRequest({
+      type: "audit.query",
+      id: "req-1",
+      payload: { actions },
+    });
+    assertEquals(typeof result, "string", JSON.stringify(actions));
+    assertStringIncludes(result as string, "actions");
+  }
+});
+
 Deno.test("handleMessage answers an over-length model.search query with invalid_request", () => {
   const mock = createMockSocket();
   const active = new Map<string, AbortController>();
@@ -6393,4 +6426,20 @@ Deno.test("handleMessage: a refused audit.query is audited as a failure", async 
   );
   assertEquals(responses.length, 1);
   assertEquals(responses[0].outcome, "failure");
+});
+
+Deno.test("validateServerRequest: model.get takes withLifecycleGraph as a boolean", () => {
+  const request = (withLifecycleGraph: unknown) => ({
+    type: "model.get",
+    id: "req-1",
+    payload: { modelIdOrName: "my-model", withLifecycleGraph },
+  });
+  const accepted = validateServerRequest(request(true));
+  assertEquals(typeof accepted, "object");
+  assertEquals(
+    (accepted as { payload: { withLifecycleGraph?: boolean } }).payload
+      .withLifecycleGraph,
+    true,
+  );
+  assertEquals(typeof validateServerRequest(request("yes")), "string");
 });

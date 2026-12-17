@@ -34,6 +34,10 @@ export function searchScopeWarningText(
   place: SearchPlace = "local",
 ): string {
   switch (warning.code) {
+    case "undeclared_lifecycle_state":
+      return `No lifecycle in ${
+        place === "server" ? "the server's repo" : "this repo"
+      } declares the state "${warning.state}", so no behavior can be in it`;
     case "contradictory_workspace_filters":
       return `${
         warning.workspaces.map((w) => `workspace:${w}`).join(" and ")

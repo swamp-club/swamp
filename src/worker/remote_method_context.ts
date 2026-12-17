@@ -43,6 +43,10 @@ import {
   modelIdentityPredicate,
 } from "../domain/data/data_access_service.ts";
 import type { DataRecord } from "../domain/data/data_record.ts";
+import {
+  type FindResourceQuery,
+  findResources,
+} from "../domain/data/resource_lookup.ts";
 import type { DefinitionRepository } from "../domain/definitions/repositories.ts";
 import type { OutputRepository } from "../domain/models/repositories.ts";
 import type { DataQueryService } from "../domain/data/data_query_service.ts";
@@ -54,6 +58,10 @@ import {
   STAMP_CONTENT_REF,
 } from "../domain/models/data_writer.ts";
 import { wrapLoggerWithOutput } from "../domain/models/in_process_executor.ts";
+import {
+  logSpecCollisionWarning,
+  specCollisionsForPredicate,
+} from "../domain/data/spec_collision.ts";
 import { SecretRedactor } from "../domain/secrets/mod.ts";
 import { VaultSecretBag } from "../domain/vaults/vault_secret_bag.ts";
 import { createExtensionCelEnvironment } from "../infrastructure/cel/cel_evaluator.ts";
@@ -695,13 +703,6 @@ export function createRemoteMethodContext(
   const outputRepository = createRemoteOutputRepository(options);
   const writers = createRemoteWriters(options);
 
-  // query replies can outgrow a control frame, so they come over the data plane
-  const queryData = (predicate: string, select?: string) =>
-    options.client.queryData({
-      predicate,
-      options: select !== undefined ? { select } : undefined,
-    }, signal);
-
   const dataQueryService = {
     query: (
       predicate: string,
@@ -722,6 +723,21 @@ export function createRemoteMethodContext(
           : event,
       )
     : undefined;
+  const methodLogger = wrapLoggerWithOutput(logger, onEvent);
+
+  // query replies can outgrow a control frame, so they come over the data
+  // plane; serve refuses a worker's select, so the reply is whole records
+  const queryData = async (predicate: string, select?: string) => {
+    const records = await options.client.queryData({
+      predicate,
+      options: select !== undefined ? { select } : undefined,
+    }, signal);
+    logSpecCollisionWarning(
+      methodLogger,
+      specCollisionsForPredicate(predicate, records),
+    );
+    return records;
+  };
 
   // each vault read claims the record that supplied its reference so serve can
   // authorize it independently
@@ -794,6 +810,17 @@ export function createRemoteMethodContext(
     return mergeModelData(byName, byIdentity);
   };
 
+  const findResource = (query: FindResourceQuery) =>
+    findResources(query, {
+      query: async (predicate) =>
+        await options.client.queryData({
+          predicate,
+          options: { loadAttributes: true },
+        }, signal) as DataRecord[],
+      callerModelType: modelType,
+      callerResources: options.resourceSpecs,
+    });
+
   const extensionFilesDir = options.extensionFilesDir;
   const context: MethodContext = {
     signal,
@@ -809,7 +836,7 @@ export function createRemoteMethodContext(
       ? {}
       : { lifecycle: { state: execution.lifecycleState } }),
     traceHeaders: execution.traceHeaders,
-    logger: wrapLoggerWithOutput(logger, onEvent),
+    logger: methodLogger,
     dataRepository,
     definitionRepository,
     outputRepository,
@@ -828,6 +855,7 @@ export function createRemoteMethodContext(
     deleteResource,
     readModelData,
     queryData,
+    findResource,
     createFileWriter: writers.createFileWriter,
     onEvent,
     extensionFile: (relPath: string) => {

@@ -17,24 +17,21 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
-import {
-  productionSourceFiles,
-  repoRelative,
-  SRC_DIR,
-} from "./arch_fitness_helpers.ts";
-import { STATE_SEARCH_GATE_VARIABLE } from "../src/domain/models/state_search_gate.ts";
+import { isDevBuild } from "./update_service.ts";
 
-Deno.test("state search gate: the gate module is the only source file that names the variable", async () => {
-  const naming: string[] = [];
-  for await (const file of productionSourceFiles(SRC_DIR)) {
-    if (
-      (await Deno.readTextFile(file)).includes(
-        STATE_SEARCH_GATE_VARIABLE,
-      )
-    ) {
-      naming.push(repoRelative(file));
-    }
+const CALVER = /^(\d{8})\.(\d{6})\.(\d+)-sha\./;
+
+/** by date, time and patch as numbers; a dev build, a version that is not CalVer, or two builds of one patch are never ordered */
+export function isNewerCalVer(candidate: string, than: string): boolean {
+  const parts = (version: string) => {
+    const match = isDevBuild(version) ? null : CALVER.exec(version);
+    return match === null ? null : match.slice(1).map(Number);
+  };
+  const a = parts(candidate);
+  const b = parts(than);
+  if (a === null || b === null) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
   }
-  assertEquals(naming, ["src/domain/models/state_search_gate.ts"]);
-});
+  return false;
+}

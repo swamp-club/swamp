@@ -107,6 +107,9 @@ export function isDefaultDatastoreDirectories(
 /** where waiters for a per-behavior lock queue on a v3 filesystem datastore */
 export const LOCK_QUEUES_DIR = "lock-queues";
 
+/** the repository's own copies of v2 versions doctor set aside, never synced */
+export const SALVAGED_V2_DATA_DIR = "salvaged-v2-data";
+
 /**
  * a v3 checkout materialises a namespace at .swamp/<namespace>/, so a namespace
  * may take none of these names; kept in the domain so namespace rules need no
@@ -128,6 +131,7 @@ export const SWAMP_OWNED_DIR_NAMES: readonly string[] = [
     "cache",
     "start",
     "pre-v3-records",
+    SALVAGED_V2_DATA_DIR,
     // the migration's run records and the v2 records it set aside
     "migrate-v3",
     // A file: a pending managedConfig lockfile publish.

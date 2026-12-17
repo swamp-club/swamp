@@ -27,6 +27,7 @@ import {
 } from "../../domain/models/lifecycle.ts";
 import type { SwampError } from "../../libswamp/errors.ts";
 import type { Renderer } from "../renderer.ts";
+import { formatLifecycleGraph } from "./type_describe.ts";
 import type { OutputMode } from "../output/output.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { UserError } from "../../domain/errors.ts";
@@ -267,6 +268,16 @@ class LogModelGetRenderer implements Renderer<ModelGetEvent> {
         ) {
           lines.push(line);
         }
+        if (data.lifecycle?.graph !== undefined) {
+          for (
+            const line of formatLifecycleGraph(
+              data.lifecycle.graph,
+              "Lifecycle graph:",
+            )
+          ) {
+            lines.push(line);
+          }
+        }
 
         writeOutput(lines.join("\n"));
       },
@@ -315,7 +326,23 @@ function formatLifecycle(view: LifecycleView, type: string): string[] {
     const to = allowed.to.length === 0
       ? dim("(keeps the state)")
       : dim(`\u2192 ${allowed.to.map(esc).join(", ")}`);
-    lines.push(`    ${bold(esc(allowed.method))} ${to}`);
+    const condition = allowed.requires
+      ? ` ${dim("(if its condition holds)")}`
+      : "";
+    lines.push(`    ${bold(esc(allowed.method))} ${to}${condition}`);
+  }
+  if (view.limits !== undefined) {
+    lines.push(`  ${cyan("Limits:")}`);
+    for (const limit of view.limits) {
+      const reset = limit.resetOn === undefined
+        ? ""
+        : dim(`, reset on ${limit.resetOn.map(esc).join(", ")}`);
+      lines.push(
+        `    ${bold(esc(limit.method))} ${
+          dim(`${limit.used} of ${limit.times}, then \u2192`)
+        } ${esc(limit.then)}${reset}`,
+      );
+    }
   }
   if (view.timers !== undefined) {
     lines.push(`  ${cyan("Timers:")} ${dim("(only swamp serve fires them)")}`);

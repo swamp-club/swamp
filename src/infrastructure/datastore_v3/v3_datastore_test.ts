@@ -32,6 +32,7 @@ import {
   hasV3Commits,
   setV3DatastoreFaultsForTesting,
   type V3Datastore,
+  versionsGoneFromCheckout,
 } from "./v3_datastore.ts";
 import {
   assert,
@@ -2927,5 +2928,18 @@ Deno.test("hasV3Commits: a new v3 datastore has none, and one holding a content 
     assertEquals(await hasV3Commits(datastorePath), false);
     await Deno.writeTextFile(join(datastorePath, "_blobs", "chunk"), "x");
     assertEquals(await hasV3Commits(datastorePath), true);
+  });
+});
+
+Deno.test("versionsGoneFromCheckout: keeps only the versions whose raw this checkout no longer holds (swamp-club#5940)", async () => {
+  await withTempDir(async (root) => {
+    const held = "data/command/shell/m1/result/2";
+    const removed = "data/command/shell/m1/result/3";
+    await Deno.mkdir(join(root, held), { recursive: true });
+    await Deno.writeTextFile(join(root, held, "raw"), "ours");
+    assertEquals(
+      await versionsGoneFromCheckout(root, [held, removed]),
+      new Set([removed]),
+    );
   });
 });

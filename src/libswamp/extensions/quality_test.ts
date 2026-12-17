@@ -264,6 +264,77 @@ async function withQualityFixture(
   }
 }
 
+Deno.test("extensionQuality: a minSwampVersion too low for the lifecycle fields used is a gate failure, and a missing one is reported as filled", async () => {
+  await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
+    const pushPrepareOverrides = {
+      bundleEntryPoint: () =>
+        Promise.resolve("export const model = { lifecycle: {} };\n"),
+      runningSwampVersion: "20261218.101500.0-sha.abcdef12",
+      lifecycleFieldReleases: { "transition.limit": "20261220.000000.0" },
+      lifecycleFieldsOf: (bundles: ReadonlyMap<string, string>) =>
+        Promise.resolve(
+          new Map([...bundles.keys()].map((entry) => [entry, [
+            "transition.limit",
+          ]])),
+        ),
+    };
+    const tooLow = completedData(
+      await collect(extensionQuality(
+        ctx,
+        makeQualityDeps(cacheRoot, { pushPrepareOverrides }),
+        makeQualityInput(
+          repoDir,
+          makeManifest({ minSwampVersion: "20261211.120000.0" }),
+        ),
+      )),
+    );
+    assertEquals(tooLow.gateFailures.map((f) => f.gate), [
+      "lifecycle-min-swamp-version",
+    ]);
+    assertStringIncludes(tooLow.gateFailures[0].message, "transition.limit");
+
+    const filled = completedData(
+      await collect(extensionQuality(
+        ctx,
+        makeQualityDeps(cacheRoot, { pushPrepareOverrides }),
+        makeQualityInput(repoDir, makeManifest()),
+      )),
+    );
+    assertEquals(filled.gateFailures, []);
+    assertEquals(filled.minSwampVersionFilled, {
+      version: "20261220.000000.0",
+      field: "transition.limit",
+    });
+  });
+});
+
+Deno.test("extensionQuality: a cache entry from before the guard's record is written again with one", async () => {
+  await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
+    const manifest = makeManifest();
+    const input = makeQualityInput(repoDir, manifest);
+    const deps = makeQualityDeps(cacheRoot);
+    await collect(extensionQuality(ctx, deps, input));
+    const hash = await computePackageCacheHash(input.hashInput);
+    const first = await deps.cache.get(hash);
+    assertEquals(first?.metadata.minSwampVersionGuard, { filled: null });
+
+    await deps.cache.put(hash, first!.archiveBytes, {
+      extensionName: first!.metadata.extensionName,
+      extensionVersion: first!.metadata.extensionVersion,
+      rubricVersion: first!.metadata.rubricVersion,
+    });
+    assertEquals(
+      (await deps.cache.get(hash))?.metadata.minSwampVersionGuard,
+      undefined,
+    );
+    await collect(extensionQuality(ctx, deps, input));
+    assertEquals(
+      (await deps.cache.get(hash))?.metadata.minSwampVersionGuard,
+      { filled: null },
+    );
+  });
+});
+
 Deno.test("extensionQuality: fresh run yields packaging → scoring → completed with the full score envelope", async () => {
   await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
     const manifest = makeManifest({ license: "MIT" });
@@ -1886,5 +1957,102 @@ Deno.test("extensionQuality: documentation over the size cap is unchecked, fails
     assertEquals(warnings.length, 1);
     assertStringIncludes(warnings[0].message, "files/CHANGELOG.md");
     assertEquals(secretDocsFactor(data)?.status, "missing");
+  });
+});
+
+const UNSCOPED_QUERY_SOURCE = [
+  "export async function run(context: {",
+  "  queryData(p: string): Promise<unknown[]>;",
+  "}, id: string): Promise<unknown[]> {",
+  "  return await context.queryData(",
+  '    `modelType == "@testuser/t" && name == "${id}"`,',
+  "  );",
+  "}",
+  "",
+].join("\n");
+
+function dataQueryWarnings(data: ReturnType<typeof completedData>) {
+  return data.findings.reviewRulesResult.warnings.filter((w) =>
+    w.ruleId === "unscoped-data-query"
+  );
+}
+
+Deno.test("extensionQuality: source with no unscoped data query does not warn", async () => {
+  await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
+    const input = makeQualityInput(repoDir, makeManifest());
+    const data = completedData(
+      await collect(extensionQuality(ctx, makeQualityDeps(cacheRoot), input)),
+    );
+    assertEquals(dataQueryWarnings(data), []);
+  });
+});
+
+async function qualityOf(source: string) {
+  let data: ReturnType<typeof completedData> | undefined;
+  let repo = "";
+  await withQualityFixture(source, async (repoDir, cacheRoot) => {
+    const input = makeQualityInput(repoDir, makeManifest());
+    data = completedData(
+      await collect(extensionQuality(ctx, makeQualityDeps(cacheRoot), input)),
+    );
+    repo = repoDir;
+  });
+  return { data: data!, repoDir: repo };
+}
+
+Deno.test("extensionQuality: an unscoped queryData predicate warns at its call without blocking or moving the score", async () => {
+  const { data, repoDir } = await qualityOf(UNSCOPED_QUERY_SOURCE);
+  const warnings = dataQueryWarnings(data);
+  assertEquals(warnings.map((w) => [w.file, w.line, w.dimension]), [
+    [join(repoDir, "models", "echo.ts"), 4, "Data access"],
+  ]);
+  assertStringIncludes(warnings[0].message, "specName");
+  assertEquals(data.gateFailures, []);
+
+  const scoped = await qualityOf(
+    UNSCOPED_QUERY_SOURCE.replace('}"`,', '}" && specName == "run"`,'),
+  );
+  assertEquals(dataQueryWarnings(scoped.data), []);
+  assertEquals(scoped.data.score, data.score);
+});
+
+Deno.test("extensionQuality: an accepting comment above the call silences the warning", async () => {
+  const accepted = UNSCOPED_QUERY_SOURCE.replace(
+    "  return await context.queryData(",
+    "  // swamp-quality-ignore unscoped-data-query: reads every spec on purpose\n" +
+      "  return await context.queryData(",
+  );
+  await withQualityFixture(accepted, async (repoDir, cacheRoot) => {
+    const input = makeQualityInput(repoDir, makeManifest());
+    const data = completedData(
+      await collect(extensionQuality(ctx, makeQualityDeps(cacheRoot), input)),
+    );
+    assertEquals(dataQueryWarnings(data), []);
+    assertEquals(
+      data.findings.acceptances.accepted.map((a) => [a.ruleId, a.line]),
+      [["unscoped-data-query", 5]],
+    );
+  });
+});
+
+Deno.test("extensionQuality: source over the size cap is reported unchecked", async () => {
+  await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
+    const big = join(repoDir, "big.ts");
+    await Deno.writeTextFile(
+      big,
+      "export const big = 1;\n" + "// x\n".repeat(300_000),
+    );
+    const manifest = makeManifest({ additionalFiles: ["big.ts"] });
+    const input = makeQualityInput(repoDir, manifest, {
+      prepareInput: { additionalFilePaths: [big] },
+      hashInput: { additionalFilePaths: [big] },
+    });
+    const data = completedData(
+      await collect(extensionQuality(ctx, makeQualityDeps(cacheRoot), input)),
+    );
+    const warnings = dataQueryWarnings(data);
+    assertEquals(warnings.length, 1);
+    assertEquals(warnings[0].file, "(extension)");
+    assertStringIncludes(warnings[0].message, "files/big.ts");
   });
 });

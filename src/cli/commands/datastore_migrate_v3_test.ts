@@ -476,6 +476,19 @@ Deno.test("datastore migrate-v3: finish refuses a run that switched no bucket da
     Error,
     "for an extension datastore",
   );
+  await assertRejects(
+    () =>
+      migrateV3([
+        "cutover",
+        "--target",
+        target,
+        "--timeout",
+        "900",
+        ...common,
+      ]),
+    Error,
+    "--timeout is for a bucket or extension datastore",
+  );
 });
 
 Deno.test("datastore migrate-v3: a filesystem datastore whose directories list is a default setup wrote rehearses, and a custom list still refuses", async () => {

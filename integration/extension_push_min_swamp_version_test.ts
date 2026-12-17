@@ -31,13 +31,76 @@ import {
 } from "../src/libswamp/extensions/push.ts";
 import { kindDirectorySourcePlan } from "../src/libswamp/extensions/push_test_helpers.ts";
 import { emptyArchiveIndex } from "../src/libswamp/extensions/extension_tree_index_test_helpers.ts";
+import { readBundleLifecycleFields } from "../src/libswamp/extensions/bundle_lifecycle_fields.ts";
 
 const MINIMUM = "20261211.120000.0";
 
-for (const declared of [MINIMUM, undefined]) {
-  const what = declared
-    ? "a declared minSwampVersion travels in the archive manifest and the push metadata"
-    : "without minSwampVersion the archive manifest and the push metadata carry none";
+const LIMIT_RELEASE = "20261220.000000.0";
+const LIFECYCLE_MODEL =
+  `export const model = { type: "@public-collective/limited", ` +
+  `version: "2026.12.17.1", methods: { go: { description: "Go", arguments: ` +
+  `{ _def: {}, parse: () => ({}), safeParse: () => ({ success: true, ` +
+  `data: {} }) }, execute: () => Promise.resolve({}) } }, lifecycle: { ` +
+  `states: ["a", "b", "c"], transitions: { go: { from: ["a"], to: "b", ` +
+  `limit: { times: 3, then: "c" } }, back: { from: ["b", "c"], to: "a" } } } };\n`;
+
+const EXISTING_LIFECYCLE_MODEL =
+  `export const model = { type: "@public-collective/change", ` +
+  `version: "2026.12.17.1", methods: { submit: { description: "Submit", ` +
+  `arguments: { _def: {}, parse: () => ({}), safeParse: () => ({ success: ` +
+  `true, data: {} }) }, execute: () => Promise.resolve({}) } }, lifecycle: ` +
+  `{ states: ["draft", "review"], final: ["review"], transitions: { ` +
+  `submit: { from: ["draft"], to: "review" } }, timers: [{ in: "draft", ` +
+  `after: "72h", run: "submit" }] } };\n`;
+
+const RELEASE_BUILD = "20261218.101500.0-sha.abcdef12";
+
+const CASES: Array<{
+  what: string;
+  declared: string | undefined;
+  expected: string | undefined;
+  /** the bundle push loads, with the field table it reads */
+  lifecycle?: { bundle: string; releases?: Record<string, string> };
+}> = [
+  {
+    what:
+      "a declared minSwampVersion travels in the archive manifest and the push metadata",
+    declared: MINIMUM,
+    expected: MINIMUM,
+  },
+  {
+    what:
+      "without minSwampVersion the archive manifest and the push metadata carry none",
+    declared: undefined,
+    expected: undefined,
+  },
+  {
+    what:
+      "a minSwampVersion push fills in from a loaded model's lifecycle fields reaches the archive manifest and the push metadata alike",
+    declared: undefined,
+    expected: LIMIT_RELEASE,
+    lifecycle: {
+      bundle: LIFECYCLE_MODEL,
+      releases: { "transition.limit": LIMIT_RELEASE },
+    },
+  },
+  {
+    what:
+      "an existing lifecycle extension, loaded against the real field table, pushes with no minSwampVersion added",
+    declared: undefined,
+    expected: undefined,
+    lifecycle: { bundle: EXISTING_LIFECYCLE_MODEL },
+  },
+  {
+    what:
+      "against the real field table, a model using limit gets the running release as its minSwampVersion",
+    declared: undefined,
+    expected: "20261218.101500.0",
+    lifecycle: { bundle: LIFECYCLE_MODEL },
+  },
+];
+
+for (const { what, declared, expected, lifecycle } of CASES) {
   Deno.test(`extension push: ${what}`, async () => {
     const root = await Deno.makeTempDir();
     const requests: Array<{ path: string; body: Record<string, unknown> }> = [];
@@ -145,7 +208,19 @@ for (const declared of [MINIMUM, undefined]) {
         checkReviewRules: () =>
           Promise.resolve({ errors: [], warnings: [], passed: true }),
         indexArchive: emptyArchiveIndex,
-        bundleEntryPoint: () => Promise.resolve("export const model = {};\n"),
+        bundleEntryPoint: () =>
+          Promise.resolve(
+            lifecycle?.bundle ?? "export const model = {};\n",
+          ),
+        ...(lifecycle
+          ? {
+            ...(lifecycle.releases
+              ? { lifecycleFieldReleases: lifecycle.releases }
+              : {}),
+            lifecycleFieldsOf: readBundleLifecycleFields,
+            runningSwampVersion: RELEASE_BUILD,
+          }
+          : {}),
         ensureDenoPath: () => Promise.resolve("unused-deno"),
         getDenoEnv: () => ({}),
         findPublishedVersion: () => Promise.resolve(null),
@@ -161,7 +236,7 @@ for (const declared of [MINIMUM, undefined]) {
       const archived = parseExtensionManifest(
         await Deno.readTextFile(join(extracted, "extension", "manifest.yaml")),
       );
-      assertEquals(archived.minSwampVersion, declared);
+      assertEquals(archived.minSwampVersion, expected);
 
       const serverUrl = `http://localhost:${server.addr.port}`;
       const client = new ExtensionApiClient(serverUrl);
@@ -186,8 +261,8 @@ for (const declared of [MINIMUM, undefined]) {
         "/api/v1/extensions/confirm",
       ]);
       for (const request of requests) {
-        assertEquals(request.body.minSwampVersion, declared);
-        assertEquals("minSwampVersion" in request.body, declared !== undefined);
+        assertEquals(request.body.minSwampVersion, expected);
+        assertEquals("minSwampVersion" in request.body, expected !== undefined);
       }
     } finally {
       await server.shutdown();

@@ -304,7 +304,10 @@ export on, a child exports its records itself and the host does not export them
 again. The root alone is also given
 the state folder and the host's address, as the hidden
 `--host-workspaces-dir` and `--host-address`, which make it the serve that
-takes the [lifecycle requests](#lifecycle). A workspace is also given the
+takes the [lifecycle requests](#lifecycle). A host started with
+`SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1` also gives its root the hidden
+`--host-console`, which makes its page the [host console](./host-console.md).
+A workspace is also given the
 root's address, as the hidden `--root-address`, which [Sign-in](#sign-in) uses;
 a host with no root gives none. When the host's listener is plain HTTP, the
 workspace is given that too, as the hidden `--root-listener`. The child inherits
@@ -976,11 +979,12 @@ delete refuses it and only the root's admins may suspend or resume it.
 | Request             | Does                                                                                           | Needs on the root                |
 | ------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------- |
 | `workspace.create`  | Makes the folder in the workspace location, sets up the repo, writes its `serve.yaml` with the caller as its first admin | `write` on `workspace:<name>`    |
-| `workspace.list`    | Names, addresses and states                                                                    | any authenticated principal      |
-| `workspace.get`     | One workspace: state, restarts, and why it is not ready, described by state                    | `read` on `workspace:<name>`     |
+| `workspace.list`    | Names, addresses and states. A console root also sends, on each, `allowed`: whether this caller may suspend, resume or delete it ([host console](./host-console.md#actions)) | any authenticated principal      |
+| `workspace.get`     | One workspace: state, restarts, and why it is not ready, described by state. A console root also sends `start`, `heldBy` and `changedAt` ([host console](./host-console.md#the-workspace-table)), and `creator` for one a request created, with `creatorName` beside it ([details panel](./host-console.md#the-details-panel)) | `read` on `workspace:<name>`     |
 | `workspace.suspend` | Stops its serve and keeps everything; `resume` starts it again                                 | `admin` on `workspace:<name>`    |
 | `workspace.delete`  | Stops its serve and removes its folder and its registry entry; refuses the operator's own      | `admin` on `workspace:<name>`    |
 | `workspace.sign-in` | A single-use code the named workspace redeems for a token of its own (see [Sign-in](#sign-in)) | any person signed in to the root |
+| `host.get`          | The host record: address, version, how it was started, state, whether it is live and its uptime. Only a console root answers ([host console](./host-console.md#server-side-additions)) | any authenticated principal      |
 
 `workspace` is a resource kind in grants, with a pattern that is a workspace
 name, a prefix of one ending in `*`, or `*`. With no grant naming it, only the
@@ -1360,6 +1364,10 @@ or not (`packages/dashboard/src/client/host_workspace_list.ts`,
 host's root or workspace, shows the switcher disabled with its one workspace,
 named by its registered workspace name or else `default`, and a note to run
 `swamp serve host` to serve several.
+With `SWAMP_EXPERIMENTAL_SERVE_VIA_HOST=1`, the root page is the host console
+instead, and the switcher's root entry, named "All workspaces" once the root's
+`/auth/info` says `console: true`, opens it ([Host console](./host-console.md)).
+On the console the switcher shows the console's own list and reads none itself.
 
 - **Reaching the root.** A workspace page's connection goes to the workspace,
   and `workspace.list` is a host folder request, never answered on the HTTP

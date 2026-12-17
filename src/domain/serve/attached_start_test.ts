@@ -343,3 +343,178 @@ Deno.test("stopVerdict: waits for a stopped status of the suspend, and ends on a
     { kind: "done", why: "unreadable" },
   );
 });
+
+const OLD = "20261201.100000.0-sha.aaa";
+const NEW = "20261215.100000.0-sha.bbb";
+
+function hostOf(
+  liveness: "live" | "stopped" | "stale",
+  state: HostState,
+  over: {
+    version?: string;
+    stopReason?: "stop" | "restart";
+    startedBy?: "detached" | "daemon" | "foreground";
+  } = {},
+): HostRecordView {
+  return {
+    kind: "found",
+    liveness,
+    record: {
+      pid: 42,
+      version: over.version ?? OLD,
+      capabilities: [ATTACHED_START_CAPABILITY],
+      address: "http://127.0.0.1:8080",
+      startedBy: over.startedBy ?? "detached",
+      state,
+      ...(over.stopReason !== undefined ? { stopReason: over.stopReason } : {}),
+    },
+  };
+}
+
+const upgrade = { waitedEnough: false, version: NEW, upgradeIdle: true };
+
+Deno.test("hostVerdict: a host stopping for a restart is waited on, and one stopping for a stop is refused", () => {
+  assertEquals(
+    hostVerdict({
+      ...base,
+      record: hostOf("live", "stopping", { stopReason: "restart" }),
+    }),
+    { kind: "wait", why: "restarting" },
+  );
+  assertEquals(
+    hostVerdict({
+      ...base,
+      record: hostOf("live", "stopping", { stopReason: "stop" }),
+    }),
+    { kind: "refuse", why: "stopping", detail: null },
+  );
+});
+
+Deno.test("hostVerdict: a host stopped for a restart is waited on for 30 s, then read as no host", () => {
+  for (const liveness of ["stopped", "stale"] as const) {
+    const record = hostOf(
+      liveness,
+      liveness === "stopped" ? "stopped" : "stopping",
+      { stopReason: "restart" },
+    );
+    assertEquals(hostVerdict({ ...base, record }), {
+      kind: "wait",
+      why: "restarting",
+    });
+    assertEquals(
+      hostVerdict({ ...base, record, restartSeenForMs: 29_999 }),
+      { kind: "wait", why: "restarting" },
+    );
+    assertEquals(
+      hostVerdict({ ...base, record, restartSeenForMs: 30_000 }),
+      { kind: "probe-lock" },
+    );
+  }
+});
+
+Deno.test("hostVerdict: an idle, older, detached host is restarted, also when an update replaced its binary", () => {
+  for (const hostReplaced of [false, true]) {
+    assertEquals(
+      hostVerdict({
+        ...upgrade,
+        record: hostOf("live", "listening"),
+        hostReplaced,
+      }),
+      { kind: "restart", hostVersion: OLD },
+    );
+  }
+});
+
+Deno.test("hostVerdict: a host that is newer, the same age, busy, not detached, starting or not CalVer is never restarted", () => {
+  const attachTo = (otherVersion: string | null) => ({
+    kind: "attach",
+    address: "http://127.0.0.1:8080",
+    otherVersion,
+  });
+  const cases: [Partial<Parameters<typeof hostVerdict>[0]>, unknown][] = [
+    [{
+      record: hostOf("live", "listening", {
+        version: "20261231.000000.0-sha.c",
+      }),
+    }, attachTo("20261231.000000.0-sha.c")],
+    [
+      { record: hostOf("live", "listening", { version: NEW }) },
+      attachTo(null),
+    ],
+    [
+      { record: hostOf("live", "listening"), upgradeIdle: false },
+      attachTo(OLD),
+    ],
+    [
+      { record: hostOf("live", "listening"), upgradeIdle: undefined },
+      attachTo(OLD),
+    ],
+    [
+      { record: hostOf("live", "listening", { startedBy: "daemon" }) },
+      attachTo(OLD),
+    ],
+    [
+      { record: hostOf("live", "listening", { startedBy: "foreground" }) },
+      attachTo(OLD),
+    ],
+    [{ record: hostOf("live", "starting") }, {
+      kind: "wait",
+      why: "starting",
+    }],
+    [{ record: hostOf("live", "listening"), version: "dev" }, attachTo(OLD)],
+  ];
+  for (const [over, expected] of cases) {
+    assertEquals(
+      hostVerdict({ ...upgrade, ...over } as Parameters<typeof hostVerdict>[0]),
+      expected,
+    );
+  }
+});
+
+Deno.test("hostVerdict: a replaced host that cannot be restarted is still refused as replaced", () => {
+  assertEquals(
+    hostVerdict({
+      ...upgrade,
+      upgradeIdle: false,
+      record: hostOf("live", "listening"),
+      hostReplaced: true,
+    }),
+    { kind: "refuse", why: "replaced", detail: "42" },
+  );
+});
+
+Deno.test("followVerdict: once a host came back, a status written before then waits, whatever it says", () => {
+  const RESTARTED = "2026-12-01T10:00:03.000Z";
+  assertEquals(
+    followVerdict({
+      ...follow,
+      readyBefore: true,
+      freshAfter: RESTARTED,
+      status: status("ready", "2026-12-01T10:00:02.000Z"),
+    }),
+    { kind: "waiting", state: null, reason: null },
+  );
+  assertEquals(
+    followVerdict({
+      ...follow,
+      freshAfter: RESTARTED,
+      status: status("ready", AFTER),
+    }),
+    { kind: "ready" },
+  );
+});
+
+Deno.test("hostVerdict: a shell signed in with a bare key attaches to an older host instead of restarting it", () => {
+  assertEquals(
+    hostVerdict({
+      ...upgrade,
+      bareApiKey: true,
+      record: hostOf("live", "listening"),
+    }),
+    {
+      kind: "attach",
+      address: "http://127.0.0.1:8080",
+      otherVersion: OLD,
+    },
+  );
+});

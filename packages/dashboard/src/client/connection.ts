@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import {
+  LOCAL_TOKEN_HEADER,
   PAGE_WORKSPACE,
   serverPath,
   withLocalToken,
@@ -44,13 +45,16 @@ export interface AuthInfo {
   exchange?: true;
   /** a serve host's root, which answers `workspace.list` */
   hostRoot?: true;
+  /** a gated serve host's root, whose root page is the host console */
+  console?: true;
 }
 
 /** Why a workspace page has no workspace to sign in to. */
 export type WorkspaceAbsence =
   | { readonly kind: "absent" }
   | { readonly kind: "unavailable"; readonly state: string | null }
-  | { readonly kind: "refused" };
+  /** tokenOffered: the hub refused a token the page sent, not a missing one */
+  | { readonly kind: "refused"; readonly tokenOffered: boolean };
 
 /** A page's `/auth/info` answer: a usable body, or why there is none. */
 export type AuthAnswer =
@@ -82,7 +86,7 @@ export interface ConnectionDeps<S extends SocketLike> extends Timers {
   /** Asks serve over HTTP whether it accepts `token`. */
   probe(token: string | null, signal: AbortSignal): Promise<ProbeResult>;
   /** One `/auth/info` request; null when serve did not answer usefully. */
-  fetchAuthInfo(signal: AbortSignal): Promise<AuthInfo | null>;
+  fetchAuthAnswer(signal: AbortSignal): Promise<AuthAnswer | null>;
   random?: () => number;
   checkTimeoutMs?: number;
   onOpen(socket: S): void;
@@ -96,6 +100,11 @@ export interface ConnectionDeps<S extends SocketLike> extends Timers {
   onReauth(): void;
   /** Serve came back in a different auth mode. The controller has stopped. */
   onAuthModeChanged(info: AuthInfo): void;
+  /**
+   * The local hub refused the page's token. The controller has stopped.
+   * Left out, a refusal is retried like no answer.
+   */
+  onRefused?(): void;
 }
 
 export interface Connection {
@@ -218,11 +227,12 @@ export function createConnection<S extends SocketLike>(
       case "reauth":
         // Serve may have come back in another token-based mode; re-read it
         // so login shows the right flow.
-        check<AuthInfo | null>(
-          (signal) => deps.fetchAuthInfo(signal),
+        check<AuthAnswer | null>(
+          (signal) => deps.fetchAuthAnswer(signal),
           null,
-          (info) => {
+          (answer) => {
             halt();
+            const info = answer?.kind === "info" ? answer.info : null;
             if (info !== null && info.mode !== authMode) {
               deps.onAuthModeChanged(info);
             }
@@ -244,10 +254,16 @@ export function createConnection<S extends SocketLike>(
         return;
       }
       case "recheck-mode":
-        check<AuthInfo | null>(
-          (signal) => deps.fetchAuthInfo(signal),
+        check<AuthAnswer | null>(
+          (signal) => deps.fetchAuthAnswer(signal),
           null,
-          (info) => {
+          (answer) => {
+            if (answer?.kind === "refused" && deps.onRefused) {
+              halt();
+              deps.onRefused();
+              return;
+            }
+            const info = answer?.kind === "info" ? answer.info : null;
             if (info !== null && info.mode !== authMode) {
               halt();
               deps.onAuthModeChanged(info);
@@ -340,8 +356,14 @@ export function socketProtocols(
 /** Validates an `/auth/info` body. */
 export function parseAuthInfo(value: unknown): AuthInfo | null {
   if (typeof value !== "object" || value === null) return null;
-  const { mode, verificationBaseUri, local, exchange, hostRoot } =
-    value as Record<string, unknown>;
+  const {
+    mode,
+    verificationBaseUri,
+    local,
+    exchange,
+    hostRoot,
+    console: hostConsole,
+  } = value as Record<string, unknown>;
   if (mode !== "none" && mode !== "token" && mode !== "oauth") return null;
   return {
     mode,
@@ -349,6 +371,7 @@ export function parseAuthInfo(value: unknown): AuthInfo | null {
     ...(local === true ? { local } : {}),
     ...(exchange === true ? { exchange } : {}),
     ...(hostRoot === true ? { hostRoot } : {}),
+    ...(hostConsole === true ? { console: hostConsole } : {}),
   };
 }
 
@@ -388,11 +411,12 @@ export async function requestAuthAnswer(
   fetchFn: FetchFn,
   signal: AbortSignal,
   workspace: string | null = PAGE_WORKSPACE,
+  headers: Record<string, string> = withLocalToken(),
 ): Promise<AuthAnswer | null> {
   try {
     const response = await fetchFn(serverPath("/auth/info"), {
       signal,
-      headers: withLocalToken(),
+      headers,
     });
     if (response.ok) {
       const info = parseAuthInfo(await response.json());
@@ -400,7 +424,7 @@ export async function requestAuthAnswer(
     }
     if (workspace !== null && response.status === 401) {
       await response.body?.cancel();
-      return { kind: "refused" };
+      return { kind: "refused", tokenOffered: LOCAL_TOKEN_HEADER in headers };
     }
     if (workspace !== null && response.status === 404) {
       await response.body?.cancel();

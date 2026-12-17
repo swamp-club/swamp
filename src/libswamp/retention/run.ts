@@ -28,6 +28,7 @@ import type {
 } from "../../domain/retention/retention_watermark.ts";
 import type { RetentionKind } from "../../domain/retention/retention_policy.ts";
 import {
+  BatchBehaviorLocks,
   createRetentionCollectors,
   type RetentionCollectorSources,
 } from "./collectors.ts";
@@ -40,7 +41,16 @@ import {
 const logger = getLogger(["swamp", "retention"]);
 
 export interface RepoRetentionDeps
-  extends Omit<RetentionCollectorSources, "runOverrides"> {
+  extends Omit<RetentionCollectorSources, "runOverrides" | "behaviorLocks"> {
+  /**
+   * a behavior's model lock, or undefined while a run holds it; taken before
+   * the batch's gate and held until it commits, so no run writes under a
+   * pending change
+   */
+  tryLockBehavior?(
+    modelType: string,
+    modelId: string,
+  ): Promise<(() => Promise<void>) | undefined>;
   watermarks?: RetentionWatermarkRepository;
   /** read for each workflow's own run retention; absent, none applies */
   workflowRepo?: WorkflowRepository;
@@ -92,7 +102,17 @@ export async function runRepoRetention(
   }
   const runOverrides = runs === "skip-runs" ? undefined : runs;
   const collectors = createRetentionCollectors(
-    { ...deps, runOverrides },
+    {
+      ...deps,
+      runOverrides,
+      ...(deps.tryLockBehavior
+        ? {
+          behaviorLocks: new BatchBehaviorLocks(
+            deps.tryLockBehavior.bind(deps),
+          ),
+        }
+        : {}),
+    },
     options.policy,
   );
   options = { ...options, runOverrides };

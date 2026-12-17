@@ -129,7 +129,7 @@ function triggerEventText(on: LifecycleGraphTrigger["on"]): string {
     : `${esc(type)} reaching ${esc(to)}`;
 }
 
-function formatLifecycleGraph(
+export function formatLifecycleGraph(
   graph: LifecycleGraph | LifecycleGraphError,
   header: string | null = "Lifecycle:",
 ): string[] {
@@ -157,7 +157,27 @@ function formatLifecycleGraph(
   for (const t of graph.transitions) {
     const from = t.from === "*" ? "*" : t.from.map(esc).join(", ");
     const to = t.to === undefined ? dim("(keeps the state)") : esc(t.to);
-    lines.push(`    ${bold(esc(t.method))} ${dim(`${from} \u2192`)} ${to}`);
+    const limit = t.limit === undefined ? "" : ` ${
+      dim(
+        `(at most ${t.limit.times}, then \u2192 ${esc(t.limit.then)}${
+          t.limit.resetOn === undefined
+            ? ""
+            : `, reset on ${t.limit.resetOn.map(esc).join(", ")}`
+        })`,
+      )
+    }`;
+    lines.push(
+      `    ${bold(esc(t.method))} ${dim(`${from} \u2192`)} ${to}${limit}`,
+    );
+    if (t.requires !== undefined) {
+      lines.push(
+        `      ${dim("requires")} ${esc(t.requires.when)}${
+          t.requires.message === undefined
+            ? ""
+            : ` ${dim(`\u2014 ${esc(t.requires.message)}`)}`
+        }`,
+      );
+    }
   }
   if (graph.timers !== undefined) {
     lines.push(`  ${cyan("Timers:")}`);

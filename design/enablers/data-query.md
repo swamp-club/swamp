@@ -111,6 +111,24 @@ a workflow's latest run, as `data get --workflow` does without `--run` (see
 `--run` also names this latest-run query, in its deprecation warning and as
 `latestRunQuery` in `--json` output.
 
+The opposite case, a query by name that matches records of more than one spec,
+warns (`predicateConstrainsName` in `query_predicate.ts`, `findSpecCollisions`
+in `spec_collision.ts`). The predicate must have a top-level `name == "<n>"` or
+`name in [...]`, no `specName` or `tags.specName` reference, and no `version`
+or `isLatest` reference, since a history read legitimately returns one item's
+versions of different specs. `DataQueryService.queryPage` checks the records
+`include` accepted before projecting, so a `select` query warns too and no
+unreadable record is named, and returns the collisions as `specCollisions`.
+libswamp turns them into one `warnings` entry, which `swamp data query` logs to
+stderr and puts in `--json` output, and serve's `data.query` carries in its
+reply. An extension's `context.queryData` logs it on the method's logger; a
+worker checks its whole data-plane result itself, since serve refuses a
+worker's `select`. During a workflow run with an ephemeral store,
+`CompositeDataQueryService` checks the merged records; a `select` there keeps
+each store's own collisions, since projections cannot be merged. A sorted or
+cursor-paged query is checked one page at a time, and the CEL `data.*`
+functions and the interactive TUI do not check.
+
 The remaining read subcommands are shortcuts:
 
 | Shortcut                              | Underlying query                                                                            |
@@ -432,10 +450,11 @@ To scope results to one workflow run, write the predicate yourself:
 modelName == "dedup" && specName == "episode" && workflowRunId == "run-uuid"
 ```
 
-No data access function scopes by workflow run. Only `data.query()` and
-`context.queryData()` are fully unscoped. The behavior-name helpers and
-`context.readModelData()` add an own-namespace filter (see above) and nothing
-else. Any other scoping must be written into the predicate.
+No data access function scopes by workflow run. Only `data.query()`,
+`context.queryData()` and `context.findResource()` are fully unscoped. The
+behavior-name helpers and `context.readModelData()` add an own-namespace filter
+(see above) and nothing else. Any other scoping must be written into the
+predicate.
 
 **Step-aware versioning:** the catalog keeps two latest flags per row
 (`CatalogStore.upsertNewVersion`, `computeLatestFlags`):

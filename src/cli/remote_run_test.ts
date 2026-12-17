@@ -6096,3 +6096,71 @@ Deno.test({
     }
   },
 });
+
+function partsThenReply(count: number, everyMs: number) {
+  return scriptedServer((request, reply) => {
+    let sent = 0;
+    const tick = () => {
+      if (sent < count) {
+        reply({
+          type: `${request.type}.part`,
+          id: request.id,
+          payload: { deleted: ++sent, total: count },
+        });
+        setTimeout(tick, everyMs);
+      } else {
+        reply({ type: request.type, id: request.id, payload: { ok: true } });
+      }
+    };
+    tick();
+  });
+}
+
+Deno.test({
+  name:
+    "requestServerResponse: with onPart, each part restarts the timeout, so a reply that keeps reporting progress past it arrives",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const server = partsThenReply(12, 50);
+    const seen: unknown[] = [];
+    try {
+      const payload = await requestServerResponse<{ ok: boolean }>(
+        {
+          server: server.url,
+          timeoutMs: 300,
+          onPart: (part) => seen.push(part),
+        },
+        { type: "test.progress" },
+      );
+      assertEquals(payload, { ok: true });
+      assertEquals(seen.length, 12);
+      assertEquals(seen.at(-1), { deleted: 12, total: 12 });
+    } finally {
+      await server.shutdown();
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "requestServerResponse: without onPart, parts do not restart the timeout",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const server = partsThenReply(12, 50);
+    try {
+      await assertRejects(
+        () =>
+          requestServerResponse(
+            { server: server.url, timeoutMs: 300 },
+            { type: "test.progress" },
+          ),
+        UserError,
+        "timed out after 300ms",
+      );
+    } finally {
+      await server.shutdown();
+    }
+  },
+});

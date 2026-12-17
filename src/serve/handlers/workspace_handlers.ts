@@ -193,10 +193,26 @@ export async function handleWorkspaceList(
 ): Promise<void> {
   const root = admitted(socket, requestId, principal, ctx, "list");
   if (root === undefined) return;
+  // the caller's own reach, which a refused request would tell it anyway
+  const actionCaller = root.console
+    ? {
+      rootAdmin: isRootAdmin(socket, principal, ctx),
+      adminOn: (name: string) =>
+        wouldAuthorize(
+          socket,
+          principal,
+          "admin",
+          workspaceAccessResource(name),
+          ctx,
+        ),
+    }
+    : undefined;
   const data = await outcome(
     socket,
     requestId,
-    hostedWorkspaceList(handlerLibSwampContext(ctx), root.services),
+    hostedWorkspaceList(handlerLibSwampContext(ctx), root.services, {
+      caller: actionCaller,
+    }),
   );
   if (data === undefined) return;
   const caller = accessCallerOf(socket, principal);
@@ -214,13 +230,43 @@ export async function handleWorkspaceList(
       )
     )
     : data.workspaces;
+  // must match the checks audit.query and access.grant.list make
+  const consoleViews = root.console
+    ? {
+      activity: wouldAuthorize(socket, principal, "admin", {
+        kind: "access",
+        name: "audit",
+        fields: {},
+      }, ctx),
+      access: wouldAuthorize(socket, principal, "read", {
+        kind: "access",
+        name: "grant",
+        fields: {},
+      }, ctx),
+    }
+    : undefined;
   send(socket, {
     type: "workspace.list",
     id: requestId,
     payload: {
-      data: { workspaces: workspaces.map((summary) => ({ ...summary })) },
+      data: {
+        workspaces: workspaces.map((summary) => ({ ...summary })),
+        ...(consoleViews === undefined ? {} : { consoleViews }),
+      },
     },
   });
+}
+
+// null for a subject serve has not learned a username for
+function creatorNameOf(
+  creator: string | null,
+  ctx: ConnectionContext,
+): string | null {
+  if (ctx.authConfig.mode !== "oauth" || creator === null) return null;
+  if (!creator.startsWith("user:")) return null;
+  const names = ctx.resolvedUserNames ?? {};
+  const subject = creator.slice("user:".length);
+  return Object.hasOwn(names, subject) ? names[subject] : null;
 }
 
 export async function handleWorkspaceGet(
@@ -246,7 +292,11 @@ export async function handleWorkspaceGet(
   send(socket, {
     type: "workspace.get",
     id: requestId,
-    payload: { data: { ...data } },
+    payload: {
+      data: data.creator === undefined
+        ? { ...data }
+        : { ...data, creatorName: creatorNameOf(data.creator, ctx) },
+    },
   });
 }
 

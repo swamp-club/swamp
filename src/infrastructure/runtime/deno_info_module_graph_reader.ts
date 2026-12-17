@@ -59,7 +59,11 @@ import {
   nonRegistryDependencies,
   urlImportClosures,
 } from "../../domain/extensions/dependency_resolution/unaudited_code.ts";
-import { jsrDistTag } from "../../domain/extensions/dependency_resolution/specifier.ts";
+import {
+  decodePackageSpecifier,
+  jsrDistTag,
+  unloadableRangeVersion,
+} from "../../domain/extensions/dependency_resolution/specifier.ts";
 import type {
   DistTaggedJsrImport,
   InstalledPackage,
@@ -71,6 +75,7 @@ import type {
   ModuleGraphReaderFactory,
   SourceModuleGraph,
   SpecifierSpan,
+  UnloadablePackageImport,
 } from "../../domain/extensions/extension_source_graph.ts";
 
 const CODE_MEDIA_TYPES: ReadonlySet<string> = new Set([
@@ -96,6 +101,7 @@ interface DenoInfoDependency {
   specifier?: string;
   code?: DenoInfoDependencyTarget;
   type?: DenoInfoDependencyTarget;
+  isDynamic?: boolean;
 }
 
 interface DenoInfoModule {
@@ -345,6 +351,45 @@ function jsrDistTagsOf(
   }
   for (const b of bareImports) {
     if (b.target) add(b.importer, b.target);
+  }
+  return [...found.values()];
+}
+
+// only static value imports: the bundler fails on each, while a type import is
+// left to pinning and a dynamic import to the dynamic-import refusal
+function unloadablePackageImportsOf(json: unknown): UnloadablePackageImport[] {
+  const rootDir = denoInfoRootDir(json);
+  const raw = (json as { modules?: DenoInfoModule[] })?.modules;
+  const modules = Array.isArray(raw) ? raw : [];
+  const failed = new Map<string, string>();
+  for (const m of modules) {
+    // zod is the host's: the bundler externalizes a zod 4 range Deno rejects
+    if (
+      m.error && typeof m.specifier === "string" &&
+      !/^npm:\/?zod(?:@|\/|$)/.test(m.specifier) &&
+      unloadableRangeVersion(m.specifier) !== undefined
+    ) {
+      failed.set(m.specifier, m.error);
+    }
+  }
+  if (failed.size === 0) return [];
+  const found = new Map<string, UnloadablePackageImport>();
+  for (const m of modules) {
+    if (!isLocalModuleSpecifier(m.specifier, rootDir)) continue;
+    const importer = fromFileUrl(m.specifier);
+    for (const dep of m.dependencies ?? []) {
+      const raw = dep.code?.specifier;
+      const error = raw ? failed.get(raw) : undefined;
+      if (dep.isDynamic || !raw || error === undefined) continue;
+      const target = decodePackageSpecifier(raw);
+      const specifier = dep.specifier ?? target;
+      found.set(`${importer}\0${specifier}`, {
+        importer,
+        specifier,
+        target,
+        reason: error.replaceAll(raw, target),
+      });
+    }
   }
   return [...found.values()];
 }
@@ -682,6 +727,8 @@ export class DenoInfoModuleGraphReader implements ModuleGraphReader {
     if (packageDirs.length > 0) graph.nodeModulesPackageDirs = packageDirs;
     const distTags = jsrDistTagsOf(json, graph.bareImports ?? []);
     if (distTags.length > 0) graph.jsrDistTags = distTags;
+    const unloadable = unloadablePackageImportsOf(json);
+    if (unloadable.length > 0) graph.unloadablePackageImports = unloadable;
     return graph;
   }
 

@@ -35,6 +35,7 @@ import {
   extractTypeTagEquality,
   extractWorkflowRunIdLatestRun,
   MAX_MODEL_REFERENCES,
+  predicateConstrainsName,
   QUERY_FIELDS,
   referencesAttributes,
   referencesContent,
@@ -866,4 +867,63 @@ Deno.test("validateFieldReferences: accepts cel.bind and still rejects unknown f
     UserError,
     'Unknown field "cel"',
   );
+});
+
+Deno.test("predicateConstrainsName: a top-level name equality or name list constrains the name", () => {
+  for (
+    const predicate of [
+      'name == "run-1"',
+      '"run-1" == name',
+      'modelType == "@ns/workers" && name == "run-1"',
+      'name in ["run-1", "run-2"] && modelType == "@ns/workers"',
+    ]
+  ) {
+    assertEquals(predicateConstrainsName(ast(predicate)), true, predicate);
+  }
+});
+
+Deno.test("predicateConstrainsName: no top-level name condition does not constrain it", () => {
+  for (
+    const predicate of [
+      'modelType == "@ns/workers"',
+      'name == "a" || name == "b"',
+      '!(name == "a")',
+      'name != "a"',
+      'name.startsWith("run")',
+      "name == 1",
+      'name in ["a", attributes.x]',
+    ]
+  ) {
+    assertEquals(predicateConstrainsName(ast(predicate)), false, predicate);
+  }
+});
+
+Deno.test("predicateConstrainsName: naming the spec anywhere turns it off", () => {
+  for (
+    const predicate of [
+      'name == "a" && specName == "run"',
+      'name == "a" && (specName == "run" || specName == "host")',
+      'name == "a" && tags.specName == "run"',
+      'name == "a" && tags["specName"] == "run"',
+      'name == "a" && tags.exists(k, k == "x") && tags.specName != ""',
+    ]
+  ) {
+    assertEquals(predicateConstrainsName(ast(predicate)), false, predicate);
+  }
+  assertEquals(
+    predicateConstrainsName(ast('name == "a" && tags.env == "prod"')),
+    true,
+  );
+});
+
+Deno.test("predicateConstrainsName: a history read turns it off", () => {
+  for (
+    const predicate of [
+      'name == "a" && version >= 0',
+      'name == "a" && version == 2',
+      'name == "a" && isLatest == false',
+    ]
+  ) {
+    assertEquals(predicateConstrainsName(ast(predicate)), false, predicate);
+  }
 });

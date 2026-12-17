@@ -171,6 +171,14 @@ Deno.test("isAcceptableRule: secret-unsafe-docs is a site-scoped warning an auth
   assertEquals(isAcceptableRule("secret-unsafe-docs"), true);
 });
 
+Deno.test("isAcceptableRule: unscoped-data-query is a site-scoped warning an author may accept, advisory in push", () => {
+  const entry = findRule("unscoped-data-query");
+  assertEquals(entry?.severity, "warning");
+  assertEquals(entry?.scope, "site");
+  assertEquals(isAcceptableRule("unscoped-data-query"), true);
+  assertEquals(gatesPush("unscoped-data-query"), false);
+});
+
 Deno.test("isAcceptableRule: behavior-spelling is a known extension-scoped warning an author may accept", () => {
   const entry = findRule("behavior-spelling");
   assertEquals(entry?.severity, "warning");

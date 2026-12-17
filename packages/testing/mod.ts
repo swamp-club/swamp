@@ -46,13 +46,18 @@ export type {
   DataHandleMetadata,
   DataWriter,
   DefinitionInfo,
+  FindResourceQuery,
+  FindResourceResult,
+  FoundResource,
   GarbageCollectionPolicy,
+  InvalidResource,
   Lifetime,
   LogLevel,
   MethodContext,
   MethodExecutionEvent,
   MethodResult,
   OwnerDefinition,
+  ReportedIssue,
 } from "./types.ts";
 
 // --- Model authoring (escape hatch for strict-mode extensions) ---

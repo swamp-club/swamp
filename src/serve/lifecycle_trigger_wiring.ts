@@ -21,7 +21,11 @@ import {
   type LifecycleDefinition,
   resolveLifecycle,
 } from "../domain/models/lifecycle.ts";
-import { readLifecycleRecordVersioned } from "../domain/models/lifecycle_store.ts";
+import {
+  listLifecycleRecordVersions,
+  readLifecycleRecordVersion,
+  readLifecycleRecordVersioned,
+} from "../domain/models/lifecycle_store.ts";
 import type { ModelRegistry } from "../domain/models/model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import type { RepositoryContext } from "../infrastructure/persistence/repository_factory.ts";
@@ -148,4 +152,25 @@ export function lifecycleTriggerRecordReader(
       type: ModelType.create(behavior.type),
       modelId: behavior.id,
     });
+}
+
+export function lifecycleTriggerVersionReader(
+  repoContext: Pick<RepositoryContext, "unifiedDataRepo">,
+): {
+  readVersions(behavior: TimerBehavior): Promise<number[]>;
+  readVersion(
+    behavior: TimerBehavior,
+    version: number,
+  ): Promise<VersionedLifecycleRead>;
+} {
+  const key = (behavior: TimerBehavior) => ({
+    repo: repoContext.unifiedDataRepo,
+    type: ModelType.create(behavior.type),
+    modelId: behavior.id,
+  });
+  return {
+    readVersions: (behavior) => listLifecycleRecordVersions(key(behavior)),
+    readVersion: (behavior, version) =>
+      readLifecycleRecordVersion(key(behavior), version),
+  };
 }

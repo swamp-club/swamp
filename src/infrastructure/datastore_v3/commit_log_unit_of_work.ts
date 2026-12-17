@@ -184,6 +184,18 @@ export class CommitNotTriedError extends Error {
  */
 const claimedVersions = new WeakMap<CommitSink, Map<string, number>>();
 
+/** per sink, the version directories each unit tree not yet ended allocated */
+const allocatedVersions = new WeakMap<CommitSink, Map<string, Set<string>>>();
+
+function allocationsOf(sink: CommitSink): Map<string, Set<string>> {
+  let byJournal = allocatedVersions.get(sink);
+  if (byJournal === undefined) {
+    byJournal = new Map();
+    allocatedVersions.set(sink, byJournal);
+  }
+  return byJournal;
+}
+
 /**
  * A unit's version-floor source: the floor is the greater of the name's
  * committed high-water mark and the greatest version this process gave it.
@@ -324,6 +336,25 @@ export interface CommitLogUnitOptions {
     partition: PartitionKey,
     key: string,
   ) => Promise<RecordLastChange>;
+  /**
+   * whether another writer's tombstone is the key's last change since
+   * `sinceMs`: a staged version whose content file is gone is then dropped
+   * rather than retried
+   */
+  readonly tombstonedSince?: (
+    partition: PartitionKey,
+    key: string,
+    sinceMs: number,
+  ) => Promise<boolean>;
+  /**
+   * which of the data versions in `versionDirs` were removed since `sinceMs`
+   * with no sign of being recorded: a commit refused for one leaves those out
+   */
+  readonly removedUnrecordedSince?: (
+    partition: PartitionKey,
+    versionDirs: readonly string[],
+    sinceMs: number,
+  ) => Promise<ReadonlySet<string>>;
   /**
    * undefined when never measured; when given, each commit records when it ran
    * and the offset, so a commit queued offline is judged on reconnect by when
@@ -562,6 +593,7 @@ export function createCommitLogUnitOfWork(
   let pending: Group[] = [];
   /** so a failed end can say what was committed */
   const landed: PartitionKey[] = [];
+  const landedKeys = new Set<string>();
   const inFlight = new Set<Group>();
   const stored = new WeakMap<PendingPut, PutOp>();
   /**
@@ -570,6 +602,7 @@ export function createCommitLogUnitOfWork(
    * finds chunks missing, instead of reading the source again
    */
   const supersededInFlight = new WeakSet<PendingPut>();
+  const removed: RemovedElsewhere = { since: openedAt, puts: new WeakSet() };
   const streamPuts = new Map<
     string,
     { readonly batch: TypedChange[]; readonly change: TypedChange }
@@ -714,15 +747,19 @@ export function createCommitLogUnitOfWork(
         // a prefix of distinct partitions, stopping at a held group, so they
         // land as they would one by one
         const round: Group[] = [];
-        const limit = options.sink.batchLimit ?? Number.POSITIVE_INFINITY;
+        const inRound = new Set<string>();
+        // a sink that cannot batch appends one group a pass, so scanning
+        // further would make a flush of G partitions cost G cubed
+        const limit = options.sink.beginBatch === undefined
+          ? 1
+          : options.sink.batchLimit ?? Number.POSITIVE_INFINITY;
         for (const group of pending) {
-          if (
-            round.length >= limit || held(group) ||
-            round.some((other) => other.partition.equals(group.partition))
-          ) {
+          const key = group.partition.toString();
+          if (round.length >= limit || held(group) || inRound.has(key)) {
             break;
           }
           round.push(group);
+          inRound.add(key);
         }
         if (round.length === 0) break;
         const final = round.length === pending.length;
@@ -752,6 +789,7 @@ export function createCommitLogUnitOfWork(
                   queuedAny = true;
                 },
                 batch === undefined ? undefined : { batch, slot },
+                removed,
               )
             ),
           );
@@ -768,7 +806,8 @@ export function createCommitLogUnitOfWork(
             if (outcome.value) continue;
             noteCommitted(group, options);
             noteCommandLanded(group.partition, intentKindsOf(group.changes));
-            if (!landed.some((other) => other.equals(group.partition))) {
+            if (!landedKeys.has(group.partition.toString())) {
+              landedKeys.add(group.partition.toString());
               landed.push(group.partition);
             }
             continue;
@@ -896,6 +935,8 @@ export function createCommitLogUnitOfWork(
     try {
       await finish(as);
     } finally {
+      // a root's end settles every version its tree allocated, landed or not
+      if (parent === undefined) allocationsOf(options.sink).delete(journalId);
       options.tracker?.ended();
     }
   };
@@ -1127,7 +1168,8 @@ export function createCommitLogUnitOfWork(
       }
       if (queued) return "queued";
       noteCommandLanded(partition, intentKindsOf(group.changes));
-      if (!landed.some((other) => other.equals(partition))) {
+      if (!landedKeys.has(partition.toString())) {
+        landedKeys.add(partition.toString());
         landed.push(partition);
       }
       return "committed";
@@ -1171,6 +1213,20 @@ export function createCommitLogUnitOfWork(
       // A created version directory is a write into the checkout.
       touched = true;
       versionDirs.push(dir);
+      const byJournal = allocationsOf(options.sink);
+      let dirs = byJournal.get(journalId);
+      if (dirs === undefined) {
+        dirs = new Set();
+        byJournal.set(journalId, dirs);
+      }
+      dirs.add(`${options.namespace}\0${dir}`);
+    },
+    allocatedElsewhere(dir) {
+      const key = `${options.namespace}\0${dir}`;
+      for (const [journal, dirs] of allocationsOf(options.sink)) {
+        if (journal !== journalId && dirs.has(key)) return true;
+      }
+      return false;
     },
   });
   typedStagers.register(
@@ -1523,6 +1579,7 @@ function appendGroup(
   unitOutbox: UnitOutbox,
   onQueued?: () => void,
   batched?: BatchSlot,
+  removed?: RemovedElsewhere,
 ): Promise<boolean> {
   return withSpan(
     "swamp.datastore.v3.commit.append_group",
@@ -1543,6 +1600,7 @@ function appendGroup(
           unitOutbox,
           onQueued,
           slot,
+          removed,
         );
       } finally {
         if (slot !== undefined && !slot.used) {
@@ -1563,6 +1621,7 @@ async function appendGroupIn(
   unitOutbox: UnitOutbox,
   onQueued?: () => void,
   batched?: BatchSlot & { used: boolean },
+  removed?: RemovedElsewhere,
 ): Promise<boolean> {
   if (clock().getTime() - group.formedAt > OUTBOX_RETRY_BOUND_MS) {
     // The store may have pruned a landed first attempt's txnId: appending
@@ -1602,11 +1661,18 @@ async function appendGroupIn(
           chunks,
           ops,
           stored,
+          removed,
         ),
     );
     if (ops.length === 0) {
       const gone = isWithdrawn(group);
-      if (gone) await discardEntries(options, unitOutbox, [group]);
+      // an earlier attempt's prepared entry still holds the dropped version
+      const removedAll = group.changes.some((change) =>
+        "put" in change && removed?.puts.has(change.put)
+      );
+      if (gone || removedAll) {
+        await discardEntries(options, unitOutbox, [group]);
+      }
       return gone;
     }
     await withSpan(
@@ -1636,6 +1702,14 @@ async function appendGroupIn(
   const land = async (): Promise<boolean> => {
     let queued = false;
     let withdrawn = false;
+    const refusedDirs = new Set<string>();
+    let refusalRetries = 0;
+    const storedKept = () =>
+      refusedDirs.size === 0
+        ? stored
+        : stored.filter((content) =>
+          !keyInVersionDirs(content.key, refusedDirs)
+        );
     await partitionLocksOf(options.sink).hold(
       [
         partitionLockKey(options.namespace, group.partition),
@@ -1654,7 +1728,10 @@ async function appendGroupIn(
           // Asked on each attempt, since the writer that moved the head may be
           // the owner this group's puts yield to, and after the head read, so
           // an owner landing after this check leaves a seq gap that asks again.
-          const kept = opsNotWithdrawn(group, ops, storedOps);
+          const kept = withoutVersionDirs(
+            opsNotWithdrawn(group, ops, storedOps),
+            refusedDirs,
+          );
           if (kept.length === 0) {
             withdrawn = true;
             // One that cannot be discarded is warned about. A recovery drops
@@ -1713,7 +1790,7 @@ async function appendGroupIn(
               // entry present, the check holds
               await outbox.sweepBatch?.();
               try {
-                await restoreMissingChunks(stored, options);
+                await restoreMissingChunks(storedKept(), options);
               } catch (error) {
                 throw storagePhase(error);
               }
@@ -1748,9 +1825,30 @@ async function appendGroupIn(
               return;
             }
             if (
-              attempt < (options.sink.seqGapAttempts ?? SEQ_GAP_ATTEMPTS) &&
+              attempt - refusalRetries <
+                (options.sink.seqGapAttempts ?? SEQ_GAP_ATTEMPTS) &&
               error instanceof CommitRejectedError && error.reason === "seq-gap"
             ) {
+              continue;
+            }
+            const refused = refusedVersionDir(error, kept, refusedDirs);
+            // one lookup for every version the commit records, so a unit whose
+            // versions were all removed rebuilds once rather than once for each
+            const gone = refused === undefined
+              ? new Set<string>()
+              : await removedSinceOpened(
+                recordedVersionDirs(kept),
+                group.partition,
+                options,
+                removed,
+              );
+            if (refused !== undefined && gone.has(refused)) {
+              for (const dir of gone) {
+                refusedDirs.add(dir);
+                logger
+                  .warn`Data version ${dir} was removed by another writer before this commit recorded it; the version is left out of this commit`;
+              }
+              refusalRetries++;
               continue;
             }
             if (await landedDespite(error, group, options, unitOutbox)) return;
@@ -1765,7 +1863,7 @@ async function appendGroupIn(
     // the commit has landed: a failing check is a warning, never a failure that
     // would drop landed work
     try {
-      await restoreMissingChunks(stored, options);
+      await restoreMissingChunks(storedKept(), options);
     } catch (error) {
       logger
         .warn`A v3 commit to partition ${group.partition.toString()} landed, but checking the content it names failed; reads of that content may fail: ${error}`;
@@ -1837,7 +1935,22 @@ async function storeGroup(
   chunks: ChunkBatch,
   ops: Op[],
   stored: StoredContent[],
+  removed?: RemovedElsewhere,
 ): Promise<void> {
+  const gone = new Set<string>();
+  const removedVersion = async (
+    change: { readonly partition: PartitionKey; readonly put: PendingPut },
+    error: unknown,
+  ): Promise<boolean> => {
+    if (removed?.puts.has(change.put)) return true;
+    if (!(error instanceof Deno.errors.NotFound)) return false;
+    if (!await removedElsewhere(change, options, removed)) return false;
+    removed!.puts.add(change.put);
+    superseded.add(change.put);
+    logger
+      .warn`A staged version's content ${change.put.key.toString()} was removed by another writer before it committed; the version is left out of this commit`;
+    return true;
+  };
   for (const change of group.changes) {
     if ("op" in change) {
       ops.push(change.op);
@@ -1847,6 +1960,10 @@ async function storeGroup(
     // owner's bytes by now, and a failed store would fail a commit with nothing
     // to land. The check under the partition's lock is the one that decides.
     if (change.put.withdrawn?.()) continue;
+    if (removed?.puts.has(change.put)) {
+      gone.add(versionDirOfRawKey(change.put.key.toString())!);
+      continue;
+    }
     let op = storedOps.get(change.put);
     if (op === undefined) {
       if (superseded.has(change.put)) continue;
@@ -1856,6 +1973,10 @@ async function storeGroup(
         // Superseded while this group was being stored: its file may be
         // gone, and a later change records what the key ends as.
         if (superseded.has(change.put)) continue;
+        if (await removedVersion(change, error)) {
+          gone.add(versionDirOfRawKey(change.put.key.toString())!);
+          continue;
+        }
         throw error;
       }
       storedOps.set(change.put, op);
@@ -1871,13 +1992,21 @@ async function storeGroup(
         // Superseded since it was stored: its source may be gone, and a
         // later change records what the key ends as, as for a first store.
         if (superseded.has(change.put)) continue;
-        await storeAgain(
-          change.put.content,
-          op.content.blob,
-          missing,
-          options,
-          chunks,
-        );
+        try {
+          await storeAgain(
+            change.put.content,
+            op.content.blob,
+            missing,
+            options,
+            chunks,
+          );
+        } catch (error) {
+          if (await removedVersion(change, error)) {
+            gone.add(versionDirOfRawKey(change.put.key.toString())!);
+            continue;
+          }
+          throw error;
+        }
       }
     }
     // Every blob the commit names gets the barrier and the post-commit
@@ -1885,9 +2014,138 @@ async function storeGroup(
     // since they were stored.
     if ("blob" in op.content) {
       chunks.include(op.content.blob.chunkHashes());
-      stored.push({ source: change.put.content, blob: op.content.blob });
+      stored.push({
+        key: change.put.key.toString(),
+        source: change.put.content,
+        blob: op.content.blob,
+      });
     }
     ops.push(op);
+  }
+  if (gone.size === 0) return;
+  let kept = 0;
+  for (const op of ops) {
+    if (!inVersionDirs(op, gone)) ops[kept++] = op;
+  }
+  ops.length = kept;
+}
+
+/**
+ * a version left out takes its metadata, record and a latest marker naming it,
+ * so the commit neither brings it back nor points at it
+ */
+function inVersionDirs(op: Op, dirs: ReadonlySet<string>): boolean {
+  if (!("key" in op)) return false;
+  const key = op.key.toString();
+  if (op.kind === "put" && key.endsWith("/latest") && "inline" in op.content) {
+    const marked = atob(op.content.inline).trim();
+    return dirs.has(`${key.slice(0, -"/latest".length)}/${marked}`);
+  }
+  return keyInVersionDirs(key, dirs);
+}
+
+function keyInVersionDirs(key: string, dirs: ReadonlySet<string>): boolean {
+  return [...dirs].some((dir) => key.startsWith(`${dir}/`));
+}
+
+function recordedVersionDirs(ops: readonly Op[]): string[] {
+  return ops.flatMap((op) =>
+    op.kind === "data-version"
+      ? [op.key.toString().slice(0, -"/metadata.yaml".length)]
+      : []
+  );
+}
+
+interface RemovedElsewhere {
+  /** the unit's open time: a removal before it cannot be of its versions */
+  readonly since: number;
+  readonly puts: WeakSet<PendingPut>;
+}
+
+function withoutVersionDirs(
+  ops: readonly Op[],
+  dirs: ReadonlySet<string>,
+): readonly Op[] {
+  return dirs.size === 0 ? ops : ops.filter((op) => !inVersionDirs(op, dirs));
+}
+
+/**
+ * a rename's two versions land together or not at all, so a refused one is
+ * never left out of its commit
+ */
+function refusedVersionDir(
+  error: unknown,
+  ops: readonly Op[],
+  refused: ReadonlySet<string>,
+): string | undefined {
+  if (
+    !(error instanceof CommitRejectedError) ||
+    error.reason !== "version-reused" || error.key === undefined ||
+    ops.some((op) => "intent" in op && op.intent.kind === "data.rename")
+  ) {
+    return undefined;
+  }
+  const key = error.key.toString();
+  if (!key.endsWith("/metadata.yaml")) return undefined;
+  const dir = key.slice(0, -"/metadata.yaml".length);
+  if (refused.has(dir)) return undefined;
+  const dirs = new Set([dir]);
+  return ops.some((op) => inVersionDirs(op, dirs)) ? dir : undefined;
+}
+
+/**
+ * a refusal only says the number was removed at some point: a recorded version
+ * whose number this unit reused off a stale copy still refuses the commit
+ */
+async function removedSinceOpened(
+  dirs: readonly string[],
+  partition: PartitionKey,
+  options: CommitLogUnitOptions,
+  removed: RemovedElsewhere | undefined,
+): Promise<ReadonlySet<string>> {
+  if (removed === undefined || options.removedUnrecordedSince === undefined) {
+    return new Set();
+  }
+  try {
+    return await options.removedUnrecordedSince(partition, dirs, removed.since);
+  } catch (lookupError) {
+    logger
+      .warn`Looking up whether another writer removed the versions of ${partition.toString()} failed: ${lookupError}`;
+    return new Set();
+  }
+}
+
+function versionDirOfRawKey(key: string): string | undefined {
+  if (dataNameOfKey(key) === undefined || !key.endsWith("/raw")) {
+    return undefined;
+  }
+  const dir = key.slice(0, -"/raw".length);
+  return /\/\d+$/.test(dir) ? dir : undefined;
+}
+
+async function removedElsewhere(
+  change: { readonly partition: PartitionKey; readonly put: PendingPut },
+  options: CommitLogUnitOptions,
+  removed: RemovedElsewhere | undefined,
+): Promise<boolean> {
+  if (
+    removed === undefined || options.tombstonedSince === undefined ||
+    change.put.expect !== undefined ||
+    typeof change.put.content !== "function" ||
+    versionDirOfRawKey(change.put.key.toString()) === undefined
+  ) {
+    return false;
+  }
+  try {
+    return await options.tombstonedSince(
+      change.partition,
+      change.put.key.toString(),
+      removed.since,
+    );
+  } catch (lookupError) {
+    logger
+      .warn`Looking up whether another writer removed ${change.put.key.toString()} failed: ${lookupError}`;
+    return false;
   }
 }
 
@@ -2117,6 +2375,7 @@ async function discardEntries(
 }
 
 interface StoredContent {
+  readonly key: string;
   readonly source: ContentSource;
   readonly blob: BlobRef;
 }

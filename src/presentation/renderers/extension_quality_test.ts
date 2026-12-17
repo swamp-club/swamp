@@ -856,6 +856,30 @@ Deno.test("createExtensionQualityRenderer: a non-SPDX license warns in log and J
   assertStringIncludes(log, "is not a valid SPDX expression");
 });
 
+Deno.test("createExtensionQualityRenderer: a minimum push would fill in is shown in log and JSON, and absent otherwise", () => {
+  const manifestDir = resolve("/ext");
+  const filled = { version: "20261220.000000.0", field: "transition.limit" };
+  const score = makeScore({ allPassed: true });
+  const json = capture(() =>
+    createExtensionQualityRenderer("json").handlers({ manifestDir })
+      .completed(completedEvent(score, { minSwampVersionFilled: filled }))
+  );
+  assertEquals(JSON.parse(json[0]).minSwampVersionFilled, filled);
+  const none = capture(() =>
+    createExtensionQualityRenderer("json").handlers({ manifestDir })
+      .completed(completedEvent(score))
+  );
+  assertEquals("minSwampVersionFilled" in JSON.parse(none[0]), false);
+  const log = capture(() =>
+    createExtensionQualityRenderer("log").handlers({
+      manifestDir,
+      cwd: manifestDir,
+    }).completed(completedEvent(score, { minSwampVersionFilled: filled }))
+  ).join("\n");
+  assertStringIncludes(log, "20261220.000000.0");
+  assertStringIncludes(log, "transition.limit");
+});
+
 Deno.test("createExtensionQualityRenderer: JSON carries an empty licenseWarnings when the license is fine", () => {
   const json = capture(() =>
     createExtensionQualityRenderer("json").handlers({

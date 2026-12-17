@@ -134,6 +134,11 @@ const PINNED: readonly { site: string; row: string }[] = [
   },
   {
     "site":
+      "src/domain/expressions/expression_evaluation_service.ts: vaultlessRefusingEvaluate -> evaluator.evaluateAsync",
+    "row": "pass",
+  },
+  {
+    "site":
       "src/domain/expressions/expression_evaluation_service.ts: ExpressionEvaluationService.resolveAllExpressionsInData -> this.resolveRuntimeExpressionsInData",
     "row": "runtime",
   },

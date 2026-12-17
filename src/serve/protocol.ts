@@ -22,6 +22,7 @@ import type { JoinTokenView } from "../domain/serve/join_token.ts";
 import type { ServeMemberRecord } from "../domain/serve/serve_member.ts";
 import type { ServeMemberLiveRecord } from "../domain/serve/member_live_view.ts";
 import type { HubLinkView } from "../domain/serve/hub_link.ts";
+import type { HostGetData } from "./host/host_summary.ts";
 import type {
   RepoFileListData,
   RepoFileReadData,
@@ -357,6 +358,10 @@ export interface DataListPayload {
 export interface ModelSearchPayload {
   query?: string;
   includeInternal?: boolean;
+  /** only behaviors in one of these lifecycle states; experimental */
+  state?: string[];
+  /** with state, runs adopt where the caller may run the behavior */
+  adopt?: boolean;
 }
 
 export interface ModelMethodDescribePayload {
@@ -407,6 +412,8 @@ export interface AuditQueryPayload {
   principal?: string;
   category?: string;
   action?: string;
+  /** an event matches when its action is any of these: 1 to 32 entries */
+  actions?: string[];
   outcome?: string;
   resource?: string;
   limit?: number;
@@ -603,6 +610,7 @@ export interface ModelGetPayload {
   modelIdOrName: string;
   /** asks for the stored definition, which a caller who may not edit never gets */
   withDefinition?: boolean;
+  withLifecycleGraph?: boolean;
 }
 
 export interface ModelCreatePayload {
@@ -1381,6 +1389,7 @@ export type ServerRequest =
   | { type: "workspace.resume"; id: string; payload: WorkspaceNamePayload }
   | { type: "workspace.delete"; id: string; payload: WorkspaceNamePayload }
   | { type: "workspace.sign-in"; id: string; payload: WorkspaceNamePayload }
+  | { type: "host.get"; id: string }
   | { type: "datastore.status"; id: string; payload?: DatastoreStatusPayload }
   | {
     type: "datastore.setup.extension";
@@ -2168,6 +2177,8 @@ export interface AuditQueryResponse {
   events: readonly Record<string, unknown>[];
   cursor?: string;
   total?: number;
+  /** serve stopped at a load limit, so total is a lower bound */
+  truncated?: boolean;
 }
 
 export interface AuditVerifyResponse {
@@ -2246,6 +2257,18 @@ export interface HostedWorkspaceSummaryData {
   reason: string | null;
   /** host: one a request created; operator: a repo the host's user registered. An older root sends none */
   owner?: "host" | "operator";
+  /** this and the next two: sent by a gated host's root only */
+  start?: "attached" | null;
+  heldBy?:
+    | "background"
+    | "not_running"
+    | "stopped_by_terminal"
+    | "terminal_closed"
+    | "terminal"
+    | null;
+  changedAt?: string | null;
+  /** sent by a gated host's root on list only: what this caller may change */
+  allowed?: { suspend: boolean; resume: boolean; delete: boolean };
 }
 
 export interface HostedWorkspaceChangeData {
@@ -2259,15 +2282,37 @@ export interface WorkspaceCreateResponse {
 }
 
 export interface WorkspaceListResponse {
-  data: { workspaces: HostedWorkspaceSummaryData[] };
+  data: {
+    workspaces: HostedWorkspaceSummaryData[];
+    /** sent by a console root only: the console views this caller may open */
+    consoleViews?: HostConsoleViews;
+  };
+}
+
+export interface HostConsoleViews {
+  /** admin on access:audit, which audit.query needs */
+  activity: boolean;
+  /** read on access:grant, which access.grant.list needs */
+  access: boolean;
 }
 
 export interface WorkspaceGetResponse {
-  data: HostedWorkspaceSummaryData;
+  data: HostedWorkspaceSummaryData & {
+    /** sent by a gated host's root only; null unless a request created it */
+    creator?: string | null;
+    /** sent with creator: the username the root knows for an oauth creator */
+    creatorName?: string | null;
+  };
 }
 
 export interface WorkspaceChangeResponse {
   data: HostedWorkspaceChangeData;
+}
+
+export type { HostGetData };
+
+export interface HostGetResponse {
+  data: HostGetData;
 }
 
 /** the code is never logged */
@@ -2470,6 +2515,12 @@ export interface WorkflowCreateResponse {
 
 export interface WorkflowDeleteResponse {
   data: Record<string, unknown>;
+}
+
+/** progress, sent once a batch of runs committed; not a confirmed outcome */
+export interface WorkflowDeletePartPayload {
+  deleted: number;
+  total: number;
 }
 
 export interface WorkflowEditResponse {
@@ -2870,6 +2921,7 @@ export type ServerMessage =
   | { type: "workspace.resume"; id: string; payload: WorkspaceChangeResponse }
   | { type: "workspace.delete"; id: string; payload: WorkspaceChangeResponse }
   | { type: "workspace.sign-in"; id: string; payload: WorkspaceSignInResponse }
+  | { type: "host.get"; id: string; payload: HostGetResponse }
   | { type: "datastore.status"; id: string; payload: DatastoreStatusResponse }
   | {
     type: "datastore.setup.extension";
@@ -2991,6 +3043,11 @@ export type ServerMessage =
   }
   | { type: "workflow.create"; id: string; payload: WorkflowCreateResponse }
   | { type: "workflow.delete"; id: string; payload: WorkflowDeleteResponse }
+  | {
+    type: "workflow.delete.part";
+    id: string;
+    payload: WorkflowDeletePartPayload;
+  }
   | { type: "workflow.edit"; id: string; payload: WorkflowEditResponse }
   | {
     type: "workflow.trigger.set";

@@ -65,6 +65,7 @@ import { StepTask } from "../../domain/workflows/step_task.ts";
 import { ModelOutput } from "../../domain/models/model_output.ts";
 import type { ConnectionContext } from "./shared.ts";
 import { modelRegistry } from "../../domain/models/model.ts";
+import { LifecycleDefinitionSchema } from "../../domain/models/lifecycle.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import {
   createDefinitionId,
@@ -4387,4 +4388,73 @@ Deno.test("handleModelSearch: warnings name no workspace from the host's registr
     }]);
     assertEquals(JSON.stringify(response).includes("secret-project"), false);
   });
+});
+
+Deno.test("handleModelGet: withLifecycleGraph returns the applying lifecycle's graph, and without it none", async () => {
+  const type = ModelType.create(
+    `@test/graph-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  modelRegistry.register({
+    type,
+    version: "2026.12.17.1",
+    methods: {},
+    lifecycle: LifecycleDefinitionSchema.parse({
+      states: ["open", "closed"],
+      final: ["closed"],
+      transitions: { close: { from: ["open"], to: "closed" } },
+    }),
+  });
+  try {
+    await withTempDir(async (dir) => {
+      const definitionRepo = new YamlDefinitionRepository(dir);
+      await definitionRepo.save(
+        type,
+        Definition.create({ name: "graphed", globalArguments: {} }),
+      );
+      const base = createEditCtx(dir, definitionRepo);
+      const ctx: ConnectionContext = {
+        ...base,
+        repoContext: {
+          ...base.repoContext,
+          unifiedDataRepo: {
+            getContent: () => Promise.resolve(null),
+            getLatestVersionSync: () => null,
+          },
+        } as unknown as ConnectionContext["repoContext"],
+      };
+      const get = async (withLifecycleGraph?: boolean) => {
+        const socket = createMockSocket();
+        await handleModelGet(
+          socket,
+          ctx,
+          "req",
+          {
+            modelIdOrName: "graphed",
+            ...(withLifecycleGraph === undefined ? {} : { withLifecycleGraph }),
+          },
+          new AbortController(),
+          EDITOR,
+        );
+        return frames(socket)[0] as {
+          payload?: { data?: { lifecycle?: Record<string, unknown> } };
+        };
+      };
+      const plain = (await get()).payload?.data?.lifecycle;
+      assertEquals(plain?.state, "open");
+      assertEquals("graph" in (plain ?? {}), false);
+      assertEquals(
+        "graph" in ((await get(false)).payload?.data?.lifecycle ?? {}),
+        false,
+      );
+      const graph = (await get(true)).payload?.data?.lifecycle?.graph as
+        | { states: string[]; transitions: unknown[] }
+        | undefined;
+      assertEquals(graph?.states, ["open", "closed"]);
+      assertEquals(graph?.transitions, [
+        { method: "close", from: ["open"], to: "closed" },
+      ]);
+    });
+  } finally {
+    modelRegistry.invalidateType(type);
+  }
 });

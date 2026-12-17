@@ -90,7 +90,11 @@ export interface StartServerTimeouts {
   readonly afterLaunchIdleMs: number;
   readonly beforeLaunchIdleMs: number;
   readonly copyFallbackMs: number;
+  /** how long shutdown waits on open requests before it lets the process exit */
+  readonly shutdownGraceMs?: number;
 }
+
+const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
 
 export const DEFAULT_START_SERVER_TIMEOUTS: StartServerTimeouts = {
   afterLaunchIdleMs: 60_000,
@@ -100,7 +104,8 @@ export const DEFAULT_START_SERVER_TIMEOUTS: StartServerTimeouts = {
 
 export type StartServerEnd =
   | { readonly kind: "launched"; readonly displayName: string }
-  | { readonly kind: "paused" };
+  /** idleMs is set when it stopped because no page was open for that long */
+  | { readonly kind: "paused"; readonly idleMs?: number };
 
 export interface StartWorkspaceClaims {
   claim<T>(
@@ -482,13 +487,13 @@ export function startStartServer(
           () =>
             finish(
               copyFallback
-                ? { kind: "paused" }
+                ? { kind: "paused", idleMs: timeouts.afterLaunchIdleMs }
                 : { kind: "launched", displayName: launchedName! },
             ),
           timeouts.afterLaunchIdleMs,
         )
         : setTimeout(
-          () => finish({ kind: "paused" }),
+          () => finish({ kind: "paused", idleMs: timeouts.beforeLaunchIdleMs }),
           timeouts.beforeLaunchIdleMs,
         );
     } else if (copyFallback) {
@@ -1463,7 +1468,24 @@ export function startStartServer(
       // The hub first: it ends the dashboard streams it forwards, which
       // the server's shutdown would otherwise wait on forever.
       await options.hub?.shutdown();
-      await server.shutdown();
+      // A handler that never answers holds Deno's shutdown open for good;
+      // past the grace the caller exits, which ends the server with it.
+      const drained = server.shutdown().then(() => true, () => true);
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      const closed = await Promise.race([
+        drained,
+        new Promise<false>((resolve) => {
+          graceTimer = setTimeout(
+            () => resolve(false),
+            timeouts.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS,
+          );
+        }),
+      ]);
+      clearTimeout(graceTimer);
+      if (!closed) {
+        ctx.logger
+          .warn`swamp start stopped without waiting for a request that never finished`;
+      }
       if (bound !== null) {
         const path = bound.path;
         bound = null;

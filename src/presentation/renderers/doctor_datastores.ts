@@ -1240,9 +1240,17 @@ function v2DataNameLabel(key: V2DataNameKey): string {
 
 export function v2IndexDamageLine(
   repair: V2IndexDamageRepair,
-  verb: { remove: string; move: string },
+  verb: { remove: string; move: string; salvage: string },
 ): string {
   const parts: string[] = [];
+  const salvaged = repair.salvageVersions ?? [];
+  if (salvaged.length > 0) {
+    parts.push(
+      `${verb.salvage} version(s) ${
+        salvaged.map((s) => s.version).join(", ")
+      } to .swamp/salvaged-v2-data first (metadata unknown)`,
+    );
+  }
   if (repair.removeVersions.length > 0) {
     parts.push(
       `${verb.remove} unreadable version(s) ${
@@ -1280,7 +1288,11 @@ class LogV2IndexDamageRepairRenderer implements V2IndexDamageRepairRenderer {
           writeOutput(`\n${bold("v2 index damage repair:")}`);
           for (const repair of e.repairs) {
             writeOutput(
-              v2IndexDamageLine(repair, { remove: "remove", move: "move" }),
+              v2IndexDamageLine(repair, {
+                remove: "remove",
+                move: "move",
+                salvage: "salvage",
+              }),
             );
           }
           writeOutput(dim(`\n  ${V2_INDEX_DAMAGE_NOTICE}`));
@@ -1311,12 +1323,25 @@ class LogV2IndexDamageRepairRenderer implements V2IndexDamageRepairRenderer {
         writeOutput(`\n${green("✓")} ${bold("v2 index damage repaired:")}`);
         for (const repair of e.result.repairs) {
           writeOutput(
-            v2IndexDamageLine(repair, { remove: "removed", move: "moved" }),
+            v2IndexDamageLine(repair, {
+              remove: "removed",
+              move: "moved",
+              salvage: "salvaged",
+            }),
           );
         }
         writeOutput(
           `  Removed ${e.result.versionsRemoved} version(s); moved ${e.result.markersMoved} latest marker(s)`,
         );
+        for (const salvaged of e.result.salvaged) {
+          writeOutput(
+            `  Salvaged ${
+              v2DataNameLabel(salvaged)
+            } version ${salvaged.version} to ${
+              escapeControlCharacters(salvaged.destination)
+            } (metadata unknown)`,
+          );
+        }
         this.#unrepairable(e.result.unrepairable);
         this.#cachedOnly(e.result.cachedOnly);
       },
@@ -1349,7 +1374,7 @@ class LogV2IndexDamageRepairRenderer implements V2IndexDamageRepairRenderer {
     writeOutput(
       `\n${yellow("!")} ${
         bold(
-          "No readable version is left at or below the target, so these were not repaired:",
+          "These were not repaired: no readable version is left at or below the target, or the latest marker names a version salvage would set aside:",
         )
       }`,
     );

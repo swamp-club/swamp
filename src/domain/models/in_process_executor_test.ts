@@ -49,6 +49,7 @@ import type {
   MethodContext,
   MethodDefinition,
   ModelDefinition,
+  RunModelResult,
   WorkflowGateApproveOptions,
   WorkflowGateRejectOptions,
   WorkflowGateResult,
@@ -547,6 +548,69 @@ Deno.test("InProcessExecutor: derives queryData from dataQueryService when not s
   assertEquals(capturedSelect, "attributes.foo");
 });
 
+Deno.test("InProcessExecutor: derived queryData logs a spec collision once on the method logger and returns the page results", async () => {
+  const warned: string[] = [];
+  const records = [{ name: "run-1" }, { name: "run-1" }];
+  let returned: unknown;
+
+  const executor: MethodExecutor = {
+    execute: async (_def, _method, context) => {
+      returned = await context.queryData!('name == "run-1"', "name");
+      return {};
+    },
+  };
+
+  const context = createMockContext();
+  const baseLogger = context.logger;
+  context.logger = new Proxy(baseLogger, {
+    get(target, prop, receiver) {
+      if (prop === "warn") {
+        return (message: string) => {
+          warned.push(message);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  context.definitionRepository = {
+    findByNameGlobal: () => Promise.resolve(null),
+    findAll: () => Promise.resolve([]),
+    findAllGlobal: () => Promise.resolve([]),
+  } as unknown as DefinitionRepository;
+  context.dataQueryService = {
+    query: () => Promise.reject(new Error("query should not be called")),
+    queryPage: (_predicate: string, opts?: { select?: string }) => {
+      assertEquals(opts?.select, "name");
+      return Promise.resolve({
+        results: records,
+        specCollisions: [{
+          name: "run-{1}",
+          specs: [
+            { specName: "host", modelNames: ["b"] },
+            { specName: "run", modelNames: ["a"] },
+          ],
+        }],
+      });
+    },
+  } as unknown as DataQueryService;
+
+  const inProcessExecutor = new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    testModelDef,
+    context,
+    "test",
+  );
+
+  await inProcessExecutor.execute(createMockRequest());
+
+  assertEquals(returned, records);
+  assertEquals(warned.length, 1);
+  assertStringIncludes(warned[0], '"run-{{1}}" has specs "host"');
+  assertStringIncludes(warned[0], 'specName == "host"');
+});
+
 Deno.test("InProcessExecutor: explicit queryData wins over dataQueryService derivation", async () => {
   let usedExplicit = false;
   let usedDerived = false;
@@ -587,6 +651,102 @@ Deno.test("InProcessExecutor: explicit queryData wins over dataQueryService deri
   await inProcessExecutor.execute(createMockRequest());
 
   assertEquals(usedExplicit, true);
+  assertEquals(usedDerived, false);
+});
+
+Deno.test("InProcessExecutor: findResource loads attributes and checks the caller's own specs", async () => {
+  const calls: { predicate: string; loadAttributes?: boolean }[] = [];
+  let result:
+    | Awaited<
+      ReturnType<NonNullable<MethodContext["findResource"]>>
+    >
+    | undefined;
+
+  const executor: MethodExecutor = {
+    execute: async (_def, _method, context) => {
+      result = await context.findResource!({
+        modelType: TEST_MODEL_TYPE.normalized,
+        spec: "output",
+        name: "run-1",
+      });
+      return {};
+    },
+  };
+
+  const context = createMockContext();
+  context.dataQueryService = {
+    query: (predicate: string, opts?: { loadAttributes?: boolean }) => {
+      calls.push({ predicate, loadAttributes: opts?.loadAttributes });
+      return Promise.resolve([
+        {
+          modelName: "a",
+          modelId: "id-a",
+          modelType: TEST_MODEL_TYPE.normalized,
+          namespace: "",
+          name: "run-1",
+          version: 1,
+          specName: "output",
+          tags: {},
+          attributes: { value: 7 },
+        },
+      ]);
+    },
+  } as unknown as DataQueryService;
+
+  const inProcessExecutor = new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    testModelDef,
+    context,
+    "test",
+  );
+
+  await inProcessExecutor.execute(createMockRequest());
+
+  assertEquals(calls, [{
+    predicate: `modelType == ${
+      JSON.stringify(TEST_MODEL_TYPE.normalized)
+    } && specName == "output" && name == "run-1" && dataType == "resource" && lifecycle != "deleted"`,
+    loadAttributes: true,
+  }]);
+  assertEquals(result?.records, []);
+  assertEquals(result?.invalid.map((r) => r.modelId), ["id-a"]);
+});
+
+Deno.test("InProcessExecutor: explicit findResource wins over dataQueryService derivation", async () => {
+  let usedDerived = false;
+  const stub = () => Promise.resolve({ records: [], invalid: [] });
+  let seen: MethodContext["findResource"];
+
+  const executor: MethodExecutor = {
+    execute: (_def, _method, context) => {
+      seen = context.findResource;
+      return Promise.resolve({});
+    },
+  };
+
+  const context = createMockContext();
+  context.findResource = stub;
+  context.dataQueryService = {
+    query: () => {
+      usedDerived = true;
+      return Promise.resolve([]);
+    },
+  } as unknown as DataQueryService;
+
+  const inProcessExecutor = new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    testModelDef,
+    context,
+    "test",
+  );
+
+  await inProcessExecutor.execute(createMockRequest());
+
+  assertEquals(seen, stub);
   assertEquals(usedDerived, false);
 });
 
@@ -1439,4 +1599,96 @@ Deno.test("InProcessExecutor: a method's file writer keeps the content reference
     "test",
   ).execute(createMockRequest());
   assertEquals(stamps, true);
+});
+
+Deno.test("InProcessExecutor: a caller ends only after the runModel calls it did not await, including one they start", async () => {
+  const events: string[] = [];
+  let releaseFirst!: () => void;
+  let bodyReturned!: () => void;
+  const returned = new Promise<void>((resolve) => bodyReturned = resolve);
+  let calls = 0;
+  const modelInvocationService = {
+    invoke: (): Promise<RunModelResult> => {
+      calls++;
+      if (calls === 1) {
+        return new Promise((resolve) => {
+          releaseFirst = () => {
+            events.push("first settled");
+            resolve({ ok: true, resources: [] });
+          };
+        });
+      }
+      events.push("second settled");
+      return Promise.reject(new Error("second failed"));
+    },
+  };
+  const executor: MethodExecutor = {
+    execute: (_definition, _method, context) => {
+      void context.runModel!({ definition: "child", method: "test" }).then(
+        () => {
+          void context.runModel!({ definition: "child", method: "test" });
+        },
+      );
+      events.push("body returned");
+      bodyReturned();
+      return Promise.resolve({});
+    },
+  };
+
+  const executed = new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    testModelDef,
+    createMockContext(),
+    "test",
+    modelInvocationService,
+  ).execute(createMockRequest()).then((result) => {
+    events.push("executed");
+    return result;
+  });
+  await returned;
+  // the mocks do no I/O, so an executor that did not wait ends within these turns
+  for (let turn = 0; turn < 200; turn++) await Promise.resolve();
+  events.push("released");
+  releaseFirst();
+
+  assertEquals((await executed).status, "success");
+  assertEquals(events, [
+    "body returned",
+    "released",
+    "first settled",
+    "second settled",
+    "executed",
+  ]);
+});
+
+Deno.test("InProcessExecutor: a runModel call made after the caller ended is refused", async () => {
+  let invoked = 0;
+  let runModel: MethodContext["runModel"];
+  const executor: MethodExecutor = {
+    execute: (_definition, _method, context) => {
+      runModel = context.runModel;
+      return Promise.resolve({});
+    },
+  };
+
+  await new InProcessExecutor(
+    executor,
+    testDefinition,
+    testMethod,
+    testModelDef,
+    createMockContext(),
+    "test",
+    {
+      invoke: () => {
+        invoked++;
+        return Promise.resolve({ ok: true as const, resources: [] });
+      },
+    },
+  ).execute(createMockRequest());
+  const late = await runModel!({ definition: "child", method: "test" });
+
+  assertEquals(late.ok, false);
+  assertEquals(invoked, 0);
 });
