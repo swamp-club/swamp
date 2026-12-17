@@ -2335,7 +2335,7 @@ Deno.test("ServeLeadership: a re-followed feed silent again with no frame since 
             const socket = {
               readyState: WebSocket.CONNECTING as number,
               onopen: null as (() => void) | null,
-              onclose: null as (() => void) | null,
+              onclose: null as ((event: CloseEvent) => void) | null,
               onmessage: null,
               onerror: null,
               send: () => {},
@@ -2345,7 +2345,7 @@ Deno.test("ServeLeadership: a re-followed feed silent again with no frame since 
               },
               close() {
                 this.readyState = WebSocket.CLOSED;
-                this.onclose?.();
+                this.onclose?.(new CloseEvent("close", { code: 1000 }));
               },
             };
             sockets.push(socket);
@@ -2717,12 +2717,12 @@ class TeamSocket {
   readyState: number = WebSocket.CONNECTING;
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: unknown }) => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
   onerror: (() => void) | null = null;
   send() {}
   close() {
     this.readyState = WebSocket.CLOSED;
-    this.onclose?.();
+    this.onclose?.(new CloseEvent("close", { code: 1000 }));
   }
   heartbeat() {
     if (this.readyState === WebSocket.CONNECTING) {

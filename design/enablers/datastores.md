@@ -11358,7 +11358,8 @@ the shared `--address`, which a forwarded browser session's Origin names,
 and its own advertised address, which a follower forwarding to it puts in
 Host. `serve --ca-cert` (`SWAMP_CA_CERT`, `tls.ca-cert`) adds the CA
 certificates a node trusts when it calls the leader, as clients' `--ca-cert`
-does. Serve reads the file at startup on every repository, so an unreadable
+does: for forwards, forwarded client sockets and the commit feed's socket
+alike. Serve reads the file at startup on every repository, so an unreadable
 one is refused even where no leader link uses it.
 
 **Proxy, don't impersonate.** A follower passes each write to the leader
@@ -11504,7 +11505,14 @@ restore (swamp-club#4148). While the feed is current for the leader the record
 names, a tick restores nothing. A new leader (another instance or fence), a
 disconnect, a gap, a divergent commit (`FeedDivergedError`) or a compacted
 cursor stops it: the next tick restores from the published lineage, which
-holds everything the feed sent, and follows again from there. A follower never
+holds everything the feed sent, and follows again from there. The feed keeps
+the first cause of its failure (the socket's error, the close code, the
+leader's refusal, a failed apply), and the log line of that restore names it,
+as does the warning that a starting follower's `/ready` stays 503. A forwarded
+client socket that fails logs its cause on the follower too; the client is
+told only `serve_not_leader`. An upgrade the leader refuses over TLS reaches
+the follower as a stream error without the HTTP status, so the leader's log
+says why. A follower never
 subscribes from commits of its own that no head acknowledged: its boot and
 every refresh restore them away, and a copy whose restore of them failed opens
 no feed. The 30 s
