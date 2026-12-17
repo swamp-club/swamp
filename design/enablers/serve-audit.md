@@ -322,8 +322,14 @@ Every `audit.*` request needs `admin` on `access:audit`, except
 - `swamp audit log`: query the audit log with `--since`, `--until`,
   `--principal`, `--category`, `--action`, `--outcome`, `--limit`.
 - `swamp audit verify`: check chain integrity for a time range.
-- `swamp audit log --follow`: after the initial query, stream new events live
-  until Ctrl+C.
+- `swamp audit log --follow`: print the newest `--limit` events of the window,
+  oldest first, then stream new events live until Ctrl+C. It subscribes before
+  it reads, so an event is never printed twice. The only events it can miss
+  were emitted shortly before the subscription and not yet written to the
+  store when the query read it: at most one audit flush interval, 5 seconds by
+  default. With `--cursor` it starts from that cursor instead. A serve that
+  predates `newest` returns the oldest page, and log mode says so. In JSON mode
+  the output is one event object per line and carries neither note.
 
 ## Behavior spelling
 

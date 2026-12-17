@@ -21,10 +21,10 @@ import { AuditQueryReplySchema } from "../../serve/reply_schemas.ts";
 import { Command } from "@cliffy/command";
 import { createContext, type GlobalOptions } from "../context.ts";
 import {
+  openServerSubscription,
   requestServerResponse,
   resolveServerTokenFromOptions,
   resolveServeUrl,
-  subscribeServerEvents,
   withRemoteOptions,
 } from "../remote_run.ts";
 import type { AuditQueryResponse } from "../../serve/protocol.ts";
@@ -32,7 +32,10 @@ import {
   renderAuditEvent,
   renderAuditLog,
   renderAuditLogHeader,
+  renderAuditLogOlderServe,
+  renderAuditLogTruncated,
 } from "../../presentation/output/audit_log_output.ts";
+import { followAuditLog } from "./audit_log_follow.ts";
 import { UserError } from "../../domain/errors.ts";
 import {
   canonicalAuditAction,
@@ -86,7 +89,7 @@ export const auditLogCommand = withRemoteOptions(
     })
     .option(
       "--follow",
-      "Stream new audit events in real-time after the initial query (Ctrl+C to stop). In JSON mode, emits one event object per line (NDJSON).",
+      "Print the newest --limit events of the window, then stream new audit events in real-time (Ctrl+C to stop). With --cursor, start from that cursor instead. In JSON mode, emits one event object per line (NDJSON).",
     ),
 ).action(async function (options: AnyOptions) {
   const ctx = createContext(options as GlobalOptions, ["audit", "log"]);
@@ -110,34 +113,30 @@ export const auditLogCommand = withRemoteOptions(
     canonicalAuditAction,
   );
 
-  const response = await requestServerResponse<AuditQueryResponse>(
-    { server, token },
-    {
-      type: "audit.query",
-      payload: {
-        since: options.since,
-        until: options.until,
-        principal: options.principal,
-        category: options.category,
-        action,
-        outcome: options.outcome,
-        limit: options.limit,
-        cursor: options.cursor,
-      },
-    },
-    AuditQueryReplySchema,
-  );
+  const query = {
+    since: options.since,
+    until: options.until,
+    principal: options.principal,
+    category: options.category,
+    action,
+    outcome: options.outcome,
+    limit: options.limit,
+  };
 
   if (!options.follow) {
+    const response = await requestServerResponse<AuditQueryResponse>(
+      { server, token },
+      {
+        type: "audit.query",
+        payload: { ...query, cursor: options.cursor },
+      },
+      AuditQueryReplySchema,
+    );
     renderAuditLog(response, ctx.outputMode);
     return;
   }
 
-  renderAuditLogHeader(ctx.outputMode);
-  for (const event of response.events) {
-    renderAuditEvent(event as Record<string, string>, ctx.outputMode);
-  }
-
+  // registered first: a SIGINT listener replaces the default exit, so the query must hear the abort too
   const ac = new AbortController();
   const onSignal = () => ac.abort();
   Deno.addSignalListener("SIGINT", onSignal);
@@ -149,17 +148,36 @@ export const auditLogCommand = withRemoteOptions(
     if (action) filter.actions = [action];
     if (options.outcome) filter.outcomes = [options.outcome];
 
-    const stream = subscribeServerEvents(
-      { server, token, signal: ac.signal },
-      {
-        type: "audit.subscribe",
-        payload: Object.keys(filter).length > 0 ? filter : undefined,
+    await followAuditLog({
+      openSubscription: () =>
+        openServerSubscription(
+          { server, token, signal: ac.signal },
+          {
+            type: "audit.subscribe",
+            payload: Object.keys(filter).length > 0 ? filter : undefined,
+          },
+        ),
+      query: (start) =>
+        requestServerResponse<AuditQueryResponse>(
+          { server, token, signal: ac.signal },
+          { type: "audit.query", payload: { ...query, ...start } },
+          AuditQueryReplySchema,
+        ),
+      render: {
+        history: (events) => {
+          renderAuditLogHeader(ctx.outputMode);
+          for (const event of events) {
+            renderAuditEvent(event as Record<string, string>, ctx.outputMode);
+          }
+        },
+        truncated: () => renderAuditLogTruncated(ctx.outputMode),
+        olderServe: () => renderAuditLogOlderServe(ctx.outputMode),
+        live: (event) =>
+          renderAuditEvent(event as Record<string, string>, ctx.outputMode),
       },
-    );
-
-    for await (const event of stream) {
-      renderAuditEvent(event as Record<string, string>, ctx.outputMode);
-    }
+      signal: ac.signal,
+      cursor: options.cursor,
+    });
   } finally {
     Deno.removeSignalListener("SIGINT", onSignal);
   }

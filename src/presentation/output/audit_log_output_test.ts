@@ -24,6 +24,8 @@ import {
   renderAuditEvent,
   renderAuditLog,
   renderAuditLogHeader,
+  renderAuditLogOlderServe,
+  renderAuditLogTruncated,
 } from "./audit_log_output.ts";
 
 function captureLogs(fn: () => void): string {
@@ -233,4 +235,20 @@ Deno.test("renderAuditLog: json mode keeps truncated", () => {
     renderAuditLog({ ...sampleData, truncated: true }, "json")
   );
   assertEquals(JSON.parse(output).truncated, true);
+});
+
+Deno.test("renderAuditLogTruncated: log mode prints the note, json mode prints nothing", () => {
+  assertStringIncludes(
+    captureLogs(() => renderAuditLogTruncated("log")),
+    "Serve read only part of this window",
+  );
+  assertEquals(captureLogs(() => renderAuditLogTruncated("json")), "");
+});
+
+Deno.test("renderAuditLogOlderServe: log mode says the events are the oldest, json mode prints nothing", () => {
+  assertStringIncludes(
+    captureLogs(() => renderAuditLogOlderServe("log")),
+    "the events above are the oldest of the window",
+  );
+  assertEquals(captureLogs(() => renderAuditLogOlderServe("json")), "");
 });
