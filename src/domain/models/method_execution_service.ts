@@ -55,9 +55,11 @@ import { DefinitionUpgradeService } from "./definition_upgrade_service.ts";
 import { resolveStaleness } from "../definitions/definition_staleness.ts";
 import {
   assertNoReservedRunTags,
+  createResourceReader,
   modelRequiresVault,
   outputSpecTags,
 } from "./data_writer.ts";
+import { evaluateRequires, type RequiresInputs } from "./lifecycle_requires.ts";
 import {
   reliesOnVaultFallback,
   sensitiveOutputTargets,
@@ -84,6 +86,7 @@ import {
   containsClockExpression,
   containsEnvExpression,
   containsVaultExpression,
+  vaultlessRefusingEvaluate,
 } from "../expressions/expression_evaluation_service.ts";
 import type { Data } from "../data/data.ts";
 import { specNameClashRemedy } from "../data/spec_name_clash.ts";
@@ -110,6 +113,7 @@ import {
   lostTransitionRefusal,
   nextLifecycleCounts,
   remoteTransitionRefusal,
+  requiresRefusal,
   resolveLifecycle,
   unreadableRecordRefusal,
 } from "./lifecycle.ts";
@@ -161,6 +165,7 @@ import {
   maskRefusedIssues,
   type ReportedIssue,
   schemaThrew,
+  withoutSensitiveArguments,
 } from "./sensitive_field_extractor.ts";
 import { type SecretLoader, secretReadKey } from "../vaults/secret_loader.ts";
 import {
@@ -1150,6 +1155,30 @@ async function gateLifecycle(
   });
   const refusal = lifecycleRefusal(decision, subject);
   if (refusal) throw refusal;
+  // a run its limit redirected skips the condition, so then is always reachable
+  const requires = Object.hasOwn(resolved.lifecycle.transitions, methodName)
+    ? resolved.lifecycle.transitions[methodName].requires
+    : undefined;
+  if (
+    decision.outcome === "allowed" && decision.limited !== true &&
+    requires !== undefined
+  ) {
+    const outcome = await evaluateRequires(
+      requires,
+      lifecycleRequiresInputs({
+        definition,
+        modelDef,
+        method,
+        methodName,
+        dataRepository: context.dataRepository,
+        modelType: context.modelType,
+        record,
+        state,
+      }),
+      vaultlessRefusingEvaluate(),
+    );
+    if (outcome.kind !== "met") throw requiresRefusal(outcome, subject);
+  }
   if (decision.outcome !== "allowed" || decision.to === undefined) {
     return { state };
   }
@@ -1206,6 +1235,81 @@ function limitedRun(
         },
       }
       : {}),
+  };
+}
+
+/**
+ * what a lifecycle condition reads: the behavior's own definition, record,
+ * named data instances and this run's arguments, sensitive values withheld
+ */
+export function lifecycleRequiresInputs(subject: {
+  definition: Definition;
+  modelDef: ModelDefinition;
+  method: MethodDefinition;
+  methodName: string;
+  dataRepository: MethodContext["dataRepository"];
+  modelType: MethodContext["modelType"];
+  record: LifecycleRecord | undefined;
+  state: string;
+}): RequiresInputs {
+  const { definition, modelDef, method, methodName, record } = subject;
+  const readResource = createResourceReader(
+    subject.dataRepository,
+    subject.modelType,
+    definition.id,
+  );
+  return {
+    self: {
+      id: definition.id,
+      name: definition.name,
+      version: definition.version,
+      tags: { ...definition.tags },
+      globalArguments: withoutSensitiveArguments(
+        modelDef.globalArguments,
+        definition.globalArguments,
+      ),
+    },
+    lifecycle: {
+      state: subject.state,
+      previousState: record?.previousState ?? null,
+      since: record?.transitionedAt ?? null,
+      counts: record?.counts ?? {},
+    },
+    readInstance: async (name) => {
+      const found = await subject.dataRepository.findByName(
+        subject.modelType,
+        definition.id,
+        name,
+      );
+      if (found === null || found.isDeleted) return null;
+      const attributes = await readResource(found.name, found.version);
+      if (attributes === null) return null;
+      return {
+        attributes,
+        version: found.version,
+        createdAt: found.createdAt.toISOString(),
+      };
+    },
+    args: () => {
+      try {
+        const { parsed } = parseMethodArguments(
+          definition,
+          method,
+          methodName,
+          undefined,
+          undefined,
+        );
+        return {
+          ok: true,
+          value: withoutSensitiveArguments(method.arguments, parsed.data),
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
   };
 }
 

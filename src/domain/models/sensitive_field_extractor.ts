@@ -286,6 +286,30 @@ export function findSensitiveArgumentValues(
 }
 
 /** whether an argument of this name may be, or hold, a sensitive field */
+/**
+ * a record loses each key that holds anything sensitive; any other shape with
+ * a sensitive part, a schema sensitive at its root, or a transform that could
+ * have moved a sensitive value, is withheld whole
+ */
+export function withoutSensitiveArguments(
+  schema: z.ZodTypeAny | undefined,
+  value: unknown,
+): unknown {
+  if (!schema) return value;
+  const found = findValuesWithMetadata(schema, value, isSensitive, {
+    reportRoot: true,
+    transformed: true,
+  });
+  if (found.length === 0) return value;
+  const isRecord = typeof value === "object" && value !== null &&
+    !Array.isArray(value);
+  if (!isRecord || found.some(({ keys }) => keys.length === 0)) return null;
+  const withheld = new Set(found.map(({ keys }) => keys[0]));
+  return Object.fromEntries(
+    Object.entries(value).filter(([key]) => !withheld.has(key)),
+  );
+}
+
 export function isSensitiveArgument(
   schema: z.ZodTypeAny,
   name: string,

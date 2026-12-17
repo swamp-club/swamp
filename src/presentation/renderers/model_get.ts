@@ -326,7 +326,10 @@ function formatLifecycle(view: LifecycleView, type: string): string[] {
     const to = allowed.to.length === 0
       ? dim("(keeps the state)")
       : dim(`\u2192 ${allowed.to.map(esc).join(", ")}`);
-    lines.push(`    ${bold(esc(allowed.method))} ${to}`);
+    const condition = allowed.requires
+      ? ` ${dim("(if its condition holds)")}`
+      : "";
+    lines.push(`    ${bold(esc(allowed.method))} ${to}${condition}`);
   }
   if (view.limits !== undefined) {
     lines.push(`  ${cyan("Limits:")}`);

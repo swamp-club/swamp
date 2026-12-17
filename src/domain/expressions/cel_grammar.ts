@@ -216,6 +216,17 @@ export interface References {
   inputs: Set<string>;
   opaqueInputs: boolean;
   runInputs?: { names: Set<string>; opaque: boolean };
+  /** set to collect the self.data instances read; opaque when one cannot be named */
+  selfData?: { names: Set<string>; opaque: boolean };
+}
+
+function isFreeSelf(node: ASTNode, bound: ReadonlySet<string>): boolean {
+  return node.op === "id" && node.args === "self" && !bound.has("self");
+}
+
+function isSelfData(node: ASTNode, bound: ReadonlySet<string>): boolean {
+  return (node.op === "." || node.op === ".?") &&
+    isFreeSelf(node.args[0], bound) && node.args[1] === "data";
 }
 
 function isFreeInputs(node: ASTNode, bound: ReadonlySet<string>): boolean {
@@ -257,6 +268,16 @@ export function collectReferences(
         out.runInputs.names.add(node.args[1]);
         return;
       }
+      if (out.selfData && isSelfData(node.args[0], bound)) {
+        out.roots.add("self");
+        out.selfData.names.add(node.args[1]);
+        return;
+      }
+      if (out.selfData && isSelfData(node, bound)) {
+        out.roots.add("self");
+        out.selfData.opaque = true;
+        return;
+      }
       if (out.runInputs && isFreeRun(node.args[0], bound)) {
         // `run.id` reads no input; `run.inputs` read whole reads them all.
         out.roots.add("run");
@@ -281,6 +302,16 @@ export function collectReferences(
       ) {
         out.roots.add("run");
         out.runInputs.names.add(key.args);
+        return;
+      }
+      if (out.selfData && isSelfData(target, bound)) {
+        out.roots.add("self");
+        if (key.op === "value" && typeof key.args === "string") {
+          out.selfData.names.add(key.args);
+          return;
+        }
+        out.selfData.opaque = true;
+        collectReferences(key, bound, out);
         return;
       }
       collectReferences(target, bound, out);

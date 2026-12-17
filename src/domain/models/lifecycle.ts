@@ -32,6 +32,11 @@ import { isValidCronExpression } from "../cron_expression.ts";
 import { matchSingleExpression } from "../expressions/expression_scanner.ts";
 import { parsesAsCel } from "../expressions/cel_grammar.ts";
 import { armedTimers } from "./lifecycle_timer_due.ts";
+import {
+  type LifecycleRequires,
+  requiresIssues,
+  type RequiresOutcome,
+} from "./lifecycle_requires.ts";
 
 export interface LifecycleTransitionLimit {
   /** how many times the method may move the item to its to */
@@ -48,6 +53,8 @@ export interface LifecycleTransition {
   /** absent means the state stays */
   to?: string;
   limit?: LifecycleTransitionLimit;
+  /** checked by the gate after the state check; the run is refused unless it is true */
+  requires?: LifecycleRequires;
 }
 
 /** what adopt may see of the behavior it gives a state to: its own data, read only */
@@ -108,6 +115,10 @@ const TransitionSchema = z.object({
     times: z.number().int().min(1),
     then: StateNameSchema,
     resetOn: z.array(StateNameSchema).min(1).optional(),
+  }).strict().optional(),
+  requires: z.object({
+    when: z.string().min(1),
+    message: z.string().min(1).optional(),
   }).strict().optional(),
 });
 
@@ -284,6 +295,8 @@ export const LIFECYCLE_ERROR_CODES = {
   stateUnknown: "lifecycle_state_unknown",
   notSelected: "lifecycle_not_selected",
   reserved: "lifecycle_reserved",
+  requiresNotMet: "requires_not_met",
+  requiresFailed: "requires_failed",
 } as const;
 
 /** the repair a person runs; quoted so a name with spaces stays one argument */
@@ -329,7 +342,9 @@ export type LifecycleIssueCode =
   | "limit_then_unknown"
   | "limit_then_is_to"
   | "limit_reset_is_to"
-  | "limit_reset_unknown";
+  | "limit_reset_unknown"
+  | "requires_invalid"
+  | "requires_root_refused";
 
 export interface LifecycleIssue {
   code: LifecycleIssueCode;
@@ -866,6 +881,12 @@ export function validateLifecycle(
   }
 
   for (const issue of limitIssues(lifecycle, states)) issues.push(issue);
+  for (const [method, transition] of Object.entries(lifecycle.transitions)) {
+    if (transition.requires === undefined) continue;
+    for (const issue of requiresIssues(method, transition.requires)) {
+      issues.push(issue);
+    }
+  }
 
   // a transition that keeps the state does not count as a way out
   for (const state of states) {
@@ -1077,6 +1098,7 @@ export function invalidLifecycleRefusal(
 export interface AllowedMethod {
   method: string;
   to?: string;
+  requires?: true;
 }
 
 function limitUsedUp(
@@ -1110,7 +1132,11 @@ export function allowedMethodsFrom(
     .filter(([, t]) => fromHolds(t, state, finals))
     .map(([method, t]) => {
       const to = targetOf(t, method, counts);
-      return to === undefined ? { method } : { method, to };
+      return {
+        method,
+        ...(to === undefined ? {} : { to }),
+        ...(t.requires === undefined ? {} : { requires: true as const }),
+      };
     });
 }
 
@@ -1294,10 +1320,26 @@ export function remoteTransitionRefusal(subject: RefusalSubject): UserError {
   );
 }
 
+/** a condition that is false or fails refuses the run before its body */
+export function requiresRefusal(
+  outcome: Exclude<RequiresOutcome, { kind: "met" }>,
+  subject: RefusalSubject,
+): UserError {
+  return new UserError(
+    `Method "${subject.method}" on "${subject.behavior}" is refused: ` +
+      outcome.message,
+    outcome.kind === "not_met"
+      ? LIFECYCLE_ERROR_CODES.requiresNotMet
+      : LIFECYCLE_ERROR_CODES.requiresFailed,
+  );
+}
+
 export interface LifecycleViewMethod {
   method: string;
   /** empty when the method keeps the state */
   to: string[];
+  /** the transition has a condition the gate checks; it is not evaluated here */
+  requires?: true;
 }
 
 /** reading takes no lock, so this is a run in progress or a lost transition */
@@ -1414,7 +1456,11 @@ export function lifecycleView(
     isFinal: lifecycle.final.includes(state),
     allowedMethods: allowedMethodsFrom(lifecycle, state, record?.counts)
       .filter((m) => present.has(m.method))
-      .map((m) => ({ method: m.method, to: m.to === undefined ? [] : [m.to] })),
+      .map((m) => ({
+        method: m.method,
+        to: m.to === undefined ? [] : [m.to],
+        ...(m.requires ? { requires: true as const } : {}),
+      })),
   };
   if (lifecycle.timers !== undefined && lifecycle.timers.length > 0) {
     const due = new Map(
@@ -1468,6 +1514,7 @@ export interface LifecycleGraphTransition {
   from: string[] | "*";
   to?: string;
   limit?: LifecycleTransitionLimit;
+  requires?: LifecycleRequires;
 }
 
 /** a trigger as type describe shows it: `in` is where it actually fires */
@@ -1573,6 +1620,7 @@ export function resolvedLifecycleGraph(
       from: t.from === "*" ? "*" : [...t.from],
       ...(t.to === undefined ? {} : { to: t.to }),
       ...(t.limit === undefined ? {} : { limit: t.limit }),
+      ...(t.requires === undefined ? {} : { requires: t.requires }),
     })),
     methodsWithoutTransition: Object.entries(methods)
       .filter(([name, m]) =>

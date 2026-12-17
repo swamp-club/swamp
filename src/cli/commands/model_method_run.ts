@@ -275,6 +275,8 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
     lifecycle_remote_unsupported
                              A method that moves the lifecycle state cannot run with
                              remote placement
+    requires_not_met         The transition's condition is false
+    requires_failed          The transition's condition could not be evaluated
     not_authenticated        Not signed in (run 'swamp auth login')
     cancelled                Operation was cancelled (e.g. Ctrl+C)
 

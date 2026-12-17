@@ -6,8 +6,9 @@ last-verified: 2026-12-16 @ 26b3097a
 
 # Lifecycle rules and events
 
-Proposed; slice 0a (`unknown_field` as a warning), the push guard, L1 and L2
-(transition limits) have landed. This document extends
+Proposed; slice 0a (`unknown_field` as a warning), the push guard, L1, L2
+(transition limits) and L3 (transition conditions) have landed. This document
+extends
 [lifecycles](./lifecycles.md) and
 [lifecycle timers and triggers](./lifecycle-timers-triggers.md) so a lifecycle
 can run a long process on its own: an item that moves through states over
@@ -895,8 +896,8 @@ can link to it.
   `SignalSender`, and its merge waits until the signals work that provides the
   real one has landed.
 - **"A person, not a token, decided"** is access-control work: a permission
-  condition that can tell a sign-in from a token. File it as its own issue when
-  L3 starts.
+  condition that can tell a sign-in from a token. It is filed as its own issue
+  when someone picks that work up.
 
 **Tests.** Follow AGENTS.md:
 

@@ -63,6 +63,25 @@ export const model = {
   `then` must differ from `to`, and `resetOn` must not contain `to`. A
   redirected run is tagged `swamp.lifecycle.limited=true`. Use a trigger on
   `then` to escalate.
+- Guard a transition with `requires`; the gate refuses the run unless it is
+  true, after the state check and before the body:
+
+  ```typescript
+  approve: {
+    from: ["in_review"],
+    to: "approved",
+    requires: {
+      when: '${{ self.data["review-main"].attributes.blocking == 0 }}',
+      message: "The review still has blocking findings.",
+    },
+  },
+  ```
+
+  `when` may read only `self` (with `self.data.name` or `self.data["name"]` for
+  the behavior's own data; a computed index is refused), `lifecycle` (`state`,
+  `previousState`, `since`, `counts`) and `args`. Sensitive arguments are
+  withheld. False refuses as `requires_not_met`; an error as `requires_failed`.
+  Read and list methods, and a run its limit redirects, skip it.
 - An invalid lifecycle (initial or final not in `states`, a duplicate state, a
   state with no way out) stops the type loading with `lifecycle_invalid`,
   listing every issue.
@@ -139,6 +158,9 @@ lifecycle: {
   it. Use it to draw where an item sits in its process.
 - `swamp behavior type describe <type> --json`: the graph, its owner, and
   `attachedLifecycles` when several attach.
+- `swamp behavior lifecycle check <behavior> <method> --json`: whether that
+  method would pass the gate now (state, then condition), with the code and
+  message a run would get. It takes no lock, so the run decides again.
 - Expressions: `data.lifecycleState('behavior-name')` is the state, or `null`
   for a behavior without a lifecycle.
 
@@ -169,19 +191,21 @@ swamp behavior search --state unknown         # behaviors whose state cannot be 
 
 ## Refusal codes and what to do
 
-| Code                           | Meaning                                                      | Fix                                                         |
-| ------------------------------ | ------------------------------------------------------------ | ----------------------------------------------------------- |
-| `wrong_state`                  | The method is not allowed from the current state             | Run an allowed method first; the message lists them         |
-| `lifecycle_changed`            | The record's state or owner no longer matches                | `swamp behavior lifecycle set <name> <state>`               |
-| `lifecycle_transition_lost`    | A run stopped before recording its transition                | Check what the run did, then `lifecycle set` the real state |
-| `lifecycle_invalid`            | The lifecycle is invalid, overlaps, or failed to load        | Fix the lifecycle, the `select`, or the extension's load    |
-| `lifecycle_remote_unsupported` | A transitioning step was placed on a remote worker           | Run it without placement                                    |
-| `lifecycle_not_selected`       | `lifecycle set` on a definition no `select` matches          | Change its name or tags, or the `select`                    |
-| `lifecycle_absent`             | `lifecycle set` on a type with no lifecycle                  | Nothing to set                                              |
-| `lifecycle_state_unknown`      | `lifecycle set` with a state the lifecycle does not have     | Use a declared state                                        |
-| `lifecycle_reserved`           | `data delete` or `data rename` on a `_lifecycle` record      | Use `lifecycle set`; swamp keeps those records              |
-| `lifecycle_type_unloaded`      | `data.lifecycleState` on a behavior whose type will not load | Install or pull the extension that provides the type        |
-| `lifecycle_state_unreadable`   | `data.lifecycleState` cannot read the `_lifecycle` record    | `swamp behavior lifecycle set <name> <state>`               |
+| Code                           | Meaning                                                       | Fix                                                               |
+| ------------------------------ | ------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `wrong_state`                  | The method is not allowed from the current state              | Run an allowed method first; the message lists them               |
+| `lifecycle_changed`            | The record's state or owner no longer matches                 | `swamp behavior lifecycle set <name> <state>`                     |
+| `lifecycle_transition_lost`    | A run stopped before recording its transition                 | Check what the run did, then `lifecycle set` the real state       |
+| `lifecycle_invalid`            | The lifecycle is invalid, overlaps, or failed to load         | Fix the lifecycle, the `select`, or the extension's load          |
+| `lifecycle_remote_unsupported` | A transitioning step was placed on a remote worker            | Run it without placement                                          |
+| `lifecycle_not_selected`       | `lifecycle set` on a definition no `select` matches           | Change its name or tags, or the `select`                          |
+| `lifecycle_absent`             | `lifecycle set` on a type with no lifecycle                   | Nothing to set                                                    |
+| `lifecycle_state_unknown`      | `lifecycle set` with a state the lifecycle does not have      | Use a declared state                                              |
+| `lifecycle_reserved`           | `data delete` or `data rename` on a `_lifecycle` record       | Use `lifecycle set`; swamp keeps those records                    |
+| `lifecycle_type_unloaded`      | `data.lifecycleState` on a behavior whose type will not load  | Install or pull the extension that provides the type              |
+| `lifecycle_state_unreadable`   | `data.lifecycleState` cannot read the `_lifecycle` record     | `swamp behavior lifecycle set <name> <state>`                     |
+| `requires_not_met`             | The transition's `requires` condition is false                | Change what it reads, then run again; `lifecycle check` shows why |
+| `requires_failed`              | The condition threw, was not a boolean, or args did not parse | Fix the expression or the arguments                               |
 
 `swamp doctor extensions` fails when an extension's lifecycle is refused, and
 lists it under `lifecycleRefusals` in JSON.

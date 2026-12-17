@@ -355,6 +355,7 @@ Deno.test("behaviorCommand: the CLI schema lists the full subtree", () => {
       "type search",
       "lifecycle",
       "lifecycle set",
+      "lifecycle check",
     ],
   );
   const run = schema.root.subcommands.find((cmd) => cmd.name === "run");

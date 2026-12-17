@@ -285,8 +285,11 @@ Audit events mirror the scheduler's `workflow.schedule.*` events, in the
 - `behavior.lifecycle.timer.fire`: timer, `in`, `run`, anchor version, due
   time, lateness and run id;
 - `behavior.lifecycle.timer.skipped`: reason `stale`, `wrong_state`,
-  `transition_pending`, `claimed`, `too_late`, `paused` or
-  `remote_unsupported`;
+  `transition_pending`, `claimed`, `too_late`, `paused`, `remote_unsupported`
+  or `requires_not_met` (the method's condition is false: the claim is kept and
+  nothing is retried, so the timer fires again only when it is next due; a
+  condition that cannot be evaluated is a failed firing, retried as any
+  refusal before the method ran);
 - `behavior.lifecycle.trigger.fire` and `.skipped`, the same for triggers, plus
   reason `claim_failed`.
 
