@@ -3327,41 +3327,53 @@ export function handleMessage(
             });
             return;
           }
-          const rotationResult = await new Promise<{
-            previousVersion: number;
-            newVersion: number;
-            message: string;
-          }>((resolve, reject) => {
-            hmacRotationLock = hmacRotationLock.then(async () => {
-              const registry = ctx.auditEmitter!.hmacKeyRegistry!;
-              const previousVersion = registry.currentVersion;
-              const rawKey = await generateHmacKeyBytes();
-              const newVersion = previousVersion + 1;
-              if (ctx.auditVaultService && ctx.auditHmacConfig) {
-                const hex = Array.from(rawKey)
-                  .map((b) => b.toString(16).padStart(2, "0"))
-                  .join("");
-                await ctx.auditVaultService.put(
-                  ctx.auditHmacConfig.vaultName,
-                  `${ctx.auditHmacConfig.keyName}-v${newVersion}`,
-                  hex,
-                );
-              }
-              const cryptoKey = await importHmacKey(rawKey);
-              registry.addVersion(newVersion, cryptoKey);
-              resolve({
-                previousVersion,
-                newVersion,
-                message:
-                  `HMAC key rotated from version ${previousVersion} to ${newVersion}`,
-              });
-            }).catch(reject);
-          });
-          send(socket, {
-            type: "audit.rotate-key",
-            id: request.id,
-            payload: rotationResult,
-          });
+          try {
+            const rotationResult = await new Promise<{
+              previousVersion: number;
+              newVersion: number;
+              message: string;
+            }>((resolve, reject) => {
+              hmacRotationLock = hmacRotationLock.then(async () => {
+                const registry = ctx.auditEmitter!.hmacKeyRegistry!;
+                const previousVersion = registry.currentVersion;
+                const rawKey = await generateHmacKeyBytes();
+                const newVersion = previousVersion + 1;
+                if (ctx.auditVaultService && ctx.auditHmacConfig) {
+                  const hex = Array.from(rawKey)
+                    .map((b) => b.toString(16).padStart(2, "0"))
+                    .join("");
+                  await ctx.auditVaultService.put(
+                    ctx.auditHmacConfig.vaultName,
+                    `${ctx.auditHmacConfig.keyName}-v${newVersion}`,
+                    hex,
+                  );
+                }
+                const cryptoKey = await importHmacKey(rawKey);
+                registry.addVersion(newVersion, cryptoKey);
+                resolve({
+                  previousVersion,
+                  newVersion,
+                  message:
+                    `HMAC key rotated from version ${previousVersion} to ${newVersion}`,
+                });
+              }).catch(reject);
+            });
+            send(socket, {
+              type: "audit.rotate-key",
+              id: request.id,
+              payload: rotationResult,
+            });
+          } catch (error) {
+            logger.error("HMAC key rotation failed: {error}", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+            sendError(
+              socket,
+              request.id,
+              "audit_rotate_key_failed",
+              sanitizeErrorForClient(error),
+            );
+          }
         })(),
         auditOpts("admin", "audit", "hmac-key"),
       );
