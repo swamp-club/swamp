@@ -35,6 +35,13 @@ import {
 } from "../../client/host_console_workspaces.ts";
 import { parseHostWorkspaceList } from "../../client/host_workspace_list.ts";
 import {
+  LOG_LOADING,
+  LOG_TAIL_LINES,
+  type LogEvent,
+  type LogTail,
+  nextLogTail,
+} from "../../client/host_console_log.ts";
+import {
   type ConsoleReader,
   type PageVisibility,
   type RootListView,
@@ -130,6 +137,46 @@ function useSelectedCreator(
     };
   }, [selected, whose, request]);
   return answer !== null && answer.name === selected ? answer.creator : null;
+}
+
+/** keys on the name and whether it is listed, never the workspace object each list read builds afresh */
+function useWorkspaceLog(
+  selected: string | null,
+  listed: boolean,
+): [LogTail, () => void] {
+  const { follow } = useSwamp();
+  const [attempt, setAttempt] = useState(0);
+  const [held, setHeld] = useState<{ key: string; tail: LogTail } | null>(
+    null,
+  );
+  const key = selected === null ? null : `${attempt}:${selected}`;
+  useEffect(() => {
+    if (selected === null || !listed || key === null) return;
+    let current = true;
+    setHeld({ key, tail: LOG_LOADING });
+    const update = (event: LogEvent) => {
+      if (!current) return;
+      setHeld((was) =>
+        was !== null && was.key === key
+          ? { key, tail: nextLogTail(was.tail, event) }
+          : was
+      );
+    };
+    const stop = follow(
+      "workspace.log",
+      { name: selected, lines: LOG_TAIL_LINES, follow: true },
+      {
+        onReply: (payload) => update({ type: "reply", payload }),
+        onEnd: (error) => update({ type: "failed", error }),
+      },
+    );
+    return () => {
+      current = false;
+      stop();
+    };
+  }, [selected, listed, key, follow]);
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+  return [held !== null && held.key === key ? held.tail : LOG_LOADING, retry];
 }
 
 function messageOf(error: unknown): string {
@@ -307,6 +354,9 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
   // a failed read keeps the last known whose, so the creator is not fetched again
   const whose = list?.find((w) => w.name === selected)?.whose ?? null;
   const creator = useSelectedCreator(selected, whose);
+  const listed = selected !== null &&
+    (list?.some((w) => w.name === selected) ?? false);
+  const [log, onLogRetry] = useWorkspaceLog(selected, listed);
 
   const onSelect = useCallback((name: string | null) => {
     chrome.closeDrawer();
@@ -390,6 +440,8 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
               actionStep={actionStep}
               onAction={onAction}
               onNewWorkspace={() => setCreating(true)}
+              log={log}
+              onLogRetry={onLogRetry}
             />
           )}
         {createStep !== null && (

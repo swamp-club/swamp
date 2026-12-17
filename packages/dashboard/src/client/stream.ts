@@ -133,3 +133,84 @@ export function requestErrorInfo(error: unknown): RequestErrorInfo | null {
       { reapedBefore: error.reapedBefore }),
   };
 }
+
+/** What a follow does with a frame addressed to it. */
+export type FollowOutcome =
+  | { kind: "ignore" }
+  | { kind: "next"; value: unknown }
+  | { kind: "end"; message: string; code: string; details?: unknown };
+
+/**
+ * Settles a follow, such as `workspace.log` with `follow`: every frame that
+ * carries a payload is the next reply, and an error ends it.
+ */
+export function settleFollow(frame: WireFrame): FollowOutcome {
+  if (frame.type === "error" && frame.error) {
+    return {
+      kind: "end",
+      message: frame.error.message,
+      code: frame.error.code,
+      ...(frame.error.details !== undefined &&
+        { details: frame.error.details }),
+    };
+  }
+  if (frame.payload !== undefined) {
+    return { kind: "next", value: frame.payload };
+  }
+  return { kind: "ignore" };
+}
+
+export interface FollowHandlers {
+  onReply: (payload: unknown) => void;
+  /** called once, with a RequestError, or a plain Error when the socket closed */
+  onEnd: (error: Error) => void;
+}
+
+/** The follows open on one socket, by request id. */
+export interface FollowTable {
+  start: (id: string, handlers: FollowHandlers) => void;
+  /** false when the frame is for no follow this table holds */
+  dispatch: (frame: WireFrame) => boolean;
+  /** drops the follow and cancels it, unless serve already ended it */
+  stop: (id: string) => void;
+  /** ends every follow, as when the socket closed */
+  closeAll: () => void;
+}
+
+export const FOLLOW_CLOSED_MESSAGE = "WebSocket closed";
+
+export function createFollowTable(
+  send: (frame: { type: "cancel"; id: string }) => void,
+): FollowTable {
+  const follows = new Map<string, FollowHandlers>();
+  return {
+    start(id, handlers) {
+      follows.set(id, handlers);
+    },
+    dispatch(frame) {
+      const handlers = follows.get(frame.id);
+      if (handlers === undefined) return false;
+      const outcome = settleFollow(frame);
+      if (outcome.kind === "next") handlers.onReply(outcome.value);
+      else if (outcome.kind === "end") {
+        follows.delete(frame.id);
+        handlers.onEnd(
+          new RequestError(outcome.message, outcome.code, outcome.details),
+        );
+      }
+      return true;
+    },
+    stop(id) {
+      // a follow serve ended is no longer live there, so it gets no cancel
+      if (!follows.delete(id)) return;
+      send(detachFrame(id));
+    },
+    closeAll() {
+      const ended = [...follows.values()];
+      follows.clear();
+      for (const handlers of ended) {
+        handlers.onEnd(new Error(FOLLOW_CLOSED_MESSAGE));
+      }
+    },
+  };
+}

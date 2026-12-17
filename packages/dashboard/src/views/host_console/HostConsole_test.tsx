@@ -23,6 +23,7 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ConsoleWorkspace } from "../../client/host_console_workspaces.ts";
 import { IDLE } from "../../client/workspace_actions.ts";
+import { LOG_LOADING } from "../../client/host_console_log.ts";
 import { WorkspacesView } from "./WorkspacesView.tsx";
 import { ReposInWorkspaces } from "./ReposInWorkspaces.tsx";
 import { statePill } from "./WorkspaceTable.tsx";
@@ -70,6 +71,8 @@ function render(
       actionStep={IDLE}
       onAction={() => {}}
       onNewWorkspace={() => {}}
+      log={LOG_LOADING}
+      onLogRetry={() => {}}
       {...props}
     />,
   );
@@ -122,6 +125,13 @@ Deno.test("WorkspacesView: no creator for the operator's own repo, and no change
 Deno.test("WorkspacesView: a selection the list no longer has says it is gone", () => {
   const html = render({ selected: "removed" });
   assertStringIncludes(html, "This workspace is no longer on the host.");
+  assert(!html.includes("Log of removed"));
+});
+
+Deno.test("WorkspacesView: the selected workspace's details end with its log", () => {
+  const html = render({ selected: "edge-dns" });
+  assertStringIncludes(html, 'aria-label="Log of edge-dns"');
+  assertStringIncludes(html, "Loading log");
 });
 
 Deno.test("WorkspacesView: no workspaces shows the empty state with swamp serve to copy", () => {

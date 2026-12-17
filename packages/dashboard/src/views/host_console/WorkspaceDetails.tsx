@@ -26,6 +26,7 @@ import {
   wantedLabel,
   whoseLabel,
 } from "../../client/host_console_workspaces.ts";
+import type { LogTail } from "../../client/host_console_log.ts";
 import type {
   ActionEvent,
   ActionStep,
@@ -33,6 +34,7 @@ import type {
 import { formatAbsoluteTime, formatRelativeTime } from "../../lib/format.ts";
 import type { CopyFn } from "../AuditStates.tsx";
 import { WorkspaceActions } from "./WorkspaceActions.tsx";
+import { WorkspaceLog } from "./WorkspaceLog.tsx";
 import { WorkspaceState } from "./WorkspaceTable.tsx";
 
 function Row({ term, children }: { term: string; children: ReactNode }) {
@@ -46,7 +48,17 @@ function Row({ term, children }: { term: string; children: ReactNode }) {
 
 /** creator is null until workspace.get answers, or when the caller may not read it */
 export function WorkspaceDetails(
-  { name, workspace, creator, onClose, copy, actionStep, onAction }: {
+  {
+    name,
+    workspace,
+    creator,
+    onClose,
+    copy,
+    actionStep,
+    onAction,
+    log,
+    onLogRetry,
+  }: {
     name: string;
     /** null once the list no longer has the selected name */
     workspace: ConsoleWorkspace | null;
@@ -55,6 +67,8 @@ export function WorkspaceDetails(
     copy: CopyFn;
     actionStep: ActionStep;
     onAction: (event: ActionEvent) => void;
+    log: LogTail;
+    onLogRetry: () => void;
   },
 ) {
   return (
@@ -118,6 +132,7 @@ export function WorkspaceDetails(
               onEvent={onAction}
               copy={copy}
             />
+            <WorkspaceLog name={name} tail={log} onRetry={onLogRetry} />
           </>
         )}
     </section>

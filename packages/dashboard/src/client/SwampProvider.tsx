@@ -54,7 +54,9 @@ import {
   SERVE_REQUEST_PATH,
 } from "./http_request.ts";
 import {
+  createFollowTable,
   detachFrame,
+  type FollowHandlers,
   RequestError,
   settleDetached,
   settleRequest,
@@ -94,6 +96,16 @@ interface SwampContextValue {
     type: string,
     payload?: Record<string, unknown>,
   ) => Promise<void>;
+  /**
+   * Starts a request serve answers more than once (e.g. `workspace.log` with
+   * `follow`) and returns the stop that cancels it. A follow started while
+   * the socket is closed ends at once.
+   */
+  follow: (
+    type: string,
+    payload: Record<string, unknown>,
+    handlers: FollowHandlers,
+  ) => () => void;
 }
 
 const SwampContext = createContext<SwampContextValue | null>(null);
@@ -145,6 +157,12 @@ export function SwampProvider({ children }: { children: ReactNode }) {
       }
     >
   >(new Map());
+  const [follows] = useState(() =>
+    createFollowTable((frame) => {
+      const ws = socketRef.current;
+      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame));
+    })
+  );
 
   const applyAuthInfo = useCallback((info: AuthInfo) => {
     if (info.local !== true) markHostedWorkspace();
@@ -235,6 +253,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      if (follows.dispatch(msg)) return;
       const pending = pendingRef.current.get(msg.id);
       if (!pending) return;
 
@@ -274,6 +293,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
         socketRef.current = null;
         setConnected(false);
         httpReadsRef.current.abortAll();
+        follows.closeAll();
         for (const [id, p] of pendingRef.current) {
           p.reject(new Error("WebSocket closed"));
           pendingRef.current.delete(id);
@@ -418,6 +438,25 @@ export function SwampProvider({ children }: { children: ReactNode }) {
     [send],
   );
 
+  const follow = useCallback(
+    (
+      type: string,
+      payload: Record<string, unknown>,
+      handlers: FollowHandlers,
+    ): () => void => {
+      const ws = socketRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        handlers.onEnd(new Error("Not connected"));
+        return () => {};
+      }
+      const id = randomId();
+      follows.start(id, handlers);
+      ws.send(JSON.stringify({ type, id, payload }));
+      return () => follows.stop(id);
+    },
+    [follows],
+  );
+
   return (
     <SwampContext.Provider
       value={{
@@ -436,6 +475,7 @@ export function SwampProvider({ children }: { children: ReactNode }) {
         logout,
         request,
         requestDetached,
+        follow,
       }}
     >
       {children}

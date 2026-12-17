@@ -1,0 +1,264 @@
+// Swamp, an Automation Framework
+// Copyright (C) 2026 Elder Swamp Club, Inc.
+//
+// This file is part of Swamp.
+//
+// Swamp is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License version 3
+// as published by the Free Software Foundation, with the Swamp
+// Extension and Definition Exception (found in the "COPYING-EXCEPTION"
+// file).
+//
+// Swamp is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
+
+import { requestErrorInfo } from "./stream.ts";
+
+/** the lines the first reply asks for */
+export const LOG_TAIL_LINES = 200;
+/** the page keeps the newest lines within both limits, since a message runs to 16 KiB */
+export const LOG_KEEP_LINES = 1000;
+export const LOG_KEEP_CHARS = 1024 * 1024;
+
+export interface LogLine {
+  /** a running number, the line's key while older lines are dropped */
+  readonly seq: number;
+  readonly time: string;
+  readonly source: string;
+  readonly level: string;
+  readonly message: string;
+}
+
+export interface LogBatch {
+  readonly name: string;
+  readonly lines: readonly Omit<LogLine, "seq">[];
+  readonly skipped: number;
+  readonly truncated: boolean;
+  readonly following: boolean;
+}
+
+export type LogRefusal = "denied" | "unavailable" | "error";
+
+export type LogEnd =
+  | "access"
+  | "deleted"
+  | "owner_changed"
+  | "session_ended"
+  | "lagged"
+  | "closed"
+  | "error";
+
+export type LogTail =
+  | { readonly kind: "loading" }
+  | { readonly kind: "refused"; readonly refusal: LogRefusal }
+  | {
+    readonly kind: "lines";
+    readonly lines: readonly LogLine[];
+    readonly chars: number;
+    readonly nextSeq: number;
+    /** older lines the page no longer keeps */
+    readonly dropped: number;
+    /** lines that were not the host's JSON */
+    readonly skipped: number;
+    /** a limit on the server cut a message or left out lines */
+    readonly truncated: boolean;
+    readonly ended: LogEnd | null;
+  };
+
+export type LogEvent =
+  | { readonly type: "reply"; readonly payload: unknown }
+  | { readonly type: "failed"; readonly error: unknown };
+
+export const LOG_LOADING: LogTail = { kind: "loading" };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function lineOf(value: unknown): Omit<LogLine, "seq"> | null {
+  if (!isRecord(value)) return null;
+  const { time, source, level, message } = value;
+  if (
+    typeof time !== "string" || typeof source !== "string" ||
+    typeof level !== "string" || typeof message !== "string"
+  ) return null;
+  return { time, source, level, message };
+}
+
+/** null for anything that is not a workspace.log reply; malformed lines are dropped */
+export function parseWorkspaceLogReply(payload: unknown): LogBatch | null {
+  const data = isRecord(payload) ? payload.data : undefined;
+  if (!isRecord(data)) return null;
+  const { name, lines, skipped, truncated, following } = data;
+  if (
+    typeof name !== "string" || !Array.isArray(lines) ||
+    typeof skipped !== "number" || !Number.isFinite(skipped) ||
+    typeof truncated !== "boolean" || typeof following !== "boolean"
+  ) return null;
+  const parsed: Omit<LogLine, "seq">[] = [];
+  for (const entry of lines) {
+    const line = lineOf(entry);
+    if (line !== null) parsed.push(line);
+  }
+  return {
+    name,
+    lines: parsed,
+    skipped: Math.max(0, Math.trunc(skipped)),
+    truncated,
+    following,
+  };
+}
+
+const DENIED_CODES = new Set([
+  "unauthorized",
+  "forbidden",
+  "access_not_configured",
+]);
+const LOG_UNAVAILABLE_CODE = "log_unavailable";
+const LOG_FOLLOW_ENDED_CODE = "log_follow_ended";
+const FOLLOW_END_REASONS: ReadonlySet<string> = new Set<LogEnd>([
+  "access",
+  "deleted",
+  "owner_changed",
+  "session_ended",
+  "lagged",
+]);
+
+function refusalOf(error: unknown): LogRefusal {
+  const code = requestErrorInfo(error)?.code;
+  if (code !== undefined && DENIED_CODES.has(code)) return "denied";
+  if (code === LOG_UNAVAILABLE_CODE) return "unavailable";
+  return "error";
+}
+
+function endOf(error: unknown): LogEnd {
+  const info = requestErrorInfo(error);
+  if (info === null) return "closed";
+  if (
+    info.code === LOG_FOLLOW_ENDED_CODE && info.reason !== undefined &&
+    FOLLOW_END_REASONS.has(info.reason)
+  ) return info.reason as LogEnd;
+  return "error";
+}
+
+function append(
+  tail: Extract<LogTail, { kind: "lines" }>,
+  batch: LogBatch,
+): Extract<LogTail, { kind: "lines" }> {
+  let seq = tail.nextSeq;
+  let chars = tail.chars;
+  const lines = [...tail.lines];
+  for (const line of batch.lines) {
+    lines.push({ seq: seq++, ...line });
+    chars += line.message.length;
+  }
+  let cut = 0;
+  while (
+    lines.length - cut > LOG_KEEP_LINES ||
+    (chars > LOG_KEEP_CHARS && lines.length - cut > 1)
+  ) {
+    chars -= lines[cut].message.length;
+    cut++;
+  }
+  return {
+    ...tail,
+    lines: cut === 0 ? lines : lines.slice(cut),
+    chars,
+    nextSeq: seq,
+    dropped: tail.dropped + cut,
+    skipped: tail.skipped + batch.skipped,
+    truncated: tail.truncated || batch.truncated,
+  };
+}
+
+const EMPTY_LINES: Extract<LogTail, { kind: "lines" }> = {
+  kind: "lines",
+  lines: [],
+  chars: 0,
+  nextSeq: 0,
+  dropped: 0,
+  skipped: 0,
+  truncated: false,
+  ended: null,
+};
+
+/** an error before the first reply refuses the read; one after it ends the follow */
+export function nextLogTail(tail: LogTail, event: LogEvent): LogTail {
+  if (event.type === "reply") {
+    if (tail.kind === "refused") return tail;
+    if (tail.kind === "lines" && tail.ended !== null) return tail;
+    const batch = parseWorkspaceLogReply(event.payload);
+    if (batch === null) {
+      return tail.kind === "loading"
+        ? { kind: "refused", refusal: "error" }
+        : tail;
+    }
+    return append(tail.kind === "lines" ? tail : EMPTY_LINES, batch);
+  }
+  if (tail.kind === "loading") {
+    return { kind: "refused", refusal: refusalOf(event.error) };
+  }
+  if (tail.kind === "refused" || tail.ended !== null) return tail;
+  return { ...tail, ended: endOf(event.error) };
+}
+
+/** the follow is still sending lines */
+export function logFollowing(tail: LogTail): boolean {
+  return tail.kind === "lines" && tail.ended === null;
+}
+
+export function logRefusalText(refusal: LogRefusal, name: string): string {
+  switch (refusal) {
+    case "denied":
+      return `You may not read the log of workspace ${name}. It needs read on workspace-log:${name}.`;
+    case "unavailable":
+      return "The host cannot confirm which folder this log belongs to just now.";
+    case "error":
+      return "The log could not be read.";
+  }
+}
+
+export function logEndText(end: LogEnd, name: string): string {
+  switch (end) {
+    case "access":
+      return `You may no longer read the log of workspace ${name}.`;
+    case "deleted":
+      return `Workspace ${name} was deleted.`;
+    case "owner_changed":
+      return `Workspace ${name} now serves another folder.`;
+    case "session_ended":
+      return "Your sign-in expired. Sign in again, then follow again.";
+    case "lagged":
+      return "The log ran ahead of this page. Follow again to catch up.";
+    case "closed":
+      return "The connection to the host dropped.";
+    case "error":
+      return "The host stopped sending this log.";
+  }
+}
+
+/** a retry can help: not for a denial, which needs a grant, nor a log gone with its workspace */
+export function logRetryable(tail: LogTail): boolean {
+  if (tail.kind === "refused") return tail.refusal !== "denied";
+  if (tail.kind === "lines" && tail.ended !== null) {
+    return tail.ended !== "deleted" && tail.ended !== "owner_changed";
+  }
+  return false;
+}
+
+// a serve's raw stderr can carry terminal escapes that would garble the panel
+const ANSI_ESCAPE =
+  // deno-lint-ignore no-control-regex
+  /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]/g;
+// deno-lint-ignore no-control-regex
+const CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+
+/** the message as text to show: escapes and control characters removed, tabs and newlines kept */
+export function logText(message: string): string {
+  return message.replace(ANSI_ESCAPE, "").replace(CONTROL, "");
+}

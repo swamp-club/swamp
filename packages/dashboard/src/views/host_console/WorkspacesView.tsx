@@ -20,6 +20,7 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
 import type { ConsoleWorkspace } from "../../client/host_console_workspaces.ts";
+import type { LogTail } from "../../client/host_console_log.ts";
 import type {
   ActionEvent,
   ActionStep,
@@ -46,6 +47,8 @@ export function WorkspacesView(
     actionStep,
     onAction,
     onNewWorkspace,
+    log,
+    onLogRetry,
   }: {
     /** the last list read: undefined while unread; null when none could be read */
     list: readonly ConsoleWorkspace[] | null | undefined;
@@ -59,6 +62,9 @@ export function WorkspacesView(
     actionStep: ActionStep;
     onAction: (event: ActionEvent) => void;
     onNewWorkspace: () => void;
+    /** the selected workspace's log */
+    log: LogTail;
+    onLogRetry: () => void;
   },
 ) {
   const selectedWorkspace = selected === null || !list
@@ -107,6 +113,8 @@ export function WorkspacesView(
                 copy={copy}
                 actionStep={actionStep}
                 onAction={onAction}
+                log={log}
+                onLogRetry={onLogRetry}
               />
             )}
           </div>
