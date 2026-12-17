@@ -1815,6 +1815,14 @@ interface ModelLifecycleData {
     armed: boolean;
     dueAt?: string;
   }[];
+  /** absent when no transition has a limit; used counts toward times, then then applies */
+  limits?: {
+    method: string;
+    times: number;
+    used: number;
+    then: string;
+    resetOn?: string[];
+  }[];
 }
 
 export interface ModelGetReply {

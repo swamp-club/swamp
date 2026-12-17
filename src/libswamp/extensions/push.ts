@@ -27,8 +27,10 @@ import {
   decideMinSwampVersion,
   type RequiredSwampVersion,
   requiredSwampVersion,
+  stampFieldReleases,
 } from "../../domain/extensions/minimum_swamp_version.ts";
-import { LIFECYCLE_FIELD_RELEASES } from "../../domain/models/lifecycle.ts";
+import { VERSION } from "../../infrastructure/runtime/build_info.ts";
+import { LIFECYCLE_FIELD_RELEASES } from "../../domain/models/lifecycle_field_releases.ts";
 import { readBundleLifecycleFields } from "./bundle_lifecycle_fields.ts";
 import {
   basename,
@@ -534,6 +536,8 @@ export interface ExtensionPushPrepareDeps {
   ) => Promise<LatestVersionDetail | null>;
   /** absent, LIFECYCLE_FIELD_RELEASES */
   lifecycleFieldReleases?: Readonly<Record<string, string>>;
+  /** the release stamped for a field that has no release of its own; absent, VERSION */
+  runningSwampVersion?: string;
   /**
    * each model bundle's lifecycle fields, undefined for one that would not
    * load; absent, no fields are read
@@ -3425,9 +3429,25 @@ async function lifecycleMinSwampVersion(
       ),
     );
   }
+  const stamped = stampFieldReleases(
+    releases,
+    deps.runningSwampVersion ?? VERSION,
+  );
+  const unstampable = [...used].filter((f) => stamped.unstamped.includes(f));
+  if (unstampable.length > 0) {
+    failGate(
+      "lifecycle-min-swamp-version",
+      validationFailed(
+        `Lifecycle field ${unstampable.sort()[0]} is new in this swamp, but ` +
+          `this is a development build with no release version to set as ` +
+          `minSwampVersion. Push with a released swamp.`,
+      ),
+    );
+    return undefined;
+  }
   const decision = decideMinSwampVersion(
     input.manifest.minSwampVersion,
-    requiredSwampVersion(used, releases),
+    requiredSwampVersion(used, stamped.releases),
   );
   if (decision.kind === "too_low") {
     failGate(

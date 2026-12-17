@@ -41,14 +41,26 @@ const LIFECYCLE_MODEL =
   `version: "2026.12.17.1", methods: { go: { description: "Go", arguments: ` +
   `{ _def: {}, parse: () => ({}), safeParse: () => ({ success: true, ` +
   `data: {} }) }, execute: () => Promise.resolve({}) } }, lifecycle: { ` +
-  `states: ["a", "b"], transitions: { go: { from: ["a"], to: "b", ` +
-  `limit: 3 } } } };\n`;
+  `states: ["a", "b", "c"], transitions: { go: { from: ["a"], to: "b", ` +
+  `limit: { times: 3, then: "c" } }, back: { from: ["b", "c"], to: "a" } } } };\n`;
+
+const EXISTING_LIFECYCLE_MODEL =
+  `export const model = { type: "@public-collective/change", ` +
+  `version: "2026.12.17.1", methods: { submit: { description: "Submit", ` +
+  `arguments: { _def: {}, parse: () => ({}), safeParse: () => ({ success: ` +
+  `true, data: {} }) }, execute: () => Promise.resolve({}) } }, lifecycle: ` +
+  `{ states: ["draft", "review"], final: ["review"], transitions: { ` +
+  `submit: { from: ["draft"], to: "review" } }, timers: [{ in: "draft", ` +
+  `after: "72h", run: "submit" }] } };\n`;
+
+const RELEASE_BUILD = "20261218.101500.0-sha.abcdef12";
 
 const CASES: Array<{
   what: string;
   declared: string | undefined;
   expected: string | undefined;
-  lifecycle?: true;
+  /** the bundle push loads, with the field table it reads */
+  lifecycle?: { bundle: string; releases?: Record<string, string> };
 }> = [
   {
     what:
@@ -67,7 +79,24 @@ const CASES: Array<{
       "a minSwampVersion push fills in from a loaded model's lifecycle fields reaches the archive manifest and the push metadata alike",
     declared: undefined,
     expected: LIMIT_RELEASE,
-    lifecycle: true,
+    lifecycle: {
+      bundle: LIFECYCLE_MODEL,
+      releases: { "transition.limit": LIMIT_RELEASE },
+    },
+  },
+  {
+    what:
+      "an existing lifecycle extension, loaded against the real field table, pushes with no minSwampVersion added",
+    declared: undefined,
+    expected: undefined,
+    lifecycle: { bundle: EXISTING_LIFECYCLE_MODEL },
+  },
+  {
+    what:
+      "against the real field table, a model using limit gets the running release as its minSwampVersion",
+    declared: undefined,
+    expected: "20261218.101500.0",
+    lifecycle: { bundle: LIFECYCLE_MODEL },
   },
 ];
 
@@ -181,12 +210,15 @@ for (const { what, declared, expected, lifecycle } of CASES) {
         indexArchive: emptyArchiveIndex,
         bundleEntryPoint: () =>
           Promise.resolve(
-            lifecycle ? LIFECYCLE_MODEL : "export const model = {};\n",
+            lifecycle?.bundle ?? "export const model = {};\n",
           ),
         ...(lifecycle
           ? {
-            lifecycleFieldReleases: { "transition.limit": LIMIT_RELEASE },
+            ...(lifecycle.releases
+              ? { lifecycleFieldReleases: lifecycle.releases }
+              : {}),
             lifecycleFieldsOf: readBundleLifecycleFields,
+            runningSwampVersion: RELEASE_BUILD,
           }
           : {}),
         ensureDenoPath: () => Promise.resolve("unused-deno"),

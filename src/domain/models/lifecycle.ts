@@ -33,11 +33,21 @@ import { matchSingleExpression } from "../expressions/expression_scanner.ts";
 import { parsesAsCel } from "../expressions/cel_grammar.ts";
 import { armedTimers } from "./lifecycle_timer_due.ts";
 
+export interface LifecycleTransitionLimit {
+  /** how many times the method may move the item to its to */
+  times: number;
+  /** where the method moves the item once times is used up */
+  then: string;
+  /** entering one of these sets the method's count back to zero */
+  resetOn?: readonly string[];
+}
+
 export interface LifecycleTransition {
   /** "*" holds every state except the final ones */
   from: readonly string[] | "*";
   /** absent means the state stays */
   to?: string;
+  limit?: LifecycleTransitionLimit;
 }
 
 /** what adopt may see of the behavior it gives a state to: its own data, read only */
@@ -93,6 +103,12 @@ const StateNameSchema = z.string().min(1);
 const TransitionSchema = z.object({
   from: z.union([z.literal("*"), z.array(StateNameSchema)]),
   to: StateNameSchema.optional(),
+  // strict: added after unknown_field, so a typo inside it is refused outright
+  limit: z.object({
+    times: z.number().int().min(1),
+    then: StateNameSchema,
+    resetOn: z.array(StateNameSchema).min(1).optional(),
+  }).strict().optional(),
 });
 
 const TimerSchema = z.object({
@@ -157,6 +173,10 @@ export interface LifecycleRecord {
   runId?: string;
   /** the trigger chain whose run wrote it; absent for any other run */
   chain?: LifecycleChain;
+  /** per method with a limit, the times it moved the item to its to */
+  counts?: Record<string, number>;
+  /** set when the item went to a limit's then instead of to */
+  limited?: true;
 }
 
 export interface LifecycleChain {
@@ -177,9 +197,16 @@ export const LifecycleRecordSchema = z.object({
     id: z.string().min(1),
     depth: z.number().int().positive(),
   }).optional().catch(undefined),
+  // a malformed count restarts the counts rather than making the state unreadable
+  counts: z.record(z.string(), z.number().int().nonnegative()).optional()
+    .catch(undefined),
+  limited: z.literal(true).optional().catch(undefined),
 });
 
 export const LIFECYCLE_RECORD_NAME = "_lifecycle";
+
+/** the run tag of a run its limit moved to then instead of to */
+export const LIFECYCLE_LIMITED_TAG = "swamp.lifecycle.limited";
 export const LIFECYCLE_INTENT_NAME = "_lifecycle_intent";
 
 /** names swamp writes for a behavior whose type has a lifecycle */
@@ -297,7 +324,12 @@ export type LifecycleIssueCode =
   | "trigger_target_unexpected"
   | "trigger_in_unexpected"
   | "duplicate_trigger"
-  | "unknown_field";
+  | "unknown_field"
+  | "limit_needs_to"
+  | "limit_then_unknown"
+  | "limit_then_is_to"
+  | "limit_reset_is_to"
+  | "limit_reset_unknown";
 
 export interface LifecycleIssue {
   code: LifecycleIssueCode;
@@ -322,12 +354,6 @@ export function unknownLifecycleFields(raw: unknown): LifecycleIssue[] {
       : []
   );
 }
-
-/**
- * each field added after slice 0, as level.key, and the swamp release that
- * added it; push makes minSwampVersion cover the fields an extension uses
- */
-export const LIFECYCLE_FIELD_RELEASES: Readonly<Record<string, string>> = {};
 
 function objectKeys(value: unknown): string[] {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -704,6 +730,62 @@ function sameTypeTriggerCycle(
   return undefined;
 }
 
+/** where a transition can move the item: its to, and its limit's then */
+function leavesTo(transition: LifecycleTransition): string[] {
+  return [
+    ...(transition.to === undefined ? [] : [transition.to]),
+    ...(transition.limit === undefined ? [] : [transition.limit.then]),
+  ];
+}
+
+function limitIssues(
+  lifecycle: LifecycleDefinition,
+  states: ReadonlySet<string>,
+): LifecycleIssue[] {
+  const issues: LifecycleIssue[] = [];
+  for (const [method, transition] of Object.entries(lifecycle.transitions)) {
+    const limit = transition.limit;
+    if (limit === undefined) continue;
+    if (transition.to === undefined) {
+      issues.push({
+        code: "limit_needs_to",
+        message:
+          `Method "${method}" has a limit but no to: a limit counts moves to a state.`,
+      });
+    }
+    if (!states.has(limit.then)) {
+      issues.push({
+        code: "limit_then_unknown",
+        message:
+          `Method "${method}"'s limit moves to "${limit.then}", which is not in states.`,
+      });
+    }
+    if (limit.then === transition.to) {
+      issues.push({
+        code: "limit_then_is_to",
+        message:
+          `Method "${method}"'s limit then is its own to "${limit.then}", so the limit changes nothing.`,
+      });
+    }
+    for (const state of limit.resetOn ?? []) {
+      if (state === transition.to) {
+        issues.push({
+          code: "limit_reset_is_to",
+          message:
+            `Method "${method}"'s limit resets on its own to "${state}", so the count would reset on every run.`,
+        });
+      } else if (!states.has(state)) {
+        issues.push({
+          code: "limit_reset_unknown",
+          message:
+            `Method "${method}"'s limit resets on "${state}", which is not in states.`,
+        });
+      }
+    }
+  }
+  return issues;
+}
+
 /**
  * the default for an omitted final: with "*" read as every state, a state
  * left out here always has a way out, so the default never meets no_way_out
@@ -715,7 +797,7 @@ export function statesWithNoWayOut(
   const none = new Set<string>();
   return states.filter((state) =>
     !Object.values(transitions).some((t) =>
-      t.to !== undefined && t.to !== state && fromHolds(t, state, none)
+      leavesTo(t).some((to) => to !== state) && fromHolds(t, state, none)
     )
   );
 }
@@ -783,11 +865,13 @@ export function validateLifecycle(
     }
   }
 
+  for (const issue of limitIssues(lifecycle, states)) issues.push(issue);
+
   // a transition that keeps the state does not count as a way out
   for (const state of states) {
     if (finals.has(state)) continue;
     const leaves = Object.values(lifecycle.transitions).some((t) =>
-      t.to !== undefined && t.to !== state && fromHolds(t, state, finals)
+      leavesTo(t).some((to) => to !== state) && fromHolds(t, state, finals)
     );
     if (!leaves) {
       issues.push({
@@ -995,16 +1079,65 @@ export interface AllowedMethod {
   to?: string;
 }
 
+function limitUsedUp(
+  transition: LifecycleTransition,
+  method: string,
+  counts: Readonly<Record<string, number>> | undefined,
+): boolean {
+  if (transition.limit === undefined || counts === undefined) return false;
+  return Object.hasOwn(counts, method) &&
+    counts[method] >= transition.limit.times;
+}
+
+/** where running the method moves the item now: then once its limit is used up */
+function targetOf(
+  transition: LifecycleTransition,
+  method: string,
+  counts: Readonly<Record<string, number>> | undefined,
+): string | undefined {
+  return limitUsedUp(transition, method, counts)
+    ? transition.limit!.then
+    : transition.to;
+}
+
 export function allowedMethodsFrom(
   lifecycle: LifecycleDefinition,
   state: string,
+  counts?: Readonly<Record<string, number>>,
 ): AllowedMethod[] {
   const finals = new Set(lifecycle.final);
   return Object.entries(lifecycle.transitions)
     .filter(([, t]) => fromHolds(t, state, finals))
-    .map(([method, t]) =>
-      t.to === undefined ? { method } : { method, to: t.to }
-    );
+    .map(([method, t]) => {
+      const to = targetOf(t, method, counts);
+      return to === undefined ? { method } : { method, to };
+    });
+}
+
+/**
+ * the counts the next record carries: a method whose resetOn holds the new
+ * state starts again, and a limited method that reached its to adds one
+ */
+export function nextLifecycleCounts(
+  lifecycle: LifecycleDefinition,
+  previous: Readonly<Record<string, number>> | undefined,
+  method: string,
+  state: string,
+  limited: boolean,
+): Record<string, number> | undefined {
+  const counts: Record<string, number> = {};
+  for (const [name, transition] of Object.entries(lifecycle.transitions)) {
+    const limit = transition.limit;
+    if (limit === undefined) continue;
+    if (limit.resetOn?.includes(state)) continue;
+    const before = previous !== undefined && Object.hasOwn(previous, name)
+      ? previous[name]
+      : 0;
+    const moved = name === method && !limited && state === transition.to;
+    const count = before + (moved ? 1 : 0);
+    if (count > 0) counts[name] = count;
+  }
+  return Object.keys(counts).length > 0 ? counts : undefined;
 }
 
 export interface GateInput {
@@ -1017,7 +1150,7 @@ export interface GateInput {
 }
 
 export type GateDecision =
-  | { outcome: "allowed"; from?: string; to?: string }
+  | { outcome: "allowed"; from?: string; to?: string; limited?: true }
   | {
     outcome: "wrong_state";
     state: string;
@@ -1066,7 +1199,15 @@ export function decideTransition(input: GateInput): GateDecision {
     return {
       outcome: "wrong_state",
       state,
-      allowedMethods: allowedMethodsFrom(lifecycle, state),
+      allowedMethods: allowedMethodsFrom(lifecycle, state, record?.counts),
+    };
+  }
+  if (limitUsedUp(transition, input.method, record?.counts)) {
+    return {
+      outcome: "allowed",
+      from: state,
+      to: transition.limit!.then,
+      limited: true,
     };
   }
   return transition.to === undefined
@@ -1178,6 +1319,14 @@ export interface LifecycleViewTimer {
   dueAt?: string;
 }
 
+export interface LifecycleViewLimit {
+  method: string;
+  times: number;
+  used: number;
+  then: string;
+  resetOn?: string[];
+}
+
 export interface LifecycleView {
   /** null when the record cannot be read or adopt fails; error then says so */
   state: string | null;
@@ -1195,6 +1344,8 @@ export interface LifecycleView {
   select?: LifecycleSelect;
   /** absent when the lifecycle declares none */
   timers?: LifecycleViewTimer[];
+  /** absent when no transition has a limit */
+  limits?: LifecycleViewLimit[];
 }
 
 /** an attached lifecycle that cannot be used is shown with why, never as none */
@@ -1259,7 +1410,7 @@ export function lifecycleView(
     ...(adoptedState !== undefined ? { adopted: true as const } : {}),
     since: record?.transitionedAt ?? null,
     isFinal: lifecycle.final.includes(state),
-    allowedMethods: allowedMethodsFrom(lifecycle, state)
+    allowedMethods: allowedMethodsFrom(lifecycle, state, record?.counts)
       .filter((m) => present.has(m.method))
       .map((m) => ({ method: m.method, to: m.to === undefined ? [] : [m.to] })),
   };
@@ -1279,6 +1430,23 @@ export function lifecycleView(
       };
     });
   }
+  const limits = Object.entries(lifecycle.transitions).flatMap((
+    [method, transition],
+  ) => {
+    const limit = transition.limit;
+    if (limit === undefined) return [];
+    const counts = record?.counts;
+    return [{
+      method,
+      times: limit.times,
+      used: counts !== undefined && Object.hasOwn(counts, method)
+        ? counts[method]
+        : 0,
+      then: limit.then,
+      ...(limit.resetOn === undefined ? {} : { resetOn: [...limit.resetOn] }),
+    }];
+  });
+  if (limits.length > 0) view.limits = limits;
   if (isUnrecordedIntent(intent, record)) {
     view.pendingTransition = {
       method: intent.method,
@@ -1297,6 +1465,7 @@ export interface LifecycleGraphTransition {
   method: string;
   from: string[] | "*";
   to?: string;
+  limit?: LifecycleTransitionLimit;
 }
 
 /** a trigger as type describe shows it: `in` is where it actually fires */
@@ -1401,6 +1570,7 @@ function graphOf(
       method,
       from: t.from === "*" ? "*" : [...t.from],
       ...(t.to === undefined ? {} : { to: t.to }),
+      ...(t.limit === undefined ? {} : { limit: t.limit }),
     })),
     methodsWithoutTransition: Object.entries(methods)
       .filter(([name, m]) =>

@@ -100,11 +100,15 @@ import {
   isUnrecordedIntent,
   LIFECYCLE_ERROR_CODES,
   LIFECYCLE_INTENT_NAME,
+  LIFECYCLE_LIMITED_TAG,
   type LifecycleChain,
+  type LifecycleDefinition,
   type LifecycleIntent,
+  type LifecycleRecord,
   lifecycleRefusal,
   lifecycleSetCommand,
   lostTransitionRefusal,
+  nextLifecycleCounts,
   remoteTransitionRefusal,
   resolveLifecycle,
   unreadableRecordRefusal,
@@ -1008,6 +1012,10 @@ interface LifecycleRun {
   /** a live enclosing run's intent, restored if this nested run fails */
   enclosing?: LifecycleIntent;
   chain?: LifecycleChain;
+  /** the counts the record this run writes carries */
+  counts?: Record<string, number>;
+  /** the method's limit was used up, so to is the limit's then */
+  limited?: { count: number; times: number };
 }
 
 /** the behavior's state for context.lifecycle, and the run a transition makes */
@@ -1169,7 +1177,35 @@ async function gateLifecycle(
       transitionsAtGate: transitionCount(key.type.normalized, key.modelId),
       ...(pending ? { enclosing: pending } : {}),
       ...(chain ? { chain } : {}),
+      ...limitedRun(resolved.lifecycle, record, methodName, decision),
     },
+  };
+}
+
+function limitedRun(
+  lifecycle: LifecycleDefinition,
+  record: LifecycleRecord | undefined,
+  method: string,
+  decision: { to?: string; limited?: true },
+): Pick<LifecycleRun, "counts" | "limited"> {
+  const counts = nextLifecycleCounts(
+    lifecycle,
+    record?.counts,
+    method,
+    decision.to!,
+    decision.limited === true,
+  );
+  const limit = lifecycle.transitions[method]?.limit;
+  return {
+    ...(counts === undefined ? {} : { counts }),
+    ...(decision.limited === true && limit !== undefined
+      ? {
+        limited: {
+          count: record?.counts?.[method] ?? 0,
+          times: limit.times,
+        },
+      }
+      : {}),
   };
 }
 
@@ -1260,6 +1296,8 @@ async function recordLifecycleTransition(
         transitionedAt: new Date().toISOString(),
         runId: run.runId,
         ...(run.chain ? { chain: run.chain } : {}),
+        ...(run.counts === undefined ? {} : { counts: run.counts }),
+        ...(run.limited === undefined ? {} : { limited: true as const }),
       });
     } catch (error) {
       throw new UserError(
@@ -2055,6 +2093,18 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
       const lifecycleRun = gate?.run;
       if (gate?.state !== undefined) {
         context = { ...context, lifecycle: { state: gate.state } };
+      }
+      if (lifecycleRun?.limited !== undefined) {
+        const { count, times } = lifecycleRun.limited;
+        context.logger
+          .warn`${methodName} has moved ${lifecycleRun.subject.behavior} ${count} of ${times} times its limit allows, so it goes to ${lifecycleRun.to} instead`;
+        context = {
+          ...context,
+          runtimeTags: {
+            ...context.runtimeTags,
+            [LIFECYCLE_LIMITED_TAG]: "true",
+          },
+        };
       }
 
       const upgradeService = new DefinitionUpgradeService();

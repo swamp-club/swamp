@@ -71,6 +71,7 @@ dependencies:
 | `platforms`       | No       | OS/architecture hints (e.g. `darwin-aarch64`, `linux-x86_64`)                                                                                                        |
 | `labels`          | No       | Categorization labels (e.g. `aws`, `kubernetes`, `security`)                                                                                                         |
 | `dependencies`    | No       | Other extensions this one depends on                                                                                                                                 |
+| `minSwampVersion` | No       | Oldest swamp release that may install it (`YYYYMMDD.HHMMSS.PATCH`). Push fills it in, or refuses one set too low, when a lifecycle uses a newer field. See below.    |
 
 *At least one of `behaviors` (or `models`), `workflows`, `vaults`, `datastores`,
 `reports`, `skills`, or `apps` must be present with entries.
@@ -81,6 +82,17 @@ Push packs the behavior files under the archive's `models/` and writes `models:`
 into the pushed manifest. See
 [Behavior and model spellings](../../extension/guide.md#behavior-and-model-spellings)
 for the compatibility rules.
+
+### minSwampVersion and lifecycle fields
+
+An older swamp drops lifecycle fields it does not know, such as a transition's
+`limit`, and would run the lifecycle without them. So `swamp extension push`
+loads each behavior and checks the lifecycle fields it uses: with no
+`minSwampVersion` it sets one and says so (`extension quality` reports the
+version push would set), and one older than a field needs is refused naming the
+field. Leave it out unless you need an older minimum yourself. Pushing such an
+extension from a development build of swamp is refused, since there is no
+release version to set.
 
 ### License
 

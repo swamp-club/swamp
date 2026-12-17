@@ -472,3 +472,23 @@ Deno.test("LogTypeDescribeRenderer: a lifecycle without timers or triggers rende
   );
   assertEquals(extra.length, 5);
 });
+
+Deno.test("TypeDescribeRenderer: a transition's limit shows in log and JSON", async () => {
+  const limit = { times: 3, then: "stuck", resetOn: ["done"] };
+  const data = {
+    ...lifecycleTypeData,
+    lifecycle: {
+      ...lifecycleTypeData.lifecycle,
+      transitions: [{ method: "run", from: ["draft"], to: "done", limit }],
+    },
+  };
+  assertStringIncludes(
+    await renderedTypeDescribe("log", data),
+    "run draft \u2192 done (at most 3, then \u2192 stuck, reset on done)",
+  );
+  assertEquals(
+    JSON.parse(await renderedTypeDescribe("json", data)).lifecycle
+      .transitions[0].limit,
+    limit,
+  );
+});

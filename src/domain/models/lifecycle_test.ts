@@ -32,6 +32,7 @@ import {
   lifecycleRefusal,
   lifecycleSetCommand,
   lifecycleView,
+  nextLifecycleCounts,
   resolveLifecycle,
   unknownLifecycleFields,
   unreadableRecordRefusal,
@@ -239,12 +240,12 @@ Deno.test("unknownLifecycleFields: reports every unknown key at once", () => {
     extra: true,
     transitions: {
       ...change().transitions,
-      submit: { from: ["draft"], to: "in_review", limit: {}, requires: {} },
+      submit: { from: ["draft"], to: "in_review", retries: {}, requires: {} },
     },
   };
   assertEquals(
     unknownPaths(raw).sort(),
-    ["extra", "transitions.submit.limit", "transitions.submit.requires"],
+    ["extra", "transitions.submit.requires", "transitions.submit.retries"],
   );
 });
 
@@ -871,4 +872,255 @@ Deno.test("LifecycleRecordSchema: a chain round-trips, a record without one has 
     assertEquals(parsed.data?.chain, undefined, JSON.stringify(chain));
     assertEquals(parsed.data?.state, "review");
   }
+});
+
+function deploy(limit: Record<string, unknown> = {}): LifecycleDefinition {
+  return {
+    states: ["deploying", "failed", "deployed", "needs_attention"],
+    initial: "deploying",
+    final: ["deployed"],
+    transitions: {
+      fail: { from: ["deploying"], to: "failed" },
+      succeed: { from: ["deploying"], to: "deployed" },
+      retry: {
+        from: ["failed"],
+        to: "deploying",
+        limit: {
+          times: 3,
+          then: "needs_attention",
+          resetOn: ["deployed"],
+          ...limit,
+        },
+      },
+      resume: { from: ["needs_attention"], to: "deploying" },
+    },
+  } as LifecycleDefinition;
+}
+
+function deployRecord(
+  state: string,
+  counts?: Record<string, number>,
+): LifecycleRecord {
+  return {
+    ...record(state, OWNER, "fail"),
+    ...(counts === undefined ? {} : { counts }),
+  };
+}
+
+Deno.test("LifecycleDefinitionSchema: a limit parses, and a malformed or extra key in one is refused", () => {
+  assertEquals(LifecycleDefinitionSchema.safeParse(deploy()).success, true);
+  for (
+    const limit of [
+      { times: 0 },
+      { times: 1.5 },
+      { then: "" },
+      { resetOn: [] },
+      { reset: ["deployed"] },
+    ]
+  ) {
+    assertEquals(
+      LifecycleDefinitionSchema.safeParse(deploy(limit)).success,
+      false,
+    );
+  }
+});
+
+Deno.test("validateLifecycle: each limit rule has its own issue code", () => {
+  const with_ = (t: Record<string, unknown>) =>
+    codes({
+      ...deploy(),
+      transitions: { ...deploy().transitions, retry: t },
+    } as unknown as LifecycleDefinition);
+  assertEquals(
+    with_({ from: ["failed"], limit: { times: 1, then: "deploying" } })
+      .includes("limit_needs_to"),
+    true,
+  );
+  assertEquals(
+    with_({ from: ["failed"], to: "deploying", limit: { times: 1, then: "x" } })
+      .includes("limit_then_unknown"),
+    true,
+  );
+  assertEquals(
+    with_({
+      from: ["failed"],
+      to: "deploying",
+      limit: { times: 1, then: "deploying" },
+    }).includes("limit_then_is_to"),
+    true,
+  );
+  assertEquals(
+    with_({
+      from: ["failed"],
+      to: "deploying",
+      limit: { times: 1, then: "needs_attention", resetOn: ["deploying"] },
+    }).includes("limit_reset_is_to"),
+    true,
+  );
+  assertEquals(
+    with_({
+      from: ["failed"],
+      to: "deploying",
+      limit: { times: 1, then: "needs_attention", resetOn: ["nope"] },
+    }).includes("limit_reset_unknown"),
+    true,
+  );
+  assertEquals(codes(deploy()), []);
+});
+
+Deno.test("validateLifecycle: a limit's then is a way out of its from states", () => {
+  const lifecycle = {
+    states: ["open", "stuck", "done"],
+    initial: "open",
+    final: ["done"],
+    transitions: {
+      poke: {
+        from: ["open"],
+        to: "open",
+        limit: { times: 2, then: "stuck" },
+      },
+      finish: { from: ["stuck"], to: "done" },
+    },
+  } as LifecycleDefinition;
+  assertEquals(codes(lifecycle), []);
+  const parsed = LifecycleDefinitionSchema.parse({
+    ...lifecycle,
+    final: undefined,
+  });
+  assertEquals(parsed.final, ["done"]);
+});
+
+Deno.test("decideTransition: a limited method goes to to until its count reaches times, then to then", () => {
+  const resolved = { lifecycle: deploy(), owner: OWNER };
+  const decide = (counts?: Record<string, number>) =>
+    decideTransition({
+      resolved,
+      record: deployRecord("failed", counts),
+      method: "retry",
+      kind: "action",
+    });
+  assertEquals(decide(), {
+    outcome: "allowed",
+    from: "failed",
+    to: "deploying",
+  });
+  assertEquals(decide({ retry: 2 }), {
+    outcome: "allowed",
+    from: "failed",
+    to: "deploying",
+  });
+  assertEquals(decide({ retry: 3 }), {
+    outcome: "allowed",
+    from: "failed",
+    to: "needs_attention",
+    limited: true,
+  });
+  assertEquals(decide({ other: 9 }).outcome, "allowed");
+});
+
+Deno.test("nextLifecycleCounts: counts a move to to, not a redirect, and resetOn starts the count again", () => {
+  const lifecycle = deploy();
+  assertEquals(
+    nextLifecycleCounts(lifecycle, undefined, "retry", "deploying", false),
+    { retry: 1 },
+  );
+  assertEquals(
+    nextLifecycleCounts(
+      lifecycle,
+      { retry: 3 },
+      "retry",
+      "needs_attention",
+      true,
+    ),
+    { retry: 3 },
+  );
+  assertEquals(
+    nextLifecycleCounts(lifecycle, { retry: 2 }, "fail", "failed", false),
+    { retry: 2 },
+  );
+  assertEquals(
+    nextLifecycleCounts(lifecycle, { retry: 2 }, "succeed", "deployed", false),
+    undefined,
+  );
+  assertEquals(
+    nextLifecycleCounts(
+      lifecycle,
+      { retry: 2, gone: 4 },
+      "fail",
+      "failed",
+      false,
+    ),
+    { retry: 2 },
+  );
+});
+
+Deno.test("LifecycleRecordSchema: counts and limited are optional, and a malformed count reads as none", () => {
+  const base = deployRecord("failed");
+  assertEquals(LifecycleRecordSchema.parse(base).counts, undefined);
+  assertEquals(
+    LifecycleRecordSchema.parse({
+      ...base,
+      counts: { retry: 2 },
+      limited: true,
+    }),
+    { ...base, counts: { retry: 2 }, limited: true },
+  );
+  const odd = LifecycleRecordSchema.safeParse({
+    ...base,
+    counts: { retry: -1 },
+    limited: "yes",
+  });
+  assertEquals(odd.success, true);
+  assertEquals(odd.data?.counts, undefined);
+  assertEquals(odd.data?.limited, undefined);
+});
+
+Deno.test("lifecycleView: a used-up limit lists then as the method's target, and limits show times and used", () => {
+  const methods = ["fail", "succeed", "retry", "resume"];
+  const fresh = lifecycleView(
+    deploy(),
+    deployRecord("failed"),
+    undefined,
+    methods,
+  );
+  assertEquals(fresh.allowedMethods, [{ method: "retry", to: ["deploying"] }]);
+  assertEquals(fresh.limits, [{
+    method: "retry",
+    times: 3,
+    used: 0,
+    then: "needs_attention",
+    resetOn: ["deployed"],
+  }]);
+  const spent = lifecycleView(
+    deploy(),
+    deployRecord("failed", { retry: 3 }),
+    undefined,
+    methods,
+  );
+  assertEquals(spent.allowedMethods, [{
+    method: "retry",
+    to: ["needs_attention"],
+  }]);
+  assertEquals(spent.limits?.[0].used, 3);
+  assertEquals(
+    "limits" in lifecycleView(change(), undefined, undefined, []),
+    false,
+  );
+});
+
+Deno.test("lifecycleGraph: a transition's limit is shown as declared", () => {
+  const graph = lifecycleGraph(
+    { type: ModelType.create("@acme/deploy"), lifecycle: deploy() },
+    {
+      fail: { kind: "action" },
+      succeed: { kind: "action" },
+      retry: { kind: "action" },
+      resume: { kind: "action" },
+    },
+  );
+  if (graph === undefined || "error" in graph) throw new Error("no graph");
+  assertEquals(
+    graph.transitions.find((t) => t.method === "retry")?.limit,
+    { times: 3, then: "needs_attention", resetOn: ["deployed"] },
+  );
 });

@@ -20,6 +20,7 @@
 import { UserError } from "../errors.ts";
 import { SwampVersion } from "../repo/swamp_version.ts";
 import { isDevBuild } from "../update/update_service.ts";
+import { THIS_RELEASE } from "../models/lifecycle_field_releases.ts";
 
 export const SWAMP_TOO_OLD_CODE = "swamp_too_old";
 
@@ -101,4 +102,28 @@ export function decideMinSwampVersion(
     )
     ? { kind: "too_low", declared, required }
     : { kind: "unchanged" };
+}
+
+/**
+ * THIS_RELEASE becomes the running binary's release; a dev build has none, so
+ * its fields are left out and listed as unstamped
+ */
+export function stampFieldReleases(
+  releases: Readonly<Record<string, string>>,
+  runningSwampVersion: string,
+): { releases: Record<string, string>; unstamped: string[] } {
+  const stamped: Record<string, string> = {};
+  const unstamped: string[] = [];
+  const dev = isDevBuild(runningSwampVersion);
+  const release = runningSwampVersion.split("-sha.")[0];
+  for (const [field, version] of Object.entries(releases)) {
+    if (version !== THIS_RELEASE) {
+      stamped[field] = version;
+    } else if (dev) {
+      unstamped.push(field);
+    } else {
+      stamped[field] = release;
+    }
+  }
+  return { releases: stamped, unstamped };
 }

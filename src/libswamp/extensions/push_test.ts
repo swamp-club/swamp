@@ -4789,22 +4789,59 @@ Deno.test("extensionPushPrepare: a bundle that will not load is refused when its
   }
 });
 
-Deno.test("extensionPushPrepare: with the real, empty field table no bundle is loaded and the manifest is unchanged", async () => {
+const RELEASE_BUILD = "20261218.101500.0-sha.abcdef12";
+
+Deno.test("extensionPushPrepare: a field marked THIS_RELEASE is stamped with the running release, refused on a dev build, and a lower declared minimum is too low", async () => {
+  for (
+    const [declared, running, expect] of [
+      [undefined, RELEASE_BUILD, "20261218.101500.0"],
+      [undefined, "20260206.200442.0-sha.", "refused"],
+      ["20261211.120000.0", RELEASE_BUILD, "refused"],
+      ["20261219.000000.0", RELEASE_BUILD, "20261219.000000.0"],
+    ] as const
+  ) {
+    await withLifecycleModel(declared, async (input) => {
+      const deps = makePrepareDeps({
+        runningSwampVersion: running,
+        lifecycleFieldsOf: fieldsReader(["transition.limit"]),
+      });
+      if (expect === "refused") {
+        const error = await assertRejects(() =>
+          extensionPushPrepare(ctx, deps, input)
+        ) as SwampError;
+        assertStringIncludes(error.message, "transition.limit");
+        return;
+      }
+      const result = await extensionPushPrepare(ctx, deps, input);
+      assertEquals(result.manifest.minSwampVersion, expect);
+      assertEquals(await archivedMinSwampVersion(result.archiveBytes), expect);
+    });
+  }
+});
+
+Deno.test("extensionPushPrepare: with the real field table, a lifecycle that uses no marked field is pushed unchanged, even from a dev build", async () => {
   await withLifecycleModel(undefined, async (input) => {
     const calls: number[] = [];
     const result = await extensionPushPrepare(
       ctx,
-      makePrepareDeps({ lifecycleFieldsOf: fieldsReader(["x"], calls) }),
+      makePrepareDeps({
+        runningSwampVersion: "20260206.200442.0-sha.",
+        lifecycleFieldsOf: fieldsReader(
+          ["transition.from", "transition.to", "lifecycle.states"],
+          calls,
+        ),
+      }),
       input,
     );
-    assertEquals(calls, []);
+    assertEquals(calls, [1]);
+    assertEquals(result.gateFailures, []);
     assertEquals(result.manifest, input.manifest);
     assertEquals(result.minSwampVersionFilled, undefined);
     assertEquals(await archivedMinSwampVersion(result.archiveBytes), undefined);
   });
 });
 
-Deno.test("extensionPushPrepare: a cached archive is reused with the empty table, and rebuilt when push could fill in its minimum", async () => {
+Deno.test("extensionPushPrepare: a cached archive is reused with an empty table, and rebuilt when push could fill in its minimum", async () => {
   await withLifecycleModel(undefined, async (input) => {
     const cachedArchive = (await extensionPushPrepare(
       ctx,
@@ -4812,7 +4849,7 @@ Deno.test("extensionPushPrepare: a cached archive is reused with the empty table
       input,
     )).archiveBytes;
     for (
-      const [releases, rebuilt] of [[undefined, false], [
+      const [releases, rebuilt] of [[{}, false], [
         FIELD_RELEASES,
         true,
       ]] as const
@@ -4825,7 +4862,7 @@ Deno.test("extensionPushPrepare: a cached archive is reused with the empty table
             bundled++;
             return Promise.resolve("/* bundled */");
           },
-          ...(releases ? { lifecycleFieldReleases: releases } : {}),
+          lifecycleFieldReleases: releases,
           lifecycleFieldsOf: fieldsReader([]),
         }),
         { ...input, cachedArchive },
