@@ -17,6 +17,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { CommitLogEntry } from "../../domain/datastore_v3/commit_log_entry.ts";
 import type { LibSwampContext } from "../context.ts";
 import type { SwampError } from "../errors.ts";
 import { withGeneratorSpan } from "../../infrastructure/tracing/mod.ts";
@@ -133,6 +134,8 @@ export interface MigrateV3CutoverData {
   readonly records: number;
   readonly changedSinceRehearsal: number;
   readonly freezeMs: number;
+  /** for a filesystem datastore: the migrated log's last cursor */
+  readonly switchCursor?: number;
   /** for a bucket datastore: the seed and the switch to its v3 prefix */
   readonly bucket?: MigrateV3BucketSwitch;
   /** damage v2 already held; reported, never refused on or repaired */
@@ -210,10 +213,22 @@ export interface MigrateV3RevertData {
   readonly commitsAfterSwitch?: number;
   /** v3 could not be read back, so commits after the switch went uncounted */
   readonly commitsUncounted?: boolean;
+  /** a filesystem run: what stays in v3, listed in full in its file */
+  readonly leftInV3?: MigrateV3LeftInV3;
   /** a bucket run: nothing in the checkout was moved, so no paths are counted */
   readonly bucket?: boolean;
   /** a cut-over that died was undone; the run can cut over again */
   readonly finishedCutover?: boolean;
+}
+
+export interface MigrateV3LeftInV3 {
+  readonly file: string;
+  readonly commits: number;
+  /** commits after the switch already compacted, so not listed */
+  readonly folded: number;
+  readonly controlPlaneKeys: number;
+  readonly firstCommits: readonly CommitLogEntry[];
+  readonly firstControlPlaneKeys: readonly string[];
 }
 
 export interface MigrateV3Finding {

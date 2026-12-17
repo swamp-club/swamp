@@ -69,7 +69,11 @@ import {
 } from "../v3_datastore_binding.ts";
 import { sha256Hex } from "../../persistence/config_staging.ts";
 import { syncDirectoryStrict } from "../../persistence/sync_directory.ts";
-import { verifyMigration } from "./migration_verify.ts";
+import { controlPlaneKeysOf, verifyMigration } from "./migration_verify.ts";
+import {
+  type CommitLogEntry,
+  commitLogEntryOf,
+} from "../../../domain/datastore_v3/commit_log_entry.ts";
 import type { MigrationMismatch } from "../../../domain/datastore_v3/migration/migration_verifier.ts";
 import { ChunkStore } from "../../../domain/datastore_v3/chunk_store.ts";
 import { FileSystemStorage } from "../../persistence/fs_datastore_storage.ts";
@@ -351,6 +355,8 @@ export interface CutoverReport {
   readonly controlPlaneFiles: number;
   readonly freezeMs: number;
   readonly targetPath: string;
+  /** the migrated log's last cursor: later commits are v3's own */
+  readonly switchCursor: number;
   readonly damage: V2DamageReport;
   readonly followedLinks: readonly FollowedLink[];
   /** how the freeze's walk reused the rehearsal's hashes, and checked them */
@@ -369,8 +375,76 @@ export interface RevertReport {
   readonly commitsUncounted?: boolean;
   /** commits written on v3 after the switch, which do not come back to v2 */
   readonly commitsAfterSwitch?: number;
+  /** what stays in v3, listed in full in {@link LEFT_IN_V3_FILE} */
+  readonly leftInV3?: LeftInV3Summary;
   /** a cut-over that died is undone, and the run can cut over again */
   readonly finishedCutover: boolean;
+}
+
+/** written into the run before a filesystem revert moves anything */
+export const LEFT_IN_V3_FILE = "left-in-v3.json";
+
+const LEFT_IN_V3_SHOWN = 20;
+const LEFT_IN_V3_PAGE = 1000;
+
+export interface LeftInV3 {
+  readonly runId: string;
+  readonly targetPath: string;
+  readonly switchCursor: number;
+  readonly headCursor: number;
+  /** commits after the switch already compacted into the base, so not listed */
+  readonly folded: number;
+  readonly commits: readonly CommitLogEntry[];
+  /** control plane keys written on v3 after the cut-over, by modification time */
+  readonly controlPlaneKeys: readonly string[];
+}
+
+export interface LeftInV3Summary {
+  readonly file: string;
+  readonly commits: number;
+  readonly folded: number;
+  readonly controlPlaneKeys: number;
+  /** the first of each, at most 20 */
+  readonly firstCommits: readonly CommitLogEntry[];
+  readonly firstControlPlaneKeys: readonly string[];
+}
+
+async function listLeftInV3(
+  run: MigrationRunRecord,
+  store: SqliteCommitStore,
+  switchCursor: number,
+): Promise<LeftInV3> {
+  const history = await store.history();
+  const from = Math.max(switchCursor, history.compactedThrough);
+  const commits: CommitLogEntry[] = [];
+  for (let after = from;;) {
+    const page = await store.changesSince(after, LEFT_IN_V3_PAGE);
+    for (const change of page) commits.push(commitLogEntryOf(change));
+    if (page.length < LEFT_IN_V3_PAGE) break;
+    after = page[page.length - 1].cursor;
+  }
+  const controlPlaneKeys: string[] = [];
+  const switchedAt = run.cutover?.at;
+  if (switchedAt !== undefined) {
+    for await (
+      const key of controlPlaneKeysOf(
+        run.targetPath,
+        Date.parse(switchedAt),
+        new AbortController().signal,
+      )
+    ) {
+      if (key.changedAfterSwitch) controlPlaneKeys.push(key.path);
+    }
+  }
+  return {
+    runId: run.runId,
+    targetPath: run.targetPath,
+    switchCursor,
+    headCursor: history.headCursor,
+    folded: Math.max(0, history.compactedThrough - switchCursor),
+    commits,
+    controlPlaneKeys,
+  };
 }
 
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -1658,6 +1732,7 @@ export async function cutOverMigration(
       controlPlaneFiles: control.files,
       freezeMs,
       targetPath: setup.targetPath,
+      switchCursor: cursor,
       damage,
       followedLinks: walk.followedLinks,
       ...(walk.trust !== undefined ? { fingerprintTrust: walk.trust } : {}),
@@ -1895,6 +1970,7 @@ export async function revertMigration(
       } else if (await exists(move.from)) inPlace.add(move.from);
     }
     let commitsAfterSwitch: number | undefined;
+    let leftInV3: LeftInV3Summary | undefined;
     const targetDb = v3SharedCommitsDbPath(run.targetPath);
     const switchCursor = run.cutover?.cursor ?? run.switching?.cursor;
     if (!finishing && switchCursor !== undefined && await exists(targetDb)) {
@@ -1904,6 +1980,21 @@ export async function revertMigration(
           0,
           store.lastCursor() - switchCursor,
         );
+        // written before anything moves, so a revert that stops part way and
+        // runs again still finds the list
+        const left = await listLeftInV3(run, store, switchCursor);
+        await writeJsonInRun(repoDir, runId, LEFT_IN_V3_FILE, left);
+        leftInV3 = {
+          file: join(runDirOf(repoDir, runId), LEFT_IN_V3_FILE),
+          commits: left.commits.length,
+          folded: left.folded,
+          controlPlaneKeys: left.controlPlaneKeys.length,
+          firstCommits: left.commits.slice(0, LEFT_IN_V3_SHOWN),
+          firstControlPlaneKeys: left.controlPlaneKeys.slice(
+            0,
+            LEFT_IN_V3_SHOWN,
+          ),
+        };
       } finally {
         await store.close();
       }
@@ -1968,6 +2059,7 @@ export async function revertMigration(
       restored: moved,
       ...(v3SetAside !== undefined ? { v3SetAside } : {}),
       ...(commitsAfterSwitch !== undefined ? { commitsAfterSwitch } : {}),
+      ...(leftInV3 !== undefined ? { leftInV3 } : {}),
       finishedCutover: finishing,
     };
   } finally {

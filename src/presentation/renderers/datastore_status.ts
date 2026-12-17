@@ -63,6 +63,9 @@ class LogDatastoreStatusRenderer implements Renderer<DatastoreStatusEvent> {
           lines.push(
             `  Commits: ${data.commitLog.storedCommits} stored, compacted through ${data.commitLog.compactedThrough}`,
           );
+          if (data.commitLog.headCursor !== undefined) {
+            lines.push(`  Head:    cursor ${data.commitLog.headCursor}`);
+          }
         }
         lines.push(
           `  Health:  ${healthIcon} ${healthText} (${

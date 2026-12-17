@@ -40,6 +40,8 @@ import {
 import {
   cutOverMigration,
   CutoverStoppedForTesting,
+  LEFT_IN_V3_FILE,
+  type LeftInV3,
   MigrationRefusedError,
   MISMATCHES_FILE,
   rehearseMigration,
@@ -57,6 +59,11 @@ import { ModelChanges } from "../../../domain/datastore_v3/repository_changes.ts
 import { v3SharedCommitsDbPath } from "../v3_datastore.ts";
 import { SqliteCommitStore } from "../sqlite_commit_store.ts";
 import { readModelStateDir } from "../record_path_guard.ts";
+import {
+  modelCommit,
+  savePut,
+  versionOp,
+} from "../../../domain/datastore_v3/v3_test_helpers.ts";
 
 /** a local filesystem, so the walk trusts stats without reading the mount table */
 const localFilesystem = () => Promise.resolve("apfs");
@@ -738,6 +745,138 @@ Deno.test("migration runner: a cut-over that dies after marking v3 is reverted a
       ),
     );
     assertEquals(run.state, "reverted");
+  });
+});
+
+async function cutOver(
+  setupFor: Parameters<Parameters<typeof withRepo>[0]>[1],
+): Promise<ReturnType<typeof setupFor>> {
+  const signal = AbortSignal.timeout(120_000);
+  const setup = setupFor("run-1", "v3");
+  await rehearseMigration(setup, { filesystemTypeOf: localFilesystem, signal });
+  await cutOverMigration(setup, {
+    filesystemTypeOf: localFilesystem,
+    signal,
+    scan: noOthers,
+  });
+  return setup;
+}
+
+/** commits v3 writes after the switch, as a serve on it would */
+async function commitOnV3(targetPath: string, count: number): Promise<void> {
+  const store = SqliteCommitStore.open(v3SharedCommitsDbPath(targetPath));
+  try {
+    for (let seq = 1; seq <= count; seq++) {
+      await store.append(
+        modelCommit(seq, [await savePut("a", seq), versionOp("a", seq)], {
+          principal: "user:alice",
+          txnId: crypto.randomUUID(),
+        }),
+      );
+    }
+  } finally {
+    await store.close();
+  }
+}
+
+async function readLeftInV3(repoDir: string): Promise<LeftInV3> {
+  return JSON.parse(
+    await Deno.readTextFile(join(runDirOf(repoDir, "run-1"), LEFT_IN_V3_FILE)),
+  );
+}
+
+Deno.test("migration runner: a filesystem revert after v3 has commits of its own lists them and the control plane keys changed since, before restoring v2", async () => {
+  await withRepo(async (store, setupFor) => {
+    const setup = await cutOver(setupFor);
+    const run = JSON.parse(
+      await Deno.readTextFile(
+        join(runDirOf(store.repoDir, "run-1"), "run.json"),
+      ),
+    );
+    await commitOnV3(setup.targetPath, 3);
+    const control = v3NamespacedStore(
+      new FileSystemControlPlaneStore(setup.targetPath),
+      "",
+    );
+    await control.put(
+      "schedule-pauses/after-switch",
+      new TextEncoder().encode("{}"),
+    );
+    // a coarse clock could stamp the write in the cut-over's own second
+    const later = new Date(Date.parse(run.cutover.at) + 60_000);
+    for await (
+      const file of walk(join(setup.targetPath, "_control"), {
+        includeDirs: false,
+        match: [/after-switch$/],
+      })
+    ) {
+      await Deno.utime(file.path, later, later);
+    }
+
+    const report = await revertMigration(store.repoDir, "run-1", {
+      scan: noOthers,
+    });
+
+    assertEquals(report.commitsAfterSwitch, 3);
+    assertEquals(report.leftInV3?.commits, 3);
+    assertEquals(report.leftInV3?.folded, 0);
+    assertEquals(report.leftInV3?.controlPlaneKeys, 1);
+    assertEquals(
+      report.leftInV3?.file,
+      join(runDirOf(store.repoDir, "run-1"), LEFT_IN_V3_FILE),
+    );
+    const left = await readLeftInV3(store.repoDir);
+    assertEquals(left.switchCursor, run.cutover.cursor);
+    assertEquals(left.headCursor, run.cutover.cursor + 3);
+    assertEquals(
+      left.commits.map((c) => c.cursor),
+      [1, 2, 3].map((n) => run.cutover.cursor + n),
+    );
+    assertEquals(left.commits[0].principal, "user:alice");
+    assertEquals(left.commits[0].kind, "model");
+    assertEquals(left.controlPlaneKeys, [
+      "_control/schedule-pauses/after-switch",
+    ]);
+    assertEquals(await exists(v3SharedCommitsDbPath(setup.targetPath)), true);
+  });
+});
+
+Deno.test("migration runner: a revert straight after the cut-over lists nothing, though the cut-over copied the control plane", async () => {
+  await withRepo(async (store, setupFor) => {
+    await cutOver(setupFor);
+    const report = await revertMigration(store.repoDir, "run-1", {
+      scan: noOthers,
+    });
+    assertEquals(report.leftInV3?.commits, 0);
+    assertEquals(report.leftInV3?.controlPlaneKeys, 0);
+    const left = await readLeftInV3(store.repoDir);
+    assertEquals(left.commits, []);
+    assertEquals(left.controlPlaneKeys, []);
+  });
+});
+
+Deno.test("migration runner: a revert after v3 compacted some of its own commits lists the rest and counts the folded ones", async () => {
+  await withRepo(async (store, setupFor) => {
+    const setup = await cutOver(setupFor);
+    await commitOnV3(setup.targetPath, 4);
+    const v3 = SqliteCommitStore.open(v3SharedCommitsDbPath(setup.targetPath));
+    let switchCursor: number;
+    try {
+      switchCursor = v3.highWaterMark().cursor - 4;
+      await v3.compactHistory(switchCursor + 2);
+    } finally {
+      await v3.close();
+    }
+    const report = await revertMigration(store.repoDir, "run-1", {
+      scan: noOthers,
+    });
+    assertEquals(report.commitsAfterSwitch, 4);
+    assertEquals(report.leftInV3?.folded, 2);
+    assertEquals(report.leftInV3?.commits, 2);
+    assertEquals(
+      (await readLeftInV3(store.repoDir)).commits.map((c) => c.cursor),
+      [switchCursor + 3, switchCursor + 4],
+    );
   });
 });
 

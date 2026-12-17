@@ -159,6 +159,11 @@ export const SERVE_UPSTREAM_COMMANDS: Readonly<
         applies: false,
         reason: "creates or rebinds the datastore itself",
       },
+      log: {
+        applies: false,
+        reason:
+          "reads the commit log of the storage .swamp.yaml names, never a copy of serve's",
+      },
       sync: {
         applies: true,
         reason:

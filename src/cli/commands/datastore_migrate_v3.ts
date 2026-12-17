@@ -569,7 +569,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
     cutover:
       "Freeze v2, copy what changed since the rehearsal, verify, and switch the repository to v3",
     revert:
-      "Switch the repository back to the v2 datastore it was cut over from",
+      "Switch the repository back to the v2 datastore it was cut over from. A filesystem run reverts even after v3 has commits of its own: they stay in the v3 directory and are listed in the run's left-in-v3.json",
     verify:
       "Check the live v3 datastore against v2 as it was frozen at the cut-over",
     finish:
@@ -598,7 +598,7 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
   if (action === "revert") {
     command = command.option(
       "--discard-v3-commits",
-      "For a switched bucket datastore: go back to v2 even though v3 holds commits of its own, which stay in v3",
+      "For a switched bucket or extension datastore: go back to v2 even though v3 holds commits of its own, which stay in v3. A filesystem revert needs no flag",
     );
   }
   if (action === "rehearse") {
@@ -963,6 +963,9 @@ function migrateCommand(action: MigrateV3Action, seams: MigrateV3Seams) {
               : {}),
             ...(report.commitsAfterSwitch !== undefined
               ? { commitsAfterSwitch: report.commitsAfterSwitch }
+              : {}),
+            ...(report.leftInV3 !== undefined
+              ? { leftInV3: report.leftInV3 }
               : {}),
             ...(report.finishedCutover ? { finishedCutover: true } : {}),
             ...(report.commitsUncounted ? { commitsUncounted: true } : {}),

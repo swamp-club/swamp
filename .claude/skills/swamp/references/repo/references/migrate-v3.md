@@ -99,8 +99,21 @@ and keep v2 until they've checked v3.
   v3 has its own commits, a v3 serve is running, or v3 can't be read back,
   nothing changes: the user carries the late v2 changes into v3, or reverts and
   re-enters the v3 commits.
-- `revert` before `finish` restores v2. With commits already in v3 it needs
-  `--discard-v3-commits`; those commits stay in v3.
+- When revert stops being clean, by backend:
+  - **Filesystem:** never refused for v3's own commits (there is no `finish`).
+    They stay in the v3 directory; revert lists them, with the control plane
+    keys v3 changed, in its output and in
+    `.swamp/migrate-v3/<run>/left-in-v3.json` before anything moves. Commits
+    already compacted in v3 are only counted (`folded`).
+  - **Bucket or extension:** `revert` before `finish` restores v2; with commits
+    already in v3 it needs `--discard-v3-commits`, and those commits stay in v3
+    (counted, not listed). After `finish` revert is refused.
+- To check before reverting: `cutover` prints the switch cursor (filesystem
+  `switchCursor`, bucket `bucket.cursor`);
+  `swamp datastore log --since
+  <cursor>` lists every commit after it (cursor,
+  time, principal, subject). Control plane changes (schedule pauses, app
+  approvals) are not commits: `migrate-v3 verify` notes them.
 - A bucket or extension cutover needs macOS or Linux (Litestream); on Windows it
   refuses before freezing. Revert works everywhere.
 - Its first v3 image may take up to `--timeout <seconds>` (max 21600) to upload;

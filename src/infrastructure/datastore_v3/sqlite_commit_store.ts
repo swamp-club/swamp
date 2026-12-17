@@ -84,6 +84,7 @@ import {
   type PartitionLeaseMarks,
   type PartitionPageOfNames,
 } from "../../domain/datastore_v3/commit_store.ts";
+import type { CommitLogHistory } from "../../domain/datastore_v3/commit_log_entry.ts";
 import { TimeSlice } from "../persistence/scan_permits.ts";
 import {
   catalogNamesOfCommit,
@@ -3532,15 +3533,49 @@ export class SqliteCommitStore implements CommitStore, ObservedCopyRepair {
    * (swamp-club#3279): the commits stored above the compaction point, and
    * the point itself.
    */
-  history(): Promise<{ storedCommits: number; compactedThrough: number }> {
+  history(): Promise<CommitLogHistory> {
     if (this.#closed) return Promise.reject(closedError());
     return Promise.resolve(this.#readTransaction(() => {
       const point = this.#point();
       const stored = (this.#db.prepare(
         "SELECT COUNT(*) AS n FROM commits WHERE cursor > ?",
       ).get(point) as { n: number }).n;
-      return { storedCommits: stored, compactedThrough: point };
+      // sqlite_sequence outlives a truncation, so the head never goes back
+      // within this file; only an installed replacement file can lower it
+      const issued = (this.#db.prepare(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'commits'",
+      ).get() as { seq: number } | undefined)?.seq ?? 0;
+      return {
+        storedCommits: stored,
+        compactedThrough: point,
+        headCursor: Math.max(point, issued),
+      };
     }));
+  }
+
+  /** the newest stored commits, oldest first; never reaches below the point */
+  newestChanges(limit: number): Promise<readonly CommitChange[]> {
+    this.#assertOpen();
+    requirePositive(limit, "limit");
+    return this.#newestChangesOnce(limit);
+  }
+
+  async #newestChangesOnce(limit: number): Promise<CommitChange[]> {
+    // the change feed's filter: a follower's folded commits are not news
+    const rows = this.#readTransaction(() =>
+      this.#db.prepare(
+        "SELECT c.cursor, c.namespace, c.partition, c.seq, c.txn_id, c.body FROM commits AS c WHERE c.cursor > ? " +
+          (this.#follower
+            ? "AND NOT EXISTS (SELECT 1 FROM compacted_partitions AS p WHERE p.namespace = c.namespace AND p.partition = c.partition AND p.seq >= c.seq) "
+            : "") +
+          "ORDER BY c.cursor DESC LIMIT ?",
+      ).all(this.#point(), limit) as unknown as CommitRow[]
+    );
+    const changes: CommitChange[] = [];
+    for (const row of rows.reverse()) {
+      changes.push({ cursor: row.cursor, commit: await parseRow(row) });
+    }
+    return changes;
   }
 
   /**

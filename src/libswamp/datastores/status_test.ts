@@ -136,7 +136,7 @@ Deno.test("datastoreStatus: includes exclude patterns", async () => {
 Deno.test("datastoreStatus: a v3 datastore reports its format and commit log", async () => {
   const deps = makeDeps({
     describeCommitLog: () =>
-      Promise.resolve({ storedCommits: 7, compactedThrough: 2 }),
+      Promise.resolve({ storedCommits: 7, compactedThrough: 2, headCursor: 9 }),
   });
   const events = await collect<DatastoreStatusEvent>(
     datastoreStatus(createLibSwampContext(), deps),
@@ -149,6 +149,7 @@ Deno.test("datastoreStatus: a v3 datastore reports its format and commit log", a
   assertEquals(completed.data.commitLog, {
     storedCommits: 7,
     compactedThrough: 2,
+    headCursor: 9,
   });
 });
 

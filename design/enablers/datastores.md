@@ -6749,7 +6749,16 @@ command compacts by `DEFAULT_COMPACTION_POLICY` at teardown, while it still
 holds the lock. Serve, which holds the lock for its lifetime so the CLI's
 `datastore gc` cannot run beside it, compacts and then sweeps chunks every
 hour (`V3MaintenanceTimer`). `datastore status` reports the format
-and the commit log (commits stored, compacted through). `doctor datastores`
+and the commit log (commits stored, compacted through, and the head cursor:
+the larger of the compaction point and the commits table's `sqlite_sequence`,
+which outlives a truncation, so it never decreases within one store file; only
+a restore that installs a replica's file can lower it). `datastore log` lists
+commits as `CommitLogEntry` values (`commit_log_entry.ts`: cursor, time,
+principal, writer host, partition kind, `commitEffectOf` effect, subject, at
+most 20 keys) from the storage `.swamp.yaml` names, never a serve-bound copy
+(its serve-upstream entry does not apply); `--since` pages the change feed, and
+a cursor below the compaction point is refused naming the point.
+Control plane files are not commits and are not listed. `doctor datastores`
 checks a v3 checkout; its `--repair` is refused on v3 for now, since its
 repairs are v2's and take no writer lock. The one v3 repair is restoring a
 lost format marker, reached only after the format guard refused the
@@ -7252,7 +7261,11 @@ switches back.
 - **Verify** compares the live v3 datastore with v2 as it was frozen. Commits
   after the switch, and control plane keys written after it, are notes.
 - **Revert** restores the moved v2 records and the saved datastore block.
-  Writes made on v3 after the switch stay in the v3 target.
+  Writes made on v3 after the switch stay in the v3 target. Before anything
+  moves it writes `left-in-v3.json` into the run: each commit after the
+  switch cursor still stored, the count already compacted (`folded`), and the
+  target's control plane keys modified after `cutover.at`. Cut-over prints the
+  switch cursor.
 
 What moves: every live data version with its metadata and latest marker,
 outputs, workflow runs with their starts and snapshots, evaluated definitions
@@ -13521,6 +13534,7 @@ no answer is unreachable; no datastore extension is loaded (swamp-club#4281).
 | `src/cli/repo_context.ts` | Wires datastore into repo lifecycle, `createDatastoreLock()` factory |
 | `src/cli/commands/datastore.ts` | `swamp datastore` command group |
 | `src/cli/commands/datastore_status.ts` | `swamp datastore status` |
+| `src/cli/commands/datastore_log.ts` | `swamp datastore log` (v3 commit log) |
 | `src/cli/commands/datastore_setup.ts` | `swamp datastore setup` (filesystem + extension) |
 | `src/cli/commands/datastore_sync.ts` | `swamp datastore sync` (manual) |
 | `src/cli/commands/datastore_lock.ts` | `swamp datastore lock` (status + release) |

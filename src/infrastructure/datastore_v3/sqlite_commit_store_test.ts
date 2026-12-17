@@ -573,6 +573,68 @@ Deno.test("SqliteCommitStore.truncateAfter: later appends continue each partitio
   });
 });
 
+Deno.test("SqliteCommitStore.history: the head cursor is the last cursor issued, and neither a compaction folding every commit nor a truncation lowers it", async () => {
+  await withStore(async (store) => {
+    assertEquals(await store.history(), {
+      storedCommits: 0,
+      compactedThrough: 0,
+      headCursor: 0,
+    });
+    for (let seq = 1; seq <= 4; seq++) {
+      await store.append(leaseCommit(seq, 1));
+    }
+    assertEquals((await store.history()).headCursor, 4);
+    const mark = store.highWaterMark();
+    await store.append(leaseCommit(5, 1));
+    await store.append(leaseCommit(6, 1));
+    await store.truncateAfter(mark);
+    assertEquals(await store.history(), {
+      storedCommits: 4,
+      compactedThrough: 0,
+      headCursor: 6,
+    });
+    await store.compactHistory(4);
+    assertEquals(await store.history(), {
+      storedCommits: 0,
+      compactedThrough: 4,
+      headCursor: 6,
+    });
+    await store.append(leaseCommit(5, 1));
+    assertEquals((await store.history()).headCursor, 7);
+  });
+});
+
+Deno.test("SqliteCommitStore.newestChanges: the newest commits above the compaction point, oldest first, a full page across cursor gaps", async () => {
+  await withStore(async (store) => {
+    await store.append(await save(1));
+    await store.append(await save(2));
+    const mark = store.highWaterMark();
+    await store.append(await save(3));
+    await store.truncateAfter(mark);
+    // a removed version number stays held, so the later ones are new
+    for (const [seq, version] of [[3, 5], [4, 6]]) {
+      await store.append(
+        modelCommit(
+          seq,
+          [await savePut("a", version), versionOp("a", version)],
+          {
+            fence: 1,
+          },
+        ),
+      );
+    }
+    assertEquals(
+      (await store.newestChanges(3)).map((c) => c.cursor),
+      [2, 4, 5],
+    );
+    await store.compactHistory(2);
+    assertEquals(
+      (await store.newestChanges(10)).map((c) => c.commit.seq),
+      [3, 4],
+    );
+  });
+});
+
 Deno.test("SqliteCommitStore.truncateAfter: a cursor-0 mark empties the store", async () => {
   await withStore(async (store, path) => {
     await store.append(

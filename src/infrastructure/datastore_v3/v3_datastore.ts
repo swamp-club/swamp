@@ -95,6 +95,7 @@ import type {
   CompactionProgress,
   CompactionReport,
 } from "../../domain/datastore_v3/commit_store.ts";
+import type { CommitLogHistory } from "../../domain/datastore_v3/commit_log_entry.ts";
 import {
   compactionBound,
   compactionTarget,
@@ -923,7 +924,7 @@ export interface V3Datastore {
    * while this process holds the writer lock
    */
   compactBefore(cutoff: Date, signal: AbortSignal): Promise<CutoffCompaction>;
-  describe(): Promise<{ storedCommits: number; compactedThrough: number }>;
+  describe(): Promise<CommitLogHistory>;
   /** releases settled units whose commits the replica now confirms */
   releaseReplicated(): void;
   /** see SqliteReadModel.hydrateOwedPath */

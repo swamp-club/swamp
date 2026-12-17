@@ -414,7 +414,15 @@ swamp datastore setup filesystem --path /mnt/shared/swamp-v3 --json
   (e.g. `swamp serve`) writes the datastore; run it through serve instead.
 - `swamp datastore gc --json` deletes content chunks no commit names; on a v2
   datastore it reports there is nothing to collect.
-- `swamp datastore status --json` shows `format: 3` and the commit log.
+- `swamp datastore status --json` shows `format: 3` and the commit log;
+  `commitLog.headCursor` is the last cursor issued. It never decreases on a
+  filesystem datastore; on a bucket or extension one, a restore from the replica
+  can bring it back to the published head.
+- `swamp datastore log [--since <cursor>] [--limit <n>] --json` lists commits
+  (cursor, time, principal, kind, subject, keys) from the storage `.swamp.yaml`
+  names: run it where that storage is, as on serve's machine. Without `--since`,
+  the newest; `next` pages on. Control plane changes are not commits and do not
+  appear.
 - A refusal with `datastore_claimed` means `swamp datastore claim` made serve
   the datastore's owner: write through serve by setting `serverAddress` (or
   `SWAMP_SERVE_URL`) to the address the error names and running
