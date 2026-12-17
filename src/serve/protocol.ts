@@ -2188,8 +2188,6 @@ export interface AuditVerifyResponse {
   hmacValid?: boolean;
   hmacChecked?: number;
   hmacFailed?: number;
-  /** the range held more events than serve loads, so only the earliest were checked */
-  truncated?: boolean;
   message: string;
 }
 

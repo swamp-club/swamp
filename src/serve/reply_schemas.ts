@@ -1145,7 +1145,6 @@ export const AuditVerifyReplySchema = accepting<AuditVerifyResponse>()(
     hmacValid: flag,
     hmacChecked: num.optional(),
     hmacFailed: optNum,
-    truncated: flag,
     message: optText,
   }),
 );

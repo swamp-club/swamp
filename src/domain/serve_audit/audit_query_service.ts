@@ -30,6 +30,8 @@ import {
 const MAX_QUERY_LIMIT = 1000;
 const MAX_DATE_RANGE_DAYS = 90;
 const MAX_LOADED_EVENTS = 50_000;
+// a query stops at the first date boundary past this, so a narrow filter over a wide window stays bounded
+const MAX_SCANNED_EVENTS = 10 * MAX_LOADED_EVENTS;
 const HMAC_HEX_PATTERN = /^[0-9a-f]{64}$/;
 
 export interface AuditQueryFilters {
@@ -67,8 +69,6 @@ export interface AuditVerifyResult {
   readonly hmacValid?: boolean;
   readonly hmacChecked?: number;
   readonly hmacFailed?: number;
-  /** the range held more events than were loaded, so only the earliest were checked */
-  readonly truncated?: boolean;
   readonly message: string;
 }
 
@@ -93,15 +93,27 @@ function dateRange(since?: string, until?: string): string[] {
   return dates;
 }
 
-type EventOrder = (a: ChainedAuditEvent, b: ChainedAuditEvent) => number;
-
 interface LoadedEvents {
   readonly events: ChainedAuditEvent[];
   readonly truncated: boolean;
 }
 
-// an event without a sequence sorts after every chained one, so a cut keeps the chain
-function bySequence(a: ChainedAuditEvent, b: ChainedAuditEvent): number {
+/** a run of consecutive sequences, verified within; only its ends are kept to link it to its neighbours */
+interface ChainRun {
+  readonly first: ChainedAuditEvent;
+  readonly lastSequence: number;
+  readonly lastDigest: string;
+}
+
+function isChained(event: ChainedAuditEvent): boolean {
+  return event.version === 1 && typeof event.sequence === "number" &&
+    typeof event.digest === "string";
+}
+
+// ties keep write order, then id, so a cut keeps the same events from one request to the next
+function byTimestamp(a: ChainedAuditEvent, b: ChainedAuditEvent): number {
+  const byTime = a.timestamp.localeCompare(b.timestamp);
+  if (byTime !== 0) return byTime;
   const aChained = typeof a.sequence === "number";
   const bChained = typeof b.sequence === "number";
   if (aChained && bChained && a.sequence !== b.sequence) {
@@ -111,48 +123,77 @@ function bySequence(a: ChainedAuditEvent, b: ChainedAuditEvent): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
-// ties keep write order, then id, so a cut keeps the same events from one request to the next
-function byTimestamp(a: ChainedAuditEvent, b: ChainedAuditEvent): number {
-  return a.timestamp.localeCompare(b.timestamp) || bySequence(a, b);
+async function readEventFile(
+  store: AuditStore,
+  key: string,
+): Promise<ChainedAuditEvent[]> {
+  const data = await store.get(key);
+  if (!data) return [];
+  const events: ChainedAuditEvent[] = [];
+  for (const line of new TextDecoder().decode(data).split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const event: unknown = JSON.parse(line);
+      if (typeof event === "object" && event !== null) {
+        events.push(event as ChainedAuditEvent);
+      }
+    } catch {
+      // skip malformed lines
+    }
+  }
+  return events;
 }
 
 // files within a date are in no time order, so the date that crosses the cap is read to its end
 async function loadEvents(
   store: AuditStore,
   dates: string[],
-  order: EventOrder,
-  matches: (event: ChainedAuditEvent) => boolean = () => true,
-  maxEvents = MAX_LOADED_EVENTS,
+  matches: (event: ChainedAuditEvent) => boolean,
 ): Promise<LoadedEvents> {
   const events: ChainedAuditEvent[] = [];
   let truncated = false;
+  let scanned = 0;
   const cut = () => {
-    events.sort(order);
-    events.length = maxEvents;
+    events.sort(byTimestamp);
+    events.length = MAX_LOADED_EVENTS;
     truncated = true;
   };
-  for (const date of dates) {
+  for (const [index, date] of dates.entries()) {
     const keys = await store.list(`events/${date}/`);
     for (const key of keys) {
-      const data = await store.get(key);
-      if (!data) continue;
-      const text = new TextDecoder().decode(data);
-      for (const line of text.split("\n")) {
-        if (!line.trim()) continue;
+      for (const event of await readEventFile(store, key)) {
+        scanned++;
         try {
-          const event = JSON.parse(line) as ChainedAuditEvent;
           if (matches(event)) events.push(event);
         } catch {
-          // skip malformed lines
+          // skip events too malformed to filter
         }
       }
       // trimmed at twice the cap, so a day of many small files is not sorted per file
-      if (events.length > 2 * maxEvents) cut();
+      if (events.length > 2 * MAX_LOADED_EVENTS) cut();
     }
-    if (events.length > maxEvents) cut();
+    if (events.length > MAX_LOADED_EVENTS) cut();
     if (truncated) break;
+    if (scanned >= MAX_SCANNED_EVENTS && index < dates.length - 1) {
+      truncated = true;
+      break;
+    }
   }
   return { events, truncated };
+}
+
+/** splits events sorted by sequence where a sequence is missing or repeated */
+function consecutiveRuns(
+  sorted: readonly ChainedAuditEvent[],
+): ChainedAuditEvent[][] {
+  const runs: ChainedAuditEvent[][] = [];
+  for (const event of sorted) {
+    const run = runs.at(-1);
+    const last = run?.at(-1);
+    if (run && last && event.sequence === last.sequence + 1) run.push(event);
+    else runs.push([event]);
+  }
+  return runs;
 }
 
 /**
@@ -215,7 +256,6 @@ export class AuditQueryService {
     const { events: filtered, truncated } = await loadEvents(
       this.#store,
       dates,
-      byTimestamp,
       (e) => matchesFilters(e, matching),
     );
     filtered.sort(byTimestamp);
@@ -260,92 +300,110 @@ export class AuditQueryService {
         `Date range too wide: ${dates.length} days exceeds maximum of ${MAX_DATE_RANGE_DAYS}`,
       );
     }
-    const { events: allEvents, truncated } = await loadEvents(
-      this.#store,
-      dates,
-      bySequence,
-    );
-    const cut = truncated ? { truncated: true } : {};
-    const unchecked = truncated
-      ? `; the range holds more than ${MAX_LOADED_EVENTS} events, so later ones were not checked`
-      : "";
+    // each file is checked as it is read and only run ends are kept, so a range of any size is checked whole
+    const runs: ChainRun[] = [];
+    let brokenAt: number | undefined;
+    const noteBreak = (result: { valid: boolean; brokenAt?: number }) => {
+      if (result.valid || result.brokenAt === undefined) return;
+      if (brokenAt === undefined || result.brokenAt < brokenAt) {
+        brokenAt = result.brokenAt;
+      }
+    };
+    let chainedCount = 0;
+    const hmacAll = { checked: 0, failed: 0 };
+    const hmacChained = { checked: 0, failed: 0 };
+    for (const date of dates) {
+      for (const key of await this.#store.list(`events/${date}/`)) {
+        const events = await readEventFile(this.#store, key);
+        const chained = events.filter(isChained)
+          .sort((a, b) => a.sequence - b.sequence);
+        this.#countHmac(events, hmacAll);
+        this.#countHmac(chained, hmacChained);
+        chainedCount += chained.length;
+        for (const run of consecutiveRuns(chained)) {
+          noteBreak(await verifyChain(run.slice(1), run[0].digest));
+          const last = run[run.length - 1];
+          runs.push({
+            first: run[0],
+            lastSequence: last.sequence,
+            lastDigest: last.digest,
+          });
+        }
+      }
+    }
 
-    const chainedEvents = allEvents.filter(
-      (e): e is ChainedAuditEvent =>
-        e.version === 1 &&
-        typeof e.sequence === "number" &&
-        typeof e.digest === "string",
-    );
-
-    chainedEvents.sort((a, b) => a.sequence - b.sequence);
-
-    if (chainedEvents.length === 0) {
+    if (chainedCount === 0) {
       return {
         valid: true,
         eventsChecked: 0,
-        ...this.#hmacResult(allEvents),
-        ...cut,
+        ...this.#hmacFields(hmacAll),
         message: "No chained events found in the specified time range",
       };
     }
 
-    const isPartialRange = chainedEvents[0].sequence > 1;
+    runs.sort((a, b) => a.first.sequence - b.first.sequence);
+    const lowest = runs[0].first.sequence;
+    const highest = runs.reduce(
+      (max, run) => Math.max(max, run.lastSequence),
+      lowest,
+    );
+    const isPartialRange = lowest > 1;
 
-    if (isPartialRange && chainedEvents.length === 1) {
+    if (isPartialRange && chainedCount === 1) {
       return {
         valid: true,
         eventsChecked: 0,
-        ...cut,
-        message: `Single event in partial range (sequence ${
-          chainedEvents[0].sequence
-        }) — chain continuity cannot be verified without adjacent events`,
+        message:
+          `Single event in partial range (sequence ${lowest}) — chain continuity cannot be verified without adjacent events`,
       };
     }
 
-    const eventsToVerify = isPartialRange
-      ? chainedEvents.slice(1)
-      : chainedEvents;
-    const verifyStartDigest = isPartialRange
-      ? chainedEvents[0].digest
-      : CHAIN_SEED_DIGEST;
+    if (!isPartialRange) {
+      noteBreak(await verifyChain([runs[0].first], CHAIN_SEED_DIGEST));
+    }
+    for (let i = 1; i < runs.length; i++) {
+      noteBreak(await verifyChain([runs[i].first], runs[i - 1].lastDigest));
+    }
 
-    const result = await verifyChain(eventsToVerify, verifyStartDigest);
+    const eventsChecked = isPartialRange ? chainedCount - 1 : chainedCount;
+    const hmac = this.#hmacFields(hmacChained);
 
-    const hmac = this.#hmacResult(chainedEvents);
-
-    if (result.valid) {
+    if (brokenAt === undefined) {
       return {
         valid: true,
-        eventsChecked: eventsToVerify.length,
+        eventsChecked,
         ...hmac,
-        ...cut,
         message:
-          `Chain integrity verified: ${eventsToVerify.length} events, sequences ${
-            chainedEvents[0].sequence
-          }-${chainedEvents[chainedEvents.length - 1].sequence}${unchecked}`,
+          `Chain integrity verified: ${eventsChecked} events, sequences ${lowest}-${highest}`,
       };
     }
 
     return {
       valid: false,
-      eventsChecked: eventsToVerify.length,
-      brokenAt: result.brokenAt,
+      eventsChecked,
+      brokenAt,
       ...hmac,
-      ...cut,
-      message:
-        `Chain integrity broken at sequence ${result.brokenAt}${unchecked}`,
+      message: `Chain integrity broken at sequence ${brokenAt}`,
     };
   }
 
-  #hmacResult(
+  #countHmac(
     events: readonly ChainedAuditEvent[],
+    totals: { checked: number; failed: number },
+  ): void {
+    const result = this.verifyHmac(events);
+    totals.checked += result.checked;
+    totals.failed += result.failed;
+  }
+
+  #hmacFields(
+    totals: { checked: number; failed: number },
   ): { hmacValid?: boolean; hmacChecked?: number; hmacFailed?: number } {
     if (!this.#hmacKeyRegistry) return {};
-    const result = this.verifyHmac(events);
     return {
-      hmacValid: result.valid,
-      hmacChecked: result.checked,
-      hmacFailed: result.failed,
+      hmacValid: totals.failed === 0,
+      hmacChecked: totals.checked,
+      hmacFailed: totals.failed,
     };
   }
 
