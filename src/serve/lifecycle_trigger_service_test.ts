@@ -16,11 +16,12 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertThrows } from "@std/assert";
 import { Cron } from "croner";
 import { Definition } from "../domain/definitions/definition.ts";
 import { LifecycleDefinitionSchema } from "../domain/models/lifecycle.ts";
 import { nextSlotAfter } from "../domain/workflows/cron_slots.ts";
+import { FIRE_CLAIM_TTL_MS } from "./fire_claim_ttl.ts";
 import { claimTimerFire } from "./lifecycle_timer_claims.ts";
 import type {
   TimerBehavior,
@@ -84,6 +85,7 @@ const SLOT = nextSlotAfter(
   new Date("2026-12-14T00:00:00.000Z"),
 )!;
 const AT_0859 = new Date(SLOT.getTime() - 10_000);
+const MIN = 60_000;
 const AT_0900 = new Date(SLOT.getTime() + 10_000);
 
 function watch(
@@ -146,9 +148,22 @@ function harness(options: {
   fire?: (firing: TriggerFiring) => Promise<TimerFireOutcome>;
   authorization?: BehaviorRunAuthorization;
   resolveTargets?: ResolveTriggerTargets;
+  store?: ReturnType<typeof memoryStore>;
+  lookbackMs?: number;
 }) {
-  const store = memoryStore();
+  const store = options.store ?? memoryStore();
   const records = options.records ?? new Map([["b1", read("review", 1)]]);
+  // versions before the latest, as a record's history keeps them
+  const history = new Map<string, Map<number, VersionedLifecycleRead>>();
+  const put = (id: string, ...reads: VersionedLifecycleRead[]) => {
+    for (const r of reads) {
+      if (r.kind !== "read") continue;
+      const versions = history.get(id) ?? new Map();
+      versions.set(r.version, r);
+      history.set(id, versions);
+      records.set(id, r);
+    }
+  };
   const state = {
     now: options.now ?? AT_0859,
     fired: [] as TriggerFiring[],
@@ -157,6 +172,7 @@ function harness(options: {
     released: [] as string[],
     watchedCalls: [] as boolean[],
     reads: 0,
+    versionReads: 0,
     claims: 0,
   };
   const service = new LifecycleTriggerService({
@@ -169,6 +185,22 @@ function harness(options: {
     readRecord: (behavior) => {
       state.reads++;
       return Promise.resolve(records.get(behavior.id) ?? { kind: "absent" });
+    },
+    readVersions: (behavior) => {
+      const versions = new Set(history.get(behavior.id)?.keys() ?? []);
+      const latest = records.get(behavior.id);
+      if (latest?.kind === "read") versions.add(latest.version);
+      return Promise.resolve([...versions].sort((a, b) => a - b));
+    },
+    readVersion: (behavior, version) => {
+      state.versionReads++;
+      const latest = records.get(behavior.id);
+      if (latest?.kind === "read" && latest.version === version) {
+        return Promise.resolve(latest);
+      }
+      return Promise.resolve(
+        history.get(behavior.id)?.get(version) ?? { kind: "absent" },
+      );
     },
     claim: (key) => {
       state.claims++;
@@ -199,8 +231,11 @@ function harness(options: {
       ? { resolveTargets: options.resolveTargets }
       : {}),
     every: () => () => {},
+    ...(options.lookbackMs !== undefined
+      ? { lookbackMs: options.lookbackMs }
+      : {}),
   });
-  return { service, state, store, records };
+  return { service, state, store, records, put };
 }
 
 const skips = (audits: LifecycleTriggerAuditEvent[]) =>
@@ -303,9 +338,12 @@ Deno.test("LifecycleTriggerService: reaching a same-type trigger's state after t
   ]);
 });
 
-Deno.test("LifecycleTriggerService: a state already reached when this serve led does not fire", async () => {
+Deno.test("LifecycleTriggerService: a state reached before the lookback when this serve led does not fire", async () => {
   const { service, state } = harness({
-    records: new Map([["b1", read("approved", 5)]]),
+    records: new Map([[
+      "b1",
+      read("approved", 5, undefined, new Date(AT_0859.getTime() - 16 * MIN)),
+    ]]),
   });
   await service.atLead();
   for (let i = 0; i < 10; i++) await service.tick();
@@ -473,4 +511,144 @@ Deno.test("LifecycleTriggerService: another type's transition skips a resolved t
   assertEquals(state.fired.map((f) => [f.behavior.id, f.anchor]), [
     ["b1", { state: "review", version: 3 }],
   ]);
+});
+
+const before = (minutes: number) => new Date(AT_0859.getTime() - minutes * MIN);
+
+const versionsSkipped = (audits: LifecycleTriggerAuditEvent[]) =>
+  audits.flatMap((a) =>
+    a.kind === "versions_skipped" ? [[a.from, a.to, a.count]] : []
+  );
+
+Deno.test("LifecycleTriggerService: a change made inside the lookback before the lead, or after it before the first rebuild, fires once", async () => {
+  const B2: TimerBehavior = {
+    id: "b2",
+    name: "change-2",
+    type: "@test/change",
+  };
+  const { service, state } = harness({
+    watches: [watch(B1), watch(B2)],
+    records: new Map([
+      ["b1", read("approved", 2, undefined, AT_0859)],
+      ["b2", read("approved", 3, undefined, before(14))],
+    ]),
+  });
+  await service.atLead();
+  for (let i = 0; i < 10; i++) await service.tick();
+  await service.atLead();
+  assertEquals(state.fired.map((f) => [f.behavior.id, f.event, f.anchor]), [
+    ["b1", "v2", { state: "approved", version: 2 }],
+    ["b2", "v3", { state: "approved", version: 3 }],
+  ]);
+  assertEquals(skips(state.audits), ["claimed", "claimed"]);
+});
+
+Deno.test("LifecycleTriggerService: the lookback cannot reach the fire claim TTL", () => {
+  assertThrows(() => harness({ lookbackMs: FIRE_CLAIM_TTL_MS }));
+  harness({ lookbackMs: FIRE_CLAIM_TTL_MS - 1 });
+});
+
+Deno.test("LifecycleTriggerService: a second serve taking the lead does not fire a version the first fired", async () => {
+  const records = () => new Map([["b1", read("approved", 2)]]);
+  const first = harness({ records: records() });
+  await first.service.atLead();
+  const second = harness({ records: records(), store: first.store });
+  await second.service.atLead();
+  assertEquals(first.state.fired.map((f) => f.event), ["v2"]);
+  assertEquals(second.state.fired, []);
+  assertEquals(skips(second.state.audits), ["claimed"]);
+});
+
+function releaseHarness() {
+  const records = new Map([
+    ["b1", read("review", 1, undefined, before(30))],
+    ["s1", read("open", 5, undefined, before(30))],
+  ]);
+  return harness({
+    watches: [watch(B1, ON_RELEASE), watch(S1, RELEASE_LIFECYCLE)],
+    records,
+    resolveTargets: () =>
+      Promise.resolve({
+        kind: "targets",
+        targets: [{ id: "b1", name: "change-1" }],
+        missing: [],
+      }),
+  });
+}
+
+Deno.test("LifecycleTriggerService: a record that skips versions between looks fires another type's trigger for each, oldest first", async () => {
+  const { service, state, put } = releaseHarness();
+  await service.atLead();
+  put("s1", read("shipped", 6, undefined, AT_0900));
+  put("s1", read("shipped", 7, undefined, AT_0900));
+  for (let i = 0; i < 10; i++) await service.tick();
+  assertEquals(state.fired.map((f) => [f.behavior.id, f.event]), [
+    ["b1", "s1.v6"],
+    ["b1", "s1.v7"],
+  ]);
+  assertEquals(versionsSkipped(state.audits), []);
+});
+
+Deno.test("LifecycleTriggerService: past 50 new versions, the newest 50 fire and the rest are audited as skipped", async () => {
+  const { service, state, put } = releaseHarness();
+  await service.atLead();
+  for (let v = 6; v <= 65; v++) {
+    put("s1", read("shipped", v, undefined, AT_0900));
+  }
+  for (let i = 0; i < 10; i++) await service.tick();
+  assertEquals(state.fired.length, 50);
+  assertEquals(state.fired[0].event, "s1.v16");
+  assertEquals(state.fired[49].event, "s1.v65");
+  assertEquals(versionsSkipped(state.audits), [[6, 15, 10]]);
+});
+
+Deno.test("LifecycleTriggerService: the first look fires the newest 50 versions inside the lookback, audits the rest and reads no further back", async () => {
+  const { service, state, put } = releaseHarness();
+  for (let v = 1; v <= 40; v++) {
+    put("s1", read("open", v, undefined, before(60)));
+  }
+  for (let v = 41; v <= 100; v++) {
+    put("s1", read("shipped", v, undefined, before(10)));
+  }
+  await service.atLead();
+  assertEquals(state.fired.length, 50);
+  assertEquals(state.fired[0].event, "s1.v51");
+  assertEquals(versionsSkipped(state.audits), [[41, 50, 10]]);
+  assertEquals(state.versionReads <= 50 + 8, true);
+});
+
+Deno.test("LifecycleTriggerService: a same-type trigger for a version the behavior moved past is skipped as stale, and fires for the latest", async () => {
+  const { service, state, put } = harness({
+    records: new Map([["b1", read("review", 5, undefined, before(30))]]),
+  });
+  await service.atLead();
+  put("b1", read("approved", 6, undefined, AT_0900));
+  put("b1", read("approved", 7, undefined, AT_0900));
+  for (let i = 0; i < 10; i++) await service.tick();
+  assertEquals(
+    state.audits.flatMap((a) =>
+      a.kind === "trigger_skipped" ? [[a.event, a.reason]] : []
+    ),
+    [["v6", "stale"]],
+  );
+  assertEquals(state.fired.map((f) => [f.event, f.anchor]), [
+    ["v7", { state: "approved", version: 7 }],
+  ]);
+  assertEquals(state.claims, 1);
+});
+
+Deno.test("LifecycleTriggerService: a transition recorded on this serve is observed on the next tick, and its mark outlasts a tick that reads the old version", async () => {
+  const { service, state, records } = harness({
+    records: new Map([["b1", read("review", 1, undefined, before(30))]]),
+  });
+  await service.atLead();
+  service.noteTransition("b1");
+  await service.tick();
+  assertEquals(state.fired, []);
+  records.set("b1", read("approved", 2, undefined, AT_0900));
+  await service.tick();
+  assertEquals(state.fired.map((f) => f.event), ["v2"]);
+  const reads = state.reads;
+  await service.tick();
+  assertEquals(state.reads, reads);
 });

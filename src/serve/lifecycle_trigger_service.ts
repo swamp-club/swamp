@@ -32,6 +32,7 @@ import {
 import { ModelType } from "../domain/models/model_type.ts";
 import { nextSlotAfter } from "../domain/workflows/cron_slots.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
+import { FIRE_CLAIM_TTL_MS } from "./fire_claim_ttl.ts";
 import type { TimerFireClaimResult } from "./lifecycle_timer_claims.ts";
 import type {
   TimerBehavior,
@@ -51,6 +52,12 @@ const logger = getSwampLogger(["serve", "lifecycle-triggers"]);
 
 // run ids of trigger-started runs kept for their depth; older ones count as 0
 const DEPTH_MEMORY = 10_000;
+
+/** how far before taking the lead the first look fires transitions */
+export const LIFECYCLE_TRIGGER_LOOKBACK_MS = 15 * 60 * 1000;
+
+/** record versions one behavior offers per look; the newest are kept */
+export const MAX_VERSIONS_PER_LOOK = 50;
 
 export interface TriggerWatch {
   behavior: TimerBehavior;
@@ -75,6 +82,12 @@ export interface LifecycleTriggerServiceDeps {
   /** behaviors whose lifecycle declares triggers, and with sources, their source types' too */
   watched(includeSources: boolean): Promise<TriggerWatch[]>;
   readRecord(behavior: TimerBehavior): Promise<VersionedLifecycleRead>;
+  /** every version of the behavior's lifecycle record, ascending */
+  readVersions(behavior: TimerBehavior): Promise<number[]>;
+  readVersion(
+    behavior: TimerBehavior,
+    version: number,
+  ): Promise<VersionedLifecycleRead>;
   claim(key: string): Promise<TimerFireClaimResult>;
   release(key: string): Promise<void>;
   authorize(firing: TriggerFiring): Promise<BehaviorRunAuthorization>;
@@ -90,7 +103,11 @@ export interface LifecycleTriggerServiceDeps {
   resolveTargets?: ResolveTriggerTargets;
   /** setInterval by default */
   every?(fn: () => void, ms: number): () => void;
+  /** LIFECYCLE_TRIGGER_LOOKBACK_MS by default */
+  lookbackMs?: number;
 }
+
+type RecordVersion = Extract<VersionedLifecycleRead, { kind: "read" }>;
 
 interface Observed {
   watch: TriggerWatch;
@@ -101,7 +118,7 @@ interface Observed {
 /**
  * fires lifecycle triggers on the leading serve, each at most once: it runs
  * only once its claim is written, so a lost or failed claim misses a firing
- * rather than doubling it. Events before this serve led are not fired
+ * rather than doubling it. Events from before the lookback are not fired
  */
 export class LifecycleTriggerService {
   #ticks = 0;
@@ -113,12 +130,25 @@ export class LifecycleTriggerService {
   #cancelEvery: (() => void) | undefined;
   #tick: Promise<void> = Promise.resolve();
   #observed = new Map<string, Observed>();
+  // the latest rebuild's watches, so a look mid-rebuild finds every target
+  #watching = new Map<string, TriggerWatch>();
   #nextSlot = new Map<string, Date>();
   #depthByRun = new Map<string, number>();
   #retry = new Map<string, TriggerFiring>();
   #deniedAudited = new Set<string>();
+  // behavior id to the version seen when this serve recorded its transition
+  #marked = new Map<string, number | undefined>();
+  readonly #lookbackMs: number;
 
-  constructor(private readonly deps: LifecycleTriggerServiceDeps) {}
+  constructor(private readonly deps: LifecycleTriggerServiceDeps) {
+    this.#lookbackMs = deps.lookbackMs ?? LIFECYCLE_TRIGGER_LOOKBACK_MS;
+    // a claim reaped inside the lookback would let a lead fire its event again
+    if (this.#lookbackMs >= FIRE_CLAIM_TTL_MS) {
+      throw new Error(
+        `The lifecycle trigger lookback (${this.#lookbackMs} ms) must be shorter than the fire claim TTL (${FIRE_CLAIM_TTL_MS} ms)`,
+      );
+    }
+  }
 
   async atLead(): Promise<void> {
     if (!this.deps.leads()) return;
@@ -127,7 +157,14 @@ export class LifecycleTriggerService {
     this.#observed.clear();
     this.#nextSlot.clear();
     this.#deniedAudited.clear();
+    this.#marked.clear();
     await this.tick();
+  }
+
+  /** a transition this serve recorded: the behavior is observed on the next tick */
+  noteTransition(behaviorId: string): void {
+    if (this.#marked.has(behaviorId)) return;
+    this.#marked.set(behaviorId, this.#observed.get(behaviorId)?.version);
   }
 
   /** runs atLead after any tick in progress, without holding up the lead */
@@ -178,6 +215,8 @@ export class LifecycleTriggerService {
     const periodic = this.#ticks % LIFECYCLE_TIMER_REBUILD_TICKS === 0;
     if (periodic || !this.#built) {
       for (const item of await this.#rebuild()) firings.push(item);
+    } else {
+      for (const item of await this.#observeMarked()) firings.push(item);
     }
     for (const item of await this.#scheduleFirings(now)) firings.push(item);
     for (let i = 0; i < firings.length && !this.#stopping; i++) {
@@ -194,10 +233,12 @@ export class LifecycleTriggerService {
 
   async #rebuild(): Promise<TriggerFiring[]> {
     const firings: TriggerFiring[] = [];
+    this.#marked.clear();
     const next = new Map<string, Observed>();
     const watches = await this.deps.watched(
       this.deps.resolveTargets !== undefined,
     );
+    this.#watching = new Map(watches.map((w) => [w.behavior.id, w]));
     for (const watch of watches) {
       const seen = await this.#observe(watch, firings);
       if (seen !== undefined) next.set(watch.behavior.id, seen);
@@ -207,8 +248,25 @@ export class LifecycleTriggerService {
     return firings;
   }
 
+  // a mark stays until the record moves, since the run's unit may not have committed
+  async #observeMarked(): Promise<TriggerFiring[]> {
+    const firings: TriggerFiring[] = [];
+    for (const [id, markedAt] of [...this.#marked]) {
+      const watch = this.#observed.get(id)?.watch;
+      if (watch === undefined) {
+        this.#marked.delete(id);
+        continue;
+      }
+      const seen = await this.#observe(watch, firings);
+      if (seen === undefined) continue;
+      this.#observed.set(id, seen);
+      if (seen.version !== markedAt) this.#marked.delete(id);
+    }
+    return firings;
+  }
+
   /**
-   * reads the behavior's record; a version newer than the one seen is a
+   * reads the behavior's record; each version newer than the one seen is a
    * transition, one hop deeper than causeDepth when this service's run caused it
    */
   async #observe(
@@ -228,15 +286,32 @@ export class LifecycleTriggerService {
     if (read.kind === "unreadable") return previous;
     if (read.kind === "absent") return { watch };
     const seen = { watch, version: read.version, state: read.value.state };
-    // a behavior first seen after the lead fires only if its record changed
-    // since then, so one created while leading is not taken for an old one
-    if (
-      !this.#built || previous?.version === read.version ||
-      (previous === undefined &&
-        !(Date.parse(read.value.transitionedAt) >= this.#leadAt))
-    ) {
+    if (previous?.version !== undefined && previous.version >= read.version) {
       return seen;
     }
+    let versions: RecordVersion[];
+    if (previous !== undefined) {
+      versions = await this.#versionsAfter(watch, read, previous.version ?? 0);
+    } else {
+      // only the first look reaches before the lead; a behavior seen later fires from the lead on
+      const cutoff = this.#built
+        ? this.#leadAt
+        : this.#leadAt - this.#lookbackMs;
+      versions = await this.#versionsSince(watch, read, cutoff);
+    }
+    for (const version of versions) {
+      await this.#offer(watch, version, read.version, firings, causeDepth);
+    }
+    return seen;
+  }
+
+  async #offer(
+    watch: TriggerWatch,
+    read: RecordVersion,
+    latest: number,
+    firings: TriggerFiring[],
+    causeDepth: number | undefined,
+  ): Promise<void> {
     // the record's runId is the gate's, not the id a run reports, so it is
     // learned here from the record a trigger run wrote
     const runId = read.value.runId;
@@ -254,6 +329,17 @@ export class LifecycleTriggerService {
       ) {
         continue;
       }
+      // the gate would refuse its anchor: the behavior has moved on
+      if (read.version !== latest) {
+        this.deps.audit({
+          kind: "trigger_skipped",
+          behaviorName: watch.behavior.name,
+          trigger: triggerLabel(trigger),
+          event,
+          reason: "stale",
+        });
+        continue;
+      }
       firings.push({
         key: triggerFireKey(watch.behavior.id, triggerId(trigger), event),
         behavior: watch.behavior,
@@ -266,12 +352,123 @@ export class LifecycleTriggerService {
     for (const item of await this.#otherTypeFirings(watch, read, depth)) {
       firings.push(item);
     }
-    return seen;
+  }
+
+  /** the versions after the one seen, oldest first, the newest at most */
+  async #versionsAfter(
+    watch: TriggerWatch,
+    latest: RecordVersion,
+    after: number,
+  ): Promise<RecordVersion[]> {
+    const listed = await this.#listVersions(watch, latest.version);
+    const newer = listed.filter((v) => v > after);
+    const kept = newer.slice(-MAX_VERSIONS_PER_LOOK);
+    if (kept.length < newer.length) {
+      this.#auditSkipped(watch, newer.slice(0, newer.length - kept.length));
+    }
+    const versions: RecordVersion[] = [];
+    for (const version of kept) {
+      const read = version === latest.version
+        ? latest
+        : await this.#readVersionQuietly(watch, version);
+      if (read !== undefined) versions.push(read);
+    }
+    return versions;
+  }
+
+  /** versions transitioned since cutoff, oldest first; reads back no further than it */
+  async #versionsSince(
+    watch: TriggerWatch,
+    latest: RecordVersion,
+    cutoff: number,
+  ): Promise<RecordVersion[]> {
+    if (!inWindow(latest, cutoff)) return [];
+    const listed = await this.#listVersions(watch, latest.version);
+    const kept: RecordVersion[] = [];
+    let i = listed.length - 1;
+    for (; i >= 0 && kept.length < MAX_VERSIONS_PER_LOOK; i--) {
+      const read = listed[i] === latest.version
+        ? latest
+        : await this.#readVersionQuietly(watch, listed[i]);
+      if (read === undefined) continue;
+      if (!inWindow(read, cutoff)) return kept.reverse();
+      kept.push(read);
+    }
+    if (i >= 0) {
+      const oldest = await this.#oldestInWindow(watch, listed, i, cutoff);
+      if (oldest !== undefined) {
+        this.#auditSkipped(watch, listed.slice(oldest, i + 1));
+      }
+    }
+    return kept.reverse();
+  }
+
+  // binary search, so it assumes transitionedAt rises with the version
+  async #oldestInWindow(
+    watch: TriggerWatch,
+    listed: number[],
+    last: number,
+    cutoff: number,
+  ): Promise<number | undefined> {
+    const within = async (index: number) => {
+      const read = await this.#readVersionQuietly(watch, listed[index]);
+      // an unreadable version is counted as skipped rather than lost silently
+      return read === undefined || inWindow(read, cutoff);
+    };
+    if (!(await within(last))) return undefined;
+    let low = 0;
+    let high = last;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (await within(middle)) high = middle;
+      else low = middle + 1;
+    }
+    return low;
+  }
+
+  /** ascending versions up to latest; on a failed list, only the latest */
+  async #listVersions(watch: TriggerWatch, latest: number): Promise<number[]> {
+    let listed: number[];
+    try {
+      listed = await this.deps.readVersions(watch.behavior);
+    } catch (error) {
+      logger
+        .warn`Listing the lifecycle record versions of ${watch.behavior.name} failed, so only its latest is offered: ${error}`;
+      return [latest];
+    }
+    const upTo = [...new Set(listed)].filter((v) => v < latest)
+      .sort((a, b) => a - b);
+    upTo.push(latest);
+    return upTo;
+  }
+
+  async #readVersionQuietly(
+    watch: TriggerWatch,
+    version: number,
+  ): Promise<RecordVersion | undefined> {
+    try {
+      const read = await this.deps.readVersion(watch.behavior, version);
+      if (read.kind === "read") return read;
+    } catch (error) {
+      logger
+        .warn`Reading version ${version} of the lifecycle record of ${watch.behavior.name} failed: ${error}`;
+    }
+    return undefined;
+  }
+
+  #auditSkipped(watch: TriggerWatch, versions: number[]): void {
+    this.deps.audit({
+      kind: "versions_skipped",
+      behaviorName: watch.behavior.name,
+      from: versions[0],
+      to: versions[versions.length - 1],
+      count: versions.length,
+    });
   }
 
   async #otherTypeFirings(
     source: TriggerWatch,
-    read: Extract<VersionedLifecycleRead, { kind: "read" }>,
+    read: RecordVersion,
     depth: number,
   ): Promise<TriggerFiring[]> {
     const resolve = this.deps.resolveTargets;
@@ -323,7 +520,7 @@ export class LifecycleTriggerService {
           });
         }
         for (const target of resolution.targets) {
-          const watch = this.#observed.get(target.id)?.watch;
+          const watch = this.#watching.get(target.id);
           // a target whose own lifecycle does not carry this trigger is not one
           if (
             watch === undefined ||
@@ -362,7 +559,7 @@ export class LifecycleTriggerService {
     state: string,
   ): Map<string, LifecycleTrigger[]> {
     const byType = new Map<string, Map<string, LifecycleTrigger>>();
-    for (const { watch } of this.#observed.values()) {
+    for (const watch of this.#watching.values()) {
       for (const trigger of watch.lifecycle.triggers ?? []) {
         if (
           !("transition" in trigger.on) ||
@@ -549,6 +746,10 @@ export class LifecycleTriggerService {
       if (oldest !== undefined) this.#depthByRun.delete(oldest);
     }
   }
+}
+
+function inWindow(read: RecordVersion, cutoff: number): boolean {
+  return Date.parse(read.value.transitionedAt) >= cutoff;
 }
 
 function sameType(a: string, b: string): boolean {
