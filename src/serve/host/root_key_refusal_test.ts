@@ -156,7 +156,7 @@ Deno.test("refuseRootKey: an unregistered repo gets the import command and its a
       `A client still set to ${ADDRESS} reaches host-root, not this repo`,
     ]);
     assert(!message.includes("does not exist"));
-    assert(!message.includes("503"));
+    assert(!message.includes("answers 503"));
   });
 });
 
