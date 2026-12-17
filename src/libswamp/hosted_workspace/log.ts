@@ -56,7 +56,7 @@ export interface HostedWorkspaceLogFollow {
 
 export interface HostedWorkspaceLogRead {
   readonly data: HostedWorkspaceLogData;
-  /** continues from the end of data, with no line lost or repeated */
+  /** continues from the end of data; lines rolled away before the next poll are lost */
   follow(): Promise<HostedWorkspaceLogFollow>;
 }
 

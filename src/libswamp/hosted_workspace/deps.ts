@@ -123,7 +123,6 @@ export interface HostedWorkspaceDeps {
   readonly logs?: HostedWorkspaceLogs;
 }
 
-/** one line of a workspace's log, as the host writes it */
 export interface HostedWorkspaceLogLine {
   readonly time: string;
   readonly source: string;
@@ -147,7 +146,7 @@ export interface HostedWorkspaceLogBatch {
 }
 
 export interface HostedWorkspaceLogTail extends HostedWorkspaceLogBatch {
-  /** where a follow starts, so it repeats and loses nothing */
+  /** where a follow starts */
   readonly end: HostedWorkspaceLogPosition;
 }
 

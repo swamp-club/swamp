@@ -43,7 +43,7 @@ export interface WorkspaceLogBatch {
   readonly truncated: boolean;
 }
 
-/** what libswamp's HostedWorkspaceLogs port asks; host modules reach no libswamp */
+/** what libswamp's HostedWorkspaceLogs port asks */
 export interface WorkspaceLogReader {
   owner(name: string): Promise<string | null>;
   tail(name: string, lines: number): Promise<WorkspaceLogTail | null>;
@@ -53,7 +53,6 @@ export interface WorkspaceLogReader {
   ): Promise<{ poll(): Promise<WorkspaceLogBatch> }>;
 }
 
-/** a host root's reads of the logs its host writes under stateDir */
 export function createWorkspaceLogReader(
   stateDir: string,
 ): WorkspaceLogReader {

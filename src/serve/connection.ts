@@ -275,6 +275,7 @@ import {
   handleWorkspaceList,
   handleWorkspaceLog,
   handleWorkspaceSignIn,
+  type WorkspaceLogFollowRun,
 } from "./handlers/workspace_handlers.ts";
 import { MAX_LOG_LINES } from "../libswamp/hosted_workspace/log.ts";
 import { handleHostGet } from "./handlers/host_handlers.ts";
@@ -282,6 +283,7 @@ import {
   authorizeOrReject,
   cancelActor,
   cancelReasonFor,
+  clearRequestErrored,
   closeSession,
   confirmRequest,
   connectionActorIdentity,
@@ -4196,7 +4198,7 @@ export function handleMessage(
     case "workspace.log": {
       // audited once the tail is answered, not when a follow ends hours later;
       // a cancel of this id ends the follow
-      let follow: (() => Promise<void>) | undefined;
+      let follow: WorkspaceLogFollowRun | undefined;
       task = audited(
         handleWorkspaceLog(
           socket,
@@ -4209,7 +4211,18 @@ export function handleMessage(
           follow = next;
         }),
         auditOpts("admin", "workspace", request.payload.name),
-      ).then(() => follow?.());
+      ).then(async () => {
+        if (follow === undefined) return;
+        try {
+          await follow.run();
+        } finally {
+          // the request was audited at its tail, so the follow's end must not mark a later one
+          clearRequestErrored(socket, request.id);
+        }
+      }, (error: unknown) => {
+        follow?.drop();
+        throw error;
+      });
       break;
     }
     case "host.get":

@@ -23,7 +23,6 @@ import {
   type WorkspaceLogPosition,
 } from "./workspace_log_follower.ts";
 
-/** what a log's last lines read as */
 export interface WorkspaceLogTail {
   /** oldest first */
   readonly lines: WorkspaceLogLine[];
@@ -48,13 +47,14 @@ const NEWLINE = 0x0a;
 
 /**
  * the last lines of path, then of its previous file path.1 when path holds
- * fewer; null when either is there but not a regular file
+ * fewer; null when either is there but not a regular file, or the log rolled
+ * twice during the read
  */
 export async function readWorkspaceLogTail(
   path: string,
   limits: WorkspaceLogTailLimits,
 ): Promise<WorkspaceLogTail | null> {
-  // a roll during the read could read one file twice; a second roll in a row is let be
+  // a roll during the read could read one file twice, so it is read again once
   const first = await readOnce(path, limits, true);
   const read = first === "rolled" ? await readOnce(path, limits, false) : first;
   return read === "refused" || read === "rolled" ? null : read;
@@ -74,9 +74,11 @@ async function readOnce(
   let cutByScan = current?.cutByScan ?? false;
   const scanned = current?.scanned ?? 0;
   if (
-    texts.length < limits.lines && !cutByScan &&
-    scanned < limits.scanBytes
+    texts.length < limits.lines && !cutByScan && scanned >= limits.scanBytes
   ) {
+    // the budget went on the current file, so the previous one is left unread
+    cutByScan = await lstatOrNull(`${path}.1`) !== null;
+  } else if (texts.length < limits.lines && !cutByScan) {
     const previous = await readEnd(`${path}.1`, limits.scanBytes - scanned);
     if (previous === "refused" || previous === "rolled") return previous;
     if (previous !== null) {
@@ -139,9 +141,13 @@ async function readEnd(
   if (info.ino !== null && opened.ino !== info.ino) return "rolled";
   const size = opened.size;
   const start = Math.max(0, size - budget);
-  const bytes = await readRange(file, start, size - start);
+  // one byte more, to tell whether the window starts on a line's first byte
+  const readFrom = Math.max(0, start - 1);
+  const bytes = await readRange(file, readFrom, size - readFrom);
   const lastNewline = bytes.lastIndexOf(NEWLINE);
-  const completeEnd = lastNewline === -1 ? start : start + lastNewline + 1;
+  const completeEnd = lastNewline === -1
+    ? readFrom
+    : readFrom + lastNewline + 1;
   const decoder = new TextDecoder();
   const lines: string[] = [];
   let from = 0;

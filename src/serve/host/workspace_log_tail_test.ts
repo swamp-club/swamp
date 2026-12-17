@@ -108,7 +108,6 @@ Deno.test("readWorkspaceLogTail: a line that is not the host's JSON is counted, 
     assertEquals(tail.skipped, 1);
     const size = (await Deno.stat(path)).size;
     assertEquals(tail.end.offset, size - 10);
-    // the follow picks up the rest with no line repeated or lost
     const follower = await followWorkspaceLog(path, { from: tail.end });
     await Deno.writeTextFile(path, partial.slice(10) + line("next"), {
       append: true,
@@ -158,5 +157,33 @@ Deno.test("readWorkspaceLogTail: a log that is not a regular file is refused", a
     const path = join(dir, "edge-dns.log");
     await Deno.mkdir(path);
     assertEquals(await readWorkspaceLogTail(path, LIMITS), null);
+  });
+});
+
+Deno.test("readWorkspaceLogTail: a scan window that starts on a line's first byte keeps that line", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "edge-dns.log");
+    await Deno.writeTextFile(path, lines(10));
+    const one = line("m9").length;
+    const tail = await readWorkspaceLogTail(path, {
+      ...LIMITS,
+      scanBytes: one * 2,
+    });
+    assertEquals(tail?.lines.map((l) => l.message), ["m8", "m9"]);
+  });
+});
+
+Deno.test("readWorkspaceLogTail: a current file that uses the whole scan budget leaves the previous one unread and says so", async () => {
+  await withTempDir(async (dir) => {
+    const path = join(dir, "edge-dns.log");
+    await Deno.writeTextFile(`${path}.1`, lines(5, "old"));
+    await Deno.writeTextFile(path, lines(2, "new"));
+    const size = (await Deno.stat(path)).size;
+    const tail = await readWorkspaceLogTail(path, {
+      ...LIMITS,
+      scanBytes: size,
+    });
+    assertEquals(tail?.lines.map((l) => l.message), ["new0", "new1"]);
+    assertEquals(tail?.truncated, true);
   });
 });

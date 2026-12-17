@@ -327,7 +327,8 @@ whatever the caller asks:
 - No reply names a host path.
 
 With `follow`, later replies carry the lines written since, from exactly where
-the tail stopped. The follow reads every second. Before each send it decides
+the tail stopped; on them `truncated` only says a message was cut. Lines the
+log rolls away between two reads are lost. The follow reads every second. Before each send it decides
 `admin` on `workspace:<name>` again, unaudited, and reads the wanted file and
 the `.owner` file; every 5 s it also reads which folder the name is registered
 with, since a live serve keeps its folder when the registry moves its name. It

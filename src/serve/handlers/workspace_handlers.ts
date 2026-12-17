@@ -85,6 +85,12 @@ export const LOG_FOLLOW_MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
 
 const logFollows = new WeakMap<WebSocket, number>();
 
+export interface WorkspaceLogFollowRun {
+  run(): Promise<void>;
+  /** frees the follow's place when it will never run */
+  drop(): void;
+}
+
 type ServiceEvent<D> =
   | { kind: "completed"; data: D }
   | { kind: "error"; error: SwampError };
@@ -473,10 +479,7 @@ export async function handleWorkspaceSignIn(
   });
 }
 
-/**
- * answers the tail; with follow, returns the follow for the caller to run
- * once the request is audited
- */
+/** answers the tail; with follow, returns the follow for the caller to run once the request is audited */
 export async function handleWorkspaceLog(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -485,7 +488,7 @@ export async function handleWorkspaceLog(
   principal: Principal | null,
   signal: AbortSignal,
   options: { readonly pollMs?: number } = {},
-): Promise<(() => Promise<void>) | undefined> {
+): Promise<WorkspaceLogFollowRun | undefined> {
   const root = admitted(socket, requestId, principal, ctx, {
     action: "admin",
     name: payload.name,
@@ -540,14 +543,17 @@ export async function handleWorkspaceLog(
     payload: { data: { ...read.data, following } },
   });
   if (!following) return undefined;
-  return async () => {
-    try {
-      await followLog(socket, ctx, requestId, principal, read, signal, {
-        pollMs: options.pollMs ?? LOG_FOLLOW_POLL_MS,
-      });
-    } finally {
-      release();
-    }
+  return {
+    run: async () => {
+      try {
+        await followLog(socket, ctx, requestId, principal, read, signal, {
+          pollMs: options.pollMs ?? LOG_FOLLOW_POLL_MS,
+        });
+      } finally {
+        release();
+      }
+    },
+    drop: release,
   };
 }
 

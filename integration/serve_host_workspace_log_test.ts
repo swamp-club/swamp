@@ -257,7 +257,6 @@ Deno.test("workspace log: a host start removes the log a removal left behind, so
   );
 });
 
-/** the services a gated host's root answers workspace.log with */
 function rootServices(edge: EdgeHost): HostedWorkspaceDeps {
   const dirs = { dataDir: edge.dataDir, configDir: edge.configDir };
   return hostRootWorkspaces(

@@ -708,7 +708,7 @@ Deno.test("handleWorkspaceLog: a follow sends the lines written after the tail a
     { pollMs: 5 },
   );
   assert(follow !== undefined);
-  const running = follow();
+  const running = follow.run();
   await Deno.writeTextFile(log, logLine("three"), { append: true });
   await waitFor(() => socket.sent.length >= 2, "the new line is sent");
   const sent = frames(socket);
@@ -746,7 +746,7 @@ Deno.test("handleWorkspaceLog: a connection holds a bounded number of follows, a
       { pollMs: 5 },
     );
     assert(follow !== undefined);
-    running.push(follow());
+    running.push(follow.run());
   }
   const refused = createMockSocket();
   const extra = new AbortController();
@@ -788,7 +788,7 @@ Deno.test("handleWorkspaceLog: a connection holds a bounded number of follows, a
   assert(next !== undefined);
   again.abort();
   for (const c of controllers) c.abort();
-  await Promise.all([...running, next()]);
+  await Promise.all([...running, next.run()]);
 });
 
 Deno.test("handleWorkspaceLog: a follow re-decides access each poll without auditing it, and ends with one audited denial once revoked", async () => {
@@ -807,7 +807,7 @@ Deno.test("handleWorkspaceLog: a follow re-decides access each poll without audi
     { pollMs: 5 },
   );
   assert(follow !== undefined);
-  const running = follow();
+  const running = follow.run();
   await Deno.writeTextFile(log, logLine("three"), { append: true });
   await waitFor(() => socket.sent.length >= 2, "a line is sent while allowed");
   assertEquals(events, []);
@@ -870,7 +870,7 @@ Deno.test("handleWorkspaceLog: a follow ends when the workspace is deleted, its 
       { pollMs: 5 },
     );
     assert(follow !== undefined);
-    const running = follow();
+    const running = follow.run();
     await act(f, files, socket);
     await running;
     const last = frames(socket).at(-1) as Frame & {
@@ -895,7 +895,7 @@ Deno.test("handleWorkspaceLog: a follow ends when the workspace is deleted, its 
     { pollMs: 5 },
   );
   assert(follow !== undefined);
-  const running = follow();
+  const running = follow.run();
   await Deno.writeTextFile(log, logLine("three"), { append: true });
   await running;
   const last = frames(socket).at(-1) as Frame & {
