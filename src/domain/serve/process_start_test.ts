@@ -60,7 +60,6 @@ Deno.test("processStartedAtMs: a darwin start is epoch microseconds", () => {
 });
 
 Deno.test("processStartedAtMs: a windows start is FILETIME ticks after 1601", () => {
-  // 2023-11-14T22:13:20Z, as 100 ns ticks since 1601-01-01
   assertEquals(
     processStartedAtMs("133444736000000000", NO_CLOCK),
     1_700_000_000_000,

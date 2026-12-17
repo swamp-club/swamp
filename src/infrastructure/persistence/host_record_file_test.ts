@@ -106,7 +106,7 @@ Deno.test("processStartedAt: this process's start token is a time no later than 
   if (token === undefined) return;
   const startedAt = processStartedAt(token);
   assert(startedAt !== undefined, token);
-  // a second of slack covers the boot clock's whole-second btime
-  assert(startedAt <= performance.timeOrigin + 1000, `${startedAt}`);
+  // btime follows the wall clock, which NTP may step while the test runs
+  assert(startedAt <= performance.timeOrigin + 2000, `${startedAt}`);
   assert(startedAt > performance.timeOrigin - 24 * 60 * 60 * 1000);
 });
