@@ -225,6 +225,36 @@ Legacy extension layouts are automatically migrated during upgrade. See
 [references/troubleshooting.md](references/troubleshooting.md) for details on
 legacy layout migration.
 
+## Check `.swamp.yaml`
+
+swamp warns once per command about a `.swamp.yaml` key it does not read, and
+keeps the key as written. When a known key sits in the wrong block, the warning
+says where it belongs:
+
+```
+.swamp.yaml: ignoring "datastore.serverAddress": it belongs at the top level of .swamp.yaml, not under datastore
+```
+
+An unknown key under the `datastore` block of an extension datastore is pointed
+at `datastore.config`, where the provider's own settings (bucket, prefix,
+region) go.
+
+`swamp repo schema get` prints the JSON Schema for `.swamp.yaml` (the same
+output with or without `--json`). The schema refuses unknown keys at the top
+level and in `datastore`, and leaves `datastore.config` open:
+
+```bash
+swamp repo schema get > swamp-yaml.schema.json
+```
+
+- Editors: add a first line to `.swamp.yaml` that reads
+  `# yaml-language-server: $schema=./swamp-yaml.schema.json`.
+- CI: validate `.swamp.yaml` against the saved schema with any JSON Schema
+  validator, such as
+  `check-jsonschema --schemafile swamp-yaml.schema.json .swamp.yaml`.
+
+Regenerate the schema after `swamp update`; it describes the installed version.
+
 ## Start Web Interface
 
 Launch a local web server for browsing and managing the repository.

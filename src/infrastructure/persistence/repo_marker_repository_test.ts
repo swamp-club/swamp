@@ -19,11 +19,24 @@
 
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
+import type { z } from "zod";
 import {
+  configure,
+  type LogRecord,
+  reset as resetLogging,
+} from "@logtape/logtape";
+import { ProcessRuntime } from "../runtime/process_runtime.ts";
+import {
+  replayPendingMarkerWarnings,
   type RepoMarkerData,
   RepoMarkerRepository,
   resourceSizePolicyFromMarker,
 } from "./repo_marker_repository.ts";
+import type {
+  DatastoreBlockSchema,
+  RepoMarkerSchema,
+} from "../../domain/repo/repo_marker_schema.ts";
+import type { DatastoreConfigData } from "../../domain/datastore/datastore_config.ts";
 import { ResourceSizePolicy } from "../../domain/data/resource_size_policy.ts";
 import { RepoPath } from "../../domain/repo/repo_path.ts";
 import { SwampVersion } from "../../domain/repo/swamp_version.ts";
@@ -689,5 +702,180 @@ Deno.test("RepoMarkerRepository.read: missing defaultVault returns undefined", a
     const result = await repo.read(repoPath);
 
     assertEquals(result?.defaultVault, undefined);
+  });
+});
+
+type SameKeys<A, B> = [Exclude<A, B>, Exclude<B, A>] extends [never, never]
+  ? true
+  : { onlyInFirst: Exclude<A, B>; onlyInSecond: Exclude<B, A> };
+
+Deno.test("RepoMarkerSchema: lists exactly the keys of RepoMarkerData and DatastoreConfigData", () => {
+  // a key added to the interface or the schema alone fails deno check here
+  const topLevel: SameKeys<
+    keyof z.input<typeof RepoMarkerSchema>,
+    keyof RepoMarkerData
+  > = true;
+  const datastore: SameKeys<
+    keyof z.input<typeof DatastoreBlockSchema>,
+    keyof DatastoreConfigData
+  > = true;
+  assertEquals([topLevel, datastore], [true, true]);
+});
+
+Deno.test("RepoMarkerRepository.read keeps unknown and misplaced keys as written", async () => {
+  await withTempDir(async (dir) => {
+    const repo = new RepoMarkerRepository();
+    const repoPath = RepoPath.create(dir);
+    await Deno.writeTextFile(
+      join(dir, ".swamp.yaml"),
+      `swampVersion: "1.2.3"
+initializedAt: "2024-01-15T10:30:00.000Z"
+strayKey: kept
+datastore:
+  type: "@swamp/s3-datastore"
+  format: 3
+  serverAddress: https://serve.example.com
+  config:
+    bucket: example-bucket
+`,
+    );
+
+    const result = await repo.read(repoPath);
+
+    assertEquals(result?.serverAddress, undefined);
+    assertEquals(
+      (result?.datastore as Record<string, unknown> | undefined)
+        ?.serverAddress,
+      "https://serve.example.com",
+    );
+    assertEquals(
+      (result as unknown as Record<string, unknown>).strayKey,
+      "kept",
+    );
+
+    await repo.write(repoPath, result!);
+    const reread = await repo.read(repoPath);
+    assertEquals(reread, result);
+  });
+});
+
+const STRAY_MARKER = `swampVersion: "1.2.3"
+initializedAt: "2024-01-15T10:30:00.000Z"
+strayKey: 1
+datastore:
+  type: filesystem
+  serverAddress: https://serve.example.com
+`;
+
+/**
+ * runs fn in a fresh process runtime with logging unconfigured; capture()
+ * configures a sink and returns the warnings it has seen so far
+ */
+async function withMarkerWarnings(
+  fn: (capture: () => Promise<() => string[]>) => Promise<void>,
+): Promise<void> {
+  await new ProcessRuntime(crypto.randomUUID()).run(async () => {
+    await resetLogging();
+    try {
+      await fn(async () => {
+        const records: LogRecord[] = [];
+        await configure({
+          sinks: { capture: (record: LogRecord) => records.push(record) },
+          loggers: [
+            {
+              category: ["swamp", "persistence", "repo-marker"],
+              lowestLevel: "warning",
+              sinks: ["capture"],
+            },
+            {
+              category: ["logtape", "meta"],
+              lowestLevel: "warning",
+              sinks: [],
+            },
+          ],
+          reset: true,
+        });
+        return () =>
+          records.map((r) => r.message.map((part) => String(part)).join(""));
+      });
+    } finally {
+      await resetLogging();
+    }
+  });
+}
+
+async function writeMarker(dir: string, content: string): Promise<RepoPath> {
+  await Deno.writeTextFile(join(dir, ".swamp.yaml"), content);
+  return RepoPath.create(dir);
+}
+
+Deno.test("replayPendingMarkerWarnings: a warning raised before logging starts is logged once it does, and once only", async () => {
+  await withTempDir(async (dir) => {
+    await withMarkerWarnings(async (capture) => {
+      const repo = new RepoMarkerRepository();
+      const repoPath = await writeMarker(dir, STRAY_MARKER);
+
+      await repo.read(repoPath);
+      replayPendingMarkerWarnings();
+      const warnings = await capture();
+      assertEquals(warnings(), []);
+
+      replayPendingMarkerWarnings();
+      await repo.read(repoPath);
+      replayPendingMarkerWarnings();
+
+      assertEquals(warnings().length, 2);
+      assertStringIncludes(warnings()[0], 'ignoring unknown key "strayKey"');
+      assertStringIncludes(
+        warnings()[1],
+        'ignoring "datastore.serverAddress": it belongs at the top level',
+      );
+    });
+  });
+});
+
+Deno.test("replayPendingMarkerWarnings: hidden leaves the warnings for the command's own read", async () => {
+  await withTempDir(async (dir) => {
+    await withMarkerWarnings(async (capture) => {
+      const repo = new RepoMarkerRepository();
+      const repoPath = await writeMarker(dir, STRAY_MARKER);
+
+      await repo.read(repoPath);
+      const warnings = await capture();
+      replayPendingMarkerWarnings({ hidden: true });
+      assertEquals(warnings(), []);
+
+      await repo.read(repoPath);
+      replayPendingMarkerWarnings();
+      await repo.read(repoPath);
+
+      assertEquals(warnings().length, 2);
+    });
+  });
+});
+
+Deno.test("replayPendingMarkerWarnings: the queue keeps at most 50 warnings", async () => {
+  await withTempDir(async (dir) => {
+    await withMarkerWarnings(async (capture) => {
+      const repo = new RepoMarkerRepository();
+      const lines = Array.from({ length: 30 }, (_, i) => `stray${i}: ${i}`);
+      for (const name of ["a", "b", "c"]) {
+        await Deno.mkdir(join(dir, name));
+        await repo.read(
+          await writeMarker(
+            join(dir, name),
+            `swampVersion: "1.2.3"
+initializedAt: "2024-01-15T10:30:00.000Z"
+${lines.join("\n")}
+`,
+          ),
+        );
+      }
+
+      const warnings = await capture();
+      replayPendingMarkerWarnings();
+
+      assertEquals(warnings().length, 50);
+    });
   });
 });

@@ -127,7 +127,22 @@ its commit feed carries the refresh (the previous token works until it expires).
 ## Set up a member's checkout
 
 - `.swamp.yaml` names the datastore with `format: 3` (a clone carries it) and
-  `serverAddress: <serve URL>`.
+  `serverAddress: <serve URL>` at the top level, never inside `datastore` (swamp
+  warns about it there and reads the bucket directly):
+
+  ```yaml
+  swampVersion: "20261217.100911.0"
+  initializedAt: "2026-12-01T09:00:00.000Z"
+  serverAddress: https://serve.example.com
+  datastore:
+    type: "@swamp/s3-datastore"
+    format: 3
+    managedConfig: true
+    config:
+      bucket: example-bucket
+      prefix: example-prefix
+      region: eu-central-1
+  ```
 - Log in once: `swamp auth server-login --server <serve URL>`. The checkout
   needs no storage credentials.
 - When serve is unreachable, or reachable but without a leader during a

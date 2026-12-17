@@ -93,6 +93,14 @@ The `.swamp.yaml` marker migrates lazily: `RepoMarkerRepository.read()` turns th
 legacy `tool: <single>` shape into `tools: [<single>]` and drops the old field.
 The next marker write saves the new shape.
 
+`RepoMarkerSchema` (`src/domain/repo/repo_marker_schema.ts`) lists every
+`.swamp.yaml` key and every `datastore` key; a test pins it to `RepoMarkerData`
+and `DatastoreConfigData`. `read()` warns about a key the schema does not list,
+or one in the wrong block, and keeps it, so a rewrite saves it unchanged.
+`datastore.config` belongs to the provider and is not checked. Warnings raised
+before logging starts wait until it does, then print once per process.
+`swamp repo schema get` prints the schema as JSON Schema for editors and CI.
+
 The compiled swamp binary should contain everything needed to initialize a
 repository, including the skill files, so the CLI can write them out.
 

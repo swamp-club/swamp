@@ -49,6 +49,7 @@ import { RepoMarkerRepository } from "../../infrastructure/persistence/repo_mark
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import { VALID_AI_TOOLS } from "../ai_tool_parser.ts";
 import { repoPruneCommand } from "./repo_prune.ts";
+import { repoSchemaCommand } from "./repo_schema.ts";
 
 // deno-lint-ignore no-explicit-any
 type AnyOptions = any;
@@ -284,4 +285,5 @@ export const repoCommand = new Command()
   .action(groupCommandAction)
   .command("init", repoInitCommand)
   .command("upgrade", repoUpgradeCommand)
-  .command("prune", repoPruneCommand);
+  .command("prune", repoPruneCommand)
+  .command("schema", repoSchemaCommand);
