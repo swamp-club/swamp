@@ -299,9 +299,16 @@ Every `audit.*` request needs `admin` on `access:audit`, except
 - `audit.query`: paginated query filtered by time range, principal, category,
   action, resource and outcome. `actions` takes a set of up to 32 actions and
   matches an event whose action is any of them, read in the model spelling as
-  `action` is; the host console's Activity view selects with it.
+  `action` is; the host console's Activity view selects with it. It keeps at
+  most 50,000 matching events, the oldest in the window, applying the filters
+  as it reads, so events it leaves out do not use up that cap. It stops reading
+  at the first date boundary past 500,000 events read, so a narrow filter over
+  a wide window stays bounded. When either limit cuts the read, the reply
+  carries `truncated: true` and `total` is a lower bound.
 - `audit.verify`: checks chain integrity for a time range and reports broken
-  chains or missing events.
+  chains or missing events. It checks each batch file as it reads it and keeps
+  only the ends of each run of consecutive sequences, so a range of any size is
+  checked whole.
 - `audit.timeline`: the agent command audit behind `swamp audit --server` (see
   `design/surfaces/audit.md`).
 

@@ -108,7 +108,13 @@ export function renderAuditLog(
   }
 
   if (data.events.length === 0) {
-    writeOutput("No audit events found matching the filters.");
+    writeOutput(
+      data.truncated
+        ? yellow(
+          "No matching events in the part of the window serve read; narrow --since, --until or the filters to search the rest.",
+        )
+        : "No audit events found matching the filters.",
+    );
     return;
   }
 
@@ -120,24 +126,26 @@ export function renderAuditLog(
 
   if (data.total !== undefined) {
     writeOutput("");
+    const of = `${data.truncated ? "at least " : ""}${
+      escapeControlCharacters(String(data.total))
+    }`;
     if (data.cursor) {
       writeOutput(
         dim(
-          `Showing ${data.events.length} of ${
-            escapeControlCharacters(String(data.total))
-          } events — next page: --cursor ${
+          `Showing ${data.events.length} of ${of} events — next page: --cursor ${
             escapeControlCharacters(data.cursor)
           }`,
         ),
       );
     } else {
-      writeOutput(
-        dim(
-          `Showing ${data.events.length} of ${
-            escapeControlCharacters(String(data.total))
-          } events`,
-        ),
-      );
+      writeOutput(dim(`Showing ${data.events.length} of ${of} events`));
     }
+  }
+  if (data.truncated) {
+    writeOutput(
+      yellow(
+        "Serve read only part of this window, so the results and the total may be incomplete; narrow --since, --until or the filters to see the rest.",
+      ),
+    );
   }
 }

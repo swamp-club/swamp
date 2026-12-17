@@ -55,6 +55,8 @@ export interface ConsoleActivity {
   readonly events: readonly AuditEvent[];
   /** how many events the window holds, which is more than events past the cap */
   readonly total: number;
+  /** the root read only part of the window, so total is a lower bound */
+  readonly truncated: boolean;
   readonly since: string;
 }
 
@@ -67,6 +69,7 @@ interface Page {
   readonly events: AuditEvent[];
   readonly cursor: string | undefined;
   readonly total: number | undefined;
+  readonly truncated: boolean;
 }
 
 function isEvent(value: unknown): value is AuditEvent {
@@ -88,6 +91,7 @@ export function parseActivityPage(payload: unknown): Page {
       ? reply.cursor
       : undefined,
     total: typeof reply.total === "number" ? reply.total : undefined,
+    truncated: reply.truncated === true,
   };
 }
 
@@ -99,6 +103,7 @@ export async function readConsoleActivity(
   const since = new Date(now - ACTIVITY_WINDOW_MS).toISOString();
   const events: AuditEvent[] = [];
   let total = 0;
+  let truncated = false;
   let cursor: string | undefined;
   do {
     const page = parseActivityPage(
@@ -111,6 +116,7 @@ export async function readConsoleActivity(
     );
     for (const event of page.events) events.push(event);
     total = page.total ?? events.length;
+    truncated ||= page.truncated;
     cursor = page.cursor;
     // only readable events count toward the cap, so pages with none would never reach it
     if (page.events.length === 0) break;
@@ -119,6 +125,7 @@ export async function readConsoleActivity(
   return {
     events: kept.reverse(),
     total: Math.max(total, kept.length),
+    truncated,
     since,
   };
 }

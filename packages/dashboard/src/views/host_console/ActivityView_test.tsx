@@ -49,9 +49,13 @@ const SUSPEND: AuditEvent = {
 const render = (read: ActivityRead) =>
   renderToStaticMarkup(<ActivityView read={read} onRefresh={() => {}} />);
 
-const readOf = (events: AuditEvent[], total = events.length): ActivityRead => ({
+const readOf = (
+  events: AuditEvent[],
+  total = events.length,
+  truncated = false,
+): ActivityRead => ({
   kind: "read",
-  activity: { events, total, since: "2026-12-16T12:00:00.000Z" },
+  activity: { events, total, truncated, since: "2026-12-16T12:00:00.000Z" },
 });
 
 Deno.test("ActivityView: each event is a row, and the page says a terminal's attached start is not here", () => {
@@ -66,6 +70,20 @@ Deno.test("ActivityView: each event is a row, and the page says a terminal's att
 Deno.test("ActivityView: a window past the cap says how many of how many it shows", () => {
   const html = render(readOf([SUSPEND], 2500));
   assertStringIncludes(html, "Showing the earliest 1 of 2,500 events");
+});
+
+Deno.test("ActivityView: a window the root read only part of says it holds more", () => {
+  const html = render(readOf([SUSPEND], 1, true));
+  assertStringIncludes(
+    html,
+    "Showing the earliest 1 events; this window holds more.",
+  );
+});
+
+Deno.test("ActivityView: an empty read the root cut says so, not that nothing happened", () => {
+  const html = render(readOf([], 0, true));
+  assertStringIncludes(html, "in the part of the last 24 hours the root read");
+  assert(!html.includes(".swamp/serve.yaml"));
 });
 
 Deno.test("ActivityView: no events says so and names where an audit log is set", () => {

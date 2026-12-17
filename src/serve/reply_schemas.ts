@@ -480,7 +480,7 @@ export const AuditTimelineReplySchema = dataOf(
 );
 
 export const AuditQueryReplySchema = accepting<AuditQueryResponse>()(
-  z.object({ events: z.array(anyRecord), cursor: optText }),
+  z.object({ events: z.array(anyRecord), cursor: optText, truncated: flag }),
 );
 
 export const AuditAlertsReplySchema = accepting<AuditAlertsResponse>()(
