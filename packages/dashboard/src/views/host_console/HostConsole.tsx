@@ -55,10 +55,12 @@ import { browserTimers } from "../../client/serve_socket.ts";
 import { copyText } from "../../components/clipboard.ts";
 import { MobileTopbar } from "../../components/MobileTopbar.tsx";
 import { Sidebar } from "../../components/Sidebar.tsx";
+import type { ConsoleView } from "../../client/console_route.ts";
 import { useConsoleRoute } from "../../hooks/useConsoleRoute.ts";
 import { useShellChrome } from "../../hooks/useShellChrome.ts";
 import { NewWorkspaceDialog } from "./NewWorkspaceDialog.tsx";
 import { ReposInWorkspaces } from "./ReposInWorkspaces.tsx";
+import { HostPage } from "./HostView.tsx";
 import { WorkspacesView } from "./WorkspacesView.tsx";
 import "../../styles/host_console.css";
 
@@ -239,7 +241,7 @@ function useNewWorkspace(
 
 export function HostConsole({ onLogout }: { onLogout: () => void }) {
   const { request, authMode, local, hostRoot } = useSwamp();
-  const { route, select } = useConsoleRoute();
+  const { route, select, go } = useConsoleRoute();
   const selected = route.kind === "workspaces" ? route.selected : null;
   const leaveDetail = useCallback(() => select(null), [select]);
   const chrome = useShellChrome({
@@ -289,6 +291,10 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
     chrome.closeDrawer();
     select(name);
   }, [select, chrome.closeDrawer]);
+  const onNavigate = useCallback((view: ConsoleView) => {
+    chrome.closeDrawer();
+    go(view);
+  }, [go, chrome.closeDrawer]);
   const [actionStep, onAction] = useWorkspaceAction(
     selected,
     request,
@@ -305,8 +311,8 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
     <div className={chrome.appClass}>
       <Sidebar
         variant="console"
-        activeView="workspaces"
-        onNavigate={() => onSelect(null)}
+        activeView={route.kind === "host" ? "host" : "workspaces"}
+        onNavigate={onNavigate}
         hostList={hostList}
         serverVersion={serverVersion}
         local={local}
@@ -325,7 +331,15 @@ export function HostConsole({ onLogout }: { onLogout: () => void }) {
           onOpen={chrome.openDrawer}
           buttonRef={chrome.menuButtonRef}
         />
-        {route.kind === "repoView"
+        {route.kind === "host"
+          ? (
+            <HostPage
+              request={request}
+              serverVersion={serverVersion}
+              copy={copyText}
+            />
+          )
+          : route.kind === "repoView"
           ? (
             <ReposInWorkspaces
               title={route.title}

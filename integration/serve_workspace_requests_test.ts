@@ -34,6 +34,11 @@ import type { Principal } from "../src/domain/access/principal.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import type { DelegationRecord } from "../src/domain/models/access/delegation_model.ts";
 import { workspaceServe } from "../src/domain/serve/managed_serve.ts";
+import { HostRecord } from "../src/domain/serve/host_record.ts";
+import {
+  currentProcessStart,
+  writeHostRecord,
+} from "../src/infrastructure/persistence/host_record_file.ts";
 import type { AuditEvent } from "../src/domain/serve_audit/audit_event.ts";
 import { HostedWorkspaceFileRepository } from "../src/infrastructure/persistence/hosted_workspace_file_repository.ts";
 import { scanWorkspaces } from "../src/infrastructure/persistence/hosted_workspace_folder_scan.ts";
@@ -461,6 +466,93 @@ Deno.test("serve workspace requests: a serve that is not a host's root refuses e
       assertStringIncludes(error?.message ?? "", "root of a swamp serve host");
     }
     assertEquals((await scanWorkspaces(root.workspacesDir)).wantedFiles, []);
+  });
+});
+
+/** the fixture's root as the host runs it with the gate on */
+function consoleCtx(
+  root: Root,
+  options: ServeCtxOptions = {},
+): ConnectionContext {
+  const consoleRoot = hostRootWorkspaces(
+    { dir: root.workspacesDir, address: HOST_ADDRESS, console: true },
+    {},
+    () => ROOT_ACCESS,
+    () => root.hosted.services.workspaceStore,
+    () => root.hosted.services.placement,
+  )!;
+  return root.ctx({
+    hostedWorkspaces: { ...root.hosted, hostRecord: consoleRoot.hostRecord },
+    ...options,
+  });
+}
+
+async function writeLiveHostRecord(stateDir: string): Promise<void> {
+  const processStart = currentProcessStart();
+  await writeHostRecord(
+    stateDir,
+    HostRecord.starting({
+      pid: Deno.pid,
+      ...(processStart !== undefined ? { processStart } : {}),
+      version: "20261217.0.0",
+      capabilities: ["attached-start"],
+      address: HOST_ADDRESS,
+      startedBy: "daemon",
+    }).listening(),
+  );
+}
+
+Deno.test("serve workspace requests: a console root answers host.get from its state folder to a caller who is not a root admin, with no pid", async () => {
+  await withRoot(async (root) => {
+    const ctx = consoleCtx(root);
+    assertEquals(
+      reply(await sendRequest(ctx, request("host.get"), BOB), "host.get"),
+      { kind: "absent" },
+    );
+    await writeLiveHostRecord(root.workspacesDir);
+    const data = reply(
+      await sendRequest(ctx, request("host.get"), BOB),
+      "host.get",
+    );
+    assertEquals(data.kind, "found");
+    assertEquals(data.address, HOST_ADDRESS);
+    assertEquals(data.startedBy, "daemon");
+    assertEquals(data.state, "listening");
+    assertEquals(data.live, true);
+    assertEquals("pid" in data, false);
+    assertEquals("capabilities" in data, false);
+  });
+});
+
+Deno.test("serve workspace requests: host.get reaches a caller under an integration ceiling that names nothing", async () => {
+  await withRoot(async (root) => {
+    await writeLiveHostRecord(root.workspacesDir);
+    const ctx = consoleCtx(root, {
+      integrations: {
+        standingOf: () => ({ kind: "active", ceiling: Ceiling.empty() }),
+      },
+    });
+    const data = reply(
+      await sendRequest(ctx, request("host.get"), ALICE, {
+        client: "integration:dash",
+      }),
+      "host.get",
+    );
+    assertEquals(data.kind, "found");
+  });
+});
+
+Deno.test("serve workspace requests: an ungated root and a serve that is no root refuse host.get", async () => {
+  await withRoot(async (root) => {
+    await writeLiveHostRecord(root.workspacesDir);
+    for (
+      const ctx of [root.ctx(), root.ctx({ hostedWorkspaces: undefined })]
+    ) {
+      const error = errorFrame(
+        await sendRequest(ctx, request("host.get"), ALICE),
+      )?.error;
+      assertEquals(error?.code, NOT_A_HOST_ROOT_CODE);
+    }
   });
 });
 

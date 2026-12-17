@@ -22,6 +22,7 @@ import type { JoinTokenView } from "../domain/serve/join_token.ts";
 import type { ServeMemberRecord } from "../domain/serve/serve_member.ts";
 import type { ServeMemberLiveRecord } from "../domain/serve/member_live_view.ts";
 import type { HubLinkView } from "../domain/serve/hub_link.ts";
+import type { HostGetData } from "./host/host_summary.ts";
 import type {
   RepoFileListData,
   RepoFileReadData,
@@ -1385,6 +1386,7 @@ export type ServerRequest =
   | { type: "workspace.resume"; id: string; payload: WorkspaceNamePayload }
   | { type: "workspace.delete"; id: string; payload: WorkspaceNamePayload }
   | { type: "workspace.sign-in"; id: string; payload: WorkspaceNamePayload }
+  | { type: "host.get"; id: string }
   | { type: "datastore.status"; id: string; payload?: DatastoreStatusPayload }
   | {
     type: "datastore.setup.extension";
@@ -2291,6 +2293,12 @@ export interface WorkspaceChangeResponse {
   data: HostedWorkspaceChangeData;
 }
 
+export type { HostGetData };
+
+export interface HostGetResponse {
+  data: HostGetData;
+}
+
 /** the code is never logged */
 export interface WorkspaceSignInResponse {
   data: { name: string; code: string; expiresAt: string };
@@ -2897,6 +2905,7 @@ export type ServerMessage =
   | { type: "workspace.resume"; id: string; payload: WorkspaceChangeResponse }
   | { type: "workspace.delete"; id: string; payload: WorkspaceChangeResponse }
   | { type: "workspace.sign-in"; id: string; payload: WorkspaceSignInResponse }
+  | { type: "host.get"; id: string; payload: HostGetResponse }
   | { type: "datastore.status"; id: string; payload: DatastoreStatusResponse }
   | {
     type: "datastore.setup.extension";

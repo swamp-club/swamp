@@ -23,6 +23,7 @@ import { dashboardBaseFor } from "./workspace_path.ts";
 
 const BASE = dashboardBaseFor(null);
 const WORKSPACES_SEGMENT = "workspaces";
+const HOST_SEGMENT = "host";
 // the rule parseWorkspaceName applies on the server
 const WORKSPACE_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
@@ -45,8 +46,11 @@ const VIEW_TITLES: Readonly<Record<View, string>> = {
   system: "System",
 };
 
+export type ConsoleView = "workspaces" | "host";
+
 export type ConsoleRoute =
   | { readonly kind: "workspaces"; readonly selected: string | null }
+  | { readonly kind: "host" }
   /** a repo view linked on the root; rest is the path below /dashboard with its query and hash, kept as sent */
   | {
     readonly kind: "repoView";
@@ -74,6 +78,10 @@ export function consoleRoute(pathname: string, search = ""): ConsoleRoute {
   if (segments[0] === WORKSPACES_SEGMENT) {
     return { kind: "workspaces", selected: selectedName(segments[1]) };
   }
+  // no repo view is named host, so this never hides one
+  if (segments[0] === HOST_SEGMENT && segments.length === 1) {
+    return { kind: "host" };
+  }
   const { view, detail } = parseRoute(pathname);
   const shown = detail === null ? view : viewForDetail(detail);
   if (shown === "overview") return { kind: "workspaces", selected: null };
@@ -99,6 +107,10 @@ export function consolePath(selected: string | null): string {
   return selected === null
     ? `${BASE}/`
     : `${BASE}/${WORKSPACES_SEGMENT}/${encodeURIComponent(selected)}`;
+}
+
+export function consoleHostPath(): string {
+  return `${BASE}/${HOST_SEGMENT}`;
 }
 
 export function workspaceViewHref(name: string, rest: string): string {

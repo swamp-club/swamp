@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import type { LinuxBootClock } from "../../domain/serve/process_start.ts";
+
 /**
  * Linux reads /proc and macOS libproc via libc FFI, as Deno refuses /proc
  * without --allow-all; Windows always answers unknown, which callers must treat
@@ -337,13 +339,25 @@ function linuxParentPid(lib: Libc, pid: number): number | undefined {
 function linuxStartTime(lib: Libc, pid: number): number | undefined {
   const stat = readProcFile(lib, `/proc/${pid}/stat`, PROC_STAT_MAXSIZE);
   const ticks = stat === undefined ? undefined : parseProcStatStartTicks(stat);
+  const clock = readLinuxBootClock(lib);
+  if (ticks === undefined || clock === undefined) return undefined;
+  return clock.bootSeconds + Math.floor(ticks / clock.ticksPerSecond);
+}
+
+/** undefined off Linux, or where /proc/stat or the tick rate cannot be read */
+export function linuxBootClock(): LinuxBootClock | undefined {
+  if (Deno.build.os !== "linux") return undefined;
+  return withLibc((lib) => readLinuxBootClock(lib));
+}
+
+function readLinuxBootClock(lib: Libc): LinuxBootClock | undefined {
   const system = readProcFile(lib, "/proc/stat", PROC_FILE_MAXSIZE);
-  const bootTime = system === undefined ? undefined : parseProcBootTime(system);
+  const bootSeconds = system === undefined
+    ? undefined
+    : parseProcBootTime(system);
   const ticksPerSecond = Number(lib.symbols.sysconf(SC_CLK_TCK));
-  if (ticks === undefined || bootTime === undefined || ticksPerSecond <= 0) {
-    return undefined;
-  }
-  return bootTime + Math.floor(ticks / ticksPerSecond);
+  if (bootSeconds === undefined || !(ticksPerSecond > 0)) return undefined;
+  return { bootSeconds, ticksPerSecond };
 }
 
 function linuxProcessState(lib: Libc, pid: number): ProcessState | undefined {

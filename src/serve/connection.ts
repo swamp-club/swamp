@@ -275,6 +275,7 @@ import {
   handleWorkspaceList,
   handleWorkspaceSignIn,
 } from "./handlers/workspace_handlers.ts";
+import { handleHostGet } from "./handlers/host_handlers.ts";
 import {
   authorizeOrReject,
   cancelActor,
@@ -1292,6 +1293,11 @@ const WorkspaceSignInRequestSchema = z.object({
   payload: WorkspaceNamePayloadSchema,
 });
 
+const HostGetRequestSchema = z.object({
+  type: z.literal("host.get"),
+  id: z.string().min(1).max(256),
+});
+
 const DatastoreStatusRequestSchema = z.object({
   type: z.literal("datastore.status"),
   id: z.string().min(1).max(256),
@@ -1961,6 +1967,7 @@ const ServerRequestSchema = z.discriminatedUnion("type", [
   WorkspaceResumeRequestSchema,
   WorkspaceDeleteRequestSchema,
   WorkspaceSignInRequestSchema,
+  HostGetRequestSchema,
   DatastoreStatusRequestSchema,
   DatastoreSetupExtensionRequestSchema,
   DatastoreClaimRequestSchema,
@@ -4170,6 +4177,12 @@ export function handleMessage(
           principal,
         ),
         auditOpts("auth", "workspace", request.payload.name),
+      );
+      break;
+    case "host.get":
+      task = audited(
+        handleHostGet(socket, ctx, request.id),
+        auditOpts("admin", "server", "*"),
       );
       break;
     case "datastore.status":

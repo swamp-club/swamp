@@ -19,6 +19,11 @@
 
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import { UserError } from "../domain/errors.ts";
+import { HostRecord } from "../domain/serve/host_record.ts";
+import {
+  currentProcessStart,
+  writeHostRecord,
+} from "../infrastructure/persistence/host_record_file.ts";
 import {
   hostRootWorkspaces,
   hostWorkspacePlacement,
@@ -158,4 +163,60 @@ Deno.test("provisionEnv: drops the repo and datastore names, in any case, and ke
     }),
     { SWAMP_HOME: "/pinned/home", PATH: "/usr/bin" },
   );
+});
+
+Deno.test("hostRootWorkspaces: only a console root reads the host record", () => {
+  const flags = { dir: "/host/workspaces", address: "https://serve.example" };
+  assertEquals(
+    hostRootWorkspaces(flags, {}, ACCESS, STORE, PLACEMENT)?.hostRecord,
+    undefined,
+  );
+  assert(
+    hostRootWorkspaces(
+      { ...flags, console: true },
+      {},
+      ACCESS,
+      STORE,
+      PLACEMENT,
+    )
+      ?.hostRecord !== undefined,
+  );
+});
+
+Deno.test("hostRootWorkspaces: a console root reads the record in its state folder", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const root = hostRootWorkspaces(
+      { dir, address: "https://serve.example", console: true },
+      {},
+      ACCESS,
+      STORE,
+      PLACEMENT,
+    );
+    assertEquals(await root?.hostRecord?.(), { kind: "absent" });
+    const processStart = currentProcessStart();
+    await writeHostRecord(
+      dir,
+      HostRecord.starting({
+        pid: Deno.pid,
+        ...(processStart !== undefined ? { processStart } : {}),
+        version: "20261217.0.0",
+        capabilities: [],
+        address: "https://serve.example",
+        startedBy: "foreground",
+      }).listening(),
+    );
+    const read = await root?.hostRecord?.();
+    assert(read?.kind === "found");
+    assertEquals(read.live, true);
+    assertEquals(read.state, "listening");
+    assertEquals(read.address, "https://serve.example");
+    assertEquals("pid" in read, false);
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
 });

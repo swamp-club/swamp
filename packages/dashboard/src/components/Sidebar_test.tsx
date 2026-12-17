@@ -329,6 +329,37 @@ Deno.test("Sidebar: the console variant shows Workspaces and Logout, and none of
   }
 });
 
+Deno.test("Sidebar: the console variant lists Host after Workspaces, and marks the one shown", () => {
+  const consoleSidebar = (activeView: "workspaces" | "host") =>
+    renderToStaticMarkup(
+      <Sidebar
+        variant="console"
+        activeView={activeView}
+        onNavigate={() => {}}
+        hostList={{ kind: "loading" }}
+        hostRoot
+        authMode="oauth"
+        onLogout={() => {}}
+        collapsed
+        onToggleCollapsed={() => {}}
+        drawerOpen={false}
+        onCloseDrawer={() => {}}
+        themeStorage={() => new MemoryStorage()}
+        workspace={null}
+      />,
+    );
+  const onHost = consoleSidebar("host");
+  assertStringIncludes(onHost, 'href="/dashboard/host"');
+  const entry = (label: string) => onHost.indexOf(`nav-label">${label}<`);
+  assert(entry("Workspaces") >= 0 && entry("Workspaces") < entry("Host"));
+  const current = /<a[^>]*aria-current="page"[^>]*>/.exec(onHost)?.[0] ?? "";
+  assertStringIncludes(current, 'href="/dashboard/host"');
+  const onWorkspaces = consoleSidebar("workspaces");
+  const currentThere =
+    /<a[^>]*aria-current="page"[^>]*>/.exec(onWorkspaces)?.[0] ?? "";
+  assertStringIncludes(currentThere, 'href="/dashboard/"');
+});
+
 Deno.test("Sidebar: the repo variant lists no Workspaces entry", () => {
   const html = render({ expanded: true });
   assertStringIncludes(html, ">Workflows<");

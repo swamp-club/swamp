@@ -19,7 +19,6 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import { useState } from "react";
 import type { ConsoleWorkspace } from "../../client/host_console_workspaces.ts";
 import { workspaceViewHref } from "../../client/console_route.ts";
 import {
@@ -30,31 +29,7 @@ import {
 } from "../../client/workspace_actions.ts";
 import type { CopyFn } from "../AuditStates.tsx";
 import { ConfirmActionDialog } from "./ConfirmActionDialog.tsx";
-
-function CopyButton(
-  { text, label, copy }: { text: string; label: string; copy: CopyFn },
-) {
-  const [copied, setCopied] = useState<"idle" | "copied" | "failed">("idle");
-  return (
-    <button
-      type="button"
-      className="btn-sm"
-      onClick={() => {
-        copy(text).then(
-          (ok) => setCopied(ok ? "copied" : "failed"),
-          () => setCopied("failed"),
-        );
-      }}
-      onBlur={() => setCopied("idle")}
-    >
-      {copied === "copied"
-        ? "Copied"
-        : copied === "failed"
-        ? "Copy failed"
-        : label}
-    </button>
-  );
-}
+import { CopyButton } from "./CopyButton.tsx";
 
 export function WorkspaceActions(
   { workspace, step, onEvent, copy }: {

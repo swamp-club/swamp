@@ -19,15 +19,19 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
+  consoleHostPath,
   consolePath,
   type ConsoleRoute,
   consoleRoute,
+  type ConsoleView,
 } from "../client/console_route.ts";
 
 export interface ConsoleRouter {
   route: ConsoleRoute;
   /** shows the named workspace's details, or the table for null */
   select: (name: string | null) => void;
+  /** opens a view, the Workspaces view with nothing selected */
+  go: (view: ConsoleView) => void;
 }
 
 /** The console's place in history: back and forward move between the table and a selection. */
@@ -45,11 +49,19 @@ export function useConsoleRoute(): ConsoleRouter {
     return () => globalThis.removeEventListener("popstate", onPopState);
   }, []);
 
-  const select = useCallback((name: string | null) => {
-    const path = consolePath(name);
+  const push = useCallback((path: string) => {
     if (location.pathname !== path) history.pushState(null, "", path);
     setRoute(consoleRoute(path));
   }, []);
+  const select = useCallback(
+    (name: string | null) => push(consolePath(name)),
+    [push],
+  );
+  const go = useCallback(
+    (view: ConsoleView) =>
+      push(view === "host" ? consoleHostPath() : consolePath(null)),
+    [push],
+  );
 
-  return { route, select };
+  return { route, select, go };
 }

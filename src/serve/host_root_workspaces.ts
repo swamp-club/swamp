@@ -35,6 +35,13 @@ import { hostConfiguredParent } from "./host/workspace_registration.ts";
 import { withWorkspaceCreateLock } from "../libswamp/workspace/deps.ts";
 import type { HostedRegistryDeps } from "../libswamp/workspace/hosted_registration.ts";
 import { childHostedWorkspaceProvisioner } from "./workspace_provision_process.ts";
+import {
+  probeHostProcess,
+  processStartedAt,
+} from "../infrastructure/persistence/host_record_file.ts";
+import { readHostStatusRecord } from "./host/host_status.ts";
+import { hostGetData } from "./host/host_summary.ts";
+import type { HostGetData } from "./protocol.ts";
 
 /** what a host's root answers workspace requests with */
 export interface HostRootWorkspaces {
@@ -45,6 +52,8 @@ export interface HostRootWorkspaces {
   readonly signInCodes: SignInCodeStore;
   /** a gated host's root, whose page is the host console */
   readonly console: boolean;
+  /** a console root's only: an ungated root answers no host request */
+  readonly hostRecord?: () => Promise<HostGetData>;
 }
 
 // a hand-started root may carry these; they would point the provisioner at another repo
@@ -98,6 +107,16 @@ export function hostRootWorkspaces(
     rootAccess,
     signInCodes: new SignInCodeStore(),
     console: flags.console === true,
+    ...(flags.console === true
+      ? {
+        hostRecord: async () =>
+          hostGetData(
+            await readHostStatusRecord(dir, probeHostProcess),
+            Date.now(),
+            processStartedAt,
+          ),
+      }
+      : {}),
   };
 }
 
