@@ -51,6 +51,7 @@ import {
   getEnvCaCerts,
   implicitServeUrl,
   MalformedServerReplyError,
+  openServerSubscription,
   probeHandshakeStatus,
   probeServeRestarting,
   READ_REQUEST_TYPES,
@@ -78,7 +79,6 @@ import {
   setImplicitServeRouting,
   setMarkerServerAddress,
   setRemoteIndicatorMode,
-  subscribeServerEvents,
   TOKEN_DESCRIPTION,
   tokenFileBoundTo,
   toWebSocketUrl,
@@ -92,7 +92,7 @@ import { gzipSync } from "node:zlib";
 import type { ServerCredential } from "../domain/auth/server_credential.ts";
 import type { ServerCredentialRepository } from "../domain/auth/server_credential.ts";
 import { withMockedEnv } from "../infrastructure/persistence/path_test_helpers.ts";
-import { withMockedFetch } from "@swamp-club/swamp-testing";
+import { waitFor, withMockedFetch } from "@swamp-club/swamp-testing";
 import { FileServerCredentialRepository } from "../infrastructure/persistence/server_credential_repository.ts";
 import { configure, type LogRecord, reset } from "@logtape/logtape";
 import {
@@ -3428,100 +3428,137 @@ Deno.test({
   },
 });
 
-Deno.test("subscribeServerEvents: yields audit events from server", async () => {
+Deno.test("openServerSubscription: resolves on the acknowledgement and keeps events sent around it in order", async () => {
   const server = scriptedServer((request, reply) => {
-    if (request.type === "audit.subscribe") {
-      reply({
-        type: "audit.subscribe",
-        id: request.id,
-        payload: { subscriptionId: "sub-1" },
-      });
-      reply({
-        type: "audit.event",
-        id: "sub-1",
-        payload: { event: { action: "vault.get", outcome: "success" } },
-      });
-      reply({
-        type: "audit.event",
-        id: "sub-1",
-        payload: { event: { action: "model.run", outcome: "denied" } },
-      });
-    }
+    if (request.type !== "audit.subscribe") return;
+    reply({
+      type: "audit.event",
+      id: "sub-1",
+      payload: { event: { id: "a" } },
+    });
+    reply({
+      type: "audit.subscribe",
+      id: request.id,
+      payload: { subscriptionId: "sub-1" },
+    });
+    reply({
+      type: "audit.event",
+      id: "sub-1",
+      payload: { event: { id: "b" } },
+    });
   });
   try {
-    const events: Record<string, unknown>[] = [];
-    const ac = new AbortController();
-    const stream = subscribeServerEvents(
-      { server: server.url, token: undefined, signal: ac.signal },
+    const subscription = await openServerSubscription(
+      { server: server.url, token: undefined },
       { type: "audit.subscribe" },
     );
-    for await (const event of stream) {
-      events.push(event);
-      if (events.length >= 2) {
-        ac.abort();
-      }
+    const ids: unknown[] = [];
+    for await (const event of subscription.events) {
+      ids.push(event.id);
+      if (ids.length === 2) break;
     }
-    assertEquals(events.length, 2);
-    assertEquals(events[0].action, "vault.get");
-    assertEquals(events[1].action, "model.run");
+    assertEquals(ids, ["a", "b"]);
+    await waitFor(
+      () =>
+        server.received.some((frame) =>
+          (frame as { type?: string }).type === "audit.unsubscribe"
+        ),
+      "the client to unsubscribe",
+    );
   } finally {
     await server.shutdown();
   }
 });
 
-Deno.test("subscribeServerEvents: propagates server error", async () => {
+Deno.test("openServerSubscription: the events end when serve closes the socket after the acknowledgement", async () => {
+  const server = scriptedServer((request, reply, socket) => {
+    if (request.type !== "audit.subscribe") return;
+    reply({
+      type: "audit.subscribe",
+      id: request.id,
+      payload: { subscriptionId: "sub-1" },
+    });
+    reply({
+      type: "audit.event",
+      id: "sub-1",
+      payload: { event: { id: "a" } },
+    });
+    socket.close();
+  });
+  try {
+    const subscription = await openServerSubscription(
+      { server: server.url, token: undefined },
+      { type: "audit.subscribe" },
+    );
+    const ids: unknown[] = [];
+    for await (const event of subscription.events) ids.push(event.id);
+    assertEquals(ids, ["a"]);
+  } finally {
+    await server.shutdown();
+  }
+});
+
+Deno.test("openServerSubscription: an error before the acknowledgement rejects with serve's message", async () => {
   const server = scriptedServer((request, reply) => {
     reply({
       type: "error",
       id: request.id,
-      error: { code: "audit_not_configured", message: "Audit not enabled" },
+      error: { code: "forbidden", message: "Not allowed to read audit" },
     });
   });
   try {
-    const stream = subscribeServerEvents(
-      { server: server.url, token: undefined },
-      { type: "audit.subscribe" },
-    );
     await assertRejects(
-      async () => {
-        for await (const _ of stream) {
-          // should not yield
-        }
-      },
+      () =>
+        openServerSubscription(
+          { server: server.url, token: undefined },
+          { type: "audit.subscribe" },
+        ),
       UserError,
-      "Audit not enabled",
+      "Not allowed to read audit",
     );
   } finally {
     await server.shutdown();
   }
 });
 
-Deno.test("subscribeServerEvents: terminates on socket close", async () => {
-  const server = scriptedServer((request, reply, socket) => {
-    if (request.type === "audit.subscribe") {
-      reply({
-        type: "audit.subscribe",
-        id: request.id,
-        payload: { subscriptionId: "sub-1" },
-      });
-      reply({
-        type: "audit.event",
-        id: "sub-1",
-        payload: { event: { action: "test" } },
-      });
-      setTimeout(() => socket.close(), 50);
-    }
+Deno.test("openServerSubscription: a close before the acknowledgement rejects", async () => {
+  const server = scriptedServer((_request, _reply, socket) => {
+    socket.close();
   });
   try {
-    const events: Record<string, unknown>[] = [];
-    const stream = subscribeServerEvents(
-      { server: server.url, token: undefined },
+    await assertRejects(
+      () =>
+        openServerSubscription(
+          { server: server.url, token: undefined },
+          { type: "audit.subscribe" },
+        ),
+      UserError,
+      "closed the subscription before it began",
+    );
+  } finally {
+    await server.shutdown();
+  }
+});
+
+Deno.test("openServerSubscription: an abort before the acknowledgement rejects and closes the socket", async () => {
+  let serverSocket: WebSocket | undefined;
+  let closedByClient = false;
+  const server = scriptedServer((_request, _reply, socket) => {
+    serverSocket = socket;
+    socket.addEventListener("close", () => {
+      closedByClient = true;
+    });
+  });
+  try {
+    const ac = new AbortController();
+    const opening = openServerSubscription(
+      { server: server.url, token: undefined, signal: ac.signal },
       { type: "audit.subscribe" },
     );
-    for await (const event of stream) {
-      events.push(event);
-    }
-    assertEquals(events.length, 1);
+    await waitFor(() => serverSocket !== undefined, "the subscribe request");
+    ac.abort();
+    await assertRejects(() => opening, UserError, "Subscription aborted");
+    await waitFor(() => closedByClient, "the client to close its socket");
   } finally {
     await server.shutdown();
   }

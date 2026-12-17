@@ -141,11 +141,24 @@ export function renderAuditLog(
       writeOutput(dim(`Showing ${data.events.length} of ${of} events`));
     }
   }
-  if (data.truncated) {
-    writeOutput(
-      yellow(
-        "Serve read only part of this window, so the results and the total may be incomplete; narrow --since, --until or the filters to see the rest.",
-      ),
-    );
-  }
+  if (data.truncated) renderAuditLogTruncated(mode);
+}
+
+// json mode stays one value on stdout, or one event per line with --follow, so notes are log mode only
+export function renderAuditLogTruncated(mode: OutputMode): void {
+  if (mode === "json") return;
+  writeOutput(
+    yellow(
+      "Serve read only part of this window, so the results and the total may be incomplete; narrow --since, --until or the filters to see the rest.",
+    ),
+  );
+}
+
+export function renderAuditLogOlderServe(mode: OutputMode): void {
+  if (mode === "json") return;
+  writeOutput(
+    yellow(
+      "This serve cannot read the newest events first, so the events above are the oldest of the window; upgrade serve, or narrow --since, to see the latest.",
+    ),
+  );
 }

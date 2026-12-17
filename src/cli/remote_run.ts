@@ -1846,10 +1846,21 @@ export interface SubscribeServerOptions {
   readonly headers?: Record<string, string>;
 }
 
-export async function* subscribeServerEvents(
+/** a subscription serve has acknowledged; close is safe to call more than once */
+export interface ServerSubscription {
+  readonly events: AsyncGenerator<Record<string, unknown>>;
+  close(): void;
+}
+
+/**
+ * resolves once serve acknowledges the subscription, so events from then on
+ * are queued even before the caller iterates; rejects, closing the socket,
+ * on a server error, a close or an abort before that
+ */
+export async function openServerSubscription(
   options: SubscribeServerOptions,
   request: { type: string; payload?: unknown },
-): AsyncGenerator<Record<string, unknown>> {
+): Promise<ServerSubscription> {
   const baseUrl = toWebSocketUrl(options.server);
   const extraHeaders = options.headers ?? resolveExtraHeaders();
   const headers: Record<string, string> = { ...extraHeaders };
@@ -1857,7 +1868,6 @@ export async function* subscribeServerEvents(
     headers["Authorization"] = `Bearer ${options.token}`;
   }
   const requestId = crypto.randomUUID();
-  const socket = createSocket(baseUrl, headers, options.caCerts);
 
   type QueueItem =
     | { kind: "message"; data: Record<string, unknown> }
@@ -1865,25 +1875,50 @@ export async function* subscribeServerEvents(
     | { kind: "close" };
 
   const queue: QueueItem[] = [];
-  let resolve: (() => void) | null = null;
+  let wake: (() => void) | null = null;
   let subscriptionId: string | undefined;
+  let closed = false;
+  let settle: {
+    resolve: () => void;
+    reject: (error: Error) => void;
+  } | null = null;
 
   function enqueue(item: QueueItem) {
+    if (settle) {
+      if (item.kind === "message") {
+        queue.push(item);
+        return;
+      }
+      const { reject } = settle;
+      settle = null;
+      close();
+      reject(
+        item.kind === "error"
+          ? item.error
+          : new UserError("The server closed the subscription before it began"),
+      );
+      return;
+    }
     queue.push(item);
-    if (resolve) {
-      resolve();
-      resolve = null;
+    if (wake) {
+      wake();
+      wake = null;
     }
   }
 
   function waitForItem(): Promise<void> {
     if (queue.length > 0) return Promise.resolve();
     return new Promise<void>((r) => {
-      resolve = r;
+      wake = r;
     });
   }
 
-  const onAbort = () => {
+  const socket = createSocket(baseUrl, headers, options.caCerts);
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    options.signal?.removeEventListener("abort", onAbort);
     if (socket.readyState === WebSocket.OPEN && subscriptionId) {
       socket.send(JSON.stringify({
         type: "audit.unsubscribe",
@@ -1893,10 +1928,20 @@ export async function* subscribeServerEvents(
     try {
       socket.close();
     } catch { /* already closed */ }
-    enqueue({ kind: "close" });
-  };
+    queue.push({ kind: "close" });
+    if (wake) {
+      wake();
+      wake = null;
+    }
+  }
 
-  options.signal?.addEventListener("abort", onAbort, { once: true });
+  function onAbort() {
+    if (settle) {
+      enqueue({ kind: "error", error: new UserError("Subscription aborted") });
+    } else {
+      close();
+    }
+  }
 
   socket.onerror = (event) => {
     const msg = event instanceof ErrorEvent ? event.message : "unknown";
@@ -1935,6 +1980,11 @@ export async function* subscribeServerEvents(
       ) {
         const payload = message.payload as { subscriptionId: string };
         subscriptionId = payload.subscriptionId;
+        if (settle) {
+          const { resolve } = settle;
+          settle = null;
+          resolve();
+        }
         return;
       }
 
@@ -1947,22 +1997,33 @@ export async function* subscribeServerEvents(
     } catch { /* not a protocol frame */ }
   };
 
-  try {
-    while (true) {
-      await waitForItem();
-      while (queue.length > 0) {
-        const item = queue.shift()!;
-        if (item.kind === "close") return;
-        if (item.kind === "error") throw item.error;
-        yield item.data;
-      }
-    }
-  } finally {
-    options.signal?.removeEventListener("abort", onAbort);
+  async function* events(): AsyncGenerator<Record<string, unknown>> {
     try {
-      socket.close();
-    } catch { /* already closed */ }
+      while (true) {
+        await waitForItem();
+        while (queue.length > 0) {
+          const item = queue.shift()!;
+          if (item.kind === "close") return;
+          if (item.kind === "error") throw item.error;
+          yield item.data;
+        }
+      }
+    } finally {
+      close();
+    }
   }
+
+  return await new Promise<ServerSubscription>((resolve, reject) => {
+    settle = {
+      resolve: () => resolve({ events: events(), close }),
+      reject,
+    };
+    if (options.signal?.aborted) {
+      onAbort();
+      return;
+    }
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 // deno-lint-ignore no-explicit-any
