@@ -428,7 +428,9 @@ async function changedControlPlaneKeys(
       new AbortController().signal,
     )
   ) {
-    if (key.changedAfterSwitch) keys.push(key.path);
+    // v3's own records (leader, leases, writer) never go back to a v2 serve
+    const carried = isCarriedControlKey(key.path.slice("_control/".length));
+    if (key.changedAfterSwitch && carried) keys.push(key.path);
   }
   return keys;
 }

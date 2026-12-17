@@ -6756,7 +6756,7 @@ a restore that installs a replica's file can lower it). `datastore log` lists
 commits as `CommitLogEntry` values (`commit_log_entry.ts`: cursor, time,
 principal, writer host, partition kind, `commitEffectOf` effect, subject, at
 most 20 keys) from the storage `.swamp.yaml` names, never a serve-bound copy
-(its serve-upstream entry does not apply; a bucket copy is made current first);
+(its serve-upstream entry does not apply; the repository context makes a bucket copy current first);
 `--since` pages the change feed, the head is read after the page, and
 a cursor below the compaction point is refused naming the point.
 Control plane files are not commits and are not listed. `doctor datastores`
@@ -7265,7 +7265,8 @@ switches back.
   Writes made on v3 after the switch stay in the v3 target. Before anything
   moves it writes `left-in-v3.json` into the run: each commit after the
   switch cursor still stored, the count already compacted (`folded`), and the
-  target's control plane keys modified after `cutover.at` (unchecked when the
+  target's carried control plane keys (`isCarriedControlKey`: v3's own leader,
+  lease and writer records are left out) modified after `cutover.at` (unchecked when the
   cut-over died before recording it: the switching time predates the copy).
   The list is streamed, and best effort: a failure is reported as
   `leftInV3Unlisted` and the revert goes ahead. Cut-over prints the switch

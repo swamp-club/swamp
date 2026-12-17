@@ -803,6 +803,12 @@ Deno.test("migration runner: a filesystem revert after v3 has commits of its own
       "schedule-pauses/after-switch",
       new TextEncoder().encode("{}"),
     );
+    // v3's own records, which a v2 serve never reads, are not listed
+    await control.put("leader/after-switch", new TextEncoder().encode("{}"));
+    await control.put(
+      "leases/2/after-switch",
+      new TextEncoder().encode("{}"),
+    );
     // a coarse clock could stamp the write in the cut-over's own second
     const later = new Date(Date.parse(run.cutover.at) + 60_000);
     for await (

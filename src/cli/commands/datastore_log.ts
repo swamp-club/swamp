@@ -34,7 +34,6 @@ import {
 } from "../context.ts";
 import { requireInitializedRepoReadOnly } from "../repo_context.ts";
 import {
-  ensureV3CopyCurrent,
   v3DatastoreConfigOf,
   v3DatastoreFor,
 } from "../../infrastructure/datastore_v3/v3_repo_context.ts";
@@ -97,8 +96,7 @@ export const datastoreLogCommand = new Command()
       repoDir,
       datastoreResolver.config(),
     );
-    // a bucket datastore's local copy is brought up to date before it is read
-    await ensureV3CopyCurrent(repoDir, location, "read");
+    // the repository context above already made a bucket datastore's copy current
     const commitsDb = v3SharedCommitsDbPath(location.path);
     if (!(await exists(commitsDb))) {
       throw new UserError(
