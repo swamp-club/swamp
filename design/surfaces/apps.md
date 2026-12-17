@@ -239,7 +239,7 @@ history entry, so back and forward do not step between an app's views.
 | Capability | Allows |
 | --- | --- |
 | `runs:read` | `workflow.run.search`, `workflow.run.summary`, `model.usage.summary`, history reads, `run.attach` |
-| `data:read` | `data.get`, `data.query`, `data.search`, `data.versions`, `model.output.search` |
+| `data:read` | `data.get`, `data.query`, `data.search`, `data.versions`, `model.lifecycle.history`, `model.output.search` |
 | `catalog:read` | `workflow.search`, `workflow.get`, `model.search`, `model.get` |
 | `health:read` | The shared health stream, its workers only with `workers:read` |
 | `workers:read` | `worker.list`, and the workers in the health stream |
@@ -589,6 +589,9 @@ Platform 1.11 adds `pageUrl` to `init` and `useSwamp()`, `appLink()`,
 Platform 1.12 holds an app's requests while its socket connects instead of
 refusing them, and `createMockHost` takes `connected: false` and returns
 `setConnected` to play a late connection. The mock holds without a time limit.
+
+Platform 1.13 adds `model.lifecycle.history`, a behavior's lifecycle
+transitions newest first, under `data:read` as `data.versions` is.
 
 ## The app platform
 

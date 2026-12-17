@@ -39,6 +39,7 @@ const EXPOSED_TO_APPS = [
   "data.search",
   "data.subscribe",
   "data.versions",
+  "model.lifecycle.history",
   "federation.member.get",
   "federation.member.list",
   "file.list",

@@ -177,7 +177,12 @@ Deno.test("data.lifecycleState: the initial state before any record, in the ligh
 Deno.test("data.lifecycleState: the recorded state after a transition", async () => {
   await withWorld(async (w) => {
     await writeLifecycleRecord(
-      { repo: w.dataRepo, type: w.change.type, modelId: w.change.id },
+      {
+        repo: w.dataRepo,
+        type: w.change.type,
+        modelId: w.change.id,
+        behaviorName: "change",
+      },
       {
         state: "planned",
         previousState: "draft",
@@ -365,7 +370,12 @@ Deno.test("no new root: a user name `lifecycle` (self field, input, macro or cel
 Deno.test("data.lifecycleState: a record in a state the lifecycle no longer has is lifecycle_changed, as the gate refuses it", async () => {
   await withWorld(async (w) => {
     await writeLifecycleRecord(
-      { repo: w.dataRepo, type: w.change.type, modelId: w.change.id },
+      {
+        repo: w.dataRepo,
+        type: w.change.type,
+        modelId: w.change.id,
+        behaviorName: "change",
+      },
       {
         state: "retired",
         previousState: "draft",

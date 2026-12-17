@@ -178,6 +178,7 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
         repo: opened.repoContext.unifiedDataRepo,
         type,
         modelId: definition.id,
+        behaviorName: name,
       };
     };
     const record = (

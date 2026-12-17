@@ -147,7 +147,12 @@ export async function* modelLifecycleSet(
 
         try {
           const result = await setLifecycleState(
-            { repo: deps.dataRepo, type, modelId: definition.id },
+            {
+              repo: deps.dataRepo,
+              type,
+              modelId: definition.id,
+              behaviorName: definition.name,
+            },
             resolved,
             input.state,
             {

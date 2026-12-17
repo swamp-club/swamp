@@ -378,3 +378,56 @@ Deno.test("createMockHost: an app asks model.get for the lifecycle graph and rea
   }).data.lifecycle;
   assertEquals(lifecycle?.graph?.states, ["draft", "approved"]);
 });
+
+Deno.test("createMockHost: an app with data:read reads model.lifecycle.history, and one without is refused", async () => {
+  const asked: unknown[] = [];
+  const history = {
+    modelId: "id-1",
+    modelName: "change-1",
+    modelType: "@acme/change",
+    records: [{
+      version: 2,
+      state: "approved",
+      previousState: "in_review",
+      method: "approve",
+      setByHand: false,
+      transitionedAt: "2026-12-17T00:00:00.000Z",
+    }],
+    nextBefore: 2,
+  };
+  const reader = createMockHost({
+    app: { capabilities: ["data:read"] },
+    responses: {
+      "model.lifecycle.history": (payload: unknown) => {
+        asked.push(payload);
+        return { data: history };
+      },
+    },
+  });
+  const { client } = await connectApp({}, reader.port);
+  const reply = await client.request("model.lifecycle.history", {
+    modelIdOrName: "change-1",
+    limit: 1,
+  });
+  assertEquals(asked, [{ modelIdOrName: "change-1", limit: 1 }]);
+  const data = (reply as {
+    data: { records: { version: number }[]; nextBefore?: number };
+  }).data;
+  assertEquals(data.records[0].version, 2);
+  assertEquals(data.nextBefore, 2);
+
+  const catalogOnly = createMockHost({
+    app: { capabilities: ["catalog:read"] },
+  });
+  const refused = (await connectApp({}, catalogOnly.port)).client;
+  let message = "";
+  await refused.request("model.lifecycle.history", {
+    modelIdOrName: "change-1",
+  }).catch((error: Error) => {
+    message = error.message;
+  });
+  assertEquals(
+    message,
+    "This app has no capability that allows model.lifecycle.history.",
+  );
+});

@@ -29,6 +29,13 @@ import {
 } from "../../libswamp/models/lifecycle_set.ts";
 import { createModelLifecycleSetRenderer } from "../../presentation/renderers/model_lifecycle_set.ts";
 import {
+  createModelLifecycleHistoryDeps,
+  LIFECYCLE_HISTORY_DEFAULT_LIMIT,
+  modelLifecycleHistory,
+  type ModelLifecycleHistoryData,
+} from "../../libswamp/models/lifecycle_history.ts";
+import { createModelLifecycleHistoryRenderer } from "../../presentation/renderers/model_lifecycle_history.ts";
+import {
   createModelLifecycleCheckDeps,
   modelLifecycleCheck,
 } from "../../libswamp/models/lifecycle_check.ts";
@@ -52,8 +59,14 @@ import {
   resolveServeUrl,
   withRemoteOptions,
 } from "../remote_run.ts";
-import type { ModelLifecycleSetResponse } from "../../serve/protocol.ts";
-import { ModelLifecycleSetReplySchema } from "../../serve/reply_schemas.ts";
+import type {
+  ModelLifecycleHistoryResponse,
+  ModelLifecycleSetResponse,
+} from "../../serve/protocol.ts";
+import {
+  ModelLifecycleHistoryReplySchema,
+  ModelLifecycleSetReplySchema,
+} from "../../serve/reply_schemas.ts";
 import { UserError } from "../../domain/errors.ts";
 import { runCommandInRootUnit } from "../command_root_unit.ts";
 import type { CommandSurface } from "../../presentation/command_surface.ts";
@@ -231,6 +244,119 @@ function createLifecycleCheckCommand(surface: CommandSurface): AnyCommand {
   );
 }
 
+/** shared by both spellings; reads take no lock, as versions are append-only */
+async function lifecycleHistoryAction(
+  // deno-lint-ignore no-explicit-any
+  options: any,
+  modelIdOrName: string,
+): Promise<void> {
+  const cliCtx = createContext(options as GlobalOptions, [
+    "model",
+    "lifecycle",
+    "history",
+  ]);
+  const limit = options.limit as number | undefined;
+  const before = options.before as number | undefined;
+  const renderer = createModelLifecycleHistoryRenderer(cliCtx.outputMode);
+
+  const server = resolveServeUrl(options.server as string | undefined);
+  if (server) {
+    const token = await resolveServerTokenFromOptions(server, options);
+    const response = await requestServerResponse<
+      ModelLifecycleHistoryResponse
+    >(
+      { server, token },
+      {
+        type: "model.lifecycle.history",
+        payload: {
+          modelIdOrName,
+          ...(limit !== undefined ? { limit } : {}),
+          ...(before !== undefined ? { before } : {}),
+        },
+      },
+      ModelLifecycleHistoryReplySchema,
+    );
+    await consumeStream(
+      (async function* () {
+        yield {
+          kind: "completed" as const,
+          data: response.data as unknown as ModelLifecycleHistoryData,
+        };
+      })(),
+      renderer.handlers(),
+    );
+    return;
+  }
+
+  const { repoContext } = await requireInitializedRepoReadOnly({
+    repoDir: resolveRepoDir(options.repoDir),
+    outputMode: cliCtx.outputMode,
+  });
+  const found = await findDefinitionByIdOrName(
+    repoContext.definitionRepo,
+    modelIdOrName,
+  );
+  if (!found) {
+    throw new UserError(`Behavior not found: ${modelIdOrName}`);
+  }
+  await consumeStream(
+    modelLifecycleHistory(
+      libSwampContextForRepo(repoContext, { logger: cliCtx.logger }),
+      createModelLifecycleHistoryDeps(
+        repoContext.definitionRepo,
+        repoContext.unifiedDataRepo,
+      ),
+      {
+        modelType: found.type,
+        modelId: found.definition.id,
+        ...(limit !== undefined ? { limit } : {}),
+        ...(before !== undefined ? { before } : {}),
+      },
+    ),
+    renderer.handlers(),
+  );
+}
+
+function createLifecycleHistoryCommand(surface: CommandSurface): AnyCommand {
+  const command = withRemoteOptions(
+    new Command()
+      .name("history")
+      .description(
+        "Show a behavior's lifecycle transitions, newest first",
+      )
+      .example(
+        "Show the latest transitions",
+        `swamp ${surface} lifecycle history my-change`,
+      )
+      .example(
+        "Page back from a version",
+        `swamp ${surface} lifecycle history my-change --before 40 --json`,
+      )
+      .arguments("<behavior_id_or_name:string>")
+      .option(
+        "--limit <limit:integer>",
+        `How many transitions to show (default ${LIFECYCLE_HISTORY_DEFAULT_LIMIT})`,
+      )
+      .option(
+        "--before <version:integer>",
+        "Show only transitions older than this version",
+      )
+      .option(
+        "--repo-dir <dir:string>",
+        "Repository directory (env: SWAMP_REPO_DIR)",
+      ),
+  );
+  if (surface === "model") {
+    withPreferredExample(command, {
+      preferred: "swamp behavior lifecycle history my-change",
+    });
+  }
+  return recordDefiningModule(
+    command.action(lifecycleHistoryAction),
+    import.meta.url,
+  );
+}
+
 const PREFERRED = "swamp behavior lifecycle set my-change in_review";
 
 function createLifecycleSetCommand(surface: CommandSurface): AnyCommand {
@@ -268,6 +394,7 @@ export function createModelLifecycleCommand(
     .error(unknownCommandErrorHandler)
     .action(groupCommandAction)
     .command("set", createLifecycleSetCommand(surface))
-    .command("check", createLifecycleCheckCommand(surface));
+    .command("check", createLifecycleCheckCommand(surface))
+    .command("history", createLifecycleHistoryCommand(surface));
   return recordDefiningModule(group, import.meta.url);
 }

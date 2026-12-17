@@ -6277,3 +6277,29 @@ Deno.test("validateServerRequest: model.get takes withLifecycleGraph as a boolea
   );
   assertEquals(typeof validateServerRequest(request("yes")), "string");
 });
+
+Deno.test("validateServerRequest: model.lifecycle.history takes a limit of 1 to 500 and a before of 1 or more", () => {
+  const request = (payload: Record<string, unknown>) => ({
+    type: "model.lifecycle.history",
+    id: "req-1",
+    payload: { modelIdOrName: "change-1", ...payload },
+  });
+  for (const ok of [{}, { limit: 1 }, { limit: 500, before: 3 }]) {
+    assertEquals(
+      typeof validateServerRequest(request(ok)),
+      "object",
+      JSON.stringify(ok),
+    );
+  }
+  for (
+    const bad of [{ limit: 0 }, { limit: 501 }, { limit: 1.5 }, {
+      before: 0,
+    }, { before: "3" }]
+  ) {
+    assertEquals(
+      typeof validateServerRequest(request(bad)),
+      "string",
+      JSON.stringify(bad),
+    );
+  }
+});

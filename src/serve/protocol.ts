@@ -587,6 +587,12 @@ export interface DataSearchPayload {
   limit?: number;
 }
 
+export interface ModelLifecycleHistoryPayload {
+  modelIdOrName: string;
+  limit?: number;
+  before?: number;
+}
+
 export interface DataVersionsPayload {
   modelIdOrName: string;
   dataName: string;
@@ -1243,6 +1249,11 @@ export type ServerRequest =
     id: string;
     payload: ModelLifecycleSetPayload;
   }
+  | {
+    type: "model.lifecycle.history";
+    id: string;
+    payload: ModelLifecycleHistoryPayload;
+  }
   | { type: "model.search"; id: string; payload?: ModelSearchPayload }
   | {
     type: "model.method.describe";
@@ -1797,6 +1808,10 @@ export interface DataListResponse {
 }
 
 export interface DataSearchResponse {
+  data: Record<string, unknown>;
+}
+
+export interface ModelLifecycleHistoryResponse {
   data: Record<string, unknown>;
 }
 
@@ -2789,6 +2804,11 @@ export type ServerMessage =
     type: "model.lifecycle.set";
     id: string;
     payload: ModelLifecycleSetResponse;
+  }
+  | {
+    type: "model.lifecycle.history";
+    id: string;
+    payload: ModelLifecycleHistoryResponse;
   }
   | { type: "model.search"; id: string; payload: ModelSearchResponse }
   | {

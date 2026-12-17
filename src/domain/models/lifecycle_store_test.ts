@@ -22,8 +22,11 @@ import { CatalogStore } from "../../infrastructure/persistence/catalog_store.ts"
 import { InMemoryUnifiedDataRepository } from "../../infrastructure/persistence/in_memory_data_repository.ts";
 import { UserError } from "../errors.ts";
 import type { LifecycleDefinition, ResolvedLifecycle } from "./lifecycle.ts";
+import { LIFECYCLE_INTENT_NAME, LIFECYCLE_RECORD_NAME } from "./lifecycle.ts";
 import {
   type LifecycleSubjectKey,
+  type LifecycleWriteKey,
+  readLifecycleHistory,
   readLifecycleIntent,
   readLifecycleRecord,
   setLifecycleState,
@@ -47,7 +50,7 @@ const RESOLVED: ResolvedLifecycle = {
 };
 
 async function withKey(
-  fn: (key: LifecycleSubjectKey) => Promise<void>,
+  fn: (key: LifecycleWriteKey) => Promise<void>,
 ): Promise<void> {
   const catalog = new CatalogStore(":memory:");
   try {
@@ -55,6 +58,7 @@ async function withKey(
       repo: new InMemoryUnifiedDataRepository(catalog),
       type: ModelType.create("@test/store"),
       modelId: crypto.randomUUID(),
+      behaviorName: "change-1",
     });
   } finally {
     catalog.close();
@@ -239,5 +243,91 @@ Deno.test("setLifecycleState: an intent its record answers is settled without be
     assertEquals(result, { state: "draft", previousState: "active" });
     const intent = await readLifecycleIntent(key);
     assertEquals(intent.kind === "read" && intent.value.settled, true);
+  });
+});
+
+const RECORD = {
+  previousState: "draft",
+  method: "create",
+  lifecycleOwner: "@test/store",
+};
+
+Deno.test("writeLifecycleRecord and writeLifecycleIntent: tag what they write with the behavior's name, as the catalog's modelName", async () => {
+  await withKey(async (key) => {
+    await writeLifecycleRecord(key, {
+      ...RECORD,
+      state: "active",
+      transitionedAt: "2026-12-17T00:00:00.000Z",
+    });
+    await writeLifecycleIntent(key, {
+      runId: "run-1",
+      method: "finish",
+      from: "active",
+      to: "done",
+      startedAt: "2026-12-17T00:00:01.000Z",
+      settled: false,
+    });
+    for (const name of [LIFECYCLE_RECORD_NAME, LIFECYCLE_INTENT_NAME]) {
+      const data = await key.repo.findByName(key.type, key.modelId, name);
+      assertEquals(data?.tags["modelName"], "change-1", name);
+    }
+  });
+});
+
+async function writeVersions(key: LifecycleWriteKey, states: string[]) {
+  for (const [i, state] of states.entries()) {
+    await writeLifecycleRecord(key, {
+      ...RECORD,
+      state,
+      transitionedAt: `2026-12-17T00:00:0${i}.000Z`,
+    });
+  }
+}
+
+Deno.test("readLifecycleHistory: newest first, a page at a time, with nextBefore until none are older", async () => {
+  await withKey(async (key) => {
+    await writeVersions(key, ["a", "b", "c", "d", "e"]);
+    const first = await readLifecycleHistory(key, { limit: 2 });
+    assertEquals(
+      first.entries.map((e) => [e.version, "record" in e && e.record.state]),
+      [[5, "e"], [4, "d"]],
+    );
+    assertEquals(first.nextBefore, 4);
+    const second = await readLifecycleHistory(key, { limit: 2, before: 4 });
+    assertEquals(second.entries.map((e) => e.version), [3, 2]);
+    assertEquals(second.nextBefore, 2);
+    const last = await readLifecycleHistory(key, { limit: 2, before: 2 });
+    assertEquals(last.entries.map((e) => e.version), [1]);
+    assertEquals(last.nextBefore, undefined);
+  });
+});
+
+Deno.test("readLifecycleHistory: a behavior with no record has an empty page", async () => {
+  await withKey(async (key) => {
+    assertEquals(await readLifecycleHistory(key, { limit: 50 }), {
+      entries: [],
+    });
+  });
+});
+
+Deno.test("readLifecycleHistory: a version that cannot be read is listed as unreadable, not dropped", async () => {
+  await withKey(async (key) => {
+    await writeVersions(key, ["a", "b"]);
+    const reading: LifecycleSubjectKey = {
+      ...key,
+      repo: Object.create(key.repo, {
+        getContent: {
+          value: (...args: Parameters<typeof key.repo.getContent>) =>
+            args[3] === 1
+              ? Promise.resolve(new TextEncoder().encode("{not json"))
+              : key.repo.getContent(...args),
+        },
+      }),
+    };
+    const page = await readLifecycleHistory(reading, { limit: 50 });
+    assertEquals(page.entries.map((e) => [e.version, "unreadable" in e]), [
+      [2, false],
+      [1, true],
+    ]);
   });
 });

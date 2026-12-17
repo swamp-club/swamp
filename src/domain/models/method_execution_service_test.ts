@@ -9541,7 +9541,12 @@ Deno.test("executeWorkflow: lifecycle set clears a lost transition and a changed
   });
   const behavior = gateDefinition();
   const model = lifecycleGateModel();
-  const key = { repo, type: model.type, modelId: behavior.id };
+  const key = {
+    repo,
+    type: model.type,
+    modelId: behavior.id,
+    behaviorName: behavior.name,
+  };
   const resolved = { lifecycle: model.lifecycle!, owner: GATE_OWNER };
 
   await refusalOf(storedRun(repo, "create", model, {}, behavior));
@@ -9583,7 +9588,12 @@ Deno.test("executeWorkflow: lifecycle set repairs an intent that cannot be read,
   assertStringIncludes(refused.message, "swamp behavior lifecycle set gated");
 
   const repaired = await setLifecycleState(
-    { repo, type: model.type, modelId: behavior.id },
+    {
+      repo,
+      type: model.type,
+      modelId: behavior.id,
+      behaviorName: behavior.name,
+    },
     { lifecycle: model.lifecycle!, owner: GATE_OWNER },
     "draft",
   );
@@ -9816,6 +9826,7 @@ Deno.test("executeWorkflow: a lost transition is refused whatever adopt does, an
         repo,
         type: ModelType.create(GATE_OWNER),
         modelId: gateDefinition().id,
+        behaviorName: gateDefinition().name,
       },
       {
         runId: "lost-run",

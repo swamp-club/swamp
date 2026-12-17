@@ -135,7 +135,7 @@ async function withWorld(fn: (w: World) => Promise<void>): Promise<void> {
       const d = Definition.create({ name });
       definitions.push({ id: d.id, name, type: type.normalized, tags: {} });
       names.set(d.id, name);
-      return { repo: dataRepo, type, modelId: d.id };
+      return { repo: dataRepo, type, modelId: d.id, behaviorName: d.name };
     };
     const record = (
       key: ReturnType<typeof add>,

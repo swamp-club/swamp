@@ -356,6 +356,17 @@ export {
   type ModelLifecycleSetInput,
 } from "./models/lifecycle_set.ts";
 export {
+  createModelLifecycleHistoryDeps,
+  LIFECYCLE_HISTORY_DEFAULT_LIMIT,
+  LIFECYCLE_HISTORY_MAX_LIMIT,
+  type LifecycleHistoryRecord,
+  modelLifecycleHistory,
+  type ModelLifecycleHistoryData,
+  type ModelLifecycleHistoryDeps,
+  type ModelLifecycleHistoryEvent,
+  type ModelLifecycleHistoryInput,
+} from "./models/lifecycle_history.ts";
+export {
   ADOPT_NOT_PERMITTED,
   type BehaviorLifecycleState,
   createLifecycleStatesDeps,

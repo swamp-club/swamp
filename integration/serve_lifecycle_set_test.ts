@@ -119,6 +119,7 @@ function key(repo: ServeRepo, gated: Gated) {
     repo: repo.repoContext.unifiedDataRepo,
     type: gated.type,
     modelId: gated.id,
+    behaviorName: gated.name,
   };
 }
 
