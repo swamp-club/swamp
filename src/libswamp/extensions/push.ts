@@ -24,6 +24,13 @@ import {
 } from "../../domain/extensions/extension_app_bundle.ts";
 import { readAppDependencies } from "../../domain/extensions/app_dependencies.ts";
 import {
+  decideMinSwampVersion,
+  type RequiredSwampVersion,
+  requiredSwampVersion,
+} from "../../domain/extensions/minimum_swamp_version.ts";
+import { LIFECYCLE_FIELD_RELEASES } from "../../domain/models/lifecycle.ts";
+import { readBundleLifecycleFields } from "./bundle_lifecycle_fields.ts";
+import {
   basename,
   dirname,
   extname,
@@ -338,7 +345,8 @@ export type LocalGate =
   | "fmt-lint"
   | "upgrade-chain"
   | "review"
-  | "archive-size";
+  | "archive-size"
+  | "lifecycle-min-swamp-version";
 
 export interface LocalGateFailure {
   gate: LocalGate;
@@ -391,6 +399,8 @@ export interface ExtensionPushPrepared {
    */
   gateFailures: LocalGateFailure[];
   excludedFromArchive: string[];
+  /** set when push filled in minSwampVersion from the lifecycle fields used */
+  minSwampVersionFilled?: RequiredSwampVersion;
   /**
    * held in memory for the push that follows and never written to disk:
    * entitlement is the registry's to decide, and a cached plan would make a
@@ -522,6 +532,15 @@ export interface ExtensionPushPrepareDeps {
     name: string,
     apiKey: string,
   ) => Promise<LatestVersionDetail | null>;
+  /** absent, LIFECYCLE_FIELD_RELEASES */
+  lifecycleFieldReleases?: Readonly<Record<string, string>>;
+  /**
+   * each model bundle's lifecycle fields, undefined for one that would not
+   * load; absent, no fields are read
+   */
+  lifecycleFieldsOf?: (
+    bundles: ReadonlyMap<string, string>,
+  ) => Promise<Map<string, readonly string[] | undefined>>;
 }
 
 export interface ExtensionPushMetadata {
@@ -801,6 +820,7 @@ export function createExtensionPushPrepareDeps(
       ),
     ensureDenoPath: () => denoRuntime.ensureDeno(),
     getDenoEnv: () => denoRuntime.getDenoEnv(),
+    lifecycleFieldsOf: (bundles) => readBundleLifecycleFields(bundles),
     findPublishedVersion: async (serverUrl, name, version, apiKey) => {
       const client = new ExtensionApiClient(serverUrl, identity, {
         fetch: fetcherFor(serverUrl),
@@ -1590,7 +1610,11 @@ export async function extensionPushPrepare(
   // may hold them, so collect mode rebuilds without them.
   let totalBundles: number;
   let archiveBytes: Uint8Array;
-  const archiveFromCache = usingCachedArchive && rejectedFiles.size === 0;
+  let minSwampVersionFilled: RequiredSwampVersion | undefined;
+  // a cached archive does not say whether push filled in its minimum, so one
+  // that could be filled is rebuilt
+  const archiveFromCache = usingCachedArchive && rejectedFiles.size === 0 &&
+    !mayFillMinSwampVersion(input, deps);
   if (archiveFromCache) {
     totalBundles = input.modelEntryPoints.length +
       input.vaultEntryPoints.length +
@@ -1604,9 +1628,11 @@ export async function extensionPushPrepare(
       denoPath || await deps.ensureDenoPath(),
       ctx,
       shippedImportsOf(specifiers),
+      failGate,
     );
     totalBundles = built.totalBundles;
     archiveBytes = built.archiveBytes;
+    minSwampVersionFilled = built.minSwampVersionFilled;
   }
   // Same compressed limit pull enforces, so consumers can download what is
   // pushed. The decompressed limit is enforced at install only.
@@ -1769,7 +1795,9 @@ export async function extensionPushPrepare(
     commentSites: findings.commentSites,
     archiveBytes,
     archiveIndex: runtimeIndex ? toStoredArchiveIndex(runtimeIndex) : undefined,
-    manifest: input.manifest,
+    manifest: minSwampVersionFilled === undefined
+      ? input.manifest
+      : { ...input.manifest, minSwampVersion: minSwampVersionFilled.version },
     contentMetadata,
     counts: {
       models: input.modelEntryPoints.length,
@@ -1788,6 +1816,7 @@ export async function extensionPushPrepare(
     collectiveEntitlement,
     gateFailures,
     excludedFromArchive: [...rejectedFiles].sort(),
+    ...(minSwampVersionFilled === undefined ? {} : { minSwampVersionFilled }),
   };
 }
 
@@ -3214,7 +3243,12 @@ async function bundleAndArchive(
   denoPath: string,
   ctx: LibSwampContext,
   shippedImports: ShippedImport[],
-): Promise<{ archiveBytes: Uint8Array; totalBundles: number }> {
+  failGate: (gate: LocalGate, error: SwampError) => void,
+): Promise<{
+  archiveBytes: Uint8Array;
+  totalBundles: number;
+  minSwampVersionFilled?: RequiredSwampVersion;
+}> {
   // under a Deno config the bundler reuses the graph's bare-import resolutions
   // to decide zod externalization.
   const base = pushProject(input);
@@ -3315,8 +3349,18 @@ async function bundleAndArchive(
   const totalBundles = bundles.size + vaultBundles.size +
     datastoreBundles.size + reportBundles.size + webhookBundles.size;
 
-  const archiveBytes = await createArchive(
+  const filled = await lifecycleMinSwampVersion(
     input,
+    bundles,
+    deps,
+    failGate,
+    ctx,
+  );
+  const archiveBytes = await createArchive(
+    filled === undefined ? input : {
+      ...input,
+      manifest: { ...input.manifest, minSwampVersion: filled.version },
+    },
     bundles,
     vaultBundles,
     datastoreBundles,
@@ -3326,7 +3370,84 @@ async function bundleAndArchive(
     ctx,
   );
 
-  return { archiveBytes, totalBundles };
+  return {
+    archiveBytes,
+    totalBundles,
+    ...(filled === undefined ? {} : { minSwampVersionFilled: filled }),
+  };
+}
+
+function lifecycleFieldReleasesOf(
+  deps: ExtensionPushPrepareDeps,
+): Readonly<Record<string, string>> {
+  return deps.lifecycleFieldReleases ?? LIFECYCLE_FIELD_RELEASES;
+}
+
+function mayFillMinSwampVersion(
+  input: ExtensionPushPrepareInput,
+  deps: ExtensionPushPrepareDeps,
+): boolean {
+  return deps.lifecycleFieldsOf !== undefined &&
+    input.manifest.minSwampVersion === undefined &&
+    Object.keys(lifecycleFieldReleasesOf(deps)).length > 0;
+}
+
+/**
+ * an older swamp drops lifecycle fields it does not know, so minSwampVersion
+ * must cover every field used; returns the version push filled in, if any
+ */
+async function lifecycleMinSwampVersion(
+  input: ExtensionPushPrepareInput,
+  bundles: ReadonlyMap<string, string>,
+  deps: ExtensionPushPrepareDeps,
+  failGate: (gate: LocalGate, error: SwampError) => void,
+  ctx: LibSwampContext,
+): Promise<RequiredSwampVersion | undefined> {
+  const releases = lifecycleFieldReleasesOf(deps);
+  if (
+    Object.keys(releases).length === 0 || bundles.size === 0 ||
+    deps.lifecycleFieldsOf === undefined
+  ) {
+    return undefined;
+  }
+  const used = new Set<string>();
+  for (const [entry, fields] of await deps.lifecycleFieldsOf(bundles)) {
+    if (fields !== undefined) {
+      for (const field of fields) used.add(field);
+      continue;
+    }
+    // a bundle without the word cannot declare or attach a lifecycle
+    if (!bundles.get(entry)?.includes("lifecycle")) continue;
+    failGate(
+      "lifecycle-min-swamp-version",
+      validationFailed(
+        `${entry} could not be loaded to read the lifecycle fields it uses, ` +
+          `so push cannot tell which swamp version it needs. Fix the error ` +
+          `that stops it loading and push again.`,
+      ),
+    );
+  }
+  const decision = decideMinSwampVersion(
+    input.manifest.minSwampVersion,
+    requiredSwampVersion(used, releases),
+  );
+  if (decision.kind === "too_low") {
+    failGate(
+      "lifecycle-min-swamp-version",
+      validationFailed(
+        `minSwampVersion ${decision.declared} is older than ` +
+          `${decision.required.version}, the release that added lifecycle ` +
+          `field ${decision.required.field}; an older swamp would ignore it. ` +
+          `Set minSwampVersion to ${decision.required.version} or newer, or ` +
+          `remove it and push sets it.`,
+      ),
+    );
+    return undefined;
+  }
+  if (decision.kind !== "filled") return undefined;
+  ctx.logger
+    .info`Set minSwampVersion to ${decision.required.version}, the release that added lifecycle field ${decision.required.field}`;
+  return decision.required;
 }
 
 async function bundleEntryPoints(

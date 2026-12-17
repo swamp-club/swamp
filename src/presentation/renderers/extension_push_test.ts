@@ -177,6 +177,28 @@ Deno.test("extensionPushRenderer: a non-SPDX license warning is a log warning an
   assertEquals(doc.warnings.license, [warning]);
 });
 
+Deno.test("extensionPushRenderer: a filled minSwampVersion is a log line and a minSwampVersionFilled key", async () => {
+  const filled = { version: "20261220.000000.0", field: "transition.limit" };
+  const log = await capture(() =>
+    createExtensionPushRenderer("log", PATHS).renderMinSwampVersionFilled(
+      filled,
+    )
+  );
+  assertEquals(
+    log.filter((l) =>
+      l.includes("20261220.000000.0") && l.includes("transition.limit")
+    ).length,
+    1,
+  );
+  const json = await capture(() => {
+    const renderer = createExtensionPushRenderer("json", PATHS);
+    renderer.renderResolved(resolved("default"));
+    renderer.renderMinSwampVersionFilled(filled);
+    renderer.renderDryRun({ ...dryRunBase });
+  });
+  assertEquals(JSON.parse(json[0]).minSwampVersionFilled, filled);
+});
+
 Deno.test("extensionPushRenderer: JSON success reports applied visibility", async () => {
   const logs: string[] = [];
   const original = console.log;

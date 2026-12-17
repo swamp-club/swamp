@@ -25,6 +25,7 @@ import {
   isUnrecordedIntent,
   type LifecycleDefinition,
   LifecycleDefinitionSchema,
+  lifecycleFieldsUsed,
   lifecycleGraph,
   type LifecycleRecord,
   LifecycleRecordSchema,
@@ -799,4 +800,43 @@ Deno.test("lifecycleView: each timer shows whether it is armed and when it is du
     [false, false],
   );
   assertEquals("timers" in lifecycleView(change(), rec, undefined, []), false);
+});
+
+Deno.test("lifecycleFieldsUsed: lists every key at each of the four levels, once", () => {
+  assertEquals(
+    lifecycleFieldsUsed({
+      states: ["a", "b"],
+      transitions: {
+        go: { from: ["a"], to: "b", limit: { times: 3 } },
+        stay: { from: "*" },
+      },
+      timers: [{ in: "a", after: "1h", run: "go" }],
+      triggers: [{ on: { schedule: "0 * * * *" }, run: "go", signal: {} }],
+    }),
+    [
+      "lifecycle.states",
+      "lifecycle.timers",
+      "lifecycle.transitions",
+      "lifecycle.triggers",
+      "timer.after",
+      "timer.in",
+      "timer.run",
+      "transition.from",
+      "transition.limit",
+      "transition.to",
+      "trigger.on",
+      "trigger.run",
+      "trigger.signal",
+    ],
+  );
+});
+
+Deno.test("lifecycleFieldsUsed: a lifecycle that is absent or not an object uses nothing", () => {
+  for (const raw of [undefined, null, "x", [], 3]) {
+    assertEquals(lifecycleFieldsUsed(raw), []);
+  }
+  assertEquals(
+    lifecycleFieldsUsed({ transitions: "x", timers: {}, triggers: [null, 1] }),
+    ["lifecycle.timers", "lifecycle.transitions", "lifecycle.triggers"],
+  );
 });
