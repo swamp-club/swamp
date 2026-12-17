@@ -30,6 +30,7 @@ import {
   stampFieldReleases,
 } from "../../domain/extensions/minimum_swamp_version.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
+import { isDevBuild } from "../../domain/update/update_service.ts";
 import { LIFECYCLE_FIELD_RELEASES } from "../../domain/models/lifecycle_field_releases.ts";
 import { readBundleLifecycleFields } from "./bundle_lifecycle_fields.ts";
 import {
@@ -3392,7 +3393,17 @@ function mayFillMinSwampVersion(
 ): boolean {
   return deps.lifecycleFieldsOf !== undefined &&
     input.manifest.minSwampVersion === undefined &&
-    Object.keys(lifecycleFieldReleasesOf(deps)).length > 0;
+    guardsMinSwampVersion(deps);
+}
+
+/** a dev build has no release to stamp, so it pushes as before the guard */
+function guardsMinSwampVersion(deps: ExtensionPushPrepareDeps): boolean {
+  return Object.keys(lifecycleFieldReleasesOf(deps)).length > 0 &&
+    !isDevBuild(runningSwampVersionOf(deps));
+}
+
+function runningSwampVersionOf(deps: ExtensionPushPrepareDeps): string {
+  return deps.runningSwampVersion ?? VERSION;
 }
 
 /**
@@ -3407,7 +3418,7 @@ async function lifecycleMinSwampVersion(
 ): Promise<RequiredSwampVersion | undefined> {
   const releases = lifecycleFieldReleasesOf(deps);
   if (
-    Object.keys(releases).length === 0 || bundles.size === 0 ||
+    !guardsMinSwampVersion(deps) || bundles.size === 0 ||
     deps.lifecycleFieldsOf === undefined
   ) {
     return undefined;
@@ -3429,25 +3440,10 @@ async function lifecycleMinSwampVersion(
       ),
     );
   }
-  const stamped = stampFieldReleases(
-    releases,
-    deps.runningSwampVersion ?? VERSION,
-  );
-  const unstampable = [...used].filter((f) => stamped.unstamped.includes(f));
-  if (unstampable.length > 0) {
-    failGate(
-      "lifecycle-min-swamp-version",
-      validationFailed(
-        `Lifecycle field ${unstampable.sort()[0]} is new in this swamp, but ` +
-          `this is a development build with no release version to set as ` +
-          `minSwampVersion. Push with a released swamp.`,
-      ),
-    );
-    return undefined;
-  }
+  const stamped = stampFieldReleases(releases, runningSwampVersionOf(deps));
   const decision = decideMinSwampVersion(
     input.manifest.minSwampVersion,
-    requiredSwampVersion(used, stamped.releases),
+    requiredSwampVersion(used, stamped),
   );
   if (decision.kind === "too_low") {
     failGate(

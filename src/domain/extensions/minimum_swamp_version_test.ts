@@ -136,23 +136,15 @@ Deno.test("decideMinSwampVersion: fills a missing minimum, refuses one too low, 
   });
 });
 
-Deno.test("stampFieldReleases: THIS_RELEASE becomes the running release without its sha, and a dev build leaves it unstamped", () => {
-  const releases = {
-    "transition.limit": THIS_RELEASE,
-    "trigger.signal": "20270201.000000.0",
-  };
+Deno.test("stampFieldReleases: THIS_RELEASE becomes the running release without its sha, and pinned releases stay", () => {
   assertEquals(
-    stampFieldReleases(releases, "20261218.101500.0-sha.abcdef12"),
+    stampFieldReleases({
+      "transition.limit": THIS_RELEASE,
+      "trigger.signal": "20270201.000000.0",
+    }, "20261218.101500.0-sha.abcdef12"),
     {
-      releases: {
-        "transition.limit": "20261218.101500.0",
-        "trigger.signal": "20270201.000000.0",
-      },
-      unstamped: [],
+      "transition.limit": "20261218.101500.0",
+      "trigger.signal": "20270201.000000.0",
     },
   );
-  assertEquals(stampFieldReleases(releases, "20260206.200442.0-sha."), {
-    releases: { "trigger.signal": "20270201.000000.0" },
-    unstamped: ["transition.limit"],
-  });
 });

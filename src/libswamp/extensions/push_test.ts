@@ -139,6 +139,8 @@ function makePrepareDeps(
     getDenoEnv: () => Deno.env.toObject(),
     findPublishedVersion: () => Promise.resolve(null),
     getLatestVersionDetail: () => Promise.resolve(null),
+    // a release build, so the minSwampVersion guard runs as it does for users
+    runningSwampVersion: "20261218.101500.0-sha.abcdef12",
     ...overrides,
   };
 }
@@ -4791,11 +4793,10 @@ Deno.test("extensionPushPrepare: a bundle that will not load is refused when its
 
 const RELEASE_BUILD = "20261218.101500.0-sha.abcdef12";
 
-Deno.test("extensionPushPrepare: a field marked THIS_RELEASE is stamped with the running release, refused on a dev build, and a lower declared minimum is too low", async () => {
+Deno.test("extensionPushPrepare: a field marked THIS_RELEASE is stamped with the running release, and a lower declared minimum is too low", async () => {
   for (
     const [declared, running, expect] of [
       [undefined, RELEASE_BUILD, "20261218.101500.0"],
-      [undefined, "20260206.200442.0-sha.", "refused"],
       ["20261211.120000.0", RELEASE_BUILD, "refused"],
       ["20261219.000000.0", RELEASE_BUILD, "20261219.000000.0"],
     ] as const
@@ -4819,13 +4820,12 @@ Deno.test("extensionPushPrepare: a field marked THIS_RELEASE is stamped with the
   }
 });
 
-Deno.test("extensionPushPrepare: with the real field table, a lifecycle that uses no marked field is pushed unchanged, even from a dev build", async () => {
+Deno.test("extensionPushPrepare: with the real field table, a lifecycle that uses no marked field is pushed unchanged", async () => {
   await withLifecycleModel(undefined, async (input) => {
     const calls: number[] = [];
     const result = await extensionPushPrepare(
       ctx,
       makePrepareDeps({
-        runningSwampVersion: "20260206.200442.0-sha.",
         lifecycleFieldsOf: fieldsReader(
           ["transition.from", "transition.to", "lifecycle.states"],
           calls,
@@ -4839,6 +4839,29 @@ Deno.test("extensionPushPrepare: with the real field table, a lifecycle that use
     assertEquals(result.minSwampVersionFilled, undefined);
     assertEquals(await archivedMinSwampVersion(result.archiveBytes), undefined);
   });
+});
+
+Deno.test("extensionPushPrepare: a dev build skips the guard, so a lifecycle using limit pushes with minSwampVersion as written", async () => {
+  for (const declared of [undefined, "20261211.120000.0"]) {
+    await withLifecycleModel(declared, async (input) => {
+      const calls: number[] = [];
+      const result = await extensionPushPrepare(
+        ctx,
+        makePrepareDeps({
+          runningSwampVersion: "20260206.200442.0-sha.",
+          lifecycleFieldsOf: fieldsReader(["transition.limit"], calls),
+        }),
+        input,
+      );
+      assertEquals(calls, []);
+      assertEquals(result.gateFailures, []);
+      assertEquals(result.manifest, input.manifest);
+      assertEquals(
+        await archivedMinSwampVersion(result.archiveBytes),
+        declared,
+      );
+    });
+  }
 });
 
 Deno.test("extensionPushPrepare: a cached archive is reused with an empty table, and rebuilt when push could fill in its minimum", async () => {

@@ -267,6 +267,7 @@ async function withQualityFixture(
 Deno.test("extensionQuality: a minSwampVersion too low for the lifecycle fields used is a gate failure, and a missing one is reported as filled", async () => {
   await withQualityFixture(CLEAN_MODEL_SOURCE, async (repoDir, cacheRoot) => {
     const pushPrepareOverrides = {
+      runningSwampVersion: "20261218.101500.0-sha.abcdef12",
       lifecycleFieldReleases: { "transition.limit": "20261220.000000.0" },
       lifecycleFieldsOf: (bundles: ReadonlyMap<string, string>) =>
         Promise.resolve(

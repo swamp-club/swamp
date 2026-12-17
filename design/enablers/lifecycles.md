@@ -474,8 +474,8 @@ lifecycle: {
   after slice 0 to the release that added it. A field whose release is not
   pinned yet maps to `THIS_RELEASE`, which push replaces with the running
   binary's release: never older than the field, possibly newer until a later
-  change pins it. A development build has no release to stamp, so it refuses to
-  push a lifecycle that uses such a field. Push loads
+  change pins it. A development build has no release to stamp, so it skips the
+  check entirely and pushes `minSwampVersion` as written. Push loads
   each model bundle in the isolated bundle prober, as the loader does, and
   reads the fields its own or attached lifecycle uses. A missing
   `minSwampVersion` is filled in, in the archive manifest and the registry

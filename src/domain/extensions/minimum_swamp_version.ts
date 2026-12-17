@@ -104,26 +104,15 @@ export function decideMinSwampVersion(
     : { kind: "unchanged" };
 }
 
-/**
- * THIS_RELEASE becomes the running binary's release; a dev build has none, so
- * its fields are left out and listed as unstamped
- */
+/** THIS_RELEASE becomes the running release; call only for a released binary */
 export function stampFieldReleases(
   releases: Readonly<Record<string, string>>,
   runningSwampVersion: string,
-): { releases: Record<string, string>; unstamped: string[] } {
-  const stamped: Record<string, string> = {};
-  const unstamped: string[] = [];
-  const dev = isDevBuild(runningSwampVersion);
+): Record<string, string> {
   const release = runningSwampVersion.split("-sha.")[0];
-  for (const [field, version] of Object.entries(releases)) {
-    if (version !== THIS_RELEASE) {
-      stamped[field] = version;
-    } else if (dev) {
-      unstamped.push(field);
-    } else {
-      stamped[field] = release;
-    }
-  }
-  return { releases: stamped, unstamped };
+  return Object.fromEntries(
+    Object.entries(releases).map((
+      [field, version],
+    ) => [field, version === THIS_RELEASE ? release : version]),
+  );
 }

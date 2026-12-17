@@ -90,9 +90,9 @@ An older swamp drops lifecycle fields it does not know, such as a transition's
 loads each behavior and checks the lifecycle fields it uses: with no
 `minSwampVersion` it sets one and says so (`extension quality` reports the
 version push would set), and one older than a field needs is refused naming the
-field. Leave it out unless you need an older minimum yourself. Pushing such an
-extension from a development build of swamp is refused, since there is no
-release version to set.
+field. Leave it out unless you need an older minimum yourself. A development
+build of swamp has no release version to set, so it skips this check and pushes
+`minSwampVersion` as written.
 
 ### License
 

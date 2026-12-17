@@ -932,7 +932,7 @@ These were open and are now settled. Each is reflected in the slices above.
 | L2 | One pull request or two | One |
 | L2 | `resetOn` contains `to` | Refused as `limit_reset_is_to` |
 | L2 | `resetOn` names an unknown state | Refused as `limit_reset_unknown` |
-| L2 | The release recorded for `transition.limit` | `THIS_RELEASE`, a marker push replaces with the running binary's release (never too low); a follow-up pins L2's exact release once it is out. A dev build refuses to push a lifecycle that uses it |
+| L2 | The release recorded for `transition.limit` | `THIS_RELEASE`, a marker push replaces with the running binary's release (never too low); a follow-up pins L2's exact release once it is out. A dev build skips the check and pushes `minSwampVersion` as written |
 | L2 | `lifecycle set` resets counts | Yes, with no option to keep them |
 | L2 | Limit used up | Redirect to `then`, rather than refuse the run |
 | L2, L3 | A redirected run and `requires` | The redirected run skips the condition, so `then` is always reachable |
