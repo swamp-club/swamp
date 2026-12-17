@@ -20,7 +20,6 @@
 export type HostStartedBy = "detached" | "daemon" | "foreground";
 export type HostState = "starting" | "listening" | "stopping" | "stopped";
 
-/** What the Host view shows of a `host.get` reply. */
 export type HostRecordView =
   | {
     readonly kind: "found";
@@ -63,7 +62,7 @@ function oneOf<T extends string>(
   return allowed.find((entry) => entry === value);
 }
 
-/** null for a reply that is none of found, absent or unreadable */
+/** null for a malformed or unknown reply */
 export function hostRecordFrom(reply: unknown): HostRecordView | null {
   if (typeof reply !== "object" || reply === null) return null;
   const record = reply as Record<string, unknown>;
@@ -96,7 +95,6 @@ export function hostRecordFrom(reply: unknown): HostRecordView | null {
   };
 }
 
-/** the record a `host.get` reply's payload carries under data */
 export function hostRecordOfPayload(payload: unknown): HostRecordView | null {
   if (typeof payload !== "object" || payload === null) return null;
   return hostRecordFrom((payload as Record<string, unknown>).data);
