@@ -26,6 +26,7 @@ import {
   parseActivityPage,
   readConsoleActivity,
   WORKSPACE_ACTIVITY_ACTIONS,
+  WORKSPACE_LIFECYCLE_ACTIONS,
 } from "./host_console_activity.ts";
 import type { AuditEvent } from "./useAuditStream.ts";
 
@@ -93,6 +94,18 @@ Deno.test("ACTIVITY_ACTIONS: the changing workspace requests and how sign-ins en
   ]);
   for (const read of ["workspace.list", "workspace.get", "auth.token.used"]) {
     assertEquals(ACTIVITY_ACTIONS.includes(read), false, read);
+  }
+});
+
+Deno.test("WORKSPACE_LIFECYCLE_ACTIONS: the four requests that change a workspace, all of them in the activity", () => {
+  assertEquals(WORKSPACE_LIFECYCLE_ACTIONS, [
+    "workspace.create",
+    "workspace.suspend",
+    "workspace.resume",
+    "workspace.delete",
+  ]);
+  for (const action of WORKSPACE_LIFECYCLE_ACTIONS) {
+    assertEquals(ACTIVITY_ACTIONS.includes(action), true, action);
   }
 });
 

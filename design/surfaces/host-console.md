@@ -1,7 +1,7 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-18 @ 0525ea929
+last-verified: 2026-12-18 @ 0681e1eed
 ---
 
 # Host console
@@ -126,6 +126,26 @@ its view, so the sidebar never links to one that is not built:
    uptime counts on from the reply while the tab is in view; the Workspaces
    strip reads the same record. A caller refused the health stream still sees
    the record.
+
+   Between the root and the commands, **Recent lifecycle requests** lists the 5 newest
+   `workspace.create`, `suspend`, `resume` and `delete` requests on the root
+   in the last 24 hours, read with `audit.query` and `newest`: when, the
+   request, the workspace and the result, with an **All activity** link to the
+   Activity view. Sign-ins are left out, as they change no workspace. The
+   table is shown only when `consoleViews.activity` allows Activity, and it
+   is read with `host.get`, never polled. A refused request's own event says
+   only that it failed; the reason is on the access denial the same request
+   wrote just before it, so for failed rows a second `audit.query` reads the
+   denials in their span and joins them by request id and principal
+   (`readRecentRequests` in
+   `packages/dashboard/src/client/host_recent_requests.ts`). The reason is
+   fixed text chosen by the denial's code, never a string from the log; a
+   root that HMACs its audit fields stores the code as a hash, so there a
+   refused row shows Refused with no reason. A
+   failure with no denial, such as a name already taken, shows Failed, since
+   the audit log keeps no reason for it; one whose denials the read could not
+   cover shows Not completed. A terminal's `swamp serve` starts its workspace
+   without a request, so that start is not listed.
 
 Whether Activity and Access are listed comes from the root: a console root's
 `workspace.list` sends `consoleViews`, whose `activity` is the `admin` on

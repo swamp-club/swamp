@@ -22,6 +22,16 @@
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import type { AuthMode } from "../../client/connection.ts";
 import {
+  type ConsoleView,
+  consoleViewPath,
+} from "../../client/console_route.ts";
+import {
+  readRecentRequests,
+  type RecentRequest,
+  type RecentRequestResult,
+  type RecentRequests,
+} from "../../client/host_recent_requests.ts";
+import {
   hostRecordOfPayload,
   type HostRecordView,
   type HostStartedBy,
@@ -37,8 +47,14 @@ import {
   visibleIntervalMs,
 } from "../../client/run_activity.ts";
 import { useHealthStream } from "../../client/useHealthStream.ts";
-import { formatDuration, formatShortDateTime } from "../../lib/format.ts";
+import {
+  formatAbsoluteTime,
+  formatDuration,
+  formatShortDateTime,
+} from "../../lib/format.ts";
+import { isPlainLeftClick } from "../../routes.ts";
 import type { CopyFn } from "../AuditStates.tsx";
+import { activityReadOfError } from "./ActivityView.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 
 export type { HostRead };
@@ -53,6 +69,19 @@ export type RootHealth =
     readonly uptimeMs: number;
     readonly receivedAt: number;
   };
+
+/** the root's recent lifecycle requests; null when the caller is not allowed Activity, which hides them */
+export type RecentRead =
+  | null
+  | { readonly kind: "loading" }
+  | { readonly kind: "denied" }
+  | { readonly kind: "failed"; readonly message: string }
+  | { readonly kind: "read"; readonly recent: RecentRequests };
+
+type Request = (
+  type: string,
+  payload?: Record<string, unknown>,
+) => Promise<unknown>;
 
 interface HostCommand {
   readonly command: string;
@@ -227,17 +256,151 @@ function RootFacts(
   );
 }
 
+function ResultCell({ result }: { result: RecentRequestResult }) {
+  switch (result.kind) {
+    case "allowed":
+      return <>Allowed</>;
+    case "refused":
+      return (
+        <span className="host-console-state">
+          <span className="host-console-deny">Refused</span>
+          {result.reason !== null && (
+            <span className="host-console-reason">{result.reason}</span>
+          )}
+        </span>
+      );
+    case "failed":
+      return (
+        <span className="host-console-state">
+          <span className="host-console-deny">Failed</span>
+          <span className="host-console-reason">
+            The audit log keeps no reason
+          </span>
+        </span>
+      );
+    case "not_completed":
+      return <span className="host-console-deny">Not completed</span>;
+  }
+}
+
+function RequestRow({ row }: { row: RecentRequest }) {
+  // every string from the audit log is text here: a workspace is never a link
+  return (
+    <tr>
+      <td title={formatAbsoluteTime(row.timestamp)}>
+        {formatShortDateTime(row.timestamp)}
+      </td>
+      <td className="mono">{row.request}</td>
+      <td className="mono">{row.workspace}</td>
+      <td>
+        <ResultCell result={row.result} />
+      </td>
+    </tr>
+  );
+}
+
+function RecentRequestsBody({ recent }: { recent: Exclude<RecentRead, null> }) {
+  if (recent.kind === "loading") {
+    return <div className="loading">Loading</div>;
+  }
+  if (recent.kind === "denied") {
+    return (
+      <p className="host-console-gone">
+        Your grants do not allow reading the root's audit log.
+      </p>
+    );
+  }
+  if (recent.kind === "failed") {
+    return (
+      <p className="host-console-gone">
+        The recent requests could not be read just now: {recent.message}
+      </p>
+    );
+  }
+  if (recent.recent.requests.length === 0) {
+    return (
+      <p className="host-console-gone">
+        No workspace requests in the last 24 hours.
+      </p>
+    );
+  }
+  return (
+    <div className="table-wrap">
+      <table className="data-table host-console-table">
+        <thead>
+          <tr>
+            <th>When</th>
+            <th>Request</th>
+            <th>Workspace</th>
+            <th>Result</th>
+          </tr>
+        </thead>
+        <tbody>
+          {recent.recent.requests.map((row) => (
+            <RequestRow key={row.id} row={row} />
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function RecentRequestsPanel(
+  { recent, onNavigate }: {
+    recent: Exclude<RecentRead, null>;
+    onNavigate: (view: ConsoleView) => void;
+  },
+) {
+  return (
+    <section
+      className="panel host-console-host"
+      aria-label="Recent lifecycle requests"
+    >
+      <div className="panel-header">
+        <div className="panel-title">Recent lifecycle requests</div>
+        <a
+          href={consoleViewPath("activity")}
+          className="btn-sm"
+          onClick={(e) => {
+            if (!isPlainLeftClick(e)) return;
+            e.preventDefault();
+            onNavigate("activity");
+          }}
+        >
+          All activity
+        </a>
+      </div>
+      <p className="host-console-note">
+        A terminal's swamp serve starts its workspace without a request to the
+        root, so that start is not listed.
+      </p>
+      <RecentRequestsBody recent={recent} />
+    </section>
+  );
+}
+
 export function HostView(
-  { read, health, serverVersion, authMode, copy, onRefresh, now = Date.now() }:
-    {
-      read: HostRead;
-      health: RootHealth;
-      serverVersion: ServerVersion | null;
-      authMode: AuthMode | null;
-      copy: CopyFn;
-      onRefresh: () => void;
-      now?: number;
-    },
+  {
+    read,
+    health,
+    serverVersion,
+    authMode,
+    copy,
+    onRefresh,
+    recent = null,
+    onNavigate = () => {},
+    now = Date.now(),
+  }: {
+    read: HostRead;
+    health: RootHealth;
+    serverVersion: ServerVersion | null;
+    authMode: AuthMode | null;
+    copy: CopyFn;
+    onRefresh: () => void;
+    recent?: RecentRead;
+    onNavigate?: (view: ConsoleView) => void;
+    now?: number;
+  },
 ) {
   const startedBy = read.kind === "read" && read.record?.kind === "found"
     ? read.record.startedBy
@@ -271,6 +434,9 @@ export function HostView(
           authMode={authMode}
         />
       </section>
+      {recent !== null && (
+        <RecentRequestsPanel recent={recent} onNavigate={onNavigate} />
+      )}
       <section className="panel host-console-host" aria-label="Commands">
         <div className="panel-header">
           <div className="panel-title">Manage the host</div>
@@ -294,13 +460,50 @@ export function HostView(
   );
 }
 
-/** reads host.get when it opens and on Refresh; it does not poll */
+/** null until Activity is known, so a caller not allowed it never sends a refused audit.query */
+function useRecentRequests(
+  request: Request,
+  activity: boolean | null,
+  generation: number,
+): RecentRead {
+  const [recent, setRecent] = useState<RecentRead>(null);
+  useEffect(() => {
+    if (activity !== true) {
+      setRecent(null);
+      return;
+    }
+    let current = true;
+    setRecent({ kind: "loading" });
+    readRecentRequests(request, Date.now()).then(
+      (read) => {
+        if (current) setRecent({ kind: "read", recent: read });
+      },
+      (error) => {
+        if (!current) return;
+        const failed = activityReadOfError(error);
+        setRecent(
+          failed.kind === "failed"
+            ? { kind: "failed", message: failed.message }
+            : { kind: "denied" },
+        );
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [request, activity, generation]);
+  return recent;
+}
+
+/** reads host.get, and the recent requests when Activity is allowed, when it opens and on Refresh; it does not poll */
 export function HostPage(
-  { request, serverVersion, authMode, copy }: {
-    request: (type: string) => Promise<unknown>;
+  { request, serverVersion, authMode, copy, activity, onNavigate }: {
+    request: Request;
     serverVersion: ServerVersion | null;
     authMode: AuthMode | null;
     copy: CopyFn;
+    activity: boolean | null;
+    onNavigate: (view: ConsoleView) => void;
   },
 ) {
   const [read, setRead] = useState<HostRead>({ kind: "loading" });
@@ -340,6 +543,7 @@ export function HostPage(
   const healthReceivedAt = arrival.snapshot === stream.health
     ? arrival.at
     : Date.now();
+  const recent = useRecentRequests(request, activity, generation);
   const health: RootHealth = stream.denied
     ? { kind: "denied" }
     : stream.health === null
@@ -359,6 +563,8 @@ export function HostPage(
       copy={copy}
       onRefresh={onRefresh}
       now={now}
+      recent={recent}
+      onNavigate={onNavigate}
     />
   );
 }

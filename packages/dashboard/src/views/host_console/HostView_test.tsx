@@ -22,6 +22,7 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HostRecordView } from "../../client/host_record.ts";
+import type { RecentRequest } from "../../client/host_recent_requests.ts";
 import { instanceStartedAt } from "../../client/server_version.ts";
 import { formatShortDateTime } from "../../lib/format.ts";
 import {
@@ -29,6 +30,7 @@ import {
   type HostRead,
   hostUptimeAt,
   HostView,
+  type RecentRead,
 } from "./HostView.tsx";
 
 const copy = () => Promise.resolve(true);
@@ -244,4 +246,92 @@ Deno.test("HostView: a caller refused the health stream still sees the host", ()
   const shown = text(render({ health: { kind: "denied" } }));
   assertStringIncludes(shown, "Not available to you");
   assertStringIncludes(shown, "https://host.example");
+});
+
+function row(
+  n: number,
+  result: RecentRequest["result"],
+  workspace = "web",
+): RecentRequest {
+  return {
+    id: `e${n}`,
+    timestamp: new Date(NOW - n * 60_000).toISOString(),
+    request: "workspace.suspend",
+    workspace,
+    result,
+  };
+}
+
+const recentOf = (requests: RecentRequest[]): RecentRead => ({
+  kind: "read",
+  recent: { requests, since: new Date(NOW - 86_400_000).toISOString() },
+});
+
+Deno.test("HostView: no recent requests panel for a caller not allowed Activity", () => {
+  const html = render({ recent: null });
+  assertEquals(html.includes("Recent lifecycle requests"), false);
+  assertEquals(html.includes("All activity"), false);
+});
+
+Deno.test("HostView: lists the recent requests with their result, and links to all activity", () => {
+  const html = render({
+    recent: recentOf([
+      row(1, { kind: "allowed" }),
+      row(2, { kind: "refused", reason: "Needs admin on this workspace" }),
+      row(3, { kind: "refused", reason: null }),
+      row(4, { kind: "failed" }),
+      row(5, { kind: "not_completed" }),
+    ]),
+  });
+  const shown = text(html);
+  for (
+    const part of [
+      "Recent lifecycle requests",
+      "workspace.suspend",
+      "Allowed",
+      "Refused",
+      "Needs admin on this workspace",
+      "Failed",
+      "The audit log keeps no reason",
+      "Not completed",
+      "is not listed",
+    ]
+  ) {
+    assertStringIncludes(shown, part);
+  }
+  assertEquals(
+    (html.match(/<tbody>.*<\/tbody>/s)?.[0].match(/<tr>/g) ?? []).length,
+    5,
+  );
+  assertStringIncludes(html, 'href="/dashboard/activity"');
+  assertStringIncludes(shown, "All activity");
+});
+
+Deno.test("HostView: a workspace name from the audit log is text, never a link", () => {
+  const hostile = "<a href=x>javascript:alert(1)";
+  const html = render({
+    recent: recentOf([row(1, { kind: "allowed" }, hostile)]),
+  });
+  assertEquals(html.includes(hostile), false);
+  assertStringIncludes(html, "&lt;a href=x&gt;javascript:alert(1)");
+  assertEquals((html.match(/<a[\s>]/g) ?? []).length, 1);
+});
+
+Deno.test("HostView: the recent requests say when they are loading, refused, unreadable or empty", () => {
+  assertStringIncludes(
+    render({ recent: { kind: "loading" } }),
+    "Loading",
+  );
+  assertStringIncludes(
+    text(render({ recent: { kind: "denied" } })),
+    "do not allow reading the root",
+  );
+  assertStringIncludes(
+    text(render({ recent: { kind: "failed", message: "timed out" } })),
+    "could not be read just now: timed out",
+  );
+  assertStringIncludes(
+    text(render({ recent: recentOf([]) })),
+    "No workspace requests in the last 24 hours",
+  );
 });
