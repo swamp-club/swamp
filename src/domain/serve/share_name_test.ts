@@ -21,12 +21,14 @@ import { assertEquals, assertThrows } from "@std/assert";
 import {
   MAX_SHARE_NAME_LENGTH,
   shareDataNameFor,
-  shareDataNameProblem,
   ShareDigest,
   ShareName,
   ShareNameError,
-  shareSlugProblem,
 } from "./share_name.ts";
+import {
+  shareDataNameProblem,
+  shareSlugProblem,
+} from "../extensions/manifest_share.ts";
 import { InstanceId } from "./instance_id.ts";
 
 Deno.test("ShareName.parse: splits the extension from the share at the last slash", () => {

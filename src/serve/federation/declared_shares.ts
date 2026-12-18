@@ -19,8 +19,8 @@
 
 import { loadInstalledExtensionManifest } from "../../domain/extensions/installed_extension_lookup.ts";
 import { isControlPlaneModelType } from "../../domain/models/control_plane_types.ts";
+import { DEFAULT_SHARE_MAX_BYTES } from "../../domain/extensions/manifest_share.ts";
 import {
-  DEFAULT_SHARE_MAX_BYTES,
   type ShareDeclaration,
   ShareName,
 } from "../../domain/serve/share_name.ts";

@@ -32,7 +32,7 @@ import {
   SHARE_MAX_BYTES_CEILING,
   shareDataNameProblem,
   shareSlugProblem,
-} from "../serve/share_name.ts";
+} from "./manifest_share.ts";
 
 const logger = getLogger(["swamp", "extensions", "manifest"]);
 
