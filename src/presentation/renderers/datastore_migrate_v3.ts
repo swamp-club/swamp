@@ -114,7 +114,6 @@ function logGrantWarnings(
   }
 }
 
-/** what a filesystem revert leaves in v3, so nothing is dropped unseen */
 function logLeftInV3(
   logger: ReturnType<typeof getSwampLogger>,
   left: MigrateV3LeftInV3,

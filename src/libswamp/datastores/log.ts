@@ -38,7 +38,7 @@ export interface DatastoreLogData {
   readonly headCursor: number;
   readonly compactedThrough: number;
   readonly entries: readonly CommitLogEntry[];
-  /** pass as --since for the next page; absent when the page reached the head */
+  /** pass as --since for the next page; absent on the last page and without --since */
   readonly nextCursor?: number;
 }
 

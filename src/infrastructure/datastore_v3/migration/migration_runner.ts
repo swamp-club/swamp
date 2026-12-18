@@ -409,7 +409,6 @@ export interface LeftInV3Summary {
   readonly folded: number;
   readonly controlPlaneKeys: number;
   readonly controlPlaneUnchecked?: true;
-  /** the first of each */
   readonly firstCommits: readonly CommitLogEntry[];
   readonly firstControlPlaneKeys: readonly string[];
 }
@@ -435,7 +434,7 @@ async function changedControlPlaneKeys(
   return keys;
 }
 
-/** streamed, since a busy v3 can hold a day of commits after the switch */
+/** streamed: a busy v3 can hold many commits after the switch */
 async function writeLeftInV3(
   repoDir: string,
   run: MigrationRunRecord,
