@@ -559,3 +559,24 @@ Deno.test("createStatusWriter: a retry file that cannot be written still lets th
     assertEquals(await retryAtRead(dir), null);
   });
 });
+
+Deno.test("createStatusWriter: writes in the same millisecond carry strictly later times", async () => {
+  const times: string[] = [];
+  const writer = createStatusWriter({
+    workspacesDir: "/unused",
+    now: () => NOW,
+    write: (_name, status) => {
+      times.push(status.updatedAt);
+      return Promise.resolve();
+    },
+  });
+  for (const observed of ["backoff", "starting", "backoff"] as const) {
+    writer.report(status({ observed, retryAt: RETRY_AT_MS }));
+    await writer.drain();
+  }
+  assertEquals(times, [
+    NOW.toISOString(),
+    new Date(NOW.getTime() + 1).toISOString(),
+    new Date(NOW.getTime() + 2).toISOString(),
+  ]);
+});

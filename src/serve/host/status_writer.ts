@@ -66,6 +66,8 @@ export interface StatusWriter {
 
 interface Slot {
   latest: ServeStatus | null;
+  /** epoch ms of the last updatedAt handed out */
+  lastWrittenAt: number;
   problem: string | null;
   forgotten: boolean;
   dirty: boolean;
@@ -92,7 +94,7 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
         } catch (error) {
           // a hint: one never written reads as null, and must not hold back the status
           logger.warn(
-            "Writing when the host tries workspace {name} again failed: {error}",
+            "Writing the retry time of workspace {name} failed: {error}",
             { name, error },
           );
         }
@@ -111,6 +113,7 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
     if (slot === undefined) {
       slot = {
         latest: null,
+        lastWrittenAt: Number.NEGATIVE_INFINITY,
         problem: null,
         forgotten: false,
         dirty: false,
@@ -139,13 +142,17 @@ export function createStatusWriter(options: StatusWriterOptions): StatusWriter {
   const contentOf = (
     slot: Slot,
     status: ServeStatus,
-  ): HostedWorkspaceStatus => ({
-    state: shuttingDown ? "stopped" : status.observed,
-    wanted: hostedWantedOf(status.wanted),
-    restarts: status.restarts,
-    reason: shuttingDown ? slot.problem : reasonOf(slot.problem, status),
-    updatedAt: now().toISOString(),
-  });
+  ): HostedWorkspaceStatus => {
+    // strictly later each write, so a retry file left by an earlier write can never pair with this one
+    slot.lastWrittenAt = Math.max(now().getTime(), slot.lastWrittenAt + 1);
+    return {
+      state: shuttingDown ? "stopped" : status.observed,
+      wanted: hostedWantedOf(status.wanted),
+      restarts: status.restarts,
+      reason: shuttingDown ? slot.problem : reasonOf(slot.problem, status),
+      updatedAt: new Date(slot.lastWrittenAt).toISOString(),
+    };
+  };
 
   const retryAtOf = (status: ServeStatus): string | null =>
     shuttingDown || status.observed !== "backoff" || status.retryAt === null

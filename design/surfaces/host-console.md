@@ -349,8 +349,9 @@ All are small and additive. None of them touch an ungated host.
    (`retryAt` in `src/domain/serve/managed_serve.ts`); a gated host writes it
    to `<name>.retry.yaml` beside the status file while in backoff, with the
    `updatedAt` of the status write it belongs to. The root reads it only for a
-   status in backoff with the same `updatedAt`, so a file left from an earlier
-   backoff reads as null, and any file it cannot read, a link or one over
+   status in backoff with the same `updatedAt`, and the host gives each status
+   write of a workspace a later `updatedAt` than its last, so a file left from
+   an earlier backoff reads as null, and any file it cannot read, a link or one over
    1 KiB included, also reads as null (`readHostedWorkspaceRetryAt` in
    `src/infrastructure/persistence/hosted_workspace_status_file.ts`). A retry
    file the host cannot write or remove is logged or left, and never holds
