@@ -73,10 +73,20 @@ const systemClock: SchedulerClock = {
 // distant slot under the setTimeout limit
 const MAX_TIMER_MS = 30_000;
 
+interface Arm {
+  readonly slot: Date;
+  readonly offset: number;
+  /** taken over from a replaced entry, so its release may be long past the slot */
+  readonly carried?: true;
+}
+
 interface Entry {
   readonly cron: Cron;
   readonly jitterMs: number;
   cancel?: () => void;
+  armed?: Arm;
+  /** a held slot taken over from the entry this one replaced */
+  carried?: Arm;
 }
 
 export class WorkflowScheduler {
@@ -98,6 +108,8 @@ export class WorkflowScheduler {
     timezone?: string,
     jitterSeconds?: number,
   ): void {
+    const previous = this.entries.get(workflowId);
+    const held = previous !== undefined ? this.heldSlot(previous) : undefined;
     this.unregister(workflowId);
     const zone = timezone ?? this.timezone;
 
@@ -110,6 +122,19 @@ export class WorkflowScheduler {
       ),
       jitterMs: (jitterSeconds ?? 0) * 1000,
     };
+    // a reload of the same schedule keeps a slot jitter is holding, or the
+    // re-arm would skip to the next slot and the held fire would never run
+    if (
+      held !== undefined &&
+      previous!.cron.getPattern() === entry.cron.getPattern() &&
+      previous!.cron.options.timezone === entry.cron.options.timezone
+    ) {
+      entry.carried = {
+        slot: held.slot,
+        offset: Math.min(held.offset, Math.max(entry.jitterMs - 1, 0)),
+        carried: true,
+      };
+    }
     this.entries.set(workflowId, entry);
     if (this.onFire) this.armDetached(workflowId, entry);
   }
@@ -146,7 +171,7 @@ export class WorkflowScheduler {
         workflowId,
         cronExpression: entry.cron.getPattern()!,
         ...(timezone ? { timezone } : {}),
-        nextRun: nextSlotAfter(entry.cron, now),
+        nextRun: this.heldSlot(entry)?.slot ?? nextSlotAfter(entry.cron, now),
       });
     }
     return result;
@@ -163,9 +188,18 @@ export class WorkflowScheduler {
 
   private arm(workflowId: WorkflowId, entry: Entry, from: Date): void {
     this.disarm(entry);
+    const carried = entry.carried;
+    entry.carried = undefined;
+    if (carried !== undefined) {
+      this.wait(workflowId, entry, carried);
+      return;
+    }
     const slot = nextSlotAfter(entry.cron, from);
     if (slot) {
-      this.wait(workflowId, entry, slot, this.drawOffset(entry, slot));
+      this.wait(workflowId, entry, {
+        slot,
+        offset: this.drawOffset(entry, slot),
+      });
     }
   }
 
@@ -178,42 +212,37 @@ export class WorkflowScheduler {
     return jitterOffsetMs(Math.min(entry.jitterMs, gap), this.random);
   }
 
-  private wait(
-    workflowId: WorkflowId,
-    entry: Entry,
-    slot: Date,
-    offset: number,
-  ): void {
+  private wait(workflowId: WorkflowId, entry: Entry, arm: Arm): void {
+    entry.armed = arm;
     const delay = Math.min(
-      Math.max(slot.getTime() + offset - this.clock.now(), 0),
+      Math.max(arm.slot.getTime() + arm.offset - this.clock.now(), 0),
       MAX_TIMER_MS,
     );
     entry.cancel = this.clock.setTimer(
-      () => this.wake(workflowId, entry, slot, offset),
+      () => this.wake(workflowId, entry, arm),
       delay,
     );
   }
 
-  private wake(
-    workflowId: WorkflowId,
-    entry: Entry,
-    slot: Date,
-    offset: number,
-  ): void {
+  private wake(workflowId: WorkflowId, entry: Entry, arm: Arm): void {
     entry.cancel = undefined;
     if (this.entries.get(workflowId) !== entry || !this.onFire) return;
     const now = new Date(this.clock.now());
-    if (now.getTime() < slot.getTime() + offset) {
-      this.wait(workflowId, entry, slot, offset);
+    if (now.getTime() < arm.slot.getTime() + arm.offset) {
+      this.wait(workflowId, entry, arm);
       return;
     }
+    // a held fire's slot is already known, and its release can be further past
+    // it than canonicalFireTime looks back
+    const held = arm.offset > 0 || arm.carried === true;
+    const fireTime = held ? arm.slot : canonicalFireTime(entry.cron, now);
     // armed before the callback, which may unregister or replace this entry
     this.arm(workflowId, entry, now);
     try {
       const result = this.onFire(
         workflowId,
-        canonicalFireTime(entry.cron, new Date(now.getTime() - offset)),
-        offset,
+        fireTime,
+        held ? now.getTime() - arm.slot.getTime() : 0,
       );
       if (result instanceof Promise) {
         result.catch(() => {});
@@ -221,6 +250,16 @@ export class WorkflowScheduler {
     } catch {
       // a failing callback must not stop the schedule or escape the timer
     }
+  }
+
+  /** the slot whose time has come while jitter still holds its fire */
+  private heldSlot(entry: Entry): Arm | undefined {
+    if (entry.carried !== undefined) return entry.carried;
+    const armed = entry.armed;
+    return armed !== undefined && entry.cancel !== undefined &&
+        armed.slot.getTime() <= this.clock.now()
+      ? armed
+      : undefined;
   }
 
   private disarm(entry: Entry): void {

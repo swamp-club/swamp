@@ -6499,8 +6499,8 @@ export class WorkflowExecutionService {
     >();
     const jitterMs = (policy.jitter ?? 0) * 1000;
     // each lane's offset counts from its batch's start, so a lane that waited
-    // for a concurrency slot past its offset starts at once
-    const batchStart = { at: this.laneJitter.timer.now() };
+    // for a concurrency slot past its offset starts at once; set as lanes start
+    const batchStart = { at: 0 };
     const failedBeforeStart: string[] = [];
     for (const worker of lanes) {
       const stepOf = (authored: string) => laneStepName(authored, worker);
@@ -6573,6 +6573,7 @@ export class WorkflowExecutionService {
     let held: string[] = [];
     let attemptFailed: number | undefined;
     if (!rollout) {
+      batchStart.at = this.laneJitter.timer.now();
       for await (
         const event of mergeWithConcurrency(
           [...laneStreams.values()].map((stream) => stream()),

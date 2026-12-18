@@ -591,3 +591,77 @@ Deno.test("WorkflowScheduler: unregistering a schedule while its fire is held by
 
   assertEquals(fires, []);
 });
+
+Deno.test("WorkflowScheduler: re-registering the same schedule while jitter holds a slot keeps that slot, which fires once", () => {
+  const { clock, scheduler, fires, record } = jitteredScheduler(
+    "2026-12-18T01:30:00Z",
+    () => 0.5,
+  );
+  scheduler.register(TEST_ID_1, "0 2 * * *", undefined, 3600);
+  scheduler.start(record);
+
+  clock.advanceTo(new Date("2026-12-18T02:15:00Z"));
+  assertEquals(fires, []);
+  scheduler.register(TEST_ID_1, "0 2 * * *", undefined, 3600);
+  clock.advanceTo(new Date("2026-12-18T02:45:00Z"));
+  scheduler.stop();
+
+  assertEquals(fires, [{
+    at: "2026-12-18T02:30:00.000Z",
+    fireTime: "2026-12-18T02:00:00.000Z",
+    jitterMs: 1_800_000,
+  }]);
+});
+
+Deno.test("WorkflowScheduler: a reload that lowers the jitter releases a held slot within the new window", () => {
+  const { clock, scheduler, fires, record } = jitteredScheduler(
+    "2026-12-18T01:30:00Z",
+    () => 0.5,
+  );
+  scheduler.register(TEST_ID_1, "0 2 * * *", undefined, 3600);
+  scheduler.start(record);
+
+  clock.advanceTo(new Date("2026-12-18T02:15:00Z"));
+  scheduler.register(TEST_ID_1, "0 2 * * *");
+  clock.advanceTo(new Date("2026-12-18T02:16:00Z"));
+  scheduler.stop();
+
+  assertEquals(fires.map((f) => [f.at, f.fireTime]), [[
+    "2026-12-18T02:15:00.000Z",
+    "2026-12-18T02:00:00.000Z",
+  ]]);
+});
+
+Deno.test("WorkflowScheduler: a held slot is dropped when the reload changes the expression", () => {
+  const { clock, scheduler, fires, record } = jitteredScheduler(
+    "2026-12-18T01:30:00Z",
+    () => 0.5,
+  );
+  scheduler.register(TEST_ID_1, "0 2 * * *", undefined, 3600);
+  scheduler.start(record);
+
+  clock.advanceTo(new Date("2026-12-18T02:15:00Z"));
+  scheduler.register(TEST_ID_1, "0 4 * * *", undefined, 3600);
+  clock.advanceTo(new Date("2026-12-18T03:00:00Z"));
+  scheduler.stop();
+
+  assertEquals(fires, []);
+});
+
+Deno.test("WorkflowScheduler: listSchedules reports a slot jitter still holds as the next run", () => {
+  const { clock, scheduler, record } = jitteredScheduler(
+    "2026-12-18T01:30:00Z",
+    () => 0.5,
+  );
+  scheduler.register(TEST_ID_1, "0 2 * * *", undefined, 3600);
+  scheduler.start(record);
+
+  clock.advanceTo(new Date("2026-12-18T02:15:00Z"));
+  const held = scheduler.listSchedules()[0].nextRun?.toISOString();
+  clock.advanceTo(new Date("2026-12-18T02:31:00Z"));
+  const after = scheduler.listSchedules()[0].nextRun?.toISOString();
+  scheduler.stop();
+
+  assertEquals(held, "2026-12-18T02:00:00.000Z");
+  assertEquals(after, "2026-12-19T02:00:00.000Z");
+});
