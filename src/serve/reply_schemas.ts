@@ -1847,6 +1847,8 @@ const shareGetReply = {
   record: shareGetRecord,
   version: num,
   versions: z.array(num),
+  dataName: text.optional(),
+  updatedAt: text.optional(),
 };
 
 export const ShareGetReplySchema = z.union([

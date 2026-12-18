@@ -526,10 +526,12 @@ Deno.test("renderShareList: a table with short ids and digests, a withdrawn shar
   assertEquals(current.includes("ab".repeat(7)), false);
   assertStringIncludes(current, "current");
   assertStringIncludes(withdrawn, "withdrawn");
-  assertStringIncludes(
-    stripAnsiCode(captureRaw(() => renderShareList({ shares: [] }, "log"))),
-    "No shares found.",
+  const empty = stripAnsiCode(
+    captureRaw(() => renderShareList({ shares: [] }, "log")),
   );
+  assertStringIncludes(empty, "No shares found.");
+  assertStringIncludes(empty, "A member's shares appear once it sends them");
+  assertEquals(empty.includes("SWAMP_EXPERIMENTAL"), false);
   assertEquals(
     captureRaw(() => renderShareList({ shares: [SHARE_SUMMARY] }, "json")),
     JSON.stringify({ shares: [SHARE_SUMMARY] }, null, 2),
@@ -565,4 +567,24 @@ Deno.test("renderShareGet: log mode summarizes without the document; json prints
     captureRaw(() => renderShareGet(SHARE_GET, "json")),
     JSON.stringify(SHARE_GET, null, 2),
   );
+});
+
+Deno.test("renderShareGet: a withdrawn share shows when it was withdrawn; a current one, or a reply without the time, does not", () => {
+  const updatedAt = "2026-12-18T13:00:00.000Z";
+  const withdrawn = stripAnsiCode(
+    captureRaw(() => renderShareGet({ ...SHARE_GET, updatedAt }, "log")),
+  );
+  assertStringIncludes(withdrawn, `Updated: ${updatedAt}`);
+  const current = stripAnsiCode(captureRaw(() =>
+    renderShareGet({
+      ...SHARE_GET,
+      updatedAt,
+      record: { ...SHARE_GET.record, withdrawn: false },
+    }, "log")
+  ));
+  assertEquals(current.includes("Updated"), false);
+  const older = stripAnsiCode(
+    captureRaw(() => renderShareGet(SHARE_GET, "log")),
+  );
+  assertEquals(older.includes("Updated"), false);
 });

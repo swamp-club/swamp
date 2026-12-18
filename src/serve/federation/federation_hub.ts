@@ -125,6 +125,8 @@ export interface StoredShareRead {
   readonly version: number;
   /** oldest first */
   readonly versions: number[];
+  /** when the hub wrote this version */
+  readonly updatedAt?: string;
 }
 
 export type ShareMethodCall =

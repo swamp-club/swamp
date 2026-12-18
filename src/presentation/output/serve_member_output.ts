@@ -339,7 +339,7 @@ export function renderShareList(data: ShareListData, mode: OutputMode): void {
     writeOutput([
       "No shares found.",
       dim(
-        "A member's shares appear once it sends them (federation shares are experimental: SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1)",
+        "A member's shares appear once it sends them",
       ),
     ].join("\n"));
     return;
@@ -382,6 +382,9 @@ export function renderShareGet(data: ShareGetData, mode: OutputMode): void {
         ? dim(" (no longer sent by the member; its last document is kept)")
         : ""
     }`,
+    ...(record.withdrawn && data.updatedAt !== undefined
+      ? [`${key("Updated")} ${shown(data.updatedAt)}`]
+      : []),
     `${key("Version")} ${data.version} ${
       dim(`(stored: ${data.versions.join(", ")})`)
     }`,

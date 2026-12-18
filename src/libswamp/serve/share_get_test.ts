@@ -97,6 +97,7 @@ function fakeReader(
         record: recordOf(share, chosen),
         version: chosen,
         versions: [1, 2],
+        ...(chosen === 2 ? { updatedAt: `written-${chosen}` } : {}),
       });
     },
   };
@@ -235,4 +236,12 @@ Deno.test("shareGet: unknown member, instance or share is not_found, echoing onl
     (await get({ member: "bad name", instance: A })).error?.code,
     "invalid_name",
   );
+});
+
+Deno.test("shareGet: carries when the read version was written, and leaves it out when the reader has none", async () => {
+  const latest = await get({ member: "edge-1", instance: A });
+  assertEquals(latest.data?.updatedAt, "written-2");
+  const first = await get({ member: "edge-1", instance: A, version: 1 });
+  assertEquals(first.data?.version, 1);
+  assertEquals("updatedAt" in first.data!, false);
 });

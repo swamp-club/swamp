@@ -311,6 +311,7 @@ export class InMemoryShares implements ShareRecords {
       record: ServeShareRecordSchema.parse(structuredClone(found.record)),
       version: chosen!,
       versions: numbers,
+      updatedAt: found.createdAt,
     });
   }
 
