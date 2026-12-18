@@ -662,10 +662,7 @@ function waitingChild(
   });
 }
 
-/**
- * a parent that runs its stages in order: the nested child, a wait of its own
- * by key, and the method whose transition is recorded
- */
+/** any stage but "child" and "activate" is a wait on that key */
 function parentInOrder(
   childName: string,
   stages: string[],

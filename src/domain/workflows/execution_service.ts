@@ -10444,7 +10444,7 @@ function refuseStart(entry: PendingStart): void {
   entry.resolve = undefined;
 }
 
-/** the wake a finished child took moves its parent too, whatever the child's outcome */
+/** a finished child's latest wake is its parent's too, whatever its outcome */
 function recordChildWake(stepRun: StepRun, child: WorkflowRun): void {
   const wake = child.latestWake();
   if (wake !== undefined) stepRun.recordNestedWake(wake);

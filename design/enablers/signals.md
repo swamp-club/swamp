@@ -194,13 +194,14 @@ Two rules keep the chain honest:
   never passed back.
 
 An older swamp drops the chain from a receipt, a held signal, a run's
-`inheritedChain` or a step's `nestedWake`, and writes the record back without it; a stored chain outside
-this release's limits reads as none. Either way, the next transition starts a
-new chain at depth 1 (`src/serve/lifecycle_trigger_service.ts`), so neither
-`MAX_TRIGGER_DEPTH` nor the repeat limit, which is counted per chain, bounds a
-loop that passes through such a binary. Only a transition's own `limit`, which
-is counted on the behavior's record, still does. Upgrade every instance before
-any lifecycle declares a `signal` trigger (L4b).
+`inheritedChain` or a step's `nestedWake`, and writes the record back without
+it; a stored chain outside this release's limits reads as none. Either way, the
+next transition starts a new chain at depth 1
+(`src/serve/lifecycle_trigger_service.ts`), so neither `MAX_TRIGGER_DEPTH` nor
+the repeat limit, which is counted per chain, bounds a loop that passes through
+such a binary. Only a transition's own `limit`, which is counted on the
+behavior's record, still does. Upgrade every instance before any lifecycle
+declares a `signal` trigger (L4b).
 
 Reading an out-of-limits chain as none, as `LifecycleRecordSchema` does, keeps
 the run, receipt or held signal readable, so a later release that widens the
