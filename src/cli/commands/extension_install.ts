@@ -92,12 +92,10 @@ export const extensionInstallCommand = withRemoteOptions(
       ExtensionInstallReplySchema,
     );
     const renderer = createExtensionInstallRenderer(cliCtx.outputMode);
+    const data = response.data as unknown as ExtensionInstallData;
     await consumeStream(
       (async function* () {
-        yield {
-          kind: "completed" as const,
-          data: response.data as unknown as ExtensionInstallData,
-        };
+        yield { kind: "completed" as const, data };
       })(),
       renderer.handlers(),
     );
@@ -105,6 +103,7 @@ export const extensionInstallCommand = withRemoteOptions(
       serveReload: response.serveReload,
       reloadCommand: serverReloadCommand(server),
     }, cliCtx.outputMode);
+    if (data.failed > 0) Deno.exitCode = 1;
     return;
   }
 
@@ -120,6 +119,8 @@ export const extensionInstallCommand = withRemoteOptions(
 
   const ctx = createLibSwampContext({ logger: cliCtx.logger });
   const renderer = createExtensionInstallRenderer(cliCtx.outputMode);
+  const handlers = renderer.handlers();
+  let failed = 0;
 
   const markerRepo = new RepoMarkerRepository();
   const marker = await markerRepo.read(RepoPath.create(repoDir));
@@ -130,8 +131,18 @@ export const extensionInstallCommand = withRemoteOptions(
       lockfilePath: deps.lockfilePath,
       publish: true,
     }),
-    () => consumeStream(extensionInstall(ctx, deps), renderer.handlers()),
+    () =>
+      consumeStream(extensionInstall(ctx, deps), {
+        ...handlers,
+        completed: (e) => {
+          failed = e.data.failed;
+          return handlers.completed(e);
+        },
+      }),
   );
 
   cliCtx.logger.debug("Extension install command completed");
+  // set only once the lockfile transaction has committed, so a thrown publish
+  // failure keeps its own exit path
+  if (failed > 0) Deno.exitCode = 1;
 });

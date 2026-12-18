@@ -3112,6 +3112,11 @@ current layout, install compares:
 re-pulling the latest would rewrite the entry and silently drop the pin.
 Extensions with no lockfile entry have no pin and still resolve latest.
 
+An entry that fails is reported with its error and the rest still install.
+`swamp extension install` then exits 1 after its report, locally and with
+`--server`, so CI stops at the restore rather than at a later missing type;
+`repo init` and serve's boot restore keep going.
+
 **Restore mode.** `extensionInstall` takes `onlyNames`, which limits the pass to
 the named entries and leaves the rest out of the report, and
 `keepLockfileEntries`, which sets `InstallContext.keepLockfileEntry` on every
