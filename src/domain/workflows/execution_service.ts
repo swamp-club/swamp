@@ -3213,6 +3213,7 @@ export class DefaultStepExecutor implements StepExecutor {
           methodName: task.methodName,
           logger: runLogger,
           outputId,
+          initiatedBy: ctx.initiatedBy,
           tagOverrides: workflowTagOverrides,
           runtimeTags: wokenChainTags(ctx.runtimeTags, ctx.wokenChain),
           ...(ctx.wokenChain !== undefined

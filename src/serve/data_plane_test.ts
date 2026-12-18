@@ -55,6 +55,7 @@ import {
 } from "../domain/data/log_content_ref.ts";
 import { type ActiveDispatch, DispatchRegistry } from "./dispatch_registry.ts";
 import { BundleRegistry, hashAssetBytes } from "./bundle_registry.ts";
+import { grantModel } from "../domain/models/access/grant_model.ts";
 import { ModelType } from "../domain/models/model_type.ts";
 import { ResourceSizePolicy } from "../domain/data/resource_size_policy.ts";
 import type { ModelDefinition } from "../domain/models/model.ts";
@@ -594,6 +595,41 @@ Deno.test("DataPlane: writes without an active dispatch are refused", async () =
     );
     assertEquals(response?.status, 400);
     assertStringIncludes(await response!.text(), "lease-scoped");
+  });
+});
+
+Deno.test("DataPlane: a worker cannot choose the creator of a dispatched grant", async () => {
+  await withHarness(async (h) => {
+    h.dispatches.register({
+      ...activeDispatch(),
+      modelDef: grantModel,
+      modelType: grantModel.type,
+      methodName: "create",
+      initiatedBy: "user:caller",
+      tagOverrides: { initiatedBy: "user:other" },
+    });
+    const response = await h.plane.handle(request("/data/resource", {
+      method: "POST",
+      body: JSON.stringify({
+        specName: "grant",
+        name: "grant-main",
+        data: {
+          id: crypto.randomUUID(),
+          subject: { kind: "user", name: "probe" },
+          effect: "allow",
+          actions: ["read"],
+          resource: { kind: "model", pattern: "*" },
+          state: "active",
+          source: "method",
+          createdBy: { kind: "user", id: "local" },
+          createdAt: new Date().toISOString(),
+        },
+      }),
+    }));
+    assertEquals(response?.status, 200);
+    const entry = h.stored.get(`${grantModel.type.normalized}/m-1/grant-main`)!;
+    const saved = JSON.parse(new TextDecoder().decode(entry.content));
+    assertEquals(saved.createdBy, { kind: "user", id: "caller" });
   });
 });
 

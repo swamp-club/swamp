@@ -995,6 +995,7 @@ export class DispatchService {
       definitionName: request.definitionName,
       definitionTags: request.definitionTags,
       runtimeTags: request.runtimeTags,
+      initiatedBy: request.initiatedBy,
       tagOverrides: request.tagOverrides,
       dataOutputOverrides: request.dataOutputOverrides,
       dataRepo: request.dataRepo,

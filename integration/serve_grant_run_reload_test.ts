@@ -21,6 +21,7 @@ import { assert, assertEquals } from "@std/assert";
 import "../src/domain/models/models.ts";
 import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
 import { PolicySnapshotLoader } from "../src/domain/access/policy_snapshot_loader.ts";
+import { readStoredGrants } from "../src/domain/access/stored_grant_reader.ts";
 import { GRANT_MODEL_TYPE } from "../src/domain/models/access/grant_model.ts";
 import { EventBus } from "../src/domain/events/event_bus.ts";
 import {
@@ -35,8 +36,10 @@ import {
 } from "../src/serve/policy_release_publisher.ts";
 import type { ConnectionContext } from "../src/serve/handlers/shared.ts";
 import {
+  CALLER,
   createServeCtx,
   type Frame,
+  grant,
   sendRequest,
   withServeRepo,
 } from "./serve_request_harness.ts";
@@ -93,6 +96,37 @@ function serveWithManualPolicy(
     policySnapshotLoader: loader,
   } as ConnectionContext;
   return { ctx, loader };
+}
+
+for (const detached of [false, true]) {
+  Deno.test(`serve grant runs: stores the authenticated creator (detached=${detached})`, async () => {
+    await withServeRepo(async (repo) => {
+      const ctx = createServeCtx(repo, [
+        grant({
+          actions: ["admin"],
+          resource: { kind: "access", pattern: "*" },
+        }),
+      ], { detached });
+      const { loader } = serveWithManualPolicy(repo);
+      ctx.policySnapshotLoader!.load = () => loader.load();
+      const frames = await sendRequest(
+        ctx,
+        grantRun("create", {
+          subject: "user:probe",
+          effect: "allow",
+          actions: ["read"],
+          resourceKind: "model",
+          resourcePattern: "*",
+          source: "method",
+          createdBy: "user:other",
+        }, "grant-probe"),
+        CALLER,
+      );
+      assertEquals(finished(frames), "ok", JSON.stringify(frames));
+      const stored = await readStoredGrants(repo.repoContext.unifiedDataRepo);
+      assertEquals(stored.map(({ grant }) => grant.createdBy), [CALLER]);
+    });
+  });
 }
 
 const allowsProbe = (loader: PolicySnapshotLoader) =>

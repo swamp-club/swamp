@@ -1583,6 +1583,7 @@ export async function* modelMethodRun(
                             logger: runLogger,
                             outputId: output.id,
                             runtimeTags: input.runtimeTags,
+                            initiatedBy: input.initiatedBy,
                             tagOverrides: input.initiatedBy
                               ? { initiatedBy: input.initiatedBy }
                               : undefined,

@@ -68,7 +68,18 @@ Deno.test("create: creates a new grant", async () => {
   assertEquals(grant.resource, { kind: "workflow", pattern: "@acme/*" });
   assertEquals(grant.state, "active");
   assertEquals(grant.source, "method");
-  assertEquals(grant.createdBy, { kind: "user", id: "admin" });
+  assertEquals(grant.createdBy, { kind: "user", id: "local" });
+});
+
+Deno.test("create: the run initiator wins over creator inputs and tags", async () => {
+  const { context, store } = createTestContext();
+  await grantModel.methods.create.execute(VALID_CREATE_ARGS, {
+    ...context,
+    initiatedBy: "user:caller",
+    tagOverrides: { initiatedBy: "user:other" },
+  });
+  const grant = store.get("grant-main") as unknown as Grant;
+  assertEquals(grant.createdBy, { kind: "user", id: "caller" });
 });
 
 Deno.test("create: rejects duplicate grant", async () => {

@@ -42,6 +42,7 @@ export interface ActiveDispatch {
   definitionName: string;
   definitionTags: Record<string, string>;
   runtimeTags?: Record<string, string>;
+  initiatedBy?: string;
   tagOverrides?: Record<string, string>;
   dataOutputOverrides?: DataOutputOverride[];
   dataRepo?: UnifiedDataRepository;

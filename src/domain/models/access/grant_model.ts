@@ -188,10 +188,18 @@ const CreateArgsSchema = z.object({
     "Optional list of method names this grant applies to (omit for all methods)",
   ),
   source: GrantSourceSchema,
-  createdBy: z.string().min(1).describe(
-    'Principal who created this grant (e.g. "user:adam")',
+  createdBy: z.string().optional().describe(
+    "Ignored for compatibility. The run initiator identifies the creator.",
   ),
 });
+
+export function grantCreator(
+  initiatedBy: string | undefined,
+): Grant["createdBy"] {
+  return initiatedBy && initiatedBy !== "ghost"
+    ? parsePrincipal(initiatedBy)
+    : { kind: "user", id: "local" };
+}
 
 async function create(
   args: z.infer<typeof CreateArgsSchema>,
@@ -212,7 +220,7 @@ async function create(
   }
 
   const { subject, resource, warnings } = checkGrantCreateInputs(args);
-  const createdBy = parsePrincipal(args.createdBy);
+  const createdBy = grantCreator(context.initiatedBy);
   for (const finding of warnings) {
     context.logger.warn`${finding.message}`;
   }
