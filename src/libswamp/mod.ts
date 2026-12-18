@@ -794,6 +794,23 @@ export {
   type MemberRemoveInput,
 } from "./serve/member_remove.ts";
 export {
+  type FederationShareDeps,
+  type FederationShareRead,
+  type FederationShareReader,
+  type FederationStoredShare,
+  shareList,
+  type ShareListData,
+  type ShareListEvent,
+  type ShareListInput,
+  type ShareSummary,
+} from "./serve/share_list.ts";
+export {
+  shareGet,
+  type ShareGetData,
+  type ShareGetEvent,
+  type ShareGetInput,
+} from "./serve/share_get.ts";
+export {
   createWorkerTokenCreateDeps,
   workerTokenCreate,
   type WorkerTokenCreateData,
