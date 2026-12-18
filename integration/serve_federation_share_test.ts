@@ -312,23 +312,29 @@ Deno.test("federation share: a collected share goes up once, again when it chang
       );
 
       components = ["zod@4.1.0", "yaml@2.6.0"];
+      // the version list and the latest content are separate reads, so wait for the content itself
+      const latestComponents = async () => {
+        const changed = await hubRepo.context.unifiedDataRepo.getContent(
+          SERVE_SHARE_MODEL_TYPE,
+          stored.modelId,
+          stored.dataName,
+        );
+        return changed === null
+          ? null
+          : JSON.parse(new TextDecoder().decode(changed)).document.components;
+      };
       await waitFor(
-        async () =>
-          (await hubRepo.context.unifiedDataRepo.listVersions(
-            SERVE_SHARE_MODEL_TYPE,
-            stored.modelId,
-            stored.dataName,
-          )).length === 2,
+        async () => (await latestComponents())?.length === 2,
         "the changed document stored",
       );
-      const changed = await hubRepo.context.unifiedDataRepo.getContent(
-        SERVE_SHARE_MODEL_TYPE,
-        stored.modelId,
-        stored.dataName,
-      );
+      assertEquals(await latestComponents(), ["zod@4.1.0", "yaml@2.6.0"]);
       assertEquals(
-        JSON.parse(new TextDecoder().decode(changed!)).document.components,
-        ["zod@4.1.0", "yaml@2.6.0"],
+        await hubRepo.context.unifiedDataRepo.listVersions(
+          SERVE_SHARE_MODEL_TYPE,
+          stored.modelId,
+          stored.dataName,
+        ),
+        [1, 2],
       );
       assertEquals(uploads(), 2);
     } finally {
