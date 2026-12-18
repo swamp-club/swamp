@@ -17,6 +17,40 @@
   }
 }
 
+.host-console-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.host-console-counts {
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.host-console-filter {
+  width: 200px;
+  max-width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: calc(6px * var(--radius-scale));
+  border: 1px solid var(--border-strong);
+  background: var(--surface-inset);
+  color: var(--text-1);
+  font: inherit;
+  font-size: 13px;
+}
+
+.host-console-filter:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.host-console-no-match {
+  padding: 12px 16px 16px;
+  color: var(--text-3);
+}
+
 .host-console-table tr.is-selected td {
   background: var(--accent-subtle);
 }

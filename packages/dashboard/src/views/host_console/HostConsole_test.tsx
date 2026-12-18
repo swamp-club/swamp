@@ -58,6 +58,27 @@ const COST: ConsoleWorkspace = {
   allowed: { suspend: false, resume: false, delete: false },
 };
 
+const INFRA: ConsoleWorkspace = {
+  ...EDGE,
+  name: "infra",
+  address: "https://host.example/w/infra",
+  state: "backoff",
+  restarts: 4,
+  whose: "operator",
+};
+
+const FRESH: ConsoleWorkspace = {
+  ...EDGE,
+  name: "fresh",
+  address: "https://host.example/w/fresh",
+  wanted: "suspended",
+  state: null,
+  restarts: 0,
+  heldBy: "not_running",
+  changedAt: null,
+  observedAt: null,
+};
+
 function render(
   props: Partial<Parameters<typeof WorkspacesView>[0]> = {},
 ): string {
@@ -219,6 +240,77 @@ Deno.test("WorkspacesView: the page header offers New workspace, and the details
   const html = render({ selected: "edge-dns" });
   assertStringIncludes(html, ">Keep running</button>");
   assertStringIncludes(html, 'aria-label="Actions"');
+});
+
+Deno.test("WorkspacesView: under the heading, a count of each state that has workspaces", () => {
+  const html = render({ list: [COST, EDGE, FRESH, INFRA] });
+  assertStringIncludes(
+    html,
+    '<p class="host-console-counts">1 ready · 1 backing off · 1 stopped · 1 not running</p>',
+  );
+  assertStringIncludes(text(html), "backing off");
+  assert(!text(html).includes(" backoff"));
+});
+
+Deno.test("WorkspacesView: the page header has a name filter beside New workspace", () => {
+  const html = render();
+  assertStringIncludes(
+    html,
+    'aria-label="Filter workspaces by name" value=""/><button type="button" class="btn-sm">New workspace</button>',
+  );
+  assertStringIncludes(html, 'placeholder="Filter by name"');
+});
+
+Deno.test("WorkspacesView: a filter narrows the table by name, case ignored, and counts what matches", () => {
+  const html = render({
+    list: [COST, EDGE, INFRA],
+    initialFilter: " EDGE",
+  });
+  assertStringIncludes(html, 'href="/dashboard/workspaces/edge-dns"');
+  assert(!html.includes('href="/dashboard/workspaces/cost"'));
+  assert(!html.includes('href="/dashboard/workspaces/infra"'));
+  assertStringIncludes(html, '<span class="panel-count">1 of 3</span>');
+  assertStringIncludes(
+    html,
+    '<p class="host-console-counts">1 ready · 1 backing off · 1 stopped</p>',
+  );
+});
+
+Deno.test("WorkspacesView: a filter that matches nothing says so in place of the table", () => {
+  const html = render({ initialFilter: "lake" });
+  assertStringIncludes(text(html), "No workspaces match lake.");
+  assert(!html.includes("<table"));
+  assertStringIncludes(html, '<span class="panel-count">0 of 2</span>');
+});
+
+Deno.test("WorkspacesView: a selected workspace the filter hides keeps its details, actions and log", () => {
+  const html = render({ selected: "edge-dns", initialFilter: "cost" });
+  assert(!html.includes('href="/dashboard/workspaces/edge-dns"'));
+  assertStringIncludes(html, "Workspace edge-dns");
+  assertStringIncludes(html, 'aria-label="Actions"');
+  assertStringIncludes(html, 'aria-label="Log of edge-dns"');
+});
+
+Deno.test("WorkspacesView: no filter or count while loading, unreadable or empty", () => {
+  for (
+    const html of [
+      render({ list: undefined, initialFilter: "x" }),
+      render({ list: null, unreadable: true, initialFilter: "x" }),
+      render({ list: [], initialFilter: "x" }),
+    ]
+  ) {
+    assert(!html.includes("host-console-filter"));
+    assert(!html.includes("host-console-counts"));
+    assert(!html.includes("No workspaces match"));
+  }
+});
+
+Deno.test("WorkspacesView: a selection on an empty list shows no count and no match message", () => {
+  const html = render({ list: [], selected: "removed" });
+  assertStringIncludes(html, "This workspace is no longer on the host.");
+  assertStringIncludes(html, "host-console-filter");
+  assert(!html.includes("host-console-counts"));
+  assert(!html.includes("No workspaces match"));
 });
 
 Deno.test("WorkspacesView: the stopped line reads the status file's time for a closed terminal and the wanted file's for a terminal's stop", () => {

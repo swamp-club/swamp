@@ -140,6 +140,14 @@ repo to serve it here", with a button that copies the command.
 
 ## The workspace table
 
+Under the heading, a count by state covers the whole list, such as "2 ready · 1
+backing off · 1 failed · 1 stopped", and leaves out states with none. Beside New
+workspace, a Filter by name field narrows the table to names that contain the
+text, case ignored, and says so when nothing matches. The count stays the
+host's while a filter is set, and the panel count reads "N of M". A selected
+workspace the filter hides keeps its details panel open. The filter is the
+view's own, so it is gone when the view is left.
+
 The columns are Name, State, Held by, Whose and Restarts. Under each name is the
 path it is served at, `/w/<name>`, built from the name rather than read from the
 address the root sends.
@@ -209,7 +217,7 @@ grants allow it.
 | Open                        | None                                                   | Ready                            | Opens `/dashboard/w/<name>/`                                                                                                                                                                                             |
 | Copy address, Copy CLI flag | None                                                   | Always                           | `<host>/w/<name>` and `--server <address>`                                                                                                                                                                               |
 | Keep running                | `workspace.resume`                                     | Held by Terminal                 | A resume writes no `start`, so the workspace keeps running after its terminal closes. It also replaces the terminal's record, so that `swamp serve` says who changed the workspace and exits 0. The confirmation says so |
-| Suspend                     | `workspace.suspend`                                    | Ready, starting or backoff       | For a workspace a terminal holds, the confirmation says its `swamp serve` will exit                                                                                                                                      |
+| Suspend                     | `workspace.suspend`                                    | Ready, starting or backing off   | For a workspace a terminal holds, the confirmation says its `swamp serve` will exit                                                                                                                                      |
 | Resume                      | `workspace.resume`                                     | Stopped, failed, Terminal closed |                                                                                                                                                                                                                          |
 | Delete                      | `workspace.delete`                                     | Created here                     | Needs the name typed to confirm. Not shown for Your repo or Unknown. For Your repo, the panel names `swamp workspace remove <name>`, which keeps the folder                                                              |
 | New workspace               | `workspace.create`, then optionally `workspace.resume` | The toolbar                      | The name is checked with the rule `parseWorkspaceName` applies. "Start it now" is ticked by default                                                                                                                      |
