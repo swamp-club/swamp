@@ -602,7 +602,11 @@ step that depends only on the nested step would otherwise run on output the
 child's caller drove, with no grant on the parent. The sweep settles such a
 wait while the parent still waits on its child, and once every child has
 finished, logs the resume command and audits `workflow.auto_resume_skipped`
-with `reason=nested_run`, once per suspension. A child whose caller holds the
+with `reason=nested_run`, once per suspension. It does so only after the
+continuation claim and the record comparison a launch makes first, so a copy of
+a run a peer has already resumed is not named. The command carries the
+workflow's current name and the address of this serve, since a v3 datastore
+refuses a resume that does not go through it. A child whose caller holds the
 grant still resumes the parent after the timeout, as above. That grant is
 decided again,
 with no socket, from the caller's server-token record as of the last

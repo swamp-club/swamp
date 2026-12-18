@@ -63,6 +63,7 @@ import {
   withCommittedUnknownSteps,
 } from "./handlers/shared.ts";
 import { resolveRecordedWorkflow } from "./handlers/resource_resolution.ts";
+import { urlHost } from "./local/listen_host.ts";
 import {
   nestedPendingRefusalForClient,
   orphanedRefusalForClient,
@@ -1114,6 +1115,20 @@ export async function noteParkedParent(
   return true;
 }
 
+/** where a client on this host reaches this serve, for a command it logs */
+function ownServer(ctx: ConnectionContext): string {
+  const options = ctx.serveOptions;
+  if (options?.address) return options.address;
+  if (!options?.host || !options.port) return "<server>";
+  const host = options.host === "0.0.0.0"
+    ? "127.0.0.1"
+    : options.host === "::"
+    ? "::1"
+    : options.host;
+  const scheme = options.certFile && options.keyFile ? "https" : "http";
+  return `${scheme}://${urlHost(host)}:${options.port}`;
+}
+
 /**
  * a timed out wait releases no step past a nested run without a grant on the
  * parent, which the sweep has no caller to decide; the parent waits for a person
@@ -1320,34 +1335,22 @@ export async function continueSettledRun(
     return false;
   };
 
-  // the sweep reads children only for a parent a timeout of its own left
-  // waiting on them, and reports what it found once a suspension
-  if (
+  // such a run waits for a person: nothing here learns when an unread child
+  // ends, and the sweep never moves a parent past a finished one
+  let parked: "nested_run" | "nested_run_unread" | undefined;
+  if (verdict.kind === "blocked" && verdict.reason === "nested_run_unread") {
+    parked = "nested_run_unread";
+  } else if (
     cause.kind === "sweep" && verdict.kind === "blocked" &&
     verdict.reason === "nested_run" &&
     memo.get(run.id) !== `${suspensionKey}:nested_run` &&
     memo.get(run.id) !== `${suspensionKey}:nested_run_unread`
   ) {
     const past = await timedOutPastChildren(ctx, run, link);
-    if (past !== undefined) verdict = past;
-    if (past?.kind === "resumable") {
-      logger.info(
-        "Run {runId} of workflow {workflow} has a wait of its own that timed out and nested runs that finished, and stays suspended: the sweep has no caller to authorize moving it past its nested runs. Resume it with: swamp workflow resume {workflow} --run {runId}",
-        { runId: run.id, workflow: run.workflowName },
-      );
-      return skip("skipped", "nested_run");
-    }
+    if (past?.kind === "resumable") parked = "nested_run";
+    else if (past?.reason === "nested_run_unread") parked = past.reason;
   }
-  // nothing here learns when that child ends, and the sweep never moves a
-  // parent past one, so the run waits for a person
-  if (verdict.kind === "blocked" && verdict.reason === "nested_run_unread") {
-    logger.info(
-      "Run {runId} of workflow {workflow} waits on a nested run whose record this host cannot read, so serve cannot tell whether it finished. Once it has, resume the run with: swamp workflow resume {workflow} --run {runId}",
-      { runId: run.id, workflow: run.workflowName },
-    );
-    return skip("skipped", "nested_run_unread");
-  }
-  if (verdict.kind !== "resumable") return false;
+  if (verdict.kind !== "resumable" && parked === undefined) return false;
 
   if (!known || resolution.status !== "found") {
     return skip("skipped", "workflow_not_found");
@@ -1415,6 +1418,27 @@ export async function continueSettledRun(
       return skip("failed", "run_record_unreadable");
     }
     if (!current) return rememberHeld();
+  }
+
+  // only now: a copy of a run a peer resumed still reads as parked
+  if (parked !== undefined) {
+    const named = {
+      runId: run.id,
+      workflow: resolution.name,
+      server: ownServer(ctx),
+    };
+    if (parked === "nested_run") {
+      logger.info(
+        "Run {runId} of workflow {workflow} has a wait of its own that timed out and nested runs that finished, and stays suspended: the sweep has no caller to authorize moving it past its nested runs. Resume it with: swamp workflow resume {workflow} --run {runId} --server {server}",
+        named,
+      );
+    } else {
+      logger.info(
+        "Run {runId} of workflow {workflow} waits on a nested run whose record this host cannot read, so serve cannot tell whether it finished. Once it has, resume the run with: swamp workflow resume {workflow} --run {runId} --server {server}",
+        named,
+      );
+    }
+    return skip("skipped", parked);
   }
 
   const launched = await startDetachedResume(ctx, registry, {

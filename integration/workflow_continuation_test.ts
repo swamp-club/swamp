@@ -1605,3 +1605,38 @@ Deno.test({
     });
   },
 });
+
+Deno.test({
+  name:
+    "continuation: a copy of a timed out parent that a peer has already ended is not named for a manual resume",
+  ...opts,
+  fn: async () => {
+    await withFixture(async (f) => {
+      const { parent, parentRun, childRun } = await suspendParentOfWaitingChild(
+        f,
+      );
+      const a = instance(f, "a");
+      await settleLocally(f, childRun);
+      await sweepContinuations(a.ctx, { takeover: true });
+      await idle(a);
+
+      const remote = cancelledByPeer(await storedRecord(f, parentRun));
+      const { fetched } = withRemoteRunRecords(f, a, () => remote);
+      const late = pastDeadline(parentRun);
+      for (let pass = 0; pass < 2; pass++) {
+        assertEquals(
+          (await sweepContinuations(a.ctx, { takeover: false, now: late }))
+            .launched,
+          0,
+        );
+      }
+      assertEquals(fetched.length, 1);
+      assertStringIncludes(fetched[0], parentRun.id);
+      assertEquals(parkedNotes(a, parentRun), 0);
+      assertEquals(
+        (await loadRun(f, parent, parentRun.id)).status,
+        "suspended",
+      );
+    });
+  },
+});
