@@ -84,7 +84,6 @@ interface Repo extends AsyncDisposable {
   readonly context: RepositoryContext;
 }
 
-/** a repository with the share-declaring extension installed */
 async function repoWithExtension(prefix: string): Promise<Repo> {
   const dir = await Deno.makeTempDir({ prefix });
   const events = await collect(
@@ -260,7 +259,6 @@ Deno.test("federation share: a configured share goes up once, is withdrawn when 
       assertEquals(record.document, JSON.parse(document));
       assertEquals(record.memberName, "edge-1");
 
-      // an unchanged digest is never asked for again
       const after = checkIns;
       await waitFor(() => checkIns >= after + 3, "three more check-ins");
       assertEquals(uploads(), 1);
@@ -276,7 +274,6 @@ Deno.test("federation share: a configured share goes up once, is withdrawn when 
       await sharing.stop();
     }
 
-    // serve.yaml no longer lists the share: the restarted member sends an empty list
     const dropped = member([]);
     dropped.start();
     try {

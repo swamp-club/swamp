@@ -123,7 +123,6 @@ Deno.test("repoShareRecords: stores, lists by tags, versions only on change, wit
     await records.delete(mine);
     assertEquals(await records.list("edge-1"), []);
     assertEquals((await records.list()).length, 1);
-    // a deleted share is stored afresh when its instance sends it again
     await records.run("edge-1", store(INSTANCE_A, "a".repeat(64), { n: 1 }));
     assertEquals((await records.list("edge-1")).length, 1);
   });

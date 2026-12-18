@@ -45,7 +45,6 @@ export interface InstalledShareOptions {
   readonly now?: () => number;
 }
 
-/** the shares the extensions installed in this repository declare, by share name */
 export async function readInstalledShareDeclarations(
   repoDir: string,
   lockfilePath: string,
@@ -109,7 +108,6 @@ export function installedShareDeclarations(
   };
 }
 
-/** the hub's accepted shares: each declared name with its byte cap */
 export function acceptedShareCaps(
   declared: DeclaredShares,
 ): () => Promise<ReadonlyMap<string, number>> {

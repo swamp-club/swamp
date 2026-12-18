@@ -327,7 +327,6 @@ export interface TestShareHub extends TestHub {
   readonly accepted: Map<string, number>;
 }
 
-/** a hub built with shares on, accepting TEST_SHARE up to TEST_SHARE_MAX_BYTES */
 export function createTestShareHub(
   overrides: Partial<FederationHubOptions> = {},
 ): TestShareHub {

@@ -93,7 +93,6 @@ export function isFederationSharePath(pathname: string): boolean {
   return pathname.startsWith(FEDERATION_SHARES_PATH_PREFIX);
 }
 
-/** the share an upload path names, or undefined when it names none */
 export function shareNameFromPath(pathname: string): ShareName | undefined {
   let text: string;
   try {

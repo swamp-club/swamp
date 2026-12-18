@@ -79,7 +79,6 @@ export interface JoinReply {
 export interface CheckInReply {
   readonly hub: HubIdentityReply;
   readonly checkInIntervalSeconds: number;
-  /** share names the hub asks this instance to upload; absent when none */
   readonly wantShares?: readonly string[];
 }
 

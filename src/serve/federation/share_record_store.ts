@@ -61,7 +61,6 @@ function storedShareOf(modelId: string, data: Data): StoredShare | undefined {
   };
 }
 
-/** swamp/serve-share records as swamp data, written through the type's methods */
 export function repoShareRecords(
   options: RepoMemberMethodRunnerOptions,
 ): ShareRecords {

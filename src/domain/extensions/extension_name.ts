@@ -20,7 +20,6 @@
 export const SCOPED_EXTENSION_NAME_PATTERN =
   /^@[a-z0-9_-]+\/[a-z0-9_-]+(\/[a-z0-9_-]+)*$/;
 
-/** @collective/name, lowercase, with optional further /segments */
 export function isScopedExtensionName(name: string): boolean {
   return SCOPED_EXTENSION_NAME_PATTERN.test(name);
 }

@@ -116,7 +116,6 @@ export function repoMemberMethodRunner(
     );
 }
 
-/** runs a built-in serve model's method on the definition of that name, in a root unit of work */
 export async function runServeMethod(
   options: RepoMemberMethodRunnerOptions,
   type: ModelType,

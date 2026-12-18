@@ -239,7 +239,6 @@ export interface ExtensionManifest {
   skills: string[];
   /** Folders holding an `app.yaml`, relative to the manifest. */
   apps: string[];
-  /** what the extension can send from a federation member to its hub */
   shares?: ManifestShare[];
   include: string[];
   additionalFiles: string[];

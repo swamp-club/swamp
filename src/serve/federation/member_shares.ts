@@ -30,7 +30,6 @@ import type { DeclaredShares } from "./declared_shares.ts";
 
 const logger = getSwampLogger(["serve", "federation", "member"]);
 
-/** a share's document as this instance would upload it: the exact bytes and their digest */
 export interface ShareDocument {
   readonly digest: ShareDigest;
   readonly bytes: Uint8Array;

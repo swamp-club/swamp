@@ -657,7 +657,6 @@ export class FederationHub {
     }
   }
 
-  /** false unless the hub was built with SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1 */
   get sharesEnabled(): boolean {
     return this.#shares !== undefined;
   }

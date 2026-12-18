@@ -89,7 +89,6 @@ function post(
   });
 }
 
-/** a member joined, with one instance checked in */
 async function joinedInstance(t: TestHub, ip: string, name = "edge-1") {
   const { plaintext } = await t.hub.createToken(name);
   const joined = await call(

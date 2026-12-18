@@ -26,7 +26,6 @@ export const SHARE_MAX_BYTES_CEILING = 32 * 1024 * 1024;
 
 export const INSTANCE_ID_PLACEHOLDER = "{instanceId}";
 
-/** the rule a share slug breaks, or undefined when it is valid */
 export function shareSlugProblem(input: unknown): string | undefined {
   if (typeof input !== "string") return "expected a string";
   if (input === "") return "must not be empty";
@@ -43,7 +42,6 @@ const DATA_NAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
 export const MAX_SHARE_DATA_NAME_LENGTH = 200;
 const SAMPLE_INSTANCE_ID = "00000000-0000-4000-8000-000000000000";
 
-/** the rule a declared data name breaks once {instanceId} is filled, or undefined */
 export function shareDataNameProblem(input: unknown): string | undefined {
   if (typeof input !== "string") return "expected a string";
   const filled = input.replaceAll(INSTANCE_ID_PLACEHOLDER, SAMPLE_INSTANCE_ID);
