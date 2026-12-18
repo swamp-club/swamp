@@ -209,6 +209,7 @@ function workspaceIn(
     heldBy: "background",
     changedAt: null,
     observedAt: null,
+    retryAt: null,
     allowed: null,
   };
 }
@@ -303,6 +304,7 @@ const STOPPED: ConsoleWorkspace = {
   heldBy: "stopped_by_terminal",
   changedAt: "2026-11-17T09:00:00.000Z",
   observedAt: "2026-11-17T11:00:00.000Z",
+  retryAt: null,
   allowed: null,
 };
 
