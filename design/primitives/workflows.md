@@ -316,9 +316,10 @@ not yet copied to this instance reads as missing and resuming over it would
 fail the step for good; it is reported as `nested_run_unread`, but only when
 nothing else holds the run back.
 `continueSettledRun` (`src/serve/resume_launcher.ts`) passes it for a signal,
-never for the sweep, and then applies the same
-`Workflow.shouldAutoResume` policy and launches the resume through
-`startDetachedResume`. It is called from two places:
+and then applies the same `Workflow.shouldAutoResume` policy and launches the
+resume through `startDetachedResume`. For the sweep it passes it only to report
+a parent whose own wait timed out, and never launches on that verdict. It is
+called from two places:
 
 - The instance that accepts a signal calls it once the caller has its reply
   (`continueAfterSignal` in `src/serve/signal_delivery.ts`), charged to the
@@ -597,20 +598,20 @@ when it was continued by a signal (swamp-club#3108). The continuation sweep
 never resumes a parent that waits on a nested run, finished or not, since it
 has no caller to decide that grant for, so a child the sweep continued leaves
 its parent to be resumed by hand, and serve logs the command when that child
-ends. A wait of the parent's own that timed out releases nothing past the child: a
-step that depends only on the nested step would otherwise run on output the
-child's caller drove, with no grant on the parent. The sweep settles such a
-wait while the parent still waits on its child, and once every child has
+ends. A wait of the parent's own that timed out releases nothing past the
+child: a step that depends only on the nested step would otherwise run on
+output the child's caller drove, with no grant on the parent. The sweep settles
+such a wait while the parent still waits on its child, and once every child has
 finished, logs the resume command and audits `workflow.auto_resume_skipped`
-with `reason=nested_run`, once per suspension. It does so only after the
-continuation claim and the record comparison a launch makes first, so a copy of
-a run a peer has already resumed is not named. The command carries the
-workflow's current name and the address of this serve, since a v3 datastore
+with `reason=nested_run`, once per suspension. When a child's record cannot be
+read it says so instead, with `reason=nested_run_unread`. Either comes only
+after the continuation claim and the record comparison a launch makes first, so
+a copy of a run a peer has already resumed is not named. The command carries
+the workflow's current name and the address of this serve, since a v3 datastore
 refuses a resume that does not go through it. A child whose caller holds the
 grant still resumes the parent after the timeout, as above. That grant is
-decided again,
-with no socket, from the caller's server-token record as of the last
-membership refresh (`decideSubjectAccess` in `src/serve/handlers/shared.ts`).
+decided again, with no socket, from the caller's server-token record as of the
+last membership refresh (`decideSubjectAccess` in `src/serve/handlers/shared.ts`).
 A parent this instance still drives is awaited first. Each skip is audited as
 `workflow.auto_resume_skipped`; no auto-resume starts once shutdown began.
 
@@ -623,10 +624,11 @@ Before it decides, `continueAfterSignal` fetches the record of any child the
 instance does not have, as it fetches a missing parent, under the sync gate
 and best effort. A parent held back only by a child whose record still cannot
 be read stays suspended: serve logs the `swamp workflow resume` command for it
-on each such signal, and audits `workflow.auto_resume_skipped` with
-`reason=nested_run_unread` once per suspension. A parent whose last signal was sent by a local command, or
-whose signal-driven launch was lost, is left to be resumed by hand as well,
-since the sweep does not move it past its child.
+on each such signal that passes the same checks, and audits
+`workflow.auto_resume_skipped` with `reason=nested_run_unread` once per
+suspension. A parent whose last signal was sent by a local command, or whose
+signal-driven launch was lost, is left to be resumed by hand as well, since the
+sweep does not move it past its child.
 
 When a parent ends while a step still waits on a child (a reject of its own
 gate, a cancel, a supersede), the parent settles itself first: `cancelAndSettle`

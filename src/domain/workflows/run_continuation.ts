@@ -54,7 +54,8 @@ function blocked(reason: ContinuationBlock): ContinuationVerdict {
   return { kind: "blocked", reason };
 }
 
-// passed only by a caller allowed to move a parent past a finished child
+// a verdict reached with this is no permission: a caller that may not move a
+// parent past a finished child only reports it
 export interface NestedChildren {
   childrenState(parent: WorkflowRun): Promise<ChildrenState>;
 }
