@@ -194,6 +194,7 @@ async function pull(
     lockfileRepository: lockfile,
     skillsDirs: [],
     repoDir: consumer,
+    installPolicy: null,
     alreadyPulled: new Set(),
     depth: 0,
     force,

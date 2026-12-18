@@ -2306,6 +2306,49 @@ Membership collectives are cached in `auth.json` during `auth login` and
 collective you belong to (the old default); prefer trusting them one by one. Set
 `trustedCollectives` to `[]` to turn off automatic resolution.
 
+#### Install policy
+
+On its own, the trust list governs auto-resolution only: an explicit
+`extension pull`, `install` or `update` installs from any collective. A
+repository opts into enforcing it on every install with:
+
+```yaml
+extensionInstallPolicy: trusted # off (the default) | trusted
+```
+
+Under `trusted`, an install is refused unless every package it would install,
+the requested one and each dependency at any depth, comes from a trusted
+collective (`trustedCollectives`, plus membership collectives when
+`trustMemberCollectives` is on). The check covers every route that installs
+from the registry: pull, install (including from the committed lockfile),
+update, the search prompt, doctor repair, repo upgrade, auto-resolution and
+serve's admin pull/install/update. Under `trusted`, auto-resolution also refuses
+an untrusted dependency of a trusted package. Local sources in
+`.swamp-sources.yaml` are not affected.
+
+The tree is resolved from the registry's per-version dependency lists before
+any archive is downloaded, using the same version choice the install makes
+(lockfile pin, otherwise latest, then beta, then rc). A dependency already
+installed is checked for its collective but not walked. If the registry does
+not say what a version depends on, the install is refused rather than made
+unchecked. As a backstop, each archive's own manifest is checked before that
+package is written; that only refuses when the registry and the archive
+disagree, and then packages higher in the tree may already be installed. A
+missing key and `off` behave as before; an unrecognised value refuses every
+install. `swamp repo init` does not write the key.
+
+There is no bypass flag. The refusal names each package, its collective and the
+package that requires it, and the fix (`swamp extension trust add <collective>`),
+so the decision is recorded in `.swamp.yaml` where review sees it. A refused
+pull or update's `--json` error carries
+`refused: [{ name, version, collective, requiredBy, reason }]`; `extension
+install` reports the message on the failed entry. `extension trust list` shows
+the active mode.
+
+The policy proves who published every package in the tree, by collective. It
+does not review code, and the registry's repository verification is not part of
+it: that check only confirms the declared repository URL is public.
+
 A trusted collective's extensions auto-resolve, but the installed version is
 **pinned to the committed lockfile** (see
 [Version pinning on auto-resolve](#version-pinning-on-auto-resolve) below). So a

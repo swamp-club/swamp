@@ -26,7 +26,11 @@ import { ExtensionApiClient } from "../infrastructure/http/extension_api_client.
 import { loadIdentity } from "./load_identity.ts";
 import type { ExtensionInstallDeps } from "../libswamp/extensions/install.ts";
 import { LockfileRepository } from "../infrastructure/persistence/lockfile_repository.ts";
-import { resolveServerUrl } from "../libswamp/extensions/pull.ts";
+import {
+  resolveServerUrl,
+  versionDependencies,
+} from "../libswamp/extensions/pull.ts";
+import { resolveExtensionInstallPolicy } from "../libswamp/extensions/trust.ts";
 import { resolveManagedLockfileForWrite } from "./repo_context.ts";
 import { createDefaultExtensionArchiveCache } from "../infrastructure/persistence/extension_archive_cache.ts";
 
@@ -91,6 +95,8 @@ export async function createExtensionInstallDeps(
       force: true,
       alreadyPulled: new Set(),
       depth: 0,
+      installPolicy: await resolveExtensionInstallPolicy(absoluteRepoDir),
+      getVersionDependencies: versionDependencies(client, apiKey),
     }),
   };
 }

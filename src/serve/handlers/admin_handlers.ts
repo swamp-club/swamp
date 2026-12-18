@@ -1457,6 +1457,8 @@ export async function handleExtensionPull(
       repoDir,
       alreadyPulled: new Set<string>(),
       depth: 0,
+      installPolicy: deps.installPolicy,
+      getVersionDependencies: deps.getVersionDependencies,
       denoRuntime,
       repository,
     };

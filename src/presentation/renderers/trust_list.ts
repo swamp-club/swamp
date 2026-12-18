@@ -74,6 +74,17 @@ class LogTrustListRenderer implements Renderer<TrustListEvent> {
           lines.push(`  ${dim("(none)")}`);
         }
 
+        lines.push("");
+        lines.push(
+          `${bold("Install policy:")} ${e.data.installPolicy} ${
+            dim(
+              e.data.installPolicy === "trusted"
+                ? "(explicit installs are limited to the resolved collectives)"
+                : "(the list above limits auto-resolution only)",
+            )
+          }`,
+        );
+
         writeOutput(lines.join("\n"));
       },
       error: (e) => {

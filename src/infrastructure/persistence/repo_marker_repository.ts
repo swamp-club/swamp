@@ -40,6 +40,7 @@ import { markErrorPaths, UserError } from "../../domain/errors.ts";
 import { removedDriverFieldMessage } from "../../domain/removed_driver_fields.ts";
 import {
   checkRepoMarkerKeys,
+  type ExtensionInstallPolicyMode,
   formatRepoMarkerKeyFinding,
 } from "../../domain/repo/repo_marker_schema.ts";
 
@@ -84,6 +85,7 @@ export interface RepoMarkerData {
   datastore?: DatastoreConfigData;
   trustedCollectives?: string[];
   trustMemberCollectives?: boolean;
+  extensionInstallPolicy?: ExtensionInstallPolicyMode;
   skillMigrationDismissed?: boolean;
   autoGc?: boolean;
   garbageCollection?: GarbageCollectionConfig;

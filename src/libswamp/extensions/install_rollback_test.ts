@@ -194,6 +194,7 @@ class Repo {
       skillsDirs: [this.skillsDir],
       repoDir: this.repoDir,
       force: true,
+      installPolicy: null,
       alreadyPulled: new Set(),
       depth: 0,
       ...overrides,

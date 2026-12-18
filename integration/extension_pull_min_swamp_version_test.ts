@@ -175,6 +175,7 @@ async function pull(
     skillsDirs,
     repoDir,
     force: false,
+    installPolicy: null,
     alreadyPulled: new Set(),
     depth: 0,
     runningSwampVersion,

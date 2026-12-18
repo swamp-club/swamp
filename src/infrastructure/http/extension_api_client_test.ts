@@ -2290,6 +2290,42 @@ Deno.test("ExtensionApiClient.getVersion: asks for the one version and reads its
   }
 });
 
+Deno.test("ExtensionApiClient.getVersion: reads the version's own dependencies", async () => {
+  const client = clientAnswering(() =>
+    Promise.resolve(Response.json({
+      name: "@test/ext",
+      version: {
+        version: "2026.11.24.1",
+        channel: "stable",
+        publishedAt: "2026-11-24T11:02:00.000Z",
+        dependencies: ["@acme/helpers", "@swamp/git@2026.01.01.1"],
+      },
+    }))
+  );
+  assertEquals(
+    (await client.getVersion("@test/ext", "2026.11.24.1"))?.dependencies,
+    ["@acme/helpers", "@swamp/git@2026.01.01.1"],
+  );
+});
+
+Deno.test("ExtensionApiClient.getVersion: a missing or malformed dependency list reads as unknown, never empty", async () => {
+  for (const dependencies of [undefined, null, "@acme/x", [1], [null]]) {
+    const client = clientAnswering(() =>
+      Promise.resolve(Response.json({
+        name: "@test/ext",
+        version: {
+          version: "2026.11.24.1",
+          channel: "stable",
+          publishedAt: "",
+          dependencies,
+        },
+      }))
+    );
+    const entry = await client.getVersion("@test/ext", "2026.11.24.1");
+    assertEquals(entry?.dependencies, undefined, JSON.stringify(dependencies));
+  }
+});
+
 Deno.test("ExtensionApiClient.getVersion: a version the registry does not hold resolves null", async () => {
   for (const error of ["Version not found", "Extension not found"]) {
     const client = clientAnswering(() =>

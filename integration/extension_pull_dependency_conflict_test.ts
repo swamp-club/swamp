@@ -169,6 +169,7 @@ Deno.test("pullExtension: answering y to a dependency's conflict installs the de
           repoDir,
           force: false,
           outputMode: "log",
+          installPolicy: null,
           alreadyPulled: new Set(),
           depth: 0,
           denoRuntime: {

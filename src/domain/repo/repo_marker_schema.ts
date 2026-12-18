@@ -19,6 +19,11 @@
 
 import { z } from "zod";
 
+export const EXTENSION_INSTALL_POLICY_MODES = ["off", "trusted"] as const;
+
+export type ExtensionInstallPolicyMode =
+  typeof EXTENSION_INSTALL_POLICY_MODES[number];
+
 const duration = (description: string) =>
   z.string().describe(`${description}, a duration such as 1h, 7d or 2w`);
 
@@ -147,6 +152,9 @@ export const RepoMarkerSchema = z.strictObject({
   ).optional(),
   trustMemberCollectives: z.boolean().describe(
     "Whether extensions from collectives you belong to are trusted",
+  ).optional(),
+  extensionInstallPolicy: z.enum(EXTENSION_INSTALL_POLICY_MODES).describe(
+    "Whether explicit extension installs are limited to trusted collectives",
   ).optional(),
   skillMigrationDismissed: z.boolean().describe(
     "Whether the skill migration notice was dismissed",

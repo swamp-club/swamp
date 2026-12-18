@@ -48,6 +48,8 @@ import {
   type ExtensionSearchDeps,
 } from "../../libswamp/extensions/search.ts";
 import { warnLegacyExtensionLayout } from "../../libswamp/extensions/layout.ts";
+import { versionDependencies } from "../../libswamp/extensions/pull.ts";
+import { resolveExtensionInstallPolicy } from "../../libswamp/extensions/trust.ts";
 import { withManagedLockfileTransaction } from "../../libswamp/extensions/managed_lockfile_transaction.ts";
 import {
   clearAfterPull,
@@ -326,6 +328,8 @@ export const extensionSearchCommand = withRemoteOptions(
       outputMode: ctx.outputMode,
       alreadyPulled: new Set(),
       depth: 0,
+      installPolicy: await resolveExtensionInstallPolicy(repoDir),
+      getVersionDependencies: versionDependencies(client, apiKey),
       archiveCache: createDefaultExtensionArchiveCache(),
     };
 

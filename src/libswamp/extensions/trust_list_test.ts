@@ -17,7 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
+import { UserError } from "../../domain/errors.ts";
 import type { RepoMarkerData } from "../../infrastructure/persistence/repo_marker_repository.ts";
 import { createLibSwampContext } from "../context.ts";
 import { collect } from "../testing.ts";
@@ -58,6 +59,7 @@ Deno.test("trust list shows defaults when no marker exists", async () => {
         membership: [],
         resolved: ["swamp"],
         trustMemberCollectives: false,
+        installPolicy: "off",
       },
     },
   ]);
@@ -131,4 +133,39 @@ Deno.test("trust list deduplicates membership collectives that overlap with expl
   >;
   assertEquals(completed.data.membership, ["neworg"]);
   assertEquals(completed.data.resolved, ["swamp", "neworg"]);
+});
+
+Deno.test("trust list reports the trusted install policy", async () => {
+  const events = await collect<TrustListEvent>(
+    trustList(
+      createLibSwampContext(),
+      makeDeps({
+        marker: { ...baseMarker, extensionInstallPolicy: "trusted" },
+      }),
+    ),
+  );
+  const completed = events[1] as Extract<
+    TrustListEvent,
+    { kind: "completed" }
+  >;
+  assertEquals(completed.data.installPolicy, "trusted");
+});
+
+Deno.test("trust list refuses an unrecognised install policy rather than reporting off", async () => {
+  await assertRejects(
+    () =>
+      collect<TrustListEvent>(
+        trustList(
+          createLibSwampContext(),
+          makeDeps({
+            marker: {
+              ...baseMarker,
+              extensionInstallPolicy: "trusted-or-verified" as "trusted",
+            },
+          }),
+        ),
+      ),
+    UserError,
+    "must be one of: off, trusted",
+  );
 });

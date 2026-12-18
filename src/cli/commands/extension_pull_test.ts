@@ -234,6 +234,7 @@ async function pullWithConflict(answer: boolean): Promise<{
       repoDir: dir,
       force: false,
       outputMode: "log",
+      installPolicy: null,
       alreadyPulled: new Set(),
       depth: 0,
       confirm: (question, details) => {
@@ -327,6 +328,7 @@ Deno.test("pullExtension: a dependency's conflict states each replacement once a
       repoDir: dir,
       force: false,
       outputMode: "log",
+      installPolicy: null,
       alreadyPulled: new Set(),
       depth: 0,
       confirm: () => Promise.resolve(true),
@@ -381,6 +383,7 @@ Deno.test("pullExtension: the forced retry after a dependency's conflict starts 
       repoDir: dir,
       force: false,
       outputMode: "log",
+      installPolicy: null,
       alreadyPulled: new Set(["@test/before"]),
       depth: 0,
       confirm: () => Promise.resolve(true),

@@ -1097,6 +1097,7 @@ export function configureExtensionAutoResolver(
           ),
         getChecksum: (name, version, channel, signal) =>
           extensionClient.getChecksum(name, version, apiKey, channel, signal),
+        getVersionDependencies: versionDependencies(extensionClient, apiKey),
         archiveCache: createDefaultExtensionArchiveCache(),
         lockfilePath: effectiveLockfilePath,
         repoDir,
@@ -2081,6 +2082,7 @@ export function resolveTelemetryEndpoint(
 }
 
 import { resolveTrustedCollectives } from "../libswamp/extensions/trust.ts";
+import { versionDependencies } from "../libswamp/extensions/pull.ts";
 
 /**
  * telemetry is global: every run spools to the single user-level directory. a

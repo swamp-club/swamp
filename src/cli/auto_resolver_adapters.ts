@@ -56,6 +56,7 @@ import {
   installExtension,
   type InstallResult,
 } from "../libswamp/extensions/pull.ts";
+import { resolveExtensionInstallPolicy } from "../libswamp/extensions/trust.ts";
 import {
   enumeratePulledDatastoreExtensionsOnDisk,
   enumeratePulledExtensionDirs,
@@ -153,6 +154,11 @@ interface InstallerAdapterConfig {
    */
   repository?: ExtensionRepository;
   archiveCache?: ExtensionArchiveCache;
+  /** a version's declared dependencies, for the install policy's tree check */
+  getVersionDependencies?: (
+    name: string,
+    version: string,
+  ) => Promise<string[] | null>;
   /** absent where the lockfile the auto-resolver writes is the team's own */
   localRecordPolicy?: LocalRecordPolicy;
 }
@@ -329,6 +335,10 @@ export function createAutoResolveInstallerAdapter(
             getChecksum(name, version, channel, deadline),
           logger,
           ...(archiveCache ? { archiveCache } : {}),
+          installPolicy: await resolveExtensionInstallPolicy(repoDir),
+          ...(config.getVersionDependencies
+            ? { getVersionDependencies: config.getVersionDependencies }
+            : {}),
         });
         return repository !== undefined
           ? await new InstallExtensionService({ denoRuntime, repository })

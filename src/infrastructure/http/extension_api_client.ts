@@ -283,6 +283,8 @@ export interface VersionEntry {
   /** Set when the version is yanked; an older registry omits it. */
   yankedAt?: string | null;
   yankReason?: string | null;
+  /** undefined when the answer did not carry a readable list */
+  dependencies?: string[];
 }
 
 export interface ListVersionsResponse {
@@ -911,6 +913,9 @@ export class ExtensionApiClient {
       yankedAt: entry.yankedAt ?? null,
       // printed by push and promote, so cleaned where it enters
       yankReason: registryReason(entry.yankReason),
+      ...(isStringArray(entry.dependencies)
+        ? { dependencies: [...entry.dependencies] }
+        : {}),
     };
   }
 
@@ -1128,4 +1133,8 @@ async function readArchiveBody(
     offset += chunk.byteLength;
   }
   return bytes;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((v) => typeof v === "string");
 }
