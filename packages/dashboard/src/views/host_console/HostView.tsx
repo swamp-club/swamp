@@ -20,6 +20,7 @@
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
 import { type ReactNode, useCallback, useEffect, useState } from "react";
+import type { AuthMode } from "../../client/connection.ts";
 import {
   hostRecordOfPayload,
   type HostRecordView,
@@ -32,7 +33,7 @@ import {
 } from "../../client/server_version.ts";
 import { useDocumentVisible } from "../../client/run_activity.ts";
 import { useHealthStream } from "../../client/useHealthStream.ts";
-import { formatShortDateTime } from "../../lib/format.ts";
+import { formatDuration, formatShortDateTime } from "../../lib/format.ts";
 import type { CopyFn } from "../AuditStates.tsx";
 import { CopyButton } from "./CopyButton.tsx";
 
@@ -159,7 +160,14 @@ function HostRecordFacts({ read }: { read: HostRead }) {
         <Row term="Started">
           {formatShortDateTime(
             instanceStartedAt(record.uptimeMs, read.receivedAt),
-          )}
+          )}, up {formatDuration(record.uptimeMs)}
+        </Row>
+      )}
+      {record.capabilities !== null && (
+        <Row term="Capabilities">
+          {record.capabilities.length === 0
+            ? "None"
+            : <span className="mono">{record.capabilities.join(", ")}</span>}
         </Row>
       )}
     </dl>
@@ -167,14 +175,25 @@ function HostRecordFacts({ read }: { read: HostRead }) {
 }
 
 function RootFacts(
-  { health, serverVersion, now }: {
+  { health, serverVersion, authMode, now }: {
     health: RootHealth;
     serverVersion: ServerVersion | null;
+    authMode: AuthMode | null;
     now: number;
   },
 ) {
   return (
     <dl className="host-console-facts">
+      <Row term="Workspace">host-root, at /</Row>
+      <Row term="Auth mode">
+        {authMode === null ? "Not read yet" : (
+          <span
+            className={authMode === "none" ? "mono host-console-warn" : "mono"}
+          >
+            {authMode}
+          </span>
+        )}
+      </Row>
       <Row term="Health">
         {health.kind === "read"
           ? (health.ready ? "Ready" : "Degraded")
@@ -204,14 +223,16 @@ function RootFacts(
 }
 
 export function HostView(
-  { read, health, serverVersion, copy, onRefresh, now = Date.now() }: {
-    read: HostRead;
-    health: RootHealth;
-    serverVersion: ServerVersion | null;
-    copy: CopyFn;
-    onRefresh: () => void;
-    now?: number;
-  },
+  { read, health, serverVersion, authMode, copy, onRefresh, now = Date.now() }:
+    {
+      read: HostRead;
+      health: RootHealth;
+      serverVersion: ServerVersion | null;
+      authMode: AuthMode | null;
+      copy: CopyFn;
+      onRefresh: () => void;
+      now?: number;
+    },
 ) {
   const startedBy = read.kind === "read" && read.record?.kind === "found"
     ? read.record.startedBy
@@ -239,7 +260,12 @@ export function HostView(
         <div className="panel-header">
           <div className="panel-title">This page's serve</div>
         </div>
-        <RootFacts health={health} serverVersion={serverVersion} now={now} />
+        <RootFacts
+          health={health}
+          serverVersion={serverVersion}
+          authMode={authMode}
+          now={now}
+        />
       </section>
       <section className="panel host-console-host" aria-label="Commands">
         <div className="panel-header">
@@ -266,9 +292,10 @@ export function HostView(
 
 /** reads host.get when it opens and on Refresh; it does not poll */
 export function HostPage(
-  { request, serverVersion, copy }: {
+  { request, serverVersion, authMode, copy }: {
     request: (type: string) => Promise<unknown>;
     serverVersion: ServerVersion | null;
+    authMode: AuthMode | null;
     copy: CopyFn;
   },
 ) {
@@ -310,6 +337,7 @@ export function HostPage(
       read={read}
       health={health}
       serverVersion={serverVersion}
+      authMode={authMode}
       copy={copy}
       onRefresh={onRefresh}
     />

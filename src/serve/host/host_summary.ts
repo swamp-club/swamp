@@ -35,9 +35,21 @@ export type HostGetData =
     live: boolean;
     /** null unless live and its start can be read as a time */
     uptimeMs: number | null;
+    capabilities: readonly string[];
   }
   | { kind: "absent" }
   | { kind: "unreadable" };
+
+// the record is a file any process of the host's user can write, and any admitted caller reads the reply
+const CAPABILITY_TOKEN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MAX_CAPABILITIES = 16;
+
+function capabilitiesShown(capabilities: readonly string[]): string[] {
+  return capabilities.filter((name) => CAPABILITY_TOKEN.test(name)).slice(
+    0,
+    MAX_CAPABILITIES,
+  );
+}
 
 export function hostGetData(
   read: HostStatusRecord,
@@ -60,5 +72,6 @@ export function hostGetData(
     live,
     // a clock stepped back since the start reads as just started
     uptimeMs: startedAt === undefined ? null : Math.max(0, now - startedAt),
+    capabilities: capabilitiesShown(record.capabilities),
   };
 }

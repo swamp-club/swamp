@@ -62,6 +62,10 @@
   margin: 0;
 }
 
+.host-console-warn {
+  color: var(--warning);
+}
+
 .host-console-gone {
   padding: 0 16px;
   color: var(--text-3);

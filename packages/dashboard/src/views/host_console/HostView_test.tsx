@@ -35,6 +35,7 @@ const FOUND: HostRecordView = {
   state: "listening",
   live: true,
   uptimeMs: 3_600_000,
+  capabilities: ["attached-start"],
 };
 
 const readOf = (record: HostRecordView | null): HostRead => ({
@@ -55,6 +56,7 @@ function render(
         gitSha: "abc1234",
         shortVersion: "20261217.0.0",
       }}
+      authMode="token"
       copy={copy}
       onRefresh={() => {}}
       now={NOW}
@@ -102,6 +104,55 @@ Deno.test("HostView: an address is text, never a link, and reaches no copied com
   }
 });
 
+Deno.test("HostView: a capability is text, never a link", () => {
+  const capability = "https://evil.example";
+  const html = render({
+    read: readOf({ ...FOUND, capabilities: [capability] }),
+  });
+  assertStringIncludes(html, capability);
+  assertEquals(/<a[\s>]/.test(html), false);
+  assertEquals(html.includes(`href="${capability}"`), false);
+});
+
+Deno.test("HostView: the host's uptime is shown beside its start", () => {
+  assertStringIncludes(text(render()), ", up 1h 00m");
+});
+
+Deno.test("HostView: the host's capabilities, None for an empty list, and no row when the root sent none", () => {
+  assertStringIncludes(
+    text(render({
+      read: readOf({ ...FOUND, capabilities: ["attached-start", "next-one"] }),
+    })),
+    "Capabilities attached-start, next-one",
+  );
+  assertStringIncludes(
+    text(render({ read: readOf({ ...FOUND, capabilities: [] }) })),
+    "Capabilities None",
+  );
+  assertEquals(
+    render({ read: readOf({ ...FOUND, capabilities: null }) }).includes(
+      "<dt>Capabilities</dt>",
+    ),
+    false,
+  );
+});
+
+Deno.test("HostView: the root panel names host-root at / and its auth mode, marking none", () => {
+  const warned = /<span class="[^"]*host-console-warn[^"]*">none<\/span>/;
+  const none = render({ authMode: "none" });
+  assertStringIncludes(text(none), "Workspace host-root, at /");
+  assert(warned.test(none));
+  for (const authMode of ["token", "oauth"] as const) {
+    const html = render({ authMode });
+    assertStringIncludes(text(html), `Auth mode ${authMode}`);
+    assertEquals(html.includes("host-console-warn"), false, authMode);
+  }
+  assertStringIncludes(
+    text(render({ authMode: null })),
+    "Auth mode Not read yet",
+  );
+});
+
 Deno.test("hostCommands: the daemon commands only for a host the daemon started", () => {
   const daemon = hostCommands("daemon").map((c) => c.command);
   assert(daemon.includes("swamp serve host daemon disable"));
@@ -121,6 +172,7 @@ Deno.test("HostView: a stale record says the host that wrote it is gone, with no
   });
   assertStringIncludes(text(html), "Stale");
   assertEquals(html.includes("<dt>Started</dt>"), false);
+  assertEquals(text(html).includes(" up "), false);
   assertStringIncludes(
     render({ health: { kind: "unknown" } }),
     "<dt>Started</dt>",

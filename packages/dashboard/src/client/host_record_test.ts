@@ -28,11 +28,52 @@ const FOUND = {
   state: "listening",
   live: true,
   uptimeMs: 60_000,
+  capabilities: ["attached-start"],
 } as const;
 
 Deno.test("hostRecordFrom: reads a found record", () => {
   assertEquals(hostRecordFrom(FOUND), FOUND);
   assertEquals(hostRecordFrom({ ...FOUND, uptimeMs: null })?.kind, "found");
+});
+
+Deno.test("hostRecordFrom: a root that sends no capabilities, or no list, reads as none sent", () => {
+  const { capabilities: _, ...withoutCapabilities } = FOUND;
+  for (const reply of [withoutCapabilities, { ...FOUND, capabilities: "x" }]) {
+    const record = hostRecordFrom(reply);
+    assertEquals(record?.kind, "found", JSON.stringify(reply));
+    assertEquals(
+      record?.kind === "found" && record.capabilities,
+      null,
+      JSON.stringify(reply),
+    );
+  }
+  const empty = hostRecordFrom({ ...FOUND, capabilities: [] });
+  assertEquals(empty?.kind === "found" && empty.capabilities, []);
+});
+
+Deno.test("hostRecordFrom: keeps only capability tokens, at most 16, and keeps the record", () => {
+  const tokens = Array.from({ length: 20 }, (_, i) => `cap-${i}`);
+  const record = hostRecordFrom({
+    ...FOUND,
+    capabilities: [
+      "attached-start",
+      7,
+      null,
+      "",
+      "Attached-Start",
+      "two words",
+      "bell\u0007",
+      "\u202Eevil",
+      "https://evil.example",
+      "a".repeat(65),
+      ...tokens,
+    ],
+  });
+  assertEquals(record?.kind, "found");
+  assertEquals(
+    record?.kind === "found" && record.capabilities,
+    ["attached-start", ...tokens.slice(0, 15)],
+  );
 });
 
 Deno.test("hostRecordFrom: reads an absent or unreadable record, dropping anything else sent with it", () => {

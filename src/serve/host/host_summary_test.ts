@@ -52,15 +52,44 @@ Deno.test("hostGetData: a live record sends its fields and its uptime", () => {
       state: "listening",
       live: true,
       uptimeMs: 60_000,
+      capabilities: ["attached-start"],
     },
   );
 });
 
-Deno.test("hostGetData: never sends the pid or the capabilities", () => {
+Deno.test("hostGetData: sends the capabilities but never the pid or the process start", () => {
   const data = hostGetData(found("live"), NOW, startedAt(NOW));
   assertEquals("pid" in data, false);
-  assertEquals("capabilities" in data, false);
   assertEquals("processStart" in data, false);
+  assertEquals(data.kind === "found" && data.capabilities, ["attached-start"]);
+});
+
+Deno.test("hostGetData: sends only capability tokens, at most 16 of them", () => {
+  const tokens = Array.from({ length: 20 }, (_, i) => `cap-${i}`);
+  const data = hostGetData(
+    found("live", {
+      ...RECORD,
+      capabilities: [
+        "attached-start",
+        "Attached-Start",
+        "two words",
+        "bell\u0007",
+        "\u202Eevil",
+        "-leading-hyphen",
+        "",
+        "/home/op/.swamp",
+        "a".repeat(65),
+        "b".repeat(64),
+        ...tokens,
+      ],
+    }),
+    NOW,
+    startedAt(NOW),
+  );
+  assertEquals(
+    data.kind === "found" && data.capabilities,
+    ["attached-start", "b".repeat(64), ...tokens.slice(0, 14)],
+  );
 });
 
 Deno.test("hostGetData: a stale or stopped record is not live and has no uptime", () => {

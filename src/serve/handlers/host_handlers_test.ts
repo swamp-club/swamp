@@ -58,6 +58,7 @@ const FOUND: HostGetData = {
   state: "listening",
   live: true,
   uptimeMs: 1234,
+  capabilities: ["attached-start"],
 };
 
 Deno.test("handleHostGet: a console root answers with the host record", async () => {

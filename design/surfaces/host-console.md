@@ -1,7 +1,7 @@
 ---
 audience: operator, maintainer
 enables: [serve]
-last-verified: 2026-12-17 @ 171998d6b
+last-verified: 2026-12-18 @ 0525ea929
 ---
 
 # Host console
@@ -103,8 +103,11 @@ its view, so the sidebar never links to one that is not built:
    grants and does not work out who is finally allowed. It is read-only
    ([open question 2](#open-questions)) and gives the `swamp access grant`
    commands to copy. It does not list `workspace-log` grants.
-4. **Host**, at `/dashboard/host`. The host record from `host.get`, the root's
-   health from its health stream and version from `server.version`, and the CLI
+4. **Host**, at `/dashboard/host`. The host record from `host.get`, with the
+   host's uptime beside its start and its capabilities as text; the root's
+   workspace (`host-root`, at `/`), its auth mode from `/auth/info`, marked when
+   it is `none`, its health from its health stream and version from
+   `server.version`; and the CLI
    commands that manage the host: `swamp serve host status` and `stop`, and
    `swamp serve host daemon status` and `disable` for a host the daemon
    started. Stopping the host is a command to copy, not a button, since it
@@ -279,8 +282,11 @@ All are small and additive. None of them touch an ungated host.
    file cannot be read.
 3. **`host.get`** on the root reads the host record
    (`src/domain/serve/host_record.ts`). It returns the address, version,
-   `startedBy`, state, uptime from `processStart`, and whether the record is
-   live. Any authenticated principal may ask. It sends no pid: a pid is useful
+   `startedBy`, state, uptime from `processStart`, whether the record is
+   live, and the host's capabilities. The record is a file any process of the
+   host's user can write, so the root sends only capability names of lowercase
+   letters, digits and hyphens, at most 64 characters and at most 16 of them,
+   and the page keeps to the same rule. Any authenticated principal may ask. It sends no pid: a pid is useful
    only to someone who can already reach the process on the machine, and the
    page has no way to act on it. The rest is what `swamp serve host status`
    already shows to the OS user, and the caller already knows the address.
