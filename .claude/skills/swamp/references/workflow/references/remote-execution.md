@@ -241,7 +241,8 @@ jobs:
   past its offset starts at once; each rollout batch adds up to one window. The
   run shows `<worker> - starts in 7.3s (jitter)` (`job_fanout_lane_delayed` in
   `--json`). A cancel or handover ends the wait; a resume re-draws for the lanes
-  it re-runs.
+  it re-runs. A waiting lane holds its `concurrency` slot, so with a low
+  `concurrency` a large jitter stretches the first wave.
 - **Gates.** `approve: [plan]` asks before any lane starts; `approve: [canary]`
   asks after the first batch (needs a second batch). Gates are approval steps
   named `job[approve-plan]` / `job[approve-canary]`; approve or reject them like

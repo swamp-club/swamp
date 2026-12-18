@@ -3056,8 +3056,8 @@ jobs:
   jitter, and `lastQueueDelayMs` counts from the release, not the slot. Only
   scheduler fires wait: manual, API and webhook runs and catch-up fires start at
   once. A serve.yaml override that replaces `schedule` keeps the workflow's
-  jitter; overrides cannot set one. A reload of the same expression and zone while a
-  slot is held (a file edit, an override reload) keeps that slot and its
+  jitter; overrides cannot set one. A reload of the same expression and zone
+  while a slot is held (a file edit, an override reload) keeps that slot and its
   offset, capped by the new jitter, so the edit never drops the fire; a changed
   expression or zone drops it, as time on another schedule is never missed.
   While a slot is held, the schedule's next run is that slot.

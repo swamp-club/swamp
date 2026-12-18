@@ -109,7 +109,9 @@ export class WorkflowScheduler {
     jitterSeconds?: number,
   ): void {
     const previous = this.entries.get(workflowId);
-    const held = previous !== undefined ? this.heldSlot(previous) : undefined;
+    const held = previous !== undefined
+      ? { previous, arm: this.heldSlot(previous) }
+      : undefined;
     this.unregister(workflowId);
     const zone = timezone ?? this.timezone;
 
@@ -125,13 +127,13 @@ export class WorkflowScheduler {
     // a reload of the same schedule keeps a slot jitter is holding, or the
     // re-arm would skip to the next slot and the held fire would never run
     if (
-      held !== undefined &&
-      previous!.cron.getPattern() === entry.cron.getPattern() &&
-      previous!.cron.options.timezone === entry.cron.options.timezone
+      held?.arm !== undefined &&
+      held.previous.cron.getPattern() === entry.cron.getPattern() &&
+      held.previous.cron.options.timezone === entry.cron.options.timezone
     ) {
       entry.carried = {
-        slot: held.slot,
-        offset: Math.min(held.offset, Math.max(entry.jitterMs - 1, 0)),
+        slot: held.arm.slot,
+        offset: Math.min(held.arm.offset, Math.max(entry.jitterMs - 1, 0)),
         carried: true,
       };
     }
