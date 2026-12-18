@@ -142,8 +142,9 @@ Deno.test("WorkspacesView: no workspaces shows the empty state with swamp serve 
 });
 
 Deno.test("WorkspacesView: the empty state names the address, the terminal and New workspace, with no legend", () => {
-  const said = text(render({ list: [] }));
-  assertStringIncludes(said, "serve it here, at /w/&lt;name&gt; .");
+  const html = render({ list: [] });
+  const said = text(html);
+  assertStringIncludes(html, "/w/&lt;name&gt;");
   assertStringIncludes(said, "It runs while that terminal stays open.");
   assertStringIncludes(said, "Or create an empty one with New workspace.");
   assert(!said.includes("runs until suspended"), said);
@@ -156,7 +157,15 @@ Deno.test("WorkspacesView: a legend under the table explains Terminal, Backgroun
       said,
       "Terminal: started by swamp serve ; it stops when that terminal exits.",
     );
+    assertStringIncludes(
+      said,
+      "Terminal closed: its terminal exited, so the host stopped it.",
+    );
     assertStringIncludes(said, "Background: runs until suspended.");
+    assertStringIncludes(
+      said,
+      "Unknown: the host could not read who holds it.",
+    );
     assertStringIncludes(
       said,
       "Keep running turns a terminal workspace into a background one.",

@@ -135,7 +135,7 @@ function WhoMayRead(
           <>
             Reading it needs read on{" "}
             <span className="mono">workspace-log:{name}</span>; the root's
-            admins pass.
+            admins pass unless a deny refuses them.
           </>
         )} Each read is audited.
     </p>

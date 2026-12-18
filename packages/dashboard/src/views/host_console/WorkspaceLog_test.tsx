@@ -112,7 +112,10 @@ Deno.test("WorkspaceLog: the header names the grant a read needs and that each r
       said,
       "Reading it needs read on workspace-log:edge-dns",
     );
-    assertStringIncludes(said, "admins pass. Each read is audited.");
+    assertStringIncludes(
+      said,
+      "admins pass unless a deny refuses them. Each read is audited.",
+    );
     assert(!/root admins only/i.test(said), said);
   }
 });

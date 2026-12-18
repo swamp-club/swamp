@@ -173,8 +173,10 @@ A closed terminal still shows as Terminal until the host's next rescan, at most
 5 s later, when the host writes the reason `no owner`
 ([Ownership](./serve-via-host.md#ownership)).
 
-A legend under the table says what Terminal and Background mean and that Keep
-running turns a terminal workspace into a background one (`HeldByLegend`).
+A legend under the table says what Terminal, Terminal closed, Background and
+Unknown mean and that Keep running turns a terminal workspace into a background
+one (`HeldByLegend`). Unknown is a workspace whose wanted or status file could
+not be read.
 
 **Whose** comes from the summary's existing `owner` field. "Your repo" is one
 the operator registered (`operator`). "Created here" is one a request created
@@ -243,7 +245,8 @@ or null when it has none; the panel then shows the subject.
 No host path, folder or raw stderr reaches the page except through the log. The
 log has its own permission: `read` on `workspace-log:<name>`
 ([Reading a workspace's log](#reading-a-workspaces-log)). The log's header says
-so, that the root's admins pass, and that each read is audited; in auth mode
+so, that the root's admins pass unless a deny refuses them, and that each read
+is audited; in auth mode
 `none` it says instead that anyone who can reach the host may read it.
 
 The log tail follows `workspace.log` for the selected workspace while the panel
