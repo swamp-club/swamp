@@ -2580,3 +2580,27 @@ Deno.test("continueSettledRun: a signal continues a parent past its finished nes
   assertEquals(audit[0].action, "workflow.auto_resume");
   await registry.registered[0].completion;
 });
+
+Deno.test("continueSettledRun: the sweep names a timed out parent whose nested run record is not here, once a suspension", async () => {
+  const { workflows, parentRun, wait } = parentWaitingOnChildAndSignal(true);
+  const { ctx, registry, audit, waits } = continuationHarness(workflows, [
+    parentRun,
+  ]);
+  await registerWait(waits, parentRun, wait);
+  const target = { workflowId: parentRun.workflowId, runId: parentRun.id };
+  const late = () => wait.deadline.getTime() + 1;
+
+  const logs = await captureResumeLogs(async () => {
+    for (let pass = 0; pass < 3; pass++) {
+      assertEquals(await continueSettledRun(ctx, target, SWEEP, late), false);
+    }
+  });
+  assertEquals(registry.registered.length, 0);
+  assertEquals(audit.map((a) => a.action), ["workflow.auto_resume_skipped"]);
+  assertStringIncludes(audit[0].detail ?? "", "reason=nested_run_unread");
+  assertEquals(logs.filter((m) => m.includes("cannot read")).length, 1);
+  assertEquals(
+    logs.filter((m) => m.includes(PARKED_AFTER_TIMEOUT)).length,
+    0,
+  );
+});

@@ -89,6 +89,7 @@ import {
 } from "../domain/workflows/continuation_claim.ts";
 import {
   type ContinuationBlock,
+  type ContinuationVerdict,
   decideContinuation,
 } from "../domain/workflows/run_continuation.ts";
 import {
@@ -1117,22 +1118,21 @@ export async function noteParkedParent(
  * a timed out wait releases no step past a nested run without a grant on the
  * parent, which the sweep has no caller to decide; the parent waits for a person
  */
-async function timedOutPastFinishedChildren(
+async function timedOutPastChildren(
   ctx: ConnectionContext,
   run: WorkflowRun,
   nested: NestedRunLink,
-): Promise<boolean> {
+): Promise<ContinuationVerdict | undefined> {
   const outcomes = outcomesOf(ctx);
   let timedOut = false;
   for (const ref of run.findSignalWaits()) {
-    if (!ref.wait) return false;
+    if (!ref.wait) return undefined;
     const outcome = await outcomes.findOutcome(ref.wait.id);
     if (outcome.kind === "found" && outcome.record.kind === "timed_out") {
       timedOut = true;
     }
   }
-  return timedOut &&
-    (await decideContinuation(run, outcomes, nested)).kind === "resumable";
+  return timedOut ? await decideContinuation(run, outcomes, nested) : undefined;
 }
 
 interface PendingContinuation {
@@ -1320,6 +1320,24 @@ export async function continueSettledRun(
     return false;
   };
 
+  // the sweep reads children only for a parent a timeout of its own left
+  // waiting on them, and reports what it found once a suspension
+  if (
+    cause.kind === "sweep" && verdict.kind === "blocked" &&
+    verdict.reason === "nested_run" &&
+    memo.get(run.id) !== `${suspensionKey}:nested_run` &&
+    memo.get(run.id) !== `${suspensionKey}:nested_run_unread`
+  ) {
+    const past = await timedOutPastChildren(ctx, run, link);
+    if (past !== undefined) verdict = past;
+    if (past?.kind === "resumable") {
+      logger.info(
+        "Run {runId} of workflow {workflow} has a wait of its own that timed out and nested runs that finished, and stays suspended: the sweep has no caller to authorize moving it past its nested runs. Resume it with: swamp workflow resume {workflow} --run {runId}",
+        { runId: run.id, workflow: run.workflowName },
+      );
+      return skip("skipped", "nested_run");
+    }
+  }
   // nothing here learns when that child ends, and the sweep never moves a
   // parent past one, so the run waits for a person
   if (verdict.kind === "blocked" && verdict.reason === "nested_run_unread") {
@@ -1328,18 +1346,6 @@ export async function continueSettledRun(
       { runId: run.id, workflow: run.workflowName },
     );
     return skip("skipped", "nested_run_unread");
-  }
-  if (
-    cause.kind === "sweep" && verdict.kind === "blocked" &&
-    verdict.reason === "nested_run" &&
-    memo.get(run.id) !== `${suspensionKey}:nested_run` &&
-    await timedOutPastFinishedChildren(ctx, run, link)
-  ) {
-    logger.info(
-      "Run {runId} of workflow {workflow} has a wait of its own that timed out and nested runs that finished, and stays suspended: the sweep has no caller to authorize moving it past its nested runs. Resume it with: swamp workflow resume {workflow} --run {runId}",
-      { runId: run.id, workflow: run.workflowName },
-    );
-    return skip("skipped", "nested_run");
   }
   if (verdict.kind !== "resumable") return false;
 
