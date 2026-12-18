@@ -31,7 +31,10 @@ import {
   v3BucketLocalRoot,
   v3BucketReplicaOf,
 } from "../v3_datastore_binding.ts";
-import { v3BucketNamespacedStoreAt } from "../v3_repo_context.ts";
+import {
+  v3BucketNamespacedStoreAt,
+  type V3DatastoreConfig,
+} from "../v3_repo_context.ts";
 import {
   changedBucketControlPlaneKeys,
   type LeftInV3Summary,
@@ -835,13 +838,10 @@ function switchDepsOf(
                   targetPath: location.path,
                   store,
                   switchCursor: cursor,
-                  controlPlaneKeys: context.stagingDir === undefined
-                    ? undefined
-                    : await changedBucketControlPlaneKeys(
-                      v3BucketNamespacedStoreAt(location)!,
-                      context.stagingDir,
-                      location.namespace || V3_BUCKET_SOLO_SEGMENT,
-                    ),
+                  controlPlaneKeys: await bucketControlPlaneKeys(
+                    context.stagingDir,
+                    location,
+                  ),
                 }),
             }
             : {}),
@@ -849,6 +849,20 @@ function switchDepsOf(
     say: context.say,
     refuseOtherProcesses: context.refuseOtherProcesses,
   };
+}
+
+/** undefined, so reported unchecked, without the seed's build or a bucket store */
+async function bucketControlPlaneKeys(
+  stagingDir: string | undefined,
+  location: V3DatastoreConfig,
+): Promise<string[] | undefined> {
+  const store = v3BucketNamespacedStoreAt(location);
+  if (stagingDir === undefined || store === undefined) return undefined;
+  return await changedBucketControlPlaneKeys(
+    store,
+    stagingDir,
+    location.namespace || V3_BUCKET_SOLO_SEGMENT,
+  );
 }
 
 /** the checkout's local copy of the v3 prefix, if one was made, goes into the run */

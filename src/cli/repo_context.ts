@@ -839,7 +839,6 @@ export interface RepoValidationContext {
   lockfilePath: string;
   managedConfig?: boolean;
   vaultsDir: string;
-  /** the v3 location the read-only context bound, so a command need not bind it again */
   v3Location?: V3DatastoreConfig;
 }
 

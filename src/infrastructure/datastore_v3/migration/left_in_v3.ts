@@ -46,9 +46,9 @@ export interface LeftInV3 {
   readonly headCursor: number;
   /** commits after the switch already compacted into the base, so not listed */
   readonly folded: number;
-  /** carried control plane keys written, added or removed on v3 after the cut-over */
+  /** carried control plane keys v3 changed after the cut-over; what counts as changed depends on the backend */
   readonly controlPlaneKeys: readonly string[];
-  /** set when the baseline to compare against was gone, so none was compared */
+  /** set when nothing was available to judge the keys by */
   readonly controlPlaneUnchecked?: true;
   readonly commits: readonly CommitLogEntry[];
 }
@@ -179,7 +179,7 @@ export async function changedBucketControlPlaneKeys(
   const queue = [...live];
   let failed = false;
   const worker = async () => {
-    // a failed read ends the others too, so none outlives the copy's release
+    // a failed read stops the others taking more keys
     for (
       let key = queue.shift();
       key !== undefined && !failed;
@@ -204,12 +204,15 @@ export async function changedBucketControlPlaneKeys(
       }
     }
   };
-  await Promise.all(
+  // every read settles before an error leaves, so none outlives the copy's release
+  const settled = await Promise.allSettled(
     Array.from(
       { length: Math.min(CONTROL_PLANE_READ_CONCURRENCY, queue.length) },
       worker,
     ),
   );
+  const rejected = settled.find((r) => r.status === "rejected");
+  if (rejected !== undefined) throw rejected.reason;
   const present = new Set(live);
   for (const key of staged.keys()) {
     if (isCarriedControlKey(key) && !present.has(key)) changed.add(key);

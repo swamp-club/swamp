@@ -184,3 +184,30 @@ Deno.test("changedBucketControlPlaneKeys: a staged key listed on v3 but removed 
     ]);
   });
 });
+
+Deno.test("changedBucketControlPlaneKeys: a failed read waits for the reads in flight before it rejects", async () => {
+  await withDir(async (dir) => {
+    const slow = Promise.withResolvers<Uint8Array | null>();
+    const brokenAsked = Promise.withResolvers<void>();
+    let settled = false;
+    const v3 = {
+      list: () => Promise.resolve(["schedules/slow", "schedules/broken"]),
+      get: (key: string) => {
+        if (key !== "schedules/broken") return slow.promise;
+        brokenAsked.resolve();
+        return Promise.reject(new Error("bucket read failed"));
+      },
+    };
+    const comparison = changedBucketControlPlaneKeys(v3, dir, "_").finally(
+      () => {
+        settled = true;
+      },
+    );
+    await brokenAsked.promise;
+    // ample turns for a rejection to travel out, were it not held back
+    for (let turn = 0; turn < 50; turn++) await Promise.resolve();
+    assertEquals(settled, false);
+    slow.resolve(null);
+    await assertRejects(() => comparison, Error, "bucket read failed");
+  });
+});

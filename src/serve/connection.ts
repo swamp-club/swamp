@@ -4373,7 +4373,7 @@ export function handleMessage(
         auditOpts("admin", "datastore", "*"),
       );
       break;
-    // a read of serve's own commit log, answered from its store as it stands
+    // a read: not confirmed nor sync-gated
     case "datastore.log":
       task = audited(
         handleDatastoreLog(
