@@ -1249,14 +1249,16 @@ export class ServeCatchUp {
       "swamp.datastore.v3.repair.reread",
       removed - dropped.length,
     );
-    logger
-      .warn`Repaired this checkout's copy at ${this.#copyDir}: serve at ${this.#client.baseUrl} does not hold ${dropped.length} ${
-      dropped.length === 1 ? "commit" : "commits"
-    } of partition ${diverged.partition} the copy took from seq ${first.seq} (${
-      dropped.map((commit) => `seq ${commit.seq} ${commit.txnId}`).join(", ")
-    }), so ${
-      dropped.length === 1 ? "it was" : "they were"
-    } dropped; serve's head for the partition is ${serve.head}, and the copy reads on from it.`;
+    const droppedList = dropped
+      .map((commit) => `seq ${commit.seq} ${commit.txnId}`)
+      .join(", ");
+    if (dropped.length === 1) {
+      logger
+        .warn`Repaired this checkout's copy at ${this.#copyDir}: serve at ${this.#client.baseUrl} does not hold 1 commit of partition ${diverged.partition} the copy took from seq ${first.seq} (${droppedList}), so it was dropped; serve's head for the partition is ${serve.head}, and the copy reads on from it.`;
+    } else {
+      logger
+        .warn`Repaired this checkout's copy at ${this.#copyDir}: serve at ${this.#client.baseUrl} does not hold ${dropped.length} commits of partition ${diverged.partition} the copy took from seq ${first.seq} (${droppedList}), so they were dropped; serve's head for the partition is ${serve.head}, and the copy reads on from it.`;
+    }
     return true;
   }
 

@@ -2387,9 +2387,13 @@ export class SqliteReadModel implements ReadModel {
       logger
         .info`Resuming the local read model rebuild (started because ${why.reason})`;
     } else {
-      logger.warn`Rebuilding the local read model because ${why.reason}${
-        why.detail === undefined ? "" : `: ${why.detail}`
-      }; a command cut short resumes it`;
+      if (why.detail === undefined) {
+        logger
+          .warn`Rebuilding the local read model because ${why.reason}; a command cut short resumes it`;
+      } else {
+        logger
+          .warn`Rebuilding the local read model because ${why.reason}: ${why.detail}; a command cut short resumes it`;
+      }
       // Every namespace's rows are judged by this checkout's filter: the
       // replay below rebuilds every namespace, and a checkout writes one.
       const generation = await this.#clearCatalog(
@@ -6254,10 +6258,13 @@ export class SqliteReadModel implements ReadModel {
         "swamp.datastore.v3.readmodel.load_base.resumed_stage",
         kept.complete ? "complete" : "partial",
       );
-      logger
-        .info`Resuming the read model rebuild's base load at position ${kept.point}${
-        kept.complete ? ", already staged" : ""
-      }`;
+      if (kept.complete) {
+        logger
+          .info`Resuming the read model rebuild's base load at position ${kept.point}, already staged`;
+      } else {
+        logger
+          .info`Resuming the read model rebuild's base load at position ${kept.point}`;
+      }
     }
     for (let staged = false; !staged;) {
       let after: string | undefined;

@@ -256,10 +256,12 @@ export class ReconcileFromDiskService {
         this.repository.lastPulledTypeConflicts,
       );
       this.markAllKindsPopulated();
-      logger
-        .info`Extension catalog updated: ${transitions.length} ${
-        transitions.length === 1 ? "entry" : "entries"
-      } repaired`;
+      if (transitions.length === 1) {
+        logger.info`Extension catalog updated: 1 entry repaired`;
+      } else {
+        logger
+          .info`Extension catalog updated: ${transitions.length} entries repaired`;
+      }
     } else if (!dryRun && totalExistingRows === 0) {
       this.markAllKindsPopulated();
     } else if (transitions.length === 0) {

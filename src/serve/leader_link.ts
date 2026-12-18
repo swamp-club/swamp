@@ -322,10 +322,13 @@ export class LeaderLink {
         abandoned: req.signal.aborted || this.#closed.signal.aborted ||
           superseded.aborted,
       });
-      logger
-        .info`Forwarding ${req.method} ${url.pathname} to the leader at ${address} failed${
-        inFlight ? " after it was sent" : ""
-      }: ${error}`;
+      if (inFlight) {
+        logger
+          .info`Forwarding ${req.method} ${url.pathname} to the leader at ${address} failed after it was sent: ${error}`;
+      } else {
+        logger
+          .info`Forwarding ${req.method} ${url.pathname} to the leader at ${address} failed: ${error}`;
+      }
       return {
         response: notLeaderResponse(
           new ServeNotLeaderError(leader, false, inFlight),

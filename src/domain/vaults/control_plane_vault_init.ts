@@ -155,9 +155,13 @@ export async function initializeControlPlaneVault(
     provider,
   );
 
-  logger.info`Initialized ${TOKEN_SECRETS_VAULT_NAME} vault (${
-    isRemote ? "remote" : "local"
-  } control plane)`;
+  if (isRemote) {
+    logger
+      .info`Initialized ${TOKEN_SECRETS_VAULT_NAME} vault (remote control plane)`;
+  } else {
+    logger
+      .info`Initialized ${TOKEN_SECRETS_VAULT_NAME} vault (local control plane)`;
+  }
 
   return { provider, isRemote };
 }
