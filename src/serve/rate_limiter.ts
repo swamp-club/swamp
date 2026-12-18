@@ -237,7 +237,9 @@ export type FailedAttemptGuard<T> =
  * are never refused by each other; the in-flight cap bounds what concurrent
  * wrong guesses cost before any of them has failed.
  */
-export async function limitFailedAttempts<T extends { readonly ok: boolean }>(
+export async function limitFailedAttempts<
+  T extends { readonly ok: boolean; readonly neutral?: boolean },
+>(
   key: string,
   attempt: () => Promise<T>,
 ): Promise<FailedAttemptGuard<T>> {
@@ -252,6 +254,8 @@ export async function limitFailedAttempts<T extends { readonly ok: boolean }>(
   pendingAttempts.set(key, pending + 1);
   try {
     const result = await attempt();
+    // a neutral result says nothing of the credential, so it neither counts nor clears
+    if (result.neutral === true) return { limited: false, result };
     if (result.ok) clearFailedAttempts(key);
     else {
       recordFailedAttempt(key);

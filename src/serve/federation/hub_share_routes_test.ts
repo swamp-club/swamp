@@ -18,6 +18,8 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assert, assertEquals } from "@std/assert";
+import { waitFor } from "@swamp-club/swamp-testing";
+import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import type { AuditEmitter } from "../../domain/serve_audit/audit_emitter.ts";
 import type { AuditEvent } from "../../domain/serve_audit/audit_event.ts";
 import { sampleFingerprintProps } from "../../domain/serve/federation_test_helpers.ts";
@@ -31,6 +33,7 @@ import {
   TEST_SHARE,
   TEST_SHARE_MAX_BYTES,
   type TestHub,
+  type TestShareHub,
 } from "./federation_hub_test_helpers.ts";
 import {
   FEDERATION_CHECK_IN_PATH,
@@ -38,6 +41,7 @@ import {
   FEDERATION_SHARES_PATH_PREFIX,
   handleFederationRequest,
   MAX_FEDERATION_BODY_BYTES,
+  MAX_SHARE_UPLOADS_PER_MEMBER,
   routeFederationRequest,
   SHARE_DIGEST_HEADER,
   SHARE_INSTANCE_HEADER,
@@ -373,58 +377,402 @@ Deno.test("share upload: a hub built without shares has no share route", async (
   );
 });
 
-Deno.test("routeFederationRequest: a follower forwards an upload under the share's declared cap, not the check-in cap", async () => {
-  const t = createTestShareHub();
-  t.accepted.set(TEST_SHARE, MAX_FEDERATION_BODY_BYTES * 2);
-  const calls: ForwardOptions[] = [];
+// a follower node: its own hub over the shared control-plane store, holding no member record
+function followerOf(
+  t: TestShareHub,
+  reply: (req: Request, options: ForwardOptions) => Response = () =>
+    new Response("from leader", { status: 200 }),
+) {
+  const reads: string[] = [];
+  const store: ControlPlaneStore = {
+    get: (key) => {
+      reads.push(key);
+      return t.store.get(key);
+    },
+    put: (key, data) => t.store.put(key, data),
+    delete: (key) => t.store.delete(key),
+    list: (prefix) => t.store.list(prefix),
+  };
+  const node = createTestShareHub({ store });
+  for (const [name, cap] of t.accepted) node.accepted.set(name, cap);
+  const forwards: Array<{ options: ForwardOptions; readsBefore: string[] }> =
+    [];
   const leader = {
     isFollowing: () => true,
-    forward: (_req: Request, options: ForwardOptions) => {
-      calls.push(options);
-      return Promise.resolve(new Response("from leader", { status: 200 }));
+    forward: (req: Request, options: ForwardOptions) => {
+      forwards.push({ options, readsBefore: [...reads] });
+      return Promise.resolve(reply(req, options));
     },
   };
+  return { node, reads, forwards, leader, store };
+}
+
+// a body that records each read, so an unread one shows as none
+function watchedBody(bytes: Uint8Array) {
+  let pulls = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulls++;
+      controller.enqueue(bytes);
+      controller.close();
+    },
+  }, { highWaterMark: 0 });
+  return { stream, pulls: () => pulls };
+}
+
+function streamed(req: Request, stream: ReadableStream<Uint8Array>): Request {
+  return new Request(req.url, {
+    method: req.method,
+    headers: req.headers,
+    body: stream,
+  });
+}
+
+async function viaFollower(
+  f: ReturnType<typeof followerOf>,
+  req: Request,
+  ip: string,
+  audit?: FederationAudit,
+): Promise<Response> {
+  const response = await routeFederationRequest(req, {
+    hub: f.node.hub,
+    clientAddress: () => ip,
+    leader: f.leader,
+    ...(audit !== undefined ? { audit } : {}),
+  });
+  assert(response !== null);
+  return response;
+}
+
+function auditTrail(events: AuditEvent[]) {
+  return events.map((e) => [e.action, e.outcome, e.resourceName, e.detail]);
+}
+
+async function lockOut(
+  send: (req: Request) => Promise<Response>,
+  memberId: string,
+  instanceId: string,
+): Promise<void> {
+  const wrong = `swfm1.${memberId}.${"A".repeat(43)}`;
+  for (let i = 0; i < 5; i++) {
+    const response = await send(
+      await upload({ credential: wrong, instanceId }),
+    );
+    assertEquals(response.status, 401);
+    await response.body?.cancel();
+  }
+}
+
+Deno.test("routeFederationRequest: a follower refuses before the body as the leader does, reading none of it and forwarding nothing", async () => {
+  resetRateLimitState();
+  const t = createTestShareHub();
+  const ip = address();
+  const { credential, instanceId } = await joinedInstance(t, ip);
+  const removed = await joinedInstance(t, ip, "edge-gone");
+  await t.hub.removeMember("edge-gone");
+  const memberId = credential.split(".")[1];
+  const good = await upload({ credential, instanceId });
+  const withHeader = (name: string, value: string) => {
+    const headers = new Headers(good.headers);
+    headers.set(name, value);
+    return new Request(good.url, { method: "POST", headers });
+  };
+  const cases: Array<[string, () => Promise<Request>, boolean]> = [
+    [
+      "bad instance header",
+      () => Promise.resolve(withHeader(SHARE_INSTANCE_HEADER, "x")),
+      false,
+    ],
+    [
+      "bad digest header",
+      () => Promise.resolve(withHeader(SHARE_DIGEST_HEADER, "ABC")),
+      false,
+    ],
+    ["bad share path", () =>
+      Promise.resolve(
+        new Request(`http://hub.test${FEDERATION_SHARES_PATH_PREFIX}nope`, {
+          method: "POST",
+          headers: good.headers,
+        }),
+      ), false],
+    ["wrong method", () =>
+      Promise.resolve(
+        new Request(good.url, { method: "PUT", headers: good.headers }),
+      ), false],
+    [
+      "unparseable credential",
+      () => upload({ credential: "swfm1.x.y", instanceId }),
+      false,
+    ],
+    ["unknown credential", () =>
+      upload({
+        credential: `swfm1.${crypto.randomUUID()}.${"A".repeat(43)}`,
+        instanceId,
+      }), false],
+    [
+      "a wrong secret for a real member",
+      () =>
+        upload({
+          credential: `swfm1.${memberId}.${"B".repeat(43)}`,
+          instanceId,
+        }),
+      false,
+    ],
+    ["a removed member's credential", () =>
+      upload({
+        credential: removed.credential,
+        instanceId: removed.instanceId,
+      }), false],
+    ["rate limited", () => upload({ credential, instanceId }), true],
+  ];
+  for (const [label, build, locked] of cases) {
+    const expected = capture();
+    resetRateLimitState();
+    if (locked) {
+      await lockOut((req) => call(t, req, ip), memberId, instanceId);
+    }
+    const leaderReply = await call(t, await build(), ip, expected.audit);
+    const leaderBody = await leaderReply.text();
+
+    const f = followerOf(t);
+    const got = capture();
+    resetRateLimitState();
+    if (locked) {
+      await lockOut((req) => viaFollower(f, req, ip), memberId, instanceId);
+      f.forwards.length = 0;
+    }
+    const watched = watchedBody(encoder.encode('{"components":[]}'));
+    const req = streamed(await build(), watched.stream);
+    const response = await viaFollower(f, req, ip, got.audit);
+    assertEquals(response.status, leaderReply.status, label);
+    assertEquals(await response.text(), leaderBody, label);
+    assertEquals(auditTrail(got.events), auditTrail(expected.events), label);
+    assertEquals(watched.pulls(), 0, label);
+    assertEquals(req.bodyUsed, false, label);
+    assertEquals(f.forwards.length, 0, label);
+  }
+});
+
+Deno.test("routeFederationRequest: a follower verifies the credential, and only it, before forwarding a member's upload", async () => {
+  resetRateLimitState();
+  const t = createTestShareHub();
+  const ip = address();
+  const { credential, instanceId } = await joinedInstance(t, ip);
+  const memberId = credential.split(".")[1];
+  const f = followerOf(t);
+  const { events, audit } = capture();
+  const document = '{"components":[]}';
+  const response = await viaFollower(
+    f,
+    await upload({ credential, instanceId, document }),
+    ip,
+    audit,
+  );
+  assertEquals(response.status, 200);
+  assertEquals(await response.text(), "from leader");
+  assertEquals(f.forwards.length, 1);
+  assertEquals(f.forwards[0].readsBefore, [
+    `federation/credentials/${memberId}`,
+  ]);
+  assertEquals(f.forwards[0].options.nameLeader, true);
+  assertEquals(f.forwards[0].options.clientIp, ip);
+  assertEquals(
+    new TextDecoder().decode(f.forwards[0].options.body),
+    document,
+  );
+  assertEquals(events, []);
+  assertEquals(await f.node.members.list(), []);
+  assertEquals(t.shares.calls, []);
+});
+
+Deno.test("routeFederationRequest: a follower reads a verified upload under the share's declared cap, or the check-in cap for a share it does not accept", async () => {
+  resetRateLimitState();
+  const t = createTestShareHub();
+  t.accepted.set(TEST_SHARE, MAX_FEDERATION_BODY_BYTES * 2);
+  const ip = address();
+  const { credential, instanceId } = await joinedInstance(t, ip);
+  const f = followerOf(t);
   const document = JSON.stringify({
     pad: "x".repeat(MAX_FEDERATION_BODY_BYTES),
   });
-  const forwarded = await routeFederationRequest(
-    await upload({
-      credential: "swfm1.x.y",
-      instanceId: crypto.randomUUID(),
-      document,
-    }),
-    { hub: t.hub, clientAddress: () => "198.51.100.7", leader },
+  const forwarded = await viaFollower(
+    f,
+    await upload({ credential, instanceId, document }),
+    ip,
   );
-  assertEquals(forwarded?.status, 200);
-  await forwarded?.body?.cancel();
-  assertEquals(calls.length, 1);
-  assertEquals(calls[0].body?.byteLength, encoder.encode(document).byteLength);
+  assertEquals(forwarded.status, 200);
+  await forwarded.body?.cancel();
+  assertEquals(f.forwards.length, 1);
+  assertEquals(
+    f.forwards[0].options.body?.byteLength,
+    encoder.encode(document).byteLength,
+  );
 
-  const over = await routeFederationRequest(
+  const { events, audit } = capture();
+  const over = await viaFollower(
+    f,
     await upload({
-      credential: "swfm1.x.y",
-      instanceId: crypto.randomUUID(),
+      credential,
+      instanceId,
       document: JSON.stringify({
         pad: "x".repeat(MAX_FEDERATION_BODY_BYTES * 2),
       }),
     }),
-    { hub: t.hub, clientAddress: () => "198.51.100.7", leader },
+    ip,
+    audit,
   );
-  assertEquals(over?.status, 413);
-  await over?.body?.cancel();
+  assertEquals(over.status, 413);
+  await over.body?.cancel();
+  assertEquals(events.map((e) => e.detail), [
+    `reason=too_large share=${TEST_SHARE}`,
+  ]);
 
-  const unknown = await routeFederationRequest(
+  const unknown = await viaFollower(
+    f,
     await upload({
-      credential: "swfm1.x.y",
-      instanceId: crypto.randomUUID(),
+      credential,
+      instanceId,
       share: "@acme/other/thing",
       document,
     }),
-    { hub: t.hub, clientAddress: () => "198.51.100.7", leader },
+    ip,
   );
-  assertEquals(unknown?.status, 413);
-  await unknown?.body?.cancel();
-  assertEquals(calls.length, 1);
+  assertEquals(unknown.status, 413);
+  await unknown.body?.cancel();
+  const small = await viaFollower(
+    f,
+    await upload({ credential, instanceId, share: "@acme/other/thing" }),
+    ip,
+  );
+  assertEquals(small.status, 200);
+  await small.body?.cancel();
+  assertEquals(f.forwards.length, 2);
+});
+
+Deno.test("routeFederationRequest: a follower counts a leader's 401 against the member, never its 404, and a 429 or 5xx neither counts nor clears", async () => {
+  resetRateLimitState();
+  const t = createTestShareHub();
+  const ip = address();
+  const { credential, instanceId } = await joinedInstance(t, ip);
+  const statuses: number[] = [];
+  const f = followerOf(
+    t,
+    () => new Response(null, { status: statuses.shift() ?? 200 }),
+  );
+  const send = async () => {
+    const response = await viaFollower(
+      f,
+      await upload({ credential, instanceId }),
+      ip,
+    );
+    await response.body?.cancel();
+    return response.status;
+  };
+  statuses.push(...Array(10).fill(404));
+  for (let i = 0; i < 10; i++) assertEquals(await send(), 404);
+  assertEquals(f.forwards.length, 10);
+
+  resetRateLimitState();
+  f.forwards.length = 0;
+  statuses.push(401, 401, 401, 401, 429, 503, 401);
+  for (const status of [401, 401, 401, 401, 429, 503, 401]) {
+    assertEquals(await send(), status);
+  }
+  assertEquals(f.forwards.length, 7);
+  assertEquals(await send(), 429);
+  assertEquals(f.forwards.length, 7);
+});
+
+Deno.test("routeFederationRequest: a follower whose credential read throws answers 500 and forwards nothing", async () => {
+  resetRateLimitState();
+  const t = createTestShareHub();
+  const ip = address();
+  const { credential, instanceId } = await joinedInstance(t, ip);
+  const f = followerOf(t);
+  const node = createTestShareHub({
+    store: {
+      ...f.store,
+      get: () => Promise.reject(new Error("store down")),
+    },
+  });
+  const response = await routeFederationRequest(
+    await upload({ credential, instanceId }),
+    { hub: node.hub, clientAddress: () => ip, leader: f.leader },
+  );
+  assertEquals(response?.status, 500);
+  await response?.body?.cancel();
+  assertEquals(f.forwards.length, 0);
+});
+
+// bodies that stall on their first read until released
+function heldBodies() {
+  let reading = 0;
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => release = resolve);
+  const body = () =>
+    new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        reading++;
+        await released;
+        controller.enqueue(encoder.encode('{"components":[]}'));
+        controller.close();
+      },
+    }, { highWaterMark: 0 });
+  return { body, reading: () => reading, release };
+}
+
+async function slotsHold(
+  send: (req: Request) => Promise<Response>,
+  credential: string,
+  instanceId: string,
+): Promise<void> {
+  const held = heldBodies();
+  const holding = Array.from(
+    { length: MAX_SHARE_UPLOADS_PER_MEMBER },
+    async () =>
+      send(streamed(await upload({ credential, instanceId }), held.body())),
+  );
+  await waitFor(
+    () => held.reading() === MAX_SHARE_UPLOADS_PER_MEMBER,
+    "four uploads reading their bodies",
+  );
+  const watched = watchedBody(encoder.encode('{"components":[]}'));
+  const fifth = streamed(
+    await upload({ credential, instanceId }),
+    watched.stream,
+  );
+  const refused = await send(fifth);
+  assertEquals(refused.status, 429);
+  assertEquals((await refused.json()).error, "rate_limited");
+  assert(refused.headers.get("retry-after") !== null);
+  assertEquals(watched.pulls(), 0);
+  assertEquals(fifth.bodyUsed, false);
+  held.release();
+  for (const response of await Promise.all(holding)) {
+    assertEquals(response.status, 200);
+    await response.body?.cancel();
+  }
+  const after = await send(await upload({ credential, instanceId }));
+  assertEquals(after.status, 200);
+  await after.body?.cancel();
+}
+
+Deno.test("share upload: a member holds at most four uploads at once on the leader, and a fifth is refused unread", async () => {
+  resetRateLimitState();
+  const t = createTestShareHub();
+  const ip = address();
+  const { credential, instanceId } = await joinedInstance(t, ip);
+  await slotsHold((req) => call(t, req, ip), credential, instanceId);
+});
+
+Deno.test("routeFederationRequest: a member holds at most four uploads at once on a follower, and a fifth is refused unread", async () => {
+  resetRateLimitState();
+  const t = createTestShareHub();
+  const ip = address();
+  const { credential, instanceId } = await joinedInstance(t, ip);
+  const f = followerOf(t);
+  await slotsHold((req) => viaFollower(f, req, ip), credential, instanceId);
+  assertEquals(f.forwards.length, MAX_SHARE_UPLOADS_PER_MEMBER + 1);
 });
 
 function shareCheckIn(credential: string, instanceId: string, shares: unknown) {

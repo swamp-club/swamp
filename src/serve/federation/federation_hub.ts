@@ -757,6 +757,11 @@ export class FederationHub {
     });
   }
 
+  /** reads only the credential record, so a node whose member records lag never refuses a real member */
+  async verifyCredential(credential: MemberCredential): Promise<boolean> {
+    return await this.#credentialHolds(credential);
+  }
+
   async #credentialHolds(credential: MemberCredential): Promise<boolean> {
     const stored = await this.#readCredential(credential.memberId);
     return stored !== null && credential.verify(stored.hash);
