@@ -104,13 +104,8 @@ export interface WorkflowSignalData {
    * as false.
    */
   runRecordAvailable: boolean;
-  /**
-   * Present when the run waits on nested runs and nothing else holds it back.
-   * `finished`: every one has finished, so the run can be resumed; serve
-   * continues such a run on its own signal, never after a local one.
-   * `unread`: this host has no readable record of one, so whether the run can
-   * be resumed is unknown here.
-   */
+  // set only when nested runs are all that holds the run; `unread` means this
+  // host has no readable record of one
   nestedRuns?: "finished" | "unread";
   resumeCommand: string;
   /**
