@@ -34,25 +34,9 @@ import type { ModelType } from "../models/model_type.ts";
 import type { StepPlacement } from "./scheduler.ts";
 import type { DispatchOutput, RpcStreamEvent } from "./protocol.ts";
 import type {
-  SecretBagEntry,
   SecretReference,
   ShippedReferenceEntry,
 } from "../vaults/secret_bag_registry.ts";
-
-/**
- * the plaintext frame a version 5 worker receives, for the deprecation window:
- * resolved arguments, bag entries with values, and the values the worker's
- * redactor masks
- */
-export interface LegacyStepDelivery {
-  globalArgs: Record<string, unknown>;
-  methodArgs: Record<string, unknown>;
-  secretValues?: string[];
-  unresolvedMethodArgs?: Record<string, unknown>;
-  secretBag?: SecretBagEntry[];
-  /** replaces the step's sentinels in `value` with the values this frame loaded */
-  resolveSecrets: (value: unknown) => unknown;
-}
 
 export interface RemoteStepRequest {
   placement: StepPlacement;
@@ -70,11 +54,6 @@ export interface RemoteStepRequest {
   };
   /** set only for a lifecycle type; a worker gives it to context.lifecycle */
   lifecycleState?: string;
-  /**
-   * arguments as the definition holds them: sentinels for secrets, global args
-   * not yet validated; a version 6 worker resolves and validates them itself, a
-   * version 5 worker gets legacyDelivery's
-   */
   globalArgs: Record<string, unknown>;
   methodArgs: Record<string, unknown>;
   resourceSpecs?: Record<string, unknown>;
@@ -103,12 +82,6 @@ export interface RemoteStepRequest {
    */
   redactorSeeds?: string[];
   /**
-   * builds the version 5 frame; called only once a version 5 worker is chosen,
-   * at most once per attempt; absent when the arguments hold no secret and need
-   * no validation on serve
-   */
-  legacyDelivery?: () => Promise<LegacyStepDelivery>;
-  /**
    * places data text in arguments for the chosen worker's shell, per attempt
    * since a re-dispatch may change platform; throws to refuse; required so data
    * never runs as authored text; an unchanged argument comes back by reference
@@ -124,7 +97,7 @@ export interface RemoteStepRequest {
     methodArgs: Record<string, unknown>;
   };
   /**
-   * called when a version 6 worker reports the arguments passed their schema,
+   * called when a worker reports the arguments passed their schema,
    * at most once however many workers report it
    */
   onArgumentsValidated?: () => Promise<void>;

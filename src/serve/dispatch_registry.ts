@@ -52,17 +52,8 @@ export interface ActiveDispatch {
    * set admits nothing
    */
   bagReferences?: ReadonlySet<string>;
-  /**
-   * seeded with the secret values the step was dispatched with and grown with
-   * every value resolveSecret or the protected load route delivers afterwards;
-   * the data plane scrubs resource writes with it
-   */
+  // Authored sensitive literals seed the redactor before the first secret load.
   redactor?: SecretRedactor;
-  /**
-   * a version 6 dispatch carries references only, so resolveSecret reads no
-   * value for it: its runner loads through the protected route
-   */
-  protocolVersion?: number;
   /**
    * recorded by serve so a worker's request can never choose the trace its work
    * joins

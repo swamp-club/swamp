@@ -147,7 +147,6 @@ import {
 import {
   getRemoteStepDispatcher,
   isRemoteOnlyMode,
-  type LegacyStepDelivery,
   remoteOutputsOf,
   type RemoteStepResult,
 } from "../remote/remote_dispatch.ts";
@@ -189,11 +188,6 @@ interface PreparedDelivery {
   context: MethodContext;
   globalArgsParseInput: Record<string, unknown>;
   checkUnresolvedMethodArgs: Record<string, unknown>;
-}
-
-interface RemoteDelivery {
-  legacyDelivery: () => Promise<LegacyStepDelivery>;
-  validated: (() => Promise<void>) | undefined;
 }
 
 /**
@@ -1768,18 +1762,13 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
     }
   }
 
-  /**
-   * arguments travel with sentinels in place plus the reference behind each, no
-   * value; a version 6 worker loads them itself, a version 5 worker gets the
-   * legacyDelivery frame, built only once a worker is chosen
-   */
   async #executeRemotely(
     context: MethodContext,
     executionRequest: import("./execution_envelope.ts").ExecutionRequest,
     modelDef: ModelDefinition,
     currentDefinition: Definition,
     methodName: string,
-    delivery: RemoteDelivery,
+    validated: (() => Promise<void>) | undefined,
     placeData: (args: StepArguments, platform: string) => StepArguments,
   ): Promise<RemoteStepResult> {
     const dispatcher = getRemoteStepDispatcher();
@@ -1859,9 +1848,8 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           ? secretReferences
           : undefined,
         redactorSeeds: redactorSeeds.length > 0 ? redactorSeeds : undefined,
-        legacyDelivery: delivery.legacyDelivery,
         placeArguments: placeData,
-        onArgumentsValidated: reportedOnly(delivery.validated, context),
+        onArgumentsValidated: reportedOnly(validated, context),
         beginLockHandOff: lockHandOffFor(context),
         declaredWrites: context.declaredWrites,
         onEvent: (event: RpcStreamEvent) => {
@@ -2056,7 +2044,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
       return;
     }
 
-    // fails here as the method's own parse does: a version 6 worker has no
+    // fails here as the method's own parse does: a worker has no
     // record of the run's unread references; this reads expression text, never
     // a value
     const unreadError = unreadReferenceError(
@@ -2112,112 +2100,6 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
         context.redactor,
       );
     }
-  }
-
-  /**
-   * version 5 worker frame, built once a worker is chosen: loads and resolves
-   * references, validates arguments, calls the caller's hook; works on a copy
-   * so the dispatched definition keeps its sentinels
-   */
-  async #legacyDelivery(input: {
-    definition: Definition;
-    context: MethodContext;
-    modelDef: ModelDefinition;
-    method: MethodDefinition;
-    methodName: string;
-    options: MethodDeliveryOptions;
-    validated: (() => Promise<void>) | undefined;
-  }): Promise<LegacyStepDelivery> {
-    const { modelDef, method, methodName, options } = input;
-    const prepared = await this.#prepareDelivery({
-      definition: Definition.fromData(input.definition.toData()),
-      modelDef,
-      method,
-      methodName,
-      context: input.context,
-      secretLoader: options.secretLoader,
-      localPlacement: false,
-      // The refusals ran before the step was scheduled.
-      refuse: false,
-    });
-    const { context, definition } = prepared;
-    // the worker parses the shipped arguments itself; the caller's record of
-    // the evaluation and the redactor still need the parse here, before
-    // anything leaves
-    const { parseInput, parsed } = parseMethodArguments(
-      definition,
-      method,
-      methodName,
-      context.vaultSecrets,
-      context.redactor,
-      options.unreadReferences,
-    );
-    registerDeliveredSecrets(
-      method.arguments,
-      parseInput,
-      parsed.data,
-      context.redactor,
-    );
-    await input.validated?.();
-
-    const unresolvedMethodArgs = definition.getMethodArguments(methodName);
-    const secretBag = context.vaultSecrets;
-    const methodArgs = secretBag?.resolvesAny
-      ? secretBag.resolveDeep(unresolvedMethodArgs) as Record<string, unknown>
-      : unresolvedMethodArgs;
-    const globalArgs = secretBag?.resolvesAny
-      ? secretBag.resolveDeep(
-        definition.globalArguments,
-      ) as Record<string, unknown>
-      : definition.globalArguments;
-
-    // The entries this step delivers: its own, and any the run issued
-    // earlier that its unresolved arguments carry. Nothing else of the run
-    // reaches the worker.
-    const shippedEntries = secretBag?.resolvesAny
-      ? secretBag.entriesFor({
-        methodArgs: unresolvedMethodArgs,
-        globalArgs: definition.globalArguments,
-      })
-      : [];
-    const secretValues = shippedEntries.map((entry) => entry.value);
-    if (modelDef.globalArguments) {
-      // the worker's redactor gets what a local run registers: delivered
-      // secrets less text the parse input held only at plain positions and
-      // schema-declared keys, so a region or port is not masked there
-      const parseInput = secretBag?.resolvesAny
-        ? secretBag.resolveDeep(prepared.globalArgsParseInput) as Record<
-          string,
-          unknown
-        >
-        : prepared.globalArgsParseInput;
-      secretValues.push(
-        ...extractDeliveredSensitiveValues(
-          modelDef.globalArguments,
-          parseInput,
-          globalArgs,
-        ),
-      );
-    }
-    const methodArgSchema = modelDef.methods[methodName]?.arguments;
-    if (methodArgSchema) {
-      secretValues.push(
-        ...extractSensitiveFieldValues(methodArgSchema, methodArgs),
-      );
-    }
-    return {
-      globalArgs,
-      methodArgs,
-      secretValues: secretValues.length > 0 ? secretValues : undefined,
-      // the worker rebuilds the bag from these and resolves the args itself, so
-      // a command/shell step gets its secrets as environment variables there,
-      // as it does locally
-      ...(shippedEntries.length > 0
-        ? { unresolvedMethodArgs, secretBag: shippedEntries }
-        : {}),
-      resolveSecrets: (value) =>
-        secretBag?.resolvesAny ? secretBag.resolveDeep(value) : value,
-    };
   }
 
   /**
@@ -2429,7 +2311,6 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
       // secret under globalArguments goes through the environment, never the
       // command line; then refusals, then one load per attempt
       const validated = onceOnly(options.onArgumentsValidated);
-      let remoteDelivery: RemoteDelivery | undefined;
       let checkUnresolvedMethodArgs: Record<string, unknown> = {};
       if (isRemotePlacement) {
         await deliverStepSecrets({
@@ -2450,21 +2331,6 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
           options,
           validated,
         });
-        let legacy: Promise<LegacyStepDelivery> | undefined;
-        remoteDelivery = {
-          // Built at most once per attempt, so a re-dispatch to another
-          // version 5 worker reuses its one load, as before.
-          legacyDelivery: () =>
-            legacy ??= this.#legacyDelivery({
-              ...dispatched,
-              modelDef,
-              method,
-              methodName,
-              options,
-              validated,
-            }),
-          validated,
-        };
       } else {
         const prepared = await this.#prepareDelivery({
           definition: currentDefinition,
@@ -2807,7 +2673,7 @@ export class DefaultMethodExecutionService implements MethodExecutionService {
               modelDef,
               currentDefinition,
               methodName,
-              remoteDelivery!,
+              validated,
               placeData,
             );
           } catch (error) {

@@ -37,27 +37,16 @@ import {
  */
 export const REMOTE_PROTOCOL_VERSION = 7;
 
-/**
- * this version's dispatch frame still carries plaintext arguments, secretValues
- * and bag values; serve enrolls it only for the deprecation window
- */
-export const LEGACY_PLAINTEXT_PROTOCOL_VERSION = 5;
-
 /** 6 still sends queryData and readOutput lists over the control socket */
 export const CONTROL_SOCKET_READS_PROTOCOL_VERSION = 6;
 
 export const SUPPORTED_REMOTE_PROTOCOL_VERSIONS: readonly number[] = [
-  LEGACY_PLAINTEXT_PROTOCOL_VERSION,
   CONTROL_SOCKET_READS_PROTOCOL_VERSION,
   REMOTE_PROTOCOL_VERSION,
 ];
 
 export function isSupportedRemoteProtocolVersion(version: number): boolean {
   return SUPPORTED_REMOTE_PROTOCOL_VERSIONS.includes(version);
-}
-
-export function shipsReferencesOnly(version: number): boolean {
-  return version > LEGACY_PLAINTEXT_PROTOCOL_VERSION;
 }
 
 export interface RpcStreamEvent {
@@ -293,7 +282,10 @@ export interface SessionRefreshResult {
  * bundle by fingerprint over the data plane
  */
 export const DispatchExecutionSchema = z.object({
-  protocolVersion: z.number().int(),
+  protocolVersion: z.number().int().refine(
+    isSupportedRemoteProtocolVersion,
+    "Unsupported worker protocol version",
+  ),
   modelType: z.string(),
   modelId: z.string(),
   methodName: z.string(),
@@ -322,7 +314,7 @@ export const MAX_DISPATCH_SECRET_KEY_LENGTH = 1024;
 const MAX_DISPATCH_REFERENCE_LOCATION_LENGTH = 4096;
 
 /**
- * a version 6 bag entry: the reference behind a sentinel, with no value; the
+ * a dispatch bag entry: the reference behind a sentinel, with no value; the
  * runner loads it through DISPATCH_SECRETS_PATH; location names where it was
  * written or read, for a load's errors
  */
@@ -359,92 +351,75 @@ export type DispatchExtensionBundle = z.infer<
   typeof DispatchExtensionBundleSchema
 >;
 
-export const DispatchParamsSchema = z.object({
-  dispatchId: z.string().min(1),
-  leaseId: z.string().min(1),
-  execution: DispatchExecutionSchema,
-  /**
-   * content fingerprint of the model bundle to fetch on cache miss, or a
-   * builtin:<type> sentinel; built-ins ship in the binary (version lockstep
-   * checked at enrollment), so no bundle travels
-   */
-  bundleFingerprint: z.string().min(1),
-  reportBundleFingerprints: z.array(z.string()).default([]),
-  /**
-   * add-on bundles for the type with the members serve resolved each one to
-   * win; the worker applies exactly these names and never re-resolves
-   */
-  extensionBundles: z.array(DispatchExtensionBundleSchema).default([]),
-  environmentSnapshot: z.record(z.string(), z.string()),
-  /**
-   * omitted in single-listener deployments; the worker derives it from its
-   * connect URL (ws to http, wss to https)
-   */
-  dataPlaneUrl: z.string().optional(),
-  step: z.object({
-    workflowName: z.string().optional(),
-    jobName: z.string().optional(),
-    stepName: z.string().optional(),
-  }).optional(),
-  /**
-   * verification probe marker; travels in DispatchParams because the
-   * environment snapshot denylists SWAMP_* vars
-   */
-  probeMarker: z.string().optional(),
-  /**
-   * resolved vault secret values the worker registers with its SecretRedactor
-   * before the method body runs; carried by a version 5 dispatch only
-   */
-  secretValues: z.array(z.string()).optional(),
-  /**
-   * method args before sentinel resolution, sent with secretBag so a worker
-   * delivers secrets as a local run does (shell env, never command line);
-   * absent for version 6 and when no secrets
-   */
-  unresolvedMethodArgs: z.record(z.string(), z.unknown()).optional(),
-  secretBag: z.array(z.object({
-    sentinel: z.string().regex(SENTINEL_EXACT),
-    value: z.string(),
-    dataOrigin: z.boolean(),
-    // The value is JSON text a whole-value delivery parses; an older
-    // worker drops it and delivers the text.
-    jsonValue: z.literal(true).optional(),
-  })).optional(),
-  /**
-   * a version 6 bag: one reference-only entry per sentinel the arguments hold
-   * in place; replaces secretValues, secretBag and unresolvedMethodArgs, which
-   * a version 6 dispatch never carries
-   */
-  referenceBag: z.array(DispatchReferenceEntrySchema).optional(),
-  /**
-   * per-model locks held for this step (pid, hostname, lock nonces) handed to
-   * the runner so a swamp the step starts skips them; absent when none, ignored
-   * by older workers
-   */
-  lockHolder: z.object({
-    pid: z.number().int().positive().safe(),
-    hostname: z.string().min(1).max(MAX_LOCK_HOLDER_HOSTNAME_LENGTH),
-    lockIds: z.array(
-      z.string().max(MAX_LOCK_NONCE_LENGTH).regex(LOCK_NONCE_PATTERN),
-    ).max(MAX_REMOTE_LOCK_IDS),
-  }).optional(),
-});
+export const DispatchParamsSchema = z.preprocess(
+  (raw, ctx) => {
+    const fields = plaintextFieldsOf(raw);
+    if (fields.length) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Dispatch carries forbidden plaintext fields: ${
+          fields.join(", ")
+        }`,
+      });
+      return z.NEVER;
+    }
+    return raw;
+  },
+  z.object({
+    dispatchId: z.string().min(1),
+    leaseId: z.string().min(1),
+    execution: DispatchExecutionSchema,
+    /**
+     * content fingerprint of the model bundle to fetch on cache miss, or a
+     * builtin:<type> sentinel; built-ins ship in the binary (version lockstep
+     * checked at enrollment), so no bundle travels
+     */
+    bundleFingerprint: z.string().min(1),
+    reportBundleFingerprints: z.array(z.string()).default([]),
+    /**
+     * add-on bundles for the type with the members serve resolved each one to
+     * win; the worker applies exactly these names and never re-resolves
+     */
+    extensionBundles: z.array(DispatchExtensionBundleSchema).default([]),
+    environmentSnapshot: z.record(z.string(), z.string()),
+    /**
+     * omitted in single-listener deployments; the worker derives it from its
+     * connect URL (ws to http, wss to https)
+     */
+    dataPlaneUrl: z.string().optional(),
+    step: z.object({
+      workflowName: z.string().optional(),
+      jobName: z.string().optional(),
+      stepName: z.string().optional(),
+    }).optional(),
+    /**
+     * verification probe marker; travels in DispatchParams because the
+     * environment snapshot denylists SWAMP_* vars
+     */
+    probeMarker: z.string().optional(),
+    referenceBag: z.array(DispatchReferenceEntrySchema).optional(),
+    /**
+     * per-model locks held for this step (pid, hostname, lock nonces) handed to
+     * the runner so a swamp the step starts skips them; absent when none, ignored
+     * by older workers
+     */
+    lockHolder: z.object({
+      pid: z.number().int().positive().safe(),
+      hostname: z.string().min(1).max(MAX_LOCK_HOLDER_HOSTNAME_LENGTH),
+      lockIds: z.array(
+        z.string().max(MAX_LOCK_NONCE_LENGTH).regex(LOCK_NONCE_PATTERN),
+      ).max(MAX_REMOTE_LOCK_IDS),
+    }).optional(),
+  }),
+);
 
 export type DispatchParams = z.infer<typeof DispatchParamsSchema>;
 
-/**
- * The plaintext-bearing fields a dispatch carries, by name. A dispatch whose
- * `execution.protocolVersion` ships references only must carry none of
- * them, and a runner refuses one that does before it reads any.
- */
-export function plaintextFieldsOf(params: DispatchParams): string[] {
-  const fields: string[] = [];
-  if (params.secretValues !== undefined) fields.push("secretValues");
-  if (params.secretBag !== undefined) fields.push("secretBag");
-  if (params.unresolvedMethodArgs !== undefined) {
-    fields.push("unresolvedMethodArgs");
-  }
-  return fields;
+export function plaintextFieldsOf(params: unknown): string[] {
+  if (typeof params !== "object" || params === null) return [];
+  return ["secretValues", "secretBag", "unresolvedMethodArgs"].filter((field) =>
+    Object.hasOwn(params, field)
+  );
 }
 
 export const DispatchOutputSchema = z.object({
@@ -566,11 +541,7 @@ export const ResolveSecretParamsSchema = z.object({
   vaultName: z.string(),
   secretKey: z.string(),
   annotation: z.boolean().optional(),
-  /**
-   * claim that a tagged sensitive field of the dispatch's own resource name at
-   * version holds the secret; serve verifies it against the stored record, and
-   * a verified claim admits the read in place of the allowlist
-   */
+  // Retain the field so a misplaced resource claim is refused instead of stripped.
   resource: z.object({
     name: z.string().min(1),
     version: z.number().int().positive(),
@@ -615,7 +586,7 @@ export const DispatchSecretLoadReferenceSchema = z.object({
   key: z.string().min(1).max(MAX_DISPATCH_SECRET_KEY_LENGTH),
   /**
    * claim that a sensitive field of the dispatch's own resource name at version
-   * holds the reference, as on resolveSecret
+   * holds the reference
    */
   resource: z.object({
     name: z.string().min(1).max(MAX_DISPATCH_SECRET_RESOURCE_NAME_LENGTH),

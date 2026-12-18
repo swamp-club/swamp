@@ -269,8 +269,19 @@ Deno.test("WorkerGateway: protocol mismatch is rejected before any transition", 
   }
 });
 
-Deno.test("WorkerGateway: enrolls protocol versions 5, 6 and 7, keeps each worker's version, and warns about version 5 only (typed-secrets 5.2)", async () => {
-  for (const protocolVersion of [5, 6, 7]) {
+Deno.test("WorkerGateway: refuses protocol 5 with an upgrade instruction before enrollment", async () => {
+  const h = createHarness();
+  const { workerChannel } = connectWorkerSocket(h.gateway);
+  await assertRejects(
+    () => enroll(workerChannel, { ...enrollParams, protocolVersion: 5 }),
+    Error,
+    "Upgrade the worker",
+  );
+  assertEquals(h.transitions, []);
+});
+
+Deno.test("WorkerGateway: enrolls protocols 6 and 7 and keeps each worker's version", async () => {
+  for (const protocolVersion of [6, 7]) {
     const h = createHarness();
     const { workerChannel } = connectWorkerSocket(h.gateway);
     const logs = await capturingGatewayLogs(async () => {
@@ -289,20 +300,14 @@ Deno.test("WorkerGateway: enrolls protocol versions 5, 6 and 7, keeps each worke
     const warnings = logs.filter((l) =>
       l.level === "warning" && l.message.includes("deprecated protocol")
     );
-    if (protocolVersion === 5) {
-      assertEquals(warnings.length, 1);
-      assertStringIncludes(warnings[0].message, "ci-runner-3");
-      assertStringIncludes(warnings[0].message, "typed-secrets 5.3");
-    } else {
-      assertEquals(warnings, []);
-    }
+    assertEquals(warnings, []);
   }
 });
 
 Deno.test("WorkerGateway: a dispatch built for another protocol version than the worker's is refused before anything is sent", async () => {
   const h = createHarness();
   const { workerChannel } = connectWorkerSocket(h.gateway);
-  await enroll(workerChannel, { ...enrollParams, protocolVersion: 5 });
+  await enroll(workerChannel, { ...enrollParams, protocolVersion: 6 });
   let received = 0;
   workerChannel.register(WorkerMethod.dispatch, () => {
     received++;

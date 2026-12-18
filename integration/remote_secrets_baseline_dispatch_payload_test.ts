@@ -23,6 +23,7 @@ import {
   assertEquals,
   assertExists,
   assertNotEquals,
+  assertRejects,
   assertStringIncludes,
 } from "@std/assert";
 import { z } from "zod";
@@ -41,7 +42,6 @@ import {
   type DispatchParams,
   DispatchParamsSchema,
   type DispatchResult,
-  LEGACY_PLAINTEXT_PROTOCOL_VERSION,
   REMOTE_PROTOCOL_VERSION,
   RemoteMethod,
   SUPPORTED_REMOTE_PROTOCOL_VERSIONS,
@@ -62,7 +62,6 @@ import {
   registerDispatchHandler,
 } from "../src/worker/dispatch_handler.ts";
 import { runDispatchRunner } from "../src/worker/exec_dispatch.ts";
-import { RunnerBootstrapParamsSchema } from "../src/worker/runner_protocol.ts";
 import { generateCanaries } from "./canary_values.ts";
 import {
   type BaselineOrchestrator,
@@ -202,168 +201,12 @@ async function dispatchStepWithSecret(
   return { captured, sentinel, sentinels, reads };
 }
 
-Deno.test({
-  name:
-    "remote secrets baseline: dispatch payload: a version 5 worker's WebSocket dispatch carries secrets in plaintext in args, secretValues and secretBag, the documented exception of the 5.2 window",
-  sanitizeOps: false,
-  sanitizeResources: false,
-  fn: async () => {
-    await withTempDir(async (dir) => {
-      const o = await startBaselineOrchestrator(dir);
-      try {
-        const secret = canary("vault");
-        const sensitive = canary("sensitive");
-        const { captured, sentinel } = await dispatchStepWithSecret(
-          o,
-          secret,
-          sensitive,
-          LEGACY_PLAINTEXT_PROTOCOL_VERSION,
-        );
-        const raw = captured.raw;
-        assertEquals(
-          (raw.execution as Record<string, unknown>).protocolVersion,
-          LEGACY_PLAINTEXT_PROTOCOL_VERSION,
-        );
-
-        // `lockHolder` rides along only when the test process inherits a
-        // lock holder (a swamp workflow step running the suite sets one);
-        // it carries no secret, so the key set leaves it out.
-        assertEquals(
-          Object.keys(raw).filter((k) => k !== "lockHolder").sort(),
-          [
-            "bundleFingerprint",
-            "dispatchCredential",
-            "dispatchId",
-            "environmentSnapshot",
-            "execution",
-            "extensionBundles",
-            "leaseId",
-            "reportBundleFingerprints",
-            "secretBag",
-            "secretValues",
-            "step",
-            "unresolvedMethodArgs",
-          ],
-        );
-        // add-on fingerprints and member names only; this type has no add-ons
-        assertEquals(raw.extensionBundles, []);
-        const execution = raw.execution as Record<string, unknown>;
-        assertEquals(Object.keys(execution).sort(), [
-          "definitionMeta",
-          "globalArgs",
-          "methodArgs",
-          "methodName",
-          "modelId",
-          "modelType",
-          "protocolVersion",
-          "traceHeaders",
-        ]);
-
-        assertEquals(execution.methodArgs, {
-          token: sensitive,
-          note: `uses ${secret}`,
-        });
-        assertEquals(execution.globalArgs, {});
-        assert(!JSON.stringify(execution.traceHeaders).includes(secret));
-        assertEquals(
-          [...(raw.secretValues as string[])].sort(),
-          [secret, sensitive].sort(),
-        );
-        assertEquals(raw.secretBag, [{
-          sentinel,
-          value: secret,
-          dataOrigin: false,
-        }]);
-        assertEquals(raw.unresolvedMethodArgs, {
-          token: sensitive,
-          note: `uses ${sentinel}`,
-        });
-
-        // The per-dispatch credential rides outside the schema: a schema
-        // parse, as the supervisor does, drops it.
-        assertEquals(typeof raw.dispatchCredential, "string");
-        assert((raw.dispatchCredential as string).length > 0);
-        const parsed = DispatchParamsSchema.parse(raw);
-        assertEquals("dispatchCredential" in parsed, false);
-      } finally {
-        await o.shutdown();
-      }
-    });
-  },
-});
-
-Deno.test({
-  name:
-    "remote secrets baseline: dispatch payload: a version 5 runner bootstrap frame carries the whole dispatch, secret fields included, with the dispatch credential as its session credential",
-  sanitizeOps: false,
-  sanitizeResources: false,
-  fn: async () => {
-    await withTempDir(async (dir) => {
-      const o = await startBaselineOrchestrator(dir);
-      try {
-        const secret = canary("vault");
-        const sensitive = canary("sensitive");
-        const { captured, sentinel } = await dispatchStepWithSecret(
-          o,
-          secret,
-          sensitive,
-          LEGACY_PLAINTEXT_PROTOCOL_VERSION,
-        );
-        const raw = captured.raw;
-
-        const frame = buildRunnerBootstrapParams(
-          DispatchParamsSchema.parse(raw),
-          raw.dispatchCredential as string,
-          {
-            sessionCredential: () => "control-credential",
-            dataPlaneUrl: () => o.dataPlaneUrl,
-            cacheDirPath: dir,
-          },
-        );
-        const wire = RunnerBootstrapParamsSchema.parse(
-          JSON.parse(JSON.stringify(frame)),
-        );
-
-        assertEquals(Object.keys(wire).sort(), [
-          "cacheDirPath",
-          "dataPlaneUrl",
-          "dispatch",
-          "sessionCredential",
-        ]);
-        assertEquals(wire.sessionCredential, raw.dispatchCredential);
-        assertNotEquals(wire.sessionCredential, "control-credential");
-        assertEquals("dispatchCredential" in wire.dispatch, false);
-        assertEquals(wire.dispatch.execution.methodArgs, {
-          token: sensitive,
-          note: `uses ${secret}`,
-        });
-        assertEquals(
-          [...(wire.dispatch.secretValues ?? [])].sort(),
-          [secret, sensitive].sort(),
-        );
-        assertEquals(wire.dispatch.secretBag, [{
-          sentinel,
-          value: secret,
-          dataOrigin: false,
-        }]);
-        assertEquals(wire.dispatch.unresolvedMethodArgs, {
-          token: sensitive,
-          note: `uses ${sentinel}`,
-        });
-      } finally {
-        await o.shutdown();
-      }
-    });
-  },
-});
-
-Deno.test("remote secrets baseline: dispatch payload: REMOTE_PROTOCOL_VERSION is 7, and serve enrolls 5, 6 and 7", () => {
+Deno.test("remote secrets baseline: dispatch payload: REMOTE_PROTOCOL_VERSION is 7, and serve enrolls 6 and 7", () => {
   assertEquals(REMOTE_PROTOCOL_VERSION, 7);
-  assertEquals(LEGACY_PLAINTEXT_PROTOCOL_VERSION, 5);
-  assertEquals(SUPPORTED_REMOTE_PROTOCOL_VERSIONS, [5, 6, 7]);
+  assertEquals(SUPPORTED_REMOTE_PROTOCOL_VERSIONS, [6, 7]);
 });
 
-for (const refusedVersion of [4, 8]) {
+for (const refusedVersion of [4, 5, 8]) {
   Deno.test({
     name:
       `remote secrets baseline: dispatch payload: enrollment at protocol version ${refusedVersion} is refused with protocol_mismatch and registers no worker`,
@@ -478,26 +321,19 @@ async function runnerResultFor(
   return result.result as DispatchResult;
 }
 
-Deno.test("remote secrets baseline: dispatch payload: the runner does not check execution.protocolVersion", async () => {
+Deno.test("remote secrets: the runner refuses retired and unknown protocols before execution", async () => {
   await withTempDir(async (dir) => {
-    // an unknown model fails at bundle load; a version check would fail earlier
-    // with a different error, but both versions fail the same way
-    const current = await runnerResultFor(
-      dispatchAt(REMOTE_PROTOCOL_VERSION),
-      dir,
-    );
-    const mismatched = await runnerResultFor(
-      dispatchAt(REMOTE_PROTOCOL_VERSION + 95),
-      dir,
-    );
-    assertEquals(current.status, "error");
-    assertEquals(mismatched.status, "error");
-    assertEquals(mismatched.error, current.error);
-    assert(!/protocol/i.test(mismatched.error ?? ""));
+    for (const version of [5, REMOTE_PROTOCOL_VERSION + 95]) {
+      await assertRejects(
+        () => runnerResultFor(dispatchAt(version), dir),
+        Error,
+        "Unsupported worker protocol version",
+      );
+    }
   });
 });
 
-Deno.test("remote secrets baseline: dispatch payload: the supervisor does not check execution.protocolVersion before spawning the runner", async () => {
+Deno.test("remote secrets: the supervisor refuses a v5 dispatch before spawning the runner", async () => {
   const peer: RpcChannel = new RpcChannel({
     send: (data) => void Promise.resolve().then(() => channel.handleRaw(data)),
   });
@@ -512,8 +348,6 @@ Deno.test("remote secrets baseline: dispatch payload: the supervisor does not ch
     cacheDirPath: "/nonexistent-cache",
     capacity: 1,
     onDispatch: (event) => started.push(event.kind),
-    // A command that does not exist: the spawn attempt fails with NotFound,
-    // so no process starts. Reaching it proves nothing refused the version.
     runnerCommand: {
       cmd: `/nonexistent/swamp-baseline-runner-${crypto.randomUUID()}`,
       args: [],
@@ -524,14 +358,14 @@ Deno.test("remote secrets baseline: dispatch payload: the supervisor does not ch
   try {
     await peer.call(
       WorkerMethod.dispatch,
-      dispatchAt(REMOTE_PROTOCOL_VERSION + 95),
+      dispatchAt(5),
     );
   } catch (error) {
     failure = error;
   }
-  assertEquals(started, ["dispatch_started", "dispatch_finished"]);
+  assertEquals(started, []);
   assert(failure instanceof Error);
-  assertStringIncludes(failure.message, "Failed to spawn");
+  assertStringIncludes(failure.message, "Unsupported worker protocol version");
   peer.close("done");
   channel.close("done");
 });

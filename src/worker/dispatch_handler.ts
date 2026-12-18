@@ -40,8 +40,6 @@ import {
   type DispatchParams,
   DispatchParamsSchema,
   type DispatchResult,
-  plaintextFieldsOf,
-  shipsReferencesOnly,
   WorkerMethod,
 } from "../domain/remote/protocol.ts";
 import {
@@ -62,8 +60,6 @@ import {
   RUNNER_CANCEL_GRACE_MS,
 } from "./runner_protocol.ts";
 import { getSwampLogger } from "../infrastructure/logging/logger.ts";
-import type { SecretRedactor } from "../domain/secrets/mod.ts";
-import { dispatchRedactor } from "./remote_method_context.ts";
 
 const logger = getSwampLogger(["worker", "dispatch"]);
 
@@ -154,18 +150,6 @@ export function registerDispatchHandler(
         );
       }
       const dispatch = DispatchParamsSchema.parse(rawParams);
-      // A version 6 dispatch carries vault references only. One that carries
-      // a plaintext field is refused before its frame reaches a runner.
-      const plaintext = shipsReferencesOnly(dispatch.execution.protocolVersion)
-        ? plaintextFieldsOf(dispatch)
-        : [];
-      if (plaintext.length > 0) {
-        throw new Error(
-          `Refusing a protocol version ${dispatch.execution.protocolVersion} dispatch that carries ${
-            plaintext.join(", ")
-          }: such a dispatch carries vault references only`,
-        );
-      }
       return await runDetached(() =>
         observeExecutionWork(
           "worker.dispatch",
@@ -274,20 +258,6 @@ export function runnerSpawnOptions(
     env,
     clearEnv: true,
   };
-}
-
-/**
- * the whole stream is scrubbed before it is cut into lines, since a PEM key
- * split first would never match; covers bytes outside the runner's sinks and a
- * runner that died before registering its redactor
- */
-export function scrubRunnerStderr(
-  stderr: string,
-  redactor: SecretRedactor,
-): string[] {
-  const scrubbed = redactor.redact(stderr).trim();
-  if (!scrubbed) return [];
-  return scrubbed.split("\n");
 }
 
 async function handleDispatch(
@@ -465,12 +435,10 @@ async function runDispatch(
 
     const durationMs = performance.now() - start;
 
-    // scrub child stderr of the dispatch's shipped secrets; a version 6
-    // dispatch ships none because its runner masks what it loads
     if (stderrChunks.length > 0) {
-      const stderr = new TextDecoder().decode(concatChunks(stderrChunks));
-      const redactor = dispatchRedactor(params.secretValues);
-      for (const line of scrubRunnerStderr(stderr, redactor)) {
+      const stderr = new TextDecoder().decode(concatChunks(stderrChunks))
+        .trim();
+      for (const line of stderr ? stderr.split("\n") : []) {
         logger.debug("Runner [{dispatchId}]: {line}", {
           dispatchId: params.dispatchId,
           line,

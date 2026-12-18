@@ -497,18 +497,20 @@ negotiate. Shipping the swamp binary is meant to keep orchestrator and worker in
 version lockstep, so the capability interfaces match. Enrollment enforces only
 `protocolVersion` (already on `ExecutionRequest`), which rejects an
 incompatible worker at enrollment rather than mid-run; `swampVersion` is
-recorded but not compared (`src/serve/worker_gateway.ts`). From
-typed-secrets 5.2 enrollment accepts protocol versions 5 and 6
-(`SUPPORTED_REMOTE_PROTOCOL_VERSIONS`) for a deprecation window that 5.3 ends,
-and refuses any other with `protocol_mismatch`. Version 7 moves `queryData` and
+recorded but not compared (`src/serve/worker_gateway.ts`). Serve accepts
+protocol versions 6 and 7 and refuses all others with `protocol_mismatch`.
+**Upgrade and restart version 5 workers before upgrading serve** to a release
+that removes version 5. If the existing serve cannot enroll the new workers,
+first move serve to an intermediate release supporting both worker versions.
+Version 7 moves `queryData` and
 the `readOutput` list reads to the data plane (`POST /data/query`,
-`POST /data/outputs`); serve accepts 5, 6 and 7 and keeps both verbs on the
-control socket for 5 and 6. A data-plane read waits 60 s for serve by default;
+`POST /data/outputs`). Version 6 keeps both verbs on the control socket.
+A data-plane read waits 60 s for serve by default;
 `SWAMP_WORKER_QUERY_TIMEOUT_MS` on the worker host changes it (a positive
 integer of milliseconds a timer can hold; anything else keeps the default), and
 the timeout error names the variable. Writes keep their own longer bound.
-A version 7 worker cannot enroll with a version 6
-serve, so serve is upgraded before its workers. A verb serve calls on the
+For a fleet already on version 6, upgrade serve before moving workers to
+version 7. A version 6 serve cannot enroll version 7 workers. A verb serve calls on the
 worker is added without a version bump: the worker declares it in the optional
 `capabilities` list of `worker.enroll` (`WorkerCapability`), the gateway keeps
 the list on the pool entry and calls the verb only on a worker that declared
@@ -516,10 +518,7 @@ it, an older serve drops the list, and an older worker sends none. So a newer
 worker still enrolls with an older serve, and rolling serve back keeps its
 workers. The gateway keeps each worker's enrolled version on its pool entry and
 snapshot, and serve builds every dispatch for the version of the worker it goes
-to (see secret delivery below). A version 5 enrollment logs a warning naming
-the worker and the 5.3 sunset. The version is what the worker declares: during
-the window a holder of a valid token can enroll at version 5 and so receive
-plaintext dispatches, the documented exception typed-secrets 5.3 removes. The
+to (see secret delivery below). The
 `sessionCredential` is the short-lived bearer token for the worker's data-plane
 HTTP/2 requests. The pool addresses a worker by its token name (the positional
 `<name>` given to `swamp worker token create`) and its `instanceUuid`, and a
@@ -1176,10 +1175,10 @@ verbs (`RemoteMethod.capability.*` in `src/domain/remote/protocol.ts`, served by
 | Operation        | Backed by                                                                             | Transport | Notes                                                                                                             |
 | ---------------- | ------------------------------------------------------------------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------- |
 | `getData`        | repo reads (`findByName`/`findById`/`getContent`/`stream`), `context.readResource`    | ws + h2   | ws resolves `latest`→version; `GET /data/{type}/{modelId}/{dataName}/{version}` streams bytes (dispatch-scoped)   |
-| `queryData`      | `dataQueryService` / `context.queryData` / `context.readModelData` / `context.findResource`, attribute loading | h2 (v7)   | `POST /data/query`, streamed; ws for v5/v6. Control-plane records excluded (below). `select` projection rejected  |
+| `queryData`      | `dataQueryService` / `context.queryData` / `context.readModelData` / `context.findResource`, attribute loading | h2 (v7)   | `POST /data/query`, streamed; ws for v6. Control-plane records excluded (below). `select` projection rejected  |
 | `listVersions`   | `repo.listVersions`                                                                   | ws        | Version history for one item. No dispatch-scope assertion; control-plane types list nothing                       |
 | `deleteData`     | `repo.delete`, `repo.removeLatestMarker`                                              | ws        | Used by lifecycle/GC-aware methods                                                                                |
-| `resolveSecret`  | `vaultService.get` / `getAnnotation`                                                  | ws        | Authorized per step: denylist + allowlist, or a verified resource claim (below)                                   |
+| `resolveSecret`  | `vaultService.get` / `getAnnotation`                                                  | ws        | Direct reads use the denylist and allowlist. Resource claims use the protected load route.                                   |
 | `putSecret`      | `vaultService.put` / `putAnnotation` / `deleteAnnotation`                             | ws        | Denylist only (below)                                                                                             |
 | `readDefinition` | `definitionRepository.findByName`                                                     | ws        | Lazy-load; no cache. A control-plane type reads as not found                                                      |
 | `readOutput`     | `outputRepository` execution-history reads                                            | ws + h2   | Single reads on ws; `findAll`/`findByDefinition` via `POST /data/outputs` on v7. A control-plane type reads empty |
@@ -1211,8 +1210,8 @@ failed step, its output record and the failure's method-summary report list
 them. What is published after the failure is still only the data plane's
 `writtenVersions`, which leave out ephemeral data. A dispatch whose worker was
 lost has no result and so names no outputs. The worker scrubs both with its own
-`SecretRedactor` before they leave: it is seeded with the dispatched
-`secretValues`, and its vault proxy adds every value `resolveSecret` returns,
+`SecretRedactor` before they leave. It learns the values the load route and
+the vault proxy return before the method receives them,
 so a secret the method learns while it runs is masked where it is first
 written. The event is worker-supplied, so the orchestrator checks its shape and
 splits a multi-line `line` into one record per line.
@@ -1230,18 +1229,17 @@ records. When the server cannot tell which dispatch a read belongs to, every
 control-plane type is hidden (swamp-club#3129).
 
 `resolveSecret` checks the infrastructure denylist and a per-step allowlist:
-the vault references the step's secret bag holds, which the orchestrator
-passes on the dispatch request because the dispatched args carry the resolved
-values. It captures references from both method and global arguments before
-global resolution and validation. Serve also includes any `vault.get()`
+the vault references the step's secret bag holds for method and global
+arguments. Serve also includes any `vault.get()`
 expression still written in the dispatched args
 (a direct dispatch such as the fleet probe). The allowlist is disabled when the
 dispatched args hold a dynamic vault reference; a workflow step's references
 are evaluated before dispatch, so its allowlist is always exact
-(swamp-club#3529). A read for a tagged sensitive field of the dispatch's own
-resource carries a resource claim (the record's name and version) as another
-way to authorize the value read:
-serve looks the record up under the dispatch's behavior type and model id,
+(swamp-club#3529).
+
+To read a tagged sensitive field, a worker sends a resource claim (name and
+version) to the protected load route. Serve looks up the record under the
+dispatch's behavior type and model id,
 checks its canonical name, version, and owner, and admits the read only if a
 tagged location of the record holds that exact
 reference as its whole value: the value at a listed path, or each top-level
@@ -1266,13 +1264,13 @@ does it stamp `_swamp.sensitiveFieldsVersion: "1"`. Redaction works on the
 payload's JSON structure, so the bytes stay valid JSON (swamp-club#3754). Serve requires this
 version before a claim can grant access. Older records can carry forged tags
 or unvaulted dotted keys, so their tags alone cannot authorize a read. Such
-records remain readable when the argument allowlist independently permits the
+records remain readable when the dispatch's bag independently admits the
 reference. Serve remembers each verified record's references for the dispatch,
 so a read of several tagged fields parses the record once.
 
 Before the reply leaves, the value joins the dispatch's `SecretRedactor` on
 its `ActiveDispatch` registration, so the data plane scrubs it from resource
-writes as it does the pre-dispatch `secretValues` (swamp-club#3527).
+writes alongside sensitive literals in the arguments (swamp-club#3527).
 
 `putSecret` checks only the denylist, because write targets are not declared
 in vault expressions. The denylist (`src/serve/dispatch_secret_authorization.ts`)
@@ -2267,14 +2265,14 @@ credentials and extensions onto workers:
   step that needs them, as in the out-of-process resolution pattern of the
   removed execution-drivers design.
 
-  **Secret delivery on the worker (protocol version 6).** Serve loads nothing
+  **Secret delivery on the worker (protocols 6 and 7).** Serve loads nothing
   before it dispatches. The dispatch carries the step's global and method
   arguments with their sentinels in place (`execution.globalArgs`,
   `execution.methodArgs`) and one reference-only entry per sentinel they carry
   (`referenceBag`: sentinel, vault reference, encoding, data-origin flag,
   JSON-value mark and location, from `VaultSecretBag.referenceEntriesFor`). It
   carries no `secretValues`, no entry values and no resolved arguments, and
-  the runner and the supervisor both refuse a version 6 frame that does
+  the runner and the supervisor both refuse a frame that does
   (`plaintextFieldsOf`). The same computation gives serve the dispatch's bag
   (`ActiveDispatch.bagReferences`), so what serve admits is what the worker
   loads. The runner rebuilds the bag (`VaultSecretBag.fromReferenceEntries`)
@@ -2294,65 +2292,34 @@ credentials and extensions onto workers:
   `method_event`; serve calls the caller's `onArgumentsValidated` on it, at
   most once per attempt and only before the result (swamp-club#3681). A
   re-dispatch after a lost worker builds the frame again for the new worker,
-  so a version 6 attempt always loads its own values. Because the frame is
+  so each attempt loads its own values. Because the frame is
   chosen per worker, serve picks the worker first and builds the frame after:
   `gateway.dispatch` refuses with `version_changed` and sends nothing when the
   worker re-enrolled at another version in between, and the step is
   scheduled again.
 
-  `readResource` on a version 6 worker reads a tagged sensitive field through
-  the load route with its resource claim; a method's own vault read by name
-  (`context.vaultService.get`) still takes `resolveSecret`, held to the
-  dispatch's allowlist as on version 5, and serve refuses a resource claim on
-  `resolveSecret` from a version 6 dispatch. Annotations and `putSecret` take
-  the capability verbs on both versions.
-
-  **Secret delivery on the worker (protocol version 5).** For a version 5
-  worker, serve builds today's frame once it has chosen that worker: it loads
-  the step's `vault.get()` values once per attempt
-  (design/enablers/typed-secrets.md Section 3.3), validates the arguments and
-  calls `onArgumentsValidated`, and a re-dispatch of the same attempt to
-  another version 5 worker reuses them. A frame that cannot be built (a vault
-  error, a refused parse) fails the step before any lease or registration,
-  not as a lost worker. Beside the resolved args, the dispatch carries the step's
-  `VaultSecretBag` entries (`secretBag`: sentinel, value, data-origin flag) that
-  the attempt holds values for, and its method args with the sentinels intact
-  (`unresolvedMethodArgs`). A worker that receives both rebuilds the bag
-  (`VaultSecretBag.fromEntries`) as `context.vaultSecrets` and builds the step
-  from the unresolved args, so the method execution service resolves them on the
-  worker exactly as a local run does: extension behaviors get plaintext args,
-  and a `command/shell` step gets `vault.get()` and sensitive data values as
-  `__SWAMP_VAULT_N` environment variables, never in its `sh -c` argv. Both
-  fields are optional, so adding them left the protocol version unchanged: a
-  worker that predates them drops them and runs the resolved args, with the
-  values in its command line as before, and a newer worker under an older
-  orchestrator does the same. The sentinel format the schema validates is part
-  of the protocol, though: when the prefix grew to 128 bits (swamp-club#3558)
-  the version went to 5, so a worker on either side of that change is refused
-  at enrollment rather than failing on its first secret-bearing dispatch.
+  `readResource` reads tagged sensitive fields through the load route with a
+  resource claim. A method's direct vault reads and annotation reads use
+  `resolveSecret`, subject to the dispatch allowlist. Serve refuses resource
+  claims on that verb. Writes still use `putSecret`.
 
 - **Data in a shell step's `run`** (swamp-club#3868) is placed by serve for the
   shell of the worker each attempt is dispatched to, by the platform it
   enrolled with: `DispatchService` calls the request's `placeArguments` while
   it builds the frame, so a re-dispatch after a lost worker is placed again for
   its replacement. The frame carries `run` with `__SWAMP_IN_N` references and
-  the text in `env`, so no protocol field was added and version 5 and 6 workers
-  run it as they run any arguments. A version 5 frame is placed once, on the
-  sentinel form, and the placement is carried onto its resolved arguments and
-  its `unresolvedMethodArgs` with the values substituted afterwards, since the
-  placer cannot tell data from a secret's value in resolved text. A worker
-  whose platform swamp does not know is refused.
+  the text in `env`. Placement happens while secret sentinels are intact.
+  A worker whose platform swamp does not know is refused.
 
   **The protected load route (typed-secrets 5.1).** `POST /data/secrets`
   (`src/serve/dispatch_secret_loads.ts`) answers a list of vault references with
-  their values, so a version 6 runner loads its step's bag itself and the
+  their values, so each runner loads its step's bag itself and the
   dispatch carries references only
   (design/enablers/typed-secrets.md Section 9). It accepts the per-dispatch
   credential alone, with none of the sole-dispatch fallback the other data
   routes take. It answers only for references in the dispatch's bag
   (`ActiveDispatch.bagReferences`, the references the step's arguments carry),
-  or for one a verified resource claim admits, the same claim `resolveSecret`
-  checks (`ResourceClaimVerifier` in
+  or for one a verified resource claim admits (`ResourceClaimVerifier` in
   `src/serve/dispatch_secret_authorization.ts`), at most 16 distinct resources
   per request. A claim is verified against tagged fields only: typed-secrets 5.2
   adds no schema fallback for a legacy untagged record on serve, so such a
@@ -2364,11 +2331,7 @@ credentials and extensions onto workers:
   joins the dispatch's redactor, and after the reads serve checks again that the
   credential and the registration still hold, so a read in flight when the
   dispatch ends gets 410 and no value. Every reply is `no-store`, and serve
-  audit records one metadata-only event per request. Typed-secrets 5.1 added it
-  with no caller; 5.2 made version 6 runners its callers and raised
-  `REMOTE_PROTOCOL_VERSION` to 6. A version 5 worker keeps its plaintext frame
-  until 5.3 removes it, and a version 6 worker under a version 5 serve is still
-  refused at enrollment.
+  audit records one metadata-only event per request.
 
   **Secret redaction.** Vault-derived values must be scrubbed from all persisted
   output (log resources, result resources and workflow-run records) before they
@@ -2377,25 +2340,19 @@ credentials and extensions onto workers:
   1. **Worker-side (source redaction):** the runner keeps one
      `SecretRedactor` per dispatch, registered as an active process redactor
      from the first frame for the runner process's lifetime (including
-     buffered tracing shutdown), and shares it with the method context. For a
-     version 6 dispatch it starts empty and grows with every value the load
-     route returns, before the method receives it; for a version 5 dispatch it
-     is seeded from the values the orchestrator ships (`secretValues`). On
-     both, the vault proxy adds every value `resolveSecret` returns and the
+     buffered tracing shutdown), and shares it with the method context.
+     It starts empty and grows with each value returned by the load route
+     or `resolveSecret` before the method receives it. The
      method's parse adds the sensitive values it delivers, so
      `writeResource` data, the streamed output events,
      the result frame (the console capture, swamp-club#3080, and the error
      message, swamp-club#3525) and the runner's own stderr (its LogTape sink
      and both console writers) are all masked before they leave the
-     runner. For a version 5 dispatch the worker supervisor scrubs the
-     shipped values from runner stderr once more before re-logging it at debug
-     (swamp-club#3526). A version 6 dispatch ships none, so that second pass
-     has nothing to add: runner output that bypasses the runner's own
-     redaction (a Deno panic or a V8 fatal error after a load) is re-logged
-     unscrubbed.
+     runner. The supervisor has no secret values to mask a second time.
+     Output bypassing runner redaction, such as a fatal runtime error, can
+     reach the supervisor's debug log unscrubbed.
   2. **Serve (defense in depth):** the orchestrator stores a per-dispatch
      `SecretRedactor` on the `ActiveDispatch` registration, seeded with the
-     values a version 5 frame ships, or for a version 6 frame with the
      sensitive literals its arguments hold as authored, and grown with every
      value `resolveSecret` or the load route delivers to that dispatch; a step
      dispatched without secrets gets its redactor on the first delivery
@@ -2409,7 +2366,7 @@ credentials and extensions onto workers:
      console capture go through it too before they reach the run log and the
      WS stream, with each event's type, stream and level left as sent. It is
      read as each line arrives, so it holds every value delivered so far: a
-     version 6 run loads nothing on serve, so the run's own redactor never
+     remote step loads nothing on serve, so the run's own redactor never
      sees the step's values and this is the second scrub of that output.
      **Known limit:** the file-writer path (`POST /data/writers` and its
      `line`/`content` requests) does not get the redactor (`#openWriter` in
@@ -2543,7 +2500,7 @@ Non-goals for v1:
   removes those.
 - **Control-socket replies are capped below 64 MiB.** A reply still on the
   socket that exceeds `MAX_RPC_FRAME_BYTES` (a single `readOutput`, a
-  `worker.dispatch` result, or `queryData` from a version 5 or 6 worker) fails
+  `worker.dispatch` result, or `queryData` from a version 6 worker) fails
   that call with `frame_too_large`. The data-plane read routes load their whole
   result in serve's memory before streaming it; they do not page, and the
   worker's unary read deadline (`DATA_PLANE_TIMEOUT_MS`, 60 s) covers the whole

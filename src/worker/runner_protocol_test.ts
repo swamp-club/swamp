@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals, assertThrows } from "@std/assert";
+import { REMOTE_PROTOCOL_VERSION } from "../domain/remote/protocol.ts";
 import { RunnerBootstrapParamsSchema } from "./runner_protocol.ts";
 import { ZodError } from "zod";
 
@@ -30,7 +31,7 @@ function validBootstrapParams(): Record<string, unknown> {
       dispatchId: "dispatch-001",
       leaseId: "lease-001",
       execution: {
-        protocolVersion: 3,
+        protocolVersion: REMOTE_PROTOCOL_VERSION,
         modelType: "@test/model",
         modelId: "model-abc",
         methodName: "run",

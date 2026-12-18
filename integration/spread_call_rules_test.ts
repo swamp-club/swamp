@@ -225,14 +225,6 @@ const PINNED: ReadonlyArray<
     ],
   },
   {
-    file: "src/domain/models/method_execution_service.ts",
-    reason: "secrets resolved for one method call",
-    calls: [
-      "secretValues.push(...extractSensitiveFieldValues(methodArgSchema, methodArgs))",
-      "secretValues.push(...extractDeliveredSensitiveValues(modelDef.globalArguments, parseInput, globalArg…",
-    ],
-  },
-  {
     file: "src/domain/models/validation_service.ts",
     reason: "validation results or errors for one document",
     calls: [

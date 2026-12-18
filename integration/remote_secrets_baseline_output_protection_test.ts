@@ -32,9 +32,9 @@ import { redirectConsoleToStderr } from "../src/cli/dispatch_runner_stdio.ts";
 import { defineModel, modelRegistry } from "../src/domain/models/model.ts";
 import { ModelType } from "../src/domain/models/model_type.ts";
 import {
+  CONTROL_SOCKET_READS_PROTOCOL_VERSION,
   type DispatchParams,
   type DispatchResult,
-  LEGACY_PLAINTEXT_PROTOCOL_VERSION,
   REMOTE_PROTOCOL_VERSION,
   WorkerMethod,
 } from "../src/domain/remote/protocol.ts";
@@ -96,7 +96,7 @@ function failDispatch(secret: string): DispatchParams {
     dispatchId: crypto.randomUUID(),
     leaseId: crypto.randomUUID(),
     execution: {
-      protocolVersion: LEGACY_PLAINTEXT_PROTOCOL_VERSION,
+      protocolVersion: CONTROL_SOCKET_READS_PROTOCOL_VERSION,
       modelType: OUTPUT_BASELINE_TYPE.normalized,
       modelId: crypto.randomUUID(),
       methodName: "fail",
@@ -113,7 +113,6 @@ function failDispatch(secret: string): DispatchParams {
     reportBundleFingerprints: [],
     extensionBundles: [],
     environmentSnapshot: {},
-    secretValues: [secret],
   };
 }
 
@@ -156,20 +155,7 @@ async function runInProcess(
 async function secretStepRequest(
   o: BaselineOrchestrator,
   secret: string,
-  version: number,
 ): Promise<RemoteStepRequest> {
-  if (version === LEGACY_PLAINTEXT_PROTOCOL_VERSION) {
-    return stepRequest({
-      methodArgs: { secret },
-      legacyDelivery: () =>
-        Promise.resolve({
-          globalArgs: {},
-          methodArgs: { secret },
-          secretValues: [secret],
-          resolveSecrets: (value) => value,
-        }),
-    });
-  }
   const key = `baseline-${crypto.randomUUID()}`;
   await o.putSecret(key, secret);
   const bag = new VaultSecretBag(new SecretBagRegistry());
@@ -186,7 +172,7 @@ async function secretStepRequest(
 }
 
 const VERSIONS = [
-  LEGACY_PLAINTEXT_PROTOCOL_VERSION,
+  CONTROL_SOCKET_READS_PROTOCOL_VERSION,
   REMOTE_PROTOCOL_VERSION,
 ] as const;
 
@@ -247,7 +233,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "remote secrets baseline: output protection: the step lease's fail record stores the worker error redacted, for a version 5 and a version 6 worker (swamp-club#3525)",
+    "remote secrets baseline: output protection: the step lease's fail record stores the worker error redacted, for protocols 6 and 7 (swamp-club#3525)",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
@@ -280,7 +266,7 @@ Deno.test({
           });
 
           const secret = canary("lease-error");
-          const request = await secretStepRequest(o, secret, version);
+          const request = await secretStepRequest(o, secret);
           const error = await assertRejects(
             () => o.dispatchService.executeRemote(request),
             Error,
@@ -359,7 +345,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "remote secrets baseline: output protection: the supervisor's debug re-log of runner stderr holds no secret, for a version 5 and a version 6 worker (swamp-club#3526)",
+    "remote secrets baseline: output protection: the supervisor's debug re-log of runner stderr holds no secret, for protocols 6 and 7 (swamp-club#3526)",
   sanitizeOps: false,
   sanitizeResources: false,
   fn: async () => {
@@ -383,7 +369,7 @@ Deno.test({
           });
 
           const secret = canary("supervisor-log");
-          const request = await secretStepRequest(o, secret, version);
+          const request = await secretStepRequest(o, secret);
           let validated = 0;
           request.onArgumentsValidated = () => {
             validated++;
@@ -396,18 +382,12 @@ Deno.test({
               "method failed holding ***",
             );
           });
-          assertEquals(
-            validated,
-            version === REMOTE_PROTOCOL_VERSION ? 1 : 0,
-          );
+          assertEquals(validated, 1);
           const dispatchId = logs.map((log) =>
             /^Runner \[([^\]]+)\]: /.exec(log.text)?.[1]
           ).find((id) => id !== undefined);
           assertExists(dispatchId, "the supervisor logged runner stderr");
 
-          // the runner masks its own stderr, and for version 5 the supervisor
-          // scrubs the shipped values once more, so no re-logged line holds the
-          // secret
           const relogged = logs.filter((log) =>
             log.category === "worker.dispatch" && log.level === "debug" &&
             log.text.startsWith(`Runner [${dispatchId}]: `)
@@ -450,7 +430,7 @@ Deno.test({
           o,
           "redactor-worker",
           undefined,
-          LEGACY_PLAINTEXT_PROTOCOL_VERSION,
+          CONTROL_SOCKET_READS_PROTOCOL_VERSION,
         );
         const shipped = canary("shipped");
         const learned = canary("learned");
@@ -522,13 +502,7 @@ Deno.test({
         };
         const request = stepRequest({
           methodArgs,
-          legacyDelivery: () =>
-            Promise.resolve({
-              globalArgs: {},
-              methodArgs,
-              secretValues: [shipped],
-              resolveSecrets: (value) => value,
-            }),
+          redactorSeeds: [shipped],
         });
         await o.dispatchService.executeRemote(request);
 
@@ -600,7 +574,6 @@ Deno.test("remote secrets baseline: buffered console spans stay masked after the
     await initTracing({ exporterKind: "console", bspUse: true });
     await withTempDir(async (cacheDirPath) => {
       const dispatch = failDispatch("");
-      dispatch.secretValues = [];
       dispatch.execution.modelType = type.normalized;
       dispatch.execution.methodName = "run";
       dispatch.execution.methodArgs = {};
