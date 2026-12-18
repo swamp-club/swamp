@@ -102,11 +102,56 @@ export type MemberMethodRunner = (
   call: MemberMethodCall,
 ) => Promise<void>;
 
+/** a stored share as its data tags describe it; no document is read */
+export interface StoredShare {
+  readonly modelId: string;
+  readonly dataName: string;
+  readonly share: string;
+  readonly instanceId: string;
+  readonly memberId: string;
+  readonly digest: string;
+  readonly withdrawn: boolean;
+}
+
+export type ShareMethodCall =
+  | {
+    readonly method: "store";
+    readonly inputs: {
+      readonly memberId: string;
+      readonly instanceId: string;
+      readonly share: string;
+      readonly digest: string;
+      readonly receivedAt: string;
+      readonly document: unknown;
+    };
+  }
+  | {
+    readonly method: "withdraw";
+    readonly inputs: { readonly instanceId: string; readonly share: string };
+  };
+
+/** swamp/serve-share records, one definition per member, named after it */
+export interface ShareRecords {
+  /** every stored share, or only those under that member's definition */
+  list(memberName?: string): Promise<StoredShare[]>;
+  run(memberName: string, call: ShareMethodCall): Promise<void>;
+  /** deletes each share's data, every version */
+  delete(shares: readonly StoredShare[]): Promise<void>;
+}
+
+export interface HubShareOptions {
+  readonly records: ShareRecords;
+  /** the share names extensions installed on the hub declare, with each one's byte cap */
+  readonly accepted: () => Promise<ReadonlyMap<string, number>>;
+}
+
 export interface FederationHubOptions {
   readonly store: ControlPlaneStore;
   readonly hubName: string;
   readonly members: MemberRecords;
   readonly runMemberMethod: MemberMethodRunner;
+  /** absent unless SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1: no share is accepted */
+  readonly shares?: HubShareOptions;
   readonly now?: () => number;
 }
 

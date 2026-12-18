@@ -34,7 +34,10 @@ import { CONTROL_PLANE_MODEL_TYPES } from "../src/domain/models/control_plane_ty
 import { modelRegistry } from "../src/domain/models/models.ts";
 
 /** Built-in swamp/* types that hold user data; each holds no secret material. */
-const USER_DATA_SWAMP_TYPES: readonly string[] = ["swamp/serve-member"];
+const USER_DATA_SWAMP_TYPES: readonly string[] = [
+  "swamp/serve-member",
+  "swamp/serve-share",
+];
 
 const SWAMP_TYPE_DEFINITION = /ModelType\.create\(\s*["'](swamp\/[^"']+)["']/g;
 
@@ -89,5 +92,7 @@ Deno.test("control-plane types: every registered built-in swamp/* type is in CON
 Deno.test("control-plane types: models.ts registers swamp/serve-member like the other built-in types", () => {
   assertEquals(modelRegistry.has("swamp/serve-member"), true);
   assertEquals(modelRegistry.isBuiltIn("swamp/serve-member"), true);
+  assertEquals(modelRegistry.has("swamp/serve-share"), true);
+  assertEquals(modelRegistry.isBuiltIn("swamp/serve-share"), true);
   assertEquals(registeredSwampTypesOutsideTheLists(), []);
 });
