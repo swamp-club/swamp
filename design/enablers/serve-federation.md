@@ -558,10 +558,11 @@ bytes uploaded (`ShareDigest`).
   record. The instance is an exact id or a prefix naming one instance
   (`ambiguous_instance` names the matches); `--share` is needed only when the
   instance holds several (`ambiguous_share`). Log mode prints a summary with
-  the document's size, and for a withdrawn share when it was withdrawn; `--json` prints the stored record with its document and
-  the versions kept. Both read the repository locally or ask a running hub with
-  `--server`, and refuse while the gate is off. Apps read shares with
-  `data.query`, not these requests.
+  the document's size, and for a withdrawn share when it was withdrawn;
+  `--json` prints the stored record with its document and the versions kept.
+  Both read the repository locally or ask a running hub with `--server`, and
+  refuse while the gate is off. Apps read shares with `data.query` or a typed
+  `data.get`, not these requests.
 
 ## Access
 
