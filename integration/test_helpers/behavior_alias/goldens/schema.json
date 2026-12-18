@@ -65,6 +65,11 @@
               "policy"
             ],
             "additionalProperties": false
+          },
+          "jitter": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 3600
           }
         },
         "additionalProperties": false
@@ -637,6 +642,11 @@
                         "batches"
                       ],
                       "additionalProperties": false
+                    },
+                    "jitter": {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 3600
                     }
                   },
                   "required": [
@@ -1480,6 +1490,11 @@
                   "batches"
                 ],
                 "additionalProperties": false
+              },
+              "jitter": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 3600
               }
             },
             "required": [
