@@ -42,6 +42,7 @@ import {
   type WaitRegistration,
 } from "../../domain/workflows/signal_wait_records.ts";
 import { decideContinuation } from "../../domain/workflows/run_continuation.ts";
+import { NestedRunLink } from "../../domain/workflows/nested_run_link.ts";
 import {
   settledBy,
   type SignalWaitStore,
@@ -103,6 +104,12 @@ export interface WorkflowSignalData {
    * as false.
    */
   runRecordAvailable: boolean;
+  /**
+   * Present, as false, when only a nested run this host has no readable record
+   * of holds the run back: whether it finished, and so whether the run can be
+   * resumed, is unknown here.
+   */
+  nestedRunRecordAvailable?: false;
   resumeCommand: string;
   /**
    * true when a wait took the signal from where it was held. A step that took it
@@ -280,7 +287,7 @@ export interface WorkflowSignalDeps {
    */
   runRepo: Pick<
     WorkflowRunRepository,
-    "findById" | "findGlobalByStatus" | "findAllGlobal"
+    "findById" | "findGlobalByStatus" | "findAllGlobal" | "recordsAreForwarded"
   >;
   findWorkflow: (idOrName: string) => Promise<Workflow | null>;
   signalWaits: SignalWaitSupport;
@@ -351,6 +358,28 @@ type WaitPlace = Pick<
   WaitRegistration,
   "workflowId" | "workflowName" | "runId" | "jobName" | "stepName"
 >;
+
+// read as serve reads it on a signal: a nested run that finished holds nothing
+async function resumeReadiness(
+  deps: WorkflowSignalDeps,
+  run: WorkflowRun | null,
+  store: Pick<SignalWaitStore, "findOutcome">,
+): Promise<
+  Pick<WorkflowSignalData, "awaitingResume" | "nestedRunRecordAvailable">
+> {
+  if (run === null) return { awaitingResume: false };
+  const verdict = await decideContinuation(
+    run,
+    store,
+    new NestedRunLink({
+      runRepo: deps.runRepo,
+      workflowRepo: { findById: (id) => deps.findWorkflow(id) },
+    }),
+  );
+  return verdict.kind === "blocked" && verdict.reason === "nested_run_unread"
+    ? { awaitingResume: false, nestedRunRecordAvailable: false }
+    : { awaitingResume: verdict.kind === "resumable" };
+}
 
 function resumeCommandFor(place: WaitPlace): string {
   return `swamp workflow resume ${
@@ -850,8 +879,7 @@ async function deliver(
       jobName: registration.jobName,
       stepName: registration.stepName,
       signal: receiptForCaller(stored.record.receipt),
-      awaitingResume: run !== null &&
-        (await decideContinuation(run, store)).kind === "resumable",
+      ...(await resumeReadiness(deps, run, store)),
       runRecordAvailable: run !== null,
       resumeCommand: resumeCommandFor(registration),
       ...(duplicate ? { duplicate: true as const } : {}),
@@ -1135,8 +1163,7 @@ async function landedAnswer(
       // a step that took the signal on opening its wait succeeded inside its
       // run, and no resume applies it; a wait already open may have been given
       // it by another reader, and the run says whether it is still suspended
-      awaitingResume: run !== null &&
-        (await decideContinuation(run, how.store)).kind === "resumable",
+      ...(await resumeReadiness(deps, run, how.store)),
       runRecordAvailable: run !== null,
       resumeCommand: resumeCommandFor(place),
       ..."taken" in how ? { taken: true } : { duplicate: true },

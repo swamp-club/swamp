@@ -1270,8 +1270,6 @@ export async function continueSettledRun(
       verdict = await decideContinuation(run, outcomesOf(ctx), nested);
     }
   }
-  if (verdict.kind !== "resumable") return false;
-
   const detail =
     `workflow=${run.workflowName} run=${run.id} cause=${cause.kind}` +
     (waitsTimedOut > 0 ? ` waitsTimedOut=${waitsTimedOut}` : "");
@@ -1292,6 +1290,17 @@ export async function continueSettledRun(
     );
     return false;
   };
+
+  // nothing here learns when that child ends, and the sweep never moves a
+  // parent past one, so the run waits for a person
+  if (verdict.kind === "blocked" && verdict.reason === "nested_run_unread") {
+    logger.info(
+      "Run {runId} of workflow {workflow} waits on a nested run whose record this host cannot read, so serve cannot tell whether it finished. Once it has, resume the run with: swamp workflow resume {workflow} --run {runId}",
+      { runId: run.id, workflow: run.workflowName },
+    );
+    return skip("skipped", "nested_run_unread");
+  }
+  if (verdict.kind !== "resumable") return false;
 
   if (!known || resolution.status !== "found") {
     return skip("skipped", "workflow_not_found");

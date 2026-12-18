@@ -310,9 +310,11 @@ running, no gate is undecided, no step waits on a nested run, and every wait
 for a signal has an outcome of any kind. A caller allowed to move a parent
 past a finished child passes `NestedRunLink` as a third argument, and then a
 nested wait no longer blocks once its child is read here and has finished
-(`childrenFinished`). A child that is unfinished, unreadable or missing, or a
-broken link, still blocks: a record not yet copied to this instance reads as
-missing, and resuming over it would fail the step for good.
+(`childrenState`). An unfinished child blocks with `nested_run`. A child whose
+record is unreadable or missing, or a broken link, blocks too, since a record
+not yet copied to this instance reads as missing and resuming over it would
+fail the step for good; it is reported as `nested_run_unread`, but only when
+nothing else holds the run back.
 `continueSettledRun` (`src/serve/resume_launcher.ts`) passes it for a signal,
 never for the sweep, and then applies the same
 `Workflow.shouldAutoResume` policy and launches the resume through
@@ -604,9 +606,14 @@ signal continues the parent instead (`continueSettledRun` with a signal cause),
 as an approval of the parent's own gate already does: whoever acts last needs
 a grant on the parent, and the signal's sender was authorized to signal the
 parent's workflow, so the child's caller is not asked about the parent then.
-A parent whose last signal was sent by a local command, or whose
-signal-driven launch was lost, is left to be resumed by hand, since the sweep
-does not move it past its child.
+Before it decides, `continueAfterSignal` fetches the record of any child the
+instance does not have, as it fetches a missing parent, under the sync gate
+and best effort. A parent held back only by a child whose record still cannot
+be read stays suspended: serve logs the `swamp workflow resume` command for it
+on each such signal, and audits `workflow.auto_resume_skipped` with
+`reason=nested_run_unread` once per suspension. A parent whose last signal was sent by a local command, or
+whose signal-driven launch was lost, is left to be resumed by hand as well,
+since the sweep does not move it past its child.
 
 When a parent ends while a step still waits on a child (a reject of its own
 gate, a cancel, a supersede), the parent settles itself first: `cancelAndSettle`
@@ -1293,9 +1300,13 @@ Each refusal has its own message:
 A signal that loses the create to a timeout, a cancel or another signal gets
 the refusal for what is stored. The result reports `awaitingResume`, read from
 the run record as this host has it together with the outcomes of the run's other
-waits. On a host that has no copy of the run it cannot be known: it is reported
-`false` with `runRecordAvailable: false`, and the log output says so instead of
-claiming the run still waits on something else.
+waits and the records of the nested runs it waits on, as serve's continuation
+reads them: a nested run that finished holds nothing back. On a host that has no
+copy of the run it cannot be known: it is reported `false` with
+`runRecordAvailable: false`, and the log output says so instead of claiming the
+run still waits on something else. When only a nested run this host has no
+readable record of holds the run back, it is reported `false` with
+`nestedRunRecordAvailable: false`, and the log output names that instead.
 
 **Through `swamp serve`.** A signal can also be delivered to a server, with
 `swamp workflow signal --server`, the WebSocket request `workflow.signal`, or

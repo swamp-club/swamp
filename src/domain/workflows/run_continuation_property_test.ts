@@ -46,7 +46,8 @@ type StepState =
   | "work_running"
   | "work_done"
   | "nested_finished"
-  | "nested_running";
+  | "nested_running"
+  | "nested_unread";
 
 const stepsArb = fc.array(
   fc.constantFrom<StepState>(
@@ -57,11 +58,12 @@ const stepsArb = fc.array(
     "work_done",
     "nested_finished",
     "nested_running",
+    "nested_unread",
   ),
   { minLength: 1, maxLength: 6 },
 );
 
-Deno.test("decideContinuation: a run is resumable exactly when it is suspended and nothing on it is still open, a finished child counting only when its caller reads children (property)", async () => {
+Deno.test("decideContinuation: a run is resumable exactly when it is suspended and nothing on it is still open, a finished child counting only when its caller reads children, and an unread one named only when nothing else holds it (property)", async () => {
   await fc.assert(
     fc.asyncProperty(
       stepsArb,
@@ -122,22 +124,33 @@ Deno.test("decideContinuation: a run is resumable exactly when it is suspended a
         if (suspended) run.suspend();
 
         const children = {
-          childrenFinished: () =>
-            Promise.resolve(!states.includes("nested_running")),
+          childrenState: () =>
+            Promise.resolve(
+              states.includes("nested_running")
+                ? "running" as const
+                : states.includes("nested_unread")
+                ? "unread" as const
+                : "finished" as const,
+            ),
         };
 
-        const expected = suspended &&
+        const openOnlyFor = (unreadCounts: boolean) =>
+          suspended &&
           states.every((s) =>
             s === "wait_settled" || s === "work_done" ||
-            (readsChildren && s === "nested_finished")
+            (readsChildren &&
+              (s === "nested_finished" ||
+                (unreadCounts && s === "nested_unread")))
           );
+        const verdict = await decideContinuation(
+          run,
+          store,
+          readsChildren ? children : undefined,
+        );
+        assertEquals(verdict.kind === "resumable", openOnlyFor(false));
         assertEquals(
-          (await decideContinuation(
-            run,
-            store,
-            readsChildren ? children : undefined,
-          )).kind === "resumable",
-          expected,
+          verdict.kind === "blocked" && verdict.reason === "nested_run_unread",
+          !openOnlyFor(false) && openOnlyFor(true),
         );
       },
     ),

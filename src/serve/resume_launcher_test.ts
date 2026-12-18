@@ -1181,7 +1181,7 @@ Deno.test("continueSettledRun: a signal continues a parent whose nested run fini
   await registry.registered[0].completion;
 });
 
-Deno.test("continueSettledRun: a signal leaves a parent alone while the record of its finished nested run is not here", async () => {
+Deno.test("continueSettledRun: a signal leaves a parent alone while the record of its finished nested run is not here, and audits it once", async () => {
   const { workflows, parentRun, wait } = parentWaitingOnChildAndSignal(true);
   const { ctx, registry, audit, waits } = continuationHarness(workflows, [
     parentRun,
@@ -1189,17 +1189,16 @@ Deno.test("continueSettledRun: a signal leaves a parent alone while the record o
   await waits.settle(
     acceptedOutcomeFor(wait, { verdict: "ship" }, { runId: parentRun.id }),
   );
+  const target = { workflowId: parentRun.workflowId, runId: parentRun.id };
 
-  assertEquals(
-    await continueSettledRun(
-      ctx,
-      { workflowId: parentRun.workflowId, runId: parentRun.id },
-      SIGNAL,
-    ),
-    false,
-  );
+  assertEquals(await continueSettledRun(ctx, target, SIGNAL), false);
+  assertEquals(await continueSettledRun(ctx, target, SIGNAL), false);
   assertEquals(registry.registered.length, 0);
-  assertEquals(audit, []);
+  assertEquals(audit.map((a) => a.action), ["workflow.auto_resume_skipped"]);
+  assertStringIncludes(audit[0].detail ?? "", "reason=nested_run_unread");
+
+  assertEquals(await continueSettledRun(ctx, target, SWEEP), false);
+  assertEquals(audit.length, 1);
 });
 
 Deno.test("continueSettledRun: a signal leaves a parent alone while its nested run has not finished", async () => {

@@ -177,6 +177,9 @@ export function renderSignalResult(
         : !data.runRecordAvailable
         ? `The step's wait took the signal. This host has no copy of the run, so it cannot tell whether the run went on by itself. ` +
           `Check with "swamp workflow waits", and if the run is suspended resume it where it is: ${resumeCommand}`
+        : data.nestedRunRecordAvailable === false
+        ? `The step's wait took the signal. The run also waits on a nested run this host has no copy of, so it cannot tell whether that run finished. ` +
+          `Once it has, resume the run where it is: ${resumeCommand}`
         : "The step took the signal, and its run has nothing to resume: it went on without waiting, or it still waits on something else.",
     );
     return;
@@ -188,6 +191,9 @@ export function renderSignalResult(
       : !data.runRecordAvailable
       ? `This host has no copy of the run, so it cannot tell whether the run still waits on something else. ` +
         `Check with "swamp workflow waits", then resume where the run is: ${resumeCommand}`
+      : data.nestedRunRecordAvailable === false
+      ? `The run waits on a nested run this host has no copy of, so it cannot tell whether that run finished. ` +
+        `Once it has, resume the run where it is: ${resumeCommand}`
       : `The run still waits on something else. Once that settles: ${resumeCommand}`,
   );
 }
@@ -338,6 +344,9 @@ export function renderRemoteSignalResult(
         signal: data.signal,
         awaitingResume: data.awaitingResume ?? false,
         runRecordAvailable: data.runRecordAvailable ?? false,
+        ...(data.nestedRunRecordAvailable === false
+          ? { nestedRunRecordAvailable: false as const }
+          : {}),
         resumeCommand: data.resumeCommand,
         ...(data.taken ? { taken: true as const } : {}),
         ...(data.duplicate ? { duplicate: true as const } : {}),

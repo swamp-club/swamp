@@ -2533,6 +2533,7 @@ export const WorkflowSignalReplySchema = accepting<WorkflowSignalResponse>()(
       stepName: text.optional(),
       awaitingResume: flag,
       runRecordAvailable: flag,
+      nestedRunRecordAvailable: z.literal(false).optional(),
       resumeCommand: text.optional(),
       taken: flag,
     }).optional(),

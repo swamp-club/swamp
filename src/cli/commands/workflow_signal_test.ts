@@ -122,6 +122,28 @@ Deno.test("renderSignalResult: log mode does not claim the run still waits when 
   assertEquals(lines[0].startsWith("The run still waits"), false);
 });
 
+Deno.test("renderSignalResult: log mode names a nested run this host has no copy of, rather than saying the run still waits", () => {
+  const lines = captureStdout(() =>
+    renderSignalResult(
+      hintTestContext(),
+      signalled({ awaitingResume: false, nestedRunRecordAvailable: false }),
+    )
+  );
+  assertEquals(lines, [
+    `The run waits on a nested run this host has no copy of, so it cannot tell whether that run finished. Once it has, resume the run where it is: swamp workflow resume release --run ${RUN_ID}`,
+  ]);
+});
+
+Deno.test("renderSignalResult: json mode carries nestedRunRecordAvailable when it is false", () => {
+  const lines = captureStdout(() =>
+    renderSignalResult(
+      hintTestContext({ outputMode: "json" }),
+      signalled({ awaitingResume: false, nestedRunRecordAvailable: false }),
+    )
+  );
+  assertEquals(JSON.parse(lines[0]).nestedRunRecordAvailable, false);
+});
+
 Deno.test("renderSignalResult: quiet prints no command", () => {
   const lines = captureStdout(() =>
     renderSignalResult(hintTestContext({ verbosity: "quiet" }), signalled())
@@ -600,6 +622,12 @@ Deno.test("renderSignalResult: a signal a wait took suggests a resume only when 
     lines({ awaitingResume: false, runRecordAvailable: false }),
     [
       `The step's wait took the signal. This host has no copy of the run, so it cannot tell whether the run went on by itself. Check with "swamp workflow waits", and if the run is suspended resume it where it is: ${resume}`,
+    ],
+  );
+  assertEquals(
+    lines({ awaitingResume: false, nestedRunRecordAvailable: false }),
+    [
+      `The step's wait took the signal. The run also waits on a nested run this host has no copy of, so it cannot tell whether that run finished. Once it has, resume the run where it is: ${resume}`,
     ],
   );
   const json = captureStdout(() =>

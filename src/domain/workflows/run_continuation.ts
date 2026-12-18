@@ -22,6 +22,7 @@
  * record, so the run record alone cannot say its waits are settled
  */
 
+import type { ChildrenState } from "./nested_run_link.ts";
 import type { SignalWaitStore } from "./signal_wait_store.ts";
 import type { WorkflowRun } from "./workflow_run.ts";
 
@@ -30,6 +31,11 @@ export type ContinuationBlock =
   | "steps_running"
   | "gate_undecided"
   | "nested_run"
+  /**
+   * only a nested run whose record this host cannot read holds the run back;
+   * nothing here will learn when it finishes
+   */
+  | "nested_run_unread"
   | "wait_unsettled"
   | "wait_unreadable"
   /**
@@ -48,16 +54,15 @@ function blocked(reason: ContinuationBlock): ContinuationVerdict {
   return { kind: "blocked", reason };
 }
 
-export interface NestedRunsFinished {
-  childrenFinished(parent: WorkflowRun): Promise<boolean>;
+// passed only by a caller allowed to move a parent past a finished child
+export interface NestedChildren {
+  childrenState(parent: WorkflowRun): Promise<ChildrenState>;
 }
 
 export async function decideContinuation(
   run: WorkflowRun,
   outcomes: Pick<SignalWaitStore, "findOutcome">,
-  // without it any nested wait blocks: only a caller allowed to move the
-  // parent past a finished child passes one
-  nested?: NestedRunsFinished,
+  nested?: NestedChildren,
 ): Promise<ContinuationVerdict> {
   if (run.status !== "suspended") return blocked("not_suspended");
   if (run.jobs.some((j) => j.steps.some((s) => s.status === "running"))) {
@@ -66,11 +71,11 @@ export async function decideContinuation(
   if (run.findWaitingApprovalStep() !== undefined) {
     return blocked("gate_undecided");
   }
-  if (
-    run.findNestedWaits().length > 0 &&
-    !(await nested?.childrenFinished(run).catch(() => false))
-  ) {
-    return blocked("nested_run");
+  let children: ChildrenState = "finished";
+  if (run.findNestedWaits().length > 0) {
+    if (!nested) return blocked("nested_run");
+    children = await nested.childrenState(run).catch(() => "unread" as const);
+    if (children === "running") return blocked("nested_run");
   }
   for (const ref of run.findSignalWaits()) {
     if (!ref.wait) return blocked("wait_unreadable");
@@ -79,5 +84,6 @@ export async function decideContinuation(
     if (outcome.kind === "unreadable") return blocked("wait_unreadable");
     if (outcome.record.kind === "cancelled") return blocked("run_ended");
   }
+  if (children === "unread") return blocked("nested_run_unread");
   return RESUMABLE;
 }

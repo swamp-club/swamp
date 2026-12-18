@@ -80,6 +80,7 @@ import type {
   WorkflowSignalResponseData,
 } from "./protocol.ts";
 import { SERVER_WAITS_COMMAND } from "./protocol.ts";
+import { fetchMissingRunUnderGate } from "./nested_run_cascade.ts";
 import { continueSettledRun } from "./resume_launcher.ts";
 import { withSyncGate } from "./sync_gate.ts";
 import {
@@ -762,6 +763,9 @@ async function deliverSignal(
           stepName: delivered.stepName,
           awaitingResume: delivered.awaitingResume,
           runRecordAvailable: delivered.runRecordAvailable,
+          ...(delivered.nestedRunRecordAvailable === false
+            ? { nestedRunRecordAvailable: false as const }
+            : {}),
           resumeCommand: delivered.resumeCommand,
           ...(delivered.taken ? { taken: true as const } : {}),
         }
@@ -880,6 +884,7 @@ export async function continueAfterSignal(
   if (run === undefined) return;
   try {
     if (!run.recordAvailable) await hydrateMissingRun(ctx, run);
+    await hydrateMissingChildren(ctx, run);
     await continueSettledRun(ctx, run, {
       kind: "signal",
       principalId: subject.principal
@@ -976,6 +981,37 @@ export function emitSignalResponseAudit(
  * download would overwrite. Taken under the sync gate and bounded so a stall
  * does not hold it; the sweep continues a run given up on
  */
+/**
+ * a finished child not yet copied here reads as missing, and the continuation
+ * cannot then move its parent; best effort, as for the parent
+ */
+async function hydrateMissingChildren(
+  ctx: ConnectionContext,
+  target: { workflowId: string; runId: string },
+): Promise<void> {
+  if (!ctx.repoContext.hydrateFile) return;
+  let children: { workflowId: string; runId: string }[];
+  try {
+    const run = await ctx.repoContext.workflowRunRepo.findById(
+      createWorkflowId(target.workflowId),
+      createWorkflowRunId(target.runId),
+    );
+    children = run?.findNestedWaits().flatMap((wait) =>
+      wait.link.kind === "valid" ? [wait.link.ref] : []
+    ) ?? [];
+  } catch (error) {
+    logger.debug("Nested runs of run {runId} were not fetched: {error}", {
+      runId: target.runId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return;
+  }
+  if (children.length === 0) return;
+  await withSyncGate(ctx.syncGate, async () => {
+    for (const child of children) await fetchMissingRunUnderGate(ctx, child);
+  });
+}
+
 async function hydrateMissingRun(
   ctx: ConnectionContext,
   run: { workflowId: string; runId: string },
