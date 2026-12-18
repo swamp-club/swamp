@@ -665,3 +665,22 @@ Deno.test("WorkflowScheduler: listSchedules reports a slot jitter still holds as
   assertEquals(held, "2026-12-18T02:00:00.000Z");
   assertEquals(after, "2026-12-19T02:00:00.000Z");
 });
+
+Deno.test("WorkflowScheduler: a held fire released late, past the next slot, still fires that next slot", () => {
+  const { clock, scheduler, fires, record } = jitteredScheduler(
+    "2026-12-18T00:00:30Z",
+    () => 0.9999,
+  );
+  scheduler.register(TEST_ID_1, "* * * * *", undefined, 60);
+  scheduler.start(record);
+
+  clock.advanceTo(new Date("2026-12-18T00:01:59.000Z"));
+  clock.jumpTo(new Date("2026-12-18T00:02:00.015Z"));
+  clock.advanceTo(new Date("2026-12-18T00:03:30Z"));
+  scheduler.stop();
+
+  assertEquals(fires.map((f) => f.fireTime), [
+    "2026-12-18T00:01:00.000Z",
+    "2026-12-18T00:02:00.000Z",
+  ]);
+});

@@ -238,8 +238,9 @@ export class WorkflowScheduler {
     // it than canonicalFireTime looks back
     const held = arm.offset > 0 || arm.carried === true;
     const fireTime = held ? arm.slot : canonicalFireTime(entry.cron, now);
-    // armed before the callback, which may unregister or replace this entry
-    this.arm(workflowId, entry, now);
+    // armed before the callback, which may unregister or replace this entry;
+    // a held fire re-arms from its slot, as a late release can pass the next one
+    this.arm(workflowId, entry, held ? arm.slot : now);
     try {
       const result = this.onFire(
         workflowId,

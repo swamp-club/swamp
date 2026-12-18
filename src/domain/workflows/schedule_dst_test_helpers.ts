@@ -88,6 +88,11 @@ export class FakeSchedulerClock implements SchedulerClock {
     return this.pending.size;
   }
 
+  /** moves the clock without running timers, so the next due one runs late */
+  jumpTo(target: Date | number): void {
+    this.current = typeof target === "number" ? target : target.getTime();
+  }
+
   /** throws once more than `maxRuns` timers run, so a zero-delay re-arm loop fails */
   advanceTo(target: Date | number, maxRuns = 100_000): void {
     const end = typeof target === "number" ? target : target.getTime();
