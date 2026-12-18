@@ -18,7 +18,10 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { dirname, extname, normalize, resolve } from "@std/path";
-import { importedSpecifiersAt } from "@swamp-club/extension-scoring/source";
+import {
+  type ImportedSpecifierAt,
+  importedSpecifiersAt,
+} from "@swamp-club/extension-scoring/source";
 
 export interface ImportResolverResult {
   resolvedFiles: string[];
@@ -26,55 +29,67 @@ export interface ImportResolverResult {
 }
 
 const IMPORT_PATTERN =
-  /(?:import|export)\s+[\s\S]*?from\s+["'](\.\.?\/[^"']+)["']/dg;
+  /(?:import|export)\s+[\s\S]*?from\s+["'](\.\.?\/[^"']+)["']/g;
+// Admits every module that could hold a relative `from` import, so the parse is
+// skipped only where nothing could be followed.
+const MIGHT_IMPORT = /(?:import|export)\b[\s\S]*?\bfrom\s*["']\.\.?\//;
 
 // Keyed by extension and content, which fix the parse, so an entry never goes
 // stale; the budget bounds the source held, as the warm scan resolves per entry.
 const MAX_MEMO_CHARS = 16 * 1024 * 1024;
-const importStartsMemo = new Map<string, ReadonlySet<number> | null>();
+const importSitesMemo = new Map<
+  string,
+  readonly ImportedSpecifierAt[] | null
+>();
 let memoChars = 0;
 
-/**
- * offsets of the opening quote of every specifier in import position, or null
- * when the module does not parse
- */
-function importStartsOf(
+function importSitesOf(
   content: string,
   path: string,
-): ReadonlySet<number> | null {
+): readonly ImportedSpecifierAt[] | null {
   const key = `${extname(path).toLowerCase()}\0${content}`;
-  const memoized = importStartsMemo.get(key);
+  const memoized = importSitesMemo.get(key);
   if (memoized !== undefined) return memoized;
   const sites = importedSpecifiersAt(content, { path });
-  const starts = sites ? new Set(sites.map((s) => s.start)) : null;
   if (key.length <= MAX_MEMO_CHARS) {
     while (memoChars + key.length > MAX_MEMO_CHARS) {
-      const oldest = importStartsMemo.keys().next().value!;
-      importStartsMemo.delete(oldest);
+      const oldest = importSitesMemo.keys().next().value!;
+      importSitesMemo.delete(oldest);
       memoChars -= oldest.length;
     }
-    importStartsMemo.set(key, starts);
+    importSitesMemo.set(key, sites);
     memoChars += key.length;
   }
-  return starts;
+  return sites;
+}
+
+function isRelative(specifier: string): boolean {
+  return specifier.startsWith("./") || specifier.startsWith("../");
+}
+
+// The `from` keyword before the quote keeps the forms the text scan follows:
+// a side-effect import, `import()` and `typeof import()` stay unfollowed.
+function followsFrom(content: string, quote: number): boolean {
+  let i = quote;
+  while (i > 0 && /\s/.test(content[i - 1])) i--;
+  return content.slice(i - 4, i) === "from" &&
+    !/[\w$]/.test(content[i - 5] ?? "");
 }
 
 /**
  * relative specifiers `content` imports with `import ... from` or
- * `export ... from`; text in a string, template or comment is not an import,
- * unless the module does not parse and only the text can be read
+ * `export ... from`, read from its syntax tree; only a module that does not
+ * parse is read as text, where a string, template or comment can pass for one
  */
 function relativeImportsIn(content: string, path: string): string[] {
-  const matches = [...content.matchAll(IMPORT_PATTERN)];
-  if (matches.length === 0) return [];
-  const starts = importStartsOf(content, path);
-  const imports: string[] = [];
-  for (const match of matches) {
-    const quote = match.indices![1]![0] - 1;
-    if (starts && !starts.has(quote)) continue;
-    imports.push(match[1]);
+  if (!MIGHT_IMPORT.test(content)) return [];
+  const sites = importSitesOf(content, path);
+  if (sites === null) {
+    return [...content.matchAll(IMPORT_PATTERN)].map((m) => m[1]);
   }
-  return imports;
+  return sites.filter((s) =>
+    isRelative(s.specifier) && followsFrom(content, s.start)
+  ).map((s) => s.specifier);
 }
 
 export async function resolveLocalImports(

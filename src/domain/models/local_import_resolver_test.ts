@@ -268,3 +268,34 @@ Deno.test("resolveLocalImports: follows an import added to a module it read befo
     );
   });
 });
+
+Deno.test("resolveLocalImports: follows a real import after an unclosed quote in a comment", async () => {
+  await withTempDir(async (dir) => {
+    const entry = join(dir, "entry.ts");
+    await Deno.writeTextFile(
+      entry,
+      `// import x from './foo\nimport { a } from "./a.ts";\nexport { a };\n`,
+    );
+
+    const result = await resolveLocalImports([entry], dir);
+    assertEquals(result.resolvedFiles, [entry, join(dir, "a.ts")].sort());
+  });
+});
+
+Deno.test("resolveLocalImports: follows from with no space before the quote, not import() or typeof import()", async () => {
+  await withTempDir(async (dir) => {
+    const entry = join(dir, "entry.ts");
+    await Deno.writeTextFile(
+      entry,
+      [
+        'import { a } from"./a.ts";',
+        'export type D = typeof import("./typed.ts");',
+        'export const load = () => import("./dynamic.ts");',
+        "export { a };",
+      ].join("\n"),
+    );
+
+    const result = await resolveLocalImports([entry], dir);
+    assertEquals(result.resolvedFiles, [entry, join(dir, "a.ts")].sort());
+  });
+});

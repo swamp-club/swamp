@@ -22,7 +22,7 @@ import { join } from "@std/path";
 import fc from "fast-check";
 import { resolveLocalImports } from "./local_import_resolver.ts";
 
-type Placement = "real" | "template" | "string" | "comment";
+type Placement = "real" | "template" | "string" | "comment" | "unclosed";
 
 function line(placement: Placement, name: string, index: number): string {
   const text = `import { y${index} } from "./${name}.ts"`;
@@ -35,6 +35,8 @@ function line(placement: Placement, name: string, index: number): string {
       return `export const s${index} = '${text}';`;
     case "comment":
       return `// ${text};`;
+    case "unclosed":
+      return `// import { y } from './${name}`;
   }
 }
 
@@ -50,6 +52,7 @@ Deno.test("resolveLocalImports: follows exactly the real relative imports, where
               "template",
               "string",
               "comment",
+              "unclosed",
             ),
             name: fc.stringMatching(/^[a-z][a-z0-9]{0,7}$/),
           }),
