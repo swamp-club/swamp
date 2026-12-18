@@ -25,6 +25,8 @@ import {
   DECIDED_ON_SERVE_SERVER_DESCRIPTION,
   DECIDED_ON_SERVE_TOKEN_DESCRIPTION,
 } from "../src/cli/remote_run.ts";
+import { PROMOTION_GATE_VARIABLE } from "../src/domain/promotion/promotion_gate.ts";
+import { withMockedEnv } from "../src/infrastructure/persistence/path_test_helpers.ts";
 
 const root = await buildCommandTree();
 
@@ -151,4 +153,25 @@ Deno.test("help wording: workflow cancel's --server names the run it sends to se
     server?.description ?? "",
     "in team mode a run this checkout did not start is cancelled on serve without it",
   );
+});
+
+Deno.test("help wording: a description that goes on has a whole sentence as its first line", async () => {
+  // a parent's command list prints only the first line
+  const gated = await withMockedEnv(
+    { [PROMOTION_GATE_VARIABLE]: "1" },
+    () => buildCommandTree(),
+  );
+  const visited = walk(gated);
+  const cut: string[] = [];
+  for (const { path, command } of visited) {
+    const [first, next] = command.getDescription().trim().split("\n");
+    if (next === undefined || next.trim() === "") continue;
+    if (!/[.:?!)]$/.test(first.trim())) cut.push(`${path.join(" ")}: ${first}`);
+  }
+  assertEquals(
+    visited.some(({ path }) => path.join(" ") === "workspace promote"),
+    true,
+  );
+  assertEquals(visited.length > 100, true, `walk reached ${visited.length}`);
+  assertEquals(cut, []);
 });

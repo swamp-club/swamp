@@ -207,10 +207,10 @@ async function runChild(options: AnyOptions): Promise<void> {
 export const dashboardCommand = new Command()
   .name("dashboard")
   .description(
-    "Open this repo's dashboard in your browser, with no swamp serve\n" +
-      "running. It shows only this repo and does not add it to your\n" +
-      "swamp start workspaces or offer workspace switching. Use swamp start\n" +
-      "to open a dashboard with a workspace switcher.",
+    "Open this repo's dashboard in your browser, with no swamp serve running.\n" +
+      "It shows only this repo and does not add it to your swamp start\n" +
+      "workspaces or offer workspace switching. Use swamp start to open a\n" +
+      "dashboard with a workspace switcher.",
   )
   .option("--repo-dir <dir:string>", "Repository directory", {
     default: Deno.env.get("SWAMP_REPO_DIR"),
