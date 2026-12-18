@@ -184,7 +184,7 @@ export const ROOT_ROUTES: readonly RootRoute[] = [
   {
     name: "issue",
     shortDescription:
-      "Search, fetch, report, and comment on swamp-club Lab issues",
+      "Search, fetch, report, comment on, close and reopen swamp-club Lab issues",
     aliases: [],
     hidden: false,
     module: "src/cli/commands/issue.ts",

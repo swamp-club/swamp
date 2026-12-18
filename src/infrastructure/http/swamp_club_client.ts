@@ -696,12 +696,33 @@ export class SwampClubClient {
 
     if (!res.ok) {
       const text = await res.text();
-      if (res.status === 404) {
-        throw new UserError(`Issue #${issueNumber} not found.`);
+      const reason = serverErrorOf(text) ?? text;
+      switch (res.status) {
+        case 401:
+          throw new UserError(
+            "Stored API key is no longer valid. Run 'swamp auth login' to re-authenticate.",
+            "invalid_api_key",
+          );
+        case 403:
+          throw new UserError(
+            `Not allowed to change issue #${issueNumber}'s status: only its author or a Lab admin can close or reopen it.`,
+            "forbidden",
+          );
+        case 404:
+          throw new UserError(`Issue #${issueNumber} not found.`, "not_found");
+        case 422:
+          throw new UserError(
+            `Issue #${issueNumber} cannot be ${
+              status === "closed" ? "closed" : "reopened"
+            }: ${reason}`,
+            "invalid_transition",
+          );
+        default:
+          throw new UserError(
+            `Failed to update issue #${issueNumber} status (HTTP ${res.status}): ${reason}`,
+            "status_change_failed",
+          );
       }
-      throw new UserError(
-        `Failed to update issue #${issueNumber} status (HTTP ${res.status}): ${text}`,
-      );
     }
 
     const data = await res.json();

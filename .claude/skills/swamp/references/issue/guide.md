@@ -51,7 +51,7 @@ To follow up on an existing Lab issue (e.g. add a related finding, link a
 sibling issue, or update reproduction steps discovered later), use
 `swamp issue ripple <number>` — this posts a comment ("ripple") on the issue.
 `swamp issue comment` is an alias for `ripple`. Add `--close` to close the issue
-after posting, or `--reopen` to reopen it.
+after posting, or `--reopen` to reopen it; there is no separate close command.
 
 **Verify CLI syntax:** Always run `swamp help issue` to confirm exact flags
 before executing — the output is structured JSON.
