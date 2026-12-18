@@ -60,6 +60,7 @@ export interface MethodInvocationContext {
   outputId?: MethodContext["_currentOutputId"];
   runtimeTags?: MethodContext["runtimeTags"];
   wokenChain?: MethodContext["wokenChain"];
+  initiatedBy?: MethodContext["initiatedBy"];
   tagOverrides?: MethodContext["tagOverrides"];
   dataOutputOverrides?: MethodContext["dataOutputOverrides"];
   onEvent?: MethodContext["onEvent"];
@@ -119,6 +120,7 @@ export function buildMethodContext(
     ...(invocation.wokenChain !== undefined
       ? { wokenChain: invocation.wokenChain }
       : {}),
+    initiatedBy: invocation.initiatedBy,
     tagOverrides: invocation.tagOverrides,
     dataOutputOverrides: invocation.dataOutputOverrides,
     onEvent: invocation.onEvent,

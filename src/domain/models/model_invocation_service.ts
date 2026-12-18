@@ -535,6 +535,7 @@ export class ModelInvocationService {
           ...(callerContext.wokenChain !== undefined
             ? { wokenChain: callerContext.wokenChain }
             : {}),
+          initiatedBy: callerContext.initiatedBy,
           tagOverrides: inheritedTagOverrides,
         },
       );

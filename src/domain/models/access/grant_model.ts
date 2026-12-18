@@ -188,8 +188,8 @@ const CreateArgsSchema = z.object({
     "Optional list of method names this grant applies to (omit for all methods)",
   ),
   source: GrantSourceSchema,
-  createdBy: z.string().min(1).describe(
-    'Principal who created this grant (e.g. "user:adam")',
+  createdBy: z.string().optional().describe(
+    "Ignored for compatibility. The run initiator identifies the creator.",
   ),
 });
 
@@ -212,7 +212,9 @@ async function create(
   }
 
   const { subject, resource, warnings } = checkGrantCreateInputs(args);
-  const createdBy = parsePrincipal(args.createdBy);
+  const createdBy = context.initiatedBy && context.initiatedBy !== "ghost"
+    ? parsePrincipal(context.initiatedBy)
+    : { kind: "user" as const, id: "local" };
   for (const finding of warnings) {
     context.logger.warn`${finding.message}`;
   }

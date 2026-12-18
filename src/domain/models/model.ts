@@ -291,6 +291,9 @@ export interface MethodContext {
 
   onEvent?: (event: MethodExecutionEvent) => void;
 
+  // The run initiator is independent of user-supplied tags and method inputs.
+  initiatedBy?: string;
+
   tagOverrides?: Record<string, string>;
 
   /** applied after specName and tagOverrides, before data output overrides */

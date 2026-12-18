@@ -913,6 +913,12 @@ stored as `swamp/grant` behavior instances with state `active` or `revoked`.
 | `methods`   | string[] (optional)   | Limit to these methods (omit for all; see [Method scope](#method-scope)) |
 | `state`     | `active` \| `revoked` | Only `active` grants are evaluated             |
 | `source`    | string                | Where the grant came from (see below)          |
+| `createdBy` | `Principal` | Run initiator for method-created grants |
+
+Serve takes the creator from the authenticated run, including workflow steps
+and nested invocations. The local access command records `user:local`.
+Older clients may still send `createdBy`. The method ignores it, and revocation
+preserves the recorded creator.
 
 ### Grant sources
 
