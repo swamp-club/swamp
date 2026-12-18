@@ -313,7 +313,11 @@ Deno.test("statePill: each state's colour, with not running drawn idle", () => {
 });
 
 Deno.test("WorkspacesView: the page header offers New workspace, and the details panel carries the actions", () => {
-  assertStringIncludes(render(), ">New workspace</button>");
+  const header = render().match(
+    /<button type="button" class="[^"]*"><svg[^>]*>.*?<\/svg>New workspace<\/button>/,
+  )?.[0] ?? "";
+  assertStringIncludes(header, 'class="btn-sm host-console-primary"');
+  assertStringIncludes(header, '<svg aria-hidden="true"');
   const html = render({ selected: "edge-dns" });
   assertStringIncludes(html, ">Keep running</button>");
   assertStringIncludes(html, 'aria-label="Actions"');
@@ -333,8 +337,9 @@ Deno.test("WorkspacesView: the page header has a name filter beside New workspac
   const html = render();
   assertStringIncludes(
     html,
-    'aria-label="Filter workspaces by name" value=""/><button type="button" class="btn-sm">New workspace</button>',
+    'aria-label="Filter workspaces by name" value=""/><button type="button" class="btn-sm host-console-primary"><svg',
   );
+  assertStringIncludes(html, "</svg>New workspace</button>");
   assertStringIncludes(html, 'placeholder="Filter by name"');
 });
 

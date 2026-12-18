@@ -290,6 +290,11 @@ export function newWorkspaceProblem(
   return listed?.some((w) => w.name === name) ? "taken" : null;
 }
 
+/** the address serve gives a workspace on this host; a valid name needs no encoding */
+export function workspaceAddress(hostAddress: string, name: string): string {
+  return `${hostAddress.replace(/\/+$/, "")}/w/${name}`;
+}
+
 export const INVALID_NAME_MESSAGE =
   "Use lowercase letters, digits and dashes, starting with a letter or digit (at most 63 characters).";
 

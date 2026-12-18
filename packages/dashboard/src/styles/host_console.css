@@ -175,6 +175,20 @@
   text-decoration: none;
 }
 
+.btn-sm.host-console-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.btn-sm.host-console-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
 .host-console-note {
   margin: 0;
   color: var(--text-3);
@@ -226,6 +240,23 @@
 .host-console-field-problem {
   color: var(--danger);
   font-size: 12px;
+}
+
+.host-console-dialog p.host-console-dialog-lead {
+  margin-top: -6px;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.host-console-field-note {
+  color: var(--text-3);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.host-console-field-note .mono {
+  color: var(--text-1);
 }
 
 .host-console-dialog-actions {
