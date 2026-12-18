@@ -35,6 +35,10 @@ import type { AuditEmitter } from "../src/domain/serve_audit/audit_emitter.ts";
 import type { AuditEvent } from "../src/domain/serve_audit/audit_event.ts";
 import type { Grant } from "../src/domain/models/access/grant_model.ts";
 import { LIFECYCLE_TRIGGER_PRINCIPAL } from "../src/domain/access/service_principal.ts";
+import {
+  TRIGGER_CHAIN_TAG,
+  TRIGGER_DEPTH_TAG,
+} from "../src/domain/models/lifecycle_trigger_firing.ts";
 import type {
   SignalSendOutcome,
   SignalSendRequest,
@@ -220,21 +224,32 @@ const PERSON_GRANT = grant({
   resource: { kind: "workflow", pattern: "*" },
 });
 
-async function startRun(repo: Repo, workflow: Workflow): Promise<string> {
+async function startRun(
+  repo: Repo,
+  workflow: Workflow,
+  startedBy: { initiatedBy: string; runtimeTags?: Record<string, string> } = {
+    initiatedBy: "user:alice",
+  },
+): Promise<string> {
   await repo.ctx.repoContext.workflowRepo.save(workflow);
   let runId: string | undefined;
   await executeWorkflowWithLocks(
     repo.ctx.repoDir,
     repo.ctx.repoContext,
     repo.ctx.datastoreConfig,
-    { workflowIdOrName: workflow.name, inputs: {} },
+    {
+      workflowIdOrName: workflow.name,
+      inputs: {},
+      initiatedBy: startedBy.initiatedBy,
+      ...(startedBy.runtimeTags ? { runtimeTags: startedBy.runtimeTags } : {}),
+    },
     new AbortController().signal,
     (event: WorkflowRunEvent) => {
-      if (event.kind === "started") runId = event.runId;
+      if (event.kind === "started") runId ??= event.runId;
     },
     repo.ctx.syncService,
     undefined,
-    { syncGate: undefined, initiatedBy: "user:alice" },
+    { syncGate: undefined, initiatedBy: startedBy.initiatedBy },
   );
   assert(runId, "the run started");
   return runId;
@@ -500,5 +515,117 @@ Deno.test({
 
       await finished(repo, serve, workflow, runId);
       assertEquals(await recordedChain(repo), undefined);
+    }),
+});
+
+function parentOf(childName: string, before?: string): Workflow {
+  const steps: Step[] = [];
+  if (before) {
+    steps.push(Step.create({
+      name: `wait-${before}`,
+      task: StepTask.waitForSignal(3600, SCHEMA, before),
+    }));
+  }
+  steps.push(Step.create({
+    name: "call-child",
+    task: StepTask.workflow(childName),
+    ...(before
+      ? {
+        dependsOn: [{
+          step: `wait-${before}`,
+          condition: TriggerCondition.succeeded(),
+        }],
+      }
+      : {}),
+  }));
+  return Workflow.create({
+    name: `parent-${crypto.randomUUID().slice(0, 8)}`,
+    jobs: [Job.create({ name: "main", steps })],
+  });
+}
+
+Deno.test({
+  name:
+    "signal sender: a lifecycle signal that wakes a nested child lets the parent move on when the child finishes, as a person's signal does",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      const child = signalledWorkflow([{
+        key: "approved",
+        method: "activate",
+      }]);
+      await repo.ctx.repoContext.workflowRepo.save(child);
+      const parent = parentOf(child.name);
+      const parentRunId = await startRun(repo, parent);
+      assertEquals(await runStatus(repo, parent, parentRunId), "suspended");
+      const serve = serveOf(repo, [SIGNAL_GRANT]);
+
+      assertEquals(await send(serve, child, "approved"), {
+        outcome: "accepted",
+      });
+
+      await finished(repo, serve, parent, parentRunId);
+      assertEquals(await recordedChain(repo), CHAIN);
+    }),
+});
+
+Deno.test({
+  name:
+    "signal sender: a nested workflow a woken run then calls carries the chain, so its transition continues it",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      const child = Workflow.create({
+        name: `child-${crypto.randomUUID().slice(0, 8)}`,
+        jobs: [Job.create({
+          name: "main",
+          steps: [Step.create({
+            name: "run-activate",
+            task: StepTask.model("signalled", "activate"),
+          })],
+        })],
+      });
+      await repo.ctx.repoContext.workflowRepo.save(child);
+      const parent = parentOf(child.name, "approved");
+      const parentRunId = await startRun(repo, parent);
+      assertEquals(await runStatus(repo, parent, parentRunId), "suspended");
+      const serve = serveOf(repo, [SIGNAL_GRANT]);
+
+      assertEquals(await send(serve, parent, "approved"), {
+        outcome: "accepted",
+      });
+
+      await finished(repo, serve, parent, parentRunId);
+      assertEquals(await recordedChain(repo), CHAIN);
+    }),
+});
+
+Deno.test({
+  name:
+    "signal sender: a nested workflow in a run the trigger service started carries the run's chain from its tags",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      const child = Workflow.create({
+        name: `child-${crypto.randomUUID().slice(0, 8)}`,
+        jobs: [Job.create({
+          name: "main",
+          steps: [Step.create({
+            name: "run-activate",
+            task: StepTask.model("signalled", "activate"),
+          })],
+        })],
+      });
+      await repo.ctx.repoContext.workflowRepo.save(child);
+      const parent = parentOf(child.name);
+      const runId = await startRun(repo, parent, {
+        initiatedBy: "service:lifecycle-trigger",
+        runtimeTags: {
+          [TRIGGER_CHAIN_TAG]: CHAIN.id,
+          [TRIGGER_DEPTH_TAG]: String(CHAIN.depth),
+        },
+      });
+      assertEquals(await runStatus(repo, parent, runId), "succeeded");
+      assertEquals(await recordedChain(repo), CHAIN);
     }),
 });

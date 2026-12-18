@@ -5071,3 +5071,18 @@ Deno.test("WorkflowRun.wokenChain: survives the run's stored form", () => {
     chain: CHAIN,
   });
 });
+
+Deno.test("WorkflowRun.wokenChain: a nested run carries its inherited chain, through its stored form, until a wake of its own", () => {
+  const run = twoWaitRun();
+  run.recordInheritedChain({ chain: CHAIN });
+  assertEquals(run.wokenChain(), { chain: CHAIN });
+  const stored = WorkflowRun.fromData(run.toData());
+  assertEquals(stored.wokenChain(), { chain: CHAIN });
+
+  wake(stored, "first");
+  assertEquals(stored.wokenChain(), {});
+
+  const cleared = twoWaitRun();
+  cleared.recordInheritedChain({});
+  assertEquals(WorkflowRun.fromData(cleared.toData()).wokenChain(), {});
+});

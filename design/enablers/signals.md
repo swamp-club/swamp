@@ -177,6 +177,14 @@ Two rules keep the chain honest:
   and changes nothing. The latest wake is the run's, across all its jobs, so a
   wake in one job decides the chain for steps in another; a nested model
   invocation from a woken step carries the same chain.
+- **Nested workflows carry the chain.** A nested workflow step hands its child
+  run the chain the step itself carries: the run's latest wake, or the chain a
+  trigger-started run was tagged with. The child records it (`inheritedChain`)
+  so a resume keeps it, and a wake of the child's own replaces it.
+- **A woken child moves its parent on.** When a lifecycle signal wakes a nested
+  child, the parent resumes after the child finishes, as it does for a person's
+  signal. The resume is decided for `service:lifecycle-trigger` from its own
+  grants: a service principal holds no token, and only serve can name one.
 
 An older swamp reads a receipt or pending signal with a chain and drops the
 field, and writes the run back without it. In a fleet that is mid-upgrade a

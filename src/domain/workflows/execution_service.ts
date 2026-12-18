@@ -223,7 +223,10 @@ import {
   processLockHolderMarker,
 } from "../datastore/lock_holder_marker.ts";
 import type { WokenChain } from "../models/lifecycle.ts";
-import { wokenChainTags } from "../models/lifecycle_trigger_firing.ts";
+import {
+  trustedRunChain,
+  wokenChainTags,
+} from "../models/lifecycle_trigger_firing.ts";
 import type { OutputRepository } from "../models/repositories.ts";
 import type { RunTrackerRepository } from "../models/run_tracker_repository.ts";
 import { ActiveRun, type ActiveRunStatus } from "../models/active_run.ts";
@@ -3924,6 +3927,7 @@ export class WorkflowExecutionService {
       parentRunId?: string;
       parentRun?: ParentRunRef;
       inheritedPlacement?: InheritedPlacement;
+      inheritedChain?: WokenChain;
       /**
        * The parent run's redactor and sensitive-value record, passed to a
        * nested run so values the parent resolved stay recorded and masked.
@@ -4333,6 +4337,9 @@ export class WorkflowExecutionService {
         }
         if (options?.inheritedPlacement) {
           run.recordInheritedPlacement(options.inheritedPlacement);
+        }
+        if (options?.inheritedChain) {
+          run.recordInheritedChain(options.inheritedChain);
         }
         if (runInputs) {
           run.captureInputs(runInputs);
@@ -8821,6 +8828,7 @@ export class WorkflowExecutionService {
       ancestorWorkflowIds: childAncestors,
       parentRunId: run.id,
       inheritedPlacement,
+      ...carriedChain(run, options),
       parentRun: {
         workflowId: workflow.id,
         workflowName: workflow.name,
@@ -10430,4 +10438,15 @@ function refuseStart(entry: PendingStart): void {
   refused.catch(() => {});
   entry.resolve?.(refused);
   entry.resolve = undefined;
+}
+
+/** the chain the nested step itself carries: the run's latest wake, else its trigger's */
+function carriedChain(
+  run: WorkflowRun,
+  options: { runtimeTags?: Record<string, string> },
+): { inheritedChain?: WokenChain } {
+  const woken = run.wokenChain();
+  if (woken !== undefined) return { inheritedChain: woken };
+  const chain = trustedRunChain(run.initiatedBy, options.runtimeTags);
+  return chain ? { inheritedChain: { chain } } : {};
 }
