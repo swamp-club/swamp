@@ -60,11 +60,12 @@ export async function runAuditUserHook(
 export const auditInstallCommand = new Command()
   .name("install")
   .description(
-    "Add swamp's audit hook to your Claude Code user settings (~/.claude/settings.json,\n" +
-      "or settings.json in CLAUDE_CONFIG_DIR) so Bash and PowerShell calls whose working\n" +
-      "directory is inside a swamp repo are recorded, even when the session started\n" +
-      "above the repo. The hook runs swamp on every such call in every project; calls\n" +
-      "run from outside a swamp repo are not recorded.",
+    "Add swamp's audit hook to your Claude Code user settings.\n" +
+      "The hook goes in ~/.claude/settings.json, or settings.json in\n" +
+      "CLAUDE_CONFIG_DIR, so Bash and PowerShell calls whose working directory is\n" +
+      "inside a swamp repo are recorded, even when the session started above the\n" +
+      "repo. The hook runs swamp on every such call in every project; calls run\n" +
+      "from outside a swamp repo are not recorded.",
   )
   .option("--user", "Install into your Claude Code user settings (required)")
   .example("Install the user-level hook", "swamp audit install --user")

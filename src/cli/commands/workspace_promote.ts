@@ -30,8 +30,8 @@ type AnyOptions = any;
 export const workspacePromoteCommand = new Command()
   .name("promote")
   .description(
-    "Send a workspace's definitions to a workspace on a swamp serve host,\n" +
-      "creating and starting it there when the server has none\n" +
+    "Send a workspace's definitions to a workspace on a swamp serve host.\n" +
+      "It creates and starts that workspace there when the server has none\n" +
       `(EXPERIMENTAL: shown only with ${PROMOTION_GATE_VARIABLE}=1).\n` +
       "Extensions, vaults without their secrets, behaviors and workflows are sent.\n" +
       "Data, runs and removals are not, and a schedule arrives paused.\n" +
