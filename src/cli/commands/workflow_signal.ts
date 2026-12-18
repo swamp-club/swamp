@@ -130,12 +130,14 @@ export function parseIdempotencyKey(
  * goes through writeOutput, not the logger, so it can be copied as printed.
  * `--quiet` hides it, as it hides the logger's info lines. `commandTarget`
  * is appended to that command in both modes, so it reaches the same
- * repository from another directory.
+ * repository from another directory. `via` says whether serve answered, and so
+ * may act on the run itself after a nested run finished.
  */
 export function renderSignalResult(
   cliCtx: CommandContext,
   result: WorkflowSignalData,
   commandTarget = "",
+  via: "local" | "serve" = "local",
 ): void {
   const data = {
     ...result,
@@ -146,6 +148,14 @@ export function renderSignalResult(
     return;
   }
   const resumeCommand = escapeControlCharacters(data.resumeCommand);
+  const resumeHint = data.nestedRuns === "finished" && via === "local"
+    ? `Its nested runs have finished, but swamp serve does not move a parent past a nested run after a local signal. Resume the run: ${resumeCommand}`
+    : `swamp serve resumes the run by itself where auto-resume applies. Otherwise: ${resumeCommand}`;
+  const unreadHint = via === "serve"
+    ? `The server has no copy yet of a nested run the run waits on. swamp serve fetches it where it can, and resumes the run by itself if that run has finished and auto-resume applies. ` +
+      `Otherwise, once it has finished: ${resumeCommand}`
+    : `The run waits on a nested run this host has no copy of, so it cannot tell whether that run finished. ` +
+      `Once it has, resume the run where it is: ${resumeCommand}`;
   if (data.key === undefined) {
     cliCtx.logger
       .info`Signalled step ${data.stepName} in workflow ${data.workflowName}`;
@@ -173,13 +183,12 @@ export function renderSignalResult(
     // it to a wait that was open already. Only the run tells the two apart.
     writeOutput(
       data.awaitingResume
-        ? `The step's wait took the signal while its run was suspended. swamp serve resumes the run by itself where auto-resume applies. Otherwise: ${resumeCommand}`
+        ? `The step's wait took the signal while its run was suspended. ${resumeHint}`
         : !data.runRecordAvailable
         ? `The step's wait took the signal. This host has no copy of the run, so it cannot tell whether the run went on by itself. ` +
           `Check with "swamp workflow waits", and if the run is suspended resume it where it is: ${resumeCommand}`
-        : data.nestedRunRecordAvailable === false
-        ? `The step's wait took the signal. The run also waits on a nested run this host has no copy of, so it cannot tell whether that run finished. ` +
-          `Once it has, resume the run where it is: ${resumeCommand}`
+        : data.nestedRuns === "unread"
+        ? `The step's wait took the signal. ${unreadHint}`
         : "The step took the signal, and its run has nothing to resume: it went on without waiting, or it still waits on something else.",
     );
     return;
@@ -187,13 +196,12 @@ export function renderSignalResult(
   // The step shows as waiting until the resume applies the signal.
   writeOutput(
     data.awaitingResume
-      ? `swamp serve resumes the run by itself where auto-resume applies. Otherwise: ${resumeCommand}`
+      ? resumeHint
       : !data.runRecordAvailable
       ? `This host has no copy of the run, so it cannot tell whether the run still waits on something else. ` +
         `Check with "swamp workflow waits", then resume where the run is: ${resumeCommand}`
-      : data.nestedRunRecordAvailable === false
-      ? `The run waits on a nested run this host has no copy of, so it cannot tell whether that run finished. ` +
-        `Once it has, resume the run where it is: ${resumeCommand}`
+      : data.nestedRuns === "unread"
+      ? unreadHint
       : `The run still waits on something else. Once that settles: ${resumeCommand}`,
   );
 }
@@ -344,14 +352,15 @@ export function renderRemoteSignalResult(
         signal: data.signal,
         awaitingResume: data.awaitingResume ?? false,
         runRecordAvailable: data.runRecordAvailable ?? false,
-        ...(data.nestedRunRecordAvailable === false
-          ? { nestedRunRecordAvailable: false as const }
+        ...(data.nestedRuns !== undefined
+          ? { nestedRuns: data.nestedRuns }
           : {}),
         resumeCommand: data.resumeCommand,
         ...(data.taken ? { taken: true as const } : {}),
         ...(data.duplicate ? { duplicate: true as const } : {}),
       },
       commandTarget,
+      "serve",
     );
     return;
   }

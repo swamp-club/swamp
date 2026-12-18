@@ -105,11 +105,13 @@ export interface WorkflowSignalData {
    */
   runRecordAvailable: boolean;
   /**
-   * Present, as false, when only a nested run this host has no readable record
-   * of holds the run back: whether it finished, and so whether the run can be
-   * resumed, is unknown here.
+   * Present when the run waits on nested runs and nothing else holds it back.
+   * `finished`: every one has finished, so the run can be resumed; serve
+   * continues such a run on its own signal, never after a local one.
+   * `unread`: this host has no readable record of one, so whether the run can
+   * be resumed is unknown here.
    */
-  nestedRunRecordAvailable?: false;
+  nestedRuns?: "finished" | "unread";
   resumeCommand: string;
   /**
    * true when a wait took the signal from where it was held. A step that took it
@@ -364,21 +366,26 @@ async function resumeReadiness(
   deps: WorkflowSignalDeps,
   run: WorkflowRun | null,
   store: Pick<SignalWaitStore, "findOutcome">,
-): Promise<
-  Pick<WorkflowSignalData, "awaitingResume" | "nestedRunRecordAvailable">
-> {
+): Promise<Pick<WorkflowSignalData, "awaitingResume" | "nestedRuns">> {
   if (run === null) return { awaitingResume: false };
   const verdict = await decideContinuation(
     run,
     store,
     new NestedRunLink({
       runRepo: deps.runRepo,
-      workflowRepo: { findById: (id) => deps.findWorkflow(id) },
+      // childrenState reads run records only; serve's key path answers
+      // findWorkflow with one workflow for any id, so it is not offered here
+      workflowRepo: { findById: () => Promise.resolve(null) },
     }),
   );
-  return verdict.kind === "blocked" && verdict.reason === "nested_run_unread"
-    ? { awaitingResume: false, nestedRunRecordAvailable: false }
-    : { awaitingResume: verdict.kind === "resumable" };
+  if (verdict.kind === "resumable") {
+    return run.findNestedWaits().length > 0
+      ? { awaitingResume: true, nestedRuns: "finished" }
+      : { awaitingResume: true };
+  }
+  return verdict.reason === "nested_run_unread"
+    ? { awaitingResume: false, nestedRuns: "unread" }
+    : { awaitingResume: false };
 }
 
 function resumeCommandFor(place: WaitPlace): string {

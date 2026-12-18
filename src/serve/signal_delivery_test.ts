@@ -702,7 +702,7 @@ Deno.test("continueAfterSignal: a parent whose nested run finished first is repo
   const result = await deliver(ctx, waitId);
   assert(result.status === "delivered");
   assertEquals(result.data.awaitingResume, true);
-  assertEquals(result.data.nestedRunRecordAvailable, undefined);
+  assertEquals(result.data.nestedRuns, "finished");
 
   await continueAfterSignal(ctx, result, SUBJECT);
   assertEquals(hydrated, []);
@@ -720,7 +720,7 @@ Deno.test("continueAfterSignal: fetches a finished nested run this instance does
   const result = await deliver(ctx, waitId);
   assert(result.status === "delivered");
   assertEquals(result.data.awaitingResume, false);
-  assertEquals(result.data.nestedRunRecordAvailable, false);
+  assertEquals(result.data.nestedRuns, "unread");
 
   await continueAfterSignal(ctx, result, SUBJECT);
   assertEquals(hydrated, [`${childRun.workflowId}/${childRun.id}`]);

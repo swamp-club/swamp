@@ -1304,9 +1304,13 @@ waits and the records of the nested runs it waits on, as serve's continuation
 reads them: a nested run that finished holds nothing back. On a host that has no
 copy of the run it cannot be known: it is reported `false` with
 `runRecordAvailable: false`, and the log output says so instead of claiming the
-run still waits on something else. When only a nested run this host has no
-readable record of holds the run back, it is reported `false` with
-`nestedRunRecordAvailable: false`, and the log output names that instead.
+run still waits on something else. When nested runs are all that is left,
+`nestedRuns` says how they stand: `finished` (and `awaitingResume` is true) or
+`unread`, when this host has no readable record of one (and `awaitingResume`
+is false). The log output words each by who answered: after a local signal a
+parent past finished nested runs is resumed by hand, since serve moves a parent
+past one only on a signal it took itself; serve's own reply says it resumes the
+run by itself, and for `unread` that it fetches the record where it can.
 
 **Through `swamp serve`.** A signal can also be delivered to a server, with
 `swamp workflow signal --server`, the WebSocket request `workflow.signal`, or

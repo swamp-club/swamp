@@ -122,26 +122,68 @@ Deno.test("renderSignalResult: log mode does not claim the run still waits when 
   assertEquals(lines[0].startsWith("The run still waits"), false);
 });
 
-Deno.test("renderSignalResult: log mode names a nested run this host has no copy of, rather than saying the run still waits", () => {
-  const lines = captureStdout(() =>
-    renderSignalResult(
-      hintTestContext(),
-      signalled({ awaitingResume: false, nestedRunRecordAvailable: false }),
-    )
+Deno.test("renderSignalResult: a parent past finished nested runs is resumed by hand after a local signal, and by serve after one it took", () => {
+  const resume = `swamp workflow resume release --run ${RUN_ID}`;
+  const finished = signalled({ awaitingResume: true, nestedRuns: "finished" });
+  assertEquals(
+    captureStdout(() => renderSignalResult(hintTestContext(), finished)),
+    [
+      `Its nested runs have finished, but swamp serve does not move a parent past a nested run after a local signal. Resume the run: ${resume}`,
+    ],
   );
-  assertEquals(lines, [
-    `The run waits on a nested run this host has no copy of, so it cannot tell whether that run finished. Once it has, resume the run where it is: swamp workflow resume release --run ${RUN_ID}`,
-  ]);
+  assertEquals(
+    captureStdout(() =>
+      renderSignalResult(hintTestContext(), finished, "", "serve")
+    ),
+    [
+      `swamp serve resumes the run by itself where auto-resume applies. Otherwise: ${resume}`,
+    ],
+  );
 });
 
-Deno.test("renderSignalResult: json mode carries nestedRunRecordAvailable when it is false", () => {
-  const lines = captureStdout(() =>
-    renderSignalResult(
-      hintTestContext({ outputMode: "json" }),
-      signalled({ awaitingResume: false, nestedRunRecordAvailable: false }),
+Deno.test("renderSignalResult: a nested run with no record here is named rather than saying the run still waits, and serve's own fetch is mentioned only for its reply", () => {
+  const resume = `swamp workflow resume release --run ${RUN_ID}`;
+  const unread = signalled({ awaitingResume: false, nestedRuns: "unread" });
+  assertEquals(
+    captureStdout(() => renderSignalResult(hintTestContext(), unread)),
+    [
+      `The run waits on a nested run this host has no copy of, so it cannot tell whether that run finished. Once it has, resume the run where it is: ${resume}`,
+    ],
+  );
+  assertEquals(
+    captureStdout(() =>
+      renderSignalResult(hintTestContext(), unread, "", "serve")
+    ),
+    [
+      `The server has no copy yet of a nested run the run waits on. swamp serve fetches it where it can, and resumes the run by itself if that run has finished and auto-resume applies. Otherwise, once it has finished: ${resume}`,
+    ],
+  );
+});
+
+Deno.test("renderRemoteSignalResult: a server's reply carries nestedRuns into the hint and the JSON output", () => {
+  const { awaitingResume: _, ...rest } = signalled();
+  const data = {
+    ...rest,
+    awaitingResume: false,
+    nestedRuns: "unread" as const,
+  };
+  const log = captureStdout(() =>
+    renderRemoteSignalResult(
+      hintTestContext(),
+      data,
+      " --server http://swamp.test",
     )
   );
-  assertEquals(JSON.parse(lines[0]).nestedRunRecordAvailable, false);
+  assertEquals(log.length, 1);
+  assertStringIncludes(log[0], "The server has no copy yet of a nested run");
+  const json = captureStdout(() =>
+    renderRemoteSignalResult(
+      hintTestContext({ outputMode: "json" }),
+      data,
+      " --server http://swamp.test",
+    )
+  );
+  assertEquals(JSON.parse(json[0]).nestedRuns, "unread");
 });
 
 Deno.test("renderSignalResult: quiet prints no command", () => {
@@ -625,9 +667,15 @@ Deno.test("renderSignalResult: a signal a wait took suggests a resume only when 
     ],
   );
   assertEquals(
-    lines({ awaitingResume: false, nestedRunRecordAvailable: false }),
+    lines({ awaitingResume: false, nestedRuns: "unread" }),
     [
-      `The step's wait took the signal. The run also waits on a nested run this host has no copy of, so it cannot tell whether that run finished. Once it has, resume the run where it is: ${resume}`,
+      `The step's wait took the signal. The run waits on a nested run this host has no copy of, so it cannot tell whether that run finished. Once it has, resume the run where it is: ${resume}`,
+    ],
+  );
+  assertEquals(
+    lines({ awaitingResume: true, nestedRuns: "finished" }),
+    [
+      `The step's wait took the signal while its run was suspended. Its nested runs have finished, but swamp serve does not move a parent past a nested run after a local signal. Resume the run: ${resume}`,
     ],
   );
   const json = captureStdout(() =>

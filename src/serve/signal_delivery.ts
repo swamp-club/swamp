@@ -763,8 +763,8 @@ async function deliverSignal(
           stepName: delivered.stepName,
           awaitingResume: delivered.awaitingResume,
           runRecordAvailable: delivered.runRecordAvailable,
-          ...(delivered.nestedRunRecordAvailable === false
-            ? { nestedRunRecordAvailable: false as const }
+          ...(delivered.nestedRuns !== undefined
+            ? { nestedRuns: delivered.nestedRuns }
             : {}),
           resumeCommand: delivered.resumeCommand,
           ...(delivered.taken ? { taken: true as const } : {}),
@@ -981,6 +981,23 @@ export function emitSignalResponseAudit(
  * download would overwrite. Taken under the sync gate and bounded so a stall
  * does not hold it; the sweep continues a run given up on
  */
+async function hydrateMissingRun(
+  ctx: ConnectionContext,
+  run: { workflowId: string; runId: string },
+): Promise<void> {
+  const hydrate = ctx.repoContext.hydrateFile;
+  if (!hydrate) return;
+  const runRepo = ctx.repoContext.workflowRunRepo;
+  const workflowId = createWorkflowId(run.workflowId);
+  const runId = createWorkflowRunId(run.runId);
+  await withSyncGate(ctx.syncGate, async () => {
+    if (await runRepo.findById(workflowId, runId)) return;
+    await hydrate(runRepo.getPath(workflowId, runId), {
+      signal: AbortSignal.timeout(RUN_RECORD_HYDRATE_TIMEOUT_MS),
+    });
+  });
+}
+
 /**
  * a finished child not yet copied here reads as missing, and the continuation
  * cannot then move its parent; best effort, as for the parent
@@ -1009,22 +1026,5 @@ async function hydrateMissingChildren(
   if (children.length === 0) return;
   await withSyncGate(ctx.syncGate, async () => {
     for (const child of children) await fetchMissingRunUnderGate(ctx, child);
-  });
-}
-
-async function hydrateMissingRun(
-  ctx: ConnectionContext,
-  run: { workflowId: string; runId: string },
-): Promise<void> {
-  const hydrate = ctx.repoContext.hydrateFile;
-  if (!hydrate) return;
-  const runRepo = ctx.repoContext.workflowRunRepo;
-  const workflowId = createWorkflowId(run.workflowId);
-  const runId = createWorkflowRunId(run.runId);
-  await withSyncGate(ctx.syncGate, async () => {
-    if (await runRepo.findById(workflowId, runId)) return;
-    await hydrate(runRepo.getPath(workflowId, runId), {
-      signal: AbortSignal.timeout(RUN_RECORD_HYDRATE_TIMEOUT_MS),
-    });
   });
 }
