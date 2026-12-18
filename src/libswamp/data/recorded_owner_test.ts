@@ -345,7 +345,11 @@ Deno.test("resolveDataOwner: an untyped name shared by owners of other types is 
       {
         name: "edge-1",
         owners: [
-          { modelType: MEMBER_TYPE.normalized, modelId: MEMBER.id },
+          {
+            modelType: MEMBER_TYPE.normalized,
+            modelId: MEMBER.id,
+            modelName: "edge-1",
+          },
           {
             modelType: SHARE_TYPE.normalized,
             modelId: SHARE.id,

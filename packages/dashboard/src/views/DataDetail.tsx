@@ -181,8 +181,7 @@ function DataItemPage(
                 detail: {
                   kind: "data",
                   modelName,
-                  ...(detail.modelType !== undefined &&
-                    { modelType: detail.modelType }),
+                  ...linkType,
                   dataName,
                 },
               }}

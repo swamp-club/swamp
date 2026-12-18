@@ -226,7 +226,12 @@ function outputNodes(model: ModelInfo, rows: ModelDataRow[]): DiagramNode[] {
         .filter((row) =>
           row.tags?.specName === spec.specName || row.name === spec.specName
         )
-        .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+        // the page's own behavior's rows first, then by name
+        .sort((a, b) =>
+          Number(b.modelType === model.type) -
+            Number(a.modelType === model.type) ||
+          (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+        );
       const parts: string[] = [spec.kind];
       if (spec.kind === "file" && spec.contentType) {
         parts.push(spec.contentType);

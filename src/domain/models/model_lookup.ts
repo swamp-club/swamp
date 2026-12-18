@@ -245,17 +245,24 @@ export async function findTypedDefinitionById(
 ): Promise<DefinitionLookupResult | null> {
   if (!isUuid(id)) return null;
   const definitionId = createDefinitionId(id);
-  if (expectedName !== undefined) {
-    const byName = declaredOfType(
-      await definitionRepo.findByName(type, expectedName),
-      type,
-    );
-    return byName?.definition.id === definitionId ? byName : null;
+  const inTypeDirectory = expectedName !== undefined
+    ? declaredOfType(await definitionRepo.findByName(type, expectedName), type)
+    : declaredOfType(await definitionRepo.findById(type, definitionId), type);
+  if (inTypeDirectory?.definition.id === definitionId) return inTypeDirectory;
+  // a file filed under another type's directory still answers for the type it
+  // declares; the scan by id runs only on a miss
+  for (const found of await findDefinitionsByIdGlobal(definitionRepo, id)) {
+    const declared = found.definition.type
+      ? ModelType.create(found.definition.type)
+      : found.type;
+    if (
+      declared.equals(type) &&
+      (expectedName === undefined || found.definition.name === expectedName)
+    ) {
+      return { definition: found.definition, type: declared };
+    }
   }
-  return declaredOfType(
-    await definitionRepo.findById(type, definitionId),
-    type,
-  );
+  return null;
 }
 
 export async function findTypedDefinitionByIdOrName(

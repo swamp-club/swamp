@@ -231,7 +231,6 @@ export async function resolveDataOwner(
     );
   const result = await lookup(input.modelIdOrName);
   if (result) {
-    // a lookup that matched the id rather than the name has no namesakes
     // a caller that resolved the owner itself says whether its request named
     // it without a type; a lookup that matched the id has no namesakes
     const name = input.byId
@@ -252,7 +251,11 @@ export async function resolveDataOwner(
       return {
         kind: "error",
         error: ambiguousBehaviorType(name!, [
-          { modelType: result.type.normalized, modelId: result.definition.id },
+          {
+            modelType: result.type.normalized,
+            modelId: result.definition.id,
+            modelName: result.definition.name,
+          },
           ...others,
         ]),
       };

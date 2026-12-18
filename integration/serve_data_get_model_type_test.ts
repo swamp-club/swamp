@@ -461,6 +461,55 @@ Deno.test("serve data requests by id are never ambiguous, with or without a type
   });
 });
 
+Deno.test("serve data.get and data.delete: a definition filed under another type's directory is read and deleted under the type it declares", async () => {
+  await withServeRepo(async (repo) => {
+    const name = `misfiled-${crypto.randomUUID().slice(0, 8)}`;
+    const shell = ModelType.create("command/shell");
+    const declared = ModelType.create("command/shell-misfiled");
+    const definition = Definition.create({ name, globalArguments: {} });
+    await repo.repoContext.definitionRepo.save(shell, definition);
+    const path = repo.repoContext.definitionRepo.getPath(shell, definition.id);
+    await Deno.writeTextFile(
+      path,
+      (await Deno.readTextFile(path)).replace(
+        "type: command/shell",
+        `type: ${declared.normalized}`,
+      ),
+    );
+    await repo.repoContext.unifiedDataRepo.save(
+      declared,
+      definition.id,
+      Data.create({
+        name: "result",
+        contentType: "application/json",
+        lifetime: "infinite",
+        garbageCollection: 10,
+        tags: { type: "resource", modelName: name },
+        ownerDefinition: {
+          ownerType: "model-method",
+          ownerRef: `${declared.normalized}:${definition.id}`,
+        },
+      }),
+      new TextEncoder().encode(JSON.stringify({ value: "misfiled" })),
+    );
+    const ctx = createServeCtx(repo, writer);
+
+    const got = reply(await get(ctx, name));
+    assertEquals([got.modelId, got.modelType], [
+      definition.id,
+      declared.normalized,
+    ]);
+    const deleted = replyOf(
+      await send(ctx, "data.delete", {
+        modelIdOrName: name,
+        dataName: "result",
+      }),
+      "data.delete",
+    );
+    assertEquals(deleted.modelId, definition.id);
+  });
+});
+
 async function readLocally(
   repo: ServeRepo,
   name: string,
