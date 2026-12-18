@@ -595,6 +595,140 @@ Deno.test("continueAfterSignal: fetches a run record this instance does not have
   await active.completion;
 });
 
+async function nestedFixture(): Promise<{
+  f: Fixture;
+  parentRun: WorkflowRun;
+  childRun: WorkflowRun;
+  waitId: string;
+  hydrated: string[];
+}> {
+  const f = await fixture();
+  const child = Workflow.create({
+    name: "child",
+    jobs: [Job.create({
+      name: "main",
+      steps: [Step.create({
+        name: "work",
+        task: StepTask.modelMethod("model", "method"),
+      })],
+    })],
+  });
+  const parent = Workflow.create({
+    name: "parent",
+    jobs: [Job.create({
+      name: "main",
+      steps: [
+        Step.create({ name: "call-child", task: StepTask.workflow("child") }),
+        Step.create({
+          name: "review",
+          task: StepTask.waitForSignal(3600, SCHEMA),
+        }),
+      ],
+    })],
+  });
+  const parentRun = WorkflowRun.create(parent);
+  parentRun.start();
+  const job = parentRun.getJob("main")!;
+  job.start();
+  const childRun = WorkflowRun.create(child);
+  childRun.recordParentRun({
+    workflowId: parent.id,
+    workflowName: parent.name,
+    runId: parentRun.id,
+    jobName: "main",
+    stepName: "call-child",
+    nestingDepth: 1,
+    ancestorWorkflowNames: [parent.name],
+  });
+  childRun.start();
+  const work = childRun.getJob("main")!.getStep("work")!;
+  work.start();
+  work.succeed();
+  childRun.getJob("main")!.succeed();
+  childRun.complete();
+  const callChild = job.getStep("call-child")!;
+  callChild.start();
+  callChild.waitForNestedRun({
+    workflowId: child.id,
+    workflowName: child.name,
+    runId: childRun.id,
+  });
+  const review = job.getStep("review")!;
+  review.start();
+  const wait = SignalWait.open(SCHEMA, 3600, new Date());
+  review.waitForSignal(wait);
+  parentRun.suspend();
+  await f.waits.register(
+    registrationOf(
+      {
+        workflowId: parentRun.workflowId,
+        workflowName: parentRun.workflowName,
+        runId: parentRun.id,
+        jobName: "main",
+        stepName: "review",
+      },
+      wait,
+      new Date(),
+    ),
+  );
+  f.runs.set(parentRun.id, parentRun);
+  f.workflows.set(parent.name, parent);
+  f.workflows.set(child.name, child);
+
+  const hydrated: string[] = [];
+  const repoContext = f.ctxWith([]).repoContext as unknown as {
+    hydrateFile: (path: string) => Promise<boolean>;
+    workflowRunRepo: { getPath: (w: string, r: string) => string };
+  };
+  repoContext.workflowRunRepo.getPath = (workflowId, runId) =>
+    `${workflowId}/${runId}`;
+  repoContext.hydrateFile = (path) => {
+    hydrated.push(path);
+    if (path === `${child.id}/${childRun.id}`) {
+      f.runs.set(childRun.id, childRun);
+    }
+    return Promise.resolve(true);
+  };
+  return { f, parentRun, childRun, waitId: wait.id, hydrated };
+}
+
+Deno.test("continueAfterSignal: a parent whose nested run finished first is reported as awaiting resume and launched, and a child it has is never fetched", async () => {
+  const { f, parentRun, childRun, waitId, hydrated } = await nestedFixture();
+  f.runs.set(childRun.id, childRun);
+  const { ctx, registry } = launching(
+    f.ctxWith([grantOf(["signal", "read"])]),
+  );
+
+  const result = await deliver(ctx, waitId);
+  assert(result.status === "delivered");
+  assertEquals(result.data.awaitingResume, true);
+  assertEquals(result.data.nestedRuns, "finished");
+
+  await continueAfterSignal(ctx, result, SUBJECT);
+  assertEquals(hydrated, []);
+  const active = registry.get(parentRun.id);
+  assert(active !== undefined);
+  await active.completion;
+});
+
+Deno.test("continueAfterSignal: fetches a finished nested run this instance does not have, and launches its parent; the reply says that record was not here", async () => {
+  const { f, parentRun, childRun, waitId, hydrated } = await nestedFixture();
+  const { ctx, registry } = launching(
+    f.ctxWith([grantOf(["signal", "read"])]),
+  );
+
+  const result = await deliver(ctx, waitId);
+  assert(result.status === "delivered");
+  assertEquals(result.data.awaitingResume, false);
+  assertEquals(result.data.nestedRuns, "unread");
+
+  await continueAfterSignal(ctx, result, SUBJECT);
+  assertEquals(hydrated, [`${childRun.workflowId}/${childRun.id}`]);
+  const active = registry.get(parentRun.id);
+  assert(active !== undefined);
+  await active.completion;
+});
+
 Deno.test("continueAfterSignal: a download that is aborted leaves the run for the sweep", async () => {
   const f = await fixture();
   const { ctx, registry } = launching(f.ctxWith([grantOf(["signal"])]));

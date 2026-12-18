@@ -2102,6 +2102,7 @@ export interface WorkflowSignalResponseData {
   stepName?: string;
   awaitingResume?: boolean;
   runRecordAvailable?: boolean;
+  nestedRuns?: "finished" | "unread";
   resumeCommand?: string;
   /**
    * True when a wait took the signal from where it was held. `awaitingResume`

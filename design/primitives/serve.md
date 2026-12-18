@@ -1187,8 +1187,9 @@ transports to that. What it does, in order:
   user is recorded, as for a local signal. The submitter is an audit actor; it
   is never the identity a later step runs as.
 - The reply carries the wait ID and the receipt. The workflow, run, job and
-  step, `awaitingResume`, `runRecordAvailable` and the resume command are added
-  only for a caller who may also `read` the workflow. The same split applies to
+  step, `awaitingResume`, `runRecordAvailable`, `nestedRuns` (when set) and
+  the resume command are added only for a caller who may also `read` the
+  workflow. The same split applies to
   refusals: a reader gets the use case's message and, for an already settled
   wait, the earlier receipt; a caller with `signal` alone gets a fixed sentence
   per refusal. So a signal-only caller that retries after a lost reply learns

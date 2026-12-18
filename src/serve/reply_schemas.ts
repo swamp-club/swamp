@@ -2572,6 +2572,7 @@ export const WorkflowSignalReplySchema = accepting<WorkflowSignalResponse>()(
       stepName: text.optional(),
       awaitingResume: flag,
       runRecordAvailable: flag,
+      nestedRuns: z.enum(["finished", "unread"]).optional(),
       resumeCommand: text.optional(),
       taken: flag,
     }).optional(),

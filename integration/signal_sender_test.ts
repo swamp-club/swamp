@@ -907,3 +907,126 @@ Deno.test({
       assertEquals(await recordedChain(repo), CHAIN);
     }),
 });
+
+function parentWaitingOnChildAndSignal(childName: string): Workflow {
+  return Workflow.create({
+    name: `parent-${crypto.randomUUID().slice(0, 8)}`,
+    jobs: [Job.create({
+      name: "main",
+      steps: [
+        Step.create({
+          name: "call-child",
+          task: StepTask.workflow(childName),
+        }),
+        Step.create({
+          name: "wait-own",
+          task: StepTask.waitForSignal(3600, SCHEMA, "own"),
+        }),
+      ],
+    })],
+  });
+}
+
+for (const childFirst of [true, false]) {
+  Deno.test({
+    name: childFirst
+      ? "signal sender: a parent whose nested run finished first is continued by the signal for its own wait"
+      : "signal sender: a parent signalled first is continued when its nested run then finishes",
+    ...opts,
+    fn: () =>
+      withRepo(async (repo) => {
+        const child = signalledWorkflow([{
+          key: "approved",
+          method: "activate",
+        }]);
+        await repo.ctx.repoContext.workflowRepo.save(child);
+        const parent = parentWaitingOnChildAndSignal(child.name);
+        const parentRunId = await startRun(repo, parent);
+        assertEquals(await runStatus(repo, parent, parentRunId), "suspended");
+        const childRun = await repo.ctx.repoContext.workflowRunRepo
+          .findLatestByWorkflowId(createWorkflowId(child.id));
+        assert(childRun, "the child started");
+        const serve = serveOf(repo, [SIGNAL_GRANT]);
+
+        if (childFirst) {
+          assertEquals(await send(serve, child, "approved"), {
+            outcome: "accepted",
+          });
+          await finished(repo, serve, child, childRun.id);
+          assertEquals(
+            await runStatus(repo, parent, parentRunId),
+            "suspended",
+          );
+          assertEquals(await send(serve, parent, "own"), {
+            outcome: "accepted",
+          });
+        } else {
+          assertEquals(await send(serve, parent, "own"), {
+            outcome: "accepted",
+          });
+          assertEquals(
+            await runStatus(repo, parent, parentRunId),
+            "suspended",
+          );
+          assertEquals(await send(serve, child, "approved"), {
+            outcome: "accepted",
+          });
+        }
+
+        await finished(repo, serve, parent, parentRunId);
+        assert(
+          serve.audit.some((event) =>
+            event.action === "workflow.auto_resume" &&
+            (event.detail ?? "").includes(`run=${parentRunId}`)
+          ),
+          "the parent's continuation is audited",
+        );
+      }),
+  });
+}
+
+Deno.test({
+  name:
+    "signal sender: a parent whose finished nested run has no record here stays suspended, and serve audits why",
+  ...opts,
+  fn: () =>
+    withRepo(async (repo) => {
+      const child = signalledWorkflow([{
+        key: "approved",
+        method: "activate",
+      }]);
+      await repo.ctx.repoContext.workflowRepo.save(child);
+      const parent = parentWaitingOnChildAndSignal(child.name);
+      const parentRunId = await startRun(repo, parent);
+      const runRepo = repo.ctx.repoContext.workflowRunRepo;
+      const childRun = await runRepo.findLatestByWorkflowId(
+        createWorkflowId(child.id),
+      );
+      assert(childRun, "the child started");
+      const serve = serveOf(repo, [SIGNAL_GRANT]);
+      assertEquals(await send(serve, child, "approved"), {
+        outcome: "accepted",
+      });
+      await finished(repo, serve, child, childRun.id);
+
+      const record = runRepo.getPath(
+        createWorkflowId(child.id),
+        createWorkflowRunId(childRun.id),
+      );
+      await Deno.rename(record, `${record}.aside`);
+      assertEquals(await send(serve, parent, "own"), {
+        outcome: "accepted",
+      });
+
+      await waitFor(
+        () =>
+          serve.audit.some((event) =>
+            event.action === "workflow.auto_resume_skipped" &&
+            (event.detail ?? "").includes(`run=${parentRunId}`) &&
+            (event.detail ?? "").includes("reason=nested_run_unread")
+          ),
+        "the parent's skip is audited",
+      );
+      assertEquals(await runStatus(repo, parent, parentRunId), "suspended");
+    }),
+});

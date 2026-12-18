@@ -54,6 +54,8 @@ export interface NestedRunLinkDeps {
   signalWaits?: SignalWaitSupport;
 }
 
+export type ChildrenState = "finished" | "running" | "unread";
+
 export type ChildResolution =
   | {
     readonly kind: "resolved";
@@ -266,6 +268,20 @@ export class NestedRunLink {
 
   async childrenSettled(parent: WorkflowRun): Promise<boolean> {
     return (await this.pendingWaits(parent)).length === 0;
+  }
+
+  /**
+   * stricter than `childrenSettled`: a missing child or a broken link is
+   * `unread`, not finished, since a record not yet copied here reads as missing
+   */
+  async childrenState(parent: WorkflowRun): Promise<ChildrenState> {
+    let unread = false;
+    for (const wait of parent.findNestedWaits()) {
+      const resolved = await this.resolveChild(parent, wait);
+      if (resolved.kind !== "resolved") unread = true;
+      else if (!isFinishedRun(resolved.child)) return "running";
+    }
+    return unread ? "unread" : "finished";
   }
 
   /**

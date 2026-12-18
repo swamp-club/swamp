@@ -272,6 +272,40 @@ Deno.test("NestedRunLink: an unfinished child is pending with the gate to approv
   assertEquals(await link.childrenSettled(parent), true);
 });
 
+Deno.test("NestedRunLink.childrenState: a child read here is running or finished, and a missing one is unread where childrenSettled passes it over", async () => {
+  const { parent, child, runs, deps } = linkedPair();
+  const link = new NestedRunLink(deps);
+  assertEquals(await link.childrenState(parent), "running");
+
+  child.getJob("child-job")!.getStep("gate")!.succeed();
+  child.getJob("child-job")!.succeed();
+  child.complete();
+  assertEquals(await link.childrenState(parent), "finished");
+
+  runs.byId.delete(child.id.toLowerCase());
+  assertEquals(await link.childrenSettled(parent), true);
+  assertEquals(await link.childrenState(parent), "unread");
+});
+
+Deno.test("NestedRunLink.childrenState: a broken link or an unreadable child is unread, and nothing is thrown", async () => {
+  const { parent, child, runs, deps } = linkedPair();
+  child.getJob("child-job")!.getStep("gate")!.succeed();
+  child.getJob("child-job")!.succeed();
+  child.complete();
+  const back = child.parentRun;
+  assert(back?.kind === "valid");
+  runs.add(WorkflowRun.fromData({
+    ...child.toData(),
+    parentRun: { ...back.ref, runId: "55555555-5555-4555-8555-555555555555" },
+  }));
+  const link = new NestedRunLink(deps);
+  assertEquals(await link.childrenState(parent), "unread");
+
+  runs.add(child);
+  runs.unreadable.add(child.id.toLowerCase());
+  assertEquals(await link.childrenState(parent), "unread");
+});
+
 Deno.test("NestedRunLink.describeWait: an expired gate is cancelled, not approved", async () => {
   const childWorkflow = gatedChildWorkflow(1);
   const { parent, child, runs, deps } = linkedPair(childWorkflow);

@@ -80,6 +80,7 @@ import type {
   WorkflowSignalResponseData,
 } from "./protocol.ts";
 import { SERVER_WAITS_COMMAND } from "./protocol.ts";
+import { fetchMissingRunUnderGate } from "./nested_run_cascade.ts";
 import { continueSettledRun } from "./resume_launcher.ts";
 import { withSyncGate } from "./sync_gate.ts";
 import {
@@ -762,6 +763,9 @@ async function deliverSignal(
           stepName: delivered.stepName,
           awaitingResume: delivered.awaitingResume,
           runRecordAvailable: delivered.runRecordAvailable,
+          ...(delivered.nestedRuns !== undefined
+            ? { nestedRuns: delivered.nestedRuns }
+            : {}),
           resumeCommand: delivered.resumeCommand,
           ...(delivered.taken ? { taken: true as const } : {}),
         }
@@ -864,9 +868,9 @@ export function auditTakenSignals(ctx: ConnectionContext): void {
 }
 
 /**
- * never throws: the signal is stored and the continuation sweep retries
- * whatever is not launched here. The HTTP route calls it before building its
- * reply and waits only for the launch.
+ * never throws: the signal is stored and the sweep retries a launch lost here,
+ * except one moving a parent past a finished nested run. The HTTP route calls
+ * it before building its reply and waits only for the launch.
  */
 export async function continueAfterSignal(
   ctx: ConnectionContext,
@@ -880,6 +884,7 @@ export async function continueAfterSignal(
   if (run === undefined) return;
   try {
     if (!run.recordAvailable) await hydrateMissingRun(ctx, run);
+    await hydrateMissingChildren(ctx, run);
     await continueSettledRun(ctx, run, {
       kind: "signal",
       principalId: subject.principal
@@ -990,5 +995,36 @@ async function hydrateMissingRun(
     await hydrate(runRepo.getPath(workflowId, runId), {
       signal: AbortSignal.timeout(RUN_RECORD_HYDRATE_TIMEOUT_MS),
     });
+  });
+}
+
+/**
+ * a finished child not yet copied here reads as missing, and the continuation
+ * cannot then move its parent; best effort, as for the parent
+ */
+async function hydrateMissingChildren(
+  ctx: ConnectionContext,
+  target: { workflowId: string; runId: string },
+): Promise<void> {
+  if (!ctx.repoContext.hydrateFile) return;
+  let children: { workflowId: string; runId: string }[];
+  try {
+    const run = await ctx.repoContext.workflowRunRepo.findById(
+      createWorkflowId(target.workflowId),
+      createWorkflowRunId(target.runId),
+    );
+    children = run?.findNestedWaits().flatMap((wait) =>
+      wait.link.kind === "valid" ? [wait.link.ref] : []
+    ) ?? [];
+  } catch (error) {
+    logger.debug("Nested runs of run {runId} were not fetched: {error}", {
+      runId: target.runId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return;
+  }
+  if (children.length === 0) return;
+  await withSyncGate(ctx.syncGate, async () => {
+    for (const child of children) await fetchMissingRunUnderGate(ctx, child);
   });
 }
