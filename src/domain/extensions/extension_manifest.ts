@@ -31,6 +31,7 @@ import {
   MAX_SHARE_SLUG_LENGTH,
   SHARE_MAX_BYTES_CEILING,
   shareCollectNameProblem,
+  shareCollectTypeProblem,
   shareSlugProblem,
 } from "./manifest_share.ts";
 
@@ -218,7 +219,18 @@ const ExtensionManifestSchemaV1 = z.object({
     message:
       "Extension must include at least one behavior, workflow, vault, datastore, report, webhook, skill, or app",
   },
-);
+).superRefine((data, ctx) => {
+  for (const [index, share] of (data.shares ?? []).entries()) {
+    const problem = shareCollectTypeProblem(data.name, share.collect.type);
+    if (problem !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["shares", index, "collect", "type"],
+        message: `Share collect type ${problem}`,
+      });
+    }
+  }
+});
 
 export interface ExtensionManifest {
   manifestVersion: 1;

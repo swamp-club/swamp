@@ -19,7 +19,10 @@
 
 import { loadInstalledExtensionManifest } from "../../domain/extensions/installed_extension_lookup.ts";
 import { isControlPlaneModelType } from "../../domain/models/control_plane_types.ts";
-import { DEFAULT_SHARE_MAX_BYTES } from "../../domain/extensions/manifest_share.ts";
+import {
+  DEFAULT_SHARE_MAX_BYTES,
+  shareCollectTypeProblem,
+} from "../../domain/extensions/manifest_share.ts";
 import {
   type ShareDeclaration,
   ShareName,
@@ -73,7 +76,25 @@ export async function readInstalledShareDeclarations(
         );
         continue;
       }
-      const shareName = ShareName.parse(`${name}/${share.name}`);
+      // one bad declaration is skipped; it never stops the node's other shares
+      const fullName = `${name}/${share.name}`;
+      const nameProblem = ShareName.problem(fullName);
+      if (nameProblem !== undefined) {
+        logger.warn(
+          "Extension {name} declares a share whose name {problem}; it is ignored",
+          { name: escapeControlCharacters(name), problem: nameProblem },
+        );
+        continue;
+      }
+      const typeProblem = shareCollectTypeProblem(name, share.collect.type);
+      if (typeProblem !== undefined) {
+        logger.warn(
+          "Extension {name} declares share {share} whose collect type {problem}; it is ignored",
+          { name, share: share.name, problem: typeProblem },
+        );
+        continue;
+      }
+      const shareName = ShareName.parse(fullName);
       declared.set(shareName.value, {
         name: shareName,
         collect: share.collect,

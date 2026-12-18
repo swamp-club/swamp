@@ -17,6 +17,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
+import { ModelType } from "../models/model_type.ts";
+import { typeCollective } from "./extension_auto_resolver.ts";
+
 export const MAX_SHARE_SLUG_LENGTH = 32;
 export const SHARE_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -50,4 +53,26 @@ export function shareCollectNameProblem(input: unknown): string | undefined {
     return "may contain only letters, digits, '.', '-' and '_', and starts with a letter, digit or '_'";
   }
   return undefined;
+}
+
+/** a share runs only a type of its own collective, never another extension's */
+export function shareCollectTypeProblem(
+  extensionName: string,
+  type: string,
+): string | undefined {
+  let normalized: string;
+  try {
+    normalized = ModelType.create(type).normalized;
+  } catch {
+    return "is not a valid model type";
+  }
+  // a built-in type is swamp's own, never an extension's
+  if (!ModelType.isUserNamespace(normalized)) {
+    return "must be an extension type (@collective/...), not a built-in one";
+  }
+  const own = typeCollective(extensionName.replace(/^@/, "").toLowerCase());
+  const collective = typeCollective(normalized);
+  return own !== undefined && collective === own
+    ? undefined
+    : `must be a type of the extension's own collective (@${own ?? "?"}/...)`;
 }

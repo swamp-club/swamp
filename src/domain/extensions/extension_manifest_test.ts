@@ -890,6 +890,8 @@ Deno.test("parseExtensionManifest: refuses a share with a bad name, collect fiel
       name: "sbom",
       data: { type: "@swamp/instance-sbom", dataName: "sbom" },
     }],
+    [{ name: "sbom", collect: { ...collect, type: "@acme/other" } }],
+    [{ name: "sbom", collect: { ...collect, type: "swamp/server-token" } }],
   ];
   for (const shares of refused) {
     assertThrows(

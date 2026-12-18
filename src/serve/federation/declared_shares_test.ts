@@ -161,3 +161,48 @@ Deno.test("installedShareDeclarations: reads once per TTL; acceptedShareCaps map
     },
   );
 });
+
+Deno.test("readInstalledShareDeclarations: a share name too long to accept skips that declaration, not the node's others", async () => {
+  const longName = `@acme/${"a".repeat(195)}`;
+  await withInstalled({
+    [longName]: {
+      shares: [{
+        name: "sbom",
+        collect: { type: "@acme/x", method: "collect", resource: "sbom" },
+      }],
+    },
+    "@swamp/instance-sbom": SBOM,
+  }, async (repoDir, lockfilePath) => {
+    const declared = await readInstalledShareDeclarations(
+      repoDir,
+      lockfilePath,
+    );
+    assertEquals([...declared.keys()].sort(), [
+      "@swamp/instance-sbom/lite",
+      "@swamp/instance-sbom/sbom",
+    ]);
+  });
+});
+
+Deno.test("readInstalledShareDeclarations: a share collecting with another collective's type is not declared", async () => {
+  await withInstalled({
+    "@acme/borrow": {
+      shares: [{
+        name: "theirs",
+        collect: {
+          type: "@swamp/instance-sbom",
+          method: "collect",
+          resource: "sbom",
+        },
+      }],
+    },
+    "@swamp/instance-sbom": SBOM,
+  }, async (repoDir, lockfilePath) => {
+    const declared = await readInstalledShareDeclarations(
+      repoDir,
+      lockfilePath,
+    );
+    assertEquals(declared.has("@acme/borrow/theirs"), false);
+    assertEquals(declared.has("@swamp/instance-sbom/sbom"), true);
+  });
+});

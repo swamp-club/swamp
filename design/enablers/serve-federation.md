@@ -471,7 +471,11 @@ bytes uploaded (`ShareDigest`).
   `{ name, collect: { type, method, resource }, maxBytes? }`: a model type the
   extension provides, the method that produces the document, and the resource
   spec whose written content is the document. `maxBytes` defaults to 8 MiB and
-  may not exceed 32 MiB. A share over a control-plane type is ignored. Rules:
+  may not exceed 32 MiB. `collect.type` must be an extension type of the
+  declaring extension's own collective, never a built-in or another collective's
+  type: the manifest refuses it, and each node skips such a declaration, or one
+  whose full share name is too long, with a warning, keeping its other shares.
+  Rules:
   `src/domain/extensions/manifest_share.ts`; installed declarations are read
   from the lockfile and pulled manifests at most every 30 s
   (`src/serve/federation/declared_shares.ts`).

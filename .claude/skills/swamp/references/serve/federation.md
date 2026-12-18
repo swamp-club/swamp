@@ -98,7 +98,7 @@ and on the hub (the hub refuses names no installed extension declares):
 shares:
   - name: sbom
     collect:
-      type: "@swamp/instance-sbom" # a model type this extension provides
+      type: "@swamp/instance-sbom" # a type of this extension's own collective
       method: collect # run on each serve instance, no arguments
       resource: sbom # the resource spec whose written content is the document
     maxBytes: 8388608 # optional; default 8 MiB, at most 32 MiB
