@@ -28,6 +28,8 @@ import type {
   RepoFileReadData,
 } from "../domain/apps/repo_file_reader.ts";
 import type { DatastoreLogData } from "../libswamp/datastores/log.ts";
+import type { ShareSummary } from "../libswamp/serve/share_list.ts";
+import type { ShareGetData } from "../libswamp/serve/share_get.ts";
 
 export interface WorkflowRunPayload {
   /** kinds newer than old clients, sent only when listed */
@@ -1208,6 +1210,28 @@ export interface FederationNamePayload {
   name: string;
 }
 
+export interface FederationShareListPayload {
+  member?: string;
+}
+
+export interface FederationShareGetPayload {
+  member: string;
+  /** an instance id, or a prefix of one naming a single instance */
+  instance: string;
+  share?: string;
+  version?: number;
+}
+
+/** the CLI's own federation.share.get; apps read shares with data.query */
+export interface FederationShareGetInPartsPayload
+  extends FederationShareGetPayload {
+  /**
+   * answer with the document as JSON text in federation.share.get.part frames
+   * before the reply; a serve that predates it drops the key and replies whole
+   */
+  inParts?: boolean;
+}
+
 export interface DataGcPayload {
   dryRun?: boolean;
 }
@@ -1668,6 +1692,16 @@ export type ServerRequest =
     type: "federation.token.revoke";
     id: string;
     payload: FederationNamePayload;
+  }
+  | {
+    type: "federation.share.list";
+    id: string;
+    payload?: FederationShareListPayload;
+  }
+  | {
+    type: "federation.share.get";
+    id: string;
+    payload: FederationShareGetPayload;
   }
   | {
     type: "federation.link.get";
@@ -2732,6 +2766,21 @@ export interface FederationMemberResponse {
   member: ServeMemberRecord;
 }
 
+export interface FederationShareListResponse {
+  shares: ShareSummary[];
+}
+
+export interface FederationShareGetResponse extends ShareGetData {
+  /** set only for inParts: how many parts carried the document's JSON text, the record's document emptied */
+  documentParts?: number;
+  /** set only for inParts: that text's length in UTF-16 code units */
+  documentLength?: number;
+}
+
+export interface FederationShareGetPartPayload {
+  content: string;
+}
+
 export interface DataGcResponse {
   data: Record<string, unknown>;
 }
@@ -3253,6 +3302,21 @@ export type ServerMessage =
     type: "federation.token.revoke";
     id: string;
     payload: FederationTokenRevokeResponse;
+  }
+  | {
+    type: "federation.share.list";
+    id: string;
+    payload: FederationShareListResponse;
+  }
+  | {
+    type: "federation.share.get";
+    id: string;
+    payload: FederationShareGetResponse;
+  }
+  | {
+    type: "federation.share.get.part";
+    id: string;
+    payload: FederationShareGetPartPayload;
   }
   | {
     type: "federation.link.get";

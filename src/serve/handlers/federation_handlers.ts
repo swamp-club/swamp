@@ -28,15 +28,24 @@ import { memberRemove } from "../../libswamp/serve/member_remove.ts";
 import { memberTokenCreate } from "../../libswamp/serve/member_token_create.ts";
 import { memberTokenList } from "../../libswamp/serve/member_token_list.ts";
 import { memberTokenRevoke } from "../../libswamp/serve/member_token_revoke.ts";
+import { shareGet, type ShareGetData } from "../../libswamp/serve/share_get.ts";
+import { shareList } from "../../libswamp/serve/share_list.ts";
+import { SERVE_SHARE_MODEL_TYPE } from "../../domain/models/serve/serve_share_names.ts";
+import { MemberName } from "../../domain/serve/member_name.ts";
+import { contentPieces } from "../data_get_parts.ts";
 import type {
   FederationNamePayload,
+  FederationShareGetInPartsPayload,
+  FederationShareListPayload,
   FederationTokenCreatePayload,
   ServerMessage,
 } from "../protocol.ts";
+import { canonicalResources } from "./resource_resolution.ts";
 import {
   authorizeOrReject,
   type ConnectionContext,
   handlerLibSwampContext,
+  recordAuditedResource,
   sanitizeErrorForClient,
   send,
   sendError,
@@ -54,6 +63,15 @@ type FederationReply = Extract<
   { type: `federation.${string}` }
 >;
 
+type Hub = NonNullable<ConnectionContext["federationHub"]>;
+
+interface AnswerOptions<T> {
+  /** runs after the federation check and before the request; false when it has already replied */
+  readonly admit?: (hub: Hub) => Promise<boolean>;
+  /** replaces the single reply, for a request that answers in parts */
+  readonly respond?: (data: T) => void;
+}
+
 async function answer<T, R extends FederationReply>(
   socket: WebSocket,
   ctx: ConnectionContext,
@@ -61,10 +79,9 @@ async function answer<T, R extends FederationReply>(
   principal: Principal | null,
   action: Action,
   type: R["type"],
-  run: (
-    deps: { admin: NonNullable<ConnectionContext["federationHub"]> },
-  ) => AsyncGenerator<FederationAdminEvent<T>>,
+  run: (deps: { admin: Hub }) => AsyncGenerator<FederationAdminEvent<T>>,
   reply: (data: T) => R["payload"],
+  options: AnswerOptions<T> = {},
 ): Promise<void> {
   if (
     !authorizeOrReject(
@@ -87,6 +104,7 @@ async function answer<T, R extends FederationReply>(
     return;
   }
   try {
+    if (options.admit !== undefined && !(await options.admit(hub))) return;
     for await (const event of run({ admin: hub })) {
       if (event.kind === "error") {
         sendError(
@@ -98,6 +116,10 @@ async function answer<T, R extends FederationReply>(
         return;
       }
       if (event.kind === "completed") {
+        if (options.respond !== undefined) {
+          options.respond(event.data);
+          return;
+        }
         send(socket, {
           type,
           id: requestId,
@@ -235,6 +257,158 @@ export function handleFederationTokenRevoke(
         name: payload.name,
       }),
     (data) => ({ token: data.token }),
+  );
+}
+
+function sharesKept(socket: WebSocket, requestId: string, hub: Hub): boolean {
+  if (hub.sharesEnabled) return true;
+  sendError(
+    socket,
+    requestId,
+    "unsupported_operation",
+    "This hub keeps no shares; federation shares are experimental and need SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1",
+  );
+  return false;
+}
+
+/** tags only, so read on access:swamp/federation is enough; no document is read */
+export function handleFederationShareList(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  payload: FederationShareListPayload | undefined,
+  principal: Principal | null,
+): Promise<void> {
+  return answer(
+    socket,
+    ctx,
+    requestId,
+    principal,
+    "read",
+    "federation.share.list",
+    (deps) =>
+      shareList(handlerLibSwampContext(ctx), { shares: deps.admin }, {
+        member: payload?.member,
+      }),
+    (data) => ({ shares: data.shares }),
+    { admit: (hub) => Promise.resolve(sharesKept(socket, requestId, hub)) },
+  );
+}
+
+/**
+ * a document is the member's data, so reading one also needs data read on the
+ * member's swamp/serve-share definition, looked up by that type: a global
+ * lookup by name would find its swamp/serve-member definition instead
+ */
+async function mayReadShares(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  principal: Principal | null,
+  member: string,
+): Promise<boolean> {
+  // an invalid name reads nothing; shareGet refuses it with invalid_name
+  if (MemberName.problem(member) !== undefined) return true;
+  const definition = await ctx.repoContext.definitionRepo.findByName(
+    SERVE_SHARE_MODEL_TYPE,
+    member,
+  );
+  if (definition === null) {
+    sendError(
+      socket,
+      requestId,
+      "not_found",
+      `No shares are stored for member '${member}'; swamp serve member share list shows the stored shares`,
+    );
+    return false;
+  }
+  const owners = await canonicalResources(ctx).dataOwners({
+    modelType: SERVE_SHARE_MODEL_TYPE.normalized,
+    modelId: definition.id,
+    modelName: definition.name,
+  });
+  for (const owner of owners) {
+    if (
+      !authorizeOrReject(socket, requestId, principal, "read", owner, ctx)
+        .allowed
+    ) return false;
+  }
+  return true;
+}
+
+function sendShareInParts(
+  socket: WebSocket,
+  requestId: string,
+  data: ShareGetData,
+): void {
+  const text = JSON.stringify(data.record.document) ?? "null";
+  let documentParts = 0;
+  for (const piece of contentPieces(text)) {
+    send(socket, {
+      type: "federation.share.get.part",
+      id: requestId,
+      payload: { content: piece },
+    });
+    documentParts++;
+  }
+  // emptied, not removed, so the key keeps its place in the printed reply
+  send(socket, {
+    type: "federation.share.get",
+    id: requestId,
+    payload: {
+      ...data,
+      record: { ...data.record, document: null },
+      documentParts,
+      documentLength: text.length,
+    },
+  });
+}
+
+export function handleFederationShareGet(
+  socket: WebSocket,
+  ctx: ConnectionContext,
+  requestId: string,
+  payload: FederationShareGetInPartsPayload,
+  principal: Principal | null,
+): Promise<void> {
+  return answer(
+    socket,
+    ctx,
+    requestId,
+    principal,
+    "read",
+    "federation.share.get",
+    (deps) =>
+      shareGet(handlerLibSwampContext(ctx), { shares: deps.admin }, {
+        member: payload.member,
+        instance: payload.instance,
+        share: payload.share,
+        version: payload.version,
+      }),
+    (data) => data,
+    {
+      admit: async (hub) =>
+        sharesKept(socket, requestId, hub) &&
+        await mayReadShares(socket, ctx, requestId, principal, payload.member),
+      respond: (data) => {
+        recordAuditedResource(
+          socket,
+          requestId,
+          "data",
+          `${data.record.memberName} ${data.record.share}`,
+          ctx,
+        );
+        if (payload.inParts === true) {
+          sendShareInParts(socket, requestId, data);
+          return;
+        }
+        send(socket, {
+          type: "federation.share.get",
+          id: requestId,
+          payload: data,
+        });
+      },
+    },
   );
 }
 

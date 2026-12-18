@@ -51,6 +51,8 @@ const FEDERATION_TYPES = [
   "federation.token.create",
   "federation.token.list",
   "federation.token.revoke",
+  "federation.share.list",
+  "federation.share.get",
 ] as const;
 
 function hubOver(repo: ServeRepo): FederationHub {
@@ -81,6 +83,9 @@ const READER = grant({
 });
 
 function payloadFor(type: string): Record<string, unknown> {
+  if (type === "federation.share.get") {
+    return { member: "edge-1", instance: "1111" };
+  }
   return type.endsWith(".list") ? {} : { name: "edge-1" };
 }
 
@@ -154,6 +159,22 @@ Deno.test({
         "not_found",
       );
 
+      for (
+        const [type, payload] of [
+          ["federation.share.list", {}],
+          ["federation.share.get", { member: "edge-1", instance: "1111" }],
+        ] as const
+      ) {
+        assertEquals(
+          (errorFrame(await send(type, payload))?.error as Record<
+            string,
+            unknown
+          >).code,
+          "unsupported_operation",
+          `${type} on a hub built without shares`,
+        );
+      }
+
       const removed = reply(
         await send("federation.member.remove", { name: "edge-1" }),
         "federation.member.remove",
@@ -176,7 +197,8 @@ Deno.test({
       const nobody = createServeCtx(repo, [grant({})], { federationHub: hub });
       for (const type of FEDERATION_TYPES) {
         const needsAdmin = !type.startsWith("federation.member.l") &&
-          type !== "federation.member.get";
+          type !== "federation.member.get" &&
+          !type.startsWith("federation.share.");
         const asReader = errorFrame(
           await sendRequest(reader, {
             type,

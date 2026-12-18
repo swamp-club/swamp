@@ -178,6 +178,8 @@ export const FOLLOWER_READ_REQUESTS: ReadonlySet<string> = new Set([
   "serve.config",
   "federation.member.list",
   "federation.member.get",
+  "federation.share.list",
+  "federation.share.get",
   "federation.token.list",
   "federation.link.get",
   ...HOST_FOLDER_REQUESTS,

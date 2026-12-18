@@ -31,13 +31,19 @@ const FEDERATION_TYPES = [
   "federation.token.create",
   "federation.token.list",
   "federation.token.revoke",
+  "federation.share.list",
+  "federation.share.get",
 ];
 
 function sample(type: string): Record<string, unknown> {
   return {
     type,
     id: "request-1",
-    payload: type.endsWith(".list") ? {} : { name: "edge-1" },
+    payload: type === "federation.share.get"
+      ? { member: "edge-1", instance: "1111" }
+      : type.endsWith(".list")
+      ? {}
+      : { name: "edge-1" },
   };
 }
 
@@ -104,11 +110,34 @@ Deno.test("validateServerRequest: a hub refuses a federation payload of the wron
       JSON.stringify(payload),
     );
   }
-  for (const type of ["federation.member.get", "federation.token.revoke"]) {
+  for (
+    const type of [
+      "federation.member.get",
+      "federation.token.revoke",
+      "federation.share.get",
+    ]
+  ) {
     assertEquals(
       typeof validateServerRequest({ type, id: "r", payload: {} }, scope),
       "string",
       type,
+    );
+  }
+  for (
+    const payload of [
+      { member: "edge-1" },
+      { member: "edge-1", instance: "1111", version: 0 },
+      { member: "edge-1", instance: "1111", version: 1.5 },
+      { member: "edge-1", instance: "1111", share: 7 },
+    ]
+  ) {
+    assertEquals(
+      typeof validateServerRequest(
+        { type: "federation.share.get", id: "r", payload },
+        scope,
+      ),
+      "string",
+      JSON.stringify(payload),
     );
   }
 });
