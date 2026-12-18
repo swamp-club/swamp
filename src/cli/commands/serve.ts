@@ -130,8 +130,10 @@ import type { DatastoreEngine } from "../../domain/datastore/datastore_format.ts
 import {
   createContext,
   type GlobalOptions,
+  resolveExtensionsDir,
   resolveRepoDir,
 } from "../context.ts";
+import { ownExtensionDirs } from "../extension_code_dirs.ts";
 import { isServeViaHostEnabled } from "../../domain/serve/serve_via_host_gate.ts";
 import {
   attachSignalWaits,
@@ -6020,8 +6022,18 @@ export const serveCommand = new Command()
     // Set when SIGTERM/SIGINT starts the shutdown; /ready reports 503 from
     // then on so load balancers stop routing here while runs drain.
     let shuttingDown = false;
+    const shareExtensionDirs = [
+      ...ownExtensionDirs({
+        repoDir: resolvedRepoDir,
+        marker: repoMarker,
+        extensionsDir: resolveExtensionsDir(
+          options.extensionsDir as string | undefined,
+        ),
+      }).byKind.values(),
+    ].flat();
     const federationHub = buildServeFederationHub({
       merged,
+      ownExtensionDirs: shareExtensionDirs,
       serveYamlVersion: configFile?.version ?? 1,
       repoDir: resolvedRepoDir,
       repoContext,
@@ -6045,6 +6057,7 @@ export const serveCommand = new Command()
     }
     const federationMember = buildServeFederationMember({
       merged,
+      ownExtensionDirs: shareExtensionDirs,
       serveYamlVersion: configFile?.version ?? 1,
       repoDir: resolvedRepoDir,
       repoContext,

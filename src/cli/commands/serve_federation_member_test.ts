@@ -86,6 +86,7 @@ Deno.test("buildServeFederationMember: federation.share without the gate is a wa
       store: new MemoryControlPlaneStore(),
       repoDir: "/nonexistent",
       lockfilePath: "/nonexistent/lock.json",
+      ownExtensionDirs: [],
       repoContext: { unifiedDataRepo: {} },
       env: (name: string) =>
         name === "SWAMP_EXPERIMENTAL_FEDERATION_SHARE" ? gate : undefined,

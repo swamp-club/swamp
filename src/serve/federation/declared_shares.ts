@@ -18,6 +18,14 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { loadInstalledExtensionManifest } from "../../domain/extensions/installed_extension_lookup.ts";
+import {
+  type ExtensionManifest,
+  parseExtensionManifest,
+} from "../../domain/extensions/extension_manifest.ts";
+import {
+  discoverManifestPaths,
+  MANIFEST_MAX_BYTES,
+} from "../../domain/extensions/manifest_cross_kind_discovery.ts";
 import { isControlPlaneModelType } from "../../domain/models/control_plane_types.ts";
 import {
   DEFAULT_SHARE_MAX_BYTES,
@@ -31,6 +39,7 @@ import { escapeControlCharacters } from "../../domain/control_characters.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { readInstalledEntries } from "../../infrastructure/persistence/installed_entries.ts";
 import { resolvePulledExtensionsRoot } from "../../infrastructure/persistence/paths.ts";
+import { resolveMountedSources } from "../../infrastructure/persistence/swamp_sources_repository.ts";
 
 const logger = getSwampLogger(["serve", "federation"]);
 
@@ -41,20 +50,154 @@ export type DeclaredShares = () => Promise<
   ReadonlyMap<string, ShareDeclaration>
 >;
 
-export interface InstalledShareOptions {
+export interface ShareDeclarationSources {
   readonly repoDir: string;
   readonly lockfilePath: string;
+  /** the repo's own extension dirs, as the loader resolves them */
+  readonly localDirs: readonly string[];
+}
+
+export interface InstalledShareOptions extends ShareDeclarationSources {
   readonly ttlMs?: number;
   readonly now?: () => number;
 }
 
-export async function readInstalledShareDeclarations(
+export interface ShareDeclarationWarning {
+  readonly message: string;
+  readonly properties: Record<string, string>;
+}
+
+export interface ShareDeclarationRead {
+  readonly declared: Map<string, ShareDeclaration>;
+  readonly warnings: readonly ShareDeclarationWarning[];
+}
+
+interface Declared {
+  readonly declaration: ShareDeclaration;
+  readonly origin: string;
+}
+
+function errorText(error: unknown): string {
+  return escapeControlCharacters(
+    error instanceof Error ? error.message : String(error),
+  );
+}
+
+// one bad declaration is skipped; it never stops the node's other shares
+function sharesOf(
+  manifest: ExtensionManifest,
+  origin: string,
+  warnings: ShareDeclarationWarning[],
+): ShareDeclaration[] {
+  const name = escapeControlCharacters(manifest.name);
+  const out: ShareDeclaration[] = [];
+  for (const share of manifest.shares ?? []) {
+    // a control-plane type's methods handle secrets and serve's own records
+    if (isControlPlaneModelType(share.collect.type)) {
+      warnings.push({
+        message:
+          "Extension {name} at {origin} declares share {share} over a control-plane type; it is ignored",
+        properties: { name, origin, share: share.name },
+      });
+      continue;
+    }
+    const fullName = `${manifest.name}/${share.name}`;
+    const nameProblem = ShareName.problem(fullName);
+    if (nameProblem !== undefined) {
+      warnings.push({
+        message:
+          "Extension {name} at {origin} declares a share whose name {problem}; it is ignored",
+        properties: { name, origin, problem: nameProblem },
+      });
+      continue;
+    }
+    const typeProblem = shareCollectTypeProblem(
+      manifest.name,
+      share.collect.type,
+    );
+    if (typeProblem !== undefined) {
+      warnings.push({
+        message:
+          "Extension {name} at {origin} declares share {share} whose collect type {problem}; it is ignored",
+        properties: { name, origin, share: share.name, problem: typeProblem },
+      });
+      continue;
+    }
+    out.push({
+      name: ShareName.parse(fullName),
+      collect: share.collect,
+      maxBytes: share.maxBytes ?? DEFAULT_SHARE_MAX_BYTES,
+    });
+  }
+  return out;
+}
+
+async function readManifestFile(path: string): Promise<ExtensionManifest> {
+  const stat = await Deno.stat(path);
+  if (stat.size > MANIFEST_MAX_BYTES) {
+    throw new Error(`the manifest is larger than ${MANIFEST_MAX_BYTES} bytes`);
+  }
+  return parseExtensionManifest(await Deno.readTextFile(path));
+}
+
+// a manifest already read, as when a source sits inside the repo's own dirs, is read once
+async function manifestsUnder(
+  dirs: readonly string[],
+  label: string,
+  seen: Set<string>,
+  warnings: ShareDeclarationWarning[],
+): Promise<Array<{ manifest: ExtensionManifest; origin: string }>> {
+  const out: Array<{ manifest: ExtensionManifest; origin: string }> = [];
+  let paths: string[];
+  try {
+    paths = await discoverManifestPaths(dirs);
+  } catch (error) {
+    warnings.push({
+      message: "Extension manifests not searched for shares: {error}",
+      properties: { error: errorText(error) },
+    });
+    return out;
+  }
+  for (const path of paths) {
+    if (seen.has(path)) continue;
+    seen.add(path);
+    const origin = `${label} ${escapeControlCharacters(path)}`;
+    try {
+      out.push({ manifest: await readManifestFile(path), origin });
+    } catch (error) {
+      warnings.push({
+        message: "The manifest of {origin} is not read for shares: {error}",
+        properties: { origin, error: errorText(error) },
+      });
+    }
+  }
+  return out;
+}
+
+async function sourcedDirs(
+  repoDir: string,
+  warnings: ShareDeclarationWarning[],
+): Promise<string[]> {
+  try {
+    return (await resolveMountedSources(repoDir))
+      .filter((source) => source.kinds.includes("models"))
+      .flatMap((source) => [source.root, ...source.dirs]);
+  } catch (error) {
+    warnings.push({
+      message: "Mounted extension sources are not read for shares: {error}",
+      properties: { error: errorText(error) },
+    });
+    return [];
+  }
+}
+
+async function pulledManifests(
   repoDir: string,
   lockfilePath: string,
-): Promise<Map<string, ShareDeclaration>> {
+): Promise<Array<{ manifest: ExtensionManifest; origin: string }>> {
   const { entries } = await readInstalledEntries(lockfilePath);
   const pulledRoot = resolvePulledExtensionsRoot(repoDir);
-  const declared = new Map<string, ShareDeclaration>();
+  const out: Array<{ manifest: ExtensionManifest; origin: string }> = [];
   for (const name of Object.keys(entries).sort()) {
     let manifest;
     try {
@@ -67,45 +210,65 @@ export async function readInstalledShareDeclarations(
       continue;
     }
     if (manifest === null || manifest.name !== name) continue;
-    for (const share of manifest.shares ?? []) {
-      // a control-plane type's methods handle secrets and serve's own records
-      if (isControlPlaneModelType(share.collect.type)) {
-        logger.warn(
-          "Extension {name} declares share {share} over a control-plane type; it is ignored",
-          { name, share: share.name },
-        );
-        continue;
-      }
-      // one bad declaration is skipped; it never stops the node's other shares
-      const fullName = `${name}/${share.name}`;
-      const nameProblem = ShareName.problem(fullName);
-      if (nameProblem !== undefined) {
-        logger.warn(
-          "Extension {name} declares a share whose name {problem}; it is ignored",
-          { name: escapeControlCharacters(name), problem: nameProblem },
-        );
-        continue;
-      }
-      const typeProblem = shareCollectTypeProblem(name, share.collect.type);
-      if (typeProblem !== undefined) {
-        logger.warn(
-          "Extension {name} declares share {share} whose collect type {problem}; it is ignored",
-          { name, share: share.name, problem: typeProblem },
-        );
-        continue;
-      }
-      const shareName = ShareName.parse(fullName);
-      declared.set(shareName.value, {
-        name: shareName,
-        collect: share.collect,
-        maxBytes: share.maxBytes ?? DEFAULT_SHARE_MAX_BYTES,
-      });
-    }
+    out.push({
+      manifest,
+      origin: `pulled extension ${escapeControlCharacters(name)}`,
+    });
   }
-  return declared;
+  return out;
 }
 
-/** read at most once per TTL, one read at a time; a failed read is retried on the next call */
+/** the repo's own extensions win over mounted sources, which win over pulled ones, as the loader does */
+export async function readShareDeclarations(
+  sources: ShareDeclarationSources,
+): Promise<ShareDeclarationRead> {
+  const warnings: ShareDeclarationWarning[] = [];
+  const seen = new Set<string>();
+  const local = await manifestsUnder(
+    sources.localDirs,
+    "the repo's extension at",
+    seen,
+    warnings,
+  );
+  const sourced = await manifestsUnder(
+    await sourcedDirs(sources.repoDir, warnings),
+    "the mounted source extension at",
+    seen,
+    warnings,
+  );
+  const pulled = await pulledManifests(sources.repoDir, sources.lockfilePath);
+  const kept = new Map<string, Declared>();
+  for (const { manifest, origin } of [...local, ...sourced, ...pulled]) {
+    for (const declaration of sharesOf(manifest, origin, warnings)) {
+      const share = declaration.name.value;
+      const winner = kept.get(share);
+      if (winner !== undefined) {
+        warnings.push({
+          message:
+            "Share {share} is declared by {kept} and by {shadowed}; the one from {kept} is used",
+          properties: { share, kept: winner.origin, shadowed: origin },
+        });
+        continue;
+      }
+      kept.set(share, { declaration, origin });
+    }
+  }
+  return {
+    declared: new Map(
+      [...kept].map(([share, { declaration }]) => [share, declaration]),
+    ),
+    warnings,
+  };
+}
+
+function warningsKey(warnings: readonly ShareDeclarationWarning[]): string {
+  return JSON.stringify(warnings);
+}
+
+/**
+ * read at most once per TTL, one read at a time; a failed read is retried on
+ * the next call, and warnings are logged again only once they change
+ */
 export function installedShareDeclarations(
   options: InstalledShareOptions,
 ): DeclaredShares {
@@ -113,15 +276,22 @@ export function installedShareDeclarations(
   const now = options.now ?? Date.now;
   let cached: { at: number; value: Map<string, ShareDeclaration> } | undefined;
   let pending: Promise<Map<string, ShareDeclaration>> | undefined;
+  let logged: string | undefined;
   return async () => {
     if (cached !== undefined && now() - cached.at < ttlMs) return cached.value;
-    pending ??= readInstalledShareDeclarations(
-      options.repoDir,
-      options.lockfilePath,
-    ).then((value) => {
-      cached = { at: now(), value };
-      return value;
-    }).finally(() => {
+    pending ??= readShareDeclarations(options).then(
+      ({ declared, warnings }) => {
+        const key = warningsKey(warnings);
+        if (key !== logged) {
+          logged = key;
+          for (const warning of warnings) {
+            logger.warn(warning.message, warning.properties);
+          }
+        }
+        cached = { at: now(), value: declared };
+        return declared;
+      },
+    ).finally(() => {
       pending = undefined;
     });
     return await pending;

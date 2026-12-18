@@ -108,6 +108,7 @@ async function start(
     datastoreConfig: resolution.datastoreConfig,
     datastoreEngine: resolution.engine,
     lockfilePath: join(repoDir, "upstream_extensions.json"),
+    ownExtensionDirs: [],
     settings: () => merged,
     instanceId,
     startedAt: new Date().toISOString(),

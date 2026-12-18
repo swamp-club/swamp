@@ -559,6 +559,39 @@ export async function resolveMountedSourceRoots(
   return resolved.map((source) => source.sourcePath);
 }
 
+export interface MountedSource {
+  readonly root: string;
+  readonly kinds: readonly ExtensionKind[];
+  /** the kind dirs it resolved to, in load order */
+  readonly dirs: readonly string[];
+}
+
+/** each mounted source in .swamp-sources.yaml order, with the kinds its only: allows */
+export async function resolveMountedSources(
+  repoDir: string,
+): Promise<MountedSource[]> {
+  const config = await readSwampSources(repoDir);
+  if (!config) return [];
+  const { baseDir, legacyBaseDir, workingTree } = await resolveSourceBaseDirs(
+    repoDir,
+  );
+  const expanded = await expandSourcePaths(
+    config,
+    repoDir,
+    baseDir,
+    legacyBaseDir,
+    workingTree,
+  );
+  const { resolved } = await resolveSourceExtensionDirs(expanded, {
+    quiet: true,
+  });
+  return resolved.map((source, i) => ({
+    root: source.sourcePath,
+    kinds: expanded[i].only ?? EXTENSION_KINDS,
+    dirs: flattenSourceKindDirs([source]),
+  }));
+}
+
 /**
  * a glob with no expansions returns [] so add is allowed; sourceList passes
  * legacyBaseDir so a legacy entry lists the kinds it loads with, sourceAdd does
