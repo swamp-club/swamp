@@ -1180,6 +1180,8 @@ function jsonOf(bytes: ArrayBuffer): Record<string, unknown> {
 function startCuttableProxy(target: () => string, aOrigin: string): {
   readonly origin: string;
   readonly commits: ProxiedCommit[];
+  /** commits sent on whose reply the proxy still waits */
+  inFlight(): number;
   down(): Promise<void>;
   up(): void;
   close(): Promise<void>;
@@ -1187,6 +1189,7 @@ function startCuttableProxy(target: () => string, aOrigin: string): {
   let isDown = false;
   const reachedWhileDown: string[] = [];
   const commits: ProxiedCommit[] = [];
+  let inFlight = 0;
   const server = Deno.serve(
     { port: 0, hostname: "127.0.0.1", onListen: () => {} },
     async (request) => {
@@ -1197,37 +1200,44 @@ function startCuttableProxy(target: () => string, aOrigin: string): {
       }
       const origin = target();
       const to = origin === aOrigin ? "a" : "b";
-      const body = request.body === null
-        ? undefined
-        : new Uint8Array(await request.arrayBuffer());
-      const headers = new Headers(request.headers);
-      headers.delete("host");
-      const response = await fetch(
-        `${origin}${url.pathname}${url.search}`,
-        {
-          method: request.method,
-          headers,
-          ...(body !== undefined
-            ? { body: body as Uint8Array<ArrayBuffer> }
-            : {}),
-        },
-      );
-      const bytes = await response.arrayBuffer();
-      if (request.method === "POST" && url.pathname.endsWith("/commits")) {
-        const reply = jsonOf(bytes);
-        const commit = reply.commit as { txnId?: string } | undefined;
-        const txnId = commit?.txnId;
-        commits.push({
-          to,
+      const isCommit = request.method === "POST" &&
+        url.pathname.endsWith("/commits");
+      if (isCommit) inFlight++;
+      try {
+        const body = request.body === null
+          ? undefined
+          : new Uint8Array(await request.arrayBuffer());
+        const headers = new Headers(request.headers);
+        headers.delete("host");
+        const response = await fetch(
+          `${origin}${url.pathname}${url.search}`,
+          {
+            method: request.method,
+            headers,
+            ...(body !== undefined
+              ? { body: body as Uint8Array<ArrayBuffer> }
+              : {}),
+          },
+        );
+        const bytes = await response.arrayBuffer();
+        if (isCommit) {
+          const reply = jsonOf(bytes);
+          const commit = reply.commit as { txnId?: string } | undefined;
+          const txnId = commit?.txnId;
+          commits.push({
+            to,
+            status: response.status,
+            ...(typeof reply.code === "string" ? { code: reply.code } : {}),
+            ...(txnId !== undefined ? { txnId } : {}),
+          });
+        }
+        return new Response(bytes, {
           status: response.status,
-          ...(typeof reply.code === "string" ? { code: reply.code } : {}),
-          ...(txnId !== undefined ? { txnId } : {}),
+          headers: response.headers,
         });
+      } finally {
+        if (isCommit) inFlight--;
       }
-      return new Response(bytes, {
-        status: response.status,
-        headers: response.headers,
-      });
     },
   );
   const origin = `http://127.0.0.1:${server.addr.port}`;
@@ -1235,6 +1245,7 @@ function startCuttableProxy(target: () => string, aOrigin: string): {
   return {
     origin,
     commits,
+    inFlight: () => inFlight,
     down() {
       isDown = true;
       refusal.refuse();
@@ -1357,6 +1368,12 @@ Deno.test({
           const first = await flushed;
           const report = () => JSON.stringify(proxy.commits, null, 2);
           assertEquals(first, { ok: true }, report());
+          // a member that stopped waiting past its deadline is still answered
+          await waitFor(
+            () => proxy.inFlight() === 0,
+            "the old leader to answer the flushed commit",
+            { timeoutMs: 30_000 },
+          );
           assertEquals(
             proxy.commits.filter((commit) => commit.to === "a").at(-1)
               ?.code,

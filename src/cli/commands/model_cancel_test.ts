@@ -953,6 +953,10 @@ function runningOutput(run: ActiveRun): ModelOutput {
   });
 }
 
+function byFirst(a: readonly unknown[], b: readonly unknown[]): number {
+  return String(a[0]).localeCompare(String(b[0]));
+}
+
 function recordsOf(outputs: ModelOutput[]): MethodRunOutputs {
   return {
     findByIds: (_type, _method, ids) =>
@@ -1019,14 +1023,17 @@ Deno.test("settleStoppedMethodRuns: a dead process's other method runs, its nest
       },
     );
 
+    // alongside runs come newest first, and two registered in one millisecond tie
     assertEquals(
-      outcomes.map((o) => [o.run.id, o.status, o.alongside === true]),
+      outcomes.map((o) => [o.run.id, o.status, o.alongside === true])
+        .sort(byFirst),
       [
         [caller.id, "cancelled", false],
         [nested.id, "cancelled", true],
         [deeper.id, "cancelled", true],
-      ],
+      ].sort(byFirst),
     );
+    assertEquals(outcomes[0].run.id, caller.id);
     assertEquals(
       outputs.map((o) => o.status),
       ["cancelled", "cancelled", "cancelled", "running"],
@@ -1093,13 +1100,15 @@ Deno.test("settleStoppedMethodRuns: a dead process's run whose behavior lock is 
     );
 
     assertEquals(
-      outcomes.map((o) => [o.run.id, o.status, o.deferred === true]),
+      outcomes.map((o) => [o.run.id, o.status, o.deferred === true])
+        .sort(byFirst),
       [
         [caller.id, "cancelled", false],
         [held.id, "running", true],
         [unsaved.id, "interrupted", false],
-      ],
+      ].sort(byFirst),
     );
+    assertEquals(outcomes[0].run.id, caller.id);
     assertEquals(outcomes.slice(1).every((o) => o.alongside === true), true);
     assertEquals(tracker.findById(held.id)?.status, "running");
     assertEquals(tracker.findById(unsaved.id)?.status, "interrupted");
