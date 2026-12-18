@@ -464,9 +464,9 @@ export function auditLifecycleTriggerEvent(
       workflowName: event.behaviorName,
       sourceIp: LOCAL_SOURCE_IP,
       detail: {
-        trigger: event.trigger,
-        event: event.event,
         // quoted: free text, and detail is space-separated
+        trigger: JSON.stringify(event.trigger),
+        event: event.event,
         workflow: JSON.stringify(event.workflow),
         key: JSON.stringify(event.key),
         scope: event.scope === undefined
@@ -474,7 +474,7 @@ export function auditLifecycleTriggerEvent(
           : JSON.stringify(event.scope),
         outcome: result.outcome,
         depth: event.depth,
-        code: refused?.code,
+        errorCode: refused?.code,
         message: refused && JSON.stringify(refused.message),
       },
     });

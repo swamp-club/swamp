@@ -114,7 +114,8 @@ export async function evaluateSignal(
       return {
         kind: "failed",
         code: "scope_failed",
-        message: "The signal's scope must give a non-empty string.",
+        message:
+          "The signal's scope must be one ${{ }} expression or a literal that gives a non-empty string, with no expression left in it.",
       };
     }
     scope = value;

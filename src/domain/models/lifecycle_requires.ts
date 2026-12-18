@@ -25,7 +25,6 @@ import {
 } from "../expressions/swamp_namespaces.ts";
 import type { LifecycleRecord } from "./lifecycle.ts";
 
-/** what an expression reads as `lifecycle` */
 export interface LifecycleExpressionRoot {
   state: string;
   previousState: string | null;

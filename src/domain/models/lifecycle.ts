@@ -81,7 +81,7 @@ export interface LifecycleTimer {
   maxLate?: string;
 }
 
-/** a workflow signal a trigger sends instead of running a method */
+/** TriggerSchema does not accept one yet */
 export interface LifecycleSignal {
   /** a name or id in the same workspace */
   workflow: string;
@@ -103,8 +103,7 @@ interface LifecycleTriggerEvent {
 /**
  * run `run`, or send `signal`, when `on` happens: a schedule slot, this
  * behavior reaching `to`, or a behavior of another type reaching `to`, whose
- * `target` names the definitions of this type it applies to. TriggerSchema
- * accepts only `run`
+ * `target` names the definitions of this type it applies to
  */
 export type LifecycleTrigger =
   & LifecycleTriggerEvent
