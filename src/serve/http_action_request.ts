@@ -19,6 +19,7 @@
 
 import { z } from "zod";
 import { isIdempotencyKey } from "../domain/workflows/signal_wait.ts";
+import { isWaitScope } from "../domain/workflows/wait_scope.ts";
 import { ANONYMOUS_PRINCIPAL } from "./http_caller_auth.ts";
 import { HTTP_ACTION_TYPES } from "./protocol.ts";
 
@@ -113,6 +114,7 @@ export const HTTP_ACTION_RULES: Readonly<Record<string, ActionRule>> = {
       z.strictObject({
         workflow: z.string().min(1),
         key: z.string().min(1),
+        scope: z.string().refine(isWaitScope).optional(),
         payload: z.unknown(),
         idempotencyKey: IdempotencyKeySchema.optional(),
       }),
@@ -162,7 +164,7 @@ export type ActionRequest =
 function firstIssue(error: z.ZodError, type?: string): string {
   // a union's issue names no field, and the two forms are the useful answer
   if (type === "workflow.signal") {
-    return "Provide waitId, or workflow and key, with payload and idempotencyKey";
+    return "Provide waitId, or workflow and key with scope where the key has one, with payload and idempotencyKey";
   }
   const issue = error.issues[0];
   if (!issue) return "Invalid request";

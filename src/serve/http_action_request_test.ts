@@ -194,3 +194,22 @@ Deno.test("parseActionRequest: a field naming an identity, lock or check is refu
     }
   }
 });
+
+Deno.test("parseActionRequest: a signal's scope is passed on as sent, and refused out of form or beside a wait id", () => {
+  const signal = (extra: Record<string, unknown>) =>
+    parseActionRequest({
+      type: "workflow.signal",
+      payload: { ...VALID["workflow.signal"], ...extra },
+    }, named);
+  assertEquals(frameOf(signal({ scope: " CHG-1 " })).payload.scope, " CHG-1 ");
+  for (const scope of ["", "a\nb", "x".repeat(257), 7]) {
+    assertEquals(signal({ scope }).ok, false);
+  }
+  assertEquals(
+    parseActionRequest({
+      type: "workflow.signal",
+      payload: { waitId: RUN_ID, scope: "CHG-1", payload: {} },
+    }, named).ok,
+    false,
+  );
+});

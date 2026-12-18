@@ -41,6 +41,7 @@ import {
   WAIT_KEY_RECORD_MAX_BYTES,
   WAIT_KEY_UNREGISTERED_GRACE_MS,
   waitKeyAddressFromKey,
+  waitKeyAddressOf,
   type WaitKeyClaim,
   waitKeyPrefix,
   waitKeyRecordKey,
@@ -49,6 +50,7 @@ import {
   waitKeyWorkflowPrefix,
   waitRefOfClaim,
 } from "./wait_key_claim.ts";
+import { type ScopedWaitKey, scopedWaitKey } from "./wait_scope.ts";
 
 const NOW = new Date("2026-01-01T00:00:00.000Z");
 const DEADLINE = "2026-01-01T01:00:00.000Z";
@@ -99,10 +101,24 @@ function cancelled(claim: WaitKeyClaim): WaitOutcome {
 }
 
 Deno.test("waitKeyRecordKey: builds wait-keys/<workflow>/<key>/<generation> and reads it back", () => {
-  const at = { workflowId: WORKFLOW, key: "kitchen-verdict", generation: 12 };
-  assertEquals(waitKeyRecordKey(at), "wait-keys/wf-release/kitchen-verdict/12");
-  assertEquals(waitKeyAddressFromKey(waitKeyRecordKey(at)), at);
-  assertEquals(waitKeyPrefix(WORKFLOW, "a"), "wait-keys/wf-release/a/");
+  const at = {
+    workflowId: WORKFLOW,
+    key: "kitchen-verdict",
+    scopeHash: undefined,
+    generation: 12,
+  };
+  assertEquals(
+    waitKeyRecordKey(at),
+    "wait-keys/wf-release/kitchen-verdict/12",
+  );
+  assertEquals(
+    waitKeyAddressFromKey(waitKeyRecordKey(at)),
+    at,
+  );
+  assertEquals(
+    waitKeyPrefix(scopedWaitKey({ workflowId: WORKFLOW, key: "a" })),
+    "wait-keys/wf-release/a/",
+  );
   assertEquals(waitKeyWorkflowPrefix(WORKFLOW), "wait-keys/wf-release/");
 });
 
@@ -113,16 +129,33 @@ Deno.test("waitKeyRecordKey: refuses a workflow id, a key or a generation that c
   for (
     const key of ["", "Verdict", "a/b", "..", ".", "-a", "_a", "a b", "é"]
   ) {
-    assertThrows(() => waitKeyPrefix(WORKFLOW, key), Error, "wait key");
+    assertThrows(
+      () => waitKeyPrefix(scopedWaitKey({ workflowId: WORKFLOW, key })),
+      Error,
+      "wait key",
+    );
   }
-  assertThrows(() => waitKeyPrefix(WORKFLOW, "a".repeat(65)), Error);
+  assertThrows(
+    () =>
+      waitKeyPrefix(
+        scopedWaitKey({ workflowId: WORKFLOW, key: "a".repeat(65) }),
+      ),
+    Error,
+  );
   assertEquals(
-    waitKeyPrefix(WORKFLOW, "a".repeat(64)).endsWith(`${"a".repeat(64)}/`),
+    waitKeyPrefix(scopedWaitKey({ workflowId: WORKFLOW, key: "a".repeat(64) }))
+      .endsWith(`${"a".repeat(64)}/`),
     true,
   );
   for (const generation of [0, -1, 1.5, Number.NaN]) {
     assertThrows(
-      () => waitKeyRecordKey({ workflowId: WORKFLOW, key: "a", generation }),
+      () =>
+        waitKeyRecordKey({
+          scopeHash: undefined,
+          workflowId: WORKFLOW,
+          key: "a",
+          generation,
+        }),
       Error,
       "generation",
     );
@@ -149,8 +182,10 @@ Deno.test("waitKeyAddressFromKey: a key of another family or shape names no reco
 Deno.test("decodeWaitKeyRecord: a record is absent, found under its own address, or unreadable", () => {
   const claim = claimOf();
   const bytes = encodeWaitKeyRecord(claim);
-  assertEquals(decodeWaitKeyRecord(null, claim), { kind: "absent" });
-  assertEquals(decodeWaitKeyRecord(bytes, claim), {
+  assertEquals(decodeWaitKeyRecord(null, waitKeyAddressOf(claim)), {
+    kind: "absent",
+  });
+  assertEquals(decodeWaitKeyRecord(bytes, waitKeyAddressOf(claim)), {
     kind: "found",
     record: claim,
   });
@@ -162,7 +197,10 @@ Deno.test("decodeWaitKeyRecord: a record is absent, found under its own address,
       { ...claim, workflowId: "wf-other" },
     ]
   ) {
-    assertEquals(decodeWaitKeyRecord(bytes, expected).kind, "unreadable");
+    assertEquals(
+      decodeWaitKeyRecord(bytes, waitKeyAddressOf(expected)).kind,
+      "unreadable",
+    );
   }
   const encode = (value: unknown) =>
     new TextEncoder().encode(JSON.stringify(value));
@@ -176,7 +214,10 @@ Deno.test("decodeWaitKeyRecord: a record is absent, found under its own address,
       encode({ ...claim, stepName: "x".repeat(WAIT_KEY_RECORD_MAX_BYTES) }),
     ]
   ) {
-    assertEquals(decodeWaitKeyRecord(damaged, claim).kind, "unreadable");
+    assertEquals(
+      decodeWaitKeyRecord(damaged, waitKeyAddressOf(claim)).kind,
+      "unreadable",
+    );
   }
 });
 
@@ -289,7 +330,10 @@ Deno.test("claimWaitKey: the step that holds the key through an open wait is tol
 Deno.test("claimWaitKey: a highest record that cannot be read leaves the holder unknown, and nothing is created over it", async () => {
   const store = new InMemorySignalWaitStore();
   const holder = await acquire(store);
-  store.keyRecords.set(waitKeyRecordKey(holder), new TextEncoder().encode("{"));
+  store.keyRecords.set(
+    waitKeyRecordKey(waitKeyAddressOf(holder)),
+    new TextEncoder().encode("{"),
+  );
   const result = await claimWaitKey(store, request(), NOW);
   assertEquals(result, { kind: "unreadable", generation: 1 });
   assertEquals(store.keyRecords.size, 1);
@@ -299,8 +343,8 @@ Deno.test("claimWaitKey: a claimant that loses its create to another wait finds 
   // The store answers the first read as it stood before the rival claimed.
   class Raced extends InMemorySignalWaitStore {
     rival: WaitKeyClaim | undefined;
-    override async highestKeyRecord(workflowId: string, key: string) {
-      const before = await super.highestKeyRecord(workflowId, key);
+    override async highestKeyRecord(at: ScopedWaitKey) {
+      const before = await super.highestKeyRecord(at);
       if (this.rival === undefined) {
         this.rival = claimOf();
         await super.createKeyRecord(this.rival);
@@ -316,8 +360,8 @@ Deno.test("claimWaitKey: a claimant that loses its create to another wait finds 
 
 Deno.test("claimWaitKey: gives up as contended when every create is lost to a claim settled at once", async () => {
   class AlwaysBeaten extends InMemorySignalWaitStore {
-    override async highestKeyRecord(workflowId: string, key: string) {
-      const before = await super.highestKeyRecord(workflowId, key);
+    override async highestKeyRecord(at: ScopedWaitKey) {
+      const before = await super.highestKeyRecord(at);
       const generation = before.kind === "found"
         ? before.record.generation + 1
         : 1;
@@ -411,7 +455,10 @@ Deno.test("releaseKeyClaims: a key whose highest record cannot be read is left a
   const old = await acquire(store);
   await store.settle(cancelled(old));
   const holder = await acquire(store);
-  store.keyRecords.set(waitKeyRecordKey(holder), new TextEncoder().encode("{"));
+  store.keyRecords.set(
+    waitKeyRecordKey(waitKeyAddressOf(holder)),
+    new TextEncoder().encode("{"),
+  );
 
   assertEquals(await releaseKeyClaims(store, () => true, NOW), {
     removed: 0,
@@ -493,48 +540,90 @@ Deno.test("claimWaitKey: the step that made an aged, unregistered claim still ta
 
 Deno.test("waitKeyPrefix: a Windows device name is not a key", () => {
   for (const key of ["con", "nul", "com1", "lpt9"]) {
-    assertThrows(() => waitKeyPrefix(WORKFLOW, key), Error, "wait key");
+    assertThrows(
+      () => waitKeyPrefix(scopedWaitKey({ workflowId: WORKFLOW, key })),
+      Error,
+      "wait key",
+    );
   }
   assertEquals(waitKeyAddressFromKey("wait-keys/wf/nul/1"), undefined);
 });
 
 Deno.test("findKeyHolder: a key with no record, or whose highest record is a release, is free", async () => {
   const store = new InMemorySignalWaitStore();
-  assertEquals(await findKeyHolder(store, WORKFLOW, "verdict"), {
-    kind: "free",
-  });
+  assertEquals(
+    await findKeyHolder(
+      store,
+      scopedWaitKey({ workflowId: WORKFLOW, key: "verdict" }),
+    ),
+    {
+      kind: "free",
+    },
+  );
   const claim = await acquire(store);
   await releaseKeyClaims(store, () => true, NOW);
-  const highest = await store.highestKeyRecord(WORKFLOW, "verdict");
+  const highest = await store.highestKeyRecord(
+    scopedWaitKey({ workflowId: WORKFLOW, key: "verdict" }),
+  );
   assert(highest.kind === "found" && highest.record.kind === "release");
-  assertEquals(await findKeyHolder(store, WORKFLOW, claim.key), {
-    kind: "free",
-  });
+  assertEquals(
+    await findKeyHolder(
+      store,
+      scopedWaitKey({ workflowId: WORKFLOW, key: claim.key }),
+    ),
+    {
+      kind: "free",
+    },
+  );
 });
 
 Deno.test("findKeyHolder: names the claim of the open wait, and only under its own workflow and key", async () => {
   const store = new InMemorySignalWaitStore();
   const claim = await acquire(store);
-  assertEquals(await findKeyHolder(store, WORKFLOW, "verdict"), {
-    kind: "held",
-    claim,
-  });
-  assertEquals(await findKeyHolder(store, "wf-other", "verdict"), {
-    kind: "free",
-  });
-  assertEquals(await findKeyHolder(store, WORKFLOW, "other"), {
-    kind: "free",
-  });
+  assertEquals(
+    await findKeyHolder(
+      store,
+      scopedWaitKey({ workflowId: WORKFLOW, key: "verdict" }),
+    ),
+    {
+      kind: "held",
+      claim,
+    },
+  );
+  assertEquals(
+    await findKeyHolder(
+      store,
+      scopedWaitKey({ workflowId: "wf-other", key: "verdict" }),
+    ),
+    {
+      kind: "free",
+    },
+  );
+  assertEquals(
+    await findKeyHolder(
+      store,
+      scopedWaitKey({ workflowId: WORKFLOW, key: "other" }),
+    ),
+    {
+      kind: "free",
+    },
+  );
 });
 
 Deno.test("findKeyHolder: a holder past its deadline is still named, and nothing is settled", async () => {
   const store = new InMemorySignalWaitStore();
   const claim = await acquire(store);
   // The lookup takes no clock: it cannot settle, whatever the time is.
-  assertEquals(await findKeyHolder(store, WORKFLOW, "verdict"), {
-    kind: "held",
-    claim,
-  });
+  assertEquals(
+    await findKeyHolder(
+      store,
+      scopedWaitKey({ workflowId: WORKFLOW, key: "verdict" }),
+    ),
+    {
+      kind: "held",
+      claim,
+    },
+  );
   assertEquals(store.outcomes.size, 0);
   await claimWaitKey(store, request(), PAST_DEADLINE);
   assertEquals(store.outcomes.has(claim.waitId), true);
@@ -544,31 +633,49 @@ Deno.test("findKeyHolder: a claim whose wait has an outcome is free, also when t
   const store = new InMemorySignalWaitStore();
   const claim = await acquire(store);
   await store.settle(cancelled(claim));
-  assertEquals(await findKeyHolder(store, WORKFLOW, "verdict"), {
-    kind: "free",
-  });
+  assertEquals(
+    await findKeyHolder(
+      store,
+      scopedWaitKey({ workflowId: WORKFLOW, key: "verdict" }),
+    ),
+    {
+      kind: "free",
+    },
+  );
 
   const other = new InMemorySignalWaitStore();
   const second = await acquire(other);
   await other.settle(
     cancelled({ ...second, runId: crypto.randomUUID() }),
   );
-  assertEquals(await findKeyHolder(other, WORKFLOW, "verdict"), {
-    kind: "free",
-  });
+  assertEquals(
+    await findKeyHolder(
+      other,
+      scopedWaitKey({ workflowId: WORKFLOW, key: "verdict" }),
+    ),
+    {
+      kind: "free",
+    },
+  );
 });
 
 Deno.test("findKeyHolder: a highest record that cannot be read leaves the holder unknown", async () => {
   const store = new InMemorySignalWaitStore();
   const claim = await acquire(store);
   store.keyRecords.set(
-    waitKeyRecordKey(claim),
+    waitKeyRecordKey(waitKeyAddressOf(claim)),
     new TextEncoder().encode("{not json"),
   );
-  assertEquals(await findKeyHolder(store, WORKFLOW, "verdict"), {
-    kind: "unreadable",
-    generation: 1,
-  });
+  assertEquals(
+    await findKeyHolder(
+      store,
+      scopedWaitKey({ workflowId: WORKFLOW, key: "verdict" }),
+    ),
+    {
+      kind: "unreadable",
+      generation: 1,
+    },
+  );
 });
 
 Deno.test("findKeyHolder: a claim superseded between the two reads is not named as an open wait", async () => {
@@ -578,8 +685,8 @@ Deno.test("findKeyHolder: a claim superseded between the two reads is not named 
   // next generation, then the outcome goes.
   let reads = 0;
   const racing = {
-    highestKeyRecord: async (workflowId: string, key: string) => {
-      const highest = await store.highestKeyRecord(workflowId, key);
+    highestKeyRecord: async (at: ScopedWaitKey) => {
+      const highest = await store.highestKeyRecord(at);
       if (++reads === 1) {
         await store.settle(cancelled(claim));
         await releaseKeyClaims(store, () => true, NOW);
@@ -589,9 +696,15 @@ Deno.test("findKeyHolder: a claim superseded between the two reads is not named 
     },
     findOutcome: (waitId: string) => store.findOutcome(waitId),
   };
-  assertEquals(await findKeyHolder(racing, WORKFLOW, "verdict"), {
-    kind: "free",
-  });
+  assertEquals(
+    await findKeyHolder(
+      racing,
+      scopedWaitKey({ workflowId: WORKFLOW, key: "verdict" }),
+    ),
+    {
+      kind: "free",
+    },
+  );
   assertEquals(reads, 2);
 });
 
@@ -605,12 +718,18 @@ Deno.test("findKeyHolder: a workflow id or a key no record can be kept under hol
     },
   };
   for (const workflowId of ["", "..", "a/b", "a\\b"]) {
-    assertEquals(await findKeyHolder(never, workflowId, "verdict"), {
-      kind: "free",
-    });
+    assertEquals(
+      await findKeyHolder(never, scopedWaitKey({ workflowId, key: "verdict" })),
+      {
+        kind: "free",
+      },
+    );
   }
   for (const key of ["", "Verdict", "../x", "con"]) {
-    assertEquals(await findKeyHolder(never, WORKFLOW, key), { kind: "free" });
+    assertEquals(
+      await findKeyHolder(never, scopedWaitKey({ workflowId: WORKFLOW, key })),
+      { kind: "free" },
+    );
   }
 });
 
@@ -653,28 +772,46 @@ Deno.test("declaredWaitKeyStep: names the step that declares the key, in any job
 Deno.test("findSettledKeyHolder: names the wait that last held a key only while its settled claim is the highest record", async () => {
   const store = new InMemorySignalWaitStore();
   assertEquals(
-    await findSettledKeyHolder(store, WORKFLOW, "verdict"),
+    await findSettledKeyHolder(
+      store,
+      scopedWaitKey({ workflowId: WORKFLOW, key: "verdict" }),
+    ),
     undefined,
   );
 
   const claim = await acquire(store);
   assertEquals(
-    await findSettledKeyHolder(store, WORKFLOW, claim.key),
+    await findSettledKeyHolder(
+      store,
+      scopedWaitKey({ workflowId: WORKFLOW, key: claim.key }),
+    ),
     undefined,
   );
 
   await store.settle(cancelled(claim));
-  const settled = await findSettledKeyHolder(store, WORKFLOW, claim.key);
+  const settled = await findSettledKeyHolder(
+    store,
+    scopedWaitKey({ workflowId: WORKFLOW, key: claim.key }),
+  );
   assertEquals(settled?.claim.waitId, claim.waitId);
   assertEquals(settled?.outcome.kind, "cancelled");
   // The key is free all the while: this says who held it, not who holds it.
-  assertEquals(await findKeyHolder(store, WORKFLOW, claim.key), {
-    kind: "free",
-  });
+  assertEquals(
+    await findKeyHolder(
+      store,
+      scopedWaitKey({ workflowId: WORKFLOW, key: claim.key }),
+    ),
+    {
+      kind: "free",
+    },
+  );
 
   await releaseKeyClaims(store, () => true, NOW);
   assertEquals(
-    await findSettledKeyHolder(store, WORKFLOW, claim.key),
+    await findSettledKeyHolder(
+      store,
+      scopedWaitKey({ workflowId: WORKFLOW, key: claim.key }),
+    ),
     undefined,
   );
 });
@@ -684,7 +821,10 @@ Deno.test("findSettledKeyHolder: a workflow id or a key no record can be kept un
   for (
     const [workflowId, key] of [["../wf", "verdict"], [WORKFLOW, "Not A Key"]]
   ) {
-    assertEquals(await findSettledKeyHolder(store, workflowId, key), undefined);
+    assertEquals(
+      await findSettledKeyHolder(store, scopedWaitKey({ workflowId, key })),
+      undefined,
+    );
   }
 });
 
@@ -740,12 +880,18 @@ Deno.test("decodeWaitKeyRecord: a claim whose early facts name another generatio
   );
   assert(acquired.kind === "acquired");
   const claim = acquired.claim;
-  assertEquals(decodeWaitKeyRecord(encodeWaitKeyRecord(claim), claim), {
-    kind: "found",
-    record: claim,
-  });
+  assertEquals(
+    decodeWaitKeyRecord(encodeWaitKeyRecord(claim), waitKeyAddressOf(claim)),
+    {
+      kind: "found",
+      record: claim,
+    },
+  );
   const altered = { ...claim, early: { ...claim.early!, generation: 7 } };
-  assertEquals(decodeWaitKeyRecord(encodeWaitKeyRecord(altered), claim), {
-    kind: "unreadable",
-  });
+  assertEquals(
+    decodeWaitKeyRecord(encodeWaitKeyRecord(altered), waitKeyAddressOf(claim)),
+    {
+      kind: "unreadable",
+    },
+  );
 });

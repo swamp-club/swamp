@@ -744,7 +744,7 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
             } --payload '<json>'${this.commandTarget}`,
           ),
         );
-        this.writeSignalByKey(name, waitWorkflow, e.key);
+        this.writeSignalByKey(name, waitWorkflow, e.key, e.scope);
       },
       model_resolved: (e) => {
         const key = this.stepKey(e.jobId, e.stepId);
@@ -1197,7 +1197,12 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
               } --payload '<json>'${this.commandTarget}`,
             ),
           );
-          this.writeSignalByKey("system", e.run.workflowName, e.wait.key);
+          this.writeSignalByKey(
+            "system",
+            e.run.workflowName,
+            e.wait.key,
+            e.wait.scope,
+          );
           writeOutput(
             this.pipe.line(
               "system",
@@ -1290,17 +1295,22 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
     name: string,
     workflowName: string,
     key: string | undefined,
+    scope: string | undefined,
   ): void {
-    // The key and the name can come from a server: anything but a string
+    // The key, the scope and the name can come from a server: anything but a string
     // prints no by-key line rather than failing the stream's rendering.
     if (
-      !this.pipe || typeof key !== "string" || typeof workflowName !== "string"
+      !this.pipe || typeof key !== "string" ||
+      typeof workflowName !== "string" ||
+      (scope !== undefined && typeof scope !== "string")
     ) return;
     writeOutput(
       this.pipe.line(
         name,
         `${yellow("Or by key:")}  ${
-          signalByKeyCommand(workflowName, key)
+          escapeControlCharacters(
+            signalByKeyCommand(workflowName, key, scope),
+          )
         }${this.commandTarget}`,
       ),
     );
@@ -1343,7 +1353,12 @@ class ConsoleWorkflowRunRenderer implements WorkflowRunRenderer {
             } --payload '<json>'${this.commandTarget}`,
           ),
         );
-        this.writeSignalByKey("system", wait.workflowName, wait.key);
+        this.writeSignalByKey(
+          "system",
+          wait.workflowName,
+          wait.key,
+          wait.scope,
+        );
       }
       if (further) {
         writeOutput(
@@ -1481,11 +1496,15 @@ interface RequestedWait {
   waitId: string;
   deadline: string;
   key?: string;
+  scope?: string;
 }
 
 function isWaitKeyHolder(value: unknown): value is WaitKeyHolder {
   if (typeof value !== "object" || value === null) return false;
   const holder = value as Record<string, unknown>;
+  if (holder.scope !== undefined && typeof holder.scope !== "string") {
+    return false;
+  }
   return [
     "workflowId",
     "workflowName",
@@ -1499,11 +1518,15 @@ function isWaitKeyHolder(value: unknown): value is WaitKeyHolder {
 /** every part can come from a server, so each is escaped */
 function describeWaitKeyHolder(holder: WaitKeyHolder): string {
   return dim(
-    `key ${escapeControlCharacters(holder.key)} is held by step ${
-      escapeControlCharacters(holder.stepName)
-    } of workflow ${escapeControlCharacters(holder.workflowName)} run ${
-      escapeControlCharacters(holder.runId)
-    } (wait ${escapeControlCharacters(holder.waitId)})`,
+    `key ${escapeControlCharacters(holder.key)}${
+      holder.scope !== undefined
+        ? ` for scope ${escapeControlCharacters(holder.scope)}`
+        : ""
+    } is held by step ${escapeControlCharacters(holder.stepName)} of workflow ${
+      escapeControlCharacters(holder.workflowName)
+    } run ${escapeControlCharacters(holder.runId)} (wait ${
+      escapeControlCharacters(holder.waitId)
+    })`,
   );
 }
 
@@ -1653,6 +1676,7 @@ class JsonWorkflowRunRenderer implements WorkflowRunRenderer {
           waitId: e.waitId,
           deadline: e.deadline,
           ...(e.key !== undefined ? { key: e.key } : {}),
+          ...(e.scope !== undefined ? { scope: e.scope } : {}),
         });
       },
       model_resolved: () => {},
@@ -1748,6 +1772,7 @@ class JsonWorkflowRunRenderer implements WorkflowRunRenderer {
             waitId: e.wait.id,
             deadline: e.wait.deadline,
             ...(e.wait.key !== undefined ? { key: e.wait.key } : {}),
+            ...(e.wait.scope !== undefined ? { scope: e.wait.scope } : {}),
           }
           : requestedWait
           ? {
@@ -1760,6 +1785,9 @@ class JsonWorkflowRunRenderer implements WorkflowRunRenderer {
             ...(requestedWait.key !== undefined
               ? { key: requestedWait.key }
               : {}),
+            ...(requestedWait.scope !== undefined
+              ? { scope: requestedWait.scope }
+              : {}),
           }
           : undefined;
         const signalWaits = e.run.jobs.flatMap((job) =>
@@ -1771,6 +1799,9 @@ class JsonWorkflowRunRenderer implements WorkflowRunRenderer {
                 waitId: step.wait.id,
                 deadline: step.wait.deadline,
                 ...(step.wait.key !== undefined ? { key: step.wait.key } : {}),
+                ...(step.wait.scope !== undefined
+                  ? { scope: step.wait.scope }
+                  : {}),
               }]
               : []
           )

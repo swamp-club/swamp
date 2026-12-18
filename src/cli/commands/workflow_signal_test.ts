@@ -302,6 +302,60 @@ Deno.test("parseSignalAddress: a wait ID alone, or --workflow with --key, names 
   );
 });
 
+Deno.test("parseSignalAddress: --scope goes with the key form, exactly as typed", () => {
+  assertEquals(
+    parseSignalAddress(undefined, {
+      workflow: "change",
+      key: "approved",
+      scope: " CHG-1 ",
+    }),
+    { workflow: "change", key: "approved", scope: " CHG-1 " },
+  );
+  for (
+    const [waitId, options] of [
+      [WAIT_ID, { scope: "CHG-1" }],
+      [undefined, { scope: "CHG-1" }],
+      [undefined, { workflow: "change", scope: "CHG-1" }],
+    ] as const
+  ) {
+    assertThrows(
+      () => parseSignalAddress(waitId, options),
+      UserError,
+      "--scope goes with --workflow and --key",
+    );
+  }
+  for (const scope of ["", "zq\n"]) {
+    const error = assertThrows(
+      () =>
+        parseSignalAddress(undefined, {
+          workflow: "change",
+          key: "approved",
+          scope,
+        }),
+      UserError,
+      "--scope must be",
+    );
+    assertEquals(error.message.includes("zq"), false);
+  }
+});
+
+Deno.test("remoteSignalPayload: a scope is sent beside the key", () => {
+  assertEquals(
+    remoteSignalPayload(
+      { workflow: "change", key: "approved", scope: "CHG-1" },
+      7,
+    ),
+    {
+      workflow: "change",
+      key: "approved",
+      scope: "CHG-1",
+      payload: 7,
+      acceptsPending: true,
+      acceptsReceipt: true,
+    },
+  );
+});
+
 Deno.test("parseSignalAddress: no address, both forms, or half of the key form is a user error saying what to give", () => {
   const refused: Array<
     [string | undefined, { workflow?: string; key?: string }, string]

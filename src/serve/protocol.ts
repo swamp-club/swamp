@@ -85,6 +85,9 @@ export const SERVE_CAPABILITY_GATE_ATTEMPT = "gate-attempt";
 /** an older serve drops run.gc's workflow and collects every workflow's runs */
 export const SERVE_CAPABILITY_RUN_GC_WORKFLOW = "run-gc-workflow";
 
+/** an older serve drops a signal's scope and delivers it to whichever run holds the key */
+export const SERVE_CAPABILITY_SIGNAL_SCOPE = "signal-scope";
+
 /** the HTTP route for client reads too large for a WebSocket frame */
 export const SERVE_REQUEST_PATH = "/api/v1/request";
 
@@ -815,6 +818,11 @@ export type WorkflowSignalPayload =
   | {
     workflow: string;
     key: string;
+    /**
+     * send only to a server advertising the signal-scope capability; an older
+     * one ignores it and signals whichever run holds the key
+     */
+    scope?: string;
     payload: unknown;
     /**
      * true from a client that reads a pending reply; older clients read data of
@@ -2129,6 +2137,7 @@ export interface WorkflowSignalResponseData {
    */
   duplicate?: true;
   key?: string;
+  scope?: string;
   workflowId?: string;
   workflowName?: string;
   runId?: string;
@@ -2160,6 +2169,7 @@ export interface WorkflowSignalPendingResponseData {
   heldUntil: string;
   duplicate?: true;
   key?: string;
+  scope?: string;
   workflowId?: string;
   workflowName?: string;
   /**

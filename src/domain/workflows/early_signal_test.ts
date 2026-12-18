@@ -32,6 +32,7 @@ import {
 import { Job } from "./job.ts";
 import {
   earlyWaitRef,
+  pendingAddressOf,
   pendingRecordKey,
   type PendingSignal,
   takePendingSignal,
@@ -52,6 +53,7 @@ import {
   waitKeyRecordKey,
   waitRefOfClaim,
 } from "./wait_key_claim.ts";
+import { scopedWaitKey } from "./wait_scope.ts";
 import { Workflow } from "./workflow.ts";
 
 const WORKFLOW = "wf-kitchen";
@@ -295,7 +297,7 @@ Deno.test("holdEarlySignal: a signal past its age limit is superseded at the nex
   assert(second.kind === "pending", `got ${second.kind}`);
   assertEquals([second.record.slot, second.record.number], [1, 2]);
   assertEquals(store.pendingRecords.size, 2);
-  assertEquals(await store.findPendingRecord(first.record), {
+  assertEquals(await store.findPendingRecord(pendingAddressOf(first.record)), {
     kind: "found",
     record: first.record,
   });
@@ -552,7 +554,12 @@ Deno.test("holdEarlySignal: a release over the last claim leaves the signal's sl
 Deno.test("holdEarlySignal: a key whose highest record cannot be read holds nothing", async () => {
   const store = new InMemorySignalWaitStore();
   store.keyRecords.set(
-    waitKeyRecordKey({ workflowId: WORKFLOW, key: KEY, generation: 1 }),
+    waitKeyRecordKey({
+      scopeHash: undefined,
+      workflowId: WORKFLOW,
+      key: KEY,
+      generation: 1,
+    }),
     new TextEncoder().encode("{"),
   );
   assertEquals(await holdEarlySignal(store, signal(), NOW), {
@@ -565,7 +572,7 @@ Deno.test("findSignalByIdempotencyKey: finds the held signal while it is within 
   const store = new InMemorySignalWaitStore();
   const at = { workflowId: WORKFLOW, key: KEY };
   assertEquals(
-    await findSignalByIdempotencyKey(store, at, {
+    await findSignalByIdempotencyKey(store, scopedWaitKey(at), {
       idempotencyKey: "order-1",
       submittedBy: "camera",
     }, NOW),
@@ -579,21 +586,21 @@ Deno.test("findSignalByIdempotencyKey: finds the held signal while it is within 
   assert(held.kind === "pending");
   assertEquals(held.record.idempotencyKey, "order-1");
   assertEquals(
-    await findSignalByIdempotencyKey(store, at, {
+    await findSignalByIdempotencyKey(store, scopedWaitKey(at), {
       idempotencyKey: "order-1",
       submittedBy: "camera",
     }, WITHIN),
     { kind: "pending", record: held.record },
   );
   assertEquals(
-    await findSignalByIdempotencyKey(store, at, {
+    await findSignalByIdempotencyKey(store, scopedWaitKey(at), {
       idempotencyKey: "order-2",
       submittedBy: "camera",
     }, WITHIN),
     undefined,
   );
   assertEquals(
-    await findSignalByIdempotencyKey(store, at, {
+    await findSignalByIdempotencyKey(store, scopedWaitKey(at), {
       idempotencyKey: "order-1",
       submittedBy: "camera",
     }, AFTER_LIMIT),
@@ -617,7 +624,7 @@ Deno.test("findSignalByIdempotencyKey: finds the signal a wait took under the ke
   );
   assert(taken.kind === "found" && taken.record.kind === "accepted");
 
-  const found = await findSignalByIdempotencyKey(store, at, {
+  const found = await findSignalByIdempotencyKey(store, scopedWaitKey(at), {
     idempotencyKey: "order-1",
     submittedBy: "camera",
   }, WITHIN);
@@ -626,7 +633,7 @@ Deno.test("findSignalByIdempotencyKey: finds the signal a wait took under the ke
   assertEquals(found.outcome.receipt.id, held.record.receiptId);
 
   const second = await claim(store, new Date(NOW.getTime() + 60_000));
-  const below = await findSignalByIdempotencyKey(store, at, {
+  const below = await findSignalByIdempotencyKey(store, scopedWaitKey(at), {
     idempotencyKey: "order-1",
     submittedBy: "camera",
   }, WITHIN);
@@ -641,7 +648,7 @@ Deno.test("findSignalByIdempotencyKey: finds the signal a wait took under the ke
   );
   await claim(store, new Date(NOW.getTime() + 120_000));
   assertEquals(
-    await findSignalByIdempotencyKey(store, at, {
+    await findSignalByIdempotencyKey(store, scopedWaitKey(at), {
       idempotencyKey: "order-1",
       submittedBy: "camera",
     }, WITHIN),
@@ -661,7 +668,7 @@ Deno.test("findSignalByIdempotencyKey: a key names a signal of its sender only",
   assertEquals(
     await findSignalByIdempotencyKey(
       store,
-      at,
+      scopedWaitKey(at),
       { idempotencyKey: "order-1", submittedBy: "doorbell" },
       WITHIN,
     ),
@@ -675,7 +682,7 @@ Deno.test("findSignalByIdempotencyKey: a key names a signal of its sender only",
   assertEquals(
     await findSignalByIdempotencyKey(
       store,
-      at,
+      scopedWaitKey(at),
       { idempotencyKey: "order-1", submittedBy: "doorbell" },
       WITHIN,
     ),
@@ -812,13 +819,18 @@ Deno.test("listHeldPendingSignals: a key or a slot head that cannot be read is l
   const broken = await holdEarlySignal(store, signal({ key: "broken" }), NOW);
   assert(broken.kind === "pending");
   store.pendingRecords.set(
-    pendingRecordKey(broken.record),
+    pendingRecordKey(pendingAddressOf(broken.record)),
     new TextEncoder().encode("{"),
   );
   const keyless = await holdEarlySignal(store, signal({ key: "keyless" }), NOW);
   assert(keyless.kind === "pending");
   store.keyRecords.set(
-    waitKeyRecordKey({ workflowId: WORKFLOW, key: "keyless", generation: 1 }),
+    waitKeyRecordKey({
+      scopeHash: undefined,
+      workflowId: WORKFLOW,
+      key: "keyless",
+      generation: 1,
+    }),
     new TextEncoder().encode("{"),
   );
   assertEquals(
@@ -848,7 +860,13 @@ Deno.test("listHeldPendingSignals: a signal stored below a release is listed, as
   // Once the slot above it cannot be read, a second signal is refused as
   // unreadable rather than already_pending, and the listing agrees.
   store.pendingRecords.set(
-    pendingRecordKey({ workflowId: WORKFLOW, key: KEY, slot: 3, number: 1 }),
+    pendingRecordKey({
+      scopeHash: undefined,
+      workflowId: WORKFLOW,
+      key: KEY,
+      slot: 3,
+      number: 1,
+    }),
     new TextEncoder().encode("{"),
   );
   assertEquals(await listHeldPendingSignals(store, WITHIN), []);

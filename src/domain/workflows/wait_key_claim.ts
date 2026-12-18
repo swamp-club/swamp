@@ -41,6 +41,14 @@ import type {
 } from "./signal_wait_records.ts";
 import { cancelledOutcome, timedOutOutcome } from "./signal_wait_records.ts";
 import type { Workflow } from "./workflow.ts";
+import {
+  isWaitScope,
+  parseScopedWaitKeyPath,
+  sameScopedWaitKey,
+  type ScopedWaitKey,
+  scopedWaitKey,
+  scopedWaitKeyPath,
+} from "./wait_scope.ts";
 
 export const WAIT_KEY_RECORD_PREFIX = "wait-keys/";
 
@@ -70,6 +78,7 @@ const address = {
     "must be a single path segment",
   ),
   key: z.string().refine(isWaitKey),
+  scope: z.string().refine(isWaitScope).optional(),
   generation: z.number().int().min(1),
   recordedAt: z.string().datetime(),
 };
@@ -102,10 +111,11 @@ export const WaitKeyRecordSchema = z.discriminatedUnion("kind", [
 
 export type WaitKeyRecord = z.infer<typeof WaitKeyRecordSchema>;
 
-export type WaitKeyAddress = Pick<
-  WaitKeyRecord,
-  "workflowId" | "key" | "generation"
->;
+export type WaitKeyAddress = ScopedWaitKey & { readonly generation: number };
+
+export function waitKeyAddressOf(record: WaitKeyRecord): WaitKeyAddress {
+  return { ...scopedWaitKey(record), generation: record.generation };
+}
 
 export function waitKeyWorkflowPrefix(workflowId: string): string {
   if (!isSinglePathSegment(workflowId)) {
@@ -116,33 +126,41 @@ export function waitKeyWorkflowPrefix(workflowId: string): string {
   return `${WAIT_KEY_RECORD_PREFIX}${workflowId}/`;
 }
 
-export function waitKeyPrefix(workflowId: string, key: string): string {
-  if (!isWaitKey(key)) {
-    throw new Error(`A wait key must be ${WAIT_KEY_FORM}, got ${key}.`);
+export function waitKeyPrefix(at: ScopedWaitKey): string {
+  if (!isSinglePathSegment(at.workflowId)) {
+    throw new Error(
+      `Not a workflow id a wait key can be kept under: ${at.workflowId}`,
+    );
   }
-  return `${waitKeyWorkflowPrefix(workflowId)}${key}/`;
+  if (!isWaitKey(at.key)) {
+    throw new Error(`A wait key must be ${WAIT_KEY_FORM}, got ${at.key}.`);
+  }
+  return `${WAIT_KEY_RECORD_PREFIX}${scopedWaitKeyPath(at)}`;
 }
 
 export function waitKeyRecordKey(at: WaitKeyAddress): string {
   if (!Number.isInteger(at.generation) || at.generation < 1) {
     throw new Error(`Not a wait key generation: ${at.generation}`);
   }
-  return `${waitKeyPrefix(at.workflowId, at.key)}${at.generation}`;
+  return `${waitKeyPrefix(at)}${at.generation}`;
 }
 
 export function waitKeyAddressFromKey(
   storeKey: string,
 ): WaitKeyAddress | undefined {
   if (!storeKey.startsWith(WAIT_KEY_RECORD_PREFIX)) return undefined;
-  const parts = storeKey.slice(WAIT_KEY_RECORD_PREFIX.length).split("/");
-  if (parts.length !== 3) return undefined;
-  const [workflowId, key] = parts;
+  const parsed = parseScopedWaitKeyPath(
+    storeKey.slice(WAIT_KEY_RECORD_PREFIX.length),
+    1,
+  );
+  if (!parsed) return undefined;
+  const { at } = parsed;
   const generation = generationFromKey(storeKey);
   if (
-    generation === undefined || !isSinglePathSegment(workflowId) ||
-    !isWaitKey(key)
+    generation === undefined || !isSinglePathSegment(at.workflowId) ||
+    !isWaitKey(at.key)
   ) return undefined;
-  return { workflowId, key, generation };
+  return { ...at, generation };
 }
 
 export function encodeWaitKeyRecord(record: WaitKeyRecord): Uint8Array {
@@ -175,8 +193,7 @@ export function decodeWaitKeyRecord(
     record.kind === "claim" && record.early !== undefined &&
     record.early.generation !== record.generation
   ) return { kind: "unreadable" };
-  return record.workflowId === expected.workflowId &&
-      record.key === expected.key &&
+  return sameScopedWaitKey(scopedWaitKey(record), expected) &&
       record.generation === expected.generation
     ? { kind: "found", record }
     : { kind: "unreadable" };
@@ -189,6 +206,7 @@ export function waitRefOfClaim(claim: WaitKeyClaim): WaitRef {
     runId: claim.runId,
     deadline: claim.deadline,
     key: claim.key,
+    ...(claim.scope !== undefined ? { scope: claim.scope } : {}),
     ...(claim.early !== undefined ? { early: claim.early } : {}),
   };
 }
@@ -216,12 +234,16 @@ export function decideKeyHolder(
 export function declaredWaitKeyStep(
   workflow: Workflow,
   key: string,
-): { jobName: string; stepName: string } | undefined {
+): { jobName: string; stepName: string; scope?: string } | undefined {
   for (const job of workflow.jobs) {
     for (const step of job.steps) {
       const task = step.task?.data;
       if (task?.type === "wait_for_signal" && task.key === key) {
-        return { jobName: job.name, stepName: step.name };
+        return {
+          jobName: job.name,
+          stepName: step.name,
+          ...(task.scope !== undefined ? { scope: task.scope } : {}),
+        };
       }
     }
   }
@@ -247,6 +269,7 @@ export async function claimsReadingSlot(
         : await store.findKeyRecord({
           workflowId: at.workflowId,
           key: at.key,
+          scopeHash: at.scopeHash,
           generation,
         });
     if (stored.kind === "unreadable") unreadable = true;
@@ -265,7 +288,7 @@ export type HighestKeyRecord =
 
 export interface WaitKeyRecords
   extends Pick<PendingSignalRecords, "highestPendingRecord"> {
-  highestKeyRecord(workflowId: string, key: string): Promise<HighestKeyRecord>;
+  highestKeyRecord(at: ScopedWaitKey): Promise<HighestKeyRecord>;
 
   /**
    * learn whether you won by comparing the returned record with your own, never
@@ -278,6 +301,9 @@ export interface WaitKeyRecords
   findKeyRecord(at: WaitKeyAddress): Promise<StoredWaitRecord<WaitKeyRecord>>;
 
   listKeyRecords(): Promise<WaitKeyRecord[]>;
+
+  /** read from names alone: the scope hashes of one key with a key record */
+  listKeyScopes(workflowId: string, key: string): Promise<Set<string>>;
 
   removeKeyRecord(at: WaitKeyAddress): Promise<void>;
 
@@ -295,6 +321,7 @@ export interface WaitKeyRecords
 export interface WaitKeyRequest {
   workflowId: string;
   key: string;
+  scope?: string;
   waitId: string;
   runId: string;
   jobName: string;
@@ -350,7 +377,8 @@ async function outcomeOfClaim(
     const registration = await store.findRegistration(claim.waitId);
     const early = registration.kind === "found" &&
         registration.record.workflowId === claim.workflowId &&
-        registration.record.key === claim.key
+        registration.record.key === claim.key &&
+        registration.record.scope === claim.scope
       ? earlyWaitRef({
         ...ref,
         schema: registration.record.schema,
@@ -396,11 +424,9 @@ export async function claimWaitKey(
   request: WaitKeyRequest,
   now: Date,
 ): Promise<WaitKeyAcquisition> {
+  const at = scopedWaitKey(request);
   for (let attempt = 0; attempt < WAIT_KEY_CLAIM_ATTEMPTS; attempt++) {
-    const highest = await store.highestKeyRecord(
-      request.workflowId,
-      request.key,
-    );
+    const highest = await store.highestKeyRecord(at);
     if (highest.kind === "unreadable") return highest;
     const record = highest.kind === "found" ? highest.record : undefined;
     const holding = decideKeyHolder(
@@ -412,10 +438,7 @@ export async function claimWaitKey(
     if (holding.held) {
       // a claim whose outcome is gone with its run was superseded first, so a
       // holder still the highest record is an open wait
-      const still = await store.highestKeyRecord(
-        request.workflowId,
-        request.key,
-      );
+      const still = await store.highestKeyRecord(at);
       if (
         still.kind !== "found" ||
         still.record.generation !== holding.claim.generation
@@ -432,6 +455,7 @@ export async function claimWaitKey(
       kind: "claim",
       workflowId: request.workflowId,
       key: request.key,
+      ...(request.scope !== undefined ? { scope: request.scope } : {}),
       generation: (record?.generation ?? 0) + 1,
       recordedAt: now.toISOString(),
       waitId: request.waitId,
@@ -471,13 +495,12 @@ export type KeyHolderLookup =
  */
 export async function findKeyHolder(
   store: Pick<WaitKeyRecords, "highestKeyRecord" | "findOutcome">,
-  workflowId: string,
-  key: string,
+  at: ScopedWaitKey,
 ): Promise<KeyHolderLookup> {
-  if (!isSinglePathSegment(workflowId) || !isWaitKey(key)) {
+  if (!isSinglePathSegment(at.workflowId) || !isWaitKey(at.key)) {
     return { kind: "free" };
   }
-  let highest = await store.highestKeyRecord(workflowId, key);
+  let highest = await store.highestKeyRecord(at);
   for (let attempt = 0; attempt < WAIT_KEY_CLAIM_ATTEMPTS; attempt++) {
     if (highest.kind === "unreadable") return highest;
     const record = highest.kind === "found" ? highest.record : undefined;
@@ -493,7 +516,7 @@ export async function findKeyHolder(
     if (!holding.held) return { kind: "free" };
     // a claim whose outcome is gone with its run was superseded first, so a
     // holder still the highest record is an open wait
-    const still = await store.highestKeyRecord(workflowId, key);
+    const still = await store.highestKeyRecord(at);
     if (
       still.kind === "found" &&
       still.record.generation === holding.claim.generation
@@ -511,11 +534,12 @@ export async function findKeyHolder(
  */
 export async function findSettledKeyHolder(
   store: Pick<WaitKeyRecords, "highestKeyRecord" | "findOutcome">,
-  workflowId: string,
-  key: string,
+  at: ScopedWaitKey,
 ): Promise<{ claim: WaitKeyClaim; outcome: WaitOutcome } | undefined> {
-  if (!isSinglePathSegment(workflowId) || !isWaitKey(key)) return undefined;
-  const highest = await store.highestKeyRecord(workflowId, key);
+  if (!isSinglePathSegment(at.workflowId) || !isWaitKey(at.key)) {
+    return undefined;
+  }
+  const highest = await store.highestKeyRecord(at);
   if (highest.kind !== "found" || highest.record.kind !== "claim") {
     return undefined;
   }
@@ -557,7 +581,7 @@ export async function releaseKeyClaims(
   const orphanedSlots = new Set<string>();
   const byKey = new Map<string, WaitKeyRecord[]>();
   for (const record of await store.listKeyRecords()) {
-    const id = `${record.workflowId}/${record.key}`;
+    const id = scopedWaitKeyPath(scopedWaitKey(record));
     byKey.set(id, [...(byKey.get(id) ?? []), record]);
   }
   for (const records of byKey.values()) {
@@ -568,8 +592,9 @@ export async function releaseKeyClaims(
       }
     }
     if (selected.length === 0) continue;
-    const { workflowId, key } = records[0];
-    const highest = await store.highestKeyRecord(workflowId, key);
+    const { workflowId, key, scope } = records[0];
+    const at = scopedWaitKey(records[0]);
+    const highest = await store.highestKeyRecord(at);
     if (highest.kind !== "found") continue;
     let floor = highest.record.generation;
     if (
@@ -580,6 +605,7 @@ export async function releaseKeyClaims(
         kind: "release",
         workflowId,
         key,
+        ...(scope !== undefined ? { scope } : {}),
         generation: floor + 1,
         recordedAt: now.toISOString(),
       };
@@ -595,18 +621,18 @@ export async function releaseKeyClaims(
     }
     for (const record of selected) {
       if (record.generation >= floor) continue;
-      await store.removeKeyRecord(record);
+      await store.removeKeyRecord(waitKeyAddressOf(record));
       result.removed++;
       if (record.kind !== "claim") continue;
-      orphanedSlots.add(`${workflowId}/${key}/${record.generation}`);
+      orphanedSlots.add(`${scopedWaitKeyPath(at)}${record.generation}`);
       if (record.early?.overRelease) {
-        orphanedSlots.add(`${workflowId}/${key}/${record.generation - 1}`);
+        orphanedSlots.add(`${scopedWaitKeyPath(at)}${record.generation - 1}`);
       }
     }
   }
   if (orphanedSlots.size > 0) {
     for (const at of await store.listPendingAddresses()) {
-      if (orphanedSlots.has(`${at.workflowId}/${at.key}/${at.slot}`)) {
+      if (orphanedSlots.has(`${scopedWaitKeyPath(at)}${at.slot}`)) {
         await store.removePendingRecord(at);
       }
     }

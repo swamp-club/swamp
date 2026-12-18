@@ -35,6 +35,7 @@ import {
   type HighestKeyRecord,
   type WaitKeyAddress,
   waitKeyAddressFromKey,
+  waitKeyAddressOf,
   waitKeyPrefix,
   type WaitKeyRecord,
   waitKeyRecordKey,
@@ -46,6 +47,8 @@ import {
   type HighestPendingRecord,
   type PendingAddress,
   pendingAddressFromKey,
+  pendingAddressOf,
+  pendingKeyPrefix,
   type PendingRecord,
   pendingRecordKey,
   type PendingSignalTakenListener,
@@ -53,6 +56,7 @@ import {
   pendingSlotPrefix,
   pendingWorkflowPrefix,
 } from "./pending_signal.ts";
+import { type ScopedWaitKey, scopedWaitKey } from "./wait_scope.ts";
 
 export class InMemorySignalWaitStore implements SignalWaitStore {
   readonly registrations = new Map<string, Uint8Array>();
@@ -120,21 +124,26 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
     return Promise.resolve();
   }
 
-  highestKeyRecord(
-    workflowId: string,
-    key: string,
-  ): Promise<HighestKeyRecord> {
-    const prefix = waitKeyPrefix(workflowId, key);
+  highestKeyRecord(at: ScopedWaitKey): Promise<HighestKeyRecord> {
+    const prefix = waitKeyPrefix(at);
     let generation = 0;
     for (const storeKey of this.keyRecords.keys()) {
       if (!storeKey.startsWith(prefix)) continue;
-      const at = waitKeyAddressFromKey(storeKey);
-      if (at !== undefined && at.generation > generation) {
-        generation = at.generation;
+      const found = waitKeyAddressFromKey(storeKey);
+      if (
+        found !== undefined && found.scopeHash === at.scopeHash &&
+        found.generation > generation
+      ) {
+        generation = found.generation;
       }
     }
     if (generation === 0) return Promise.resolve({ kind: "none" });
-    const stored = this.#findKeyRecord({ workflowId, key, generation });
+    const stored = this.#findKeyRecord({
+      workflowId: at.workflowId,
+      key: at.key,
+      scopeHash: at.scopeHash,
+      generation,
+    });
     return Promise.resolve(
       stored.kind === "found" ? stored : { kind: "unreadable", generation },
     );
@@ -143,11 +152,12 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
   createKeyRecord(
     record: WaitKeyRecord,
   ): Promise<StoredWaitRecord<WaitKeyRecord>> {
-    const storeKey = waitKeyRecordKey(record);
+    const at = waitKeyAddressOf(record);
+    const storeKey = waitKeyRecordKey(at);
     if (!this.keyRecords.has(storeKey)) {
       this.keyRecords.set(storeKey, encodeWaitKeyRecord(record));
     }
-    return Promise.resolve(this.#findKeyRecord(record));
+    return Promise.resolve(this.#findKeyRecord(at));
   }
 
   findKeyRecord(at: WaitKeyAddress): Promise<StoredWaitRecord<WaitKeyRecord>> {
@@ -163,6 +173,17 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
       if (stored.kind === "found") found.push(stored.record);
     }
     return Promise.resolve(found);
+  }
+
+  listKeyScopes(workflowId: string, key: string): Promise<Set<string>> {
+    const prefix = waitKeyPrefix(scopedWaitKey({ workflowId, key }));
+    const scopes = new Set<string>();
+    for (const storeKey of this.keyRecords.keys()) {
+      if (!storeKey.startsWith(prefix)) continue;
+      const hash = waitKeyAddressFromKey(storeKey)?.scopeHash;
+      if (hash !== undefined) scopes.add(hash);
+    }
+    return Promise.resolve(scopes);
   }
 
   removeKeyRecord(at: WaitKeyAddress): Promise<void> {
@@ -184,7 +205,10 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
     for (const storeKey of this.pendingRecords.keys()) {
       if (!storeKey.startsWith(prefix)) continue;
       const found = pendingAddressFromKey(storeKey);
-      if (found !== undefined && found.number > number) number = found.number;
+      if (
+        found !== undefined && found.scopeHash === at.scopeHash &&
+        found.number > number
+      ) number = found.number;
     }
     if (number === 0) return Promise.resolve({ kind: "none" });
     const stored = this.#findPendingRecord({ ...at, number });
@@ -196,11 +220,12 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
   createPendingRecord(
     record: PendingRecord,
   ): Promise<StoredWaitRecord<PendingRecord>> {
-    const storeKey = pendingRecordKey(record);
+    const at = pendingAddressOf(record);
+    const storeKey = pendingRecordKey(at);
     if (!this.pendingRecords.has(storeKey)) {
       this.pendingRecords.set(storeKey, encodePendingRecord(record));
     }
-    return Promise.resolve(this.#findPendingRecord(record));
+    return Promise.resolve(this.#findPendingRecord(at));
   }
 
   findPendingRecord(
@@ -216,6 +241,17 @@ export class InMemorySignalWaitStore implements SignalWaitStore {
       if (at !== undefined) found.push(at);
     }
     return Promise.resolve(found);
+  }
+
+  listPendingScopes(workflowId: string, key: string): Promise<Set<string>> {
+    const prefix = pendingKeyPrefix(scopedWaitKey({ workflowId, key }));
+    const scopes = new Set<string>();
+    for (const storeKey of this.pendingRecords.keys()) {
+      if (!storeKey.startsWith(prefix)) continue;
+      const hash = pendingAddressFromKey(storeKey)?.scopeHash;
+      if (hash !== undefined) scopes.add(hash);
+    }
+    return Promise.resolve(scopes);
   }
 
   removePendingRecord(at: PendingAddress): Promise<void> {

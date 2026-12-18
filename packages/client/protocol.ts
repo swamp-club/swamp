@@ -1382,7 +1382,7 @@ export interface SuspendedGate {
   /** the run waits on a suspended child run; jobId and stepId are the nested step */
   nested?: { workflowName: string; runId: string };
   /** the run waits for a signal at jobId and stepId */
-  wait?: { id: string; deadline: string; key?: string };
+  wait?: { id: string; deadline: string; key?: string; scope?: string };
   /** open signal waits held by nested runs, each at the run that has to act */
   nestedSignalWaits?: NestedSignalWaitData[];
 }
@@ -1396,6 +1396,7 @@ export interface NestedSignalWaitData {
   waitId: string;
   deadline: string;
   key?: string;
+  scope?: string;
 }
 
 export interface WorkflowRunJobInfo {
@@ -2224,6 +2225,8 @@ export interface SignalWaitView {
   id: string;
   deadline: string;
   key?: string;
+  /** The one item the wait is for, when its step sets a scope. */
+  scope?: string;
   receipt?: {
     id: string;
     waitId: string;

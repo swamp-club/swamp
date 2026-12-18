@@ -57,6 +57,7 @@ import {
   SERVE_CAPABILITY_RUN_GC_WORKFLOW,
   SERVE_CAPABILITY_SCHEDULE_CATCH_UP,
   SERVE_CAPABILITY_SCHEDULE_TIMEZONE,
+  SERVE_CAPABILITY_SIGNAL_SCOPE,
   type ServerRequest,
 } from "./protocol.ts";
 import {
@@ -91,6 +92,10 @@ import {
 import { SCHEDULE_PAUSE_REASON_MAX_LENGTH } from "../domain/workflows/schedule_pause.ts";
 import { ScheduleCatchUpSchema } from "../domain/workflows/schedule_catch_up.ts";
 import { ScheduleTimeZoneSchema } from "../domain/workflows/schedule_time_zone.ts";
+import {
+  isWaitScope,
+  WAIT_SCOPE_FORM,
+} from "../domain/workflows/wait_scope.ts";
 import { normalizeWaitId } from "../domain/workflows/signal_wait_records.ts";
 import { withSyncGate } from "./sync_gate.ts";
 import { AuditQueryService } from "../domain/serve_audit/audit_query_service.ts";
@@ -1100,6 +1105,7 @@ const WorkflowSignalRequestSchema = z.object({
       waitId: z.never().optional(),
       workflow: z.string().min(1).max(SIGNAL_WORKFLOW_MAX_LENGTH),
       key: z.string().min(1).max(SIGNAL_KEY_MAX_LENGTH),
+      scope: z.string().refine(isWaitScope).optional(),
       payload: z.unknown(),
       acceptsPending: z.boolean().optional(),
       acceptsReceipt: z.boolean().optional(),
@@ -1118,6 +1124,11 @@ const WorkflowSignalRequestSchema = z.object({
             !(typeof issue.input.idempotencyKey === "string" &&
               isIdempotencyKey(issue.input.idempotencyKey))
         ? `must carry an "idempotencyKey" that is ${IDEMPOTENCY_KEY_FORM}, or none`
+        : typeof issue.input === "object" && issue.input !== null &&
+            "scope" in issue.input &&
+            !(typeof issue.input.scope === "string" &&
+              isWaitScope(issue.input.scope))
+        ? `must carry a "scope" that is ${WAIT_SCOPE_FORM}, or none`
         : `must name the wait with a "waitId" that is a UUID, or with a "workflow" of at most ${SIGNAL_WORKFLOW_MAX_LENGTH} characters and a "key" of at most ${SIGNAL_KEY_MAX_LENGTH}`,
   }),
 });
@@ -2632,6 +2643,7 @@ export function handleMessage(
                 SERVE_CAPABILITY_DATA_INPUTS,
                 SERVE_CAPABILITY_DATA_ARGUMENTS,
                 SERVE_CAPABILITY_RUN_GC_WORKFLOW,
+                SERVE_CAPABILITY_SIGNAL_SCOPE,
               ],
             },
           }),

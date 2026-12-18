@@ -94,6 +94,7 @@ import {
   type WaitRegistration,
 } from "./signal_wait_records.ts";
 import { earlyWaitRef, takePendingSignal } from "./pending_signal.ts";
+import { scopeOfInputs } from "./wait_scope.ts";
 import {
   SIGNAL_WAITS_NOT_CONFIGURED,
   type SignalWaitStore,
@@ -131,6 +132,7 @@ import {
   schemaExpressions,
   SignalWait,
   WAIT_KEY_HELD_STEP_ERROR,
+  WAIT_SCOPE_INVALID_STEP_ERROR,
   WAIT_TIMEOUT_STEP_ERROR,
   WAIT_UNREADABLE_STEP_ERROR,
 } from "./signal_wait.ts";
@@ -1407,12 +1409,16 @@ async function waitKeyHolderOf(
     const registration = stored.record;
     if (
       registration.workflowId !== claim.workflowId ||
-      registration.key !== claim.key || registration.runId !== claim.runId
+      registration.key !== claim.key ||
+      registration.scope !== claim.scope || registration.runId !== claim.runId
     ) return undefined;
     return {
       workflowId: registration.workflowId,
       workflowName: registration.workflowName,
       key: registration.key,
+      ...(registration.scope !== undefined
+        ? { scope: registration.scope }
+        : {}),
       runId: registration.runId,
       stepName: registration.stepName,
       waitId: registration.waitId,
@@ -1479,6 +1485,9 @@ function suspendedEventFor(
             deadline: signalWait.wait.deadline.toISOString(),
             ...(signalWait.wait.key !== undefined
               ? { key: signalWait.wait.key }
+              : {}),
+            ...(signalWait.wait.scope !== undefined
+              ? { scope: signalWait.wait.scope }
               : {}),
           },
         }
@@ -7460,6 +7469,42 @@ export class WorkflowExecutionService {
           };
           return;
         }
+        let scope: string | undefined;
+        if (!earlier && task.scope !== undefined) {
+          const read = scopeOfInputs(stepExprContext?.inputs, task.scope);
+          // a scope is stored and shown in plaintext, so it is no secret
+          const refusal = !read.ok
+            ? read.reason
+            : run.mask(read.scope) !== read.scope
+            ? `input ${task.scope} holds a secret`
+            : undefined;
+          if (read.ok && refusal === undefined) {
+            scope = read.scope;
+          } else {
+            getSwampLogger(["workflow", "run"]).warn(
+              "Step {stepName} of run {runId} did not open its wait: {reason}. The step failed with {error}.",
+              {
+                stepName,
+                runId: run.id,
+                reason: refusal,
+                error: WAIT_SCOPE_INVALID_STEP_ERROR,
+              },
+            );
+            stepRun.fail(WAIT_SCOPE_INVALID_STEP_ERROR);
+            if (step.allowFailure) stepRun.markAllowedFailure();
+            yield {
+              kind: "step_failed",
+              jobId: job.name,
+              stepId: stepName,
+              runId: run.id,
+              error: WAIT_SCOPE_INVALID_STEP_ERROR,
+              allowedFailure: step.allowFailure || undefined,
+              forEachTemplate,
+              forEachIndex,
+            };
+            return;
+          }
+        }
         let wait = earlier
           ? SignalWait.fromData({
             kind: "signal",
@@ -7467,6 +7512,7 @@ export class WorkflowExecutionService {
             schema: earlier.schema,
             deadline: earlier.deadline,
             ...(earlier.key !== undefined ? { key: earlier.key } : {}),
+            ...(earlier.scope !== undefined ? { scope: earlier.scope } : {}),
             ...(earlier.early !== undefined ? { early: earlier.early } : {}),
           })
           : SignalWait.open(
@@ -7475,6 +7521,7 @@ export class WorkflowExecutionService {
             openedAt,
             maxTimeout,
             task.key,
+            scope,
           );
         // A keyed wait claims its key before registering, so a step finding the
         // key held opens nothing; an unopened wait's claim is settled as
@@ -7499,6 +7546,7 @@ export class WorkflowExecutionService {
             acquisition = await claimWaitKey(waits, {
               workflowId: run.workflowId,
               key: task.key,
+              ...(scope !== undefined ? { scope } : {}),
               waitId: wait.id,
               runId: run.id,
               jobName: job.name,
@@ -7527,6 +7575,7 @@ export class WorkflowExecutionService {
               schema: task.schema,
               deadline: acquisition.claim.deadline,
               key: task.key,
+              ...(scope !== undefined ? { scope } : {}),
               ...(acquisition.claim.early !== undefined
                 ? { early: acquisition.claim.early }
                 : {}),
@@ -7650,6 +7699,7 @@ export class WorkflowExecutionService {
           waitId: wait.id,
           deadline: wait.deadline.toISOString(),
           ...(wait.key !== undefined ? { key: wait.key } : {}),
+          ...(wait.scope !== undefined ? { scope: wait.scope } : {}),
         };
         run.suspend(stepExprContext?.inputs);
         return;
@@ -8221,6 +8271,7 @@ export class WorkflowExecutionService {
             waitId: action.waitId,
             deadline: action.deadline,
             ...(action.key !== undefined ? { key: action.key } : {}),
+            ...(action.scope !== undefined ? { scope: action.scope } : {}),
           }]
           : []
       );

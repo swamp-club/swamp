@@ -29,6 +29,10 @@ import {
   isIdempotencyKey,
   SignalChainSchema,
 } from "../domain/workflows/signal_wait.ts";
+import {
+  isWaitScope,
+  WAIT_SCOPE_FORM,
+} from "../domain/workflows/wait_scope.ts";
 import type { AccessCaller, ConnectionContext } from "./handlers/shared.ts";
 import {
   deliverAnswerAndContinue,
@@ -78,10 +82,10 @@ function requestRefusal(
       }" is not a service principal`,
     );
   }
-  if (request.scope !== undefined) {
+  if (request.scope !== undefined && !isWaitScope(request.scope)) {
     return refused(
-      "unsupported",
-      "Signal refused: this server does not deliver a scoped signal",
+      "invalid_request",
+      `Signal refused: the scope must be ${WAIT_SCOPE_FORM}`,
     );
   }
   if (!isIdempotencyKey(request.idempotencyKey)) {
@@ -124,6 +128,7 @@ export function createSignalSender(ctx: ConnectionContext): SignalSender {
           requestId,
           workflow: request.workflow,
           key: request.key,
+          ...(request.scope !== undefined ? { scope: request.scope } : {}),
           payload: request.payload,
           holdEarly: true,
           acceptsReceipt: true,

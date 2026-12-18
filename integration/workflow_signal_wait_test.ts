@@ -40,13 +40,17 @@ import { createWorkflowId } from "../src/domain/workflows/workflow_id.ts";
 import { WorkflowRun } from "../src/domain/workflows/workflow_run.ts";
 import {
   WAIT_KEY_HELD_STEP_ERROR,
+  WAIT_SCOPE_INVALID_STEP_ERROR,
   WAIT_TIMEOUT_STEP_ERROR,
   WAIT_UNREADABLE_STEP_ERROR,
 } from "../src/domain/workflows/signal_wait.ts";
+import { RunSensitiveValues } from "../src/domain/secrets/run_sensitive_values.ts";
 import {
   claimWaitKey,
   encodeWaitKeyRecord,
+  releaseKeyClaims,
   WAIT_KEY_UNREGISTERED_GRACE_MS,
+  waitKeyAddressOf,
   waitKeyRecordKey,
   type WaitKeyRecords,
   type WaitKeyRequest,
@@ -89,6 +93,7 @@ import {
 } from "../src/libswamp/workflows/reject.ts";
 import {
   createWorkflowSignalDeps,
+  signalRefusalKind,
   workflowSignal,
   type WorkflowSignalData,
   type WorkflowSignalEvent,
@@ -101,6 +106,7 @@ import {
 import { supersedeSuspendedRuns } from "../src/libswamp/workflows/supersede.ts";
 import type { InputsSchema } from "../src/domain/definitions/definition.ts";
 import type { PendingSignal } from "../src/domain/workflows/pending_signal.ts";
+import { scopedWaitKey } from "../src/domain/workflows/wait_scope.ts";
 import { findUnsettledWait } from "../src/domain/workflows/signal_wait_cleanup.ts";
 
 import "../src/domain/models/models.ts";
@@ -317,7 +323,9 @@ function waitIdOf(run: WorkflowRun, stepName = "review"): string {
   return wait.id;
 }
 
-type SignalAddress = string | { workflow: string; key: string };
+type SignalAddress =
+  | string
+  | { workflow: string; key: string; scope?: string };
 
 async function signal(
   h: Harness,
@@ -1983,16 +1991,18 @@ Deno.test("signal wait: a new run opens its waits without reading every registra
       settle: (o) => h.waits.settle(o),
       removeRegistration: (id) => h.waits.removeRegistration(id),
       removeOutcome: (id) => h.waits.removeOutcome(id),
-      highestKeyRecord: (w, k) => h.waits.highestKeyRecord(w, k),
+      highestKeyRecord: (at) => h.waits.highestKeyRecord(at),
       createKeyRecord: (r) => h.waits.createKeyRecord(r),
       findKeyRecord: (at) => h.waits.findKeyRecord(at),
       listKeyRecords: () => h.waits.listKeyRecords(),
+      listKeyScopes: (w, k) => h.waits.listKeyScopes(w, k),
       removeKeyRecord: (at) => h.waits.removeKeyRecord(at),
       removeKeyRecordsOfWorkflow: (w) => h.waits.removeKeyRecordsOfWorkflow(w),
       highestPendingRecord: (at) => h.waits.highestPendingRecord(at),
       createPendingRecord: (r) => h.waits.createPendingRecord(r),
       findPendingRecord: (at) => h.waits.findPendingRecord(at),
       listPendingAddresses: () => h.waits.listPendingAddresses(),
+      listPendingScopes: (w, k) => h.waits.listPendingScopes(w, k),
       removePendingRecord: (at) => h.waits.removePendingRecord(at),
       removePendingRecordsOfWorkflow: (w) =>
         h.waits.removePendingRecordsOfWorkflow(w),
@@ -2450,7 +2460,9 @@ async function startRun(h: Harness, workflow: Workflow): Promise<WorkflowRun> {
 }
 
 async function highestOf(h: Harness, workflow: Workflow, key: string) {
-  const highest = await h.waits.highestKeyRecord(workflow.id, key);
+  const highest = await h.waits.highestKeyRecord(
+    scopedWaitKey({ workflowId: workflow.id, key }),
+  );
   assert(highest.kind === "found", `no readable record of key ${key}`);
   return highest.record;
 }
@@ -2586,8 +2598,8 @@ function heldAfterRead(
   return {
     read: hasRead,
     store: {
-      highestKeyRecord: async (workflowId, key) => {
-        const highest = await store.highestKeyRecord(workflowId, key);
+      highestKeyRecord: async (at) => {
+        const highest = await store.highestKeyRecord(at);
         if (first) {
           first = false;
           read();
@@ -2598,6 +2610,7 @@ function heldAfterRead(
       createKeyRecord: (r) => store.createKeyRecord(r),
       findKeyRecord: (at) => store.findKeyRecord(at),
       listKeyRecords: () => store.listKeyRecords(),
+      listKeyScopes: (w, k) => store.listKeyScopes(w, k),
       removeKeyRecord: (at) => store.removeKeyRecord(at),
       removeKeyRecordsOfWorkflow: (w) => store.removeKeyRecordsOfWorkflow(w),
       findOutcome: (id) => store.findOutcome(id),
@@ -2784,7 +2797,7 @@ Deno.test("wait key: a run collected by a build from before key claims leaves a 
       ).toISOString(),
     };
     await new FileSystemControlPlaneStore(join(h.repoDir, ".swamp")).put(
-      waitKeyRecordKey(aged),
+      waitKeyRecordKey(waitKeyAddressOf(aged)),
       encodeWaitKeyRecord(aged),
     );
 
@@ -2900,7 +2913,9 @@ Deno.test("signal by key: a declared key with no open wait is refused as such an
 
     assertEquals(await refusalOf(), "no_open_wait");
     assertEquals(
-      (await h.waits.highestKeyRecord(workflow.id, "verdict")).kind,
+      (await h.waits.highestKeyRecord(
+        scopedWaitKey({ workflowId: workflow.id, key: "verdict" }),
+      )).kind,
       "none",
     );
     assertEquals(await h.waits.listOutcomes(), []);
@@ -2975,8 +2990,8 @@ Deno.test("signal by key: a holder settled between resolving and delivering is a
     // and the next run's wait claims the key.
     const original = h.waits.highestKeyRecord.bind(h.waits);
     let reads = 0;
-    h.waits.highestKeyRecord = async (workflowId, key) => {
-      const highest = await original(workflowId, key);
+    h.waits.highestKeyRecord = async (at) => {
+      const highest = await original(at);
       if (++reads === 2) {
         h.waits.highestKeyRecord = original;
         await cancelRun(h, first);
@@ -3434,5 +3449,313 @@ Deno.test("early signal: deleting a workflow removes its pending signals and no 
       (await h.waits.listPendingAddresses()).map((at) => at.workflowId),
       [kept.id],
     );
+  });
+});
+
+const SCOPE_KEY = "approved";
+
+/** each run waits on one key for its own change */
+function scopedChange(
+  name: string,
+  options: { acceptEarly?: number } = {},
+): Workflow {
+  return Workflow.create({
+    name,
+    inputs: {
+      properties: {
+        change: { type: "string" },
+      },
+    },
+    jobs: [
+      Job.create({
+        name: "release",
+        steps: [
+          Step.create({
+            name: "review",
+            task: StepTask.waitForSignal(
+              3600,
+              VERDICT_SCHEMA,
+              SCOPE_KEY,
+              options.acceptEarly,
+              "change",
+            ),
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
+async function startFor(
+  h: Harness,
+  workflow: Workflow,
+  change?: string,
+): Promise<WorkflowRun> {
+  const before = new Set(
+    (await h.runRepo.findAllByWorkflowId(workflow.id)).map((run) => run.id),
+  );
+  await drain(
+    h.service.run(workflow.name, {
+      ...(change !== undefined ? { inputs: { change } } : {}),
+    }),
+  );
+  const started = (await h.runRepo.findAllByWorkflowId(workflow.id)).filter(
+    (run) => !before.has(run.id),
+  );
+  assertEquals(started.length, 1);
+  return started[0];
+}
+
+Deno.test("wait scope: twenty runs wait on one key at once, and a signal for one value wakes only that run", async () => {
+  const workflow = scopedChange("scope-twenty");
+  await withHarness([workflow], async (h) => {
+    const changes = Array.from({ length: 20 }, (_, n) => `CHG-${n}`);
+    const waits = new Map<string, string>();
+    for (const change of changes) {
+      const run = await startFor(h, workflow, change);
+      assertEquals(run.status, "suspended");
+      assertEquals(stepOf(run, "review").signalWait?.scope, change);
+      waits.set(change, waitIdOf(run));
+    }
+    const listed = await listWaits(h);
+    assertEquals(
+      new Map(listed.waits.map((w) => [w.scope!, w.waitId])),
+      waits,
+    );
+    assertEquals(
+      listed.waits.find((w) => w.scope === "CHG-7")?.signalByKeyCommand,
+      `swamp workflow signal --workflow ${workflow.name} --key ${SCOPE_KEY} --scope=CHG-7 --payload '<json>'`,
+    );
+
+    const delivered = await signalOk(h, {
+      workflow: workflow.name,
+      key: SCOPE_KEY,
+      scope: "CHG-7",
+    }, { verdict: "ship" });
+    assertEquals(delivered.waitId, waits.get("CHG-7"));
+    assertEquals(delivered.scope, "CHG-7");
+    assertEquals(
+      (await h.waits.listOutcomes()).map((outcome) => outcome.waitId),
+      [waits.get("CHG-7")],
+    );
+    assertEquals((await listWaits(h)).waits.length, 19);
+  });
+});
+
+Deno.test("wait scope: a second run for the same value fails with wait_key_held and names the holder, and takes the key once it is free", async () => {
+  const workflow = scopedChange("scope-held");
+  await withHarness([workflow], async (h) => {
+    const first = await startFor(h, workflow, "CHG-1");
+    const events = await drain(
+      h.service.run(workflow.name, { inputs: { change: "CHG-1" } }),
+    );
+    const failed = events.find((event) => event.kind === "step_failed");
+    assert(failed?.kind === "step_failed");
+    assertEquals(failed.error, WAIT_KEY_HELD_STEP_ERROR);
+    assertEquals(failed.waitKeyHolder?.scope, "CHG-1");
+    assertEquals(failed.waitKeyHolder?.waitId, waitIdOf(first));
+
+    await cancelRun(h, first);
+    const next = await startFor(h, workflow, "CHG-1");
+    assertEquals(next.status, "suspended");
+  });
+});
+
+Deno.test("wait scope: an early signal is held for its value and taken by that value's run, not another's", async () => {
+  const workflow = scopedChange("scope-early", { acceptEarly: 600 });
+  await withHarness([workflow], async (h) => {
+    const sent = await signal(h, {
+      workflow: workflow.name,
+      key: SCOPE_KEY,
+      scope: "CHG-1",
+    }, { verdict: "ship" });
+    assert(sent.kind === "pending", `got ${sent.kind}`);
+    assertEquals(sent.data.scope, "CHG-1");
+
+    const other = await startFor(h, workflow, "CHG-2");
+    assertEquals(other.status, "suspended");
+    const own = await startFor(h, workflow, "CHG-1");
+    assertEquals(own.status, "succeeded");
+    assertEquals(
+      (stepOf(own, "review").output as { signal: { id: string } }).signal.id,
+      sent.data.signal.id,
+    );
+  });
+});
+
+Deno.test("wait scope: the idempotency key of a signal is remembered for its own value only", async () => {
+  const workflow = scopedChange("scope-retry");
+  await withHarness([workflow], async (h) => {
+    const send = async (scope: string) => {
+      let last: WorkflowSignalEvent | undefined;
+      for await (
+        const event of workflowSignal(
+          createLibSwampContext(),
+          createWorkflowSignalDeps(
+            h.runRepo,
+            { supported: true, store: h.waits },
+            h.workflowRepo,
+          ),
+          {
+            workflow: workflow.name,
+            key: SCOPE_KEY,
+            scope,
+            payload: { verdict: "ship" },
+            submittedBy: "tester",
+            idempotencyKey: "retry-1",
+          },
+        )
+      ) last = event;
+      assert(last?.kind === "completed", JSON.stringify(last));
+      return last.data;
+    };
+    await startFor(h, workflow, "CHG-1");
+    const two = await startFor(h, workflow, "CHG-2");
+    const first = await send("CHG-1");
+    const again = await send("CHG-1");
+    assertEquals(again.duplicate, true);
+    assertEquals(again.signal.id, first.signal.id);
+    const other = await send("CHG-2");
+    assertEquals(other.duplicate, undefined);
+    assertEquals(other.waitId, waitIdOf(two));
+  });
+});
+
+Deno.test("wait scope: a run whose input is missing, out of form or a secret fails the step, opens no wait and never shows the value", async () => {
+  const workflow = scopedChange("scope-invalid");
+  await withHarness([workflow], async (h) => {
+    const sensitiveValues = new RunSensitiveValues();
+    sensitiveValues.addSecret("hunter2-token", {
+      vaultName: "main",
+      key: "token",
+    });
+    for (
+      const options of [
+        {},
+        { inputs: { change: "" } },
+        { inputs: { change: "a\nb" } },
+        { inputs: { change: "x".repeat(257) } },
+        { inputs: { change: "for hunter2-token" }, sensitiveValues },
+      ]
+    ) {
+      const events = await drain(h.service.run(workflow.name, options));
+      const failed = events.find((event) => event.kind === "step_failed");
+      assert(failed?.kind === "step_failed", JSON.stringify(options));
+      assertEquals(failed.error, WAIT_SCOPE_INVALID_STEP_ERROR);
+    }
+    assertEquals(await h.waits.listKeyRecords(), []);
+    assertEquals(await h.waits.listRegistrations(), []);
+  });
+});
+
+Deno.test("wait scope: a resumed run keeps the scope its wait opened with", async () => {
+  const workflow = scopedChange("scope-resume");
+  await withHarness([workflow], async (h) => {
+    const run = await startFor(h, workflow, "CHG-1");
+    const sent = await signalOk(h, {
+      workflow: workflow.name,
+      key: SCOPE_KEY,
+      scope: "CHG-1",
+    }, { verdict: "ship" });
+    await drain(h.service.resume(workflow.name, run.id));
+    const resumed = await reload(h, run);
+    assertEquals(resumed.status, "succeeded");
+    assertEquals(stepOf(resumed, "review").signalWait?.scope, "CHG-1");
+    assertEquals(
+      (stepOf(resumed, "review").output as { signal: { id: string } }).signal
+        .id,
+      sent.signal.id,
+    );
+  });
+});
+
+Deno.test("wait scope: a signal that does not fit the step's declaration, or whose scope is out of form, is refused with nothing stored and no scope in the message", async () => {
+  const scoped = scopedChange("scope-mismatch", { acceptEarly: 600 });
+  const bare = release("scope-none", { key: SCOPE_KEY, acceptEarly: 600 });
+  await withHarness([scoped, bare], async (h) => {
+    const payload = { verdict: "ship" };
+    const messages: string[] = [];
+    const refused = async (
+      address: SignalAddress,
+      with_: unknown = payload,
+    ) => {
+      const error = await signalError(h, address, with_);
+      messages.push(error.message);
+      return error;
+    };
+    const at = (workflow: Workflow, scope?: string) => ({
+      workflow: workflow.name,
+      key: SCOPE_KEY,
+      ...(scope !== undefined ? { scope } : {}),
+    });
+    for (const address of [at(scoped), at(bare, "zq")]) {
+      assertEquals(
+        signalRefusalKind(await refused(address)),
+        "scope_mismatch",
+      );
+    }
+    for (const scope of ["", "zq\n", `zq${"x".repeat(256)}`]) {
+      assertEquals(
+        (await refused(at(scoped, scope))).code,
+        "validation_failed",
+      );
+    }
+    assertEquals(await h.waits.listPendingAddresses(), []);
+
+    await refused(at(scoped, "zq"), { verdict: "maybe" });
+    await signal(h, at(scoped, "zq"), payload);
+    assertEquals(
+      signalRefusalKind(await refused(at(scoped, "zq"))),
+      "already_pending",
+    );
+    await refused({ workflow: "absent", key: SCOPE_KEY, scope: "zq" });
+    for (const message of messages) {
+      assertEquals(message.includes("zq"), false, message);
+    }
+  });
+});
+
+Deno.test("wait scope: deleting a workflow removes the records of every value, and collecting one value's run leaves the others held", async () => {
+  const workflow = scopedChange("scope-cleanup", { acceptEarly: 600 });
+  const other = scopedChange("scope-kept", { acceptEarly: 600 });
+  await withHarness([workflow, other], async (h) => {
+    const one = await startFor(h, workflow, "CHG-1");
+    await startFor(h, workflow, "CHG-2");
+    await startFor(h, other, "CHG-1");
+    await signal(h, {
+      workflow: workflow.name,
+      key: SCOPE_KEY,
+      scope: "CHG-3",
+    }, { verdict: "ship" });
+    await cancelRun(h, one);
+    await releaseKeyClaims(
+      h.waits,
+      (claim) => claim.runId === one.id,
+      new Date(),
+    );
+    const error = await signalError(h, {
+      workflow: workflow.name,
+      key: SCOPE_KEY,
+      scope: "CHG-2",
+    }, { verdict: "maybe" });
+    assertEquals(signalRefusalKind(error), "invalid_payload");
+
+    for await (
+      const event of workflowDelete(
+        createLibSwampContext(),
+        createWorkflowDeleteDeps(h.repoDir, undefined, undefined, undefined, {
+          supported: true,
+          store: h.waits,
+        }),
+        { workflowIdOrName: workflow.name },
+      )
+    ) {
+      if (event.kind === "error") throw new Error(event.error.message);
+    }
+    assertEquals(
+      (await h.waits.listKeyRecords()).map((r) => r.workflowId),
+      [other.id],
+    );
+    assertEquals(await h.waits.listPendingAddresses(), []);
   });
 });

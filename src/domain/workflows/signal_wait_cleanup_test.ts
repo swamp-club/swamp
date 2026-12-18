@@ -61,9 +61,11 @@ import {
 import { holdEarlySignal } from "./early_signal.ts";
 import {
   claimWaitKey,
+  waitKeyAddressOf,
   type WaitKeyClaim,
   waitKeyRecordKey,
 } from "./wait_key_claim.ts";
+import { scopedWaitKey } from "./wait_scope.ts";
 
 const OPENED = new Date("2026-01-01T00:00:00.000Z");
 const IN_TIME = new Date("2026-01-01T00:00:30.000Z");
@@ -755,7 +757,9 @@ Deno.test("removeWaitRecordsOfRuns: the claim of a run that stays is kept, and s
 
   await removeWaitRecordsOfRuns(store, new Set([gone.id]), IN_TIME);
 
-  const highest = await store.highestKeyRecord(kept.workflowId, "verdict");
+  const highest = await store.highestKeyRecord(
+    scopedWaitKey({ workflowId: kept.workflowId, key: "verdict" }),
+  );
   assertEquals(highest, { kind: "found", record: holder });
 });
 
@@ -1069,6 +1073,7 @@ Deno.test("sweepPendingSignals: the signals a newer one superseded are removed, 
   assertEquals(await store.listPendingAddresses(), [{
     workflowId: workflow.id,
     key: EARLY_KEY,
+    scopeHash: undefined,
     slot: 1,
     number: 2,
   }]);
@@ -1105,7 +1110,13 @@ Deno.test("sweepPendingSignals: a signal whose slot is claimed after the sweep l
   assertEquals(await sweepPendingSignals(racing, LONG_AFTER), 0);
   assertEquals(
     await store.listPendingAddresses(),
-    [{ workflowId: workflow.id, key: EARLY_KEY, slot: 1, number: 1 }],
+    [{
+      workflowId: workflow.id,
+      key: EARLY_KEY,
+      scopeHash: undefined,
+      slot: 1,
+      number: 1,
+    }],
   );
 });
 
@@ -1125,8 +1136,8 @@ Deno.test("sweepPendingSignals: a slot the key has passed, with no claim left to
     );
     claims.push(held.claim);
   }
-  await store.removeKeyRecord(claims[0]);
-  await store.removeKeyRecord(claims[1]);
+  await store.removeKeyRecord(waitKeyAddressOf(claims[0]));
+  await store.removeKeyRecord(waitKeyAddressOf(claims[1]));
   await store.createPendingRecord(pendingFor(workflow, { slot: 1 }));
   await store.createPendingRecord(pendingFor(workflow, { slot: 3 }));
   assertEquals(await sweepPendingSignals(store, IN_TIME), 1);
@@ -1207,7 +1218,13 @@ Deno.test("sweepPendingSignals: slots that hold only a lapse are swept without l
   ]);
   assertEquals(
     await store.listPendingAddresses(),
-    [{ workflowId: retired.id, key: EARLY_KEY, slot: 1, number: 2 }],
+    [{
+      workflowId: retired.id,
+      key: EARLY_KEY,
+      scopeHash: undefined,
+      slot: 1,
+      number: 2,
+    }],
   );
 });
 
@@ -1266,12 +1283,14 @@ Deno.test("sweepPendingSignals: a slot whose claim cannot be read is left as it 
     // Without the damage neither generation 1 nor 2 would keep slot 1 once
     // generation 1 is gone.
     await store.removeKeyRecord({
+      scopeHash: undefined,
       workflowId: workflow.id,
       key: EARLY_KEY,
       generation: 1,
     });
     store.keyRecords.set(
       waitKeyRecordKey({
+        scopeHash: undefined,
         workflowId: workflow.id,
         key: EARLY_KEY,
         generation: damaged,

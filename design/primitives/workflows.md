@@ -986,6 +986,12 @@ swamp workflow resume release           # continues the run
   (`isWaitKey` in `src/domain/workflows/signal_wait.ts`). It takes no
   expression, so the workflow definition is the list of its valid keys. See
   "Keys" below.
+- `scope` (optional, needs a `key`): the name of one workflow input. Each run
+  then holds the key for its own value of that input, so many runs wait on one
+  key at once, one per value. It is a literal name, not an expression.
+  `workflow validate` refuses a name the workflow does not declare and an input
+  that is not `type: string`, and warns about one that is neither required nor
+  given a default. See "Scopes" below.
 - `acceptEarly` (optional, swamp-club#3212): the number of seconds a signal by
   key may arrive before the wait opens, at most 3600. It needs a `key`, and a
   wait that sets it may hold no expression in its schema, `inputs.*` included:
@@ -1038,7 +1044,8 @@ control-plane store (`src/domain/workflows/signal_wait_records.ts`):
 | `wait-outcomes/<waitId>` | Whoever settles the wait first                 | An accepted signal (receipt and payload), `timed_out`, or `cancelled`      |
 
 A keyed wait has a third family,
-`wait-keys/<workflowId>/<key>/<generation>`, described under "Keys".
+`wait-keys/<workflowId>/<key>/<generation>`, described under "Keys"; a scoped
+one adds a segment for its scope, described under "Scopes".
 
 A signal, a timeout and a cancel each try to create the same outcome key with
 `putIfAbsent`, and exactly one succeeds. Every later attempt reads what is
@@ -1220,6 +1227,57 @@ answered closed and a resume fails the step with `cancelled`. A registration
 that cannot be read is not absent, and its claim keeps the key. The step that
 made the claim still takes its own wait over, whatever the claim's age.
 
+**Scopes.** One open wait holds a key at a time, so twenty change requests
+could not all wait on `approved`. A step that sets `scope: change` claims the
+key for its run's value of the `change` input instead. The rule becomes one key
+and one scope, one open wait: everything under "Keys" and "Early signals" then
+holds for each scope on its own, claims, generations, slots, releases, lapses
+and idempotency keys included. A second run for the same value fails with
+`wait_key_held`, and the holder it names carries `scope`. A key with no `scope`
+is stored and behaves as it did before scopes.
+
+The scope is read from the run's inputs when the step opens its wait
+(`scopeOfInputs` in `src/domain/workflows/wait_scope.ts`). It is 1 to 256
+characters (UTF-16 code units) with no control, invisible formatting or line
+separator character and no unpaired surrogate. It is compared as that exact
+string: nothing trims it, folds its case or normalises it, so one item cannot
+have two scopes by accident of spelling on swamp's side, and a sender must send
+the string the run was started with. A run whose input is missing, is not a
+string, is out of form or holds a value the run knows to be a secret fails the
+step with `wait_scope_invalid` and opens no wait: a scope is stored and shown in
+plaintext. The log says which, and never the value. A wait that is open keeps
+the scope it opened with.
+
+A scoped record adds one segment to its path,
+`wait-keys/<workflowId>/<key>/s-<hash>/<generation>` and
+`wait-pending/<workflowId>/<key>/s-<hash>/<slot>/<number>`. The hash is the
+first 32 hexadecimal digits of the SHA-256 of the scope's UTF-8 bytes, so any
+scope is safe in a path on every platform. The record holds the scope itself,
+and one whose scope does not hash to its path is unreadable. The extra segment
+keeps the two kinds apart both ways: a build from before scopes does not read a
+scoped record as one of its own, and the records of an unscoped key never
+include a scoped one's. Every caller passes one address, `ScopedWaitKey`, whose
+`scopeHash` is required and undefined for an unscoped key, so code cannot drop a
+scope by leaving it out.
+
+A sender chooses the scope, and no run has to exist for it, so early signals
+are limited per key: once 1000 scopes that no wait has claimed hold a pending
+record (`MAX_UNCLAIMED_PENDING_SCOPES`), a scoped signal that would be stored is
+refused `too_many_pending`. The refusal is the same for a scope a run once
+waited for, so it says nothing about runs. An open wait still takes its signal.
+The count is made from two listings of names and is not exact: signals that
+arrive together can pass it together. For the same reason the sweep removes the
+lapse of a scope no wait ever claimed once it is a day old, by the number it
+read. A signaller that read that lapse as the highest record stores above it,
+so its signal is not the one removed. A second signaller that reads the empty
+slot right after the removal, and stores before the first does, is also told its
+signal is held, though only the first one's is taken: the price of not keeping a
+record for every scope a sender makes up. It needs two signals for one scope
+within moments of a removal that comes days after its last signal.
+
+A key under `forEach` stays refused with a scope: the iterations of one run
+share its inputs, and so would share the scope.
+
 The S3 and GCS datastore extensions need no change: key records use `get`,
 `putIfAbsent`, `list` and `delete`, as wait records do.
 `integration/signal_wait_records_rules_test.ts` holds that only
@@ -1248,7 +1306,18 @@ prints the command by key beside the one by wait ID (`signalByKeyCommand` in
 `workflow resume` for the run's own wait, a nested run's wait and the local
 `signal_wait_requested` line, and `workflow waits`. Each carries `--server`
 when the run or listing was on a server. `--json` adds `key` to
-`signalRequired`, `signalWaits[]` and `nestedSignalWaits[]`.
+`signalRequired`, `signalWaits[]` and `nestedSignalWaits[]`. A scoped wait adds
+`--scope=<value>` to the command, as one word so a value that starts with a dash
+is read as the value, and `scope` beside every `key`.
+
+A signal by key for a scoped step names the scope too, with `--scope` or the
+`scope` field of a request. A scope out of form is refused before anything is
+looked up. Whether the signal fits the step is then decided from the
+definition, before any record is read: a signal with no scope for a scoped key,
+or with one for a key that has none, is refused `scope_mismatch` and nothing is
+stored. No message repeats the scope. Telemetry removes typed text from a
+message but leaves values of one or two characters, so the messages say "that
+scope" and the error's details carry it.
 
 Resolving reads and never writes. The workflow is looked up by name, then by
 ID, and must have a `wait_for_signal` step that declares the key in its
@@ -1293,6 +1362,8 @@ Each refusal has its own message:
 | payload refused   | The payload is not allowed. The validation errors are listed and the wait stays open.                                |
 | already settled   | A signal already settled the wait. The stored receipt is shown.                                                      |
 | already pending   | By key only: the key's step sets `acceptEarly`, no open wait holds the key, and an earlier signal is pending within its age limit. The stored receipt is in the error's details. Nothing is stored. |
+| scope mismatch    | By key only: the step sets `scope` and the signal names none, or the signal names one and the step sets none. Nothing is stored. |
+| too many pending  | By key and scope only: 1000 scopes of the key that no wait has claimed already hold a signal. Nothing is stored. |
 | closed            | The run ended, or its step was reset, before a signal arrived.                                                       |
 | cannot be read    | The outcome does not parse, the registration does not and no run record here can rebuild it, or the run record here shows the step holding an unreadable wait. |
 | not supported     | The datastore cannot hold wait records.                                                                              |
@@ -1701,6 +1772,17 @@ one. There is no guard: upgrade every host that runs, resumes, lists or sweeps
 a workflow, serve instances included, before giving one of its waits
 `acceptEarly`.
 
+A binary from before scopes drops `scope` from the step and from a signal, with
+no error. Running the workflow, it opens the wait under the key alone, so a
+second run of it fails with `wait_key_held` and no scoped signal finds the wait.
+Given a signal with a scope, it delivers it to whichever run holds the key
+unscoped, or holds it for the next one: another item's run. `workflow signal
+--server` guards against this: it asks for the leader's `signal-scope`
+capability first, and sends nothing to a server without it. Two senders have no
+such check: a plain HTTP caller to an older serve, and a newer follower that
+forwards to an older leader. So upgrade every host and serve instance before a
+workflow sets `scope`, and every sender that names one.
+
 The `signal` access action (swamp-club#3094) has a mixed-build hazard of its
 own: a build from before it drops any stored grant that names `signal`,
 including a deny. See "Actions" in
@@ -2050,6 +2132,20 @@ every iteration would claim it.
 
 **Limits of this version:**
 
+- Adding `scope` to a step, or removing it, while its wait is open strands that
+  wait for senders that name a key, as changing its `key` does: what the
+  definition now asks of a signal no longer names the wait. Signal it by wait
+  ID. Naming another input does not: a wait is found by its value alone.
+- Each scope a wait was opened for leaves one release record after its run is
+  removed, until the workflow is deleted, as each key does.
+- A resume that changes the scope's input before the step opened its wait
+  changes the scope it waits for. Once the wait is open it does not.
+- A sender that may signal a workflow can fill the limit on early signals of a
+  scoped key, which then refuses new ones until those lapse and are swept, about
+  two days. Runs that are waiting still take their signals.
+- `swamp serve` continues a signalled run by its own `auto-resume` setting only
+  for a workflow that declares no inputs. A scoped workflow always declares one,
+  so it sets `autoResume: true` itself, or is resumed by hand.
 - Without `swamp serve`, or with the workflow's auto-resume policy off, resume
   is manual. Serve continues a run only once every wait on it has an outcome;
   it does not settle a wait that is past its deadline (swamp-club#3109), and

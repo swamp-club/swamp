@@ -48,6 +48,7 @@ import {
   commandTargetOf,
   DECIDED_ON_SERVE_OPTION_TEXTS,
   requestNewerServerResponse,
+  requireSignalScope,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   ServerResponseError,
@@ -69,6 +70,10 @@ import {
   SIGNAL_WORKFLOW_MAX_LENGTH,
   WAIT_KEY_FORM,
 } from "../../domain/workflows/signal_wait.ts";
+import {
+  isWaitScope,
+  WAIT_SCOPE_FORM,
+} from "../../domain/workflows/wait_scope.ts";
 import { normalizeWaitId } from "../../domain/workflows/signal_wait_records.ts";
 import { writeOutput } from "../../infrastructure/logging/logger.ts";
 import { escapeControlCharacters } from "../../domain/control_characters.ts";
@@ -94,14 +99,22 @@ export function parseSignalPayload(raw: string): unknown {
 
 export function parseSignalAddress(
   waitId: string | undefined,
-  options: { workflow?: string; key?: string },
+  options: { workflow?: string; key?: string; scope?: string },
 ): WorkflowSignalAddress {
-  const { workflow, key } = options;
+  const { workflow, key, scope } = options;
+  if (scope !== undefined && (workflow === undefined || key === undefined)) {
+    throw new UserError(
+      "--scope goes with --workflow and --key: a wait ID already names one wait.",
+    );
+  }
+  if (scope !== undefined && !isWaitScope(scope)) {
+    throw new UserError(`--scope must be ${WAIT_SCOPE_FORM}.`);
+  }
   if (waitId !== undefined && workflow === undefined && key === undefined) {
     return { waitId };
   }
   if (waitId === undefined && workflow !== undefined && key !== undefined) {
-    return { workflow, key };
+    return { workflow, key, ...(scope !== undefined ? { scope } : {}) };
   }
   throw new UserError(
     waitId === undefined && workflow === undefined && key === undefined
@@ -159,6 +172,9 @@ export function renderSignalResult(
   if (data.key === undefined) {
     cliCtx.logger
       .info`Signalled step ${data.stepName} in workflow ${data.workflowName}`;
+  } else if (data.scope !== undefined) {
+    cliCtx.logger
+      .info`Signalled step ${data.stepName} in workflow ${data.workflowName}: wait ${data.waitId} holding key ${data.key} for scope ${data.scope}, signal ${data.signal.id}`;
   } else {
     // By key the caller never typed the wait ID, so the line names the wait
     // that took the signal and the receipt.
@@ -218,7 +234,13 @@ export function renderPendingSignalResult(
     console.log(JSON.stringify({ ...data, pending: true }));
     return;
   }
-  if (data.key !== undefined && data.workflowName !== undefined) {
+  if (
+    data.key !== undefined && data.workflowName !== undefined &&
+    data.scope !== undefined
+  ) {
+    cliCtx.logger
+      .info`Signal ${data.signal.id} is held for key ${data.key} and scope ${data.scope} of workflow ${data.workflowName} until ${data.heldUntil}`;
+  } else if (data.key !== undefined && data.workflowName !== undefined) {
     cliCtx.logger
       .info`Signal ${data.signal.id} is held for key ${data.key} of workflow ${data.workflowName} until ${data.heldUntil}`;
   } else {
@@ -314,6 +336,7 @@ export function remoteSignalPayload(
   return {
     workflow: address.workflow,
     key: address.key,
+    ...(address.scope !== undefined ? { scope: address.scope } : {}),
     payload,
     // This command reads a pending reply; a server holds no signal for a
     // client that does not say so.
@@ -344,6 +367,7 @@ export function renderRemoteSignalResult(
       {
         waitId: data.waitId,
         ...(data.key !== undefined ? { key: data.key } : {}),
+        ...(data.scope !== undefined ? { scope: data.scope } : {}),
         workflowId: data.workflowId,
         workflowName: data.workflowName,
         runId: data.runId,
@@ -482,6 +506,10 @@ export const workflowSignalCommand = withRemoteOptions(
       `swamp workflow signal --workflow release --key release-verdict --payload '{"verdict":"ship"}'`,
     )
     .example(
+      "Answer the wait of one item, when runs wait on a key once per item",
+      `swamp workflow signal --workflow change --key approved --scope CHG-1042 --payload '{"verdict":"ship"}'`,
+    )
+    .example(
       "Answer a wait a server holds",
       `swamp workflow signal 6f1c0a52-3f0e-4c4b-9d53-2f6a7c1e8b90 --payload '{"verdict":"ship"}' --server wss://swamp.example.com`,
     )
@@ -503,6 +531,10 @@ export const workflowSignalCommand = withRemoteOptions(
       "With --workflow, in place of a wait ID: the key a wait_for_signal step declares. A step that sets acceptEarly holds a signal sent before its wait opens",
     )
     .option(
+      "--scope <value:string>",
+      "With --key, the item to signal, when the step sets scope: the value the run was given for the input the step names. Write --scope=<value> for one that starts with a dash",
+    )
+    .option(
       "--payload <json:string>",
       "The message, as a JSON object matching the wait's schema",
       { required: true },
@@ -522,6 +554,7 @@ export const workflowSignalCommand = withRemoteOptions(
     const address = parseSignalAddress(waitId, {
       workflow: options.workflow as string | undefined,
       key: options.key as string | undefined,
+      scope: options.scope as string | undefined,
     });
     const idempotencyKey = parseIdempotencyKey(
       options.idempotencyKey as string | undefined,
@@ -531,6 +564,9 @@ export const workflowSignalCommand = withRemoteOptions(
     if (server) {
       const named = remoteSignalPayload(address, payload, idempotencyKey);
       const token = await resolveServerTokenFromOptions(server, options);
+      if ("workflow" in named && named.scope !== undefined) {
+        await requireSignalScope({ server, token });
+      }
       let response: WorkflowSignalResponse;
       try {
         response = await requestNewerServerResponse<WorkflowSignalResponse>(

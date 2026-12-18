@@ -2305,6 +2305,7 @@ export async function handleWorkflowSignal(
         requestId,
         workflow: payload.workflow,
         key: payload.key,
+        ...(payload.scope !== undefined ? { scope: payload.scope } : {}),
         payload: payload.payload,
         // A client from before the pending reply cannot read one.
         holdEarly: payload.acceptsPending === true,

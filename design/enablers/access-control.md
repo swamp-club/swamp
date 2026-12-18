@@ -1478,7 +1478,8 @@ the ID of, or names the workflow and a key a `wait_for_signal` step declares
 and authorized like any request that names one, before anything about the key
 is read. Key claims are kept per workflow ID, which a copied file shares, so the
 caller needs `signal` on every workflow with that ID; the wait the key resolves
-to is then authorized as a wait named by ID is. A refused caller gets the answer
+to is then authorized as a wait named by ID is. A key with a `scope` is not
+divided by it: `signal` on the workflow covers every scope. A refused caller gets the answer
 an unknown workflow or key gets. See
 "Signal" in [serve](../primitives/serve.md).
 

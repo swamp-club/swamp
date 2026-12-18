@@ -26,6 +26,8 @@ export interface StepSignalWaitInfo {
   deadline: string;
   /** The key a signal sent by key reaches the wait with. */
   key?: string;
+  /** The one item the wait is for, when its step keeps one wait per item. */
+  scope?: string;
   receipt?: {
     id: string;
     receivedAt: string;
@@ -76,7 +78,12 @@ export function StepSignalWait({ status, wait }: StepSignalWaitProps) {
             {waiting ? "Waiting for signal" : "Waited for signal"}{" "}
             <span className="mono">{wait.id}</span> {wait.key && (
               <>
-                (key <span className="mono">{wait.key}</span>){" "}
+                (key <span className="mono">{wait.key}</span>
+                {wait.scope && (
+                  <>
+                    , scope <span className="mono">{wait.scope}</span>
+                  </>
+                )}){" "}
               </>
             )}
             until <span className="mono">{wait.deadline}</span>

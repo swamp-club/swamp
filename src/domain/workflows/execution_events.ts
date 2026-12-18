@@ -200,6 +200,7 @@ export type WorkflowExecutionEvent =
     waitId: string;
     deadline: string;
     key?: string;
+    scope?: string;
   }
   | {
     kind: "step_failed";
@@ -357,7 +358,7 @@ export type WorkflowExecutionEvent =
      * of its own; jobId and stepId are then the nested step
      */
     nested?: { workflowName: string; runId: string };
-    wait?: { id: string; deadline: string; key?: string };
+    wait?: { id: string; deadline: string; key?: string; scope?: string };
     /**
      * each at the innermost run that has to act; none for a nested run that has
      * a gate to decide first; set whichever step jobId and stepId name
@@ -374,12 +375,14 @@ export interface NestedSignalWait {
   waitId: string;
   deadline: string;
   key?: string;
+  scope?: string;
 }
 
 export interface WaitKeyHolder {
   workflowId: string;
   workflowName: string;
   key: string;
+  scope?: string;
   runId: string;
   stepName: string;
   waitId: string;

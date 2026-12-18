@@ -122,6 +122,7 @@ export type SignalOutcome =
     kind:
       | "already_settled"
       | "already_pending"
+      | "too_many_pending"
       | "no_open_wait"
       | "expired"
       | "closed";
@@ -145,6 +146,7 @@ export const ACTION_OUTCOME_CODES = [
   "invalid_payload",
   "already_settled",
   "already_pending",
+  "too_many_pending",
   "no_open_wait",
   "expired",
   "closed",
@@ -165,6 +167,7 @@ const GATE_CODES = new Set([
 const SIGNAL_REFUSALS = new Set([
   "already_settled",
   "already_pending",
+  "too_many_pending",
   "no_open_wait",
   "expired",
   "closed",
@@ -313,6 +316,7 @@ export class SwampActionClient {
         kind: reply.code as
           | "already_settled"
           | "already_pending"
+          | "too_many_pending"
           | "no_open_wait"
           | "expired"
           | "closed",
