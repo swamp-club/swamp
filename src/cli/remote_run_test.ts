@@ -60,6 +60,7 @@ import {
   requestNewerServerResponse,
   requestServerParts,
   requestServerResponse,
+  requireDataModelType,
   requireGateAttemptCheck,
   requireRunGcWorkflowScope,
   requireSignalScope,
@@ -6131,6 +6132,49 @@ Deno.test("requireRunGcWorkflowScope: refuses a serve that would collect every w
         );
       } else {
         await requireRunGcWorkflowScope(target);
+      }
+    } finally {
+      await server.shutdown();
+    }
+  }
+});
+
+Deno.test("requireDataModelType: refuses a serve that would act on the first behavior of the name, and passes one that takes the type", async () => {
+  for (
+    const [capabilities, refused] of [
+      [["run-gc-workflow"], true],
+      [undefined, true],
+      [["data-model-type"], false],
+    ] as const
+  ) {
+    const server = Deno.serve(
+      { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+      (req) => {
+        const { socket, response } = Deno.upgradeWebSocket(req);
+        socket.onmessage = (event) => {
+          const { id } = JSON.parse(event.data as string);
+          socket.send(JSON.stringify({
+            type: "server.version",
+            id,
+            payload: {
+              version: "1",
+              ...(capabilities ? { capabilities } : {}),
+            },
+          }));
+        };
+        return response;
+      },
+    );
+    try {
+      const target = { server: `ws://127.0.0.1:${server.addr.port}` };
+      if (refused) {
+        await assertRejects(
+          () => requireDataModelType(target),
+          UserError,
+          "first behavior of that name",
+        );
+      } else {
+        await requireDataModelType(target);
       }
     } finally {
       await server.shutdown();

@@ -413,6 +413,54 @@ Deno.test("serve data.delete and data.rename: a restricted type asked for by typ
   });
 });
 
+Deno.test("serve data requests by id are never ambiguous, with or without a type", async () => {
+  await withServeRepo(async (repo) => {
+    const { first, second } = await sameNamedPair(repo);
+    const ctx = createServeCtx(repo, writer);
+
+    for (const owner of [first, second]) {
+      const got = reply(
+        await sendRequest(ctx, {
+          type: "data.get",
+          id: crypto.randomUUID(),
+          payload: { modelIdOrName: owner.id, dataName: "result" },
+        }),
+      );
+      assertEquals(got.modelId, owner.id);
+      const listed = replyOf(
+        await send(ctx, "data.list", { modelIdOrName: owner.id }),
+        "data.list",
+      );
+      assertEquals(listed.modelId, owner.id);
+      const versions = replyOf(
+        await send(ctx, "data.versions", {
+          modelIdOrName: owner.id,
+          dataName: "result",
+        }),
+        "data.versions",
+      );
+      assertEquals(versions.modelId, owner.id);
+    }
+    const renamed = replyOf(
+      await send(ctx, "data.rename", {
+        modelIdOrName: second.id,
+        oldName: "result",
+        newName: "by-id",
+      }),
+      "data.rename",
+    );
+    assertEquals(renamed.modelId, second.id);
+    const deleted = replyOf(
+      await send(ctx, "data.delete", {
+        modelIdOrName: second.id,
+        dataName: "by-id",
+      }),
+      "data.delete",
+    );
+    assertEquals(deleted.modelId, second.id);
+  });
+});
+
 async function readLocally(
   repo: ServeRepo,
   name: string,

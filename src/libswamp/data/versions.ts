@@ -76,6 +76,11 @@ export interface DataVersionsInput {
   dataName: string;
   /** confines the behavior lookup to this type */
   modelType?: string;
+  /**
+   * with byId, the name the request used when it named the behavior; only such
+   * a request is checked for a name several types share, an id never is
+   */
+  requestedName?: string;
   /** owners the caller may not read never make a name ambiguous */
   canReadOwner?: (owner: RecordedDataOwner) => Promise<boolean>;
 }
@@ -173,6 +178,7 @@ export async function* dataVersions(
         dataName: input.dataName,
         modelType: requested.modelType,
         canReadOwner: input.canReadOwner,
+        requestedName: input.requestedName,
       });
       if (owner.kind === "error") {
         yield { kind: "error", error: owner.error };

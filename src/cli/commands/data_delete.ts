@@ -45,6 +45,7 @@ import {
 } from "../repo_context.ts";
 import {
   requestServerResponse,
+  requireDataModelType,
   resolveServerTokenFromOptions,
   resolveServeUrl,
   withRemoteOptions,
@@ -202,6 +203,9 @@ Errors follow the --json envelope and exit codes in 'swamp --help'. Error codes 
         server,
         options,
       );
+      if (options.behaviorType !== undefined) {
+        await requireDataModelType({ server, token });
+      }
       const response = await requestServerResponse<DataDeleteResponse>(
         { server, token },
         {

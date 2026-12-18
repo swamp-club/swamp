@@ -79,6 +79,11 @@ export interface DataOwnerLookupInput {
   /** confines every lookup, the recorded-owner fallback included, to this type */
   modelType?: ModelType;
   /**
+   * with byId, the name the request used when it named the behavior without a
+   * type; only such a request is checked for a name several types share
+   */
+  requestedName?: string;
+  /**
    * whether the caller may read an owner; a refused name lists only owners
    * that pass, and owners that do not pass never make a name ambiguous
    */
@@ -227,12 +232,14 @@ export async function resolveDataOwner(
   const result = await lookup(input.modelIdOrName);
   if (result) {
     // a lookup that matched the id rather than the name has no namesakes
+    // a caller that resolved the owner itself says whether its request named
+    // it without a type; a lookup that matched the id has no namesakes
     const name = input.byId
-      ? input.expectedName
-      : result.definition.name === input.modelIdOrName
+      ? input.requestedName
+      : !modelType && result.definition.name === input.modelIdOrName
       ? input.modelIdOrName
       : undefined;
-    const others = !modelType && name !== undefined && deps.findSameNamedOwners
+    const others = name !== undefined && deps.findSameNamedOwners
       ? await readableOwners(
         await deps.findSameNamedOwners(name, {
           modelType: result.type,

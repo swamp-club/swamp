@@ -400,7 +400,12 @@ the hard form and removes every version.
   whose data was all recorded under an earlier name (`resolveDataOwner` in
   `src/libswamp/data/recorded_owner.ts`). `delete` and
   `rename` resolve the owner this way once, without the recorded-owner
-  fallback, and hand the service its id, name and type.
+  fallback, and hand the service its id, name and type. Serve resolves the
+  owner itself and hands libswamp the type it resolved, so a request by id
+  reads exactly that owner and is never ambiguous; only a request that named
+  the behavior without a type is checked. A serve without the
+  `data-model-type` capability would drop the type, so `delete` and `rename`
+  with `--behavior-type --server` check for it before writing.
   `--behavior` on `get`, `list`, `versions`, `delete`, `rename` and `search`
   has `--model` as its alias, and `--owner-type behavior-method` means
   `model-method`, the owner type data records keep storing (swamp-club#3410).

@@ -190,7 +190,10 @@ export interface ModelLifecycleHistoryPayload {
 
 export interface DataDeletePayload {
   modelIdOrName: string;
-  /** act on the behavior of this type only, for a name several types share */
+  /**
+   * act on the behavior of this type only, for a name several types share;
+   * send only to a server advertising the data-model-type capability
+   */
   modelType?: string;
   dataName: string;
   version?: number;
@@ -200,7 +203,10 @@ export interface DataDeletePayload {
 
 export interface DataRenamePayload {
   modelIdOrName: string;
-  /** act on the behavior of this type only, for a name several types share */
+  /**
+   * act on the behavior of this type only, for a name several types share;
+   * send only to a server advertising the data-model-type capability
+   */
   modelType?: string;
   oldName: string;
   newName: string;

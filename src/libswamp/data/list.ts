@@ -115,6 +115,11 @@ export interface DataListInput {
   recordedOwner?: RecordedDataOwner;
   /** confines the behavior lookup to this type */
   modelType?: string;
+  /**
+   * with byId, the name the request used when it named the behavior; only such
+   * a request is checked for a name several types share, an id never is
+   */
+  requestedName?: string;
   /** owners the caller may not read never make a name ambiguous */
   canReadOwner?: (owner: RecordedDataOwner) => Promise<boolean>;
   workflowName?: string;
@@ -453,6 +458,7 @@ async function* modelScopedList(
     recordedOwner: input.recordedOwner,
     modelType: requested.modelType,
     canReadOwner: input.canReadOwner,
+    requestedName: input.requestedName,
   });
   if (owner.kind === "error") {
     yield { kind: "error", error: owner.error };

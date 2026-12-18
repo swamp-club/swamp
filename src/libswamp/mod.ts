@@ -1865,6 +1865,7 @@ export {
   type DataDeleteInput,
   type DataDeletePreview,
   dataDeletePreview,
+  type DataOwnerTarget,
 } from "./data/delete.ts";
 
 export {

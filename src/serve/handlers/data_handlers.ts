@@ -310,6 +310,29 @@ function requestedModelType(
   }
 }
 
+// a request by id or by type is never ambiguous; only one that named the
+// behavior without a type is checked
+function requestedNameOf(
+  target: ResourceResolution,
+  idOrName: string,
+  requestedType: string | undefined,
+): string | undefined {
+  return requestedType === undefined && target.status === "found" &&
+      target.name === idOrName
+    ? idOrName
+    : undefined;
+}
+
+// the read looks the owner up by the type serve resolved, so a name another
+// type shares can never answer for its id
+function resolvedTypeOf(
+  target: ResourceResolution,
+  requestedType: string | undefined,
+): string | undefined {
+  return requestedType ??
+    (target.status === "found" ? target.modelType : undefined);
+}
+
 function resolveDataTarget(
   ctx: ConnectionContext,
   idOrName: string,
@@ -336,6 +359,8 @@ export async function handleDataGet(
   // a model-scoped read resolves its model first and authorizes the model's
   // canonical name; a workflow-scoped read authorizes the workflow, then every
   // owner of the item it returns, and reads exactly that item
+  let requestedName: string | undefined;
+  let readType = payload.modelType;
   let model:
     | { idOrName: string; byId: boolean; expectedName?: string }
     | undefined;
@@ -386,6 +411,8 @@ export async function handleDataGet(
         )
       ) return;
       model = targetArgument(target, modelIdOrName);
+      requestedName = requestedNameOf(target, modelIdOrName, payload.modelType);
+      readType = resolvedTypeOf(target, payload.modelType);
     }
   }
 
@@ -427,8 +454,9 @@ export async function handleDataGet(
         modelIdOrName: model?.idOrName ?? payload.modelIdOrName,
         byId: model?.byId,
         expectedName: model?.expectedName,
+        requestedName,
         recordedOwner,
-        modelType: payload.modelType,
+        modelType: readType,
         dataName: payload.dataName,
         workflowName: payload.workflowName,
         runId: payload.runId,
@@ -845,6 +873,8 @@ export async function handleDataList(
   // an empty name reads as absent, exactly as libswamp reads it, so it takes
   // the "*" form and its per-item filtering
   const resourceName = payload.modelIdOrName || "*";
+  let requestedName: string | undefined;
+  let readType = payload.modelType;
   let model:
     | { idOrName: string; byId: boolean; expectedName?: string }
     | undefined;
@@ -891,6 +921,8 @@ export async function handleDataList(
         )
       ) return;
       model = targetArgument(target, resourceName);
+      requestedName = requestedNameOf(target, resourceName, payload.modelType);
+      readType = resolvedTypeOf(target, payload.modelType);
     }
   } else if (payload.workflowName) {
     // a workflow-scoped list reveals the run and its steps, so it needs read on
@@ -950,8 +982,9 @@ export async function handleDataList(
         modelIdOrName: model?.idOrName ?? payload.modelIdOrName,
         byId: model?.byId,
         expectedName: model?.expectedName,
+        requestedName,
         recordedOwner,
-        modelType: payload.modelType,
+        modelType: readType,
         canReadOwner: ownerReadCheck(socket, ctx, principal),
         workflowName: workflow?.idOrName ?? payload.workflowName,
         workflowById: workflow?.byId,
@@ -1168,6 +1201,8 @@ export async function handleDataVersions(
     requested.modelType,
   );
   if (recorded.kind === "refused") return;
+  let requestedName: string | undefined;
+  let readType = payload.modelType;
   let model:
     | { idOrName: string; byId: boolean; expectedName?: string }
     | undefined;
@@ -1189,6 +1224,12 @@ export async function handleDataVersions(
       )
     ) return;
     model = targetArgument(target, payload.modelIdOrName);
+    requestedName = requestedNameOf(
+      target,
+      payload.modelIdOrName,
+      payload.modelType,
+    );
+    readType = resolvedTypeOf(target, payload.modelType);
   }
 
   try {
@@ -1208,9 +1249,10 @@ export async function handleDataVersions(
         modelIdOrName: model?.idOrName ?? payload.modelIdOrName,
         byId: model?.byId,
         expectedName: model?.expectedName,
+        requestedName,
         recordedOwner,
         dataName: payload.dataName,
-        modelType: payload.modelType,
+        modelType: readType,
         canReadOwner: ownerReadCheck(socket, ctx, principal),
       }),
       {
@@ -1296,6 +1338,12 @@ export async function handleDataDelete(
     return;
   }
   const model = targetArgument(target, payload.modelIdOrName);
+  const requestedName = requestedNameOf(
+    target,
+    payload.modelIdOrName,
+    payload.modelType,
+  );
+  const readType = resolvedTypeOf(target, payload.modelType);
 
   await runInRootUnitOfWork(
     ctx.repoContext,
@@ -1317,7 +1365,8 @@ export async function handleDataDelete(
             modelIdOrName: model.idOrName,
             byId: model.byId,
             expectedName: model.expectedName,
-            modelType: payload.modelType,
+            requestedName,
+            modelType: readType,
             canReadOwner: ownerReadCheck(socket, ctx, principal),
             dataName: payload.dataName,
             version: payload.version,
@@ -1402,6 +1451,12 @@ export async function handleDataRename(
     return;
   }
   const model = targetArgument(target, payload.modelIdOrName);
+  const requestedName = requestedNameOf(
+    target,
+    payload.modelIdOrName,
+    payload.modelType,
+  );
+  const readType = resolvedTypeOf(target, payload.modelType);
 
   await runInRootUnitOfWork(
     ctx.repoContext,
@@ -1423,7 +1478,8 @@ export async function handleDataRename(
             modelIdOrName: model.idOrName,
             byId: model.byId,
             expectedName: model.expectedName,
-            modelType: payload.modelType,
+            requestedName,
+            modelType: readType,
             canReadOwner: ownerReadCheck(socket, ctx, principal),
             oldName: payload.oldName,
             newName: payload.newName,

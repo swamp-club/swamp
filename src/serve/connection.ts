@@ -50,6 +50,7 @@ import { DelegationPhaseSchema } from "../domain/models/access/delegation_model.
 import {
   SERVE_CAPABILITY_DATA_ARGUMENTS,
   SERVE_CAPABILITY_DATA_INPUTS,
+  SERVE_CAPABILITY_DATA_MODEL_TYPE,
   SERVE_CAPABILITY_GATE_ATTEMPT,
   SERVE_CAPABILITY_HTTP_ACTIONS,
   SERVE_CAPABILITY_LITERAL_INPUTS,
@@ -2649,6 +2650,7 @@ export function handleMessage(
                 SERVE_CAPABILITY_DATA_ARGUMENTS,
                 SERVE_CAPABILITY_RUN_GC_WORKFLOW,
                 SERVE_CAPABILITY_SIGNAL_SCOPE,
+                SERVE_CAPABILITY_DATA_MODEL_TYPE,
               ],
             },
           }),

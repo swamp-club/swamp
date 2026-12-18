@@ -36,6 +36,7 @@ import type { OutputMode } from "../presentation/output/output.ts";
 import {
   HTTP_REQUEST_TYPES,
   type ModelMethodRunPayload,
+  SERVE_CAPABILITY_DATA_MODEL_TYPE,
   SERVE_CAPABILITY_GATE_ATTEMPT,
   SERVE_CAPABILITY_RUN_GC_WORKFLOW,
   SERVE_CAPABILITY_SIGNAL_SCOPE,
@@ -511,6 +512,28 @@ export async function requireRunGcWorkflowScope(
     throw new UserError(
       `The server (swamp ${version.version}) can't limit run gc to one workflow, so it would collect every workflow's runs. Upgrade swamp serve, or drop --workflow.`,
       "run_gc_workflow_unsupported",
+    );
+  }
+}
+
+/**
+ * an older serve would drop the behavior type and delete or rename the data
+ * of the first behavior of the name, so a typed write asks first
+ */
+export async function requireDataModelType(
+  target: Parameters<typeof requestServerResponse>[0],
+): Promise<void> {
+  const version = await requestServerResponse<
+    { version: string; capabilities?: string[] }
+  >(
+    target,
+    { type: "server.version", payload: { leader: true } },
+    ServerVersionReplySchema,
+  );
+  if (!version.capabilities?.includes(SERVE_CAPABILITY_DATA_MODEL_TYPE)) {
+    throw new UserError(
+      `The server (swamp ${version.version}) can't act on a behavior of a given type, so it would change the data of the first behavior of that name. Upgrade swamp serve before using --behavior-type with --server.`,
+      "data_model_type_unsupported",
     );
   }
 }

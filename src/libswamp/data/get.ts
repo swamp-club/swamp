@@ -158,6 +158,11 @@ export interface DataGetInput {
   /** an orphaned owner the caller found and authorized; only it is read */
   recordedOwner?: RecordedDataOwner;
   /**
+   * with byId, the name the request used when it named the behavior; only such
+   * a request is checked for a name several types share, an id never is
+   */
+  requestedName?: string;
+  /**
    * confines the behavior lookup to this type, for a name that behaviors of
    * several types share
    */
@@ -554,6 +559,7 @@ export async function* dataGet(
           input.recordedOwner,
           modelType,
           input.canReadOwner,
+          input.requestedName,
         );
       for await (const event of events) {
         yield event.kind === "error"
@@ -853,6 +859,7 @@ async function* modelScopedGet(
   recordedOwner?: RecordedDataOwner,
   requestedType?: ModelType,
   canReadOwner?: (owner: DataOwnerInfo) => Promise<boolean>,
+  requestedName?: string,
 ): AsyncIterable<DataGetEvent> {
   if (!dataName) {
     yield {
@@ -872,6 +879,7 @@ async function* modelScopedGet(
     dataName,
     modelType: requestedType,
     canReadOwner,
+    requestedName,
   });
   if (owner.kind === "error") {
     yield { kind: "error", error: owner.error };

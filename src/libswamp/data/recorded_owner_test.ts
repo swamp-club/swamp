@@ -333,6 +333,7 @@ Deno.test("resolveDataOwner: an untyped name shared by owners of other types is 
     modelIdOrName: MEMBER.id,
     byId: true,
     expectedName: "edge-1",
+    requestedName: "edge-1",
   });
   for (const result of [byName, byIdWithName]) {
     assertEquals(
@@ -397,4 +398,13 @@ Deno.test("resolveDataOwner: a typed read is never ambiguous", async () => {
   );
   assertEquals(result.kind === "found" ? result.modelId : null, MEMBER.id);
   assertEquals(asked, false);
+});
+
+Deno.test("resolveDataOwner: a by-id read of a request that sent the id, not the name, is never ambiguous", async () => {
+  const result = await resolveDataOwner("data get", typedDeps(), {
+    modelIdOrName: MEMBER.id,
+    byId: true,
+    expectedName: "edge-1",
+  });
+  assertEquals(result.kind === "found" ? result.modelId : null, MEMBER.id);
 });

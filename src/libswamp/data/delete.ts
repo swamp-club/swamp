@@ -98,6 +98,11 @@ export interface DataDeleteInput {
   modelType?: string;
   /** owners the caller may not read never make a name ambiguous */
   canReadOwner?: (owner: RecordedDataOwner) => Promise<boolean>;
+  /**
+   * with byId, the name the request used when it named the behavior; only such
+   * a request is checked for a name several types share, an id never is
+   */
+  requestedName?: string;
 }
 
 /** the owner a delete or rename acts on, as resolved once before it acts */
@@ -138,6 +143,7 @@ export interface DataOwnerTargetInput {
   expectedName?: string;
   modelType?: string;
   canReadOwner?: (owner: RecordedDataOwner) => Promise<boolean>;
+  requestedName?: string;
 }
 
 /**
@@ -162,6 +168,7 @@ export async function resolveDataOwnerTarget(
     expectedName: input.expectedName,
     modelType: requested.modelType,
     canReadOwner: input.canReadOwner,
+    requestedName: input.requestedName,
   });
   if (owner.kind === "error") return { ok: false, error: owner.error };
   return {

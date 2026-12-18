@@ -77,6 +77,11 @@ export interface DataRenameInput {
   modelType?: string;
   /** owners the caller may not read never make a name ambiguous */
   canReadOwner?: (owner: RecordedDataOwner) => Promise<boolean>;
+  /**
+   * with byId, the name the request used when it named the behavior; only such
+   * a request is checked for a name several types share, an id never is
+   */
+  requestedName?: string;
 }
 
 export interface DataRenameDeps {
