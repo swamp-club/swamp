@@ -2728,7 +2728,9 @@ Deno.test("DefinitionIdIndex.noteWritten: a known file noted during a listing th
     await index.noteWritten(d0);
     controller.abort();
     counter.hold = undefined;
-    gate.resolve();
+    // the aborted caller leaves before the listing ends, so a held read that
+    // went on to the disk could finish after the lookup has begun
+    gate.reject(new Error("held read failed"));
     await assertRejects(() => listing);
 
     const d1Stats = stats.of(join(typeDir, "d1.yaml"));
