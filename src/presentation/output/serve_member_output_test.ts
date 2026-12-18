@@ -35,6 +35,8 @@ import {
   renderMemberTokenCreate,
   renderMemberTokenList,
   renderMemberTokenRevoke,
+  renderShareGet,
+  renderShareList,
 } from "./serve_member_output.ts";
 import {
   assertNoControlCharacters,
@@ -481,4 +483,86 @@ Deno.test("renderMemberList: an escaped swampVersion keeps the columns after it 
   const [header, row] = stripAnsiCode(out).split("\n");
   assertStringIncludes(row, "1.0\\x07");
   assertEquals(row.indexOf(hostile.joinedAt), header.indexOf("JOINED"));
+});
+
+const SHARE_INSTANCE = "aaaa1111-2222-4333-8444-555555555555";
+const SHARE_SUMMARY = {
+  member: "edge-1",
+  memberId: "6f0c1f4e-8a4b-4c55-9a3c-2f4b7f5e0a11",
+  instanceId: SHARE_INSTANCE,
+  share: "@swamp/instance-sbom/sbom",
+  digest: "ab".repeat(32),
+  receivedAt: "2026-12-18T12:00:00.000Z",
+  withdrawn: false,
+  dataName: `share-x-${SHARE_INSTANCE}`,
+};
+const SHARE_GET = {
+  record: {
+    memberName: "edge-1",
+    memberId: SHARE_SUMMARY.memberId,
+    instanceId: SHARE_INSTANCE,
+    share: SHARE_SUMMARY.share,
+    digest: SHARE_SUMMARY.digest,
+    receivedAt: SHARE_SUMMARY.receivedAt,
+    withdrawn: true,
+    document: { packages: ["a", "b"] },
+  },
+  version: 2,
+  versions: [1, 2],
+  dataName: SHARE_SUMMARY.dataName,
+};
+
+Deno.test("renderShareList: a table with short ids and digests, a withdrawn share marked", () => {
+  const out = stripAnsiCode(captureRaw(() =>
+    renderShareList({
+      shares: [SHARE_SUMMARY, { ...SHARE_SUMMARY, withdrawn: true }],
+    }, "log")
+  ));
+  const [header, current, withdrawn] = out.split("\n");
+  assertStringIncludes(header, "STATE");
+  assertStringIncludes(current, "aaaa1111 ");
+  assertEquals(current.includes(SHARE_INSTANCE), false);
+  assertStringIncludes(current, "abababababab ");
+  assertEquals(current.includes("ab".repeat(7)), false);
+  assertStringIncludes(current, "current");
+  assertStringIncludes(withdrawn, "withdrawn");
+  assertStringIncludes(
+    stripAnsiCode(captureRaw(() => renderShareList({ shares: [] }, "log"))),
+    "No shares found.",
+  );
+  assertEquals(
+    captureRaw(() => renderShareList({ shares: [SHARE_SUMMARY] }, "json")),
+    JSON.stringify({ shares: [SHARE_SUMMARY] }, null, 2),
+  );
+});
+
+Deno.test("renderShareList and renderShareGet: escape what a member sent", () => {
+  const hostile = { ...SHARE_SUMMARY, share: "@x/y/\x1b[2Jz", member: "e\x07" };
+  const list = captureRaw(() => renderShareList({ shares: [hostile] }, "log"));
+  assertNoControlCharacters(list);
+  assertStringIncludes(stripAnsiCode(list), "@x/y/\\x1b[2Jz");
+  const get = captureRaw(() =>
+    renderShareGet({
+      ...SHARE_GET,
+      record: { ...SHARE_GET.record, share: hostile.share, receivedAt: "\x07" },
+    }, "log")
+  );
+  assertNoControlCharacters(get);
+  assertStringIncludes(stripAnsiCode(get), "@x/y/\\x1b[2Jz");
+});
+
+Deno.test("renderShareGet: log mode summarizes without the document; json prints the record with it", () => {
+  const out = stripAnsiCode(captureRaw(() => renderShareGet(SHARE_GET, "log")));
+  assertStringIncludes(out, "Share: @swamp/instance-sbom/sbom");
+  assertStringIncludes(out, "Member: edge-1");
+  assertStringIncludes(out, `Instance: ${SHARE_INSTANCE}`);
+  assertStringIncludes(out, "State: withdrawn");
+  assertStringIncludes(out, "Version: 2 (stored: 1, 2)");
+  const bytes = JSON.stringify(SHARE_GET.record.document).length;
+  assertStringIncludes(out, `Document: ${bytes} bytes`);
+  assertEquals(out.includes("packages"), false);
+  assertEquals(
+    captureRaw(() => renderShareGet(SHARE_GET, "json")),
+    JSON.stringify(SHARE_GET, null, 2),
+  );
 });

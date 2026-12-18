@@ -23,6 +23,8 @@ import { unknownCommandErrorHandler } from "../unknown_command_handler.ts";
 import { serveMemberGetCommand } from "./serve_member_get.ts";
 import { serveMemberListCommand } from "./serve_member_list.ts";
 import { serveMemberRemoveCommand } from "./serve_member_remove.ts";
+import { serveMemberShareGetCommand } from "./serve_member_share_get.ts";
+import { serveMemberShareListCommand } from "./serve_member_share_list.ts";
 import { serveMemberTokenCreateCommand } from "./serve_member_token_create.ts";
 import { serveMemberTokenListCommand } from "./serve_member_token_list.ts";
 import { serveMemberTokenRevokeCommand } from "./serve_member_token_revoke.ts";
@@ -38,6 +40,16 @@ export const serveMemberTokenCommand = new Command()
   .command("list", serveMemberTokenListCommand)
   .command("revoke", serveMemberTokenRevokeCommand);
 
+export const serveMemberShareCommand = new Command()
+  .name("share")
+  .description(
+    "Read the shares this hub stores from its members (experimental: SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1)",
+  )
+  .error(unknownCommandErrorHandler)
+  .action(groupCommandAction)
+  .command("list", serveMemberShareListCommand)
+  .command("get", serveMemberShareGetCommand);
+
 export const serveMemberCommand = new Command()
   .name("member")
   .description(
@@ -48,4 +60,5 @@ export const serveMemberCommand = new Command()
   .command("list", serveMemberListCommand)
   .command("get", serveMemberGetCommand)
   .command("remove", serveMemberRemoveCommand)
-  .command("token", serveMemberTokenCommand);
+  .command("token", serveMemberTokenCommand)
+  .command("share", serveMemberShareCommand);
