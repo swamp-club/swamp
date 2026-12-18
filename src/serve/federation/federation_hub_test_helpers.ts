@@ -20,7 +20,14 @@
 import type { ControlPlaneStore } from "../../domain/datastore/control_plane_store.ts";
 import { getLogger } from "@logtape/logtape";
 import { generateDataId } from "../../domain/data/data_id.ts";
-import type { DataHandle, MethodContext } from "../../domain/models/model.ts";
+import type {
+  DataHandle,
+  MethodContext,
+  ResourceWriteOverrides,
+} from "../../domain/models/model.ts";
+import { serveShareModel } from "../../domain/models/serve/serve_share_model.ts";
+import { SERVE_SHARE_MODEL_TYPE } from "../../domain/models/serve/serve_share_names.ts";
+import { ServeShareRecordSchema } from "../../domain/serve/serve_share.ts";
 import {
   SERVE_MEMBER_DATA_NAME,
   SERVE_MEMBER_MODEL_TYPE,
@@ -33,6 +40,9 @@ import {
   type MemberMethodCall,
   type MemberMethodRunner,
   type MemberRecords,
+  type ShareMethodCall,
+  type ShareRecords,
+  type StoredShare,
 } from "./federation_hub.ts";
 
 export class MemoryControlPlaneStore implements ControlPlaneStore {
@@ -198,4 +208,134 @@ export function createTestHub(
     ...overrides,
   });
   return { hub, store, members, clock };
+}
+
+interface ShareVersion {
+  readonly record: Record<string, unknown>;
+  readonly tags: Record<string, string>;
+}
+
+/** share records kept by running the real model methods over an in-memory context */
+export class InMemoryShares implements ShareRecords {
+  // member name -> data name -> versions
+  readonly #items = new Map<string, Map<string, ShareVersion[]>>();
+  readonly calls: Array<{ name: string; call: ShareMethodCall }> = [];
+  readonly deleted: StoredShare[] = [];
+
+  run(name: string, call: ShareMethodCall): Promise<void> {
+    this.calls.push({ name, call });
+    const items = this.#items.get(name) ?? new Map<string, ShareVersion[]>();
+    this.#items.set(name, items);
+    const context = {
+      signal: new AbortController().signal,
+      repoDir: "/tmp",
+      modelType: SERVE_SHARE_MODEL_TYPE,
+      modelId: `model-${name}`,
+      globalArgs: {},
+      definition: { id: `model-${name}`, name, version: 1, tags: {} },
+      methodName: call.method,
+      logger: getLogger(["test"]),
+      writeResource: (
+        specName: string,
+        dataName: string,
+        data: Record<string, unknown>,
+        overrides?: ResourceWriteOverrides,
+      ): Promise<DataHandle> => {
+        const list = items.get(dataName) ?? [];
+        list.push({
+          record: structuredClone(data),
+          tags: { ...overrides?.tags },
+        });
+        items.set(dataName, list);
+        return Promise.resolve({
+          name: dataName,
+          specName,
+          kind: "resource",
+          dataId: generateDataId(),
+          version: list.length,
+          size: 1,
+          tags: { ...overrides?.tags },
+          metadata: {} as DataHandle["metadata"],
+        });
+      },
+      readResource: (dataName: string) => {
+        const latest = items.get(dataName)?.at(-1);
+        return Promise.resolve(
+          latest === undefined ? null : structuredClone(latest.record),
+        );
+      },
+    } as unknown as MethodContext;
+    return serveShareModel.methods[call.method].execute(
+      call.inputs as unknown as Record<string, unknown>,
+      context,
+    ).then(() => {});
+  }
+
+  list(memberName?: string): Promise<StoredShare[]> {
+    const out: StoredShare[] = [];
+    for (const [name, items] of this.#items) {
+      if (memberName !== undefined && name !== memberName) continue;
+      for (const [dataName, versions] of items) {
+        const latest = versions.at(-1);
+        if (latest === undefined) continue;
+        out.push({
+          modelId: `model-${name}`,
+          dataName,
+          share: latest.tags.share,
+          instanceId: latest.tags.instanceId,
+          memberId: latest.tags.memberId,
+          digest: latest.tags.digest,
+          withdrawn: latest.tags.withdrawn === "true",
+        });
+      }
+    }
+    return Promise.resolve(out);
+  }
+
+  delete(shares: readonly StoredShare[]): Promise<void> {
+    for (const share of shares) {
+      this.deleted.push(share);
+      const name = share.modelId.slice("model-".length);
+      this.#items.get(name)?.delete(share.dataName);
+    }
+    return Promise.resolve();
+  }
+
+  /** each version of one member's share for one instance, oldest first */
+  versions(
+    memberName: string,
+    share: string,
+    instanceId: string,
+  ): ReturnType<typeof ServeShareRecordSchema.parse>[] {
+    for (const versions of this.#items.get(memberName)?.values() ?? []) {
+      const latest = versions.at(-1);
+      if (
+        latest?.tags.share === share && latest.tags.instanceId === instanceId
+      ) {
+        return versions.map((v) => ServeShareRecordSchema.parse(v.record));
+      }
+    }
+    return [];
+  }
+}
+
+export const TEST_SHARE = "@swamp/instance-sbom/sbom";
+export const TEST_SHARE_MAX_BYTES = 1024;
+
+export interface TestShareHub extends TestHub {
+  readonly shares: InMemoryShares;
+  readonly accepted: Map<string, number>;
+}
+
+/** a hub built with shares on, accepting TEST_SHARE up to TEST_SHARE_MAX_BYTES */
+export function createTestShareHub(
+  overrides: Partial<FederationHubOptions> = {},
+): TestShareHub {
+  const shares = new InMemoryShares();
+  const accepted = new Map([[TEST_SHARE, TEST_SHARE_MAX_BYTES]]);
+  const test = createTestHub({
+    shares: { records: shares, accepted: () => Promise.resolve(accepted) },
+    ...overrides,
+  });
+  return { ...test, shares, accepted };
 }

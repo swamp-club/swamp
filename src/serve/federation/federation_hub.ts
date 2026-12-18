@@ -36,6 +36,7 @@ import {
   type JoinTokenView,
 } from "../../domain/serve/join_token.ts";
 import { MemberCredential } from "../../domain/serve/member_credential.ts";
+import type { ShareDigest, ShareName } from "../../domain/serve/share_name.ts";
 import { MemberName, MemberNameError } from "../../domain/serve/member_name.ts";
 import type { MemberSighting } from "../../domain/serve/member_live_view.ts";
 import { MemberRoster } from "../../domain/serve/member_roster.ts";
@@ -186,6 +187,24 @@ export type CheckInOutcome =
   | { readonly kind: "unauthorized" }
   | { readonly kind: "instance-limit" };
 
+export type ShareRefusal = "unauthorized" | "unknown-instance" | "not-accepted";
+
+export type ShareAuthorization =
+  | { readonly kind: ShareRefusal }
+  | {
+    readonly kind: "authorized";
+    readonly memberName: string;
+    readonly maxBytes: number;
+  };
+
+export type ShareStoreOutcome =
+  | { readonly kind: ShareRefusal }
+  | {
+    readonly kind: "stored";
+    readonly memberName: string;
+    readonly changed: boolean;
+  };
+
 export interface SweepReport {
   readonly membersWritten: number;
   readonly seenKeysDeleted: number;
@@ -270,6 +289,7 @@ export class FederationHub {
   readonly #store: ControlPlaneStore;
   readonly #members: MemberRecords;
   readonly #run: MemberMethodRunner;
+  readonly #shares: HubShareOptions | undefined;
   readonly #now: () => number;
   readonly #tail = new TransitionTail("federation");
   readonly hubName: string;
@@ -278,6 +298,7 @@ export class FederationHub {
     this.#store = options.store;
     this.#members = options.members;
     this.#run = options.runMemberMethod;
+    this.#shares = options.shares;
     this.#now = options.now ?? Date.now;
     this.hubName = MemberName.create(options.hubName).value;
   }
@@ -559,6 +580,103 @@ export class FederationHub {
       }
       return { kind: "checked-in", changed: result.changed };
     });
+  }
+
+  /** false unless the hub was built with SWAMP_EXPERIMENTAL_FEDERATION_SHARE=1 */
+  get sharesEnabled(): boolean {
+    return this.#shares !== undefined;
+  }
+
+  /** the byte cap of a share an extension installed on this hub declares; undefined for any other */
+  async acceptedShareCap(share: ShareName): Promise<number | undefined> {
+    if (this.#shares === undefined) return undefined;
+    return (await this.#shares.accepted()).get(share.value);
+  }
+
+  /** read before an upload's body, so a refused caller never sends its document */
+  async authorizeShare(
+    credential: MemberCredential,
+    instanceId: InstanceId,
+    share: ShareName,
+  ): Promise<ShareAuthorization> {
+    const bound = await this.#bindInstance(credential, instanceId);
+    if (bound.kind !== "bound") return bound;
+    const maxBytes = await this.acceptedShareCap(share);
+    if (maxBytes === undefined) return { kind: "not-accepted" };
+    return { kind: "authorized", memberName: bound.member.name, maxBytes };
+  }
+
+  /** every check is repeated under the tail, so a member removed meanwhile writes nothing */
+  async storeShare(
+    credential: MemberCredential,
+    instanceId: InstanceId,
+    share: ShareName,
+    digest: ShareDigest,
+    document: unknown,
+  ): Promise<ShareStoreOutcome> {
+    const shares = this.#shares;
+    if (shares === undefined) return { kind: "not-accepted" };
+    if (!await this.#credentialHolds(credential)) {
+      return { kind: "unauthorized" };
+    }
+    return await this.#tail.run("member_share", async () => {
+      const bound = await this.#bindInstance(credential, instanceId);
+      if (bound.kind !== "bound") return bound;
+      if (await this.acceptedShareCap(share) === undefined) {
+        return { kind: "not-accepted" };
+      }
+      const member = bound.member;
+      const stored = (await shares.records.list(member.name)).find((s) =>
+        s.memberId === member.memberId && s.instanceId === instanceId.value &&
+        s.share === share.value
+      );
+      const changed = stored === undefined || stored.digest !== digest.value ||
+        stored.withdrawn;
+      if (changed) {
+        await shares.records.run(member.name, {
+          method: "store",
+          inputs: {
+            memberId: member.memberId,
+            instanceId: instanceId.value,
+            share: share.value,
+            digest: digest.value,
+            receivedAt: new Date(this.#now()).toISOString(),
+            document,
+          },
+        });
+      }
+      return { kind: "stored", memberName: member.name, changed };
+    });
+  }
+
+  async #credentialHolds(credential: MemberCredential): Promise<boolean> {
+    const stored = await this.#readCredential(credential.memberId);
+    return stored !== null && credential.verify(stored.hash);
+  }
+
+  // the security boundary of shares: a credential reaches only its own member's recorded instances
+  async #bindInstance(
+    credential: MemberCredential,
+    instanceId: InstanceId,
+  ): Promise<
+    | { readonly kind: "bound"; readonly member: ServeMember }
+    | { readonly kind: "unauthorized" | "unknown-instance" }
+  > {
+    const stored = await this.#readCredential(credential.memberId);
+    if (stored === null || !credential.verify(stored.hash)) {
+      return { kind: "unauthorized" };
+    }
+    const member = await this.#members.get(stored.memberName);
+    if (
+      member === null || member.memberId !== credential.memberId ||
+      member.role !== "member" || member.isRemoved
+    ) {
+      return { kind: "unauthorized" };
+    }
+    if (!member.instanceIds().includes(instanceId.value)) {
+      return { kind: "unknown-instance" };
+    }
+    return { kind: "bound", member };
   }
 
   /** the hub's own record, listing the leader's instance: written by the leader only, and only on change */

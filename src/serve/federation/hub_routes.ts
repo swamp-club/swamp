@@ -33,6 +33,7 @@ import {
   MemberCredentialError,
 } from "../../domain/serve/member_credential.ts";
 import { CHECK_IN_INTERVAL_SECONDS } from "../../domain/serve/serve_member.ts";
+import { ShareDigest, ShareName } from "../../domain/serve/share_name.ts";
 import { getSwampLogger } from "../../infrastructure/logging/logger.ts";
 import { VERSION } from "../../infrastructure/runtime/build_info.ts";
 import {
@@ -43,12 +44,16 @@ import {
 import { readBodyWithLimit } from "../webhook.ts";
 import type { ForwardOptions } from "../leader_link.ts";
 import type { FederationAudit } from "./federation_audit.ts";
-import type { FederationHub } from "./federation_hub.ts";
+import type { FederationHub, ShareRefusal } from "./federation_hub.ts";
 
 const logger = getSwampLogger(["serve", "federation"]);
 
 export const FEDERATION_JOIN_PATH = "/federation/v1/join";
 export const FEDERATION_CHECK_IN_PATH = "/federation/v1/check-in";
+/** followed by the share name, whose '@' and '/' may arrive percent-encoded */
+export const FEDERATION_SHARES_PATH_PREFIX = "/federation/v1/shares/";
+export const SHARE_INSTANCE_HEADER = "x-swamp-instance-id";
+export const SHARE_DIGEST_HEADER = "x-swamp-share-digest";
 
 /** span routes, passed to traceHttpRequests only on a serve that built a hub */
 export const FEDERATION_HUB_ROUTES: ReadonlySet<string> = new Set([
@@ -80,6 +85,25 @@ export function isFederationHubPath(pathname: string): boolean {
   return FEDERATION_HUB_ROUTES.has(pathname);
 }
 
+export function isFederationSharePath(pathname: string): boolean {
+  return pathname.startsWith(FEDERATION_SHARES_PATH_PREFIX);
+}
+
+/** the share an upload path names, or undefined when it names none */
+export function shareNameFromPath(pathname: string): ShareName | undefined {
+  let text: string;
+  try {
+    text = decodeURIComponent(
+      pathname.slice(FEDERATION_SHARES_PATH_PREFIX.length),
+    );
+  } catch {
+    return undefined;
+  }
+  return ShareName.problem(text) === undefined
+    ? ShareName.parse(text)
+    : undefined;
+}
+
 // one body for each kind, whatever the reason, so a reply never tells the reasons apart
 const INVALID_JOIN_TOKEN = {
   error: "invalid_join_token",
@@ -109,10 +133,10 @@ function badRequest(message: string): Response {
   return json(400, { error: "invalid_request", message });
 }
 
-function tooLarge(): Response {
+function tooLarge(maxBytes: number = MAX_FEDERATION_BODY_BYTES): Response {
   return json(413, {
     error: "payload_too_large",
-    message: `The request body exceeds ${MAX_FEDERATION_BODY_BYTES} bytes`,
+    message: `The request body exceeds ${maxBytes} bytes`,
   });
 }
 
@@ -216,6 +240,37 @@ function fingerprintOf(
   return { ok: true, fingerprint: Fingerprint.fromWire(parsed.data) };
 }
 
+// share refusals, by the reason the audit trail names
+const SHARE_REFUSALS = {
+  unauthorized: [401, INVALID_CREDENTIAL],
+  unknown_instance: [403, {
+    error: "unknown_instance",
+    message:
+      "This instance has not checked in under this member's credential; check in first",
+  }],
+  share_not_accepted: [404, {
+    error: "share_not_accepted",
+    message:
+      "This hub accepts no share by that name; an extension installed on the hub must declare it",
+  }],
+  digest_mismatch: [400, {
+    error: "digest_mismatch",
+    message: "The body's SHA-256 does not match the digest header",
+  }],
+  invalid_document: [400, {
+    error: "invalid_document",
+    message: "The share document is not valid JSON",
+  }],
+} as const;
+
+type ShareRefusalCode = keyof typeof SHARE_REFUSALS;
+
+const REFUSAL_OF: Record<ShareRefusal, ShareRefusalCode> = {
+  "unauthorized": "unauthorized",
+  "unknown-instance": "unknown_instance",
+  "not-accepted": "share_not_accepted",
+};
+
 export interface FederationRouteDeps {
   readonly hub: FederationHub;
   readonly clientAddress: string;
@@ -228,13 +283,17 @@ export async function handleFederationRequest(
   deps: FederationRouteDeps,
 ): Promise<Response | null> {
   const pathname = new URL(req.url).pathname;
-  if (!isFederationHubPath(pathname)) return null;
+  const shareUpload = isFederationSharePath(pathname);
+  if (shareUpload ? !deps.hub.sharesEnabled : !isFederationHubPath(pathname)) {
+    return null;
+  }
   if (req.method !== "POST") {
     return json(405, {
       error: "method_not_allowed",
       message: "Only POST is accepted",
     }, { allow: "POST" });
   }
+  if (shareUpload) return await handleShareUpload(req, deps, pathname);
   return pathname === FEDERATION_JOIN_PATH
     ? await handleJoin(req, deps)
     : await handleCheckIn(req, deps);
@@ -396,9 +455,151 @@ async function handleCheckIn(
   }
 }
 
+type ShareAttempt =
+  | { readonly ok: false; readonly reason: ShareRefusalCode }
+  | {
+    readonly ok: false;
+    readonly reason: "too_large";
+    readonly maxBytes: number;
+  }
+  | {
+    readonly ok: true;
+    readonly memberName: string;
+    readonly changed: boolean;
+  };
+
+async function handleShareUpload(
+  req: Request,
+  deps: FederationRouteDeps,
+  pathname: string,
+): Promise<Response> {
+  const address = deps.clientAddress;
+  const share = shareNameFromPath(pathname);
+  if (share === undefined) {
+    return badRequest("The path does not name a share, <extension>/<share>");
+  }
+  const instanceText = req.headers.get(SHARE_INSTANCE_HEADER);
+  if (!InstanceId.isValid(instanceText)) {
+    return badRequest(`${SHARE_INSTANCE_HEADER}: expected a UUID`);
+  }
+  const instanceId = InstanceId.create(instanceText);
+  const digestText = req.headers.get(SHARE_DIGEST_HEADER);
+  if (!ShareDigest.isValid(digestText)) {
+    return badRequest(
+      `${SHARE_DIGEST_HEADER}: expected 64 lower-case hex characters`,
+    );
+  }
+  const digest = ShareDigest.parse(digestText);
+
+  let credential: MemberCredential;
+  try {
+    credential = MemberCredential.parse(bearerOf(req));
+  } catch (error) {
+    if (!(error instanceof MemberCredentialError)) return failed(error);
+    const guarded = await limitFailedAttempts(
+      failedAttemptKey(null, address, "federation-share"),
+      () => Promise.resolve({ ok: false }),
+    );
+    if (guarded.limited) {
+      deps.audit?.shareRefused(address, "rate_limited", share.value);
+      return rateLimited(guarded.retryAfterSeconds);
+    }
+    deps.audit?.shareRefused(address, "unauthorized", share.value);
+    return json(401, INVALID_CREDENTIAL);
+  }
+
+  let guarded;
+  try {
+    guarded = await limitFailedAttempts(
+      failedAttemptKey(
+        null,
+        address,
+        `federation-share:${credential.memberId}`,
+      ),
+      async (): Promise<ShareAttempt> => {
+        const authorized = await deps.hub.authorizeShare(
+          credential,
+          instanceId,
+          share,
+        );
+        if (authorized.kind !== "authorized") {
+          return { ok: false, reason: REFUSAL_OF[authorized.kind] };
+        }
+        const bytes = await readBodyWithLimit(req, authorized.maxBytes);
+        if (bytes === null) {
+          return {
+            ok: false,
+            reason: "too_large",
+            maxBytes: authorized.maxBytes,
+          };
+        }
+        if (!(await ShareDigest.of(bytes)).equals(digest)) {
+          return { ok: false, reason: "digest_mismatch" };
+        }
+        let document: unknown;
+        try {
+          document = JSON.parse(
+            new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+          );
+        } catch {
+          return { ok: false, reason: "invalid_document" };
+        }
+        const outcome = await deps.hub.storeShare(
+          credential,
+          instanceId,
+          share,
+          digest,
+          document,
+        );
+        if (outcome.kind !== "stored") {
+          return { ok: false, reason: REFUSAL_OF[outcome.kind] };
+        }
+        return {
+          ok: true,
+          memberName: outcome.memberName,
+          changed: outcome.changed,
+        };
+      },
+    );
+  } catch (error) {
+    return failed(error);
+  }
+  if (guarded.limited) {
+    deps.audit?.shareRefused(address, "rate_limited", share.value);
+    return rateLimited(guarded.retryAfterSeconds);
+  }
+  const result = guarded.result;
+  if (result.ok) {
+    deps.audit?.shareStored(
+      address,
+      result.memberName,
+      share.value,
+      instanceId.value,
+      result.changed,
+    );
+    return json(200, { stored: true, changed: result.changed });
+  }
+  deps.audit?.shareRefused(address, result.reason, share.value);
+  if (result.reason === "too_large") {
+    return tooLarge(result.maxBytes);
+  }
+  const [status, body] = SHARE_REFUSALS[result.reason];
+  return json(status, body);
+}
+
 export interface FederationLeaderForward {
   isFollowing(): boolean;
   forward(req: Request, options: ForwardOptions): Promise<Response>;
+}
+
+// the leader enforces the cap again; a share this node does not know keeps the check-in cap
+async function followerShareCap(
+  hub: FederationHub,
+  pathname: string,
+): Promise<number> {
+  const share = shareNameFromPath(pathname);
+  if (share === undefined) return MAX_FEDERATION_BODY_BYTES;
+  return await hub.acceptedShareCap(share) ?? MAX_FEDERATION_BODY_BYTES;
 }
 
 export interface FederationServeDeps {
@@ -420,11 +621,18 @@ export async function routeFederationRequest(
 ): Promise<Response | null> {
   const hub = deps.hub;
   if (hub === undefined) return null;
-  if (!isFederationHubPath(new URL(req.url).pathname)) return null;
+  const pathname = new URL(req.url).pathname;
+  const shareUpload = isFederationSharePath(pathname);
+  if (shareUpload ? !hub.sharesEnabled : !isFederationHubPath(pathname)) {
+    return null;
+  }
   if (deps.leader !== undefined && deps.leader.isFollowing()) {
-    const body = await readBodyWithLimit(req, MAX_FEDERATION_BODY_BYTES);
+    const cap = shareUpload
+      ? await followerShareCap(hub, pathname)
+      : MAX_FEDERATION_BODY_BYTES;
+    const body = await readBodyWithLimit(req, cap);
     if (body === null) {
-      return tooLarge();
+      return tooLarge(cap);
     }
     // the caller is not authenticated here, so a refusal names no leader
     return await deps.leader.forward(req, {

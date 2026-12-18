@@ -161,3 +161,35 @@ Deno.test("FederationAudit: joins through the routes are audited as anonymous, n
   assert(!text.includes(credential.split(".")[2]));
   for (const event of events) assertEquals(event.principalKind, "anonymous");
 });
+
+Deno.test("FederationAudit: share refusals are coalesced per reason, and share text is escaped", () => {
+  const { events, emitter } = capture();
+  let now = 0;
+  const audit = new FederationAudit({
+    auditEmitter: () => emitter,
+    coalescer: new WebhookRejectionCoalescer({ now: () => now }),
+  });
+  for (let i = 0; i < 3; i++) {
+    audit.shareRefused("10.0.0.1", "share_not_accepted", "@a/b/c");
+  }
+  audit.shareRefused("10.0.0.1", "unauthorized", "@a/b/c\u001b[2J");
+  now += 60_000;
+  audit.shareRefused("10.0.0.1", "share_not_accepted", "@a/b/c");
+  assertEquals(events.map((e) => [e.action, e.category, e.detail]), [
+    [
+      FEDERATION_AUDIT_ACTIONS.share,
+      "data",
+      "reason=share_not_accepted share=@a/b/c",
+    ],
+    [
+      FEDERATION_AUDIT_ACTIONS.share,
+      "auth",
+      "reason=unauthorized share=@a/b/c\\x1b[2J",
+    ],
+    [
+      FEDERATION_AUDIT_ACTIONS.share,
+      "data",
+      "reason=share_not_accepted share=@a/b/c suppressed=2",
+    ],
+  ]);
+});
