@@ -3048,8 +3048,9 @@ versions pullable.
 
 Push has three phases:
 
-1. **Initiate**: `POST /api/v1/extensions/push` declares intent and returns a
-   presigned S3 upload URL.
+1. **Initiate**: `POST /api/v1/extensions/push` declares intent and the
+   archive's size (`archiveSize`), and returns a presigned S3 upload URL that
+   can bind `Content-Length` to it.
 2. **Upload**: `PUT {uploadUrl}` uploads the tar.gz archive straight to S3.
 3. **Confirm**: `POST /api/v1/extensions/confirm` finalizes the version.
 
@@ -3061,6 +3062,13 @@ Push has three phases:
    302 redirect to the archive.
 3. **Verify**: `GET /api/v1/extensions/{name}@{version}/checksum` returns the
    SHA-256 checksum.
+
+A registry call that carries a key (`x-api-key`, or the bearer identity) never
+follows a redirect: `ExtensionApiClient` fails it with `redirect_refused`, so
+the key cannot reach the host a redirect names. The download step reads its
+302 itself and fetches the signed URL with no identity headers. Calls with no
+key follow redirects. `SwampClubClient` refuses every redirect, since
+sign-in carries a password in its body.
 
 ## Upstream Extensions Tracking
 

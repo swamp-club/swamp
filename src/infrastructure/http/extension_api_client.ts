@@ -34,6 +34,8 @@ import {
   mergeIdentityHeaders,
 } from "./client_identity.ts";
 import type { Fetcher } from "./recording_fetcher.ts";
+import { refusedRedirectError } from "./refused_redirect.ts";
+import { isRedirectStatus } from "../../domain/auth/server_url.ts";
 import {
   hasCredential,
   rateLimitError,
@@ -79,6 +81,8 @@ export interface PushMetadata {
   minSwampVersion?: string;
   /** The registry only accepts explicit private intent; public is omitted. */
   visibility?: "private";
+  /** the registry can sign Content-Length into the upload URL from it */
+  archiveSize?: number;
 }
 
 export type ExtensionVisibility = "public" | "private";
@@ -1009,13 +1013,22 @@ export class ExtensionApiClient {
     const headers = mergeIdentityHeaders(this.identity, init.headers);
     const doFetch = this.options.fetch ?? globalThis.fetch;
     const buffered = (init.method ?? "GET").toUpperCase() === "GET";
+    // a followed redirect would carry the key to whatever host it names
+    const refuseRedirect = init.redirect === undefined &&
+      hasCredential(headers);
+    const redirect = refuseRedirect ? "manual" : init.redirect;
     let responseUrl = "";
     try {
       // Each attempt gets its own timeout, combined with the caller's
       // signal, so a retry wait never eats into the next request's budget.
       const { response: res, outcome } = await fetchWithTransientRetry(
         async (signal) => {
-          const res = await doFetch(url, { ...init, headers, signal });
+          const res = await doFetch(url, {
+            ...init,
+            headers,
+            signal,
+            ...(redirect ? { redirect } : {}),
+          });
           responseUrl = res.url;
           if (!buffered) return res;
           // read inside the attempt so a connection lost mid-body is retried
@@ -1028,6 +1041,16 @@ export class ExtensionApiClient {
           sleep: this.options.sleep,
         },
       );
+      if (refuseRedirect && isRedirectStatus(res.status)) {
+        await res.body?.cancel();
+        throw refusedRedirectError(
+          this.serverUrl,
+          init.method ?? "GET",
+          path,
+          res.status,
+          res.headers.get("location"),
+        );
+      }
       if (res.status === 429) {
         throw new RegistryUnavailableError(
           rateLimitError({

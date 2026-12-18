@@ -521,3 +521,35 @@ Deno.test("HttpTelemetrySender.sendBatch sends each entry's own repo and distinc
     await server.shutdown();
   }
 });
+
+Deno.test("HttpTelemetrySender.sendBatch: a redirect is a failed send and the key never reaches its target", async () => {
+  const elsewhere: Array<string | null> = [];
+  const target = Deno.serve({ port: 0, onListen: () => {} }, async (req) => {
+    elsewhere.push(req.headers.get("x-api-key"));
+    await req.body?.cancel();
+    return new Response(null, { status: 202 });
+  });
+  const endpoint = Deno.serve({ port: 0, onListen: () => {} }, async (req) => {
+    await req.body?.cancel();
+    return new Response(null, {
+      status: 307,
+      headers: { location: `http://localhost:${target.addr.port}/ingest` },
+    });
+  });
+  try {
+    const sender = new HttpTelemetrySender(
+      `http://localhost:${endpoint.addr.port}`,
+    );
+    const result = await sender.sendBatch(
+      [createTestEntry("redirected", new Date("2026-12-18T10:00:00Z"))],
+      "repo-uuid-123",
+      undefined,
+      "swamp_key-canary",
+    );
+    assertEquals(result, { ok: false, reason: "HTTP 307" });
+    assertEquals(elsewhere, []);
+  } finally {
+    await endpoint.shutdown();
+    await target.shutdown();
+  }
+});

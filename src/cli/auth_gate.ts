@@ -18,6 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { UserError } from "../domain/errors.ts";
+import { isRedirectStatus } from "../domain/auth/server_url.ts";
 import type {
   HookGateDiagnosis,
   HookGateProofState,
@@ -854,6 +855,17 @@ export function blockMessage(reason: BlockReason): string {
         `  ${LOGIN_HINT}`,
       ].join("\n");
     case "refused": {
+      // a redirect is never followed with the key, so retrying cannot help
+      if (isRedirectStatus(reason.status)) {
+        return [
+          "Could not verify your identity: swamp-club.com answered the check",
+          `with a redirect (HTTP ${reason.status}), which swamp does not follow`,
+          "because it would carry your key.",
+          "",
+          "  Point SWAMP_CLUB_URL (or swamp auth login --club) at the address",
+          "  that serves swamp-club directly.",
+        ].join("\n");
+      }
       const wait = reason.retryAfterSeconds !== undefined
         ? `Retry in ${formatWait(reason.retryAfterSeconds)}.`
         : "Try again shortly.";

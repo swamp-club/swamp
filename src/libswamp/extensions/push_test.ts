@@ -222,6 +222,30 @@ Deno.test("extensionPush: sends the declared license at initiate and confirm, an
   }
 });
 
+Deno.test("extensionPush: declares the archive size at initiate only", async () => {
+  const initiated: Array<ExtensionPushMetadata & { archiveSize: number }> = [];
+  const confirmed: ExtensionPushMetadata[] = [];
+  const deps = makeExecuteDeps({
+    initiatePush: (_url, metadata) => {
+      initiated.push(metadata);
+      return Promise.resolve({ uploadUrl: "https://example.com/upload" });
+    },
+    confirmPush: (_url, metadata) => {
+      confirmed.push(metadata);
+      return Promise.resolve({
+        name: metadata.name,
+        version: metadata.version,
+        extensionId: "ext-sized",
+      });
+    },
+  });
+  const archiveBytes = new Uint8Array(1234);
+  await collect(extensionPush(ctx, deps, makeExecuteInput({ archiveBytes })));
+  assertEquals(initiated.map((m) => m.archiveSize), [1234]);
+  assertEquals(confirmed.length, 1);
+  assertEquals("archiveSize" in confirmed[0], false);
+});
+
 Deno.test("extensionPush: sends private intent to both phases and uses applied visibility", async () => {
   const requests: ExtensionPushMetadata[] = [];
   const deps = makeExecuteDeps({

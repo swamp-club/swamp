@@ -79,6 +79,8 @@ export class HttpTelemetrySender implements TelemetrySender {
         method: "POST",
         headers,
         body,
+        // a followed redirect would carry x-api-key to the host it names
+        redirect: "manual",
         signal: fetchSignal,
       });
       await response.body?.cancel();

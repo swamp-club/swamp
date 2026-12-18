@@ -18,7 +18,7 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import { assertEquals } from "@std/assert";
-import { join } from "@std/path";
+import { join, parse } from "@std/path";
 import { resolveLocalImports } from "./local_import_resolver.ts";
 
 async function withTempDir(
@@ -314,5 +314,39 @@ export { a };
     const result = await resolveLocalImports([entry], dir);
     assertEquals(result.resolvedFiles.includes(join(dir, "a.ts")), true);
     assertEquals(result.skippedImports, ["../up/b.ts"]);
+  });
+});
+
+Deno.test("resolveLocalImports: a sibling directory whose name extends the boundary is outside it", async () => {
+  await withTempDir(async (dir) => {
+    const boundary = join(dir, "aws");
+    await Deno.mkdir(join(boundary, "models"), { recursive: true });
+    await Deno.mkdir(join(dir, "aws-ec2", "models"), { recursive: true });
+    const entry = join(boundary, "models", "m.ts");
+    const sibling = join(dir, "aws-ec2", "models", "x.ts");
+    const beyond = join(dir, "aws-ec2", "models", "y.ts");
+    await Deno.writeTextFile(
+      entry,
+      `import { x } from "../../aws-ec2/models/x.ts";`,
+    );
+    await Deno.writeTextFile(sibling, `import { y } from "./y.ts";`);
+    await Deno.writeTextFile(beyond, "export const y = 1;");
+
+    const result = await resolveLocalImports([entry], boundary);
+    assertEquals(result.resolvedFiles, [entry]);
+    assertEquals(result.skippedImports, ["../../aws-ec2/models/x.ts"]);
+  });
+});
+
+Deno.test("resolveLocalImports: a filesystem root boundary still contains everything", async () => {
+  await withTempDir(async (dir) => {
+    const entry = join(dir, "entry.ts");
+    const utils = join(dir, "utils.ts");
+    await Deno.writeTextFile(entry, `import { foo } from "./utils.ts";`);
+    await Deno.writeTextFile(utils, "export const foo = 1;");
+
+    const result = await resolveLocalImports([entry], parse(entry).root);
+    assertEquals(result.resolvedFiles.includes(utils), true);
+    assertEquals(result.skippedImports, []);
   });
 });

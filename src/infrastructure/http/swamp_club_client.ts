@@ -24,6 +24,8 @@ import {
   mergeIdentityHeaders,
 } from "./client_identity.ts";
 import type { Fetcher } from "./recording_fetcher.ts";
+import { refusedRedirectError } from "./refused_redirect.ts";
+import { isRedirectStatus } from "../../domain/auth/server_url.ts";
 import {
   DEFAULT_ISSUE_FILING_SOURCE,
   type IssueFilingSource,
@@ -483,6 +485,8 @@ export class SwampClubClient {
       res = await fetch(`${this.serverUrl}/api/whoami`, {
         method: "GET",
         headers,
+        // a redirect is classified refused, never followed with the key
+        redirect: "manual",
         signal,
       });
     } catch (error) {
@@ -1334,6 +1338,7 @@ export class SwampClubClient {
       res = await doFetch(`${this.serverUrl}/api/inbox/summary`, {
         method: "GET",
         headers,
+        redirect: "manual",
         signal,
       });
     } catch (error) {
@@ -1646,6 +1651,23 @@ export class SwampClubClient {
     }
   }
 
+  // refused with or without a key, since signIn carries the password in its body
+  private async refuseRedirect(
+    res: Response,
+    method: string | undefined,
+    path: string,
+  ): Promise<void> {
+    if (!isRedirectStatus(res.status)) return;
+    await res.body?.cancel();
+    throw refusedRedirectError(
+      this.serverUrl,
+      method ?? "GET",
+      path,
+      res.status,
+      res.headers.get("location"),
+    );
+  }
+
   // an idempotent read through fetchWithTransientRetry, failing with the messages fetch() uses
   private async fetchRetrying(
     path: string,
@@ -1657,7 +1679,8 @@ export class SwampClubClient {
     const doFetch = this.options.fetch ?? globalThis.fetch;
     try {
       const { response, outcome } = await fetchWithTransientRetry(
-        (signal) => doFetch(url, { ...init, headers, signal }),
+        (signal) =>
+          doFetch(url, { ...init, headers, signal, redirect: "manual" }),
         {
           method: init.method,
           target: describeRequestTarget(url),
@@ -1666,6 +1689,7 @@ export class SwampClubClient {
           sleep: this.options.sleep,
         },
       );
+      await this.refuseRedirect(response, init.method, path);
       if (response.status === 429) {
         throw rateLimitError({
           ...(await readRateLimit(response)),
@@ -1727,13 +1751,20 @@ export class SwampClubClient {
     const doFetch = this.options.fetch ?? globalThis.fetch;
     try {
       const res = await fetchWithRateLimitRetry(
-        () => doFetch(url, { ...init, headers, signal: attemptSignal() }),
+        () =>
+          doFetch(url, {
+            ...init,
+            headers,
+            signal: attemptSignal(),
+            redirect: "manual",
+          }),
         {
           method: init.method,
           signal: callerSignal,
           sleep: this.options.sleep,
         },
       );
+      await this.refuseRedirect(res, init.method, path);
       if (res.status === 429) {
         throw rateLimitError({
           ...(await readRateLimit(res)),

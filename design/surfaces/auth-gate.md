@@ -49,13 +49,13 @@ of `runInvocation` in `src/cli/mod.ts`.
 `SwampClubClient.verifyIdentity` sorts each `/api/whoami` answer by who gave
 it.
 
-| Answer                                                            | Kind           | Without a valid proof | With one       |
-| ----------------------------------------------------------------- | -------------- | --------------------- | -------------- |
-| 200 with `authenticated: true`                                    | `verified`     | pass                  | pass           |
-| 401 with `{"authenticated": false}`, a 200 with `false`           | `rejected`     | block                 | block          |
-| 5xx                                                               | `server_error` | pass for 24 hours     | pass (offline) |
-| 429, any 403, any other 401 or non-2xx, a 200 that is not whoami  | `refused`      | block                 | pass (offline) |
-| timeout, DNS or connection failure                                | `unreachable`  | block                 | pass (offline) |
+| Answer                                                                                          | Kind           | Without a valid proof | With one       |
+| ----------------------------------------------------------------------------------------------- | -------------- | --------------------- | -------------- |
+| 200 with `authenticated: true`                                                                  | `verified`     | pass                  | pass           |
+| 401 with `{"authenticated": false}`, a 200 with `false`                                         | `rejected`     | block                 | block          |
+| 5xx                                                                                             | `server_error` | pass for 24 hours     | pass (offline) |
+| 429, any 403, any other 401 or non-2xx (a redirect is never followed), a 200 that is not whoami | `refused`      | block                 | pass (offline) |
+| timeout, DNS or connection failure                                                              | `unreachable`  | block                 | pass (offline) |
 
 A rejection must come from swamp-club itself, because a rejection deletes the
 cached proof. swamp-club's whoami answers an unknown key with exactly

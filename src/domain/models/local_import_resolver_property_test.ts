@@ -87,3 +87,50 @@ Deno.test("resolveLocalImports: follows exactly the real relative imports, where
     }
   }
 });
+
+const WINDOWS_RESERVED = /^(con|prn|aux|nul|com\d|lpt\d)$/;
+
+Deno.test("resolveLocalImports: never follows an import into a sibling whose name extends the boundary", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.stringMatching(/^[a-z][a-z0-9]{0,7}$/),
+        fc.stringMatching(/^[a-z0-9_-]{1,6}$/),
+        async (name, suffix) => {
+          // Windows reserves device names such as con and com1 as file names
+          fc.pre(!WINDOWS_RESERVED.test(name));
+          fc.pre(!WINDOWS_RESERVED.test(`${name}${suffix}`));
+          const run = join(dir, crypto.randomUUID());
+          const boundary = join(run, name);
+          const sibling = join(run, `${name}${suffix}`);
+          await Deno.mkdir(boundary, { recursive: true });
+          await Deno.mkdir(sibling, { recursive: true });
+          const entry = join(boundary, "entry.ts");
+          const inside = join(boundary, "inside.ts");
+          const outside = `../${name}${suffix}/x.ts`;
+          await Deno.writeTextFile(
+            entry,
+            `import { a } from "../${name}/inside.ts";\nimport { x } from "${outside}";`,
+          );
+          await Deno.writeTextFile(inside, "export const a = 1;");
+          await Deno.writeTextFile(
+            join(sibling, "x.ts"),
+            "export const x = 1;",
+          );
+
+          const result = await resolveLocalImports([entry], boundary);
+          assertEquals(result.resolvedFiles, [entry, inside].sort());
+          assertEquals(result.skippedImports, [outside]);
+        },
+      ),
+      { numRuns: 100 },
+    );
+  } finally {
+    if (Deno.build.os === "windows") {
+      await Deno.remove(dir, { recursive: true }).catch(() => {});
+    } else {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }
+});
