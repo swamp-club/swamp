@@ -79,6 +79,18 @@ swamp data query 'model("my-model") && name == "execution-log"' --json
 behavior is an error, as in `data get`. `behavior("my-model")` and
 `behaviorName` are the same as `model("my-model")` and `modelName`.
 
+**A name several types share** (a federation hub keeps a `swamp/serve-member`
+and a `swamp/serve-share` per member, both named after it): `model("edge-1")`
+and `data get edge-1 ...` read whichever the lookup reaches first, and
+`data get` warns naming the other types. Choose the type explicitly:
+
+```bash
+swamp data query 'modelType == "swamp/serve-share" && modelName == "edge-1"' --json
+swamp data get edge-1 <data_name> --behavior-type swamp/serve-share
+```
+
+Serve's `data.get` takes the same choice as `modelType`.
+
 **Output shape:** `--json` returns
 `{"results": [...], "total": N, "limited":
 bool}`. With `--select content` each

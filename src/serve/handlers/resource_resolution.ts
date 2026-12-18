@@ -51,6 +51,7 @@ import {
   findDefinitionByIdGlobal,
   findDefinitionByIdOrName,
   findDefinitionsByIdGlobal,
+  findTypedDefinitionByIdOrName,
 } from "../../domain/models/model_lookup.ts";
 import type { ModelType } from "../../domain/models/model_type.ts";
 import type { Workflow } from "../../domain/workflows/workflow.ts";
@@ -197,6 +198,23 @@ export function resolveModelTarget(
 ): Promise<ResourceResolution> {
   return resolveModel(
     () => findDefinitionByIdOrName(definitionRepo, idOrName),
+    idOrName,
+    kind,
+  );
+}
+
+/**
+ * the resource comes from the type the definition declares, so every spelling
+ * of the type is authorized alike
+ */
+export function resolveModelTargetOfType(
+  definitionRepo: DefinitionRepository,
+  type: ModelType,
+  idOrName: string,
+  kind: ModelResourceKind = "model",
+): Promise<ResourceResolution> {
+  return resolveModel(
+    () => findTypedDefinitionByIdOrName(definitionRepo, type, idOrName),
     idOrName,
     kind,
   );

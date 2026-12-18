@@ -19,6 +19,7 @@
 
 import { consumeStream } from "../../libswamp/stream.ts";
 import { ambiguousBehavior } from "../../libswamp/errors.ts";
+import { ModelType } from "../../domain/models/model_type.ts";
 import {
   createDataDeleteDeps,
   dataDelete,
@@ -120,6 +121,7 @@ import {
   modelAccessResource,
   type RecordedOwner,
   resolveModelTarget,
+  resolveModelTargetOfType,
   resolveWorkflowTarget,
   type ResourceResolution,
   restrictedModelAuthorization,
@@ -196,6 +198,7 @@ async function authorizeRecordedOwner(
   idOrName: string,
   dataName: string | undefined,
   failedCode: string,
+  modelType?: ModelType,
 ): Promise<RecordedOwnerAccess> {
   if (target.status !== "missing") return { kind: "unrecorded" };
   const queryService = ctx.repoContext.dataQueryService;
@@ -211,7 +214,10 @@ async function authorizeRecordedOwner(
   };
   let readable: Array<{ owner: RecordedOwner; identities: RecordedOwner[] }>;
   try {
-    const owners = await queryService.findRecordedOwners(idOrName, dataName);
+    const owners = (await queryService.findRecordedOwners(idOrName, dataName))
+      .filter((owner) =>
+        !modelType || ModelType.create(owner.modelType).equals(modelType)
+      );
     const canRead = ownerReadCheck(socket, ctx, principal);
     readable = [];
     for (const owner of owners) {
@@ -294,6 +300,25 @@ export async function handleDataGet(
     | { idOrName: string; byId: boolean; expectedName?: string }
     | undefined;
   let recordedOwner: RecordedOwner | undefined;
+  // parsed before any lookup: an invalid type says nothing about a resource
+  let modelType: ModelType | undefined;
+  if (payload.modelType !== undefined) {
+    try {
+      modelType = ModelType.create(payload.modelType);
+    } catch {
+      const error = new LibSwampStreamError(
+        validationFailed(`Not a behavior type: ${payload.modelType}`),
+      );
+      sendError(
+        socket,
+        requestId,
+        "data_get_failed",
+        error.message,
+        clientErrorDetails(error),
+      );
+      return;
+    }
+  }
   if (!payload.workflowName && !payload.modelIdOrName) {
     // neither: libswamp reports the missing argument. An empty name reads as
     // absent, exactly as libswamp reads it
@@ -302,11 +327,18 @@ export async function handleDataGet(
     ) return;
   } else if (!payload.workflowName) {
     const modelIdOrName = payload.modelIdOrName!;
-    const target = await resolveModelTarget(
-      ctx.repoContext.definitionRepo,
-      modelIdOrName,
-      "data",
-    );
+    const target = modelType
+      ? await resolveModelTargetOfType(
+        ctx.repoContext.definitionRepo,
+        modelType,
+        modelIdOrName,
+        "data",
+      )
+      : await resolveModelTarget(
+        ctx.repoContext.definitionRepo,
+        modelIdOrName,
+        "data",
+      );
     const recorded = await authorizeRecordedOwner(
       socket,
       ctx,
@@ -316,6 +348,7 @@ export async function handleDataGet(
       modelIdOrName,
       payload.dataName,
       "data_get_failed",
+      modelType,
     );
     if (recorded.kind === "refused") return;
     if (recorded.kind === "owner") {
@@ -348,7 +381,10 @@ export async function handleDataGet(
         ctx.repoContext.workflowRepo,
         ctx.repoContext.definitionRepo,
         undefined,
-        { runArtifactCatalog: ctx.repoContext.catalogStore },
+        {
+          runArtifactCatalog: ctx.repoContext.catalogStore,
+          sameNameCatalog: ctx.repoContext.catalogStore,
+        },
       ),
       retentionWatermarks: ctx.repoContext.retentionWatermarks,
     };
@@ -374,6 +410,7 @@ export async function handleDataGet(
         byId: model?.byId,
         expectedName: model?.expectedName,
         recordedOwner,
+        modelType: payload.modelType,
         dataName: payload.dataName,
         workflowName: payload.workflowName,
         runId: payload.runId,

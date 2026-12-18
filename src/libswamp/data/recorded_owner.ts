@@ -18,6 +18,11 @@
 // along with Swamp.  If not, see <https://www.gnu.org/licenses/>.
 
 import type { Definition } from "../../domain/definitions/definition.ts";
+import type { DefinitionRepository } from "../../domain/definitions/repositories.ts";
+import {
+  type DefinitionLookupResult,
+  findTypedDefinitionById,
+} from "../../domain/models/model_lookup.ts";
 import { ModelType } from "../../domain/models/model_type.ts";
 import { DataQueryService } from "../../domain/data/data_query_service.ts";
 import type { UnifiedDataRepository } from "../../domain/data/repositories.ts";
@@ -48,6 +53,17 @@ export interface DataOwnerLookupDeps {
     idOrName: string,
     dataName?: string,
   ) => Promise<readonly RecordedDataOwner[]>;
+  /** confined to one type; reports the type the definition file declares */
+  lookupDefinitionOfType?: (
+    type: ModelType,
+    idOrName: string,
+    options: { byId: boolean; expectedName?: string },
+  ) => Promise<DefinitionLookupResult | null>;
+  /** live definitions of other types with this name that hold recorded data */
+  findSameNamedOwners?: (
+    name: string,
+    resolved: { modelType: ModelType; modelId: string },
+  ) => Promise<readonly RecordedDataOwner[]>;
 }
 
 export interface DataOwnerLookupInput {
@@ -57,10 +73,19 @@ export interface DataOwnerLookupInput {
   /** an owner the caller already found and authorized; read it and nothing else */
   recordedOwner?: RecordedDataOwner;
   dataName?: string;
+  /** confines every lookup, the recorded-owner fallback included, to this type */
+  modelType?: ModelType;
 }
 
 export type DataOwnerResolution =
-  | { kind: "found"; modelType: ModelType; modelId: string; modelName: string }
+  | {
+    kind: "found";
+    modelType: ModelType;
+    modelId: string;
+    modelName: string;
+    /** same-named owners of other types, when found by name without a type */
+    others?: readonly RecordedDataOwner[];
+  }
   | { kind: "error"; error: SwampError };
 
 /** absent without a catalog: the fallback reads only what the catalog records */
@@ -71,6 +96,51 @@ export function recordedOwnerFinder(
   if (!catalogStore) return undefined;
   const service = new DataQueryService(catalogStore, dataRepo);
   return (idOrName, dataName) => service.findRecordedOwners(idOrName, dataName);
+}
+
+/**
+ * reads the catalog rather than walking every definition, so a same-named
+ * definition with no recorded data is not reported; orphaned data and
+ * same-type copies never are
+ */
+export function sameNamedOwnerFinder(
+  catalogStore: CatalogStore | undefined,
+  dataRepo: UnifiedDataRepository,
+  definitionRepo: DefinitionRepository,
+): DataOwnerLookupDeps["findSameNamedOwners"] {
+  if (!catalogStore) return undefined;
+  const service = new DataQueryService(catalogStore, dataRepo);
+  return async (name, resolved) => {
+    const others: RecordedDataOwner[] = [];
+    for (const owner of await service.findRecordedOwners(name)) {
+      let type: ModelType;
+      try {
+        type = ModelType.create(owner.modelType);
+      } catch {
+        continue;
+      }
+      if (type.equals(resolved.modelType)) continue;
+      const live = await findTypedDefinitionById(
+        definitionRepo,
+        type,
+        owner.modelId,
+        name,
+      );
+      if (
+        live &&
+        !others.some((o) =>
+          o.modelType === live.type.normalized && o.modelId === owner.modelId
+        )
+      ) {
+        others.push({
+          modelType: live.type.normalized,
+          modelId: owner.modelId,
+          modelName: name,
+        });
+      }
+    }
+    return others;
+  };
 }
 
 /** absent without a catalog: run artifacts then resolve by walking the repo */
@@ -98,41 +168,61 @@ export async function resolveDataOwner(
   deps: DataOwnerLookupDeps,
   input: DataOwnerLookupInput,
 ): Promise<DataOwnerResolution> {
+  const { modelType } = input;
+  const notFound = () => ({
+    kind: "error" as const,
+    error: behaviorNotFound(input.modelIdOrName, modelType?.raw),
+  });
   if (input.recordedOwner) {
+    const recordedType = ModelType.create(input.recordedOwner.modelType);
+    if (modelType && !recordedType.equals(modelType)) return notFound();
     return {
       kind: "found",
-      modelType: ModelType.create(input.recordedOwner.modelType),
+      modelType: recordedType,
       modelId: input.recordedOwner.modelId,
       modelName: input.recordedOwner.modelName,
     };
   }
-  const lookup = selectLookup(
-    operation,
-    input.byId,
-    deps.lookupDefinition,
-    deps.lookupDefinitionById,
-    input.expectedName,
-  );
+  const lookup = modelType
+    ? typedLookup(operation, deps, modelType, input)
+    : selectLookup(
+      operation,
+      input.byId,
+      deps.lookupDefinition,
+      deps.lookupDefinitionById,
+      input.expectedName,
+    );
   const result = await lookup(input.modelIdOrName);
   if (result) {
+    // a lookup that matched the id rather than the name has no namesakes
+    const name = input.byId
+      ? input.expectedName
+      : result.definition.name === input.modelIdOrName
+      ? input.modelIdOrName
+      : undefined;
+    const others = !modelType && name !== undefined && deps.findSameNamedOwners
+      ? await deps.findSameNamedOwners(name, {
+        modelType: result.type,
+        modelId: result.definition.id,
+      })
+      : [];
     return {
       kind: "found",
       modelType: result.type,
       modelId: result.definition.id,
       modelName: result.definition.name,
+      ...(others.length > 0 && { others }),
     };
   }
   // a by-id read acts only on what the caller authorized, never on a fallback
-  if (input.byId || !deps.findRecordedOwners) {
-    return { kind: "error", error: behaviorNotFound(input.modelIdOrName) };
-  }
-  const owners = await deps.findRecordedOwners(
+  if (input.byId || !deps.findRecordedOwners) return notFound();
+  const owners = (await deps.findRecordedOwners(
     input.modelIdOrName,
     input.dataName,
+  )).filter((owner) =>
+    !modelType || ModelType.create(owner.modelType).equals(modelType)
   );
-  if (owners.length === 0) {
-    return { kind: "error", error: behaviorNotFound(input.modelIdOrName) };
-  }
+  if (owners.length === 0) return notFound();
   if (owners.length > 1) {
     return {
       kind: "error",
@@ -145,4 +235,25 @@ export async function resolveDataOwner(
     modelId: owners[0].modelId,
     modelName: owners[0].modelName,
   };
+}
+
+// throws when unwired, as selectLookup does, so a typed read never falls back
+// to a lookup across every type
+function typedLookup(
+  operation: string,
+  deps: DataOwnerLookupDeps,
+  modelType: ModelType,
+  input: DataOwnerLookupInput,
+): (idOrName: string) => Promise<DefinitionLookupResult | null> {
+  const lookupOfType = deps.lookupDefinitionOfType;
+  if (!lookupOfType) {
+    throw new Error(
+      `${operation}: a typed lookup was requested but none is wired`,
+    );
+  }
+  return (idOrName) =>
+    lookupOfType(modelType, idOrName, {
+      byId: input.byId ?? false,
+      expectedName: input.expectedName,
+    });
 }

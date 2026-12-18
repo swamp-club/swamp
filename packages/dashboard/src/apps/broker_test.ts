@@ -407,6 +407,34 @@ Deno.test("AppBroker: an app's data.get never asks for its content in parts", as
   assertEquals(framesFor("g").map((frame) => frame.payload), [{ data: {} }]);
 });
 
+Deno.test("AppBroker: an app's data.get keeps its behavior type", async () => {
+  const requested: unknown[] = [];
+  const { post } = setup(
+    { capabilities: ["data:read"], run: [] },
+    {
+      isHttpRead: () => true,
+      request: (_type, payload) => {
+        requested.push(payload);
+        return Promise.resolve({ data: {} });
+      },
+    },
+  );
+  await post({
+    type: "data.get",
+    id: "g",
+    payload: {
+      modelIdOrName: "edge-1",
+      modelType: "swamp/serve-share",
+      dataName: "d",
+    },
+  });
+  assertEquals(requested, [{
+    modelIdOrName: "edge-1",
+    modelType: "swamp/serve-share",
+    dataName: "d",
+  }]);
+});
+
 Deno.test("AppBroker: a late reply never settles a reused id", async () => {
   const replies: ((value: unknown) => void)[] = [];
   const { broker, post, framesFor } = setup(
