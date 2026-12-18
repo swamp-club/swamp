@@ -22,6 +22,8 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HostRecordView } from "../../client/host_record.ts";
+import { instanceStartedAt } from "../../client/server_version.ts";
+import { formatShortDateTime } from "../../lib/format.ts";
 import {
   hostCommands,
   type HostRead,
@@ -55,7 +57,12 @@ function render(
   return renderToStaticMarkup(
     <HostView
       read={readOf(FOUND)}
-      health={{ kind: "read", ready: true, uptimeMs: 60_000 }}
+      health={{
+        kind: "read",
+        ready: true,
+        uptimeMs: 60_000,
+        receivedAt: NOW,
+      }}
       serverVersion={{
         version: "20261217.0.0",
         gitSha: "abc1234",
@@ -128,6 +135,24 @@ Deno.test("HostView: the host's uptime keeps counting after the read, and its st
   assertStringIncludes(later, ", up 1h 12m");
   const started = (shown: string) => shown.match(/Started (.*?), up/)?.[1];
   assertEquals(started(later), started(text(render())));
+});
+
+Deno.test("HostView: the root's start is dated by its health snapshot, so the ticking clock does not move it", () => {
+  // a start a second before a minute boundary is where a moving clock would flip it
+  const health = {
+    kind: "read",
+    ready: true,
+    uptimeMs: 61_000,
+    receivedAt: NOW,
+  } as const;
+  const atRead = formatShortDateTime(instanceStartedAt(61_000, NOW));
+  const flipped = formatShortDateTime(instanceStartedAt(61_000, NOW + 4000));
+  assert(atRead !== flipped);
+  for (const later of [0, 1000, 4000, 30_000]) {
+    const shown = text(render({ health, now: NOW + later }));
+    assertStringIncludes(shown, atRead, String(later));
+    assertEquals(shown.includes(flipped), false, String(later));
+  }
 });
 
 Deno.test("hostUptimeAt: counts on from the reply, and a clock stepped back adds nothing", () => {

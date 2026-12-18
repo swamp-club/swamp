@@ -19,7 +19,13 @@
 
 /** @jsxRuntime automatic */
 /** @jsxImportSource react */
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import type { AuthMode } from "../../client/connection.ts";
 import {
   hostRecordOfPayload,
@@ -50,7 +56,7 @@ export type HostRead =
     readonly receivedAt: number;
   };
 
-/** the root's own health; denied when serve refuses this caller the stream */
+/** the root's own health; denied when serve refuses this caller the stream. A snapshot carries the time it arrived, to date the uptime by */
 export type RootHealth =
   | { readonly kind: "unknown" }
   | { readonly kind: "denied" }
@@ -58,6 +64,7 @@ export type RootHealth =
     readonly kind: "read";
     readonly ready: boolean;
     readonly uptimeMs: number;
+    readonly receivedAt: number;
   };
 
 interface HostCommand {
@@ -191,11 +198,10 @@ function HostRecordFacts({ read, now }: { read: HostRead; now: number }) {
 }
 
 function RootFacts(
-  { health, serverVersion, authMode, now }: {
+  { health, serverVersion, authMode }: {
     health: RootHealth;
     serverVersion: ServerVersion | null;
     authMode: AuthMode | null;
-    now: number;
   },
 ) {
   return (
@@ -219,7 +225,9 @@ function RootFacts(
       </Row>
       {health.kind === "read" && (
         <Row term="Started">
-          {formatShortDateTime(instanceStartedAt(health.uptimeMs, now))}
+          {formatShortDateTime(
+            instanceStartedAt(health.uptimeMs, health.receivedAt),
+          )}
         </Row>
       )}
       {serverVersion !== null && (
@@ -280,7 +288,6 @@ export function HostView(
           health={health}
           serverVersion={serverVersion}
           authMode={authMode}
-          now={now}
         />
       </section>
       <section className="panel host-console-host" aria-label="Commands">
@@ -341,6 +348,8 @@ export function HostPage(
   const visible = useDocumentVisible();
   const now = useNow(visibleIntervalMs(CLOCK_INTERVAL_MS, visible));
   const stream = useHealthStream(visible);
+  // the clock ticks between snapshots, so the root's start is dated by the snapshot's arrival
+  const healthReceivedAt = useMemo(() => Date.now(), [stream.health]);
   const health: RootHealth = stream.denied
     ? { kind: "denied" }
     : stream.health === null
@@ -349,6 +358,7 @@ export function HostPage(
       kind: "read",
       ready: stream.health.ready,
       uptimeMs: stream.health.uptimeMs,
+      receivedAt: healthReceivedAt,
     };
   return (
     <HostView
