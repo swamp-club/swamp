@@ -1169,7 +1169,65 @@ Deno.test(
         { name, version: null },
         skillInstallContext(repoDir, lockfile, { [name]: archive }),
       );
-      assertEquals(result?.missingSourceFiles, ["sub/gone/b.ts"]);
+      assertEquals(result?.missingSourceFiles, ["models/sub/gone/b.ts"]);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: missingSourceFiles lists a missing import in vault, datastore, report and webhook sources",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const importsMissing = 'export { b } from "./missing.ts";\n';
+      const archive = await buildSkillArchive({
+        name,
+        skills: { foo: { "SKILL.md": "from ext" } },
+        files: {
+          "vaults/foo.ts": importsMissing,
+          "datastores/foo.ts": importsMissing,
+          "reports/foo.ts": importsMissing,
+          "webhooks/foo.ts": importsMissing,
+        },
+      });
+      const result = await installExtension(
+        { name, version: null },
+        skillInstallContext(repoDir, lockfile, { [name]: archive }),
+      );
+      assertEquals(result?.missingSourceFiles, [
+        "datastores/missing.ts",
+        "reports/missing.ts",
+        "vaults/missing.ts",
+        "webhooks/missing.ts",
+      ]);
+    });
+  },
+);
+
+Deno.test(
+  "installExtension: missingSourceFiles follows a kind's imports of _lib and _shared modules",
+  async () => {
+    await withSkillRepo(async (repoDir, lockfile) => {
+      const name = uniqueExtName();
+      const archive = await buildSkillArchive({
+        name,
+        skills: { foo: { "SKILL.md": "from ext" } },
+        files: {
+          "vaults/foo.ts": [
+            'export { h } from "./_lib/helper.ts";',
+            'export { u } from "../_shared/util.ts";',
+            'export { g } from "../_shared/gone.ts";',
+            "",
+          ].join("\n"),
+          "vaults/_lib/helper.ts": "export const h = 1;\n",
+          "_shared/util.ts": "export const u = 1;\n",
+        },
+      });
+      const result = await installExtension(
+        { name, version: null },
+        skillInstallContext(repoDir, lockfile, { [name]: archive }),
+      );
+      assertEquals(result?.missingSourceFiles, ["_shared/gone.ts"]);
     });
   },
 );
@@ -1195,7 +1253,7 @@ Deno.test(
         { name, version: null },
         skillInstallContext(repoDir, lockfile, { [name]: archive }),
       );
-      assertEquals(result?.missingSourceFiles, ["missing.ts"]);
+      assertEquals(result?.missingSourceFiles, ["models/missing.ts"]);
     });
   },
 );
