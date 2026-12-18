@@ -2526,6 +2526,9 @@ async function resolveAtKeys(
     setValueAtKeys(data, keys, resolved);
     return undefined;
   }
+  if (parsed !== null && typeof parsed === "object") {
+    redactor?.registerSensitiveJson?.(parsed);
+  }
   setValueAtKeys(data, keys, parsed);
   return parseStoredVaultReference(value as string);
 }

@@ -173,18 +173,24 @@ export async function withConsoleGuard<T>(
           original(...args);
           return;
         }
-        const line = renderLine(method, args);
+        const line = renderLine(
+          method,
+          args.map((value, index) =>
+            (method === "assert" && index === 0) ||
+              (method === "dir" && index === 1)
+              ? value
+              : runFileSink.maskActiveValue(value)
+          ),
+        );
         if (line === undefined) return;
         if (allActiveLogs.size === 0) {
           logModeWrite(runFileSink.redactActive(line));
           return;
         }
+        const captured = runFileSink.redactCaptured(line);
         for (const logArray of allActiveLogs) {
-          logArray.push(line);
+          logArray.push(captured);
         }
-        // every active redactor applies before the line reaches stderr,
-        // whichever writer is installed; the captured copy stays raw and its
-        // consumers redact it themselves
         try {
           writeStderr(runFileSink.redactActive(line));
         } catch (error) {

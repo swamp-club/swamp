@@ -134,10 +134,34 @@ export class RunFileSink {
     this.redactors.delete(handle);
   }
 
+  maskActiveValue(value: unknown): unknown {
+    for (const writer of this.writers.values()) {
+      if (writer.redactor?.hasSensitiveJson) {
+        value = writer.redactor.maskLogValue(value);
+      }
+    }
+    for (const redactor of this.redactors.values()) {
+      if (redactor.hasSensitiveJson) value = redactor.maskLogValue(value);
+    }
+    return value;
+  }
+
+  redactCaptured(text: string): string {
+    for (const writer of this.writers.values()) {
+      text = writer.redactor?.redactJsonText(text) ?? text;
+    }
+    for (const redactor of this.redactors.values()) {
+      text = redactor.redactJsonText(text);
+    }
+    return text;
+  }
+
   get hasActiveSecrets(): boolean {
     return [...this.writers.values()].some((writer) =>
-      writer.redactor?.hasSecrets
-    ) || [...this.redactors.values()].some((redactor) => redactor.hasSecrets);
+      writer.redactor?.hasSecrets || writer.redactor?.hasSensitiveJson
+    ) || [...this.redactors.values()].some((redactor) =>
+      redactor.hasSecrets || redactor.hasSensitiveJson
+    );
   }
 
   /**
@@ -161,13 +185,13 @@ export class RunFileSink {
   redactActive(text: string): string {
     let result = text;
     for (const writer of this.writers.values()) {
-      if (writer.redactor?.hasSecrets) {
-        result = writer.redactor.redact(result);
+      if (writer.redactor?.hasSecrets || writer.redactor?.hasSensitiveJson) {
+        result = writer.redactor.redactLog(result);
       }
     }
     for (const redactor of this.redactors.values()) {
-      if (redactor.hasSecrets) {
-        result = redactor.redact(result);
+      if (redactor.hasSecrets || redactor.hasSensitiveJson) {
+        result = redactor.redactLog(result);
       }
     }
     return result;
@@ -175,8 +199,7 @@ export class RunFileSink {
 
   get sink(): Sink {
     return (record: LogRecord) => {
-      const formatted = formatRecord(record);
-      const line = formatted.endsWith("\n") ? formatted : formatted + "\n";
+      let formatted: string | undefined;
 
       for (const writer of this.writers.values()) {
         if (!categoryMatchesPrefix(record.category, writer.prefix)) continue;
@@ -187,9 +210,17 @@ export class RunFileSink {
           continue;
         }
         try {
-          const redactedLine = writer.redactor?.hasSecrets
-            ? writer.redactor.redact(line)
-            : line;
+          const redactor = writer.redactor;
+          const text = redactor?.hasSensitiveJson
+            ? formatRecord({
+              ...record,
+              message: record.message.map((value) =>
+                redactor.maskLogValue(value)
+              ),
+            })
+            : (formatted ??= formatRecord(record));
+          const line = text.endsWith("\n") ? text : text + "\n";
+          const redactedLine = redactor?.redactLog(line) ?? line;
           writer.fd.writeSync(writer.encoder.encode(redactedLine));
         } catch {
           // Logging infrastructure must not throw — a broken log file

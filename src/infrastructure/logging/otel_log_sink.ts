@@ -79,7 +79,8 @@ function renderValue(value: unknown): string {
 }
 
 function renderBody(message: readonly unknown[]): string {
-  return message.map(renderValue).join("");
+  return message.map((value) => renderValue(runFileSink.maskActiveValue(value)))
+    .join("");
 }
 
 /**
@@ -109,7 +110,7 @@ export function createOtelLogRecordSink(provider: LoggerProvider): Sink {
       "logger.name": record.category.join("."),
     };
     for (const [key, value] of Object.entries(record.properties ?? {})) {
-      const coerced = toAttributeValue(value);
+      const coerced = toAttributeValue(runFileSink.maskActiveValue(value));
       attributes[key] = typeof coerced === "string"
         ? runFileSink.redactActive(coerced)
         // a secret delivered as a number or boolean is masked too

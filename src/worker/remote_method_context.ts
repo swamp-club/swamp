@@ -653,8 +653,7 @@ export function createRemoteMethodContext(
     ) => options.client.queryData({ predicate, options: queryOptions }, signal),
   } as unknown as DataQueryService;
 
-  const redact = (text: string) =>
-    redactor.hasSecrets ? redactor.redact(text) : text;
+  const redact = (text: string) => redactor.redactLog(text);
   // the orchestrator's run-log redactor knows only pre-dispatch secrets; values
   // the method learns are known to this redactor alone, so lines are scrubbed
   // before they leave
@@ -666,7 +665,7 @@ export function createRemoteMethodContext(
           : event,
       )
     : undefined;
-  const methodLogger = wrapLoggerWithOutput(logger, onEvent);
+  const methodLogger = wrapLoggerWithOutput(logger, onEvent, redactor);
 
   // query replies can outgrow a control frame, so they come over the data
   // plane; serve refuses a worker's select, so the reply is whole records

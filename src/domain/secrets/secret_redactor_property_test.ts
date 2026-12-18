@@ -68,3 +68,18 @@ Deno.test("SecretRedactor: unwrapped inspected secrets remain masked across quot
     { numRuns: 500 },
   );
 });
+
+Deno.test("SecretRedactor: restored JSON remains masked after mutation without changing resource matching", () => {
+  fc.assert(fc.property(fc.jsonValue(), (child) => {
+    const redactor = new SecretRedactor();
+    const value = { child };
+    redactor.registerSensitiveJson([value]);
+    const text = JSON.stringify(child);
+    value.child = "changed";
+    assertEquals(redactor.maskLogValue({ nested: [value] }), {
+      nested: ["***"],
+    });
+    assertEquals(redactor.redact(text), text);
+    assertEquals(value.child, "changed");
+  }));
+});

@@ -47,7 +47,11 @@ import {
   isSecret,
   secretParts,
 } from "../src/infrastructure/cel/secret_value.ts";
-import { initializeLogging } from "../src/infrastructure/logging/logger.ts";
+import { runFileSink } from "../src/infrastructure/logging/run_file_sink.ts";
+import {
+  createStderrSink,
+  initializeLogging,
+} from "../src/infrastructure/logging/logger.ts";
 import "../src/domain/models/models.ts";
 import { modelRegistry } from "../src/domain/models/model.ts";
 import { Workflow } from "../src/domain/workflows/workflow.ts";
@@ -1155,6 +1159,95 @@ Deno.test("Integration: a release that reads only the dot-path tag resolves ever
       );
       assertEquals(app.notes, appData().notes);
     } finally {
+      w.catalog.close();
+    }
+  });
+});
+
+Deno.test("sensitive JSON reads: log masking leaves the returned object and subsequent writes intact", async () => {
+  await withTempDir(async (dir) => {
+    const w = await writeApp(dir);
+    const redactor = new SecretRedactor();
+    const path = join(dir, "method.log");
+    const workflowPath = join(dir, "workflow.log");
+    const handles: string[] = [];
+    const lines: string[] = [];
+    try {
+      handles.push(
+        await runFileSink.register(["model", "method"], path, redactor),
+      );
+      handles.push(
+        await runFileSink.register(["model"], workflowPath, redactor),
+      );
+      const stderr = createStderrSink(undefined, (line) => lines.push(line));
+      const read = createResourceReader(
+        w.dataRepo,
+        w.modelType,
+        w.modelId,
+        w.vaultService,
+        redactor,
+      );
+      const state = await read("main");
+      assertResolved(state);
+      const env = (state!.spec as AppServices).services[0].env as Record<
+        string,
+        string
+      >;
+      const log = (value: unknown) => {
+        const record = {
+          level: "info" as const,
+          category: ["model", "method"],
+          timestamp: Date.now(),
+          message: ["value ", value, ""],
+          rawMessage: "value {v}",
+          properties: { v: value },
+        };
+        runFileSink.sink(record);
+        stderr(record);
+      };
+      log(env);
+      log({ nested: [env], public: "readable" });
+      log(env.API_KEY);
+      env.changed = "later-value";
+      log(env);
+      assertEquals(env, { API_KEY: "env-web", changed: "later-value" });
+      for (
+        const text of [
+          await Deno.readTextFile(path),
+          await Deno.readTextFile(workflowPath),
+          lines.join("\n"),
+        ]
+      ) {
+        assertStringIncludes(text, "readable");
+        assertStringIncludes(text, "***");
+        assertEquals(text.includes("env-web"), false);
+        assertEquals(text.includes("later-value"), false);
+      }
+      const writer = createResourceWriter(
+        w.dataRepo,
+        w.modelType,
+        w.modelId,
+        {
+          public: {
+            schema: z.object({ name: z.string() }),
+            lifetime: "infinite",
+            garbageCollection: 1,
+          },
+        },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        w.vaultService,
+        "create",
+        undefined,
+        redactor,
+      );
+      await writer.writeResource("public", "copy", { name: "env-web" });
+      assertEquals(await read("copy"), { name: "env-web" });
+    } finally {
+      for (const handle of handles) runFileSink.unregister(handle);
       w.catalog.close();
     }
   });

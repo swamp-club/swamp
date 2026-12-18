@@ -50,6 +50,7 @@ export function definedEntry(
 export type SecretSource = SecretReference;
 
 export interface SecretSink {
+  registerSensitiveJson?(value: object): void;
   addSecret(value: string, source?: SecretSource): void;
   /**
    * records a stored reference whose vault read failed; the text stays in the
@@ -140,6 +141,10 @@ export class RunSensitiveValues implements SecretSink, UnreadReferenceLookup {
       const entry = this.sentinels.entryOf(sentinel);
       return entry === undefined ? sentinel : standIn(entry);
     });
+  }
+
+  registerSensitiveJson(value: object): void {
+    this.redactor?.registerSensitiveJson(value);
   }
 
   addSecret(value: string, source?: SecretSource): void {

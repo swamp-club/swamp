@@ -127,15 +127,22 @@ export function wrapLoggerWithOutput(
             ...a: unknown[]
           ) => void;
           original.call(target, ...args);
-          const tpl = args[0];
+          const masked = redactor?.hasSensitiveJson
+            ? args.map((value, index) =>
+              index === 0 && Array.isArray(value)
+                ? value
+                : redactor.maskLogValue(value)
+            )
+            : args;
+          const tpl = masked[0];
           let line: string;
           if (typeof tpl === "string") {
             line = renderMessageTemplate(
               tpl,
-              args[1] as Record<string, unknown> | undefined,
+              masked[1] as Record<string, unknown> | undefined,
             );
           } else if (Array.isArray(tpl)) {
-            const values = args.slice(1);
+            const values = masked.slice(1);
             line = (tpl as string[]).reduce(
               (acc, str, i) =>
                 acc + str + (i < values.length ? String(values[i]) : ""),
@@ -146,7 +153,7 @@ export function wrapLoggerWithOutput(
           }
           const delivered: unknown = onEvent({
             type: "output",
-            line: redactor?.hasSecrets ? redactor.redact(line) : line,
+            line: redactor?.redactLog(line) ?? line,
             stream: prop === "warn" || prop === "warning" || prop === "error"
               ? "stderr"
               : "stdout",

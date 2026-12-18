@@ -837,12 +837,15 @@ plaintext before swamp-club#3038 vaulted it: a whole-expression result kept its
 type and an interpolation made text. A field inside the value cannot be
 selected, because a `Secret` has no keys.
 
-An object or list at such a place is delivered as its JSON text, not parsed.
-The run's redactor matches text, and it also masks the resources a method
-writes. A parsed object prints in layouts that depend on its nesting depth, on
-inspect's depth limit and on the key order and keys the method's schema leaves,
-so no registered text matches every print of it. Registering its parts instead
-either misses some prints or masks unrelated text, written resources included.
+Expressions deliver an object or list at such a place as JSON text.
+`readResource` restores the parsed value. Before formatting logs, the run
+masks restored containers and their nested containers by identity, even after
+mutation. It also masks exact scalar arguments and matches string leaves of
+three or more characters within log text. Equal values can therefore be masked
+elsewhere in the same run's logs. This additional matching never applies to
+resource writes. A method that transforms a secret into new text must still
+avoid logging that text.
+
 A number or boolean prints as exactly the text the loader registers, so
 delivering it parsed adds no new exposure, except where a sink exports it as a
 value rather than text: the OTLP log sink sends a number or boolean attribute

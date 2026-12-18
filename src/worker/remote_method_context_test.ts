@@ -299,7 +299,9 @@ function harness(
       return Promise.resolve(
         new Map(references.map((reference) => [
           secretReadKey(reference),
-          `${reference.key}-loaded`,
+          reference.key === "json-creds"
+            ? JSON.stringify([{ token: "private-token" }])
+            : `${reference.key}-loaded`,
         ])),
       );
     },
@@ -1428,4 +1430,29 @@ Deno.test("DispatchExecutionSchema: parses a lifecycle state, and a dispatch wit
     "lifecycleState" in DispatchExecutionSchema.parse(older),
     false,
   );
+});
+
+Deno.test("remote context: restored lists and extracted tokens stay out of output events", async () => {
+  await withScratch(async (dir) => {
+    const events: Record<string, unknown>[] = [];
+    const h = harness(
+      dir,
+      undefined,
+      { credentials: "${{ vault.get('my-vault', 'json-creds') }}" },
+      undefined,
+      (event) => events.push(event),
+      {
+        "_swamp.sensitiveFields": JSON.stringify(["credentials"]),
+        "_swamp.sensitiveFieldJson": JSON.stringify([["credentials"]]),
+      },
+    );
+    const record = await h.context.readResource!("state-main");
+    assertEquals(record, { credentials: [{ token: "private-token" }] });
+    const credentials = record!.credentials as { token: string }[];
+    h.context.logger.info(`token ${credentials[0].token}`);
+    credentials[0].token = "changed";
+    h.context.logger.warn`list ${credentials}`;
+    assertEquals(events.map((e) => e.line), ["token ***", "list ***"]);
+    assertEquals(h.redact("token private-token"), "token ***");
+  });
 });

@@ -297,7 +297,7 @@ export async function runDispatchRunner(
     result = {
       status: "success",
       outputs: toOutputs(handles),
-      logs: logs.map((line) => redactor.redact(line)),
+      logs: logs.map((line) => redactor.redactLog(line)),
       durationMs,
     };
   } catch (error) {
@@ -312,7 +312,7 @@ export async function runDispatchRunner(
       errorPaths: dispatchErrorPaths(error),
       errorCode: code === undefined ? undefined : redactor.redact(code),
       outputs: toOutputs(getHandles()),
-      logs: logs.map((line) => redactor.redact(line)),
+      logs: logs.map((line) => redactor.redactLog(line)),
       durationMs,
     };
   } finally {
